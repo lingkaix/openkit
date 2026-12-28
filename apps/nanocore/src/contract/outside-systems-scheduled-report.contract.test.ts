@@ -4,7 +4,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { disposeCores, ok } from '../test-support/core-process.js';
+import { disposeCores, joinWorkspace, ok } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -285,8 +285,9 @@ it('A-POL-39/104: two-page scheduled report delivers both pages in exact two cal
 
 it('A-POL-39/104: scheduled report for a non-owner member stops with no second contact when starter changes and original starter loses access', async () => {
   pageRequests.length = 0;
-  const { workspaceId, owner, member } = seed.team;
+  const { workspaceId, owner, member, administrator } = seed.team;
   const { core, host, target } = await openReportsFixture();
+  await joinWorkspace(core, workspaceId, owner, administrator);
   const seenTurnIds = new Set<string>();
 
   // Occurrence 1 starts for non-owner Workspace member and reads page 1.
@@ -325,18 +326,18 @@ it('A-POL-39/104: scheduled report for a non-owner member stops with no second c
   expect(run1Page1.isError).not.toBe(true);
   expect(pageRequests).toEqual(['1']);
 
-  // Change future starter to owner and remove member from Workspace while Occurrence 1 is running.
+  // Change future starter to administrator and remove member from Workspace while Occurrence 1 is running.
   const pauseId = randomUUID();
   const paused = ok(
     await core.call(
       'automation.update',
       { automationId: schedule.automationId, expectedRevision: 2, status: 'paused' },
-      owner.session,
+      administrator.session,
       pauseId
     )
   );
   const resumeId = randomUUID();
-  ok(
+  const resumed = ok(
     await core.call(
       'automation.update',
       {
@@ -345,10 +346,11 @@ it('A-POL-39/104: scheduled report for a non-owner member stops with no second c
         status: 'active',
         scheduledAt: new Date(Date.now() + 2_500).toISOString(),
       },
-      owner.session,
+      administrator.session,
       resumeId
     )
   );
+  expect(resumed.runsForUserId).toBe(administrator.userId);
   const memberList = ok(await core.call('workspace.member-list', { workspaceId }, owner.session));
   const memberEntry = memberList.items.find(
     (entry: { userId: string; revision: number }) => entry.userId === member.userId
@@ -370,26 +372,26 @@ it('A-POL-39/104: scheduled report for a non-owner member stops with no second c
   );
 
   // Page 2 must be refused with 0 second contact because Occurrence 1 stays bound to member.
-  const run1Page2 = JSON.parse(
-    (
-      await turn1.tool(
-        'openkit-generative',
-        'action_read',
-        { ...target, arguments: { page: '2' } },
-        'member-page2'
-      )
-    ).text
-  ).result;
-  expect(run1Page2.isError).toBe(true);
+  const deniedPage2 = await turn1.tool(
+    'openkit-generative',
+    'action_read',
+    { ...target, arguments: { page: '2' } },
+    'member-page2'
+  );
+  expect(deniedPage2.status).toBe(403);
+  expect(JSON.parse(deniedPage2.text)).toEqual({
+    code: 'workspace_access_denied',
+    message: 'Workspace access denied.',
+  });
   expect(pageRequests).toEqual(['1']);
-  accepted(await turn1.finish());
+  await turn1.finish();
   await endOfTask(core, host, run1, owner);
 
-  // Occurrence 2 runs for the new starter (owner) and reads page 1 cleanly.
+  // Occurrence 2 runs for the new starter (administrator) and reads page 1 cleanly.
   const run2 = await waitForScheduledRun(
     core,
     workspaceId,
-    owner.session,
+    administrator.session,
     schedule.automationId,
     schedule.threadId,
     seenTurnIds
@@ -398,22 +400,24 @@ it('A-POL-39/104: scheduled report for a non-owner member stops with no second c
   const turn2 = await workerTurn(host, run2);
   accepted(await turn2.tools('openkit-generative'));
   const desc2 = JSON.parse(
-    (await turn2.tool('openkit-generative', 'action_describe', target, 'owner-next-describe')).text
+    (await turn2.tool('openkit-generative', 'action_describe', target, 'admin-next-describe')).text
   ).result;
   expect(desc2.isError, JSON.stringify(desc2)).not.toBe(true);
-  expect(desc2.structuredContent.authority.invalidatingFacts.responsibleUserId).toBe(owner.userId);
+  expect(desc2.structuredContent.authority.invalidatingFacts.responsibleUserId).toBe(
+    administrator.userId
+  );
   const run2Page1 = JSON.parse(
     (
       await turn2.tool(
         'openkit-generative',
         'action_read',
         { ...target, arguments: { page: '1' } },
-        'owner-next-page1'
+        'admin-next-page1'
       )
     ).text
   ).result;
   expect(run2Page1.isError).not.toBe(true);
   expect(pageRequests).toEqual(['1', '1']);
   accepted(await turn2.finish());
-  await endOfTask(core, host, run2, owner);
+  await endOfTask(core, host, run2, administrator);
 }, 180_000);
