@@ -1540,6 +1540,18 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "vault.restore-confirm": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "vault.restore-declare-place": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "vault.restore-status": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "vault.secret-create": {
       "stability": "release-coupled",
       "state": "active"
