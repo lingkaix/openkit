@@ -38,6 +38,7 @@ import {
 } from '../capability/usage-ledger.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createGatewayModule } from '../composition/gateway.js';
+import { actionApprovalOperations } from '../history/action-approval-operations.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createThread } from '../history/work-history-writes.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
@@ -749,13 +750,15 @@ describe('M8 accounting, narrow budget boundaries, additive extensions, Audit pr
       fixture.dataRoot,
       fixture.workspaceId,
       { kind: 'user', userId: ownerId, isDeploymentAdministrator: true },
-      { filter: {}, limit: 50 }
+      { filter: {}, limit: 50 },
+      actionApprovalOperations.ops.auditPage
     );
     const otherPage = await readAuditPage(
       fixture.dataRoot,
       fixture.workspaceId,
       { kind: 'user', userId: otherMemberId, isDeploymentAdministrator: false },
-      { filter: {}, limit: 50 }
+      { filter: {}, limit: 50 },
+      actionApprovalOperations.ops.auditPage
     );
 
     const ownerProjected = ownerPage.events.map(projectPublicAuditEvent);
