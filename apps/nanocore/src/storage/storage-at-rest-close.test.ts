@@ -29,15 +29,18 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { auditStorageOperations, prepareAuditEvent } from '../audit-events.js';
 import { recordShutdownAuditEvent } from '../bootstrap/audit.js';
+import { FileStorageAdmission } from '../files/file-admission.js';
 import {
   admitPolicyWriteOffMain,
   type PolicyWriteAdmitInput,
+  type PolicyWriteAdmitResult,
   readPolicyReviewedGenerationOffMain,
 } from '../policy/policy-storage.js';
 import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
 import { configStorageOperations } from '../storage-operations/config.js';
 import { storageOperationRegistry } from '../storage-worker-entry.js';
-import { disposeCores, seedTeam, startCore } from '../test-support/core-process.js';
+import { disposeCores, seedTeam } from '../test-support/core-process.js';
+import { createDataRootAdminOperationImplementations } from '../workspace/data-root-admin-operations.js';
 import { sealDataRootBackup } from '../workspace/data-root-backup.js';
 import { captureDataRoot } from '../workspace/data-root-capture.js';
 import {
@@ -55,6 +58,7 @@ import {
 import {
   addUserDatabase,
   createStorageFixture,
+  initializeFixturePolicy,
   type StorageFixture,
 } from './test-support/storage-fixture.js';
 import { coreTarget, userTarget, workspaceTarget } from './workspace-target.js';
@@ -67,6 +71,10 @@ const inspection = vi.hoisted(() => ({
   pauseRoot: undefined as string | undefined,
   entered: undefined as (() => void) | undefined,
   wait: undefined as Promise<void> | undefined,
+}));
+
+const backupWitness = vi.hoisted(() => ({
+  capture: false,
 }));
 
 vi.mock('node:worker_threads', async (importOriginal) => {
@@ -89,6 +97,17 @@ vi.mock('./cold-databases.js', async (importOriginal) => {
         await inspection.wait;
       }
       return actual.canonicalDatabasesAreAtRest(dataRoot);
+    },
+  };
+});
+
+vi.mock('./file-worker-client.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./file-worker-client.js')>();
+  return {
+    ...actual,
+    fileWorkerCaptureDataRoot: (input: Parameters<typeof actual.fileWorkerCaptureDataRoot>[0]) => {
+      backupWitness.capture = true;
+      return actual.fileWorkerCaptureDataRoot(input);
     },
   };
 });
@@ -201,6 +220,7 @@ beforeEach(() => {
   inspection.pauseRoot = undefined;
   inspection.entered = undefined;
   inspection.wait = undefined;
+  backupWitness.capture = false;
   spawn.worker = (dataRoot) => {
     const worker = new ControlledWorker(dataRoot, control);
     control.workers.push(worker);
@@ -262,7 +282,19 @@ function writeCore() {
   });
 }
 
-async function openWorkspaceThroughPolicyWrite(): Promise<void> {
+function arrangePolicyActor(): void {
+  const core = new Database(coreDbPath(fixture.dataRoot));
+  try {
+    core
+      .prepare('INSERT OR IGNORE INTO users (id,display_name,email,status) VALUES (?,?,?,?)')
+      .run(MEMBER, 'Member', `${MEMBER}@example.test`, 'active');
+  } finally {
+    core.close();
+  }
+  initializeFixturePolicy(fixture);
+}
+
+async function openWorkspaceThroughPolicyWrite(): Promise<PolicyWriteAdmitResult> {
   const { reviewedGeneration } = await readPolicyReviewedGenerationOffMain(fixture.dataRoot);
   const digest = policyDigest(EMPTY_POLICY_DOCUMENT);
   const input: PolicyWriteAdmitInput = {
@@ -281,7 +313,7 @@ async function openWorkspaceThroughPolicyWrite(): Promise<void> {
     expectedReviewedGeneration: reviewedGeneration,
     affectedWorkspaces: [{ workspaceId: fixture.workspaceId, expectedGeneration: 1 }],
   };
-  await admitPolicyWriteOffMain(fixture.dataRoot, input).catch(() => undefined);
+  return admitPolicyWriteOffMain(fixture.dataRoot, input);
 }
 
 function workspacePath(generation = 1): string {
@@ -296,10 +328,9 @@ function sidecarPresent(path: string): boolean {
   return existsSync(`${path}-wal`) || existsSync(`${path}-shm`) || existsSync(`${path}-journal`);
 }
 
-/** Holds the database open without planting a table or a row. */
+/** Holds the database open without planting a table, a row, or a journal mode. */
 function holdOpen(path: string): void {
-  const db = new Database(path);
-  db.pragma('journal_mode = WAL');
+  const db = new Database(path, { readonly: true });
   db.prepare('SELECT count(*) AS n FROM sqlite_master').get();
   pinned.push(db);
 }
@@ -373,7 +404,11 @@ describe('at-rest close after a lost storage worker', () => {
   });
 
   it('rejects shutdown after a Core request opened a Workspace and the lost worker left that Workspace sidecar', async () => {
-    await openWorkspaceThroughPolicyWrite();
+    arrangePolicyActor();
+    await shutdownCoreStorageClient(fixture.dataRoot, { drain: true });
+    expect(sidecarPresent(workspacePath())).toBe(false);
+    const admitted = await openWorkspaceThroughPolicyWrite();
+    expect(admitted.decisionId).toMatch(/^pd_/);
     expect(sidecarPresent(workspacePath())).toBe(true);
     holdOpen(workspacePath());
     await loseWorker();
@@ -384,15 +419,18 @@ describe('at-rest close after a lost storage worker', () => {
     expect(sidecarPresent(workspacePath())).toBe(true);
   });
 
-  it('rejects shutdown after a lost worker leaves a Core sidecar and no replacement starts', async () => {
-    await writeCore();
-    holdOpen(coreDbPath(fixture.dataRoot));
-    expect(sidecarPresent(coreDbPath(fixture.dataRoot))).toBe(true);
-    await loseWorker();
-    expect(control.workers).toHaveLength(1);
-    expect(sidecarPresent(coreDbPath(fixture.dataRoot))).toBe(true);
+  it('lets a fresh client open Core only while a pinned Workspace sidecar remains', async () => {
+    await readWorkspace();
+    holdOpen(workspacePath());
+    expect(sidecarPresent(workspacePath())).toBe(true);
     await expectUnprovedShutdown();
-    expect(sidecarPresent(coreDbPath(fixture.dataRoot))).toBe(true);
+    expect(sidecarPresent(workspacePath())).toBe(true);
+    await readCore();
+    expect(control.workers.length).toBeGreaterThan(1);
+    expect(sidecarPresent(workspacePath())).toBe(true);
+    await expect(
+      shutdownCoreStorageClient(fixture.dataRoot, { drain: true })
+    ).rejects.toMatchObject(UNPROVED);
   });
 
   it('accepts shutdown after a lost close reply when the disk has no sidecar', async () => {
@@ -401,6 +439,8 @@ describe('at-rest close after a lost storage worker', () => {
     await expect(
       shutdownCoreStorageClient(fixture.dataRoot, { drain: true })
     ).resolves.toBeUndefined();
+    expect(control.dropCloseReply).toBe(false);
+    expect(control.workers[0]!.posted.some((message) => message.kind === 'close')).toBe(true);
     expect(existsSync(`${coreDbPath(fixture.dataRoot)}-wal`)).toBe(false);
     expect(existsSync(`${coreDbPath(fixture.dataRoot)}-shm`)).toBe(false);
   });
@@ -452,18 +492,13 @@ describe('at-rest close after a lost storage worker', () => {
     const shutdownA = shutdownCoreStorageClient(fixture.dataRoot, { drain: true });
     await pausedA.entered;
     const all = shutdownAllCoreStorageClients({ drain: true });
-    const allFailed = all.then(
-      () => {
-        throw new Error('shutdownAll resolved while a root was unproved.');
-      },
-      (error: unknown) => error
-    );
-    await expect(shutdownCoreStorageClient(other.dataRoot, { drain: true })).rejects.toMatchObject(
-      UNPROVED
-    );
-    pausedA.resume();
+    try {
+      await expect(all).rejects.toMatchObject(UNPROVED);
+      await expect(readCore()).rejects.toMatchObject(ADMISSION_REFUSED);
+    } finally {
+      pausedA.resume();
+    }
     await expect(shutdownA).rejects.toMatchObject(UNPROVED);
-    expect(await allFailed).toMatchObject(UNPROVED);
     declareShutdownRejection(fixture.dataRoot);
     declareShutdownRejection(other.dataRoot);
     try {
@@ -565,40 +600,26 @@ describe('at-rest close after a lost storage worker', () => {
   });
 
   it('refuses a backup before copying when a Workspace sidecar remains', async () => {
-    spawn.worker = undefined;
-    const team = await seedTeam();
-    extraRoots.push(team.dataRoot, `${team.dataRoot}.backups`);
-    const core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
-    try {
-      const liveWorkspace = workspaceGenerationPath(
-        join(team.dataRoot, 'workspaces', team.workspaceId),
-        team.workspaceId,
-        1
-      );
-      const leftover = workspaceGenerationPath(
-        join(team.dataRoot, 'workspaces', team.workspaceId),
-        team.workspaceId,
-        2
-      );
-      copyFileSync(liveWorkspace, leftover);
-      holdOpen(leftover);
-      expect(sidecarPresent(leftover)).toBe(true);
-      const backups = `${team.dataRoot}.backups`;
-      const before = listCopiedFiles(backups);
-      let sawCopy = false;
-      const watch = setInterval(() => {
-        if (listCopiedFiles(backups).join('\0') !== before.join('\0')) sawCopy = true;
-      }, 1);
-      const backup = await core.call('backup.create', {}, team.administrator.session);
-      clearInterval(watch);
-      expect(backup.status).toBe(400);
-      expect(backup.body).toMatchObject({ code: 'data_root_backup_failed' });
-      expect(sawCopy).toBe(false);
-      expect(listCopiedFiles(backups)).toEqual(before);
-      expect(sidecarPresent(leftover)).toBe(true);
-    } finally {
-      await core.stop();
-    }
+    await readWorkspace();
+    await shutdownCoreStorageClient(fixture.dataRoot, { drain: true });
+    expect(sidecarPresent(workspacePath())).toBe(false);
+    const leftover = workspacePath(2);
+    copyFileSync(workspacePath(), leftover);
+    writeFileSync(`${leftover}-wal`, 'wal');
+    holdOpen(leftover);
+    expect(sidecarPresent(leftover)).toBe(true);
+    extraRoots.push(`${fixture.dataRoot}.backups`);
+    const operations = createDataRootAdminOperationImplementations(
+      fixture.dataRoot,
+      new FileStorageAdmission(fixture.dataRoot, () => 0n)
+    );
+    await expect(operations['backup.create']()).rejects.toMatchObject({
+      code: 'data_root_backup_failed',
+    });
+    expect(backupWitness.capture).toBe(false);
+    expect(listCopiedFiles(`${fixture.dataRoot}.backups`)).toEqual([]);
+    expect(sidecarPresent(leftover)).toBe(true);
+    await expectUnprovedShutdown();
   });
 
   it('refuses the backup seal when a captured database has paired WAL and SHM sidecars', async () => {
