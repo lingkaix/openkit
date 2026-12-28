@@ -11,10 +11,12 @@ import {
   createOpenKitAccessTokenSecret,
   hashOpenKitAccessTokenSecret,
 } from '../auth/access-token.js';
+import { gatewayCopy } from '../capability/gateway-copy.js';
 import {
   activateWorkPolicyStatementInTx,
   commitPolicyConsumptionEdgesInTx,
   inspectWorkPolicyStatementHistoryInTx,
+  readVerifiedStatementUseCountInTx,
 } from '../policy/work-policy-grants.js';
 import {
   copyRoot,
@@ -35,9 +37,13 @@ import {
   coreDbPath,
   readDataRootLayoutMarker,
   serverStoragePath,
+  userDbPath,
   workspaceGenerationPath,
   workspaceLiveDir,
 } from './fs-layout.js';
+import { applyNativeScopeMigrations } from './migrate.js';
+import { createRestoredUserDatabase } from './user-database.js';
+import { WorkspaceCopy } from './workspace-copy.js';
 
 const cleanupDirs: string[] = [];
 
@@ -686,5 +692,568 @@ describe('RC9 restore mechanism boundaries and retained format invariants', () =
         db.close();
       }
     }
+  }, 120_000);
+
+  it('carries ordered call_route_entries across scoped and whole restore and preserves Core (0014) and User (0009) deciding histories while refusing contradictions (S3 §§4.3-4.5)', async () => {
+    const wrapTx = (db: Database.Database): StorageWriteTx => ({
+      get: <TRow = unknown>(sqlText: string, ...params: unknown[]) =>
+        db.prepare(sqlText).get(...params) as TRow | undefined,
+      all: <TRow = unknown>(sqlText: string, ...params: unknown[]) =>
+        db.prepare(sqlText).all(...params) as TRow[],
+      run: (sqlText: string, ...params: unknown[]) => {
+        const info = db.prepare(sqlText).run(...params);
+        return { changes: info.changes, lastInsertRowid: info.lastInsertRowid };
+      },
+    });
+
+    // Part A: Scoped Workspace restore via gatewayCopy preserves ordered call_route_entries and refuses route contradictions.
+    {
+      const backupDb = new Database(':memory:');
+      const liveDb = new Database(':memory:');
+      try {
+        applyNativeScopeMigrations(backupDb, 'workspace');
+        applyNativeScopeMigrations(liveDb, 'workspace');
+        const wsId = allocateEntityId('ws');
+        const userId = allocateEntityId('usr');
+        const call1 = allocateEntityId('cap');
+        const call2 = allocateEntityId('cap');
+        const now = '2026-12-28T03:00:00.000Z';
+        for (const db of [backupDb, liveDb]) {
+          db.prepare(
+            `INSERT INTO capability_calls (
+               call_id, workspace_id, family, operation, capability_id, provider_ref, service_ref,
+               status, redaction_class, request_id, started_at, completed_at, source_ids_json,
+               extensions_json, schema_version, policy_snapshot_id
+             ) VALUES (?, ?, 'llm', 'responses.create', 'model.core', 'prof_primary', NULL, 'succeeded', 'metadata-only', ?, ?, ?, '[]', '{}', 1, 'snap_1')`
+          ).run(call1, wsId, randomUUID(), now, now);
+          db.prepare(
+            `INSERT INTO call_route_entries (call_id, ordinal, kind, route_member_id, outcome, source_ref)
+             VALUES (?, 0, 'attempt', 'member_primary', 'succeeded', 'prof_primary')`
+          ).run(call1);
+        }
+        liveDb
+          .prepare(
+            `INSERT INTO capability_calls (
+               call_id, workspace_id, family, operation, capability_id, provider_ref, service_ref,
+               status, redaction_class, request_id, started_at, completed_at, source_ids_json,
+               extensions_json, schema_version, policy_snapshot_id
+             ) VALUES (?, ?, 'llm', 'responses.create', 'model.core', 'prof_fallback', NULL, 'succeeded', 'metadata-only', ?, ?, ?, '[]', '{}', 1, 'snap_1')`
+          )
+          .run(call2, wsId, randomUUID(), now, now);
+        liveDb
+          .prepare(
+            `INSERT INTO call_route_entries (call_id, ordinal, kind, route_member_id, outcome, source_ref)
+             VALUES (?, 0, 'unavailable', 'member_primary', 'rate_limited', 'prof_primary'),
+                    (?, 1, 'attempt', 'member_fallback', 'succeeded', 'prof_fallback')`
+          )
+          .run(call2, call2);
+
+        const runScopedRestore = () =>
+          gatewayCopy[0]!.restore!({
+            copy: new WorkspaceCopy(wsId, '/tmp/fake-copy', new Set(), wrapTx(backupDb), true),
+            replaced: { tx: wrapTx(liveDb), root: '/tmp/fake-live', isReadable: () => true },
+            liveRoot: '/tmp/fake-live',
+            channelsBlocked: false,
+            ownerUserId: userId,
+            now,
+            restoredBy: { userId, requestId: randomUUID() },
+            interruptedTurnIds: [],
+          });
+
+        runScopedRestore();
+        expect(
+          backupDb
+            .prepare(
+              'SELECT ordinal, kind, route_member_id, outcome, source_ref FROM call_route_entries WHERE call_id = ? ORDER BY ordinal ASC'
+            )
+            .all(call2)
+        ).toEqual([
+          {
+            ordinal: 0,
+            kind: 'unavailable',
+            route_member_id: 'member_primary',
+            outcome: 'rate_limited',
+            source_ref: 'prof_primary',
+          },
+          {
+            ordinal: 1,
+            kind: 'attempt',
+            route_member_id: 'member_fallback',
+            outcome: 'succeeded',
+            source_ref: 'prof_fallback',
+          },
+        ]);
+
+        // Contradictory overlapping route entry on a settled call refuses restore.
+        liveDb
+          .prepare(
+            "UPDATE call_route_entries SET route_member_id = 'member_tampered' WHERE call_id = ? AND ordinal = 0"
+          )
+          .run(call1);
+        expect(runScopedRestore).toThrow(/call_route_entries.*contradicts/);
+      } finally {
+        backupDb.close();
+        liveDb.close();
+      }
+    }
+
+    // Part B: Whole-deployment restore preserves Core (0014: standing uses + server calls + routes + usage)
+    // and User (0009: existing + post-backup user.sqlite decisions, uses, and closures).
+    const team = await seedTeam();
+    const { dataRoot, owner, member, workspaceId } = team;
+    const beforeIso = '2026-12-28T04:00:00.000Z';
+    const afterIso = '2026-12-28T05:00:00.000Z';
+    const standingDigest = `sha256:${'d'.repeat(64)}`;
+    const userStandingDigest = `sha256:${'e'.repeat(64)}`;
+
+    const coreDecisionBefore = allocateEntityId('pd');
+    const coreDecisionAfter = allocateEntityId('pd');
+    const coreCallBefore = allocateEntityId('cap');
+    const coreCallAfter = allocateEntityId('cap');
+    const coreUsageAfter = allocateEntityId('use');
+
+    const ownerDecisionBefore = allocateEntityId('pd');
+    const ownerDecisionAfter = allocateEntityId('pd');
+    const ownerGrantId = allocateEntityId('aud');
+    const ownerGoalId = allocateEntityId('th');
+    const memberDecisionAfter = allocateEntityId('pd');
+
+    const insertDecisionWithAudit = (
+      tx: StorageWriteTx,
+      ownerScope: 'server' | 'user',
+      decisionId: string,
+      actorId: string,
+      occurredAt: string
+    ): string => {
+      const event = prepareAuditEvent({
+        workspaceId: null,
+        action: 'capability.admit',
+        actor: { kind: 'user', id: actorId },
+        category: 'system',
+        occurredAt: new Date(occurredAt),
+        now: new Date(occurredAt),
+        outcome: 'succeeded',
+        resource: ownerScope === 'server' ? 'server:gateway' : `user:${actorId}`,
+        severity: 'info',
+        summary: `Admitted ${decisionId}`,
+      });
+      appendAuditEvent(tx, event);
+      tx.run(
+        `INSERT INTO permission_decisions (
+           decision_id, owner_scope, workspace_id, policy_engine_version, policy_snapshot_id,
+           subject_summary_json, action, resource_summary_json, context_summary_json,
+           result, reason_code, enforcement_point, required_approval_kind, approval_id,
+           audit_event_id, created_at, schema_version, mediation_json, consumption_count
+         ) VALUES (?, ?, NULL, 'openkit-policy-kernel:v1', 'snap-1', ?, 'model.call', ?, ?, 'allow', 'standing_rule', 'capability.admit', NULL, NULL, ?, ?, 1, NULL, 1)`,
+        decisionId,
+        ownerScope,
+        JSON.stringify({ kind: 'user', id: actorId }),
+        JSON.stringify({ kind: 'container', id: ownerScope }),
+        JSON.stringify({ operation: 'model.call' }),
+        event.id,
+        occurredAt
+      );
+      return event.id;
+    };
+
+    // Seed pre-backup Core (C) standing use #1 + server call #1 + route entry 0.
+    {
+      const coreDb = new Database(coreDbPath(dataRoot));
+      try {
+        const tx = wrapTx(coreDb);
+        const coreAuditBefore = insertDecisionWithAudit(
+          tx,
+          'server',
+          coreDecisionBefore,
+          owner.userId,
+          beforeIso
+        );
+        commitPolicyConsumptionEdgesInTx(tx, {
+          decisionId: coreDecisionBefore,
+          edges: [
+            {
+              statementId: 'server-standing-limit',
+              statementDigest: standingDigest,
+              grantId: null,
+              limit: 2,
+            },
+          ],
+          nowMs: Date.parse(beforeIso),
+          auditEventId: coreAuditBefore,
+        });
+        tx.run(
+          `INSERT INTO capability_calls (
+             call_id, workspace_id, family, operation, capability_id, provider_ref, service_ref,
+             status, redaction_class, request_id, started_at, completed_at, source_ids_json,
+             extensions_json, schema_version, policy_snapshot_id
+           ) VALUES (?, NULL, 'llm', 'responses.create', 'model.core', 'prof_a', NULL, 'succeeded', 'metadata-only', ?, ?, ?, '[]', '{}', 1, 'snap-1')`,
+          coreCallBefore,
+          randomUUID(),
+          beforeIso,
+          beforeIso
+        );
+        tx.run(
+          `INSERT INTO call_route_entries (call_id, ordinal, kind, route_member_id, outcome, source_ref)
+           VALUES (?, 0, 'attempt', 'route_a', 'succeeded', 'prof_a')`,
+          coreCallBefore
+        );
+      } finally {
+        coreDb.close();
+      }
+    }
+
+    // Seed pre-backup owner User DB (U) with standing use #1 + active work grant (maxUses: 2).
+    createRestoredUserDatabase(dataRoot, owner.userId);
+    {
+      const ownerDb = new Database(userDbPath(dataRoot, owner.userId));
+      try {
+        const tx = wrapTx(ownerDb);
+        activateWorkPolicyStatementInTx(tx, {
+          grantId: ownerGrantId,
+          statementId: 'user-vault-once',
+          statementDigest: userStandingDigest,
+          anchorKind: 'goal',
+          anchorId: ownerGoalId,
+          author: { kind: 'user', id: owner.userId },
+          responsibleUserId: owner.userId,
+          effect: 'allow',
+          maxUses: 2,
+          membershipId: 'user-stay-1',
+          authorityRevision: 'rev-1',
+          createdAt: beforeIso,
+          subjects: [{ kind: 'user', id: owner.userId }],
+          actions: ['vault.use'],
+          resources: [{ kind: 'user', id: owner.userId }],
+        });
+        const ownerAuditBefore = insertDecisionWithAudit(
+          tx,
+          'user',
+          ownerDecisionBefore,
+          owner.userId,
+          beforeIso
+        );
+        commitPolicyConsumptionEdgesInTx(tx, {
+          decisionId: ownerDecisionBefore,
+          edges: [
+            {
+              statementId: 'user-vault-once',
+              statementDigest: userStandingDigest,
+              grantId: ownerGrantId,
+              limit: 2,
+            },
+          ],
+          nowMs: Date.parse(beforeIso),
+          auditEventId: ownerAuditBefore,
+        });
+      } finally {
+        ownerDb.close();
+      }
+    }
+
+    // Seal cold backup before post-capture Core & User activity (member has NO user.sqlite yet).
+    const backupId = allocateEntityId('drb');
+    const sourceBackupRoot = join(await fixtureRoot(), 'core-user-history-backup');
+    const captured = await captureDataRoot({
+      dataRoot,
+      backupRoot: sourceBackupRoot,
+      earlier: null,
+      isHeld: true,
+    });
+    await sealDataRootBackup({
+      backupId,
+      backupRoot: sourceBackupRoot,
+      captured,
+      startedAt: beforeIso,
+    });
+
+    // Advance live deployment after backup: Core use #2 + server call #2 (with 2 route entries) + usage;
+    // owner User DB use #2 (closes grant); member User DB newly created with standing use #1.
+    const liveAfterRoot = await copyRoot(dataRoot);
+    {
+      const coreDb = new Database(coreDbPath(liveAfterRoot));
+      try {
+        const tx = wrapTx(coreDb);
+        const coreAuditAfter = insertDecisionWithAudit(
+          tx,
+          'server',
+          coreDecisionAfter,
+          owner.userId,
+          afterIso
+        );
+        commitPolicyConsumptionEdgesInTx(tx, {
+          decisionId: coreDecisionAfter,
+          edges: [
+            {
+              statementId: 'server-standing-limit',
+              statementDigest: standingDigest,
+              grantId: null,
+              limit: 2,
+            },
+          ],
+          nowMs: Date.parse(afterIso),
+          auditEventId: coreAuditAfter,
+        });
+        tx.run(
+          `INSERT INTO capability_calls (
+             call_id, workspace_id, family, operation, capability_id, provider_ref, service_ref,
+             status, redaction_class, request_id, started_at, completed_at, source_ids_json,
+             extensions_json, schema_version, admission_decision_id
+           ) VALUES (?, NULL, 'llm', 'responses.create', 'model.core', 'prof_b', NULL, 'succeeded', 'metadata-only', ?, ?, ?, '[]', '{}', 1, ?)`,
+          coreCallAfter,
+          randomUUID(),
+          afterIso,
+          afterIso,
+          coreDecisionAfter
+        );
+        tx.run(
+          `INSERT INTO call_route_entries (call_id, ordinal, kind, route_member_id, outcome, source_ref)
+           VALUES (?, 0, 'unavailable', 'route_a', 'timeout', 'prof_a'),
+                  (?, 1, 'attempt', 'route_b', 'succeeded', 'prof_b')`,
+          coreCallAfter,
+          coreCallAfter
+        );
+        tx.run(
+          `INSERT INTO usage_records (
+             usage_id, workspace_id, capability_call_id, request_id, source_ids_json,
+             category, unit, quantity, model_id, provider_ref, source, recorded_at,
+             responsible_user_id, schema_version
+           ) VALUES (?, NULL, ?, ?, '[]', 'llm', 'tokens', 42, 'model.core', 'prof_b', 'gateway', ?, ?, 1)`,
+          coreUsageAfter,
+          coreCallAfter,
+          randomUUID(),
+          afterIso,
+          owner.userId
+        );
+      } finally {
+        coreDb.close();
+      }
+    }
+    {
+      const ownerDb = new Database(userDbPath(liveAfterRoot, owner.userId));
+      try {
+        const tx = wrapTx(ownerDb);
+        const ownerAuditAfter = insertDecisionWithAudit(
+          tx,
+          'user',
+          ownerDecisionAfter,
+          owner.userId,
+          afterIso
+        );
+        const edges = commitPolicyConsumptionEdgesInTx(tx, {
+          decisionId: ownerDecisionAfter,
+          edges: [
+            {
+              statementId: 'user-vault-once',
+              statementDigest: userStandingDigest,
+              grantId: ownerGrantId,
+              limit: 2,
+            },
+          ],
+          nowMs: Date.parse(afterIso),
+          auditEventId: ownerAuditAfter,
+        });
+        expect(edges[0]?.useNo).toBe(2);
+        expect(edges[0]?.exhaustedGrantId).toBe(ownerGrantId);
+      } finally {
+        ownerDb.close();
+      }
+    }
+    createRestoredUserDatabase(liveAfterRoot, member.userId);
+    {
+      const memberDb = new Database(userDbPath(liveAfterRoot, member.userId));
+      try {
+        const tx = wrapTx(memberDb);
+        const memberAuditAfter = insertDecisionWithAudit(
+          tx,
+          'user',
+          memberDecisionAfter,
+          member.userId,
+          afterIso
+        );
+        commitPolicyConsumptionEdgesInTx(tx, {
+          decisionId: memberDecisionAfter,
+          edges: [
+            {
+              statementId: 'member-vault-standing',
+              statementDigest: userStandingDigest,
+              grantId: null,
+              limit: 1,
+            },
+          ],
+          nowMs: Date.parse(afterIso),
+          auditEventId: memberAuditAfter,
+        });
+      } finally {
+        memberDb.close();
+      }
+    }
+
+    // 1. Replacement whole restore carries Core standing uses, server calls, ordered routes, usage,
+    //    existing User closure/consumption, and post-backup-created User deciding history!
+    const restoredTarget = await copyRoot(liveAfterRoot);
+    const restoredRun = await runRestoreCommand(
+      '--backup-root',
+      await copyRoot(sourceBackupRoot),
+      '--data-root',
+      restoredTarget
+    );
+    expect(restoredRun.code, restoredRun.output).toBe(0);
+    {
+      const coreDb = new Database(coreDbPath(restoredTarget), { readonly: true });
+      try {
+        expect(
+          readVerifiedStatementUseCountInTx(wrapTx(coreDb), {
+            kind: 'standing',
+            statementId: 'server-standing-limit',
+            statementDigest: standingDigest,
+          })
+        ).toBe(2);
+        expect(
+          coreDb
+            .prepare(
+              'SELECT call_id, admission_decision_id FROM capability_calls WHERE call_id = ?'
+            )
+            .get(coreCallAfter)
+        ).toEqual({ call_id: coreCallAfter, admission_decision_id: coreDecisionAfter });
+        expect(
+          coreDb
+            .prepare(
+              'SELECT ordinal, kind, route_member_id, outcome, source_ref FROM call_route_entries WHERE call_id = ? ORDER BY ordinal ASC'
+            )
+            .all(coreCallAfter)
+        ).toEqual([
+          {
+            ordinal: 0,
+            kind: 'unavailable',
+            route_member_id: 'route_a',
+            outcome: 'timeout',
+            source_ref: 'prof_a',
+          },
+          {
+            ordinal: 1,
+            kind: 'attempt',
+            route_member_id: 'route_b',
+            outcome: 'succeeded',
+            source_ref: 'prof_b',
+          },
+        ]);
+        expect(
+          coreDb
+            .prepare('SELECT usage_id, quantity FROM usage_records WHERE usage_id = ?')
+            .get(coreUsageAfter)
+        ).toEqual({ usage_id: coreUsageAfter, quantity: 42 });
+      } finally {
+        coreDb.close();
+      }
+      const ownerDb = new Database(userDbPath(restoredTarget, owner.userId), { readonly: true });
+      try {
+        const history = inspectWorkPolicyStatementHistoryInTx(wrapTx(ownerDb), ownerGrantId);
+        expect(history?.useCount).toBe(2);
+        expect(history?.closure?.cause).toBe('uses_exhausted');
+        expect(
+          ownerDb.prepare('SELECT 1 FROM scoped_policy_grants WHERE grant_id = ?').get(ownerGrantId)
+        ).toBeUndefined();
+      } finally {
+        ownerDb.close();
+      }
+      const memberDb = new Database(userDbPath(restoredTarget, member.userId), { readonly: true });
+      try {
+        expect(
+          readVerifiedStatementUseCountInTx(wrapTx(memberDb), {
+            kind: 'standing',
+            statementId: 'member-vault-standing',
+            statementDigest: userStandingDigest,
+          })
+        ).toBe(1);
+      } finally {
+        memberDb.close();
+      }
+    }
+
+    // 2. Contradictory Core call_route_entries refuses whole restore before publication.
+    const routeConflictTarget = await copyRoot(liveAfterRoot);
+    {
+      const coreDb = new Database(coreDbPath(routeConflictTarget));
+      try {
+        coreDb
+          .prepare(
+            "UPDATE call_route_entries SET route_member_id = 'route_tampered' WHERE call_id = ? AND ordinal = 0"
+          )
+          .run(coreCallBefore);
+      } finally {
+        coreDb.close();
+      }
+    }
+    const routeConflictRun = await runRestoreCommand(
+      '--backup-root',
+      await copyRoot(sourceBackupRoot),
+      '--data-root',
+      routeConflictTarget
+    );
+    expect(routeConflictRun.code).not.toBe(0);
+    expect(routeConflictRun.output).toContain('call_route_entries');
+
+    // 3. Damaged replaced User DB refuses naming user:<ownerId> and succeeds only with explicit acceptance.
+    const damagedUserTarget = await copyRoot(liveAfterRoot);
+    writeFileSync(userDbPath(damagedUserTarget, owner.userId), 'corrupt user db', 'utf8');
+    const refusedUserRun = await runRestoreCommand(
+      '--backup-root',
+      await copyRoot(sourceBackupRoot),
+      '--data-root',
+      damagedUserTarget
+    );
+    expect(refusedUserRun.code).not.toBe(0);
+    expect(refusedUserRun.output).toContain(`user:${owner.userId}`);
+    const acceptedUserRun = await runRestoreCommand(
+      '--backup-root',
+      await copyRoot(sourceBackupRoot),
+      '--data-root',
+      damagedUserTarget,
+      '--allow-backup-access-for',
+      `user:${owner.userId}`
+    );
+    expect(acceptedUserRun.code, acceptedUserRun.output).toBe(0);
+
+    // 4. --replaces none restores cleanly on Core 0014 + User 0009 while verifying backup integrity.
+    const noneTarget = join(await fixtureRoot(), 'core-user-none-target');
+    const noneRun = await runRestoreCommand(
+      '--backup-root',
+      await copyRoot(sourceBackupRoot),
+      '--data-root',
+      noneTarget,
+      '--replaces',
+      'none'
+    );
+    expect(noneRun.code, noneRun.output).toBe(0);
+    {
+      const coreDb = new Database(coreDbPath(noneTarget), { readonly: true });
+      try {
+        expect(
+          readVerifiedStatementUseCountInTx(wrapTx(coreDb), {
+            kind: 'standing',
+            statementId: 'server-standing-limit',
+            statementDigest: standingDigest,
+          })
+        ).toBe(1);
+      } finally {
+        coreDb.close();
+      }
+      const ownerDb = new Database(userDbPath(noneTarget, owner.userId), { readonly: true });
+      try {
+        expect(inspectWorkPolicyStatementHistoryInTx(wrapTx(ownerDb), ownerGrantId)?.useCount).toBe(
+          1
+        );
+      } finally {
+        ownerDb.close();
+      }
+      expect(existsSync(userDbPath(noneTarget, member.userId))).toBe(false);
+    }
+
+    // Sanity: Workspace DB remains intact.
+    expect(
+      existsSync(
+        workspaceGenerationPath(workspaceLiveDir(restoredTarget, workspaceId), workspaceId, 1)
+      )
+    ).toBe(true);
   }, 120_000);
 });

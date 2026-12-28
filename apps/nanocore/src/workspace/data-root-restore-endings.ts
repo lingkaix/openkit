@@ -64,7 +64,7 @@ import {
   withStagedDatabaseWrite,
 } from '../storage/migrate.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
-import { userDatabaseRecordPrefix } from '../storage/user-database.js';
+import { createRestoredUserDatabase, userDatabaseRecordPrefix } from '../storage/user-database.js';
 import { DATA_ROOT_BACKUP_MANIFEST_FILE } from './data-root-backup.js';
 import { checkRestoreVersion, RestoreSourceUnreadableError } from './data-root-restore-record.js';
 import { hostEpochs, restoreWorkspaceVault, wholeVaultRestore } from './data-root-restore-vault.js';
@@ -602,6 +602,7 @@ export async function reconcileStagedRestoreEndings(input: {
 
     const unreadableOwners = new Map<string, string>();
     const unknownSuppressionOwnersSet = new Set<string>();
+    const readableReplacedUserIds = new Set<string>();
     function inspectCurrentPolicy(tx: StorageReadTx, workspaceId?: string) {
       try {
         return workspaceId
@@ -664,6 +665,8 @@ export async function reconcileStagedRestoreEndings(input: {
               'workspace_registry',
               'permission_decisions',
               'audit_events',
+              'capability_calls',
+              'usage_records',
             ]);
             const activeServerPolicy = inspectCurrentPolicy(tx);
             if (activeServerPolicy) {
@@ -888,8 +891,14 @@ export async function reconcileStagedRestoreEndings(input: {
             await withPrivateReadOnlyDatabase(
               replacedUserDbPath,
               (tx) => {
-                requireRestoreTables(tx, ['notebook_suppressions']);
-                tx.get('SELECT 1 FROM notebook_suppressions LIMIT 1');
+                requireRestoreTables(tx, ['permission_decisions', 'audit_events']);
+                readableReplacedUserIds.add(userId);
+                try {
+                  requireRestoreTables(tx, ['notebook_suppressions']);
+                  tx.get('SELECT 1 FROM notebook_suppressions LIMIT 1');
+                } catch {
+                  unknownSuppressionOwnersSet.add(`user:${userId}`);
+                }
               },
               scratchParentDir,
               'user'
@@ -899,9 +908,19 @@ export async function reconcileStagedRestoreEndings(input: {
               throw new Error(inspectionMessage(`replaced User ${userId} database`, error), {
                 cause: error,
               });
+            unreadableOwners.set(
+              `user:${userId}`,
+              `User ${userId} database (permission decisions and audit history) could not be read (${error.reason}); backup time is ${input.backupCreatedAt}.`
+            );
             unknownSuppressionOwnersSet.add(`user:${userId}`);
           }
-        } else if (!replacedCore || replacedCore.recordedUserDbIds.has(userId)) {
+        } else if (replacedCore && replacedCore.recordedUserDbIds.has(userId)) {
+          unreadableOwners.set(
+            `user:${userId}`,
+            `User ${userId} database is missing in the replaced deployment; backup time is ${input.backupCreatedAt}.`
+          );
+          unknownSuppressionOwnersSet.add(`user:${userId}`);
+        } else if (!replacedCore) {
           unknownSuppressionOwnersSet.add(`user:${userId}`);
         }
       }
@@ -960,39 +979,91 @@ export async function reconcileStagedRestoreEndings(input: {
       responsibleUserId: null,
     };
     const disabledSupplyTargets: DisabledSupplyTarget[] = [];
-    const coreOutcome = withStagedDatabaseWrite(coreDbPath(input.stagingRoot), 'core', (tx) => {
-      const betterAuthResult = reconcileBetterAuthOnRestoreInTx(
-        tx,
-        replacedCore?.betterAuth ?? null
-      );
-      const tokenResult = reconcileAccessTokensOnRestoreInTx(
-        tx,
-        replacedCore?.accessTokens ?? null,
-        now
-      );
-      const capturedServerPolicy = inspectServerPolicyRevisionInTx(tx).document;
-      const schedulerResult = settleRestoredSchedulerClaimsInTx(tx, now);
-      const disabledServerTargets = disableCatalogToolsOnRestore({
-        tx,
-        catalogPath: resourceCatalogDocumentPath(input.stagingRoot, { kind: 'server' }),
-        owner: { kind: 'server' },
-        now: nowIso,
-        actor: restoreSystemActor,
-        requestId: `backup-restore:${input.backupId}:server`,
-        actionPrefix: 'backup.restore.supply-deactivate',
+    const reconcileStagedCore = (replacedCoreTx: StorageReadTx | null) =>
+      withStagedDatabaseWrite(coreDbPath(input.stagingRoot), 'core', (tx) => {
+        const betterAuthResult = reconcileBetterAuthOnRestoreInTx(
+          tx,
+          replacedCore?.betterAuth ?? null
+        );
+        const tokenResult = reconcileAccessTokensOnRestoreInTx(
+          tx,
+          replacedCore?.accessTokens ?? null,
+          now
+        );
+        restorePolicyHistoryInTx(tx, replacedCoreTx, {
+          mode: 'restore',
+          copyDecisionRow: copyPermissionDecisionRowInTx,
+        });
+        if (replacedCoreTx) {
+          restoreGatewayHistoryInTx(tx, replacedCoreTx, { server: true });
+        }
+        const capturedServerPolicy = inspectServerPolicyRevisionInTx(tx).document;
+        const schedulerResult = settleRestoredSchedulerClaimsInTx(tx, now);
+        const disabledServerTargets = disableCatalogToolsOnRestore({
+          tx,
+          catalogPath: resourceCatalogDocumentPath(input.stagingRoot, { kind: 'server' }),
+          owner: { kind: 'server' },
+          now: nowIso,
+          actor: restoreSystemActor,
+          requestId: `backup-restore:${input.backupId}:server`,
+          actionPrefix: 'backup.restore.supply-deactivate',
+        });
+        const users = tx.all<{ id: string; status: 'active' | 'disabled' }>(
+          'SELECT id, status FROM users'
+        );
+        return {
+          betterAuthResult,
+          tokenResult,
+          schedulerResult,
+          capturedServerPolicy,
+          disabledServerTargets,
+          capturedUsers: new Map(users.map(({ id, status }) => [id, status])),
+        };
       });
-      const users = tx.all<{ id: string; status: 'active' | 'disabled' }>(
-        'SELECT id, status FROM users'
-      );
-      return {
-        betterAuthResult,
-        tokenResult,
-        schedulerResult,
-        capturedServerPolicy,
-        disabledServerTargets,
-        capturedUsers: new Map(users.map(({ id, status }) => [id, status])),
-      };
-    });
+    const coreOutcome =
+      replacedRoot && replacedCore
+        ? await withPrivateReadOnlyDatabase(
+            coreDbPath(replacedRoot),
+            (replacedCoreTx) => reconcileStagedCore(replacedCoreTx),
+            scratchParentDir,
+            'core'
+          )
+        : reconcileStagedCore(null);
+
+    // Reconcile per-User Policy decisions, standing uses, and work grant closures (S3 §§4.3, 4.5).
+    for (const userId of stagedUserIds) {
+      const stagedUserDbPath = userDbPath(input.stagingRoot, userId);
+      const hasStagedUserDb = Boolean(await restoreFileStat(stagedUserDbPath));
+      if (replacedRoot && readableReplacedUserIds.has(userId)) {
+        await withPrivateReadOnlyDatabase(
+          userDbPath(replacedRoot, userId),
+          (replacedUserTx) => {
+            const hasReplacedPolicyHistory =
+              Boolean(replacedUserTx.get('SELECT 1 FROM permission_decisions LIMIT 1')) ||
+              Boolean(replacedUserTx.get('SELECT 1 FROM audit_events LIMIT 1'));
+            if (!hasStagedUserDb) {
+              if (!hasReplacedPolicyHistory) return;
+              createRestoredUserDatabase(input.stagingRoot, userId);
+            }
+            withStagedDatabaseWrite(stagedUserDbPath, 'user', (tx) => {
+              restorePolicyHistoryInTx(tx, replacedUserTx, {
+                mode: 'restore',
+                copyDecisionRow: copyPermissionDecisionRowInTx,
+              });
+            });
+          },
+          scratchParentDir,
+          'user'
+        );
+      } else if (hasStagedUserDb) {
+        withStagedDatabaseWrite(stagedUserDbPath, 'user', (tx) => {
+          restorePolicyHistoryInTx(tx, null, {
+            mode: 'restore',
+            copyDecisionRow: copyPermissionDecisionRowInTx,
+          });
+        });
+      }
+    }
 
     function reportDisabledTargets(
       targets: ReturnType<typeof disableCatalogToolsOnRestore>,
