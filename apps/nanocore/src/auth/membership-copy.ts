@@ -754,7 +754,7 @@ export function projectWholeDeploymentRestoreAuthority(
  * membership when the current registry owner was absent or removed at capture, and revokes every
  * pending invitation proof (`code_digest = NULL`) so no spent or pending bearer revives.
  */
-function restoreCapturedPeople({ copy, ownerUserId, now }: WorkspaceRestore): void {
+function restoreCapturedPeople({ copy, ownerUserId, now, replaced }: WorkspaceRestore): void {
   const { workspaceId, tx } = copy;
   const ownerMember = tx.get<WorkspaceMemberRowData>(
     'SELECT * FROM workspace_members WHERE workspace_id = ? AND user_id = ?',
@@ -771,6 +771,30 @@ function restoreCapturedPeople({ copy, ownerUserId, now }: WorkspaceRestore): vo
         subjectId: ownerUserId,
       },
     ]);
+  }
+  // A Channel key or personal share outside the copy belongs to one uninterrupted stay.
+  const current = replaced?.isReadable(people.name) ? replaced.tx : null;
+  for (const member of tx.all<MembershipRowWithIdentity>(
+    'SELECT user_id, status, membership_id FROM workspace_members WHERE workspace_id = ?',
+    workspaceId
+  )) {
+    if (
+      member.status === 'active' &&
+      member.membership_id &&
+      current?.get(
+        `SELECT 1 FROM workspace_members
+         WHERE workspace_id = ? AND user_id = ? AND membership_id = ? AND status = 'active'`,
+        workspaceId,
+        member.user_id,
+        member.membership_id
+      )
+    )
+      continue;
+    tx.run(
+      'UPDATE workspace_members SET membership_id = lower(hex(randomblob(16))) WHERE workspace_id = ? AND user_id = ?',
+      workspaceId,
+      member.user_id
+    );
   }
   revokePendingInvitationProofsInTx(tx, workspaceId, now);
 }
