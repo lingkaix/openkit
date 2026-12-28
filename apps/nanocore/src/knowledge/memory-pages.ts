@@ -125,6 +125,7 @@ async function readCurrent(
       !suppressions.suppressedSourceReferences.has(`source:${source.id}@${source.contentDigest}`),
     () => readCurrent(scope, { pinned, stored }).catch(mapMemoryError),
     new Set(),
-    suppressions
+    suppressions,
+    signal
   );
 }

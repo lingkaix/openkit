@@ -47,6 +47,7 @@ import {
   ProviderHeader,
   ProviderWriteFeedback,
   type ProviderWriteRefusal,
+  SaveDiagnostics,
   usedByLabels,
 } from './GatewayConfiguration';
 import { projectSafeValue, providerSubscriptionAccountStatusLabel } from './secret-safe';
@@ -1994,10 +1995,13 @@ function ProviderProfileForm({
         />
       ) : null}
       {create.isSuccess ? (
-        <p role="status" className="text-xs text-fg-muted">
-          Provider persisted revision: {create.data?.file.revision}. Provider activation: restart
-          required; apply saved configuration to inspect the reload plan.
-        </p>
+        <>
+          <p role="status" className="text-xs text-fg-muted">
+            Provider persisted revision: {create.data?.file.revision}. Provider activation: restart
+            required; apply saved configuration to inspect the reload plan.
+          </p>
+          <SaveDiagnostics diagnostics={create.data.diagnostics} />
+        </>
       ) : null}
       <div className="flex justify-end">
         <Button

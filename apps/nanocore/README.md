@@ -14,6 +14,8 @@ NanoCore is the Core server of OpenKit. It keeps every durable record, decides w
 
 The Gateway checks the exact model name against the configuration before checking permission and live supply. Conversation targets and Worker setup give every reader the same explanation. Only administrators see route details in Models and providers. When a provider refuses a request, throttles it or does not answer, Workers and internal Agents give the same advice for the same failure. If a configuration reload makes the selected provider unusable during a reply, the Gateway cancels the source and the failed Turn explains the model failure.
 
+When an administrator saves a provider API key, [Vault](src/vault/README.md) checks that the provider still names the intended item. Removing a provider withdraws its stored key, if any, before removing the file.
+
 Core supplies [provider and Agent files](../../skills/openkit-ops/references/nanocore-data-root-config.en.md#scope-model) only while initializing a new Data Root.
 
 `src/generative-kernel/action-calls.ts` checks the original Action request before asking for consent or dispatching it. External writes share a Workspace request ID across MCP and connectors. If a repeat returns `recovery_required`, inspect the outside system. Changing the arguments does not clear an uncertain outcome.

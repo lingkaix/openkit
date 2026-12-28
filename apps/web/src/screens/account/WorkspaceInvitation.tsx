@@ -197,7 +197,16 @@ function Invitation({
         />
       )}
       {result ? (
-        <p role="status">{result.message}</p>
+        <div className="flex flex-col gap-2">
+          <p role="status">{result.message}</p>
+          {result.workspaceId ? (
+            <p className="text-sm text-fg-muted">
+              To connect a desktop agent, give it{' '}
+              <code className="break-all font-mono text-xs">{`${window.location.origin}/mcp`}</code>{' '}
+              and approve access to this Workspace.
+            </p>
+          ) : null}
+        </div>
       ) : error ? (
         <InlineAlert
           message={error.message}

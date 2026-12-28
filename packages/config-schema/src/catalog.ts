@@ -5,6 +5,7 @@ import { GatewayConfigSchema } from './gateway.js';
 import { InternalRoleProfilesConfigWriteSchema } from './internal-role.js';
 import { WorkspaceMcpServerCatalogSchema } from './mcp-catalog.js';
 import { ModelCatalogSchema } from './model-catalog.js';
+import { ModelPresetsConfigSchema } from './model-presets.js';
 import type { ConfigCatalogKind } from './policy.js';
 import { AuthoredProviderProfileSchema } from './provider.js';
 import { OpenKitConfigSchema } from './server.js';
@@ -35,6 +36,11 @@ export function getConfigSchemaCatalog(): ConfigSchemaCatalogEntry[] {
       kind: 'model-catalog',
       title: 'OpenKit model extension catalog',
       schema: z.toJSONSchema(ModelCatalogSchema) as Record<string, unknown>,
+    },
+    {
+      kind: 'model-preset',
+      title: 'OpenKit default model presets',
+      schema: z.toJSONSchema(ModelPresetsConfigSchema) as Record<string, unknown>,
     },
     {
       kind: 'server',

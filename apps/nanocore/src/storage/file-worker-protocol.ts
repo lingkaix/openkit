@@ -129,6 +129,7 @@ export type FileWorkerRequest =
       readonly repoPath: string;
       readonly revision: string;
       readonly query: string;
+      readonly identity: NotebookIdentity;
     }
   | {
       readonly id: number;
@@ -303,6 +304,14 @@ export type FileWorkerRequest =
     }
   | {
       readonly id: number;
+      readonly kind: 'write-derived-texts';
+      readonly directory: string;
+      readonly files: readonly FileWorkerDerivedTextInput[];
+      /** The batch stops when the clock is past this time. */
+      readonly deadlineAt: number;
+    }
+  | {
+      readonly id: number;
       readonly kind: 'remove-derived-tree';
       readonly path: string;
     }
@@ -337,6 +346,13 @@ export type FileWorkerRequest =
       readonly author: string;
       readonly maxBuffer: number;
       readonly mutating: boolean;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'find-notebook-introducing-commits';
+      readonly repositoryPath: string;
+      readonly revision: string;
+      readonly expectedBlobs: Readonly<Record<string, string>>;
     }
   | {
       readonly id: number;
@@ -836,11 +852,22 @@ export interface FileWorkerInstallPackageFilesResult {
   readonly message?: string | undefined;
 }
 
-/** One Knowledge search match projected strictly inside the file worker (no page body on Main). */
+/** One searchable Knowledge page projected strictly inside the file worker (no page body on Main). */
 export interface FileWorkerKnowledgeSearchMatch {
   readonly id: string;
   readonly title: string;
+  readonly matched: boolean;
+  readonly origins: WorkSources;
 }
+
+/** Cooperative cancellation signal sent from Main to abort an in-flight worker task. */
+export interface FileWorkerCancelMessage {
+  readonly kind: 'cancel-task';
+  readonly targetId: number;
+}
+
+/** Messages accepted by the shared off-Main file worker. */
+export type FileWorkerMessage = FileWorkerRequest | FileWorkerCancelMessage;
 
 /** The validation of one notebook candidate, done inside the file worker. */
 export interface FileWorkerNotebookValidation {
@@ -921,6 +948,19 @@ export interface FileWorkerNotebookListPage {
   /** The work that the page came from. It decides who may see the page and is never shown. */
   readonly origins: WorkSources;
 }
+
+/** One derived text entry written into a temporary transport directory. */
+export interface FileWorkerDerivedTextInput {
+  readonly name: string;
+  readonly text: string;
+  readonly byteLength: number;
+  readonly contentDigest: string;
+}
+
+/** Per-entry outcome for batched derived-text writes; capacity or deadline degrades one entry only. */
+export type FileWorkerDerivedTextOutcome =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly code: 'storage_capacity_unavailable' };
 
 export type FileWorkerErrorCode =
   | 'invalid_request'

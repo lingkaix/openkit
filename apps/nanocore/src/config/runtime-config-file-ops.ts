@@ -18,6 +18,7 @@ import {
 import { type ParseError, parse } from 'jsonc-parser';
 import { writeFileAtomic } from '../storage/atomic-file-write.js';
 import { parseJsoncObject } from './jsonc.js';
+import { ModelPresetsJsoncError, parseModelPresetsJsonc } from './model-presets.js';
 
 const CONFIG_ROOT = 'config';
 const VALID_FILE_NAME = /^[A-Za-z0-9._-]+$/;
@@ -27,6 +28,7 @@ export type RuntimeConfigFileKind =
   | 'server'
   | 'gateway'
   | 'model-catalog'
+  | 'model-preset'
   | 'internal-role'
   | 'provider'
   | 'agent'
@@ -82,6 +84,7 @@ export interface ConfigFileTreeSnapshot {
   readonly server: RawConfigFileEntry | null;
   readonly gateway: RawConfigFileEntry | null;
   readonly modelCatalog: RawConfigFileEntry | null;
+  readonly modelPresets: RawConfigFileEntry | null;
   readonly internalRoleProfiles: RawConfigFileEntry | null;
   readonly providers: readonly NamedRawConfigFileEntry[];
   readonly agents: readonly NamedRawConfigFileEntry[];
@@ -89,6 +92,8 @@ export interface ConfigFileTreeSnapshot {
   readonly workspaces: readonly RawWorkspaceConfigFiles[];
   /** Canonical Skill IDs read for scoped single-file validation; absent or null means unreadable. */
   readonly workspaceSkillIds: Readonly<Record<string, readonly string[] | null>>;
+  /** True when DATA_ROOT/server/layout.json exists (read off-Main with the config tree). */
+  readonly layoutMarkerPresent?: boolean;
 }
 
 /** Structured refusal returned by pure config file operations across worker boundaries. */
@@ -242,6 +247,7 @@ export function authoredResourcePolicy(content: string | undefined | null): unkn
 export function parseConfigFileId(id: string): Omit<RuntimeConfigFileSpec, 'absolutePath'> {
   if (id === 'server.jsonc') return { kind: 'server', relativePath: id };
   if (id === 'model-catalog.jsonc') return { kind: 'model-catalog', relativePath: id };
+  if (id === 'model-presets.jsonc') return { kind: 'model-preset', relativePath: id };
   if (id === 'gateway.jsonc') return { kind: 'gateway', relativePath: id };
   if (id === 'internal-role-profiles.jsonc') return { kind: 'internal-role', relativePath: id };
 
@@ -568,6 +574,7 @@ export function listConfigFilesSync(input: ConfigListInput): ConfigListResult {
       summaryFor('server.jsonc'),
       summaryFor('gateway.jsonc'),
       summaryFor('model-catalog.jsonc'),
+      summaryFor('model-presets.jsonc'),
       summaryFor('internal-role-profiles.jsonc'),
       ...listDir('providers', '.provider.jsonc', 'provider'),
       ...listDir('agents', '.agent.jsonc', 'agent'),
@@ -643,10 +650,12 @@ function readCanonicalWorkspaceSkillIds(
 /** Reads all raw config files for validation or reload inside the off-Main file worker. */
 export function readConfigTreeSync(input: ConfigReadTreeInput): ConfigFileTreeSnapshot {
   const { dataRoot } = input;
+  const layoutMarkerPresent = existsSync(join(dataRoot, 'server', 'layout.json'));
   const configRoot = join(dataRoot, CONFIG_ROOT);
   const server = readOptionalRawFile(join(configRoot, 'server.jsonc'));
   const gateway = readOptionalRawFile(join(configRoot, 'gateway.jsonc'));
   const modelCatalog = readOptionalRawFile(join(configRoot, 'model-catalog.jsonc'));
+  const modelPresets = readOptionalRawFile(join(configRoot, 'model-presets.jsonc'));
   const internalRoleProfiles = readOptionalRawFile(
     join(configRoot, 'internal-role-profiles.jsonc')
   );
@@ -717,12 +726,14 @@ export function readConfigTreeSync(input: ConfigReadTreeInput): ConfigFileTreeSn
     server,
     gateway,
     modelCatalog,
+    modelPresets,
     internalRoleProfiles,
     providers,
     agents,
     users,
     workspaces,
     workspaceSkillIds,
+    layoutMarkerPresent,
   };
 }
 
@@ -759,6 +770,17 @@ export function saveConfigFileSync(input: ConfigSaveInput): ConfigSaveResult {
     }
 
     assertDefaultKnowledgeBaseUnchanged(spec, previousContent, input.content);
+
+    if (spec.kind === 'model-preset') {
+      try {
+        parseModelPresetsJsonc(input.content, `DATA_ROOT/config/${spec.relativePath}`);
+      } catch (error) {
+        if (error instanceof ModelPresetsJsoncError) {
+          throw new ConfigFileOpRefusalError(error.code, error.message, 400, { cause: error });
+        }
+        throw error;
+      }
+    }
 
     if (spec.kind === 'server' && !input.allowPolicyWrite) {
       const previous = previousContent

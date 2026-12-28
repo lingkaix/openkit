@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { GATEWAY_PRESET_TIER_IDS, isGatewayPresetTierId } from './model-presets.js';
 import { StaticProviderAccessShapeSchema } from './provider-access-shapes.js';
 import { authoredConfigRequiredFeaturesSchema } from './schema-evolution.js';
 
@@ -10,17 +11,6 @@ export const GATEWAY_ROUTING_FEATURE = 'gateway.routing.v1' as const;
  * other Logical Model. Direct-only Logical Models stay unbounded.
  */
 export const GATEWAY_MAX_NESTED_PLAN_ENTRIES = 256;
-
-/** Closed set of Logical Model IDs that may declare `routes: "shipped"`. */
-export const GATEWAY_SHIPPED_TIER_IDS = ['pro', 'core', 'flash', 'lite'] as const;
-
-/** One shipped tier Logical Model ID. */
-export type GatewayShippedTierId = (typeof GATEWAY_SHIPPED_TIER_IDS)[number];
-
-/** Returns true when a Logical Model ID belongs to the closed shipped tier set. */
-export function isGatewayShippedTierId(id: string): id is GatewayShippedTierId {
-  return (GATEWAY_SHIPPED_TIER_IDS as readonly string[]).includes(id);
-}
 
 /** Closed set of supported Gateway chat routing strategies. */
 export const GATEWAY_ROUTING_STRATEGIES = ['order', 'manual', 'rotate', 'smart'] as const;
@@ -118,22 +108,27 @@ export const GatewayTranscriptionRoutingSchema = z
   })
   .strip();
 
-/** One logical chat model and its ordered private route members (may be empty or `"shipped"`). */
+/** One logical chat model and its ordered private route members (may be empty or `"preset"`). */
 export const GatewayLogicalModelSchema = z
   .object({
     id: z.string().min(1),
     displayName: z.string().trim().min(1),
     routing: GatewayChatRoutingSchema.optional(),
     contextManagement: z.array(GatewayContextManagementSchema).length(1),
-    routes: z.union([z.literal('shipped'), z.array(GatewayRouteMemberSchema)]),
+    routes: z.union([z.literal('preset'), z.array(GatewayRouteMemberSchema)], {
+      error: (issue) =>
+        issue.input === 'shipped'
+          ? 'routes: "shipped" is no longer accepted. Use "preset" (with DATA_ROOT/config/model-presets.jsonc) or an explicit array of route members.'
+          : undefined,
+    }),
   })
   .strip()
   .superRefine((value, ctx) => {
-    if (value.routes === 'shipped') {
-      if (!isGatewayShippedTierId(value.id)) {
+    if (value.routes === 'preset') {
+      if (!isGatewayPresetTierId(value.id)) {
         ctx.addIssue({
           code: 'custom',
-          message: `Shipped routes are only permitted for shipped tiers (${GATEWAY_SHIPPED_TIER_IDS.join(', ')}), not "${value.id}".`,
+          message: `Preset routes are only permitted for preset tiers (${GATEWAY_PRESET_TIER_IDS.join(', ')}), not "${value.id}".`,
           path: ['routes'],
         });
       }
@@ -141,7 +136,7 @@ export const GatewayLogicalModelSchema = z
         ctx.addIssue({
           code: 'custom',
           message:
-            'routing.pick requires an explicit routes array and cannot be used with routes: "shipped".',
+            'routing.pick requires an explicit routes array and cannot be used with routes: "preset".',
           path: ['routing', 'pick'],
         });
       }

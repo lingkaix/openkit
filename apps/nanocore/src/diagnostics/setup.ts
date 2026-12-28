@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { SetupDiagnosticsResponse } from '@openkit/app-api-schemas';
-import type { GatewayConfig } from '@openkit/config-schema';
+import type { GatewayConfig, ModelPresetsConfig } from '@openkit/config-schema';
 import type { AgentManifest } from '../agents/manifest.js';
 import { type AgentReadinessStatus, computeReadiness } from '../agents/readiness.js';
 import {
@@ -60,6 +60,8 @@ interface CreateSetupDiagnosticsInput {
   openKitConfig: OpenKitConfig;
   /** Current Gateway logical model catalog. */
   gatewayConfig: GatewayConfig;
+  /** Current authored default model presets, or null when absent. */
+  modelPresets?: ModelPresetsConfig | null | undefined;
   /** Provider registry. */
   providerRegistry: ProviderRegistry;
   /** Current API-key presence without resolving Vault material. */
@@ -91,6 +93,7 @@ export function createSetupDiagnostics(
       : {}),
     releaseWorkerImage: input.releaseWorkerImage,
     gatewayConfig: input.gatewayConfig,
+    modelPresets: input.modelPresets ?? null,
     providerRegistry: input.providerRegistry,
     providerCredentialConfigured: input.providerCredentialConfigured,
     subscriptionAccounts: input.subscriptionAccounts,

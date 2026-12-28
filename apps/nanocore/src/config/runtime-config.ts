@@ -11,6 +11,7 @@ import type {
 } from '@openkit/app-api-schemas';
 import {
   BLOCKED_DELEGATED_REFRESH_STRATEGIES,
+  GATEWAY_PRESET_TIER_IDS,
   GATEWAY_ROUTING_FEATURE,
   type GatewayConfig,
   GatewayConfigSchema,
@@ -18,11 +19,13 @@ import {
   InternalRoleProfilesConfigSchema,
   isGatewayConcreteRouteMember,
   type ModelCatalog,
+  type ModelPresetsConfig,
   NANO_HOST_DEFAULT_MAX_ACTIVE_TURNS,
   parseWorkspaceDataSourceCatalog,
   parseWorkspacePolicyDocument,
   type ResourceCatalogDocument,
   resolveProviderSubscriptionFamily,
+  SubscriptionProviderIdSchema,
   type UserConfig,
   UserConfigSchema,
   type WorkspaceConfig,
@@ -50,9 +53,13 @@ import {
 import { carryWorkerImageNotices } from '../diagnostics/setup.js';
 import {
   assertConfiguredModelsHaveKnownContext,
+  defaultUnstatedOutputLimit,
+  hasKnownContext,
+  resolveEffectiveModelMetadata,
   resolveLogicalModelCatalog,
 } from '../llm/logical-models.js';
 import type { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
+import { officialProviderBaseUrl } from '../llm/stock-providers.js';
 import { LISTENER_TLS_PLAN_PATH, type NativeTlsReloadCheck } from '../native-listener-tls.js';
 import {
   type CompiledServerPolicy,
@@ -66,7 +73,13 @@ import { type ProviderCredentialConfigured, ProviderRegistry } from '../provider
 import { fileWorkerReadConfigTree } from '../storage/file-worker-client.js';
 import { parseAgentManifestsFromEntries } from './agents-loader.js';
 import { parseJsoncObject } from './jsonc.js';
+import { BootConfigError } from './mode.js';
 import { parseModelCatalogFromText } from './model-catalog.js';
+import {
+  formatFirstZodIssueJsonPath,
+  ModelPresetsJsoncError,
+  parseModelPresetsFromText,
+} from './model-presets.js';
 import {
   type OpenKitConfig,
   type OpenKitConfigDiagnostic,
@@ -102,6 +115,8 @@ interface RuntimeConfigSnapshotConstructionInput {
   providerRegistry: ProviderRegistry;
   /** Deployment model extension metadata captured with the Provider registry. */
   modelCatalog: ModelCatalog;
+  /** Server-scoped default model presets, or null when absent. */
+  modelPresets: ModelPresetsConfig | null;
   providerDiagnostics: ProviderDiagnosticsSnapshot;
   agentManifests: AgentManifest[];
   gatewayConfig: GatewayConfig;
@@ -123,6 +138,7 @@ interface RuntimeConfigSource {
     | 'gateway-config'
     | 'internal-role-profiles'
     | 'model-catalog'
+    | 'model-presets'
     | 'provider-profiles'
     | 'agent-configs'
     | 'user-configs'
@@ -207,6 +223,8 @@ export interface RuntimeConfigSnapshot {
   providerRegistry: ProviderRegistry;
   /** Deployment model extension metadata captured with the Provider registry. */
   modelCatalog: ModelCatalog;
+  /** Server-scoped default model presets, or null when absent. */
+  modelPresets: ModelPresetsConfig | null;
   /** Redacted provider diagnostics. */
   providerDiagnostics: ProviderDiagnosticsSnapshot;
   /** Authored agent manifests. */
@@ -421,12 +439,37 @@ export function loadRuntimeConfigFromTree(
   tree: ConfigFileTreeSnapshot,
   options: LoadRuntimeConfigOptions = {}
 ): RuntimeConfigSnapshot {
+  const initializedDeployment = tree.layoutMarkerPresent ?? false;
   const serverPath = tree.server?.path ?? join(dataRoot, 'config', 'server.jsonc');
+  if (initializedDeployment && tree.server === null) {
+    throw new BootConfigError(
+      'missing_server_config',
+      'Missing required configuration file DATA_ROOT/config/server.jsonc. Restore DATA_ROOT/config/server.jsonc before starting NanoCore.'
+    );
+  }
   const configLoadResult = parseOpenKitConfigWithDiagnosticsFromText(
     tree.server?.content ?? null,
     serverPath
   );
   const authoredDiagnostics: RuntimeConfigDiagnostic[] = [];
+  if (initializedDeployment && tree.modelCatalog === null) {
+    authoredDiagnostics.push({
+      code: 'config.model_catalog_missing',
+      message:
+        'Configuration file DATA_ROOT/config/model-catalog.jsonc is absent. Deployment model catalog extensions are empty until DATA_ROOT/config/model-catalog.jsonc is created or restored.',
+      severity: 'warning',
+      source: 'DATA_ROOT/config/model-catalog.jsonc',
+    });
+  }
+  if (initializedDeployment && tree.internalRoleProfiles === null) {
+    authoredDiagnostics.push({
+      code: 'config.internal_role_profiles_missing',
+      message:
+        'Configuration file DATA_ROOT/config/internal-role-profiles.jsonc is absent. Internal role profiles are empty until DATA_ROOT/config/internal-role-profiles.jsonc is created or restored.',
+      severity: 'warning',
+      source: 'DATA_ROOT/config/internal-role-profiles.jsonc',
+    });
+  }
   const reportUnknownKey = (key: UnknownConfigKey, path: string): void => {
     authoredDiagnostics.push({
       code: 'authored_config.unknown_key',
@@ -442,6 +485,30 @@ export function loadRuntimeConfigFromTree(
     modelCatalogPath,
     reportUnknownKey
   );
+  const modelPresetsPath =
+    tree.modelPresets?.path ?? join(dataRoot, 'config', 'model-presets.jsonc');
+  const modelPresets = parseModelPresetsFromText(
+    tree.modelPresets?.content ?? null,
+    'DATA_ROOT/config/model-presets.jsonc',
+    (key) => reportUnknownKey(key, modelPresetsPath)
+  );
+  if (modelPresets) {
+    for (const tier of GATEWAY_PRESET_TIER_IDS) {
+      for (const [index, entry] of modelPresets.tiers[tier].entries()) {
+        if (
+          officialProviderBaseUrl(entry.provider) === null &&
+          !SubscriptionProviderIdSchema.safeParse(entry.provider).success
+        ) {
+          authoredDiagnostics.push({
+            code: 'model_presets.unknown_provider',
+            message: `Unknown official provider ${JSON.stringify(entry.provider)} at $.tiers.${tier}[${index}].provider in DATA_ROOT/config/model-presets.jsonc; preset tiers only match connected official providers.`,
+            severity: 'warning',
+            source: 'DATA_ROOT/config/model-presets.jsonc',
+          });
+        }
+      }
+    }
+  }
   const providerProfiles = parseProviderProfilesFromEntries(
     tree.providers,
     modelCatalog,
@@ -454,6 +521,15 @@ export function loadRuntimeConfigFromTree(
   };
   const agentLoadResult = parseAgentManifestsFromEntries(tree.agents);
   const gatewayDiagnostics: RuntimeConfigDiagnostic[] = [];
+  if (initializedDeployment && tree.gateway === null) {
+    gatewayDiagnostics.push({
+      code: 'config.gateway_missing',
+      message:
+        'Configuration file DATA_ROOT/config/gateway.jsonc is absent. Gateway logical models are empty until DATA_ROOT/config/gateway.jsonc is created or restored.',
+      severity: 'warning',
+      source: 'DATA_ROOT/config/gateway.jsonc',
+    });
+  }
   const gatewayConfig = parseServerScopedConfigText(
     tree.gateway,
     GatewayConfigSchema,
@@ -507,13 +583,18 @@ export function loadRuntimeConfigFromTree(
       source: redactSourcePath(diagnostic.path),
     })),
     ...gatewayDiagnostics,
-    ...gatewayCompositionDiagnostics(gatewayConfig, providerLoadResult.providerRegistry, options),
+    ...gatewayCompositionDiagnostics(
+      gatewayConfig,
+      providerLoadResult.providerRegistry,
+      modelPresets
+    ),
   ];
   const snapshot = createRuntimeConfigSnapshot({
     dataRoot,
     openKitConfig: configLoadResult.config,
     providerRegistry: providerLoadResult.providerRegistry,
     modelCatalog: providerLoadResult.modelCatalog,
+    modelPresets,
     providerDiagnostics: providerLoadResult.providerDiagnostics,
     agentManifests: agentLoadResult.manifests,
     gatewayConfig,
@@ -530,6 +611,7 @@ export function loadRuntimeConfigFromTree(
         path: configLoadResult.path ?? 'DATA_ROOT/config/server.jsonc',
       },
       { kind: 'model-catalog', path: 'DATA_ROOT/config/model-catalog.jsonc' },
+      { kind: 'model-presets', path: 'DATA_ROOT/config/model-presets.jsonc' },
       { kind: 'provider-profiles', path: 'DATA_ROOT/config/providers/*.provider.jsonc' },
       { kind: 'agent-configs', path: 'DATA_ROOT/config/agents/*.agent.jsonc' },
       { kind: 'gateway-config', path: 'DATA_ROOT/config/gateway.jsonc' },
@@ -573,21 +655,43 @@ const gatewayCompositionCodes = {
   speechAsChat: 'gateway.speech_model_as_chat',
   unknownContext: 'provider.unknown_model_context',
   invalidLogicalModel: 'gateway.invalid_logical_model',
+  missingModelPresets: 'gateway.model_preset_missing',
   delegatedRefreshBlocked: 'credential_delegation_blocked',
+  modelDefaultedOutputLimit: 'gateway.model_defaulted_output_limit',
+  modelDefaultedTextOnlyInput: 'gateway.model_defaulted_text_only_input',
+  modelIncompatibleWorkerInputs: 'gateway.model_incompatible_worker_inputs',
 };
 const effectiveGatewayDiagnosticCodes = new Set([
   gatewayCompositionCodes.speechAsChat,
   gatewayCompositionCodes.invalidLogicalModel,
+  gatewayCompositionCodes.missingModelPresets,
   gatewayCompositionCodes.delegatedRefreshBlocked,
+  gatewayCompositionCodes.modelDefaultedOutputLimit,
+  gatewayCompositionCodes.modelDefaultedTextOnlyInput,
+  gatewayCompositionCodes.modelIncompatibleWorkerInputs,
 ]);
 
 /** Checks the exact Gateway and Provider combination without contacting an upstream. */
 function gatewayCompositionDiagnostics(
   gatewayConfig: GatewayConfig,
   providerRegistry: ProviderRegistry,
-  options: LoadRuntimeConfigOptions
+  modelPresets: ModelPresetsConfig | null
 ): RuntimeConfigDiagnostic[] {
   const gatewayDiagnostics: RuntimeConfigDiagnostic[] = [];
+  if (modelPresets === null) {
+    const presetTiers = gatewayConfig.logicalModels
+      .filter((model) => model.routes === 'preset')
+      .map((model) => model.id);
+    if (presetTiers.length > 0) {
+      gatewayDiagnostics.push({
+        code: gatewayCompositionCodes.missingModelPresets,
+        message: `Model preset file DATA_ROOT/config/model-presets.jsonc is missing, required by preset routes in DATA_ROOT/config/gateway.jsonc (${presetTiers.join(', ')}). Create DATA_ROOT/config/model-presets.jsonc or author explicit routes in DATA_ROOT/config/gateway.jsonc.`,
+        severity: 'error',
+        source: 'DATA_ROOT/config/model-presets.jsonc',
+      });
+    }
+  }
+  const inspectedModels = new Set<string>();
   for (const model of gatewayConfig.logicalModels) {
     if (!Array.isArray(model.routes)) continue;
     for (const route of model.routes) {
@@ -598,6 +702,41 @@ function gatewayCompositionDiagnostics(
           code: gatewayCompositionCodes.speechAsChat,
           message: `Logical model ${model.id} names speech model ${route.providerModel}.`,
           severity: 'error',
+          source: 'DATA_ROOT/config/gateway.jsonc',
+        });
+        continue;
+      }
+      if (!profile || !profile.models.includes(route.providerModel)) continue;
+      const key = `${route.providerProfileId}\0${route.providerModel}`;
+      if (inspectedModels.has(key)) continue;
+      inspectedModels.add(key);
+      const effective = resolveEffectiveModelMetadata(profile, route.providerModel);
+      if (hasKnownContext(effective) && effective.limit?.output === undefined) {
+        const outputLimit = defaultUnstatedOutputLimit(
+          effective.limit!.context!,
+          model.contextManagement[0]?.compactThreshold ?? 0
+        );
+        gatewayDiagnostics.push({
+          code: gatewayCompositionCodes.modelDefaultedOutputLimit,
+          message: `Model ${route.providerProfileId}/${route.providerModel} does not state limit.output; OpenKit caps replies at ${outputLimit} tokens. Set limit.output in DATA_ROOT/config/model-catalog.jsonc or the provider's modelMetadata to use the model's real limit.`,
+          severity: 'info',
+          source: 'DATA_ROOT/config/gateway.jsonc',
+        });
+      }
+      const declaredInput = effective.modalities?.input;
+      if (declaredInput === undefined) {
+        gatewayDiagnostics.push({
+          code: gatewayCompositionCodes.modelDefaultedTextOnlyInput,
+          message: `Model ${route.providerProfileId}/${route.providerModel} does not state modalities.input; OpenKit treats it as text-only (["text"]). Set modalities.input in DATA_ROOT/config/model-catalog.jsonc or the provider's modelMetadata if the model accepts other input kinds.`,
+          severity: 'info',
+          source: 'DATA_ROOT/config/gateway.jsonc',
+        });
+      } else if (!declaredInput.includes('text')) {
+        const kinds = declaredInput.length > 0 ? declaredInput.join(', ') : 'none';
+        gatewayDiagnostics.push({
+          code: gatewayCompositionCodes.modelIncompatibleWorkerInputs,
+          message: `Model ${route.providerProfileId}/${route.providerModel} declares modalities.input (${kinds}) without "text"; the Assistant can use it, but a Worker cannot start with it.`,
+          severity: 'warning',
           source: 'DATA_ROOT/config/gateway.jsonc',
         });
       }
@@ -625,12 +764,7 @@ function gatewayCompositionDiagnostics(
   }
   try {
     // Structural/contract admission runs on load and reload; missing supply stays silent here.
-    resolveLogicalModelCatalog(
-      gatewayConfig,
-      providerRegistry,
-      options.subscriptionAccounts,
-      options.providerCredentialConfigured
-    );
+    resolveLogicalModelCatalog(gatewayConfig, providerRegistry, undefined, undefined, modelPresets);
   } catch (error) {
     gatewayDiagnostics.push({
       code: gatewayCompositionCodes.invalidLogicalModel,
@@ -718,13 +852,33 @@ export function createRuntimeConfigManager(
       return { snapshot: candidate, plan: { ...plan, applied: [], deferred: [] } };
     }
 
+    if (previous.modelPresets !== null && candidate.modelPresets === null) {
+      return {
+        snapshot: candidate,
+        plan: {
+          ...plan,
+          applied: [],
+          deferred: [],
+          rejected: [
+            ...plan.rejected,
+            change(
+              'modelPresets',
+              'rejected',
+              'rejected',
+              'Missing model presets DATA_ROOT/config/model-presets.jsonc: cannot remove a loaded model presets file during reload. Restore or recreate DATA_ROOT/config/model-presets.jsonc and reload again.'
+            ),
+          ],
+        },
+      };
+    }
+
     assertCatalogContextRemovalIsValid(previous, candidate);
     if (mode === 'strict' || plan.requiresRestart.length === 0) {
       validateServiceChanges(previous.openKitConfig, candidate.openKitConfig);
       return { snapshot: candidate, plan };
     }
 
-    const snapshot = applySafeRuntimeConfigReload(previous, candidate, plan, options);
+    const snapshot = applySafeRuntimeConfigReload(previous, candidate, plan);
     validateServiceChanges(previous.openKitConfig, snapshot.openKitConfig);
     const diagnostics = runtimeConfigPlanDiagnostics(snapshot);
     return {
@@ -1015,6 +1169,31 @@ export function createRuntimeConfigManager(
         try {
           const previous = current;
           const { snapshot, plan } = prepareReloadCandidateFromTree(tree, input.mode);
+          const presetBlocking = snapshot.diagnostics.filter(
+            (entry) => entry.severity === 'error' && entry.code === 'gateway.model_preset_missing'
+          );
+          const presetMissingRejection = plan.rejected.find(
+            (entry) => entry.path === 'modelPresets'
+          );
+          if (presetMissingRejection || presetBlocking.length > 0) {
+            const summaryMessage =
+              presetMissingRejection?.summary ??
+              presetBlocking.map((entry) => `${entry.source}: ${entry.message}`).join('; ');
+            lastReload = reloadSummary(
+              startedAt,
+              input,
+              current.version,
+              current.version,
+              'rejected',
+              summaryMessage
+            );
+            return respond('rejected', {
+              ...plan,
+              applied: [],
+              deferred: [],
+              rejected: [change('modelPresets', 'rejected', 'rejected', summaryMessage)],
+            });
+          }
           assertNoBlockingDiagnostics(snapshot);
           const vaultSource = replacedVaultSource(snapshot);
           if (vaultSource && vaultSource !== checkedVaultSource && options.verifyVaultKeyFile) {
@@ -1099,6 +1278,29 @@ export function createRuntimeConfigManager(
           );
           return respond('applied', plan, { previous, next: current });
         } catch (error) {
+          if (
+            error instanceof ModelPresetsJsoncError ||
+            (error instanceof BootConfigError && error.code === 'invalid_model_presets_config')
+          ) {
+            const message = redactRuntimeConfigReloadError(error, options.dataRoot);
+            lastReload = reloadSummary(
+              startedAt,
+              input,
+              current.version,
+              current.version,
+              'rejected',
+              message
+            );
+            return respond('rejected', {
+              previousVersion: current.version,
+              nextVersion,
+              applied: [],
+              deferred: [],
+              requiresRestart: [],
+              rejected: [change('modelPresets', 'rejected', 'rejected', message)],
+              warnings: runtimeConfigWarnings(current),
+            });
+          }
           return failed(error);
         }
       };
@@ -1353,20 +1555,19 @@ function assertCatalogContextRemovalIsValid(
  * @param previous Active runtime config snapshot.
  * @param next Candidate runtime config snapshot loaded from disk.
  * @param plan Semantic reload plan computed for the candidate.
- * @param options Active supply predicates for post-hold validation.
  * @returns Snapshot that exposes only changes safe for the running process.
  */
 function applySafeRuntimeConfigReload(
   previous: RuntimeConfigSnapshot,
   next: RuntimeConfigSnapshot,
-  plan: RuntimeConfigReloadPlan,
-  options: LoadRuntimeConfigOptions
+  plan: RuntimeConfigReloadPlan
 ): RuntimeConfigSnapshot {
   const openKitConfig = cloneJsonValue(next.openKitConfig);
   const restartPaths = new Set(plan.requiresRestart.map((change) => change.path));
   const retainProviders = restartPaths.has('providers') || restartPaths.has('modelCatalog');
   const providerRegistry = retainProviders ? previous.providerRegistry : next.providerRegistry;
   const gatewayConfig = restartPaths.has('gateway') ? previous.gatewayConfig : next.gatewayConfig;
+  const modelPresets = restartPaths.has('modelPresets') ? previous.modelPresets : next.modelPresets;
   let diagnostics = next.diagnostics;
   if (retainProviders) {
     // Unknown context in a saved Provider remains actionable before restart.
@@ -1375,7 +1576,7 @@ function applySafeRuntimeConfigReload(
     );
     diagnostics = [
       ...diagnostics.filter((entry) => !effectiveGatewayDiagnosticCodes.has(entry.code)),
-      ...gatewayCompositionDiagnostics(gatewayConfig, providerRegistry, options).filter(
+      ...gatewayCompositionDiagnostics(gatewayConfig, providerRegistry, modelPresets).filter(
         (entry) =>
           entry.code !== gatewayCompositionCodes.unknownContext ||
           entry.message !== authoredContextWarning?.message
@@ -1401,6 +1602,7 @@ function applySafeRuntimeConfigReload(
       dataRoot: null,
       openKitConfig,
       modelCatalog: restartPaths.has('modelCatalog') ? previous.modelCatalog : next.modelCatalog,
+      modelPresets,
       providerRegistry,
       providerDiagnostics: retainProviders
         ? previous.providerDiagnostics
@@ -1620,6 +1822,14 @@ export function diffRuntimeConfig(
       handoverRequired
         ? 'Gateway routes wait for the Provider credential binding to take effect.'
         : 'Gateway logical models or private routes changed.'
+    );
+  }
+  if (!equalSemantic(previous.modelPresets, next.modelPresets)) {
+    planSupplyChange(
+      'modelPresets',
+      handoverRequired
+        ? 'Default model presets wait for the Provider credential binding to take effect.'
+        : 'Default model presets changed.'
     );
   }
   if (!equalSemantic(agentSummary(previous), agentSummary(next))) {
@@ -2066,6 +2276,7 @@ function snapshotSemanticSummary(snapshot: Omit<RuntimeConfigSnapshot, 'contentH
     openKitConfig: redactSemanticSecrets(snapshot.openKitConfig),
     providers: providerSummary(snapshot as RuntimeConfigSnapshot),
     modelCatalog: snapshot.modelCatalog,
+    modelPresets: snapshot.modelPresets,
     agentManifests: snapshot.agentManifests,
     gatewayConfig: snapshot.gatewayConfig,
     internalRoleProfiles: snapshot.internalRoleProfiles,
@@ -2095,7 +2306,13 @@ function parseServerScopedConfigText<T>(
   const raw = parseJsoncObject(entry.content, entry.path);
   const result = schema.safeParse(raw);
   if (!result.success) {
-    throw new Error(`Invalid runtime config ${entry.path}: ${z.prettifyError(result.error)}`);
+    const label = warningContext
+      ? `DATA_ROOT/${relative(warningContext.dataRoot, entry.path)}`
+      : entry.path;
+    const jsonPath = formatFirstZodIssueJsonPath(result.error);
+    throw new Error(
+      `Invalid runtime config ${label} at ${jsonPath}: ${z.prettifyError(result.error)}`
+    );
   }
   if (warningContext)
     addUnknownConfigDiagnostics(

@@ -139,6 +139,9 @@ it('keeps one request through sign-in, starts read-only with nothing selected an
   expect(screen.getByText(redirectUri)).toBeVisible();
   expect(screen.getByText(resource)).toBeVisible();
   expect(screen.getByRole('radio', { name: 'Read-only' })).toBeChecked();
+  expect(
+    screen.getByText(/Read-only lets the client read Workspaces and ask team Knowledge/i)
+  ).toBeVisible();
   expect(allow).toBeDisabled();
   expect(await axe(view.container)).toHaveNoViolations();
   await user.click(screen.getByRole('checkbox', { name: 'Plans' }));

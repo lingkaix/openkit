@@ -78,6 +78,7 @@ test('contains long conversation previews and keeps the next row clickable', asy
   expect(hit).toBe(true);
   await next.click({ timeout: 2000 });
   await expect(page).toHaveURL(new RegExp(`/w/[^/]+/t/${threadIds[1]}$`));
+  await expect(next).toHaveAttribute('aria-current', 'page');
 
   // Below 800px the sidebar is replaced by the phone row. The same Thread list is in More.
   await page.setViewportSize({ width: 600, height: 803 });

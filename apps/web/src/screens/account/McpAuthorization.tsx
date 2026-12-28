@@ -246,6 +246,10 @@ function Decision({
           ...(offer.canWrite ? [{ id: 'write', label: 'Read and write' }] : []),
         ]}
       />
+      <p className="text-sm text-fg-muted">
+        Read-only lets the client read Workspaces and ask team Knowledge. Read and write also lets
+        it record results, add Knowledge, and start Tasks.
+      </p>
       <Picker
         label="Access ends"
         selectedKey={days}

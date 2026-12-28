@@ -30,6 +30,7 @@ import {
   InternalRoleProfilesConfigWriteSchema,
   isNonPublicWorkerSandboxNetworkHost,
   ModelCatalogSchema,
+  ModelPresetsConfigSchema,
   OpenKitConfigSchema,
   parseResourceCatalogDocument,
   parseWorkspaceDataSourceCatalog,
@@ -74,8 +75,15 @@ import {
   fileWorkerSaveConfigFile,
 } from '../storage/file-worker-client.js';
 import { VaultBackendError, VaultChangeUnknownError } from '../vault/vault-backend.js';
+import { reserveProviderKeyWrite } from '../vault/vault-references.js';
 import { workspaceRepositorySource } from '../workspace/repository-source.js';
 import { parseJsoncObject } from './jsonc.js';
+import {
+  formatFirstZodIssueJsonPath,
+  ModelPresetsJsoncError,
+  parseModelPresetsJsonc,
+  readSuppliedModelPresetsTemplate,
+} from './model-presets.js';
 import {
   NANO_HOST_TRANSPORT_RESTART_PATH,
   type RuntimeConfigManager,
@@ -330,6 +338,7 @@ export class RuntimeConfigFileService {
       this.summaryForSpec(this.resolveFileSpec('server.jsonc')),
       this.summaryForSpec(this.resolveFileSpec('gateway.jsonc')),
       this.summaryForSpec(this.resolveFileSpec('model-catalog.jsonc')),
+      this.summaryForSpec(this.resolveFileSpec('model-presets.jsonc')),
       this.summaryForSpec(this.resolveFileSpec('internal-role-profiles.jsonc')),
       ...this.listDirectoryFiles('providers', '.provider.jsonc', 'provider'),
       ...this.listDirectoryFiles('agents', '.agent.jsonc', 'agent'),
@@ -409,7 +418,10 @@ export class RuntimeConfigFileService {
         409
       );
     }
-    const diagnostics = this.validateSingleFile(spec, content, preloaded);
+    const diagnostics = [
+      ...this.validateSingleFile(spec, content, preloaded),
+      ...this.collectModelWorkerSaveWarnings(spec, content, preloaded),
+    ];
 
     if (hasBlockingDiagnostics(diagnostics)) {
       throw invalidConfigContentError(diagnostics);
@@ -477,7 +489,10 @@ export class RuntimeConfigFileService {
         409
       );
     }
-    const diagnostics = this.validateSingleFile(spec, input.content, preloaded);
+    const diagnostics = [
+      ...this.validateSingleFile(spec, input.content, preloaded),
+      ...this.collectModelWorkerSaveWarnings(spec, input.content, preloaded),
+    ];
 
     if (hasBlockingDiagnostics(diagnostics)) {
       throw invalidConfigContentError(diagnostics);
@@ -564,34 +579,46 @@ export class RuntimeConfigFileService {
         503
       );
     }
-    try {
-      await this.revokeProviderSecret(prepared.secretRef);
-    } catch (error) {
-      if (error instanceof RuntimeConfigFileServiceError) throw error;
-      if (error instanceof VaultChangeUnknownError)
-        throw new RuntimeConfigFileServiceError(error.code, error.message, error.status, {
-          cause: error,
-        });
+    const release = reserveProviderKeyWrite(this.dataRoot, prepared.secretRef);
+    if (!release) {
       throw new RuntimeConfigFileServiceError(
-        error instanceof VaultBackendError && error.code === 'vault-locked'
-          ? 'vault_backend_not_available'
-          : 'vault_mutation_failed',
-        'Vault mutation failed; inspect inventory before a new request.',
-        error instanceof VaultBackendError && error.code === 'vault-locked' ? 423 : 409,
-        { cause: error }
+        'provider_api_key_update_active',
+        'The provider key is being updated. Wait for the update to finish before removing the provider.',
+        409
       );
     }
-    // Recheck after revocation inside the shared worker so a concurrently saved revision survives.
-    const removed = await fileWorkerDeleteConfigFile({
-      dataRoot: this.dataRoot,
-      userId: this.userId,
-      workspaceIds: this.workspaceIds,
-      id: input.id,
-      kind: input.kind,
-      expectedRevision: input.expectedRevision,
-      phase: 'remove',
-    });
-    if (removed.kind === 'refused') throw refusalToServiceError(removed);
+    try {
+      try {
+        await this.revokeProviderSecret(prepared.secretRef);
+      } catch (error) {
+        if (error instanceof RuntimeConfigFileServiceError) throw error;
+        if (error instanceof VaultChangeUnknownError)
+          throw new RuntimeConfigFileServiceError(error.code, error.message, error.status, {
+            cause: error,
+          });
+        throw new RuntimeConfigFileServiceError(
+          error instanceof VaultBackendError && error.code === 'vault-locked'
+            ? 'vault_backend_not_available'
+            : 'vault_mutation_failed',
+          'Vault mutation failed; inspect inventory before a new request.',
+          error instanceof VaultBackendError && error.code === 'vault-locked' ? 423 : 409,
+          { cause: error }
+        );
+      }
+      // Recheck after revocation inside the shared worker so a concurrently saved revision survives.
+      const removed = await fileWorkerDeleteConfigFile({
+        dataRoot: this.dataRoot,
+        userId: this.userId,
+        workspaceIds: this.workspaceIds,
+        id: input.id,
+        kind: input.kind,
+        expectedRevision: input.expectedRevision,
+        phase: 'remove',
+      });
+      if (removed.kind === 'refused') throw refusalToServiceError(removed);
+    } finally {
+      release();
+    }
   }
 
   /**
@@ -722,7 +749,10 @@ export class RuntimeConfigFileService {
       try {
         for (const model of resolveLogicalModelCatalog(
           snapshot.gatewayConfig,
-          snapshot.providerRegistry
+          snapshot.providerRegistry,
+          undefined,
+          undefined,
+          snapshot.modelPresets
         )) {
           if (!planLogicalModel(model, [], () => true).some((selection) => selection.selected)) {
             const message = `Logical model ${model.id} currently has no available supply.`;
@@ -965,28 +995,59 @@ export class RuntimeConfigFileService {
     content: string,
     preloaded?: ConfigFileTreeSnapshot
   ): RuntimeConfigFileDiagnostic[] {
-    const errors: ParseError[] = [];
-    const parsed = parse(content, errors, {
-      allowTrailingComma: true,
-      disallowComments: false,
-    }) as unknown;
+    let parsed: unknown;
+    if (spec.kind === 'model-preset') {
+      try {
+        parsed = parseModelPresetsJsonc(content, `DATA_ROOT/config/${spec.relativePath}`);
+      } catch (error) {
+        if (error instanceof ModelPresetsJsoncError) {
+          const end = error.endLocation ?? error.location;
+          const range = error.location
+            ? {
+                startLine: error.location.line,
+                startColumn: error.location.column,
+                endLine: end!.line,
+                endColumn: end!.column,
+              }
+            : null;
+          return [
+            {
+              fileId: spec.relativePath,
+              severity: 'error',
+              code: error.code,
+              message: error.message,
+              source: `DATA_ROOT/config/${spec.relativePath}`,
+              jsonPath: error.jsonPath,
+              range,
+            },
+          ];
+        }
+        throw error;
+      }
+    } else {
+      const errors: ParseError[] = [];
+      parsed = parse(content, errors, {
+        allowTrailingComma: true,
+        disallowComments: false,
+      }) as unknown;
 
-    if (errors.length > 0) {
-      return errors.map((error) => parseErrorDiagnostic(spec, content, error));
-    }
+      if (errors.length > 0) {
+        return errors.map((error) => parseErrorDiagnostic(spec, content, error));
+      }
 
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return [
-        {
-          fileId: spec.relativePath,
-          severity: 'error',
-          code: 'invalid_jsonc_object',
-          message: 'Runtime config files must contain a JSON object.',
-          source: spec.relativePath,
-          jsonPath: '$',
-          range: null,
-        },
-      ];
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return [
+          {
+            fileId: spec.relativePath,
+            severity: 'error',
+            code: 'invalid_jsonc_object',
+            message: 'Runtime config files must contain a JSON object.',
+            source: spec.relativePath,
+            jsonPath: '$',
+            range: null,
+          },
+        ];
+      }
     }
 
     const schema =
@@ -1048,20 +1109,31 @@ export class RuntimeConfigFileService {
             }
           })
         : schemaForKind(spec.kind);
+    const diagnosticSource =
+      spec.kind === 'model-preset' || spec.kind === 'gateway'
+        ? `DATA_ROOT/config/${spec.relativePath}`
+        : spec.relativePath;
     let result: ReturnType<typeof schema.safeParse>;
     try {
       result =
-        spec.kind === 'server' || spec.kind === 'workspace' || spec.kind === 'provider'
+        spec.kind === 'server' ||
+        spec.kind === 'workspace' ||
+        spec.kind === 'provider' ||
+        spec.kind === 'model-preset'
           ? readRetainedV1(parsed, (record) => schema.safeParse(record))
           : schema.safeParse(parsed);
     } catch (error) {
+      const detail = error instanceof Error ? error.message : 'Unsupported retained record format.';
       return [
         {
           fileId: spec.relativePath,
           severity: 'error',
           code: `invalid_${spec.kind}_config`,
-          message: error instanceof Error ? error.message : 'Unsupported retained record format.',
-          source: spec.relativePath,
+          message:
+            spec.kind === 'model-preset' || spec.kind === 'gateway'
+              ? `${diagnosticSource} at $.schemaVersion: ${detail}`
+              : detail,
+          source: diagnosticSource,
           jsonPath: '$.schemaVersion',
           range: null,
         },
@@ -1161,6 +1233,7 @@ export class RuntimeConfigFileService {
         spec.kind === 'gateway' ||
         spec.kind === 'provider' ||
         spec.kind === 'model-catalog' ||
+        spec.kind === 'model-preset' ||
         spec.kind === 'internal-role'
       ) {
         return unknownConfigKeys(spec.kind, parsed, result.data).map((key) => ({
@@ -1176,17 +1249,56 @@ export class RuntimeConfigFileService {
       return [];
     }
 
+    const jsonPath = formatFirstZodIssueJsonPath(result.error);
+    const detail = z.prettifyError(result.error);
     return [
       {
         fileId: spec.relativePath,
         severity: 'error',
         code: `invalid_${spec.kind}_config`,
-        message: z.prettifyError(result.error),
-        source: spec.relativePath,
-        jsonPath: '$',
+        message:
+          spec.kind === 'model-preset' || spec.kind === 'gateway'
+            ? `${diagnosticSource} at ${jsonPath}: ${detail}`
+            : detail,
+        source: diagnosticSource,
+        jsonPath,
         range: null,
       },
     ];
+  }
+
+  /**
+   * Collects non-blocking Worker model metadata warnings for Gateway, Provider, and model-catalog
+   * saves using the off-Main preloaded config tree.
+   */
+  private collectModelWorkerSaveWarnings(
+    spec: RuntimeConfigFileSpec,
+    content: string,
+    preloaded: ConfigFileTreeSnapshot
+  ): RuntimeConfigFileDiagnostic[] {
+    if (spec.kind !== 'gateway' && spec.kind !== 'provider' && spec.kind !== 'model-catalog') {
+      return [];
+    }
+    try {
+      const overlaid = applyDraftsToConfigTree(this.dataRoot, preloaded, [
+        { file: { id: spec.relativePath, content }, spec },
+      ]);
+      const { snapshot } = this.runtimeConfigManager.prepareReloadCandidateFromTree(
+        overlaid,
+        'safe'
+      );
+      return snapshot.diagnostics
+        .filter(
+          (diagnostic) =>
+            (diagnostic.severity === 'info' || diagnostic.severity === 'warning') &&
+            (diagnostic.code === 'gateway.model_defaulted_output_limit' ||
+              diagnostic.code === 'gateway.model_defaulted_text_only_input' ||
+              diagnostic.code === 'gateway.model_incompatible_worker_inputs')
+        )
+        .map(runtimeDiagnosticToFileDiagnostic);
+    } catch {
+      return [];
+    }
   }
 
   /**
@@ -1432,6 +1544,10 @@ export class RuntimeConfigFileService {
 
     if (spec.kind === 'model-catalog') {
       return `${JSON.stringify({ schemaVersion: 1, providers: {} }, null, 2)}\n`;
+    }
+
+    if (spec.kind === 'model-preset') {
+      return readSuppliedModelPresetsTemplate();
     }
 
     if (spec.kind === 'gateway') {
@@ -1715,6 +1831,8 @@ function readContentFromTree(
       return tree.gateway?.content ?? null;
     case 'model-catalog':
       return tree.modelCatalog?.content ?? null;
+    case 'model-preset':
+      return tree.modelPresets?.content ?? null;
     case 'internal-role':
       return tree.internalRoleProfiles?.content ?? null;
     case 'provider': {
@@ -1752,6 +1870,7 @@ function applyDraftsToConfigTree(
   let server = base.server;
   let gateway = base.gateway;
   let modelCatalog = base.modelCatalog;
+  let modelPresets = base.modelPresets;
   let internalRoleProfiles = base.internalRoleProfiles;
   const providers = [...base.providers];
   const agents = [...base.agents];
@@ -1769,6 +1888,9 @@ function applyDraftsToConfigTree(
         break;
       case 'model-catalog':
         modelCatalog = entry;
+        break;
+      case 'model-preset':
+        modelPresets = entry;
         break;
       case 'internal-role':
         internalRoleProfiles = entry;
@@ -1839,12 +1961,16 @@ function applyDraftsToConfigTree(
     server,
     gateway,
     modelCatalog,
+    modelPresets,
     internalRoleProfiles,
     providers,
     agents,
     users,
     workspaces,
     workspaceSkillIds: base.workspaceSkillIds,
+    ...(base.layoutMarkerPresent !== undefined
+      ? { layoutMarkerPresent: base.layoutMarkerPresent }
+      : {}),
   };
 }
 
@@ -1898,6 +2024,8 @@ function schemaForKind(kind: RuntimeConfigFileKind): z.ZodType {
   }
 
   if (kind === 'model-catalog') return ModelCatalogSchema;
+
+  if (kind === 'model-preset') return ModelPresetsConfigSchema;
 
   if (kind === 'gateway') {
     return GatewayConfigSchema;
@@ -2189,11 +2317,22 @@ function hasBlockingDiagnostics(diagnostics: RuntimeConfigFileDiagnostic[]): boo
 function invalidConfigContentError(
   diagnostics: RuntimeConfigFileDiagnostic[]
 ): RuntimeConfigFileServiceError {
-  return new RuntimeConfigFileServiceError(
-    'config_file_invalid',
-    diagnostics[0]?.message ?? 'Runtime config file content is invalid.',
-    400
-  );
+  const first = diagnostics.find((entry) => entry.severity === 'error') ?? diagnostics[0];
+  if (!first) {
+    return new RuntimeConfigFileServiceError(
+      'config_file_invalid',
+      'Runtime config file content is invalid.',
+      400
+    );
+  }
+  const parts = [first.message];
+  if (first.jsonPath && !first.message.includes(first.jsonPath)) {
+    parts.unshift(first.jsonPath);
+  }
+  if (first.source && !first.message.includes(first.source)) {
+    parts.unshift(first.source);
+  }
+  return new RuntimeConfigFileServiceError('config_file_invalid', parts.join(': '), 400);
 }
 
 /**

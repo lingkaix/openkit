@@ -7,6 +7,7 @@ export * from './knowledge-maintenance.js';
 export * from './knowledge-mounts.js';
 export * from './mcp-catalog.js';
 export * from './model-catalog.js';
+export * from './model-presets.js';
 export * from './policy.js';
 export * from './product-policy.js';
 export * from './provider.js';

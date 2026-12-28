@@ -315,6 +315,95 @@ describe.skipIf(process.platform !== 'linux')('NanoCore retrieval service superv
     },
     TEST_TIMEOUT_MS
   );
+
+  it(
+    'spills many inline documents in one batch, cleans up the call directory, and maps conflict/invalid-request failures',
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), 'openkit-retrieval-batch-spill-'));
+      testRoots.push(root);
+      const storeRoot = join(root, 'indexes', 'retrieval');
+      mkdirSync(storeRoot, { recursive: true });
+      const service = createService({ sourcesRoot: root, storeRoot }, 30_000);
+
+      // 300 x ~2 KiB documents exceed the 1 MiB encoded inline ceiling so over 100 spill via one batch.
+      const padding = 'ordinary catalog prose '.repeat(80);
+      const documents: RetrievalDocument[] = Array.from({ length: 300 }, (_, index) => {
+        const text = `Document ${index} batch-spill-needle ${padding}\n`;
+        return {
+          key: { namespace: 'batch-spill', id: `doc-${String(index).padStart(3, '0')}` },
+          revision: '1',
+          digest: createHash('sha256').update(text, 'utf8').digest('hex'),
+          size: Buffer.byteLength(text, 'utf8'),
+          name: `doc-${index}.txt`,
+          media_type: 'text/plain',
+          content: { kind: 'inline-text' as const, text },
+        };
+      });
+      const view: RetrievalScope = { scope: 'batch-spill-scope', documents };
+      const generation = await service.publish(view, null);
+      expect(generation).toMatch(/^[a-f0-9]{64}$/);
+      const found = await service.search({
+        mode: 'lexical',
+        query: 'batch-spill-needle',
+        scopes: [view],
+        limit: 400,
+      });
+      expect(found.complete).toBe(true);
+      expect(found.coverage.admitted_objects).toBe(300);
+      expect(found.coverage.matching_documents).toBe(300);
+
+      const transportDirs = () =>
+        readdirSync(storeRoot).filter((name) => name.startsWith('.inline-transport-'));
+      expect(transportDirs()).toEqual([]);
+
+      // Tampered digest on a spilled (>64 KiB) document must raise conflict and leave zero temp dirs.
+      const largeBody = 'spill conflict body '.repeat(4000);
+      await expect(
+        service.publish(
+          {
+            scope: 'batch-spill-conflict',
+            documents: [
+              {
+                key: { namespace: 'batch-spill', id: 'bad-digest' },
+                revision: '1',
+                digest: '0'.repeat(64),
+                size: Buffer.byteLength(largeBody, 'utf8'),
+                name: 'bad.txt',
+                media_type: 'text/plain',
+                content: { kind: 'inline-text', text: largeBody },
+              },
+            ],
+          },
+          null
+        )
+      ).rejects.toMatchObject({ code: 'conflict', uncertain: false });
+      expect(transportDirs()).toEqual([]);
+
+      // Lone UTF-16 surrogate in a spilled document must raise invalid-request and clean up.
+      const badUtf8 = `${largeBody}\uD800`;
+      await expect(
+        service.publish(
+          {
+            scope: 'batch-spill-invalid',
+            documents: [
+              {
+                key: { namespace: 'batch-spill', id: 'bad-utf8' },
+                revision: '1',
+                digest: createHash('sha256').update(badUtf8, 'utf8').digest('hex'),
+                size: Buffer.byteLength(badUtf8, 'utf8'),
+                name: 'bad-utf8.txt',
+                media_type: 'text/plain',
+                content: { kind: 'inline-text', text: badUtf8 },
+              },
+            ],
+          },
+          null
+        )
+      ).rejects.toMatchObject({ code: 'invalid-request', uncertain: false });
+      expect(transportDirs()).toEqual([]);
+    },
+    TEST_TIMEOUT_MS
+  );
 });
 
 function createService(

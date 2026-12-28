@@ -6,6 +6,7 @@ export type ConfigCatalogKind =
   | 'gateway'
   | 'internal-role'
   | 'model-catalog'
+  | 'model-preset'
   | 'provider'
   | 'agent'
   | 'workspace'
@@ -53,6 +54,19 @@ const POLICY_CATALOG: ConfigPolicyCatalogEntry[] = [
     secretPolicy: 'no-secret',
     summary:
       'Deployment model extensions inherit snapshot leaves and precede profile overlays after restart.',
+  },
+  {
+    kind: 'model-preset',
+    path: '$',
+    owner: 'server',
+    merge: 'replace',
+    workspaceOverride: 'forbidden',
+    userOverride: 'forbidden',
+    requestOverride: 'forbidden',
+    reloadClass: 'hot-swappable',
+    secretPolicy: 'no-secret',
+    summary:
+      'Server-owned default model preset tiers expanded on read for Gateway preset routes after reload.',
   },
   {
     kind: 'server',

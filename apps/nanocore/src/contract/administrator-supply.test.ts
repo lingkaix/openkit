@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { parse } from 'jsonc-parser';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { arrangePolicy } from '../test-support/conversation-policy.js';
 import {
@@ -10,6 +11,7 @@ import {
   copyRoot,
   disposeCores,
   fixtureRoot,
+  neverInReplies,
   ok,
   openSession,
   seedTeam,
@@ -31,16 +33,58 @@ it('lets a signed-in administrator manage supply', async () => {
   const dataRoot = await copyRoot(team.dataRoot);
   await placeVaultKey(dataRoot);
   const core = await startCore({ dataRoot, mode: 'server' });
+  const source = ok(
+    await core.call(
+      'runtime.file-read',
+      { id: 'providers/openai-default.provider.jsonc' },
+      team.administrator.session
+    )
+  );
   const response = await core.call(
     'vault.provider-api-key-set',
     {
       providerId: 'openai',
+      expectedSecretRef: parse(source.content).secretRef,
       apiKey: `fixture-${randomUUID()}`,
     },
     team.administrator.session
   );
   expect(response.status).toBe(200);
   expect(ok(response)).toMatchObject({ configured: true, providerId: 'openai' });
+  await core.stop();
+}, 120_000);
+
+// A-VLT-6, A-POL-60. Only the administrator receives the binding conflict.
+it('refuses a stale provider reference without disclosing the current one', async () => {
+  const dataRoot = await copyRoot(team.dataRoot);
+  await placeVaultKey(dataRoot);
+  const core = await startCore({ dataRoot, mode: 'server' });
+  const administrator = team.administrator.session;
+  const source = ok(
+    await core.call(
+      'runtime.file-read',
+      { id: 'providers/openai-default.provider.jsonc' },
+      administrator
+    )
+  );
+  const { secretRef } = parse(source.content);
+  expect(secretRef).toMatch(/^vault:\/\//);
+  const apiKey = randomUUID();
+  neverInReplies(apiKey, 'submitted provider key');
+  const request = { providerId: 'openai', apiKey, expectedSecretRef: null };
+  const operation = 'vault.provider-api-key-set';
+  const denied = await core.call(operation, request, team.member.session);
+  expect(denied.status).toBe(403);
+  expect(JSON.stringify(denied.body)).not.toContain(secretRef);
+  expect(denied.body.code).not.toBe('provider_api_key_reference_changed');
+  const conflict = await core.call(operation, request, administrator);
+  expect(conflict.status).toBe(409);
+  expect(conflict.body).toMatchObject({
+    code: 'provider_api_key_reference_changed',
+    message:
+      'The secret reference for provider "openai" changed. Reload the provider before saving the API key.',
+  });
+  expect(JSON.stringify(conflict.body)).not.toContain(secretRef);
   await core.stop();
 }, 120_000);
 

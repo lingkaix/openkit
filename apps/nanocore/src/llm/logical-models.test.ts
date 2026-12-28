@@ -1,15 +1,31 @@
-import type { GatewayConfig, ProviderProfile } from '@openkit/config-schema';
-import { describe, expect, it } from 'vitest';
+import type { GatewayConfig, ModelPresetsConfig, ProviderProfile } from '@openkit/config-schema';
+import { describe, expect, it, onTestFinished } from 'vitest';
 
+import {
+  parseModelPresetsFromText,
+  readSuppliedModelPresetsTemplate,
+} from '../config/model-presets.js';
+import { registerLocalSupplyProbe } from '../local-ai/supply.js';
 import { ProviderRegistry } from '../providers/registry.js';
+import { planLogicalModel } from './gateway-execution.js';
 import {
   assertConfiguredModelsHaveKnownContext,
+  collectEmptyPresetReasons,
+  defaultUnstatedOutputLimit,
+  hasSelectableAvailableLeaf,
   mergeAdapterCostRates,
   resolveEffectiveModelMetadata,
   resolveHarnessLogicalModelCatalog,
   resolveLogicalModel,
   resolveLogicalModelCatalog,
+  summarizeGatewayModelSupply,
+  workerModelInputRefusal,
 } from './logical-models.js';
+
+const SUPPLIED_MODEL_PRESETS: ModelPresetsConfig = parseModelPresetsFromText(
+  readSuppliedModelPresetsTemplate(),
+  'data-templates/config/model-presets.jsonc'
+)!;
 
 function profile(
   input: Partial<ProviderProfile> &
@@ -268,7 +284,7 @@ describe('resolveLogicalModelCatalog', () => {
     },
     { label: 'conflicting reasoning', overlay: { reasoning: true }, projected: true },
     { label: 'missing output', overlay: { limit: { context: 128_000 } }, projected: true },
-    { label: 'missing modalities', overlay: { modalities: undefined }, projected: false },
+    { label: 'missing modalities', overlay: { modalities: undefined }, projected: true },
     { label: 'missing reasoning', overlay: { reasoning: undefined }, projected: true },
   ])(
     'projects only coherent model parameters across authored routes: $label',
@@ -288,8 +304,8 @@ describe('resolveLogicalModelCatalog', () => {
               providerModel: 'handwritten/local-flash',
             },
             {
-              id: 'blocked',
-              providerProfileId: 'blocked',
+              id: 'secondary',
+              providerProfileId: 'secondary',
               providerModel: 'handwritten/local-flash',
             },
           ],
@@ -302,10 +318,9 @@ describe('resolveLogicalModelCatalog', () => {
             modelMetadata: { 'handwritten/local-flash': metadata },
           }),
           profile({
-            id: 'blocked',
-            baseUrl: 'https://blocked.example/v1',
+            id: 'secondary',
+            baseUrl: 'https://secondary.example/v1',
             models: ['handwritten/local-flash'],
-            readiness: { status: 'blocked', message: 'Unavailable' },
             modelMetadata: { 'handwritten/local-flash': { ...metadata, ...overlay } },
           }),
         ])
@@ -348,10 +363,16 @@ describe('resolveLogicalModelCatalog', () => {
     expect(catalog).toEqual([
       {
         routing: { strategy: 'order' },
-        contract: { context: 1000000, output: null, inputModalities: null, reasoning: null },
+        contract: { context: 1000000, output: 32000, inputModalities: null, reasoning: null },
         id: 'local-free',
         displayName: 'local-free',
         modelFamilyId: null,
+        modelParameters: {
+          contextWindow: 1_000_000,
+          maxOutputTokens: 32_000,
+          inputModalities: ['text'],
+          reasoning: false,
+        },
         contextManagement: { type: 'compaction', compactThreshold: 8_000 },
         capabilities: ['chat-completions', 'responses'],
         routes: [
@@ -433,7 +454,7 @@ describe('resolveLogicalModelCatalog', () => {
     ]);
   });
 
-  it('retains mixed families when an authored sibling is blocked', () => {
+  it('keeps the usable sibling family when another authored sibling is blocked', () => {
     expect(
       resolveLogicalModelCatalog(
         gateway({
@@ -463,7 +484,7 @@ describe('resolveLogicalModelCatalog', () => {
       )
     ).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ id: 'mixed-admission', modelFamilyId: null }),
+        expect.objectContaining({ id: 'mixed-admission', modelFamilyId: 'gpt' }),
       ])
     );
   });
@@ -645,10 +666,16 @@ describe('resolveLogicalModelCatalog', () => {
 
     expect(resolveLogicalModel(config, providers)).toEqual({
       routing: { strategy: 'order' },
-      contract: { context: 1000000, output: null, inputModalities: null, reasoning: null },
+      contract: { context: 1000000, output: 32000, inputModalities: null, reasoning: null },
       id: 'local-free',
       displayName: 'local-free',
       modelFamilyId: null,
+      modelParameters: {
+        contextWindow: 1_000_000,
+        maxOutputTokens: 32_000,
+        inputModalities: ['text'],
+        reasoning: false,
+      },
       contextManagement: { type: 'compaction', compactThreshold: 8_000 },
       capabilities: ['chat-completions', 'responses'],
       routes: [
@@ -873,7 +900,68 @@ describe('resolveLogicalModelCatalog', () => {
     ).toThrow('Logical model context management exceeds a route limit: local-free.');
   });
 
-  it('rejects an internal context policy that cannot fit a disabled sibling route', () => {
+  it('ignores a disabled sibling for compaction fit while still enforcing compaction fit on a transiently down local sibling', () => {
+    onTestFinished(() => registerLocalSupplyProbe(undefined));
+    const providers = new ProviderRegistry([
+      profile({
+        id: 'primary-provider',
+        modelMetadata: {
+          'handwritten/local-flash': {
+            family: 'local-flash',
+            limit: { context: 20_000, output: 1_000 },
+          },
+        },
+        models: ['handwritten/local-flash'],
+      }),
+      profile({
+        id: 'disabled-provider',
+        modelMetadata: {
+          'handwritten/local-flash': {
+            family: 'local-flash',
+            limit: { context: 8_100, output: 200 },
+          },
+        },
+        models: ['handwritten/local-flash'],
+        readiness: { status: 'disabled', message: 'Unavailable for dispatch.' },
+      }),
+      profile({
+        id: 'transient-local',
+        kind: 'local',
+        extensions: { openkit: { localBackend: { backendId: 'llama-cpp' } } },
+        modelMetadata: {
+          'handwritten/local-flash': {
+            family: 'local-flash',
+            limit: { context: 8_100, output: 200 },
+          },
+        },
+        models: ['handwritten/local-flash'],
+      }),
+    ]);
+    const [withDisabled] = resolveLogicalModelCatalog(
+      gateway({
+        contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+        routes: [
+          {
+            id: 'primary',
+            providerProfileId: 'primary-provider',
+            providerModel: 'handwritten/local-flash',
+          },
+          {
+            id: 'disabled',
+            providerProfileId: 'disabled-provider',
+            providerModel: 'handwritten/local-flash',
+          },
+        ],
+      }),
+      providers
+    );
+    expect(withDisabled?.contract?.context).toBe(20_000);
+
+    registerLocalSupplyProbe(() => ({
+      available: false,
+      reason: 'local_backend_unhealthy',
+      baseUrl: null,
+    }));
     expect(() =>
       resolveLogicalModelCatalog(
         gateway({
@@ -885,35 +973,13 @@ describe('resolveLogicalModelCatalog', () => {
               providerModel: 'handwritten/local-flash',
             },
             {
-              id: 'disabled',
-              providerProfileId: 'disabled-provider',
+              id: 'transient',
+              providerProfileId: 'transient-local',
               providerModel: 'handwritten/local-flash',
             },
           ],
         }),
-        new ProviderRegistry([
-          profile({
-            id: 'primary-provider',
-            modelMetadata: {
-              'handwritten/local-flash': {
-                family: 'local-flash',
-                limit: { context: 20_000, output: 1_000 },
-              },
-            },
-            models: ['handwritten/local-flash'],
-          }),
-          profile({
-            id: 'disabled-provider',
-            modelMetadata: {
-              'handwritten/local-flash': {
-                family: 'local-flash',
-                limit: { context: 8_100, output: 200 },
-              },
-            },
-            models: ['handwritten/local-flash'],
-            readiness: { status: 'disabled', message: 'Unavailable for dispatch.' },
-          }),
-        ])
+        providers
       )
     ).toThrow('Logical model context management exceeds a route limit: local-free.');
   });
@@ -1312,4 +1378,851 @@ it('checks API-key presence after existing reasons and preserves keyless and sub
   ).toBe('provider_api_key_missing');
   // Agent setup and pure configuration tests may omit live credential admission; production internal-role calls supply it.
   expect(resolveLogicalModelCatalog(config, providers)[0]?.routes[3]?.available).toBe(true);
+});
+
+describe('single reachable-members owner', () => {
+  const richPrimary = profile({
+    id: 'primary',
+    models: ['rich'],
+    modelMetadata: {
+      rich: {
+        family: 'fam-a',
+        limit: { context: 200_000, output: 32_000 },
+        modalities: { input: ['text', 'image'], output: ['text'] },
+        reasoning: true,
+        reasoning_options: [{ type: 'effort', values: ['low', 'high'] }],
+        tool_call: true,
+      },
+    },
+  });
+
+  const tinyDisjoint = profile({
+    id: 'tiny',
+    models: ['tiny'],
+    modelMetadata: {
+      tiny: {
+        family: 'fam-b',
+        limit: { context: 10_000, output: 2_000 },
+        modalities: { input: ['audio'], output: ['text'] },
+        reasoning: false,
+        tool_call: false,
+      },
+    },
+  });
+
+  const midText = profile({
+    id: 'mid',
+    models: ['mid'],
+    modelMetadata: {
+      mid: {
+        family: 'fam-b',
+        limit: { context: 64_000, output: 8_000 },
+        modalities: { input: ['text'], output: ['text'] },
+        reasoning: true,
+        reasoning_options: [{ type: 'effort', values: ['low'] }],
+        tool_call: false,
+      },
+    },
+  });
+
+  it('uses only the first member for manual without pick across every property and execution', () => {
+    const config: GatewayConfig = {
+      schemaVersion: 1,
+      enabled: true,
+      defaultLogicalModelId: 'manual-default',
+      requiredFeatures: ['gateway.routing.v1'],
+      logicalModels: [
+        {
+          id: 'manual-default',
+          displayName: 'Manual Default',
+          contextManagement: [{ type: 'compaction', compactThreshold: 16_000 }],
+          routing: { strategy: 'manual' },
+          routes: [
+            { id: 'first', providerProfileId: 'primary', providerModel: 'rich' },
+            { id: 'second', providerProfileId: 'tiny', providerModel: 'tiny' },
+          ],
+        },
+      ],
+    };
+    const providers = new ProviderRegistry([richPrimary, tinyDisjoint]);
+    const [model] = resolveLogicalModelCatalog(config, providers);
+    expect(model).toMatchObject({
+      modelFamilyId: 'fam-a',
+      reasoningEffortLevels: ['low', 'high'],
+      modelParameters: {
+        contextWindow: 200_000,
+        maxOutputTokens: 32_000,
+        inputModalities: ['text', 'image'],
+        reasoning: true,
+      },
+      contract: {
+        context: 200_000,
+        output: 32_000,
+        inputModalities: ['text', 'image'],
+        reasoning: true,
+      },
+    });
+    expect(model!.capabilities).toContain('tool-calling');
+    expect(model!.capabilities).toContain('input:image');
+    expect(hasSelectableAvailableLeaf(model!)).toBe(true);
+    expect(workerModelInputRefusal(model!, providers)).toBeNull();
+    expect(
+      planLogicalModel(model!, [], () => true)
+        .filter((s) => s.selected)
+        .map((s) => s.route.providerModel)
+    ).toEqual(['rich']);
+  });
+
+  it('uses only the explicit manual pick (direct, nested, and missing pick)', () => {
+    const config: GatewayConfig = {
+      schemaVersion: 1,
+      enabled: true,
+      defaultLogicalModelId: 'outer',
+      requiredFeatures: ['gateway.routing.v1'],
+      logicalModels: [
+        {
+          id: 'inner',
+          displayName: 'Inner',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routing: { strategy: 'manual' },
+          routes: [
+            { id: 'inner-first', providerProfileId: 'primary', providerModel: 'rich' },
+            { id: 'inner-second', providerProfileId: 'mid', providerModel: 'mid' },
+          ],
+        },
+        {
+          id: 'outer',
+          displayName: 'Outer',
+          contextManagement: [{ type: 'compaction', compactThreshold: 16_000 }],
+          routing: { strategy: 'manual', pick: 'picked-inner' },
+          routes: [
+            { id: 'unpicked-tiny', providerProfileId: 'tiny', providerModel: 'tiny' },
+            { id: 'picked-inner', logicalModelId: 'inner' },
+          ],
+        },
+        {
+          id: 'missing-pick',
+          displayName: 'Missing Pick',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routing: { strategy: 'manual', pick: 'absent-id' },
+          routes: [{ id: 'first', providerProfileId: 'primary', providerModel: 'rich' }],
+        },
+      ],
+    };
+    const providers = new ProviderRegistry([richPrimary, tinyDisjoint, midText]);
+    const catalog = resolveLogicalModelCatalog(config, providers);
+    const outer = catalog.find((m) => m.id === 'outer')!;
+    expect(outer).toMatchObject({
+      modelFamilyId: 'fam-a',
+      reasoningEffortLevels: ['low', 'high'],
+      modelParameters: {
+        contextWindow: 200_000,
+        maxOutputTokens: 32_000,
+        inputModalities: ['text', 'image'],
+        reasoning: true,
+      },
+    });
+    expect(
+      planLogicalModel(outer, [], () => true)
+        .filter((s) => s.selected)
+        .map((s) => s.route.providerModel)
+    ).toEqual(['rich']);
+
+    const missingPick = catalog.find((m) => m.id === 'missing-pick')!;
+    expect(hasSelectableAvailableLeaf(missingPick)).toBe(false);
+    expect(missingPick.modelParameters).toBeUndefined();
+    expect(missingPick.reasoningEffortLevels).toBeUndefined();
+    expect(missingPick.contract).toEqual({
+      context: null,
+      output: null,
+      inputModalities: null,
+      reasoning: null,
+    });
+    expect(planLogicalModel(missingPick, [], () => true).filter((s) => s.selected)).toEqual([]);
+  });
+
+  it.each(['order', 'rotate', 'smart'] as const)(
+    'intersects every reachable member under %s including nested manual layers without leaking unpicked leaves',
+    (strategy) => {
+      const config: GatewayConfig = {
+        schemaVersion: 1,
+        enabled: true,
+        defaultLogicalModelId: 'root',
+        requiredFeatures: ['gateway.routing.v1'],
+        logicalModels: [
+          {
+            id: 'inner-a',
+            displayName: 'Inner A',
+            contextManagement: [{ type: 'compaction', compactThreshold: 16_000 }],
+            routing: { strategy: 'manual' },
+            routes: [
+              { id: 'a1', providerProfileId: 'primary', providerModel: 'rich' },
+              { id: 'a2', providerProfileId: 'tiny', providerModel: 'tiny' },
+            ],
+          },
+          {
+            id: 'inner-b',
+            displayName: 'Inner B',
+            contextManagement: [{ type: 'compaction', compactThreshold: 16_000 }],
+            routing: { strategy: 'manual', pick: 'b2' },
+            routes: [
+              { id: 'b1', providerProfileId: 'tiny', providerModel: 'tiny' },
+              { id: 'b2', providerProfileId: 'mid', providerModel: 'mid' },
+            ],
+          },
+          {
+            id: 'root',
+            displayName: 'Root',
+            contextManagement: [{ type: 'compaction', compactThreshold: 16_000 }],
+            routing: { strategy },
+            routes: [
+              { id: 'branch-a', logicalModelId: 'inner-a' },
+              { id: 'branch-b', logicalModelId: 'inner-b' },
+            ],
+          },
+        ],
+      };
+      const providers = new ProviderRegistry([richPrimary, tinyDisjoint, midText]);
+      const root = resolveLogicalModelCatalog(config, providers).find((m) => m.id === 'root')!;
+      expect(root).toMatchObject({
+        modelFamilyId: null,
+        reasoningEffortLevels: ['low'],
+        modelParameters: {
+          contextWindow: 64_000,
+          maxOutputTokens: 8_000,
+          inputModalities: ['text'],
+          reasoning: true,
+        },
+      });
+      expect(
+        planLogicalModel(root, [], () => true)
+          .filter((s) => s.selected)
+          .map((s) => s.route.providerModel)
+          .sort()
+      ).toEqual(['mid', 'rich']);
+    }
+  );
+
+  it.each([
+    { label: 'provider_api_key_missing', kind: 'missing-key' as const },
+    { label: 'subscription_account_logged_out', kind: 'logged-out' as const },
+    { label: 'provider_not_dispatchable (disabled)', kind: 'disabled' as const },
+    { label: 'provider_not_dispatchable (blocked)', kind: 'blocked' as const },
+    { label: 'local_backend_disabled', kind: 'local-disabled' as const },
+    { label: 'local_model_not_downloaded', kind: 'local-not-downloaded' as const },
+  ])(
+    'excludes settings-unavailable backup ($label) from contract, compaction fit, and Worker fields',
+    ({ kind }) => {
+      onTestFinished(() => registerLocalSupplyProbe(undefined));
+      if (kind === 'local-disabled' || kind === 'local-not-downloaded') {
+        registerLocalSupplyProbe(() => ({
+          available: false,
+          reason:
+            kind === 'local-disabled' ? 'local_backend_disabled' : 'local_model_not_downloaded',
+          baseUrl: null,
+        }));
+      }
+      const unavailableProfile = profile({
+        id: 'backup',
+        models: ['tiny'],
+        ...(kind === 'missing-key' ? { kind: 'direct' as const, secretRef: 'env:NONE' } : {}),
+        ...(kind === 'logged-out'
+          ? {
+              kind: 'oauth' as const,
+              vendor: 'openai-codex',
+              extensions: { openkit: { subscriptionAccount: { accountSlotId: 'slot-1' } } },
+            }
+          : {}),
+        ...(kind === 'disabled' ? { readiness: { status: 'disabled' as const } } : {}),
+        ...(kind === 'blocked' ? { readiness: { status: 'blocked' as const } } : {}),
+        ...(kind === 'local-disabled' || kind === 'local-not-downloaded'
+          ? {
+              kind: 'local' as const,
+              extensions: { openkit: { localBackend: { backendId: 'llama-cpp' } } },
+            }
+          : {}),
+        modelMetadata: {
+          tiny: {
+            family: 'fam-b',
+            limit: { context: 10_000 },
+            modalities: { input: ['audio'] },
+            reasoning: false,
+          },
+        },
+      });
+      const providers = new ProviderRegistry([richPrimary, unavailableProfile]);
+      const config = gateway({
+        contextManagement: [{ type: 'compaction', compactThreshold: 16_000 }],
+        routes: [
+          { id: 'primary', providerProfileId: 'primary', providerModel: 'rich' },
+          { id: 'backup', providerProfileId: 'backup', providerModel: 'tiny' },
+        ],
+      });
+      const [model] = resolveLogicalModelCatalog(
+        config,
+        providers,
+        { gatewayUnavailableReason: () => 'subscription_account_logged_out' },
+        () => false
+      );
+      expect(model).toMatchObject({
+        modelFamilyId: 'fam-a',
+        reasoningEffortLevels: ['low', 'high'],
+        modelParameters: {
+          contextWindow: 200_000,
+          maxOutputTokens: 32_000,
+          inputModalities: ['text', 'image'],
+          reasoning: true,
+        },
+      });
+      expect(hasSelectableAvailableLeaf(model!)).toBe(true);
+      expect(workerModelInputRefusal(model!, providers)).toBeNull();
+    }
+  );
+
+  it.each([
+    { label: 'local_backend_starting', reason: 'local_backend_starting' as const },
+    { label: 'local_backend_unhealthy', reason: 'local_backend_unhealthy' as const },
+    { label: 'subscription_vault_unavailable', reason: 'subscription_vault_unavailable' as const },
+  ])(
+    'keeps transiently-away member ($label) in limits, input kinds, and effort levels while requiring a usable member to start',
+    ({ reason }) => {
+      onTestFinished(() => registerLocalSupplyProbe(undefined));
+      const isLocal = reason === 'local_backend_starting' || reason === 'local_backend_unhealthy';
+      if (isLocal) {
+        registerLocalSupplyProbe(() => ({ available: false, reason, baseUrl: null }));
+      }
+      const transientProfile = profile({
+        id: 'transient',
+        models: ['mid'],
+        ...(isLocal
+          ? {
+              kind: 'local' as const,
+              extensions: { openkit: { localBackend: { backendId: 'llama-cpp' } } },
+            }
+          : {
+              kind: 'oauth' as const,
+              vendor: 'openai-codex',
+              extensions: { openkit: { subscriptionAccount: { accountSlotId: 'slot-1' } } },
+            }),
+        modelMetadata: {
+          mid: {
+            family: 'fam-b',
+            limit: { context: 64_000, output: 8_000 },
+            modalities: { input: ['text'], output: ['text'] },
+            reasoning: true,
+            reasoning_options: [{ type: 'effort', values: ['low'] }],
+          },
+        },
+      });
+      const providers = new ProviderRegistry([richPrimary, transientProfile]);
+      const accounts = isLocal ? undefined : { gatewayUnavailableReason: () => reason };
+
+      const [paired] = resolveLogicalModelCatalog(
+        gateway({
+          routes: [
+            { id: 'primary', providerProfileId: 'primary', providerModel: 'rich' },
+            { id: 'transient', providerProfileId: 'transient', providerModel: 'mid' },
+          ],
+        }),
+        providers,
+        accounts
+      );
+      expect(hasSelectableAvailableLeaf(paired!)).toBe(true);
+      expect(paired).toMatchObject({
+        modelFamilyId: null,
+        reasoningEffortLevels: ['low'],
+        modelParameters: {
+          contextWindow: 64_000,
+          maxOutputTokens: 8_000,
+          inputModalities: ['text'],
+          reasoning: true,
+        },
+      });
+
+      const [alone] = resolveLogicalModelCatalog(
+        gateway({
+          routes: [{ id: 'transient', providerProfileId: 'transient', providerModel: 'mid' }],
+        }),
+        providers,
+        accounts
+      );
+      expect(hasSelectableAvailableLeaf(alone!)).toBe(false);
+    }
+  );
+
+  it('never emits empty modelParameters.inputModalities for disjoint usable members while keeping the model selectable', () => {
+    const audioOnly = profile({
+      id: 'audio',
+      models: ['audio'],
+      modelMetadata: {
+        audio: {
+          limit: { context: 64_000, output: 8_000 },
+          modalities: { input: ['audio'], output: ['text'] },
+          reasoning: false,
+        },
+      },
+    });
+    const [model] = resolveLogicalModelCatalog(
+      gateway({
+        routes: [
+          { id: 'a', providerProfileId: 'primary', providerModel: 'rich' },
+          { id: 'b', providerProfileId: 'audio', providerModel: 'audio' },
+        ],
+      }),
+      new ProviderRegistry([richPrimary, audioOnly])
+    );
+    expect(hasSelectableAvailableLeaf(model!)).toBe(true);
+    expect(model?.contract?.inputModalities).toEqual([]);
+    expect(model?.modelParameters).toBeUndefined();
+    expect(workerModelInputRefusal(model!, new ProviderRegistry([richPrimary, audioOnly]))).toBe(
+      'Model local-free cannot start a Worker because its reachable members have no input kinds in common: primary/rich (text, image), audio/audio (audio).'
+    );
+  });
+
+  it('names a momentarily away member in Worker input-kind refusals and applies one bounded unstated-output rule for a single member', () => {
+    onTestFinished(() => registerLocalSupplyProbe(undefined));
+    registerLocalSupplyProbe(() => ({
+      available: false,
+      reason: 'local_backend_unhealthy',
+      baseUrl: null,
+    }));
+    const awayAudio = profile({
+      id: 'local-audio',
+      kind: 'local',
+      extensions: { openkit: { localBackend: { backendId: 'llama-cpp' } } },
+      models: ['audio-local'],
+      modelMetadata: {
+        'audio-local': {
+          limit: { context: 64_000, output: 8_000 },
+          modalities: { input: ['audio'], output: ['text'] },
+        },
+      },
+    });
+    const providers = new ProviderRegistry([richPrimary, awayAudio]);
+    const [paired] = resolveLogicalModelCatalog(
+      gateway({
+        id: 'mixed-away',
+        routes: [
+          { id: 'primary', providerProfileId: 'primary', providerModel: 'rich' },
+          { id: 'away', providerProfileId: 'local-audio', providerModel: 'audio-local' },
+        ],
+      }),
+      providers
+    );
+    expect(hasSelectableAvailableLeaf(paired!)).toBe(true);
+    expect(paired?.modelParameters).toBeUndefined();
+    expect(workerModelInputRefusal(paired!, providers)).toBe(
+      'Model mixed-away cannot start a Worker because its reachable members have no input kinds in common: primary/rich (text, image), local-audio/audio-local (audio, momentarily away).'
+    );
+
+    const customSmall = profile({
+      id: 'custom-small',
+      models: ['ctx-64k', 'ctx-24k'],
+      modelMetadata: {
+        'ctx-64k': { limit: { context: 64_000 } },
+        'ctx-24k': { limit: { context: 24_576 } },
+      },
+    });
+    const smallProviders = new ProviderRegistry([customSmall]);
+    const [model64k] = resolveLogicalModelCatalog(
+      gateway({
+        id: 'single-64k',
+        contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+        routes: [{ id: 'a', providerProfileId: 'custom-small', providerModel: 'ctx-64k' }],
+      }),
+      smallProviders
+    );
+    expect(defaultUnstatedOutputLimit(64_000, 8_000)).toBe(16_000);
+    expect(model64k?.modelParameters).toEqual({
+      contextWindow: 64_000,
+      maxOutputTokens: 16_000,
+      inputModalities: ['text'],
+      reasoning: false,
+    });
+    const [model24k] = resolveLogicalModelCatalog(
+      gateway({
+        id: 'single-24k',
+        contextManagement: [{ type: 'compaction', compactThreshold: 16_384 }],
+        routes: [{ id: 'a', providerProfileId: 'custom-small', providerModel: 'ctx-24k' }],
+      }),
+      smallProviders
+    );
+    expect(model24k?.modelParameters).toEqual({
+      contextWindow: 24_576,
+      maxOutputTokens: 6_144,
+      inputModalities: ['text'],
+      reasoning: false,
+    });
+
+    const mixedUnstatedAndLarge = new ProviderRegistry([
+      profile({
+        id: 'unstated-256k',
+        models: ['u256'],
+        modelMetadata: { u256: { limit: { context: 256_000 }, modalities: { input: ['text'] } } },
+      }),
+      profile({
+        id: 'explicit-48k',
+        models: ['e48'],
+        modelMetadata: {
+          e48: { limit: { context: 256_000, output: 48_000 }, modalities: { input: ['text'] } },
+        },
+      }),
+      profile({
+        id: 'unstated-64k',
+        models: ['u64'],
+        modelMetadata: { u64: { limit: { context: 64_000 }, modalities: { input: ['text'] } } },
+      }),
+      profile({
+        id: 'explicit-64k-48k',
+        models: ['e64'],
+        modelMetadata: {
+          e64: { limit: { context: 64_000, output: 48_000 }, modalities: { input: ['text'] } },
+        },
+      }),
+    ]);
+    for (const pair of [
+      [
+        { id: 'u', providerProfileId: 'unstated-256k', providerModel: 'u256' },
+        { id: 'e', providerProfileId: 'explicit-48k', providerModel: 'e48' },
+      ],
+      [
+        { id: 'e', providerProfileId: 'explicit-48k', providerModel: 'e48' },
+        { id: 'u', providerProfileId: 'unstated-256k', providerModel: 'u256' },
+      ],
+    ]) {
+      const [resolved] = resolveLogicalModelCatalog(
+        gateway({
+          id: 'mixed-256k',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: pair,
+        }),
+        mixedUnstatedAndLarge
+      );
+      expect(resolved?.contract).toMatchObject({ context: 256_000, output: 32_000 });
+      expect(resolved?.modelParameters).toMatchObject({
+        contextWindow: 256_000,
+        maxOutputTokens: 32_000,
+      });
+    }
+    const [resolved64kMixed] = resolveLogicalModelCatalog(
+      gateway({
+        id: 'mixed-64k',
+        contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+        routes: [
+          { id: 'u', providerProfileId: 'unstated-64k', providerModel: 'u64' },
+          { id: 'e', providerProfileId: 'explicit-64k-48k', providerModel: 'e64' },
+        ],
+      }),
+      mixedUnstatedAndLarge
+    );
+    expect(resolved64kMixed?.modelParameters).toMatchObject({
+      contextWindow: 64_000,
+      maxOutputTokens: 16_000,
+    });
+  });
+
+  it('keeps transiently unavailable shipped subscription bounds without selecting it, excludes signed-out, and blocks start when no ready member remains', () => {
+    const directOfficial = profile({
+      id: 'openai-official',
+      kind: 'direct',
+      vendor: 'openai',
+      baseUrl: 'https://api.openai.com/v1',
+      models: ['gpt-6.2-sol'],
+      modelMetadata: {
+        'gpt-6.2-sol': {
+          limit: { context: 128_000, output: 4_096 },
+          modalities: { input: ['text', 'image'], output: ['text'] },
+        },
+      },
+    });
+    const codexOfficial = profile({
+      id: 'codex-official',
+      kind: 'oauth',
+      vendor: 'openai-codex',
+      models: ['gpt-6.2-sol'],
+      extensions: { openkit: { subscriptionAccount: { accountSlotId: 'slot-1' } } },
+      modelMetadata: {
+        'gpt-6.2-sol': {
+          limit: { context: 64_000, output: 2_048 },
+          modalities: { input: ['text'], output: ['text'] },
+        },
+      },
+    });
+    const presetCore: GatewayConfig = {
+      schemaVersion: 1,
+      enabled: true,
+      defaultLogicalModelId: 'core',
+      requiredFeatures: ['gateway.routing.v1'],
+      logicalModels: [
+        {
+          id: 'core',
+          displayName: 'Core',
+          contextManagement: [{ type: 'compaction', compactThreshold: 48_000 }],
+          routes: 'preset',
+        },
+      ],
+    };
+    const explicitControl: GatewayConfig = {
+      schemaVersion: 1,
+      enabled: true,
+      defaultLogicalModelId: 'explicit',
+      requiredFeatures: ['gateway.routing.v1'],
+      logicalModels: [
+        {
+          id: 'explicit',
+          displayName: 'Explicit',
+          contextManagement: [{ type: 'compaction', compactThreshold: 48_000 }],
+          routes: [
+            { id: 'codex', providerProfileId: 'codex-official', providerModel: 'gpt-6.2-sol' },
+            { id: 'direct', providerProfileId: 'openai-official', providerModel: 'gpt-6.2-sol' },
+          ],
+        },
+      ],
+    };
+    const bothProviders = new ProviderRegistry([directOfficial, codexOfficial]);
+
+    for (const cfg of [presetCore, explicitControl]) {
+      // Transient vault unavailability bounds limits to 64k/2048 without selecting Codex.
+      const [transientModel] = resolveLogicalModelCatalog(
+        cfg,
+        bothProviders,
+        { gatewayUnavailableReason: () => 'subscription_vault_unavailable' },
+        () => true,
+        SUPPLIED_MODEL_PRESETS
+      );
+      expect(hasSelectableAvailableLeaf(transientModel!)).toBe(true);
+      expect(transientModel?.modelParameters).toMatchObject({
+        contextWindow: 64_000,
+        maxOutputTokens: 2_048,
+        inputModalities: ['text'],
+      });
+      expect(
+        planLogicalModel(transientModel!, [], () => true)
+          .filter((s) => s.selected)
+          .map((s) => s.route.providerProfileId)
+      ).toEqual(['openai-official']);
+
+      // Recovery keeps the exact same 64k/2048 bounds and makes Codex selectable first.
+      const [recoveredModel] = resolveLogicalModelCatalog(
+        cfg,
+        bothProviders,
+        { gatewayUnavailableReason: () => null },
+        () => true,
+        SUPPLIED_MODEL_PRESETS
+      );
+      expect(recoveredModel?.modelParameters).toMatchObject({
+        contextWindow: 64_000,
+        maxOutputTokens: 2_048,
+        inputModalities: ['text'],
+      });
+      expect(
+        planLogicalModel(recoveredModel!, [], () => true)
+          .filter((s) => s.selected)
+          .map((s) => s.route.providerProfileId)
+      ).toEqual(['codex-official', 'openai-official']);
+
+      // Signed-out subscription stays excluded so direct keeps 128k/4096/text+image.
+      const [loggedOutModel] = resolveLogicalModelCatalog(
+        cfg,
+        bothProviders,
+        { gatewayUnavailableReason: () => 'subscription_account_logged_out' },
+        () => true,
+        SUPPLIED_MODEL_PRESETS
+      );
+      expect(hasSelectableAvailableLeaf(loggedOutModel!)).toBe(true);
+      expect(loggedOutModel?.modelParameters).toMatchObject({
+        contextWindow: 128_000,
+        maxOutputTokens: 4_096,
+        inputModalities: ['text', 'image'],
+      });
+    }
+
+    // Preset tier with only a transiently unavailable subscription cannot start now.
+    const onlyCodex = new ProviderRegistry([codexOfficial]);
+    const [aloneModel] = resolveLogicalModelCatalog(
+      presetCore,
+      onlyCodex,
+      { gatewayUnavailableReason: () => 'subscription_vault_unavailable' },
+      () => true,
+      SUPPLIED_MODEL_PRESETS
+    );
+    expect(hasSelectableAvailableLeaf(aloneModel!)).toBe(false);
+    expect(planLogicalModel(aloneModel!, [], () => true).filter((s) => s.selected)).toEqual([]);
+    expect(
+      summarizeGatewayModelSupply(
+        {
+          gatewayConfig: presetCore,
+          providerRegistry: onlyCodex,
+          modelPresets: SUPPLIED_MODEL_PRESETS,
+        },
+        { gatewayUnavailableReason: () => 'subscription_vault_unavailable' },
+        () => true
+      )
+    ).toEqual({ available: false });
+  });
+
+  it('ignores unselected non-Codex concrete, nested, and ambiguous Codex siblings in harness manual mode', () => {
+    const codexA = profile({
+      id: 'codex-a',
+      kind: 'oauth',
+      vendor: 'openai-codex',
+      models: ['gpt-5.4'],
+      modelMetadata: {
+        'gpt-5.4': {
+          limit: { context: 128_000, output: 16_000 },
+          modalities: { input: ['text', 'image'], output: ['text'] },
+          reasoning: true,
+        },
+      },
+    });
+    const codexB = profile({
+      id: 'codex-b',
+      kind: 'oauth',
+      vendor: 'openai-codex',
+      models: ['gpt-5.3'],
+      modelMetadata: {
+        'gpt-5.3': {
+          limit: { context: 128_000, output: 16_000 },
+          modalities: { input: ['text'], output: ['text'] },
+          reasoning: true,
+        },
+      },
+    });
+    const config: GatewayConfig = {
+      schemaVersion: 1,
+      enabled: true,
+      defaultLogicalModelId: 'picked-codex',
+      requiredFeatures: ['gateway.routing.v1'],
+      logicalModels: [
+        {
+          id: 'non-codex-group',
+          displayName: 'Non Codex',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [{ id: 'other', providerProfileId: 'primary', providerModel: 'rich' }],
+        },
+        {
+          id: 'picked-codex',
+          displayName: 'Picked Codex',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routing: { strategy: 'manual', pick: 'codex-a' },
+          routes: [
+            { id: 'non-codex-concrete', providerProfileId: 'primary', providerModel: 'rich' },
+            { id: 'non-codex-nested', logicalModelId: 'non-codex-group' },
+            { id: 'other-codex', providerProfileId: 'codex-b', providerModel: 'gpt-5.3' },
+            { id: 'codex-a', providerProfileId: 'codex-a', providerModel: 'gpt-5.4' },
+          ],
+        },
+      ],
+    };
+    const providers = new ProviderRegistry([richPrimary, codexA, codexB]);
+    const [resolved] = resolveHarnessLogicalModelCatalog(config, providers, ['picked-codex']);
+    expect(resolved?.id).toBe('picked-codex');
+    expect(resolved?.modelParameters).toEqual({
+      contextWindow: 128_000,
+      maxOutputTokens: 16_000,
+      inputModalities: ['text', 'image'],
+      reasoning: true,
+    });
+    expect(resolveHarnessLogicalModelCatalog(config, providers, 'all').map((m) => m.id)).toEqual([
+      'picked-codex',
+    ]);
+  });
+
+  it('ignores unpicked manual empty preset and smaller nested branches in empty reasons, supply summary, and contract', () => {
+    const config: GatewayConfig = {
+      schemaVersion: 1,
+      enabled: true,
+      defaultLogicalModelId: 'picked',
+      requiredFeatures: ['gateway.routing.v1'],
+      logicalModels: [
+        {
+          id: 'pro',
+          displayName: 'Pro',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: 'preset',
+        },
+        {
+          id: 'smaller',
+          displayName: 'Smaller',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [{ id: 'mid', providerProfileId: 'mid', providerModel: 'mid' }],
+        },
+        {
+          id: 'picked',
+          displayName: 'Picked',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routing: { strategy: 'manual' },
+          routes: [
+            { id: 'primary', providerProfileId: 'primary', providerModel: 'rich' },
+            { id: 'unpicked-pro', logicalModelId: 'pro' },
+            { id: 'unpicked-smaller', logicalModelId: 'smaller' },
+          ],
+        },
+      ],
+    };
+    const providers = new ProviderRegistry([richPrimary, midText]);
+    const catalog = resolveLogicalModelCatalog(
+      config,
+      providers,
+      undefined,
+      undefined,
+      SUPPLIED_MODEL_PRESETS
+    );
+    const picked = catalog.find((m) => m.id === 'picked')!;
+    expect(collectEmptyPresetReasons(picked)).toEqual([]);
+    expect(picked.modelParameters).toEqual({
+      contextWindow: 200_000,
+      maxOutputTokens: 32_000,
+      inputModalities: ['text', 'image'],
+      reasoning: true,
+    });
+    expect(picked.reasoningEffortLevels).toEqual(['low', 'high']);
+    expect(
+      summarizeGatewayModelSupply({
+        gatewayConfig: config,
+        providerRegistry: providers,
+        modelPresets: SUPPLIED_MODEL_PRESETS,
+      })
+    ).toEqual({ available: true });
+  });
+
+  it('does not silently skip a usable nested preset leaf that violates the parent compaction threshold', () => {
+    const officialOpenAi = profile({
+      id: 'openai-official',
+      kind: 'direct',
+      vendor: 'openai',
+      baseUrl: 'https://api.openai.com/v1',
+      models: ['gpt-6.2-sol'],
+      modelMetadata: {
+        'gpt-6.2-sol': {
+          limit: { context: 100_000, output: 16_000 },
+          modalities: { input: ['text'], output: ['text'] },
+        },
+      },
+    });
+    const config: GatewayConfig = {
+      schemaVersion: 1,
+      enabled: true,
+      defaultLogicalModelId: 'strict-parent',
+      requiredFeatures: ['gateway.routing.v1'],
+      logicalModels: [
+        {
+          id: 'core',
+          displayName: 'Core',
+          contextManagement: [{ type: 'compaction', compactThreshold: 40_000 }],
+          routes: 'preset',
+        },
+        {
+          id: 'strict-parent',
+          displayName: 'Strict Parent',
+          contextManagement: [{ type: 'compaction', compactThreshold: 90_000 }],
+          routes: [{ id: 'nested-core', logicalModelId: 'core' }],
+        },
+      ],
+    };
+    const providers = new ProviderRegistry([officialOpenAi]);
+    expect(() =>
+      resolveLogicalModelCatalog(config, providers, undefined, undefined, SUPPLIED_MODEL_PRESETS)
+    ).toThrow('Logical model context management exceeds a route limit: strict-parent.');
+  });
 });

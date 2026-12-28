@@ -3587,6 +3587,7 @@ export function createWorkerTurnRunner(deps: {
       supportedRequiredFeatures: DEFAULT_SUPPORTED_FEATURES,
       releaseWorkerImage,
       gatewayConfig: snapshot.gatewayConfig,
+      modelPresets: snapshot.modelPresets,
       providerRegistry: snapshot.providerRegistry,
       providerCredentialConfigured: supply.providerCredentialConfigured,
       subscriptionAccounts: supply.subscriptionAccounts,
