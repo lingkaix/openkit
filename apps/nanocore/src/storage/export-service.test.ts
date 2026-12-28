@@ -46,7 +46,7 @@ import { openCoreDb } from './db.js';
 import * as fileWorkerClient from './file-worker-client.js';
 import { ensureLayout, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const NOW = '2026-12-22T00:00:00.000Z';
@@ -122,6 +122,7 @@ async function openWorkspace() {
     kind: 'user' as const,
     userId,
     isDeploymentAdministrator,
+    closed: EMPTY_CLOSED_THREADS,
   });
   const owner = person(ownerId, false);
   const admin = person(adminId, true);

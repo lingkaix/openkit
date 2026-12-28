@@ -35,7 +35,7 @@ import { resolveProviderProfileToLLMConfig } from '../providers/llm-config.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { WorkerControlGateway } from '../runtime/worker-control-gateway.js';
 import { buildWorkerEnvironmentPackage } from '../runtime/worker-package.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { leaf, link, model, subscriptions } from '../test-support/gateway-routing-fixture.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { planLogicalModel } from './gateway-execution.js';
@@ -1079,7 +1079,12 @@ it('keeps a running Worker Turn on its started capability contract when a smalle
   onTestFinished(fixture.close);
   const workspaceId = fixture.workspaceId;
   const owner = { kind: 'workspace' as const, workspaceId };
-  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+  const caller = {
+    kind: 'user' as const,
+    userId,
+    isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
+  };
   const actor = { kind: 'user' as const, id: userId };
   const nowIso = new Date().toISOString();
   const thread = await createThread(workspaceHistory(fixture.dataRoot, workspaceId, caller), {
@@ -1706,7 +1711,12 @@ async function startedTurn(
 ) {
   const { workspaceId } = fixture;
   const owner = { kind: 'workspace' as const, workspaceId };
-  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+  const caller = {
+    kind: 'user' as const,
+    userId,
+    isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
+  };
   const actor = { kind: 'user' as const, id: userId };
   const nowIso = new Date().toISOString();
   const thread = await createThread(workspaceHistory(fixture.dataRoot, workspaceId, caller), {
@@ -1768,7 +1778,12 @@ it('serves grok-4.7 (real catalog output = context) through Worker inference and
 
   const workspaceId = fixture.workspaceId;
   const owner = { kind: 'workspace' as const, workspaceId };
-  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+  const caller = {
+    kind: 'user' as const,
+    userId,
+    isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
+  };
   const actor = { kind: 'user' as const, id: userId };
   const nowIso = new Date().toISOString();
   const { thread, turn } = await startedTurn(fixture, userId);

@@ -21,7 +21,7 @@ import {
 import { contentMount } from './content-body.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { DEFAULT_IDEMPOTENCY_TTL_MS } from './core-write-operation-table.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
@@ -61,7 +61,12 @@ const client = () => getCoreStorageClient(fixture.dataRoot);
 beforeEach(async () => {
   fixture = createStorageFixture([OWNER]);
   const { dataRoot, workspaceId } = fixture;
-  const caller = { kind: 'user' as const, userId: OWNER, isDeploymentAdministrator: false };
+  const caller = {
+    kind: 'user' as const,
+    userId: OWNER,
+    isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
+  };
   const actor = { kind: 'user' as const, id: OWNER };
   const { id: threadId } = await openThread(workspaceHistory(dataRoot, workspaceId, caller), {
     actor,

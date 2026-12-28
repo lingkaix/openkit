@@ -29,7 +29,7 @@ import { ControlStoreWorkerError } from '../storage/control-store-worker-error.j
 import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import { ensureConfigTemplateSurface, userDbPath } from '../storage/fs-layout.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { userTarget, workspaceTarget } from '../storage/workspace-target.js';
 import { fixtureMaterial, installWorkspaceMoveCopy } from '../test-support/vault-values.js';
 import {
@@ -96,7 +96,7 @@ beforeEach(async () => {
     modelRole: null,
     actor: { kind: 'local', userId },
     actorRef: { kind: 'user', id: userId },
-    caller: { kind: 'user', userId, isDeploymentAdministrator: true },
+    caller: { kind: 'user', userId, isDeploymentAdministrator: true, closed: EMPTY_CLOSED_THREADS },
     scope: { kind: 'workspace', workspaceId },
   };
 });

@@ -25,7 +25,7 @@ import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.
 import { VaultChangeUnknownError } from '../vault/vault-backend.js';
 import { controlStoreFor } from './control-store.js';
 import * as fileWorkerClient from './file-worker-client.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const tempRoots: string[] = [];
@@ -307,6 +307,7 @@ describe('Serving configuration file operations execute off Main via the shared 
       kind: 'user',
       userId: adminId,
       isDeploymentAdministrator: true,
+      closed: EMPTY_CLOSED_THREADS,
     });
     const { turn } = await submitConversationTurn(history, {
       actor: { kind: 'user', id: adminId },
@@ -527,7 +528,12 @@ describe('Serving configuration file operations execute off Main via the shared 
             modelRole: null,
             actor,
             actorRef: { kind: 'user', id: adminId },
-            caller: { kind: 'user', userId: adminId, isDeploymentAdministrator: true },
+            caller: {
+              kind: 'user',
+              userId: adminId,
+              isDeploymentAdministrator: true,
+              closed: EMPTY_CLOSED_THREADS,
+            },
             scope: { kind: 'workspace', workspaceId },
           }
         )

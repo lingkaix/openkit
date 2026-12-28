@@ -62,7 +62,7 @@ import {
   type StorageReadContext,
   type StorageWriteContext,
 } from './core-write-operation-table.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { coreTarget, workspaceTarget } from './workspace-target.js';
 
 const TIME = '2026-12-27T18:00:00.000Z';
@@ -70,6 +70,7 @@ const MEMBER = {
   kind: 'user' as const,
   userId: 'usr_00000000-0000-7000-8000-000000000001',
   isDeploymentAdministrator: false,
+  closed: EMPTY_CLOSED_THREADS,
 };
 const OTHER_MEMBER = { ...MEMBER, userId: 'usr_00000000-0000-7000-8000-000000000002' };
 

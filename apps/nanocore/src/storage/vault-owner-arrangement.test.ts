@@ -18,6 +18,7 @@ import {
   registerLoadedServerPolicy,
 } from '../policy/admitted-document.js';
 import { PolicyInterception } from '../policy/interception.js';
+import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { vaultStorageBundles } from '../storage-operations/vault.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
 import { createServerMcpVaultOperationImplementations } from '../vault/server-mcp-vault-operations.js';
@@ -37,6 +38,7 @@ import {
   sealWorkspaceVaultOffMain,
 } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { controlStoreFor } from './control-store.js';
 import { configureOwnedSqlite } from './control-store-config.js';
 import { shutdownAllCoreStorageClients, shutdownCoreStorageClient } from './core-write-entry.js';
 import {
@@ -46,7 +48,7 @@ import {
 import { bindWorkspaceSqlite, type CoreDb, openCoreDb, type WorkspaceDb } from './db.js';
 import { workspaceGenerationPath } from './fs-layout.js';
 import { applyMigrations, applyNativeScopeMigrations } from './migrate.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const openDbs: Array<{ close(): void }> = [];
@@ -140,6 +142,12 @@ async function setupVaultFixture(): Promise<{
        ) VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)`
     )
     .run(workspaceId, ownerUserId, nowIso, nowIso, nowIso);
+  controlStoreFor(coreDb.sqlite).write((tx) =>
+    ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
+  );
+  controlStoreFor(wsSqlite).write((tx) =>
+    ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId })
+  );
   const workspaceDb = bindWorkspaceSqlite(wsSqlite, dataRoot, workspaceId);
 
   const localActor: Actor = { kind: 'local', userId: ownerUserId };
@@ -148,7 +156,12 @@ async function setupVaultFixture(): Promise<{
     modelRole: null,
     actor: localActor,
     actorRef: { kind: 'user', id: ownerUserId },
-    caller: { kind: 'user', userId: ownerUserId, isDeploymentAdministrator: true },
+    caller: {
+      kind: 'user',
+      userId: ownerUserId,
+      isDeploymentAdministrator: true,
+      closed: EMPTY_CLOSED_THREADS,
+    },
     scope: { kind: 'workspace', workspaceId },
   };
   const unlockState = createVaultUnlockState({
@@ -984,6 +997,7 @@ describe('Vault rows only the storage owner can arrange', () => {
         kind: 'user',
         userId: actor.userId,
         isDeploymentAdministrator: isAdministrator,
+        closed: EMPTY_CLOSED_THREADS,
       },
       scope: { kind: 'workspace', workspaceId },
     });

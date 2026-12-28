@@ -23,7 +23,7 @@ import {
   WorkerControlGatewayError,
 } from '../runtime/worker-control-gateway.js';
 import { buildWorkerEnvironmentPackage } from '../runtime/worker-package.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import {
   gateway,
   leaf,
@@ -424,7 +424,12 @@ it('Worker Turn uses a recovered nested model allowed by the Agent and never rea
   onTestFinished(fixture.close);
   const workspaceId = fixture.workspaceId;
   const owner = { kind: 'workspace' as const, workspaceId };
-  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+  const caller = {
+    kind: 'user' as const,
+    userId,
+    isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
+  };
   const actor = { kind: 'user' as const, id: userId };
   const nowIso = new Date().toISOString();
   const thread = await createThread(workspaceHistory(fixture.dataRoot, workspaceId, caller), {
@@ -626,7 +631,12 @@ it('Worker Turn keeps using its started root model when removed from live Agent 
   onTestFinished(fixture.close);
   const workspaceId = fixture.workspaceId;
   const owner = { kind: 'workspace' as const, workspaceId };
-  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+  const caller = {
+    kind: 'user' as const,
+    userId,
+    isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
+  };
   const actor = { kind: 'user' as const, id: userId };
   const nowIso = new Date().toISOString();
   const thread = await createThread(workspaceHistory(fixture.dataRoot, workspaceId, caller), {

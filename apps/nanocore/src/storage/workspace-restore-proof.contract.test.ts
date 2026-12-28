@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { createHash, randomUUID } from 'node:crypto';
 import {
   chmodSync,
@@ -31,6 +32,7 @@ import { openThread } from '../history/thread-commands.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createTurn } from '../history/work-history-writes.js';
 import { previewCascadeImpact } from '../history/work-lineage.js';
+import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
 import {
@@ -57,6 +59,7 @@ import {
 } from '../workspace/workspace-restore-evidence.js';
 import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
 import { prepareDatabases } from './boot-preparation.js';
+import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import { shutdownFileWorker } from './file-worker-client.js';
@@ -69,7 +72,7 @@ import {
   workspaceRestoreSlotDir,
 } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 import { coreTarget } from './workspace-target.js';
 
@@ -102,6 +105,9 @@ async function fixture() {
   const db = openCoreDb(dataRoot);
   try {
     applyNativeScopeMigrations(db.sqlite, 'core');
+    controlStoreFor(db.sqlite).write((tx) =>
+      ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
+    );
     db.sqlite
       .prepare(`INSERT INTO users (id,display_name,email,email_verified,kind,status,created_at,updated_at)
       VALUES (?,'Admin','admin@example.test',1,'human','active',1734825600000,1734825600000)`)
@@ -113,7 +119,12 @@ async function fixture() {
 }
 
 async function workspaceFixture(dataRoot: string, userId: string) {
-  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: true };
+  const caller = {
+    kind: 'user' as const,
+    userId,
+    isDeploymentAdministrator: true,
+    closed: EMPTY_CLOSED_THREADS,
+  };
   const actor = seedRestoreActor(dataRoot, caller);
   const other = seedRestoreActor(dataRoot, caller);
   const { id: workspaceId } = await createWorkspaceOffMain(dataRoot, {
@@ -340,17 +351,17 @@ it('A-POL-75: a current Thread or Workspace restriction closes each otherwise op
   const { id } = await thread();
   await backup();
   await archive();
-  for (const closed of [
-    undefined,
-    { threadIds: [id], restrictedThreadIds: [], workspaceIds: [] },
-    { threadIds: [], restrictedThreadIds: [], workspaceIds: [workspaceId] },
-  ]) {
+  for (const [closed, expected] of [
+    [EMPTY_CLOSED_THREADS, [id]],
+    [undefined, []],
+    [{ threadIds: [id], restrictedThreadIds: [], workspaceIds: [] }, []],
+    [{ threadIds: [], restrictedThreadIds: [], workspaceIds: [workspaceId] }, []],
+  ] as const) {
     const { live, backup: copy } = await inspectWorkspaceRestoreComparison(dataRoot, {
       ...review,
       caller: { ...review.caller, closed },
     });
-    for (const side of [live, copy])
-      expect(side.inventory.permittedThreadIds).toEqual(closed ? [] : [id]);
+    for (const side of [live, copy]) expect(side.inventory.permittedThreadIds).toEqual(expected);
   }
 });
 

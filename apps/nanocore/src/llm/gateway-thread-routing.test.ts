@@ -11,7 +11,7 @@ import { workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn, endTurn } from '../history/work-history-writes.js';
 import { createInternalAgentGatewayProvider } from '../internal-agents/gateway-provider.js';
 import { ProviderRegistry } from '../providers/registry.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import {
   gateway,
   leaf,
@@ -44,7 +44,12 @@ async function conversations(routes: ReturnType<typeof supply>) {
   const workspaceId = fixture.workspaceId;
   const workspaceDb = { scope: 'workspace' as const, dataRoot: fixture.dataRoot, workspaceId };
   const owner = { kind: 'workspace' as const, workspaceId };
-  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+  const caller = {
+    kind: 'user' as const,
+    userId,
+    isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
+  };
   const actor = { kind: 'user' as const, id: userId };
   const historyScope = () => workspaceHistory(fixture.dataRoot, workspaceId, caller);
   const contact: string[] = [];
@@ -484,7 +489,12 @@ async function streamedPublicHarness(
   onTestFinished(fixture.close);
   const workspaceId = fixture.workspaceId;
   const owner = { kind: 'workspace' as const, workspaceId };
-  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+  const caller = {
+    kind: 'user' as const,
+    userId,
+    isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
+  };
   const actor = { kind: 'user' as const, id: userId };
   const historyScope = () => workspaceHistory(fixture.dataRoot, workspaceId, caller);
   const routes = supply(config, [...profiles]);

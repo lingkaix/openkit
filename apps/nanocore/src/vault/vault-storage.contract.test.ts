@@ -10,7 +10,7 @@ import { workspaceHistory } from '../history/work-history.js';
 import { createThread } from '../history/work-history-writes.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { PolicyInterception } from '../policy/interception.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
 import {
@@ -60,7 +60,12 @@ async function setupVaultFixture(): Promise<{
     modelRole: null,
     actor: localActor,
     actorRef: { kind: 'user', id: ownerUserId },
-    caller: { kind: 'user', userId: ownerUserId, isDeploymentAdministrator: true },
+    caller: {
+      kind: 'user',
+      userId: ownerUserId,
+      isDeploymentAdministrator: true,
+      closed: EMPTY_CLOSED_THREADS,
+    },
     scope: { kind: 'workspace', workspaceId },
   };
   const unlockState = createVaultUnlockState({
