@@ -93,8 +93,14 @@ const workers: WorkspaceRecords = {
       named.add(id);
     // Carried post-backup capability_calls survive restore (`restoreGatewayHistoryInTx`) even
     // though their rolled-back Worker launches and AEP snapshot files are not part of this copy.
-    // Keep requiring the package file for every capability call belonging to a Turn/launch in this
-    // copy so corrupted copies remain refused.
+    // Use durable T1 start commits (`lifecycle_original_commits`, `edge_id = 'T1'`) rather than
+    // checkpoint absence to separate Turns that never started in this copy (queued at hot capture)
+    // from Turns that started here:
+    // - Turn in `control_turns` without a T1 commit: never started here -> calls are carried.
+    // - Turn with a T1 commit and no bound checkpoint (missing or null `worker_session_id`):
+    //   started here without a bound launch -> calls stay required.
+    // - Turn with a T1 commit and a bound checkpoint: require calls matching a bound launch (or
+    //   with null `launch_id`), keeping carried post-backup retry launches exempt.
     for (const { id } of copy.tx.all<{ readonly id: string }>(
       `SELECT DISTINCT c.package_snapshot_id AS id
        FROM capability_calls c
@@ -110,6 +116,16 @@ const workers: WorkspaceRecords = {
            OR (
              c.turn_id IS NOT NULL
              AND EXISTS (SELECT 1 FROM control_turns t WHERE t.id = c.turn_id)
+             AND EXISTS (
+               SELECT 1 FROM lifecycle_original_commits l
+               WHERE l.owner_module = 'History'
+                 AND l.object_name = 'Turn'
+                 AND l.edge_id = 'T1'
+                 AND (
+                   l.original_key GLOB ('turn:T1:' || c.turn_id || ':*')
+                   OR l.request_id = c.turn_id
+                 )
+             )
              AND (
                c.launch_id IS NULL
                OR EXISTS (
@@ -119,6 +135,7 @@ const workers: WorkspaceRecords = {
                OR NOT EXISTS (
                  SELECT 1 FROM worker_turn_checkpoints w
                  WHERE w.turn_id = c.turn_id
+                   AND w.worker_session_id IS NOT NULL
                )
              )
            )

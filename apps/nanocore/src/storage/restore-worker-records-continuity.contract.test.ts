@@ -300,4 +300,172 @@ describe('restoring Worker records across carried post-backup capability calls (
       await afterCorrupt.stop();
     }
   }, 180_000);
+
+  it('accepts carried post-capture capability calls for a Turn that was still queued (no T1 commit) at capture (Finding 1)', async () => {
+    const { workspaceId, administrator, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+
+    host.worker = async (turn) => {
+      await turn.start();
+      const inferReply = await turn.infer('Seed baseline Turn before queued-Turn capture test.');
+      expect(inferReply.status, inferReply.text).toBe(200);
+      expect((await turn.finish()).status).toBe(200);
+    };
+
+    const task = await startTask(core, workspaceId, owner);
+    expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
+    await host.disconnect();
+    await core.stop();
+
+    // Simulate a Workspace restored from a hot whole-deployment capture where a second Turn was
+    // still Queued (present in control_turns, NO T1 commit in lifecycle_original_commits, NO
+    // worker_turn_checkpoints row, settled to terminal on restore), and restoreGatewayHistoryInTx
+    // carried its post-capture capability_calls row referencing a post-capture launch + package.
+    const dbPath = workspaceGenerationPath(
+      workspaceLiveDir(core.dataRoot, workspaceId),
+      workspaceId,
+      1
+    );
+    const queuedTurnId = allocateEntityId('tu');
+    const carriedCallId = allocateEntityId('cap');
+    const db = new Database(dbPath);
+    try {
+      const existingTurn = db
+        .prepare(`SELECT * FROM control_turns WHERE id = ?`)
+        .get(task.turnId) as Record<string, unknown>;
+      expect(existingTurn).toBeDefined();
+      const existingTurnRecord = JSON.parse(String(existingTurn.record_json)) as Record<
+        string,
+        unknown
+      >;
+      const queuedTurnRow: Record<string, unknown> = {
+        ...existingTurn,
+        id: queuedTurnId,
+        admission_order: Number(existingTurn.admission_order) + 1,
+        record_json: JSON.stringify({
+          ...existingTurnRecord,
+          id: queuedTurnId,
+        }),
+      };
+      const turnCols = Object.keys(queuedTurnRow);
+      db.prepare(
+        `INSERT INTO control_turns (${turnCols.join(', ')}) VALUES (${turnCols.map(() => '?').join(', ')})`
+      ).run(...turnCols.map((c) => queuedTurnRow[c]));
+
+      // Confirm no T1 commit and no checkpoint exist for queuedTurnId.
+      expect(
+        db
+          .prepare(
+            `SELECT 1 FROM lifecycle_original_commits WHERE edge_id = 'T1' AND original_key GLOB ?`
+          )
+          .get(`turn:T1:${queuedTurnId}:*`)
+      ).toBeUndefined();
+
+      const existingCall = db
+        .prepare(`SELECT * FROM capability_calls WHERE turn_id = ? LIMIT 1`)
+        .get(task.turnId) as Record<string, unknown>;
+      expect(existingCall).toBeDefined();
+      const carriedRow: Record<string, unknown> = {
+        ...existingCall,
+        call_id: carriedCallId,
+        turn_id: queuedTurnId,
+        request_id: randomUUID(),
+        launch_id: allocateEntityId('launch'),
+        package_snapshot_id: `aep_${randomUUID()}`,
+      };
+      const callCols = Object.keys(carriedRow);
+      db.prepare(
+        `INSERT INTO capability_calls (${callCols.join(', ')}) VALUES (${callCols.map(() => '?').join(', ')})`
+      ).run(...callCols.map((c) => carriedRow[c]));
+    } finally {
+      db.close();
+    }
+
+    const restarted = await startCore({
+      dataRoot: core.dataRoot,
+      mode: 'server',
+      identified: true,
+    });
+    try {
+      const okBackup = await captureBackup(restarted, workspaceId, administrator.session);
+      expect(okBackup.status, JSON.stringify(okBackup.body)).toBe(200);
+      expect(okBackup.body.disposition).toBe('sealed');
+    } finally {
+      await restarted.stop();
+    }
+  }, 180_000);
+
+  it('still refuses backup when a started Turn has an unbound checkpoint (null launch) and its package file is missing (Finding 2)', async () => {
+    const { workspaceId, administrator, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+
+    host.worker = async (turn) => {
+      await turn.start();
+      const inferReply = await turn.infer('Record a started Turn whose checkpoint stayed unbound.');
+      expect(inferReply.status, inferReply.text).toBe(200);
+      expect((await turn.finish()).status).toBe(200);
+    };
+
+    const task = await startTask(core, workspaceId, owner);
+    expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
+    await host.disconnect();
+    await core.stop();
+
+    const dbPath = workspaceGenerationPath(
+      workspaceLiveDir(core.dataRoot, workspaceId),
+      workspaceId,
+      1
+    );
+    const db = new Database(dbPath);
+    try {
+      // Confirm T1 start commit exists for task.turnId.
+      expect(
+        db
+          .prepare(
+            `SELECT 1 FROM lifecycle_original_commits WHERE owner_module = 'History' AND object_name = 'Turn' AND edge_id = 'T1' AND original_key GLOB ?`
+          )
+          .get(`turn:T1:${task.turnId}:*`)
+      ).toBeDefined();
+
+      // Simulate worker_context_unbound: checkpoint row exists with worker_session_id = NULL,
+      // and no workspace_materialization_records row masks the missing package check.
+      const unbound = db
+        .prepare(`UPDATE worker_turn_checkpoints SET worker_session_id = NULL WHERE turn_id = ?`)
+        .run(task.turnId);
+      expect(unbound.changes).toBeGreaterThan(0);
+      db.prepare(`DELETE FROM workspace_materialization_records`).run();
+      db.prepare(`DELETE FROM runtime_evidence WHERE turn_id = ?`).run(task.turnId);
+    } finally {
+      db.close();
+    }
+
+    // Delete the in-copy AEP snapshot file!
+    const launchesDir = join(workspaceLiveDir(core.dataRoot, workspaceId), 'runtime', 'launches');
+    let deletedCount = 0;
+    for (const launchEntry of readdirSync(launchesDir, { withFileTypes: true })) {
+      if (!launchEntry.isDirectory()) continue;
+      const aepDir = join(launchesDir, launchEntry.name, 'aep-snapshots');
+      for (const snap of readdirSync(aepDir)) {
+        if (snap.endsWith('.json')) {
+          rmSync(join(aepDir, snap));
+          deletedCount += 1;
+        }
+      }
+    }
+    expect(deletedCount).toBeGreaterThan(0);
+
+    const restarted = await startCore({
+      dataRoot: core.dataRoot,
+      mode: 'server',
+      identified: true,
+    });
+    try {
+      const refused = await captureBackup(restarted, workspaceId, administrator.session);
+      expect(refused.status).toBe(409);
+      expect(refused.body.code).toBe('recovery_required');
+      expect(String(refused.body.message)).toMatch(/Worker records/i);
+    } finally {
+      await restarted.stop();
+    }
+  }, 180_000);
 });
