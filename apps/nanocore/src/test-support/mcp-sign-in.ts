@@ -14,7 +14,8 @@ export const clientState = 'pending + /?&=';
 
 /**
  * An administrator sets or clears the public address of a running Core; later requests use it.
- * In server mode the caller is an operator Token; in local mode it is the local person on loopback.
+ * In server mode the caller is an operator Token, because a Web session made before the address
+ * changes no longer signs in after it; in local mode it is the local person on loopback.
  */
 export async function configureSignIn(
   core: Core,
