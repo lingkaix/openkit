@@ -1,7 +1,7 @@
 import { MessageChannel, type MessagePort, type Worker } from 'node:worker_threads';
 import type { InboxItem } from './inbox.js';
 import type { ManagementCalls } from './management.js';
-import type { Channel, Connection } from './records.js';
+import type { ProgramChannel as Channel, Connection } from './records.js';
 
 export type Command =
   | { op: 'authenticate'; key: string }

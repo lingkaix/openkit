@@ -139,6 +139,24 @@ pub enum HostImageObjectSpec {
         #[serde(rename = "imageDigest")]
         image_digest: String,
     },
+    Presence {
+        #[serde(rename = "imageDigest")]
+        image_digest: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostImagePresence {
+    Present,
+    Absent,
+    Unreadable,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HostImagePresenceResult {
+    pub digest: String,
+    pub presence: HostImagePresence,
 }
 
 /// Target mount entry inside `HostSandboxStorageSpec`.
@@ -566,6 +584,11 @@ pub fn parse_image_spec(value: &Value) -> Result<HostImageObjectSpec, &'static s
                 return Err("image.build spec invalid");
             }
         }
+        HostImageObjectSpec::Presence { image_digest } => {
+            if !is_sha256_digest(image_digest) {
+                return Err("image.presence digest invalid");
+            }
+        }
         HostImageObjectSpec::Inspect { image_digest } => {
             if !is_sha256_digest(image_digest) {
                 return Err("image.inspect digest invalid");
@@ -706,6 +729,7 @@ pub fn spec_operation_tag(kind: HostObjectKind, spec: &Value) -> &'static str {
             Some("acquire") => "image.acquire",
             Some("build") => "image.build",
             Some("inspect") => "image.inspect",
+            Some("presence") => "image.presence",
             _ => "image.unknown",
         },
         HostObjectKind::Sandbox => "sandbox.run",
@@ -728,7 +752,7 @@ pub fn class_deadline_ms(kind: HostObjectKind, spec: &Value) -> u64 {
     match spec_operation_tag(kind, spec) {
         "image.acquire" => DEADLINE_IMAGE_ACQUIRE_MS,
         "image.build" => DEADLINE_IMAGE_BUILD_MS,
-        "image.inspect" => DEADLINE_IMAGE_INSPECT_MS,
+        "image.inspect" | "image.presence" => DEADLINE_IMAGE_INSPECT_MS,
         "sandbox.run" => DEADLINE_SANDBOX_RUN_MS,
         "storage.inspect" => DEADLINE_STORAGE_INSPECT_MS,
         "storage.purge" => DEADLINE_STORAGE_PURGE_MS,
@@ -745,7 +769,7 @@ pub fn required_pools_for_object(id: &str, kind: HostObjectKind, spec: &Value) -
     match kind {
         HostObjectKind::Image => match spec.get("operation").and_then(Value::as_str) {
             Some("acquire") | Some("build") => pools.push("exec:image".to_string()),
-            Some("inspect") => {
+            Some("inspect") | Some("presence") => {
                 // Read-only image inspection uses only obj:<id> and never blocks behind slow pulls/builds.
             }
             _ => pools.push("exec:image".to_string()),

@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout } from 'node:timers/promises';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { disposeCores, ok, removeMember } from '../test-support/core-process.js';
 import {
   type CoordinatorView,
@@ -181,10 +182,13 @@ describe('the Coordinator of a Goal', () => {
       ok(await admin('workspace.backup-capture', { backupId, purpose: 'backup' })).disposition
     ).toBe('sealed');
     expect(ok(await goal.call('workspace.archive')).state).toBe('archived');
-    expect(
-      ok(await admin('workspace.backup-restore', { backupId, acknowledgeLostSafety: true }))
-        .disposition
-    ).toBe('restored');
+    const restoreChoice = await reviewedRestore(
+      goal.core(),
+      goal.workspaceId,
+      backupId,
+      seed.team.administrator.session
+    );
+    expect(ok(await admin('workspace.backup-restore', restoreChoice)).disposition).toBe('restored');
     await goal.crash();
     await goal.restart();
     const restored = await goal.read();

@@ -1,3 +1,4 @@
+import { AGENT_CONNECTORS_FEATURE } from '@openkit/config-schema';
 import { createDailySecurityPostureReport } from '../diagnostics/daily-posture-report.js';
 import { createDiagnosticsOperationImplementations } from '../diagnostics/diagnostics-operations.js';
 import type { SecurityPostureObservationPorts } from '../diagnostics/security-posture.js';
@@ -46,7 +47,7 @@ export function createDiagnosticsModule(
       gatewayUsageTracker: gateway.gatewayUsageTracker,
       observeSupply: gateway.observeSupply,
       // Advertise worker.harness-login.v1 only once the native harness lifecycle binder is installed.
-      supportedRequiredFeatures: () => [],
+      supportedRequiredFeatures: () => [AGENT_CONNECTORS_FEATURE],
       readinessPorts: () => ({
         mode,
         nanoHostConfig: configuredHost(services),

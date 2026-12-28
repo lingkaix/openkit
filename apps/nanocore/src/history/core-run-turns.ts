@@ -1,6 +1,11 @@
 import { deriveEntityId } from '@openkit/protocol';
-import { QUICK_CHAT_AGENT_ID } from '../conversation/quick-chat-agent.js';
 import type { StorageReadTx } from '../storage/core-write-operation-table.js';
+import {
+  CORE_AGENT_NAMES,
+  GOAL_COORDINATOR_AGENT_ID,
+  KNOWLEDGE_MANAGER_AGENT_ID,
+  QUICK_CHAT_AGENT_ID,
+} from './core-agent-ids.js';
 import type { TurnRow } from './turn-record.js';
 
 /*
@@ -10,17 +15,7 @@ import type { TurnRow } from './turn-record.js';
  * identity, before the Turn starts. The name of an Agent proves nothing, because people choose names.
  */
 
-/** The Agent of a Goal that plans its work. */
-export const GOAL_COORDINATOR_AGENT_ID = 'goal-coordinator';
-
-/** The Agent that answers questions from the Knowledge of a Workspace and maintains it. */
-export const KNOWLEDGE_MANAGER_AGENT_ID = 'knowledge-manager';
-
-/** Names of the Agents that are Core itself and not the Assistant of a person. */
-export const CORE_AGENT_NAMES: ReadonlyMap<string, string> = new Map([
-  [GOAL_COORDINATOR_AGENT_ID, 'Coordinator'],
-  [KNOWLEDGE_MANAGER_AGENT_ID, 'Knowledge Manager'],
-]);
+export { CORE_AGENT_NAMES, GOAL_COORDINATOR_AGENT_ID, KNOWLEDGE_MANAGER_AGENT_ID };
 
 /** Error of a Turn that Core ran and that ended only because the server stopped. */
 export const SERVER_STOPPED = 'server_stopped';
@@ -35,9 +30,15 @@ export function conversationMessageId(turnId: string): string {
   return deriveEntityId('it', ['conversation-message', turnId]);
 }
 
-/** The Item that points from a conversation message to its receiving Task Turn. */
-export const handoffItemId = (originTurnId: string) =>
-  deriveEntityId('it', ['conversation-handoff', originTurnId]);
+/** The Item that tells a conversation Thread where a direct Task handoff went. */
+export function conversationHandoffItemId(turnId: string): string {
+  return deriveEntityId('it', ['conversation-handoff', turnId]);
+}
+
+/** Whether a Turn recorded a direct Task handoff from a conversation Thread. */
+export function isConversationHandoffTurn(tx: StorageReadTx, turnId: string): boolean {
+  return hasItem(tx, conversationHandoffItemId(turnId));
+}
 
 /** The Item that tells why a Turn of the Goal Coordinator started. */
 export function goalWakeItemId(turnId: string): string {

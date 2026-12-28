@@ -370,8 +370,8 @@ it('0009 migration closes only genuine pending unclaimed pre-board plan/completi
   const journal = JSON.parse(
     readFileSync(join(WORKSPACE_DRIZZLE_DIR, 'meta', '_journal.json'), 'utf8')
   ) as { entries: Array<{ tag: string; when: number }> };
-  const goalMigrationIdx = journal.entries.findIndex(
-    (entry) => entry.tag === '0009_goal_board_drop_plan_versions'
+  const goalMigrationIdx = journal.entries.findIndex((entry) =>
+    entry.tag.endsWith('_goal_board_drop_plan_versions')
   );
   expect(goalMigrationIdx).toBeGreaterThan(0);
   const pre0009Entries = journal.entries.slice(0, goalMigrationIdx);

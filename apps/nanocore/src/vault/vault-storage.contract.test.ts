@@ -395,7 +395,7 @@ describe('Vault Tier 1 storage contracts', () => {
             secretKind: 'api-key',
             material: `vault-expiry-check-${randomBytes(8).toString('hex')}`,
           },
-          context
+          { ...context, publicRequestId: randomUUID() }
         );
         const referenceId = createdSecret.referenceId;
         const requestId = allocateEntityId('ar');

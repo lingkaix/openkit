@@ -956,7 +956,7 @@ async function selectKnowledge(
     logRedactedErrorCause(what, error, { workspaceId, turnId });
     return null;
   };
-  const notebook = await readNotebookPages(scope, threadId, allowedGoalId).catch(
+  const notebook = await readNotebookPages(scope, threadId, { allowedGoalId }).catch(
     missing('worker_context_notebook_unavailable')
   );
   if (allowedGoalId && !notebook) throw unavailable('The required Goal rules could not be read.');
@@ -1070,7 +1070,7 @@ async function selectKnowledge(
     trace: found?.retrievalTraceRef ? await traceOf(scope, found.retrievalTraceRef) : null,
     assertReadable: async (now) => {
       if (given.length === 0 && !allowedGoalId) return;
-      const current = await readNotebookPages(now, threadId, allowedGoalId);
+      const current = await readNotebookPages(now, threadId, { allowedGoalId });
       if (allowedGoalId) {
         const rules = await activeGoalRules(current, allowedGoalId);
         const byId = new Map(rules.map((rule) => [rule.id, rule.contentDigest]));

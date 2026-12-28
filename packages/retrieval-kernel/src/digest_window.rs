@@ -1,7 +1,7 @@
 //! Generic bounded digest comparisons. Source owners retain admission and interpretation.
 use crate::Kernel;
 use crate::model::{Result, error, io_error};
-use crate::text::open_source;
+use crate::text::{hex_digest, open_source};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -224,7 +224,7 @@ impl Kernel {
             start: request.start,
             end: request.end,
             bytes: read_bytes,
-            range_digest: format!("{:x}", hash.finalize()),
+            range_digest: hex_digest(&hash.finalize()),
             matches: matches.into_iter().collect(),
         })
     }
@@ -338,7 +338,7 @@ mod tests {
             patterns: vec![DigestWindowPattern {
                 window_bytes: 4,
                 encoding: WindowEncoding::Base64urlDecoded,
-                digests: vec![format!("{:x}", Sha256::digest(b"foo"))],
+                digests: vec![crate::text::digest(b"foo")],
             }],
             bounds: DigestWindowBounds {
                 max_bytes: 15,
@@ -355,7 +355,10 @@ mod tests {
         );
         let empty = kernel.digest_windows(request(5, 5)).unwrap();
         assert!(empty.matches.is_empty());
-        assert_eq!(empty.range_digest, format!("{:x}", Sha256::digest(b"")));
+        assert_eq!(
+            empty.range_digest,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
         assert!(
             kernel
                 .digest_windows(request(2, 5))

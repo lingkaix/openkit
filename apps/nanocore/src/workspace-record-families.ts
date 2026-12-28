@@ -1,6 +1,7 @@
 import { membershipCopy } from './auth/membership-copy.js';
 import { gatewayCopy } from './capability/gateway-copy.js';
 import { supplyCopy } from './catalog/supply-copy.js';
+import { channelCopy } from './composition/channel-copy.js';
 import { evaluationCopy } from './evaluation/evaluation-copy.js';
 import { filesCopy } from './files/files-copy.js';
 import { lightAppsCopy } from './generative-kernel/light-apps-copy.js';
@@ -26,4 +27,5 @@ export const WORKSPACE_RECORDS: readonly WorkspaceRecords[] = [
   ...policyCopy,
   ...vaultCopy,
   ...gatewayCopy,
+  ...channelCopy,
 ];

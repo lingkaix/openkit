@@ -18,6 +18,15 @@
 
 `contract.ts` holds `STORAGE_LIMITS`, `StorageContent`, and `StorageFailure`, which NanoCore and the file helpers share.
 
+## Portable ByteStore contract
+
+`byte-store.ts` exposes the portable `ByteStore` contract from the package entry point (`index.ts`) using the existing `ContentReference` shape with no new persisted format:
+
+- `createLocalByteStore` binds a local root to one mount scope. It opens each path component without following links, checks the byte limit before allocation and verifies the file binding and SHA-256 digest before returning the bytes.
+- `createMemoryByteStore` provides a second in-memory implementation of the same `ByteStore` contract for deterministic portability and backup-replication proofs.
+- `ByteStoreLeaseManager` issues read leases for one owner, Knowledge Base, mount and path prefix. The manager checks its own clock and emits `lease.issued` and one terminal event, `lease.expired` or `lease.revoked`, even if nobody reads.
+- `store.verify` checks a replica against a `ContentReference`. `replicateVerifiedBackup` copies and verifies the target bytes. Verification alone cannot prove independent custody: two stores can name the same entry. `ByteStore` does not remove executor files.
+
 ## Verification
 
 Run `pnpm --filter @openkit/storage test`. A helper that moves here brings its own test on real files. The package has a coverage threshold of its own, and tests of NanoCore do not count for it.

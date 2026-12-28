@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-FROM ghcr.io/astral-sh/uv:0.11.30@sha256:93b61e21202b1dab861092748e46bbd6e0e41dd84f59b9174efd2353186e1b47 AS uv
+FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 
 FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS worker-shim-builder
 
@@ -19,7 +19,7 @@ RUN apt-get update \
     git \
   && rm -rf /var/lib/apt/lists/*
 
-RUN node --input-type=module -e 'import fs from "node:fs"; import {createHash} from "node:crypto"; const r=await fetch("https://registry.npmjs.org/corepack/-/corepack-0.36.0.tgz"); if(!r.ok) throw Error("Corepack download failed"); const b=Buffer.from(await r.arrayBuffer()); if(createHash("sha512").update(b).digest("hex")!=="4a2889b01859a9d0623c74c497a393dec012ad1aca21c61340cb15197c7a104fe033c5853306237885fc4edf11894e08bf627a2db4fc2a919f08eb01a51581ff") throw Error("Corepack checksum mismatch"); fs.writeFileSync("/tmp/corepack.tgz",b);' \
+RUN node --input-type=module -e 'import fs from "node:fs"; import {createHash} from "node:crypto"; const r=await fetch("https://registry.npmjs.org/corepack/-/corepack-0.37.0.tgz"); if(!r.ok) throw Error("Corepack download failed"); const b=Buffer.from(await r.arrayBuffer()); if(createHash("sha512").update(b).digest("hex")!=="514c0655b4f1ef3deda2b51d2625ee957ca16d4e53d4a0a95da984e6897408ea0ed7bf9bae97f6ea3cb97a166f1b42e8e2d8f6291235fdcee8424858196ad38b") throw Error("Corepack checksum mismatch"); fs.writeFileSync("/tmp/corepack.tgz",b);' \
   && npm install -g --offline --ignore-scripts --no-audit --no-fund /tmp/corepack.tgz \
   && rm /tmp/corepack.tgz \
   && corepack enable \
@@ -61,13 +61,13 @@ FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 ARG TARGETARCH
-ARG GH_VERSION="2.96.0"
-ARG GH_AMD64_SHA256="83d5c2ccad5498f58bf6368acb1ab32588cf43ab3a4b1c301bf36328b1c8bd60"
-ARG GH_ARM64_SHA256="06f86ec7103d41993b76cd78072f43595c34aaa56506d971d9860e67140bf909"
-ARG MISE_VERSION="2026.8.14"
-ARG MISE_AMD64_SHA256="7cd12d6002d5b3c83a89cad79023712faf2a36f9e8b2ee2061dac5135b3de0ed"
-ARG MISE_ARM64_SHA256="bc2c447a7e498b0bed0a421cc2101b407fef09a3195670d35a4aa3f43cd868a1"
-ARG PYTHON_VERSION="3.14.6"
+ARG GH_VERSION="2.108.0"
+ARG GH_AMD64_SHA256="09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e"
+ARG GH_ARM64_SHA256="46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02"
+ARG MISE_VERSION="2026.12.16"
+ARG MISE_AMD64_SHA256="18b1203efc742337a38bac69d0ad0e083ac1209c1f0f5ba63d69cce79d5cc3c5"
+ARG MISE_ARM64_SHA256="2080b1cbac90a3a6304233138ef5387229c03da188a063cc1aa3ff02b532ce2f"
+ARG PYTHON_VERSION="3.15.3"
 
 ENV DEBIAN_FRONTEND="noninteractive" \
     BASH_ENV="/opt/openkit/.bashrc" \
@@ -124,7 +124,7 @@ RUN apt-get update \
 COPY --from=uv /uv /uvx /usr/local/bin/
 
 # Keep pinned package-manager supply outside retained homes, including sanitized native environments.
-RUN node --input-type=module -e 'import fs from "node:fs"; import {createHash} from "node:crypto"; const r=await fetch("https://registry.npmjs.org/corepack/-/corepack-0.36.0.tgz"); if(!r.ok) throw Error("Corepack download failed"); const b=Buffer.from(await r.arrayBuffer()); if(createHash("sha512").update(b).digest("hex")!=="4a2889b01859a9d0623c74c497a393dec012ad1aca21c61340cb15197c7a104fe033c5853306237885fc4edf11894e08bf627a2db4fc2a919f08eb01a51581ff") throw Error("Corepack checksum mismatch"); fs.writeFileSync("/tmp/corepack.tgz",b);' \
+RUN node --input-type=module -e 'import fs from "node:fs"; import {createHash} from "node:crypto"; const r=await fetch("https://registry.npmjs.org/corepack/-/corepack-0.37.0.tgz"); if(!r.ok) throw Error("Corepack download failed"); const b=Buffer.from(await r.arrayBuffer()); if(createHash("sha512").update(b).digest("hex")!=="514c0655b4f1ef3deda2b51d2625ee957ca16d4e53d4a0a95da984e6897408ea0ed7bf9bae97f6ea3cb97a166f1b42e8e2d8f6291235fdcee8424858196ad38b") throw Error("Corepack checksum mismatch"); fs.writeFileSync("/tmp/corepack.tgz",b);' \
   && NPM_CONFIG_CACHE=/tmp/corepack-npm-cache npm install -g --offline --ignore-scripts --no-audit --no-fund /tmp/corepack.tgz \
   && rm -rf /tmp/corepack-npm-cache \
   && rm /tmp/corepack.tgz \
@@ -252,8 +252,8 @@ USER 1000:1000
 FROM worker-common AS worker-runtimes
 
 ARG TARGETARCH
-ARG CODEX_CLI_VERSION="0.169.0"
-ARG OPENCODE_VERSION="2.3.0"
+ARG CODEX_CLI_VERSION="0.180.0"
+ARG OPENCODE_VERSION="2.4.3"
 ARG DEEPSEEK_VERSION="0.2.1-rc.5"
 
 LABEL org.openkit.image="worker-runtimes"
@@ -274,8 +274,8 @@ RUN export CODEX_HOME=/tmp/codex-home \
   set -eux; \
   mkdir -p "${CODEX_HOME}"; \
   case "${TARGETARCH:-amd64}" in \
-    amd64) codex_npm_tag="linux-x64"; codex_target="x86_64-unknown-linux-musl"; codex_sha512="a34e4dc803820f28123d1a35ca29f3c6f91149d9ac672043f44ee66e99a345a9d27ccf25ca9a96b50804a385df364c21b82476685bbc9a518eb101855d56d5c3" ;; \
-    arm64) codex_npm_tag="linux-arm64"; codex_target="aarch64-unknown-linux-musl"; codex_sha512="359fc36905297109b19aa79eed9f6e0b5af3c371a149ba286b071a4ded4b379624f969629d42867535c98029514fff6881010433d4d6c58cefc4f7e3e46ff116" ;; \
+    amd64) codex_npm_tag="linux-x64"; codex_target="x86_64-unknown-linux-musl"; codex_sha512="27834356eb39a264c22bea2737e6bc28551c5e63f675d737141fc53e292b1907c8539789c8c67fe60bb96efa78f7ef696dbbf1d98c0ee950ccaa64fe6ab73242" ;; \
+    arm64) codex_npm_tag="linux-arm64"; codex_target="aarch64-unknown-linux-musl"; codex_sha512="f1b881aa3e572eb8df0753ca079fd69598ca506850f24a110558b908847083ded95e571dd37f6f8b327780e7ebff7cffd2c51a23ef51c7c19512d4be7ec439b0" ;; \
     *) echo "Unsupported Codex Docker target architecture: ${TARGETARCH}" >&2; exit 1 ;; \
   esac; \
   curl --proto '=https' --tlsv1.2 -fsSL "https://registry.npmjs.org/@openai/codex/-/codex-${CODEX_CLI_VERSION}-${codex_npm_tag}.tgz" -o /tmp/codex.tgz; \
@@ -334,7 +334,7 @@ RUN --network=none cd /tmp/runtime-build-policy \
 
 # Preserve the frozen workspace patch and every transitive production asset.
 COPY --chmod=0755 --from=worker-shim-builder /deploy/pi-runtime-host/ /usr/local/lib/openkit/pi-runtime-host/
-COPY --chmod=0644 patches/pi-coding-agent-1.5.2-openkit-native-state.patch /usr/local/lib/openkit/pi-native-state.patch
+COPY --chmod=0644 patches/pi-coding-agent-1.11.0-openkit-native-state.patch /usr/local/lib/openkit/pi-native-state.patch
 COPY --chmod=0644 containers/worker-runtimes/versions.json /usr/local/lib/openkit/worker-runtimes-versions.json
 COPY --chmod=0644 containers/worker-runtimes/smoke-package.json /usr/local/lib/openkit/image-smoke-package.json
 COPY --chmod=0644 containers/worker-runtimes/smoke-session.mjs /usr/local/lib/openkit/smoke-session.mjs

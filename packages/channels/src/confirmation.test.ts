@@ -1,15 +1,16 @@
 import { expect, it } from 'vitest';
 import { Confirmations } from './confirmation.js';
-import type { Channel } from './records.js';
+import type { ProgramChannel as Channel } from './records.js';
 
 const now = Date.parse('2026-12-26T08:00:00Z');
 const channel: Channel = {
   id: 'one',
   binding: 'binding',
   owner: 'owner',
-  connection: 'bot',
-  outside: null,
-  inside: { kind: 'inbox', workspaces: null },
+  ends: [
+    { kind: 'program', connection: 'bot', outside: null },
+    { kind: 'inbox', workspaces: null },
+  ],
   state: 'waiting',
   since: new Date(now).toISOString(),
 };
@@ -72,18 +73,23 @@ it('cancelling, replacing, restarting or reaching ten minutes invalidates a wait
 
 it('a direction change cancels unpresented codes only on that connection, even after a change back', () => {
   const proofs = new Confirmations();
-  const other = { ...channel, id: 'two', connection: 'other' };
+  const other: Channel = {
+    ...channel,
+    id: 'two',
+    ends: [{ ...channel.ends[0], connection: 'other' }, channel.ends[1]],
+  };
   const old = proofs.issue(channel, now);
   const peer = proofs.issue(other, now);
   if (!old || !peer) throw new Error('Expected incoming confirmations');
-  proofs.acceptDirection(channel.connection, false);
-  proofs.acceptDirection(channel.connection, true);
-  expect(proofs.receive(channel.connection, outside, old, now)).toBe(false);
-  expect(proofs.receive(other.connection, outside, peer, now)).toBe(true);
+  const { connection } = channel.ends[0];
+  proofs.acceptDirection(connection, false);
+  proofs.acceptDirection(connection, true);
+  expect(proofs.receive(connection, outside, old, now)).toBe(false);
+  expect(proofs.receive(other.ends[0].connection, outside, peer, now)).toBe(true);
   expect(proofs.confirm(other, other.owner, outside, now)).toEqual(outside);
   const fresh = proofs.issue(channel, now);
   if (!fresh) throw new Error('Expected a fresh code');
-  expect(proofs.receive(channel.connection, outside, fresh, now)).toBe(true);
+  expect(proofs.receive(connection, outside, fresh, now)).toBe(true);
 });
 
 it('limits outgoing confirmations by person across destinations', () => {

@@ -21,7 +21,7 @@ import {
   selectionItemIds,
   selectionItems,
 } from './conversation-turn-operations.js';
-import { conversationMessageId, handoffItemId } from './core-run-turns.js';
+import { conversationHandoffItemId, conversationMessageId } from './core-run-turns.js';
 import { putItems } from './history-items.js';
 import { authorizeHistoryCaller, historyDbKey } from './history-operations.js';
 import { readTurnRow, type ThreadRow, type TurnMetadata } from './history-records.js';
@@ -120,7 +120,7 @@ export const conversationWorkerTurnOperations = defineOwnerStorageOperations('Hi
                 endsIn: ['Completed'],
               } satisfies LifecycleEffect,
               completeItem(conversationMessageId(originTurnId)),
-              completeItem(handoffItemId(originTurnId)),
+              completeItem(conversationHandoffItemId(originTurnId)),
             ]
           : []),
         ...admitWorkerTurnEffects(
@@ -229,7 +229,7 @@ export const conversationWorkerTurnOperations = defineOwnerStorageOperations('Hi
           captureCoverage: facts.captureCoverage,
         });
         const handoff: Item = {
-          id: handoffItemId(originTurnId),
+          id: conversationHandoffItemId(originTurnId),
           owner,
           threadId: input.threadId,
           turnId: originTurnId,

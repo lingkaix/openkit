@@ -54,6 +54,7 @@ import { carryWorkerImageNotices } from '../diagnostics/setup.js';
 import {
   assertConfiguredModelsHaveKnownContext,
   defaultUnstatedOutputLimit,
+  findConfiguredModelsMissingKnownContext,
   hasKnownContext,
   resolveEffectiveModelMetadata,
   resolveLogicalModelCatalog,
@@ -392,6 +393,7 @@ const SERVICE_CONFIG_PATHS = [
   'nanohost.credentialSlots',
   'nanohost.deploymentId',
   'nanohost.identityId',
+  'nanohost.additionalIdentityIds',
   'nanohost.rendezvousUrl',
 ] as const;
 
@@ -767,12 +769,10 @@ function gatewayCompositionDiagnostics(
         source: 'DATA_ROOT/config/gateway.jsonc',
       });
   }
-  try {
-    assertConfiguredModelsHaveKnownContext(providerRegistry, gatewayConfig);
-  } catch (error) {
+  for (const missing of findConfiguredModelsMissingKnownContext(providerRegistry, gatewayConfig)) {
     gatewayDiagnostics.push({
       code: gatewayCompositionCodes.unknownContext,
-      message: error instanceof Error ? error.message : 'Provider model context limit is unknown.',
+      message: missing.message,
       severity: 'warning',
       source: 'DATA_ROOT/config/providers/*.provider.jsonc',
     });

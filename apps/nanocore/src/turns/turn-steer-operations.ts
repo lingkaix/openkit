@@ -11,9 +11,22 @@ import { policyDigest, sha256Hex } from '@openkit/protocol/digest';
 import type { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { readGoalTaskScopeInTx } from '../goals/goal-task-operations.js';
-import { decodeStoredItem, readStoredItem } from '../history/history-events.js';
-import { addItemEvidence, putItem, readSteerMembers } from '../history/history-items.js';
-import { authorizeHistoryCaller, historyDbKey } from '../history/history-operations.js';
+import {
+  addItemEvidenceInTx as addItemEvidence,
+  authorizeHistoryCallerInTx as authorizeHistoryCaller,
+  decodeStoredItemInTx as decodeStoredItem,
+  historyDbKeyInTx as historyDbKey,
+  parseThreadCommandInTx as parseCommand,
+  putTurnItemInTx as putItem,
+  readSteerMembersInTx as readSteerMembers,
+  readStoredItemInTx as readStoredItem,
+  refuseHistoryInTx as refuse,
+  actorStartsWorkInTx as startsWork,
+  type ThreadCommandRequest,
+  requireHistoryTextInTx as text,
+  readVisibleTurnInTx as visibleTurn,
+  openHistoryWriterInTx as writerOf,
+} from '../history/history-tx.js';
 import {
   StoredTaskSteerDeliveryV1Schema,
   StoredTaskSteerDispositionV1ReaderSchema,
@@ -23,15 +36,6 @@ import {
   type TaskSteerDisposition,
   type TaskSteerReport,
 } from '../history/retained-work-items-v1.js';
-import {
-  parseCommand,
-  refuse,
-  startsWork,
-  type ThreadCommandRequest,
-  text,
-  writerOf,
-} from '../history/thread-command-operations.js';
-import { visibleTurn } from '../history/turn-command-operations.js';
 import { withSubmissionMark } from '../runtime/submission-mark.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import {

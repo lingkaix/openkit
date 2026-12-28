@@ -709,4 +709,162 @@ describe('off-Main worker-environment operations', () => {
       await provider.close();
     }
   });
+
+  it('reuses a pinned offline image (pullPolicy: never), coalesces repeated prepare requests, and rolls back activation cleanly across restart (A-PRT-101..109, A-PRT-113..115)', async () => {
+    const team = await seedTeam();
+    const { administrator, dataRoot } = team;
+    const place = await configureTestHost(dataRoot);
+    const core = await startCore({ dataRoot, mode: 'server', identified: true });
+    const host = new OutsideHost(place);
+    const digestV1 = `sha256:${'1'.repeat(64)}`;
+    const digestV2 = `sha256:${'2'.repeat(64)}`;
+    const agentPath = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
+    const readPinnedImage = async () =>
+      (
+        JSON.parse(await readFile(agentPath, 'utf8')) as {
+          runtime: { image: { kind: string; pullPolicy: string; ref: string } };
+        }
+      ).runtime.image;
+
+    try {
+      await enrollTestHost(core, administrator);
+      host.images.set(digestV1, { ...host.image, digest: digestV1 });
+      host.images.set(digestV2, { ...host.image, digest: digestV2 });
+      host.imagesByReference.set(digestV1, { ...host.image, digest: digestV1 });
+      host.imagesByReference.set(digestV2, { ...host.image, digest: digestV2 });
+      await host.connect();
+
+      const waitResolved = (threadId: string, workspaceId: string, turnId: string) =>
+        eventually(
+          'offline pinned image preparation resolved',
+          async () => {
+            const read = ok(
+              await core.call('turn.read', { workspaceId, threadId, turnId }, administrator.session)
+            );
+            return read.preparation?.state && read.preparation.state !== 'pending'
+              ? read.preparation
+              : undefined;
+          },
+          host
+        );
+
+      // 1. Offline pinned image reuse (`pullPolicy: 'never'`) with concurrent coalesced replay under one requestId.
+      const baseV1 = await preparationOfTheImage(core, administrator);
+      const offlineV1Input = {
+        ...baseV1,
+        declaration: { kind: 'reference' as const, pullPolicy: 'never' as const, ref: digestV1 },
+      };
+      const reqV1 = randomUUID();
+      const [firstAccept, secondAccept] = await Promise.all([
+        core.call('worker-environment.prepare', offlineV1Input, administrator.session, reqV1),
+        core.call('worker-environment.prepare', offlineV1Input, administrator.session, reqV1),
+      ]);
+      expect(firstAccept.status).toBe(202);
+      expect(secondAccept.status).toBe(202);
+      expect(ok(secondAccept)).toEqual(ok(firstAccept));
+
+      const resolvedV1 = await waitResolved(
+        offlineV1Input.administrationThreadId,
+        ok(firstAccept).workspaceId,
+        ok(firstAccept).turnId
+      );
+      expect(resolvedV1.state).toBe('resolved');
+      expect(resolvedV1.result.image.digest).toBe(digestV1);
+      ok(await activateImage(core, administrator, resolvedV1.result));
+      expect(await readPinnedImage()).toEqual({
+        kind: 'reference',
+        pullPolicy: 'never',
+        ref: digestV1,
+      });
+
+      // 2. Activate a second pinned offline image (digestV2).
+      const baseV2 = await preparationOfTheImage(core, administrator);
+      const offlineV2Input = {
+        ...baseV2,
+        declaration: { kind: 'reference' as const, pullPolicy: 'never' as const, ref: digestV2 },
+      };
+      const acceptV2 = ok(
+        await core.call('worker-environment.prepare', offlineV2Input, administrator.session)
+      );
+      const resolvedV2 = await waitResolved(
+        offlineV2Input.administrationThreadId,
+        acceptV2.workspaceId,
+        acceptV2.turnId
+      );
+      expect(resolvedV2.state).toBe('resolved');
+      expect(resolvedV2.result.image.digest).toBe(digestV2);
+      ok(await activateImage(core, administrator, resolvedV2.result));
+      expect(await readPinnedImage()).toEqual({
+        kind: 'reference',
+        pullPolicy: 'never',
+        ref: digestV2,
+      });
+
+      // 3. Roll back activation to digestV1 offline (`pullPolicy: 'never'`) and verify exact replay across restart.
+      const baseRollback = await preparationOfTheImage(core, administrator);
+      const rollbackInput = {
+        ...baseRollback,
+        declaration: { kind: 'reference' as const, pullPolicy: 'never' as const, ref: digestV1 },
+      };
+      const acceptRollback = ok(
+        await core.call('worker-environment.prepare', rollbackInput, administrator.session)
+      );
+      const resolvedRollback = await waitResolved(
+        rollbackInput.administrationThreadId,
+        acceptRollback.workspaceId,
+        acceptRollback.turnId
+      );
+      expect(resolvedRollback.state).toBe('resolved');
+      expect(resolvedRollback.result.image.digest).toBe(digestV1);
+
+      const rollbackActivateRequestId = randomUUID();
+      const rollbackActivateInput = {
+        affectedStorage: resolvedRollback.result.affectedStorage,
+        configuration: resolvedRollback.result.configuration,
+        confirmation: resolvedRollback.result.activationConfirmation,
+        replaceNow: resolvedRollback.result.replaceNow,
+        resolvedCandidate: resolvedRollback.result.resolvedCandidate,
+        target: resolvedRollback.result.target,
+      };
+      const rolledBack = ok(
+        await core.call(
+          'worker-environment.activate',
+          rollbackActivateInput,
+          administrator.session,
+          rollbackActivateRequestId
+        )
+      );
+      expect(await readPinnedImage()).toEqual({
+        kind: 'reference',
+        pullPolicy: 'never',
+        ref: digestV1,
+      });
+
+      await host.disconnect();
+      await core.stop();
+      const restarted = await startCore({ dataRoot, mode: 'server', identified: true });
+      try {
+        expect(
+          ok(
+            await restarted.call(
+              'worker-environment.activate',
+              rollbackActivateInput,
+              administrator.session,
+              rollbackActivateRequestId
+            )
+          )
+        ).toEqual(rolledBack);
+        expect(await readPinnedImage()).toEqual({
+          kind: 'reference',
+          pullPolicy: 'never',
+          ref: digestV1,
+        });
+      } finally {
+        await restarted.stop();
+      }
+    } finally {
+      await host.disconnect();
+      await core.stop();
+    }
+  });
 });

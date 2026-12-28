@@ -462,17 +462,22 @@ export function createWorkerTools(
         resource: { kind: 'mcp-tool', workspaceId, serverId, toolName },
         humanKernel: kernel,
       }).kernel.effect === 'allow';
-    const matchedStatementsOf = (serverId: string) => (toolName: string) =>
-      selectHumanToolConditions({
+    const matchedStatementsOf = (serverId: string) => (toolName: string) => {
+      const sourceScope = environment.supply.mcpServers.find(
+        (server) => server.id === serverId
+      )?.bindingScope;
+      return selectHumanToolConditions({
         document,
         proposal: {
           workspaceId,
           serverId,
           toolName,
+          ...(sourceScope ? { sourceScope } : {}),
           subject: decisionSubject.subject,
           restrictingPrincipals: decisionSubject.restrictingPrincipals,
         },
       });
+    };
     return {
       policyRevision: policyDigest(document),
       conditionsOf:
@@ -730,7 +735,10 @@ export function createWorkerTools(
     server: ToolServer,
     { id, toolName, input }: ToolCall,
     authorize: AuthorizeWorker,
-    approval: Pick<GateRecord, 'requestId' | 'responsibleUserId' | 'decidingActorId'> | null,
+    approval: Pick<
+      GateRecord,
+      'requestId' | 'responsibleUserId' | 'decidingActorId' | 'catalogRevision'
+    > | null,
     signal: AbortSignal
   ): Promise<CallEnd> {
     const { workspaceId, threadId, turnId, launchId, triggerActor } = environment.scope;
@@ -768,15 +776,64 @@ export function createWorkerTools(
     const isDecisionRefusal = (error: unknown) =>
       Boolean(error && typeof error === 'object' && decidedRefusal in error);
     const turnMayBeOver = Boolean(approval && server.worksAfterTurn?.(toolName));
+    const connector =
+      server.id === OPENKIT_GENERATIVE_MCP_ID &&
+      (toolName === 'action_call' || toolName === 'action_read') &&
+      isRecord(input) &&
+      isRecord(input.key) &&
+      input.key.origin === 'connector';
+    let pendingAction: ToolResult | undefined;
+    let checkingAction = connector;
     const use: ToolUse = {
       signal,
+      ...(connector
+        ? {
+            reviewAction: async ({ digest, required, words }) => {
+              const worker = await authorize();
+              const limits = await readToolLimits(worker);
+              const conditions = limits.conditionsOf(server.id)(toolName);
+              if (conditions.includes('prohibit'))
+                throw new OperationError('tool_unavailable', 'This Tool is not available.', 403);
+              // One captured call, including the accepted Turn, selected Connection and both current Policy checks.
+              const catalogRevision = `sha256:${sha256CanonicalJson({ catalog: server.catalogRevision, request: approval?.requestId ?? `ap_${id}`, policy: limits.policyRevision, digest })}`;
+              checkingAction = false;
+              if (approval) {
+                if (approval.catalogRevision !== catalogRevision)
+                  throw new OperationError(
+                    'policy_changed',
+                    'The approved Worker Action changed. Request a fresh review.',
+                    409
+                  );
+                return approval.requestId;
+              } else if (required || conditions.length) {
+                pendingAction = await requestApproval(
+                  worker,
+                  { ...server, catalogRevision },
+                  null,
+                  { id, toolName, input },
+                  words,
+                  signal
+                );
+                throw new OperationError(
+                  'approval_required',
+                  'The Action is waiting for a decision.',
+                  409
+                );
+              }
+              return undefined;
+            },
+          }
+        : {}),
       authorize: async (operation) => {
         try {
           const worker = await authorize(operation);
           if (!isSending) return worker;
           const refuseIfHeld = (limits: Awaited<ReturnType<typeof readToolLimits>>) => {
             const conditions = limits.conditionsOf(server.id)(toolName);
-            if (conditions.includes('prohibit') || (conditions.length > 0 && !approval)) {
+            if (
+              conditions.includes('prohibit') ||
+              (conditions.length > 0 && !approval && !checkingAction)
+            ) {
               const error = new OperationError(
                 'tool_unavailable',
                 'The Policy of this Tool changed before the call was sent, so nothing was sent.',
@@ -1159,7 +1216,7 @@ export function createWorkerTools(
             return gate.refusal;
           }
         }
-        if (needsApproval && !approval) {
+        if (needsApproval && !approval && !connector) {
           if (recordsTeamDecision && startDecision?.result === 'allow')
             await storeLater(
               decidedOf(
@@ -1210,6 +1267,8 @@ export function createWorkerTools(
           if (call.answersFromKnowledge) deliveredKnowledgeAnswer = resultText(result);
           return end;
         } catch (error) {
+          if (pendingAction)
+            return { status: 'denied', code: 'approval_required', result: pendingAction };
           used = !isWithoutContact(error, server);
           if (
             recordsTeamDecision &&

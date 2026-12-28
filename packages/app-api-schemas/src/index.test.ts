@@ -4614,6 +4614,7 @@ describe('app api schemas', () => {
     expect(
       ListWorkspaceAuditEventsResponseSchema.parse({
         nextCursor: null,
+        actionLinks: [],
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         auditEvents: [
           {

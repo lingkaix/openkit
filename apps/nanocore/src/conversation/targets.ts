@@ -169,19 +169,22 @@ export function listConversationTargets(
   const workerSupply = (agentId: string | null | undefined, selectedProfileId?: string | null) => {
     const manifest = snapshot.agentManifests.find(({ id }) => id === agentId);
     if (!manifest) return null;
-    const { setup, diagnostics, preferredLogicalModelId } = resolveAgentSetup(manifest, {
-      supportedRequiredFeatures: execution?.supportedFeatures ?? [],
-      releaseWorkerImage: services.releaseWorkerImage,
-      gatewayConfig: snapshot.gatewayConfig,
-      modelPresets: snapshot.modelPresets,
-      providerRegistry: snapshot.providerRegistry,
-      providerCredentialConfigured,
-      subscriptionAccounts: providerSubscriptionAccountManager,
-      selectedProfileId: selectedProfileId ?? null,
-      workspaceId,
-      ...(workspaceConfig ? { workspaceConfig } : {}),
-      ...(userConfig ? { userConfig } : {}),
-    });
+    const { setup, diagnostics, productRefusal, preferredLogicalModelId } = resolveAgentSetup(
+      manifest,
+      {
+        supportedRequiredFeatures: execution?.supportedFeatures ?? [],
+        releaseWorkerImage: services.releaseWorkerImage,
+        gatewayConfig: snapshot.gatewayConfig,
+        modelPresets: snapshot.modelPresets,
+        providerRegistry: snapshot.providerRegistry,
+        providerCredentialConfigured,
+        subscriptionAccounts: providerSubscriptionAccountManager,
+        selectedProfileId: selectedProfileId ?? null,
+        workspaceId,
+        ...(workspaceConfig ? { workspaceConfig } : {}),
+        ...(userConfig ? { userConfig } : {}),
+      }
+    );
     const { status } = computeReadiness(manifest);
     const reason = !execution
       ? NO_WORKER
@@ -189,7 +192,7 @@ export function listConversationTargets(
         ? agentNotReadyMessage(manifest.id, status)
         : setup && diagnostics.length === 0
           ? null
-          : diagnostics.map(({ message }) => message).join(' ') || 'The Worker is not ready.';
+          : productRefusal || 'The Worker is not ready.';
     return {
       manifest,
       facts: {

@@ -8,7 +8,7 @@ What the records mean is defined in [Protocol](../../docs/core/protocol.md) and 
 
 The Vault administration evidence of an older Audit event can include its file backend. New events retain the evidence kind alone. A Workspace restore report names items left without a value and identifies a restore that needs confirmation.
 
-Vault operation metadata distinguishes item writes, showing a value, grant administration and withdrawal for Workspace and personal items.
+Vault operation metadata distinguishes item writes, showing a value, grant administration and withdrawal for Workspace and personal items. The Server operations for reviewing a restored deployment, confirming it and declaring an earlier place stopped use the [Vault operation schemas](../app-api-schemas/src/vault-operations.ts).
 
 ## Boundaries
 
@@ -32,8 +32,11 @@ Vault operation metadata distinguishes item writes, showing a value, grant admin
 - `src/models/`, `src/requests/`, `src/events/`, `src/errors/`: the schemas. In `src/models/policy-v1.ts`, the `worker-environment-maintenance` grant belongs only to Server Policy. Its optional `agentOperations` lists the actions available to the autonomous administration entry. Omitting the list keeps selection mechanical. NanoCore checks the author, Agent and lifetime before use.
 - `src/common/`: entity ids, canonical JSON, object references and `openkit:` URIs, the retained format marker, reasoning effort levels and the protocol version. Use these instead of a local copy.
 - `src/lifecycle-contract.ts` and `src/lifecycle-commit.ts`: the lifecycle transitions of Core objects and the checks around a transition. The authority is [`docs/core/lifecycle-contract.json`](../../docs/core/lifecycle-contract.json).
+- `src/operations.ts` identifies `administration.connector-worker-check` as a read. The [App API schemas](../app-api-schemas/README.md#server-connector-and-external-action-grants) define its result and the Action links on Workspace Audit events.
 - `src/contracts-port.ts`: one frozen object that groups the canonical encoder, the retained format check and the lifecycle contract.
 - `conformance/`: example records that a consumer in another language can test against.
+
+`src/models/policy-v1.ts` defines the Action identity domains shared with `@openkit/config-schema`. A Policy permission can restrict a literal member or a whole source. Only an exact version and Connection digest identify an outside-write exception. `PolicyResourceV1Schema` validates the resource, not the rights of its author.
 
 ## Change a schema
 

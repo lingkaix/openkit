@@ -1,5 +1,6 @@
 import { TimelineEvidenceFilterSchema } from '@openkit/app-api-schemas';
 import { resolveProviderSubscriptionFamily } from '@openkit/config-schema';
+import { isGeneralConnectorDeclaration } from '@openkit/config-schema/action-declaration';
 import type {
   ProviderSubscriptionAccountSlotId,
   SubscriptionProviderId,
@@ -20,6 +21,7 @@ import {
   createDefaultWorkerMcpGateway,
   type WorkerMcpGateway,
 } from '../capability/worker-mcp-gateway.js';
+import { validateGeneralConnectorConnection } from '../catalog/connector-compiler.js';
 import { catalogTargetKey } from '../catalog/resource-catalog.js';
 import { readServerCatalogOffMain } from '../catalog/supply-storage.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
@@ -58,6 +60,7 @@ import {
 import { isRouteOn } from '../route-exposure.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { activeWorkspaceTargets } from '../storage/workspace-target.js';
+import type { ServerConnectorTarget } from '../vault/server-mcp-authority.js';
 import { closeRevokedCredentialBindings } from '../vault/vault-operation-implementations.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
@@ -100,8 +103,7 @@ export interface GatewayModule extends CoreModule {
   readonly closeMcpCredentialGrants: (grantIds: readonly string[]) => Promise<void>;
   readonly closeServerMcpSessions: (workspaceId?: string, serverId?: string) => Promise<void>;
   readonly hasServerConnectorVersion: (
-    entryId: string,
-    versionDigest: string,
+    target: ServerConnectorTarget,
     caller: StorageCaller,
     signal?: AbortSignal
   ) => Promise<boolean>;
@@ -144,23 +146,38 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
   const closeServerMcpSessions = async (workspaceId?: string, serverId?: string): Promise<void> => {
     await workerMcpGateway.closeServerScope?.(workspaceId, serverId);
   };
-  const hasServerConnectorVersion = async (
-    entryId: string,
-    versionDigest: string,
-    caller: StorageCaller,
-    signal?: AbortSignal
-  ): Promise<boolean> => {
+  const hasServerConnectorVersion: GatewayModule['hasServerConnectorVersion'] = async (
+    target,
+    caller,
+    signal
+  ) => {
+    const { entryId, versionDigest } = target;
     const catalog = (
       await readServerCatalogOffMain(dataRoot, caller, signal, {
         confirmedTargetKeys: [catalogTargetKey({ targetKind: 'connector', targetId: entryId })],
       })
     ).connectors;
-    return Boolean(
-      catalog?.entries.some((entry) => entry.id === entryId && !entry.removed) &&
-        catalog.versions.some(
-          (version) => version.entryId === entryId && version.digest === versionDigest
-        )
+    if (!catalog?.entries.some((entry) => entry.id === entryId && !entry.removed)) return false;
+    const staged = catalog.versions.find(
+      (version) => version.entryId === entryId && version.digest === versionDigest
     );
+    if (!staged) return false;
+    if (!isGeneralConnectorDeclaration(staged.declaration)) return target.slot !== 'secret';
+    const auth = staged.declaration.authentication;
+    if (
+      target.slot !== 'secret' ||
+      auth.kind !== 'header' ||
+      auth.headerName.toLowerCase() !== target.authentication.headerName.toLowerCase() ||
+      auth.scheme !== target.authentication.scheme
+    )
+      return false;
+    // The binding enables audiences only after each grant has been issued.
+    validateGeneralConnectorConnection(staged.declaration, {
+      ...target.connection,
+      audiences: { people: false, workers: false },
+      grants: {},
+    });
+    return true;
   };
 
   const gatewayUsageTracker = new GatewayUsageTracker();
@@ -374,6 +391,7 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
       },
       ...createServerMcpOperationImplementations({
         dataRoot,
+        runtimeConfig,
         coreDb: { dataRoot },
         vaultUnlockState: vault,
         closeServerMcpSessions,

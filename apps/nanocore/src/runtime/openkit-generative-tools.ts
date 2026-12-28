@@ -8,7 +8,12 @@ import {
 } from '@openkit/app-api-schemas';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import type { CoreServices } from '../composition/core-module.js';
-import { actionApprovalWords, actionNotFound } from '../generative-kernel/action-calls.js';
+import {
+  actionApprovalWords,
+  actionNotFound,
+  connectorActionApprovalWords,
+  mcpActionApprovalWords,
+} from '../generative-kernel/action-calls.js';
 import { presentationResource } from '../generative-ui/commands.js';
 import { parseOperationInput } from '../operation-admission.js';
 import { OperationError } from '../operation-error.js';
@@ -42,11 +47,11 @@ const AFTER_THE_EFFECT: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Operations that exist for people but offer a Worker zero callable targets today. Light Apps
- * export writes (`action.call`) only, and external MCP/connector Actions are person-only, so
- * Workers must not be offered `action_read`.
+ * Operations that exist for people but offer a Worker zero callable targets today.
+ * Workers now receive all four Action operations (`action_search`, `action_describe`,
+ * `action_read`, `action_call`) for pinned connectors and Light Apps (`Design §11`).
  */
-const WORKER_UNOFFERED_OPERATIONS: ReadonlySet<string> = new Set(['action.read']);
+const WORKER_UNOFFERED_OPERATIONS: ReadonlySet<string> = new Set(['action.connector-check']);
 type Tool = (typeof OPENKIT_GENERATIVE_TOOLS)[number];
 
 const operationOf = ({ name }: Pick<Tool, 'name'>) => OPENKIT_GENERATIVE_TOOL_OPERATIONS[name]!;
@@ -97,7 +102,12 @@ export function createOpenkitGenerativeTools(
         const id = operationOf(tool);
         const definition: OperationDefinition = OPERATION_DEFINITIONS[id];
         /** The name of the App and what it says about its Action, which the values name only by ids. */
-        const wordsOf = async (input: OperationInput<'action.call'>): Promise<ApprovalWords> => {
+        const wordsOf = async (
+          input: Pick<
+            OperationInput<'action.call'>,
+            'workspaceId' | 'key' | 'version' | 'bindingRevision'
+          >
+        ): Promise<ApprovalWords> => {
           const { workspaceId, key, version, bindingRevision } = input;
           const read = <Id extends 'action.describe' | 'kernel.apps.get'>(
             operation: Id,
@@ -114,9 +124,22 @@ export function createOpenkitGenerativeTools(
             version,
             bindingRevision,
           });
-          if (key.origin !== 'app') throw actionNotFound();
-          const { title } = await read('kernel.apps.get', { workspaceId, appId: key.appId });
-          return actionApprovalWords(title, key.actionId, purpose);
+          if (key.origin === 'app') {
+            const { title } = await read('kernel.apps.get', { workspaceId, appId: key.appId });
+            return actionApprovalWords(title, key.actionId, purpose);
+          }
+          if (key.origin === 'connector') {
+            return connectorActionApprovalWords({
+              entryId: key.entryId,
+              actionId: key.actionId,
+              purpose,
+              effect: id === 'action.read' ? 'read' : 'write',
+            });
+          }
+          if (key.origin === 'mcp') {
+            return mcpActionApprovalWords(key.serverId, key.toolName, purpose);
+          }
+          throw actionNotFound();
         };
         const run = async (callId: string, input: unknown): Promise<ToolResult> => {
           const requestId = requestOfCall(callId);
@@ -132,7 +155,11 @@ export function createOpenkitGenerativeTools(
               definition.mutating &&
               error instanceof OperationError &&
               AFTER_THE_EFFECT.has(error.code);
-            if (mayHaveChanged) throw new UnknownToolOutcomeError({ cause: error });
+            if (
+              mayHaveChanged ||
+              (error instanceof OperationError && error.code === 'outcome_unknown')
+            )
+              throw new UnknownToolOutcomeError({ cause: error });
             throw error;
           }
         };
@@ -148,8 +175,8 @@ export function createOpenkitGenerativeTools(
             );
             return {
               run: (callId) => run(callId, input),
-              ...(id === 'action.call'
-                ? { approvalWords: () => wordsOf(parsed as OperationInput<'action.call'>) }
+              ...(id === 'action.call' || id === 'action.read'
+                ? { approvalWords: () => wordsOf(parsed as OperationInput<'action.read'>) }
                 : {}),
               ...(definition.mutating ? {} : { tooLong: resultTooLong }),
             };

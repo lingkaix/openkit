@@ -653,7 +653,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
              runtime_family, adapter_id, adapter_version, protocol_version, capabilities_json,
              max_open_sessions, max_active_turns, open_session_count, active_turn_count,
              lifecycle_state, drain_state, next_sequence, operation_state, created_at, updated_at
-           ) VALUES (?, ?, 'hbind_1', 'hcompat_1', 'codex', 'codex', '0.169.0', 1, '[]', 2, 1, 0, 0, 'open', 'accepting', 1, 'idle', ?, ?)`
+           ) VALUES (?, ?, 'hbind_1', 'hcompat_1', 'codex', 'codex', '0.180.0', 1, '[]', 2, 1, 0, 0, 'open', 'accepting', 1, 'idle', ?, ?)`
         )
         .run('hinst_lookup_1', sbx4, '2026-12-22T01:08:40.000Z', '2026-12-22T01:08:40.000Z');
     } finally {

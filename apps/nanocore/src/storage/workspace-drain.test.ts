@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -35,6 +36,7 @@ import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
+import { reviewedStorageRestore } from '../test-support/confirmed-workspace-restore.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import {
   archiveWorkspaceOffMain,
@@ -45,9 +47,9 @@ import {
 } from '../workspace/workspace-lifecycle-service.js';
 import { createWorkspaceOperations } from '../workspace/workspace-operations.js';
 import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
+import { restoreWorkspaceWithChoice } from '../workspace/workspace-restore-evidence.js';
 import {
   captureWorkspaceBackupOffMain,
-  restoreWorkspaceBackupOffMain,
   withWorkspacePublisherGate,
 } from '../workspace/workspace-snapshot-service.js';
 import { prepareDatabases } from './boot-preparation.js';
@@ -65,6 +67,7 @@ import { agentScopeKey } from './lifecycle-bindings-agents.js';
 import { assertLifecycleEffects, declareLifecycleEffects } from './lifecycle-commit-p03.js';
 import { applyMigrations } from './migrate.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
+import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 import { coreTarget, nanohostTarget, workspaceTarget } from './workspace-target.js';
 
 vi.mock('./file-worker-client.js', async (importOriginal) => {
@@ -176,13 +179,16 @@ async function captureHistoricalFixture() {
   });
   return backupId;
 }
-const restore = (backupId: string) =>
-  restoreWorkspaceBackupOffMain(dataRoot, {
-    workspaceId,
-    caller,
-    backupId,
+const restore = async (backupId: string) =>
+  restoreWorkspaceWithChoice(dataRoot, {
+    ...(await reviewedStorageRestore(dataRoot, {
+      workspaceId,
+      caller,
+      actor: seedRestoreActor(dataRoot, caller),
+      recheck: async () => {},
+      backupId,
+    })),
     requestId: randomUUID(),
-    acknowledgeLostSafety: true,
   });
 const archive = async () => {
   const preview = await previewCascadeImpact(
@@ -258,6 +264,18 @@ it('W4 drains a blocked Goal and its Coordinator without assuming that a missing
     actor,
     operation: 'goal.create',
     intent: 'Review expenses',
+  });
+  await expect(capture()).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
+  await client.write(target, goalOperations.ops['goal.pause'], {
+    workspaceId,
+    threadId: goal!.threadId,
+    goalId: goal!.goalId,
+    expectedRevision: goal!.changeRevision,
+    reason: 'Hold for backup.',
+    requestId: randomUUID(),
+    caller,
+    actor,
+    operation: 'goal.pause',
   });
   const backup = await capture();
   expect((await archive()).state).toBe('archived');

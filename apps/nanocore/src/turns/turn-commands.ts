@@ -2,14 +2,12 @@ import type { Turn } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { deliverOutcomes } from '../history/gate-delivery.js';
-import type { TurnMetadata } from '../history/history-records.js';
+import { type StartCommand, type TurnMetadata, workerInputItemId } from '../history/history-tx.js';
 import {
   type InterruptTurnInput,
-  type StartCommand,
   type StartForOutcomesInput,
   type StartTurnInput,
   turnCommandOperations,
-  workerInputId,
 } from '../history/turn-command-operations.js';
 import { historyTarget, type WorkspaceHistoryScope } from '../history/work-history.js';
 import { OperationError } from '../operation-error.js';
@@ -118,7 +116,7 @@ export async function readWorkerInput(
     }))
   );
   const queuedDeliveryOccurrenceIds = queued.map((entry) => entry.occurrenceId);
-  const message = items.find(({ id }) => id === workerInputId(turnId));
+  const message = items.find(({ id }) => id === workerInputItemId(turnId));
   const parts = [
     message?.type === 'user-message' ? message.text.trim() && message.text : undefined,
     message?.type === 'user-message' && !message.text.trim() && withoutWords(items, fileInputs),

@@ -8,6 +8,7 @@ import {
 import { OpenKitConfigSchema } from '@openkit/config-schema';
 import {
   allocateEntityId,
+  PolicyDigestV1Schema,
   type PolicyDocumentV1,
   PolicyDocumentV1Schema,
   type PolicyGroupV1,
@@ -39,6 +40,7 @@ import {
 import { OPENKIT_GENERATIVE_TOOLS } from '../runtime/openkit-generative-supply.js';
 import { OPENKIT_WORK_TOOLS } from '../runtime/openkit-work-supply.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { compiledPolicyDigest } from './compiled-policy.js';
 import {
   isPolicyRestriction,
   isServerUserProhibitionStatement,
@@ -54,9 +56,14 @@ import {
 } from './operation-authorizer.js';
 import { describeWorkerEnvironmentMaintenanceGrant } from './operations-agent-policy.js';
 import {
+  admitPolicyWriteOffMain,
   listWorkspacePermissionDecisionsOffMain,
+  type PolicyDecisionBinding,
+  PolicyPublicationRefusalError,
+  type PolicyWorkspaceRequirement,
   recordProductPermissionDecision,
   type StoredPermissionDecisionRecord,
+  toStoragePolicyActor,
 } from './permission-decisions.js';
 import { readPolicyWriteEffectOffMain } from './policy-storage.js';
 import {
@@ -272,8 +279,8 @@ export async function preparePolicyConfiguration(input: {
   const config = OpenKitConfigSchema.parse(raw);
   const currentDocument = validatePolicyDocument(config.policy?.mediation ?? EMPTY_POLICY_DOCUMENT);
   if (
-    policyDigest(currentDocument) !==
-    policyDigest(validatePolicyDocument(input.loadedPolicy ?? EMPTY_POLICY_DOCUMENT))
+    compiledPolicyDigest(currentDocument) !==
+    compiledPolicyDigest(validatePolicyDocument(input.loadedPolicy ?? EMPTY_POLICY_DOCUMENT))
   )
     throw new RuntimeConfigFileServiceError(
       'policy_reload_required',
@@ -782,6 +789,64 @@ export async function preparePolicyConfiguration(input: {
     policyProposal: proposal,
     restartRequired: runtimeConfigCandidateRequiresRestart(validation.plan),
   };
+}
+
+export async function admitGovernedPolicyWrite(input: {
+  readonly coreDb: AuthorityDataRoot;
+  readonly actor: Actor;
+  readonly candidate: { readonly artifactId: string; readonly contentDigest: string };
+  readonly proposal: z.infer<typeof PolicyWriteProposalV1Schema>;
+  readonly requestId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly expectedReviewedGeneration: string;
+  readonly serverMode?: boolean | undefined;
+  readonly loadedPolicyDocument: PolicyDocumentV1;
+  readonly affectedWorkspaces?: readonly PolicyWorkspaceRequirement[] | undefined;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<{
+  readonly decisionId: string;
+  readonly approval: {
+    readonly proposalDigest: string;
+    readonly policyRevision: string;
+    readonly authorizationRevision: string;
+  };
+  readonly binding: PolicyDecisionBinding;
+  readonly reviewedGeneration: string;
+  readonly expiresAtMs: number | null;
+}> {
+  const parsedGeneration = PolicyDigestV1Schema.safeParse(input.expectedReviewedGeneration);
+  if (!parsedGeneration.success) {
+    throw new PolicyPublicationRefusalError(
+      'policy_generation_conflict',
+      'Governed Policy admission requires the original confirmed reviewedGeneration.',
+      409,
+      { cause: parsedGeneration.error }
+    );
+  }
+  const decisionId = allocateEntityId('pd');
+  return admitPolicyWriteOffMain(
+    input.coreDb.dataRoot,
+    {
+      actor: toStoragePolicyActor(input.actor),
+      serverMode: input.serverMode ?? input.actor.kind !== 'local',
+      loadedPolicyDocument: input.loadedPolicyDocument,
+      proposedDocument: input.proposal.proposed,
+      baseRevision: input.proposal.baseRevision,
+      proposedRevision: policyDigest(input.proposal.proposed),
+      decisionId,
+      candidateArtifactId: input.candidate.artifactId,
+      proposalDigest: input.candidate.contentDigest,
+      requestId: input.requestId,
+      threadId: input.threadId,
+      turnId: input.turnId,
+      expectedReviewedGeneration: parsedGeneration.data,
+      ...(input.affectedWorkspaces && input.affectedWorkspaces.length > 0
+        ? { affectedWorkspaces: [...input.affectedWorkspaces] }
+        : {}),
+    },
+    { signal: input.signal }
+  );
 }
 
 /** Records the current human admission before the existing file writer can persist Policy. */

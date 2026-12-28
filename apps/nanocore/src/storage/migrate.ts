@@ -24,6 +24,10 @@ import Database from 'better-sqlite3';
 import { BetterSQLiteSession } from 'drizzle-orm/better-sqlite3';
 import { readMigrationFiles } from 'drizzle-orm/migrator';
 import { SQLiteSyncDialect } from 'drizzle-orm/sqlite-core';
+import {
+  clearCopiedChannelMessageSources,
+  hasTransientChannelMessageSources,
+} from '../composition/channel-message-sources-sql.js';
 import { BootConfigError } from '../config/mode.js';
 import { RestoreSourceUnreadableError } from '../workspace/data-root-restore-record.js';
 import {
@@ -1233,6 +1237,46 @@ export function isProvenSqliteSidecarPath(
   return false;
 }
 
+const CAPTURED_WORKSPACE_DB_PATH = /^workspaces\/[^/]+\/db\/[^/]+\.sqlite$/u;
+
+/** Identifies a Workspace SQLite database relative path inside a Data Root backup capture. */
+export function isCapturedWorkspaceDatabasePath(relativePath: string): boolean {
+  return CAPTURED_WORKSPACE_DB_PATH.test(relativePath);
+}
+
+/**
+ * Scrubs temporary desktop Channel text from one settled Workspace SQLite backup copy (A-STO-123)
+ * and removes WAL sidecars after compaction.
+ */
+export function scrubCapturedWorkspaceCopy(copyPath: string): boolean {
+  const db = new Database(copyPath, { fileMustExist: true });
+  let scrubbed = false;
+  try {
+    if (hasTransientChannelMessageSources(db)) {
+      db.pragma('secure_delete = ON');
+      db.transaction(() => {
+        clearCopiedChannelMessageSources(db);
+      }).immediate();
+      db.exec('VACUUM');
+      if (db.pragma('journal_mode = DELETE', { simple: true }) !== 'delete') {
+        throw new Error('Backup SQLite copy requires DELETE journal mode.');
+      }
+      if (db.pragma('integrity_check', { simple: true }) !== 'ok') {
+        throw new Error('Backup SQLite copy failed integrity check.');
+      }
+      scrubbed = true;
+    }
+  } finally {
+    db.close();
+  }
+  if (scrubbed) {
+    for (const sidecar of [`${copyPath}-wal`, `${copyPath}-shm`]) {
+      rmSync(sidecar, { force: true });
+    }
+  }
+  return scrubbed;
+}
+
 /**
  * Captures one SQLite database into a standalone DELETE-journal portable file using `VACUUM INTO`.
  * Runs off-Main inside the storage worker while the source database handle is held/checkpointed.
@@ -1252,37 +1296,27 @@ export function snapshotSqliteToPortableCopy(
   }
   chmodSync(destinationPath, 0o600);
   const scrubVault = options?.scrubVault;
-  if (scrubVault) {
-    const dest = new Database(destinationPath, { fileMustExist: true });
-    try {
+  const dest = new Database(destinationPath, { fileMustExist: true });
+  try {
+    const scrubChannelText = hasTransientChannelMessageSources(dest);
+    if (scrubVault || scrubChannelText) {
       dest.pragma('secure_delete = ON');
       dest
         .transaction(() => {
-          scrubVault(dest);
+          scrubVault?.(dest);
+          if (scrubChannelText) clearCopiedChannelMessageSources(dest);
         })
         .immediate();
       dest.exec('VACUUM');
-      if (dest.pragma('journal_mode = DELETE', { simple: true }) !== 'delete') {
-        throw new Error('Portable SQLite copy requires DELETE journal mode.');
-      }
-      if (dest.pragma('integrity_check', { simple: true }) !== 'ok') {
-        throw new Error('Portable SQLite copy failed integrity check.');
-      }
-    } finally {
-      dest.close();
     }
-  } else {
-    const dest = new Database(destinationPath, { fileMustExist: true });
-    try {
-      if (dest.pragma('journal_mode = DELETE', { simple: true }) !== 'delete') {
-        throw new Error('Portable SQLite copy requires DELETE journal mode.');
-      }
-      if (dest.pragma('integrity_check', { simple: true }) !== 'ok') {
-        throw new Error('Portable SQLite copy failed integrity check.');
-      }
-    } finally {
-      dest.close();
+    if (dest.pragma('journal_mode = DELETE', { simple: true }) !== 'delete') {
+      throw new Error('Portable SQLite copy requires DELETE journal mode.');
     }
+    if (dest.pragma('integrity_check', { simple: true }) !== 'ok') {
+      throw new Error('Portable SQLite copy failed integrity check.');
+    }
+  } finally {
+    dest.close();
   }
   for (const sidecar of [`${destinationPath}-wal`, `${destinationPath}-shm`]) {
     rmSync(sidecar, { force: true });
@@ -1609,11 +1643,12 @@ export async function withPrivateReadOnlyDatabase<T>(
  */
 export function withStagedDatabaseWrite<T>(
   stagedDbPath: string,
-  scope: 'core' | 'workspace' | 'nanohost',
+  scope: 'core' | 'workspace' | 'user' | 'nanohost',
   write: (tx: StorageWriteTx) => SyncValue<T>
 ): SyncValue<T> {
   const sqlite = new Database(stagedDbPath, { fileMustExist: true });
   try {
+    sqlite.pragma('secure_delete = ON');
     const store = controlStoreFor(sqlite);
     const binding =
       scope === 'core'

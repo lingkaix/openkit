@@ -5,11 +5,13 @@ import {
 } from '@openkit/config-schema';
 import {
   compareCodeUnits,
+  type PolicyActionResourceV1,
   type PolicyAgentPrincipalV1,
   type PolicyBindingV1,
   type PolicyDocumentScopeV1,
   type PolicyDocumentV1,
   PolicyDocumentV1Schema,
+  type PolicyExternalActionResourceV1,
   type PolicyGroupV1,
   type PolicyPermissionScopeSubjectV1,
   type PolicyPermissionV1Schema,
@@ -29,6 +31,7 @@ import {
 } from '@openkit/protocol/operations';
 import type { z } from 'zod';
 import {
+  compiledPolicyDocument,
   getValidatedPolicyDocument,
   RETIRED_SWITCH_ALIASES,
   registerValidatedPolicyDocument,
@@ -66,10 +69,10 @@ export interface PolicyProposal {
 /** One active human restriction, as its author published it. */
 export type HumanCondition = z.infer<typeof PolicyPermissionV1Schema>;
 
-/** The Action rights that a human condition can restrict. Only execution has a way to ask for approval. */
+/** The Action rights that a human condition can restrict. Reads and writes can require approval. */
 const ACTION_CONDITION_EFFECTS = {
   'action.discover': ['prohibit'],
-  'action.read': ['prohibit'],
+  'action.read': ['prohibit', 'require_approval'],
   'action.execute': ['prohibit', 'require_approval'],
 } satisfies Partial<Record<OperationPolicy, HumanCondition['effect'][]>>;
 export type ActionConditionRight = keyof typeof ACTION_CONDITION_EFFECTS;
@@ -77,6 +80,83 @@ export type ActionConditionRight = keyof typeof ACTION_CONDITION_EFFECTS;
 /** True for a right whose decision also reads the human Action conditions. */
 export function isActionConditionRight(operation: string): operation is ActionConditionRight {
   return Object.hasOwn(ACTION_CONDITION_EFFECTS, operation);
+}
+
+/** Exact external Action target identifying one Workspace, origin, Connection, Action and version. */
+export interface ExactExternalActionTarget {
+  readonly workspaceId: string;
+  readonly actionOrigin: PolicyExternalActionResourceV1['actionOrigin'];
+  readonly connectionId: string;
+  readonly actionId: string;
+  readonly actionVersion: string;
+}
+
+function isExactExternalActionResource(
+  resource: z.infer<typeof PolicyResourceV1Schema>,
+  workspaceId: string
+): resource is PolicyExternalActionResourceV1 {
+  return resource.kind === 'external-action' && resource.workspaceId === workspaceId;
+}
+
+/**
+ * Exact shape of the sole outside-write default-approval exception (ENG-SPC-RULES-1227):
+ * individually named people, one Workspace, exact Action version and Connection, no wildcards or
+ * groups, and no finite uses.
+ */
+export function isExactExternalWriteException(
+  statement: PolicyDocumentV1['statements'][number],
+  workspaceId: string
+): statement is HumanCondition {
+  if (
+    statement.kind !== 'permission' ||
+    statement.state !== 'active' ||
+    statement.effect !== 'allow' ||
+    statement.grant.kind !== 'ordinary' ||
+    statement.authority.kind !== 'human' ||
+    statement.author.kind !== 'human' ||
+    statement.author.id !== statement.authority.userId
+  )
+    return false;
+  const anchor = statement.lifetime.anchor;
+  const [resource] = statement.scope.resources;
+  return (
+    anchor.kind === 'workspace' &&
+    anchor.owner.kind === 'workspace' &&
+    anchor.owner.workspaceId === workspaceId &&
+    anchor.id === workspaceId &&
+    statement.lifetime.uses === undefined &&
+    statement.scope.actions.length === 1 &&
+    statement.scope.actions[0] === 'action.execute' &&
+    statement.scope.subjects.length > 0 &&
+    statement.scope.subjects.every((subject) => subject.kind === 'human') &&
+    statement.scope.resources.length === 1 &&
+    resource !== undefined &&
+    isExactExternalActionResource(resource, workspaceId)
+  );
+}
+
+function isStableActionRestriction(statement: HumanCondition, workspaceId: string): boolean {
+  const { actions, resources, subjects } = statement.scope;
+  const { anchor, uses } = statement.lifetime;
+  return (
+    (statement.effect === 'prohibit' || statement.effect === 'require_approval') &&
+    statement.grant.kind === 'ordinary' &&
+    statement.author.kind === 'human' &&
+    statement.authority.kind === 'human' &&
+    statement.author.id === statement.authority.userId &&
+    anchor.kind === 'workspace' &&
+    anchor.id === workspaceId &&
+    uses === undefined &&
+    subjects.every(
+      (subject) => subject.kind === 'human' || subject.kind === 'group' || subject.kind === 'agent'
+    ) &&
+    actions.length === 2 &&
+    actions.includes('action.read') &&
+    actions.includes('action.execute') &&
+    resources.every(
+      (resource) => resource.kind === 'action' && resource.workspaceId === workspaceId
+    )
+  );
 }
 
 function isWorkspaceContainer(
@@ -136,7 +216,7 @@ function checkPolicyOperation(
 export function policyResourceWorkspace(
   resource: z.infer<typeof PolicyResourceV1Schema>
 ): string | null {
-  if (resource.kind === 'mcp-tool') return resource.workspaceId;
+  if (resource.kind !== 'container') return resource.workspaceId;
   const container = resource.container;
   return container.kind === 'workspace' &&
     container.owner.kind === 'workspace' &&
@@ -420,6 +500,25 @@ export function checkPolicyDocument(input: unknown): PolicyDocumentV1 | Error {
       }
       continue;
     }
+    if (
+      statement.state === 'active' &&
+      statement.scope.resources.some(
+        (resource) => resource.kind === 'action' || resource.kind === 'external-action'
+      )
+    ) {
+      const anchor = statement.lifetime.anchor;
+      if (
+        statement.kind !== 'permission' ||
+        anchor.owner.kind !== 'workspace' ||
+        (!isExactExternalWriteException(statement, anchor.owner.workspaceId) &&
+          !isStableActionRestriction(statement, anchor.owner.workspaceId))
+      ) {
+        return new Error(
+          'An Action selector requires a Workspace use restriction or an exact outside-write exception.'
+        );
+      }
+      continue;
+    }
     const quarantine = statement.lifetime.anchor.kind === 'quarantine';
     if (
       quarantine &&
@@ -586,7 +685,7 @@ export function checkPolicyDocument(input: unknown): PolicyDocumentV1 | Error {
         anchor.owner.kind !== 'workspace' ||
         !['goal', 'thread', 'turn'].includes(anchor.kind) ||
         statement.scope.resources.some((resource) =>
-          resource.kind === 'mcp-tool'
+          resource.kind !== 'container'
             ? resource.workspaceId !== workspaceId
             : resource.container.owner.kind !== 'workspace' ||
               resource.container.owner.workspaceId !== workspaceId
@@ -708,8 +807,10 @@ export function checkPolicyDocument(input: unknown): PolicyDocumentV1 | Error {
     ) {
       const anchor = statement.lifetime.anchor;
       const workspaceId = anchor.owner.kind === 'workspace' ? anchor.owner.workspaceId : null;
+      if (statement.effect === 'allow')
+        return new Error('An outside-write approval exception requires one exact external Action.');
       const reason =
-        'Human Action conditions require human or group subjects and the exact Workspace, without finite uses. Only action.execute can require approval.';
+        'Human Action conditions require human or group subjects and the exact Workspace, without finite uses. Only action.read and action.execute can require approval.';
       if (
         statement.scope.actions.some(
           (action) =>
@@ -1213,6 +1314,7 @@ export function selectHumanToolConditions(input: {
     readonly workspaceId: string;
     readonly serverId: string;
     readonly toolName: string;
+    readonly sourceScope?: 'server' | 'workspace' | undefined;
     readonly subject: PolicyProposal['subject'];
     readonly restrictingPrincipals?: PolicyProposal['restrictingPrincipals'];
   };
@@ -1225,26 +1327,141 @@ export function selectHumanToolConditions(input: {
     principals: [input.proposal.subject.principal, ...(input.proposal.restrictingPrincipals ?? [])],
     action: 'tool.use',
     matches: (resource) =>
-      resource.kind === 'mcp-tool' &&
-      resource.workspaceId === workspaceId &&
-      resource.serverId === serverId &&
-      resource.toolName === toolName,
+      matchesActionMember(resource, {
+        workspaceId,
+        sourceKind: 'mcp',
+        sourceScope: input.proposal.sourceScope,
+        sourceId: serverId,
+        memberName: toolName,
+      }),
   });
 }
 
-/** Current Action conditions on one Workspace for the caller and every User that bounds its credential. */
+function matchesExactExternalAction(
+  resource: z.infer<typeof PolicyResourceV1Schema>,
+  target: ExactExternalActionTarget
+): boolean {
+  return (
+    resource.kind === 'external-action' &&
+    resource.workspaceId === target.workspaceId &&
+    resource.actionOrigin === target.actionOrigin &&
+    resource.connectionId === target.connectionId &&
+    resource.actionId === target.actionId &&
+    resource.actionVersion === target.actionVersion
+  );
+}
+
+/** Match the literal member or its whole source. Legacy MCP rules have no catalog scope. */
+function matchesActionMember(
+  resource: z.infer<typeof PolicyResourceV1Schema>,
+  member: Pick<PolicyActionResourceV1, 'workspaceId' | 'sourceKind' | 'sourceId' | 'memberName'> & {
+    readonly sourceScope?: 'server' | 'workspace' | undefined;
+  }
+): boolean {
+  if (resource.kind === 'mcp-tool')
+    return (
+      member.sourceKind === 'mcp' &&
+      resource.workspaceId === member.workspaceId &&
+      resource.serverId === member.sourceId &&
+      resource.toolName === member.memberName
+    );
+  if (
+    resource.kind !== 'action' ||
+    resource.workspaceId !== member.workspaceId ||
+    resource.sourceKind !== member.sourceKind ||
+    resource.sourceId !== member.sourceId ||
+    (resource.memberName !== null && resource.memberName !== member.memberName)
+  )
+    return false;
+  if (resource.sourceKind === 'app') return true;
+  if (!member.sourceScope) throw new Error('Policy requires the current Action catalog scope.');
+  return resource.sourceScope === member.sourceScope;
+}
+
+/** Workspace and member conditions restrict the person, every issuer and the Worker independently. */
 export function selectHumanActionConditions(input: {
   readonly document: PolicyDocumentV1;
   readonly workspaceId: string;
   readonly userIds: readonly string[];
   readonly action: ActionConditionRight;
+  readonly member?: PolicyActionResourceV1 | undefined;
+  readonly agentId?: string | undefined;
   readonly now?: number;
 }): HumanCondition[] {
-  return selectHumanConditions({
-    ...input,
-    principals: input.userIds.map((id) => ({ kind: 'human', id })),
-    matches: (resource) => isWorkspaceContainer(resource, input.workspaceId),
-  });
+  const now = input.now ?? Date.now();
+  const candidates = compiledPolicyDocument(input.document).workspaceActionConditions.get(
+    `${input.workspaceId}\0${input.action}`
+  );
+  if (!candidates || candidates.length === 0) return [];
+  const principals: PolicyProposal['subject']['principal'][] = input.userIds.map((id) => ({
+    kind: 'human',
+    id,
+  }));
+  if (input.agentId) principals.push({ kind: 'agent', id: input.agentId });
+  const matched: HumanCondition[] = [];
+  for (const entry of candidates) {
+    if (entry.notAfterMs !== null && entry.notAfterMs <= now) continue;
+    const { statement } = entry;
+    if (
+      statement.scope.subjects.some((subject) =>
+        principals.some((principal) =>
+          policySubjectMatchesPrincipal(subject, principal, input.document.groups)
+        )
+      ) &&
+      statement.scope.resources.some(
+        (resource) =>
+          isWorkspaceContainer(resource, input.workspaceId) ||
+          (input.member !== undefined && matchesActionMember(resource, input.member))
+      )
+    ) {
+      matched.push(statement);
+    }
+  }
+  return matched;
+}
+
+/**
+ * Selects active, non-expired outside-write approval exception statements matching the exact
+ * Workspace, Action origin, Connection, Action, version, individually named people, and current
+ * Server administrator author (A-POL-93, ENG-SPC-RULES-1227).
+ */
+export function selectExternalActionWriteExceptions(input: {
+  readonly document: PolicyDocumentV1;
+  readonly target: ExactExternalActionTarget;
+  /** Every person bound to the call (must all be individually named by the same exception statement). */
+  readonly userIds: readonly string[];
+  /** Current Server administrator eligibility check for the statement's author (A-POL-93). */
+  readonly authorCurrent: (authorId: string) => boolean;
+  readonly now?: number;
+}): HumanCondition[] {
+  const uniqueUserIds = [...new Set(input.userIds.filter((id) => id.length > 0))];
+  if (uniqueUserIds.length === 0) return [];
+  const now = input.now ?? Date.now();
+  const key = [
+    input.target.workspaceId,
+    input.target.actionOrigin,
+    input.target.connectionId,
+    input.target.actionId,
+    input.target.actionVersion,
+  ].join('\0');
+  const candidates = compiledPolicyDocument(input.document).externalActionWriteExceptions.get(key);
+  if (!candidates || candidates.length === 0) return [];
+  const matched: HumanCondition[] = [];
+  for (const entry of candidates) {
+    if (entry.notAfterMs !== null && entry.notAfterMs <= now) continue;
+    const { statement } = entry;
+    const [resource] = statement.scope.resources;
+    if (!resource || !matchesExactExternalAction(resource, input.target)) continue;
+    if (statement.author.kind !== 'human' || !input.authorCurrent(statement.author.id)) continue;
+    if (
+      uniqueUserIds.every((id) =>
+        statement.scope.subjects.some((subject) => subject.kind === 'human' && subject.id === id)
+      )
+    ) {
+      matched.push(statement);
+    }
+  }
+  return matched;
 }
 
 /** One selection for every human condition: the owners differ only in the right and the resource. */
@@ -1282,7 +1499,8 @@ function selectHumanConditions(input: {
           policySubjectMatchesPrincipal(subject, principal, input.document.groups)
         )
       ) &&
-      statement.scope.actions.includes(input.action) &&
+      (statement.scope.actions.includes(input.action) ||
+        (input.action === 'tool.use' && statement.scope.resources[0]?.kind === 'action')) &&
       statement.scope.resources.some(input.matches)
     );
   });

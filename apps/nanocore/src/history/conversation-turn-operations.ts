@@ -1,7 +1,6 @@
 import type { Item, Thread, Turn, UserMessageItemSchema } from '@openkit/protocol';
 import { deriveEntityId } from '@openkit/protocol';
 import type { z } from 'zod';
-import { QUICK_CHAT_AGENT_ID } from '../conversation/quick-chat-agent.js';
 import { readConversationGoalLinkInTx } from '../goals/goal-task-state.js';
 import {
   defineOwnerStorageOperations,
@@ -17,6 +16,7 @@ import {
   requireArtifactVersion,
   requireSharable,
 } from './artifact-storage-operations.js';
+import { QUICK_CHAT_AGENT_ID } from './core-agent-ids.js';
 import {
   conversationMessageId,
   hasAssistantAnswer,

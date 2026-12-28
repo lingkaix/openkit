@@ -145,7 +145,7 @@ function writeConfiguredProviderAndAgentTree(
         runtime: {
           kind: 'codex',
           adapter: 'codex',
-          version: '0.169.0',
+          version: '0.180.0',
           image: {
             kind: 'reference',
             ref: 'openkit/worker-runtimes:dev',

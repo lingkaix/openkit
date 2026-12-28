@@ -1528,6 +1528,10 @@ describe('explicit Codex Login setup metadata', () => {
             'Model image-only cannot start a Worker because its reachable members do not accept text input: custom-local/uncatalogued/image-only (image).',
         }),
       ]);
+      expect(refusedImage.productRefusal).toContain('image-only');
+      expect(refusedImage.productRefusal).toContain('text input');
+      expect(refusedImage.productRefusal).not.toContain('custom-local');
+      expect(refusedImage.productRefusal).not.toContain('uncatalogued/image-only');
 
       // Disjoint usable members block Worker naming both members and their kinds, while Assistant stays usable.
       const assistantDisjoint = resolveInternalRoleProfile({
@@ -1558,6 +1562,10 @@ describe('explicit Codex Login setup metadata', () => {
             'Model disjoint-usable cannot start a Worker because its reachable members have no input kinds in common: custom-local/uncatalogued/text-image (text, image), custom-local/uncatalogued/audio-only (audio).',
         }),
       ]);
+      expect(refusedDisjoint.productRefusal).toContain('disjoint-usable');
+      expect(refusedDisjoint.productRefusal).toContain('text input');
+      expect(refusedDisjoint.productRefusal).not.toContain('custom-local');
+      expect(refusedDisjoint.productRefusal).not.toContain('uncatalogued/');
 
       // Disjoint momentarily-away local member still blocks Worker naming it as momentarily away, while Assistant stays usable.
       const assistantAway = resolveInternalRoleProfile({
@@ -1588,6 +1596,11 @@ describe('explicit Codex Login setup metadata', () => {
             'Model disjoint-away cannot start a Worker because its reachable members have no input kinds in common: custom-local/uncatalogued/text-image (text, image), away-audio/local-audio (audio, momentarily away).',
         }),
       ]);
+      expect(refusedAway.productRefusal).toContain('disjoint-away');
+      expect(refusedAway.productRefusal).toContain('text input');
+      expect(refusedAway.productRefusal).not.toContain('custom-local');
+      expect(refusedAway.productRefusal).not.toContain('away-audio');
+      expect(refusedAway.productRefusal).not.toContain('local-audio');
 
       // Unkeyed audio backup, unselected manual audio backup, and disallowed nested image-only branch do NOT block Worker start.
       const admittedUnkeyed = resolveAgentSetup(
@@ -1643,6 +1656,47 @@ describe('explicit Codex Login setup metadata', () => {
           (entry) => entry.id === 'nested-disjoint'
         )?.modelParameters?.inputModalities
       ).toEqual(['text']);
+
+      // allowedLogicalModelIds: "all" excludes Assistant-only / disjoint-input models from the
+      // Worker's admitted route set while still refusing an explicit override of image-only.
+      const allAllowed = resolveAgentSetup(
+        agentConfig({
+          models: {
+            preferredLogicalModelId: 'text-default',
+            allowedLogicalModelIds: 'all',
+          },
+        }),
+        {
+          gatewayConfig: snapshot.gatewayConfig,
+          providerRegistry: snapshot.providerRegistry,
+        }
+      );
+      expect(allAllowed.diagnostics).toEqual([]);
+      const allowedIds = allAllowed.setup?.logicalModels.allowed.map((entry) => entry.id) ?? [];
+      expect(allowedIds).toContain('text-default');
+      expect(allowedIds).not.toContain('image-only');
+      expect(allowedIds).not.toContain('disjoint-usable');
+      expect(allowedIds).not.toContain('disjoint-away');
+      const overrideImage = resolveAgentSetup(
+        agentConfig({
+          models: {
+            preferredLogicalModelId: 'text-default',
+            allowedLogicalModelIds: 'all',
+          },
+        }),
+        {
+          gatewayConfig: snapshot.gatewayConfig,
+          providerRegistry: snapshot.providerRegistry,
+          requestedLogicalModelId: 'image-only',
+        }
+      );
+      expect(overrideImage.setup).toBeNull();
+      expect(overrideImage.diagnostics).toContainEqual(
+        expect.objectContaining({
+          code: 'agent_setup.model_incompatible_inputs',
+          message: expect.stringContaining('custom-local/uncatalogued/image-only (image)'),
+        })
+      );
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

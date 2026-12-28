@@ -229,6 +229,31 @@ export function archiveWorkEffects(reader: HistoryReader, input: Drain): Lifecyc
   return effects;
 }
 
+function claimedWithoutDisposition(tx: StorageReadTx) {
+  return tx.all<StoredGateRow>(
+    `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
+     WHERE claim = 'claimed' AND disposition IS NULL
+     ORDER BY created_at, request_id`
+  );
+}
+
+/** The recovery of a running call and the closeout of a claimed Gate both leave an unknown outcome. */
+export function inspectRestoreWork(tx: StorageReadTx, workspaceId: string) {
+  const unknown = new Set(claimedWithoutDisposition(tx).map((gate) => gate.raising_turn_id));
+  for (const { turnId } of tx.all<{ turnId: string }>(
+    `SELECT turn_id AS turnId FROM capability_calls WHERE turn_id IS NOT NULL AND status IN ('running', 'unknown')
+     UNION SELECT raising_turn_id FROM pending_requests WHERE disposition = 'outcome-unknown'`
+  ))
+    unknown.add(turnId);
+  return {
+    unfinishedCount: countUnfinishedWorkInTx(tx, workspaceId),
+    unfinishedTurnIds: listUnfinishedTurnRows(tx, { kind: 'workspace', workspaceId })
+      .map(({ turn }) => turn.id)
+      .sort(),
+    unknownEffectTurnIds: [...unknown].sort(),
+  };
+}
+
 /** Close captured approvals before ending their Turns. A live effect keeps its slot until acknowledged. */
 export function settleWorkspaceWork(writer: HistoryWriter, input: Drain) {
   const { workspaceId, actorUserId, reason } = input;
@@ -241,12 +266,7 @@ export function settleWorkspaceWork(writer: HistoryWriter, input: Drain) {
   if (restored) {
     // On a restored snapshot no approved command or captured call is still executing; seal any
     // claimed-without-disposition Gate as outcome-unknown so closeout finishes cleanly (A-STO-32).
-    const claimedGates = writer.tx.all<StoredGateRow>(
-      `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
-       WHERE claim = 'claimed' AND disposition IS NULL
-       ORDER BY created_at, request_id`
-    );
-    for (const gate of claimedGates) {
+    for (const gate of claimedWithoutDisposition(writer.tx)) {
       runObjectFactWrite(writer.tx, {
         kind: 'fact',
         object: 'Gate',

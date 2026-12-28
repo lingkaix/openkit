@@ -2,6 +2,7 @@ import { canonicalJsonText, compareCodeUnits } from '@openkit/protocol';
 import {
   type HostDesiredObject,
   HostDesiredObjectSchema,
+  HostImagePresenceResultSchema,
   type HostObjectInventorySchema,
   type HostObjectStatus,
   HostObjectStatusSchema,
@@ -1004,6 +1005,15 @@ function successContradiction(
 ): { readonly reason: string; readonly failedCheck: string } | null {
   const id = existing.objectId;
   if (existing.kind === 'image') {
+    if (existing.spec.operation === 'presence') {
+      const answer = HostImagePresenceResultSchema.safeParse(status.result);
+      return answer.success && answer.data.digest === existing.spec.imageDigest
+        ? null
+        : {
+            reason: `Archive presence for ${id} does not match its request.`,
+            failedCheck: 'image.presence',
+          };
+    }
     const digest = typeof status.result.digest === 'string' ? status.result.digest : null;
     if (digest === null || !VALID_SHA256_DIGEST.test(digest)) {
       return {
@@ -2534,18 +2544,19 @@ function decideApplySync(
         }
         continue;
       }
+      // The presence digest identifies the query even when its answer is absent.
+      const imageDigest =
+        existing.kind === 'image' &&
+        existing.spec.operation !== 'presence' &&
+        typeof status.result.digest === 'string'
+          ? status.result.digest
+          : null;
       const successOutcome: Exclude<DesiredStepOutcome, { readonly state: 'open' }> = {
         state: 'succeeded',
-        imageDigest:
-          existing.kind === 'image' && typeof status.result.digest === 'string'
-            ? status.result.digest
-            : null,
+        imageDigest,
         settledAt: observedAt,
       };
-      const nextHandoff =
-        existing.kind === 'image' && typeof status.result.digest === 'string'
-          ? startImageHandoff(status.result.digest)
-          : existing.handoff;
+      const nextHandoff = imageDigest !== null ? startImageHandoff(imageDigest) : existing.handoff;
       if (nextHandoff === 'refused') return halfPresentRefusal();
       const { nextObligations, stepTransitions: closedSteps } = dischargeObligations(
         existing.obligations,

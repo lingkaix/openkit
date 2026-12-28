@@ -658,7 +658,7 @@ describe('The preparation of a Worker environment', () => {
       agentId: 'agent_codex_host',
       principalId: env.adminUserId,
       adapterId: 'codex',
-      adapterVersion: '0.169.0',
+      adapterVersion: '0.180.0',
       runtimeFamily: 'codex',
       imageDigest: `sha256:${'1'.repeat(64)}`,
       storageRef,

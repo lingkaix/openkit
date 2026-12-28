@@ -126,6 +126,7 @@ import {
   reportFollowUpError,
   type SourceRegistrationContext,
   tellCommand,
+  type WithheldSources,
   waitingTells,
 } from './pending-tells.js';
 import { readServerMaintenanceEffect } from './server-knowledge-service.js';
@@ -221,7 +222,11 @@ export interface MaintainedNotebook<
   readonly readers: string;
   readonly currentRevision: () => Promise<string>;
   /** Reads what is open for whoever can read the Thread of the run. */
-  readonly read: (threadId: string, signal: AbortSignal) => Promise<NotebookPages>;
+  readonly read: (
+    threadId: string,
+    signal: AbortSignal,
+    withheldSources?: WithheldSources
+  ) => Promise<NotebookPages>;
   /** The setting of its owner for maintenance, as it is now. */
   readonly setting: () => KnowledgeMaintenance | null | undefined;
   /** When true, every edit stays a Proposal for a person even when automatic publication is on. */
@@ -419,6 +424,7 @@ export function createNotebookMaintenance(
       baseRevision,
       summary,
       changes: Object.fromEntries(copy),
+      ...(notebook.withheldSources?.size && { withheldSources: notebook.withheldSources }),
       context,
     };
     const given = delegationOf(home);
@@ -724,7 +730,15 @@ export function createNotebookMaintenance(
           ? await home.readProposal(task.input.proposalId, turn.threadId, signal)
           : null;
 
-      const notebook = await home.read(turn.threadId, signal);
+      const unseen =
+        !follow && ownerScope.kind === 'workspace'
+          ? await waitingTells(run.history, ownerScope, turn.threadId)
+          : null;
+      const notebook = await home.read(
+        turn.threadId,
+        signal,
+        follow?.withheldSources ?? unseen?.withheldSources
+      );
       let waitingItemIds: readonly string[] = [];
       // Oldest-first conversation learning applies to Workspace Knowledge and User Memory
       // maintenance (not Proposal revisions, tells, or Server Knowledge).
@@ -886,9 +900,12 @@ export function createNotebookMaintenance(
         }
       } else if (!priorCompleted?.settledThroughRevision) {
         // Establish the first baseline without consuming Sources this run was never given.
-        const unseen = await waitingTells(run.history, ownerScope, turn.threadId);
-        nextKnowledgeMaintenance.settledThroughRevision = unseen.revision;
-        nextKnowledgeMaintenance.pendingTellSourceIds = unseen.waiting.map((source) => source.id);
+        const baseline = unseen ?? (await waitingTells(run.history, ownerScope, turn.threadId));
+        nextKnowledgeMaintenance.settledThroughRevision = baseline.revision;
+        nextKnowledgeMaintenance.pendingTellSourceIds = [
+          ...baseline.waiting,
+          ...baseline.damaged,
+        ].map((source) => source.id);
       }
 
       const open = [...notebook.pages.values()]
@@ -1255,9 +1272,9 @@ export function createNotebookMaintenance(
       const thread = await maintenanceThread(history, home.ownerScope);
       if (!prior) {
         if (thread) {
-          const { waiting } = await waitingTells(history, home.ownerScope, thread.id);
+          const { waiting, damaged } = await waitingTells(history, home.ownerScope, thread.id);
           if (
-            waiting.length >= MAX_PENDING_TELL_SOURCES &&
+            waiting.length + damaged.length >= MAX_PENDING_TELL_SOURCES &&
             !(await getCoreStorageClient(dataRoot).findReplay(
               target,
               knowledgeWorkOperations.ops.maintain,
@@ -1422,7 +1439,8 @@ export function createKnowledgeMaintenanceOperations(
           head ?? (await ensureWorkspaceKnowledgeInitialized(dataRoot, workspaceId, caller, signal))
         ).notebookCommit;
       },
-      read: (threadId, during) => readNotebookPages({ ...history, signal: during }, threadId),
+      read: (threadId, during, withheld) =>
+        readNotebookPages({ ...history, signal: during }, threadId, { withheldSources: withheld }),
       setting: () =>
         findWorkspaceConfig(runtimeConfig.current(), workspaceId)?.config.workspace
           .knowledgeMaintenance,

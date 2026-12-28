@@ -2,8 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import type {
   ActionField,
   ActionObject,
-  ConnectorAction,
-  ConnectorDeclaration,
+  LegacyConnectorAction,
+  LegacyConnectorDeclaration,
 } from '@openkit/config-schema/action-declaration';
 import { expect, it, vi } from 'vitest';
 import { testEntityId } from '../test-support/entity-ids.js';
@@ -30,7 +30,7 @@ const paths = {
 
 function pin(
   kind: keyof typeof paths,
-  region: ConnectorAction['connection']['region'] = 'SEA',
+  region: LegacyConnectorAction['connection']['region'] = 'SEA',
   shopFields = schema({ shopId: text })
 ) {
   const report = kind === 'sales' || kind === 'dishes';
@@ -56,12 +56,12 @@ function pin(
       : kind === 'menu'
         ? schema({ menuList: array(schema({ name: text })) })
         : schema({ stockItems: array(schema({ sizeUid: text })) });
-  const body: ConnectorAction['action']['http']['body'] = {
+  const body: LegacyConnectorAction['action']['http']['body'] = {
     corporationId: { from: 'connection', field: 'corporationId' },
   };
   for (const field of input.required) body[field] = { from: 'input', field };
   if (kind === 'menu') body.channelType = { from: 'constant', value: 'POS' };
-  const declaration: ConnectorDeclaration = {
+  const declaration: LegacyConnectorDeclaration = {
     kind: 'http',
     authentication: 'restosuite-signature',
     actions: [
@@ -78,7 +78,9 @@ function pin(
     ],
   };
   const { digest, declaration: compiled } = actionRegistry.compileConnector(declaration);
+  if (compiled.kind !== 'http') throw new Error('Expected legacy HTTP connector.');
   return {
+    kind: 'http' as const,
     key: { origin: 'connector', scope: { kind: 'server' }, entryId: 'vendor', actionId: kind },
     workspaceId,
     version: digest,
@@ -96,7 +98,7 @@ function pin(
         secretKey: testEntityId('grant', 'signing'),
       },
     },
-  } satisfies ConnectorAction;
+  } satisfies LegacyConnectorAction;
 }
 
 function fixture() {

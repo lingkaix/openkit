@@ -23,8 +23,10 @@ const QUARANTINE_CHECKS = ['layout', 'database', 'records', 'recovery'] as const
  */
 export function createStoppedWorkOperations(
   dataRoot: string,
-  /** What the connected Host reports now. */
-  readConnectedHost: () => { readonly targetId: string; readonly physicalEpoch: string } | null
+  /** One snapshot of the live targets, without the physical connections. */
+  readConnectedHosts: () =>
+    | readonly { readonly targetId: string; readonly physicalEpoch: string }[]
+    | null
 ): {
   readonly operations: Pick<
     OperationImplementations,
@@ -63,16 +65,16 @@ export function createStoppedWorkOperations(
           const failed = QUARANTINE_CHECKS.find((name) => name === check);
           return scope === 'workspace' && failed ? [{ workspaceId: id, check: failed }] : [];
         });
-        const live = readConnectedHost();
+        const connectedHosts = (readConnectedHosts() ?? []).map(({ targetId, physicalEpoch }) => ({
+          targetId,
+          physicalEpoch,
+        }));
         const read = (isHostReadable: boolean) =>
           client().read(coreTarget(dataRoot), cleanupView, {
             caller,
             observedAt: new Date().toISOString(),
             isHostReadable,
-            connectedHost: live && {
-              targetId: live.targetId,
-              physicalEpoch: live.physicalEpoch,
-            },
+            connectedHosts,
             quarantined,
           });
         return read(true).catch((error: unknown) => {

@@ -10,6 +10,7 @@ import type {
   FileWorkerKeepAsFoundInput,
   FileWorkerKeptWorkspace,
   FileWorkerWorkspaceDamage,
+  FileWorkerWorkspaceLoss,
 } from '../storage/file-worker-protocol.js';
 import {
   readDataRootLayoutMarker,
@@ -35,9 +36,13 @@ import {
 } from './workspace-backup-bundle.js';
 import {
   type BackupIdentity,
+  isUnreadableSource,
   LEFT_OUT_OF_COPIES,
   publishWorkspaceBackup,
+  requireNamedWorkerLosses,
+  type UnreadableSourceFile,
   verifyReadableBackup,
+  workerLossDigest,
 } from './workspace-backup-files.js';
 
 /**
@@ -74,11 +79,20 @@ const ARCHIVE_ENTRY_BYTES = 8 * 1024;
 type Place = Pick<BackupIdentity, 'dataRoot' | 'workspaceId' | 'sourceGeneration'>;
 
 /** Everything at the place of a Workspace, also what no Workspace has. */
-function treeAsFound({ dataRoot, workspaceId, sourceGeneration }: Place) {
+function treeAsFound(
+  { dataRoot, workspaceId, sourceGeneration }: Place,
+  unreadable?: Map<string, UnreadableSourceFile>
+) {
   const root = workspaceLiveDir(dataRoot, workspaceId);
   /** Links and special files. */
   const others: string[] = [];
-  const tree = measureTree(root, { other: (path) => others.push(path) });
+  const tree = measureTree(root, {
+    other: (path) => others.push(path),
+    unreadable(path, state, cause) {
+      if (!unreadable || !isUnreadableSource(cause)) throw cause;
+      unreadable.set(path, { state, cause });
+    },
+  });
   const databasePath = workspaceGenerationPath(root, workspaceId, sourceGeneration);
   const database = relative(root, databasePath).replaceAll(sep, '/');
   const databases = new Set([
@@ -103,9 +117,18 @@ function digestOfDamage(
 }
 
 /** Reads a closed Workspace at its place, and names everything in it that is damaged. */
-export async function findWorkspaceDamage(input: Place): Promise<FileWorkerWorkspaceDamage | null> {
+export function findWorkspaceDamage(
+  input: Place & { readonly includeWorkerLoss?: false }
+): Promise<FileWorkerWorkspaceDamage | null>;
+export function findWorkspaceDamage(
+  input: Place & { readonly includeWorkerLoss?: boolean }
+): Promise<FileWorkerWorkspaceDamage | FileWorkerWorkspaceLoss | null>;
+export async function findWorkspaceDamage(
+  input: Place & { readonly includeWorkerLoss?: boolean }
+): Promise<FileWorkerWorkspaceDamage | FileWorkerWorkspaceLoss | null> {
   const { workspaceId } = input;
-  const found = treeAsFound(input);
+  const unreadable = new Map<string, UnreadableSourceFile>();
+  const found = treeAsFound(input, unreadable);
   const { root, tree, others, database, databases } = found;
   const failedChecks: string[] = [];
   const fail = (records: string, cause: unknown) => {
@@ -136,16 +159,29 @@ export async function findWorkspaceDamage(input: Place): Promise<FileWorkerWorks
           !isProvenSqliteSidecarPath(path, databases) &&
           !LEFT_OUT_OF_COPIES.has(path.split('/')[0]!)
       );
-    // A lost file of a finished Worker is no damage here, because a backup is made without it.
-    const unreadable = await readWorkspaceCopyDatabase(join(root, database), (tx) =>
-      findUnreadableRecords(
-        WORKSPACE_RECORDS,
-        new WorkspaceCopy(workspaceId, root, new Set(files), tx)
-      )
-    );
-    for (const { records, cause } of unreadable) fail(records, cause);
+    const lostWorkerFiles = await readWorkspaceCopyDatabase(join(root, database), async (tx) => {
+      const copy = new WorkspaceCopy(
+        workspaceId,
+        root,
+        new Set(files),
+        tx,
+        false,
+        new Set(unreadable.keys())
+      );
+      const failures = await findUnreadableRecords(WORKSPACE_RECORDS, copy);
+      for (const { records, cause } of failures) fail(records, cause);
+      requireNamedWorkerLosses(unreadable, copy.lostWorkerFiles);
+      return copy.lostWorkerFiles;
+    });
+    if (failedChecks.length === 0) {
+      if (!input.includeWorkerLoss) return null;
+      const observationDigest = workerLossDigest(root, tree, unreadable, lostWorkerFiles);
+      return observationDigest === null ? null : { observationDigest };
+    }
   }
-  if (failedChecks.length === 0) return null;
+  // A damaged original must be archived byte for byte, including every file still present.
+  if (unreadable.size)
+    throw new WorkerTaskError('recovery_required', 'The damaged Workspace cannot be read in full.');
 
   return {
     damageDigest: digestOfDamage(found, failedChecks),
@@ -246,6 +282,7 @@ export async function verifyKeptWorkspace(input: {
 }): Promise<void> {
   const { dataRoot, workspaceId, kept } = input;
   try {
+    if (!kept.manifestDigest) throw new Error('The kept copy has no verified digest.');
     const expected = {
       bundleDir: workspaceBackupDir(dataRoot, workspaceId, kept.backupId),
       expectedWorkspaceId: workspaceId,
@@ -254,11 +291,14 @@ export async function verifyKeptWorkspace(input: {
       expectedPurposes: ['preservation'],
       expectedSourceGeneration: kept.sourceGeneration,
       expectedManifestDigest: kept.manifestDigest,
+      expectedRequest: kept.admission?.request,
     } as const;
-    const { asFound } = verifyServerWorkspaceBackupSealSync({
+    const { asFound, capturedRevision } = verifyServerWorkspaceBackupSealSync({
       ...expected,
       mayBeAsFound: true,
     }).manifest;
+    if (kept.admission && kept.admission.revision !== capturedRevision)
+      throw new Error('The kept copy belongs to a different Workspace revision.');
     if (!asFound) {
       await verifyReadableBackup(expected);
       return;

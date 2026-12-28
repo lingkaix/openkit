@@ -33,9 +33,11 @@ import { readDataRootLayoutMarker, serverOwnerRelativePath } from '../storage/fs
 import {
   assertNativeBaseline,
   backupVersionMismatchMessage,
+  isCapturedWorkspaceDatabasePath,
   SPLIT_STORAGE_JOURNALS,
   type SplitStorageOwner,
   type StorageMigrationScope,
+  scrubCapturedWorkspaceCopy,
   upgradeRestoreCopy,
   verifyPortableSqliteIntegrity,
 } from '../storage/migrate.js';
@@ -99,7 +101,7 @@ export async function sealDataRootBackup({
   captured,
   startedAt,
 }: SealDataRootBackupInput): Promise<VerifiedDataRootBackup> {
-  const contentInventory = [...captured.files]
+  let contentInventory = [...captured.files]
     .map(([path, { bytes, digest }]) => ({ bytes, digest, path }))
     .sort((left, right) => compareCodeUnits(left.path, right.path));
   try {
@@ -118,6 +120,39 @@ export async function sealDataRootBackup({
       `Core cannot read the database ${cause.path} of the copy.`,
       { cause }
     );
+  }
+  // Remove temporary desktop Channel message text once, only after every database passed
+  // admission and integrity checks, so a damaged Workspace always reports recovery_required
+  // with its exact database path (A-STO-30, A-STO-34, A-STO-123).
+  const droppedSidecars = new Set<string>();
+  const scrubbedEntries = new Map<string, { readonly bytes: number; readonly digest: string }>();
+  for (const entry of contentInventory) {
+    if (!isCapturedWorkspaceDatabasePath(entry.path)) continue;
+    const copy = join(backupRoot, entry.path);
+    let scrubbed: boolean;
+    try {
+      scrubbed = scrubCapturedWorkspaceCopy(copy);
+    } catch (cause) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Core cannot read the database ${entry.path} of the copy.`,
+        { cause }
+      );
+    }
+    if (scrubbed) {
+      const { byteLength: bytes, contentDigest: digest } = await measureCanonicalFileAsync(copy);
+      scrubbedEntries.set(entry.path, { bytes, digest });
+      droppedSidecars.add(`${entry.path}-wal`);
+      droppedSidecars.add(`${entry.path}-shm`);
+    }
+  }
+  if (scrubbedEntries.size > 0) {
+    contentInventory = contentInventory
+      .filter((entry) => !droppedSidecars.has(entry.path))
+      .map((entry) => {
+        const next = scrubbedEntries.get(entry.path);
+        return next ? { bytes: next.bytes, digest: next.digest, path: entry.path } : entry;
+      });
   }
   // The thread also serves secrets, so it does other work between two files.
   await syncCanonicalTreeAsync(backupRoot);

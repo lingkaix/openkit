@@ -357,7 +357,7 @@ export function createGoalCoordinator(
         await readNotebookPages(
           { ...workspaceHistory(dataRoot, workspaceId, reader), signal },
           outputThreadId,
-          goalId
+          { allowedGoalId: goalId }
         ),
         goalId
       );

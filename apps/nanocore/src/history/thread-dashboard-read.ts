@@ -1,6 +1,8 @@
-import type { TimelineItem } from '@openkit/app-api-schemas';
+import type { ThreadTaskInput, TimelineItem } from '@openkit/app-api-schemas';
 import { type Item, type Thread, ThreadIdSchema } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
 import { readGoalThreadSummaryInTx } from '../goals/goal-task-state.js';
+import { StructuredWorkerDelegationRequestSchema } from '../internal-agents/delegation.js';
 import { contentMount } from '../storage/content-body.js';
 import {
   defineOwnerStorageOperations,
@@ -11,6 +13,7 @@ import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import { mayReadThreadRecord, type StorageCaller } from '../storage/storage-caller.js';
 import { isReviewBackingArtifact } from './artifact-storage-operations.js';
 import { currentArtifactVersion } from './artifact-version-records.js';
+
 import { type GateRecord, OPEN_REQUESTS_PER_THREAD, rowToGateRecord } from './gate.js';
 import { SELECT_GATE_COLUMNS } from './gate-records.js';
 import {
@@ -22,6 +25,7 @@ import {
   listTurnRowsBefore,
   readActiveTurnRow,
   readThreadRow,
+  readTurnRow,
   type TurnMetadata,
 } from './history-records.js';
 import { mayReadThreadItem } from './reference-audience.js';
@@ -34,9 +38,15 @@ import {
   type TimelineShape,
   typesOf,
 } from './thread-timeline-windows.js';
+import { workerInputId } from './turn-command-operations.js';
 
-/** Most settled requests and Artifacts that one dashboard shows. */
-const LIMITS = { settledRequests: 8, artifacts: 8, planBytes: 4608 } as const;
+/** Most settled requests, Artifacts, and Task inputs that one dashboard shows. */
+const LIMITS = {
+  settledRequests: 8,
+  artifacts: 8,
+  planBytes: 4608,
+  taskInputs: 8,
+} as const;
 
 interface DashboardRequest extends HistoryRequest {
   readonly owner: { readonly kind: 'workspace'; readonly workspaceId: string };
@@ -66,6 +76,11 @@ export interface StoredDashboard {
   readonly latestPlan: TimelineItem | null;
   /** Outputs that the Thread named last, newest first. */
   readonly artifacts: readonly { readonly artifactId: string; readonly version: number }[];
+  /** Only the runtime can prove that a Worker took these exact instructions. */
+  readonly taskInputCandidates: readonly (ThreadTaskInput & {
+    readonly turnId: string;
+    readonly digest: string;
+  })[];
   /** Every open request that this person may answer, and the newest settled ones of the current run. */
   readonly requests: readonly GateRecord[];
   /** The Threads of the Tasks when this Thread is the narrative of a Goal. */
@@ -138,6 +153,7 @@ function readDashboard(ctx: StorageReadContext, request: DashboardRequest): Stor
       : null,
     latestPlan: readLatestPlan(reader),
     artifacts: readNewestOutputs(reader),
+    taskInputCandidates: readTaskInputCandidates(reader),
     requests: readRequests(reader, caller, current?.turn.id ?? null),
     goal: work && { open: work.open, taskThreadIds: work.taskThreadIds },
   };
@@ -204,6 +220,40 @@ function readLatestPlan(reader: TimelineReader): TimelineItem | null {
     LIMITS.planBytes,
     readItemPlace(reader, id)
   );
+}
+
+/** The newest authorized Coordinator requests, in presentation order. Never infer a Task from human JSON. */
+function readTaskInputCandidates(reader: TimelineReader) {
+  const inputs = [];
+  for (const id of newestItems(reader, 'user-message', LIMITS.taskInputs).reverse()) {
+    const item = readPlacedItem(reader, id);
+    if (
+      item.type !== 'user-message' ||
+      item.threadId !== reader.threadId ||
+      item.id !== workerInputId(item.turnId) ||
+      item.actor.kind !== 'agent' ||
+      !reader.mayRead(item)
+    )
+      continue;
+    const turn = readTurnRow(reader.tx, reader.owner, item.turnId);
+    if (turn?.turn.threadId !== reader.threadId || turn.turn.triggerSource?.kind !== 'handoff')
+      continue;
+    let request: unknown;
+    try {
+      request = JSON.parse(item.text);
+    } catch {
+      continue;
+    }
+    const parsed = StructuredWorkerDelegationRequestSchema.safeParse(request);
+    if (!parsed.success) continue;
+    inputs.push({
+      itemId: item.id,
+      turnId: item.turnId,
+      digest: `sha256:${sha256Hex(item.text)}`,
+      objective: parsed.data.objective,
+    });
+  }
+  return inputs;
 }
 
 /** References to a version that is still the current one. The evidence of a Review is no output. */

@@ -125,7 +125,7 @@ function makeAep(input: {
       profileId: null,
       displayName: `Agent ${input.agentId}`,
       runtimeKind: input.adapter,
-      runtimeVersion: input.adapter === 'codex' ? '0.169.0' : '1.5.2',
+      runtimeVersion: input.adapter === 'codex' ? '0.180.0' : '1.11.0',
       instructions: [],
       capabilityRequests: [],
     },
@@ -600,7 +600,7 @@ describe('work.peer.list and work.peer.read contract (per-call Agent-scoped thre
         agentId: w.agentId,
         principalId: w.userId,
         adapterId: w.adapter,
-        adapterVersion: w.adapter === 'codex' ? '0.169.0' : '1.5.2',
+        adapterVersion: w.adapter === 'codex' ? '0.180.0' : '1.11.0',
         runtimeFamily: w.adapter,
         imageDigest: IMAGE_DIGEST,
         storageRef: sbx.storage.storageRef,
@@ -678,7 +678,7 @@ describe('work.peer.list and work.peer.read contract (per-call Agent-scoped thre
              protocol_version, capabilities_json, max_open_sessions, max_active_turns,
              open_session_count, active_turn_count, lifecycle_state, drain_state,
              next_sequence, operation_state, created_at, updated_at
-           ) VALUES (1, 'h_priv', ?, 'hbind_priv', 'compat_priv', 'pi', 'pi', '1.5.2',
+           ) VALUES (1, 'h_priv', ?, 'hbind_priv', 'compat_priv', 'pi', 'pi', '1.11.0',
                      1, '{}', 2, 1, 1, 1, 'ready', 'accepting', 1, 'idle', ?, ?)`
         )
         .run(sbx1.sandboxRuntimeId, BASE_TIME, BASE_TIME);

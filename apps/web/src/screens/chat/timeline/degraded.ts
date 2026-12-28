@@ -1,4 +1,5 @@
 import { ApiCallError } from '@openkit/core-client';
+import { redactSecretShapedText } from '../../settings/secret-safe';
 import { fillCopy, timelineCopy } from './copy';
 import { formatRelativeAge } from './time';
 
@@ -298,12 +299,29 @@ const isPolicyUnavailable = (error: unknown): boolean =>
   error.status === 503 &&
   error.code === 'policy_admission_unavailable';
 
+const WORKER_SETUP_REFUSAL_CODES = new Set([
+  'agent_not_ready',
+  'task_mode_not_delegated',
+  'model_not_supported_by_agent',
+]);
+
+/** Closed Core admission refusals that explain why a Worker or model choice cannot start. */
+export function isWorkerSetupRefusal(error: unknown): error is ApiCallError {
+  return (
+    error instanceof ApiCallError &&
+    error.code !== null &&
+    WORKER_SETUP_REFUSAL_CODES.has(error.code) &&
+    error.message.trim().length > 0
+  );
+}
+
 /** Copy for a send failure. Never describes the failure as a worker report. */
 export function sendFailureCopy(kind: SendFailureKind, error: unknown): string {
   if (kind === 'kept') return timelineCopy.keepDraft;
   if (kind === 'unknown') return timelineCopy.sendUnknown;
   if (kind === 'refused')
     return isPolicyUnavailable(error) ? timelineCopy.policyUnusable : timelineCopy.policyRefuses;
+  if (isWorkerSetupRefusal(error)) return redactSecretShapedText(error.message.trim());
   return timelineCopy.notSent;
 }
 

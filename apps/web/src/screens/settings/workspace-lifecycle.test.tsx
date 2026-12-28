@@ -5,7 +5,9 @@ import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { axe } from 'vitest-axe';
 import { CoreClientProvider } from '../../app/core-client';
+import { accountAdmissionKey } from '../account/session';
 import { chatKeys } from '../chat/data';
 import { useWorkspaceStore } from '../workspace-store';
 import { settingsKeys } from './data';
@@ -16,6 +18,8 @@ const WORKSPACE_ID = 'ws_00000000-0000-7b10-9af8-12fd37a880e0';
 const OTHER_WORKSPACE_ID = 'ws_00000000-0000-7b10-9af8-12fd37a880e1';
 const OWNER_ID = 'usr_00000000-0000-7000-8000-000000000001';
 const RECOVERY_BACKUP_ID = 'wsbak_00000000-0000-7000-8000-000000000001';
+const EARLIER_BACKUP_NEW = 'wsbak_00000000-0000-7000-8000-000000000003';
+const EARLIER_BACKUP_OLD = 'wsbak_00000000-0000-7000-8000-000000000002';
 const REQUEST_ID = '00000000-0000-4000-8000-000000000001';
 const REQUEST_ID_2 = '00000000-0000-4000-8000-000000000002';
 
@@ -85,10 +89,16 @@ function makeClient(operations: Record<string, unknown> = {}): CoreClient {
   } as unknown as CoreClient;
 }
 
-function renderSettings(client: CoreClient) {
+function renderSettings(
+  client: CoreClient,
+  options?: { readonly admitted?: readonly ReturnType<typeof workspaceSummary>[] }
+) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
+  if (options?.admitted) {
+    queryClient.setQueryData(accountAdmissionKey, { items: options.admitted });
+  }
   const wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={queryClient}>
       <CoreClientProvider client={client}>
@@ -96,8 +106,8 @@ function renderSettings(client: CoreClient) {
       </CoreClientProvider>
     </QueryClientProvider>
   );
-  render(<GeneralSettingsScreen />, { wrapper });
-  return { queryClient };
+  const view = render(<GeneralSettingsScreen />, { wrapper });
+  return { queryClient, container: view.container };
 }
 
 async function prepareDeleteConfirmation(user: ReturnType<typeof userEvent.setup>) {
@@ -414,4 +424,235 @@ describe('Workspace lifecycle settings', () => {
     await act(async () => settleDelete?.({ deletion: deletionState(REQUEST_ID) }));
     expect(await screen.findByText('Workspace deleted')).toBeInTheDocument();
   });
+
+  it('discloses backup retention, encrypted secrets, and removal rights before confirmation and in the result for a non-administrator owner', async () => {
+    const user = userEvent.setup();
+    const deleteWorkspace = vi.fn().mockResolvedValue({
+      deletion: {
+        ...deletionState(REQUEST_ID),
+        remainingBackupIds: [RECOVERY_BACKUP_ID, EARLIER_BACKUP_NEW, EARLIER_BACKUP_OLD],
+      },
+    });
+    const client = makeClient({
+      'workspace.delete': deleteWorkspace,
+      'caller.read': vi.fn().mockResolvedValue({
+        userId: OWNER_ID,
+        credential: { kind: 'session' },
+      }),
+      'credential.list': vi.fn().mockResolvedValue({
+        items: [],
+        canManageServerCredentials: false,
+      }),
+    });
+    client.auth.email.getSession = vi
+      .fn()
+      .mockResolvedValue({ user: { id: OWNER_ID, name: 'Workspace Owner' } });
+    const { container } = renderSettings(client, { admitted: [workspaceSummary()] });
+
+    const { action, dialog } = await prepareDeleteConfirmation(user);
+    const preNotice = within(dialog).getByRole('region', { name: 'Backups' });
+    expect(
+      within(preNotice).getByText(
+        'Backups are not deleted. Earlier backups of this Workspace stay on this server and can still contain its saved secrets in encrypted form. After deletion, OpenKit shows which backups remain if it can check them.'
+      )
+    ).toBeInTheDocument();
+    expect(
+      await within(preNotice).findByText('Only a server administrator can remove them.')
+    ).toBeInTheDocument();
+    expect(within(preNotice).queryByRole('link')).toBeNull();
+    expect(preNotice.textContent).not.toMatch(/Core|master key|workspace\.backup-remove/);
+    expect(await axe(container)).toHaveNoViolations();
+
+    await user.click(action);
+
+    const outcome = within(await screen.findByRole('region', { name: 'Workspace lifecycle' }));
+    const backups = within(outcome.getByRole('region', { name: 'Backups' }));
+    expect(
+      backups.getByText(
+        'These backups are still on this server and can contain saved secrets in encrypted form:'
+      )
+    ).toBeInTheDocument();
+    const items = within(
+      backups.getByRole('list', { name: 'Earlier backups of this Workspace' })
+    ).getAllByRole('listitem');
+    expect(items.map((item) => item.textContent)).toEqual([EARLIER_BACKUP_NEW, EARLIER_BACKUP_OLD]);
+    expect(backups.getByText('Only a server administrator can remove them.')).toBeInTheDocument();
+    expect(backups.getByText(/A last copy was made at the deletion:/).textContent).toBe(
+      `A last copy was made at the deletion: ${RECOVERY_BACKUP_ID}. It contains no saved secrets.`
+    );
+    expect(
+      backups.getByText(
+        'Backups of the whole server are kept separately and can also contain this Workspace.'
+      )
+    ).toBeInTheDocument();
+    expect(backups.queryByRole('link')).toBeNull();
+    expect(outcome.getByRole('region', { name: 'Backups' }).textContent).not.toMatch(
+      /Core|master key|workspace\.backup-remove/
+    );
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it.each([
+    { label: 'server-session administrator', callerKind: 'session' as const },
+    { label: 'local account', callerKind: 'local' as const },
+  ])(
+    'shows administrator backup-removal text and operator-guide link before confirmation and after deletion ($label)',
+    async ({ callerKind }) => {
+      const user = userEvent.setup();
+      const listCredentials = vi.fn().mockResolvedValue({
+        items: [],
+        canManageServerCredentials: true,
+      });
+      const deleteWorkspace = vi.fn().mockResolvedValue({
+        deletion: {
+          ...deletionState(REQUEST_ID),
+          phase: 'deleted' as const,
+          remainingBackupIds: [RECOVERY_BACKUP_ID, EARLIER_BACKUP_NEW],
+        },
+      });
+      const client = makeClient({
+        'workspace.delete': deleteWorkspace,
+        'caller.read': vi.fn().mockResolvedValue({
+          userId: OWNER_ID,
+          credential: { kind: callerKind },
+        }),
+        'credential.list': listCredentials,
+      });
+      client.auth.email.getSession = vi
+        .fn()
+        .mockResolvedValue({ user: { id: OWNER_ID, name: 'Server Admin' } });
+      renderSettings(client, { admitted: [workspaceSummary()] });
+
+      const { action, dialog } = await prepareDeleteConfirmation(user);
+      const preNotice = within(dialog).getByRole('region', { name: 'Backups' });
+      expect(
+        await within(preNotice).findByText(/You can remove them afterwards\./)
+      ).toBeInTheDocument();
+      expect(within(preNotice).getByRole('link', { name: 'Operator guide' })).toHaveAttribute(
+        'href',
+        'https://github.com/lingkaix/openkit/blob/main/skills/openkit-ops/references/nanocore-operations.en.md#backup-and-restore'
+      );
+      if (callerKind === 'local') {
+        expect(listCredentials).not.toHaveBeenCalled();
+      }
+
+      await user.click(action);
+
+      const backups = within(await screen.findByRole('region', { name: 'Backups' }));
+      expect(backups.getByText(EARLIER_BACKUP_NEW)).toBeInTheDocument();
+      expect(backups.getByText(/You can remove them afterwards\./)).toBeInTheDocument();
+      expect(backups.getByRole('link', { name: 'Operator guide' })).toHaveAttribute(
+        'href',
+        'https://github.com/lingkaix/openkit/blob/main/skills/openkit-ops/references/nanocore-operations.en.md#backup-and-restore'
+      );
+      expect(backups.getByText(/A last copy was made at the deletion:/).textContent).toBe(
+        `A last copy was made at the deletion: ${RECOVERY_BACKUP_ID}. It contains no saved secrets. Do not remove it yet; the deletion is not finished.`
+      );
+      expect(
+        backups.getByText(
+          'Backups of the whole server are kept separately and can also contain this Workspace.'
+        )
+      ).toBeInTheDocument();
+    }
+  );
+
+  it.each([
+    {
+      label: 'absent remainingBackupIds (listing failed)',
+      deletion: {
+        ...deletionState(REQUEST_ID),
+        remainingBackupIds: undefined,
+      },
+    },
+    {
+      label: 'empty remainingBackupIds (none remaining)',
+      deletion: {
+        ...deletionState(REQUEST_ID),
+        remainingBackupIds: [],
+      },
+    },
+    {
+      label: 'final deletion copy only',
+      deletion: {
+        ...deletionState(REQUEST_ID),
+        remainingBackupIds: [RECOVERY_BACKUP_ID],
+      },
+    },
+    {
+      label: 'deletion still in progress',
+      deletion: {
+        workspaceId: WORKSPACE_ID,
+        requestId: REQUEST_ID,
+        recoveryBackupId: null,
+        closureId: null,
+        retainedStaging: true,
+        status: 'deleting' as const,
+        phase: 'exported' as const,
+      },
+    },
+  ])(
+    'fails closed on unknown administrator authority and reports $label truthfully',
+    async ({ deletion }) => {
+      const user = userEvent.setup();
+      useWorkspaceStore.getState().setCurrentWorkspaceId(WORKSPACE_ID);
+      const client = makeClient({
+        'workspace.delete': vi.fn().mockResolvedValue({ deletion }),
+        'caller.read': vi.fn().mockResolvedValue({
+          userId: OWNER_ID,
+          credential: { kind: 'session' },
+        }),
+        'credential.list': vi.fn().mockRejectedValue(new ApiCallError(503, 'Unavailable')),
+      });
+      client.auth.email.getSession = vi
+        .fn()
+        .mockResolvedValue({ user: { id: OWNER_ID, name: 'Workspace Owner' } });
+      const { container } = renderSettings(client, { admitted: [workspaceSummary()] });
+      const { action, dialog } = await prepareDeleteConfirmation(user);
+      const preNotice = within(dialog).getByRole('region', { name: 'Backups' });
+      expect(
+        within(preNotice).getByText('Only a server administrator can remove them.')
+      ).toBeInTheDocument();
+      expect(within(preNotice).queryByRole('link')).toBeNull();
+      await user.click(action);
+
+      const backups = within(await screen.findByRole('region', { name: 'Backups' }));
+      expect(backups.queryByRole('link')).toBeNull();
+      expect(
+        backups.getByText(
+          'Backups of the whole server are kept separately and can also contain this Workspace.'
+        )
+      ).toBeInTheDocument();
+      if (deletion.status === 'deleting') {
+        expect(
+          backups.getByText('The deletion is not finished. No backup list is available yet.')
+        ).toBeInTheDocument();
+      } else if (deletion.remainingBackupIds === undefined) {
+        expect(
+          backups.getByText('OpenKit could not check which backups are left. Some may still exist.')
+        ).toBeInTheDocument();
+        expect(backups.getByText(/A last copy was made at the deletion:/).textContent).toContain(
+          RECOVERY_BACKUP_ID
+        );
+        expect(
+          backups.getByText('Only a server administrator can remove them.')
+        ).toBeInTheDocument();
+      } else if (deletion.remainingBackupIds.length === 0) {
+        expect(
+          backups.getByText('No earlier backups of this Workspace are left on this server.')
+        ).toBeInTheDocument();
+        expect(container.textContent).not.toContain(RECOVERY_BACKUP_ID);
+      } else {
+        expect(
+          backups.getByText('No earlier backups of this Workspace are left on this server.')
+        ).toBeInTheDocument();
+        expect(backups.getByText(/A last copy was made at the deletion:/).textContent).toContain(
+          RECOVERY_BACKUP_ID
+        );
+        expect(
+          backups.getByText('Only a server administrator can remove them.')
+        ).toBeInTheDocument();
+      }
+      expect(await axe(container)).toHaveNoViolations();
+    }
+  );
 });

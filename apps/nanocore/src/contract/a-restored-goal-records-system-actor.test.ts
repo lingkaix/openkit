@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
   type Caller,
@@ -424,13 +425,14 @@ it('ends open Goals with the closed openkit-restore system actor on offline whol
   expect(archivedActive.goal.disposition).not.toHaveProperty('actor');
 
   // Now restore the single-Workspace backup as administrator (contains pausedGoal in Blocked state).
+  const wsRestoreChoice = await reviewedRestore(
+    wsRestoreCore,
+    workspaceId,
+    wsBackupId,
+    wsAdmin.session
+  );
   const wsRestored = ok(
-    await call(
-      wsRestoreCore,
-      'workspace.backup-restore',
-      { workspaceId, backupId: wsBackupId, acknowledgeLostSafety: true },
-      wsAdmin.session
-    )
+    await call(wsRestoreCore, 'workspace.backup-restore', wsRestoreChoice, wsAdmin.session)
   );
   expect(wsRestored).toBeDefined();
   const wsPaused = ok(await call(wsRestoreCore, 'goal.read', pausedGoal, wsOwner.session));

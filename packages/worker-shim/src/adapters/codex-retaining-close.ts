@@ -2,7 +2,7 @@ import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { isRecord } from '@openkit/protocol';
 
-/** Native 0.169.0 context marker omitted from thread/read after a requested interruption. */
+/** Native 0.180.0 context marker omitted from thread/read after a requested interruption. */
 const INTERRUPTED_CONTEXT =
   '<turn_aborted>\nThe user interrupted the previous turn on purpose. Any running unified exec processes may still be running in the background. If any tools/commands were aborted, they may have partially executed.\n</turn_aborted>';
 
@@ -19,7 +19,9 @@ const USAGE_COUNTERS = [
 function isRootTurnUsage(value: unknown, threadId: string): value is { turn_id: string } {
   return (
     isRecord(value) &&
-    Object.keys(value).length === 8 &&
+    Object.keys(value).length === 9 &&
+    typeof value.model === 'string' &&
+    value.model.length > 0 &&
     value.thread_id === threadId &&
     typeof value.turn_id === 'string' &&
     value.turn_id.length > 0 &&
@@ -80,7 +82,7 @@ export async function readCodexCloseRollout(path: string, threadId: string): Pro
       meta?.type !== 'session_meta' ||
       meta.payload?.id !== threadId ||
       meta.payload?.history_mode !== 'paginated' ||
-      meta.payload?.cli_version !== '0.169.0'
+      meta.payload?.cli_version !== '0.180.0'
     )
       throw new Error('Codex retained close history mode or identity is unqualified.');
     let worldStateReady = false;

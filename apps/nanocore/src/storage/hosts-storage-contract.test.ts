@@ -517,7 +517,7 @@ describe('Hosts shared off-Main storage contract', () => {
     const valid = requireCompatibleWorkerContract(
       {
         contract: WORKER_CONTRACT_V2,
-        adapters: [{ kind: 'codex', nativeVersion: '0.169.0', features: [] }],
+        adapters: [{ kind: 'codex', nativeVersion: '0.180.0', features: [] }],
       },
       { requiredAdapterKind: 'codex' }
     );
@@ -529,7 +529,7 @@ describe('Hosts shared off-Main storage contract', () => {
       requireCompatibleWorkerContract(
         {
           contract: WORKER_CONTRACT_V2,
-          adapters: [{ kind: 'codex', nativeVersion: '0.169.0', features: [] }],
+          adapters: [{ kind: 'codex', nativeVersion: '0.180.0', features: [] }],
         },
         { requiredAdapterKind: 'codex', previousCanonicalReport: canonical }
       ).contract
@@ -542,7 +542,7 @@ describe('Hosts shared off-Main storage contract', () => {
       {},
       {
         contract: 'openkit-worker-v1',
-        adapters: [{ kind: 'codex', nativeVersion: '0.169.0', features: [] }],
+        adapters: [{ kind: 'codex', nativeVersion: '0.180.0', features: [] }],
       },
       { contract: WORKER_CONTRACT_V2, adapters: 'codex' },
       { contract: WORKER_CONTRACT_V2, adapters: [] },
@@ -565,7 +565,7 @@ describe('Hosts shared off-Main storage contract', () => {
       requireCompatibleWorkerContract(
         {
           contract: WORKER_CONTRACT_V2,
-          adapters: [{ kind: 'codex', nativeVersion: '0.169.0', features: [] }],
+          adapters: [{ kind: 'codex', nativeVersion: '0.180.0', features: [] }],
         },
         { requiredAdapterKind: 'codex', requiredFeatures: ['stream-checkpoint'] }
       )
@@ -575,7 +575,7 @@ describe('Hosts shared off-Main storage contract', () => {
       requireCompatibleWorkerContract(
         {
           contract: WORKER_CONTRACT_V2,
-          adapters: [{ kind: 'codex', nativeVersion: '0.169.0', features: ['extra'] }],
+          adapters: [{ kind: 'codex', nativeVersion: '0.180.0', features: ['extra'] }],
         },
         { previousCanonicalReport: canonical }
       )
@@ -585,8 +585,8 @@ describe('Hosts shared off-Main storage contract', () => {
     const twoAdapters = {
       contract: WORKER_CONTRACT_V2,
       adapters: [
-        { kind: 'codex', nativeVersion: '0.169.0', features: [] },
-        { kind: 'pi', nativeVersion: '1.5.2', features: [WORKER_LIVE_STEER_FEATURE] },
+        { kind: 'codex', nativeVersion: '0.180.0', features: [] },
+        { kind: 'pi', nativeVersion: '1.11.0', features: [WORKER_LIVE_STEER_FEATURE] },
       ],
     };
     expect(() =>
@@ -1724,6 +1724,7 @@ describe('Hosts shared off-Main storage contract', () => {
     const physicalEpoch = allocateEntityId('hepoch');
     const services = {
       dataRoot,
+      deploymentId,
       admission: { dataRoot },
       mode: 'server',
       runtimeConfig: {

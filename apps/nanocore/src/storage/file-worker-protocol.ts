@@ -45,6 +45,11 @@ import type {
   ServerWorkspaceBackupRequestBinding,
 } from '../workspace/workspace-backup-bundle.js';
 import type { WorkspaceClosureCoreRecords } from '../workspace/workspace-deletion-evidence.js';
+import type {
+  ClosedWorkspaceInput,
+  RestoreCopyInput,
+  RestoreServerAuthority,
+} from '../workspace/workspace-restore-inventory.js';
 import type { ContentOwner } from './content-body.js';
 import type { WorkspaceSettingsEdit } from './workspace-settings-file.js';
 
@@ -53,6 +58,10 @@ export interface FileWorkerKeptWorkspace {
   readonly backupId: string;
   readonly sourceGeneration: number;
   readonly manifestDigest?: string | undefined;
+  readonly admission?: {
+    readonly revision: number;
+    readonly request: ServerWorkspaceBackupRequestBinding;
+  };
 }
 
 /** The replaced Workspace is removed only after its kept copy is proved to be complete. */
@@ -419,6 +428,7 @@ export type FileWorkerRequest =
       readonly knowledgeBaseIds?: readonly string[] | undefined;
       readonly omittedVolumes?: readonly string[] | undefined;
       readonly createdAt: string;
+      readonly expectedWorkerLossDigest?: string | null | undefined;
       readonly maxAllowedBytes?: number | undefined;
     }
   | {
@@ -443,7 +453,18 @@ export type FileWorkerRequest =
     }
   | {
       readonly id: number;
+      readonly kind: 'read-workspace-restore-copy';
+      readonly input: RestoreCopyInput;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'read-closed-workspace-inventory';
+      readonly input: ClosedWorkspaceInput;
+    }
+  | {
+      readonly id: number;
       readonly kind: 'find-workspace-damage';
+      readonly includeWorkerLoss?: boolean;
       readonly dataRoot: string;
       readonly workspaceId: string;
       readonly sourceGeneration: number;
@@ -472,6 +493,8 @@ export type FileWorkerRequest =
       readonly previousGeneration: number;
       readonly nextGeneration: number;
       readonly ownerUserId: string;
+      readonly server: RestoreServerAuthority;
+      readonly accessChangesDigest: string | undefined;
       /** Checks that the replaced live Workspace failed; empty when healthy. */
       readonly failedChecks: readonly string[];
       readonly restoredBy: { readonly userId: string; readonly requestId: string };
@@ -513,6 +536,12 @@ export type FileWorkerRequest =
   | {
       readonly id: number;
       readonly kind: 'list-workspace-restore-slots';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'scan-workspace-restore-slots';
       readonly dataRoot: string;
     }
   | {
@@ -709,6 +738,11 @@ export interface FileWorkerWorkspaceDamage {
   readonly keptBytes: number;
 }
 
+/** A sound Workspace can still have losses that its preservation backup must name. */
+export interface FileWorkerWorkspaceLoss {
+  readonly observationDigest: string;
+}
+
 /** A damaged state that a person accepted, and the identity of the copy that keeps it. */
 export interface FileWorkerKeepAsFoundInput
   extends Pick<FileWorkerWorkspaceDamage, 'damageDigest' | 'failedChecks'> {
@@ -746,12 +780,22 @@ export interface FileWorkerReverseWorkspaceRestoreResult {
   readonly hasCandidateStage: boolean;
 }
 
+/** Boot can identify a held Workspace even when it cannot read a single revision. */
+export interface FileWorkerWorkspaceRestoreScan {
+  readonly failures: readonly { readonly workspaceId: string; readonly message: string }[];
+  readonly slots: readonly FileWorkerWorkspaceRestoreSlotEntry[];
+}
+
+/** A null list means the selected Workspace's restore directory could not be inspected. */
+export type FileWorkerWorkspaceRestoreSlots = readonly FileWorkerWorkspaceRestoreSlotEntry[] | null;
+
 /** One leftover restore slot discovered under `workspaces/.restore/` on boot. */
 export interface FileWorkerWorkspaceRestoreSlotEntry {
   readonly workspaceId: string;
   readonly w7Revision: number;
-  readonly hasCandidate: boolean;
-  readonly hasPredecessor: boolean;
+  /** A known slot can be listed even when a child cannot be inspected. */
+  readonly hasCandidate: boolean | null;
+  readonly hasPredecessor: boolean | null;
 }
 
 /** O(1) uninterrupted placement proof returned by the file worker for W1 publication. */
@@ -966,6 +1010,7 @@ export type FileWorkerDerivedTextOutcome =
   | { readonly ok: false; readonly code: 'storage_capacity_unavailable' };
 
 export type FileWorkerErrorCode =
+  | 'restore_choice_changed'
   | 'invalid_request'
   | 'not_found'
   | 'conflict'

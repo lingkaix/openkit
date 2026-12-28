@@ -200,7 +200,14 @@ export function createReportedTurns(deps: {
   ): Promise<Readonly<Record<string, unknown>>> {
     const { objectExchange } = hosts;
     for (let after: string | null = null; ; ) {
-      const transfer: TranscriptExport = { ...worker, sandboxRuntimeId, ...file, after, signal };
+      const transfer: TranscriptExport = {
+        ...worker,
+        sandboxRuntimeId,
+        runtimeTargetId,
+        ...file,
+        after,
+        signal,
+      };
       const requestId = transcriptExportId(transfer);
       const known = await objectExchange.readTransferObjectStatus(requestId, runtimeTargetId);
       const isOver = known?.lastStatus != null && OVER.has(known.lastStatus.phase);

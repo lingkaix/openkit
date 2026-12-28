@@ -5,7 +5,11 @@ import type { GoalEvidenceSchema, GoalUpstreamInputSchema } from '@openkit/proto
 import type { z } from 'zod';
 import { findCapabilityCallByIdInTx } from '../capability/gateway-storage.js';
 import { artifactOriginThread } from '../history/artifact-version-records.js';
-import { conversationMessageId, handoffItemId, workerInputId } from '../history/core-run-turns.js';
+import {
+  conversationHandoffItemId,
+  conversationMessageId,
+  workerInputId,
+} from '../history/core-run-turns.js';
 import { decodeStoredItem, readStoredItem } from '../history/history-events.js';
 import {
   listThreadTurnRows,
@@ -562,7 +566,7 @@ export function verifyUpstreamInputInTx(
         )?.id === pin.itemId));
   let receiving = rawTurn;
   if (message) {
-    const handoff = readItemEntry(tx, owner, handoffItemId(pin.turnId));
+    const handoff = readItemEntry(tx, owner, conversationHandoffItemId(pin.turnId));
     if (handoff) {
       const item = 'value' in handoff.entry ? handoff.entry.value : null;
       const receiver =

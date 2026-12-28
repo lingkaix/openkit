@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
-import type { Channel, Connection, InboxItem, Manage } from '@openkit/channels';
+import type { ProgramChannel as Channel, Connection, InboxItem, Manage } from '@openkit/channels';
 import { readChannelTokens } from '../auth/channel-token-storage.js';
 import { isLoopbackHost } from '../auth/loopback-host.js';
 import { runWithWorkspaceMembershipContext } from '../auth/workspace-membership-context.js';
@@ -57,12 +57,12 @@ export function createInboxReader(
   allowed: (connection: Connection) => Promise<boolean>
 ) {
   async function entry(channel: Channel, workspace: string | null, signal: AbortSignal) {
-    const { outside, inside } = channel;
+    const [{ outside, connection }, inside] = channel.ends;
     if (!outside || inside.kind !== 'inbox' || channel.state !== 'open') return unavailable();
     if (workspace !== null && inside.workspaces && !inside.workspaces.includes(workspace))
       return unavailable();
     const at = {
-      connection: channel.connection,
+      connection,
       place: outside.place,
       operation: workspace === null ? ('workspace.list' as const) : ('attention.list' as const),
     };
@@ -72,7 +72,7 @@ export function createInboxReader(
       if (workspace !== null && runtimeConfig.refusesChannels(workspace)) return unavailable();
       const records = await manage('configuration', null);
       const current = records.channels.find((c) => c.id === channel.id);
-      const source = records.connections.find((c) => c.id === channel.connection);
+      const source = records.connections.find((c) => c.id === connection);
       if (!current || !source || !isDeepStrictEqual(current, channel) || !(await allowed(source)))
         return unavailable();
       const tokens = await readChannelTokens(dataRoot, {
@@ -103,9 +103,9 @@ export function createInboxReader(
   }
   return {
     async workspaces(channel: Channel, signal: AbortSignal) {
-      if (channel.inside.kind !== 'inbox' || channel.state !== 'open') return unavailable();
+      if (channel.ends[1].kind !== 'inbox' || channel.state !== 'open') return unavailable();
       // A selection supplies candidates, never authority. Each one still needs attention.list.
-      if (channel.inside.workspaces) return channel.inside.workspaces;
+      if (channel.ends[1].workspaces) return channel.ends[1].workspaces;
       const { caller } = await entry(channel, null, signal);
       const list = await prepareOperation(
         admission,

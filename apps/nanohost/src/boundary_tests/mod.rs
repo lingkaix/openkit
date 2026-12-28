@@ -18,6 +18,7 @@ mod host_first_start_tests;
 pub(crate) mod image_import_tests;
 #[path = "../live_inspection_tests.rs"]
 pub(crate) mod live_inspection_tests;
+mod m4_three_epoch_scheduling_tests;
 #[path = "../nanocore_connection_tests.rs"]
 pub(crate) mod nanocore_connection_tests;
 #[path = "../nanocore_tls_io_tests.rs"]

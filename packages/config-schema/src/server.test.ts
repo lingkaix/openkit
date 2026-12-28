@@ -188,18 +188,64 @@ describe('server config schema', () => {
       }).success
     ).toBe(false);
   });
+  const hostConfig = {
+    bind: { host: '127.0.0.1', port: 9443 },
+    credentialRef: 'nanohost-slot',
+    credentialSlots: {
+      A: { companionPath: '/run/nanohost/a.json', secretPath: '/run/nanohost/a.token' },
+      B: { companionPath: '/run/nanohost/b.json', secretPath: '/run/nanohost/b.token' },
+    },
+    deploymentId: 'dep_00000000-0000-7780-8ff7-8a77c50b1701',
+    identityId: 'host',
+    rendezvousUrl: 'https://core.example',
+  };
+
+  it('accepts exact additional Host identities without changing the retained default', () => {
+    const longest = 'h'.repeat(256);
+    const legacy = 'h'.repeat(257);
+    for (const additionalIdentityIds of [undefined, [], ['H', 'h', longest]]) {
+      const nanohost = {
+        ...hostConfig,
+        identityId: legacy,
+        ...(additionalIdentityIds && { additionalIdentityIds }),
+      };
+      expect(
+        OpenKitConfigSchema.parse({ schemaVersion: RETAINED_FORMAT_VERSION, nanohost }).nanohost
+      ).toEqual(nanohost);
+    }
+  });
+
+  it('rejects invalid additional Host identities at their own index without echoing secrets', () => {
+    const secretShape = ['okt', 'synthetic'].join('_');
+    for (const entry of [
+      'h'.repeat(257),
+      '',
+      ' ',
+      ' b',
+      'b ',
+      'a',
+      hostConfig.identityId,
+      1,
+      secretShape,
+    ]) {
+      const result = OpenKitConfigSchema.safeParse({
+        schemaVersion: RETAINED_FORMAT_VERSION,
+        nanohost: { ...hostConfig, additionalIdentityIds: ['a', entry] },
+      });
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(result.error.issues.map(({ path }) => path)).toContainEqual([
+          'nanohost',
+          'additionalIdentityIds',
+          1,
+        ]);
+        expect(JSON.stringify(result.error.issues).includes(secretShape)).toBe(false);
+      }
+    }
+  });
+
   it('admits an authored positive Sandbox active-Turn bound with a default of twenty', () => {
-    const nanohost = {
-      bind: { host: '127.0.0.1', port: 9443 },
-      credentialRef: 'nanohost-slot',
-      credentialSlots: {
-        A: { companionPath: '/run/nanohost/a.json', secretPath: '/run/nanohost/a.token' },
-        B: { companionPath: '/run/nanohost/b.json', secretPath: '/run/nanohost/b.token' },
-      },
-      deploymentId: 'dep_00000000-0000-7780-8ff7-8a77c50b1701',
-      identityId: 'host',
-      rendezvousUrl: 'https://core.example',
-    };
+    const nanohost = hostConfig;
     expect(NANO_HOST_DEFAULT_MAX_ACTIVE_TURNS).toBe(20);
     expect(
       OpenKitConfigSchema.parse({ schemaVersion: RETAINED_FORMAT_VERSION, nanohost }).nanohost
@@ -391,8 +437,8 @@ describe('server config schema', () => {
   });
 
   /**
-   * NanoCore deployment config must project exactly one
-   * configured NanoHost identity, rendezvous endpoint, and non-secret credential
+   * NanoCore deployment config projects a default
+   * NanoHost identity, rendezvous endpoint, and non-secret credential
    * reference (`legacy:docs/specs/20260628-nanocore_config_identity_contract.md`).
    */
   it('accepts the secret-free NanoHost deployment projection', () => {

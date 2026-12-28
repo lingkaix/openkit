@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
@@ -7,6 +8,7 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE } from '@openkit/protocol/retained';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
   type Core,
@@ -841,10 +843,11 @@ describe('the files of a message', () => {
       ).registryRevision;
     };
     await archive();
-    const restored = await administer(core, 'workspace.backup-restore', {
-      backupId,
-      acknowledgeLostSafety: true,
-    });
+    const restored = await administer(
+      core,
+      'workspace.backup-restore',
+      await reviewedRestore(core, workspaceId, backupId, seed.team.administrator.session)
+    );
     expect(ok(restored).disposition).toBe('restored');
     const inWorkspaces = async (text: string) =>
       (await filesWith(core, text)).filter((path) => path.startsWith('workspaces/'));

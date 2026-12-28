@@ -1,7 +1,11 @@
 import { readRetainedV1, ThreadIdSchema, TurnIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
-import { readActiveTurnRow, readItemEntry, readThreadRow } from '../history/history-records.js';
-import { mayUseThreadForDestination } from '../history/source-lineage-read.js';
+import {
+  mayUseThreadForDestinationInTx,
+  readActiveTurnInTx,
+  readItemEntryInTx,
+  readThreadInTx,
+} from '../history/history-tx.js';
 import {
   ANSWERS_NO_RECORD,
   defineOwnerStorageOperations,
@@ -91,8 +95,8 @@ function listQueuedAgentDeliveriesInTx(
   generation: StorageReadContext['generation']
 ): AgentDeliveryReceipt[] {
   const owner = { kind: 'workspace' as const, workspaceId };
-  const output = readThreadRow(tx, owner, recipientThreadId)?.thread;
-  const turn = readActiveTurnRow(tx, owner, recipientThreadId)?.turn;
+  const output = readThreadInTx(tx, owner, recipientThreadId)?.thread;
+  const turn = readActiveTurnInTx(tx, owner, recipientThreadId)?.turn;
   if (
     !output ||
     !mayReadThreadRecord(output, caller) ||
@@ -126,9 +130,9 @@ function listQueuedAgentDeliveriesInTx(
         entry.contentRef !== entry.source.sourceRef
       )
         return false;
-      const item = readItemEntry(tx, owner, targetId);
-      const source = item && readThreadRow(tx, owner, item.threadId)?.thread;
-      return !!source && mayUseThreadForDestination(source, caller, { output });
+      const item = readItemEntryInTx(tx, owner, targetId);
+      const source = item && readThreadInTx(tx, owner, item.threadId)?.thread;
+      return !!source && mayUseThreadForDestinationInTx(source, caller, { output });
     });
 }
 
@@ -182,7 +186,7 @@ export function recordAgentDeliveryInTx(
   }
   // A next-input receipt can only transition from the queue when its consumer confirms it.
   if (outcome.state === 'delivered') {
-    const turn = readActiveTurnRow(
+    const turn = readActiveTurnInTx(
       tx,
       { kind: 'workspace', workspaceId: parsed.workspaceId },
       parsed.recipientThreadId

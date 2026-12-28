@@ -2,7 +2,10 @@ import { desiredObjectBudgetError } from '../hosts/desired-object-decide.js';
 import { readActiveDesiredObjectsForBudget } from '../hosts/nanohost-desired-objects-native.js';
 import { workerEnvironmentEffectRequestId } from '../hosts/nanohost-effect-identity.js';
 import { OperationError } from '../operation-error.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import {
+  DEFAULT_STORAGE_CALL_TIMEOUT_MS,
+  getCoreStorageClient,
+} from '../storage/core-write-entry.js';
 import {
   defineOwnerStorageOperations,
   type StorageAuthorityDecision,
@@ -10,6 +13,7 @@ import {
   type StorageReadTx,
   type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
+import { type AbsoluteMonotonicDeadline, remainingTimeMs } from '../storage/core-write-time.js';
 import {
   countNonStoppedSandboxesOnHost,
   type OnlineHostSubject,
@@ -2497,12 +2501,14 @@ export const workerStorageBindingStorageOps = workerStorageBindingStorageOperati
 /** Reads one exact Volume binding off-Main. */
 export async function readWorkerStorageBindingOffMain(
   dataRoot: string,
-  storageRef: string
+  storageRef: string,
+  signal?: AbortSignal
 ): Promise<WorkerStorageBinding | null> {
   return getCoreStorageClient(dataRoot).read(
     nanohostTarget(dataRoot),
     workerStorageBindingStorageOps.get,
-    { storageRef }
+    { storageRef },
+    { signal }
   );
 }
 
@@ -2533,12 +2539,14 @@ export async function listWorkerStorageBindingsOffMain(
 /** Reads multiple Volume bindings by storageRef in order off-Main. */
 export async function readWorkerStorageBindingsByRefsOffMain(
   dataRoot: string,
-  storageRefs: readonly string[]
+  storageRefs: readonly string[],
+  signal?: AbortSignal
 ): Promise<(WorkerStorageBinding | null)[]> {
   return getCoreStorageClient(dataRoot).read(
     nanohostTarget(dataRoot),
     workerStorageBindingStorageOps.getMany,
-    { storageRefs }
+    { storageRefs },
+    { signal }
   );
 }
 
@@ -2619,13 +2627,24 @@ export async function findWorkerStoragePurgeCommitOffMain(
 /** Executes one Volume lifecycle or fact mutation off-Main through the exclusive runner. */
 export async function mutateWorkerStorageBindingOffMain(
   dataRoot: string,
-  input: WorkerStorageBindingCommand
+  input: WorkerStorageBindingCommand,
+  deadline?: AbsoluteMonotonicDeadline,
+  signal?: AbortSignal
 ): Promise<WorkerStorageBinding> {
   try {
-    const { value } = await getCoreStorageClient(dataRoot).write(
+    const client = getCoreStorageClient(dataRoot);
+    // Sample after authorization, inspection and the reservation lock. The client refuses
+    // zero before posting and preserves uncertainty if a posted write times out.
+    const { value } = await client.write(
       nanohostTarget(dataRoot),
       workerStorageBindingStorageOps.mutate,
-      input
+      input,
+      deadline
+        ? {
+            signal,
+            timeoutMs: Math.min(DEFAULT_STORAGE_CALL_TIMEOUT_MS, remainingTimeMs(deadline)),
+          }
+        : undefined
     );
     return value;
   } catch (error) {

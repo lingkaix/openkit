@@ -90,12 +90,9 @@ describe('Light App resource catalog records', () => {
     ).toBe(false);
 
     const declaration = {
-      args: [],
-      command: 'node',
-      cwd: null,
-      environment: {},
-      environmentSlots: {},
-      kind: 'stdio' as const,
+      endpoint: 'https://mcp.example.test/mcp',
+      headers: {},
+      kind: 'http' as const,
     };
     const validMcpVersion = {
       createdAt: '2026-10-17T00:00:00.000Z',
@@ -114,6 +111,30 @@ describe('Light App resource catalog records', () => {
         mcp: { ...EMPTY_RESOURCE_CATALOG.mcp, versions: [validMcpVersion] },
       }).mcp.versions
     ).toHaveLength(1);
+
+    const retiredStdio = {
+      args: [],
+      command: 'node',
+      cwd: null,
+      environment: {},
+      environmentSlots: {},
+      kind: 'stdio' as const,
+    };
+    expect(() =>
+      parseResourceCatalogDocument({
+        ...EMPTY_RESOURCE_CATALOG,
+        mcp: {
+          ...EMPTY_RESOURCE_CATALOG.mcp,
+          versions: [
+            {
+              ...validMcpVersion,
+              declaration: retiredStdio,
+              digest: digestMcpConfig(retiredStdio, null),
+            },
+          ],
+        },
+      })
+    ).toThrow();
 
     expect(() =>
       parseResourceCatalogDocument({

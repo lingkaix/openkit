@@ -35,10 +35,10 @@ pub(crate) use object_contract::{
 };
 pub(crate) use object_contract::{
     FailureResidue, HostDesiredSet, HostHealth, HostHealthStatus, HostImageObjectSpec,
-    HostInventorySession, HostObjectAbsenceProof, HostObjectInventory, HostObjectKind,
-    HostObjectStatus, HostObjectWant, HostSandboxObjectSpec, HostStorageOperation,
-    HostTransferCollectMode, HostTransferEntryKind, HostTransferExportPresence,
-    HostTransferExportPurpose, HostTransferObjectSpec,
+    HostImagePresence, HostImagePresenceResult, HostInventorySession, HostObjectAbsenceProof,
+    HostObjectInventory, HostObjectKind, HostObjectStatus, HostObjectWant, HostSandboxObjectSpec,
+    HostStorageOperation, HostTransferCollectMode, HostTransferEntryKind,
+    HostTransferExportPresence, HostTransferExportPurpose, HostTransferObjectSpec,
 };
 
 pub(crate) use openshell_address::{AddressError, BoundAddress, IncarnationRow, ProviderScope};

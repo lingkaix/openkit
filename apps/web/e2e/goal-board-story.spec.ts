@@ -164,7 +164,6 @@ test('A-FLT-57/A-WRK-16: the board supports a parallel question, an exact edit a
   const dispatchRequest = (objective: string) => ({
     objective,
     acceptanceCriteria: ['Complete the card as specified.'],
-    contextRefs: [{ kind: 'thread', id: goalThreadId }],
     resources: [
       {
         kind: 'policy',
@@ -489,6 +488,84 @@ test('A-FLT-57/A-WRK-16: the board supports a parallel question, an exact edit a
   ).toBeVisible({ timeout: 15_000 });
   await expect(page.getByText('No active permission', { exact: true })).toBeVisible();
   expect((await read()).goal?.delegationRevision).toBeNull();
+
+  // Pause and resume the Goal directly on the Goal page.
+  await page.getByLabel('Pause reason').fill('Waiting for field survey');
+  await page.getByRole('button', { name: 'Pause Goal' }).click();
+  await expect(page.getByText('Paused: Waiting for field survey', { exact: true })).toBeVisible({
+    timeout: 15_000,
+  });
+  await page.getByRole('button', { name: 'Resume Goal' }).click();
+  await expect(page.getByRole('button', { name: 'Pause Goal' })).toBeVisible({ timeout: 15_000 });
+
+  // Record an accepted delivery for Turn 2 and accept Goal completion through the UI.
+  const secondTurnId = host.turns[1]!.lineage.turnId;
+  const secondDraft = (await items(firstTaskThreadId)).find(
+    (item) =>
+      item.turnId === secondTurnId &&
+      item.type === 'assistant-message' &&
+      item.text === 'Draft 2 of the trail map includes the scale bar.'
+  );
+  expect(secondDraft).toBeTruthy();
+  await operation('goal.entry.add', {
+    ...address,
+    cardId,
+    entry: {
+      kind: 'review',
+      outcome: 'accept',
+      deliveryItemId: secondDraft!.id,
+      deliveryDigest: `sha256:${sha256CanonicalJson(secondDraft)}`,
+      requirementRevision: cardRevision,
+      body: 'Scale bar verified.',
+    },
+  });
+  await page.reload();
+  await expect(cardItem.getByText('Accepted delivery recorded.', { exact: true })).toBeVisible({
+    timeout: 15_000,
+  });
+
+  // Have the Coordinator propose completion acceptance, then accept completion from the board UI.
+  let completionProposed = false;
+  coordinatorBehavior = (request) => {
+    const last = lastToolResult(request);
+    if (last && typeof last === 'object' && 'code' in last) toolErrors.push(last);
+    if (!completionProposed && last === undefined) {
+      completionProposed = true;
+      return {
+        toolCalls: [
+          {
+            name: 'goal_completion_accept',
+            arguments: {
+              candidate: {
+                intent: 'Publish the trail field guide',
+                intentRevision: dispatchIntentRevision,
+                evidence: [{ kind: 'item', id: secondDraft!.id }],
+                unresolvedWork: [],
+                summary: 'Trail map sheet with scale bar accepted.',
+              },
+            },
+          },
+        ],
+      };
+    }
+    return { text: 'Completion proposed for acceptance.' };
+  };
+  await waitCoordinatorIdle(goalThreadId);
+  await operation('turn.start', {
+    workspaceId,
+    threadId: goalThreadId,
+    input: 'Propose Goal completion now that the trail map sheet is accepted.',
+  });
+  await waitCoordinatorIdle(goalThreadId);
+  await page.reload();
+  await expect(page.getByRole('heading', { level: 3, name: 'Completion acceptance' })).toBeVisible({
+    timeout: 20_000,
+  });
+  await page.getByRole('button', { name: 'Accept completion', exact: true }).click();
+  await expect(page.getByRole('heading', { level: 2, name: 'Accepted completion' })).toBeVisible({
+    timeout: 15_000,
+  });
+  expect((await read()).goal?.disposition?.kind).toBe('accepted');
 
   await page.screenshot({
     path: test.info().outputPath('goal-board-story-final.png'),

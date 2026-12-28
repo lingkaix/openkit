@@ -82,6 +82,23 @@ const personalLoginInterception = {
   gateFailures: ['error'],
 } as const;
 
+const restoreContract = {
+  stability: 'release-coupled',
+  binding: 'json',
+  returnsOneTimeSecret: false,
+  successStatus: 200,
+  credentials: ['local-user', 'user-session', 'deployment-administrator'],
+  scope: { kind: 'server' },
+  target: { kind: 'server' },
+  policyOperation: 'api.call',
+} as const;
+const restoreId = z.uuid();
+const placeId = z.string().regex(/^[a-f0-9]{64}$/);
+const subscription = z.strictObject({
+  subscriptionProviderId: z.string(),
+  accountSlotId: z.string(),
+});
+
 const personalVault = {
   ...personalLoginContract,
   stability: 'release-coupled',
@@ -352,6 +369,71 @@ export const VAULT_OPERATION_DEFINITIONS = {
       gateResults: ['allow', 'deny'],
       gateFailures: ['error'],
     },
+  },
+  'vault.restore-status': {
+    ...restoreContract,
+    description: 'Review the latest whole restore, its provider settings and earlier holders.',
+    mutating: false,
+    inputSchema: z.strictObject({}),
+    outputSchema: z.strictObject({
+      restore: z
+        .strictObject({
+          restoreId,
+          backupId: z.string(),
+          backupStartedAt: z.iso.datetime(),
+          restoredAt: z.iso.datetime(),
+          confirmedAt: z.iso.datetime().nullable(),
+          unreadableOwners: z.array(z.strictObject({ owner: z.string(), reason: z.string() })),
+          accessNotCompared: z.array(z.string()),
+        })
+        .nullable(),
+      profiles: z.array(
+        z.strictObject({
+          id: z.string(),
+          address: z.string().nullable(),
+          referenceId: z.string().nullable(),
+          environmentVariable: z.string().nullable(),
+          subscription: subscription.nullable(),
+        })
+      ),
+      accounts: z.array(subscription.extend({ referenceId: z.string().nullable() })),
+      places: z.array(
+        z.strictObject({
+          placeId,
+          place: z.discriminatedUnion('kind', [
+            z.strictObject({
+              kind: z.literal('program'),
+              bootId: z.string(),
+              pidNamespace: z.string(),
+              initStartTime: z.string(),
+            }),
+            z.strictObject({
+              kind: z.literal('worker'),
+              hostId: z.string(),
+              receiptStoreId: z.string(),
+              physicalEpoch: z.string(),
+            }),
+          ]),
+          holders: z.number().int().positive(),
+        })
+      ),
+    }),
+  },
+  'vault.restore-confirm': {
+    ...restoreContract,
+    description:
+      'Confirm the reviewed settings of one whole restore without issuing any permission.',
+    mutating: true,
+    inputSchema: z.strictObject({ restoreId }),
+    outputSchema: z.strictObject({ restoreId, confirmedAt: z.iso.datetime() }),
+  },
+  'vault.restore-declare-place': {
+    ...restoreContract,
+    description: 'Declare that an earlier computer or container no longer runs the listed holders.',
+    credentials: ['local-user', 'user-session'],
+    mutating: true,
+    inputSchema: z.strictObject({ restoreId, placeId }),
+    outputSchema: z.strictObject({ restoreId, placeId }),
   },
   'vault.status': {
     stability: 'settled',

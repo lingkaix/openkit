@@ -19,9 +19,13 @@ import {
   type WorkspaceMcpServerCatalog,
 } from '@openkit/config-schema';
 import {
-  ConnectorConnectionSchema,
+  AnyConnectorConnectionSchema,
   ConnectorDeclarationSchema,
   ConnectorIdSchema,
+  type ConnectorSelection,
+  GeneralConnectorEndpointSchema,
+  isGeneralConnectorConnection,
+  isGeneralConnectorDeclaration,
   type ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
 import {
@@ -57,6 +61,7 @@ import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { type EvidenceBundleRow, evidenceBundleFromRow } from '../files/evidence-bundle-records.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
+import { policyWritesInTx } from '../policy/permission-decisions.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
@@ -81,6 +86,8 @@ import {
   type StorageCaller,
 } from '../storage/storage-caller.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
+import { inspectServerConnectorGrantInTx } from '../vault/vault-port.js';
+import { connectorGrantCheck } from './connector-grant.js';
 import {
   CatalogConflictError,
   CatalogContentUnavailableError,
@@ -124,6 +131,7 @@ import {
   purgeWorkspaceSkillVersionSync,
   removeMcpEntry,
   removeWorkspaceSkill,
+  requireMcpRestrictions,
   resolvePluginImportTargets,
   resourceCatalogDocumentPath,
   selectMcpVersion,
@@ -135,12 +143,18 @@ import {
   updateMcpBinding,
 } from './resource-catalog.js';
 import {
+  mcpRestrictionHold,
+  type ReviewSupplyPolicy,
+  SupplyPolicyReviewSchema,
+} from './restriction-hold.js';
+import {
   diffWorkspaceSkillVersions,
   readWorkerSkill,
   readWorkspaceSkillContent,
   readWorkspaceSkillVersion,
 } from './skill-inspection.js';
 import { SkillSourceInputError } from './skill-source.js';
+import { type CatalogToolResetProjection, projectCatalogToolResetInTx } from './supply-copy.js';
 import {
   assertCatalogTargetsConfirmed,
   buildSupplyPublicationEvidence,
@@ -422,7 +436,7 @@ const SupplyWorkspaceConnectorSelectInputSchema = z.strictObject({
   expectedRevision: revisionSchema,
   requestId: RequestIdSchema,
   versionDigest: digestSchema,
-  connection: ConnectorConnectionSchema,
+  connection: AnyConnectorConnectionSchema,
 });
 
 const SupplyWorkspaceConnectorSimpleInputSchema = z.strictObject({
@@ -433,6 +447,9 @@ const SupplyWorkspaceConnectorSimpleInputSchema = z.strictObject({
 });
 
 const SupplyServerConnectorStageInputSchema = z.strictObject({
+  expectedProposalDigest: digestSchema.optional(),
+  proposedEndpoint: GeneralConnectorEndpointSchema.optional(),
+  expectedPolicyWrites: revisionSchema.optional(),
   catalogScope: ServerCatalogScopeSchema,
   entryId: ConnectorIdSchema,
   expectedRevision: revisionSchema,
@@ -441,12 +458,17 @@ const SupplyServerConnectorStageInputSchema = z.strictObject({
 });
 
 const SupplyServerConnectorSelectInputSchema = z.strictObject({
+  expectedProposalDigest: digestSchema.optional(),
+  expectedPolicyWrites: revisionSchema.optional(),
+  confirmedVersionHeaders: z
+    .array(z.strictObject({ name: z.string(), value: z.string() }))
+    .optional(),
   catalogScope: ServerCatalogScopeSchema,
   entryId: ConnectorIdSchema,
   expectedRevision: revisionSchema,
   requestId: RequestIdSchema,
   versionDigest: digestSchema,
-  connection: ConnectorConnectionSchema,
+  connection: AnyConnectorConnectionSchema,
 });
 
 const SupplyServerConnectorSimpleInputSchema = z.strictObject({
@@ -840,6 +862,7 @@ type SkillImportPayload = Omit<z.output<typeof SupplySkillImportPayloadSchema>, 
 };
 
 type SupplyWritePayload<I> = {
+  readonly reviewedPolicy?: z.infer<typeof SupplyPolicyReviewSchema> | undefined;
   readonly caller: StorageCaller;
   readonly sender: SupplyCommandSender;
   readonly dataRoot: string;
@@ -987,6 +1010,7 @@ function parseSupplyWrite<I>(
       dataRoot: dataRootSchema,
       admissionAuditEventId: AuditEventIdSchema.nullable(),
       input: schema,
+      reviewedPolicy: SupplyPolicyReviewSchema.optional(),
     })
     .safeParse(value);
   if (!envelope.success) {
@@ -1004,6 +1028,7 @@ function parseSupplyWrite<I>(
     dataRoot: envelope.data.dataRoot,
     admissionAuditEventId: envelope.data.admissionAuditEventId,
     input: envelope.data.input,
+    reviewedPolicy: envelope.data.reviewedPolicy,
   };
 }
 
@@ -1971,6 +1996,52 @@ function inspectSupplyAdmission(
   }
 }
 
+function publicationRestrictions(
+  ctx: StorageWriteContext,
+  payload: SupplyWritePayload<unknown>,
+  scope: ResourceCatalogOwner
+) {
+  const tx = scope.kind === 'workspace' ? ctx.coreTx : ctx.readTx;
+  if (!tx || !payload.reviewedPolicy)
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Supply',
+      check: 'missing-policy-review',
+      stage: 'handler',
+    });
+  checkReviewedPolicy(tx, payload.reviewedPolicy.writes);
+  return payload.reviewedPolicy.restrictions;
+}
+
+function serverSelectionGrantsCurrent(tx: StorageReadTx, selection: ConnectorSelection): boolean {
+  const { owner, entryId, version, connection } = selection;
+  if (owner.kind !== 'server') return false;
+  if (!isGeneralConnectorDeclaration(version.declaration))
+    return !isGeneralConnectorConnection(connection);
+  if (!isGeneralConnectorConnection(connection)) return false;
+  const { authentication } = version.declaration;
+  if (authentication.kind === 'none') return true;
+  // Both audiences must still qualify on this Core transaction at the same instant.
+  const nowMs = Date.now();
+  for (const audience of ['people', 'workers'] as const) {
+    if (!connection.audiences[audience]) continue;
+    const check = connectorGrantCheck(
+      { key: { scope: owner, entryId }, version: version.digest, connection, authentication },
+      audience
+    );
+    if (!check || !inspectServerConnectorGrantInTx(tx, check, nowMs)) return false;
+  }
+  return true;
+}
+
+function checkReviewedPolicy(tx: StorageReadTx, expected: number | undefined) {
+  if (expected !== undefined && expected !== policyWritesInTx(tx))
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Supply',
+      check: 'connector-reviewed-policy',
+      stage: 'handler',
+    });
+}
+
 function inspectServerSupplyAdmission(
   ctx: StorageWriteContext,
   dataRoot: string,
@@ -1986,8 +2057,11 @@ function inspectServerSupplyAdmission(
   });
   switch (payload.commandName) {
     case 'administration.connector-stage': {
+      checkReviewedPolicy(ctx.readTx, payload.input.expectedPolicyWrites);
       const checked = runSupplyCatalog('server-connector-stage-admit', () =>
         connectorCatalog.inspectConnectorPublish({
+          expectedProposalDigest: payload.input.expectedProposalDigest,
+          proposedEndpoint: payload.input.proposedEndpoint,
           dataRoot,
           owner,
           entryId: payload.input.entryId,
@@ -1999,8 +2073,11 @@ function inspectServerSupplyAdmission(
       return { resource: `catalog_connector:${payload.input.entryId}@${checked.versionDigest}` };
     }
     case 'administration.connector-select': {
+      checkReviewedPolicy(ctx.readTx, payload.input.expectedPolicyWrites);
       runSupplyCatalog('server-connector-select-admit', () =>
         connectorCatalog.inspectConnectorPublish({
+          expectedProposalDigest: payload.input.expectedProposalDigest,
+          confirmedVersionHeaders: payload.input.confirmedVersionHeaders,
           dataRoot,
           owner,
           entryId: payload.input.entryId,
@@ -2008,7 +2085,8 @@ function inspectServerSupplyAdmission(
           kind: 'select',
           versionDigest: payload.input.versionDigest,
           connection: payload.input.connection,
-          authorize: () => payload.authorized,
+          authorize: (selection) =>
+            payload.authorized && serverSelectionGrantsCurrent(ctx.readTx, selection),
         })
       );
       return {
@@ -2191,6 +2269,7 @@ function parseConnectorSelectWrite<I>(
       dataRoot: dataRootSchema,
       admissionAuditEventId: AuditEventIdSchema.nullable(),
       input: schema,
+      reviewedPolicy: SupplyPolicyReviewSchema.optional(),
       authorized: z.boolean(),
     })
     .safeParse(value);
@@ -2209,6 +2288,7 @@ function parseConnectorSelectWrite<I>(
     dataRoot: envelope.data.dataRoot,
     admissionAuditEventId: envelope.data.admissionAuditEventId,
     input: envelope.data.input as I,
+    reviewedPolicy: envelope.data.reviewedPolicy,
     authorized: envelope.data.authorized,
   };
 }
@@ -4329,6 +4409,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
   mcpSelect: {
     kind: 'write',
     op: 'supply.mcp-select',
+    readsCore: true,
     families: ['workspace'],
     validateInput: (value: unknown): McpSelectPayload =>
       parseSupplyWrite(SupplyMcpSelectInputSchema, value, 'mcp-select-input'),
@@ -4416,6 +4497,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
       });
       const catalog = runSupplyCatalog('catalog.mcp-select', () =>
         selectMcpVersion({
+          policyRestrictions: publicationRestrictions(ctx, payload, owner),
           dataRoot,
           digest: input.digest,
           entryId: input.mcpId,
@@ -4457,6 +4539,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
   mcpBinding: {
     kind: 'write',
     op: 'supply.mcp-binding',
+    readsCore: true,
     families: ['workspace'],
     validateInput: (value: unknown): McpBindingPayload =>
       parseSupplyWrite(SupplyMcpBindingInputSchema, value, 'mcp-binding-input'),
@@ -4562,6 +4645,15 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           expectedRevision: input.expectedRevision,
           owner,
         });
+        const restrictions = publicationRestrictions(ctx, payload, owner);
+        requireMcpRestrictions(
+          dataRoot,
+          owner,
+          input.mcpId,
+          existingBinding,
+          inspected.nextBinding,
+          restrictions
+        );
         const published = updateMcpBinding({
           binding: bindingInput,
           dataRoot,
@@ -4882,6 +4974,39 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           });
         }
         return catalog;
+      }),
+  },
+
+  serverCatalogToolResetProject: {
+    kind: 'read',
+    op: 'supply.server-catalog.tool-reset-project',
+    families: ['core'],
+    validateInput: (value: unknown): { readonly caller: StorageCaller } => {
+      const parsed = z.strictObject({ caller: z.unknown() }).safeParse(value);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError(
+          'invalid_request',
+          { owner: 'Supply', check: 'server-catalog-tool-reset-project-input', stage: 'validate' },
+          { cause: parsed.error }
+        );
+      }
+      return { caller: parseStorageCaller(parsed.data.caller) };
+    },
+    bindSubject: () => 'core',
+    authorize: (_ctx: StorageReadContext, payload: { readonly caller: StorageCaller }) => ({
+      allowed: true as const,
+      grant: payload.caller,
+    }),
+    validateOutput: (value: unknown) => value as CatalogToolResetProjection,
+    handler: (ctx: StorageReadContext) =>
+      runSupplyCatalog('server-catalog-tool-reset-project', () => {
+        const dataRoot = requireDataRoot(ctx);
+        const owner = { kind: 'server' as const };
+        return projectCatalogToolResetInTx(
+          ctx.tx,
+          resourceCatalogDocumentPath(dataRoot, owner),
+          owner
+        );
       }),
   },
 
@@ -5209,6 +5334,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
   workspaceConnectorSelect: {
     kind: 'write',
     op: 'supply.workspace-connector.select',
+    readsCore: true,
     families: ['workspace'],
     validateInput: (value: unknown): WorkspaceConnectorSelectPayload =>
       parseConnectorSelectWrite(
@@ -5303,6 +5429,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
       });
       const result = runSupplyCatalog('workspace-connector-select', () =>
         connectorCatalog.publishConnector({
+          policyRestrictions: publicationRestrictions(ctx, payload, input.catalogScope),
           dataRoot,
           owner: input.catalogScope,
           entryId: input.entryId,
@@ -5696,8 +5823,11 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         targets,
         check: 'server-connector-stage-prewrite',
       });
+      checkReviewedPolicy(ctx.readTx, input.expectedPolicyWrites);
       const result = runSupplyCatalog('server-connector-stage', () =>
         connectorCatalog.publishConnector({
+          expectedProposalDigest: input.expectedProposalDigest,
+          proposedEndpoint: input.proposedEndpoint,
           dataRoot,
           owner,
           entryId: input.entryId,
@@ -5825,8 +5955,12 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         targets,
         check: 'server-connector-select-prewrite',
       });
+      checkReviewedPolicy(ctx.readTx, input.expectedPolicyWrites);
       const result = runSupplyCatalog('server-connector-select', () =>
         connectorCatalog.publishConnector({
+          policyRestrictions: publicationRestrictions(ctx, payload, owner),
+          expectedProposalDigest: input.expectedProposalDigest,
+          confirmedVersionHeaders: input.confirmedVersionHeaders,
           dataRoot,
           owner,
           entryId: input.entryId,
@@ -5834,7 +5968,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           kind: 'select',
           versionDigest: input.versionDigest,
           connection: input.connection,
-          authorize: () => payload.authorized,
+          authorize: (selection) =>
+            payload.authorized && serverSelectionGrantsCurrent(ctx.readTx, selection),
           publicationAuditAdmissionId: admissionAuditId,
         })
       );
@@ -6475,6 +6610,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
       });
       const result = runSupplyCatalog('server-mcp-select-version', () =>
         selectMcpVersion({
+          policyRestrictions: publicationRestrictions(ctx, payload, owner),
           dataRoot,
           owner,
           entryId: input.mcpId,
@@ -6628,6 +6764,15 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           expectedRevision: input.expectedRevision,
           owner,
         });
+        const restrictions = publicationRestrictions(ctx, payload, owner);
+        requireMcpRestrictions(
+          dataRoot,
+          owner,
+          input.mcpId,
+          existingBinding,
+          inspected.nextBinding,
+          restrictions
+        );
         const published = updateMcpBinding({
           dataRoot,
           owner,
@@ -6807,6 +6952,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
   sharedMcpSetDisabled: {
     kind: 'write',
     op: 'supply.shared-mcp.set-disabled',
+    readsCore: true,
     families: ['workspace'],
     validateInput: (value: unknown): SharedMcpSetDisabledPayload =>
       parseSupplyWrite(
@@ -6899,6 +7045,42 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         targets,
         check: 'shared-mcp-set-disabled-prewrite',
       });
+      const restrictions = publicationRestrictions(ctx, payload, owner);
+      if (!input.disabled) {
+        const local = loadWorkspaceResourceCatalog(dataRoot, input.workspaceId);
+        if (
+          local.mcp.disabledServerIds.includes(input.mcpId) &&
+          !local.mcp.entries.some((entry) => entry.id === input.mcpId)
+        ) {
+          const server = { kind: 'server' } as const;
+          const shared = loadResourceCatalog(dataRoot, server);
+          assertCatalogTargetsConfirmed(ctx.coreTx!, {
+            owner: server,
+            catalog: shared,
+            catalogExists: existsSync(resourceCatalogDocumentPath(dataRoot, server)),
+            targetKeys: new Set([catalogTargetKey({ targetKind: 'mcp', targetId: input.mcpId })]),
+            check: 'shared-mcp-enable-confirmed',
+          });
+          const binding = shared.mcp.bindings.find((b) => b.entryId === input.mcpId);
+          if (
+            shared.mcp.entries.some(
+              (e) => e.id === input.mcpId && e.availability === 'available'
+            ) &&
+            mcpRestrictionHold(
+              server,
+              input.mcpId,
+              null,
+              binding,
+              restrictions.filter((r) => r.workspaceId === input.workspaceId)
+            ).held
+          )
+            throw new StorageOperationRefusalError('catalog_forbidden', {
+              owner: 'Supply',
+              check: 'shared-mcp-restriction',
+              stage: 'handler',
+            });
+        }
+      }
       const result = runSupplyCatalog('shared-mcp-set-disabled', () =>
         setSharedMcpDisabled({
           dataRoot,
@@ -6971,6 +7153,20 @@ export async function readServerCatalogOffMain(
   );
 }
 
+/** Projects the Server catalog tool/connector reset effect off Main through the storage worker (`M3 -> M1`). */
+export async function projectServerCatalogToolResetOffMain(
+  dataRoot: string,
+  caller: StorageCaller,
+  signal?: AbortSignal
+): Promise<CatalogToolResetProjection> {
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    ops.serverCatalogToolResetProject,
+    { caller },
+    { signal }
+  );
+}
+
 /** Reads either the Server or Workspace resource catalog off Main through the shared storage worker. */
 export async function readResourceCatalogOffMain(
   dataRoot: string,
@@ -7016,6 +7212,15 @@ export async function verifyWorkspacePluginPackageDigestOffMain(
   );
 }
 
+async function reviewedPublication(
+  dataRoot: string,
+  payload: unknown,
+  review?: ReviewSupplyPolicy
+) {
+  if (!review) return payload;
+  return { ...(payload as object), reviewedPolicy: await review(dataRoot) };
+}
+
 /**
  * Runs one Server-scoped Supply command through shared replay classification, Commit 1 durable
  * Core admission Audit, optional post-admission authority recheck, and Commit 2 file publication
@@ -7025,6 +7230,7 @@ async function executeAdmittedServerSupplyWrite<TInput, TResult>(
   dataRoot: string,
   options: {
     readonly op: StorageWriteOperationToken<string, 'Supply', 'core', TInput, TResult>;
+    readonly reviewPolicy?: ReviewSupplyPolicy;
     readonly replayPayload: unknown;
     readonly buildAdmitPayload: (admissionAuditEventId: string) => unknown;
     readonly buildWritePayload: (admissionAuditEventId: string) => unknown;
@@ -7074,7 +7280,11 @@ async function executeAdmittedServerSupplyWrite<TInput, TResult>(
     return await client.write(
       target,
       options.op,
-      options.buildWritePayload(admissionAuditEventId) as TInput,
+      (await reviewedPublication(
+        dataRoot,
+        options.buildWritePayload(admissionAuditEventId),
+        admitResult.alreadyCompleted ? undefined : options.reviewPolicy
+      )) as TInput,
       { signal: options.signal }
     );
   } catch (error) {
@@ -7213,6 +7423,7 @@ export async function selectConnectorOffMain(
     readonly caller: StorageCaller;
     readonly sender: SupplyCommandSender;
     readonly command: OperationInput<'administration.connector-select'>;
+    readonly reviewPolicy: ReviewSupplyPolicy;
     readonly authorized: boolean;
     readonly onAfterAdmit?: (() => Promise<void> | void) | undefined;
     readonly signal?: AbortSignal | undefined;
@@ -7221,6 +7432,7 @@ export async function selectConnectorOffMain(
   if (input.command.catalogScope.kind === 'server') {
     return executeAdmittedServerSupplyWrite(dataRoot, {
       op: ops.serverConnectorSelect,
+      reviewPolicy: input.reviewPolicy,
       replayPayload: {
         caller: input.caller,
         sender: input.sender,
@@ -7253,6 +7465,7 @@ export async function selectConnectorOffMain(
   return executeAdmittedSupplyWrite(dataRoot, {
     workspaceId: input.command.catalogScope.workspaceId,
     op: ops.workspaceConnectorSelect,
+    reviewPolicy: input.reviewPolicy,
     replayPayload: {
       caller: input.caller,
       sender: input.sender,
@@ -7445,12 +7658,14 @@ export async function selectServerMcpVersionOffMain(
     readonly caller: StorageCaller;
     readonly sender: SupplyCommandSender;
     readonly command: OperationInput<'administration.server-mcp-select-version'>;
+    readonly reviewPolicy: ReviewSupplyPolicy;
     readonly onAfterAdmit?: (() => Promise<void> | void) | undefined;
     readonly signal?: AbortSignal | undefined;
   }
 ) {
   return executeAdmittedServerSupplyWrite(dataRoot, {
     op: ops.serverMcpSelectVersion,
+    reviewPolicy: input.reviewPolicy,
     replayPayload: {
       caller: input.caller,
       sender: input.sender,
@@ -7509,12 +7724,14 @@ export async function updateServerMcpBindingOffMain(
     readonly caller: StorageCaller;
     readonly sender: SupplyCommandSender;
     readonly command: OperationInput<'administration.server-mcp-update-binding'>;
+    readonly reviewPolicy: ReviewSupplyPolicy;
     readonly onAfterAdmit?: (() => Promise<void> | void) | undefined;
     readonly signal?: AbortSignal | undefined;
   }
 ) {
   return executeAdmittedServerSupplyWrite(dataRoot, {
     op: ops.serverMcpUpdateBinding,
+    reviewPolicy: input.reviewPolicy,
     replayPayload: {
       caller: input.caller,
       sender: input.sender,
@@ -7589,6 +7806,7 @@ export async function setSharedMcpDisabledOffMain(
     readonly caller: StorageCaller;
     readonly sender: SupplyCommandSender;
     readonly command: OperationInput<'catalog.shared-mcp-set-disabled'>;
+    readonly reviewPolicy: ReviewSupplyPolicy;
     readonly onAfterAdmit?: (() => Promise<void> | void) | undefined;
     readonly signal?: AbortSignal | undefined;
   }
@@ -7596,6 +7814,7 @@ export async function setSharedMcpDisabledOffMain(
   return executeAdmittedSupplyWrite(dataRoot, {
     workspaceId: input.command.workspaceId,
     op: ops.sharedMcpSetDisabled,
+    reviewPolicy: input.reviewPolicy,
     replayPayload: {
       caller: input.caller,
       sender: input.sender,
@@ -7931,6 +8150,7 @@ async function executeAdmittedSupplyWrite<TInput, TResult>(
   options: {
     readonly workspaceId: string;
     readonly op: StorageWriteOperationToken<string, 'Supply', 'workspace', TInput, TResult>;
+    readonly reviewPolicy?: ReviewSupplyPolicy;
     readonly replayPayload: unknown;
     readonly buildAdmitPayload: (admissionAuditEventId: string) => unknown;
     readonly buildWritePayload: (admissionAuditEventId: string) => unknown;
@@ -7983,7 +8203,11 @@ async function executeAdmittedSupplyWrite<TInput, TResult>(
     return await client.write(
       target,
       options.op,
-      options.buildWritePayload(admissionAuditEventId) as TInput,
+      (await reviewedPublication(
+        dataRoot,
+        options.buildWritePayload(admissionAuditEventId),
+        admitResult.alreadyCompleted ? undefined : options.reviewPolicy
+      )) as TInput,
       { signal: options.signal }
     );
   } catch (error) {
@@ -8482,6 +8706,7 @@ export async function selectMcpOffMain(
     readonly caller: StorageCaller;
     readonly sender: SupplyCommandSender;
     readonly command: OperationInput<'catalog.mcp-select'>;
+    readonly reviewPolicy: ReviewSupplyPolicy;
     readonly onAfterAdmit?: (() => Promise<void> | void) | undefined;
     readonly signal?: AbortSignal | undefined;
   }
@@ -8489,6 +8714,7 @@ export async function selectMcpOffMain(
   return executeAdmittedSupplyWrite(dataRoot, {
     workspaceId: input.command.workspaceId,
     op: ops.mcpSelect,
+    reviewPolicy: input.reviewPolicy,
     replayPayload: {
       caller: input.caller,
       sender: input.sender,
@@ -8522,6 +8748,7 @@ export async function updateMcpBindingOffMain(
     readonly caller: StorageCaller;
     readonly sender: SupplyCommandSender;
     readonly command: OperationInput<'catalog.mcp-binding'>;
+    readonly reviewPolicy: ReviewSupplyPolicy;
     readonly onAfterAdmit?: (() => Promise<void> | void) | undefined;
     readonly signal?: AbortSignal | undefined;
   }
@@ -8529,6 +8756,7 @@ export async function updateMcpBindingOffMain(
   return executeAdmittedSupplyWrite(dataRoot, {
     workspaceId: input.command.workspaceId,
     op: ops.mcpBinding,
+    reviewPolicy: input.reviewPolicy,
     replayPayload: {
       caller: input.caller,
       sender: input.sender,

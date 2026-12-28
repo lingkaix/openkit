@@ -299,6 +299,7 @@ export async function answerWithModel(
     answering = true;
     const { handedIn, staleAnswer } = question;
     let confirm = question.onInputConsumed;
+    const toolSequence = { admitted: 0 };
     const ask = (messages: readonly AgentMessage[], limits: InternalAgentLoopInput['limits']) =>
       runInternalAgentLoop(
         {
@@ -308,6 +309,7 @@ export async function answerWithModel(
           messages,
           limits,
           signal: window.signal,
+          toolSequence,
           ...(handedIn ? { isDone: handedIn.isDone } : {}),
         },
         async (call) => {
