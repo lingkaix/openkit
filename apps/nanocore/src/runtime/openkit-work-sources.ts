@@ -295,11 +295,33 @@ export function createWorkSourceTools(services: CoreServices) {
     if (entry.source.kind === 'turn-input') {
       const { objectId, scopeId } = entry.source.reference;
       const ordinal = Number(objectId);
+      if (!Number.isSafeInteger(ordinal) || ordinal < 0 || String(ordinal) !== objectId) {
+        throw unavailable('The source is not a current input of this work.');
+      }
       const turn = await (async () => {
         if (scopeId === `input/turn/${workspaceId}/${threadId}/${turnId}`) {
-          // Only the Worker's own message keeps its ordinary person-only file access.
-          const person = caller.kind === 'user' ? { ...caller, closed: undefined } : caller;
-          return getTurnMetadata({ ...scope, caller: person }, turnId);
+          // `readerNow` already verified that the person may read this Thread now. Lift only the
+          // Agent's closure of this Thread (and any governing managed ancestors already cleared
+          // for the person) for this current-message lookup, keeping all other closed facts.
+          const currentMessageCaller =
+            caller.kind === 'user' && caller.closed
+              ? {
+                  ...caller,
+                  closed: {
+                    ...caller.closed,
+                    threadIds: caller.closed.threadIds.filter(
+                      (id) =>
+                        id !== threadId &&
+                        !(caller.closed?.restrictedBoundaries?.[threadId]?.includes(id) ?? false)
+                    ),
+                  },
+                }
+              : caller;
+          const ownTurn = await getTurnMetadata({ ...scope, caller: currentMessageCaller }, turnId);
+          if (ownTurn.id !== turnId || ownTurn.threadId !== threadId) {
+            throw unavailable('The source is not a current input of this work.');
+          }
+          return ownTurn;
         }
         const goal = await readGoalTaskContext(scope, threadId, turnId);
         for (const pin of goal?.upstreamInputs ?? []) {
