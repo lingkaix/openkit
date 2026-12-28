@@ -25,12 +25,13 @@ import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import { runStoppedPolicyUpgrade } from '../policy/policy-upgrade.js';
 import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
 import { controlStoreFor } from './control-store.js';
-import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { writeInstallationAuditIdInTx } from './installation-audit.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 import type { StorageCaller } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import { coreTarget } from './workspace-target.js';
 
 const PAST = '2026-12-01T00:00:00.000Z';
 const FAR_FUTURE = '2099-01-01T00:00:00.000Z';
@@ -1097,6 +1098,144 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
     expect(removal).toMatchObject({ outcome: 'active', contentDigest: policyDigest(after) });
   });
 
+  it.each(['deleted', 'live offline'] as const)(
+    'A-POL-34: removes the final Server reference to a %s Workspace',
+    async (state) => {
+      const h = createHarness();
+      cleanups.push(h.close);
+      const service = createRevisionService();
+      const scope = { kind: 'server' } as const;
+      const { headRevisionId } = await service.readHead(h.dataRoot, 'policy', scope, h.adminCaller);
+      const rule = serverProhibition('workspace-ban', h.adminUserId, h.memberUserId);
+      if (rule.kind !== 'permission') throw new Error('Expected a permission fixture.');
+      const workspaceId = h.sharedWorkspaceId;
+      const targeted: PolicyDocumentV1 = {
+        schemaVersion: 1,
+        statements: [
+          {
+            ...rule,
+            scope: {
+              ...rule.scope,
+              resources: [
+                {
+                  kind: 'container',
+                  container: {
+                    kind: 'workspace',
+                    id: workspaceId,
+                    owner: { kind: 'workspace', workspaceId },
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      };
+      const actor = toStoragePolicyActor(h.adminActor);
+      const proposer = { kind: 'human', id: h.adminUserId } as const;
+      const first = await service.publish(
+        h.dataRoot,
+        'policy',
+        scope,
+        {
+          requestId: randomUUID(),
+          expectedHeadRevisionId: headRevisionId,
+          proposed: targeted,
+          rationale: 'Bind Workspace',
+          proposer,
+          actor,
+          serverMode: true,
+          reviewContextDigest: await review(h, headRevisionId, targeted, 'Bind Workspace'),
+        },
+        h.adminCaller
+      );
+      const rationale = 'Remove Workspace reference';
+      const removal = {
+        requestId: randomUUID(),
+        expectedHeadRevisionId: first.revisionId,
+        proposed: EMPTY_POLICY_DOCUMENT,
+        rationale,
+        actor,
+      };
+      const liveReview = await review(h, first.revisionId, removal.proposed, rationale);
+      if (state === 'live offline') {
+        // Omitting the predecessor view at the Worker boundary is not evidence of deletion.
+        await expect(
+          getCoreStorageClient(h.dataRoot).write(
+            coreTarget(h.dataRoot),
+            policyRevisionKind.storage.ops.serverPublishWrite,
+            {
+              scope,
+              caller: h.adminCaller,
+              input: { ...removal, proposer, serverMode: true, reviewContextDigest: liveReview },
+            }
+          )
+        ).rejects.toMatchObject({
+          code: 'conflict',
+          storageCheck: 'policy-affected-workspace-view',
+        });
+      }
+      await shutdownAllCoreStorageClients();
+      if (state === 'live offline') {
+        mkdirSync(join(h.dataRoot, 'config'), { recursive: true });
+        writeFileSync(
+          join(h.dataRoot, 'config', 'server.jsonc'),
+          JSON.stringify({ schemaVersion: 1, mode: 'server' })
+        );
+        const result = await applyPolicyOffline({
+          ...removal,
+          dataRoot: h.dataRoot,
+          scope,
+          reviewContextDigest: liveReview,
+          confirmation: {
+            scope,
+            baseRevisionId: first.revisionId,
+            proposedContentDigest: policyDigest(removal.proposed),
+            reason: rationale,
+          },
+        });
+        expect(result.outcome).toBe('active');
+      } else {
+        const db = new Database(coreDbPath(h.dataRoot));
+        db.prepare(
+          `UPDATE workspace_registry SET status='deleted', lifecycle_state='deleted',active_db_generation=NULL, revision=revision+1 WHERE workspace_id=?`
+        ).run(workspaceId);
+        db.close();
+        await expect(
+          review(h, first.revisionId, targeted, 'Keep deleted Workspace')
+        ).rejects.toMatchObject({ code: 'conflict' });
+        await expect(
+          service.publish(
+            h.dataRoot,
+            'policy',
+            scope,
+            { ...removal, proposer, serverMode: true, reviewContextDigest: liveReview },
+            h.adminCaller
+          )
+        ).rejects.toMatchObject({ code: 'conflict' });
+        const fresh = await review(h, first.revisionId, removal.proposed, rationale);
+        expect(fresh).not.toBe(liveReview);
+        const result = await service.publish(
+          h.dataRoot,
+          'policy',
+          scope,
+          { ...removal, proposer, serverMode: true, reviewContextDigest: fresh },
+          h.adminCaller
+        );
+        expect(result.outcome).toBe('active');
+      }
+      const final = await service.readHead(h.dataRoot, 'policy', scope, h.adminCaller);
+      expect(final.revision.document).toEqual(EMPTY_POLICY_DOCUMENT);
+      if (state === 'deleted') {
+        await expect(
+          review(h, final.headRevisionId, targeted, 'Reintroduce deleted Workspace')
+        ).rejects.toMatchObject({
+          code: 'conflict',
+          storageCheck: 'revision-generation-workspace-unavailable',
+        });
+      }
+    }
+  );
+
   it('invalidates pending reviews across repeated whole restores (I -> J -> K) and isolated Workspace generation advances', async () => {
     const h = createHarness();
     cleanups.push(h.close);
@@ -1384,6 +1523,29 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
       h.adminCaller
     );
     expect(live).toEqual({ ...first, replayed: true });
+    const freshCredential = () =>
+      service.publish(
+        h.dataRoot,
+        'policy',
+        { kind: 'server' },
+        {
+          requestId,
+          expectedHeadRevisionId: head0.headRevisionId,
+          proposed: docA,
+          rationale: 'Original request',
+          proposer: { kind: 'human', id: h.adminUserId },
+          actor: {
+            kind: 'token',
+            userId: h.adminUserId,
+            tokenId: h.adminTokenId,
+            tokenScope: 'server-admin',
+          },
+          serverMode: true,
+          reviewContextDigest: originalReview,
+        },
+        h.adminCaller
+      );
+    expect(await freshCredential()).toEqual(live);
     const substitutedApproval = () =>
       service.publish(
         h.dataRoot,
@@ -1430,6 +1592,7 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
     expect(replayed.outcome).toBe('active');
     expect(replayed.replayed).toBe(true);
     expect(replayed.revisionId).toBe(first.revisionId);
+    expect(await freshCredential()).toEqual(live);
     await expect(substitutedApproval()).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
 
     // 2. Same requestId with changed semantic input returns idempotency_key_conflict!
@@ -1477,6 +1640,104 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
         h.adminCaller
       )
     ).rejects.toMatchObject({ code: 'recovery_required' });
+  });
+
+  it('A-POL-33/34: stopped Workspace publication claims one unused approval and answers its original retry', async () => {
+    const h = createHarness();
+    cleanups.push(h.close);
+    const scope = { kind: 'workspace', workspaceId: h.sharedWorkspaceId } as const;
+    const { headRevisionId } = await createRevisionService().readHead(
+      h.dataRoot,
+      'policy',
+      scope,
+      h.adminCaller
+    );
+    const threadId = allocateEntityId('th');
+    const proposed: PolicyDocumentV1 = {
+      schemaVersion: 1,
+      statements: [
+        workspaceManagedBoundary('offline-boundary', h.sharedWorkspaceId, threadId, h.adminUserId),
+      ],
+    };
+    const rationale = 'Emergency Workspace restriction';
+    const reviewContextDigest = await review(h, headRevisionId, proposed, rationale, {
+      workspace: true,
+    });
+    await shutdownAllCoreStorageClients();
+    mkdirSync(join(h.dataRoot, 'config'), { recursive: true });
+    writeFileSync(
+      join(h.dataRoot, 'config', 'server.jsonc'),
+      JSON.stringify({ schemaVersion: 1, mode: 'server' })
+    );
+    const approvalRequestId = insertApprovedWorkspaceGate(
+      h.sharedWorkspaceDbPath,
+      h.sharedWorkspaceId,
+      threadId,
+      h.adminUserId,
+      h.secondAdminActor,
+      headRevisionId,
+      proposed,
+      reviewContextDigest
+    );
+    const db = new Database(h.sharedWorkspaceDbPath);
+    try {
+      db.prepare(
+        `INSERT INTO control_threads (id, workspace_id, status, schema_version, revision, record_json) VALUES (?, ?, 'active', 1, 1, '{}')`
+      ).run(threadId, h.sharedWorkspaceId);
+      db.prepare(`UPDATE pending_requests SET claim='unclaimed' WHERE request_id=?`).run(
+        approvalRequestId
+      );
+    } finally {
+      db.close();
+    }
+    const request = {
+      dataRoot: h.dataRoot,
+      scope,
+      requestId: randomUUID(),
+      expectedHeadRevisionId: headRevisionId,
+      proposed,
+      rationale,
+      actor: toStoragePolicyActor(h.adminActor),
+      decidingActor: toStoragePolicyActor(h.secondAdminActor),
+      approvalRequestId,
+      humanConfirmation: 'APPLY WORKSPACE RESOURCE POLICY',
+      reviewContextDigest,
+      confirmation: {
+        scope,
+        baseRevisionId: headRevisionId,
+        proposedContentDigest: policyDigest(proposed),
+        reason: rationale,
+      },
+    };
+    const wrongCredential = {
+      ...request,
+      actor: {
+        kind: 'token' as const,
+        userId: h.adminUserId,
+        tokenScope: 'server-admin' as const,
+        tokenId: allocateEntityId('tok'),
+      },
+    };
+    const published = await applyPolicyOffline(request);
+    expect(published.outcome).toBe('active');
+    await expect(applyPolicyOffline(wrongCredential)).rejects.toMatchObject({ status: 403 });
+    expect(await applyPolicyOffline(request)).toEqual({ ...published, replayed: true });
+    const check = new Database(h.sharedWorkspaceDbPath, { readonly: true });
+    try {
+      expect(
+        check
+          .prepare('SELECT claim, disposition FROM pending_requests WHERE request_id=?')
+          .get(approvalRequestId)
+      ).toEqual({ claim: 'finished', disposition: 'approved-executed' });
+      expect(
+        check
+          .prepare('SELECT COUNT(*) FROM policy_revisions WHERE approval_request_id=?')
+          .pluck()
+          .get(approvalRequestId)
+      ).toBe(1);
+    } finally {
+      check.close();
+    }
   });
 
   it('runs offline break-glass apply only when Core is stopped with exclusive lock, exact confirmation, and eligible admin authority', async () => {

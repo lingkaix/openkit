@@ -280,21 +280,21 @@ export interface ConfigurationRevisionKind<
       scope: RevisionScope,
       input: TPublishInput
     ) => readonly WorkspaceViewRequest[];
+    readonly predecessorWorkspaceIds?: (scope: RevisionScope, base: TDoc) => readonly string[];
     readonly relevantWorkspaceIdsForPreview: (
       scope: RevisionScope,
-      input: TPreviewInput,
-      base: TDoc
+      input: TPreviewInput
     ) => readonly string[];
     readonly relevantWorkspaceIdsForPublish: (
       scope: RevisionScope,
-      input: TPublishInput,
-      base: TDoc
+      input: TPublishInput
     ) => readonly string[];
     readonly authorizeReadInTx: (
       ctx: StorageReadContext,
       scope: RevisionScope,
       caller: StorageCaller,
-      mode: 'head' | 'history' | 'compare' | 'export' | 'preview' | 'inspect'
+      mode: 'head' | 'history' | 'compare' | 'export' | 'preview' | 'inspect',
+      publication?: TPublishInput
     ) => void;
     readonly evaluatePublishInTx: (
       ctx: StorageReadContext,
@@ -354,6 +354,12 @@ export interface ConfigurationRevisionKind<
       readonly alreadyCommitted?: StoredRevisionRecord<TDoc> | undefined;
       readonly record?: StoredRevisionRecord<TDoc> | undefined;
     };
+    readonly withOfflineWorkspaceApproval?: (
+      dataRoot: string,
+      workspaceId: string,
+      input: TPublishInput,
+      publish: () => Promise<RevisionPublishResult>
+    ) => Promise<RevisionPublishResult>;
     readonly verifyOfflineConfirmation?: (
       dataRoot: string,
       scope: RevisionScope,
@@ -573,6 +579,7 @@ export function createKindRevisionStorageOperations<
 
   const HeadReadInput = z.strictObject({
     scope: RevisionScopeSchema,
+    planPublication: z.boolean().optional(),
     caller: z.unknown(),
   });
   const RevisionReadInput = z.strictObject({
@@ -605,6 +612,14 @@ export function createKindRevisionStorageOperations<
   });
   const PublishWriteInput = z.strictObject({
     scope: RevisionScopeSchema,
+    predecessorViews: z
+      .array(
+        z.strictObject({
+          workspaceId: z.string().min(1),
+          expectedGeneration: z.number().int().positive(),
+        })
+      )
+      .optional(),
     input: kind.authority.publishInputSchema,
     caller: z.unknown(),
   });
@@ -616,10 +631,15 @@ export function createKindRevisionStorageOperations<
     scope: RevisionScopeSchema,
     requestKey: z.string().min(1),
     expectedInputHash: z.string().min(1),
+    offlineInput: kind.authority.publishInputSchema.optional(),
     caller: z.unknown(),
   });
 
-  type HeadReadPayload = { readonly scope: RevisionScope; readonly caller: StorageCaller };
+  type HeadReadPayload = {
+    readonly scope: RevisionScope;
+    readonly caller: StorageCaller;
+    readonly planPublication?: boolean | undefined;
+  };
   type RevisionReadPayload = {
     readonly scope: RevisionScope;
     readonly revisionId: string;
@@ -650,6 +670,7 @@ export function createKindRevisionStorageOperations<
   };
   type PublishWritePayload = {
     readonly scope: RevisionScope;
+    readonly predecessorViews?: readonly WorkspaceViewRequest[] | undefined;
     readonly input: TPublishInput;
     readonly caller: StorageCaller;
   };
@@ -661,6 +682,7 @@ export function createKindRevisionStorageOperations<
     readonly scope: RevisionScope;
     readonly requestKey: string;
     readonly expectedInputHash: string;
+    readonly offlineInput?: TPublishInput | undefined;
     readonly caller: StorageCaller;
   };
 
@@ -669,7 +691,11 @@ export function createKindRevisionStorageOperations<
     validateInput: (payload: unknown): HeadReadPayload => {
       const parsed = HeadReadInput.parse(payload);
       assertScopeSupported(kind, parsed.scope);
-      return { scope: parsed.scope, caller: parseStorageCaller(parsed.caller) };
+      return {
+        scope: parsed.scope,
+        caller: parseStorageCaller(parsed.caller),
+        planPublication: parsed.planPublication,
+      };
     },
     bindSubject: (payload: HeadReadPayload) =>
       payload.scope.kind === 'server' ? 'core' : `workspace:${payload.scope.workspaceId}`,
@@ -682,10 +708,26 @@ export function createKindRevisionStorageOperations<
         readonly scope: RevisionScope;
         readonly headRevisionId: string;
         readonly revision: StoredRevisionRecord<TDoc>;
+        readonly predecessorViews?: readonly WorkspaceViewRequest[];
       },
     handler: (ctx: StorageReadContext, payload: HeadReadPayload) => {
       const revision = requireHeadRevisionInTx(kind, ctx.tx, payload.scope);
+      // This plans Worker views only. The write re-reads the predecessor and verifies the original review.
+      const predecessorViews =
+        payload.planPublication &&
+        payload.scope.kind === 'server' &&
+        kind.authority.predecessorWorkspaceIds
+          ? readRevisionGenerationContextInTx(
+              ctx.tx,
+              [],
+              kind.authority.predecessorWorkspaceIds(payload.scope, revision.document)
+            ).workspaces.map((row) => ({
+              workspaceId: row.workspaceId,
+              expectedGeneration: row.activeDbGeneration,
+            }))
+          : undefined;
       return {
+        ...(predecessorViews ? { predecessorViews } : {}),
         scope: payload.scope,
         headRevisionId: revision.revisionId,
         revision,
@@ -874,7 +916,8 @@ export function createKindRevisionStorageOperations<
       }
       const generation = readRevisionGenerationContextInTx(
         coreTxOf(ctx, payload.scope),
-        kind.authority.relevantWorkspaceIdsForPreview(payload.scope, payload.input, head.document)
+        kind.authority.relevantWorkspaceIdsForPreview(payload.scope, payload.input),
+        kind.authority.predecessorWorkspaceIds?.(payload.scope, head.document)
       );
       const diff = kind.compare.diff(ctx, payload.scope, head, canonical.proposed, {
         rollbackSourceRevisionId: canonical.rollbackSourceRevisionId,
@@ -903,13 +946,16 @@ export function createKindRevisionStorageOperations<
 
   const publishWriteSpec = (scopeName: 'server' | 'workspace') => ({
     kind: 'write' as const,
-    readsWorkspacesOf: (payload: PublishWritePayload) =>
-      kind.authority.readsWorkspacesForPublish(payload.scope, payload.input),
+    readsWorkspacesOf: (payload: PublishWritePayload) => [
+      ...kind.authority.readsWorkspacesForPublish(payload.scope, payload.input),
+      ...(payload.predecessorViews ?? []),
+    ],
     validateInput: (payload: unknown): PublishWritePayload => {
       const parsed = PublishWriteInput.parse(payload);
       assertScopeSupported(kind, parsed.scope);
       return {
         scope: parsed.scope,
+        predecessorViews: parsed.predecessorViews,
         input: parsed.input,
         caller: parseStorageCaller(parsed.caller),
       };
@@ -938,7 +984,13 @@ export function createKindRevisionStorageOperations<
         };
       },
       authorizeReplay: (ctx: StorageReadContext, payload: PublishWritePayload) => {
-        kind.authority.authorizeReadInTx(ctx, payload.scope, payload.caller, 'inspect');
+        kind.authority.authorizeReadInTx(
+          ctx,
+          payload.scope,
+          payload.caller,
+          'inspect',
+          payload.input
+        );
         const canonical = kind.compare.canonicalPublishInput(payload.scope, payload.input);
         const prior = kind.authority.inspectPriorRequestOnMissInTx(
           ctx.tx,
@@ -1009,7 +1061,8 @@ export function createKindRevisionStorageOperations<
       }
       const generation = readRevisionGenerationContextInTx(
         coreTxOf(ctx, payload.scope),
-        kind.authority.relevantWorkspaceIdsForPublish(payload.scope, payload.input, head.document)
+        kind.authority.relevantWorkspaceIdsForPublish(payload.scope, payload.input),
+        kind.authority.predecessorWorkspaceIds?.(payload.scope, head.document)
       );
       const reviewContextDigest = computeReviewContextDigest({
         kind: kind.kind,
@@ -1190,13 +1243,20 @@ export function createKindRevisionStorageOperations<
         scope: parsed.scope,
         requestKey: parsed.requestKey,
         expectedInputHash: parsed.expectedInputHash,
+        offlineInput: parsed.offlineInput,
         caller: parseStorageCaller(parsed.caller),
       };
     },
     bindSubject: (payload: InspectRequestPayload) =>
       payload.scope.kind === 'server' ? 'core' : `workspace:${payload.scope.workspaceId}`,
     authorize: (ctx: StorageReadContext, payload: InspectRequestPayload) => {
-      kind.authority.authorizeReadInTx(ctx, payload.scope, payload.caller, 'inspect');
+      kind.authority.authorizeReadInTx(
+        ctx,
+        payload.scope,
+        payload.caller,
+        'inspect',
+        payload.offlineInput
+      );
       return { allowed: true as const, grant: undefined };
     },
     validateOutput: (value: unknown) => value as RevisionRequestInspection,
@@ -1562,7 +1622,11 @@ export interface ConfigurationRevisionService {
     dataRoot: string,
     kind: string,
     scope: RevisionScope,
-    input: { readonly requestKey: string; readonly expectedInputHash: string },
+    input: {
+      readonly requestKey: string;
+      readonly expectedInputHash: string;
+      readonly offlineInput?: unknown;
+    },
     caller: StorageCaller,
     options?: { readonly signal?: AbortSignal | undefined }
   ) => Promise<RevisionRequestInspection>;
@@ -1579,7 +1643,7 @@ export interface ConfigurationRevisionService {
 export function createConfigurationRevisionService(
   registry: ConfigurationRevisionRegistry
 ): ConfigurationRevisionService {
-  return {
+  const service: ConfigurationRevisionService = {
     registry,
 
     async readHead(dataRoot, kindName, scope, caller, options) {
@@ -1715,10 +1779,22 @@ export function createConfigurationRevisionService(
           scope.kind === 'server'
             ? entry.storage.ops.serverPublishWrite
             : entry.storage.ops.workspacePublishWrite;
-        const written = await getCoreStorageClient(dataRoot).write(
+        const client = getCoreStorageClient(dataRoot);
+        const predecessorViews =
+          scope.kind === 'server' && entry.kind.authority.predecessorWorkspaceIds
+            ? (
+                await client.read(
+                  coreTarget(dataRoot),
+                  entry.storage.ops.serverHeadRead,
+                  { scope, caller, planPublication: true },
+                  { signal: options?.signal }
+                )
+              ).predecessorViews
+            : undefined;
+        const written = await client.write(
           target,
           op,
-          { scope, input, caller },
+          { scope, input, caller, predecessorViews },
           { signal: options?.signal, failOnFrozen: true }
         );
         return {
@@ -1765,6 +1841,7 @@ export function createConfigurationRevisionService(
             scope,
             requestKey: input.requestKey,
             expectedInputHash: input.expectedInputHash,
+            offlineInput: input.offlineInput,
             caller,
           },
           { signal: options?.signal }
@@ -1813,21 +1890,28 @@ export function createConfigurationRevisionService(
         const verified =
           kind.authority.verifyOfflineConfirmation?.(dataRoot, scope, parsedInput, confirmation) ??
           parsedInput;
-        const target = await resolveScopeTarget(dataRoot, scope, 'write');
-        const op =
-          scope.kind === 'server'
-            ? entry.storage.ops.serverPublishWrite
-            : entry.storage.ops.workspacePublishWrite;
-        const written = await getCoreStorageClient(dataRoot).write(
-          target,
-          op,
-          { scope, input: verified, caller: CORE_CALLER },
-          { failOnFrozen: true }
-        );
-        return {
-          ...written.value,
-          replayed: written.replayed,
-        };
+        const publish = () => service.publish(dataRoot, kindName, scope, verified, CORE_CALLER);
+        if (scope.kind === 'workspace' && kind.authority.withOfflineWorkspaceApproval) {
+          const prior = await service.inspectRequest(
+            dataRoot,
+            kindName,
+            scope,
+            {
+              requestKey: canonical.requestKey,
+              expectedInputHash: canonical.originalInputHash,
+              offlineInput: verified,
+            },
+            CORE_CALLER
+          );
+          if (prior.status === 'active') return prior.result;
+          return await kind.authority.withOfflineWorkspaceApproval(
+            dataRoot,
+            scope.workspaceId,
+            verified,
+            publish
+          );
+        }
+        return await publish();
       } catch (error) {
         mapRevisionStorageError(error);
       } finally {
@@ -1836,4 +1920,5 @@ export function createConfigurationRevisionService(
       }
     },
   };
+  return service;
 }

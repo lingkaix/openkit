@@ -40,7 +40,7 @@ import {
 import { PendingRequestCommandError } from '../history/pending-request-error.js';
 import { mayUseThread, policyAuthorFacts } from '../history/thread-access.js';
 import { getThreadAudience, getTurnMetadata, workspaceHistory } from '../history/work-history.js';
-import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { findSchedulerAdmissionForTurnOffMain } from '../runtime/scheduler-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
@@ -686,6 +686,7 @@ export async function applyResourcePolicyRequest(
     readonly workspaceId: string;
     readonly threadId: string;
     readonly actor: Actor;
+    readonly publicRequestId?: string | undefined;
     readonly confirmation: string;
     readonly recheckAdmission?: (() => Promise<void>) | undefined;
   }
@@ -715,6 +716,64 @@ export async function applyResourcePolicyRequest(
     );
   }
 
+  const scope = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+  const revisions = resolveResourceRevisionService(dependencies.revisions);
+  const publication = (request: PendingRequestRecord, base: PolicyDocumentV1) => {
+    const { change, reviewContextDigest } = ResourcePolicyRequestIntentSchema.parse(
+      request.governedIntent
+    );
+    return {
+      requestId: input.publicRequestId ?? input.requestId,
+      ...resourceEdit(
+        request.workspaceId,
+        base,
+        change,
+        request.responsibleUserId,
+        request.createdAt
+      ),
+      reviewContextDigest,
+      actor: toStoragePolicyActor(input.actor),
+      decidingActor: toStoragePolicyActor(parseDecidingActorFromGate(request)),
+      serverMode: dependencies.mode === 'server' || input.actor.kind !== 'local',
+      approvalRequestId: input.requestId,
+      humanConfirmation: input.confirmation,
+      threadId: input.threadId,
+    };
+  };
+  // A consumed grant cannot authorize a write. Only inspect the original HTTP command,
+  // reconstructing its terms from the immutable predecessor rather than today's head.
+  if (input.publicRequestId && prior.claim !== 'unclaimed' && prior.resolution === 'granted') {
+    const { change } = ResourcePolicyRequestIntentSchema.parse(prior.governedIntent);
+    const { revision } = await revisions.readRevision<PolicyDocumentV1>(
+      dataRoot,
+      'policy',
+      scope,
+      change.expectedRevision,
+      CORE_CALLER
+    );
+    if (!revision)
+      throw new OperationError('recovery_required', 'The Policy predecessor is missing.', 409);
+    const original = policyRevisionKind.kind.compare.canonicalPublishInput(
+      scope,
+      publication(prior, revision.document)
+    );
+    await input.recheckAdmission?.();
+    const inspected = await revisions.inspectRequest(
+      dataRoot,
+      'policy',
+      scope,
+      { requestKey: original.requestKey, expectedInputHash: original.originalInputHash },
+      CORE_CALLER
+    );
+    if (inspected.status === 'active')
+      return {
+        approvalRequestId: input.requestId,
+        workspaceId: input.workspaceId,
+        threadId: input.threadId,
+        savedRevision: inspected.result.revisionId,
+        reloadStatus: 'applied',
+      };
+  }
   const history = workspaceHistory(dataRoot, input.workspaceId, CORE_CALLER);
   const outcome = await runApprovedCommand(
     history,
@@ -732,9 +791,7 @@ export async function applyResourcePolicyRequest(
       await checkResourcePolicyCommandIntentAsync(dependencies, claimedRequest, decidingActor);
       await input.recheckAdmission?.();
 
-      const { change, reviewContextDigest } = ResourcePolicyRequestIntentSchema.parse(
-        claimedRequest.governedIntent
-      );
+      const { change } = ResourcePolicyRequestIntentSchema.parse(claimedRequest.governedIntent);
       const head = await readWorkspacePolicyHeadForResourceRequest(
         dependencies,
         claimedRequest.workspaceId
@@ -748,34 +805,15 @@ export async function applyResourcePolicyRequest(
       }
       const current = head.document;
       validateWorkspaceResourcePolicyGroups(current, change.replacement);
-      const edit = resourceEdit(
-        claimedRequest.workspaceId,
-        current,
-        change,
-        claimedRequest.responsibleUserId,
-        claimedRequest.createdAt
-      );
-
-      const revisions = resolveResourceRevisionService(dependencies.revisions);
-      const published = await effect(async () => {
-        return await revisions.publish(
+      const published = await effect(() =>
+        revisions.publish(
           dataRoot,
           'policy',
-          { kind: 'workspace', workspaceId: claimedRequest.workspaceId },
-          {
-            requestId: input.requestId,
-            ...edit,
-            reviewContextDigest,
-            actor: toStoragePolicyActor(input.actor),
-            decidingActor: toStoragePolicyActor(decidingActor),
-            serverMode: dependencies.mode === 'server' || input.actor.kind !== 'local',
-            approvalRequestId: input.requestId,
-            humanConfirmation: input.confirmation,
-            threadId: input.threadId,
-          },
+          scope,
+          publication(claimedRequest, current),
           CORE_CALLER
-        );
-      });
+        )
+      );
       return {
         savedRevision: published.revisionId,
         reloadStatus: 'applied' as const,

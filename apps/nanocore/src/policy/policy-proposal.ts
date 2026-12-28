@@ -122,14 +122,13 @@ export function computePolicyProposalReviewInTx(
     refuse('policy-proposal-head');
   const base = readPolicyRevisionInTx(target, scope, expectedHeadRevisionId);
   if (!base) refuse('policy-proposal-base');
-  const ids = extractReferencedWorkspaceIds(
-    scope,
-    edit.proposed,
-    extractReferencedWorkspaceIds(scope, base.document, [origin.historyWorkspaceId])
+  const generation = readRevisionGenerationContextInTx(
+    core,
+    extractReferencedWorkspaceIds(scope, edit.proposed, [origin.historyWorkspaceId]),
+    extractReferencedWorkspaceIds(scope, base.document)
   );
-  const generation = readRevisionGenerationContextInTx(core, ids);
-  for (const id of ids) {
-    if (!ctx.workspaceViews?.has(id)) refuse('policy-proposal-workspace-view');
+  for (const { workspaceId } of generation.workspaces) {
+    if (!ctx.workspaceViews?.has(workspaceId)) refuse('policy-proposal-workspace-view');
   }
   const digest = computeReviewContextDigest({
     kind: 'policy',
