@@ -76,6 +76,7 @@ import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import {
   initializeConfigRevisionInTx,
   publishConfigRevisionInTx,
+  readConfigHeadInTx,
   readConfigRevisionInTx,
 } from '../config/config-spine-sql.js';
 import { createKernelOperations } from '../generative-kernel/commands.js';
@@ -491,9 +492,15 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     expect(projectSupplyToolResetInTx({} as never, wsOwner)).toMatchObject({
       available: false,
       reason: 'proof-unverified',
+      catalogRevision: null,
+      catalogDigest: null,
     });
+    const srvKey = supplyCatalogConfigKey({ kind: 'server' });
+    const beforeRestoreHead = readConfigHeadInTx(wsSql, supplyCatalogKindDescriptor, wsKey);
     const resetProjection = projectSupplyToolResetInTx(wsSql as never, wsOwner);
     expect(resetProjection.available).toBe(true);
+    expect(resetProjection.reason).toBe('confirmed');
+    expect(resetProjection.catalogDigest).toBe(beforeRestoreHead?.documentDigest ?? null);
     expect(resetProjection.disabledTargets).toEqual([
       expect.objectContaining({
         targetKind: 'mcp',
@@ -503,8 +510,15 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       }),
     ]);
 
+    const srvHeadBefore = readConfigHeadInTx(
+      sqlHandle(fixture.core),
+      supplyCatalogKindDescriptor,
+      srvKey
+    );
     const serverResetProj = await projectServerCatalogToolResetOffMain(dataRoot, adminCaller);
     expect(serverResetProj.available).toBe(true);
+    expect(serverResetProj.reason).toBe('confirmed');
+    expect(serverResetProj.catalogDigest).toBe(srvHeadBefore?.documentDigest ?? null);
     expect(serverResetProj.disabledTargets).toEqual([
       expect.objectContaining({
         targetKind: 'mcp',
@@ -514,15 +528,46 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       }),
     ]);
 
-    // Execute restore deactivation on SQLite -> clears personActions even on already-disabled MCP!
+    // Read actual Workspace generation via its Core registry owner and execute restore deactivation
+    // on SQLite -> clears personActions even on already-disabled MCP and records real generation!
+    const wsGenRow = fixture.core
+      .prepare(`SELECT active_db_generation FROM workspace_registry WHERE workspace_id = ?`)
+      .get(workspaceId) as { readonly active_db_generation: number | null } | undefined;
+    expect(wsGenRow?.active_db_generation).toBeGreaterThan(0);
+    const wsTargetGeneration = String(wsGenRow!.active_db_generation!);
+    const restoreRequestId = randomUUID();
     const deactivated = disableSupplyToolsOnRestoreInTx({
       tx: wsSql as never,
       owner: wsOwner,
       now: '2026-12-28T10:00:00.000Z',
       actor: { kind: 'user', id: ownerId },
-      requestId: randomUUID(),
+      requestId: restoreRequestId,
+      targetGeneration: wsTargetGeneration,
     });
     expect(deactivated).toEqual([{ targetKind: 'mcp', targetId: 'local-mcp' }]);
+    const afterRestoreHead = readConfigHeadInTx(wsSql, supplyCatalogKindDescriptor, wsKey);
+    const afterRestoreHeadState = readSupplyCatalogHeadStateInTx(wsSql, wsOwner);
+    expect(afterRestoreHead?.targetGeneration).toBe(wsTargetGeneration);
+    expect(afterRestoreHead?.documentDigest).toBe(afterRestoreHeadState.documentDigest);
+    const restoreAuditRow = fixture.workspace
+      .prepare(
+        `SELECT audit_event_id, action, request_id, outcome FROM audit_events
+         WHERE audit_event_id = ?`
+      )
+      .get(afterRestoreHead!.auditEventId) as
+      | {
+          readonly audit_event_id: string;
+          readonly action: string;
+          readonly request_id: string;
+          readonly outcome: string;
+        }
+      | undefined;
+    expect(restoreAuditRow).toEqual({
+      audit_event_id: afterRestoreHead!.auditEventId,
+      action: 'workspace.restore.supply-deactivate',
+      request_id: restoreRequestId,
+      outcome: 'succeeded',
+    });
     const afterRestore = readSupplyCatalogDocumentInTx(wsSql, wsOwner);
     const localBindingAfterRestore = afterRestore.mcp.bindings.find(
       (b) => b.entryId === 'local-mcp'
