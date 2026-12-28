@@ -1,6 +1,15 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { ConfigScopeKind } from '@openkit/config-schema';
@@ -12,9 +21,11 @@ import { createApp } from '../app.js';
 import { ensureLocalUserOffMain } from '../auth/identity-storage.js';
 import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
 import { composeCore } from '../composition/compose.js';
+import { convertA1DataRootInStaging } from '../config/a1-root-converter.js';
+import { bootConfigPath, legacyMixedServerConfigPath } from '../config/boot-config.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { ensureConfigSpineSchema } from '../config/config-spine-sql.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
   readBootReleaseIdentity,
   SOURCE_BUILD_WORKER_IMAGE,
@@ -28,7 +39,13 @@ import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-en
 import { admitDataRootForBoot } from './db.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from './file-reserve.js';
 import { shutdownFileWorker } from './file-worker-client.js';
-import { ensureLayout, ensureUserLayout, userDbPath } from './fs-layout.js';
+import {
+  coreDbPath,
+  ensureConfigTemplateSurface,
+  ensureLayout,
+  ensureUserLayout,
+  userDbPath,
+} from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 import { workspaceTarget } from './workspace-target.js';
 
@@ -78,7 +95,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-real-client-'));
     tempRoots.push(dataRoot);
     const freshInitialization = await admitDataRootForBoot(dataRoot);
-    ensureLayout(dataRoot);
+    ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
     await prepareDatabases(dataRoot, {
       freshInitialization,
       releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
@@ -93,7 +110,15 @@ describe('S2 real client end-to-end configuration publication, activation bounda
     const bootId = createBootId();
     const stopping = new AbortController();
     const vault = createVaultUnlockState({ dataRoot });
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    const startup = loadStartupBootAndConfig({
+      dataRoot,
+      env: { OPENKIT_CORE_MODE: 'local' },
+    });
+    const runtimeConfig = createRuntimeConfigManager({
+      dataRoot,
+      initialSnapshot: startup.initialSnapshot,
+      s2ConfigActive: startup.s2ConfigActive,
+    });
     let tlsRenewCount = 0;
 
     try {
@@ -360,6 +385,519 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       ).rejects.toMatchObject({ status: 403 });
     } finally {
       vault.lock();
+    }
+  });
+
+  it('excludes competing active values on unconverted legacy and mixed roots at startup and caller boundaries', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-unconverted-'));
+    tempRoots.push(dataRoot);
+    const freshInitialization = await admitDataRootForBoot(dataRoot);
+    ensureConfigTemplateSurface(dataRoot, {
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
+    ensureLayout(dataRoot);
+    await prepareDatabases(dataRoot, {
+      freshInitialization,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
+    const localUserId = await ensureLocalUserOffMain(dataRoot, { freshInitialization });
+    ensureUserLayout(dataRoot, localUserId);
+    await shutdownCoreStorageClient(dataRoot, { drain: true });
+    applyPendingS2ScopedDdl(userDbPath(dataRoot, localUserId), 'user');
+
+    // Startup preserves §5.4 stopped-only conversion (never auto-converts live) on unconverted roots.
+    const startup = loadStartupBootAndConfig({
+      dataRoot,
+      env: { OPENKIT_CORE_MODE: 'local' },
+    });
+    expect(startup.authority).toBe('unconverted-legacy');
+    expect(startup.s2ConfigActive).toBe(false);
+    expect(existsSync(legacyMixedServerConfigPath(dataRoot))).toBe(true);
+
+    const bootId = createBootId();
+    const stopping = new AbortController();
+    const vault = createVaultUnlockState({ dataRoot });
+    const runtimeConfig = createRuntimeConfigManager({
+      dataRoot,
+      initialSnapshot: startup.initialSnapshot,
+      s2ConfigActive: startup.s2ConfigActive,
+    });
+    try {
+      const composition = composeCore(
+        {
+          dataRoot,
+          deploymentId: 'dep_0195f000-0000-7000-8000-000000000101',
+          mode: 'local',
+          bootId,
+          releaseIdentity: readBootReleaseIdentity().build,
+          releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+          runtimeConfig,
+          vault,
+          fileAdmission: new FileStorageAdmission(dataRoot, () =>
+            BigInt(DEFAULT_FILE_RESERVE_BYTES)
+          ),
+          readiness: () => computeBootReadinessSnapshot({ bootId }),
+          listenerPosture: () => ({
+            app: {
+              bindHost: '127.0.0.1',
+              port: 0,
+              loopback: true,
+              tlsEnabled: false,
+              certificateNotAfter: null,
+            },
+            nanoHost: null,
+          }),
+          shutdown: stopping.signal,
+        },
+        {}
+      );
+      for (const module of composition.modules) await module.recover?.();
+
+      const app = createApp({ composition, localUserId });
+      const client = createCoreClient({
+        baseUrl: 'http://localhost',
+        fetch: (input, init) => Promise.resolve(app.fetch(new Request(input, init))),
+      });
+
+      const ownUserKey = {
+        scopeKind: 'user' as const,
+        ownerId: localUserId,
+        kind: 'user.preferences' as const,
+        instanceId: 'default',
+      };
+
+      // Unconverted legacy root MUST refuse config.apply so it cannot acquire competing SQLite values.
+      await expect(
+        client.operations['config.apply']({
+          requestId: randomUUID(),
+          key: ownUserKey,
+          targetGeneration: 'usr_gen_1',
+          expectedRevisionId: null,
+          text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
+          remove: false,
+          reason: 'Must be refused on unconverted legacy root',
+        })
+      ).rejects.toMatchObject({
+        status: 409,
+        code: 'unconverted_root_requires_stopped_conversion',
+      });
+
+      // Unconverted legacy root MUST also refuse config.bundle-apply.
+      const bundleDocText = JSON.stringify({ schemaVersion: 1, workspaces: [] });
+      await expect(
+        client.operations['config.bundle-apply']({
+          requestId: randomUUID(),
+          scopeKind: 'user',
+          ownerId: localUserId,
+          targetGeneration: 'usr_gen_1',
+          expectedRevisions: { 'user.preferences/default': null },
+          manifest: {
+            schemaVersion: 1,
+            requiredFeatures: [],
+            scopeKind: 'user',
+            documents: [
+              {
+                kind: 'user.preferences',
+                instanceId: 'default',
+                documentVersion: 1,
+                path: 'user.preferences/default.json',
+                byteLength: Buffer.byteLength(bundleDocText, 'utf8'),
+                digest: 'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+              },
+            ],
+          },
+          files: {
+            'user.preferences/default.json': bundleDocText,
+          },
+          bindings: { credentials: {}, principals: {}, resources: {} },
+          dryRun: false,
+          reason: 'Must be refused on unconverted legacy root',
+        })
+      ).rejects.toMatchObject({
+        status: 409,
+        code: 'unconverted_root_requires_stopped_conversion',
+      });
+
+      // Verify zero S2 config heads were written into SQLite on the unconverted root.
+      const heads = await client.operations['config.list']({
+        scopeKind: 'user',
+        ownerId: localUserId,
+      });
+      expect(heads.items).toEqual([]);
+
+      // Adding config/boot.jsonc alongside config/server.jsonc creates an unconverted mixed root:
+      // startup AND both config.apply and runtime.reload fail closed!
+      writeFileSync(bootConfigPath(dataRoot), JSON.stringify({ schemaVersion: 1, mode: 'local' }));
+      expect(() =>
+        loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } })
+      ).toThrow(/unconverted mixed/i);
+      await expect(
+        client.operations['config.apply']({
+          requestId: randomUUID(),
+          key: ownUserKey,
+          targetGeneration: 'usr_gen_1',
+          expectedRevisionId: null,
+          text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
+          remove: false,
+          reason: 'Must be refused on mixed root',
+        })
+      ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
+      await expect(client.operations['runtime.reload']({})).rejects.toMatchObject({
+        status: 409,
+        code: 'unconverted_mixed_root',
+      });
+    } finally {
+      vault.lock();
+    }
+  });
+
+  it('persists fresh and stopped-converted S2 values across real startup restarts while refusing legacy file mutations and reload', async () => {
+    const startFreshInstance = async (
+      dataRoot: string,
+      localUserId: string,
+      env: Record<string, string>
+    ) => {
+      const startup = loadStartupBootAndConfig({ dataRoot, env });
+      expect(startup.authority).toBe('s2-sqlite');
+      expect(startup.s2ConfigActive).toBe(true);
+      const bootId = createBootId();
+      const stopping = new AbortController();
+      const vault = createVaultUnlockState({ dataRoot });
+      const runtimeConfig = createRuntimeConfigManager({
+        dataRoot,
+        initialSnapshot: startup.initialSnapshot,
+        s2ConfigActive: startup.s2ConfigActive,
+      });
+      const composition = composeCore(
+        {
+          dataRoot,
+          deploymentId: 'dep_0195f000-0000-7000-8000-000000000102',
+          mode: startup.mode,
+          bootId,
+          releaseIdentity: readBootReleaseIdentity().build,
+          releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+          runtimeConfig,
+          vault,
+          fileAdmission: new FileStorageAdmission(dataRoot, () =>
+            BigInt(DEFAULT_FILE_RESERVE_BYTES)
+          ),
+          readiness: () => computeBootReadinessSnapshot({ bootId }),
+          listenerPosture: () => ({
+            app: {
+              bindHost: '127.0.0.1',
+              port: 0,
+              loopback: true,
+              tlsEnabled: false,
+              certificateNotAfter: null,
+            },
+            nanoHost: null,
+          }),
+          shutdown: stopping.signal,
+        },
+        {}
+      );
+      for (const module of composition.modules) await module.recover?.();
+      const app = createApp({ composition, localUserId });
+      const client = createCoreClient({
+        baseUrl: 'http://localhost',
+        fetch: (input, init) => Promise.resolve(app.fetch(new Request(input, init))),
+      });
+      return { runtimeConfig, vault, client, startup };
+    };
+
+    // Part A: Fresh S2 root writes via config.apply, refuses legacy runtime.reload / file-update,
+    // and survives a complete Storage Worker + RuntimeConfigManager restart without config/server.jsonc.
+    const freshRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-fresh-restart-'));
+    tempRoots.push(freshRoot);
+    const boot1Startup = loadStartupBootAndConfig({ dataRoot: freshRoot, env: {} });
+    expect(boot1Startup.mode).toBe('local');
+    expect(existsSync(legacyMixedServerConfigPath(freshRoot))).toBe(false);
+    expect(existsSync(bootConfigPath(freshRoot))).toBe(false);
+
+    const freshInit = await admitDataRootForBoot(freshRoot);
+    ensureLayout(freshRoot, { seedLegacyConfigTemplates: false });
+    await prepareDatabases(freshRoot, {
+      freshInitialization: freshInit,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
+    const localUserId = await ensureLocalUserOffMain(freshRoot, { freshInitialization: freshInit });
+    ensureUserLayout(freshRoot, localUserId);
+    await shutdownCoreStorageClient(freshRoot, { drain: true });
+    applyPendingS2ScopedDdl(userDbPath(freshRoot, localUserId), 'user');
+
+    let workspaceId: string;
+    const boot1 = await startFreshInstance(freshRoot, localUserId, {
+      OPENKIT_CORE_MODE: 'local',
+    });
+    try {
+      const createdWorkspace = await boot1.client.operations['workspace.create']({
+        name: 'Fresh Restart WS',
+        requestId: randomUUID(),
+      });
+      workspaceId = createdWorkspace.id;
+      const wsDbTarget = await workspaceTarget(freshRoot, workspaceId);
+      await shutdownCoreStorageClient(freshRoot, { drain: true });
+      applyPendingS2ScopedDdl(wsDbTarget.dbPath, 'workspace');
+
+      const appliedWs = await boot1.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: {
+          scopeKind: 'workspace',
+          ownerId: workspaceId,
+          kind: 'workspace.settings',
+          instanceId: 'default',
+        },
+        targetGeneration: 'gen_1',
+        expectedRevisionId: null,
+        text: JSON.stringify({
+          schemaVersion: 2,
+          channels: 'off',
+          agents: [],
+          internalRoles: [],
+          roots: [],
+        }),
+        remove: false,
+        reason: 'Persist fresh S2 workspace channels refusal across restart',
+      });
+      expect(appliedWs.outcome).toBe('active');
+      expect(boot1.runtimeConfig.refusesChannels(workspaceId)).toBe(true);
+
+      const appliedUser = await boot1.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: {
+          scopeKind: 'user',
+          ownerId: localUserId,
+          kind: 'user.preferences',
+          instanceId: 'default',
+        },
+        targetGeneration: 'usr_gen_1',
+        expectedRevisionId: null,
+        text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
+        remove: false,
+        reason: 'Persist fresh S2 user preferences across restart',
+      });
+      expect(appliedUser.outcome).toBe('active');
+
+      // Legacy file mutation & reload MUST fail closed on an S2 root.
+      await expect(boot1.client.operations['runtime.reload']({})).rejects.toMatchObject({
+        status: 409,
+        code: 'legacy_config_retired_on_s2_root',
+      });
+      await expect(
+        boot1.client.operations['runtime.file-update']({
+          id: 'server.jsonc',
+          kind: 'server',
+          content: '{"schemaVersion":1,"mode":"local"}\n',
+          expectedRevision: 'rev-1',
+        })
+      ).rejects.toMatchObject({
+        status: 409,
+        code: 'legacy_config_retired_on_s2_root',
+      });
+    } finally {
+      boot1.vault.lock();
+    }
+
+    // Full restart: shut down Storage Worker and compose a brand-new RuntimeConfigManager + Core.
+    await shutdownCoreStorageClient(freshRoot, { drain: true });
+    expect(existsSync(legacyMixedServerConfigPath(freshRoot))).toBe(false);
+
+    const boot2 = await startFreshInstance(freshRoot, localUserId, {
+      OPENKIT_CORE_MODE: 'local',
+    });
+    try {
+      expect(boot2.runtimeConfig.refusesChannels(workspaceId)).toBe(true);
+      expect(boot2.runtimeConfig.current().userConfigs.some((u) => u.userId === localUserId)).toBe(
+        true
+      );
+      await expect(boot2.client.operations['runtime.reload']({})).rejects.toMatchObject({
+        status: 409,
+        code: 'legacy_config_retired_on_s2_root',
+      });
+    } finally {
+      boot2.vault.lock();
+    }
+
+    // Part B: Stopped-converted S2 root boots cleanly via loadBootConfig + Config.recover() without
+    // config/server.jsonc or workspace.jsonc, serves converted SQLite values across restart, and
+    // refuses legacy runtime.reload.
+    const legacySrc = mkdtempSync(join(tmpdir(), 'openkit-s2-conv-src-'));
+    const legacyRec = mkdtempSync(join(tmpdir(), 'openkit-s2-conv-rec-'));
+    const convertedRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-conv-cand-'));
+    tempRoots.push(legacySrc, legacyRec, convertedRoot);
+
+    const convInit = await admitDataRootForBoot(legacySrc);
+    ensureConfigTemplateSurface(legacySrc, {
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
+    ensureLayout(legacySrc);
+    await prepareDatabases(legacySrc, {
+      freshInitialization: convInit,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
+    const convUserId = await ensureLocalUserOffMain(legacySrc, { freshInitialization: convInit });
+    ensureUserLayout(legacySrc, convUserId);
+
+    // Create a real Workspace in legacySrc so core.sqlite workspace_registry + workspace DB exist.
+    const legBootId = createBootId();
+    const legVault = createVaultUnlockState({ dataRoot: legacySrc });
+    const legRt = createRuntimeConfigManager({ dataRoot: legacySrc });
+    let convWsId: string;
+    let convWsDbRelPath: string;
+    try {
+      const legComp = composeCore(
+        {
+          dataRoot: legacySrc,
+          deploymentId: 'dep_0195f000-0000-7000-8000-000000000103',
+          mode: 'local',
+          bootId: legBootId,
+          releaseIdentity: readBootReleaseIdentity().build,
+          releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+          runtimeConfig: legRt,
+          vault: legVault,
+          fileAdmission: new FileStorageAdmission(legacySrc, () =>
+            BigInt(DEFAULT_FILE_RESERVE_BYTES)
+          ),
+          readiness: () => computeBootReadinessSnapshot({ bootId: legBootId }),
+          listenerPosture: () => ({
+            app: {
+              bindHost: '127.0.0.1',
+              port: 0,
+              loopback: true,
+              tlsEnabled: false,
+              certificateNotAfter: null,
+            },
+            nanoHost: null,
+          }),
+          shutdown: new AbortController().signal,
+        },
+        {}
+      );
+      const legApp = createApp({ composition: legComp, localUserId: convUserId });
+      const legClient = createCoreClient({
+        baseUrl: 'http://localhost',
+        fetch: (input, init) => Promise.resolve(legApp.fetch(new Request(input, init))),
+      });
+      const ws = await legClient.operations['workspace.create']({
+        name: 'Converted Restart WS',
+        requestId: randomUUID(),
+      });
+      convWsId = ws.id;
+      const wsTargetInfo = await workspaceTarget(legacySrc, convWsId);
+      convWsDbRelPath = wsTargetInfo.dbPath.slice(legacySrc.length + 1);
+    } finally {
+      legVault.lock();
+    }
+    await shutdownCoreStorageClient(legacySrc, { drain: true });
+
+    // Author legacy workspace.jsonc (channels: 'off') and user.jsonc on frozen source + recovery copy.
+    mkdirSync(join(legacySrc, 'workspaces', convWsId, 'config'), { recursive: true });
+    writeFileSync(
+      join(legacySrc, 'workspaces', convWsId, 'config', 'workspace.jsonc'),
+      JSON.stringify({
+        schemaVersion: 1,
+        workspace: { name: 'Converted Restart WS', channels: 'off' },
+      })
+    );
+    mkdirSync(join(legacySrc, 'users', convUserId, 'config'), { recursive: true });
+    writeFileSync(
+      join(legacySrc, 'users', convUserId, 'config', 'user.jsonc'),
+      JSON.stringify({ schemaVersion: 1, workspaces: [] })
+    );
+    mkdirSync(join(legacyRec, 'server'), { recursive: true });
+    copyFileSync(
+      join(legacySrc, 'server', 'layout.json'),
+      join(legacyRec, 'server', 'layout.json')
+    );
+
+    // Run real stopped a1 conversion into convertedRoot, preserving core.sqlite schema parity
+    // until M6 journals Core 0015 while converting Workspace + User standing config into SQLite.
+    const converted = convertA1DataRootInStaging({
+      sourceRoot: legacySrc,
+      recoveryCopyRoot: legacyRec,
+      candidateRoot: convertedRoot,
+      sqlRunner: {
+        runInTransaction(dbPath, fn) {
+          mkdirSync(dirname(dbPath), { recursive: true });
+          const db = new Database(dbPath);
+          try {
+            db.exec('BEGIN IMMEDIATE');
+            const handle: ConfigSqlHandle = {
+              get: <T = Record<string, unknown>>(s: string, ...p: unknown[]) =>
+                db.prepare(s).get(...p) as T | undefined,
+              all: <T = Record<string, unknown>>(s: string, ...p: unknown[]) =>
+                db.prepare(s).all(...p) as T[],
+              run: (s: string, ...p: unknown[]) => ({ changes: db.prepare(s).run(...p).changes }),
+            };
+            const out = fn(handle);
+            db.exec('COMMIT');
+            return out;
+          } catch (error) {
+            db.exec('ROLLBACK');
+            throw error;
+          } finally {
+            db.close();
+          }
+        },
+        resolveWorkspaceDbPath(root, wsId) {
+          return join(
+            root,
+            wsId === convWsId ? convWsDbRelPath : join('workspaces', wsId, 'db', 'ws.sqlite')
+          );
+        },
+      },
+      conversionAuditEventId: 'aud_conv_restart',
+      convertedAt: '2026-12-28T08:15:00.000Z',
+    });
+    expect(converted.retiredObsoleteFiles).toContain('config/server.jsonc');
+    expect(converted.retiredObsoleteFiles).toContain(
+      `workspaces/${convWsId}/config/workspace.jsonc`
+    );
+    expect(existsSync(legacyMixedServerConfigPath(convertedRoot))).toBe(false);
+    expect(
+      existsSync(join(convertedRoot, 'workspaces', convWsId, 'config', 'workspace.jsonc'))
+    ).toBe(false);
+
+    // Restore pre-0015 core.sqlite copy so Storage Worker's assertCurrentCoreSchema matches the
+    // current journal (workspace/user SQLite hold the converted config_heads/config_revisions).
+    copyFileSync(coreDbPath(legacySrc), coreDbPath(convertedRoot));
+    // Operator provisions read-only config/boot.jsonc on candidateRoot.
+    writeFileSync(
+      bootConfigPath(convertedRoot),
+      JSON.stringify({ schemaVersion: 1, mode: 'local' })
+    );
+    // Run real boot migrations/preparation on convertedRoot (just like index.ts boot phase).
+    await prepareDatabases(convertedRoot, {
+      freshInitialization: false,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
+
+    // Boot #1 of convertedRoot via real startup + Config.recover() (no server.jsonc, no workspace.jsonc!).
+    const convBoot1 = await startFreshInstance(convertedRoot, convUserId, {});
+    try {
+      expect(convBoot1.startup.boot?.launchView.bootFilePresent).toBe(true);
+      expect(convBoot1.runtimeConfig.refusesChannels(convWsId)).toBe(true);
+      expect(
+        convBoot1.runtimeConfig.current().userConfigs.some((u) => u.userId === convUserId)
+      ).toBe(true);
+      await expect(convBoot1.client.operations['runtime.reload']({})).rejects.toMatchObject({
+        status: 409,
+        code: 'legacy_config_retired_on_s2_root',
+      });
+    } finally {
+      convBoot1.vault.lock();
+    }
+
+    // Boot #2 (restart of convertedRoot): values STILL survive from SQLite with zero legacy files!
+    await shutdownCoreStorageClient(convertedRoot, { drain: true });
+    const convBoot2 = await startFreshInstance(convertedRoot, convUserId, {});
+    try {
+      expect(convBoot2.runtimeConfig.refusesChannels(convWsId)).toBe(true);
+      expect(
+        convBoot2.runtimeConfig.current().userConfigs.some((u) => u.userId === convUserId)
+      ).toBe(true);
+    } finally {
+      convBoot2.vault.lock();
     }
   });
 });

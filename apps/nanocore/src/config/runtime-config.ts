@@ -73,8 +73,15 @@ import { createProviderDiagnostics } from '../providers/diagnostics.js';
 import { type ProviderCredentialConfigured, ProviderRegistry } from '../providers/registry.js';
 import { fileWorkerReadConfigTree } from '../storage/file-worker-client.js';
 import { parseAgentManifestsFromEntries } from './agents-loader.js';
+import {
+  type BootProcessEnv,
+  classifyDataRootConfigAuthority,
+  type DataRootConfigAuthority,
+  loadBootConfig,
+  type ResolvedBootConfig,
+} from './boot-config.js';
 import { parseJsoncObject } from './jsonc.js';
-import { BootConfigError } from './mode.js';
+import { BootConfigError, type CoreMode, resolveMode } from './mode.js';
 import { parseModelCatalogFromText } from './model-catalog.js';
 import {
   formatFirstZodIssueJsonPath,
@@ -288,6 +295,8 @@ interface RuntimeConfigManagerOptions {
   subscriptionAccounts?:
     | Pick<ProviderSubscriptionAccountManager, 'gatewayUnavailableReason'>
     | undefined;
+  /** Marks the manager as S2-SQLite-active from startup (converted or fresh S2 root). */
+  s2ConfigActive?: boolean | undefined;
 }
 
 /**
@@ -296,6 +305,8 @@ interface RuntimeConfigManagerOptions {
 export interface RuntimeConfigManager {
   /** Returns the captured storage root for exact-target lifecycle dependency binding. */
   getDataRoot(): string | null;
+  /** True once S2 SQLite standing configuration is active on this Data Root. */
+  hasActiveS2Config(): boolean;
   /** Returns the active runtime config snapshot. */
   current(): RuntimeConfigSnapshot;
   /** Binds the App's transport fence and returns a reader for the lifetime admission latch. */
@@ -660,6 +671,124 @@ export function loadRuntimeConfigFromTree(
 }
 
 /**
+ * Builds the pre-database initial runtime snapshot for an S2 Data Root strictly from
+ * `ResolvedBootConfig`, without requiring or reading legacy `config/server.jsonc`.
+ * Standing configuration revisions are hydrated from SQLite `config_heads` during module recovery.
+ */
+export function createBootRuntimeConfigSnapshot(
+  dataRoot: string,
+  boot: ResolvedBootConfig,
+  options: LoadRuntimeConfigOptions = {}
+): RuntimeConfigSnapshot {
+  const openKitConfig: OpenKitConfig = {
+    schemaVersion: 1,
+    mode: boot.launchView.mode,
+    server: {
+      bind: {
+        host: boot.launchView.bindHost,
+        port: boot.launchView.bindPort,
+      },
+    },
+    ...(boot.launchView.vaultKeyFilePath
+      ? { vault: { encryptedFile: { keyFilePath: boot.launchView.vaultKeyFilePath } } }
+      : {}),
+    ...(boot.document?.nanohost ? { nanohost: boot.document.nanohost } : {}),
+  };
+  const providerRegistry = new ProviderRegistry([]);
+  const gatewayConfig: GatewayConfig = {
+    schemaVersion: 1,
+    enabled: true,
+    requiredFeatures: [GATEWAY_ROUTING_FEATURE],
+    logicalModels: [],
+  };
+  return Object.freeze(
+    createRuntimeConfigSnapshot({
+      dataRoot,
+      openKitConfig,
+      providerRegistry,
+      modelCatalog: { schemaVersion: 1, providers: {} },
+      modelPresets: null,
+      providerDiagnostics: createProviderDiagnostics({ profiles: [], diagnostics: [] }),
+      agentManifests: [],
+      gatewayConfig,
+      internalRoleProfiles: { schemaVersion: 1, profiles: [] },
+      userConfigs: [],
+      workspaceConfigs: [],
+      workspaceDataSourceCatalogs: [],
+      workspaceMcpServerCatalogs: [],
+      version: options.version ?? 1,
+      diagnostics: [],
+      sources: [
+        {
+          kind: 'server-config',
+          path: boot.launchView.bootFilePresent
+            ? 'DATA_ROOT/config/boot.jsonc'
+            : 'sqlite://core/config_heads',
+        },
+      ],
+      ...(options.loadedAt ? { loadedAt: options.loadedAt } : {}),
+    })
+  );
+}
+
+/** Startup boot + initial runtime-config resolution produced by `loadStartupBootAndConfig`. */
+export interface StartupConfigResolution {
+  readonly authority: DataRootConfigAuthority;
+  readonly mode: CoreMode;
+  readonly boot: ResolvedBootConfig | null;
+  readonly initialSnapshot: RuntimeConfigSnapshot;
+  readonly s2ConfigActive: boolean;
+}
+
+/**
+ * Real NanoCore startup entry point for pre-database boot configuration (S2 §§4.6, 5.4).
+ *
+ * - On an S2 or unconverted-mixed root (`config/server.jsonc` absent, or `config/boot.jsonc`
+ *   present alongside `config/server.jsonc`): delegates strictly to `loadBootConfig`, refusing
+ *   unconverted mixed roots and established roots missing explicit mode, and building the initial
+ *   snapshot without reading or creating `config/server.jsonc`.
+ * - On an unconverted legacy root (`config/server.jsonc` present, `config/boot.jsonc` absent):
+ *   preserves §5.4 stopped-only conversion (never auto-converts live) while runtime `config.apply`
+ *   and `config.bundle-apply` fail closed so no competing SQLite values can be acquired.
+ */
+export function loadStartupBootAndConfig(options: {
+  readonly dataRoot: string;
+  readonly env?: BootProcessEnv | undefined;
+  readonly runtimeConfigOptions?: LoadRuntimeConfigOptions | undefined;
+}): StartupConfigResolution {
+  const { dataRoot, env = process.env as BootProcessEnv } = options;
+  const authority = classifyDataRootConfigAuthority(dataRoot);
+  if (authority === 'unconverted-mixed' || authority === 's2-sqlite') {
+    const boot = loadBootConfig({ dataRoot, env });
+    const initialSnapshot = createBootRuntimeConfigSnapshot(
+      dataRoot,
+      boot,
+      options.runtimeConfigOptions
+    );
+    return {
+      authority,
+      mode: boot.launchView.mode,
+      boot,
+      initialSnapshot,
+      s2ConfigActive: true,
+    };
+  }
+  const runtimeOpts = options.runtimeConfigOptions ?? {
+    quarantineMalformedWorkspaceConfig: true,
+    version: 1,
+  };
+  const initialSnapshot = loadRuntimeConfig(dataRoot, runtimeOpts);
+  const mode = resolveMode(env as NodeJS.ProcessEnv, initialSnapshot.openKitConfig);
+  return {
+    authority,
+    mode,
+    boot: null,
+    initialSnapshot,
+    s2ConfigActive: false,
+  };
+}
+
+/**
  * Loads one runtime config snapshot from a data root.
  *
  * @param dataRoot Data root that owns DATA_ROOT/config.
@@ -823,6 +952,7 @@ export function createRuntimeConfigManager(
   let lastReload: RuntimeConfigReloadSummary | null = null;
   let lastFailedReload: RuntimeConfigReloadSummary | null = null;
   let pendingRestart: RuntimeConfigChange[] = [];
+  let s2ConfigActive = Boolean(options.s2ConfigActive);
   const authUrlOverridden = Boolean(process.env.BETTER_AUTH_URL);
   const bindOverrides = [
     process.env.OPENKIT_BIND_HOST ? 'OPENKIT_BIND_HOST' : undefined,
@@ -1045,6 +1175,7 @@ export function createRuntimeConfigManager(
       });
     },
     publishCommittedConfigRevision: (key, document, removed) => {
+      s2ConfigActive = true;
       const dataRoot = options.dataRoot;
       const now = new Date().toISOString();
       if (key.kind === 'server.runtime' && !removed && document) {
@@ -1269,6 +1400,7 @@ export function createRuntimeConfigManager(
       );
     },
     getDataRoot: () => options.dataRoot,
+    hasActiveS2Config: () => s2ConfigActive,
     reloadRecoveredWorkspace: (workspaceId, assertCurrent) => {
       WorkspaceIdSchema.parse(workspaceId);
       const dataRoot = requireDataRoot(options.dataRoot);

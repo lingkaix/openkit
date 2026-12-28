@@ -1,3 +1,5 @@
+import { existsSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import type { CONFIG_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import {
   type ConfigEntityKey,
@@ -18,10 +20,18 @@ import {
   isCurrentDeploymentAdministrator,
 } from '../policy/operation-authorizer.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
-import { coreTarget, userTarget, workspaceTarget } from '../storage/workspace-target.js';
+import { coreDbPath, userDbPath } from '../storage/fs-layout.js';
+import {
+  coreTarget,
+  userTarget,
+  workspaceTarget,
+  workspaceTargetOperations,
+} from '../storage/workspace-target.js';
 import { configStorageOperations } from '../storage-operations/config.js';
+import { assertS2ConfigWriteAdmitted, classifyDataRootConfigAuthority } from './boot-config.js';
 import type { ConfigStoredRevision } from './config-spine-contract.js';
 import type { RawRevisionRow } from './config-spine-sql.js';
+import type { RuntimeConfigManager } from './runtime-config.js';
 
 function toRevisionSummary(record: ConfigStoredRevision<unknown>) {
   return {
@@ -322,6 +332,7 @@ export function createConfigOperationImplementations(
         input.key.ownerId,
         true
       );
+      assertS2ConfigWriteAdmitted(dataRoot);
       const target = await resolveScopeTarget(
         dataRoot,
         input.key.scopeKind,
@@ -407,6 +418,7 @@ export function createConfigOperationImplementations(
     'config.bundle-apply': async (input, context) => {
       const actor = publicOperationActor(context);
       await authorizeConfigScope(services, actor, input.scopeKind, input.ownerId, !input.dryRun);
+      assertS2ConfigWriteAdmitted(dataRoot);
       const target = await resolveScopeTarget(
         dataRoot,
         input.scopeKind,
@@ -499,4 +511,81 @@ export function createConfigOperationImplementations(
       };
     },
   };
+}
+
+/**
+ * Hydrates all active S2 SQLite standing configuration heads (`core`, active `workspace`s, and
+ * `user`s) off-Main through the Storage Worker into `runtimeConfig` during startup recovery so
+ * committed fresh and converted S2 configuration values survive restart without configuration files.
+ *
+ * Strictly no-ops on unconverted legacy or mixed roots (`config/server.jsonc` present).
+ */
+export async function hydrateRuntimeConfigFromS2Storage(
+  dataRoot: string,
+  runtimeConfig: RuntimeConfigManager,
+  signal?: AbortSignal
+): Promise<{ readonly hydratedCount: number }> {
+  if (classifyDataRootConfigAuthority(dataRoot) !== 's2-sqlite') {
+    return { hydratedCount: 0 };
+  }
+  if (!existsSync(coreDbPath(dataRoot))) {
+    return { hydratedCount: 0 };
+  }
+
+  const client = getCoreStorageClient(dataRoot);
+  let hydratedCount = 0;
+
+  const hydrateScope = async (
+    target: StorageDbTarget<'core' | 'workspace' | 'user'>,
+    scopeKind: ConfigScopeKind,
+    ownerId: string
+  ): Promise<void> => {
+    const heads = await client.read(
+      target,
+      configStorageOperations.ops.listHeads,
+      { scopeKind, ownerId, includeRemoved: false },
+      { signal }
+    );
+    for (const head of heads) {
+      const key = rowToRevisionSummary(head).key;
+      const read = await client.read(
+        target,
+        configStorageOperations.ops.readHeadOrRevision,
+        { key },
+        { signal }
+      );
+      if (read.selected && !read.selected.removed && read.selected.document !== null) {
+        runtimeConfig.publishCommittedConfigRevision(key, read.selected.document, false);
+        hydratedCount += 1;
+      }
+    }
+  };
+
+  await hydrateScope(coreTarget(dataRoot), 'server', 'server');
+
+  const activeWorkspaces = await client.read(
+    coreTarget(dataRoot),
+    workspaceTargetOperations.ops.activeSelections,
+    {},
+    { signal }
+  );
+  for (const ws of activeWorkspaces) {
+    const wsTarget = await workspaceTarget(dataRoot, ws.workspaceId, {
+      access: 'read',
+      signal,
+    });
+    await hydrateScope(wsTarget, 'workspace', ws.workspaceId);
+  }
+
+  const usersDir = join(dataRoot, 'users');
+  if (existsSync(usersDir)) {
+    for (const userId of readdirSync(usersDir)
+      .filter((entry) => entry.startsWith('usr_'))
+      .sort()) {
+      if (!existsSync(userDbPath(dataRoot, userId))) continue;
+      await hydrateScope(userTarget(dataRoot, userId), 'user', userId);
+    }
+  }
+
+  return { hydratedCount };
 }
