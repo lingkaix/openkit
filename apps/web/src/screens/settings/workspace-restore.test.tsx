@@ -2,7 +2,8 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { PROTOCOL_VERSION } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -525,7 +526,10 @@ async function command(operation: typeof preview | typeof inspect, example: Exam
         ? { workspaceId, backupId }
         : { workspaceId, selection: { kind: 'admission', requestId } };
     const args = [
-      resolve('../../skills/openkit-cli.mjs'),
+      resolve(
+        dirname(fileURLToPath(import.meta.url)),
+        '../../../../../skills/openkit-ops/scripts/openkit'
+      ),
       'ops',
       'call',
       operation,
