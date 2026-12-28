@@ -3657,8 +3657,20 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     await shutdownAllCoreStorageClients();
     const coreDb = openCoreDb(dataRoot);
     try {
-      coreDb.sqlite.prepare('DELETE FROM idempotency_requests').run();
-      coreDb.sqlite.prepare('DELETE FROM audit_events').run();
+      expect(
+        coreDb.sqlite
+          .prepare(
+            "DELETE FROM idempotency_requests WHERE command_name = 'workspace.backup-capture' AND request_id = ?"
+          )
+          .run(reqId).changes
+      ).toBe(1);
+      expect(
+        coreDb.sqlite
+          .prepare(
+            "DELETE FROM audit_events WHERE action = 'workspace.backup-capture' AND request_id = ?"
+          )
+          .run(reqId).changes
+      ).toBe(1);
     } finally {
       coreDb.sqlite.close();
     }
