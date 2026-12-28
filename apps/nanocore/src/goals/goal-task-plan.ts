@@ -179,6 +179,9 @@ export function whyGoalTaskEnvelopeRefuses(
       message: CHANGED_SINCE[task.changed],
     };
   }
+  if (task.boundaryRefusal) {
+    return task.boundaryRefusal;
+  }
   return whyPlanRefuses({
     domain: task.domain,
     resources: task.resources,

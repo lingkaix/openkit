@@ -29,7 +29,7 @@ import {
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { openNotebook } from '../test-support/notebook.js';
-import { accepted, seedWorkers } from '../test-support/outside-host.js';
+import { accepted, seedWorkers, WORKER_AGENT } from '../test-support/outside-host.js';
 import { useTool } from '../test-support/worker-tools.js';
 
 let core: Core;
@@ -560,6 +560,217 @@ it('refuses every attachment narrower than the Workspace through each command an
       (req: { operation: string }) => req.operation === 'goal.completion.accept'
     )
   ).toBe(false);
+
+  // 10. Goal dispatch no longer accepts contextRefs from the model (other material comes only via checked card inputs).
+  const goalForDispatch = ok(await call('goal.read', goal)).goal;
+  ok(
+    await call('goal.intent.revise', {
+      ...goal,
+      intent: goalForDispatch.intent,
+      expectedRevision: goalForDispatch.intentRevision,
+      delegation: workerDelegation(team.workspaceId, goal.goalId),
+    })
+  );
+  const refreshedForDispatch = ok(await call('goal.read', goal));
+  let dispatchContextRefResult: unknown;
+  let dispatchContextRefTried = false;
+  provider.answer = (request) => {
+    const result = lastToolResult(request);
+    if (result && request.raw.includes(goal.goalId)) {
+      dispatchContextRefResult = result;
+      return { text: 'Dispatch contextRefs refusal observed.' };
+    }
+    if (!dispatchContextRefTried && request.raw.includes(goal.goalId)) {
+      dispatchContextRefTried = true;
+      return {
+        toolCalls: [
+          {
+            name: 'goal_task_dispatch',
+            arguments: {
+              cardId: card.cardId,
+              cardRevision: card.revision,
+              intentRevision: refreshedForDispatch.goal.intentRevision,
+              agentId: WORKER_AGENT,
+              request: {
+                objective: 'Attempt arbitrary contextRefs dispatch',
+                acceptanceCriteria: ['Done.'],
+                contextRefs: [{ kind: 'thread', id: restrictedSource.threadId }],
+                resources: [],
+                expectedArtifacts: [],
+                verification: [{ kind: 'manual', description: 'Check.' }],
+                reviewPolicy: { required: false, reviewers: ['human'], instructions: 'Once.' },
+                escalationConditions: [],
+              },
+            },
+          },
+        ],
+      };
+    }
+    return { text: 'Noted.' };
+  };
+  ok(
+    await call('goal.entry.add', {
+      ...goal,
+      entry: {
+        goalId: goal.goalId,
+        kind: 'note',
+        cardId: card.cardId,
+        cardRevision: card.revision,
+        body: 'Trigger Coordinator dispatch with forbidden contextRefs.',
+      },
+    })
+  );
+  await expect.poll(() => dispatchContextRefResult, patient).toBeDefined();
+  expect(JSON.stringify(dispatchContextRefResult)).toMatch(/contextRefs|unrecognized|invalid/i);
+  expect(ok(await call('goal.read', goal)).tasks).toHaveLength(0);
+
+  // 11. Decision replacesItemId and summary supersedesItemId must name an earlier entry of the same kind in this Goal.
+  provider.answer = () => ({ text: 'Noted.' });
+  const card2View = ok(
+    await call('goal.card.create', {
+      ...goal,
+      description: 'Second guide section',
+      disposition: 'selected',
+    })
+  );
+  const secondCard = card2View.cards.find(
+    (entry: { description: string }) => entry.description === 'Second guide section'
+  );
+  expect(secondCard).toBeDefined();
+  ok(
+    await call('goal.entry.add', {
+      ...goal,
+      entry: {
+        goalId: goal.goalId,
+        kind: 'decision',
+        cardId: card.cardId,
+        cardRevision: card.revision,
+        scope: 'card',
+        line: null,
+        body: 'Use metric soundings',
+        rationale: 'All depths in metres.',
+        replacesItemId: null,
+      },
+    })
+  );
+  ok(
+    await call('goal.entry.add', {
+      ...goal,
+      entry: {
+        goalId: goal.goalId,
+        kind: 'summary',
+        cardId: card.cardId,
+        cardRevision: card.revision,
+        requirementRevision: card.requirementRevision,
+        nodeOrder: 1,
+        taskSequence: 0,
+        body: 'Section 1 initial summary.',
+        supersedesItemId: null,
+      },
+    })
+  );
+  ok(
+    await call('goal.entry.add', {
+      ...goal,
+      entry: {
+        goalId: goal.goalId,
+        kind: 'summary',
+        cardId: secondCard.cardId,
+        cardRevision: secondCard.revision,
+        requirementRevision: secondCard.requirementRevision,
+        nodeOrder: 1,
+        taskSequence: 0,
+        body: 'Section 2 initial summary.',
+        supersedesItemId: null,
+      },
+    })
+  );
+  const goalEntryItems = ok(await call('thread.items', { threadId: goal.threadId }))
+    .items as Array<{
+    id: string;
+    goalEntry?: { kind?: string; cardId?: string | null; body?: string };
+  }>;
+  const noteItemId = goalEntryItems.find((i) => i.goalEntry?.kind === 'note')?.id;
+  const decisionItemId = goalEntryItems.find((i) => i.goalEntry?.kind === 'decision')?.id;
+  const card1SummaryId = goalEntryItems.find(
+    (i) => i.goalEntry?.kind === 'summary' && i.goalEntry.cardId === card.cardId
+  )?.id;
+  const card2SummaryId = goalEntryItems.find(
+    (i) => i.goalEntry?.kind === 'summary' && i.goalEntry.cardId === secondCard.cardId
+  )?.id;
+  expect(noteItemId && decisionItemId && card1SummaryId && card2SummaryId).toBeTruthy();
+
+  for (const badReplaces of [noteItemId!, restrictedPin.itemId]) {
+    const reply = await call('goal.entry.add', {
+      ...goal,
+      entry: {
+        goalId: goal.goalId,
+        kind: 'decision',
+        cardId: card.cardId,
+        cardRevision: card.revision,
+        scope: 'card',
+        line: null,
+        body: 'Invalid replacement',
+        rationale: 'Must fail.',
+        replacesItemId: badReplaces,
+      },
+    });
+    expect(reply.status).toBe(400);
+  }
+  expect(
+    (
+      await call('goal.entry.add', {
+        ...goal,
+        entry: {
+          goalId: goal.goalId,
+          kind: 'decision',
+          cardId: card.cardId,
+          cardRevision: card.revision,
+          scope: 'card',
+          line: null,
+          body: 'Use metric soundings v2',
+          rationale: 'Confirmed in metres.',
+          replacesItemId: decisionItemId!,
+        },
+      })
+    ).status
+  ).toBe(200);
+
+  for (const badSupersedes of [noteItemId!, card2SummaryId!, restrictedPin.itemId]) {
+    const reply = await call('goal.entry.add', {
+      ...goal,
+      entry: {
+        goalId: goal.goalId,
+        kind: 'summary',
+        cardId: card.cardId,
+        cardRevision: card.revision,
+        requirementRevision: card.requirementRevision,
+        nodeOrder: 2,
+        taskSequence: 0,
+        body: 'Invalid supersede.',
+        supersedesItemId: badSupersedes,
+      },
+    });
+    expect(reply.status).toBe(400);
+  }
+  expect(
+    (
+      await call('goal.entry.add', {
+        ...goal,
+        entry: {
+          goalId: goal.goalId,
+          kind: 'summary',
+          cardId: card.cardId,
+          cardRevision: card.revision,
+          requirementRevision: card.requirementRevision,
+          nodeOrder: 2,
+          taskSequence: 0,
+          body: 'Section 1 revised summary.',
+          supersedesItemId: card1SummaryId!,
+        },
+      })
+    ).status
+  ).toBe(200);
 }, 180_000);
 
 it('every Workspace member and eligible administrator reads the same Goal board and graph including Goal-scoped Knowledge pages, while a non-member gets nothing', async () => {
@@ -981,21 +1192,14 @@ it('marks a later-narrowed attachment as no longer available uniformly for all m
       })
     );
 
-    // Capture exact pre-narrowing history targets (A2 review item + card2 board-change audit items) for turn.read / item-body checks.
+    // Capture pre-narrowing card2 board-change audit items for turn.read / item-body checks.
     const preNarrowItems = ok(
       await wCall('thread.items', { threadId: goal.address.threadId }, owner)
     ).items as Array<{
       id: string;
       turnId: string;
-      goalEntry?: { body?: string; deliveryItemId?: string | null };
       goalBoardChange?: unknown;
     }>;
-    const a2ReviewItem = preNarrowItems.find(
-      (item) =>
-        item.goalEntry?.body === 'Accepted A2.' &&
-        item.goalEntry?.deliveryItemId === deliveryA2.itemId
-    );
-    expect(a2ReviewItem).toBeDefined();
     const card2AuditItems = preNarrowItems.filter(
       (item) =>
         item.goalBoardChange &&
@@ -1066,7 +1270,8 @@ it('marks a later-narrowed attachment as no longer available uniformly for all m
       )
     ).toBe(false);
 
-    // 3. Targeting a narrowed real same-Goal Task Thread with goal.entry.add is refused with Workspace visibility reason.
+    // 3. Targeting a narrowed real same-Goal Task Thread with goal.entry.add OR a human follow-up
+    //    is refused with Workspace visibility reason before recording any new attempt.
     expectWorkspaceBoundaryRefusal(
       await wCall('goal.entry.add', {
         ...goal.address,
@@ -1081,6 +1286,20 @@ it('marks a later-narrowed attachment as no longer available uniformly for all m
       }),
       'goal.entry.add narrowed same-Goal Task targetThreadId'
     );
+    const task2ItemsBeforeFollowUp = ok(
+      await wCall('thread.items', { threadId: worker2.lineage.threadId }, owner)
+    ).items.length;
+    expectWorkspaceBoundaryRefusal(
+      await wCall('turn.start', {
+        threadId: worker2.lineage.threadId,
+        input: 'Follow up in narrowed Goal Task',
+        agentId: WORKER_AGENT,
+      }),
+      'turn.start follow-up in narrowed Goal Task'
+    );
+    expect(
+      ok(await wCall('thread.items', { threadId: worker2.lineage.threadId }, owner)).items
+    ).toHaveLength(task2ItemsBeforeFollowUp);
 
     // 4. Historical inputAt revision 0 on Card 1 shows unavailable uniformly without leaking laterRestrictedPin.
     const ownerHistory = ok(
@@ -1242,8 +1461,63 @@ it('marks a later-narrowed attachment as no longer available uniformly for all m
       );
     }
 
-    // 7. Public board history (all thread.items, thread.timeline, plus turn.read and thread.item-body on A2 review and card2 audits)
-    //    omits protected page, upstream-input, and narrowed delivery references.
+    // 6b. Fresh completion offer after A2 is narrowed lists card3 in unresolvedWork and never revives A1.
+    let freshCompOffered = false;
+    goal.follow(({ record, results }) => {
+      if (results.at(-1)) return { text: 'Fresh completion offer observed.' };
+      if (!freshCompOffered) {
+        freshCompOffered = true;
+        return {
+          toolCalls: [
+            {
+              name: 'goal_completion_accept',
+              arguments: {
+                candidate: {
+                  intent: record.goal.intent,
+                  intentRevision: record.goal.intentRevision,
+                  evidence: [],
+                  unresolvedWork: record.goal.completionEvidence,
+                  summary: 'Fresh offer after A2 narrowed.',
+                },
+              },
+            },
+          ],
+        };
+      }
+      return { text: 'Waiting.' };
+    });
+    ok(
+      await wCall('goal.entry.add', {
+        ...goal.address,
+        entry: {
+          goalId: goal.address.goalId,
+          kind: 'note',
+          cardId: null,
+          cardRevision: null,
+          body: 'Check fresh completion selection after A2 narrowed.',
+        },
+      })
+    );
+    let freshCompReq:
+      | { exactIntent: { candidate: { acceptedCards: unknown[]; unresolvedWork: string[] } } }
+      | undefined;
+    await expect
+      .poll(async () => {
+        const v = ok(await wCall('goal.read', goal.address, owner));
+        freshCompReq = v.requests.find(
+          (req: { state: string; operation: string }) =>
+            req.state === 'pending' && req.operation === 'goal.completion.accept'
+        );
+        return Boolean(freshCompReq);
+      }, patient)
+      .toBe(true);
+    expect(freshCompReq!.exactIntent.candidate.acceptedCards).toEqual([]);
+    expect(
+      freshCompReq!.exactIntent.candidate.unresolvedWork.some((line) => line.includes(card3.cardId))
+    ).toBe(true);
+
+    // 7. Public board history (all thread.items, thread.timeline, plus turn.read and thread.item-body on card2 board-change audits)
+    //    omits protected Knowledge page and upstream-input references.
     for (const reader of [member, owner]) {
       const items = ok(
         await wCall('thread.items', { threadId: goal.address.threadId }, reader)
@@ -1252,15 +1526,13 @@ it('marks a later-narrowed attachment as no longer available uniformly for all m
       expect(allItemsText).not.toContain('designatedKnowledgePages');
       expect(allItemsText).not.toContain('later-masked-guide');
       expect(allItemsText).not.toContain(laterRestrictedPin.itemId);
-      expect(allItemsText).not.toContain(deliveryA2.itemId);
       const timeline = ok(
         await wCall('thread.timeline', { threadId: goal.address.threadId }, reader)
       );
       const timelineText = JSON.stringify(timeline);
       expect(timelineText).not.toContain('later-masked-guide');
       expect(timelineText).not.toContain(laterRestrictedPin.itemId);
-      expect(timelineText).not.toContain(deliveryA2.itemId);
-      for (const targetItem of [a2ReviewItem!, ...card2AuditItems]) {
+      for (const targetItem of card2AuditItems) {
         const turn = ok(
           await wCall(
             'turn.read',
@@ -1271,22 +1543,15 @@ it('marks a later-narrowed attachment as no longer available uniformly for all m
         const turnText = JSON.stringify(turn);
         expect(turnText).not.toContain('later-masked-guide');
         expect(turnText).not.toContain(laterRestrictedPin.itemId);
-        expect(turnText).not.toContain(deliveryA2.itemId);
         const itemBodyReply = await wCall(
           'thread.item-body',
           { threadId: goal.address.threadId, turnId: targetItem.turnId, itemId: targetItem.id },
           reader
         );
-        if (targetItem.id === a2ReviewItem!.id) {
-          // A review item citing a later-narrowed delivery is hidden uniformly from all readers.
-          expect(itemBodyReply.status).toBe(404);
-        } else {
-          expect(itemBodyReply.status).toBe(200);
-        }
+        expect(itemBodyReply.status).toBe(200);
         const itemBodyText = JSON.stringify(itemBodyReply.body);
         expect(itemBodyText).not.toContain('later-masked-guide');
         expect(itemBodyText).not.toContain(laterRestrictedPin.itemId);
-        expect(itemBodyText).not.toContain(deliveryA2.itemId);
       }
     }
 
@@ -1403,7 +1668,10 @@ it('keeps an existing restricted Goal closed to unnamed readers, refuses new lin
     );
   }
 
-  // Named owner can read it, but new links are refused while the Goal conversation stays restricted.
+  // Named owner can read it, but new links (conversation link, new delegation) are refused while restricted.
+  const openThreadForDelegation = ok(
+    await call('thread.create', { name: 'Open external thread', visibility: 'workspace' })
+  ).id as string;
   const stopBefore = ok(await call('goal.read', goalToStop, team.owner));
   expectWorkspaceBoundaryRefusal(
     await call('goal.conversation.link', {
@@ -1411,6 +1679,26 @@ it('keeps an existing restricted Goal closed to unnamed readers, refuses new lin
       title: 'Blocked link on restricted Goal',
     }),
     'restricted Goal new conversation link'
+  );
+  expectWorkspaceBoundaryRefusal(
+    await call('goal.intent.revise', {
+      ...goalToStop,
+      intent: stopBefore.goal.intent,
+      expectedRevision: stopBefore.goal.intentRevision,
+      delegation: workerDelegation(team.workspaceId, goalToStop.goalId, {
+        resources: [
+          {
+            kind: 'container',
+            container: {
+              kind: 'thread',
+              id: openThreadForDelegation,
+              owner: { kind: 'workspace', workspaceId: team.workspaceId },
+            },
+          },
+        ],
+      }),
+    }),
+    'restricted Goal new delegation resource'
   );
 
   // Named owner can still stop it.
@@ -1424,9 +1712,24 @@ it('keeps an existing restricted Goal closed to unnamed readers, refuses new lin
     ).status
   ).toBe(200);
 
-  // Named owner can still complete a restricted Goal (Coordinator submits candidate disclosing criterion, named owner grants and re-reads).
+  // Named owner can revoke delegation and complete a restricted Goal without new links,
+  // while attaching external open evidence to completion is refused.
   provider.answer = () => ({ text: 'Noted.' });
+  const openEvidenceGoal = await createOpenGoal('Open external evidence source');
+  const openExternalPin = await createNotePin(
+    openEvidenceGoal,
+    'Open external completion evidence'
+  );
   const goalToComplete = await createOpenGoal('Existing restricted Goal to complete');
+  const beforeRestrictComplete = ok(await call('goal.read', goalToComplete, team.owner)).goal;
+  ok(
+    await call('goal.intent.revise', {
+      ...goalToComplete,
+      intent: beforeRestrictComplete.intent,
+      expectedRevision: beforeRestrictComplete.intentRevision,
+      delegation: workerDelegation(team.workspaceId, goalToComplete.goalId),
+    })
+  );
   await expect
     .poll(async () => {
       const v = ok(await call('goal.read', goalToComplete, team.owner));
@@ -1438,13 +1741,27 @@ it('keeps an existing restricted Goal closed to unnamed readers, refuses new lin
     readers: [team.owner],
     actions: ['thread.read', 'turn.run', 'workspace.write', 'approval.respond'],
   });
+  // Revoking delegation on a restricted Goal still succeeds.
+  const restrictedBeforeRevoke = ok(await call('goal.read', goalToComplete, team.owner)).goal;
+  expect(
+    (
+      await call('goal.intent.revise', {
+        ...goalToComplete,
+        intent: restrictedBeforeRevoke.intent,
+        expectedRevision: restrictedBeforeRevoke.intentRevision,
+        delegation: null,
+      })
+    ).status
+  ).toBe(200);
   const restrictedView = ok(await call('goal.read', goalToComplete, team.owner));
-  let restrictedCompSubmitted = false;
+  let externalEvidenceRefusal: unknown;
+  let restrictedCompStep = 0;
   provider.answer = (request) => {
     if (!request.raw.includes(goalToComplete.goalId)) return { text: 'Noted.' };
-    if (lastToolResult(request)) return { text: 'Restricted completion submitted.' };
-    if (!restrictedCompSubmitted) {
-      restrictedCompSubmitted = true;
+    const result = lastToolResult(request);
+    if (result && restrictedCompStep === 1) {
+      externalEvidenceRefusal = result;
+      restrictedCompStep = 2;
       return {
         toolCalls: [
           {
@@ -1456,6 +1773,26 @@ it('keeps an existing restricted Goal closed to unnamed readers, refuses new lin
                 evidence: [],
                 unresolvedWork: ['Signed harbour chart'],
                 summary: 'Completed directly by named owner.',
+              },
+            },
+          },
+        ],
+      };
+    }
+    if (result) return { text: 'Restricted completion submitted.' };
+    if (restrictedCompStep === 0) {
+      restrictedCompStep = 1;
+      return {
+        toolCalls: [
+          {
+            name: 'goal_completion_accept',
+            arguments: {
+              candidate: {
+                intent: restrictedView.goal.intent,
+                intentRevision: restrictedView.goal.intentRevision,
+                evidence: [{ kind: 'item', id: openExternalPin.itemId }],
+                unresolvedWork: [],
+                summary: 'Attempted completion with external open evidence.',
               },
             },
           },
@@ -1487,6 +1824,7 @@ it('keeps an existing restricted Goal closed to unnamed readers, refuses new lin
       return Boolean(compReq);
     }, patient)
     .toBe(true);
+  expect(externalEvidenceRefusal).toMatchObject({ code: 'goal_workspace_visibility_required' });
   provider.answer = () => ({ text: 'Completion settled.' });
   const granted = await call('approval.respond', {
     threadId: goalToComplete.threadId,

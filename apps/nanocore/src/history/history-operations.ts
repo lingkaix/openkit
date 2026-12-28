@@ -36,7 +36,7 @@ import {
   type TurnMetadata,
   type TurnRow,
 } from './history-records.js';
-import { mayReadGoalHistoryItem, mayReadThreadItem } from './reference-audience.js';
+import { mayReadThreadItem } from './reference-audience.js';
 import { losesKnowledge, StoredWorkOwnerV1Schema } from './retained-work-metadata-v1.js';
 
 /** Whose History an operation addresses, and on whose authority it runs. */
@@ -105,46 +105,6 @@ function readVisibleThread(
 ): Thread | null {
   const row = readThreadRow(tx, request.owner, threadId);
   return row && mayReadThreadRecord(row.thread, request.caller) ? row.thread : null;
-}
-
-function mayReadHistoryEntry(
-  ctx: StorageReadContext,
-  input: HistoryRequest,
-  entry: HistoryEntry<Item>
-): boolean {
-  if (input.caller.kind === 'core') return true;
-  if ('value' in entry) {
-    return mayReadGoalHistoryItem(ctx.tx, input.owner, input.caller, entry.value);
-  }
-  const typeRow = ctx.tx.get<{ readonly type: string }>(
-    `SELECT json_extract(identity_json, '$.type') AS type FROM control_product_entries
-     WHERE kind = 'item' AND id = ? AND is_current = 1`,
-    entry.file.id
-  );
-  if (typeRow?.type !== 'status' && typeRow?.type !== 'agent-handoff') return true;
-  const stored = readStoredItem(ctx.tx, entry.file.id);
-  const contentRoot = ctx.dataRoot ? contentMount(ctx.dataRoot, input.owner).root : null;
-  if (!stored || !contentRoot) return false;
-  try {
-    const item = decodeStoredItem({ tx: ctx.tx, owner: input.owner, contentRoot }, stored);
-    return mayReadGoalHistoryItem(ctx.tx, input.owner, input.caller, item);
-  } catch {
-    return false;
-  }
-}
-
-function readVisibleTurnItems(
-  ctx: StorageReadContext,
-  input: HistoryRequest,
-  turnId: string,
-  after: number
-): ItemPage {
-  const page = listTurnItems(ctx.tx, input.owner, turnId, after);
-  if (input.caller.kind === 'core') return page;
-  return {
-    items: page.items.filter((entry) => mayReadHistoryEntry(ctx, input, entry)),
-    next: page.next,
-  };
 }
 
 export function readVisibleTurn(
@@ -415,7 +375,7 @@ export const historyReadOperations = defineOwnerStorageOperations('History', {
         knowledgeMaintenance: row.stored.knowledgeMaintenance ?? null,
         isKnowledgeLost: losesKnowledge(row.stored),
         page: input.withItems
-          ? readVisibleTurnItems(ctx, input, input.turnId, 0)
+          ? listTurnItems(ctx.tx, input.owner, input.turnId, 0)
           : { items: [], next: null },
       };
     },
@@ -531,7 +491,7 @@ export const historyReadOperations = defineOwnerStorageOperations('History', {
       input: HistoryRequest & { readonly turnId: string; readonly after: number }
     ): ItemPage | null =>
       readVisibleTurn(ctx.tx, input, input.turnId)
-        ? readVisibleTurnItems(ctx, input, input.turnId, input.after)
+        ? listTurnItems(ctx.tx, input.owner, input.turnId, input.after)
         : null,
   },
   itemGet: {
@@ -547,11 +507,7 @@ export const historyReadOperations = defineOwnerStorageOperations('History', {
       input: HistoryRequest & { readonly itemId: string }
     ): HistoryEntry<Item> | null => {
       const found = readItemEntry(ctx.tx, input.owner, input.itemId);
-      return found &&
-        readVisibleTurn(ctx.tx, input, found.turnId) &&
-        mayReadHistoryEntry(ctx, input, found.entry)
-        ? found.entry
-        : null;
+      return found && readVisibleTurn(ctx.tx, input, found.turnId) ? found.entry : null;
     },
   },
   itemMayRead: {

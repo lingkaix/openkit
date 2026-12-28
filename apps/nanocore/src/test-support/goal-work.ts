@@ -76,7 +76,6 @@ export function dispatchFor(
     request: {
       objective,
       acceptanceCriteria: ['The file is complete.'],
-      contextRefs: [{ kind: 'thread', id: goal.threadId }],
       resources: resources.map((resource) => ({
         kind: 'policy',
         resource,

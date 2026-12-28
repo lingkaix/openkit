@@ -447,7 +447,6 @@ describe('Goal living-board end-to-end Story switch proof', () => {
     const dispatchRequest = (objective: string) => ({
       objective,
       acceptanceCriteria: ['Complete the card as specified.'],
-      contextRefs: [{ kind: 'thread', id: goalThreadId }],
       resources: delegationFor(workspaceId, goalId).scope.resources.map((resource) => ({
         kind: 'policy',
         resource,

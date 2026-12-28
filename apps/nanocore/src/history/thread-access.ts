@@ -30,7 +30,11 @@ import {
   type SchedulerAdmissionAuthorityRecord,
   selectorForSchedulerAdmission,
 } from '../policy/worker-lineage-authorizer.js';
-import { type ClosedThreads, CORE_CALLER } from '../storage/storage-caller.js';
+import {
+  type ClosedThreads,
+  CORE_CALLER,
+  type UserStorageCaller,
+} from '../storage/storage-caller.js';
 import type { ThreadAudience } from './history-operations.js';
 import { getThreadAudience, listThreadFamilyAudiences, workspaceHistory } from './work-history.js';
 
@@ -314,6 +318,27 @@ export async function closedThreadsOf(
     }
   }
   return { threadIds, restrictedThreadIds, workspaceIds: unreadable, restrictedBoundaries };
+}
+
+/** Builds a Workspace `UserStorageCaller` with loaded closed-Thread facts for one user. */
+export async function workspaceUserCaller(
+  owner: ThreadAccessOwner,
+  workspaceId: string,
+  userId: string
+): Promise<UserStorageCaller> {
+  const authors = policyAuthorFacts(owner, workspaceId);
+  const closed = await withWorkerWorkspaceMembership(
+    owner,
+    {
+      mode: 'workspace',
+      workspaceId,
+      ...authors,
+      extraUserIds: [...new Set([userId, ...(authors.extraUserIds ?? [])])],
+    },
+    () =>
+      closedThreadsOf(owner, { kind: 'public', actor: { kind: 'local', userId } }, [workspaceId])
+  );
+  return { kind: 'user', userId, isDeploymentAdministrator: false, closed };
 }
 
 /** Threads that have a boundary of their own in the Policy of a Workspace; null if it cannot be read. */

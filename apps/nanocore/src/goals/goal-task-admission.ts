@@ -1,13 +1,76 @@
 import type { HistoryWriter } from '../history/history-events.js';
+import { readThreadRow } from '../history/history-records.js';
 import {
   StorageOperationRefusalError,
   type StorageReadTx,
 } from '../storage/core-write-operation-table.js';
 import { type GoalRow, readGoal } from '../storage/lifecycle-bindings-agents.js';
+import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { assertDispatchAllowedByBoard, verifiedCardPath } from './goal-board-check.js';
-import { readCard, readCards, readTaskLink, readTaskLinks, writeTaskLink } from './goal-cards.js';
+import {
+  type GoalCard,
+  type GoalTaskLink,
+  readCard,
+  readCards,
+  readTaskLink,
+  readTaskLinks,
+  writeTaskLink,
+} from './goal-cards.js';
 import { resolveCurrentGoalDelegation } from './goal-delegation.js';
+import {
+  assertThreadOpenToWholeWorkspaceInTx,
+  assertValidUpstreamInputsInTx,
+} from './goal-evidence.js';
 import { goalResults } from './goal-results.js';
+
+/** Single Workspace-wide and available-acceptance boundary for Goal Task start, follow-up, outcome, and launch (`A-POL-53`, `A-WRK-37`). */
+export function assertGoalTaskVisibilityBoundaryInTx(
+  tx: StorageReadTx,
+  row: GoalRow,
+  card: GoalCard,
+  taskThreadId: string | null,
+  caller: StorageCaller,
+  options: {
+    readonly cards?: GoalCard[];
+    readonly links?: GoalTaskLink[];
+    readonly link?: GoalTaskLink | null | undefined;
+    readonly contentRoot?: string | null | undefined;
+  } = {}
+) {
+  const { workspaceId, goalId, threadId: goalThreadId } = row.goal;
+  assertThreadOpenToWholeWorkspaceInTx(tx, workspaceId, goalThreadId, caller, 'goal-task-goal');
+  if (taskThreadId !== null)
+    assertThreadOpenToWholeWorkspaceInTx(tx, workspaceId, taskThreadId, caller, 'goal-task-thread');
+  const cards = options.cards ?? readCards(tx, goalId);
+  const links = options.links ?? readTaskLinks(tx, goalId);
+  const goalThread = readThreadRow(tx, { kind: 'workspace', workspaceId }, goalThreadId)?.thread;
+  const results = goalResults(
+    tx,
+    row.goal,
+    cards,
+    links,
+    links,
+    options.contentRoot ?? null,
+    goalThread ? { goalThread, caller } : undefined
+  );
+  for (const depId of card.dependsOn) {
+    if (!results.acceptedResult(depId))
+      throw new StorageOperationRefusalError('goal_task_not_allowed', {
+        owner: 'History',
+        check: 'goal-dependency-unmet',
+        stage: 'execute',
+      });
+  }
+  if (options.link) {
+    assertValidUpstreamInputsInTx(tx, workspaceId, results.inputs(card, options.link), caller, {
+      ...(options.contentRoot ? { contentRoot: options.contentRoot } : {}),
+      cardsById: new Map(cards.map((item) => [item.cardId, item])),
+      ...(taskThreadId ? { reviewThreadId: taskThreadId } : {}),
+      onNarrower: 'goal_attachment_unavailable',
+    });
+  }
+  return { cards, links, results };
+}
 
 /** A person's follow-up and a Worker outcome start a new Turn without a Coordinator handoff. */
 export function continueGoalTask(
@@ -15,7 +78,8 @@ export function continueGoalTask(
   workspaceId: string,
   threadId: string,
   turnId: string,
-  agentId: string
+  agentId: string,
+  caller: StorageCaller = CORE_CALLER
 ): void {
   const link = readTaskLink(tx, threadId);
   // Coordinator dispatch already bound this Turn to the selected role and dependencies.
@@ -23,17 +87,17 @@ export function continueGoalTask(
   const row = readGoal(tx, { workspaceId, goalId: link.goalId });
   if (!row) throw new StorageOperationRefusalError('goal_not_active');
   const nowMs = Date.parse(now);
-  const cards = readCards(tx, link.goalId);
   const card = readCard(tx, link.goalId, link.cardId).record;
+  const { links } = assertGoalTaskVisibilityBoundaryInTx(tx, row, card, threadId, caller, {
+    link,
+    contentRoot,
+  });
   requireTaskGrant(tx, row, link.cardId, agentId, nowMs);
   assertDispatchAllowedByBoard(tx, row, card, nowMs, {
     role: link.role,
     ...(contentRoot ? { contentRoot } : {}),
+    caller,
   });
-  const links = readTaskLinks(tx, link.goalId);
-  const results = goalResults(tx, row.goal, cards, links, links, contentRoot);
-  // A follow-up cannot silently adopt a new requirement, reviewer target or upstream delivery.
-  results.inputs(card, link);
   const attempt = {
     dependencies: link.dependencies,
     role: link.role,

@@ -44,7 +44,7 @@ import {
   type TurnStart,
 } from '../runtime/turn-execution.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   admitStartedTurn,
@@ -287,12 +287,13 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
     actor: Actor,
     workspaceId: string,
     threadId: string,
-    agentId: string
+    agentId: string,
+    caller: StorageCaller
   ): Promise<void> {
     const task = await getCoreStorageClient(dataRoot).read(
       await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
       goalTaskOperations.ops.scope,
-      { workspaceId, threadId, turnId: null, caller: CORE_CALLER }
+      { workspaceId, threadId, turnId: null, caller: CORE_CALLER, visibilityCaller: caller }
     );
     if (!task) return;
     const humanKernel = await withWorkerWorkspaceMembership(
@@ -364,7 +365,13 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
         ? factsOf(workspaceId, request, { agentId: earlier.agentId })
         : checkWorkerTurn(command, actor, workspaceId, request);
       if (!earlier) {
-        await checkGoalTaskContinuation(actor, workspaceId, threadId, facts.agentId);
+        await checkGoalTaskContinuation(
+          actor,
+          workspaceId,
+          threadId,
+          facts.agentId,
+          history.caller
+        );
         resolveDelegatedBy({
           kind: 'handover',
           actor: { kind: 'agent', id: facts.agentId, responsibleUserId: actor.userId },
@@ -384,7 +391,13 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       });
       // Reading a prior result is harmless. Handing a pending Turn to Execution still needs authority.
       if (replayed && turn.status === 'pending') {
-        await checkGoalTaskContinuation(actor, workspaceId, threadId, facts.agentId);
+        await checkGoalTaskContinuation(
+          actor,
+          workspaceId,
+          threadId,
+          facts.agentId,
+          history.caller
+        );
       }
       if (!replayed || turn.status === 'pending')
         await begin({ workspaceId, threadId, turnId: turn.id }, actor, {

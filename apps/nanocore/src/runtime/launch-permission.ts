@@ -2,7 +2,11 @@ import { responsibleUserIdForActor, type Turn } from '@openkit/protocol';
 import { agentRequiredPlanRights } from '../agents/setup-resolver.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import { whyGoalTaskEnvelopeRefuses } from '../goals/goal-task-plan.js';
-import { evaluateTurnStartAuthority, type ThreadAccessOwner } from '../history/thread-access.js';
+import {
+  evaluateTurnStartAuthority,
+  type ThreadAccessOwner,
+  workspaceUserCaller,
+} from '../history/thread-access.js';
 import { getThreadAudience, workspaceHistory } from '../history/work-history.js';
 import { OperationError } from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -84,17 +88,21 @@ export async function checkLaunchPermission(
       const isCurrent = await verifyAutomationQueueEntryForDispatch(automationStore, lookup.entry);
       if (!isCurrent) return { kind: 'refused', refusal: NOT_AUTHORIZED };
     }
+    const responsibleUserId = responsibleUserIdForActor(triggerActor);
+    const visibilityCaller = responsibleUserId
+      ? await workspaceUserCaller({ dataRoot, runtimeConfig }, workspaceId, responsibleUserId)
+      : CORE_CALLER;
     const task = await getCoreStorageClient(dataRoot).read(
       await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
       goalTaskOperations.ops.scope,
-      { workspaceId, threadId, turnId, caller: CORE_CALLER }
+      { workspaceId, threadId, turnId, caller: CORE_CALLER, visibilityCaller }
     );
     if (!task) return { kind: 'allowed' };
     const resolvedAgentId = agentId ?? '';
     const refusal = whyGoalTaskEnvelopeRefuses(task, {
       workspaceId,
       agentId: resolvedAgentId,
-      responsibleUserId: responsibleUserIdForActor(triggerActor),
+      responsibleUserId,
       humanKernel,
       requiredRights: agentRequiredPlanRights(
         runtimeConfig.current(),

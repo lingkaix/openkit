@@ -36,6 +36,7 @@ import {
   workerInputId,
 } from '../history/turn-command-operations.js';
 import { StructuredWorkerDelegationRequestSchema } from '../internal-agents/delegation.js';
+import { contentMount } from '../storage/content-body.js';
 import {
   defineOwnerStorageOperations,
   type StorageAuthorityDecision,
@@ -71,12 +72,9 @@ import {
   writeTaskLink,
 } from './goal-cards.js';
 import { approvedDomain } from './goal-decisions.js';
-import {
-  assertThreadOpenToWholeWorkspaceInTx,
-  assertValidUpstreamInputsInTx,
-} from './goal-evidence.js';
-import { goalResults, listGoalEntryItemsInTx } from './goal-results.js';
-import { requireTaskGrant } from './goal-task-admission.js';
+import { assertValidUpstreamInputsInTx } from './goal-evidence.js';
+import { listGoalEntryItemsInTx } from './goal-results.js';
+import { assertGoalTaskVisibilityBoundaryInTx, requireTaskGrant } from './goal-task-admission.js';
 import { requireTaskTakesWork, taskKey } from './goal-task-state.js';
 import { createTask, createTaskEffects } from './goal-tasks.js';
 
@@ -152,6 +150,7 @@ const workerScope = z.strictObject({
   caller,
   threadId: ThreadIdSchema,
   turnId: TurnIdSchema.nullable(),
+  visibilityCaller: caller.optional(),
 });
 type WorkerScope = z.output<typeof workerScope>;
 const taskScope = z.strictObject({
@@ -169,6 +168,15 @@ const taskScope = z.strictObject({
   changed: z.enum(['delegation', 'intent']).nullable(),
   /** Whether the Goal Card or the Task has already started stopping or ended. */
   ended: z.enum(['task', 'card']).nullable(),
+  /** Refusal from the shared Workspace-wide Goal Task boundary when a visibility caller is checked. */
+  boundaryRefusal: z
+    .strictObject({
+      code: z.string(),
+      message: z.string(),
+      status: z.union([z.literal(403), z.literal(409)]),
+    })
+    .nullable()
+    .optional(),
 });
 /** What limits the Worker of a Task beside its own setup and the rights of the person. */
 export type GoalTaskScope = z.output<typeof taskScope>;
@@ -184,11 +192,15 @@ export function readGoalTaskScopeInTx(
     threadId,
     turnId,
     now = Date.now(),
+    visibilityCaller,
+    contentRoot,
   }: {
     readonly workspaceId: string;
     readonly threadId: string;
     readonly turnId: string | null;
     readonly now?: number;
+    readonly visibilityCaller?: StorageCaller | undefined;
+    readonly contentRoot?: string | undefined;
   }
 ): GoalTaskScope | null {
   const link = readTaskLink(tx, threadId);
@@ -208,8 +220,23 @@ export function readGoalTaskScopeInTx(
   const isDelegationChanged =
     domain === null || delegationRevision === null || delegationRevision > attempt.intentRevision;
   const isOldIntent = attempt.intentRevision !== intentRevision;
-  const cardsById = new Map(readCards(tx, link.goalId).map((item) => [item.cardId, item]));
+  const cards = readCards(tx, link.goalId);
+  const cardsById = new Map(cards.map((item) => [item.cardId, item]));
   const currentCardPath = verifiedCardPath(cardsById, card.cardId);
+  let boundaryRefusal: GoalTaskScope['boundaryRefusal'] = null;
+  if (visibilityCaller) {
+    try {
+      assertGoalTaskVisibilityBoundaryInTx(tx, row, card, threadId, visibilityCaller, {
+        cards,
+        link,
+        contentRoot,
+      });
+    } catch (error) {
+      if (!(error instanceof StorageOperationRefusalError)) throw error;
+      const status = error.status === 403 ? 403 : 409;
+      boundaryRefusal = { code: error.code, message: error.message, status };
+    }
+  }
   return {
     goalId: link.goalId,
     currentIntentRevision: intentRevision,
@@ -226,6 +253,7 @@ export function readGoalTaskScopeInTx(
         : taskRow.fact.state !== 'Active'
           ? 'task'
           : null,
+    boundaryRefusal,
   };
 }
 
@@ -510,26 +538,17 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
       const nowMs = Date.parse(now);
       if (input.caller.kind !== 'user' || input.caller.userId !== goal.responsibleUserId)
         refuse('forbidden', 'goal-responsible-person');
-      // Starting or continuing a Task is a link onto the Goal and requires Workspace-wide visibility (A-POL-53).
-      assertThreadOpenToWholeWorkspaceInTx(
-        tx,
-        workspaceId,
-        goal.threadId,
-        input.caller,
-        'goal-task-goal-workspace-wide'
-      );
-      if (input.taskThreadId !== null) {
-        assertThreadOpenToWholeWorkspaceInTx(
-          tx,
-          workspaceId,
-          input.taskThreadId,
-          input.caller,
-          'goal-task-thread-workspace-wide'
-        );
-      }
-      requireTaskGrant(tx, row, cardId, agentId, nowMs);
       const cardRow = readCard(tx, goalId, cardId);
       const card = cardRow.record;
+      const { cards, links, results } = assertGoalTaskVisibilityBoundaryInTx(
+        tx,
+        row,
+        card,
+        input.taskThreadId,
+        input.caller,
+        { contentRoot }
+      );
+      requireTaskGrant(tx, row, cardId, agentId, nowMs);
       assertDispatchAllowedByBoard(tx, row, card, nowMs, {
         role,
         contentRoot,
@@ -539,19 +558,7 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
       const owner = ownerOf(input);
       const writer = { tx, now, owner, contentRoot, requestId, generation };
       const { threadId, turnId } = idsOf(input);
-      const cards = readCards(tx, goalId);
       const allCardsById = new Map(cards.map((item) => [item.cardId, item]));
-      const goalThread = readThreadRow(tx, owner, goal.threadId)?.thread;
-      const links = readTaskLinks(tx, goalId);
-      const results = goalResults(
-        tx,
-        goal,
-        cards,
-        links,
-        links,
-        contentRoot,
-        goalThread ? { goalThread, caller: input.caller } : undefined
-      );
       const candidate = results.current(card);
       if (
         role === 'reviewer'
@@ -760,11 +767,13 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
       caller.kind === 'core'
         ? { allowed: true, grant: caller }
         : { allowed: false, refusal: 'forbidden' },
-    handler: ({ tx }: StorageReadContext, input: WorkerScope): GoalTaskScope | null =>
+    handler: ({ tx, dataRoot }: StorageReadContext, input: WorkerScope): GoalTaskScope | null =>
       readGoalTaskScopeInTx(tx, {
         workspaceId: input.workspaceId,
         threadId: input.threadId,
         turnId: input.turnId,
+        visibilityCaller: input.visibilityCaller,
+        ...(dataRoot ? { contentRoot: contentMount(dataRoot, ownerOf(input)).root } : {}),
       }),
   },
 });

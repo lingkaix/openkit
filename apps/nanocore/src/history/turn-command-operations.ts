@@ -24,6 +24,7 @@ import {
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
+import type { StorageCaller } from '../storage/storage-caller.js';
 import {
   reopenArchiveStoppedChatAgentEffects,
   reopenArchiveStoppedChatAgentInThread,
@@ -185,7 +186,8 @@ export function admitWorkerTurn(
   },
   facts: WorkerTurnFacts,
   /** Where the message came in. */
-  ingress: 'api' | 'remote-mcp' = 'api'
+  ingress: 'api' | 'remote-mcp' = 'api',
+  caller?: StorageCaller
 ): void {
   const { owner, now } = writer;
   const threadId = thread.thread.id;
@@ -194,7 +196,7 @@ export function admitWorkerTurn(
   // A Task Thread takes work only while its Goal gives out work, whoever writes to it.
   if (owner.kind === 'workspace') {
     requireTaskTakesWork(writer.tx, owner.workspaceId, threadId);
-    continueGoalTask(writer, owner.workspaceId, threadId, turn.id, facts.agentId);
+    continueGoalTask(writer, owner.workspaceId, threadId, turn.id, facts.agentId, caller);
   }
   const outcomes = readyForWorker(
     writer.tx,
@@ -358,7 +360,8 @@ function startCommand(command: StartCommand) {
               : { kind: 'user-input', summary: 'Direct Worker input.' },
         },
         input.facts,
-        input.ingress
+        input.ingress,
+        input.caller
       );
       audit(ctx, input, command, input.threadId, 'Turn accepted.', id);
     },
@@ -466,7 +469,9 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
           triggerActor: { kind: 'user', id: input.userId },
           triggerSource: outcomeTrigger(approvals, outcomes.length - approvals),
         },
-        input.facts
+        input.facts,
+        'api',
+        input.caller
       );
       return true;
     },

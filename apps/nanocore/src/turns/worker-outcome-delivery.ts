@@ -1,7 +1,6 @@
 import { allocateEntityId } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { agentRequiredPlanRights } from '../agents/setup-resolver.js';
-import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import { whyGoalTaskEnvelopeRefuses } from '../goals/goal-task-plan.js';
@@ -13,11 +12,7 @@ import {
   type SettledThread,
   waitingWorker,
 } from '../history/gate-delivery.js';
-import {
-  closedThreadsOf,
-  evaluateTurnStartAuthority,
-  policyAuthorFacts,
-} from '../history/thread-access.js';
+import { evaluateTurnStartAuthority, workspaceUserCaller } from '../history/thread-access.js';
 import { getThreadAudience, workspaceHistory } from '../history/work-history.js';
 import type { TurnExecution } from '../runtime/turn-execution.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -60,10 +55,11 @@ export function createWorkerOutcomeDelivery(
       await deliverOutcomes(dataRoot, workspaceId, threadId, { agentId, userId });
       return;
     }
+    const caller = await workspaceUserCaller({ dataRoot, runtimeConfig }, workspaceId, userId);
     const goalTask = await getCoreStorageClient(dataRoot).read(
       await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
       goalTaskOperations.ops.scope,
-      { workspaceId, threadId, turnId: null, caller: CORE_CALLER }
+      { workspaceId, threadId, turnId: null, caller: CORE_CALLER, visibilityCaller: caller }
     );
     if (
       goalTask &&
@@ -86,23 +82,6 @@ export function createWorkerOutcomeDelivery(
       ...(profileId ? { profileId } : {}),
     });
     const turnId = allocateEntityId('tu');
-    const authors = policyAuthorFacts({ runtimeConfig }, workspaceId);
-    const closed = await withWorkerWorkspaceMembership(
-      { dataRoot, runtimeConfig },
-      {
-        mode: 'workspace',
-        workspaceId,
-        ...authors,
-        extraUserIds: [...new Set([userId, ...(authors.extraUserIds ?? [])])],
-      },
-      () =>
-        closedThreadsOf(
-          { dataRoot, runtimeConfig },
-          { kind: 'public', actor: { kind: 'local', userId } },
-          [workspaceId]
-        )
-    );
-    const caller = { kind: 'user', userId, isDeploymentAdministrator: false, closed } as const;
     const history = workspaceHistory(dataRoot, workspaceId, caller);
     if (!(await admitOutcomeTurn(history, { threadId, turnId, userId, facts }))) return;
     await execution.begin(

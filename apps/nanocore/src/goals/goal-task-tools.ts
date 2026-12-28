@@ -71,9 +71,10 @@ const DispatchInputSchema = z.strictObject({
   deliveryItemId: ItemIdSchema.nullable().optional(),
   cadenceTickAt: z.string().nullable().optional(),
   threadId: z.string().min(1).max(160).optional(),
-  // Core adds the other parts: how to report, and the fixed limits.
+  // Core adds the other parts: Goal conversation context, how to report, and the fixed limits.
   request: StructuredWorkerDelegationRequestSchema.omit({
     schemaVersion: true,
+    contextRefs: true,
     reporting: true,
     constraints: true,
     reviewContext: true,
@@ -133,6 +134,7 @@ export function createGoalTaskTools(
     const { cardId, cardRevision, intentRevision } = given;
     const work = createStructuredWorkerDelegationRequest({
       ...asked,
+      contextRefs: [{ kind: 'thread', id: threadId }],
       constraints: {
         maxContextTokens: STRUCTURED_WORKER_DELEGATION_MAX_CONTEXT_TOKENS,
         maxWorkerIterations: 1,

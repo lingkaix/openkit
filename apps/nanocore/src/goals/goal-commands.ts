@@ -123,7 +123,7 @@ import {
   sanitizeAuditOperationsForGoalThread,
 } from './goal-evidence.js';
 import { projectGoalInTx, visibleGoalInTx } from './goal-reader.js';
-import { goalResults } from './goal-results.js';
+import { goalResults, listGoalEntryItemsInTx } from './goal-results.js';
 import { returnAllowance, StoredGoalCardV1Schema } from './goal-retained-v1.js';
 import { cancelCard, stopCardEffects, stopGoal } from './goal-stop.js';
 import { requireTaskGrant } from './goal-task-admission.js';
@@ -1427,28 +1427,36 @@ function assertCommandLinksWorkspaceWideInTx(
     return;
   }
 
+  if (input.operation === 'goal.intent.revise') {
+    if (input.delegation) checkThread(threadId, 'goal-delegation-goal-workspace-wide');
+    return;
+  }
+  if (input.operation === COMPLETION_ACCEPTANCE) {
+    if (input.candidate.evidence.length > 0)
+      checkThread(threadId, 'goal-completion-goal-workspace-wide');
+    return;
+  }
   if (input.operation === 'goal.conversation.link') {
     checkThread(threadId, 'goal-conversation-link-workspace-wide');
     if (
       input.conversationThreadId &&
       readThreadRow(tx, { kind: 'workspace', workspaceId }, input.conversationThreadId)
-    ) {
+    )
       checkThread(input.conversationThreadId, 'goal-conversation-link-workspace-wide');
-    }
     return;
   }
-
   if (input.operation === 'goal.entry.add') {
+    const checkLinked = (tid: string, check: string) => {
+      if (tid !== threadId) checkThread(threadId, 'goal-entry-goal-workspace-wide');
+      checkThread(tid, check);
+    };
     const targetThreadId = input.targetThreadId ?? threadId;
-    if (targetThreadId !== threadId) {
-      checkThread(threadId, 'goal-entry-goal-workspace-wide');
-      checkThread(targetThreadId, 'goal-entry-target-workspace-wide');
-    }
+    if (targetThreadId !== threadId) checkLinked(targetThreadId, 'goal-entry-target');
     if (input.entry.kind === 'review') {
-      if (input.entry.deliveryItemId) {
-        const cited = readItemDigest(tx, input.entry.deliveryItemId);
-        if (cited) checkThread(cited.threadId, 'goal-entry-delivery-workspace-wide');
-      }
+      const cited = input.entry.deliveryItemId
+        ? readItemDigest(tx, input.entry.deliveryItemId)
+        : null;
+      if (cited) checkLinked(cited.threadId, 'goal-entry-delivery-workspace-wide');
       const reviewCard = input.entry.cardId
         ? tryReadCard(tx, goalId, input.entry.cardId)?.record
         : null;
@@ -1460,9 +1468,9 @@ function assertCommandLinksWorkspaceWideInTx(
           : [];
       for (const ref of deliveryRefs) {
         const version = artifactVersionInfo(tx, ref.artifactId, ref.artifactVersion);
-        if (version?.threadId) checkThread(version.threadId, 'goal-entry-artifact-workspace-wide');
+        if (version?.threadId) checkLinked(version.threadId, 'goal-entry-artifact-workspace-wide');
         const origin = artifactOriginThread(tx, ref.artifactId);
-        if (typeof origin === 'string') checkThread(origin, 'goal-entry-artifact-workspace-wide');
+        if (typeof origin === 'string') checkLinked(origin, 'goal-entry-artifact-workspace-wide');
       }
     }
   }
@@ -1756,19 +1764,45 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
         throw new StorageOperationRefusalError('forbidden');
     }
 
+    if (entry.kind === 'decision' && entry.replacesItemId) {
+      const replacesId = entry.replacesItemId;
+      const threads = [threadId, ...readTaskLinks(tx, goalId).map((link) => link.threadId)];
+      const prior = listGoalEntryItemsInTx(tx, workspaceId, goalId, threads).find(
+        (item) => item.id === replacesId
+      )?.goalEntry;
+      if (prior?.kind !== 'decision')
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'History',
+          check: 'goal-entry-replaces-decision',
+          stage: 'execute',
+        });
+    }
+
     // Server-owned durable node order and work basis for summary entries (never clocks).
     if (entry.kind === 'summary') {
       const card = cardRow ?? readCard(tx, goalId, entry.cardId);
       const basis = input.workerTurnId ? targetTaskLink : null;
       const taskSequence = basis?.taskSequence ?? 0;
-      const cardTaskThreads = readTaskLinks(tx, goalId)
-        .filter((link) => link.cardId === card.record.cardId)
-        .map((link) => link.threadId);
+      const cardThreads = [
+        threadId,
+        ...readTaskLinks(tx, goalId)
+          .filter((link) => link.cardId === card.record.cardId)
+          .map((link) => link.threadId),
+      ];
+      if (entry.supersedesItemId) {
+        const supersedesId = entry.supersedesItemId;
+        const prior = listGoalEntryItemsInTx(tx, workspaceId, goalId, cardThreads).find(
+          (item) => item.id === supersedesId
+        )?.goalEntry;
+        if (prior?.kind !== 'summary' || prior.cardId !== card.record.cardId)
+          throw new StorageOperationRefusalError('invalid_request', {
+            owner: 'History',
+            check: 'goal-entry-supersedes-summary',
+            stage: 'execute',
+          });
+      }
       const { nextNodeOrder, latestSummaryItemId, maxTaskSequence, maxRequirementRevision } =
-        nextCardSummaryOrderInTx(tx, workspaceId, goalId, card.record.cardId, [
-          threadId,
-          ...cardTaskThreads,
-        ]);
+        nextCardSummaryOrderInTx(tx, workspaceId, goalId, card.record.cardId, cardThreads);
       if (
         (basis
           ? basis.requirementRevision !== card.record.requirementRevision ||
@@ -2174,25 +2208,15 @@ function write<K extends GoalCommand>(operation: K) {
       requested: (_ctx: StorageReadContext, input: Change) => addressOf(input).goalId,
       key: (view: GoalCommandResult) => view.goal?.goalId ?? '',
       ...(isCascading ? { freshWriteField: 'affected' as const } : {}),
-      project: (tx: StorageReadTx, input: Change): GoalCommandResult => {
-        if (coordinatorTurnOf(input)) {
-          requireRunningCoordinator(
-            tx,
-            current(tx, input),
-            coordinatorTurnOf(input)!,
-            input.caller,
-            true
-          );
-        }
-        return projectGoalInTx(tx, current(tx, input), {
+      project: (tx: StorageReadTx, input: Change): GoalCommandResult =>
+        projectGoalInTx(tx, current(tx, input), {
           caller: input.caller,
           contentRoot: input.contentRoot,
           toModel: Boolean(
             coordinatorTurnOf(input) || ('workerTurnId' in input && input.workerTurnId)
           ),
           readableKnowledgePages: null,
-        });
-      },
+        }),
     },
     receipt: {
       mode: 'required' as const,

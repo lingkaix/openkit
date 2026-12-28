@@ -58,6 +58,7 @@ import {
 } from './goal-decisions.js';
 import { resolveDelegationResourceInTx } from './goal-delegation.js';
 import {
+  assertThreadOpenToWholeWorkspaceInTx,
   goalContentRoot,
   goalEvidenceStatusInTx,
   isAcceptedDeliveryAvailableInTx,
@@ -978,6 +979,22 @@ export const goalReaderOperations = defineOwnerStorageOperations('History', {
         link.turnId !== input.turnId
       )
         throw new StorageOperationRefusalError('not_found');
+      if (input.caller.kind === 'user') {
+        assertThreadOpenToWholeWorkspaceInTx(
+          tx,
+          input.workspaceId,
+          goal.threadId,
+          input.caller,
+          'goal-task-goal'
+        );
+        assertThreadOpenToWholeWorkspaceInTx(
+          tx,
+          input.workspaceId,
+          taskThread.id,
+          input.caller,
+          'goal-task-thread'
+        );
+      }
 
       const allCards = readCards(tx, link.goalId);
       const allCardsById = new Map(allCards.map((c) => [c.cardId, c]));
