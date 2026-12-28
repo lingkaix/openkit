@@ -7,10 +7,10 @@ import { type ModelProvider, startModelProvider } from '../test-support/model-pr
 import {
   accepted,
   activateImage,
+  applyOneWorkerPerSandbox,
   endOfTask,
   eventually,
   type OutsideHost,
-  oneWorkerPerSandbox,
   openWorkers,
   preparationOfTheImage,
   readTask,
@@ -69,11 +69,12 @@ const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** A Core whose disk a case can stall, with one Task at work and a second one that waits for its place. */
 async function workOnASlowDisk() {
-  const { workspaceId, owner } = seed.team;
+  const { workspaceId, owner, administrator } = seed.team;
   const disk = join(await fixtureRoot(), 'stalled-disk');
-  const { core, host } = await openWorkers(seed, oneWorkerPerSandbox, {
+  const { core, host } = await openWorkers(seed, undefined, {
     env: { NODE_OPTIONS: `--import=${stalledStorage(disk)}` },
   });
+  await applyOneWorkerPerSandbox(core, administrator);
   const ordinary = host.worker;
   host.worker = (turn) => turn.start();
   const task = await startTask(core, workspaceId, owner);

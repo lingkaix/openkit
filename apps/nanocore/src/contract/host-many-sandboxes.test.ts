@@ -5,9 +5,9 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { type Core, disposeCores, ok } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
+  applyOneWorkerPerSandbox,
   COMPLETED,
   endOfTask,
-  oneWorkerPerSandbox,
   openWorkers,
   readTask,
   seedWorkers,
@@ -53,8 +53,9 @@ async function writeMaxSandboxes(core: Core, maxSandboxes?: number): Promise<voi
 
 describe('many Sandboxes on one NanoHost', () => {
   it('runs more than two Sandboxes concurrently and applies nanohost.maxSandboxes from 1 up with machine-ceiling clamping', async () => {
-    const { core, host } = await openWorkers(seed, oneWorkerPerSandbox);
+    const { core, host } = await openWorkers(seed);
     const { workspaceId, owner, administrator } = seed.team;
+    await applyOneWorkerPerSandbox(core, administrator);
 
     await host.disconnect();
     host.capacity = 6;

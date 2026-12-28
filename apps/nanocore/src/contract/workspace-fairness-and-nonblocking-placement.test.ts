@@ -6,9 +6,9 @@ import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   type Author,
+  applyOneWorkerPerSandbox,
   endOfTask,
   firstRun,
-  oneWorkerPerSandbox,
   openBeforeTheHost,
   openWorkers,
   readTask,
@@ -49,8 +49,9 @@ afterAll(async () => {
 
 describe('cross-Workspace fairness and non-blocking placement', () => {
   it('places waiting Turns round-robin by Workspace and FIFO within each Workspace', async () => {
-    const { workspaceId: wsA, owner } = seed.team;
-    const { core, host } = await openWorkers(seed, oneWorkerPerSandbox, placementProbe);
+    const { workspaceId: wsA, owner, administrator } = seed.team;
+    const { core, host } = await openWorkers(seed, undefined, placementProbe);
+    await applyOneWorkerPerSandbox(core, administrator);
     const wsB = ok(await core.call('workspace.create', { name: 'Workspace B' }, owner.session))
       .id as string;
 
@@ -124,8 +125,9 @@ describe('cross-Workspace fairness and non-blocking placement', () => {
   for (const restart of [false, true]) {
     const when = restart ? 'after Core restarts' : 'during ordinary work';
     it(`keeps the only place for the older Turn of the same Workspace ${when}`, async () => {
-      const { workspaceId, owner } = seed.team;
-      const { core, host } = await openWorkers(seed, oneWorkerPerSandbox);
+      const { workspaceId, owner, administrator } = seed.team;
+      const { core, host } = await openWorkers(seed);
+      await applyOneWorkerPerSandbox(core, administrator);
       expect(host.capacity).toBe(1);
       const first = await startTask(core, workspaceId, owner);
       expect((await endOfTask(core, host, first, owner)).status).toBe('completed');
@@ -159,8 +161,9 @@ describe('cross-Workspace fairness and non-blocking placement', () => {
   }
 
   it('does not let a slow pre-placement storage inspection in one Workspace hold back another Workspace', async () => {
-    const { workspaceId: wsA, owner } = seed.team;
-    const { core, host } = await openWorkers(seed, oneWorkerPerSandbox);
+    const { workspaceId: wsA, owner, administrator } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    await applyOneWorkerPerSandbox(core, administrator);
     const wsB = ok(await core.call('workspace.create', { name: 'Workspace B' }, owner.session))
       .id as string;
 

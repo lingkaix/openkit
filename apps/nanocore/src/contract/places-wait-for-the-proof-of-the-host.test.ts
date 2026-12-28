@@ -3,8 +3,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { disposeCores, ok, type Person, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
+  applyOneWorkerPerSandbox,
   endOfTask,
-  oneWorkerPerSandbox,
   openWorkers,
   readTask,
   seedWorkers,
@@ -33,8 +33,9 @@ const startOfAWorker = () => new Promise((resolve) => setTimeout(resolve, 15_000
 describe('the place of a Worker on the Host', () => {
   it('goes to other work only after the Host proved that the first Worker is gone', async () => {
     // A-FLT-16, A-FLT-28
-    const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed, oneWorkerPerSandbox);
+    const { workspaceId, owner, administrator } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    await applyOneWorkerPerSandbox(core, administrator);
     host.stops = false;
     const first = await startTask(core, workspaceId, owner);
     await workerTurn(host, first);

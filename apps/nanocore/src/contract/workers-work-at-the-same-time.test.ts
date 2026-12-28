@@ -4,13 +4,13 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
+  applyOneWorkerPerSandbox,
   COMPLETED,
   completeTurn,
   endOfTask,
   eventually,
   firstRun,
   type OutsideHost,
-  oneWorkerPerSandbox,
   openWorkers,
   readTask,
   scheduleWork,
@@ -40,7 +40,8 @@ const startOfAWorker = () => new Promise((resolve) => setTimeout(resolve, 15_000
 
 /** Opens a Host with room for two Workers, whose Workers work until the case lets them end. */
 async function openTwoPlaces() {
-  const { core, host } = await openWorkers(seed, oneWorkerPerSandbox);
+  const { core, host } = await openWorkers(seed);
+  await applyOneWorkerPerSandbox(core, seed.team.administrator);
   await host.disconnect();
   host.capacity = 2;
   const ends = new Map<string, () => void>();

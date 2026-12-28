@@ -6,8 +6,8 @@ import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   type Author,
+  applyOneWorkerPerSandbox,
   endOfTask,
-  oneWorkerPerSandbox,
   openWorkers,
   seedWorkers,
   startTask,
@@ -49,8 +49,9 @@ afterAll(async () => {
 
 describe('follow-up message while an earlier Worker still holds a Thread', () => {
   it('waits inside the post-restart Host reconnect grace and starts once the Host reconnects (Group A1)', async () => {
-    const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed, oneWorkerPerSandbox);
+    const { workspaceId, owner, administrator } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    await applyOneWorkerPerSandbox(core, administrator);
     const ordinary = host.worker;
     host.worker = (turn) => turn.start();
 
@@ -89,8 +90,9 @@ describe('follow-up message while an earlier Worker still holds a Thread', () =>
   }, 120_000);
 
   it('refuses immediately with the Host-disconnected message once the Host has been away past the reconnect grace (Group B1)', async () => {
-    const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed, oneWorkerPerSandbox);
+    const { workspaceId, owner, administrator } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    await applyOneWorkerPerSandbox(core, administrator);
     host.worker = (turn) => turn.start();
 
     const first = await startTask(core, workspaceId, owner);
@@ -121,8 +123,9 @@ describe('follow-up message while an earlier Worker still holds a Thread', () =>
   }, 120_000);
 
   it('refuses with the unconfirmed-stop message when the Host is connected but never proves the earlier stop (Group B2)', async () => {
-    const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed, oneWorkerPerSandbox);
+    const { workspaceId, owner, administrator } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    await applyOneWorkerPerSandbox(core, administrator);
     host.worker = (turn) => turn.start();
     host.stops = false;
 

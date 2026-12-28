@@ -5,13 +5,13 @@ import { afterAll, beforeAll, expect, it } from 'vitest';
 import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
+  applyOneWorkerPerSandbox,
   COMPLETED,
   completeTurn,
   configureNewHost,
   endOfTask,
   enrollHost,
   type OutsideHost,
-  oneWorkerPerSandbox,
   openBeforeTheHost,
   readTask,
   seedWorkers,
@@ -38,7 +38,8 @@ afterAll(async () => {
 it('admits only configured Hosts and preserves ownership while a sibling is disconnected', async () => {
   seed.needHost();
   const { workspaceId, owner, administrator } = seed.team;
-  const { core: initial, host: a } = await openBeforeTheHost(seed, oneWorkerPerSandbox);
+  const { core: initial, host: a } = await openBeforeTheHost(seed);
+  await applyOneWorkerPerSandbox(initial, administrator);
   const { core: former, host: c } = await configureNewHost(initial, 'former-host');
   await enrollHost(former, administrator);
   const { core: single, host: b } = await configureNewHost(former, 'second-host');
@@ -267,7 +268,8 @@ it('checks deployment and revocation independently of startup membership', async
 it('fills the other Host when the default is busy and recovers its answer after Core is lost', async () => {
   seed.needHost();
   const { administrator, workspaceId, owner } = seed.team;
-  const { core: initial, host: a } = await openBeforeTheHost(seed, oneWorkerPerSandbox);
+  const { core: initial, host: a } = await openBeforeTheHost(seed);
+  await applyOneWorkerPerSandbox(initial, administrator);
   const { core: single, host: b } = await configureNewHost(initial, 'recovery-default');
   await enrollHost(single, administrator);
   a.moveTo(b);
@@ -344,7 +346,8 @@ const observation = { timeout: 30_000 };
 async function openPair() {
   seed.needHost();
   const { administrator } = seed.team;
-  const { core: initial, host } = await openBeforeTheHost(seed, oneWorkerPerSandbox);
+  const { core: initial, host } = await openBeforeTheHost(seed);
+  await applyOneWorkerPerSandbox(initial, administrator);
   const { core: single, host: b } = await configureNewHost(initial, primary);
   await enrollHost(single, administrator);
   const a = host.another();
