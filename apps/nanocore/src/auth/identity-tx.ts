@@ -371,7 +371,7 @@ export function readDefaultServerAdminTokenIdInTx(
 }
 
 /** Storage-transaction adapter for `AuthorityFactReader`; reads strictly inside `tx`. */
-function txAuthorityReader(tx: StorageReadTx): AuthorityFactReader {
+export function txAuthorityReader(tx: StorageReadTx): AuthorityFactReader {
   const readToken = (tokenId: string) => getOpenKitAccessTokenRecordInTx(tx, tokenId);
   return {
     isUserActive: (userId) => isCanonicalUserActiveInTx(tx, userId),
