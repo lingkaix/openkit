@@ -235,6 +235,7 @@ describe('TW57FIX3 source retention and captured references', () => {
     const cache = queryOwner();
     caches.push(cache);
     const api = client({
+      'caller.read': async () => ({ userId: USER }),
       'goal.read': async () => response,
       'thread.timeline': async () => page('Coordinator progress'),
     });
