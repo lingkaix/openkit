@@ -26,6 +26,7 @@ import {
   isAttention,
   LongList,
   matchesLoadedRow,
+  summaryFallbackText,
 } from './LongList';
 import { PersonalVault, ShowValue } from './PersonalVault';
 import { VaultGrantRequestsPanel } from './VaultGrantRequestsPanel';
@@ -280,37 +281,20 @@ function VaultList({
       ) : (
         <LongList
           summary={(filter) => {
-            const lines = rows
-              .filter(
-                (row) =>
-                  isAttention(row.outcome) &&
-                  matchesLoadedRow(filter, {
-                    outcome: row.outcome,
-                    title: row.title,
-                    at: row.at,
-                  })
-              )
+            const matched = rows.filter((row) => matchesLoadedRow(filter, row));
+            const lines = matched
+              .filter((row) => isAttention(row.outcome))
               .map((row) => (
                 <p key={row.key}>
                   {attentionSentence(attentionClause(row.outcome), row.title, row.at)}
                 </p>
               ));
-            return lines.length > 0 ? (
-              lines
-            ) : (
-              <p>Nothing failed, was denied, or needs a decision.</p>
-            );
+            return lines.length > 0 ? lines : <p>{summaryFallbackText(matched.length)}</p>;
           }}
           records={(filter) => (
             <Card className="py-0">
               {rows
-                .filter((row) =>
-                  matchesLoadedRow(filter, {
-                    outcome: row.outcome,
-                    title: row.title,
-                    at: row.at,
-                  })
-                )
+                .filter((row) => matchesLoadedRow(filter, row))
                 .map((row) => (
                   <Fragment key={row.key}>{row.node}</Fragment>
                 ))}

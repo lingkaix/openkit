@@ -78,6 +78,12 @@ export function attentionSentence(what: string, objectTitle: string, at?: string
   return `${what} for ${objectTitle}${when}.`;
 }
 
+/** Neutral summary text when no matching loaded record is listed, making no claim about outcomes. */
+export function summaryFallbackText(matchingCount: number): string {
+  if (matchingCount === 0) return 'No matching records found.';
+  return `${matchingCount} ${matchingCount === 1 ? 'loaded record matches' : 'loaded records match'}. Each outcome is in Records.`;
+}
+
 /** True when any control narrows the loaded page. */
 export function filterIsActive(filter: ListFilter): boolean {
   return (
@@ -145,13 +151,20 @@ export function usePhoneLayout(): boolean {
 export function LongList({
   summary,
   records,
+  initialQuery = '',
+  initialOpen = false,
 }: {
   summary: (filter: ListFilter) => ReactNode;
   records: (filter: ListFilter) => ReactNode;
+  initialQuery?: string;
+  initialOpen?: boolean;
 }) {
   const phone = usePhoneLayout();
-  const [filter, setFilter] = useState<ListFilter>(EMPTY_LIST_FILTER);
-  const [open, setOpen] = useState(false);
+  const [filter, setFilter] = useState<ListFilter>(() => ({
+    ...EMPTY_LIST_FILTER,
+    query: initialQuery,
+  }));
+  const [open, setOpen] = useState(initialOpen);
   const fields = (
     <div className="flex flex-col gap-3">
       <Picker

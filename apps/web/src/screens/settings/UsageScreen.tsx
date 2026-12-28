@@ -17,12 +17,14 @@ import { BackLink } from '../chat/timeline/BackLink';
 import {
   AuditEventRow,
   evidenceStatus,
+  isActionLinkWaitingForApproval,
   PermissionDecisionRow,
   RecordedTime,
   ThreadLink,
   useThreadActivity,
 } from './AuditRows';
 import {
+  type AuditEventDisplayRow,
   type CapabilityUsageCallRow,
   evidenceSelectors,
   type UsageRecordRow,
@@ -34,8 +36,10 @@ import {
   attentionClause,
   attentionSentence,
   isAttention,
+  type ListFilter,
   LongList,
   matchesLoadedRow,
+  summaryFallbackText,
 } from './LongList';
 import { projectSafeValue } from './secret-safe';
 
@@ -43,8 +47,15 @@ import { projectSafeValue } from './secret-safe';
 export function UsageScreen() {
   const [searchParams] = useSearchParams();
   const selectors = evidenceSelectors(searchParams.toString());
+  const requestedWorkspaceId = searchParams.get('workspaceId')?.trim() || null;
+  const requestedRequestId = searchParams.get('requestId')?.trim() || null;
   const workspaces = useWorkspaces();
-  const workspaceId = useCurrentWorkspaceId();
+  const selectedWorkspaceId = useCurrentWorkspaceId(requestedWorkspaceId);
+  const requestedUnauthorized =
+    Boolean(requestedWorkspaceId) &&
+    workspaces.isSuccess &&
+    !workspaces.data.some((candidate) => candidate.id === requestedWorkspaceId);
+  const workspaceId = requestedUnauthorized ? null : selectedWorkspaceId;
   const workspace = workspaces.data?.find((candidate) => candidate.id === workspaceId) ?? null;
   const evidence = useUsageAndAudit(workspaceId, selectors);
   const activity = useThreadActivity([
@@ -68,6 +79,19 @@ export function UsageScreen() {
         <InlineAlert
           message="Couldn't load workspaces."
           onRetry={() => void workspaces.refetch()}
+        />
+      </Page>
+    );
+  }
+
+  if (requestedUnauthorized) {
+    return (
+      <Page>
+        <UsageHeader />
+        <EmptyState
+          icon="usage"
+          title="Workspace unavailable"
+          hint="You don’t have access to the requested Workspace, or it is no longer available. Select an available Workspace to view its usage and audit records."
         />
       </Page>
     );
@@ -107,6 +131,7 @@ export function UsageScreen() {
           evidence={evidence.data}
           activity={activity}
           workspaceId={workspaceId}
+          requestedRequestId={requestedRequestId}
           hasNextPage={evidence.hasNextPage}
           isFetchingNextPage={evidence.isFetchingNextPage}
           fetchNextPage={() => void evidence.fetchNextPage()}
@@ -114,6 +139,56 @@ export function UsageScreen() {
       ) : null}
     </Page>
   );
+}
+
+function auditEventSearchTitle(event: AuditEventDisplayRow): string {
+  return [event.summary || event.action, event.requestId, event.actionLink?.requestId]
+    .filter(Boolean)
+    .join(' ');
+}
+
+function auditEventAttentionOutcome(event: AuditEventDisplayRow): string {
+  if (isAttention(event.outcome)) return event.outcome;
+  const linkedStatus = event.actionLink?.call?.status;
+  if (linkedStatus && isAttention(linkedStatus)) return linkedStatus;
+  if (isActionLinkWaitingForApproval(event.actionLink?.gate)) return 'require_approval';
+  return event.outcome;
+}
+
+function matchingUsageEvidence(
+  evidence: NonNullable<ReturnType<typeof useUsageAndAudit>['data']>,
+  filter: ListFilter
+) {
+  return {
+    usageRecords: evidence.usageRecords.filter((record) =>
+      matchesLoadedRow(filter, {
+        outcome: 'succeeded',
+        title: record.measurement,
+        at: record.recordedAt,
+      })
+    ),
+    capabilityCalls: evidence.capabilityCalls.filter((call) =>
+      matchesLoadedRow(filter, {
+        outcome: call.status,
+        title: call.operation,
+        at: call.startedAt,
+      })
+    ),
+    auditEvents: evidence.auditEvents.filter((event) =>
+      matchesLoadedRow(filter, {
+        outcome: auditEventAttentionOutcome(event),
+        title: auditEventSearchTitle(event),
+        at: event.recordedAt,
+      })
+    ),
+    permissionDecisions: evidence.permissionDecisions.filter((decision) =>
+      matchesLoadedRow(filter, {
+        outcome: decision.result,
+        title: decision.action,
+        at: decision.createdAt,
+      })
+    ),
+  };
 }
 
 /**
@@ -125,6 +200,7 @@ function UsageRecords({
   evidence,
   activity,
   workspaceId,
+  requestedRequestId,
   hasNextPage,
   isFetchingNextPage,
   fetchNextPage,
@@ -132,10 +208,14 @@ function UsageRecords({
   evidence: NonNullable<ReturnType<typeof useUsageAndAudit>['data']>;
   activity: ReturnType<typeof useThreadActivity>;
   workspaceId: string | null;
+  requestedRequestId: string | null;
   hasNextPage: boolean;
   isFetchingNextPage: boolean;
   fetchNextPage: () => void;
 }) {
+  const safeRequestedId = requestedRequestId
+    ? (projectSafeValue(requestedRequestId) as string)
+    : null;
   const empty =
     evidence.capabilityCalls.length === 0 &&
     evidence.usageRecords.length === 0 &&
@@ -144,6 +224,9 @@ function UsageRecords({
   if (empty) {
     return (
       <>
+        {safeRequestedId ? (
+          <p className="break-all text-xs text-fg-muted">Opened for request {safeRequestedId}.</p>
+        ) : null}
         <EmptyState
           icon="usage"
           title="No usage recorded"
@@ -165,38 +248,34 @@ function UsageRecords({
   return (
     <>
       <LongList
+        key={`${workspaceId ?? ''}:${requestedRequestId ?? ''}`}
+        initialQuery={requestedRequestId ?? ''}
+        initialOpen={Boolean(requestedRequestId)}
         summary={(filter) => {
+          const matched = matchingUsageEvidence(evidence, filter);
+          const requestNotice = safeRequestedId ? (
+            <p key="requested-id-notice" className="break-all text-xs text-fg-muted">
+              {filter.query.trim() === requestedRequestId
+                ? `Filtering for request ${safeRequestedId}.`
+                : `Opened for request ${safeRequestedId}.`}
+            </p>
+          ) : null;
           const lines = [
-            ...evidence.capabilityCalls
-              .filter(
-                (call) =>
-                  isAttention(call.status) &&
-                  matchesLoadedRow(filter, {
-                    outcome: call.status,
-                    title: call.operation,
-                    at: call.startedAt,
-                  })
-              )
+            ...matched.capabilityCalls
+              .filter((call) => isAttention(call.status))
               .map((call) => (
                 <p key={call.id}>
                   {attentionSentence(attentionClause(call.status), call.operation, call.startedAt)}
                 </p>
               )),
-            ...evidence.auditEvents
-              .filter(
-                (event) =>
-                  isAttention(event.outcome) &&
-                  matchesLoadedRow(filter, {
-                    outcome: event.outcome,
-                    title: event.summary || event.action,
-                    at: event.recordedAt,
-                  })
-              )
-              .map((event) => (
+            ...matched.auditEvents.flatMap((event) => {
+              const outcome = auditEventAttentionOutcome(event);
+              if (!isAttention(outcome)) return [];
+              return (
                 <div key={event.id} className="flex flex-col gap-1">
                   <p>
                     {attentionSentence(
-                      attentionClause(event.outcome),
+                      attentionClause(outcome),
                       event.summary || event.action,
                       event.recordedAt
                     )}
@@ -207,17 +286,10 @@ function UsageRecords({
                     activity={activity.activityFor(event.threadId)}
                   />
                 </div>
-              )),
-            ...evidence.permissionDecisions
-              .filter(
-                (decision) =>
-                  isAttention(decision.result) &&
-                  matchesLoadedRow(filter, {
-                    outcome: decision.result,
-                    title: decision.action,
-                    at: decision.createdAt,
-                  })
-              )
+              );
+            }),
+            ...matched.permissionDecisions
+              .filter((decision) => isAttention(decision.result))
               .map((decision) => (
                 <p key={decision.decisionId}>
                   {attentionSentence(
@@ -228,24 +300,28 @@ function UsageRecords({
                 </p>
               )),
           ];
-          return lines.length > 0 ? lines : <p>Nothing failed, was denied, or needs a decision.</p>;
+          const matchingCount =
+            matched.usageRecords.length +
+            matched.capabilityCalls.length +
+            matched.auditEvents.length +
+            matched.permissionDecisions.length;
+          return (
+            <>
+              {requestNotice}
+              {lines.length > 0 ? lines : <p>{summaryFallbackText(matchingCount)}</p>}
+            </>
+          );
         }}
-        records={(filter) => (
-          <>
-            <UsageSection
-              id="usage-records"
-              title="Usage"
-              empty={evidence.usageRecords.length === 0 && evidence.capabilityCalls.length === 0}
-            >
-              {evidence.usageRecords
-                .filter((record) =>
-                  matchesLoadedRow(filter, {
-                    outcome: 'succeeded',
-                    title: record.measurement,
-                    at: record.recordedAt,
-                  })
-                )
-                .map((record) => (
+        records={(filter) => {
+          const matched = matchingUsageEvidence(evidence, filter);
+          return (
+            <>
+              <UsageSection
+                id="usage-records"
+                title="Usage"
+                empty={evidence.usageRecords.length === 0 && evidence.capabilityCalls.length === 0}
+              >
+                {matched.usageRecords.map((record) => (
                   <UsageRow
                     key={record.id}
                     record={record}
@@ -253,15 +329,7 @@ function UsageRecords({
                     audience={activity.sourceFor(record.threadId)}
                   />
                 ))}
-              {evidence.capabilityCalls
-                .filter((call) =>
-                  matchesLoadedRow(filter, {
-                    outcome: call.status,
-                    title: call.operation,
-                    at: call.startedAt,
-                  })
-                )
-                .map((call) => (
+                {matched.capabilityCalls.map((call) => (
                   <CapabilityCallRow
                     key={call.id}
                     call={call}
@@ -269,23 +337,15 @@ function UsageRecords({
                     audience={activity.sourceFor(call.threadId)}
                   />
                 ))}
-            </UsageSection>
-            <UsageSection
-              id="workspace-audit-events"
-              title="Audit events"
-              empty={evidence.auditEvents.length === 0}
-              emptyTitle="No audit events"
-              emptyHint="Workspace audit events will appear here as Core records them."
-            >
-              {evidence.auditEvents
-                .filter((event) =>
-                  matchesLoadedRow(filter, {
-                    outcome: event.outcome,
-                    title: event.summary || event.action,
-                    at: event.recordedAt,
-                  })
-                )
-                .map((event) => (
+              </UsageSection>
+              <UsageSection
+                id="workspace-audit-events"
+                title="Audit events"
+                empty={evidence.auditEvents.length === 0}
+                emptyTitle="No audit events"
+                emptyHint="Workspace audit events will appear here as Core records them."
+              >
+                {matched.auditEvents.map((event) => (
                   <AuditEventRow
                     key={event.id}
                     event={event}
@@ -293,32 +353,25 @@ function UsageRecords({
                     audience={activity.sourceFor(event.threadId)}
                   />
                 ))}
-            </UsageSection>
-            <UsageSection
-              id="permission-decisions"
-              title="Permission decisions"
-              empty={evidence.permissionDecisions.length === 0}
-              emptyTitle="No permission decisions"
-              emptyHint="Workspace permission decisions will appear here as policy is evaluated."
-            >
-              {evidence.permissionDecisions
-                .filter((decision) =>
-                  matchesLoadedRow(filter, {
-                    outcome: decision.result,
-                    title: decision.action,
-                    at: decision.createdAt,
-                  })
-                )
-                .map((decision) => (
+              </UsageSection>
+              <UsageSection
+                id="permission-decisions"
+                title="Permission decisions"
+                empty={evidence.permissionDecisions.length === 0}
+                emptyTitle="No permission decisions"
+                emptyHint="Workspace permission decisions will appear here as policy is evaluated."
+              >
+                {matched.permissionDecisions.map((decision) => (
                   <PermissionDecisionRow
                     key={decision.decisionId}
                     decision={decision}
                     workspaceId={workspaceId}
                   />
                 ))}
-            </UsageSection>
-          </>
-        )}
+              </UsageSection>
+            </>
+          );
+        }}
       />
       {hasNextPage ? (
         <ActionButton

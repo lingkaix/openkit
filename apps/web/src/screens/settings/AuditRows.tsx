@@ -180,7 +180,8 @@ function ActionLinkSummary({ link }: { link: AuditActionLinkDisplay }) {
     <div className="mt-1 flex flex-col gap-0.5 border-s border-separator ps-2 text-xs text-fg-muted">
       {link.pin ? (
         <p className="break-all">
-          Action: {link.pin.entryId} · {link.pin.actionId} (revision {link.pin.bindingRevision})
+          Action: {link.pin.entryId} · {link.pin.actionId} (version {link.pin.version}, revision{' '}
+          {link.pin.bindingRevision})
         </p>
       ) : null}
       {link.targetKeys && link.targetKeys.length > 0 ? (
@@ -198,6 +199,11 @@ function ActionLinkSummary({ link }: { link: AuditActionLinkDisplay }) {
   );
 }
 
+/** True when a linked approval gate is waiting for a decision. */
+export function isActionLinkWaitingForApproval(gate: AuditActionLinkDisplay['gate']): boolean {
+  return Boolean(gate && !gate.answer && gate.state === 'pending');
+}
+
 function formatActionLinkDecision(gate: AuditActionLinkDisplay['gate']): string | null {
   if (!gate) return null;
   if (gate.answer) {
@@ -206,7 +212,7 @@ function formatActionLinkDecision(gate: AuditActionLinkDisplay['gate']): string 
     if (gate.resolution === 'denied') return `Denied by ${actor}.`;
     return `Answered by ${actor}.`;
   }
-  if (gate.state === 'pending') return 'Waiting for approval.';
+  if (isActionLinkWaitingForApproval(gate)) return 'Waiting for approval.';
   if (gate.resolution === 'granted') return 'Approved.';
   if (gate.resolution === 'denied') return 'Denied.';
   if (gate.ending) return `Closed without a decision (${gate.ending}).`;
@@ -225,7 +231,9 @@ function formatActionLinkOutcome(
     if (call.destinationObservationUnavailable) {
       return 'Finished in OpenKit. Outside system observation is unavailable.';
     }
-    return 'Completed.';
+    return operation === 'action.call'
+      ? 'Finished in OpenKit. Outside completion isn’t confirmed.'
+      : 'Finished in OpenKit.';
   }
   if (call.status === 'queued' || call.status === 'running') return 'In progress.';
   if (call.status === 'denied' || call.status === 'cancelled') return 'Not sent.';

@@ -539,4 +539,39 @@ describe('Server audit administration', () => {
     await openRecords();
     expect(screen.getByText('server.inspect')).toBeInTheDocument();
   });
+
+  it('shows loaded match count and points to Records instead of an all-clear claim', async () => {
+    const user = userEvent.setup();
+    renderScreen(
+      makeClient({
+        'permission.server-list': vi.fn().mockResolvedValue({
+          permissionDecisions: [
+            {
+              decisionId: 'decision_allow_1',
+              action: 'server.inspect',
+              result: 'allow',
+              createdAt: DECISION_AT,
+            },
+          ],
+        }),
+      })
+    );
+
+    expect(
+      await screen.findByText('2 loaded records match. Each outcome is in Records.')
+    ).toBeVisible();
+    expect(screen.queryByText(/Nothing failed/i)).not.toBeInTheDocument();
+
+    const search = screen.getByRole('textbox', { name: /search/i });
+    await user.type(search, 'Inspection');
+    expect(
+      await screen.findByText('1 loaded record matches. Each outcome is in Records.')
+    ).toBeVisible();
+    expect(screen.queryByText(/Nothing failed/i)).not.toBeInTheDocument();
+
+    await user.clear(search);
+    await user.type(search, 'no-such-server-event');
+    expect(await screen.findByText('No matching records found.')).toBeVisible();
+    expect(screen.queryByText(/Nothing failed/i)).not.toBeInTheDocument();
+  });
 });
