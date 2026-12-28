@@ -96,6 +96,9 @@ async function lstatOrNull(path: string) {
   }
 }
 
+/** Only a keyed read translates a digest or path disagreement into a retained read failure. */
+class SnapshotIntegrityError extends Error {}
+
 function validateSnapshotRecord(
   workspaceId: string,
   value: unknown
@@ -109,7 +112,9 @@ function validateSnapshotRecord(
     hasRetainedSnapshot ? { ...candidate, snapshot: candidate.retainedSnapshot } : value
   );
   if (parsed.contentDigest !== snapshotDigest(parsed.snapshot)) {
-    throw new Error(`Agent environment package snapshot digest mismatch: ${parsed.snapshotId}`);
+    throw new SnapshotIntegrityError(
+      `Agent environment package snapshot digest mismatch: ${parsed.snapshotId}`
+    );
   }
   const snapshot = RetainedAgentEnvironmentPackageSchema.parse(parsed.snapshot);
   if (
@@ -186,7 +191,9 @@ async function readSnapshotFile(
     throw cause;
   }
   if (record.launchId !== launchId || record.snapshotId !== snapshotId) {
-    throw new Error(`Agent environment package snapshot path mismatch: ${snapshotId}`);
+    throw new SnapshotIntegrityError(
+      `Agent environment package snapshot path mismatch: ${snapshotId}`
+    );
   }
   return record;
 }
@@ -326,7 +333,13 @@ export async function findAgentEnvironmentPackageSnapshotInWorker(
   const path = join(root, launchId, 'aep-snapshots', `${snapshotId}.json`);
   if (!(await lstatOrNull(path))) return null;
   await ensureCanonicalParents(root, launchId, false);
-  return readSnapshotFile(scope.workspaceId, path, launchId, snapshotId, signal);
+  try {
+    return await readSnapshotFile(scope.workspaceId, path, launchId, snapshotId, signal);
+  } catch (cause) {
+    if (!(cause instanceof SnapshotIntegrityError)) throw cause;
+    signal?.throwIfAborted();
+    throw new AgentEnvironmentSnapshotReadError({ cause });
+  }
 }
 
 /**

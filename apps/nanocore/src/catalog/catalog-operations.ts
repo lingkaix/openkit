@@ -19,6 +19,7 @@ import { ControlStoreWorkerError } from '../storage/control-store-worker-error.j
 import { isActionMcpCapabilityId } from '../vault/server-mcp-authority.js';
 import { getGrantedReferenceOffMain, getVaultGrantOffMain } from '../vault/vault-storage.js';
 import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
+import { readSupplyPolicy } from './connector-review.js';
 import {
   CatalogConflictError,
   CatalogContentUnavailableError,
@@ -806,6 +807,7 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
       try {
         await context.recheckAdmission?.();
         const { value, replayed } = await selectMcpOffMain(dataRoot, {
+          reviewPolicy: readSupplyPolicy,
           caller: context.caller,
           sender: commandSender(context),
           command: input,
@@ -898,6 +900,7 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           }
         }
         const { value, replayed } = await updateMcpBindingOffMain(dataRoot, {
+          reviewPolicy: readSupplyPolicy,
           caller: context.caller,
           sender: commandSender(context),
           command: input,

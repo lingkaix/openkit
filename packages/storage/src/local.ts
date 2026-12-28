@@ -1764,6 +1764,26 @@ export async function readCanonicalFileAsync(
   } catch (error) {
     throwCanonicalLinkError(path, error);
   }
+  return readOpenedFile({ handle, path }, maxBytes, expectedBytes, signal);
+}
+
+/** @internal Read a mount entry without following a link in any parent directory. */
+export async function readConfinedFile(
+  root: string,
+  path: string,
+  maxBytes: number
+): Promise<Buffer> {
+  const handle = await confined(root, path);
+  return readOpenedFile({ handle, root, path }, maxBytes);
+}
+
+async function readOpenedFile(
+  source: { handle: FileHandle; path: string; root?: string },
+  maxBytes?: number,
+  expectedBytes?: number,
+  signal?: AbortSignal
+): Promise<Buffer> {
+  const { handle, path, root } = source;
   try {
     const before = await handle.stat({ bigint: true });
     if (!before.isFile()) {
@@ -1803,17 +1823,25 @@ export async function readCanonicalFileAsync(
       throw new Error('Canonical input changed while its selected bytes were read.');
     }
     const after = await handle.stat({ bigint: true });
-    const selected = await lstat(path, { bigint: true });
     if (
       before.size !== after.size ||
       before.mtimeNs !== after.mtimeNs ||
-      before.ctimeNs !== after.ctimeNs ||
-      !selected.isFile() ||
-      selected.isSymbolicLink() ||
-      selected.dev !== before.dev ||
-      selected.ino !== before.ino
+      before.ctimeNs !== after.ctimeNs
     ) {
       throw new Error('Canonical input changed while its selected bytes were read.');
+    }
+    if (root !== undefined) {
+      await verifyBinding(root, path, `${before.dev}:${before.ino}`);
+    } else {
+      const selected = await lstat(path, { bigint: true });
+      if (
+        !selected.isFile() ||
+        selected.isSymbolicLink() ||
+        selected.dev !== before.dev ||
+        selected.ino !== before.ino
+      ) {
+        throw new Error('Canonical input changed while its selected bytes were read.');
+      }
     }
     return bytes;
   } finally {

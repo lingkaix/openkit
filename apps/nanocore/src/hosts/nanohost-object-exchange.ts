@@ -1,7 +1,7 @@
 import { addAbortListener } from 'node:events';
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalJsonText, HOST_OBJECT_BLOB_MAX_BYTES, isEntityId } from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
+import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import {
   type HostDesiredObject,
   type HostDesiredSet,
@@ -200,6 +200,11 @@ export class NanoHostObjectExchangeError extends Error {
   }
 }
 
+// Internal placement outcome. A committed request withdrawn before emission has no Host answer.
+export class ImagePresenceCancelledBeforeContact extends Error {
+  readonly code = 'image_presence_cancelled_before_contact';
+}
+
 /** Active authenticated NanoHost session facts verified on every exchange request. */
 export interface NanoHostExchangeReadiness {
   readonly targetId: string;
@@ -271,9 +276,11 @@ export interface HostImageExecutionContext {
 
 /** Non-blocking request to durably admit one image object with a caller-chosen deterministic objectId. */
 export interface HostImageAdmitRequest {
+  /** Only unplaced Worker operations carry this local deadline and withdraw on interruption. */
+  readonly preparationDeadline?: AbsoluteMonotonicDeadline | undefined;
   readonly objectId: string;
   readonly targetId?: string | undefined;
-  readonly operation: 'image.acquire' | 'image.build' | 'image.inspect';
+  readonly operation: 'image.acquire' | 'image.build' | 'image.inspect' | 'image.presence';
   readonly spec: HostImageObjectSpec;
   /** Raw UTF-8 Dockerfile bytes for image.build (persisted in `host_object_blobs`, FORMAT-03). */
   readonly dockerfileBody?: Buffer | undefined;
@@ -340,6 +347,7 @@ export interface HostSandboxStartRequest extends HostSandboxAdmitRequest {
 /** Request to observe bridge readiness on an existing standing Sandbox incarnation object. */
 export interface HostSandboxBridgeOpenRequest {
   readonly incarnationId: string;
+  readonly targetId?: string | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -347,6 +355,7 @@ export interface HostSandboxBridgeOpenRequest {
 export interface HostSandboxBridgeCloseRequest {
   readonly incarnationId: string;
   readonly sandboxId: string;
+  readonly targetId?: string | undefined;
   readonly originPhysicalEpoch?: string | undefined;
   readonly deleteObligationRegistered?: true | undefined;
   readonly alreadyWithdrawn?: true | undefined;
@@ -357,6 +366,7 @@ export interface HostSandboxBridgeCloseRequest {
 export interface HostSandboxStopRequest {
   readonly incarnationId: string;
   readonly sandboxId: string;
+  readonly targetId?: string | undefined;
   readonly deleteRequestId: string;
   readonly originPhysicalEpoch: string;
   readonly operationLabel?: string | undefined;
@@ -369,6 +379,7 @@ export interface HostSandboxStopRequest {
 export interface HostSandboxRecoveryRequest {
   readonly incarnationId: string;
   readonly sandboxId: string;
+  readonly targetId?: string | undefined;
   readonly operation: 'bridge.close' | 'sandbox.delete';
   readonly originPhysicalEpoch: string;
   readonly deleteRequestId: string;
@@ -403,6 +414,8 @@ export interface HostStorageVolumeTarget {
 
 /** Non-blocking request to durably admit one storage object (`storage.inspect` or `storage.purge`). */
 export interface HostStorageAdmitRequest {
+  /** Only unplaced Worker operations carry this local deadline and withdraw on interruption. */
+  readonly preparationDeadline?: AbsoluteMonotonicDeadline | undefined;
   readonly objectId: string;
   readonly targetId?: string | undefined;
   readonly operation: 'storage.inspect' | 'storage.purge';
@@ -414,7 +427,7 @@ export interface HostStorageAdmitRequest {
   readonly signal?: AbortSignal | undefined;
 }
 
-/** Synchronous helper composing `admitStorageObject` + status wait (never withdraws on wait failure). */
+/** Synchronous admission and wait. Only interrupted Worker preparation requests withdrawal. */
 export type HostStorageRunRequest = HostStorageAdmitRequest;
 
 /** Streaming source for large non-secret file imports carried under a `transfer.import` object. */
@@ -490,6 +503,8 @@ interface HostLeaseObservation {
 export interface CreateNanoHostObjectExchangeInput {
   readonly requireExchangeReadiness: (physicalConnection: object) => NanoHostExchangeReadiness;
   readonly readCurrentReadiness: () => NanoHostExchangeReadiness | null;
+  readonly readTargetReadiness?: (targetId: string) => NanoHostExchangeReadiness | null;
+  readonly listReadyTargets?: () => readonly NanoHostExchangeReadiness[];
   readonly readFallbackTargetId: () => string | null;
   readonly readHostLease?: (targetId: string) => HostLeaseObservation | undefined;
   readonly readNativeStorage: () => AdmittedNanoHostTransportStorage | undefined;
@@ -757,8 +772,12 @@ export interface NanoHostObjectExchange {
     predicate: (status: HostObjectStatus, record: StoredNanoHostDesiredObject) => boolean,
     signal?: AbortSignal
   ): Promise<HostObjectStatus>;
-  /** Waits until the current Host session completes its first accepted Sync before recovery reads Host-owned state (R5, 00:54Z/01:43Z). */
-  waitForSessionReady(signal?: AbortSignal): Promise<void>;
+  /** Waits until the requested target (or any live target when omitted) completes its first accepted Sync (R5, 00:54Z/01:43Z). */
+  waitForSessionReady(signal?: AbortSignal, targetId?: string): Promise<void>;
+  /** Tells whether `targetId`'s current live session has completed its first accepted Sync. */
+  isTargetSessionSyncReady(targetId: string): boolean;
+  /** Reads pressure tokens (`host:memory`, `host:disk`) observed in the latest Sync inventory for `targetId`. */
+  readTargetPressureTokens(targetId: string): readonly ('host:memory' | 'host:disk')[];
   /** Durably admits one image object (idempotent by objectId; persists build input blob; never waits). */
   admitImageObject(request: HostImageAdmitRequest): Promise<HostImageAdmitResult>;
   /** Reads durable status for one image object. */
@@ -809,7 +828,7 @@ export interface NanoHostObjectExchange {
   ): Promise<ObservedStoragePurgeProof | null>;
   /** Explicitly withdraws one storage object (`want = absent`). */
   withdrawStorageObject(objectId: string, targetId?: string): Promise<number>;
-  /** Synchronous helper composing `admitStorageObject` + status wait (never withdraws on wait failure). */
+  /** Synchronous admission and wait. Only interrupted Worker preparation requests withdrawal. */
   runStorageObject(request: HostStorageRunRequest): Promise<Record<string, unknown>>;
   /** Durably admits one transfer object (`reference.import`, `file.export`, `workspace.collect`; idempotent; never waits). */
   admitTransferObject(request: HostTransferAdmitRequest): Promise<HostObjectAdmitResult>;
@@ -847,7 +866,17 @@ export function createNanoHostObjectExchange(
       readonly untrackedObjects: readonly HostObjectStatus[];
     }
   >();
-  let lastAcceptedSyncSessionKey: string | null = null;
+  const lastAcceptedSyncSessionKeyByTarget = new Map<string, string>();
+  const lastPressureByTarget = new Map<string, readonly HostPressureReasonToken[]>();
+
+  function resolveReadinessForTarget(targetId?: string): NanoHostExchangeReadiness | null {
+    if (targetId !== undefined) {
+      if (deps.readTargetReadiness) return deps.readTargetReadiness(targetId);
+      const current = deps.readCurrentReadiness();
+      return current?.targetId === targetId ? current : null;
+    }
+    return deps.readCurrentReadiness();
+  }
 
   function notifyDesiredCommit(): void {
     for (const listener of [...commitListeners]) {
@@ -867,21 +896,34 @@ export function createNanoHostObjectExchange(
     return `${readiness.targetId}:${readiness.physicalEpoch}:${readiness.connectionGeneration}`;
   }
 
-  function isCurrentSessionSyncReady(): boolean {
-    if (lastAcceptedSyncSessionKey === null) return false;
-    const currentKey = sessionSyncKey(deps.readCurrentReadiness());
-    return currentKey !== null && currentKey === lastAcceptedSyncSessionKey;
+  function isTargetSessionSyncReady(targetId: string): boolean {
+    const currentKey = sessionSyncKey(resolveReadinessForTarget(targetId));
+    return currentKey !== null && lastAcceptedSyncSessionKeyByTarget.get(targetId) === currentKey;
+  }
+
+  function isAnySessionSyncReady(targetId?: string): boolean {
+    if (targetId !== undefined) return isTargetSessionSyncReady(targetId);
+    if (deps.listReadyTargets) {
+      return deps.listReadyTargets().some((live) => {
+        const key = sessionSyncKey(live);
+        return key !== null && lastAcceptedSyncSessionKeyByTarget.get(live.targetId) === key;
+      });
+    }
+    const current = deps.readCurrentReadiness();
+    return current !== null && isTargetSessionSyncReady(current.targetId);
   }
 
   function notifyAcceptedSyncReady(readiness: NanoHostExchangeReadiness): void {
-    lastAcceptedSyncSessionKey = sessionSyncKey(readiness);
+    const key = sessionSyncKey(readiness);
+    if (key !== null) {
+      lastAcceptedSyncSessionKeyByTarget.set(readiness.targetId, key);
+    }
     if (readyWaiters.size === 0) return;
     for (const resolve of [...readyWaiters]) resolve();
-    readyWaiters.clear();
   }
 
-  function waitForSessionReady(signal?: AbortSignal): Promise<void> {
-    if (isCurrentSessionSyncReady()) return Promise.resolve();
+  function waitForSessionReady(signal?: AbortSignal, targetId?: string): Promise<void> {
+    if (isAnySessionSyncReady(targetId)) return Promise.resolve();
     if (signal?.aborted) {
       return Promise.reject(
         signal.reason instanceof Error ? signal.reason : new Error('Wait for Host ready aborted.')
@@ -890,6 +932,8 @@ export function createNanoHostObjectExchange(
     return new Promise<void>((resolve, reject) => {
       let abortCleanup: Disposable | undefined;
       const onReady = () => {
+        if (!isAnySessionSyncReady(targetId)) return;
+        readyWaiters.delete(onReady);
         abortCleanup?.[Symbol.dispose]();
         resolve();
       };
@@ -906,7 +950,7 @@ export function createNanoHostObjectExchange(
         abortCleanup = addAbortListener(signal, onAbort);
         if (signal.aborted) return onAbort();
       }
-      if (isCurrentSessionSyncReady()) {
+      if (isAnySessionSyncReady(targetId)) {
         readyWaiters.delete(onReady);
         onReady();
       }
@@ -1003,11 +1047,12 @@ export function createNanoHostObjectExchange(
    * replacement connection, never cross target boundaries, and stop on cancellation/expiry.
    */
   function freezeExchangeEntry(input?: {
+    readonly preparationDeadline?: AbsoluteMonotonicDeadline | undefined;
     readonly explicitTargetId?: string | undefined;
     readonly deliveryDeadlineUnixMs?: number | undefined;
     readonly signal?: AbortSignal | undefined;
   }): FrozenExchangeEntry {
-    const rawReadiness = deps.readCurrentReadiness();
+    const rawReadiness = resolveReadinessForTarget(input?.explicitTargetId);
     const readiness: NanoHostExchangeReadiness | null = rawReadiness
       ? Object.freeze({
           targetId: rawReadiness.targetId,
@@ -1040,7 +1085,11 @@ export function createNanoHostObjectExchange(
       input?.deliveryDeadlineUnixMs !== undefined
         ? Math.max(0, input.deliveryDeadlineUnixMs - Date.now())
         : EXCHANGE_WRITE_TIMEOUT_MS;
-    const deadline = deadlineFromTimeoutMs(timeoutMs);
+    const local = deadlineFromTimeoutMs(timeoutMs);
+    const deadline =
+      input?.preparationDeadline && input.preparationDeadline.deadlineMs < local.deadlineMs
+        ? input.preparationDeadline
+        : local;
     return Object.freeze({
       readiness,
       targetId,
@@ -1079,7 +1128,8 @@ export function createNanoHostObjectExchange(
   > {
     const effectiveReadiness = options?.readinessFrozen
       ? (options.readiness ?? null)
-      : (options?.readiness ?? deps.readCurrentReadiness());
+      : (options?.readiness ??
+        resolveReadinessForTarget('targetId' in mutation ? mutation.targetId : undefined));
     if (
       'targetId' in mutation &&
       effectiveReadiness !== null &&
@@ -1325,7 +1375,7 @@ export function createNanoHostObjectExchange(
   } | null> {
     const census = lastCensusByTarget.get(targetId);
     if (!census) return null;
-    const current = deps.readCurrentReadiness();
+    const current = resolveReadinessForTarget(targetId);
     if (
       current &&
       current.targetId === targetId &&
@@ -1335,6 +1385,11 @@ export function createNanoHostObjectExchange(
       return null;
     }
     return structuredClone(census);
+  }
+
+  function readTargetPressureTokens(targetId: string): readonly HostPressureReasonToken[] {
+    if (!isTargetSessionSyncReady(targetId)) return [];
+    return lastPressureByTarget.get(targetId) ?? [];
   }
 
   function resolveTargetId(explicitTargetId?: string): string | null {
@@ -1522,6 +1577,7 @@ export function createNanoHostObjectExchange(
             operation === 'acquire' ||
             operation === 'build' ||
             operation === 'inspect' ||
+            operation === 'presence' ||
             operation === 'import' ||
             operation === 'export' ||
             operation === 'collect' ||
@@ -2118,6 +2174,15 @@ export function createNanoHostObjectExchange(
       );
     }
 
+    const observedPressure = new Set<HostPressureReasonToken>();
+    for (const object of inventory.objects) {
+      if (object.phase !== 'queued') continue;
+      for (const token of extractHostPressureTokens(object.waitsFor)) {
+        observedPressure.add(token);
+      }
+    }
+    lastPressureByTarget.set(readiness.targetId, [...observedPressure]);
+
     notifyAcceptedSyncReady(readiness);
     return desired;
   }
@@ -2579,8 +2644,30 @@ export function createNanoHostObjectExchange(
       ...(frozenExecution !== undefined ? { imageExecution: frozenExecution } : {}),
       ...(signal !== undefined ? { signal } : {}),
     };
-    const entry = freezeExchangeEntry({ explicitTargetId: request.targetId, signal });
+    const entry = freezeExchangeEntry({
+      explicitTargetId: request.targetId,
+      signal,
+      preparationDeadline: rawRequest.preparationDeadline,
+    });
 
+    if (request.spec.operation === 'presence' || request.operation === 'image.presence') {
+      if (
+        request.spec.operation !== 'presence' ||
+        request.operation !== 'image.presence' ||
+        request.settlementMeta ||
+        request.imageExecution ||
+        request.dockerfileBody ||
+        !request.targetId ||
+        !entry.tenure ||
+        !isTargetSessionSyncReady(request.targetId)
+      ) {
+        throw new NanoHostEffectNotEnqueuedError(
+          request.operation,
+          request.objectId,
+          'Archive presence requires one synchronized Host and no prepared image metadata.'
+        );
+      }
+    }
     // S4: Validate before any DB lookup/write so invalid request IDs or settlement metadata are refused at admission.
     validateDesiredObjectAdmission({
       object: {
@@ -2888,8 +2975,164 @@ export function createNanoHostObjectExchange(
     );
   }
 
+  // The kernel can repeat its previous answer in a new connection's inventory.
+  // Accept only a fresh ID under the exact connection that received the original query.
+  async function runArchivePresence(
+    request: HostImageObjectRequest
+  ): Promise<Record<string, unknown>> {
+    const { targetId, objectId, signal, spec } = request;
+    const entry = freezeExchangeEntry({ explicitTargetId: targetId, signal });
+    const tenure = entry.tenure;
+    if (
+      !targetId ||
+      !tenure ||
+      spec.operation !== 'presence' ||
+      !isTargetSessionSyncReady(targetId)
+    ) {
+      throw new NanoHostEffectNotEnqueuedError(
+        request.operation,
+        objectId,
+        'Archive presence requires a synchronized Host.'
+      );
+    }
+    const current = () =>
+      isTargetSessionSyncReady(targetId) &&
+      isDeepStrictEqual(buildHostTenureBinding(resolveReadinessForTarget(targetId)), tenure) &&
+      (entry.readiness?.nativeStorage?.publicationBarrier?.isOriginalConnectionCurrent(tenure) ??
+        true);
+    const stale = () =>
+      new NanoHostObjectExchangeError(
+        409,
+        'recovery_required',
+        'Archive presence is unproved for this Host connection.'
+      );
+    if ((await readDesiredObject(targetId, objectId, signal)) || !current()) throw stale();
+    signal?.throwIfAborted();
+    const sessionLost = stale();
+    const lease = deps.readHostLease?.(targetId);
+    let admitted: HostImageAdmitResult | undefined;
+    try {
+      admitted = await admitImageObject(request);
+      if (!current()) throw sessionLost;
+      const answer = await waitForObjectStatus(
+        targetId,
+        objectId,
+        (status, record) =>
+          status.phase === 'succeeded' &&
+          record.forgottenAt !== null &&
+          record.originEpochId === tenure.physicalEpoch &&
+          record.lastObservedEpoch === tenure.physicalEpoch &&
+          isDeepStrictEqual(record.spec, spec) &&
+          current(),
+        signal,
+        (record) => {
+          if (!current()) return sessionLost;
+          const phase = record.lastStatus?.phase;
+          if (
+            record.originEpochId !== tenure.physicalEpoch ||
+            !isDeepStrictEqual(record.spec, spec) ||
+            phase === 'failed' ||
+            phase === 'absent' ||
+            phase === 'unknown' ||
+            (record.want !== 'run' && phase !== 'succeeded')
+          )
+            return stale();
+          return null;
+        },
+        lease
+      );
+      signal?.throwIfAborted();
+      if (answer.phase !== 'succeeded' || !current()) throw stale();
+      return answer.result;
+    } catch (error) {
+      if (!(error instanceof NanoHostEffectNotEnqueuedError)) {
+        // A cancelled caller has no authority to release a possibly delivered read.
+        // Withdraw only a still-live Run, leaving proof and Forget to reconciliation.
+        const record = await readDesiredObject(targetId, objectId);
+        if (
+          record?.want === 'run' &&
+          record.kind === 'image' &&
+          isDeepStrictEqual(record.spec, spec)
+        ) {
+          const revision = await withdrawImageObject(objectId, targetId);
+          signal?.throwIfAborted();
+          if (
+            error === sessionLost &&
+            admitted?.targetId === targetId &&
+            admitted.objectId === objectId &&
+            admitted.status === null &&
+            record.targetId === targetId &&
+            record.objectId === objectId &&
+            record.originEpochId === tenure.physicalEpoch &&
+            record.desiredRevision === admitted.revision &&
+            record.specDigest === sha256CanonicalJson(spec) &&
+            record.contactLevel === 0 &&
+            record.lastStatus === null &&
+            record.settledAt === null &&
+            revision > admitted.revision
+          ) {
+            // A Sync can race the withdrawal. Only the committed local cancellation
+            // at this revision proves no Run was ever sent. Forget is still owed.
+            const cancelled = await readDesiredObject(targetId, objectId, signal);
+            signal?.throwIfAborted();
+            if (
+              cancelled?.targetId === targetId &&
+              cancelled.objectId === objectId &&
+              cancelled.kind === 'image' &&
+              cancelled.originEpochId === tenure.physicalEpoch &&
+              cancelled.specDigest === record.specDigest &&
+              isDeepStrictEqual(cancelled.spec, spec) &&
+              cancelled.desiredRevision === revision &&
+              cancelled.contactLevel === 0 &&
+              cancelled.lastStatus === null &&
+              cancelled.want === 'forget' &&
+              cancelled.settledAt !== null &&
+              cancelled.forgottenAt === null &&
+              !current()
+            ) {
+              throw new ImagePresenceCancelledBeforeContact(
+                'The archive read ended locally before the Host received it.',
+                { cause: error }
+              );
+            }
+          }
+        }
+      }
+      throw error;
+    }
+  }
+
+  // Waiters are passive. Only the owner of this exact preparation may withdraw a live
+  // Run, including when cancellation raced its admission. Exposure still needs proof.
+  async function withdrawInterruptedPreparation(
+    request: HostImageObjectRequest | HostStorageRunRequest,
+    error: unknown
+  ): Promise<never> {
+    const { targetId, objectId, signal, spec } = request;
+    if (!request.preparationDeadline || !targetId || !signal?.aborted) throw error;
+    if (!(error instanceof NanoHostEffectNotEnqueuedError)) {
+      const record = await readDesiredObject(targetId, objectId);
+      const kind = request.operation === 'storage.inspect' ? 'storage' : 'image';
+      if (record?.want === 'run' && record.kind === kind && isDeepStrictEqual(record.spec, spec)) {
+        await advanceDesiredWant(targetId, objectId, 'absent');
+      }
+    }
+    throw signal.reason;
+  }
+
   async function runImageObject(request: HostImageObjectRequest): Promise<Record<string, unknown>> {
     request = freezeEntry(request);
+    if (request.operation === 'image.presence') return runArchivePresence(request);
+    if (request.operation === 'image.build' || request.settlementMeta || request.imageExecution)
+      return admitAndWaitForImage(request);
+    return admitAndWaitForImage(request).catch((error: unknown) =>
+      withdrawInterruptedPreparation(request, error)
+    );
+  }
+
+  async function admitAndWaitForImage(
+    request: HostImageObjectRequest
+  ): Promise<Record<string, unknown>> {
     const admitted = await admitImageObject(request);
     if (admitted.alreadySettled) {
       return { digest: admitted.alreadySettled.digest };
@@ -3237,7 +3480,7 @@ export function createNanoHostObjectExchange(
   ): Promise<Record<string, unknown>> {
     request = freezeEntry(request);
     const admitted = await admitSandboxObject(request);
-    const readiness = deps.readCurrentReadiness();
+    const readiness = resolveReadinessForTarget(admitted.targetId);
     const spec = request.spec;
     let lastQueuedPressure: HostPressureReasonToken[] = [];
 
@@ -3339,7 +3582,7 @@ export function createNanoHostObjectExchange(
     request: HostSandboxBridgeOpenRequest
   ): Promise<Record<string, unknown>> {
     request = freezeEntry(request);
-    const readiness = deps.readCurrentReadiness();
+    const readiness = resolveReadinessForTarget(request.targetId);
     if (!readiness) {
       throw new NanoHostEffectNotEnqueuedError(
         'bridge.open',
@@ -3475,7 +3718,10 @@ export function createNanoHostObjectExchange(
           ? { originPhysicalEpoch: request.originPhysicalEpoch }
           : {}),
       });
-      const entry = freezeExchangeEntry({ signal: request.signal });
+      const entry = freezeExchangeEntry({
+        explicitTargetId: request.targetId,
+        signal: request.signal,
+      });
       const targetId = await verifyAlreadyWithdrawnIdleSandbox({
         entry,
         action: 'bridge-close',
@@ -3489,6 +3735,7 @@ export function createNanoHostObjectExchange(
     }
     const withdrawn = await withdrawSandboxObject({
       incarnationId: request.incarnationId,
+      ...(request.targetId !== undefined ? { targetId: request.targetId } : {}),
       stopMode: 'live',
       bridgeCloseObligationRegistered: true,
       ...(request.deleteObligationRegistered ? { deleteObligationRegistered: true } : {}),
@@ -3540,6 +3787,7 @@ export function createNanoHostObjectExchange(
     const frozen = freezePlainEntryValue({
       incarnationId: rawRequest.incarnationId,
       sandboxId: rawRequest.sandboxId,
+      ...(rawRequest.targetId !== undefined ? { targetId: rawRequest.targetId } : {}),
       deleteRequestId: rawRequest.deleteRequestId,
       originPhysicalEpoch: rawRequest.originPhysicalEpoch,
       ...(rawRequest.operationLabel !== undefined
@@ -3551,7 +3799,10 @@ export function createNanoHostObjectExchange(
     const signal = rawRequest.signal;
     // WB4 / DB23: Freeze original Ready tenure synchronously BEFORE awaiting retained-proof snapshot read
     // so a delayed stop never adopts a successor Ready connection.
-    const entry = freezeExchangeEntry({ signal });
+    const entry = freezeExchangeEntry({
+      explicitTargetId: frozen.targetId,
+      signal,
+    });
     const stopOpLabel = frozen.operationLabel ?? 'sandbox.stop';
     if (frozen.alreadyWithdrawn) {
       const targetId = await verifyAlreadyWithdrawnIdleSandbox({
@@ -3593,6 +3844,7 @@ export function createNanoHostObjectExchange(
       {
         incarnationId: frozen.incarnationId,
         sandboxId: frozen.sandboxId,
+        ...(frozen.targetId !== undefined ? { targetId: frozen.targetId } : {}),
         originPhysicalEpoch: frozen.originPhysicalEpoch,
         stopMode: 'live',
         ...(frozen.idleDeleteReceiptRequired ? { idleDeleteReceiptRequired: true as const } : {}),
@@ -3643,7 +3895,7 @@ export function createNanoHostObjectExchange(
     request: HostSandboxRecoveryRequest
   ): Promise<Record<string, unknown>> {
     request = freezeEntry(request);
-    const targetId = resolveTargetId();
+    const targetId = resolveTargetId(request.targetId);
     if (!targetId) {
       throw new NanoHostObjectExchangeError(
         409,
@@ -3690,6 +3942,7 @@ export function createNanoHostObjectExchange(
     const beforeDelivery = rawRequest.beforeDelivery;
     const entry = freezeExchangeEntry({
       explicitTargetId: frozen.targetId,
+      preparationDeadline: rawRequest.preparationDeadline,
       deliveryDeadlineUnixMs: frozen.deliveryDeadlineUnixMs,
       signal,
     });
@@ -3889,6 +4142,20 @@ export function createNanoHostObjectExchange(
     request: HostStorageRunRequest
   ): Promise<Record<string, unknown>> {
     request = freezeEntry(request);
+    if (
+      request.operation !== 'storage.inspect' ||
+      request.retirementInspection ||
+      request.volumeTarget
+    )
+      return admitAndWaitForStorage(request);
+    return admitAndWaitForStorage(request).catch((error: unknown) =>
+      withdrawInterruptedPreparation(request, error)
+    );
+  }
+
+  async function admitAndWaitForStorage(
+    request: HostStorageRunRequest
+  ): Promise<Record<string, unknown>> {
     const admitted = await admitStorageObject(request);
     if (admitted.status) {
       if (admitted.status.phase === 'succeeded') {
@@ -4343,6 +4610,8 @@ export function createNanoHostObjectExchange(
     readDesiredObject,
     readDesiredSet,
     readHostCensus,
+    readTargetPressureTokens,
+    isTargetSessionSyncReady,
     waitForObjectStatus,
     waitForSessionReady,
     admitImageObject,

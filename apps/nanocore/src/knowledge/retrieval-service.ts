@@ -1,7 +1,7 @@
 import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { access } from 'node:fs/promises';
-import { isAbsolute, join, relative } from 'node:path';
+import { access, constants, stat } from 'node:fs/promises';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
@@ -682,9 +682,36 @@ export class RetrievalService {
 
 const services = new Map<string, RetrievalService>();
 const PACKAGED_KERNEL = '/usr/local/bin/retrieval-kernel';
+const RETRIEVAL_KERNEL_EXECUTABLE_ENV = 'OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE';
 let executable: Promise<string> | undefined;
-/** Finds the program of the Retrieval Kernel: the packaged one, or the build of this repository. */
-export function retrievalExecutable(): Promise<string> {
+
+async function resolveExplicitRetrievalExecutable(configured: string): Promise<string> {
+  const resolved = resolve(configured);
+  try {
+    const info = await stat(resolved);
+    if (!info.isFile()) {
+      throw new Error('not a regular file');
+    }
+    await access(resolved, constants.X_OK);
+    return resolved;
+  } catch (error) {
+    throw new Error(
+      `${RETRIEVAL_KERNEL_EXECUTABLE_ENV} is set to ${resolved}, which is not an executable retrieval kernel.`,
+      { cause: error }
+    );
+  }
+}
+
+/**
+ * Finds the program of the Retrieval Kernel: an explicitly selected executable when
+ * `OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE` is set (failing closed if invalid), otherwise
+ * the packaged binary or the build of this repository.
+ */
+export async function retrievalExecutable(): Promise<string> {
+  const configured = process.env[RETRIEVAL_KERNEL_EXECUTABLE_ENV]?.trim();
+  if (configured) {
+    return resolveExplicitRetrievalExecutable(configured);
+  }
   executable ??= access(PACKAGED_KERNEL).then(
     () => PACKAGED_KERNEL,
     () => fileURLToPath(new URL('../../../../target/debug/retrieval-kernel', import.meta.url))

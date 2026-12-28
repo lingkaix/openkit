@@ -461,6 +461,16 @@ export const SURFACES: Surface[] = [
     wp: 'WP-7',
   },
   {
+    id: 'workspace-restore',
+    title: 'Restore a Workspace',
+    path: '/settings/workspace-restore',
+    tier: 'A',
+    nav: 'settings-admin',
+    icon: 'retry',
+    board: '10',
+    wp: 'F1',
+  },
+  {
     id: 'disable-user',
     title: 'Disable user',
     path: '/settings/disable-user',

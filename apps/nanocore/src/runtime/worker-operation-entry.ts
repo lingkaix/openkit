@@ -14,7 +14,7 @@ export function workerEntry(
   { scope, snapshotId, supply }: AgentEnvironmentPackage,
   definition: OperationDefinition,
   requestId: string,
-  { authorize, signal, turnMayBeOver }: ToolUse
+  { authorize, signal, turnMayBeOver, reviewAction }: ToolUse
 ): OperationInvocationContext {
   const { workspaceId, threadId, turnId, launchId, triggerActor, delegatedBy } = scope;
   const place = { workspaceId, threadId, turnId };
@@ -36,6 +36,7 @@ export function workerEntry(
     turnMayBeOver,
     requestId,
     workerConnectorPins,
+    ...(reviewAction ? { reviewAction } : {}),
     bindings: Object.fromEntries(
       Object.entries(bindings).filter(([field]) =>
         Object.hasOwn(definition.inputSchema.shape, field)

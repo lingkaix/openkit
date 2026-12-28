@@ -19,12 +19,12 @@ import { captureCoverageOf, resolveDefaultAgentId } from '../config/runtime-conf
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import { whyGoalTaskEnvelopeRefuses } from '../goals/goal-task-plan.js';
-import type { TurnMetadata } from '../history/history-records.js';
 import {
   type StartCommand,
-  startedTurnId,
+  startedTurnIdForCommand,
+  type TurnMetadata,
   type WorkerTurnFacts,
-} from '../history/turn-command-operations.js';
+} from '../history/history-tx.js';
 import {
   getTurnMetadata,
   type WorkspaceHistoryScope,
@@ -363,7 +363,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       const { input: _text, ...choices } = request;
       const identity = { actor: context.actorRef, owner: history.owner, threadId, requestId };
       // A repeat gets the first result, also when the same request would be refused by now.
-      const earlier = await findTurn(history, startedTurnId(command, identity));
+      const earlier = await findTurn(history, startedTurnIdForCommand(command, identity));
       const facts = earlier?.agentId
         ? factsOf(workspaceId, request, { agentId: earlier.agentId })
         : checkWorkerTurn(command, actor, workspaceId, request);

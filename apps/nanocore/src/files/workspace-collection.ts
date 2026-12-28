@@ -659,6 +659,7 @@ async function requestFiles(
     const result = await executeTurnTransferObject(exchange, 'workspace.collect', {
       identity: { backendSessionId: sandboxRuntimeId, packageSnapshotId },
       attemptId,
+      targetId: worker.runtimeTargetId,
       requestId: transferId,
       carriage: {
         sandboxId: sandboxRuntimeId,

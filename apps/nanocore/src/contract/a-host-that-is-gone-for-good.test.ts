@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { cp, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
+import transportRevision from '../hosts/nanohost-transport-revision.json' with { type: 'json' };
 import {
   type Core,
   disposeCores,
@@ -250,7 +251,7 @@ it('refuses the decision for a Host that still runs, whatever Core answers to it
   expect(await fence(core, view)).toMatchObject(refusal('revision_conflict'));
 
   // It has a connection and did not say yet what it has. Its silence there is no silence of the Host.
-  host.transportRevision = '6';
+  host.transportRevision = String(transportRevision);
   host.reportsReady = false;
   await host.connect();
   await new Promise((resolve) => setTimeout(resolve, 12_000));

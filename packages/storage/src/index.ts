@@ -1,3 +1,4 @@
+export * from './byte-store.js';
 export * from './contract.js';
 export {
   appendTelemetrySegment,

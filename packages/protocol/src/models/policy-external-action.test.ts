@@ -17,8 +17,8 @@ describe('external-action PolicyResourceV1 schema contract (ENG-SPC-RULES-1227, 
         kind: 'external-action' as const,
         workspaceId,
         actionOrigin,
-        connectionId: 'github-team',
-        actionId: 'issues.create',
+        connectionId: `sha256:${'c'.repeat(64)}`,
+        actionId: 'issues_create',
         actionVersion: 'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
       };
       expect(PolicyResourceV1Schema.safeParse(resource).success).toBe(true);
@@ -58,10 +58,20 @@ describe('external-action PolicyResourceV1 schema contract (ENG-SPC-RULES-1227, 
       kind: 'external-action' as const,
       workspaceId,
       actionOrigin: 'mcp' as const,
-      connectionId: 'github-team',
+      connectionId: `sha256:${'c'.repeat(64)}`,
       actionId: 'issues.create',
-      actionVersion: 'v1',
+      actionVersion: `sha256:${'a'.repeat(64)}`,
     };
+    expect(PolicyResourceV1Schema.parse(valid)).toEqual(valid);
+    for (const invalid of [
+      { connectionId: 'github-team' },
+      { actionVersion: 'v1' },
+      { actionVersion: `sha256:${'A'.repeat(64)}` },
+      { actionOrigin: 'connector' },
+      { actionId: ' issues' },
+    ]) {
+      expect(PolicyResourceV1Schema.safeParse({ ...valid, ...invalid }).success).toBe(false);
+    }
     expect(PolicyResourceV1Schema.safeParse({ ...valid, extra: true }).success).toBe(false);
     expect(PolicyResourceV1Schema.safeParse({ ...valid, actionOrigin: 'light-app' }).success).toBe(
       false
@@ -78,5 +88,45 @@ describe('external-action PolicyResourceV1 schema contract (ENG-SPC-RULES-1227, 
       z.object({ kind: z.literal('mcp-tool') }).strict(),
     ]);
     expect(olderStrictResourceSchema.safeParse(valid).success).toBe(false);
+    const source = {
+      kind: 'action',
+      workspaceId,
+      sourceKind: 'mcp',
+      sourceId: 'issues',
+      sourceScope: 'workspace',
+      memberName: null,
+    };
+    expect(PolicyResourceV1Schema.parse(source)).toEqual(source);
+    expect(olderStrictResourceSchema.safeParse(source).success).toBe(false);
+  });
+
+  it('distinguishes exact literals and explicit whole sources, enforcing each origin domain', () => {
+    const base = { kind: 'action', workspaceId, sourceId: 'issues', memberName: 'issues_create' };
+    for (const origin of [
+      { sourceKind: 'app' },
+      { sourceKind: 'connector', sourceScope: 'server' },
+      { sourceKind: 'mcp', sourceScope: 'workspace' },
+    ]) {
+      const source = { ...base, ...origin };
+      expect(PolicyResourceV1Schema.parse(source)).toEqual(source);
+      expect(PolicyResourceV1Schema.parse({ ...source, memberName: null })).toEqual({
+        ...source,
+        memberName: null,
+      });
+      const { memberName: _member, ...missing } = source;
+      expect(PolicyResourceV1Schema.safeParse(missing).success).toBe(false);
+      for (const invalid of [
+        { memberName: '' },
+        { sourceId: '' },
+        { sourceScope: 'other' },
+        { extra: true },
+        { sourceScope: origin.sourceKind === 'app' ? 'server' : undefined },
+      ]) {
+        expect(PolicyResourceV1Schema.safeParse({ ...source, ...invalid }).success).toBe(false);
+      }
+      expect(PolicyResourceV1Schema.safeParse({ ...source, memberName: 'issues.*' }).success).toBe(
+        origin.sourceKind === 'mcp'
+      );
+    }
   });
 });

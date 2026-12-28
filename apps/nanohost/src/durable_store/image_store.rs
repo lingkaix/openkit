@@ -855,10 +855,42 @@ impl ImageStore {
         self.open_verified_locked_with_deadline(digest, exec_deadline.as_ref())
     }
 
+    /// Inspect one archive under the same lock as admission, without repairing damaged bytes.
+    pub(crate) fn archive_presence(
+        &self,
+        digest: &str,
+        deadline: &crate::exec_core::ExecDeadline,
+    ) -> Result<crate::contract::HostImagePresence, StoreError> {
+        use crate::contract::HostImagePresence;
+        validate_digest(digest)?;
+        let _lock = self.try_lock()?;
+        reject_symlink(&self.content_root)?;
+        reject_symlink(&self.index_root)?;
+        match self.verify_locked(digest, Some(deadline), false) {
+            Ok(_) => Ok(HostImagePresence::Present),
+            Err(StoreError::Missing) => {
+                // A lost directory also produces ENOENT on each child lookup.
+                reject_symlink(&self.content_root)?;
+                reject_symlink(&self.index_root)?;
+                Ok(HostImagePresence::Absent)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn open_verified_locked_with_deadline(
         &self,
         digest: &str,
         deadline: Option<&crate::exec_core::ExecDeadline>,
+    ) -> Result<File, StoreError> {
+        self.verify_locked(digest, deadline, true)
+    }
+
+    fn verify_locked(
+        &self,
+        digest: &str,
+        deadline: Option<&crate::exec_core::ExecDeadline>,
+        discard_corrupt: bool,
     ) -> Result<File, StoreError> {
         let content_path = self.content_path_checked(digest)?;
         let index_path = self.index_path(digest)?;
@@ -882,6 +914,12 @@ impl ImageStore {
             (true, false, true) => {}
             _ => return Err(StoreError::InvalidMetadata),
         }
+        if !discard_corrupt
+            && (!fs::symlink_metadata(&index_path)?.is_file()
+                || !fs::symlink_metadata(&content_path)?.is_file())
+        {
+            return Err(StoreError::InvalidMetadata);
+        }
         let entry = match read_entry_file(&index_path) {
             Ok(entry) => entry,
             Err(StoreEntryReadError::Malformed) => return Err(StoreError::InvalidMetadata),
@@ -902,6 +940,9 @@ impl ImageStore {
         };
         if let Err(error) = verification {
             drop(content);
+            if !discard_corrupt {
+                return Err(StoreError::InvalidMetadata);
+            }
             return self.handle_archive_failure(digest, error);
         }
         if entry.size != size {
@@ -1449,6 +1490,77 @@ mod tests {
         ));
         fs::write(&path, &bytes).expect("fixture archive");
         (File::open(path).expect("open fixture"), digest, bytes)
+    }
+
+    #[test]
+    fn archive_presence_requires_a_sound_locked_store_and_never_repairs_entries() {
+        use crate::contract::HostImagePresence;
+        let root = fixture_root();
+        let store = open_store(&root);
+        let (archive, digest, bytes) = archive(&root, "archive-presence");
+        let deadline = crate::exec_core::ExecDeadline::from_std_deadline(
+            Instant::now() + Duration::from_secs(5),
+        );
+        let snapshot = || {
+            let mut files = std::collections::BTreeMap::new();
+            for dir in [&store.content_root, &store.index_root] {
+                if dir.exists() {
+                    files.insert(dir.clone(), vec![]);
+                    for entry in fs::read_dir(dir).unwrap() {
+                        let path = entry.unwrap().path();
+                        files.insert(path.clone(), fs::read(path).unwrap());
+                    }
+                }
+            }
+            files
+        };
+        let read = || {
+            let before = snapshot();
+            let answer = store.archive_presence(&digest, &deadline);
+            assert_eq!(snapshot(), before);
+            answer
+        };
+        let lock = store.try_lock().unwrap();
+        assert_eq!(read(), Err(StoreError::Busy));
+        drop(lock);
+        for dir in [&store.index_root, &store.content_root] {
+            fs::remove_dir(dir).unwrap();
+            assert!(matches!(read(), Err(StoreError::Io(_))));
+            super::create_private_dir(dir).unwrap();
+        }
+        assert_eq!(read(), Ok(HostImagePresence::Absent));
+        let index = store.index_path(&digest).unwrap();
+        let content = store.content_path(&digest);
+        for staged in [
+            index.with_extension("meta.tmp"),
+            content.with_extension("content.tmp"),
+        ] {
+            fs::write(&staged, b"partial").unwrap();
+            assert_eq!(read(), Err(StoreError::InvalidMetadata));
+            fs::remove_file(staged).unwrap();
+        }
+        store
+            .admit_oci_file(
+                &digest,
+                archive,
+                StoreLineage::LocalArchive(digest.clone()),
+                10,
+            )
+            .unwrap();
+        assert_eq!(read(), Ok(HostImagePresence::Present));
+        let original = fs::read(&index).unwrap();
+        fs::write(&index, b"{").unwrap();
+        assert_eq!(read(), Err(StoreError::InvalidMetadata));
+        fs::remove_file(&index).unwrap();
+        assert_eq!(read(), Err(StoreError::InvalidMetadata));
+        fs::write(&index, original).unwrap();
+        fs::remove_file(&content).unwrap();
+        assert_eq!(read(), Err(StoreError::InvalidMetadata));
+        fs::write(&content, super::test_oci_archive(b"another-digest")).unwrap();
+        assert_eq!(read(), Err(StoreError::InvalidMetadata));
+        fs::write(&content, vec![0; bytes.len()]).unwrap();
+        assert_eq!(read(), Err(StoreError::InvalidMetadata));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

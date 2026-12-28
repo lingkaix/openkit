@@ -5,6 +5,7 @@
 - `index.ts`: the control requests and answers, the heartbeat, the events and transcript that a Worker reports, and the restricted copies of native output.
 - `harness-control.ts`: the commands from Core to the resident program in the Sandbox (the Harness): open a session, start, steer or interrupt a Turn, and stop; their results and refusals.
 - `nanohost-objects.ts`: what Core wants to exist on a Host, and what the Host reports.
+- `HostImagePresenceResultSchema` describes one archive read. Its digest identifies the query even when the archive is absent. The object phase `absent` concerns the lifetime of the object.
 - `worker-contract.ts`: what a Worker image must report about itself, and the table of agent versions that Core accepts.
 - `adapter-supply.ts` and `release-adapter-kinds.ts`: which kinds of Skills each agent can get, and the names of the agents. Core refuses what is not in the table; a report of a Worker adds nothing.
 - `credential-helper.ts`: how a credential program in the Sandbox asks for a secret.

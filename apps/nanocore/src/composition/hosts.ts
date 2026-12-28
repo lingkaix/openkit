@@ -11,6 +11,7 @@ import {
   workerEnvironmentEffectRequestId,
 } from '../hosts/nanohost-effect-identity.js';
 import {
+  listNanoHostRuntimeTargetsOffMain,
   mutateNanoHostRuntimeTargetOffMain,
   readNanoHostRuntimeTargetOffMain,
 } from '../hosts/nanohost-lifecycle.js';
@@ -67,12 +68,17 @@ export interface HostsCoreModule extends CoreModule {
   readonly publicationBarrier: TargetPublicationBarrierController;
   readonly nativeStorage: StorageResult<'nanohost', AdmittedNanoHostTransportStorage>;
   readonly objectExchange: NanoHostObjectExchange;
-  /** The Host that this process works with. A change of the configuration counts after a restart. */
-  readonly configured: ReturnType<typeof configuredHost>;
+  /** Startup membership and credential slots stay fixed until restart. */
+  readonly configured:
+    | (NonNullable<ReturnType<typeof configuredHost>> & {
+        readonly identities: ReadonlySet<string>;
+      })
+    | undefined;
   /** What this process heard of its Hosts. */
   readonly calls: NanoHostCalls;
-  readonly readCurrentReadiness: () => NanoHostLiveReadiness | null;
-  readonly readLastDisconnectedAtMs?: () => number | null;
+  readonly readCurrentReadiness: (targetId?: string) => NanoHostLiveReadiness | null;
+  readonly listReadyTargets: () => readonly NanoHostLiveReadiness[];
+  readonly readLastDisconnectedAtMs?: (targetId?: string) => number | null;
   /**
    * Tells once how the time of this Epoch ended: a new one took its place, or Core gave the Host up. The
    * same Epoch can come back after that, but nothing of its earlier work goes on. Returns how to stop
@@ -124,12 +130,30 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
     }) => void | Promise<void>
   >();
   const nanoHostConfig = configuredHost(services);
+  const configured = nanoHostConfig && {
+    ...nanoHostConfig,
+    identities: new Set([
+      nanoHostConfig.identityId,
+      ...(nanoHostConfig.additionalIdentityIds ?? []),
+    ]),
+  };
+  const canAdmit = (identityId: string, deploymentId: string) =>
+    !!configured &&
+    configured.identities.has(identityId) &&
+    deploymentId === services.deploymentId &&
+    deploymentId === configured.deploymentId &&
+    !nanoHostRestartRequired();
   sessionAuthority.bindPublicationBarrier?.(publicationBarrier);
 
   const owner: AdmittedNanoHostTransportStorage['owner'] = {
     allocateTransportConnection: async (_kernel, request, connection, _allocationId, options) => {
       const closed = () => connection.destroyed || connection.closed;
-      if (!hasConsumedNanoHostPhysicalAdmission(connection) || closed()) {
+      if (
+        !hasConsumedNanoHostPhysicalAdmission(connection) ||
+        closed() ||
+        request.targetId !== request.identityId ||
+        !canAdmit(request.identityId, request.deploymentId)
+      ) {
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       }
       const timeoutMs = options?.deadline
@@ -213,14 +237,22 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
   };
 
   const nanoHostRestartRequired = runtimeConfig.bindNanoHostTransportFence(async () => {
-    const identityId = nanoHostConfig?.identityId;
-    if (!identityId) return;
-    await fenceNanoHostTransportAuthority(
-      nativeStorage.value,
-      sessionAuthority,
-      identityId,
-      new Date().toISOString()
+    if (!configured) return;
+    // Fence every live connection before waiting for any durable close acknowledgement.
+    const observedAt = new Date().toISOString();
+    const outcomes = await Promise.allSettled(
+      Array.from(configured.identities, (identityId) =>
+        fenceNanoHostTransportAuthority(
+          nativeStorage.value,
+          sessionAuthority,
+          identityId,
+          observedAt
+        )
+      )
     );
+    for (const outcome of outcomes) {
+      if (outcome.status === 'rejected') throw outcome.reason;
+    }
   });
   const admitNanoHostSession = sessionAuthority.admit.bind(sessionAuthority);
   sessionAuthority.admit = (input) =>
@@ -307,6 +339,13 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
     fileAdmission,
   });
 
+  const readCurrentReadiness = (targetId?: string) =>
+    readinessController?.readCurrentReadiness(targetId) ?? null;
+  const listReadyTargets = () => readinessController?.listReadyTargets() ?? [];
+  const readExchangeReadiness = (targetId?: string) => {
+    const live = readCurrentReadiness(targetId);
+    return live ? toExchangeReadiness(live) : null;
+  };
   const objectExchange = createNanoHostObjectExchange({
     requireExchangeReadiness: (physicalConnection) => {
       calls.heard(physicalConnection);
@@ -320,10 +359,9 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
       }
       return toExchangeReadiness(live);
     },
-    readCurrentReadiness: () => {
-      const live = readinessController?.readCurrentReadiness();
-      return live ? toExchangeReadiness(live) : null;
-    },
+    readCurrentReadiness: readExchangeReadiness,
+    readTargetReadiness: readExchangeReadiness,
+    listReadyTargets: () => listReadyTargets().map(toExchangeReadiness),
     readFallbackTargetId: () => nanoHostConfig?.identityId ?? null,
     readHostLease: (targetId) => readinessController?.readHostLease(targetId),
     readNativeStorage: () => (nativeStorage.state === 'ready' ? nativeStorage.value : undefined),
@@ -374,7 +412,7 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
       retirementInspection,
       volumeTarget,
     }) => {
-      const live = readinessController?.readCurrentReadiness();
+      const live = readCurrentReadiness(readiness.targetId);
       if (
         !live ||
         live.targetId !== readiness.targetId ||
@@ -535,10 +573,12 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
     publicationBarrier,
     nativeStorage,
     objectExchange,
-    configured: nanoHostConfig,
+    configured,
     calls,
-    readCurrentReadiness: () => readinessController?.readCurrentReadiness() ?? null,
-    readLastDisconnectedAtMs: () => readinessController?.readLastDisconnectedAtMs() ?? null,
+    readCurrentReadiness,
+    listReadyTargets,
+    readLastDisconnectedAtMs: (targetId) =>
+      readinessController?.readLastDisconnectedAtMs(targetId) ?? null,
     watchEpochEnd: (targetId, physicalEpoch, onEnd) => {
       const lease = readinessController?.readHostLease(targetId);
       if (!lease) return () => {};
@@ -582,6 +622,7 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
       const readConfiguredMaxSandboxes = () =>
         runtimeConfig.current().openKitConfig.nanohost?.maxSandboxes;
       registerNanoHostTransportAdmissionRoutes({
+        canAdmit,
         app,
         nativeStorage,
         ...(nanoHostConfig ? { nanoHostConfig } : {}),
@@ -606,9 +647,14 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
     start: async () => {
       if (!nanoHostConfig || !readinessController) return;
       try {
-        const target = await readNanoHostRuntimeTargetOffMain(dataRoot, nanoHostConfig.identityId);
-        // A Host that was not ready when Core ended keeps its Epoch, and its time runs from now.
-        if (target?.physicalEpoch) {
+        // A retained Epoch needs a silence deadline even if its Host never reconnects.
+        for (const target of await listNanoHostRuntimeTargetsOffMain(dataRoot)) {
+          if (
+            target.fenced ||
+            !target.physicalEpoch ||
+            target.deploymentId !== nanoHostConfig.deploymentId
+          )
+            continue;
           readinessController.armBootLease({
             targetId: target.targetId,
             deploymentId: target.deploymentId,

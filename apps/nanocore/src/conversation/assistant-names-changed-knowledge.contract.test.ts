@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -10,6 +11,7 @@ import { createTurn, endTurn } from '../history/work-history-writes.js';
 import { recordGivenPages } from '../knowledge/knowledge-given.js';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
@@ -628,7 +630,12 @@ describe('A-POL-59: the record of what a Turn was given', () => {
     ok(await administer('workspace.backup-capture', { backupId, purpose: 'backup' }));
     const archived = async () => (await call('workspace.archive', {})).body?.state;
     await expect.poll(archived, { timeout: 30_000 }).toBe('archived');
-    ok(await administer('workspace.backup-restore', { backupId, acknowledgeLostSafety: true }));
+    ok(
+      await administer(
+        'workspace.backup-restore',
+        await reviewedRestore(core, workspaceId, backupId, team.administrator.session)
+      )
+    );
     const next = await say('Repeat it.', 'As I said.');
     ok(next.response);
     expect(toldOf(next.seen)).toBeNull();

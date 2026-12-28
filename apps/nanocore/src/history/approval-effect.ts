@@ -5,6 +5,7 @@ import {
   type McpToolDefinitionAdmission,
   readMcpToolSchemaSnapshotOffMain,
 } from '../capability/gateway-storage.js';
+import { previewActionApproval } from '../generative-kernel/action-calls.js';
 import { OperationError } from '../operation-error.js';
 import { readToolDefinitions } from '../runtime/team-tools.js';
 import { type DefinitionReview, readDefinitionReview } from '../runtime/tool-definition-review.js';
@@ -72,14 +73,20 @@ export async function approvalEffect(
   const reviewed = review && (await reviewedTools(dataRoot, gate, review));
   // Its digest alone would not tell the person what a changed Tool says to an Agent.
   if (review && !reviewed) return unavailable('The definitions of this request are not kept.');
-  const effect = serverId
-    ? canonicalArgumentsJson && {
-        serverId,
-        toolName,
-        argumentsDigest,
-        arguments: JSON.parse(canonicalArgumentsJson) as unknown,
-      }
-    : governedIntent && { ...governedIntent, ...reviewed };
+  const action =
+    serverId === 'openkit-actions' ||
+    (serverId === 'openkit-generative' &&
+      (toolName === 'action_call' || toolName === 'action_read'));
+  const effect = action
+    ? await previewActionApproval(dataRoot, gate).catch(() => null)
+    : serverId
+      ? canonicalArgumentsJson && {
+          serverId,
+          toolName,
+          argumentsDigest,
+          arguments: JSON.parse(canonicalArgumentsJson) as unknown,
+        }
+      : governedIntent && { ...governedIntent, ...reviewed };
   if (!effect) return unavailable('The request holds no complete effect.');
   const detail = canonicalJsonText(effect);
   if (Buffer.byteLength(detail) > DETAIL_BYTES)

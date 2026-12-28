@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Actor } from '../auth/identity.js';
+import { readSupplyPolicy } from '../catalog/connector-review.js';
 import { createMcpOffMain, updateMcpBindingOffMain } from '../catalog/supply-storage.js';
 import { createAppSearchOperation } from '../entry/app-search.js';
 import { createActionCalls } from '../generative-kernel/action-calls.js';
@@ -147,6 +148,15 @@ describe('a read of Actions during which the right to call them ends', () => {
     const config = join(dataRoot, 'config', 'server.jsonc');
     await mkdir(join(dataRoot, 'config'), { recursive: true });
     await writeFile(config, '{}');
+    const sessionIds = { [OWNER]: allocateEntityId('auth'), [MEMBER]: allocateEntityId('auth') };
+    const now = Date.now();
+    const session = fixture.core.prepare(
+      `INSERT INTO session (id, user_id, token, expires_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    );
+    for (const [userId, sessionId] of Object.entries(sessionIds)) {
+      session.run(sessionId, userId, randomUUID(), now + 86_400_000, now, now);
+    }
     // The rules are stored on a stopped Core, and it stops only when nobody else has its database open.
     fixture.core.close();
     await arrangeActionRules(dataRoot, OWNER, [
@@ -166,9 +176,9 @@ describe('a read of Actions during which the right to call them ends', () => {
       },
       admissionOwner
     );
-    const as = (userId: string): OperationInvocationContext => ({
+    const as = (userId: keyof typeof sessionIds): OperationInvocationContext => ({
       kind: 'public',
-      actor: { kind: 'session', userId },
+      actor: { kind: 'session', userId, sessionId: sessionIds[userId] },
     });
     const search = async () => {
       const { items } = await invoke(
@@ -217,6 +227,7 @@ describe('a read of Actions during which the right to call them ends', () => {
           },
         });
         await updateMcpBindingOffMain(dataRoot, {
+          reviewPolicy: readSupplyPolicy,
           caller,
           sender,
           command: {

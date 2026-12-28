@@ -91,12 +91,16 @@ export interface KeptContext {
   readonly record: Readonly<Record<string, unknown>>;
   /** The files that must hold these bytes. */
   readonly files: readonly FileEntry[];
+  /** Digest of the full input, including the original files described in the retained index. */
+  readonly placedDigest: string;
   /** The search that found the pages of the package. */
   readonly trace: {
     readonly reference: RetrievalTraceReference;
     readonly contentDigest: string;
   } | null;
   readonly digest: string;
+  /** The initiating Item and its exact instructions when the verified index identifies both. */
+  readonly request: { readonly itemId: string; readonly digest: string } | null;
   /** The Material revisions that the package holds. */
   readonly materials: readonly {
     readonly materialId: string;
@@ -116,9 +120,28 @@ export function readKeptContext(recordText: string, manifestText: string): KeptC
   if (digestOfContext(record, manifestBytes) !== digest) return null;
   const search = record.knowledgeSelectionInput;
   if (search && typeof search.retrievalTraceDigest !== 'string') return null;
+  const files = keptFiles(manifest, manifestBytes);
+  const instructions = manifest.fileInventory.filter((file) => file.path === 'instructions.md');
+  const request =
+    manifest.workspaceId === record.workspaceId &&
+    manifest.threadId === record.threadId &&
+    manifest.turnId === record.turnId &&
+    manifest.contextPackageId === record.contextPackageId &&
+    typeof manifest.workerRequestItemId === 'string' &&
+    Array.isArray(manifest.includedItemIds) &&
+    manifest.includedItemIds[0] === manifest.workerRequestItemId &&
+    instructions.length === 1 &&
+    instructions[0]?.contentDigest === manifest.workerRequestDigest &&
+    typeof manifest.workerRequestDigest === 'string'
+      ? { itemId: manifest.workerRequestItemId, digest: manifest.workerRequestDigest }
+      : null;
   return {
     record,
-    files: keptFiles(manifest, manifestBytes),
+    request,
+    files,
+    get placedDigest() {
+      return digestOfPlaced(placedFiles(files, manifest.sourceFiles ?? []));
+    },
     trace: search
       ? { reference: search.retrievalTraceRef, contentDigest: search.retrievalTraceDigest }
       : null,
@@ -170,6 +193,13 @@ export function readContextRemains(
 
 /** The index of a package. Null when the text is damaged so far that it is none. */
 function parsedIndex(text: string): {
+  readonly workspaceId?: unknown;
+  readonly threadId?: unknown;
+  readonly turnId?: unknown;
+  readonly contextPackageId?: unknown;
+  readonly workerRequestItemId?: unknown;
+  readonly workerRequestDigest?: unknown;
+  readonly includedItemIds?: unknown;
   readonly fileInventory: readonly FileEntry[];
   readonly sourceFiles?: readonly OriginalEntry[];
   /** Read only after the digest of the package proved the text. */

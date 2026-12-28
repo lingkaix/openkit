@@ -906,6 +906,60 @@ describe('runtime config loading and reload planning', () => {
       maxActiveTurnsPerSandbox: 20,
       rendezvousUrl: 'http://127.0.0.1:3101',
     };
+    for (const mode of ['strict', 'safe', 'failed-close'] as const) {
+      it(`keeps additional Host identities startup-owned through ${mode} and file revert`, async () => {
+        const dataRoot = createDataRoot();
+        const previous = { ...initialHost, additionalIdentityIds: ['another-host'] };
+        const write = (nanohost: typeof initialHost) =>
+          writeConfiguredServer(
+            dataRoot,
+            'openai/gpt-5.1',
+            `, "nanohost": ${JSON.stringify(nanohost)}`
+          );
+        try {
+          write(previous);
+          const manager = createRuntimeConfigManager({ dataRoot });
+          let calls = 0;
+          const fenced = manager.bindNanoHostTransportFence(async () => {
+            calls++;
+            if (mode === 'failed-close') throw new Error('close unavailable');
+          });
+          write(initialHost);
+          const path = expect.objectContaining({ path: 'nanohost.additionalIdentityIds' });
+          const preview = await manager.reload({ dryRun: true, mode: 'safe' });
+          expect(preview.plan.requiresRestart).toEqual([path]);
+          expect(fenced()).toBe(false);
+          expect(calls).toBe(0);
+          const result = manager.reload({
+            dryRun: false,
+            mode: mode === 'strict' ? 'strict' : 'safe',
+          });
+          if (mode === 'failed-close') {
+            const failed = await result;
+            expect(failed.status).toBe('failed');
+            expect(failed.plan.requiresRestart).toContainEqual(
+              expect.objectContaining({ path: 'nanohost.transport' })
+            );
+          } else {
+            const reply = await result;
+            expect(reply.status).toBe(mode === 'strict' ? 'rejected' : 'applied');
+            expect(reply.plan.requiresRestart).toContainEqual(path);
+          }
+          expect(manager.current().openKitConfig.nanohost).toEqual(previous);
+          expect(fenced()).toBe(true);
+          write(previous);
+          const reverted = await manager.reload({ dryRun: false, mode: 'safe' });
+          expect(reverted.plan.requiresRestart).toEqual([
+            expect.objectContaining({ path: 'nanohost.transport' }),
+          ]);
+          expect(fenced()).toBe(true);
+          expect(calls).toBe(1);
+        } finally {
+          rmSync(dataRoot, { recursive: true, force: true });
+        }
+      });
+    }
+
     const transitions = [
       { name: 'addition', previous: undefined, next: initialHost },
       {

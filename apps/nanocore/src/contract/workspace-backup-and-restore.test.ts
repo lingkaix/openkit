@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { open, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
@@ -7,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { restorePreview, reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   type Caller,
   type Core,
@@ -83,15 +85,10 @@ async function archive(core: Core): Promise<void> {
   expect(ok(reply).state).toBe('archived');
 }
 
-function restore(core: Core, caller: Caller = team.administrator.session): Promise<Reply> {
-  const { workspaceId } = team;
-  const { backupId } = captured;
-  return call(
-    core,
-    'workspace.backup-restore',
-    { workspaceId, backupId, acknowledgeLostSafety: true },
-    caller
-  );
+async function restore(core: Core): Promise<Reply> {
+  const caller = team.administrator.session;
+  const input = await reviewedRestore(core, team.workspaceId, captured.backupId, caller);
+  return call(core, 'workspace.backup-restore', input, caller);
 }
 
 /** The input of one backup of the Workspace; the first one is the backup that the cases restore. */
@@ -233,15 +230,15 @@ describe('a Workspace backup', () => {
       await call(
         core,
         'workspace.backup-restore',
-        { ...backup, acknowledgeLostSafety: true },
+        await reviewedRestore(core, workspaceId, backup.backupId, administrator.session),
         administrator.session
       )
     );
     expect(ok(await call(core, operation, input, owner.session))).toEqual(before);
   });
 
-  it('gives no access back to a member who was removed after the backup', async () => {
-    // A-POL-35: current authority decides access, not the membership in the backup.
+  it('restores access for a captured member removed later whose Server account is still active', async () => {
+    // A-POL-35: membership returns to capture while Server activation is checked today.
     const { workspaceId, owner, member } = team;
     const core = await resume(false);
     const [thread] = content;
@@ -255,10 +252,13 @@ describe('a Workspace backup', () => {
         owner.session
       )
     );
-    ok(await call(core, 'workspace.archive', { workspaceId }, owner.session));
+    const readAsMember = () => call(core, thread!.operation, thread!.input, member.session);
+    expect((await readAsMember()).status).toBe(403);
+    await archive(core);
     ok(await restore(core));
-    expect((await call(core, thread!.operation, thread!.input, owner.session)).status).toBe(200);
-    expect((await call(core, thread!.operation, thread!.input, member.session)).status).toBe(403);
+    const restored = ok(await call(core, thread!.operation, thread!.input, owner.session));
+    expect(restored.id).toBe(thread!.input.threadId);
+    expect(ok(await readAsMember()).id).toBe(restored.id);
   });
 
   it.each(['private', 'restricted'] as const)(
@@ -295,11 +295,11 @@ describe('a Workspace backup', () => {
     const { backupId, later } = captured;
     const core = await resume(false);
     for (const { session } of [owner, member]) {
-      expect((await restore(core, session)).status).toBe(403);
       for (const [operation, input] of [
         ['workspace.backup-capture', { purpose: 'backup' }],
         ['workspace.backup-verify', {}],
         ['workspace.backup-download', {}],
+        ['workspace.backup-restore-preview', {}],
       ] as const)
         expect(
           (await call(core, operation, { workspaceId, backupId, ...input }, session)).status,
@@ -315,12 +315,38 @@ describe('a Workspace backup', () => {
     );
     expect(download.status).toBe(200);
     expect(download.raw.length).toBeGreaterThan(1000);
+    await archive(core);
+    const input = await reviewedRestore(core, workspaceId, backupId, administrator.session);
+    for (const { session } of [owner, member]) {
+      expect((await call(core, 'workspace.backup-restore', input, session)).status).toBe(403);
+    }
+    ok(await call(core, 'workspace.unarchive', { workspaceId }, owner.session));
+    expect(await threadNames(core)).toContain(later);
   });
 
   it('does not replace a Workspace that people still use', async () => {
     // A-FLT-57
-    const core = await resume(false);
-    expect((await restore(core)).status).toBe(409);
+    const { workspaceId, administrator, owner } = team;
+    const core = await resume();
+    const input = await reviewedRestore(
+      core,
+      workspaceId,
+      captured.backupId,
+      administrator.session
+    );
+    ok(await call(core, 'workspace.unarchive', { workspaceId }, owner.session));
+    const selected = await restorePreview(
+      core,
+      { workspaceId, backupId: captured.backupId },
+      administrator.session
+    );
+    expect(selected.canRestore).toBe(false);
+    expect(selected.blockers).toContainEqual(
+      expect.objectContaining({ code: 'workspace_not_archived' })
+    );
+    expect(
+      (await call(core, 'workspace.backup-restore', input, administrator.session)).status
+    ).toBe(409);
     expect(await threadNames(core)).toContain(captured.later);
   });
 
@@ -375,7 +401,8 @@ describe('a Workspace backup', () => {
       // A-STO-120, A-FLT-57
       const { workspaceId, administrator, owner } = team;
       const { backupId, later } = captured;
-      const core = await resume(false);
+      const core = await resume();
+      const input = await reviewedRestore(core, workspaceId, backupId, administrator.session);
       await fault(await largestFile(core.dataRoot, backupId));
       const verified = await call(
         core,
@@ -383,9 +410,12 @@ describe('a Workspace backup', () => {
         { workspaceId, backupId },
         administrator.session
       );
-      expect(verified.body.disposition, verified.raw).not.toBe('verified');
-      ok(await call(core, 'workspace.archive', { workspaceId }, owner.session));
-      expect((await restore(core)).body.disposition).not.toBe('restored');
+      expect(verified).toMatchObject({ status: 400, body: { code: 'invalid_request' } });
+      const refused = await call(core, 'workspace.backup-restore', input, administrator.session);
+      expect(refused).toMatchObject({
+        status: verified.status,
+        body: { code: verified.body.code, message: verified.body.message },
+      });
       ok(await call(core, 'workspace.unarchive', { workspaceId }, owner.session));
       expect(await threadNames(core)).toContain(later);
       expect(await readContent(core)).toEqual(original);
@@ -395,7 +425,9 @@ describe('a Workspace backup', () => {
   it('refuses a backup made by an earlier version with a plain message before any change, keeping the backup intact', async () => {
     const { workspaceId, administrator, owner } = team;
     const { backupId, later } = captured;
-    const core = await resume(false);
+    const core = await resume();
+    const input = await reviewedRestore(core, workspaceId, backupId, administrator.session);
+    ok(await call(core, 'workspace.unarchive', { workspaceId }, owner.session));
     const backupsDir = join(core.dataRoot, 'server', 'backups', 'workspaces', workspaceId);
     const bundleDir = join(backupsDir, backupId);
     const dbPath = join(bundleDir, 'db', 'workspace.sqlite');
@@ -457,7 +489,12 @@ describe('a Workspace backup', () => {
     // Refused on an active Workspace BEFORE freezing or making a preservation backup,
     // keeping pages, schema, and live work untouched.
     const activeBackupsBefore = await readdir(backupsDir);
-    const activeRefused = await restore(core);
+    const activeRefused = await call(
+      core,
+      'workspace.backup-restore',
+      input,
+      administrator.session
+    );
     expect(activeRefused.status, activeRefused.raw).toBe(409);
     expect(activeRefused.body.code).toBe('recovery_required');
     expect(activeRefused.body.message).toBe(expectedMessage);
@@ -469,7 +506,7 @@ describe('a Workspace backup', () => {
 
     ok(await call(core, 'workspace.archive', { workspaceId }, owner.session));
     const backupsBefore = await readdir(backupsDir);
-    const refused = await restore(core);
+    const refused = await call(core, 'workspace.backup-restore', input, administrator.session);
     expect(refused.status, refused.raw).toBe(409);
     expect(refused.body.code).toBe('recovery_required');
     expect(refused.body.message).toBe(expectedMessage);

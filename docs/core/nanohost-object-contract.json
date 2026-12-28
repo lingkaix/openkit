@@ -1,7 +1,7 @@
 {
   "kind": "openkit-nanohost-object-contract",
   "schemaVersion": 1,
-  "transportRevision": 6,
+  "transportRevision": 7,
   "exchangePath": "/api/nanohost/transport/objects/exchange",
   "byteTransferPaths": {
     "buildInput": "/api/nanohost/transport/objects/bytes/build-input",
@@ -42,6 +42,7 @@
     "image.acquire": 900000,
     "image.build": 1800000,
     "image.inspect": 60000,
+    "image.presence": 60000,
     "sandbox.run": 300000,
     "sandbox.release": 120000,
     "storage.inspect": 60000,

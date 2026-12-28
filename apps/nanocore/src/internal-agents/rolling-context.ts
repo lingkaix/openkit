@@ -3,7 +3,7 @@ import { operationToolName } from '@openkit/app-api-schemas';
 import type { Item, Thread, Turn } from '@openkit/protocol';
 import { compareCodeUnits, deriveEntityId } from '@openkit/protocol';
 import { contextIsExternallyInfluenced } from '../history/context-influence.js';
-import type { TurnMetadata } from '../history/history-records.js';
+import type { TurnMetadata } from '../history/history-tx.js';
 import { threadSegmentHistory } from '../history/thread-segmentation.js';
 import { getThread, type HistoryScope, listThreadTurns } from '../history/work-history.js';
 import { recordTurn } from '../history/work-history-writes.js';

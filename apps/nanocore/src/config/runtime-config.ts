@@ -393,6 +393,7 @@ const SERVICE_CONFIG_PATHS = [
   'nanohost.credentialSlots',
   'nanohost.deploymentId',
   'nanohost.identityId',
+  'nanohost.additionalIdentityIds',
   'nanohost.rendezvousUrl',
 ] as const;
 

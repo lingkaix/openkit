@@ -5,7 +5,7 @@ import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { allocateEntityId, type Item } from '@openkit/protocol';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
-import { QUICK_CHAT_AGENT_ID } from '../conversation/quick-chat-agent.js';
+import { QUICK_CHAT_AGENT_ID } from '../history/core-agent-ids.js';
 import { conversationAnswerId, conversationMessageId } from '../history/core-run-turns.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createTurn, endTurn, recordTurn } from '../history/work-history-writes.js';

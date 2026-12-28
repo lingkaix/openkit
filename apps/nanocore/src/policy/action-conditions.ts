@@ -1,6 +1,8 @@
 import type { PolicyDecision } from '@openkit/policy-kernel';
 import {
   type ActorRef,
+  ConnectorDigestSchema,
+  PolicyActionResourceV1Schema,
   type PolicyDocumentV1,
   responsibleUserIdForActor,
   type ThreadSchema,
@@ -17,6 +19,7 @@ import {
 import { compiledPolicyDigest } from './compiled-policy.js';
 import {
   type AuthorityDataRoot,
+  currentAccessTokenActor,
   currentWorkspaceAuthority,
   evaluateProductAuthorization,
   isAuthoritySnapshotUnavailable,
@@ -116,10 +119,7 @@ function mapToConditionRight(
   return operation;
 }
 
-function subjectEvidenceOf(
-  owner: AuthorityDataRoot,
-  caller: ActionAuthorityCaller
-): ActionAuthoritySubjectEvidence {
+function subjectEvidenceOf(caller: ActionAuthorityCaller): ActionAuthoritySubjectEvidence {
   if (caller.kind === 'nonmember') {
     const responsible = responsibleUserIdForActor(caller.actorRef);
     return {
@@ -136,13 +136,12 @@ function subjectEvidenceOf(
     };
   }
   if (isWorkerCaller(caller)) {
-    const issuers = [...new Set([caller.starterUserId, ...(caller.issuerUserIds ?? [])])];
     return {
       callerKind: caller.kind,
       actualActor: caller.actorRef,
       responsibleUserId: caller.starterUserId,
       originalPersonId: caller.starterUserId,
-      issuerUserIds: issuers,
+      issuerUserIds: [],
       credentialKind: 'worker-package',
       sessionId:
         caller.starterActor?.kind === 'session' ? (caller.starterActor.sessionId ?? null) : null,
@@ -151,23 +150,103 @@ function subjectEvidenceOf(
       isWorker: true,
     };
   }
-  let issuers: string[];
-  try {
-    issuers = peopleBehind(owner, caller.actor);
-  } catch {
-    issuers = [caller.actor.userId];
-  }
   return {
     callerKind: caller.kind,
     actualActor: caller.actorRef,
     responsibleUserId: caller.actor.userId,
     originalPersonId: caller.actor.userId,
-    issuerUserIds: issuers,
+    issuerUserIds: [],
     credentialKind: caller.actor.kind,
     sessionId: caller.actor.kind === 'session' ? (caller.actor.sessionId ?? null) : null,
     tokenId: caller.actor.kind === 'token' ? (caller.actor.tokenId ?? null) : null,
     isNonmemberAudience: false,
     isWorker: false,
+  };
+}
+
+/** Bind attribution to the credential or fixed starter, never to a supplied display identity. */
+function matchesActionPrincipal(
+  owner: AuthorityDataRoot,
+  caller: DirectOrDelegatedCaller | WorkerOrScheduledCaller
+): boolean {
+  if (isWorkerCaller(caller)) {
+    return (
+      responsibleUserIdForActor(caller.actorRef) === caller.starterUserId &&
+      (caller.actorRef.kind === 'agent'
+        ? caller.agentId === caller.actorRef.id
+        : caller.kind === 'scheduled' && caller.actorRef.kind === 'automation') &&
+      (!caller.starterActor || caller.starterActor.userId === caller.starterUserId)
+    );
+  }
+  if (caller.actor.kind === 'session' && !caller.actor.sessionId) return false;
+  const expected =
+    caller.actor.kind === 'token'
+      ? currentAccessTokenActor(owner, caller.actor)
+      : { kind: 'user' as const, id: caller.actor.userId };
+  return (
+    caller.actorRef.kind === expected.kind &&
+    caller.actorRef.id === expected.id &&
+    responsibleUserIdForActor(caller.actorRef) === caller.actor.userId
+  );
+}
+
+function actionPrincipals(
+  owner: AuthorityDataRoot,
+  caller: DirectOrDelegatedCaller | WorkerOrScheduledCaller
+): string[] {
+  if (!isWorkerCaller(caller)) return peopleBehind(owner, caller.actor);
+  return [
+    ...new Set([
+      caller.starterUserId,
+      ...(caller.issuerUserIds ?? []),
+      ...(caller.starterActor ? peopleBehind(owner, caller.starterActor) : []),
+    ]),
+  ];
+}
+
+/** A retained Worker admission does not carry forward the Workspace access of its issuers. */
+function currentActionSubject(
+  owner: AuthorityDataRoot,
+  caller: DirectOrDelegatedCaller | WorkerOrScheduledCaller,
+  workspaceId: string,
+  people: readonly string[],
+  operations: readonly string[],
+  mutating: boolean
+): boolean {
+  if (!matchesActionPrincipal(owner, caller)) return false;
+  if (!isWorkerCaller(caller)) return true; // evaluateProductAuthorization checks the live Token chain.
+  for (const id of people) {
+    if (id === caller.starterUserId) continue;
+    for (const operation of operations) {
+      if (
+        !currentWorkspaceAuthority(
+          owner,
+          workspaceId,
+          { kind: 'user', id },
+          operation,
+          true,
+          undefined,
+          { mutating, dependencyFailure: 'throw' }
+        )
+      )
+        return false;
+    }
+  }
+  return true;
+}
+
+function deniedOrdinaryRight(op: string): PolicyDecision {
+  return {
+    effect: 'deny',
+    reasons: [{ code: 'missing-privilege', accessRight: op }],
+    trace: {
+      requiredAccessRights: [op],
+      userClosure: [],
+      targetClosure: [],
+      policyClasses: [],
+      matchedAssociations: [],
+      matchedProhibitions: [],
+    },
   };
 }
 
@@ -180,6 +259,8 @@ function baseInvalidatingFacts(
   return {
     workspaceId: input.target.workspaceId,
     actionOrigin: input.target.origin,
+    sourceId: input.target.sourceId,
+    sourceScope: input.target.sourceScope ?? null,
     connectionId: input.target.connectionId,
     connectionRevision: input.target.connectionRevision,
     actionId: input.target.actionId,
@@ -212,7 +293,7 @@ export function evaluateActionAuthority(
 ): ActionAuthorityDecision {
   const now = input.now ?? new Date();
   const conditionRight = mapToConditionRight(input.operation);
-  const subject = subjectEvidenceOf(owner, input.caller);
+  let subject = subjectEvidenceOf(input.caller);
 
   if (input.caller.kind === 'nonmember') {
     return {
@@ -312,20 +393,11 @@ export function evaluateActionAuthority(
   const responsibleUserId = isWorkerCaller(caller) ? caller.starterUserId : caller.actor.userId;
 
   const evalOrdinaryRight = (op: string): PolicyDecision => {
-    if (!isWorkerCaller(caller)) {
+    const actor = isWorkerCaller(caller) ? caller.starterActor : caller.actor;
+    if (actor) {
       return evaluateProductAuthorization(
         owner,
-        caller.actor,
-        { kind: 'workspace', workspaceId: input.target.workspaceId },
-        op,
-        isMutating,
-        now
-      );
-    }
-    if (caller.starterActor) {
-      return evaluateProductAuthorization(
-        owner,
-        caller.starterActor,
+        actor,
         { kind: 'workspace', workspaceId: input.target.workspaceId },
         op,
         isMutating,
@@ -336,7 +408,7 @@ export function evaluateActionAuthority(
     currentWorkspaceAuthority(
       owner,
       input.target.workspaceId,
-      { kind: 'user', id: caller.starterUserId },
+      { kind: 'user', id: responsibleUserId },
       op,
       true,
       undefined,
@@ -348,31 +420,86 @@ export function evaluateActionAuthority(
         },
       }
     );
-    return (
-      captured ?? {
-        effect: 'deny',
-        reasons: [{ code: 'missing-privilege', accessRight: op }],
-        trace: {
-          requiredAccessRights: [op],
-          userClosure: [],
-          targetClosure: [],
-          policyClasses: [],
-          matchedAssociations: [],
-          matchedProhibitions: [],
-        },
-      }
-    );
+    return captured ?? deniedOrdinaryRight(op);
   };
 
-  let actionOrdinaryKernel: PolicyDecision;
-  let workspaceOrdinaryKernel: PolicyDecision;
-  let evaluatedUserIds: readonly string[];
   try {
-    actionOrdinaryKernel = evalOrdinaryRight(conditionRight);
-    workspaceOrdinaryKernel = evalOrdinaryRight(workspaceBaselineOp);
-    evaluatedUserIds = isWorkerCaller(caller)
-      ? subject.issuerUserIds
-      : peopleBehind(owner, caller.actor);
+    const { target } = input;
+    const member = PolicyActionResourceV1Schema.parse({
+      kind: 'action',
+      workspaceId: target.workspaceId,
+      sourceKind: target.origin === 'light-app' ? 'app' : target.origin,
+      ...(target.sourceScope === undefined ? {} : { sourceScope: target.sourceScope }),
+      sourceId: target.sourceId,
+      memberName: target.actionId,
+    });
+    if (member.memberName === null) throw new Error('Action use requires an exact member.');
+    if (target.origin !== 'light-app') {
+      ConnectorDigestSchema.parse(target.connectionId);
+      ConnectorDigestSchema.parse(target.actionVersion);
+    }
+    const evaluatedUserIds = actionPrincipals(owner, caller);
+    subject = { ...subject, issuerUserIds: evaluatedUserIds };
+    const current = currentActionSubject(
+      owner,
+      caller,
+      input.target.workspaceId,
+      evaluatedUserIds,
+      [conditionRight, workspaceBaselineOp],
+      isMutating
+    );
+    const actionOrdinaryKernel = current
+      ? evalOrdinaryRight(conditionRight)
+      : deniedOrdinaryRight(conditionRight);
+    const ordinaryKernel =
+      actionOrdinaryKernel.effect === 'allow'
+        ? evalOrdinaryRight(workspaceBaselineOp)
+        : actionOrdinaryKernel;
+    const exactExternal =
+      input.target.origin === 'light-app'
+        ? undefined
+        : {
+            actionOrigin: input.target.origin,
+            connectionId: input.target.connectionId,
+            actionId: input.target.actionId,
+            actionVersion: input.target.actionVersion,
+          };
+    const conditions = selectHumanActionConditions({
+      document: policyDocument,
+      workspaceId: input.target.workspaceId,
+      userIds: evaluatedUserIds,
+      action: conditionRight,
+      member,
+      agentId: isWorkerCaller(caller) ? caller.agentId : undefined,
+      now: now.getTime(),
+    });
+    const writeExceptions =
+      ordinaryKernel.effect === 'allow' && conditionRight === 'action.execute' && exactExternal
+        ? selectExternalActionWriteExceptions({
+            document: policyDocument,
+            target: { workspaceId: input.target.workspaceId, ...exactExternal },
+            userIds: evaluatedUserIds,
+            now: now.getTime(),
+            authorCurrent: (authorId) =>
+              isCurrentServerPolicyAuthor(owner, authorId, now.getTime()),
+          })
+        : [];
+    return evaluateActionAuthorityWithFacts({
+      target: input.target,
+      operation: input.operation,
+      conditionRight,
+      subject,
+      responsibleUserId,
+      processId: isWorkerCaller(caller) ? caller.processId : undefined,
+      ordinaryKernel,
+      workerGrantAllowed: isWorkerCaller(caller) ? caller.workerGrantAllowed === true : undefined,
+      policyDocument,
+      policyRevision,
+      policyWrites,
+      conditions,
+      writeExceptions,
+      invalidatingFacts,
+    });
   } catch (error) {
     const unknownReason = isAuthoritySnapshotUnavailable(error)
       ? 'authority_snapshot_unavailable'
@@ -402,55 +529,6 @@ export function evaluateActionAuthority(
       unknownReason,
     };
   }
-
-  const ordinaryKernel =
-    actionOrdinaryKernel.effect === 'allow' ? workspaceOrdinaryKernel : actionOrdinaryKernel;
-  const exactExternal =
-    input.target.origin === 'light-app'
-      ? undefined
-      : {
-          actionOrigin: input.target.origin,
-          connectionId: input.target.connectionId,
-          actionId: input.target.actionId,
-          actionVersion: input.target.actionVersion,
-        };
-  const conditions = selectHumanActionConditions({
-    document: policyDocument,
-    workspaceId: input.target.workspaceId,
-    userIds: evaluatedUserIds,
-    action: conditionRight,
-    externalAction: exactExternal,
-    now: now.getTime(),
-  });
-  const writeExceptions =
-    conditionRight === 'action.execute' &&
-    input.target.effect === 'write' &&
-    exactExternal !== undefined
-      ? selectExternalActionWriteExceptions({
-          document: policyDocument,
-          target: { workspaceId: input.target.workspaceId, ...exactExternal },
-          userIds: evaluatedUserIds,
-          now: now.getTime(),
-          authorCurrent: (authorId) => isCurrentServerPolicyAuthor(owner, authorId, now.getTime()),
-        })
-      : [];
-
-  return evaluateActionAuthorityWithFacts({
-    target: input.target,
-    operation: input.operation,
-    conditionRight,
-    subject,
-    responsibleUserId,
-    processId: isWorkerCaller(caller) ? caller.processId : undefined,
-    ordinaryKernel,
-    workerGrantAllowed: isWorkerCaller(caller) ? caller.workerGrantAllowed : undefined,
-    policyDocument,
-    policyRevision,
-    policyWrites,
-    conditions,
-    writeExceptions,
-    invalidatingFacts,
-  });
 }
 
 /**
@@ -481,36 +559,39 @@ export function evaluateDisclosureAuthority(
   const now = input.now ?? new Date();
   const userId = isWorkerCaller(caller) ? caller.starterUserId : caller.actor.userId;
   try {
+    if (
+      (isWorkerCaller(caller) && !caller.workerGrantAllowed) ||
+      !currentActionSubject(
+        owner,
+        caller,
+        input.workspaceId,
+        actionPrincipals(owner, caller),
+        ['workspace.read'],
+        false
+      )
+    ) {
+      return { decision: 'deny', reason: 'workspace_disclosure_denied' };
+    }
     let wsAllowed: boolean;
     let admin = false;
-    if (!isWorkerCaller(caller)) {
+    const actor = isWorkerCaller(caller) ? caller.starterActor : caller.actor;
+    if (actor) {
       wsAllowed =
         evaluateProductAuthorization(
           owner,
-          caller.actor,
+          actor,
           { kind: 'workspace', workspaceId: input.workspaceId },
           'workspace.read',
           false,
           now
         ).effect === 'allow';
-      admin = isCurrentDeploymentAdministrator(owner, caller.actor, now);
-    } else if (caller.starterActor) {
-      wsAllowed =
-        evaluateProductAuthorization(
-          owner,
-          caller.starterActor,
-          { kind: 'workspace', workspaceId: input.workspaceId },
-          'workspace.read',
-          false,
-          now
-        ).effect === 'allow';
-      admin = isCurrentDeploymentAdministrator(owner, caller.starterActor, now);
+      admin = isCurrentDeploymentAdministrator(owner, actor, now);
     } else {
       wsAllowed =
         currentWorkspaceAuthority(
           owner,
           input.workspaceId,
-          { kind: 'user', id: caller.starterUserId },
+          { kind: 'user', id: userId },
           'workspace.read',
           true,
           undefined,
@@ -557,17 +638,11 @@ export function actionConditions(
   entry: Exclude<OperationInvocationContext, { kind: 'bootstrap' }>,
   workspaceId: string,
   action: ActionConditionRight,
-  workerPeople?: readonly string[],
-  externalAction?: Omit<ExactExternalActionTarget, 'workspaceId'>
+  workerPeople?: readonly string[]
 ): HumanCondition[] {
-  return actionConditionsWithDigests(
-    owner,
-    entry,
-    workspaceId,
-    action,
-    workerPeople,
-    externalAction
-  ).map(({ condition }) => condition);
+  return actionConditionsWithDigests(owner, entry, workspaceId, action, workerPeople).map(
+    ({ condition }) => condition
+  );
 }
 
 /**
@@ -580,8 +655,29 @@ export function actionConditionsWithDigests(
   workspaceId: string,
   action: ActionConditionRight,
   workerPeople?: readonly string[],
-  externalAction?: Omit<ExactExternalActionTarget, 'workspaceId'>
+  app?: {
+    readonly appId: string;
+    readonly actionId: string;
+    readonly workerAgentId?: string | undefined;
+  }
 ): { readonly condition: HumanCondition; readonly digest: string }[] {
+  // A Worker entry can name its starter. Only admission knows which agent is acting.
+  if (
+    app &&
+    entry.kind === 'worker' &&
+    (!app.workerAgentId || !workerPeople?.length || workerPeople.some((id) => !id))
+  )
+    throw new Error('Worker App authority requires the admitted agent and represented people.');
+  const member =
+    app &&
+    PolicyActionResourceV1Schema.parse({
+      kind: 'action',
+      workspaceId,
+      sourceKind: 'app',
+      sourceId: app.appId,
+      memberName: app.actionId,
+    });
+  if (member?.memberName === null) throw new Error('App authority requires an exact member.');
   const document = readAdmittedPolicyDocument(
     owner,
     owner.runtimeConfig.current().openKitConfig.policy?.mediation
@@ -590,7 +686,8 @@ export function actionConditionsWithDigests(
     document,
     workspaceId,
     action,
-    externalAction,
+    member,
+    agentId: entry.kind === 'worker' ? app?.workerAgentId : undefined,
     userIds:
       entry.kind === 'worker'
         ? (workerPeople ?? [responsibleUserIdForActor(entry.actor) ?? ''])

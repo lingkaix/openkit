@@ -11,11 +11,11 @@ const REFERENCE_ID = allocateEntityId('vault');
 const GRANT_ID = allocateEntityId('grant');
 const CANARY = 'ghp_FAKE_f227';
 /** Observe credential exposure of secret input and the existing Server administration commands. */
-function setup() {
+function setup(currentVersion = 1) {
   const reference = {
     referenceId: REFERENCE_ID,
     status: 'active',
-    currentVersion: 1,
+    currentVersion,
     secretKind: 'mcp-credential',
     material: CANARY,
   };
@@ -61,8 +61,55 @@ function setup() {
       </CoreClientProvider>
     </QueryClientProvider>
   );
-  return { operations, cache, ...mounted };
+  return { operations, cache, reference, ...mounted };
 }
+
+it.each(['accepted', 'stale'])(
+  'submits the reviewed Server credential version once and refreshes when the replacement is %s',
+  async (outcome) => {
+    const { operations, cache, reference } = setup(7);
+    const rotate = operations['vault.server-mcp-secret-rotate'];
+    const list = operations['vault.server-mcp-reference-list'];
+    const user = userEvent.setup();
+    const button = await screen.findByRole('button', { name: 'Rotate' });
+    await waitFor(() => expect(button).toBeEnabled());
+    await user.click(button);
+    const material = screen.getByLabelText('Shared MCP secret value');
+    await user.type(material, CANARY);
+    await user.click(screen.getByRole('button', { name: 'Save replacement' }));
+    expect(await screen.findByRole('dialog')).toHaveTextContent('version 7');
+
+    const latest = { ...reference, currentVersion: 8 };
+    list.mockResolvedValue({ items: [latest] });
+    if (outcome === 'stale') {
+      rotate.mockRejectedValueOnce(
+        new ApiCallError(409, CANARY, { code: 'vault_version_conflict', details: latest })
+      );
+    } else {
+      rotate.mockResolvedValueOnce(latest);
+    }
+    await user.click(screen.getByRole('button', { name: 'Confirm' }));
+    expect(rotate).toHaveBeenCalledWith(
+      expect.objectContaining({ referenceId: REFERENCE_ID, expectedVersion: 7, material: CANARY })
+    );
+    await screen.findByText(/version 8 · active/);
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(rotate.mock.invocationCallOrder[0]).toBeLessThan(list.mock.invocationCallOrder[1]!);
+    expect(rotate).toHaveBeenCalledTimes(1);
+    expect(operations['vault.server-mcp-secret-create']).not.toHaveBeenCalled();
+    if (outcome === 'stale') {
+      expect(screen.getByText(/credential changed/i)).toBeVisible();
+      expect(screen.queryByText(/Shared MCP Vault updated/)).not.toBeInTheDocument();
+    } else {
+      expect(screen.getByText(/Shared MCP Vault updated/)).toBeVisible();
+    }
+    expect(material).toHaveValue('');
+    expect(document.body.textContent).not.toContain(CANARY);
+    for (const store of [cache.getMutationCache(), cache.getQueryCache()]) {
+      expect(JSON.stringify(store.getAll().map((entry) => entry.state))).not.toContain(CANARY);
+    }
+  }
+);
 
 it('creates Server material only through transient input and excludes it from caches and rendering', async () => {
   const { operations, cache } = setup();

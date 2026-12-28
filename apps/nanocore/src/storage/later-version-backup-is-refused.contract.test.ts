@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readdir, readFile, writeFile } from 'node:fs/promises';
@@ -6,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterAll, describe, expect, it } from 'vitest';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   copyRoot,
   disposeCores,
@@ -61,6 +63,8 @@ describe('later-version backups are refused with the shared different-version me
       const manifestPath = join(bundleDir, 'manifest.json');
       const sealPath = join(bundleDir, 'seal.json');
 
+      ok(await core.call('workspace.archive', { workspaceId }, owner.session));
+      const input = await reviewedRestore(core, workspaceId, backupId, administrator.session);
       appendFutureLedgerRow(wsDbPath);
       const wsBytes = Buffer.from(await readFile(wsDbPath));
       wsBytes[18] = 1;
@@ -87,11 +91,10 @@ describe('later-version backups are refused with the shared different-version me
       expect(verifyRefused.body.code).toBe('recovery_required');
       expect(verifyRefused.body.message).toBe(NEWER_VERSION_BACKUP_MESSAGE);
 
-      ok(await core.call('workspace.archive', { workspaceId }, owner.session));
       const backupsBefore = await readdir(backupsDir);
       const restoreRefused = await core.call(
         'workspace.backup-restore',
-        { workspaceId, backupId, acknowledgeLostSafety: true },
+        input,
         administrator.session
       );
       expect(restoreRefused.status).toBe(409);

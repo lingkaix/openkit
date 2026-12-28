@@ -1,15 +1,18 @@
+import type { Thread, Turn } from '@openkit/protocol';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import {
   assistantHandoffOperations,
   type ConfirmedHandoff,
   type HandoffOutcome,
+  handoffTaskProof,
   type ProposedHandoff,
   type StartTaskRequest,
 } from './assistant-handoff-operations.js';
 import { deliverOutcomes } from './gate-delivery.js';
 import type { TurnMetadata } from './history-records.js';
 import type { TurnEnding } from './history-turns.js';
+import { workerInputId } from './turn-command-operations.js';
 import { historyTarget, type WorkspaceHistoryScope } from './work-history.js';
 
 const { ask, next, record, startTask } = assistantHandoffOperations.ops;
@@ -57,11 +60,35 @@ export async function recordHandoffOutcome(
   return (await client.write(target, record, input)).value;
 }
 
-/** Stores a confirmed Task with its queued Worker Turn. Execution has to begin it next. */
+/** Checks a confirmed Task against its original receiving Thread, Turn and initiating Item. */
+export function confirmedTaskProof(
+  work: ConfirmedHandoff,
+  parentThreadId: string | null,
+  thread: Thread | null,
+  turn: Turn
+) {
+  const { handoff, requestId, decidedBy } = work;
+  if (handoff.kind !== 'task') throw new Error('Expected a Task handoff.');
+  return handoffTaskProof(
+    {
+      requestId,
+      parentThreadId,
+      actor: { kind: 'user', id: decidedBy.userId },
+      text: handoff.input,
+      agentId: handoff.agentId,
+      modelId: handoff.modelId,
+    },
+    thread,
+    turn,
+    turn.items.find((item) => item.id === workerInputId(turn.id)) ?? null
+  );
+}
+
+/** True only for the write that created the Task and may name its Thread. */
 export async function startHandoffTask(
   scope: WorkspaceHistoryScope,
   task: Omit<StartTaskRequest, 'owner' | 'caller' | 'contentRoot'>
 ) {
   const { client, target, request } = await connect(scope, 'write');
-  return client.write(target, startTask, { ...request, ...task });
+  return (await client.write(target, startTask, { ...request, ...task })).value;
 }

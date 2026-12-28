@@ -176,14 +176,15 @@ describe('connector version switch and general Action write receipts', () => {
           scope: { kind: 'server' },
           serverId: 'notes',
           toolName: 'create_note',
+          version,
+          bindingRevision: 2,
         },
-        version,
-        bindingRevision: 2,
       },
       'write'
     );
     expect(mcpReceipt.targetKey.origin).toBe('mcp');
-    expect(mcpReceipt.bindingRevision).toBe(2);
+    expect(mcpReceipt.targetKey.version).toBe(version);
+    expect(mcpReceipt.targetKey.bindingRevision).toBe(2);
 
     const connectorReceipt = validateActionReceiptExtension(
       {
@@ -194,14 +195,16 @@ describe('connector version switch and general Action write receipts', () => {
           scope: { kind: 'server' },
           entryId: 'crm-api',
           actionId: 'create_ticket',
+          version,
+          bindingRevision: 1,
         },
-        version,
-        bindingRevision: 1,
         result: { id: 'tkt_1' },
       },
       'write'
     );
     expect(connectorReceipt.targetKey.origin).toBe('connector');
+    expect(connectorReceipt.targetKey.version).toBe(version);
+    expect(connectorReceipt.targetKey.bindingRevision).toBe(1);
     expect(connectorReceipt.result).toEqual({ id: 'tkt_1' });
 
     // Keeps MCP-specific target check for MCP origin.
@@ -215,6 +218,8 @@ describe('connector version switch and general Action write receipts', () => {
             scope: { kind: 'server' },
             entryId: 'notes',
             actionId: 'create_note',
+            version,
+            bindingRevision: 2,
           },
         },
         'write'

@@ -1,4 +1,9 @@
-import type { ResourceCatalogOwner } from '@openkit/config-schema/action-declaration';
+import type { McpBindingRecord } from '@openkit/config-schema';
+import {
+  CatalogScopeSchema,
+  type ResourceCatalogOwner,
+} from '@openkit/config-schema/action-declaration';
+import { z } from 'zod';
 
 /**
  * Policy restriction summary used both by compiled proposal preview (`checkConnectorProposal`)
@@ -14,30 +19,36 @@ export interface AffectedRestrictionSummary {
     | 'added-action-beside-missing-restricted-action'
     | 'another-catalog-supplies-prohibited-name'
     | 'workspace-rule-lifted-by-class-change'
+    | 'added-beside-restricted-action'
     | 'covered-by-whole-source-rule';
   readonly holdsSelection: boolean;
   readonly detail: string;
 }
 
-/** One Policy statement fact projected from M2's Policy store without duplicating evaluation. */
-export interface SupplyPolicyRestrictionFact {
-  readonly statementId: string;
-  readonly workspaceId: string;
-  readonly effect: 'prohibit' | 'require_approval';
-  /** Present for single-Action or whole-source Policy rules (`Answer §6.2`). */
-  readonly resourceKind: 'action' | 'source' | 'workspace';
-  readonly sourceKind?: 'connector' | 'mcp' | 'app' | undefined;
-  readonly sourceScope?: ResourceCatalogOwner | undefined;
-  readonly sourceId?: string | undefined;
-  /** Exact Action/tool name for `resourceKind === 'action'`, null for whole-source/workspace rules. */
-  readonly memberName?: string | null | undefined;
-  /** Workspace-wide operation right when `resourceKind === 'workspace'`. */
-  readonly workspaceOperation?: 'action.discover' | 'action.read' | 'action.execute' | undefined;
-}
+/** Internal projection only. Never accepted from the public catalog command. */
+const SupplyPolicyRestrictionSchema = z.strictObject({
+  statementId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  effect: z.enum(['prohibit', 'require_approval']),
+  resourceKind: z.enum(['action', 'source', 'workspace']),
+  sourceKind: z.enum(['connector', 'mcp', 'app']).optional(),
+  sourceScope: CatalogScopeSchema.optional(),
+  sourceId: z.string().min(1).optional(),
+  memberName: z.string().min(1).nullable().optional(),
+  workspaceOperation: z.enum(['action.discover', 'action.read', 'action.execute']).optional(),
+});
+export type SupplyPolicyRestrictionFact = z.infer<typeof SupplyPolicyRestrictionSchema>;
+export const SupplyPolicyReviewSchema = z.strictObject({
+  writes: z.int().nonnegative(),
+  restrictions: z.array(SupplyPolicyRestrictionSchema),
+});
+export type ReviewSupplyPolicy = (
+  dataRoot: string
+) => Promise<z.infer<typeof SupplyPolicyReviewSchema>>;
 
 export interface ActionClassEntry {
   readonly id: string;
-  readonly effect: 'read' | 'write';
+  readonly effect: 'read' | 'write' | null;
 }
 
 export interface EvaluateSupplyRestrictionHoldInput {
@@ -45,6 +56,10 @@ export interface EvaluateSupplyRestrictionHoldInput {
   readonly sourceScope: ResourceCatalogOwner;
   readonly sourceId: string;
   readonly affectedWorkspaceIds: readonly string[];
+  /** MCP keeps the current binding only, so a gap can leave the old class unknown. */
+  readonly previousClassUnknown?: boolean;
+  /** A binding that served a neighbour is not proof of continuity in this Workspace. */
+  readonly previousWorkspaceIds?: readonly string[];
   /** Actions in the currently serving version (empty if newly installed or previously disabled). */
   readonly previousActions: readonly ActionClassEntry[];
   /** Actions in ALL kept historical versions of this entry (used to detect class changes after gaps). */
@@ -58,6 +73,58 @@ export interface EvaluateSupplyRestrictionHoldInput {
 export interface SupplyRestrictionHoldResult {
   readonly held: boolean;
   readonly affectedRestrictions: readonly AffectedRestrictionSummary[];
+}
+
+function personActions(binding: McpBindingRecord | undefined): ActionClassEntry[] {
+  if (!binding?.enabled) return [];
+  const actions: ActionClassEntry[] = [];
+  for (const tool of binding.personActions?.tools ?? []) {
+    if (
+      binding.allowedTools.includes(tool.name) &&
+      (tool.effect === 'read' || tool.effect === 'write')
+    ) {
+      actions.push({ id: tool.name, effect: tool.effect });
+    }
+  }
+  return actions;
+}
+
+/** A null predecessor marks a shared server returning after a local disable. */
+export function mcpRestrictionHold(
+  scope: ResourceCatalogOwner,
+  sourceId: string,
+  previous: McpBindingRecord | undefined | null,
+  next: McpBindingRecord | undefined,
+  restrictions: readonly SupplyPolicyRestrictionFact[]
+) {
+  const source = {
+    sourceKind: 'mcp' as const,
+    sourceScope: scope,
+    sourceId,
+    affectedWorkspaceIds:
+      scope.kind === 'workspace'
+        ? [scope.workspaceId]
+        : [...new Set(restrictions.map((r) => r.workspaceId))],
+    keptHistoricalActions: [],
+  };
+  // A Worker tool can already exist when a person gains access to an Action with that name.
+  const people = evaluateSupplyRestrictionHold({
+    ...source,
+    previousActions: personActions(previous ?? undefined),
+    nextActions: personActions(next),
+    previousClassUnknown: previous !== undefined,
+    restrictions,
+  });
+  if (people.held) return people;
+  // Worker tools have names, but no person Action effect class.
+  const tools = (binding: McpBindingRecord | undefined) =>
+    binding?.enabled ? binding.allowedTools.map((id) => ({ id, effect: null })) : [];
+  return evaluateSupplyRestrictionHold({
+    ...source,
+    previousActions: tools(previous ?? undefined),
+    nextActions: tools(next),
+    restrictions: restrictions.filter((rule) => rule.resourceKind !== 'workspace'),
+  });
 }
 
 function scopesMatch(a: ResourceCatalogOwner | undefined, b: ResourceCatalogOwner): boolean {
@@ -78,14 +145,13 @@ function scopesMatch(a: ResourceCatalogOwner | undefined, b: ResourceCatalogOwne
 export function evaluateSupplyRestrictionHold(
   input: EvaluateSupplyRestrictionHoldInput
 ): SupplyRestrictionHoldResult {
-  const previousMap = new Map(input.previousActions.map((a) => [a.id, a.effect]));
   const nextMap = new Map(input.nextActions.map((a) => [a.id, a.effect]));
-  const addedIds = input.nextActions.filter((a) => !previousMap.has(a.id)).map((a) => a.id);
 
   // Track every class ever seen in kept historical versions for each Action ID (Answer §6.3:
   // when an Action returns after a gap, Core never guesses which kept version was in effect).
   const historicalEffectsByAction = new Map<string, Set<'read' | 'write'>>();
   for (const hist of [...input.previousActions, ...input.keptHistoricalActions]) {
+    if (hist.effect === null) continue;
     let set = historicalEffectsByAction.get(hist.id);
     if (!set) {
       set = new Set();
@@ -97,6 +163,12 @@ export function evaluateSupplyRestrictionHold(
   const affected: AffectedRestrictionSummary[] = [];
 
   for (const workspaceId of input.affectedWorkspaceIds) {
+    const previous =
+      input.previousWorkspaceIds && !input.previousWorkspaceIds.includes(workspaceId)
+        ? []
+        : input.previousActions;
+    const previousMap = new Map(previous.map((a) => [a.id, a.effect]));
+    const addedIds = input.nextActions.filter((a) => !previousMap.has(a.id)).map((a) => a.id);
     const wsRules = input.restrictions.filter((r) => r.workspaceId === workspaceId);
 
     for (const rule of wsRules) {
@@ -128,8 +200,19 @@ export function evaluateSupplyRestrictionHold(
           scopesMatch(rule.sourceScope, input.sourceScope);
 
         if (sameSource) {
-          // Rule 1: switch adds an Action while the restricted member is absent after the switch.
-          if (!nextMap.has(rule.memberName) && addedIds.length > 0) {
+          const neighbours = addedIds.filter((id) => id !== rule.memberName);
+          if (nextMap.has(rule.memberName) && neighbours.length) {
+            affected.push({
+              statementId: rule.statementId,
+              workspaceId,
+              scope: 'action',
+              effect: rule.effect,
+              actionId: rule.memberName,
+              reason: 'added-beside-restricted-action',
+              holdsSelection: false,
+              detail: `The restriction on ${rule.memberName} does not cover added Action(s): ${neighbours.join(', ')}.`,
+            });
+          } else if (!nextMap.has(rule.memberName) && addedIds.length > 0) {
             affected.push({
               statementId: rule.statementId,
               workspaceId,
@@ -173,12 +256,13 @@ export function evaluateSupplyRestrictionHold(
         if (!restrictedEffect) continue;
 
         for (const nextAction of input.nextActions) {
-          if (nextAction.effect === restrictedEffect) continue;
+          if (nextAction.effect === null || nextAction.effect === restrictedEffect) continue;
           const prevEffect = previousMap.get(nextAction.id);
           const historicalEffects = historicalEffectsByAction.get(nextAction.id);
           const previouslyInRestrictedClass =
             prevEffect === restrictedEffect ||
-            (prevEffect === undefined && historicalEffects?.has(restrictedEffect) === true);
+            (prevEffect === undefined &&
+              (input.previousClassUnknown || historicalEffects?.has(restrictedEffect) === true));
           if (previouslyInRestrictedClass) {
             affected.push({
               statementId: rule.statementId,

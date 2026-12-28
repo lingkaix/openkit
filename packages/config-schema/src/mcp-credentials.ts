@@ -1,7 +1,12 @@
-import { VaultGrantIdSchema } from '@openkit/protocol';
+import {
+  VaultGrantIdSchema,
+  WorkspaceMcpServerIdSchema,
+  WorkspaceMcpToolNameSchema,
+} from '@openkit/protocol';
 import { z } from 'zod';
 
-const MCP_SERVER_ID = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
+export { WorkspaceMcpServerIdSchema, WorkspaceMcpToolNameSchema };
+
 const MCP_SLOT_ID = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 const HTTP_HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const SDK_MANAGED_HTTP_HEADERS = new Set(['accept', 'content-type']);
@@ -11,18 +16,8 @@ export const MCP_PERSON_ACTION_MAX_TOOLS = 64;
 /** Maximum total UTF-8 serialized bytes of accepted tool definitions on one MCP binding. */
 export const MCP_PERSON_ACTION_TOOLS_MAX_BYTES = 64 * 1024;
 
-/** Canonical Workspace or Server MCP server id. */
-export const WorkspaceMcpServerIdSchema = z.string().regex(MCP_SERVER_ID);
-
 /** Canonical MCP credential slot id. */
 export const WorkspaceMcpSlotIdSchema = z.string().regex(MCP_SLOT_ID);
-
-/** Canonical MCP tool name selected by Workspace policy. */
-export const WorkspaceMcpToolNameSchema = z
-  .string()
-  .min(1)
-  .max(256)
-  .refine((value) => value === value.trim(), 'MCP tool names must not have outer whitespace.');
 
 /** Explicit authority-bearing effect class for an MCP tool opened to people. Never defaulted. */
 export const McpPersonActionEffectSchema = z.enum(['read', 'write']);

@@ -58,6 +58,64 @@ interface PayloadRow {
   readonly payload_json: string;
 }
 
+/** Reads the original pair for a Worker input. Conflicting indexed and retained facts prove no delivery. */
+export function readWorkspaceHandoffInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  inputSnapshotId: string,
+  materializationRecordId: string
+): WorkspaceHandoff | null {
+  const snapshot = tx.get<
+    PayloadRow & { resource_id: string; strategy: string; created_at: string }
+  >(
+    `SELECT schema_version AS schemaVersion, payload_json, resource_id, strategy, created_at
+     FROM workspace_input_snapshots WHERE workspace_id = ? AND input_snapshot_id = ?`,
+    workspaceId,
+    inputSnapshotId
+  );
+  const placement = tx.get<
+    PayloadRow & {
+      package_snapshot_id: string;
+      worker_session_id: string;
+      strategy: string;
+      created_at: string;
+    }
+  >(
+    `SELECT schema_version AS schemaVersion, payload_json, package_snapshot_id, worker_session_id,
+            strategy, created_at FROM workspace_materialization_records
+     WHERE workspace_id = ? AND materialization_record_id = ? AND input_snapshot_id = ?`,
+    workspaceId,
+    materializationRecordId,
+    inputSnapshotId
+  );
+  if (!snapshot || !placement) return null;
+  let input: WorkspaceInputSnapshot;
+  let materialization: WorkspaceMaterializationRecord;
+  try {
+    input = payloadOf(snapshot, WorkspaceInputSnapshotReaderSchema);
+    materialization = payloadOf(placement, WorkspaceMaterializationRecordReaderSchema);
+  } catch {
+    // A damaged or unsupported retained pair cannot establish what was handed to the Worker.
+    return null;
+  }
+  if (
+    input.id !== inputSnapshotId ||
+    input.workspaceId !== workspaceId ||
+    input.resourceId !== snapshot.resource_id ||
+    input.strategy !== snapshot.strategy ||
+    input.createdAt !== snapshot.created_at ||
+    materialization.id !== materializationRecordId ||
+    materialization.workspaceId !== workspaceId ||
+    materialization.inputSnapshotId !== inputSnapshotId ||
+    materialization.packageSnapshotId !== placement.package_snapshot_id ||
+    materialization.workerSessionId !== placement.worker_session_id ||
+    materialization.strategy !== placement.strategy ||
+    materialization.createdAt !== placement.created_at
+  )
+    return null;
+  return { input, materialization };
+}
+
 /** Reads what was put into the place of the Worker that one package belongs to. */
 export function readMaterializationsOfPackage(
   tx: StorageReadTx,
