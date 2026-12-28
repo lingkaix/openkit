@@ -28,12 +28,14 @@ import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { parseScopeKnowledgeSchema } from '../knowledge/okf.js';
 import { evaluateThreadVisibility } from '../policy/policy-port.js';
 import type { StorageReadTx } from '../storage/core-write-operation-table.js';
+import { WorkerTaskError } from '../storage/file-worker-error.js';
 import {
   readDataRootLayoutMarker,
   workspaceGenerationPath,
   workspaceLiveDir,
 } from '../storage/fs-layout.js';
 import {
+  backupVersionMismatchMessage,
   LIGHT_APP_DB_BASENAME,
   PORTABLE_WORKSPACE_DB_RELATIVE_PATH,
   readWorkspaceCopyDatabase,
@@ -1066,6 +1068,12 @@ export async function readRestoreCopy(input: RestoreCopyInput): Promise<Inspecte
       ...(secrets ? { secrets, grants: grants ?? null } : {}),
     };
   } catch (error) {
+    if (input.preview) {
+      const message = backupVersionMismatchMessage(
+        error instanceof WorkerTaskError ? error.cause : error
+      );
+      if (message) throw new WorkerTaskError('recovery_required', message);
+    }
     if (!provesDamage(error) && (error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
       return {
         ...identity,
