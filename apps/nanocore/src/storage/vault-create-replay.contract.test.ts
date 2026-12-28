@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   type Caller,
   type Core,
@@ -613,7 +614,7 @@ it('publishes the earlier Workspace backup without repeating later Vault effects
   expect(archive.body.state, archive.body.code).toBe('archived');
   const restored = await core.call(
     'workspace.backup-restore',
-    { workspaceId, backupId, acknowledgeLostSafety: true },
+    await reviewedRestore(core, workspaceId, backupId, administrator.session),
     administrator.session
   );
   expect(restored.body.disposition, restored.body.code).toBe('restored');
