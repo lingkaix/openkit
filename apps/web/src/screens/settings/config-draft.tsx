@@ -140,7 +140,7 @@ export function configScopeLabel(scopeKind: ConfigScopeKind): string {
   }
 }
 
-export function createConfigRequestId(): string {
+function createConfigRequestId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
   }
@@ -294,7 +294,7 @@ export interface ReviewedConfigEntry {
   readonly source: ConfigSource;
 }
 
-export interface ReviewedConfigWrite {
+interface ReviewedConfigWrite {
   readonly scopeKind: ConfigScopeKind;
   readonly ownerId: string;
   readonly targetGeneration: string;
@@ -302,7 +302,7 @@ export interface ReviewedConfigWrite {
   readonly reason: string;
 }
 
-export type ReviewedWriteCommitResult =
+type ReviewedWriteCommitResult =
   | { readonly kind: 'single'; readonly applied: ConfigApplyResult }
   | { readonly kind: 'bundle'; readonly applied: ConfigBundleApplyResult };
 
@@ -310,7 +310,7 @@ export type ReviewedWriteCommitResult =
  * Commits an already-reviewed single or bundled configuration write without re-reading heads.
  * Guarantees what is sent matches the exact reviewed targets, revisions, generation, and content.
  */
-export async function commitReviewedWrite(
+async function commitReviewedWrite(
   client: CoreClient,
   write: ReviewedConfigWrite,
   options?: {
@@ -1351,7 +1351,7 @@ async function sha256DigestOfUtf8(text: string): Promise<{
   return { digest: `sha256:${hex}`, byteLength: bytes.byteLength };
 }
 
-export interface BundleMemberDraft {
+interface BundleMemberDraft {
   readonly key: ConfigEntityKey;
   readonly expectedRevisionId: string | null;
   readonly text: string;
@@ -1361,7 +1361,7 @@ export interface BundleMemberDraft {
  * Commits multiple related standing configuration entities atomically through `config.bundle-apply`.
  * Never chains separate `config.apply` calls or performs client-side repair.
  */
-export async function applyConfigBundle(
+async function applyConfigBundle(
   client: CoreClient,
   input: {
     readonly scopeKind: ConfigScopeKind;
@@ -1649,7 +1649,13 @@ export function useConfigDraft<T>(
 
   const isUnknown = changeState.phase === 'unknown';
   const isSending = save.isPending || changeState.phase === 'sending';
-  const effectiveIssue: 'changed' | 'unknown' | 'checked' | null = isUnknown ? 'unknown' : issue;
+  const isConflictRefused =
+    changeState.phase === 'refused' && changeState.refusalKind === 'conflict';
+  const effectiveIssue: 'changed' | 'unknown' | 'checked' | null = isUnknown
+    ? 'unknown'
+    : isConflictRefused && !issue
+      ? 'changed'
+      : issue;
   const blocked = !current || !latest || read.isFetching || isSending || Boolean(effectiveIssue);
 
   const lastSavedCallback = useRef<((applied: ConfigApplyResult) => void) | null>(null);
@@ -1690,7 +1696,12 @@ export function useConfigDraft<T>(
 
   function edit(value: T) {
     if (current) setHeld({ base: current.base, value });
-    if (changeId) store.notifyDraftEdited(changeId, String(value));
+    if (changeId) {
+      if (store.getState(changeId).phase === 'committed') {
+        store.acceptReviewedState(changeId);
+      }
+      store.notifyDraftEdited(changeId, String(value));
+    }
     if (!pending.current && !isUnknown) save.reset();
   }
 
@@ -1718,9 +1729,12 @@ export function useConfigDraft<T>(
         lastSavedCallback.current ?? (() => {})
       );
       save.reset();
-    } else if (result.phase === 'refused' && result.refusalKind === 'conflict') {
-      setIssue('changed');
-      void read.refetch();
+    } else if (result.phase === 'refused') {
+      save.reset();
+      if (result.refusalKind === 'conflict') {
+        setIssue('changed');
+        void read.refetch();
+      }
     }
   }
 
@@ -1804,13 +1818,43 @@ export function useConfigDraft<T>(
     );
   }
 
+  const committedFromStore =
+    !save.data && changeState.phase === 'committed' && changeState.applied
+      ? {
+          checked: {
+            key: changeState.applied.key,
+            valid: true,
+            targetGeneration: changeState.change.targetGeneration,
+            documentDigest: changeState.applied.documentDigest,
+            nonLockoutOk: true,
+            errors: [],
+            horizons: [...changeState.horizons],
+            warnings: [...changeState.warnings],
+            unavailableDependents: [],
+            widening: false,
+          } satisfies ConfigValidateResult,
+          revisionId: changeState.applied.revisionId,
+          horizons: changeState.horizons,
+          warnings: changeState.warnings,
+          applied: changeState.applied,
+        }
+      : undefined;
+  const saveView = {
+    ...save,
+    isPending: isSending,
+    data: save.data ?? committedFromStore,
+    isError:
+      save.isError || (changeState.phase === 'refused' && changeState.refusalKind !== 'conflict'),
+    error: changeState.phase === 'refused' ? changeState.error : save.error,
+  };
+
   return {
     read,
     check,
     current,
     edit,
     submit,
-    save,
+    save: saveView,
     blocked,
     issue: effectiveIssue,
     changeState,

@@ -37,6 +37,7 @@ import {
   configKeyId,
   configKindLabel,
   configScopeLabel,
+  SettingsChangeNotices,
   summarizeActivationHorizons,
   useConfigDraft,
   useDraftConfirmation,
@@ -214,7 +215,11 @@ export function ConfigurationScreen() {
     ['settings', 'configuration', 'entity', dedicatedOwner ? null : selectedId],
     (content) => content,
     (_, value) => value,
-    { reason: 'Update standing configuration in Configuration screen' }
+    {
+      reason: 'Update standing configuration in Configuration screen',
+      noticeScope: 'configuration',
+      changeSlot: 'configuration',
+    }
   );
   const { read: setting, current, save: saveSetting } = editor;
   const selectedKey = dedicatedOwner ? listed!.key : (current?.base.key ?? listed?.key ?? null);
@@ -386,6 +391,7 @@ export function ConfigurationScreen() {
         />
       ) : (
         <div className="flex min-w-0 flex-col gap-3">
+          <SettingsChangeNotices client={client} scope="configuration" />
           {unavailableWorkspaces.length > 0 ? (
             <InlineAlert
               variant="notice"

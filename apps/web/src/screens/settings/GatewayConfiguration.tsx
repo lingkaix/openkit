@@ -37,14 +37,13 @@ import {
   type ConfigApplyResult,
   type ConfigProviderKeyBinding,
   type ConfigSource,
-  commitReviewedWrite,
   formatConfigDocument,
   formatProviderKeyBinding,
   isConfigUnknownOutcome,
-  type ReviewedConfigWrite,
   readConfigSources,
   serverConfigKey,
   useConfigDraft,
+  useSettingsChange,
 } from './config-draft';
 import type { ConnectedAppProviderRow } from './data';
 import { settingsKeys } from './data';
@@ -351,31 +350,6 @@ function removalFailure(error: unknown): string {
   return 'Core could not confirm provider removal. Check the provider settings and the Vault before trying again.';
 }
 
-export function externalErasureMessage(
-  erasure: NonNullable<ConfigApplyResult['externalErasure']>
-): {
-  readonly variant: 'status' | 'notice';
-  readonly text: string;
-} {
-  switch (erasure.status) {
-    case 'confirmed':
-      return {
-        variant: 'status',
-        text: 'Saved API key withdrawn and erased from Vault storage.',
-      };
-    case 'failed':
-      return {
-        variant: 'notice',
-        text: 'Provider removed and key withdrawn, but Vault backend erasure failed. Check the Vault.',
-      };
-    case 'unknown':
-      return {
-        variant: 'notice',
-        text: 'Provider removed and key withdrawn, but Vault backend erasure outcome is unknown. Check the Vault.',
-      };
-  }
-}
-
 function formatProviderRemovalConfirmation(
   displayName: string,
   providerId: string,
@@ -388,7 +362,7 @@ function formatProviderRemovalConfirmation(
   return `Remove Provider ${displayName}? Provider id: ${providerId}. Revision: ${revisionId}.${bindingLine} Its model routes will stay authored. Subscription slots are retained. Any API key saved for this provider in OpenKit will be withdrawn. Restoring the provider later cannot bring that key back.`;
 }
 
-/** Removes the exact reviewed profile snapshot through `commitReviewedWrite`; account slots remain separate. */
+/** Removes the exact reviewed profile snapshot through `SettingsChangeStore`; account slots remain separate. */
 export function ProfileRemoval({
   client,
   profile,
@@ -402,30 +376,42 @@ export function ProfileRemoval({
 }) {
   const feedback = useContext(ProviderWriteFeedback);
   const refusal = feedback?.refusals.find((row) => row.providerId === profile.id);
-  const remove = useMutation({
-    onMutate: () => {
-      feedback?.setRefusal(profile.id, null);
-    },
-    onError: (error) => {
-      if (accessDenied(error)) {
-        feedback?.setRefusal(profile.id, 'The Provider was not removed. Access denied.');
-      }
-    },
-    mutationFn: async (): Promise<
-      | { readonly cancelled: true }
-      | { readonly cancelled: false; readonly applied: ConfigApplyResult }
-    > => {
+  const changeId = `provider:remove:${profile.id}`;
+  const { store, state: changeState } = useSettingsChange(client, changeId);
+  const [reading, setReading] = useState(false);
+  const [readError, setReadError] = useState<unknown>(null);
+
+  async function requestRemoval() {
+    if (reading || changeState.phase === 'sending' || changeState.phase === 'unknown') return;
+    feedback?.setRefusal(profile.id, null);
+    setReadError(null);
+    setReading(true);
+    try {
       const key = serverConfigKey('provider', profile.id);
-      const [selected] = await readConfigSources(client, [key]);
+      let selected: ConfigSource | undefined;
+      if (changeState.phase === 'refused') {
+        const reviewed = await store.reviewCurrentStateForRefusal(changeId, client);
+        if (reviewed.phase === 'refused' && !reviewed.reviewedCurrentError) {
+          selected = reviewed.reviewedCurrentSources?.[0];
+        } else {
+          setReadError(new Error('Could not read the current provider state.'));
+          return;
+        }
+      } else {
+        selected = (await readConfigSources(client, [key]))[0];
+      }
       if (
         !selected ||
         !selected.currentRevisionId ||
         !selected.selectedRevision ||
         selected.selectedRevision.removed
       ) {
-        throw new ApiCallError(404, 'Provider configuration was not found.', {
-          code: 'not_found',
-        });
+        setReadError(
+          new ApiCallError(404, 'Provider configuration was not found.', {
+            code: 'not_found',
+          })
+        );
+        return;
       }
       const reviewedName =
         typeof selected.document?.displayName === 'string' &&
@@ -440,67 +426,115 @@ export function ProfileRemoval({
           selected.providerKeyBinding
         )
       );
-      if (!confirmed) return { cancelled: true };
-      const plan: ReviewedConfigWrite = {
-        scopeKind: 'server',
-        ownerId: 'server',
-        targetGeneration: selected.targetGeneration,
-        entries: [
-          {
-            key,
-            expectedRevisionId: selected.currentRevisionId,
-            remove: true,
-            text: null,
-            ...(selected.providerKeyBinding
-              ? { expectedProviderKey: selected.providerKeyBinding }
-              : {}),
-            source: selected,
+      if (!confirmed) return;
+      await store.reviewAndSend(
+        changeId,
+        client,
+        {
+          kind: 'config-write',
+          scopeKind: 'server',
+          ownerId: 'server',
+          targetGeneration: selected.targetGeneration,
+          entries: [
+            {
+              key,
+              expectedRevisionId: selected.currentRevisionId,
+              remove: true,
+              text: null,
+              ...(selected.providerKeyBinding
+                ? { expectedProviderKey: selected.providerKeyBinding }
+                : {}),
+              source: selected,
+            },
+          ],
+          reason: `Remove provider ${profile.id}`,
+          requiresInitialKey: false,
+          label: `Remove ${reviewedName}`,
+          noticeScope: 'gateway',
+          displayName: reviewedName,
+        },
+        `remove:${selected.currentRevisionId}`,
+        {
+          onCommitted: () => onChanged(),
+          onRefused: (refusedState) => {
+            if (refusedState.refusalKind === 'denied') {
+              feedback?.setRefusal(profile.id, 'The Provider was not removed. Access denied.');
+            }
           },
-        ],
-        reason: `Remove provider ${profile.id}`,
-      };
-      const committed = await commitReviewedWrite(client, plan);
-      if (committed.kind !== 'single') throw new Error('Unexpected bundle result.');
-      const applied = committed.applied;
-      onChanged();
-      return { cancelled: false, applied };
-    },
-  });
+        }
+      );
+    } catch (error) {
+      if (accessDenied(error)) {
+        feedback?.setRefusal(profile.id, 'The Provider was not removed. Access denied.');
+      } else {
+        setReadError(error);
+      }
+    } finally {
+      setReading(false);
+    }
+  }
 
-  const applied = remove.isSuccess && !remove.data.cancelled ? remove.data.applied : null;
-  const erasure = applied?.externalErasure ? externalErasureMessage(applied.externalErasure) : null;
+  const busy = reading || changeState.phase === 'sending';
+  const isUnknown = changeState.phase === 'unknown';
   return (
     <div className="flex flex-col gap-2">
       {refusal ? (
         <InlineAlert message={refusal.message} />
-      ) : remove.isError ? (
-        <InlineAlert message={removalFailure(remove.error)} />
-      ) : null}
-      {applied ? (
-        <>
-          <p role="status" className="text-xs text-fg-muted">
-            Provider removed · revision {applied.revisionId}.
-          </p>
-          <ActivationNotices horizons={applied.horizons} warnings={applied.warnings} />
-          {erasure?.variant === 'notice' ? (
-            <InlineAlert variant="notice" message={erasure.text} />
-          ) : erasure ? (
-            <p role="status" className="text-xs text-fg-muted">
-              {erasure.text}
-            </p>
-          ) : null}
-        </>
+      ) : isUnknown ? (
+        <InlineAlert
+          variant="notice"
+          message="Core could not confirm provider removal. Try the same change again, or leave it unresolved."
+        />
+      ) : changeState.phase === 'refused' && changeState.refusalKind !== 'denied' ? (
+        <InlineAlert message={removalFailure(changeState.error)} />
+      ) : readError ? (
+        <InlineAlert message={removalFailure(readError)} />
       ) : null}
       <div className="flex flex-wrap gap-2">
-        <Button
-          variant="negative"
-          fillStyle="outline"
-          size="sm"
-          isDisabled={disconnected || remove.isPending}
-          onPress={() => remove.mutate()}
-        >
-          Remove Provider
-        </Button>
+        {isUnknown ? (
+          <>
+            <Button
+              variant="secondary"
+              size="sm"
+              isDisabled={disconnected || busy}
+              onPress={() =>
+                void store.repeatUnknown(changeId, client, {
+                  onCommitted: () => onChanged(),
+                  onRefused: (refusedState) => {
+                    if (refusedState.refusalKind === 'denied') {
+                      feedback?.setRefusal(
+                        profile.id,
+                        'The Provider was not removed. Access denied.'
+                      );
+                    }
+                  },
+                })
+              }
+            >
+              Try the same change again
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              isDisabled={busy}
+              onPress={() => {
+                store.leaveUnknown(changeId);
+              }}
+            >
+              Leave unresolved
+            </Button>
+          </>
+        ) : (
+          <Button
+            variant="negative"
+            fillStyle="outline"
+            size="sm"
+            isDisabled={disconnected || busy}
+            onPress={() => void requestRemoval()}
+          >
+            Remove Provider
+          </Button>
+        )}
       </div>
     </div>
   );
@@ -525,21 +559,7 @@ async function readProviderConfigSource(
   return source && source.exists ? source : null;
 }
 
-type KeyBindingNotice =
-  | {
-      phase: 'binding-changed';
-      message: string;
-    }
-  | {
-      phase: 'reference-removed';
-      message: string;
-    };
-
-function isRemovedProviderKeyError(error: unknown): boolean {
-  return error instanceof ApiCallError && error.code === 'provider_api_key_reference_removed';
-}
-
-/** Submit-only API-key replacement at the current Vault reference so a failed save leaves the old key working. */
+/** Submit-only API-key replacement at the current Vault reference via `SettingsChangeStore`. */
 export function KeyProviderCard({
   client,
   profile,
@@ -556,20 +576,9 @@ export function KeyProviderCard({
   retained?: boolean;
 }) {
   const [key, setKey] = useState('');
-  const pendingKeyRef = useRef<string | null>(null);
-  const [bindingNotice, setBindingNotice] = useState<KeyBindingNotice | null>(null);
-  const [uncertainSave, setUncertainSave] = useState(false);
-  const [reloadedBindingNotice, setReloadedBindingNotice] = useState<string | null>(null);
-  const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const feedback = useContext(ProviderWriteFeedback);
-  const queryClient = useQueryClient();
-  const mutationKey = ['settings', 'provider-api-key-set', profile.id];
-  useEffect(
-    () => () => {
-      pendingKeyRef.current = null;
-    },
-    []
-  );
+  const changeId = `provider:key-set:${profile.id}`;
+  const { store, state: changeState } = useSettingsChange(client, changeId);
 
   const acceptsKey = ['direct', 'llm-gateway', 'custom'].includes(profile.kind);
   const sourceQuery = useQuery({
@@ -583,68 +592,93 @@ export function KeyProviderCard({
   });
   const current = sourceQuery.data ?? null;
   const [draft, setDraft] = useState<ConfigSource | null>(null);
-  function bindingChanged(error: unknown) {
-    if (!(error instanceof ApiCallError && error.code === 'provider_api_key_reference_changed'))
-      return false;
-    setBindingNotice({ phase: 'binding-changed', message: error.message });
-    return true;
-  }
 
-  const save = useMutation({
-    mutationKey,
-    retry: false,
-    onMutate: () => {
-      setSavedNotice(null);
-      setUncertainSave(false);
-      setReloadedBindingNotice(null);
-    },
-    onError: (error) => {
-      pendingKeyRef.current = null;
-      setKey('');
-      if (accessDenied(error)) {
-        feedback?.setRefusal(profile.id, 'The API key was not saved. Access denied.');
-        return;
-      }
-      if (bindingChanged(error)) return;
-      if (isRemovedProviderKeyError(error)) {
-        setBindingNotice({
-          phase: 'reference-removed',
-          message: `The API-key Vault reference for provider ${profile.id} was removed and cannot be reused. Remove this provider and create a new provider with an API key.`,
-        });
-        return;
-      }
-      if (isConfigUnknownOutcome(error)) {
-        setUncertainSave(true);
-      }
-    },
-    mutationFn: () => {
-      const submittedKey = pendingKeyRef.current ?? '';
-      pendingKeyRef.current = null;
-      const target = draft ?? current;
-      if (!target) throw new Error('Provider source unavailable.');
-      return client.operations['vault.provider-api-key-set']({
+  const isSending = changeState.phase === 'sending';
+  const isUnknown = changeState.phase === 'unknown';
+  const reloadedUnknown = isUnknown && changeState.reloadedBinding !== undefined;
+  const conflictNeedsReload =
+    changeState.phase === 'refused' && changeState.refusalKind === 'conflict';
+  const bindingChanged =
+    conflictNeedsReload &&
+    changeState.error instanceof ApiCallError &&
+    changeState.error.code === 'provider_api_key_reference_changed';
+  const referenceRemoved =
+    changeState.phase === 'refused' && changeState.refusalKind === 'reference-removed';
+  const priorBinding =
+    isUnknown && changeState.change.kind === 'provider-key-set'
+      ? changeState.change.priorBinding
+      : undefined;
+  const reloadedBindingText = reloadedUnknown
+    ? `Reloaded API key binding: ${
+        changeState.reloadedBinding
+          ? formatProviderKeyBinding(changeState.reloadedBinding)
+          : 'unavailable'
+      }${
+        priorBinding ? ` (was ${formatProviderKeyBinding(priorBinding)} before submission)` : ''
+      }. Key replacement has no request ID and cannot confirm which writer succeeded; you may store the key again.`
+    : null;
+
+  async function submitKeyReplacement() {
+    if (isSending) return;
+    const submittedKey = key;
+    if (!submittedKey.trim()) return;
+    const target = draft ?? current;
+    if (!target) return;
+    setKey('');
+    if (isUnknown && reloadedUnknown) {
+      store.leaveUnknown(changeId, { recordNotice: false });
+    }
+    feedback?.setRefusal(profile.id, null);
+    await store.reviewAndSend(
+      changeId,
+      client,
+      {
+        kind: 'provider-key-set',
+        requestId: null,
         providerId: profile.id,
         expectedSecretRef: readProviderSecretRef(target.document),
+        ...(target.providerKeyBinding ? { priorBinding: target.providerKeyBinding } : {}),
+        targetGeneration: target.targetGeneration,
+        expectedRevisionId: target.currentRevisionId,
+        label: `API key for ${profile.displayName}`,
+        noticeScope: 'gateway',
+      },
+      `key:${target.currentRevisionId ?? 'none'}`,
+      {
         apiKey: submittedKey,
-      });
-    },
-    onSuccess: () => {
-      pendingKeyRef.current = null;
-      setKey('');
-      setBindingNotice(null);
-      setUncertainSave(false);
-      setReloadedBindingNotice(null);
-      setDraft(null);
-      setSavedNotice('API key saved.');
-      void sourceQuery.refetch();
-      onChanged();
-    },
-    onSettled: () => {
-      pendingKeyRef.current = null;
-    },
-  });
+        onCommitted: () => {
+          setDraft(null);
+          void sourceQuery.refetch();
+          onChanged();
+        },
+        onRefused: (refusedState) => {
+          if (refusedState.refusalKind === 'denied') {
+            feedback?.setRefusal(profile.id, 'The API key was not saved. Access denied.');
+          }
+        },
+      }
+    );
+  }
 
-  const busy = save.isPending;
+  async function reloadProvider() {
+    if (isUnknown) {
+      await store.observeUnknownRead(changeId, client);
+      await sourceQuery.refetch();
+      setDraft(null);
+      onChanged();
+      return;
+    }
+    if (conflictNeedsReload) {
+      const reviewed = await store.reviewCurrentStateForRefusal(changeId, client);
+      const result = await sourceQuery.refetch();
+      if (result.isError) return;
+      if (reviewed.phase === 'refused' && reviewed.reviewedCurrentSources) {
+        store.acceptReviewedState(changeId);
+      }
+      setDraft(null);
+      onChanged();
+    }
+  }
 
   return (
     <Card>
@@ -671,82 +705,53 @@ export function KeyProviderCard({
                 if (!draft && current) setDraft(current);
                 setKey(value);
                 feedback?.setRefusal(profile.id, null);
-                setSavedNotice(null);
-                setReloadedBindingNotice(null);
-                save.reset();
+                if (changeState.phase === 'committed') {
+                  store.acceptReviewedState(changeId);
+                }
               }}
               isDisabled={
                 disconnected ||
-                busy ||
-                uncertainSave ||
-                bindingNotice?.phase === 'binding-changed' ||
-                bindingNotice?.phase === 'reference-removed'
+                isSending ||
+                (isUnknown && !reloadedUnknown) ||
+                conflictNeedsReload ||
+                referenceRemoved
               }
             />
-            {uncertainSave ? (
+            {isUnknown && !reloadedUnknown ? (
               <InlineAlert
                 variant="notice"
-                message="Could not confirm whether the API key was saved. Reload the provider to inspect current state before trying again."
+                message="Could not confirm whether the API key was saved. Key replacement cannot be settled by repeat; reload the provider to inspect the key version before trying again."
               />
-            ) : save.isError &&
-              !isRemovedProviderKeyError(save.error) &&
-              bindingNotice?.phase !== 'binding-changed' &&
-              !(feedback && accessDenied(save.error)) ? (
-              <InlineAlert message={failureMessage(save.error, 'API-key replacement')} />
+            ) : reloadedBindingText ? (
+              <InlineAlert variant="notice" message={reloadedBindingText} />
+            ) : bindingChanged ? (
+              <InlineAlert message={changeState.message} />
+            ) : referenceRemoved ? (
+              <InlineAlert
+                message={`The API-key Vault reference for provider ${profile.id} was removed and cannot be reused. Remove this provider and create a new provider with an API key.`}
+              />
+            ) : changeState.phase === 'refused' && changeState.refusalKind !== 'denied' ? (
+              <InlineAlert message={failureMessage(changeState.error, 'API-key replacement')} />
             ) : null}
-            {bindingNotice ? <InlineAlert message={bindingNotice.message} /> : null}
-            {reloadedBindingNotice ? (
-              <InlineAlert variant="notice" message={reloadedBindingNotice} />
-            ) : null}
-            {savedNotice ? (
+            {changeState.phase === 'committed' ? (
               <p role="status" className="text-xs text-positive-fg">
-                {savedNotice}
+                API key saved.
               </p>
             ) : null}
             <div className="flex flex-wrap gap-2">
-              {bindingNotice?.phase === 'binding-changed' || uncertainSave ? (
+              {conflictNeedsReload || (isUnknown && !reloadedUnknown) ? (
                 <Button
                   size="sm"
                   isDisabled={disconnected || sourceQuery.isFetching}
-                  onPress={async () => {
-                    const wasUncertain = uncertainSave;
-                    const previousBinding = (draft ?? current)?.providerKeyBinding;
-                    const result = await sourceQuery.refetch();
-                    if (result.isError) return;
-                    const reloaded = result.data;
-                    if (wasUncertain) {
-                      const nextBinding = reloaded?.providerKeyBinding;
-                      const currentLabel = nextBinding
-                        ? formatProviderKeyBinding(nextBinding)
-                        : 'unavailable';
-                      const priorLabel = previousBinding
-                        ? ` (was ${formatProviderKeyBinding(previousBinding)} before submission)`
-                        : '';
-                      setReloadedBindingNotice(
-                        `Reloaded API key binding: ${currentLabel}${priorLabel}. A newer version alone cannot confirm which writer succeeded; decide whether to rotate again.`
-                      );
-                    }
-                    setDraft(null);
-                    setBindingNotice(null);
-                    setUncertainSave(false);
-                    save.reset();
-                    onChanged();
-                  }}
+                  onPress={() => void reloadProvider()}
                 >
                   Reload provider
                 </Button>
-              ) : bindingNotice?.phase === 'reference-removed' ? null : (
+              ) : referenceRemoved ? null : (
                 <Button
                   size="sm"
-                  isDisabled={disconnected || busy || !key.trim()}
-                  onPress={() => {
-                    if (queryClient.isMutating({ mutationKey })) return;
-                    const submittedKey = key;
-                    if (!submittedKey.trim()) return;
-                    pendingKeyRef.current = submittedKey;
-                    setKey('');
-                    save.mutate();
-                  }}
+                  isDisabled={disconnected || isSending || !key.trim()}
+                  onPress={() => void submitKeyReplacement()}
                 >
                   Save or Replace API key
                 </Button>
@@ -815,9 +820,16 @@ export function GuidedSubscriptionSetup({
   const [models, setModels] = useState('');
   const [existing, setExisting] = useState(false);
   const [request, setRequest] = useState<SetupRequest | null>(null);
+  const profileChangeId = request ? `guided-setup:profile:${request.id}` : null;
+  const { store: profileStore, state: profileChangeState } = useSettingsChange(
+    client,
+    profileChangeId
+  );
   const [completed, setCompleted] = useState(0);
   const [failedStep, setFailedStep] = useState<number | null>(null);
   const [profile, setProfile] = useState<ConfigApplyResult | null>(null);
+  const [reviewingConflict, setReviewingConflict] = useState(false);
+  const reviewedProfileBaseRef = useRef<ConfigSource | null>(null);
   const queryClient = useQueryClient();
   const [loginSubject, setLoginSubject] = useState<{
     provider: keyof typeof VENDORS;
@@ -838,31 +850,54 @@ export function GuidedSubscriptionSetup({
           });
         if (step === 1) {
           const providerKey = serverConfigKey('provider', input.id);
-          const [existingSource] = await readConfigSources(client, [providerKey]);
-          if (!existingSource) throw new Error('Provider configuration source unavailable.');
-          if (existingSource.exists) {
+          const stepChangeId = `guided-setup:profile:${input.id}`;
+          // Reuse the reviewed base across retries so an intervening create/removal is never
+          // adopted silently without explicit review of the current server state.
+          let base = reviewedProfileBaseRef.current;
+          if (!base) {
+            const [initialSource] = await readConfigSources(client, [providerKey]);
+            if (!initialSource) throw new Error('Provider configuration source unavailable.');
+            base = initialSource;
+            reviewedProfileBaseRef.current = base;
+          }
+          if (base.exists) {
             throw new ApiCallError(409, `Provider "${input.id}" already exists.`, {
               code: 'config_revision_conflict',
             });
           }
-          const plan: ReviewedConfigWrite = {
-            scopeKind: 'server',
-            ownerId: 'server',
-            targetGeneration: existingSource.targetGeneration,
-            entries: [
-              {
-                key: providerKey,
-                expectedRevisionId: existingSource.currentRevisionId,
-                remove: false,
-                text: formatConfigDocument(buildSubscriptionProviderDocument(input)),
-                source: existingSource,
-              },
-            ],
-            reason: `Create subscription provider ${input.id}`,
-          };
-          const committed = await commitReviewedWrite(client, plan);
-          if (committed.kind !== 'single') throw new Error('Unexpected bundle result.');
-          setProfile(committed.applied);
+          const result = await profileStore.reviewAndSend(
+            stepChangeId,
+            client,
+            {
+              kind: 'config-write',
+              scopeKind: 'server',
+              ownerId: 'server',
+              targetGeneration: base.targetGeneration,
+              entries: [
+                {
+                  key: providerKey,
+                  expectedRevisionId: base.currentRevisionId,
+                  remove: false,
+                  text: formatConfigDocument(buildSubscriptionProviderDocument(input)),
+                  source: base,
+                },
+              ],
+              reason: `Create subscription provider ${input.id}`,
+              requiresInitialKey: false,
+              label: `Create subscription provider ${input.id}`,
+              noticeScope: 'gateway',
+            },
+            `guided:${input.id}:${base.currentRevisionId ?? 'null'}`
+          );
+          if (result.phase === 'committed' && result.applied) {
+            setProfile(result.applied);
+          } else if (result.phase === 'refused') {
+            throw result.error;
+          } else if (result.phase === 'unknown') {
+            throw new Error('Could not confirm whether profile creation completed.');
+          } else {
+            return;
+          }
         }
         if (step === 2) {
           const result = await client.operations['provider-subscription.login-start']({
@@ -892,6 +927,41 @@ export function GuidedSubscriptionSetup({
       }
     },
   });
+
+  async function repeatUnknownProfileStep() {
+    if (!request || !profileChangeId || profileChangeState.phase !== 'unknown') return;
+    const result = await profileStore.repeatUnknown(profileChangeId, client);
+    if (result.phase === 'committed' && result.applied) {
+      setProfile(result.applied);
+      nextStep.current = 2;
+      setCompleted(2);
+      setFailedStep(null);
+      setup.reset();
+      onChanged();
+      setup.mutate(request);
+    }
+  }
+
+  async function reviewProfileConflict() {
+    if (reviewingConflict || !profileChangeId || profileChangeState.phase !== 'refused') return;
+    setReviewingConflict(true);
+    try {
+      await profileStore.reviewCurrentStateForRefusal(profileChangeId, client);
+    } finally {
+      setReviewingConflict(false);
+    }
+  }
+
+  const profileSending = profileChangeState.phase === 'sending';
+  const profileUnknown = failedStep === 1 && profileChangeState.phase === 'unknown';
+  const profileConflict =
+    failedStep === 1 &&
+    profileChangeState.phase === 'refused' &&
+    profileChangeState.refusalKind === 'conflict';
+  const reviewedConflictSource =
+    profileConflict && profileChangeState.reviewedCurrentSources
+      ? profileChangeState.reviewedCurrentSources[0]
+      : undefined;
   const loginObservation = useObservedQuery(
     {
       queryKey: loginStatusKey,
@@ -977,13 +1047,25 @@ export function GuidedSubscriptionSetup({
                     ? 'retained slot selected'
                     : 'completed'
                   : failedStep === index && setup.isError
-                    ? failureMessage(setup.error, name.toLowerCase())
+                    ? index === 1 && profileUnknown
+                      ? 'outcome unknown. Try the same change again or leave it unresolved.'
+                      : failureMessage(setup.error, name.toLowerCase())
                     : failedStep === index
                       ? 'pending'
                       : 'not started'}
               </p>
             ))}
           </div>
+        ) : null}
+        {profileConflict && reviewedConflictSource ? (
+          <InlineAlert
+            variant="notice"
+            message={
+              reviewedConflictSource.exists
+                ? `Provider "${request?.id}" already exists at revision ${reviewedConflictSource.currentRevisionId}. Start another setup with a different id.`
+                : `Provider "${request?.id}" was previously removed at revision ${reviewedConflictSource.currentRevisionId}. Review before recreating it.`
+            }
+          />
         ) : null}
         {profile?.revisionId ? (
           <>
@@ -1009,7 +1091,56 @@ export function GuidedSubscriptionSetup({
             and enter <code>{projectSafeValue(login.interaction.userCode) as string}</code>
           </p>
         ) : null}
-        {setup.isError && failedStep !== null && request ? (
+        {profileUnknown && request ? (
+          <div className="flex flex-wrap gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              isDisabled={disconnected || profileSending}
+              onPress={() => void repeatUnknownProfileStep()}
+            >
+              Try the same change again
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              isDisabled={profileSending}
+              onPress={() => {
+                if (profileChangeId) profileStore.leaveUnknown(profileChangeId);
+                reviewedProfileBaseRef.current = null;
+                setFailedStep(null);
+                setup.reset();
+              }}
+            >
+              Leave unresolved
+            </Button>
+          </div>
+        ) : profileConflict && !reviewedConflictSource && request ? (
+          <Button
+            size="sm"
+            variant="secondary"
+            isDisabled={disconnected || reviewingConflict}
+            onPress={() => void reviewProfileConflict()}
+          >
+            Review current state
+          </Button>
+        ) : profileConflict &&
+          reviewedConflictSource &&
+          !reviewedConflictSource.exists &&
+          request ? (
+          <Button
+            size="sm"
+            variant="secondary"
+            isDisabled={disconnected || setup.isPending}
+            onPress={() => {
+              reviewedProfileBaseRef.current = reviewedConflictSource;
+              if (profileChangeId) profileStore.acceptReviewedState(profileChangeId);
+              setup.mutate(request);
+            }}
+          >
+            Retry profile creation on reviewed revision
+          </Button>
+        ) : setup.isError && failedStep !== null && !profileConflict && request ? (
           <Button
             size="sm"
             variant="secondary"
@@ -1056,6 +1187,14 @@ export function GuidedSubscriptionSetup({
               setCompleted(0);
               setFailedStep(null);
               setProfile(null);
+              reviewedProfileBaseRef.current = null;
+              if (profileChangeId) {
+                if (profileChangeState.phase === 'unknown') {
+                  profileStore.leaveUnknown(profileChangeId);
+                } else {
+                  profileStore.acceptReviewedState(profileChangeId);
+                }
+              }
               nextStep.current = 0;
               setup.reset();
               setLoginSubject(null);
@@ -1651,6 +1790,8 @@ function GatewayEditor({
     {
       allowAbsent: target.type === 'metadata' || target.type === 'preset',
       ...(defaultContent ? { defaultContent } : {}),
+      noticeScope: 'gateway',
+      changeSlot: `gateway-editor:${target.type}`,
       reason:
         target.type === 'metadata'
           ? `Update model catalog entry ${target.key}/${target.model}`
@@ -2288,7 +2429,11 @@ export function TitleModelBinding({
           formattingOptions: { insertSpaces: true, tabSize: 2 },
         })
       ),
-    { reason: 'Update title model in Models and providers' }
+    {
+      reason: 'Update title model in Models and providers',
+      noticeScope: 'gateway',
+      changeSlot: 'title-model',
+    }
   );
   const { current, read, save } = editor;
   const selected = current?.value;

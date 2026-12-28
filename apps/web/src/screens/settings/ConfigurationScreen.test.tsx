@@ -996,7 +996,10 @@ describe('Configuration settings', () => {
       fireEvent.change(editor, { target: { value: original } });
       if (outcome === 'unknown') {
         await act(async () => pending.reject(new Error('connection lost')));
-        expect(await screen.findByRole('button', { name: 'Check settings' })).toBeVisible();
+        expect(
+          await screen.findByRole('button', { name: 'Try the same change again' })
+        ).toBeVisible();
+        expect(screen.getByRole('button', { name: 'Leave unresolved' })).toBeVisible();
         expect(screen.queryByText('Saved')).not.toBeInTheDocument();
         expect(screen.getByRole('textbox', source)).toHaveValue(original);
         expect(screen.getByRole('button', { name: 'Save settings' })).toBeDisabled();
