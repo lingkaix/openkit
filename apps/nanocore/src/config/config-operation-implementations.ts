@@ -332,7 +332,7 @@ export function createConfigOperationImplementations(
         input.key.ownerId,
         true
       );
-      assertS2ConfigWriteAdmitted(dataRoot);
+      assertS2ConfigWriteAdmitted(dataRoot, runtimeConfig.hasActiveS2Config());
       const target = await resolveScopeTarget(
         dataRoot,
         input.key.scopeKind,
@@ -418,7 +418,7 @@ export function createConfigOperationImplementations(
     'config.bundle-apply': async (input, context) => {
       const actor = publicOperationActor(context);
       await authorizeConfigScope(services, actor, input.scopeKind, input.ownerId, !input.dryRun);
-      assertS2ConfigWriteAdmitted(dataRoot);
+      assertS2ConfigWriteAdmitted(dataRoot, runtimeConfig.hasActiveS2Config());
       const target = await resolveScopeTarget(
         dataRoot,
         input.scopeKind,
@@ -514,18 +514,98 @@ export function createConfigOperationImplementations(
 }
 
 /**
+ * Checks ALREADY-EXISTING scope databases (`core`, active `workspace`s, existing `user`s) off-Main
+ * through the Storage Worker for any persisted S2 `config_heads` row. Never creates a database.
+ */
+async function hasPersistedS2ConfigHeadsInExistingDbs(
+  dataRoot: string,
+  signal?: AbortSignal
+): Promise<boolean> {
+  if (!existsSync(coreDbPath(dataRoot))) return false;
+  const client = getCoreStorageClient(dataRoot);
+
+  const coreHeads = await client.read(
+    coreTarget(dataRoot),
+    configStorageOperations.ops.listHeads,
+    { scopeKind: 'server', ownerId: 'server', includeRemoved: true },
+    { signal }
+  );
+  if (coreHeads.length > 0) return true;
+
+  const activeWorkspaces = await client.read(
+    coreTarget(dataRoot),
+    workspaceTargetOperations.ops.activeSelections,
+    {},
+    { signal }
+  );
+  for (const ws of activeWorkspaces) {
+    const wsTarget = await workspaceTarget(dataRoot, ws.workspaceId, {
+      access: 'read',
+      signal,
+    });
+    if (!existsSync(wsTarget.dbPath)) continue;
+    const wsHeads = await client.read(
+      wsTarget,
+      configStorageOperations.ops.listHeads,
+      { scopeKind: 'workspace', ownerId: ws.workspaceId, includeRemoved: true },
+      { signal }
+    );
+    if (wsHeads.length > 0) return true;
+  }
+
+  const usersDir = join(dataRoot, 'users');
+  if (existsSync(usersDir)) {
+    for (const userId of readdirSync(usersDir)
+      .filter((entry) => entry.startsWith('usr_'))
+      .sort()) {
+      if (!existsSync(userDbPath(dataRoot, userId))) continue;
+      const userHeads = await client.read(
+        userTarget(dataRoot, userId),
+        configStorageOperations.ops.listHeads,
+        { scopeKind: 'user', ownerId: userId, includeRemoved: true },
+        { signal }
+      );
+      if (userHeads.length > 0) return true;
+    }
+  }
+
+  return false;
+}
+
+/**
  * Hydrates all active S2 SQLite standing configuration heads (`core`, active `workspace`s, and
  * `user`s) off-Main through the Storage Worker into `runtimeConfig` during startup recovery so
  * committed fresh and converted S2 configuration values survive restart without configuration files.
  *
- * Strictly no-ops on unconverted legacy or mixed roots (`config/server.jsonc` present).
+ * Also enforces S2 §5.4 mixed-root exclusion on restart: if legacy `config/server.jsonc` is
+ * present alongside persisted S2 SQLite `config_heads` (even on a fileless local root with no
+ * `config/boot.jsonc`), latches S2 presence and fails closed with `unconverted_mixed_root` (409)
+ * instead of reverting to file authority or skipping hydration.
  */
 export async function hydrateRuntimeConfigFromS2Storage(
   dataRoot: string,
   runtimeConfig: RuntimeConfigManager,
   signal?: AbortSignal
 ): Promise<{ readonly hydratedCount: number }> {
-  if (classifyDataRootConfigAuthority(dataRoot) !== 's2-sqlite') {
+  const authority = classifyDataRootConfigAuthority(dataRoot, {
+    hasActiveS2Config: runtimeConfig.hasActiveS2Config(),
+  });
+  if (authority === 'unconverted-mixed') {
+    throw new OperationError(
+      'unconverted_mixed_root',
+      'Refusing startup recovery: legacy config/server.jsonc coexists with S2 Boot or SQLite configuration authority.',
+      409
+    );
+  }
+  if (authority === 'unconverted-legacy') {
+    if (await hasPersistedS2ConfigHeadsInExistingDbs(dataRoot, signal)) {
+      runtimeConfig.markS2ConfigActive();
+      throw new OperationError(
+        'unconverted_mixed_root',
+        'Refusing startup recovery: persisted S2 SQLite configuration heads coexist with legacy config/server.jsonc. Remove legacy config/server.jsonc before restarting.',
+        409
+      );
+    }
     return { hydratedCount: 0 };
   }
   if (!existsSync(coreDbPath(dataRoot))) {

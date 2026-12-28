@@ -307,6 +307,8 @@ export interface RuntimeConfigManager {
   getDataRoot(): string | null;
   /** True once S2 SQLite standing configuration is active on this Data Root. */
   hasActiveS2Config(): boolean;
+  /** Latches positive S2 SQLite standing-configuration evidence discovered on this Data Root. */
+  markS2ConfigActive(): void;
   /** Returns the active runtime config snapshot. */
   current(): RuntimeConfigSnapshot;
   /** Binds the App's transport fence and returns a reader for the lifetime admission latch. */
@@ -1401,6 +1403,9 @@ export function createRuntimeConfigManager(
     },
     getDataRoot: () => options.dataRoot,
     hasActiveS2Config: () => s2ConfigActive,
+    markS2ConfigActive: () => {
+      s2ConfigActive = true;
+    },
     reloadRecoveredWorkspace: (workspaceId, assertCurrent) => {
       WorkspaceIdSchema.parse(workspaceId);
       const dataRoot = requireDataRoot(options.dataRoot);

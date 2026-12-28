@@ -4,7 +4,10 @@ import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createAgentNativeEnvironmentService } from '../config/agent-native-environment.js';
-import { assertLegacyFileConfigWriteAdmitted } from '../config/boot-config.js';
+import {
+  assertLegacyFileConfigReadAdmitted,
+  assertLegacyFileConfigWriteAdmitted,
+} from '../config/boot-config.js';
 import {
   createConfigOperationImplementations,
   hydrateRuntimeConfigFromS2Storage,
@@ -102,6 +105,18 @@ export function createConfigModule(
       );
   };
 
+  const guardLegacyFileRead = <I, O>(
+    op: (
+      input: I,
+      context: Parameters<(typeof runtimeOps)['runtime.file-list']>[1]
+    ) => O | Promise<O>
+  ) => {
+    return (input: I, context: Parameters<(typeof runtimeOps)['runtime.file-list']>[1]) => {
+      assertLegacyFileConfigReadAdmitted(dataRoot, runtimeConfig.hasActiveS2Config());
+      return op(input, context);
+    };
+  };
+
   const guardLegacyFileWrite = <I, O>(
     op: (
       input: I,
@@ -135,9 +150,9 @@ export function createConfigModule(
         assertLegacyFileConfigWriteAdmitted(dataRoot, runtimeConfig.hasActiveS2Config());
         return runtimeOps['runtime.reload'](input);
       },
-      'runtime.schemas': withAllWorkspaces(runtimeOps['runtime.schemas']),
-      'runtime.file-list': withAllWorkspaces(runtimeOps['runtime.file-list']),
-      'runtime.file-read': withAllWorkspaces(runtimeOps['runtime.file-read']),
+      'runtime.schemas': withAllWorkspaces(guardLegacyFileRead(runtimeOps['runtime.schemas'])),
+      'runtime.file-list': withAllWorkspaces(guardLegacyFileRead(runtimeOps['runtime.file-list'])),
+      'runtime.file-read': withAllWorkspaces(guardLegacyFileRead(runtimeOps['runtime.file-read'])),
       'runtime.file-create': withAllWorkspaces(
         guardLegacyFileWrite(runtimeOps['runtime.file-create'])
       ),
@@ -147,7 +162,7 @@ export function createConfigModule(
       'runtime.file-delete': withAllWorkspaces(
         guardLegacyFileWrite(runtimeOps['runtime.file-delete'])
       ),
-      'runtime.validate': withAllWorkspaces(runtimeOps['runtime.validate']),
+      'runtime.validate': withAllWorkspaces(guardLegacyFileRead(runtimeOps['runtime.validate'])),
     },
   };
 }
