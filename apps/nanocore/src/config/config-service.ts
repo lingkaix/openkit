@@ -7,7 +7,6 @@ import {
 } from '@openkit/config-schema';
 import type { ActorRef } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
-import type { ListenerTlsRenewalOutcome } from '../bootstrap/listeners.js';
 import { supplyCatalogKindDescriptor } from '../catalog/supply-catalog-sql.js';
 import { OperationError } from '../operation-error-core.js';
 import {
@@ -30,6 +29,7 @@ import {
   type ConfigPolicyAuthorizer,
   type ConfigSqlHandle,
   type ConfigStoredRevision,
+  type ListenerTlsRenewalOutcome,
   parseStrictConfigJsonc,
 } from './config-spine-contract.js';
 import {

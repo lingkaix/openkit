@@ -18,6 +18,12 @@ import type { ConfigRevisionOrigin } from '../storage/schema/config-spine.js';
 /** Maximum UTF-8 bytes accepted for a single authored configuration document text. */
 export const MAX_CONFIG_TEXT_BYTES = 1024 * 1024;
 
+/** Listener-only same-path TLS renewal outcome (S2 §4.6 / `runtime.tls-renew`). */
+export interface ListenerTlsRenewalOutcome {
+  readonly status: 'unchanged' | 'renewed' | 'restart_required';
+  readonly certificateNotAfter: string | null;
+}
+
 /** Located warning emitted when authored descriptive input carries an unknown additive member. */
 export interface ConfigExtensionWarning {
   readonly path: string;
