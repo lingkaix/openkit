@@ -2,10 +2,17 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { ServerRuntimeConfigV1 } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
+import { Hono } from 'hono';
 
 import { describe, expect, it, vi } from 'vitest';
 import { verifyOpenKitAccessTokenRecord } from '../auth/access-token-verification.js';
+import {
+  AdminRecoveryError,
+  type InitialBrowserOriginSummary,
+  runOpenKitOperatorCli,
+} from '../auth/admin-recovery.js';
 import { createBetterAuth, resolveBetterAuthSecret } from '../auth/better-auth.js';
 import { ensureServerBootstrapTokenForStartup } from '../auth/bootstrap-ensure.js';
 import {
@@ -13,9 +20,19 @@ import {
   writeServerBootstrapTokenEmission,
 } from '../auth/bootstrap-token.js';
 import { applyAccessTokenLifecycleOffMain } from '../auth/identity-storage.js';
-import { shutdownAllCoreStorageClients } from './core-write-entry.js';
-import { openCoreDb } from './db.js';
+import { acquireDataRootLock } from '../bootstrap/lock.js';
+import { createBrowserOriginCheck } from '../browser-origin.js';
+import { serverRuntimeKindDescriptor } from '../config/config-kind-descriptors.js';
+import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
+import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
+import { INITIAL_BROWSER_ORIGIN_KEY } from '../policy/config-publication-authority.js';
+import { configStorageOperations } from '../storage-operations/config.js';
+import { prepareDatabases } from './boot-preparation.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { admitDataRootForBoot, openCoreDb } from './db.js';
 import { applyMigrations } from './migrate.js';
+import { coreTarget } from './workspace-target.js';
 
 describe('createBetterAuth', () => {
   it.each([
@@ -945,6 +962,533 @@ describe('createBetterAuth', () => {
       expect(eleventh.status).toBe(429);
     } finally {
       coreDb.sqlite.close();
+      await shutdownAllCoreStorageClients();
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  });
+
+  async function initFreshS2ServerRoot(prefix: string) {
+    const dataRoot = mkdtempSync(join(tmpdir(), prefix));
+    const fresh = await admitDataRootForBoot(dataRoot);
+    expect(fresh).toBe(true);
+    await prepareDatabases(dataRoot, {
+      freshInitialization: true,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+      initializeShippedConfigDefaults: true,
+    });
+    const issued = await ensureServerBootstrapTokenForStartup({ dataRoot });
+    expect(issued).not.toBeNull();
+    await shutdownAllCoreStorageClients();
+    return { dataRoot, issued: issued! };
+  }
+
+  function countServerRuntimeRows(dataRoot: string) {
+    const db = openCoreDb(dataRoot);
+    try {
+      const revisions = (
+        db.sqlite
+          .prepare(
+            "SELECT COUNT(*) AS count FROM config_revisions WHERE scope_kind = 'server' AND kind = 'server.runtime'"
+          )
+          .get() as { count: number }
+      ).count;
+      const decisions = (
+        db.sqlite
+          .prepare(
+            "SELECT COUNT(*) AS count FROM permission_decisions WHERE action = 'config.initial-browser-origin.set'"
+          )
+          .get() as { count: number }
+      ).count;
+      const audits = (
+        db.sqlite
+          .prepare(
+            "SELECT COUNT(*) AS count FROM audit_events WHERE category = 'system' AND action = 'config.apply' AND resource = 'server:server:server.runtime:default'"
+          )
+          .get() as { count: number }
+      ).count;
+      return { revisions, decisions, audits };
+    } finally {
+      db.sqlite.close();
+    }
+  }
+
+  it('lets the locked host operator set, correct, and replay the initial server browser origin before bootstrap and routes allowed origins to auth', async () => {
+    const { dataRoot, issued } = await initFreshS2ServerRoot('openkit-initial-origin-');
+    try {
+      const secret = randomBytes(32).toString('hex');
+      const startup = loadStartupBootAndConfig({
+        dataRoot,
+        env: { OPENKIT_CORE_MODE: 'server', BETTER_AUTH_SECRET: secret },
+        runtimeConfigOptions: { quarantineMalformedWorkspaceConfig: true, version: 1 },
+        hasActiveS2Config: true,
+      });
+      const runtimeConfig = createRuntimeConfigManager({
+        dataRoot,
+        initialSnapshot: startup.initialSnapshot,
+        s2ConfigActive: true,
+      });
+      await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
+      await shutdownAllCoreStorageClients();
+
+      const buildOriginApp = () => {
+        const auth = createBetterAuth(
+          { dataRoot },
+          {
+            mode: 'server',
+            env: { BETTER_AUTH_SECRET: secret },
+            openKitConfig: runtimeConfig.current().openKitConfig,
+            currentOpenKitConfig: () => runtimeConfig.current().openKitConfig,
+          }
+        );
+        const app = new Hono();
+        app.use(
+          '/api/*',
+          createBrowserOriginCheck({
+            mode: 'server',
+            config: () => runtimeConfig.current().openKitConfig,
+            betterAuth: auth,
+          })
+        );
+        app.all('/api/auth/*', (c) => auth.handler(c.req.raw));
+        return { app, auth };
+      };
+
+      // Missing origin before bootstrap gives clear operator guidance without leaking host paths or secrets.
+      const beforeOrigin = buildOriginApp();
+      const missingRes = await beforeOrigin.app.request(
+        'http://127.0.0.1:3000/api/auth/get-session',
+        {
+          headers: { origin: 'https://first.example.test' },
+        }
+      );
+      expect(missingRes.status).toBe(403);
+      expect(missingRes.headers.get('access-control-allow-origin')).toBeNull();
+      const missingBody = (await missingRes.json()) as { code: string; message: string };
+      expect(missingBody.code).toBe('cors_origin_forbidden');
+      expect(missingBody.message).toContain('openkit-operator bootstrap set-browser-origin');
+      expect(missingBody.message).not.toContain(dataRoot);
+      expect(missingBody.message).not.toContain(issued.token);
+
+      const initialCounts = countServerRuntimeRows(dataRoot);
+      expect(initialCounts).toEqual({ revisions: 1, decisions: 0, audits: 0 });
+
+      // Malformed and wildcard origins are refused with zero writes.
+      for (const badOrigin of [
+        '*',
+        'http://*',
+        'https://*',
+        'https://*.example.test',
+        'https://first.example.test/',
+        'https://first.example.test/app',
+        `https://${['user', 'placeholder'].join(':')}@first.example.test`,
+        'https://first.example.test:443',
+        'ftp://first.example.test',
+      ]) {
+        await expect(
+          runOpenKitOperatorCli(
+            ['bootstrap', 'set-browser-origin', '--data-root', dataRoot, '--origin', badOrigin],
+            { write: () => {} }
+          )
+        ).rejects.toMatchObject({ code: 'invalid_request' });
+      }
+      expect(countServerRuntimeRows(dataRoot)).toEqual(initialCounts);
+
+      // Direct storage write without an operator lock, with a live server boot lock, or with unrelated field edits refuses.
+      const readHead = async () =>
+        getCoreStorageClient(dataRoot).read(
+          coreTarget(dataRoot),
+          configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
+          { key: INITIAL_BROWSER_ORIGIN_KEY }
+        );
+      const head0 = await readHead();
+      const validNextText = serverRuntimeKindDescriptor.formatExportText(
+        serverRuntimeKindDescriptor.parseDocument(
+          {
+            ...(head0.selected!.document as ServerRuntimeConfigV1),
+            server: { publicBaseUrl: 'https://first.example.test' },
+          },
+          INITIAL_BROWSER_ORIGIN_KEY
+        ).document
+      );
+      await expect(
+        getCoreStorageClient(dataRoot).write(
+          coreTarget(dataRoot),
+          configStorageOperations.ops.applyInitialBrowserOriginCore,
+          {
+            requestId: randomUUID(),
+            origin: 'https://first.example.test',
+            expectedRevisionId: head0.selected!.revisionId,
+            targetGeneration: head0.targetGeneration,
+            text: validNextText,
+            reason: 'Unlocked probe.',
+          }
+        )
+      ).rejects.toMatchObject({ code: 'forbidden' });
+
+      const liveLock = acquireDataRootLock(dataRoot, { bootId: `boot_${randomUUID()}` });
+      try {
+        await expect(
+          getCoreStorageClient(dataRoot).write(
+            coreTarget(dataRoot),
+            configStorageOperations.ops.applyInitialBrowserOriginCore,
+            {
+              requestId: randomUUID(),
+              origin: 'https://first.example.test',
+              expectedRevisionId: head0.selected!.revisionId,
+              targetGeneration: head0.targetGeneration,
+              text: validNextText,
+              reason: 'Live server lock probe.',
+            }
+          )
+        ).rejects.toMatchObject({ code: 'forbidden' });
+      } finally {
+        liveLock.release();
+      }
+
+      const opLock = acquireDataRootLock(dataRoot, { bootId: `operator-${randomUUID()}` });
+      try {
+        const widenedText = serverRuntimeKindDescriptor.formatExportText(
+          serverRuntimeKindDescriptor.parseDocument(
+            {
+              ...(head0.selected!.document as ServerRuntimeConfigV1),
+              auth: { signup: { enabled: true } },
+              server: { publicBaseUrl: 'https://first.example.test' },
+            },
+            INITIAL_BROWSER_ORIGIN_KEY
+          ).document
+        );
+        await expect(
+          getCoreStorageClient(dataRoot).write(
+            coreTarget(dataRoot),
+            configStorageOperations.ops.applyInitialBrowserOriginCore,
+            {
+              requestId: randomUUID(),
+              origin: 'https://first.example.test',
+              expectedRevisionId: head0.selected!.revisionId,
+              targetGeneration: head0.targetGeneration,
+              text: widenedText,
+              reason: 'Unrelated signup widening probe.',
+            }
+          )
+        ).rejects.toMatchObject({ code: 'forbidden' });
+      } finally {
+        opLock.release();
+        await shutdownAllCoreStorageClients();
+      }
+      expect(countServerRuntimeRows(dataRoot)).toEqual(initialCounts);
+
+      // Set initial origin through the real host operator CLI and verify genuine decision + Audit.
+      const req1 = randomUUID();
+      const lines: string[] = [];
+      const first = (await runOpenKitOperatorCli(
+        [
+          'bootstrap',
+          'set-browser-origin',
+          '--data-root',
+          dataRoot,
+          '--origin',
+          'https://first.example.test',
+          '--request-id',
+          req1,
+        ],
+        { write: (line) => lines.push(line) }
+      )) as InitialBrowserOriginSummary;
+      expect(first).toMatchObject({
+        status: 'completed',
+        origin: 'https://first.example.test',
+        previousOrigin: null,
+        predecessorId: head0.selected!.revisionId,
+        replayed: false,
+      });
+      expect(JSON.parse(lines[0]!)).toEqual(first);
+      expect(countServerRuntimeRows(dataRoot)).toEqual({ revisions: 2, decisions: 1, audits: 1 });
+
+      // Lost-reply replay of the same request id before bootstrap returns the same decision/revision with zero new rows.
+      const replayLock = acquireDataRootLock(dataRoot, { bootId: `operator-${randomUUID()}` });
+      try {
+        const replayed = await getCoreStorageClient(dataRoot).write(
+          coreTarget(dataRoot),
+          configStorageOperations.ops.applyInitialBrowserOriginCore,
+          {
+            requestId: req1,
+            origin: 'https://first.example.test',
+            expectedRevisionId: head0.selected!.revisionId,
+            targetGeneration: head0.targetGeneration,
+            text: validNextText,
+            reason:
+              'Host operator set initial server.publicBaseUrl before administrator bootstrap.',
+          }
+        );
+        expect(replayed.replayed).toBe(true);
+        expect(replayed.value.revision.revisionId).toBe(first.revisionId);
+        expect(replayed.value.revision.decisionId).toBe(first.decisionId);
+        expect(replayed.value.revision.auditEventId).toBe(first.auditEventId);
+      } finally {
+        replayLock.release();
+        await shutdownAllCoreStorageClients();
+      }
+      expect(countServerRuntimeRows(dataRoot)).toEqual({ revisions: 2, decisions: 1, audits: 1 });
+
+      // Correct origin before bootstrap: writes chained revision, second decision, and second system Audit.
+      const second = (await runOpenKitOperatorCli(
+        [
+          'bootstrap',
+          'set-browser-origin',
+          '--data-root',
+          dataRoot,
+          '--origin',
+          'https://final.example.test',
+        ],
+        { write: () => {} }
+      )) as InitialBrowserOriginSummary;
+      expect(second).toMatchObject({
+        status: 'completed',
+        origin: 'https://final.example.test',
+        previousOrigin: 'https://first.example.test',
+        predecessorId: first.revisionId,
+        replayed: false,
+      });
+      expect(countServerRuntimeRows(dataRoot)).toEqual({ revisions: 3, decisions: 2, audits: 2 });
+
+      // Hydrate into runtimeConfig and prove only the corrected origin reaches Better Auth while others get 403.
+      await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
+      expect(runtimeConfig.current().openKitConfig.server?.publicBaseUrl).toBe(
+        'https://final.example.test'
+      );
+      expect(runtimeConfig.current().openKitConfig.defaults?.defaultAgentId).toBe('agent_pi');
+      const afterOrigin = buildOriginApp();
+      expect(afterOrigin.auth.options.baseURL).toBe('https://final.example.test');
+
+      const allowedRes = await afterOrigin.app.request(
+        'https://final.example.test/api/auth/sign-up/email',
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            origin: 'https://final.example.test',
+          },
+          body: JSON.stringify({
+            email: 'browser-owner@example.test',
+            name: 'Browser Owner',
+            password: 'browser-owner-password-2026',
+          }),
+        }
+      );
+      expect(allowedRes.headers.get('access-control-allow-origin')).toBe(
+        'https://final.example.test'
+      );
+      expect(allowedRes.status).toBe(403);
+      expect(((await allowedRes.json()) as { message?: string }).message).toBe(
+        'Server bootstrap is incomplete.'
+      );
+
+      for (const disallowedOrigin of ['https://first.example.test', 'https://other.example.test']) {
+        const denied = await afterOrigin.app.request(
+          'https://final.example.test/api/auth/get-session',
+          { headers: { origin: disallowedOrigin } }
+        );
+        expect(denied.status).toBe(403);
+        expect(denied.headers.get('access-control-allow-origin')).toBeNull();
+        expect(await denied.json()).toMatchObject({
+          code: 'cors_origin_forbidden',
+          message: 'Browser origin is not allowed.',
+        });
+      }
+    } finally {
+      await shutdownAllCoreStorageClients();
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses host-operator browser origin changes, replays, and races once an administrator exists while keeping ordinary admin publication working', async () => {
+    const { dataRoot, issued } = await initFreshS2ServerRoot('openkit-origin-post-admin-');
+    try {
+      const head0 = await getCoreStorageClient(dataRoot).read(
+        coreTarget(dataRoot),
+        configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
+        { key: INITIAL_BROWSER_ORIGIN_KEY }
+      );
+      await shutdownAllCoreStorageClients();
+
+      const req1 = randomUUID();
+      const first = (await runOpenKitOperatorCli(
+        [
+          'bootstrap',
+          'set-browser-origin',
+          '--data-root',
+          dataRoot,
+          '--origin',
+          'https://initial.example.test',
+          '--request-id',
+          req1,
+        ],
+        { write: () => {} }
+      )) as InitialBrowserOriginSummary;
+      expect(first.status).toBe('completed');
+
+      const head1 = await getCoreStorageClient(dataRoot).read(
+        coreTarget(dataRoot),
+        configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
+        { key: INITIAL_BROWSER_ORIGIN_KEY }
+      );
+      const raceText = serverRuntimeKindDescriptor.formatExportText(
+        serverRuntimeKindDescriptor.parseDocument(
+          {
+            ...(head1.selected!.document as ServerRuntimeConfigV1),
+            server: { publicBaseUrl: 'https://raced.example.test' },
+          },
+          INITIAL_BROWSER_ORIGIN_KEY
+        ).document
+      );
+
+      // Race bootstrap consumption against an operator origin write on the same serialized Core writer.
+      const raceLock = acquireDataRootLock(dataRoot, { bootId: `operator-${randomUUID()}` });
+      let consumed: Awaited<ReturnType<typeof consumeServerBootstrapToken>>;
+      let raceOriginOutcome: PromiseSettledResult<unknown>;
+      try {
+        const [consumeResult, originResult] = await Promise.allSettled([
+          consumeServerBootstrapToken(
+            { dataRoot },
+            {
+              token: issued.token,
+              ownerUserId: allocateEntityId('usr'),
+              displayName: 'Initial Administrator',
+              email: 'admin-race@example.test',
+              password: 'initial-admin-password-2026',
+              tokenExpiresAt: '2999-01-01T00:00:00.000Z',
+            }
+          ),
+          getCoreStorageClient(dataRoot).write(
+            coreTarget(dataRoot),
+            configStorageOperations.ops.applyInitialBrowserOriginCore,
+            {
+              requestId: randomUUID(),
+              origin: 'https://raced.example.test',
+              expectedRevisionId: head1.selected!.revisionId,
+              targetGeneration: head1.targetGeneration,
+              text: raceText,
+              reason: 'Concurrent race probe.',
+            }
+          ),
+        ]);
+        expect(consumeResult.status).toBe('fulfilled');
+        consumed = (consumeResult as PromiseFulfilledResult<typeof consumed>).value;
+        expect(consumed.status).toBe('consumed');
+        raceOriginOutcome = originResult;
+      } finally {
+        raceLock.release();
+        await shutdownAllCoreStorageClients();
+      }
+
+      const countsAfterBootstrap = countServerRuntimeRows(dataRoot);
+      if (raceOriginOutcome.status === 'rejected') {
+        expect(raceOriginOutcome.reason).toMatchObject({ code: 'forbidden' });
+        expect(countsAfterBootstrap).toEqual({ revisions: 2, decisions: 1, audits: 1 });
+      } else {
+        expect(countsAfterBootstrap).toEqual({ revisions: 3, decisions: 2, audits: 2 });
+      }
+
+      // Post-admin operator command refuses with zero writes.
+      await expect(
+        runOpenKitOperatorCli(
+          [
+            'bootstrap',
+            'set-browser-origin',
+            '--data-root',
+            dataRoot,
+            '--origin',
+            'https://after-admin.example.test',
+          ],
+          { write: () => {} }
+        )
+      ).rejects.toBeInstanceOf(AdminRecoveryError);
+      expect(countServerRuntimeRows(dataRoot)).toEqual(countsAfterBootstrap);
+
+      // Post-admin replay of an earlier pre-bootstrap request id also refuses with zero writes.
+      const replayText = serverRuntimeKindDescriptor.formatExportText(
+        serverRuntimeKindDescriptor.parseDocument(
+          {
+            ...(head0.selected!.document as ServerRuntimeConfigV1),
+            server: { publicBaseUrl: 'https://initial.example.test' },
+          },
+          INITIAL_BROWSER_ORIGIN_KEY
+        ).document
+      );
+      const postAdminLock = acquireDataRootLock(dataRoot, { bootId: `operator-${randomUUID()}` });
+      try {
+        await expect(
+          getCoreStorageClient(dataRoot).write(
+            coreTarget(dataRoot),
+            configStorageOperations.ops.applyInitialBrowserOriginCore,
+            {
+              requestId: req1,
+              origin: 'https://initial.example.test',
+              expectedRevisionId: head0.selected!.revisionId,
+              targetGeneration: head0.targetGeneration,
+              text: replayText,
+              reason:
+                'Host operator set initial server.publicBaseUrl before administrator bootstrap.',
+            }
+          )
+        ).rejects.toMatchObject({ code: 'forbidden' });
+      } finally {
+        postAdminLock.release();
+      }
+      expect(countServerRuntimeRows(dataRoot)).toEqual(countsAfterBootstrap);
+
+      // Ordinary administrator config.apply continues seamlessly from the operator-committed head.
+      if (consumed.status !== 'consumed') throw new Error('Expected consumed bootstrap.');
+      const currentHead = await getCoreStorageClient(dataRoot).read(
+        coreTarget(dataRoot),
+        configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
+        { key: INITIAL_BROWSER_ORIGIN_KEY }
+      );
+      const adminNextText = serverRuntimeKindDescriptor.formatExportText(
+        serverRuntimeKindDescriptor.parseDocument(
+          {
+            ...(currentHead.selected!.document as ServerRuntimeConfigV1),
+            server: { publicBaseUrl: 'https://admin-updated.example.test' },
+          },
+          INITIAL_BROWSER_ORIGIN_KEY
+        ).document
+      );
+      const adminWrite = await getCoreStorageClient(dataRoot).write(
+        coreTarget(dataRoot),
+        configStorageOperations.ops.applyTextCore,
+        {
+          actor: {
+            kind: 'token',
+            userId: consumed.record.ownerUserId,
+            tokenId: consumed.tokenId,
+            tokenScope: 'server-admin',
+            tokenWorkspaceIds: [],
+          },
+          actorRef: {
+            kind: 'integration',
+            id: consumed.tokenId,
+            responsibleUserId: consumed.record.ownerUserId,
+          },
+          caller: {
+            kind: 'user',
+            userId: consumed.record.ownerUserId,
+            isDeploymentAdministrator: true,
+          },
+          serverMode: true,
+          requestId: randomUUID(),
+          key: INITIAL_BROWSER_ORIGIN_KEY,
+          expectedRevisionId: currentHead.selected!.revisionId,
+          text: adminNextText,
+          remove: false,
+          reason: 'Administrator updated server.publicBaseUrl after bootstrap.',
+          targetGeneration: currentHead.targetGeneration,
+        }
+      );
+      expect(adminWrite.replayed).toBe(false);
+      expect(adminWrite.value.revision.predecessorId).toBe(currentHead.selected!.revisionId);
+      expect(
+        (adminWrite.value.revision.document as ServerRuntimeConfigV1).server?.publicBaseUrl
+      ).toBe('https://admin-updated.example.test');
+    } finally {
       await shutdownAllCoreStorageClients();
       rmSync(dataRoot, { recursive: true, force: true });
     }
