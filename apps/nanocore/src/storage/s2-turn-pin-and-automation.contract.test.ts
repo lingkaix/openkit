@@ -11,7 +11,7 @@ import {
   ProviderConfigV2Schema,
   WorkspaceSettingsConfigV2Schema,
 } from '@openkit/config-schema';
-import { allocateEntityId } from '@openkit/protocol';
+import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -34,6 +34,7 @@ import {
   resolvePinnedTurnConfigRevisions,
 } from '../config/config-turn-continuity.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { StoredWorkspaceV1Schema } from '../history/retained-work-metadata-v1.js';
 import { getTurnMetadata, workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn } from '../history/work-history-writes.js';
 import { OperationError } from '../operation-error.js';
@@ -126,6 +127,18 @@ describe('Wave 2 Runner Finding 2: off-Main pinned Turn config lookup by (key, r
 
     const coreSql = wrapDbSql(fixture.core);
     const wsSql = wrapDbSql(fixture.workspace);
+    const wsRow = StoredWorkspaceV1Schema.parse(
+      writeRetainedV1({
+        id: workspaceId,
+        kind: 'general',
+        name: 'Pinned Turn WS',
+        createdAt: '2026-12-28T11:00:00.000Z',
+        updatedAt: '2026-12-28T11:00:00.000Z',
+      })
+    );
+    fixture.workspace
+      .prepare(`UPDATE control_workspaces SET record_json = ? WHERE id = ?`)
+      .run(JSON.stringify(wsRow), workspaceId);
     const historyScope = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
     const seedTurnRow = async (turnId: string) => {
       const threadId = allocateEntityId('th');
@@ -780,6 +793,7 @@ describe('Wave 2 Runner Finding 2: off-Main pinned Turn config lookup by (key, r
     liveManager.publishCommittedConfigRevision(wsSettingsKey, settingsRevB.document, false, {
       revisionId: settingsRevB.revisionId,
       documentDigest: settingsRevB.documentDigest,
+      workspaceName: 'Pinned Overlay Team WS',
     });
     liveManager.publishCommittedConfigRevision(wsDataSourcesKey, dsRevB.document, false, {
       revisionId: dsRevB.revisionId,
@@ -829,6 +843,7 @@ describe('Wave 2 Runner Finding 2: off-Main pinned Turn config lookup by (key, r
     const overlayWs = overlaySnapshot.workspaceConfigs.find(
       (entry) => entry.workspaceId === workspaceId
     )?.config.workspace;
+    expect(overlayWs?.name).toBe('Pinned Overlay Team WS');
     expect(overlayWs?.defaultAgentId).toBeUndefined();
     expect(overlayWs?.knowledgeMounts).toBeUndefined();
     expect(overlaySnapshot.openKitConfig.defaults).toBeUndefined();

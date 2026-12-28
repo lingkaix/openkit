@@ -293,6 +293,7 @@ export type WorkspaceMcpEntryIdentity = Pick<
 
 /** S2 SQLite Workspace standing-configuration snapshot loaded off-Main after a Workspace swap. */
 export interface RecoveredWorkspaceSqlConfig {
+  readonly workspaceName?: string | undefined;
   readonly workspaceSettings: {
     readonly revisionId: string;
     readonly documentDigest: string;
@@ -470,7 +471,13 @@ export interface RuntimeConfigManager {
     key: ConfigEntityKey,
     document: unknown | null,
     removed: boolean,
-    meta?: { readonly revisionId: string; readonly documentDigest: string } | undefined
+    meta?:
+      | {
+          readonly revisionId: string;
+          readonly documentDigest: string;
+          readonly workspaceName?: string | undefined;
+        }
+      | undefined
   ): void;
   /**
    * Drops the cached Workspace MCP server catalog and its `supply.catalog/default` committed ref
@@ -1653,6 +1660,14 @@ export function createRuntimeConfigManager(
       if (key.kind === 'workspace.settings' && !removed && document) {
         const ws = document as WorkspaceSettingsConfigV2;
         const previous = findWorkspaceConfig(current, key.ownerId);
+        const resolvedName = meta?.workspaceName?.trim() || previous?.config.workspace.name?.trim();
+        if (!resolvedName) {
+          throw new OperationError(
+            'recovery_required',
+            `Workspace ${key.ownerId} settings projection requires an authoritative Workspace name.`,
+            409
+          );
+        }
         const prevPolicy = previous?.config.workspace.policy;
         const nextWsPolicy =
           prevPolicy?.mediation !== undefined || ws.workDataCapture !== undefined
@@ -1669,7 +1684,7 @@ export function createRuntimeConfigManager(
         const mergedConfig = WorkspaceConfigSchema.parse({
           schemaVersion: 1,
           workspace: {
-            name: previous?.config.workspace.name ?? key.ownerId,
+            name: resolvedName,
             ...(defaultKnowledgeBaseId !== undefined ? { defaultKnowledgeBaseId } : {}),
             ...(ws.channels === 'off' ? { channels: 'off' } : {}),
             ...(ws.defaultAgentId !== undefined ? { defaultAgentId: ws.defaultAgentId } : {}),
@@ -1921,6 +1936,14 @@ export function createRuntimeConfigManager(
       const now = new Date().toISOString();
       const ws = loaded.workspaceSettings.document;
       const previous = findWorkspaceConfig(current, workspaceId);
+      const resolvedName = loaded.workspaceName?.trim() || previous?.config.workspace.name?.trim();
+      if (!resolvedName) {
+        throw new OperationError(
+          'recovery_required',
+          `Restored Workspace ${workspaceId} projection requires an authoritative Workspace name.`,
+          409
+        );
+      }
       const prevPolicy = previous?.config.workspace.policy;
       const nextWsPolicy =
         prevPolicy?.mediation !== undefined || ws.workDataCapture !== undefined
@@ -1935,7 +1958,7 @@ export function createRuntimeConfigManager(
       const mergedConfig = WorkspaceConfigSchema.parse({
         schemaVersion: 1,
         workspace: {
-          name: previous?.config.workspace.name ?? workspaceId,
+          name: resolvedName,
           ...(defaultKnowledgeBaseId !== undefined ? { defaultKnowledgeBaseId } : {}),
           ...(ws.channels === 'off' ? { channels: 'off' } : {}),
           ...(ws.defaultAgentId !== undefined ? { defaultAgentId: ws.defaultAgentId } : {}),

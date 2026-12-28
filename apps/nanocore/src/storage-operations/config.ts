@@ -8,6 +8,7 @@ import {
   ConfigScopeKindSchema,
 } from '@openkit/config-schema';
 import type { ActorRef } from '@openkit/protocol';
+import { WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import {
   applyConfigBundleInTx,
@@ -44,6 +45,10 @@ import {
   type StorageReadTx,
   type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
+import {
+  readWorkspaceIdentityInTx,
+  type WorkspaceIdentityFromStorage,
+} from '../storage/workspace-identity-read.js';
 
 const ActorRefPayloadSchema = z
   .object({
@@ -229,6 +234,12 @@ const ReadTurnRefsPayloadSchema = z
   })
   .strict();
 
+const ReadWorkspaceIdentityPayloadSchema = z
+  .object({
+    workspaceId: WorkspaceIdSchema,
+  })
+  .strict();
+
 export interface ConfigReadHeadResult {
   readonly currentRevisionId: string | null;
   readonly selected: ConfigStoredRevision<unknown> | null;
@@ -277,12 +288,39 @@ type BundleExportPayload = z.infer<typeof BundleExportPayloadSchema>;
 type BundleApplyPayload = z.infer<typeof BundleApplyPayloadSchema>;
 type RecordTurnRefsPayload = z.infer<typeof RecordTurnRefsPayloadSchema>;
 type ReadTurnRefsPayload = z.infer<typeof ReadTurnRefsPayloadSchema>;
+type ReadWorkspaceIdentityPayload = z.infer<typeof ReadWorkspaceIdentityPayloadSchema>;
 
 /**
  * Sealed off-Main Storage Worker operations for the S2 unified SQLite configuration spine
  * (`config_heads` / `config_revisions` across `core`, `workspace`, and `user` databases).
  */
 export const configStorageOperations = defineOwnerStorageOperations('Entry', {
+  readWorkspaceIdentity: {
+    kind: 'read',
+    op: 'config.spine.read-workspace-identity',
+    families: ['workspace'],
+    validateInput: (payload: unknown): ReadWorkspaceIdentityPayload =>
+      ReadWorkspaceIdentityPayloadSchema.parse(payload),
+    bindSubject: (input: ReadWorkspaceIdentityPayload) =>
+      bindScopeDbKey('workspace', input.workspaceId),
+    authorize: () => ({ allowed: true, grant: null }),
+    validateOutput: (value: unknown) => value as WorkspaceIdentityFromStorage | null,
+    handler: (ctx, input: ReadWorkspaceIdentityPayload): WorkspaceIdentityFromStorage | null => {
+      try {
+        return readWorkspaceIdentityInTx(ctx.tx, input.workspaceId);
+      } catch (err) {
+        if (err instanceof OperationError && err.code === 'recovery_required') {
+          throw new StorageOperationRefusalError(
+            'recovery_required',
+            { owner: 'Entry', check: 'workspace-identity-read', stage: 'execute' },
+            { cause: err }
+          );
+        }
+        throw err;
+      }
+    },
+  },
+
   readHeadOrRevision: {
     kind: 'read',
     op: 'config.spine.read',

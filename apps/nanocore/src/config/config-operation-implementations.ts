@@ -6,7 +6,6 @@ import {
   ConfigEntityKeySchema,
   type ConfigScopeKind,
   type WorkspaceDataSourcesConfigV2,
-  type WorkspaceSettingsConfigV2,
 } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import type { Actor } from '../auth/identity.js';
@@ -370,6 +369,23 @@ export function createConfigOperationImplementations(
 
       // Immediately project the committed SQLite revision into the live runtime snapshot at its
       // exact activation horizon without writing any configuration file or calling runtime.reload.
+      let workspaceName: string | undefined;
+      if (input.key.kind === 'workspace.settings' && !applied.revision.removed) {
+        const identity = await getCoreStorageClient(dataRoot).read(
+          target as StorageDbTarget<'workspace'>,
+          configStorageOperations.ops.readWorkspaceIdentity,
+          { workspaceId: input.key.ownerId },
+          { signal: context.signal }
+        );
+        if (!identity) {
+          throw new OperationError(
+            'recovery_required',
+            `Workspace ${input.key.ownerId} is missing its authoritative control_workspaces record.`,
+            409
+          );
+        }
+        workspaceName = identity.name;
+      }
       runtimeConfig.publishCommittedConfigRevision(
         input.key,
         applied.revision.document,
@@ -377,6 +393,7 @@ export function createConfigOperationImplementations(
         {
           revisionId: applied.revision.revisionId,
           documentDigest: applied.revision.documentDigest,
+          ...(workspaceName !== undefined ? { workspaceName } : {}),
         }
       );
 
@@ -468,6 +485,26 @@ export function createConfigOperationImplementations(
           ).value;
 
       if (!input.dryRun && applied.missingBindings.length === 0) {
+        let workspaceName: string | undefined;
+        if (
+          input.scopeKind === 'workspace' &&
+          applied.results.some((member) => member.key.kind === 'workspace.settings')
+        ) {
+          const identity = await getCoreStorageClient(dataRoot).read(
+            target as StorageDbTarget<'workspace'>,
+            configStorageOperations.ops.readWorkspaceIdentity,
+            { workspaceId: input.ownerId },
+            { signal: context.signal }
+          );
+          if (!identity) {
+            throw new OperationError(
+              'recovery_required',
+              `Workspace ${input.ownerId} is missing its authoritative control_workspaces record.`,
+              409
+            );
+          }
+          workspaceName = identity.name;
+        }
         // Re-read each applied member from SQLite and install into the live runtime view.
         for (const member of applied.results) {
           const read = await getCoreStorageClient(dataRoot).read(
@@ -484,6 +521,9 @@ export function createConfigOperationImplementations(
               {
                 revisionId: read.selected.revisionId,
                 documentDigest: read.selected.documentDigest,
+                ...(member.key.kind === 'workspace.settings' && workspaceName !== undefined
+                  ? { workspaceName }
+                  : {}),
               }
             );
           }
@@ -643,7 +683,8 @@ export async function hydrateRuntimeConfigFromS2Storage(
   const hydrateScope = async (
     target: StorageDbTarget<'core' | 'workspace' | 'user'>,
     scopeKind: ConfigScopeKind,
-    ownerId: string
+    ownerId: string,
+    workspaceName?: string | undefined
   ): Promise<void> => {
     const heads = await client.read(
       target,
@@ -663,6 +704,9 @@ export async function hydrateRuntimeConfigFromS2Storage(
         runtimeConfig.publishCommittedConfigRevision(key, read.selected.document, false, {
           revisionId: read.selected.revisionId,
           documentDigest: read.selected.documentDigest,
+          ...(key.kind === 'workspace.settings' && workspaceName !== undefined
+            ? { workspaceName }
+            : {}),
         });
         hydratedCount += 1;
       }
@@ -682,7 +726,20 @@ export async function hydrateRuntimeConfigFromS2Storage(
       access: 'read',
       signal,
     });
-    await hydrateScope(wsTarget, 'workspace', ws.workspaceId);
+    const identity = await client.read(
+      wsTarget,
+      configStorageOperations.ops.readWorkspaceIdentity,
+      { workspaceId: ws.workspaceId },
+      { signal }
+    );
+    if (!identity) {
+      throw new OperationError(
+        'recovery_required',
+        `Workspace ${ws.workspaceId} is missing its authoritative control_workspaces record.`,
+        409
+      );
+    }
+    await hydrateScope(wsTarget, 'workspace', ws.workspaceId, identity.name);
   }
 
   const usersDir = join(dataRoot, 'users');
@@ -764,27 +821,17 @@ export async function refreshRestoredWorkspaceConfigFromS2Storage(
     signal: options?.signal,
   });
 
-  const settingsKey: ConfigEntityKey = {
-    scopeKind: 'workspace',
-    ownerId: workspaceId,
-    kind: 'workspace.settings',
-    instanceId: 'default',
-  };
-  const settingsRead = await client.read(
+  const identity = await client.read(
     wsTarget,
-    configStorageOperations.ops.readHeadOrRevision,
-    { key: settingsKey },
+    configStorageOperations.ops.readWorkspaceIdentity,
+    { workspaceId },
     { signal: options?.signal }
   );
-  if (
-    !settingsRead.selected ||
-    settingsRead.selected.removed ||
-    settingsRead.selected.document === null
-  ) {
+  if (!identity || !identity.settingsHead) {
     throw new OperationError(
       'recovery_required',
-      `Restored Workspace ${workspaceId} is missing an active SQLite workspace.settings/default head.`,
-      503
+      `Restored Workspace ${workspaceId} is missing its authoritative SQLite name or workspace.settings/default head.`,
+      409
     );
   }
 
@@ -844,11 +891,8 @@ export async function refreshRestoredWorkspaceConfigFromS2Storage(
   return runtimeConfig.reloadRecoveredWorkspaceFromSql(
     workspaceId,
     {
-      workspaceSettings: {
-        revisionId: settingsRead.selected.revisionId,
-        documentDigest: settingsRead.selected.documentDigest,
-        document: settingsRead.selected.document as WorkspaceSettingsConfigV2,
-      },
+      workspaceName: identity.name,
+      workspaceSettings: identity.settingsHead,
       workspaceDataSources,
       workspaceMcpCatalog,
     },
