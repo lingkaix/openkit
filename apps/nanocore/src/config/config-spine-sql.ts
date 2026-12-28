@@ -686,6 +686,14 @@ export function publishConfigRevisionInTx<TDoc>(
   const meta = requireConfigKindMeta(key.kind);
   const remove = Boolean(args.remove);
 
+  if (typeof args.decisionId !== 'string' || args.decisionId.trim().length === 0) {
+    throw new OperationError(
+      'invalid_request',
+      'Ordinary configuration publication requires a non-empty decision identifier.',
+      400
+    );
+  }
+
   if (remove && !meta.removable) {
     throw new OperationError(
       'invalid_request',
