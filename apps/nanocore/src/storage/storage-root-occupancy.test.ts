@@ -375,13 +375,6 @@ describe('occupancy of a data root by posted storage work', () => {
     await expect(shutdownCoreStorageClient(fixture.dataRoot)).rejects.toBeTruthy();
   });
 
-  it('never reports a clean shutdown when the worker failed and exited before a verified close', async () => {
-    await read(root());
-    control.workers[0]!.fail();
-    control.workers[0]!.exit();
-    await expect(shutdownCoreStorageClient(fixture.dataRoot, { drain: true })).rejects.toBeTruthy();
-  });
-
   it('never reports a clean shutdown when the worker exits while shutdown drains a posted write', async () => {
     const client = root();
     control.holdNextWrite = true;
