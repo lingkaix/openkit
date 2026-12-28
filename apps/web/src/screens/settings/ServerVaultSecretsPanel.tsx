@@ -19,6 +19,9 @@ import {
   VaultInventory,
 } from './vault-choices';
 
+const SECRET_CHANGED =
+  'This secret changed. Review the current inventory and choose the secret again.';
+
 /** Preserve only the HTTP status and fixed safe diagnostic, never backend or submitted material. */
 function safeFailure(error: unknown) {
   return new ApiCallError(
@@ -188,12 +191,19 @@ export function ServerVaultSecretsPanel() {
   const denied = [inventory.error, mutation.error].some(
     (error) => error instanceof ApiCallError && [401, 403].includes(error.status)
   );
+  const selectionChanged =
+    rotating !== null &&
+    (!referenceChoices(inventory.data?.references ?? []).some(
+      (choice) => choice.id === rotating.referenceId
+    ) ||
+      inventory.data?.references.find((item) => item.referenceId === rotating.referenceId)
+        ?.currentVersion !== rotating.expectedVersion);
   useEffect(() => {
-    if (denied || inventory.isError || disconnected) {
+    if (denied || inventory.isError || disconnected || selectionChanged) {
       hold.current = null;
       setMaterial('');
     }
-  }, [denied, inventory.isError, disconnected]);
+  }, [denied, inventory.isError, disconnected, selectionChanged]);
   useEffect(
     () => () => {
       hold.current = null;
@@ -208,10 +218,9 @@ export function ServerVaultSecretsPanel() {
     capabilityId || 'No new capability restriction',
     redactSecretShapedText(expiresAt) || 'No new expiry',
   ].join(' · ');
-  const choices = referenceChoices(inventory.data?.references ?? []);
-  const current = choices.find((choice) => choice.id === rotating?.referenceId);
   const busy = inventory.isFetching || mutation.isPending || rotationPhase !== null;
   const disabled =
+    selectionChanged ||
     Boolean(uncertainRequest) ||
     !inventory.isFetchedAfterMount ||
     busy ||
@@ -240,7 +249,7 @@ export function ServerVaultSecretsPanel() {
         (item) => item.referenceId === referenceId && item.status === 'active'
       );
       if (!present || present.currentVersion !== reference.currentVersion) {
-        setNotice('This secret changed. Review the current inventory and choose the secret again.');
+        setNotice(SECRET_CHANGED);
         return;
       }
       const connections = await serverSecretConnections(
@@ -359,6 +368,7 @@ export function ServerVaultSecretsPanel() {
           {rotationPhase === 'review' ? 'Checking connections…' : 'Replacing secret…'}
         </p>
       ) : null}
+      {selectionChanged ? <InlineAlert message={SECRET_CHANGED} /> : null}
       {notice ? <p role="status">{notice}</p> : null}
       {uncertainRequest ? (
         <InlineAlert
@@ -459,11 +469,9 @@ export function ServerVaultSecretsPanel() {
               inventory.dataUpdatedAt,
             ])}
             label={rotating ? 'Save replacement' : 'Add shared MCP secret'}
-            disabled={
-              disabled || !material || material.length > 65536 || (rotating !== null && !current)
-            }
+            disabled={disabled || !material || material.length > 65536}
             onConfirm={() => {
-              if (disabled || !material || (rotating && !current)) return;
+              if (disabled || !material) return;
               if (rotating) {
                 void replaceSecret();
                 return;

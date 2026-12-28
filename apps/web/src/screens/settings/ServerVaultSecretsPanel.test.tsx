@@ -1,7 +1,7 @@
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { expect, it, vi } from 'vitest';
@@ -262,6 +262,7 @@ async function replaceValue() {
   const field = screen.getByLabelText('Shared MCP secret value');
   await userEvent.type(field, CANARY);
   await userEvent.click(screen.getByRole('button', { name: 'Save replacement' }));
+  expect(await screen.findByRole('dialog')).toHaveTextContent('Replace version 7');
   await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
   await waitFor(() => expect(field).toHaveValue(''));
 }
@@ -282,8 +283,43 @@ function noMaterial(cache: QueryClient) {
   expect(screen.getByLabelText('Shared MCP secret value')).toHaveValue('');
 }
 
+it.each(['version changes', 'selection disappears'])(
+  'stops the open replacement without saving when the %s',
+  async (change) => {
+    const { operations, rotate, cache, current } = rotationSetup();
+    await userEvent.click(await screen.findByRole('button', { name: 'Rotate' }));
+    await screen.findByText(/Replacing .*version 7/);
+    await userEvent.type(screen.getByLabelText('Shared MCP secret value'), CANARY);
+    await userEvent.click(screen.getByRole('button', { name: 'Save replacement' }));
+    expect(await screen.findByRole('dialog')).toHaveTextContent('Replace version 7');
+    operations['vault.server-mcp-reference-list'].mockResolvedValue({
+      items: change === 'version changes' ? [current] : [],
+    });
+    await act(() => cache.invalidateQueries({ queryKey: ['settings', 'server-mcp-vault'] }));
+    expect(
+      await screen.findByText(/This secret changed\. Review the current inventory/)
+    ).toBeVisible();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Save replacement' })).toBeDisabled();
+    expect(rotate).not.toHaveBeenCalled();
+    expect(operations['vault.server-mcp-secret-create']).not.toHaveBeenCalled();
+    noMaterial(cache);
+  }
+);
+
+async function expectInventoryAfterReplacement({
+  operations,
+  rotate,
+}: ReturnType<typeof rotationSetup>) {
+  expect(await screen.findByText(/version 8.*active/i)).toBeVisible();
+  const reads = operations['vault.server-mcp-reference-list'].mock.invocationCallOrder;
+  expect(reads.some((order) => order > rotate.mock.invocationCallOrder[0]!)).toBe(true);
+  expect(operations['vault.server-mcp-secret-create']).not.toHaveBeenCalled();
+}
+
 it('confirms only the reviewed account and identifies ended permissions from current bindings', async () => {
-  const { rotate, update, current, unbound, workers, connection, cache } = rotationSetup();
+  const fixture = rotationSetup();
+  const { rotate, update, current, unbound, workers, connection, cache } = fixture;
   rotate.mockImplementationOnce(async () => {
     update();
     return { ...current, endedConnectorGrantIds: [workers, unbound] };
@@ -301,6 +337,8 @@ it('confirms only the reviewed account and identifies ended permissions from cur
   await userEvent.click(people);
   await replaceValue();
   expect(await screen.findByText(/Permissions ended/i)).toBeVisible();
+  expect(screen.getByText(/Secret replaced\. Saved version 8\./)).toBeVisible();
+  await expectInventoryAfterReplacement(fixture);
   expect(rotate).toHaveBeenCalledTimes(1);
   const input = rotate.mock.calls[0]![0];
   expect(input.material === CANARY).toBe(true);
@@ -328,7 +366,8 @@ it('confirms only the reviewed account and identifies ended permissions from cur
 it.each(['stale', 'unknown endings', 'lost reply'])(
   'reports %s without replaying the replacement',
   async (outcome) => {
-    const { rotate, update, current, cache, workers, unbound } = rotationSetup();
+    const fixture = rotationSetup();
+    const { rotate, update, current, cache, workers, unbound } = fixture;
     rotate.mockImplementationOnce(async () => {
       update([GRANT_ID, workers, unbound]);
       if (outcome === 'stale')
@@ -354,7 +393,10 @@ it.each(['stale', 'unknown endings', 'lost reply'])(
       expect(screen.getByText(/outcome unknown|outcome is (?:not known|unknown)/i)).toBeVisible();
     } else if (outcome === 'stale') {
       expect(await screen.findByText(/Someone else replaced this secret\./)).toBeVisible();
-      expect(await screen.findByText(/version 8.*active/i)).toBeVisible();
+      await expectInventoryAfterReplacement(fixture);
+      expect(screen.queryByText(/Secret replaced\.|Shared MCP Vault updated/)).toBeNull();
+      expect(input.referenceId).toBe(REFERENCE_ID);
+      expect(input.material === CANARY).toBe(true);
     } else {
       expect(await screen.findByText(/Which permissions ended is not known\./)).toBeVisible();
     }
