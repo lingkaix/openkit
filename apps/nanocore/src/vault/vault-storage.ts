@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import type { ConfigProviderKeyBinding } from '@openkit/app-api-schemas';
 import {
   type ActorRef,
   ActorRefSchema,
@@ -16,6 +17,9 @@ import { z } from 'zod';
 import { appendAuditEvent, auditEventFromRow, type PreparedAuditEvent } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import { revokeOpenKitAccessTokenRecordInTx } from '../auth/identity-tx.js';
+import { providerKindDescriptor } from '../config/config-kind-descriptors.js';
+import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
+import { readConfigHeadInTx } from '../config/config-spine-sql.js';
 import { readThreadRow } from '../history/history-records.js';
 import {
   readSubscriptionAccountObservationInTx,
@@ -111,6 +115,8 @@ import {
   resolveVaultFieldDeclaration,
   type SealedValue,
   SealedValueSchema,
+  type ServerProviderKeyWriteGuard,
+  ServerProviderKeyWriteGuardSchema,
   SINGLE_CONCEALED_VALUE_FIELDS,
   type StoredMaterial,
   StoredMaterialSchema,
@@ -228,6 +234,7 @@ const ReferenceCreateInputSchema = VaultOwnerTargetSchema.extend({
   expiresAt: z.string().min(1).nullable().optional(),
   login: HarnessLoginMetadataSchema.optional(),
   subscriptionObservation: SubscriptionObservationUpdateSchema.optional(),
+  providerKeyBinding: ServerProviderKeyWriteGuardSchema.optional(),
   now: z.string().min(1).optional(),
   audit: PreparedAuditSchema.optional(),
 }).strict();
@@ -253,7 +260,11 @@ const creationIdentity = {
   actor: ActorRefSchema,
   requestId: z.uuid(),
 };
-const ReferenceCommand = ReferenceCreateInputSchema.omit({ login: true, now: true }).extend({
+const ReferenceCommand = ReferenceCreateInputSchema.omit({
+  login: true,
+  now: true,
+  providerKeyBinding: true,
+}).extend({
   ...creationIdentity,
   sealed: StoredMaterialSchema.optional(),
 });
@@ -271,6 +282,7 @@ const ReferenceAdvanceInputSchema = VaultOwnerTargetSchema.extend({
   destinations: z.array(z.string().min(1)).nullable().optional(),
   expiresAt: z.string().min(1).nullable().optional(),
   subscriptionObservation: SubscriptionObservationUpdateSchema.optional(),
+  providerKeyBinding: ServerProviderKeyWriteGuardSchema.optional(),
   now: z.string().min(1).optional(),
   audit: PreparedAuditSchema.optional(),
 }).strict();
@@ -2756,6 +2768,22 @@ const vaultOperations = {
       inspectServerConnectorGrantInTx(ctx.tx, input, Date.now()),
   },
 
+  providerConfigHead: {
+    kind: 'read',
+    op: 'vault.provider.config-head',
+    families: ['core'],
+    validateInput: (value: unknown) => z.string().min(1).parse(value),
+    bindSubject: () => 'core',
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) =>
+      value as {
+        readonly revisionId: string;
+        readonly credentialSourceKind: string;
+        readonly secretRef: string | null;
+      } | null,
+    handler: (ctx: StorageReadContext, providerId: string) =>
+      readServerProviderKeyHeadInTx(ctx.tx, providerId),
+  },
   providerRemovalCheck: {
     kind: 'read',
     op: 'vault.provider.removal-check',
@@ -2965,6 +2993,9 @@ const vaultOperations = {
       ctx: StorageWriteContext,
       payload: z.infer<typeof ReferenceCreateInputSchema> & { creation?: CreationProof }
     ): CreateVaultReferenceResult => {
+      if (payload.providerKeyBinding) {
+        assertServerProviderKeyBindingInTx(ctx, payload.referenceId, payload.providerKeyBinding);
+      }
       const prior = readVaultReferenceInTx(ctx.tx, payload, payload.referenceId);
       if (prior) {
         if (
@@ -3081,6 +3112,9 @@ const vaultOperations = {
       ctx: StorageWriteContext,
       payload: z.infer<typeof ReferenceAdvanceInputSchema>
     ): RotationResult => {
+      if (payload.providerKeyBinding) {
+        assertServerProviderKeyBindingInTx(ctx, payload.referenceId, payload.providerKeyBinding);
+      }
       const reference = readVaultReferenceInTx(ctx.tx, payload, payload.referenceId);
       if (!reference) refuse('vault_reference_not_found', 'reference-exists');
       if (reference.login) refuse('vault_reference_conflict', 'login-advance-unavailable');
@@ -5818,6 +5852,15 @@ export type ServerProviderVaultEligibilityResult =
         | 'restore-confirmation-required';
     };
 
+/** Reads the active S2 SQLite Provider head for `vault.provider-api-key-set` off-Main. */
+export function readServerProviderKeyHeadOffMain(dataRoot: string, providerId: string) {
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    vaultOps.providerConfigHead,
+    providerId
+  );
+}
+
 /** Only a consistent Server item or a confirmed absence permits removing a Provider. */
 export function checkProviderKeyForRemoval(dataRoot: string, referenceId: string) {
   return getCoreStorageClient(dataRoot).read(
@@ -6053,6 +6096,9 @@ export async function createVaultReferenceOffMain(
         ...(input.subscriptionObservation !== undefined
           ? { subscriptionObservation: input.subscriptionObservation }
           : {}),
+        ...(input.providerKeyBinding !== undefined
+          ? { providerKeyBinding: input.providerKeyBinding }
+          : {}),
         ...(input.now !== undefined
           ? { now: typeof input.now === 'function' ? input.now() : input.now }
           : {}),
@@ -6168,6 +6214,9 @@ export async function advanceVaultReferenceOffMain(
               ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
               ...(input.subscriptionObservation !== undefined
                 ? { subscriptionObservation: input.subscriptionObservation }
+                : {}),
+              ...(input.providerKeyBinding !== undefined
+                ? { providerKeyBinding: input.providerKeyBinding }
                 : {}),
               ...(nowStr !== undefined ? { now: nowStr } : {}),
               ...(input.audit !== undefined ? { audit: input.audit } : {}),
@@ -8009,4 +8058,365 @@ export async function readIssuedGrantIdOffMain(
     requestId,
   });
   return typeof result === 'string' ? result : null;
+}
+
+const SAFE_SERVER_PROVIDER_KEY_REF_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const SERVER_PROVIDER_KEY_SECRET_REF = /^vault:\/\/[A-Za-z0-9_-]{1,128}$/;
+
+function readServerProviderKeyHeadInTx(
+  tx: StorageReadTx,
+  providerId: string
+): {
+  readonly revisionId: string;
+  readonly credentialSourceKind: string;
+  readonly secretRef: string | null;
+} | null {
+  const hasHeads =
+    tx.get<{ readonly ok: number }>(
+      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_heads'`
+    )?.ok === 1;
+  const hasRevisions =
+    tx.get<{ readonly ok: number }>(
+      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_revisions'`
+    )?.ok === 1;
+  const hasBodies =
+    tx.get<{ readonly ok: number }>(
+      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_provider_bodies'`
+    )?.ok === 1;
+  if (!hasHeads || !hasRevisions || !hasBodies) {
+    refuse('recovery_required', 'provider-config-tables-missing');
+  }
+
+  const sql: ConfigSqlHandle = {
+    get: <T = Record<string, unknown>>(query: string, ...params: unknown[]) =>
+      tx.get<T>(query, ...params),
+    all: <T = Record<string, unknown>>(query: string, ...params: unknown[]) =>
+      tx.all<T>(query, ...params),
+    run: () => {
+      refuse('invalid_request', 'provider-config-readonly-tx', 'execute');
+    },
+  };
+  const key = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'provider' as const,
+    instanceId: providerId,
+  };
+
+  let head: ReturnType<
+    typeof readConfigHeadInTx<import('@openkit/config-schema').ProviderConfigV2>
+  >;
+  try {
+    head = readConfigHeadInTx(sql, providerKindDescriptor, key);
+  } catch (cause) {
+    refuse('recovery_required', 'provider-config-body-invalid', 'execute', cause);
+  }
+  if (!head || head.removed) return null;
+  if (!head.document || head.document.id !== providerId) {
+    refuse('recovery_required', 'provider-config-body-invalid');
+  }
+  const cs = head.document.credentialSource;
+  return {
+    revisionId: head.revisionId,
+    credentialSourceKind: cs.kind,
+    secretRef: cs.kind === 'vault-key' ? cs.secretRef : null,
+  };
+}
+
+function assertServerProviderKeyBindingInTx(
+  ctx: StorageWriteContext,
+  referenceId: string,
+  guard: ServerProviderKeyWriteGuard
+): void {
+  if (ctx.scope !== 'core') {
+    refuse('invalid_request', 'provider-key-binding-scope', 'validate');
+  }
+  const expectedRefId = parseServerProviderKeySecretRef(guard.expectedSecretRef);
+  if (expectedRefId !== referenceId) {
+    refuse('invalid_request', 'provider-key-binding-reference-mismatch', 'validate');
+  }
+  const head = readServerProviderKeyHeadInTx(ctx.tx, guard.providerId);
+  if (!head) {
+    refuse('not_found', 'provider-key-profile-removed');
+  }
+  if (head.revisionId !== guard.expectedRevisionId || head.secretRef !== guard.expectedSecretRef) {
+    refuse('vault_reference_conflict', 'provider-key-profile-changed');
+  }
+}
+
+/** Worker-safe runtime validator matching `@openkit/app-api-schemas` `ConfigProviderKeyBindingSchema`. */
+const ServerProviderKeyBindingSchema = z.discriminatedUnion('state', [
+  z
+    .object({
+      secretRef: z.string().regex(SERVER_PROVIDER_KEY_SECRET_REF),
+      state: z.literal('active'),
+      materialVersion: z.number().int().positive(),
+    })
+    .strict(),
+  z
+    .object({
+      secretRef: z.string().regex(SERVER_PROVIDER_KEY_SECRET_REF),
+      state: z.literal('revoked'),
+    })
+    .strict(),
+  z
+    .object({
+      secretRef: z.string().regex(SERVER_PROVIDER_KEY_SECRET_REF),
+      state: z.literal('absent'),
+    })
+    .strict(),
+]);
+
+/** Result of withdrawing or confirming a Server `provider-api-key` inside the winning Core tx. */
+export interface WithdrawServerProviderKeyResult {
+  readonly referenceId: string;
+  readonly secretRef: string;
+  readonly previousState: 'active' | 'revoked' | 'absent';
+  readonly previousMaterialVersion: number | null;
+  readonly withdrewActiveKey: boolean;
+  readonly revokedGrantIds: readonly string[];
+}
+
+/** Extracts and validates a `vault://<id>` Server provider API-key reference ID. */
+export function parseServerProviderKeySecretRef(secretRef: string): string {
+  if (!secretRef.startsWith('vault://')) {
+    refuse('invalid_request', 'provider-key-secret-ref-invalid', 'validate');
+  }
+  const referenceId = secretRef.slice('vault://'.length);
+  if (!isEntityId('vault', referenceId) || !SAFE_SERVER_PROVIDER_KEY_REF_ID.test(referenceId)) {
+    refuse('invalid_request', 'provider-key-secret-ref-invalid', 'validate');
+  }
+  return referenceId;
+}
+
+/**
+ * Synchronous Core-transaction Vault owner inspection for one Server `provider-api-key` reference
+ * (Decision 9022 / S2 §§4.7–4.8). Validates Vault tables, exact Server scope, exact
+ * `provider-api-key` kind, absence of subscription pairing, and matching sealed material; handles
+ * proved absence and proved revocation separately from damaged/malformed owner state.
+ */
+export function inspectServerProviderKeyBindingInTx(
+  tx: StorageReadTx,
+  secretRef: string
+): ConfigProviderKeyBinding {
+  const referenceId = parseServerProviderKeySecretRef(secretRef);
+  const hasReferencesTable =
+    tx.get<{ readonly ok: number }>(
+      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'vault_references'`
+    )?.ok === 1;
+  const hasMaterialTable =
+    tx.get<{ readonly ok: number }>(
+      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'vault_material'`
+    )?.ok === 1;
+  if (!hasReferencesTable || !hasMaterialTable) {
+    refuse('recovery_required', 'provider-key-vault-tables-missing');
+  }
+
+  const rawScope = tx.get<{
+    readonly owner_scope: string;
+    readonly workspace_id: string | null;
+    readonly user_id: string | null;
+    readonly subscription_provider_id: string | null;
+    readonly subscription_account_slot_id: string | null;
+  }>(
+    `SELECT owner_scope, workspace_id, user_id, subscription_provider_id, subscription_account_slot_id
+     FROM vault_references WHERE reference_id = ?`,
+    referenceId
+  );
+
+  if (!rawScope) {
+    if (tx.get('SELECT 1 AS ok FROM vault_material WHERE reference_id = ?', referenceId)) {
+      refuse('recovery_required', 'provider-key-without-reference');
+    }
+    return { secretRef, state: 'absent' };
+  }
+
+  if (
+    rawScope.owner_scope !== 'server' ||
+    rawScope.workspace_id !== null ||
+    rawScope.user_id !== null
+  ) {
+    refuse('recovery_required', 'provider-key-owner-scope');
+  }
+  if (
+    rawScope.subscription_provider_id !== null ||
+    rawScope.subscription_account_slot_id !== null
+  ) {
+    refuse('recovery_required', 'provider-key-state');
+  }
+
+  let item: VaultStoredItem | undefined;
+  try {
+    [item] = storedItems({ tx, scope: 'core' }, { ownerScope: 'server', referenceId });
+  } catch {
+    refuse('recovery_required', 'provider-key-state');
+  }
+  if (
+    !item ||
+    item.reference.referenceId !== referenceId ||
+    item.reference.secretKind !== 'provider-api-key' ||
+    item.pair !== undefined
+  ) {
+    refuse('recovery_required', 'provider-key-state');
+  }
+
+  const { reference, materialVersion, sealed } = item;
+  if (reference.status === 'active') {
+    if (
+      reference.endedAt !== null ||
+      !Number.isInteger(reference.currentVersion) ||
+      reference.currentVersion <= 0 ||
+      materialVersion !== reference.currentVersion ||
+      sealed === undefined
+    ) {
+      refuse('recovery_required', 'provider-key-state');
+    }
+    return {
+      secretRef,
+      state: 'active',
+      materialVersion: reference.currentVersion,
+    };
+  }
+
+  if (reference.status === 'revoked') {
+    if (
+      materialVersion !== null ||
+      tx.get('SELECT 1 AS ok FROM vault_material WHERE reference_id = ?', referenceId)
+    ) {
+      refuse('recovery_required', 'provider-key-state');
+    }
+    return { secretRef, state: 'revoked' };
+  }
+
+  refuse('recovery_required', 'provider-key-state');
+}
+
+/**
+ * Synchronous Core-transaction Vault owner withdrawal executed inside the winning Provider removal
+ * transaction (Decision 9022 / S2 §§4.7–4.8). Re-verifies the reviewed non-secret binding against
+ * exact current Vault state and material version (refusing completed rotation with `conflict`),
+ * revokes the reference and deletes its `vault_material` atomically when active, and leaves
+ * proved absent or already-revoked states unchanged with zero Vault writes.
+ */
+export function withdrawServerProviderKeyInTx(
+  tx: StorageWriteTx,
+  args: {
+    readonly secretRef: string;
+    readonly expectedBinding: ConfigProviderKeyBinding;
+    readonly actor: ActorRef;
+    readonly now: string;
+  }
+): WithdrawServerProviderKeyResult {
+  const parsedBinding = ServerProviderKeyBindingSchema.safeParse(args.expectedBinding);
+  if (!parsedBinding.success) {
+    refuse('invalid_request', 'provider-key-binding-invalid', 'validate');
+  }
+  const parsedActor = ActorRefSchema.safeParse(args.actor);
+  if (!parsedActor.success) {
+    refuse('invalid_request', 'provider-key-actor-invalid', 'validate');
+  }
+  const referenceId = parseServerProviderKeySecretRef(args.secretRef);
+  if (parsedBinding.data.secretRef !== args.secretRef) {
+    refuse('conflict', 'provider-key-binding-mismatch', 'validate');
+  }
+
+  const actual = inspectServerProviderKeyBindingInTx(tx, args.secretRef);
+  if (actual.state !== parsedBinding.data.state) {
+    refuse('conflict', 'provider-key-state-changed', 'validate');
+  }
+  if (
+    actual.state === 'active' &&
+    parsedBinding.data.state === 'active' &&
+    actual.materialVersion !== parsedBinding.data.materialVersion
+  ) {
+    refuse('conflict', 'provider-key-version-changed', 'validate');
+  }
+
+  if (actual.state === 'absent') {
+    return {
+      referenceId,
+      secretRef: args.secretRef,
+      previousState: 'absent',
+      previousMaterialVersion: null,
+      withdrewActiveKey: false,
+      revokedGrantIds: [],
+    };
+  }
+  if (actual.state === 'revoked') {
+    return {
+      referenceId,
+      secretRef: args.secretRef,
+      previousState: 'revoked',
+      previousMaterialVersion: null,
+      withdrewActiveKey: false,
+      revokedGrantIds: [],
+    };
+  }
+
+  const serverOwner: VaultOwnerScopeTarget = { ownerScope: 'server' };
+  const reference = readVaultReferenceInTx(tx, serverOwner, referenceId);
+  if (
+    !reference ||
+    reference.status !== 'active' ||
+    reference.currentVersion !== actual.materialVersion
+  ) {
+    refuse('recovery_required', 'provider-key-state');
+  }
+
+  const writer = vaultCredentialWriterOf(reference);
+  if (writer.mode === 'gateway' && writer.state !== 'fenced') {
+    writeCredentialWriterInTx(
+      tx,
+      referenceId,
+      {
+        ...writer,
+        generation: nextWriterGeneration(writer),
+        state: 'fenced',
+      },
+      args.now
+    );
+  }
+
+  const actorJson = JSON.stringify(parsedActor.data);
+  const updated = tx.run(
+    `UPDATE vault_references SET status = 'revoked', updated_at = ?, ended_at = ?,
+     ended_by_json = ?, ended_reason = 'withdrawn'
+     WHERE reference_id = ? AND status = 'active' AND current_version = ?`,
+    args.now,
+    args.now,
+    actorJson,
+    referenceId,
+    actual.materialVersion
+  );
+  if (updated.changes !== 1) {
+    refuse('conflict', 'provider-key-version-changed');
+  }
+
+  deleteVaultValue(tx, referenceId);
+  if (tx.get('SELECT 1 AS ok FROM vault_material WHERE reference_id = ?', referenceId)) {
+    refuse('recovery_required', 'provider-key-material-erase-incomplete');
+  }
+
+  const targetGrants = listVaultGrantsInTx(tx, serverOwner, {
+    vaultReferenceId: referenceId,
+    onlyTarget: true,
+  });
+  const revokedGrantIds: string[] = [];
+  const nowDate = new Date(args.now);
+  for (const grant of targetGrants) {
+    revokedGrantIds.push(grant.grantId);
+    if (grant.status === 'active') {
+      endGrant(tx, grant.grantId, args.now, actorJson, 'item-withdrawn');
+    }
+    cascadeGrantRevocationInTx(tx, grant.grantId, nowDate);
+  }
+
+  return {
+    referenceId,
+    secretRef: args.secretRef,
+    previousState: 'active',
+    previousMaterialVersion: actual.materialVersion,
+    withdrewActiveKey: true,
+    revokedGrantIds,
+  };
 }

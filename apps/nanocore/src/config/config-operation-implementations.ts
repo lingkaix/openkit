@@ -38,6 +38,7 @@ import {
   type ConfigValidateTextResult,
   configStorageOperations,
 } from '../storage-operations/config.js';
+import { reserveProviderKeyWrite } from '../vault/vault-references.js';
 import { assertS2ConfigWriteAdmitted, classifyDataRootConfigAuthority } from './boot-config.js';
 import type { ConfigBundleApplyResult } from './config-bundle.js';
 import type { ConfigStoredRevision } from './config-spine-contract.js';
@@ -315,6 +316,7 @@ export function createConfigOperationImplementations(
           result.selected && !result.selected.removed && result.selected.document
             ? (result.selected.document as Record<string, unknown>)
             : null,
+        ...(result.providerKeyBinding ? { providerKeyBinding: result.providerKeyBinding } : {}),
       };
     },
 
@@ -495,36 +497,57 @@ export function createConfigOperationImplementations(
         targetGeneration: input.targetGeneration,
         rollbackSourceRevisionId: input.rollbackSourceRevisionId ?? null,
         approvedCandidateId: input.approvedCandidateId ?? null,
+        ...(input.expectedProviderKey !== undefined
+          ? { expectedProviderKey: input.expectedProviderKey }
+          : {}),
       };
+      const releaseProviderKey =
+        input.key.scopeKind === 'server' &&
+        input.key.kind === 'provider' &&
+        input.remove &&
+        input.expectedProviderKey
+          ? reserveProviderKeyWrite(dataRoot, input.expectedProviderKey.secretRef)
+          : undefined;
+      if (releaseProviderKey === null) {
+        throw new OperationError(
+          'conflict',
+          'The provider key is being updated or removed. Reload the provider before removing it.',
+          409
+        );
+      }
       let target: StorageDbTarget<'core' | 'workspace' | 'user'>;
       let writeResult: { readonly replayed: boolean; readonly value: ConfigApplyTextResult };
-      if (input.key.scopeKind === 'server') {
-        target = coreTarget(dataRoot);
-        writeResult = await client.write(
-          target,
-          configStorageOperations.ops.applyTextCore,
-          applyPayload,
-          { signal: context.signal }
-        );
-      } else if (input.key.scopeKind === 'user') {
-        target = userTarget(dataRoot, input.key.ownerId);
-        writeResult = await client.write(
-          target,
-          configStorageOperations.ops.applyTextUser,
-          applyPayload,
-          { signal: context.signal }
-        );
-      } else {
-        target = await workspaceTarget(dataRoot, input.key.ownerId, {
-          access: 'write',
-          signal: context.signal,
-        });
-        writeResult = await client.write(
-          target,
-          configStorageOperations.ops.applyTextWorkspace,
-          applyPayload,
-          { signal: context.signal }
-        );
+      try {
+        if (input.key.scopeKind === 'server') {
+          target = coreTarget(dataRoot);
+          writeResult = await client.write(
+            target,
+            configStorageOperations.ops.applyTextCore,
+            applyPayload,
+            { signal: context.signal }
+          );
+        } else if (input.key.scopeKind === 'user') {
+          target = userTarget(dataRoot, input.key.ownerId);
+          writeResult = await client.write(
+            target,
+            configStorageOperations.ops.applyTextUser,
+            applyPayload,
+            { signal: context.signal }
+          );
+        } else {
+          target = await workspaceTarget(dataRoot, input.key.ownerId, {
+            access: 'write',
+            signal: context.signal,
+          });
+          writeResult = await client.write(
+            target,
+            configStorageOperations.ops.applyTextWorkspace,
+            applyPayload,
+            { signal: context.signal }
+          );
+        }
+      } finally {
+        releaseProviderKey?.();
       }
       const applied = writeResult.value;
       if (!applied.revision.decisionId) {
@@ -545,6 +568,24 @@ export function createConfigOperationImplementations(
         context.signal
       );
 
+      let externalErasure:
+        | { readonly status: 'confirmed' | 'failed' | 'unknown'; readonly referenceId: string }
+        | undefined;
+      if (!writeResult.replayed && applied.withdrawnProviderKeyReferenceId) {
+        const referenceId = applied.withdrawnProviderKeyReferenceId;
+        let status: 'confirmed' | 'failed' | 'unknown';
+        try {
+          const erased = await services.vault.backend().erase({
+            referenceId,
+            owner: { ownerScope: 'server' },
+          });
+          status = erased ? 'confirmed' : 'failed';
+        } catch {
+          status = 'unknown';
+        }
+        externalErasure = { status, referenceId };
+      }
+
       return {
         outcome: 'active',
         key: input.key,
@@ -558,6 +599,7 @@ export function createConfigOperationImplementations(
         horizons: [...applied.horizons],
         warnings: [...applied.warnings],
         replayed: writeResult.replayed,
+        ...(externalErasure ? { externalErasure } : {}),
       };
     },
 

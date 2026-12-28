@@ -34,6 +34,7 @@ import type { ActorRef } from '@openkit/protocol';
 import { canonicalJsonText } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { OperationError } from '../operation-error-core.js';
+import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import {
   type ConfigExtensionWarning,
   type ConfigFieldHorizon,
@@ -1026,7 +1027,7 @@ export const providerKindDescriptor: ConfigKindDescriptor<'provider', ProviderCo
       credentialSource = { kind: 'none' };
     }
     const extensions = readRevisionExtensionsInTx(tx, key, revisionId);
-    return ProviderConfigV2Schema.parse({
+    const parsed = ProviderConfigV2Schema.parse({
       schemaVersion: 2,
       ...(row.required_features_json
         ? { requiredFeatures: JSON.parse(String(row.required_features_json)) }
@@ -1043,6 +1044,14 @@ export const providerKindDescriptor: ConfigKindDescriptor<'provider', ProviderCo
       ...(Object.keys(modelMetadata).length > 0 ? { modelMetadata } : {}),
       credentialSource,
     });
+    if (parsed.id !== key.instanceId) {
+      throw new StorageOperationRefusalError('recovery_required', {
+        owner: 'Entry',
+        check: 'provider-body-id-mismatch',
+        stage: 'execute',
+      });
+    }
+    return parsed;
   },
 };
 
