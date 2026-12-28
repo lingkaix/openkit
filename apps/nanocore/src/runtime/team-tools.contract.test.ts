@@ -1,7 +1,5 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { deriveEntityId } from '@openkit/protocol';
 import { policyDigest, sha256CanonicalJson } from '@openkit/protocol/digest';
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
@@ -10,10 +8,12 @@ import { readActiveServerPolicyOffMain } from '../policy/policy-storage.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
+  applyStandingConfig,
   type Core,
   disposeCores,
   ok,
   type Person,
+  readStandingConfig,
   startCore,
   stopCores,
 } from '../test-support/core-process.js';
@@ -32,6 +32,7 @@ import {
   readTask,
   seedWorkers,
   startTask,
+  WORKER_AGENT,
   type WorkerSeed,
   type WorkerTask,
   type WorkerTurn,
@@ -105,6 +106,28 @@ async function workspaceEchoRead(core: Core, workspaceId: string, administrator:
   return echoRead(grantId);
 }
 
+/** Grants the shipped Worker Agent access to `SERVER` via public `config.read`/`config.apply`. */
+async function attachServerMcpToAgent(core: Core, administrator: Person): Promise<void> {
+  const key = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: WORKER_AGENT,
+  };
+  const current = await readStandingConfig(core, administrator.session, key);
+  if (!current.currentRevisionId || !current.document) {
+    throw new Error(`Expected selected Server Agent configuration for ${WORKER_AGENT}.`);
+  }
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    key,
+    { ...current.document, mcp: [{ id: SERVER }] },
+    current,
+    `Attach MCP server ${SERVER} to ${WORKER_AGENT}`
+  );
+}
+
 /** Registers one server for all Workspaces, with a credential, and gives it to the Agent. */
 beforeAll(async () => {
   upstream = await createMcpHttpStub({
@@ -122,10 +145,8 @@ beforeAll(async () => {
   provider = await startModelProvider();
   seed = await seedWorkers(provider);
   const { dataRoot, administrator } = seed.team;
-  const agent = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-  const text = await readFile(agent, 'utf8');
-  await writeFile(agent, text.replace(/"mcp":\s*\[\]/, `"mcp": [{ "id": "${SERVER}" }]`));
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  await attachServerMcpToAgent(core, administrator);
   const operator = await openOperator(core, administrator);
   await registerTool(core, operator, { kind: 'server' }, upstream.url);
   const { referenceId } = ok(
@@ -1281,10 +1302,8 @@ it('stops a running Worker from using a server that an administrator turned off,
 it('A-VLT-13: withdraws the credential of a Workspace server without a stop of the Worker that used it', async () => {
   const own = await seedWorkers(provider);
   const { dataRoot, workspaceId, administrator, owner } = own.team;
-  const agent = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-  const text = await readFile(agent, 'utf8');
-  await writeFile(agent, text.replace(/"mcp":\s*\[\]/, `"mcp": [{ "id": "${SERVER}" }]`));
   const setup = await startCore({ dataRoot, mode: 'server', identified: true });
+  await attachServerMcpToAgent(setup, administrator);
   const operator = await openOperator(setup, administrator);
   const { revision } = await registerTool(
     setup,
@@ -1331,10 +1350,8 @@ it('A-VLT-13: withdraws the credential of a Workspace server without a stop of t
 it('stops a running Worker from using a Workspace server that an administrator changed', async () => {
   const own = await seedWorkers(provider);
   const { dataRoot, workspaceId, administrator } = own.team;
-  const agent = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-  const text = await readFile(agent, 'utf8');
-  await writeFile(agent, text.replace(/"mcp":\s*\[\]/, `"mcp": [{ "id": "${SERVER}" }]`));
   const setup = await startCore({ dataRoot, mode: 'server', identified: true });
+  await attachServerMcpToAgent(setup, administrator);
   const operator = await openOperator(setup, administrator);
   const { revision } = await registerTool(
     setup,
@@ -1403,10 +1420,8 @@ it('stops a running Worker from using a Workspace server that an administrator c
 it('A-VLT-13: refuses a Worker with an open stop request from opening an active Workspace server credential', async () => {
   const own = await seedWorkers(provider);
   const { dataRoot, workspaceId, owner, administrator } = own.team;
-  const agent = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-  const text = await readFile(agent, 'utf8');
-  await writeFile(agent, text.replace(/"mcp":\s*\[\]/, `"mcp": [{ "id": "${SERVER}" }]`));
   const setup = await startCore({ dataRoot, mode: 'server', identified: true });
+  await attachServerMcpToAgent(setup, administrator);
   const operator = await openOperator(setup, administrator);
   const { revision } = await registerTool(
     setup,

@@ -1,7 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { type Core, copyRoot, ok, type Reply, startCore } from './core-process.js';
+import {
+  applyStandingConfig,
+  type Core,
+  copyRoot,
+  ok,
+  type Person,
+  type Reply,
+  readStandingConfig,
+  startCore,
+} from './core-process.js';
 import {
   accepted,
   CANCELLED,
@@ -47,32 +54,63 @@ export interface StoredSecret {
   readonly grantId: string;
 }
 
-// biome-ignore lint/suspicious/noExplicitAny: Authored configuration in the form of its file.
-async function edit(path: string, change: (config: any) => void): Promise<void> {
-  const config = JSON.parse(await readFile(path, 'utf8'));
-  change(config);
-  await writeFile(path, JSON.stringify(config));
-}
-
-/** Writes which secrets the shipped Agent declares, and which grants the Workspace binds to them. */
-async function author(
-  { dataRoot, workspaceId }: { readonly dataRoot: string; readonly workspaceId: string },
+/** Publishes which secrets the shipped Agent declares, and which grants the Workspace binds to them, via public `config.read`/`config.apply`. */
+async function publishAgentSecrets(
+  core: Core,
+  workspaceId: string,
+  administrator: Person,
   credentialDeclarations: readonly object[],
   credentialBindings: readonly object[]
 ): Promise<void> {
-  await edit(join(dataRoot, 'config', 'agents/codex.agent.jsonc'), (agent) => {
-    agent.sandbox.credentialDeclarations = credentialDeclarations;
-  });
-  await edit(
-    join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc'),
-    ({ workspace }) => {
-      workspace.agents = [
-        {
-          agentId: WORKER_AGENT,
-          ...(credentialBindings.length > 0 ? { credentialBindings } : {}),
-        },
-      ];
-    }
+  const agentKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: WORKER_AGENT,
+  };
+  const currentAgent = await readStandingConfig(core, administrator.session, agentKey);
+  if (!currentAgent.currentRevisionId || !currentAgent.document) {
+    throw new Error(`Expected selected Server Agent configuration for ${WORKER_AGENT}.`);
+  }
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    agentKey,
+    {
+      ...currentAgent.document,
+      sandbox: {
+        ...(currentAgent.document.sandbox ?? {}),
+        credentialDeclarations,
+      },
+    },
+    currentAgent,
+    'Update Agent credential declarations for Worker secret fixture'
+  );
+
+  const wsKey = {
+    scopeKind: 'workspace' as const,
+    ownerId: workspaceId,
+    kind: 'workspace.settings',
+    instanceId: 'default',
+  };
+  const currentWs = await readStandingConfig(core, administrator.session, wsKey);
+  const wsDoc = currentWs.document ?? { schemaVersion: 2 };
+  const otherAgents = Array.isArray(wsDoc.agents)
+    ? (wsDoc.agents as ReadonlyArray<{ readonly agentId?: string }>).filter(
+        (entry) => entry?.agentId !== WORKER_AGENT
+      )
+    : [];
+  const nextAgents =
+    credentialBindings.length > 0
+      ? [...otherAgents, { agentId: WORKER_AGENT, credentialBindings }]
+      : otherAgents;
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    wsKey,
+    { ...wsDoc, agents: nextAgents },
+    currentWs,
+    'Update Workspace Agent credential bindings for Worker secret fixture'
   );
 }
 
@@ -149,17 +187,18 @@ export async function openWorkersWithSecrets(
       }));
     stored.set(id, { referenceId, grantId });
   }
-  await before.stop();
-  const opened = await openWorkers({ ...seed, team: { ...seed.team, dataRoot: root } }, (place) =>
-    author(
-      { dataRoot: place, workspaceId },
-      declared.map(({ id, way }) => ({
-        ...{ id, requirementId: id, required: true, ...way },
-        purpose: 'Work with the systems of the team.',
-      })),
-      declared.map(({ id }) => ({ requirementId: id, vaultGrantId: stored.get(id)?.grantId }))
-    )
+  await publishAgentSecrets(
+    before,
+    workspaceId,
+    administrator,
+    declared.map(({ id, way }) => ({
+      ...{ id, requirementId: id, required: true, ...way },
+      purpose: 'Work with the systems of the team.',
+    })),
+    declared.map(({ id }) => ({ requirementId: id, vaultGrantId: stored.get(id)?.grantId }))
   );
+  await before.stop();
+  const opened = await openWorkers({ ...seed, team: { ...seed.team, dataRoot: root } });
   return { ...opened, stored };
 }
 
@@ -167,7 +206,7 @@ export async function openWorkersWithSecrets(
 export type StoredGrant = Pick<StoredSecret, 'referenceId' | 'grantId'>;
 
 /** Starts Core with an Agent whose Workers get the stored secret: as the environment value `GH_TOKEN`, or as `SECRET_FILE`. */
-export function openWorkersWithSecret(
+export async function openWorkersWithSecret(
   seed: WorkerSeed,
   { grantId, injectionPath }: StoredSecret
 ): Promise<{ core: Core; host: OutsideHost }> {
@@ -176,19 +215,40 @@ export function openWorkersWithSecret(
     ...WAYS[injectionPath],
     purpose: 'Read the repositories of the team.',
   };
-  const { workspaceId } = seed.team;
-  return openWorkers(seed, (dataRoot) =>
-    author(
-      { dataRoot, workspaceId },
-      [declaration],
-      [{ requirementId: REQUIREMENT, vaultGrantId: grantId }]
-    )
+  const { workspaceId, administrator } = seed.team;
+  const opened = await openWorkers(seed);
+  await publishAgentSecrets(
+    opened.core,
+    workspaceId,
+    administrator,
+    [declaration],
+    [{ requirementId: REQUIREMENT, vaultGrantId: grantId }]
   );
+  return opened;
 }
 
-/** Lets the Agent work without the stored secret. Core reads this when it starts. */
-export const takeSecretFromAgent = ({ dataRoot }: Core, { team: { workspaceId } }: WorkerSeed) =>
-  author({ dataRoot, workspaceId }, [], []);
+/** Lets the Agent work without the stored secret via public `config.apply`. */
+export async function takeSecretFromAgent(
+  core: Core,
+  { team: { workspaceId, administrator } }: WorkerSeed
+): Promise<void> {
+  const alive = await fetch(`${core.baseUrl}/api/health`, {
+    signal: AbortSignal.timeout(1_000),
+  }).then(
+    (response) => response.ok,
+    () => false
+  );
+  if (alive) {
+    await publishAgentSecrets(core, workspaceId, administrator, [], []);
+    return;
+  }
+  const started = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+  try {
+    await publishAgentSecrets(started, workspaceId, administrator, [], []);
+  } finally {
+    await started.stop();
+  }
+}
 
 export const WORKER_ARCHIVE = Buffer.from(
   'OPENKIT_ARCHIVE_V1\nfile:report.md\ncontent:what the Worker did so far\n'

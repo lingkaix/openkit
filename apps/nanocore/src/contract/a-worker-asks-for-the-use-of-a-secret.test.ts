@@ -1,13 +1,13 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import {
+  applyStandingConfig,
   type Core,
   disposeCores,
   ok,
   type Reply,
+  readStandingConfig,
   startCore,
 } from '../test-support/core-process.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
@@ -17,6 +17,7 @@ import {
   endOfTask,
   seedWorkers,
   startTask,
+  WORKER_AGENT,
   type WorkerSeed,
   type WorkerTask,
   type WorkerTurn,
@@ -57,10 +58,22 @@ beforeAll(async () => {
   const { dataRoot, administrator } = seed.team;
   named = await storeSecret(seed, `fixture-secret-${randomUUID()}`);
   other = await storeSecret(seed, `fixture-secret-${randomUUID()}`);
-  const agent = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-  const text = await readFile(agent, 'utf8');
-  await writeFile(agent, text.replace(/"mcp":\s*\[\]/, `"mcp": [{ "id": "${TOOL_SERVER}" }]`));
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  const agentKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: WORKER_AGENT,
+  };
+  const currentAgent = await readStandingConfig(core, administrator.session, agentKey);
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    agentKey,
+    { ...currentAgent.document, mcp: [{ id: TOOL_SERVER }] },
+    currentAgent,
+    `Attach MCP server ${TOOL_SERVER} to ${WORKER_AGENT}`
+  );
   const operator = await openOperator(core, administrator);
   await registerTool(core, operator, { kind: 'server' }, upstream.url);
   const material = `fixture-secret-${randomUUID()}`;
@@ -337,8 +350,31 @@ it('gets no grant when its Agent is not there any more', async () => {
   accepted(await worker.finish());
   await endOfTask(core, host, task, member);
   await takeSecretFromAgent(core, seed);
+  const agentKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: WORKER_AGENT,
+  };
+  const currentAgent = await readStandingConfig(core, administrator.session, agentKey);
+  const removeRequestId = randomUUID();
+  ok(
+    await core.call(
+      'config.apply',
+      {
+        requestId: removeRequestId,
+        key: agentKey,
+        targetGeneration: currentAgent.targetGeneration,
+        expectedRevisionId: currentAgent.currentRevisionId,
+        text: null,
+        remove: true,
+        reason: 'Remove Agent to verify pending secret request refusal',
+      },
+      administrator.session,
+      removeRequestId
+    )
+  );
   await core.stop();
-  await rm(join(dataRoot, 'config', 'agents', 'codex.agent.jsonc'));
   const next = await startCore({ dataRoot, mode: 'server', identified: true });
   const list = async () =>
     ok(await next.call('vault.grant-list', { workspaceId }, administrator.session)).items.length;

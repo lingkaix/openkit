@@ -2081,6 +2081,27 @@ export async function seedWorkers(provider: ModelProvider) {
   const place = await configureHost(dataRoot);
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
   await configureModelProvider(core, administrator.session, provider);
+  const serverRuntimeKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'server.runtime',
+    instanceId: 'default',
+  };
+  const currentRuntime = await readStandingConfig(core, administrator.session, serverRuntimeKey);
+  if (!currentRuntime.currentRevisionId || !currentRuntime.document) {
+    throw new Error('Expected selected Server runtime configuration before default Worker Agent.');
+  }
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    serverRuntimeKey,
+    {
+      ...currentRuntime.document,
+      defaults: { ...(currentRuntime.document.defaults ?? {}), defaultAgentId: WORKER_AGENT },
+    },
+    currentRuntime,
+    `Select ${WORKER_AGENT} as default Worker Agent for stand-in Host fixture.`
+  );
   const host = new OutsideHost(place);
   const needHost = await partOfSetup(async () => {
     await enrollHost(core, administrator);
