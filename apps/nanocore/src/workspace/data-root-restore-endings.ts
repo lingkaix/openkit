@@ -637,19 +637,20 @@ export async function reconcileStagedRestoreEndings(input: {
       const replacedPath = input.replacesSource.replacedPath;
 
       // 1. Server configuration (checked before SQLite Policy so requiredFeatures stops first).
-      try {
-        const raw = await readReplacedConfig(
-          resolveDataRootPath(replacedPath, 'config', 'server.jsonc'),
-          'config/server.jsonc'
-        );
-        checkReplacedConfig('config/server.jsonc', raw, OpenKitConfigSchema);
-      } catch (error) {
-        if (!(error instanceof RestoreSourceUnreadableError))
-          throw new Error(inspectionMessage('Server Policy', error), { cause: error });
-        unreadableOwners.set(
-          'server-policy',
-          `Server Policy (config/server.jsonc) could not be read (${error.reason}); restrictions made after ${input.backupCreatedAt} would be lost.`
-        );
+      // Converted S2 roots retire config/server.jsonc; Policy then comes only from Core SQLite.
+      const replacedServerConfigPath = resolveDataRootPath(replacedPath, 'config', 'server.jsonc');
+      if (await restoreFileStat(replacedServerConfigPath)) {
+        try {
+          const raw = await readReplacedConfig(replacedServerConfigPath, 'config/server.jsonc');
+          checkReplacedConfig('config/server.jsonc', raw, OpenKitConfigSchema);
+        } catch (error) {
+          if (!(error instanceof RestoreSourceUnreadableError))
+            throw new Error(inspectionMessage('Server Policy', error), { cause: error });
+          unreadableOwners.set(
+            'server-policy',
+            `Server Policy (config/server.jsonc) could not be read (${error.reason}); restrictions made after ${input.backupCreatedAt} would be lost.`
+          );
+        }
       }
 
       // 2. Core database owner (including active Server Policy SQLite revision and decision record).
@@ -778,19 +779,31 @@ export async function reconcileStagedRestoreEndings(input: {
         if (isDeletedInReplaced) continue;
 
         // Workspace configuration is independently locatable even when Core cannot identify the DB.
-        try {
-          const raw = await readReplacedConfig(
-            resolveDataRootPath(replacedPath, 'workspaces', wsId, 'config', 'workspace.jsonc'),
-            `Workspace ${wsId} config/workspace.jsonc`
-          );
-          checkReplacedConfig(`Workspace ${wsId} config`, raw, WorkspaceConfigSchema);
-        } catch (error) {
-          if (!(error instanceof RestoreSourceUnreadableError))
-            throw new Error(inspectionMessage(`Workspace ${wsId} Policy`, error), { cause: error });
-          unreadableOwners.set(
-            `workspace-policy:${wsId}`,
-            `Workspace Policy for ${wsId} (config/workspace.jsonc) could not be read (${error.reason}); restrictions made after ${input.backupCreatedAt} would be lost.`
-          );
+        // Converted S2 roots retire config/workspace.jsonc; Policy then comes only from the Workspace database.
+        const replacedWorkspaceConfigPath = resolveDataRootPath(
+          replacedPath,
+          'workspaces',
+          wsId,
+          'config',
+          'workspace.jsonc'
+        );
+        if (await restoreFileStat(replacedWorkspaceConfigPath)) {
+          try {
+            const raw = await readReplacedConfig(
+              replacedWorkspaceConfigPath,
+              `Workspace ${wsId} config/workspace.jsonc`
+            );
+            checkReplacedConfig(`Workspace ${wsId} config`, raw, WorkspaceConfigSchema);
+          } catch (error) {
+            if (!(error instanceof RestoreSourceUnreadableError))
+              throw new Error(inspectionMessage(`Workspace ${wsId} Policy`, error), {
+                cause: error,
+              });
+            unreadableOwners.set(
+              `workspace-policy:${wsId}`,
+              `Workspace Policy for ${wsId} (config/workspace.jsonc) could not be read (${error.reason}); restrictions made after ${input.backupCreatedAt} would be lost.`
+            );
+          }
         }
 
         // Workspace DB (memberships, invitations, Policy revision, and Knowledge masks) needs active_db_generation from Core.
@@ -1112,14 +1125,42 @@ export async function reconcileStagedRestoreEndings(input: {
       const deleted =
         replacedWsRow?.status === 'deleted' || replacedWsRow?.lifecycle_state === 'deleted';
       const stagedWsRoot = workspaceLiveDir(input.stagingRoot, wsId);
-      const { workspace } = WorkspaceConfigSchema.parse(
-        parseStrictJsonc(
-          await readCanonicalTextFileAsync(
-            resolveDataRootPath(input.stagingRoot, 'workspaces', wsId, 'config', 'workspace.jsonc')
-          )
-        )
+      const stagedWorkspaceConfigPath = resolveDataRootPath(
+        input.stagingRoot,
+        'workspaces',
+        wsId,
+        'config',
+        'workspace.jsonc'
       );
-      const wsName = workspace.name;
+      let wsName: string | undefined;
+      if (await restoreFileStat(stagedWorkspaceConfigPath)) {
+        const { workspace } = WorkspaceConfigSchema.parse(
+          parseStrictJsonc(await readCanonicalTextFileAsync(stagedWorkspaceConfigPath))
+        );
+        wsName = workspace.name;
+      } else if (stagedWs.active_db_generation !== null) {
+        // Converted roots keep the Workspace name in SQLite after workspace.jsonc is retired.
+        try {
+          wsName = await withPrivateReadOnlyDatabase(
+            workspaceGenerationPath(stagedWsRoot, wsId, stagedWs.active_db_generation),
+            (tx) => {
+              const row = tx.get<{ readonly record_json: string }>(
+                'SELECT record_json FROM control_workspaces WHERE id = ?',
+                wsId
+              );
+              if (!row) return undefined;
+              const parsed = JSON.parse(row.record_json) as { readonly name?: unknown };
+              return typeof parsed.name === 'string' && parsed.name.trim().length > 0
+                ? parsed.name
+                : undefined;
+            },
+            scratchParentDir,
+            'workspace'
+          );
+        } catch {
+          wsName = undefined;
+        }
+      }
       const wsLabel = wsName ? `Workspace "${wsName}" (${wsId})` : `Workspace ${wsId}`;
       if (unreadableOwners.has(`workspace:${wsId}`)) {
         notices.push(
@@ -1192,7 +1233,7 @@ export async function reconcileStagedRestoreEndings(input: {
       );
       revokedWorkspaceInvitations += wsResult.revokedWorkspaceInvitations;
       pausedAutomations += wsResult.paused;
-      reportDisabledTargets(wsResult.disabledWsTargets, wsId, wsName, wsLabel);
+      reportDisabledTargets(wsResult.disabledWsTargets, wsId, wsName ?? null, wsLabel);
       // History settles captured work in its own transaction (A-STO-32).
       const settledIds = withStagedDatabaseWrite(stagedWsDbPath, 'workspace', (tx) =>
         settleRestoredWork(
