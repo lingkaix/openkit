@@ -231,6 +231,53 @@ describe('the decision on a pending request', () => {
     ]);
   });
 
+  it('is answered by a person, never by a full Workspace Token of that person', async () => {
+    // A-POL-4: an agent principal never satisfies a human-only decision.
+    const { owner, administrator, workspaceId } = team;
+    const raised = await raise();
+    const { token } = ok(
+      await core.call(
+        'token.create',
+        {
+          scope: 'workspace',
+          workspaceIds: [workspaceId],
+          ownerUserId: owner.userId,
+          expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        },
+        administrator.session
+      )
+    );
+    const bearer = { authorization: `Bearer ${token}` };
+    for (const reply of [
+      await decide(raised, 'granted', bearer),
+      await decide(raised, 'denied', bearer),
+    ])
+      expect(reply.status, reply.raw).toBe(403);
+    expect(await waits(raised)).toBe(true);
+    expect(await decisions(raised)).toEqual([]);
+
+    // A question is refused to the Token before it is looked up; the person gets the lookup.
+    const answer = (caller: Caller) =>
+      core.call(
+        'question.answer',
+        {
+          workspaceId,
+          threadId: raised.desk,
+          userInputRequestId: `pr_${randomUUID()}`,
+          answers: { q1: ['yes'] },
+        },
+        caller,
+        randomUUID()
+      );
+    const byToken = await answer(bearer);
+    expect(byToken.status, byToken.raw).toBe(403);
+    expect(byToken.body.code).toBe('workspace_access_denied');
+    const byPerson = await answer(owner.session);
+    expect(byPerson.body.code, byPerson.raw).not.toBe('workspace_access_denied');
+
+    expect(ok(await decide(raised, 'denied', owner.session)).status).toBe('denied');
+  });
+
   it('is recorded once when several answers arrive at the same time', async () => {
     // A-PRT-57
     const raised = await raise();
