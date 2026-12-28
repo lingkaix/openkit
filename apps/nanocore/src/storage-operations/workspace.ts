@@ -9307,6 +9307,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         if (!Number.isFinite(auditCreatedMs) || !Number.isFinite(nowMs)) {
           throw refusal('recovery_required', 'workspace-restore-finish-receipt', 'execute');
         }
+        let liveFinishReceipt: typeof finishReceipt | undefined;
         if (finishReceipt) {
           let scope: Record<string, unknown> | null = null;
           try {
@@ -9317,15 +9318,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           } catch {
             scope = null;
           }
-          if (
-            finishReceipt.response_id !== activate.restoreOriginalKey ||
-            finishReceipt.input_hash !== expectedFinishHash
-          ) {
-            throw refusal('conflict', 'workspace-restore-finish-unbound', 'execute');
-          }
           const createdMs = Date.parse(finishReceipt.created_at);
           const expiresMs =
             finishReceipt.expires_at === null ? Number.NaN : Date.parse(finishReceipt.expires_at);
+          // Validate receipt identity and lifetime interval BEFORE payload comparison (A-PRT-109).
           if (
             finishReceipt.command_name !== 'workspace.recovery-finish' ||
             finishReceipt.request_id !== finish.requestId ||
@@ -9341,10 +9337,23 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           ) {
             throw refusal('recovery_required', 'workspace-restore-finish-receipt', 'execute');
           }
+          // Classify live vs expired: ONLY a live receipt decides payload binding; an expired
+          // retained row follows the exact same durable-evidence and early-loss rules as a pruned row.
+          if (expiresMs > nowMs) {
+            liveFinishReceipt = finishReceipt;
+          }
+        }
+        if (liveFinishReceipt) {
+          if (
+            liveFinishReceipt.response_id !== activate.restoreOriginalKey ||
+            liveFinishReceipt.input_hash !== expectedFinishHash
+          ) {
+            throw refusal('conflict', 'workspace-restore-finish-unbound', 'execute');
+          }
         } else if (nowMs < auditCreatedMs + DEFAULT_IDEMPOTENCY_TTL_MS) {
-          // A finish receipt is required during its TTL (A-PRT-106/109); early loss is uncertain
-          // evidence and refuses before W1, Policy narrowing, or success Audit. Only a receipt
-          // genuinely pruned after its lifetime has elapsed is ordinary.
+          // A live finish receipt is required during the request's TTL (A-PRT-106/109); both a
+          // missing row and an already-expired row against a still-recent request Audit are
+          // uncertain evidence and refuse before W1, Policy narrowing, or success Audit.
           throw refusal('recovery_required', 'workspace-restore-finish-receipt', 'execute');
         }
       }

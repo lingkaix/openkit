@@ -2865,5 +2865,121 @@ describe('SUP-RESTORE-HEAD-BINDING-1228 (7604f8d1, 0b7a1991, 58dc0f84)', () => {
     }
     const prunedDone = await a4.attemptPlace(prunedReqId);
     expect(prunedDone.currentRevision).toBeGreaterThan(0);
+
+    // 5. A-PRT-109 retained-expiry parity (ae1aa7e6): a genuinely expired retained row with a
+    //    different response_id/input_hash alongside a legitimately old durable Audit MUST behave
+    //    identically to a pruned row (succeeds, never returns 409 conflict from expired payload),
+    //    while verifying the expired row is still present in idempotency_requests at the read.
+    const a5 = await setupDamagedAttempt('Finish Receipt Expired Mismatch Parity Harbor');
+    const expiredMismatchReqId = randomUUID();
+    await a5.bindFinish(expiredMismatchReqId);
+    await shutdownAllCoreStorageClients({ drain: true });
+    {
+      const key = storageIdempotencyKey('workspace.recovery-finish', expiredMismatchReqId, {
+        workspaceId: a5.fx.workspaceId,
+        actorId: a5.adminBId,
+      });
+      const oldCreatedMs = Date.now() - DEFAULT_IDEMPOTENCY_TTL_MS - 86_400_000;
+      const oldCreatedIso = new Date(oldCreatedMs).toISOString();
+      const oldExpiresIso = new Date(oldCreatedMs + DEFAULT_IDEMPOTENCY_TTL_MS).toISOString();
+      const coreDb = new Database(coreDbPath(a5.fx.dataRoot));
+      try {
+        coreDb
+          .prepare(
+            `UPDATE idempotency_requests
+             SET created_at = ?, expires_at = ?, response_id = ?, input_hash = ?
+             WHERE request_key = ?`
+          )
+          .run(
+            oldCreatedIso,
+            oldExpiresIso,
+            'workspace-w7-restore:expired-other-attempt',
+            'sha256:000000000000000000000000000000000000000000000000000000000000dead',
+            key
+          );
+        coreDb
+          .prepare(
+            `UPDATE audit_events SET created_at = ?
+             WHERE workspace_id = ? AND action = 'workspace.recovery-finish.request' AND request_id = ?`
+          )
+          .run(oldCreatedIso, a5.fx.workspaceId, expiredMismatchReqId);
+        // Confirm the expired row is still physically present before the deciding W1 read.
+        const present = coreDb
+          .prepare('SELECT 1 AS ok FROM idempotency_requests WHERE request_key = ?')
+          .get(key) as { readonly ok: number } | undefined;
+        expect(present?.ok).toBe(1);
+      } finally {
+        coreDb.close();
+      }
+    }
+    const expiredMismatchDone = await a5.attemptPlace(expiredMismatchReqId);
+    expect(expiredMismatchDone.currentRevision).toBeGreaterThan(0);
+
+    // 6. A-PRT-109 retained expired receipt against a still-recent request Audit MUST refuse
+    //    409 recovery_required (same early-loss rule as an absent receipt) with zero W1/narrowing/Audit!
+    const a6 = await setupDamagedAttempt('Finish Receipt Expired Recent Audit Harbor');
+    const expiredRecentReqId = randomUUID();
+    await a6.bindFinish(expiredRecentReqId);
+    await shutdownAllCoreStorageClients({ drain: true });
+    {
+      const key = storageIdempotencyKey('workspace.recovery-finish', expiredRecentReqId, {
+        workspaceId: a6.fx.workspaceId,
+        actorId: a6.adminBId,
+      });
+      const oldCreatedMs = Date.now() - DEFAULT_IDEMPOTENCY_TTL_MS - 86_400_000;
+      const oldCreatedIso = new Date(oldCreatedMs).toISOString();
+      const oldExpiresIso = new Date(oldCreatedMs + DEFAULT_IDEMPOTENCY_TTL_MS).toISOString();
+      const coreDb = new Database(coreDbPath(a6.fx.dataRoot));
+      try {
+        // Age ONLY the receipt row (keeping valid 7d interval), leaving the request Audit recent!
+        coreDb
+          .prepare(
+            'UPDATE idempotency_requests SET created_at = ?, expires_at = ? WHERE request_key = ?'
+          )
+          .run(oldCreatedIso, oldExpiresIso, key);
+      } finally {
+        coreDb.close();
+      }
+    }
+    await expect(a6.attemptPlace(expiredRecentReqId)).rejects.toMatchObject({
+      code: 'recovery_required',
+    });
+    await shutdownAllCoreStorageClients({ drain: true });
+    assertNoW1NarrowingOrSuccessAudit(
+      a6.fx.dataRoot,
+      a6.fx.workspaceId,
+      a6.revBefore,
+      expiredRecentReqId
+    );
+
+    // 7. Live receipt with mismatched payload STILL refuses 409 conflict with zero W1/narrowing/Audit!
+    const a7 = await setupDamagedAttempt('Finish Receipt Live Mismatch Harbor');
+    const liveMismatchReqId = randomUUID();
+    await a7.bindFinish(liveMismatchReqId);
+    await shutdownAllCoreStorageClients({ drain: true });
+    {
+      const key = storageIdempotencyKey('workspace.recovery-finish', liveMismatchReqId, {
+        workspaceId: a7.fx.workspaceId,
+        actorId: a7.adminBId,
+      });
+      const coreDb = new Database(coreDbPath(a7.fx.dataRoot));
+      try {
+        coreDb
+          .prepare('UPDATE idempotency_requests SET response_id = ? WHERE request_key = ?')
+          .run('workspace-w7-restore:live-other-attempt', key);
+      } finally {
+        coreDb.close();
+      }
+    }
+    await expect(a7.attemptPlace(liveMismatchReqId)).rejects.toMatchObject({
+      code: 'conflict',
+    });
+    await shutdownAllCoreStorageClients({ drain: true });
+    assertNoW1NarrowingOrSuccessAudit(
+      a7.fx.dataRoot,
+      a7.fx.workspaceId,
+      a7.revBefore,
+      liveMismatchReqId
+    );
   });
 });
