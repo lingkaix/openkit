@@ -34,6 +34,7 @@ import {
   SettingsChangeNotices,
   type SettingsChangeReviewInput,
   serverConfigKey,
+  UnfinishedSettingsChangeError,
   useSettingsChange,
 } from './config-draft';
 import {
@@ -2214,7 +2215,8 @@ function ProviderProfileForm({
   ]);
 
   async function submitCreate() {
-    if (preparing || changeState.phase === 'sending' || changeState.phase === 'unknown') return;
+    const livePhase = store.getState(PROVIDER_CREATE_CHANGE_ID).phase;
+    if (preparing || livePhase === 'sending' || livePhase === 'unknown') return;
     setLocalError(null);
     const trimmedKey = needsInitialKey ? initialApiKey.trim() : '';
     if (needsInitialKey && !trimmedKey) return;
@@ -2615,7 +2617,10 @@ function ProviderProfileForm({
                     : dependencyMessage(changeState.error, "Couldn't create that provider profile.")
             }
           />
-          {(isKeyReplayRefusal || changeState.refusalKind !== 'conflict') && reviewedHeadInfo ? (
+          {(isKeyReplayRefusal ||
+            changeState.fromRepeat ||
+            changeState.refusalKind !== 'conflict') &&
+          reviewedHeadInfo ? (
             <p className="text-xs text-fg-muted">
               Current state reviewed. {reviewedHeadInfo.summary}
             </p>
@@ -2639,7 +2644,8 @@ function ProviderProfileForm({
       ) : localError ? (
         <InlineAlert
           message={
-            localError instanceof UnsupportedRoutesShapeError
+            localError instanceof UnsupportedRoutesShapeError ||
+            localError instanceof UnfinishedSettingsChangeError
               ? localError.message
               : dependencyMessage(localError, "Couldn't create that provider profile.")
           }

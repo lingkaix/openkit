@@ -797,6 +797,20 @@ function targetKeysForChange(change: FrozenSettingsChange): readonly ConfigEntit
   return change.entries.map((entry) => entry.key);
 }
 
+export class UnfinishedSettingsChangeError extends Error {
+  readonly existingChangeId: string;
+  readonly existingLabel: string;
+
+  constructor(existingChangeId: string, existingLabel: string) {
+    super(
+      `An unfinished change already exists (${existingLabel}). Use the pending change notice above to try the same change again or leave it unresolved.`
+    );
+    this.name = 'UnfinishedSettingsChangeError';
+    this.existingChangeId = existingChangeId;
+    this.existingLabel = existingLabel;
+  }
+}
+
 function summarizeSources(sources: readonly ConfigSource[]): string {
   return sources
     .map((source) => {
@@ -872,6 +886,22 @@ export class SettingsChangeStore {
     return out;
   }
 
+  /** Returns an unfinished (sending or unknown) change targeting any of `keys`, if one exists. */
+  findUnfinishedChangeForKeys(
+    keys: readonly ConfigEntityKey[],
+    excludeChangeId?: string
+  ): { readonly changeId: string; readonly label: string } | null {
+    for (const [existingId, state] of this.states.entries()) {
+      if (existingId === excludeChangeId) continue;
+      if (state.phase !== 'sending' && state.phase !== 'unknown') continue;
+      const existingKeys = targetKeysForChange(state.change);
+      if (keys.some((key) => existingKeys.some((target) => sameConfigKey(target, key)))) {
+        return { changeId: existingId, label: state.change.label };
+      }
+    }
+    return null;
+  }
+
   private clearRepeatNoticesFor(changeId: string): void {
     this.notices = this.notices.filter(
       (notice) =>
@@ -896,8 +926,16 @@ export class SettingsChangeStore {
     input: SettingsChangeReviewInput,
     draftFingerprint: string
   ): SettingsChangeState {
+    const prev = this.getState(changeId);
+    if (prev.phase === 'sending' || prev.phase === 'unknown') {
+      throw new UnfinishedSettingsChangeError(changeId, prev.change.label);
+    }
     const frozen: FrozenSettingsChange =
       input.kind === 'config-write' ? { ...input, requestId: createConfigRequestId() } : input;
+    const unfinished = this.findUnfinishedChangeForKeys(targetKeysForChange(frozen));
+    if (unfinished) {
+      throw new UnfinishedSettingsChangeError(unfinished.changeId, unfinished.label);
+    }
     const next = this.dispatch(changeId, { type: 'REVIEW', change: frozen, draftFingerprint });
     if (next.phase === 'reviewed') {
       this.clearRepeatNoticesFor(changeId);
@@ -1939,16 +1977,15 @@ export function useConfigDraft<T>(
   }, [activeHeld, changeState, encode]);
 
   const isUnknown = changeState.phase === 'unknown';
+  const unfinishedElsewhere =
+    key && !isUnknown ? store.findUnfinishedChangeForKeys([key], changeId ?? undefined) : null;
   const isSending = save.isPending || changeState.phase === 'sending';
   const isConflictRefused =
     changeState.phase === 'refused' && changeState.refusalKind === 'conflict';
   const isRefusedNeedingReview =
     changeState.phase === 'refused' && changeState.reviewedCurrentSources === undefined;
-  const effectiveIssue: 'changed' | 'unknown' | 'checked' | null = isUnknown
-    ? 'unknown'
-    : isConflictRefused && !issue
-      ? 'changed'
-      : issue;
+  const effectiveIssue: 'changed' | 'unknown' | 'checked' | null =
+    isUnknown || unfinishedElsewhere ? 'unknown' : isConflictRefused && !issue ? 'changed' : issue;
   const blocked =
     !current ||
     !latest ||
@@ -2061,7 +2098,11 @@ export function useConfigDraft<T>(
       return (
         <InlineAlert
           variant="notice"
-          message="Outcome unknown. Use the pending change notice above to try the same change again or leave it unresolved."
+          message={
+            unfinishedElsewhere
+              ? `An unfinished change already exists (${unfinishedElsewhere.label}). Use the pending change notice above to try the same change again or leave it unresolved.`
+              : 'Outcome unknown. Use the pending change notice above to try the same change again or leave it unresolved.'
+          }
         />
       );
     }

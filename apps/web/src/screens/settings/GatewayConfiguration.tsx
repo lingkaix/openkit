@@ -37,13 +37,12 @@ import {
   type ConfigApplyResult,
   type ConfigProviderKeyBinding,
   type ConfigSource,
-  configKeyId,
   formatConfigDocument,
   formatProviderKeyBinding,
   isConfigUnknownOutcome,
   readConfigSources,
-  sameConfigKey,
   serverConfigKey,
+  UnfinishedSettingsChangeError,
   useConfigDraft,
   useSettingsChange,
 } from './config-draft';
@@ -269,6 +268,7 @@ function accessDenied(error: unknown): boolean {
 
 /** Maps failures to fixed copy; private transport messages and credential values never enter the DOM. */
 function failureMessage(error: unknown, action: string): string {
+  if (error instanceof UnfinishedSettingsChangeError) return error.message;
   if (accessDenied(error))
     return `Access denied: ${action}. Retry with deployment-admin authority.`;
   if (isConfigUnknownOutcome(error))
@@ -328,6 +328,7 @@ export function ProviderHeader({
 }
 
 function removalFailure(error: unknown): string {
+  if (error instanceof UnfinishedSettingsChangeError) return error.message;
   if (accessDenied(error)) return 'The Provider was not removed. Access denied.';
   if (isConfigUnknownOutcome(error))
     return 'Core could not confirm provider removal. Check Models and providers and the Vault before trying again.';
@@ -384,7 +385,8 @@ export function ProfileRemoval({
   const [readError, setReadError] = useState<unknown>(null);
 
   async function requestRemoval() {
-    if (reading || changeState.phase === 'sending' || changeState.phase === 'unknown') return;
+    const livePhase = store.getState(changeId).phase;
+    if (reading || livePhase === 'sending' || livePhase === 'unknown') return;
     feedback?.setRefusal(profile.id, null);
     setReadError(null);
     setReading(true);
@@ -567,6 +569,9 @@ export function KeyProviderCard({
 
   const isSending = changeState.phase === 'sending';
   const isUnknown = changeState.phase === 'unknown';
+  const unfinishedElsewhere = !isUnknown
+    ? store.findUnfinishedChangeForKeys([serverConfigKey('provider', profile.id)], changeId)
+    : null;
   const reloadedUnknown = isUnknown && changeState.reloadedBinding !== undefined;
   const isRefused = changeState.phase === 'refused';
   const referenceRemoved = isRefused && changeState.refusalKind === 'reference-removed';
@@ -585,7 +590,9 @@ export function KeyProviderCard({
   }, [reloadedUnknown]);
 
   async function submitKeyReplacement() {
-    if (isSending || refusedNeedsReview) return;
+    if (store.getState(changeId).phase === 'sending' || refusedNeedsReview || unfinishedElsewhere) {
+      return;
+    }
     const submittedKey = key;
     if (!submittedKey.trim()) return;
     const target = draft ?? current;
@@ -595,35 +602,40 @@ export function KeyProviderCard({
       store.leaveUnknown(changeId, { recordNotice: false });
     }
     feedback?.setRefusal(profile.id, null);
-    await store.reviewAndSend(
-      changeId,
-      client,
-      {
-        kind: 'provider-key-set',
-        requestId: null,
-        providerId: profile.id,
-        expectedSecretRef: readProviderSecretRef(target.document),
-        ...(target.providerKeyBinding ? { priorBinding: target.providerKeyBinding } : {}),
-        targetGeneration: target.targetGeneration,
-        expectedRevisionId: target.currentRevisionId,
-        label: `API key for ${profile.displayName}`,
-        noticeScope: 'gateway',
-      },
-      `key:${target.currentRevisionId ?? 'none'}`,
-      {
-        apiKey: submittedKey,
-        onCommitted: () => {
-          setDraft(null);
-          void sourceQuery.refetch();
-          onChanged();
+    try {
+      await store.reviewAndSend(
+        changeId,
+        client,
+        {
+          kind: 'provider-key-set',
+          requestId: null,
+          providerId: profile.id,
+          expectedSecretRef: readProviderSecretRef(target.document),
+          ...(target.providerKeyBinding ? { priorBinding: target.providerKeyBinding } : {}),
+          targetGeneration: target.targetGeneration,
+          expectedRevisionId: target.currentRevisionId,
+          label: `API key for ${profile.displayName}`,
+          noticeScope: 'gateway',
         },
-        onRefused: (refusedState) => {
-          if (refusedState.refusalKind === 'denied') {
-            feedback?.setRefusal(profile.id, 'The API key was not saved. Access denied.');
-          }
-        },
-      }
-    );
+        `key:${target.currentRevisionId ?? 'none'}`,
+        {
+          apiKey: submittedKey,
+          onCommitted: () => {
+            setDraft(null);
+            void sourceQuery.refetch();
+            onChanged();
+          },
+          onRefused: (refusedState) => {
+            if (refusedState.refusalKind === 'denied') {
+              feedback?.setRefusal(profile.id, 'The API key was not saved. Access denied.');
+            }
+          },
+        }
+      );
+    } catch (error) {
+      if (error instanceof UnfinishedSettingsChangeError) return;
+      throw error;
+    }
   }
 
   async function reloadProvider() {
@@ -675,7 +687,12 @@ export function KeyProviderCard({
                 referenceRemoved
               }
             />
-            {bindingChanged ? (
+            {unfinishedElsewhere ? (
+              <InlineAlert
+                variant="notice"
+                message={`An unfinished change already exists (${unfinishedElsewhere.label}). Use the pending change notice above to try the same change again or leave it unresolved.`}
+              />
+            ) : bindingChanged ? (
               <InlineAlert message={changeState.message} />
             ) : referenceRemoved ? (
               <InlineAlert
@@ -706,6 +723,7 @@ export function KeyProviderCard({
                   isDisabled={
                     disconnected ||
                     isSending ||
+                    Boolean(unfinishedElsewhere) ||
                     (isUnknown && !reloadedUnknown) ||
                     refusedNeedsReview ||
                     !key.trim()
@@ -786,13 +804,10 @@ export function GuidedSubscriptionSetup({
   );
   const [completed, setCompleted] = useState(0);
   const [failedStep, setFailedStep] = useState<number | null>(null);
+  const [endedAtUnknown, setEndedAtUnknown] = useState(false);
   const [profile, setProfile] = useState<ConfigApplyResult | null>(null);
   const [reviewingConflict, setReviewingConflict] = useState(false);
   const reviewedProfileBaseRef = useRef<ConfigSource | null>(null);
-  // Request ID sent by THIS setup instance that is currently awaiting a repeat after an unknown reply.
-  const awaitingProfileRequestIdRef = useRef<string | null>(null);
-  // Request ID settled by THIS setup instance, so a remounted setup never inherits an earlier commit.
-  const settledProfileRequestIdRef = useRef<string | null>(null);
   const queryClient = useQueryClient();
   const [loginSubject, setLoginSubject] = useState<{
     provider: keyof typeof VENDORS;
@@ -806,11 +821,20 @@ export function GuidedSubscriptionSetup({
     mutationFn: async (input: SetupRequest) => {
       for (let step = nextStep.current; step < STEP_NAMES.length; step++) {
         setFailedStep(step);
-        if (step === 0 && !input.existing)
-          await client.operations['provider-subscription.account-create']({
-            subscriptionProviderId: input.provider,
-            accountSlotId: input.slot,
-          });
+        if (step === 0) {
+          const unfinished = profileStore.findUnfinishedChangeForKeys([
+            serverConfigKey('provider', input.id),
+          ]);
+          if (unfinished) {
+            throw new UnfinishedSettingsChangeError(unfinished.changeId, unfinished.label);
+          }
+          if (!input.existing) {
+            await client.operations['provider-subscription.account-create']({
+              subscriptionProviderId: input.provider,
+              accountSlotId: input.slot,
+            });
+          }
+        }
         if (step === 1) {
           const providerKey = serverConfigKey('provider', input.id);
           const stepChangeId = `guided-setup:profile:${input.id}`;
@@ -824,7 +848,6 @@ export function GuidedSubscriptionSetup({
             reviewedProfileBaseRef.current = base;
           }
           if (base.exists) {
-            awaitingProfileRequestIdRef.current = null;
             throw new ApiCallError(409, `Provider "${input.id}" already exists.`, {
               code: 'config_revision_conflict',
             });
@@ -854,19 +877,14 @@ export function GuidedSubscriptionSetup({
             `guided:${input.id}:${base.currentRevisionId ?? 'null'}`
           );
           if (result.phase === 'committed' && result.applied) {
-            awaitingProfileRequestIdRef.current = null;
-            settledProfileRequestIdRef.current =
-              result.change.kind === 'config-write' ? result.change.requestId : null;
             setProfile(result.applied);
           } else if (result.phase === 'refused') {
-            awaitingProfileRequestIdRef.current = null;
             throw result.error;
           } else if (result.phase === 'unknown') {
-            awaitingProfileRequestIdRef.current =
-              result.change.kind === 'config-write' ? result.change.requestId : null;
+            // Guided setup continues to device login only when the save answers directly in this run.
+            setEndedAtUnknown(true);
             return;
           } else {
-            awaitingProfileRequestIdRef.current = null;
             return;
           }
         }
@@ -899,60 +917,6 @@ export function GuidedSubscriptionSetup({
     },
   });
 
-  // React ONLY when the exact pending Step 1 request ID this setup sent commits from
-  // SettingsChangeNotices above the list. Require a verified current read of that same active
-  // revision before automatically advancing to login; otherwise stop and require human review.
-  const mutateSetup = setup.mutate;
-  const resetSetup = setup.reset;
-  useEffect(() => {
-    if (
-      failedStep !== 1 ||
-      !request ||
-      setup.isPending ||
-      profileChangeState.phase !== 'committed' ||
-      profileChangeState.change.kind !== 'config-write' ||
-      !profileChangeState.applied
-    ) {
-      return;
-    }
-    if (
-      awaitingProfileRequestIdRef.current === null ||
-      profileChangeState.change.requestId !== awaitingProfileRequestIdRef.current
-    ) {
-      return;
-    }
-    awaitingProfileRequestIdRef.current = null;
-    settledProfileRequestIdRef.current = profileChangeState.change.requestId;
-    const providerKey = serverConfigKey('provider', request.id);
-    const committedRev = profileChangeState.applied.revisionId;
-    const observedCurrent = profileChangeState.currentSources?.find((source) =>
-      sameConfigKey(source.key, providerKey)
-    );
-    const verifiedUnchanged = Boolean(
-      !profileChangeState.movedOnSinceCommit &&
-        observedCurrent &&
-        observedCurrent.exists &&
-        observedCurrent.currentRevisionId === committedRev
-    );
-    setProfile(profileChangeState.applied);
-    nextStep.current = 2;
-    setCompleted(2);
-    setFailedStep(null);
-    resetSetup();
-    onChanged();
-    if (verifiedUnchanged) {
-      mutateSetup(request);
-    }
-  }, [
-    failedStep,
-    mutateSetup,
-    onChanged,
-    profileChangeState,
-    request,
-    resetSetup,
-    setup.isPending,
-  ]);
-
   async function reviewProfileRefusal() {
     if (reviewingConflict || !profileChangeId || profileChangeState.phase !== 'refused') return;
     setReviewingConflict(true);
@@ -963,38 +927,12 @@ export function GuidedSubscriptionSetup({
     }
   }
 
-  const profileUnknown = failedStep === 1 && profileChangeState.phase === 'unknown';
-  const profileRefused = failedStep === 1 && profileChangeState.phase === 'refused';
+  const profileRefused =
+    !endedAtUnknown && failedStep === 1 && profileChangeState.phase === 'refused';
   const reviewedRefusalSource =
     profileRefused && profileChangeState.reviewedCurrentSources
       ? profileChangeState.reviewedCurrentSources[0]
       : undefined;
-  const isSettledFromThisSetup =
-    profileChangeState.phase === 'committed' &&
-    profileChangeState.change.kind === 'config-write' &&
-    settledProfileRequestIdRef.current !== null &&
-    profileChangeState.change.requestId === settledProfileRequestIdRef.current;
-  const settledCurrentSource =
-    isSettledFromThisSetup && request
-      ? profileChangeState.currentSources?.find((source) =>
-          sameConfigKey(source.key, serverConfigKey('provider', request.id))
-        )
-      : undefined;
-  const profilePostCommitHold =
-    isSettledFromThisSetup &&
-    (profileChangeState.movedOnSinceCommit ||
-      (profileChangeState.replayed && settledCurrentSource === undefined))
-      ? {
-          committedRevisionId:
-            profileChangeState.applied?.revisionId ??
-            (request
-              ? profileChangeState.revisionIds[configKeyId(serverConfigKey('provider', request.id))]
-              : null) ??
-            'unknown',
-          movedOn: profileChangeState.movedOnSinceCommit,
-          currentSource: settledCurrentSource,
-        }
-      : null;
   const loginObservation = useObservedQuery(
     {
       queryKey: loginStatusKey,
@@ -1079,49 +1017,15 @@ export function GuidedSubscriptionSetup({
                   ? index === 0 && request.existing
                     ? 'retained slot selected'
                     : 'completed'
-                  : failedStep === index && index === 1 && profileUnknown
-                    ? 'outcome unknown — use the pending change notice above to try the same change again or leave it unresolved.'
-                    : failedStep === index &&
-                        index === 1 &&
-                        profileRefused &&
-                        profileChangeState.fromRepeat
-                      ? 'original outcome could not be confirmed because repeating was refused. Review the current state.'
-                      : failedStep === index && setup.isError
-                        ? failureMessage(setup.error, name.toLowerCase())
-                        : failedStep === index
-                          ? 'pending'
-                          : 'not started'}
+                  : failedStep === index && index === 1 && endedAtUnknown
+                    ? 'outcome unknown — guided setup stopped here. Use the pending change notice above to try the same change again or leave it unresolved; once the provider is saved, use Sign in on the account card.'
+                    : failedStep === index && setup.isError
+                      ? failureMessage(setup.error, name.toLowerCase())
+                      : failedStep === index
+                        ? 'pending'
+                        : 'not started'}
               </p>
             ))}
-          </div>
-        ) : null}
-        {profilePostCommitHold && request ? (
-          <div className="flex flex-col gap-2">
-            <InlineAlert
-              variant="notice"
-              message={
-                !profilePostCommitHold.movedOn
-                  ? `Profile creation committed at revision ${profilePostCommitHold.committedRevisionId}, but the current provider state could not be verified. Automatic login stopped. Check the current provider before continuing.`
-                  : profilePostCommitHold.currentSource?.exists
-                    ? `Profile creation committed at revision ${profilePostCommitHold.committedRevisionId}, and provider "${request.id}" has since changed (current revision ${profilePostCommitHold.currentSource.currentRevisionId ?? 'unknown'}). Automatic login stopped. Review the current provider before continuing.`
-                    : `Profile creation committed at revision ${profilePostCommitHold.committedRevisionId}, and provider "${request.id}" has since been removed (current revision ${profilePostCommitHold.currentSource?.currentRevisionId ?? 'unknown'}). Automatic login stopped.`
-              }
-            />
-            {profilePostCommitHold.currentSource?.exists ? (
-              <div>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  isDisabled={disconnected || setup.isPending}
-                  onPress={() => {
-                    if (profileChangeId) profileStore.acceptReviewedState(profileChangeId);
-                    setup.mutate(request);
-                  }}
-                >
-                  Continue to device login after reviewing current provider
-                </Button>
-              </div>
-            ) : null}
           </div>
         ) : null}
         {profileRefused && reviewedRefusalSource ? (
@@ -1136,7 +1040,7 @@ export function GuidedSubscriptionSetup({
             }
           />
         ) : null}
-        {profile?.revisionId && !profilePostCommitHold ? (
+        {profile?.revisionId ? (
           <>
             <p className="text-xs text-fg">Profile saved revision: {profile.revisionId}</p>
             <ActivationNotices horizons={profile.horizons} warnings={profile.warnings} />
@@ -1160,7 +1064,7 @@ export function GuidedSubscriptionSetup({
             and enter <code>{projectSafeValue(login.interaction.userCode) as string}</code>
           </p>
         ) : null}
-        {profileUnknown ? null : profileRefused && !reviewedRefusalSource && request ? (
+        {endedAtUnknown ? null : profileRefused && !reviewedRefusalSource && request ? (
           <Button
             size="sm"
             variant="secondary"
@@ -1228,17 +1132,9 @@ export function GuidedSubscriptionSetup({
               setRequest(null);
               setCompleted(0);
               setFailedStep(null);
+              setEndedAtUnknown(false);
               setProfile(null);
               reviewedProfileBaseRef.current = null;
-              awaitingProfileRequestIdRef.current = null;
-              settledProfileRequestIdRef.current = null;
-              if (profileChangeId) {
-                if (profileChangeState.phase === 'unknown') {
-                  profileStore.leaveUnknown(profileChangeId);
-                } else {
-                  profileStore.acceptReviewedState(profileChangeId);
-                }
-              }
               nextStep.current = 0;
               setup.reset();
               setLoginSubject(null);

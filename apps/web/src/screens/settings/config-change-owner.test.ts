@@ -15,6 +15,7 @@ import {
   SettingsChangeStore,
   serverConfigKey,
   transitionSettingsChange,
+  UnfinishedSettingsChangeError,
 } from './config-draft';
 
 const GEN_1 = 'gen_019f0000-0000-7000-8000-000000000001';
@@ -601,6 +602,44 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
     if (observed.phase === 'unknown') {
       expect(observed.observedSources?.[0]?.currentRevisionId).toBe(REV_1);
     }
+
+    // Starting a new change for the same changeId or any overlapping target key while unknown is
+    // refused with UnfinishedSettingsChangeError rather than returning the other change's state.
+    expect(() =>
+      store.review(
+        'edit:runtime',
+        {
+          kind: 'config-write',
+          scopeKind: 'server',
+          ownerId: 'server',
+          targetGeneration: GEN_1,
+          entries: SAMPLE_FROZEN.entries,
+          reason: 'Second attempt on same id',
+          requiresInitialKey: false,
+          label: 'Server runtime',
+          noticeScope: 'configuration',
+        },
+        'v2'
+      )
+    ).toThrow(UnfinishedSettingsChangeError);
+    expect(() =>
+      store.review(
+        'other:runtime',
+        {
+          kind: 'config-write',
+          scopeKind: 'server',
+          ownerId: 'server',
+          targetGeneration: GEN_1,
+          entries: SAMPLE_FROZEN.entries,
+          reason: 'Competing screen on same target',
+          requiresInitialKey: false,
+          label: 'Other screen runtime',
+          noticeScope: 'configuration',
+        },
+        'v3'
+      )
+    ).toThrow(UnfinishedSettingsChangeError);
+    expect(store.getState('other:runtime').phase).toBe('editing');
 
     // Sequence 3: repeating sends the exact same requestId and content and returns replayed commit.
     const committed = await store.repeatUnknown('edit:runtime', client);
