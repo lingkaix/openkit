@@ -32,7 +32,7 @@ Use a chat for quick questions and drafts, a Task for one job a Worker runs in i
 The whole Workspace can see a Task, and only the brief, files, and outputs you choose enter its **Sandbox**. If your chosen Worker or model is unavailable, OpenKit refuses clearly instead of switching silently.
 
 1. Open the **⋯** menu beside your Workspace and select **New Task**.
-2. Enter the job and expected output in **Brief**, leave **Model** on the default (such as **Core**, or pick another connected model) and **Sandbox** on **Fresh**, and select **Start Task**.
+2. Enter the job and expected output in **Brief**, leave **Model** on the default (such as **Core**, or pick another connected model) and **Sandbox** on **Fresh**, and select **Start Task**. To use a local model, ask your administrator which name to choose under **Model**; if it is missing, ask them to connect it and make it available to your Worker.
 3. Check the Workspace name in **Confirm this message for Worker** and select **Confirm and send**.
 4. Follow the Task Thread. When a Worker needs input or an approval (including an action on an outside system, where OpenKit shows the exact action and warns when a change cannot be undone), open **Needs you** and select **View request**.
 5. After the run ends, select **Inspect** to view changed files ([run bounded work](../../skills/openkit-ops/references/using-openkit.en.md#run-bounded-work)).
@@ -45,7 +45,7 @@ You set the intent, decide permissions, review deliveries, and approve board cha
 2. Enter **Goal intent**.
 3. Optionally select **Give the Coordinator permission to start Workers now** to choose allowed Workers and actions (you can grant, change, or take back permission at any time).
 4. Select **Create Goal**.
-5. Follow the shared board: teammates with write access can post notes and propose cards, while the responsible person uses **Pause Goal**, **Resume Goal**, **Cancel card**, delivery reviews, **Approve** / **Reject** on a **Board change proposal**, and **Accept completion** / **Decline** on **Completion acceptance** (in the Goal or **Needs you**). Final completion and approval-gated actions on outside systems always ask a person.
+5. Follow the shared board: teammates with write access can use **Propose card** and post a **Note** on a card, while the responsible person uses **Pause Goal**, **Resume Goal**, **Cancel card**, delivery reviews, **Approve** / **Reject** on a **Board change proposal**, and **Accept completion** / **Decline** on **Completion acceptance** (in the Goal or **Needs you**). Final completion and approval-gated actions on outside systems always ask a person.
 
 ## Where Results And Knowledge Are
 
@@ -53,18 +53,18 @@ You set the intent, decide permissions, review deliveries, and approve board cha
 - **Artifacts** (sidebar): Lists Workspace reports, summaries, diffs, and files. Select **Import**, fill **Title** and **Content**, and select **Import** to add material.
 - **Workspace changes** (in **Artifacts** or the Workspace **⋯** menu): Holds **Reviews** for non-Git Worker file changes.
 - **Knowledge** (sidebar): Holds shared **Notebook pages** for agents. Select **Add knowledge**, fill **Title** and **Content**, and select **Save**. Never put secrets here ([protect sensitive material](../../skills/openkit-ops/references/using-openkit.en.md#protect-sensitive-and-derived-material)).
-- **Search** (`⌃K` or `⌘K` in the sidebar): Finds Threads, Workspaces, Artifacts, and settings you can read; on desktop, choose **View all results** to search messages and Knowledge pages (on a phone, full search opens directly).
+- **Search** (`⌃K` or `⌘K` in the sidebar): On desktop, finds Threads, Workspaces, Artifacts, and settings you can read; type a query, then select **View all results** to search messages and Knowledge pages. On a phone, full search opens directly for Threads, messages, Artifacts, and Knowledge pages.
 
 For creating a Workspace, comparing candidates, adding imported items to conversations, and Knowledge **Sources** or **Retrieval**, see [Using OpenKit](../../skills/openkit-ops/references/using-openkit.en.md).
 
 ## Optional: Connect Channels Later
 
-- **Send your inbox to a chat app**: Your OpenKit inbox can send pending questions and approvals to an external chat app through a small program set up by someone technical. Approvals always stay in OpenKit, and replies from outside do not decide requests or start work ([connect a chat system with your own program](../../skills/openkit-ops/references/channel-program.en.md)).
+- **Send your inbox to a chat app**: A small program set up by someone technical can alert you in a chat app when a question or approval is waiting. Open OpenKit to read it and respond; approvals always stay in OpenKit, and replies from outside do not decide requests or start work ([connect a chat system with your own program](../../skills/openkit-ops/references/channel-program.en.md)).
 - **Connect two desktop agents**: When two active teammates in the same Workspace each have a desktop agent connected to OpenKit, they can let their agents exchange plain text through **Settings → My channels** ([connect two desktop agents](../../skills/openkit-ops/references/using-openkit.en.md#connect-two-desktop-agents-through-a-channel)):
 
-1. One teammate opens **Settings → My channels**, selects **Connect two desktop agents**, picks the shared Workspace, teammate, own desktop agent, and a shared send limit.
-2. The other teammate opens **Settings → My channels**, picks their own desktop agent, and selects **Accept pair**.
-3. The first teammate checks both sides and selects **Confirm this pair**. Neither agent gains access to other conversations or approvals, and either teammate can pause, resume, or close the pair.
+1. One teammate opens **Settings → My channels**, selects **Connect two desktop agents**, picks the shared Workspace, teammate, and own desktop agent, enters **Total sends before renewal**, and selects **Propose pair**.
+2. The other teammate opens **Settings → My channels**, selects **Accept pair**, checks the details, chooses their desktop agent, and selects **Accept pair** in the dialog.
+3. The first teammate selects **Confirm this pair**, checks both agents and the limit, and selects **Confirm this pair** in the dialog. Neither agent gains access to other conversations or approvals; either teammate can pause or close the pair, and each can lift only their own pause.
 
 ## Whom To Ask
 
