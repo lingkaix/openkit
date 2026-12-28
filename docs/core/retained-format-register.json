@@ -919,9 +919,9 @@
       "predecessorOwner": "docs/core/storage.md",
       "class": "retained operational observations",
       "versionMarkerOrIdentity": "J(core) 0015. Row schema_version 1. Provider ID and slot ID identify an observation.",
-      "readerBoundary": "C/llm/provider-subscription-sql.ts looks up status, labels and observation times by the pair. C/config/a1-root-converter.ts uses the observation writer. The Vault owns the active binding.",
-      "fixtureSources": "C/storage/provider-subscription-sql.contract.test.ts; C/storage/s2-sql-migrations.contract.test.ts",
-      "gapOrLimit": "An observation cannot establish access. The fixture checks pair resolution separately and does not prove a live provider reads these observations."
+      "readerBoundary": "C/llm/provider-subscription-accounts.ts uses C/llm/provider-subscription-account-store.ts and C/llm/provider-subscription-sql.ts to read observations and standing settings by provider and slot. C/vault/vault-storage.ts commits binding changes and their observations together. C/workspace/data-root-restore-vault.ts reconciles restored observations against active Vault pairs. C/vault/restore-operations.ts reads the bindings for restore status.",
+      "fixtureSources": "C/storage/provider-subscription-runtime.contract.test.ts; C/storage/provider-subscription-sql.contract.test.ts; C/storage/s2-sql-migrations.contract.test.ts",
+      "gapOrLimit": "The Vault owns access. C/config/a1-root-converter.ts reads account.json only during stopped conversion. The runtime fixtures use SQLite and establish neither conversion fidelity nor contact with an external provider."
     }
   ]
 }
