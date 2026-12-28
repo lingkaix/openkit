@@ -6,6 +6,7 @@ import { buffer } from 'node:stream/consumers';
 import { zstdDecompressSync } from 'node:zlib';
 import { extract } from 'tar-stream';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import {
@@ -398,7 +399,7 @@ it('traces Source revision -> notebook revision -> delivered excerpt -> export, 
   ok(
     await core.call(
       'workspace.backup-restore',
-      { workspaceId, backupId, acknowledgeLostSafety: true },
+      await reviewedRestore(core, workspaceId, backupId, administrator.session),
       administrator.session
     )
   );

@@ -5,6 +5,7 @@ import type { OperationOutput } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import { ChannelSendSchema } from '@openkit/protocol/channel';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { restorePreview, reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { arrangePersonRestriction } from '../test-support/conversation-policy.js';
 import {
   type Caller,
@@ -743,6 +744,23 @@ describe('a change that was not finished', () => {
 describe('a Workspace that refuses Channels', () => {
   const REFUSED = 'This Workspace does not allow Channels.';
 
+  async function restoreBackup(core: Core, backupId: string, damaged: boolean) {
+    const { administrator, workspaceId } = team;
+    const caller = administrator.session;
+    let acceptedDamage: string | undefined;
+    if (damaged) {
+      const offer = await restorePreview(core, { workspaceId, backupId }, caller);
+      expect(offer.canRestore).toBe(false);
+      expect(offer.blockers).toContainEqual(
+        expect.objectContaining({ code: 'live_damage_unaccepted' })
+      );
+      expect(offer.kept.damageDigest).toMatch(/^sha256:/);
+      acceptedDamage = offer.kept.damageDigest;
+    }
+    const choice = await reviewedRestore(core, workspaceId, backupId, caller, acceptedDamage);
+    ok(await core.call('workspace.backup-restore', choice, caller));
+  }
+
   it('refuses each of them at once and after a restart, until its manager allows them again', async () => {
     let core = await startRestricted();
     const { owner, member, workspaceId } = team;
@@ -806,13 +824,7 @@ describe('a Workspace that refuses Channels', () => {
     expect((await summaries()).join()).not.toContain('Channels are refused');
 
     ok(await core.call('workspace.archive', { workspaceId }, owner.session));
-    ok(
-      await core.call(
-        'workspace.backup-restore',
-        { ...backup, acknowledgeLostSafety: true },
-        administrator.session
-      )
-    );
+    await restoreBackup(core, backupId, false);
     expect(ok(await core.call('workspace.read', { workspaceId }, owner.session))).toMatchObject({
       channels: 'off',
     });
@@ -900,22 +912,14 @@ describe('a Workspace that refuses Channels', () => {
       );
       await failsToStore(core, 'off');
       if (later === 'a stored permission') await refuseChannels(core, 'on');
-      const restore = (acceptance: object = {}) =>
-        core.call(
-          'workspace.backup-restore',
-          { ...backup, acknowledgeLostSafety: true, ...acceptance },
-          administrator.session
-        );
       if (later === 'only damage') {
         ok(await core.call('workspace.archive', { workspaceId }, owner.session));
         core = await restart(core, () => damageRecords(core));
-        const { damageDigest } = (await restore()).body.details;
-        ok(await restore({ acceptDamagedState: damageDigest }));
       } else {
         core = await restart(core);
         ok(await core.call('workspace.archive', { workspaceId }, owner.session));
-        ok(await restore());
       }
+      await restoreBackup(core, backup.backupId, later === 'only damage');
       const { channels } = ok(await core.call('workspace.read', { workspaceId }, owner.session));
       expect(channels).toBe(kept);
       const { auditEvents } = ok(
@@ -945,18 +949,11 @@ describe('a Workspace that refuses Channels', () => {
       );
       ok(await core.call('workspace.update', { workspaceId, channels: 'off' }, owner.session));
       ok(await core.call('workspace.archive', { workspaceId }, owner.session));
-      const restore = (acceptance: object = {}) =>
-        core.call(
-          'workspace.backup-restore',
-          { workspaceId, backupId, acknowledgeLostSafety: true, ...acceptance },
-          administrator.session
-        );
       if (isDamaged) {
         // The records are lost, and only the settings file still says that Channels are refused.
         core = await restart(core, () => damageRecords(core));
-        const { damageDigest } = (await restore()).body.details;
-        ok(await restore({ acceptDamagedState: damageDigest }));
-      } else ok(await restore());
+      }
+      await restoreBackup(core, backupId, isDamaged);
       expect(ok(await core.call('workspace.read', { workspaceId }, owner.session))).toMatchObject({
         channels: 'off',
       });
