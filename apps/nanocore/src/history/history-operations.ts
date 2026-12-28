@@ -231,6 +231,12 @@ function readAudiences(
   }));
 }
 
+/** The Thread and all of its parents, from the same read as the requested object. */
+export function readThreadAudienceInTx(tx: StorageReadTx, owner: ContentOwner, threadId: string) {
+  const row = readThreadRow(tx, owner, threadId);
+  return row && (readAudiences(tx, owner, [row])[0] ?? null);
+}
+
 /** One page of Threads or Turns. */
 export interface MetadataPage<T, TNext> {
   readonly rows: readonly T[];
@@ -277,10 +283,7 @@ export const historyReadOperations = defineOwnerStorageOperations('History', {
     handler: (
       ctx: StorageReadContext,
       input: HistoryRequest & { readonly threadId: string }
-    ): ThreadAudience | null => {
-      const row = readThreadRow(ctx.tx, input.owner, input.threadId);
-      return row && (readAudiences(ctx.tx, input.owner, [row])[0] ?? null);
-    },
+    ): ThreadAudience | null => readThreadAudienceInTx(ctx.tx, input.owner, input.threadId),
   },
   /** The same facts of the named Threads and of every Thread below them. */
   threadFamilyAudiences: {

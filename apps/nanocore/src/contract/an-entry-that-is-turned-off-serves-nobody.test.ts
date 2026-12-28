@@ -6,13 +6,14 @@ import {
   type Core,
   copyRoot,
   disposeCores,
+  neverInReplies,
   ok,
   openSession,
   type Person,
   startCore,
+  WEB_ORIGIN,
 } from '../test-support/core-process.js';
-import { DiscordSender } from '../test-support/discord-sender.js';
-import { connection, registerClient } from '../test-support/mcp-sign-in.js';
+import { configureSignIn, connection, registerClient } from '../test-support/mcp-sign-in.js';
 import {
   type ModelProvider,
   proposePolicy,
@@ -43,6 +44,7 @@ interface Deployment {
   readonly host: OutsideHost;
   readonly owner: Person;
   readonly token: string;
+  readonly programKey: string;
   readonly task: WorkerTask;
   readonly worker: WorkerTurn;
 }
@@ -52,9 +54,8 @@ interface Answer {
   readonly refusal: string;
 }
 
-const GROUPS = ['llm-gateway', 'thread', 'mcp', 'discord', 'worker-mcp'];
+const GROUPS = ['llm-gateway', 'thread', 'mcp', 'worker-mcp', 'channel'];
 const QUESTION = { model: 'core', messages: [{ role: 'user', content: 'Which harbor?' }] };
-const discord = new DiscordSender();
 let provider: ModelProvider;
 let seed: WorkerSeed;
 let administrator: Person;
@@ -67,9 +68,9 @@ beforeAll(async () => {
   provider = await startModelProvider();
   provider.answer = () => ({ text: 'The north one.' });
   seed = await seedWorkers(provider);
-  await discord.configure(seed.team.dataRoot);
   // What a person cannot make any more when the entries are off.
   const { dataRoot, owner: seeded, workspaceId } = seed.team;
+  await configureSignIn(dataRoot, WEB_ORIGIN);
   const before = await startCore({ dataRoot, mode: 'server' });
   const owner = await openSession(before, 'owner');
   administrator = await openSession(before, 'administrator');
@@ -77,6 +78,15 @@ beforeAll(async () => {
     scope: 'workspace',
     workspaceIds: [workspaceId],
   });
+  const { key: programKey } = ok(
+    await before.call(
+      'channel.connection-add',
+      { name: 'Test', owner: { kind: 'user', id: owner.userId }, program: 'own', settings: {} },
+      owner.session
+    )
+  );
+  if (!programKey) throw new Error('Expected a key for the connection');
+  neverInReplies(programKey, 'the key of a program');
   const thread = { workspaceId, name: 'Work', visibility: 'workspace' };
   const { id: threadId } = ok(await before.call('thread.create', thread, owner.session));
   await before.stop();
@@ -87,7 +97,7 @@ beforeAll(async () => {
     });
     host.worker = (turn) => turn.start();
     const task = await startTask(core, workspaceId, owner, threadId);
-    return { core, host, owner, token, task, worker: await workerTurn(host, task) };
+    return { core, host, owner, token, programKey, task, worker: await workerTurn(host, task) };
   };
   [open, closed] = await Promise.all([deploymentWithout(), deploymentWithout(...GROUPS)]);
 });
@@ -123,6 +133,16 @@ const fromWorker = ({ status, text }: { status: number; text: string }): Answer 
 
 /** How somebody uses each entry that an administrator can turn off, and the words of its refusal. */
 const ENTRIES = {
+  'POST /api/channels/program': [
+    async ({ core, programKey }) =>
+      readAnswer(
+        await core.send('/api/channels/program', {
+          headers: { ...json, authorization: `Bearer ${programKey}` },
+          body: '{',
+        })
+      ),
+    'route_group_unavailable',
+  ],
   'GET /v1/models': [ask('/v1/models'), 'gateway_disabled'],
   'POST /v1/chat/completions': [ask('/v1/chat/completions', QUESTION), 'gateway_disabled'],
   'POST /v1/responses': [
@@ -214,14 +234,6 @@ const ENTRIES = {
       ),
     'route_group_unavailable',
   ],
-  'POST /api/channels/discord/interactions': [
-    async ({ core }) => {
-      const command = discord.command('5001', 'pair', { challenge: 'unknown' });
-      const { status, body } = await discord.deliver(core, command);
-      return { status, refusal: status === 200 ? '' : JSON.stringify(body) };
-    },
-    'route_group_unavailable',
-  ],
   'POST /capabilities/mcp/:serverId': [
     async ({ worker }) => fromWorker(await worker.tools('openkit-work')),
     'route_group_unavailable',
@@ -229,6 +241,30 @@ const ENTRIES = {
 } satisfies Record<SwitchableRoute, readonly [(from: Deployment) => Promise<Answer>, string]>;
 
 describe('an entry that an administrator can turn off', () => {
+  it('accepts only the connection key before reading a program request (A-COM-43)', async () => {
+    const { core, owner, programKey, token } = open;
+    const path = '/api/channels/program';
+    const request = { headers: json, body: '{' };
+    for (const caller of [
+      {},
+      owner.session,
+      { authorization: `Bearer ${token}` },
+      { authorization: `Bearer ${programKey}x` },
+    ]) {
+      const reply = await core.send(path, request, caller);
+      expect(reply.status).toBe(401);
+      await reply.body?.cancel();
+    }
+    const bearer = { authorization: `Bearer ${programKey}` };
+    const answer = await core.request(path, request, bearer);
+    expect(answer.status).toBe(200);
+    expect(answer.body).toMatchObject({ id: null, error: { code: -32700 } });
+    const large = await core.request(path, { ...request, body: 'é'.repeat(32_769) }, bearer);
+    expect(large.status).toBe(200);
+    expect(large.body).toMatchObject({ id: null, error: { code: -32600 } });
+    expect((await core.call('channel.list', {}, bearer)).status).toBe(401);
+  });
+
   it.each(Object.entries(ENTRIES))(
     '%s serves while it is on, and refuses everybody while it is off',
     async (_, [use, code]) => {
@@ -286,9 +322,44 @@ describe('a stored switch of a group that Core cannot turn off', () => {
   });
 });
 
+const RETIRED_TO_CHANNEL = ['discord', 'notification'] as const;
+
+describe('a stored switch of a retired group closing channel', () => {
+  it.each(RETIRED_TO_CHANNEL)(
+    'stays readable and shown, keeps other entries open, refuses edits, and can be removed: %s',
+    async (group) => {
+      const root = await copyRoot(seed.team.dataRoot);
+      await arrangeSwitchedOff(root, administrator.userId, group);
+      const core = await startCore({ dataRoot: root, mode: 'server', identified: true });
+      expect(await switchedOff(core)).toEqual([group]);
+
+      // Adding an unrelated switch keeps the stored retired switch intact.
+      const added = switchOf(administrator.userId, 'thread');
+      await change(core, (statements) => [...statements, added]);
+      expect(await switchedOff(core)).toEqual([group, 'thread']);
+
+      // Modifying the retired switch is refused.
+      const editRefusal = await refusalOf(core, (statements) =>
+        statements.map((one) => (groupOf(one) === group ? { ...one, state: 'inactive' } : one))
+      );
+      const { id } = switchOf(administrator.userId, group);
+      for (const told of ['policy_switch_not_offered', group, id])
+        expect(editRefusal).toContain(told);
+
+      // Removing the retired switch succeeds.
+      await change(core, (statements) => statements.filter((one) => groupOf(one) !== group));
+      expect(await switchedOff(core)).toEqual(['thread']);
+    }
+  );
+});
+
 describe('a new switch', () => {
   it.each<[group: string, told: string[]]>([
     ...NOT_OFFERED.map((group): [string, string[]] => [
+      group,
+      ['policy_switch_not_offered', group, 'night-rest'],
+    ]),
+    ...RETIRED_TO_CHANNEL.map((group): [string, string[]] => [
       group,
       ['policy_switch_not_offered', group, 'night-rest'],
     ]),

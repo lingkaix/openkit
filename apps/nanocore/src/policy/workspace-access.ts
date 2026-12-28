@@ -42,7 +42,11 @@ import type { OpenKitAccessTokenScope } from '@openkit/protocol/retained';
 import type { z } from 'zod';
 import type { OpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import type { ThreadPolicyActor } from '../auth/identity.js';
-import { compiledPolicyDocument, getValidatedPolicyDocument } from './compiled-policy.js';
+import {
+  compiledPolicyDocument,
+  getValidatedPolicyDocument,
+  RETIRED_SWITCH_ALIASES,
+} from './compiled-policy.js';
 import {
   credentialPresets,
   IDENTITY_OPERATIONS,
@@ -174,6 +178,11 @@ function propagateKernelRules(
 }
 
 export { WORKSPACE_MEMBER_OPERATIONS };
+
+/** Whether a stored route-group switch closes the given exposure group. */
+function switchClosesGroup(switchGroupId: string, exposureGroup: string): boolean {
+  return switchGroupId === exposureGroup || RETIRED_SWITCH_ALIASES[switchGroupId] === exposureGroup;
+}
 
 /** Existing Goal-domain delegation statement shape consumed by Goal/Task access compilation. */
 export type GoalDomainStatement = z.infer<typeof PolicyDelegationV1Schema>;
@@ -1052,7 +1061,7 @@ function compilePolicyGraphInternal(
     const target = `object:route-group:${group}`;
     const objects = `oa:route-group:${group}`;
     const policyClass = 'pc:exposure';
-    // Resource availability has no requester (for example a signed Discord PING).
+    // Resource availability has no requester (for example a public route-group switch check).
     // Its unbound UA is an actual-requester join point, never an implicit wildcard.
     // This parameterized class supplies no Actor, access request or allow association.
     const prohibitions = document.statements
@@ -1065,7 +1074,7 @@ function compilePolicyGraphInternal(
             (resource) =>
               resource.kind === 'container' &&
               resource.container.kind === 'route-group-switch' &&
-              resource.container.id === group
+              switchClosesGroup(resource.container.id, group)
           )
       )
       .map((statement) => {

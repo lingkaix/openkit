@@ -28,7 +28,11 @@ import {
   type OperationPolicy,
 } from '@openkit/protocol/operations';
 import type { z } from 'zod';
-import { getValidatedPolicyDocument, registerValidatedPolicyDocument } from './compiled-policy.js';
+import {
+  getValidatedPolicyDocument,
+  RETIRED_SWITCH_ALIASES,
+  registerValidatedPolicyDocument,
+} from './compiled-policy.js';
 import { statementAuthorApplies } from './default-policy.js';
 import { evaluatePolicyKernel, policyScopeContains, validGoalDomain } from './workspace-access.js';
 
@@ -225,6 +229,17 @@ export function groupWithoutSwitch(
     : null;
 }
 
+/** The retired switch group that a statement names and the successor group it still closes, or null. */
+export function retiredSwitchGroup(
+  statement: PolicyDocumentV1['statements'][number]
+): { readonly group: string; readonly closes: string } | null {
+  const control = serverControl(statement);
+  if (control instanceof Error) throw control;
+  if (control?.kind !== 'route-group-switch') return null;
+  const closes = RETIRED_SWITCH_ALIASES[control.id];
+  return closes ? { group: control.id, closes } : null;
+}
+
 /** Reserved Server controls activate fixed narrowing templates, never a requesting Agent grant. */
 function serverControl(statement: PolicyDocumentV1['statements'][number]):
   | {
@@ -281,6 +296,7 @@ function serverControl(statement: PolicyDocumentV1['statements'][number]):
       return new UnavailablePolicyFeature('Context preset is unavailable.');
   } else if (
     !GROUPS_WITHOUT_SWITCH.has(id) &&
+    !Object.hasOwn(RETIRED_SWITCH_ALIASES, id) &&
     ![...Object.values(OPERATION_METADATA), ...Object.values(NON_API_EXPOSURE_METADATA)].some(
       (descriptor) =>
         descriptor.exposure.kind === 'switchable' &&

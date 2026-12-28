@@ -8,9 +8,9 @@ import {
   PendingRequestOutcomeSchema,
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
-import type { z } from 'zod';
+import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
-import { type ChannelProof, requireChannelProof } from '../channels/discord-storage.js';
+import { InboxAuthorityReadSchema, readInboxAuthorityInTx } from '../auth/identity-storage.js';
 import { applyGoalDecision, goalDecisionEffects, goalIntentOf } from '../goals/goal-decisions.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { acceptReviewedDefinition, definitionReviewOf } from '../runtime/tool-definition-review.js';
@@ -59,6 +59,7 @@ import {
 } from './gate-records.js';
 import type { HistoryWriter } from './history-events.js';
 import { putItem } from './history-items.js';
+import { readThreadAudienceInTx } from './history-operations.js';
 import { decodeStoredTurnRow } from './history-records.js';
 import { endTurn, endTurnEffects, isEndedTurn } from './history-turns.js';
 import { PendingRequestCommandError } from './pending-request-error.js';
@@ -278,7 +279,6 @@ export interface CreateGateInput {
 export interface RespondGateInput {
   /** Current Thread visibility of the person deciding, never part of the retained decision. */
   readonly reader?: StorageCaller;
-  readonly channelProof?: ChannelProof | undefined;
   readonly approvalRequestId: string;
   readonly workspaceId: string;
   readonly threadId: string;
@@ -297,7 +297,6 @@ export interface RespondGateInput {
 export interface AnswerGateInput {
   /** Current Thread visibility of the person answering, never part of the retained decision. */
   readonly reader?: StorageCaller | undefined;
-  readonly channelProof?: ChannelProof | undefined;
   readonly userInputRequestId: string;
   readonly workspaceId: string;
   readonly threadId: string;
@@ -1006,13 +1005,6 @@ function authorizeWorkspaceReadCaller(
       ...(caller.reader === undefined ? {} : { reader: caller.reader }),
     },
   };
-}
-
-function checkChannel(ctx: StorageReadContext, input: RespondGateInput | AnswerGateInput) {
-  if (input.channelProof === undefined) return;
-  const id = 'approvalRequestId' in input ? input.approvalRequestId : input.userInputRequestId;
-  const row = selectGateRow(ctx.tx, id);
-  requireChannelProof(ctx.coreTx, row ? rowToGateRecord(row) : null, input);
 }
 
 function authorizeGateDecisionRequest(
@@ -1807,7 +1799,49 @@ export function createGateInTx(ctx: StorageWriteContext, input: CreateGateInput)
   }
 }
 
+const InboxRequestSchema = InboxAuthorityReadSchema.extend({
+  requestId: z.string().min(1),
+  threadId: z.string().min(1),
+  itemId: z.string().min(1),
+  kind: z.enum(['approval', 'question']),
+});
+type InboxRequest = z.infer<typeof InboxRequestSchema>;
+
+function inboxWitness(ctx: StorageReadContext, input: InboxRequest) {
+  const { workspaceId, threadId, owner } = input;
+  const row = selectGateRow(ctx.tx, input.requestId);
+  if (
+    !row ||
+    row.workspace_id !== workspaceId ||
+    row.state !== 'pending' ||
+    row.kind !== (input.kind === 'question' ? 'user-input' : 'approval') ||
+    row.thread_id !== threadId ||
+    row.request_item_id !== input.itemId ||
+    row.responsible_user_id !== owner ||
+    !isResponsibleUserCurrent(ctx.tx, row) ||
+    !isThreadVisibleToCaller(ctx.tx, workspaceId, threadId, { actorId: owner })
+  )
+    return null;
+  const audience = readThreadAudienceInTx(ctx.tx, { kind: 'workspace', workspaceId }, threadId);
+  const facts = readInboxAuthorityInTx(ctx, input);
+  return audience && facts ? { ...facts, audience } : null;
+}
+
 export const gateStorageOperations = defineOwnerStorageOperations('History', {
+  inboxRequest: {
+    kind: 'read',
+    op: 'gate.inbox-request',
+    families: ['workspace'],
+    readsCore: true,
+    validateInput: (value: unknown) => InboxRequestSchema.parse(value),
+    bindSubject: (input: InboxRequest) => `workspace:${input.workspaceId}`,
+    authorize: (ctx, input: InboxRequest) =>
+      hasLiveWorkspaceMemberAuthority(ctx.tx, input.workspaceId, input.owner)
+        ? { allowed: true as const, grant: input.owner }
+        : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code },
+    validateOutput: (value: unknown) => value as ReturnType<typeof inboxWitness>,
+    handler: inboxWitness,
+  },
   create: {
     kind: 'write',
     op: 'gate.create',
@@ -1899,7 +1933,6 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
   respond: {
     kind: 'write',
     op: 'gate.respond',
-    readsCore: true,
     families: ['workspace'],
     lifecycleObjects: ['Gate', 'Turn', 'Item', 'Agent', 'Task', 'Goal'],
     effects: (ctx, input: RespondGateInput): LifecycleEffect[] =>
@@ -1941,7 +1974,6 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     },
     bindSubject: (input: RespondGateInput) => `workspace:${input.workspaceId}`,
     authorize: (ctx, input: RespondGateInput): StorageAuthorityDecision<GateWriteGrant> => {
-      checkChannel(ctx, input);
       return authorizeGateDecisionRequest(
         ctx,
         input.workspaceId,
@@ -2008,7 +2040,6 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         responseId: input.approvalRequestId,
       }),
       authorizeReplay: (ctx, input: RespondGateInput): StorageAuthorityDecision<GateWriteGrant> => {
-        checkChannel(ctx, input);
         const row = selectGateRow(ctx.tx, input.approvalRequestId);
         if (
           !row ||
@@ -2275,7 +2306,6 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
   answer: {
     kind: 'write',
     op: 'gate.answer',
-    readsCore: true,
     families: ['workspace'],
     lifecycleObjects: ['Gate', 'Turn', 'Item'],
     effects: (ctx, input: AnswerGateInput): LifecycleEffect[] =>
@@ -2306,7 +2336,6 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     },
     bindSubject: (input: AnswerGateInput) => `workspace:${input.workspaceId}`,
     authorize: (ctx, input: AnswerGateInput): StorageAuthorityDecision<GateWriteGrant> => {
-      checkChannel(ctx, input);
       return authorizeGateDecisionRequest(
         ctx,
         input.workspaceId,
@@ -2386,7 +2415,6 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         responseId: input.userInputRequestId,
       }),
       authorizeReplay: (ctx, input: AnswerGateInput): StorageAuthorityDecision<GateWriteGrant> => {
-        checkChannel(ctx, input);
         const row = selectGateRow(ctx.tx, input.userInputRequestId);
         if (
           !row ||
@@ -3447,6 +3475,18 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
 /** Sealed operation tokens exported through History port P190. */
 export const gateStorageOps = gateStorageOperations.ops;
 
+/** A-COM-8: one generation-pinned read of the pending request, audience and current authority. */
+export function readInboxWitness(
+  dataRoot: string,
+  target: StorageDbTarget<'workspace'>,
+  input: InboxRequest,
+  signal: AbortSignal
+) {
+  return getCoreStorageClient(dataRoot).read(target, gateStorageOps.inboxRequest, input, {
+    signal,
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Main-thread async helpers routing 100% off-Main through CoreStorageClient
 // ---------------------------------------------------------------------------
@@ -3458,19 +3498,6 @@ export function workspaceIdFromTarget(target: StorageDbTarget<'workspace'>): str
   return target.dbKey.slice('workspace:'.length);
 }
 
-const pendingWatches = new Map<string, Set<() => void>>();
-
-/** A signal to reread authorized requests. It conveys no request or authority. */
-export function watchPendingRequests(dataRoot: string, wake: () => void) {
-  const watches = pendingWatches.get(dataRoot) ?? new Set<() => void>();
-  pendingWatches.set(dataRoot, watches);
-  watches.add(wake);
-  return () => {
-    watches.delete(wake);
-    if (!watches.size && pendingWatches.get(dataRoot) === watches) pendingWatches.delete(dataRoot);
-  };
-}
-
 /** Creates a `Pending` Gate + request Item + blocking Turn `T4` atomically off-Main. */
 export async function createGate(
   dataRoot: string,
@@ -3480,19 +3507,7 @@ export async function createGate(
 ): Promise<GateRecord> {
   const client = getCoreStorageClient(dataRoot);
   const { value } = await client.write(target, gateStorageOps.create, input, options);
-  announcePendingRequest(dataRoot);
   return value;
-}
-
-/** Wakes those who tell people about new requests. Call it after the write that raised one. */
-export function announcePendingRequest(dataRoot: string): void {
-  for (const wake of pendingWatches.get(dataRoot) ?? []) {
-    try {
-      wake();
-    } catch {
-      // A failed notification never changes an acknowledged command.
-    }
-  }
 }
 
 /** Transitions an approval Gate (`G_1` Approved or `G_2` Denied) + bound effects atomically off-Main. */

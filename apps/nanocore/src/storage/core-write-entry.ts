@@ -194,6 +194,7 @@ export class CoreStorageClient {
   /** How many copies of the whole deployment wait for the file work to end, or hold it. */
   private pauses = 0;
   private readonly turnStreamReaders = new Map<string, Set<() => void>>();
+  private readonly pendingRequestReaders = new Set<() => void>();
 
   constructor(
     public readonly dataRoot: string,
@@ -592,6 +593,14 @@ export class CoreStorageClient {
     };
   }
 
+  /** One post-commit hint for a write that raises a Gate, whichever operation raised it. */
+  onPendingRequest(wake: () => void): () => void {
+    this.pendingRequestReaders.add(wake);
+    return () => {
+      this.pendingRequestReaders.delete(wake);
+    };
+  }
+
   private wakeTurnStreamReaders(turnIds: Iterable<string>): void {
     const list = [...turnIds];
     for (const turnId of list) {
@@ -797,6 +806,15 @@ export class CoreStorageClient {
     worker.on('message', (reply: StorageWorkerReply) => {
       // The write is committed even when its caller stopped waiting for the answer.
       if (reply.ok && reply.grownTurnStreams) this.wakeTurnStreamReaders(reply.grownTurnStreams);
+      if (reply.ok && reply.pendingRequest) {
+        for (const wake of this.pendingRequestReaders) {
+          try {
+            wake();
+          } catch {
+            // Losing a hint must not change the reply to the committed write.
+          }
+        }
+      }
       const entry = pending.get(reply.id);
       if (!entry) return;
       pending.delete(reply.id);

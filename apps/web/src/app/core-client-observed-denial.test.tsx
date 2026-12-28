@@ -238,12 +238,6 @@ describe('client-level command denial invalidation', () => {
       scope: { kind: 'server' } as const,
     },
     {
-      surface: 'Channels notification command',
-      operation: 'notification.send',
-      input: { deliveryId: 'req_00000000-0000-4000-8000-000000000001' },
-      scope: { kind: 'user' } as const,
-    },
-    {
       surface: 'Administration sandbox server command',
       operation: 'worker-environment.activate',
       input: { confirmation: 'confirmed' },

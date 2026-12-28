@@ -65,6 +65,7 @@ import {
   policyResourceUser,
   policyResourceWorkspace,
   preparePolicyDocument,
+  retiredSwitchGroup,
   validatePolicyDocument,
 } from './statements.js';
 import {
@@ -354,6 +355,13 @@ export async function preparePolicyConfiguration(input: {
       throw new RuntimeConfigFileServiceError(
         'policy_switch_not_offered',
         `The group "${group}" has no switch, because Core ends and recovers the work of agents through it. Leave the statement "${statement.id}" out.`,
+        409
+      );
+    const retired = changedIds.has(statement.id) ? retiredSwitchGroup(statement) : null;
+    if (retired)
+      throw new RuntimeConfigFileServiceError(
+        'policy_switch_not_offered',
+        `The group "${retired.group}" is retired; use "${retired.closes}" instead. Remove the statement "${statement.id}" to clear the old switch.`,
         409
       );
   }

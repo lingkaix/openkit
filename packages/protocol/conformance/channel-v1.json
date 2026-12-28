@@ -1,0 +1,198 @@
+{
+  "requests": [
+    {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "initialize",
+      "params": {
+        "protocolVersion": 1,
+        "session": "0d60c12a-ed2f-478d-922d-71360b48dea4",
+        "replaces": null,
+        "program": { "name": "bridge", "version": "1.2" },
+        "capabilities": { "input": true, "textLimit": 2000 }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "method": "status",
+      "params": {
+        "session": "0d60c12a-ed2f-478d-922d-71360b48dea4",
+        "report": 1,
+        "state": "ready",
+        "account": { "id": "bot-1", "name": "Team bot" }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": "event",
+      "method": "message",
+      "params": {
+        "session": "0d60c12a-ed2f-478d-922d-71360b48dea4",
+        "id": "bot-1/chat-9/12",
+        "place": "chat-9",
+        "sender": "person-3",
+        "text": "What is left to review?",
+        "time": "2026-12-25T13:00:00.021Z"
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 4,
+      "method": "next",
+      "params": { "session": "0d60c12a-ed2f-478d-922d-71360b48dea4", "after": 0, "outcome": null }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 5,
+      "method": "next",
+      "params": {
+        "session": "0d60c12a-ed2f-478d-922d-71360b48dea4",
+        "after": 1,
+        "outcome": { "result": "sent", "text": null }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 6,
+      "method": "status",
+      "params": {
+        "session": "0d60c12a-ed2f-478d-922d-71360b48dea4",
+        "report": 2,
+        "state": "problem",
+        "text": "The platform is unavailable."
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 7,
+      "method": "status",
+      "params": {
+        "session": "0d60c12a-ed2f-478d-922d-71360b48dea4",
+        "report": 3,
+        "state": "stopped",
+        "after": 1,
+        "outcome": { "result": "sent", "text": null }
+      }
+    }
+  ],
+  "responses": [
+    {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "result": {
+        "protocolVersion": 1,
+        "capabilities": { "input": true, "textLimit": 2000 },
+        "settings": {},
+        "secrets": {}
+      }
+    },
+    { "jsonrpc": "2.0", "id": 2, "result": {} },
+    { "jsonrpc": "2.0", "id": "event", "result": {} },
+    {
+      "jsonrpc": "2.0",
+      "id": 4,
+      "result": { "send": { "number": 1, "place": "chat-9", "text": "One draft.", "link": null } }
+    },
+    { "jsonrpc": "2.0", "id": 5, "result": { "send": null } },
+    { "jsonrpc": "2.0", "id": 6, "result": {} },
+    { "jsonrpc": "2.0", "id": 7, "result": {} },
+    {
+      "jsonrpc": "2.0",
+      "id": 8,
+      "error": { "code": -32001, "message": "session_ended", "data": { "replaced": false } }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 9,
+      "error": {
+        "code": -32002,
+        "message": "session_exists",
+        "data": { "session": "0d60c12a-ed2f-478d-922d-71360b48dea4", "active": true }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 10,
+      "error": { "code": -32003, "message": "version_not_supported", "data": { "supported": [1] } }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 11,
+      "error": { "code": -32004, "message": "later", "data": { "retryAfterSeconds": 1 } }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 12,
+      "error": { "code": -32005, "message": "id_conflict", "data": { "field": "id" } }
+    },
+    { "jsonrpc": "2.0", "id": 13, "error": { "code": -32006, "message": "connection_off" } },
+    { "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "Parse error" } },
+    { "jsonrpc": "2.0", "id": null, "error": { "code": -32600, "message": "Invalid Request" } },
+    { "jsonrpc": "2.0", "id": 16, "error": { "code": -32601, "message": "Method not found" } },
+    {
+      "jsonrpc": "2.0",
+      "id": 17,
+      "error": { "code": -32602, "message": "Invalid params", "data": { "field": "time" } }
+    },
+    { "jsonrpc": "2.0", "id": 18, "error": { "code": -32603, "message": "Internal error" } }
+  ],
+  "invalidRequests": [
+    {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "initialize",
+      "params": {
+        "protocolVersion": 1,
+        "session": "0d60c12a-ed2f-478d-922d-71360b48dea4",
+        "replaces": null,
+        "program": { "name": "bridge", "version": "1.2" },
+        "capabilities": { "input": true, "textLimit": 159 }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "method": "status",
+      "params": {
+        "session": "0d60c12a-ed2f-478d-922d-71360b48dea4",
+        "state": "stopped",
+        "report": 1
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "method": "message",
+      "params": {
+        "session": "0d60c12a-ed2f-478d-922d-71360b48dea4",
+        "id": "bot-1/chat-9/12",
+        "place": "chat-9",
+        "sender": "person-3",
+        "text": "Hello",
+        "time": "2026-12-25T13:00:00Z",
+        "approve": true
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 4,
+      "method": "next",
+      "params": { "session": "0d60c12a-ed2f-478d-922d-71360b48dea4", "after": 1, "outcome": null }
+    }
+  ],
+  "invalidResponses": [
+    { "jsonrpc": "2.0", "id": 1, "result": { "reply": "unclaimed" } },
+    { "jsonrpc": "2.0", "id": 2, "error": { "code": -32602, "message": "Invalid params" } },
+    {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "error": { "code": -32001, "message": "later", "data": { "replaced": true } }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 4,
+      "result": { "send": { "number": 0, "place": "chat-9", "text": "One draft.", "link": null } }
+    }
+  ]
+}

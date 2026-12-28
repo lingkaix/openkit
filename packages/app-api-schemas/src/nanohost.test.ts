@@ -58,7 +58,7 @@ describe('NanoHost transport token class schema', () => {
       rotationOverlapExpiresAt: null,
       responsibleServerAdminActorId: 'usr_00000000-0000-768a-8658-44c33d82c1f5',
       lastUsedAt: null,
-      lastUsedChannel: null,
+      lastUsedEntry: null,
       lastUsedSource: null,
     });
 
@@ -88,7 +88,7 @@ const redactedRecord = {
   rotationOverlapExpiresAt: null,
   responsibleServerAdminActorId: 'usr_00000000-0000-768a-8658-44c33d82c1f5',
   lastUsedAt: null,
-  lastUsedChannel: null,
+  lastUsedEntry: null,
   lastUsedSource: null,
 };
 

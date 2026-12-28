@@ -93,7 +93,7 @@ import type {
   FileWorkerStoredNotebook,
   FileWorkerSuppressionImpact,
   FileWorkerSwapWorkspaceRestoreResult,
-  FileWorkerSyncWorkspaceConfigNameResult,
+  FileWorkerSyncWorkspaceConfigResult,
   FileWorkerVerifyPlacedRestoreResult,
   FileWorkerWorkspaceBackupEstimateResult,
   FileWorkerWorkspaceBackupVerifyResult,
@@ -104,6 +104,7 @@ import type {
   SerializedAepSnapshotRecord,
 } from './file-worker-protocol.js';
 import type { UnsupportedRecord } from './fs-layout.js';
+import type { WorkspaceSettingsEdit } from './workspace-settings-file.js';
 
 /** Typed error raised by the shared off-Main file worker. */
 export class FileWorkerError extends Error {
@@ -196,7 +197,7 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'find-aep-snapshot' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'list-aep-snapshots' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-aep-snapshot-by-id' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'sync-workspace-config-name' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'sync-workspace-config' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'remove-unused-deletion-copies' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'seal-workspace-deletion-closure' }>, 'id'>
   | ({ readonly kind: 'remove-deleted-workspace' } & FileWorkerDeletedWorkspace)
@@ -249,7 +250,7 @@ function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
     request.kind === 'verify-kept-workspace' ||
     request.kind === 'retire-workspace-restore-slot' ||
     request.kind === 'record-aep-snapshot' ||
-    request.kind === 'sync-workspace-config-name' ||
+    request.kind === 'sync-workspace-config' ||
     request.kind === 'remove-unused-deletion-copies' ||
     request.kind === 'seal-workspace-deletion-closure' ||
     request.kind === 'remove-deleted-workspace'
@@ -1264,6 +1265,7 @@ export function fileWorkerStageWorkspaceRestoreTree(
     readonly failedChecks: readonly string[];
     readonly restoredBy: { readonly userId: string; readonly requestId: string };
     readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
+    readonly channelsBlocked: boolean;
     readonly maxAllowedBytes?: number | undefined;
   },
   signal?: AbortSignal
@@ -1488,17 +1490,17 @@ export function fileWorkerCloseBackupDownloadStream(
     .then(() => undefined);
 }
 
-export function fileWorkerSyncWorkspaceConfigName(
+export function fileWorkerSyncWorkspaceConfig(
   input: {
     readonly dataRoot: string;
     readonly workspaceId: string;
-    readonly name: string;
+    readonly edit: WorkspaceSettingsEdit;
     readonly expectedBaseDigest: string;
   },
   signal?: AbortSignal
-): Promise<FileWorkerSyncWorkspaceConfigNameResult> {
-  return sharedFileWorker.call<FileWorkerSyncWorkspaceConfigNameResult>(
-    { kind: 'sync-workspace-config-name', ...input },
+): Promise<FileWorkerSyncWorkspaceConfigResult> {
+  return sharedFileWorker.call<FileWorkerSyncWorkspaceConfigResult>(
+    { kind: 'sync-workspace-config', ...input },
     signal
   );
 }

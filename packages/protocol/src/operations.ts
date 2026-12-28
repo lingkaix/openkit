@@ -173,6 +173,16 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
+const channelRead = {
+  binding: 'json',
+  scope: { kind: 'user' },
+  mutating: false,
+  policyOperation: 'api.call',
+  usesBootstrapSecret: false,
+  exposure: { kind: 'switchable', owner: 'channel', group: 'channel' },
+} as const satisfies ApiOperationMetadata;
+const channelWrite = { ...channelRead, mutating: true } as const;
+
 /** Schema-free static operation metadata shared between App schemas and native policy/vault consumers. */
 export const OPERATION_METADATA = deepFreeze({
   'caller.read': {
@@ -188,62 +198,15 @@ export const OPERATION_METADATA = deepFreeze({
       owner: 'caller',
     },
   },
-  'channel.discord.status': {
-    binding: 'json',
-    scope: {
-      kind: 'user',
-    },
-    mutating: false,
-    policyOperation: 'api.call',
-    usesBootstrapSecret: false,
-    exposure: {
-      kind: 'switchable',
-      owner: 'channel',
-      group: 'channel',
-    },
-  },
-  'channel.discord.pair': {
-    binding: 'json',
-    scope: {
-      kind: 'user',
-    },
-    mutating: true,
-    policyOperation: 'api.call',
-    usesBootstrapSecret: false,
-    exposure: {
-      kind: 'switchable',
-      owner: 'channel',
-      group: 'channel',
-    },
-  },
-  'notification.list': {
-    binding: 'json',
-    scope: {
-      kind: 'user',
-    },
-    mutating: false,
-    policyOperation: 'api.call',
-    usesBootstrapSecret: false,
-    exposure: {
-      kind: 'switchable',
-      owner: 'notification',
-      group: 'notification',
-    },
-  },
-  'notification.send': {
-    binding: 'json',
-    scope: {
-      kind: 'user',
-    },
-    mutating: true,
-    policyOperation: 'api.call',
-    usesBootstrapSecret: false,
-    exposure: {
-      kind: 'switchable',
-      owner: 'notification',
-      group: 'notification',
-    },
-  },
+  'channel.list': channelRead,
+  'channel.open': channelWrite,
+  'channel.confirm': channelWrite,
+  'channel.update': channelWrite,
+  'channel.close': channelWrite,
+  'channel.connection-add': channelWrite,
+  'channel.connection-update': channelWrite,
+  'channel.connection-retry': channelWrite,
+  'channel.connection-remove': channelWrite,
   'runtime.agent-environment-read': {
     binding: 'json',
     scope: {
@@ -6164,6 +6127,10 @@ export const NON_API_EXPOSURE_METADATA = deepFreeze({
   'ALL /api/auth/*': {
     exposure: { kind: 'independent', owner: 'auth' },
   },
+  // The program presents its connection key as a Bearer credential, not a Core Token.
+  'POST /api/channels/program': {
+    exposure: { kind: 'switchable', owner: 'channel', group: 'channel' },
+  },
   // The model gateway, for people and for Workers.
   'GET /v1/models': {
     exposure: { kind: 'switchable', owner: 'llm', group: 'llm-gateway' },
@@ -6207,9 +6174,6 @@ export const NON_API_EXPOSURE_METADATA = deepFreeze({
   },
   'ALL /mcp': {
     exposure: { kind: 'independent', owner: 'mcp' },
-  },
-  'POST /api/channels/discord/interactions': {
-    exposure: { kind: 'switchable', owner: 'discord', group: 'discord' },
   },
   // The Tools of a Worker.
   'POST /capabilities/mcp/:serverId': {

@@ -24,6 +24,7 @@ Use remote MCP or Web for ordinary product discovery and durable work; use the b
 - [Configuration](references/nanocore-data-root-config.en.md): authored JSONC scopes, Providers, model metadata, Agent defaults, Vault references and revision-checked reload.
 - [Operations](references/nanocore-operations.en.md): inspect health, update the App, prepare and reuse Worker environments, preserve whole execution volumes, back up, diagnose and recover. For an HTTPS-only App update, load [Update through HTTPS only](references/nanocore-operations.en.md#update-through-https-only). For a NanoHost upgrade or installed release replacement, load [Replace an installed NanoHost release](references/nanocore-operations.en.md#replace-an-installed-nanohost-release) and guide an external Agent with authorized host tools through its separate maintenance procedure.
 - [Product use](references/using-openkit.en.md): delegate bounded work, use human decisions and inspect outputs through Web or remote MCP.
+- [Your own channel program](references/channel-program.en.md): connect a chat system that OpenKit does not support, with a small program over HTTP. The page holds the complete protocol and a runnable example.
 - [Container-dependent tests](references/sandbox-container-tests.en.md): place container effects outside Worker sandboxes.
 
 English references are canonical. Load a corresponding translated reference only when present. Do not load the entire corpus before a task.

@@ -317,6 +317,21 @@ export interface RuntimeConfigManager {
   ): RuntimeConfigReloadPlan;
   /** Publishes a committed Workspace creation or name edit without activating other saved inputs. */
   publishWorkspaceConfiguration(workspaceId: string, name: string): Promise<void>;
+  /**
+   * Whether no Channel may act in this Workspace now. That is also so while its settings are not
+   * loaded, and after a refusal whose storage or publication failed.
+   */
+  refusesChannels(workspaceId: string): boolean;
+  /**
+   * Refuses Channels at once, whatever the settings say. Only a later choice that was stored in full
+   * ends it. A reload does not, because the files can lack the refusal. (A-COM-40)
+   */
+  blockChannels(workspaceId: string): void;
+  unblockChannels(workspaceId: string): void;
+  /** Whether such a refusal stands now. A restore keeps it, because the present file may lack it. */
+  isBlockingChannels(workspaceId: string): boolean;
+  /** Publishes the stored choice of a Workspace about Channels and no other saved edit. */
+  publishWorkspaceChannels(workspaceId: string, channels: 'on' | 'off'): Promise<void>;
   /** Installs one exact saved Workspace source catalog without applying any other authored changes. */
   publishWorkspaceSourceCatalog(
     workspaceId: string,
@@ -824,8 +839,6 @@ export function createRuntimeConfigManager(
         throw new Error('appUpdate: SSH identity or known hosts file is unavailable.', { cause });
       }
     }
-    if (next.channels?.discord && !next.server?.publicBaseUrl?.startsWith('https://'))
-      throw new Error('channels.discord requires an active HTTPS App origin.');
   }
 
   /** The unlock source of a candidate when it is another one than the installed one. */
@@ -961,36 +974,67 @@ export function createRuntimeConfigManager(
     if (isPaused(previous) && !isPaused(next)) for (const resumed of resumeListeners) resumed();
   }
 
+  type AuthoredWorkspace = RuntimeConfigSnapshot['workspaceConfigs'][number]['config']['workspace'];
+
+  /** Installs one edited field. Saved Policy and preference edits still require an explicit reload. */
+  function publishWorkspaceField(
+    workspaceId: string,
+    isPublished: (workspace: AuthoredWorkspace) => boolean,
+    edit: Partial<Record<keyof AuthoredWorkspace, unknown>>
+  ): void {
+    WorkspaceIdSchema.parse(workspaceId);
+    const previous = findWorkspaceConfig(current, workspaceId);
+    if (previous && isPublished(previous.config.workspace)) return;
+    const diagnostics: RuntimeConfigDiagnostic[] = [];
+    const loaded =
+      previous ??
+      loadWorkspaceConfigs(requireDataRoot(options.dataRoot), diagnostics, workspaceId)[0];
+    if (!loaded) throw new Error('Committed Workspace configuration is unavailable.');
+    const config = WorkspaceConfigSchema.parse({
+      ...loaded.config,
+      workspace: { ...loaded.config.workspace, ...edit },
+    });
+    installSnapshot(
+      createRuntimeConfigSnapshot({
+        ...current,
+        dataRoot: requireDataRoot(options.dataRoot),
+        version: current.version + 1,
+        loadedAt: new Date().toISOString(),
+        workspaceConfigs: replaceWorkspaceConfigEntries(
+          current.workspaceConfigs,
+          [{ ...loaded, config }],
+          workspaceId
+        ),
+        diagnostics: [...current.diagnostics, ...diagnostics],
+      })
+    );
+  }
+
+  /** Workspaces that refuse Channels although their loaded settings do not say so yet. */
+  const channelsBlocked = new Set<string>();
+
   return {
     current: () => current,
-    publishWorkspaceConfiguration: async (workspaceId, name) => {
-      WorkspaceIdSchema.parse(workspaceId);
-      const previous = findWorkspaceConfig(current, workspaceId);
-      if (previous?.config.workspace.name === name) return;
-      const diagnostics: RuntimeConfigDiagnostic[] = [];
-      const loaded =
-        previous ??
-        loadWorkspaceConfigs(requireDataRoot(options.dataRoot), diagnostics, workspaceId)[0];
-      if (!loaded) throw new Error('Committed Workspace configuration is unavailable.');
-      // A name edit owns only that field. Saved Policy and preference edits still require explicit reload.
-      const config = WorkspaceConfigSchema.parse({
-        ...loaded.config,
-        workspace: { ...loaded.config.workspace, name },
-      });
-      installSnapshot(
-        createRuntimeConfigSnapshot({
-          ...current,
-          dataRoot: requireDataRoot(options.dataRoot),
-          version: current.version + 1,
-          loadedAt: new Date().toISOString(),
-          workspaceConfigs: replaceWorkspaceConfigEntries(
-            current.workspaceConfigs,
-            [{ ...loaded, config }],
-            workspaceId
-          ),
-          diagnostics: [...current.diagnostics, ...diagnostics],
-        })
+    publishWorkspaceConfiguration: async (workspaceId, name) =>
+      publishWorkspaceField(workspaceId, (workspace) => workspace.name === name, { name }),
+    refusesChannels: (workspaceId) => {
+      const loaded = findWorkspaceConfig(current, workspaceId);
+      return (
+        !loaded || loaded.config.workspace.channels === 'off' || channelsBlocked.has(workspaceId)
       );
+    },
+    blockChannels: (workspaceId) => {
+      channelsBlocked.add(workspaceId);
+    },
+    unblockChannels: (workspaceId) => {
+      channelsBlocked.delete(workspaceId);
+    },
+    isBlockingChannels: (workspaceId) => channelsBlocked.has(workspaceId),
+    publishWorkspaceChannels: async (workspaceId, choice) => {
+      const channels = choice === 'off' ? choice : undefined;
+      publishWorkspaceField(workspaceId, (workspace) => workspace.channels === channels, {
+        channels,
+      });
     },
     publishWorkspaceSourceCatalog: async (workspaceId, catalog, validate) => {
       WorkspaceIdSchema.parse(workspaceId);
@@ -1317,7 +1361,8 @@ export function createRuntimeConfigManager(
           // The files are read again when anything was installed while they were read; the new
           // read carries it. Every installation is one synchronous step, so an installation that
           // answers is never replaced by a tree that ended before it.
-          if (outcome !== READ_AGAIN) return outcome;
+          if (outcome === READ_AGAIN) continue;
+          return outcome;
         }
       } catch (error) {
         return await failed(error);

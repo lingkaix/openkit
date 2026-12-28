@@ -50,7 +50,7 @@ The Workspace product row is authoritative for Workspace metadata. The kernel re
 
 ### Database Owners
 
-The Control Kernel uses `server/db/core.sqlite` for identity and revocation, kernel Audit, Policy and Vault control facts, scheduling, executions and deciding receipts. Server work uses `server/services/server-work/state.sqlite` for its product history, Calls, Usage and evidence. Communication uses `server/services/communication/state.sqlite` for bindings, disclosures, attention and delivery. The security trigger uses `server/services/security-trigger/state.sqlite`. Stateful extensions each use `server/extensions/<id>/state.sqlite`, with flat IDs such as `nanohost`, `openai-agents` and `discord`. User, Workspace and App databases remain in their own directories.
+The Control Kernel uses `server/db/core.sqlite` for identity and revocation, kernel Audit, Policy and Vault control facts, scheduling, executions and deciding receipts. Server Knowledge uses `server/knowledge/knowledge.sqlite`. The NanoHost extension uses `server/extensions/nanohost/state.sqlite`. The Channel extension stores its state under `server/extensions/channels/`. User, Workspace and App databases remain in their own directories.
 
 Each owner validates its file and journal. An unavailable service or extension blocks its dependent routes. Kernel sign-in and Token revocation can still work when kernel authority is usable. Distinguish disabled, missing, unsupported, corrupt, full and migration-failed status. Preserve the expected file and report the exact owner and check. Serving opens existing authority. Creation requires fresh provisioning, explicit first enable or authorized rebuild. See [Backup And Restore](nanocore-operations.en.md#backup-and-restore) for currentness checks and paired cutover recovery.
 
@@ -289,20 +289,22 @@ Sandbox network grants reach public addresses only. The Sandbox supervisor resol
 
 ### Verify An npm Grant Update
 
-An authorized administrator can opt an existing npm grant into scoped package reads by adding `"allowEncodedSlash": true` to its REST, read-only access grant without rules, preserving the host, port and binary list, then validating and reloading the manifest and using a newly materialized Sandbox; omission stays strict and template upgrades never edit existing manifests.
+An authorized administrator first reads the selected Agent file and inspects the existing `npm-registry-read` grant. The shipped Codex template already sets `"allowEncodedSlash": true` on that grant. Omission stays strict, and a template upgrade never edits an existing manifest.
 
-Use this verification for that single-grant edit. It does not create a parallel grant, rewrite unrelated configuration, or prove that an existing Sandbox changed.
+Use this verification for that single-grant check or edit. It does not create a parallel grant, rewrite unrelated configuration, or prove that an existing Sandbox changed. Configuration verification and proof of effective access stay separate.
 
-1. Read the selected Agent file through `runtime.file-read`. For the shipped Codex template, the file id is `agents/codex.agent.jsonc`.
-2. Edit only the existing `npm-registry-read` object. Add `"allowEncodedSlash": true`, preserve every other field, and keep the object free of `rules`.
-3. Compare the complete edited file with the readback. Stop when anything outside that one object changed.
-4. Validate the complete edited file through `runtime.validate`. Stop when validation reports an error.
-5. Save the file through `runtime.file-update` with `update.expectedRevision = read.file.revision`. Reload with `runtime.reload` in `safe` mode.
-6. Require `valid: true` from validation and no `rejected` entry from reload. The `agents` change may be `deferred` because it applies to later composed setups and Turns.
-7. Read the file again. Confirm that the write response `file.revision` differs from the first `read.file.revision` and equals the second `read.file.revision`. Confirm that `npm-registry-read` has `"allowEncodedSlash": true`, names only `registry.npmjs.org` port `443`, keeps `access: "read-only"` and the unchanged binary list, has no `rules`, and is the only changed network grant.
-8. Start a bounded Task in a fresh Thread after reload and select the edited Agent. A network-envelope change requires Sandbox replacement, so a pre-reload Sandbox is not evidence.
+1. Read the selected Agent file through `runtime.file-read`. For the shipped Codex template, the file id is `agents/codex.agent.jsonc`. Record the complete file bytes and `read.file.revision`.
+2. Inspect only the existing `npm-registry-read` object. Continue only when it is a REST grant with `access: "read-only"`, no `rules`, host `registry.npmjs.org` and port `443`.
+3. If `"allowEncodedSlash": true` is already present, make no edit. Read the file again and confirm that the bytes and `read.file.revision` are unchanged. Do not save or reload. Stop after this confirmation unless you need evidence of effective access. When you need that evidence, skip steps 4 through 9 and continue at step 10.
+4. If the flag is absent or `false` on that eligible grant, change only that flag to `true` under current administrator authority. Preserve every other field, and keep the object free of `rules`.
+5. Compare the complete edited file with the first readback. Stop when anything outside that one flag changed.
+6. Validate the complete edited file through `runtime.validate`. Stop when validation reports an error. Require `valid: true`.
+7. Save the file through `runtime.file-update` with `update.expectedRevision` equal to the original `read.file.revision`. A saved file is not the loaded snapshot.
+8. Reload with `runtime.reload` in `safe` mode as a separate step. Require no `rejected` entry from reload. The `agents` change may be `deferred` because it applies to later composed setups and Turns.
+9. Read the file again. Confirm that the write response `file.revision` is the exact new revision, that it differs from the original `read.file.revision`, and that it equals the second `read.file.revision`. Confirm that `npm-registry-read` has `"allowEncodedSlash": true`, names only `registry.npmjs.org` port `443`, keeps `access: "read-only"` and the unchanged binary list, has no `rules`, and is the only changed network grant.
+10. Start a bounded Task in a fresh Thread and select the Agent from step 1. Use a fresh Sandbox. When steps 4 through 9 changed the grant, start that Task only after the safe reload; a network-envelope change requires Sandbox replacement, so a pre-reload Sandbox is not evidence of the edited grant. When step 3 confirmed the flag already true, do not reload.
 
-The verification calls have these input shapes:
+The verification calls have these input shapes. Read the Agent file on both paths. Reload only after an actual edit in steps 4 through 9. List runtime evidence after the bounded Task.
 
 ```bash
 printf '%s' '{"id":"agents/codex.agent.jsonc"}' | openkit ops call runtime.file-read --input -
@@ -373,6 +375,8 @@ The Workspace file owns shared editable composition.
 `workspace.name` is required. `workspace.defaultAgentId` is the shared default for warm Sandbox supply and task launch when no explicit or User choice exists; `null` explicitly declines a Workspace default so Server fallback may apply. An Agent binding may select a profile, override model preference and admission, add Skills and MCP entries, extend sandbox declarations, and bind reusable credential requirements. Workspace sandbox extensions may declare only reusable requirements, never a direct concrete grant.
 
 Authored Workspace roots are relative `host-dir` declarations with `read-only` or `read-write` access and remain loadable. Configuration operations refuse their work-slot materialization in this release; only credential-free remote Git sources can be materialized, and work without a source input still runs. `createIfMissing` is valid only for a read-write root. `workspace.assistant.repositoryInspection` remains loadable as inert authored configuration after removal of the host reader. The Assistant's repository inspection target is a selected Gateway vendor MCP read or a Task handoff.
+
+`workspace.channels` is optional and accepts only `"off"`. The Workspace then refuses every Channel of every member at once. Any active member can set it with the operation `workspace.update` and `channels` set to `"off"`. Allowing Channels again, with `"on"`, needs the right to configure the Workspace. An edit of the file takes effect after a reload. If OpenKit recorded a request to refuse but could not store the setting, the Workspace still refuses Channels, also after a reload or a restart, until `workspace.update` succeeds with `"off"` or `"on"`. If OpenKit could not confirm that it saved the request itself, the error says so. The Workspace refuses Channels then too, but possibly only until OpenKit stops, so send the refusal again. Restoring one Workspace keeps a present refusal, also when the backup allowed Channels or when the present file or the records of the Workspace cannot be read. Restoring the whole deployment uses the setting in the backup. A person must reconnect the program and confirm the Channel again before it can send or receive messages.
 
 ### Named Thread Access
 
@@ -517,24 +521,6 @@ The outer key is exactly the profile's `vendor`, or its `id` when `vendor` is ab
 Precedence is vendored snapshot → extension catalog → profile `modelMetadata`, leaf by leaf. Explicit `false`, zero costs and empty modality arrays override inherited values; omitted leaves inherit, and arrays replace. Costs are optional USD-per-million-token hints, not invoices. `family` is optional; a logical model without a known family can have only one route. The schema refuses invalid limits and negative costs, and ignores an unknown field with a warning. An unused catalog entry does not expose a model, grant credentials, or add a route.
 
 Invalid composed configuration leaves the last-known-good runtime snapshot active. Correct it and validate again; stale revisions require rereading before writing. Removing a profile overlay restores extension inheritance; removing an extension restores snapshot inheritance after validation and reload. If removal leaves a listed model without known context, fix its declaration or remove its Provider/Gateway references before applying. No models.dev snapshot bytes are edited by these steps.
-
-## Configure Discord
-
-The optional `channels.discord` object in `config/server.jsonc` selects the first channel. Set `applicationId` to the Discord application identity and `publicKey` to its 64-character hexadecimal interaction verification key. Both are public identity values. The object rejects unknown authority fields. Validate the identity and bot reference together and run `runtime.reload` to apply them to new interactions and sends. Existing deliveries keep their admitted transport. Changing a launch environment value still requires relaunch.
-
-Set the Discord interaction endpoint to `/api/channels/discord/interactions` on the deployment's public HTTPS origin. The endpoint verifies the signature over the original body, application identity, and timestamp. Ordinary OpenKit bearer authentication does not replace Discord signature verification.
-
-Obtain a source checkout at the deployed release's exact revision. From its repository root, use the Node runtime pinned in `.mise.toml` to print the release-authored `/openkit` command body:
-
-```bash
-node --input-type=module -e 'import { DISCORD_OPENKIT_COMMAND } from "./apps/nanocore/src/channels/discord-command.ts"; console.log(JSON.stringify(DISCORD_OPENKIT_COMMAND, null, 2));'
-```
-
-This offline command reads the existing `DISCORD_OPENKIT_COMMAND` descriptor from the channel adapter. It makes no network request, registers no command, and sends no message. Register the printed command body for bot direct messages only.
-
-Every configured Discord adapter requires an HTTPS `server.publicBaseUrl` for authenticated App link-back. For attention sending, also configure `channels.discord.botTokenRef`. This field accepts an `env:` reference to an operator-held variable. Supply the credential through the deployment environment. Never put its value in configuration, command arguments, logs, or evidence. An absent send credential does not prevent fake-backed verification, account pairing, or signed request responses. The bot account and a specifically authorized real send are needed for real delivery proof.
-
-Discord source references, account bindings, pairing digests, disclosures, inbound event receipts, and send attempts live in the Core database. Inbound receipts retain the signed external actor and each admitted response's Core actor and exact request source before dispatch. Rebinding does not relabel earlier responses. Missing historical attribution stays unknown. These facts do not prove a response was accepted or executed. Full deployment backup retains them. Ordinary portable Workspace import is removed and does not restore account control or replay external effects. Restart preserves incomplete sends and response dispatch as unknown. Inspect Core outcomes before any new request or explicit no-send retry.
 
 ## Governed Policy Changes
 

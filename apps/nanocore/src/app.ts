@@ -129,7 +129,8 @@ export function createApp(
 
 /** Tells whether a request can start or change product work. */
 function startsProductWork(method: string, path: string): boolean {
-  if (method === 'POST' && path === '/api/oauth/token') return true;
+  if (method === 'POST' && (path === '/api/oauth/token' || path === '/api/channels/program'))
+    return true;
   if (method === 'POST' && path.startsWith('/api/app/operations/')) {
     const id = path.slice('/api/app/operations/'.length);
     return (

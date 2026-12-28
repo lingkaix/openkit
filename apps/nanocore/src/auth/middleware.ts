@@ -181,10 +181,12 @@ export function createAuthMiddleware(
         return unauthorized(c);
     }
 
-    // Registration and exchange carry their own proof. Local peer checks still apply.
+    // These routes check their own proof, never a session or a Core Token. Local peer checks still apply.
     if (
       c.req.method === 'POST' &&
-      (c.req.path === '/api/oauth/register' || c.req.path === '/api/oauth/token')
+      (c.req.path === '/api/oauth/register' ||
+        c.req.path === '/api/oauth/token' ||
+        c.req.path === '/api/channels/program')
     ) {
       c.header('Cache-Control', 'no-store');
       if (!acceptsSecretTransport(c)) return insecureTransport(c);

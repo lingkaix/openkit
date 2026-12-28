@@ -23,7 +23,7 @@ export const NanoHostTransportTokenRecordSchema = z.object({
   rotationOverlapExpiresAt: z.string().nullable(),
   responsibleServerAdminActorId: z.string(),
   lastUsedAt: z.string().nullable(),
-  lastUsedChannel: z.string().nullable(),
+  lastUsedEntry: z.string().nullable(),
   lastUsedSource: z.string().nullable(),
 }) satisfies z.ZodType<NanoHostTransportTokenRecord>;
 
@@ -202,7 +202,7 @@ export interface NanoHostTransportTokenRow {
   rotation_overlap_expires_at: string | null;
   responsible_server_admin_actor_id: string;
   last_used_at: string | null;
-  last_used_channel: string | null;
+  last_used_entry: string | null;
   last_used_source: string | null;
 }
 
@@ -215,7 +215,7 @@ export function readNanoHostTransportTokenRecord(
     expiresAt: row.expires_at,
     issuedAt: row.issued_at,
     lastUsedAt: row.last_used_at,
-    lastUsedChannel: row.last_used_channel,
+    lastUsedEntry: row.last_used_entry,
     lastUsedSource: row.last_used_source,
     ownerNanoHostIdentityId: row.owner_nanohost_identity_id,
     predecessorTokenId: row.predecessor_token_id,

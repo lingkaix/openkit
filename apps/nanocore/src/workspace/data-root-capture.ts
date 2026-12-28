@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { measureCanonicalFileAsync } from '@openkit/storage';
 import { WorkerTaskError } from '../storage/file-worker-error.js';
-import { DATA_ROOT_BACKUP_MANIFEST_FILE } from './data-root-backup.js';
+import { CHANNEL_STATE_DIRECTORY, DATA_ROOT_BACKUP_MANIFEST_FILE } from './data-root-backup.js';
 
 /*
  * Copies a whole Data Root as it is at one moment.
@@ -36,8 +36,9 @@ export interface CaptureDataRootInput {
   readonly isHeld: boolean;
 }
 
-/** The lock belongs to the running process, and each backup has a manifest of its own. */
+/** Skip whole directories before descent, including the Channel extension's state (A-STO-123). */
 const LEFT_OUT: ReadonlySet<string> = new Set([
+  CHANNEL_STATE_DIRECTORY,
   'server/runtime/nanocore.lock',
   DATA_ROOT_BACKUP_MANIFEST_FILE,
 ]);

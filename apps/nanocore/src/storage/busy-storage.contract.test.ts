@@ -73,3 +73,31 @@ it('says that the storage is busy when it cannot read who is asking', async () =
     database.close();
   }
 }, 60_000);
+
+it('says that a refusal of Channels has to be repeated when it may not be saved, and holds it until Core stops', async () => {
+  // A-COM-40
+  const { workspaceId, owner, dataRoot } = await copyTeam();
+  let core = await startCore({ dataRoot, mode: 'server' });
+  const refuse = () =>
+    core.call('workspace.update', { workspaceId, channels: 'off' }, owner.session);
+  const shown = async () =>
+    ok(await core.call('workspace.read', { workspaceId }, owner.session)).channels;
+  const database = new Database(
+    workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1)
+  );
+  try {
+    database.exec('BEGIN IMMEDIATE');
+    const { status, body } = await refuse();
+    expect([status, body.code]).toEqual([503, 'operation_storage_unavailable']);
+    expect(body.message).toContain('Refuse Channels again.');
+    database.exec('ROLLBACK');
+  } finally {
+    database.close();
+  }
+  expect(await shown()).toBe('off');
+  await core.stop();
+  core = await startCore({ dataRoot, mode: 'server' });
+  expect(await shown()).toBeUndefined();
+  ok(await refuse());
+  expect(await shown()).toBe('off');
+}, 60_000);

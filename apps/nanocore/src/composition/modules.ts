@@ -9,7 +9,7 @@ import type { SteerDeliveries } from '../turns/turn-steer.js';
 import { createAgentsModule } from './agents.js';
 import { createAppUpdateModule } from './app-update.js';
 import { createAssistantModule } from './assistant.js';
-import { createChannelsModule } from './channels.js';
+import { createChannelsModule } from './channel-program.js';
 import { createConfigModule } from './config.js';
 import { createConversationsModule } from './conversations.js';
 import type { CoreModule, CoreServices } from './core-module.js';
@@ -77,6 +77,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     admission,
     execution.bindGoalScan
   );
+  const channels = createChannelsModule(services);
   const owners: readonly CoreModule[] = [
     createIdentityModule(services, {
       workerControlGateway: execution.workerControlGateway,
@@ -123,6 +124,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
           tokenId,
           context
         ),
+      extensionKeys: channels.keys,
     }),
     createWorkspaceModule(services),
     createPolicyModule(services),
@@ -142,8 +144,8 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     hosts,
     execution,
     createLightAppsModule(services, actions),
-    createChannelsModule(services),
     createConfigModule(services),
+    channels,
     appUpdate,
     createDiagnosticsModule(services, gateway, hosts, appUpdate),
     createEvaluationModule(services),
