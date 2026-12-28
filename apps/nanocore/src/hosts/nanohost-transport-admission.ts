@@ -148,12 +148,15 @@ function requireNativeResult<Value>(
   return result.value;
 }
 
+type CanAdmitHost = (identityId: string, deploymentId: string) => boolean;
+
 /** Admits transport only through the admitted native owner and the exact original epoch decision. */
 export async function admitNativeNanoHostTransportConnection(
   storage: AdmittedNanoHostTransportStorage,
   authority: NanoHostTransportSessionAuthority,
   input: AdmitNanoHostTransportConnectionInput,
-  calls: NanoHostCalls
+  calls: NanoHostCalls,
+  canAdmit?: CanAdmitHost
 ): Promise<AdmitNanoHostTransportConnectionResult> {
   input = freezeTransportAdmission(input);
   const { owner, v2 } = storage;
@@ -370,7 +373,8 @@ export async function admitNativeNanoHostTransportConnection(
         },
       },
       authority,
-      input
+      input,
+      canAdmit
     );
   } catch (error) {
     tracker.releaseOwnAllocToken(0);
@@ -415,7 +419,8 @@ export async function admitNativeNanoHostTransportConnection(
 async function admitTransportConnection(
   storage: TransportAdmissionStorage,
   authority: NanoHostTransportSessionAuthority,
-  request: AdmitNanoHostTransportConnectionInput
+  request: AdmitNanoHostTransportConnectionInput,
+  canAdmit: CanAdmitHost | undefined
 ): Promise<AdmitNanoHostTransportConnectionResult> {
   const verified = await storage.verify(request.secret, {
     channel: request.channel ?? 'nanohost-transport',
@@ -450,11 +455,10 @@ async function admitTransportConnection(
     return { ok: false, reason: 'nanohost_protocol_mismatch' };
   }
 
-  // The place belongs to the Host that the configuration names. A Token of an earlier one can still be
-  // valid, and its call must not take the place or its record.
-  if (request.targetId && request.targetId !== verified.ownerNanoHostIdentityId) {
-    return { ok: false, reason: 'other_host_configured' };
-  }
+  const eligible = canAdmit
+    ? canAdmit(verified.ownerNanoHostIdentityId, verified.deploymentId)
+    : request.targetId === verified.ownerNanoHostIdentityId;
+  if (!eligible) return { ok: false, reason: 'other_host_configured' };
 
   if (!consumeNanoHostPhysicalConnectionAdmission(physicalConnection)) {
     return { ok: false, reason: 'rejected' };
@@ -484,6 +488,7 @@ export function registerNanoHostTransportAdmissionRoutes({
   app,
   nativeStorage,
   nanoHostConfig,
+  canAdmit,
   readConfiguredMaxSandboxes,
   sessionAuthority,
   calls,
@@ -491,6 +496,7 @@ export function registerNanoHostTransportAdmissionRoutes({
   readonly app: Hono<{ Variables: AuthVariables }>;
   readonly nativeStorage?: StorageResult<'nanohost', AdmittedNanoHostTransportStorage>;
   readonly nanoHostConfig?: OpenKitNanoHostConfig;
+  readonly canAdmit?: CanAdmitHost;
   readonly readConfiguredMaxSandboxes?: () => number | undefined;
   readonly sessionAuthority: NanoHostTransportSessionAuthority;
   readonly calls: NanoHostCalls;
@@ -555,13 +561,13 @@ export function registerNanoHostTransportAdmissionRoutes({
       secret,
       source: 'session-admit-http',
       signal: c.req.raw.signal,
-      ...(nanoHostConfig?.identityId ? { targetId: nanoHostConfig.identityId } : {}),
     };
     const admitted = await admitNativeNanoHostTransportConnection(
       nativeStorage.value,
       sessionAuthority,
       input,
-      calls
+      calls,
+      canAdmit
     );
 
     if (!admitted.ok) {

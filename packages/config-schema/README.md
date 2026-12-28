@@ -4,6 +4,8 @@
 
 A restriction on Vault administration also covers item reads, writes, showing and withdrawal. A restriction of `vault.read` MUST also restrict `vault.reveal`. Both implications are one way.
 
+In `server.jsonc`, `nanohost.identityId` is the default for enrollment and credential slots. Optional `nanohost.additionalIdentityIds` lists other enrolled Hosts eligible for dispatch after restart. Each entry must be distinct from the default and the other entries, unpadded, secret-free and 1 through 256 characters long. Omission and an empty list both leave only the default eligible. Before downgrade, preserve the authored configuration and evidence, stop and fence affected writers, then restore a default-only configuration without the member. Older readers reject even an empty list.
+
 ## Contents
 
 - **Configuration files:** `server.ts` (`server.jsonc`), `gateway.ts` (`gateway.jsonc`), `model-catalog.ts`, `model-presets.ts` (`model-presets.jsonc`), `provider.ts`, `agent.ts`, `internal-role.ts`, `workspace.ts` and `user.ts`. Some have parts in files of their own: `security.ts`, `knowledge-maintenance.ts`, `knowledge-mounts.ts`, `provider-access-shapes.ts`, `provider-subscription.ts`, `source-catalog.ts`.

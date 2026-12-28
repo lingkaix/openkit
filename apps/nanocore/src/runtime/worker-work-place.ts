@@ -287,6 +287,8 @@ export type PlaceChoice =
 
 /** Where one Worker works. It is decided before its package is built, and reserved after that. */
 export interface WorkerWorkPlace {
+  /** The target of the storage revision read for this placement, or null for fresh storage. */
+  readonly runtimeTargetId: string | null;
   /** Existing storage at the revision that Core read, or null for new storage. */
   readonly storage:
     | (Pick<
@@ -409,7 +411,11 @@ export async function selectWorkerPlace(
     /** Waits for the end of the earlier Turn, and tells whether its storage may be free by then. */
     readonly mayLookAgain: () => Promise<boolean>;
     /** Returns true when this Turn may join the open Sandbox that currently holds this attached storage. */
-    readonly canShareAttachedStorage?: (storageRef: string, sandboxBindingRef: string) => boolean;
+    readonly canShareAttachedStorage?: (
+      storageRef: string,
+      sandboxBindingRef: string,
+      runtimeTargetId: string
+    ) => boolean;
   },
   signal?: AbortSignal
 ): Promise<WorkerWorkPlace> {
@@ -438,6 +444,7 @@ export async function selectWorkerPlace(
       captureState.attachedWorkers ?? []
     );
     return {
+      runtimeTargetId: binding.runtimeTargetId,
       storage: {
         storageRef,
         expectedRevision: selected?.expectedRevision ?? revision,
@@ -471,7 +478,11 @@ export async function selectWorkerPlace(
       binding?.state === 'attached' &&
       binding.currentSandboxBindingRef !== null &&
       Boolean(
-        input.canShareAttachedStorage?.(binding.storageRef, binding.currentSandboxBindingRef)
+        input.canShareAttachedStorage?.(
+          binding.storageRef,
+          binding.currentSandboxBindingRef,
+          binding.runtimeTargetId
+        )
       );
     const isLost = () => binding?.state === 'unknown' && binding.deleteLossReason === 'host_fenced';
     const isInUse = () =>
@@ -509,7 +520,11 @@ export async function selectWorkerPlace(
       binding?.state === 'attached' &&
       binding.currentSandboxBindingRef !== null &&
       (choice.expectedRevision === undefined || binding.revision === choice.expectedRevision) &&
-      input.canShareAttachedStorage?.(binding.storageRef, binding.currentSandboxBindingRef) &&
+      input.canShareAttachedStorage?.(
+        binding.storageRef,
+        binding.currentSandboxBindingRef,
+        binding.runtimeTargetId
+      ) &&
       (choice.reuseWorkSlotRef === undefined ||
         binding.contributors.some((one) => one.workSlotRef === choice.reuseWorkSlotRef))
     ) {
@@ -529,6 +544,7 @@ export async function selectWorkerPlace(
   // Without a conversation to go on with, only a person decides that a Worker gets earlier storage.
   const workSlotRef = workerStorageDefaultWorkSlotRef(workspaceId, threadId);
   return {
+    runtimeTargetId: null,
     storage: null,
     workSlotRef,
     resume: null,

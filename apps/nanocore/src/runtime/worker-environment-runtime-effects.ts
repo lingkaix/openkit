@@ -107,7 +107,7 @@ export type WorkerStorageInspector = (input: {
   readonly binding: Pick<
     WorkerStorageBinding,
     'storageRef' | 'attachmentGeneration' | 'scopeDigest' | 'layoutDigest'
-  >;
+  > & { readonly runtimeTargetId?: string | undefined };
   readonly commandRequestId: string;
   readonly retirementInspection?: HostStorageRunRequest['retirementInspection'];
   readonly volumeTarget?: NonNullable<HostStorageRunRequest['volumeTarget']>;
@@ -135,6 +135,7 @@ export interface WorkerEnvironmentRuntimeEffects {
     readonly authorize: () => boolean | Promise<boolean>;
     readonly imageDigest: string;
     readonly requestId: string;
+    readonly targetId?: string | undefined;
     readonly signal: AbortSignal | undefined;
   }): Promise<PreparedWorkerEnvironmentImage>;
   /** Awaits one already-dispatched image result after restart without replay authority. */
@@ -301,10 +302,16 @@ export function createWorkerEnvironmentRuntimeEffects(
       const late = AbortSignal.timeout(imageAnswerMs);
       const signal = input.signal ? AbortSignal.any([input.signal, late]) : late;
       const ask = (request: HostImageObjectRequest) =>
-        dispatch.objectExchange!.runImageObject({ ...request, signal }).catch((cause: unknown) => {
-          if (!late.aborted || input.signal?.aborted) throw cause;
-          throw new Error('The Host did not make the Worker image ready in time.', { cause });
-        });
+        dispatch
+          .objectExchange!.runImageObject({
+            ...request,
+            ...(input.targetId !== undefined ? { targetId: input.targetId } : {}),
+            signal,
+          })
+          .catch((cause: unknown) => {
+            if (!late.aborted || input.signal?.aborted) throw cause;
+            throw new Error('The Host did not make the Worker image ready in time.', { cause });
+          });
       const acquired = requireDigest(
         await ask({
           objectId: effectRequestId(input.requestId, 'image.acquire'),
@@ -353,10 +360,15 @@ export function createWorkerEnvironmentRuntimeEffects(
           'NanoHost object exchange is unavailable.'
         );
       }
+      const storageTargetId =
+        input.volumeTarget?.targetId ??
+        input.retirementInspection?.target.targetId ??
+        input.binding.runtimeTargetId;
       const result = requireStorageInspection(
         await dispatch.objectExchange.runStorageObject({
           operation: 'storage.inspect',
           objectId: requestId,
+          ...(storageTargetId ? { targetId: storageTargetId } : {}),
           beforeDelivery: () => assertInspection,
           spec: {
             operation: 'inspect',
@@ -438,6 +450,11 @@ export function createWorkerEnvironmentRuntimeEffects(
         reply = await dispatch.objectExchange.runStorageObject({
           operation: kind,
           objectId: requestId,
+          ...(input.volumeTarget?.targetId
+            ? { targetId: input.volumeTarget.targetId }
+            : input.binding.runtimeTargetId
+              ? { targetId: input.binding.runtimeTargetId }
+              : {}),
           beforeDelivery: () => assertPurge,
           spec: {
             operation: 'purge',

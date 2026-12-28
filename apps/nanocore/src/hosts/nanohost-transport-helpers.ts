@@ -186,6 +186,19 @@ export function createNanoHostSessionAuthorityExtensions<RecordType extends Sess
       connectionId(physicalConnection: object): string | null {
         return sessionsByConnection.get(physicalConnection)?.connectionId ?? null;
       },
+      sessionIdentity(physicalConnection: object): {
+        readonly identityId: string;
+        readonly targetId: string;
+        readonly deploymentId: string;
+      } | null {
+        const record = sessionsByConnection.get(physicalConnection);
+        if (!record) return null;
+        return {
+          identityId: record.identityId,
+          targetId: record.targetId,
+          deploymentId: record.deploymentId,
+        };
+      },
       bindPublicationBarrier(barrier: TargetPublicationBarrier): void {
         publicationBarrier = barrier;
       },
