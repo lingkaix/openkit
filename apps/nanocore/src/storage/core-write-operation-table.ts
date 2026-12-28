@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
   type CoreObjectName,
   type CoreOwnerModuleId,
@@ -1396,6 +1397,45 @@ function readStoredReceipt(
      WHERE request_key = ?`,
     requestKey
   );
+}
+
+/** Transfer only the closed receipt verified by the Server rotation owner on this stopped source. */
+export function transferServerVaultReceipt(
+  staged: StorageWriteTx,
+  source: StorageReadTx,
+  receipt: StoredIdempotencyReceipt
+): void {
+  if (
+    (receipt.commandName !== 'vault.reference.create' &&
+      receipt.commandName !== 'vault.server-mcp-secret-rotate') ||
+    receipt.responseKind !== 'vault-reference' ||
+    !isDeepStrictEqual(readStoredReceipt(source, receipt.requestKey), receipt)
+  )
+    throw new Error('Server Vault restore: invalid receipt evidence.');
+  const result = executeRunnerStatement(
+    staged,
+    [{ table: 'idempotency_requests', action: 'INSERT' }],
+    `INSERT OR ABORT INTO idempotency_requests (
+      request_key, command_name, request_id, scope_json, input_hash,
+      response_kind, response_id, response_json, created_at, expires_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+    [
+      receipt.requestKey,
+      receipt.commandName,
+      receipt.requestId,
+      receipt.scopeJson,
+      receipt.inputHash,
+      receipt.responseKind,
+      receipt.responseId,
+      receipt.createdAt,
+      receipt.expiresAt,
+    ]
+  );
+  if (
+    result.changes !== 1 ||
+    !isDeepStrictEqual(readStoredReceipt(staged, receipt.requestKey), receipt)
+  )
+    throw new Error('Server Vault restore: receipt transfer failed.');
 }
 
 /**

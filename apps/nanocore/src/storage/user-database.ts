@@ -10,7 +10,7 @@ import {
 } from 'node:fs';
 import { dirname } from 'node:path';
 import Database from 'better-sqlite3';
-import { serverStoragePath, userDbPath } from './fs-layout.js';
+import { coreDbPath, serverStoragePath, userDbPath } from './fs-layout.js';
 import {
   applyScopedMigrations,
   applyServerOwnerJournal,
@@ -78,6 +78,20 @@ export function createUserDatabase(
   sync(dirname(path));
   recordUserDatabase(core, userId);
   return true;
+}
+
+/** A captured User may first have used their Vault after capture. Never replace a lost store. */
+export function createRestoredUserDatabase(stagingRoot: string, userId: string): void {
+  const core = new Database(coreDbPath(stagingRoot), { fileMustExist: true });
+  try {
+    if (
+      userDatabaseState(core, stagingRoot, userId) !== 'never-created' ||
+      !createUserDatabase(core, stagingRoot, userId)
+    )
+      throw new Error(`User database restore: cannot create a new store for ${userId}.`);
+  } finally {
+    core.close();
+  }
 }
 
 function isRecorded(core: Database.Database, userId: string): boolean {

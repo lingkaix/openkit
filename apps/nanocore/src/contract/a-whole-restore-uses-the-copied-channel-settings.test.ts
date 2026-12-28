@@ -1,9 +1,13 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import { chmod, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { WORKSPACE_RESOURCE_POLICY_FEATURE, WorkspaceConfigSchema } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
+import { hashPassword } from 'better-auth/crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { readBetterAuthOffMain, writeBetterAuthOffMain } from '../auth/identity-storage.js';
+import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   type Core,
   copyRoot,
@@ -14,6 +18,7 @@ import {
   runRestoreCommand,
   seedTeam,
   startCore,
+  WEB_ORIGIN,
   walkLiveTree,
 } from '../test-support/core-process.js';
 
@@ -79,6 +84,48 @@ beforeAll(async () => {
 }, 120_000);
 afterAll(disposeCores);
 
+// A restore without a replaced deployment has no sign-in credentials. Issue one for the same owner.
+async function renewOwnerSignIn(dataRoot: string) {
+  const password = randomUUID();
+  try {
+    expect(await readBetterAuthOffMain(dataRoot, { action: 'count', model: 'account' })).toEqual({
+      kind: 'count',
+      count: 0,
+    });
+    const now = new Date();
+    const issued = await writeBetterAuthOffMain(dataRoot, {
+      kind: 'credential-account-create',
+      record: {
+        id: allocateEntityId('acct'),
+        accountId: owner.userId,
+        userId: owner.userId,
+        providerId: 'credential',
+        password: await hashPassword(password),
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    expect(issued.ok).toBe(true);
+  } finally {
+    await shutdownCoreStorageClient(dataRoot);
+  }
+
+  return async (core: Core) => {
+    const response = await core.send('/api/auth/sign-in/email', {
+      headers: { 'content-type': 'application/json', origin: WEB_ORIGIN },
+      body: JSON.stringify({ email: owner.email, password }),
+    });
+    expect(response.ok).toBe(true);
+    const { user } = (await response.json()) as { user: { id: string } };
+    expect(user.id).toBe(owner.userId);
+    const cookie = response.headers
+      .getSetCookie()
+      .map((value) => value.split(';')[0])
+      .join('; ');
+    return { cookie };
+  };
+}
+
 /** Restores the backup, and returns what the command said and which Workspaces refuse Channels now. */
 async function restore(dataRoot: string, ...options: readonly string[]) {
   const backupRoot = await copyRoot(made.backupRoot);
@@ -88,9 +135,14 @@ async function restore(dataRoot: string, ...options: readonly string[]) {
   const notices = (JSON.parse(output).notices as string[]).filter((notice) =>
     notice.includes('refuses Channels')
   );
+  const renew = options.some(
+    (option, index) => option === '--replaces' && options[index + 1] === 'none'
+  )
+    ? await renewOwnerSignIn(dataRoot)
+    : null;
   const core = await startCore({ dataRoot, mode: 'server' });
   // A restore ends every session.
-  const { session } = await openSession(core, 'owner');
+  const session = renew ? await renew(core) : (await openSession(core, 'owner')).session;
   const refused: Name[] = [];
   const recorded: Name[] = [];
   for (const name of NAMES) {

@@ -87,6 +87,7 @@ import {
   recordVaultChange,
   VaultChangeUnrecordedError,
 } from './recorded-vault-change.js';
+import { restoreReview } from './restore-operations.js';
 import { actionMcpCapability } from './server-mcp-authority.js';
 import { isUsableSecret } from './usable-secret.js';
 import {
@@ -2259,6 +2260,7 @@ export function createVaultOperationImplementations(dependencies: {
         input,
         context
       ),
+    ...restoreReview(dataRoot, dependencies.runtimeConfigManager),
     'vault.status': () => {
       return vaultAdminStatus();
     },

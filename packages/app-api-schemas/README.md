@@ -10,6 +10,8 @@ The provider API-key request requires `expectedSecretRef` alongside `providerId`
 
 ## Boundaries
 
+[Vault operations](src/vault-operations.ts) expose `vault.restore-status`, `vault.restore-confirm` and `vault.restore-declare-place` for [whole-deployment restore review](../../apps/nanocore/src/vault/README.md). The review identifies destinations and earlier places without returning credential values.
+
 - Stable Core records, commands, events, errors and retained formats belong to [`@openkit/protocol`](../protocol/README.md). This package composes them into requests and read models and never defines a second copy.
 - A schema checks shape. It grants no access and proves no state. NanoCore checks authority, current facts and secrets when an operation runs ([Architecture](../../docs/core/architecture.md)).
 - The package runs in browsers. It imports `@openkit/config-schema` only through the browser-safe subpaths, never through its root. `apps/web/test/browser-package-boundary.test.ts` checks the built import graph.

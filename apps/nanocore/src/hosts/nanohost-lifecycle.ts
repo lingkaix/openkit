@@ -779,6 +779,15 @@ function mutateHostRuntimeTargetInTx(
   }
 
   // input.kind === 'ready'
+  if (!ctx.coreTx) throw new Error('Host readiness requires the Core restore history.');
+  if (
+    ctx.coreTx.get(
+      'SELECT 1 FROM vault_unreturnable_epochs WHERE host_id=? AND physical_epoch=?',
+      input.targetId,
+      input.physicalEpoch
+    )
+  )
+    refuseRuntimeTarget('ready-excluded-epoch');
   if (
     existing.identity_id !== input.identityId ||
     existing.deployment_id !== input.deploymentId ||
@@ -1086,6 +1095,7 @@ export const hostsRuntimeTargetStorageOperations = defineOwnerStorageOperations(
   mutate: {
     kind: 'write',
     op: 'hosts.runtime-target.mutate',
+    readsCore: true,
     families: ['nanohost'],
     lifecycleObjects: ['Host', 'Sandbox', 'SandboxParticipant', 'Volume'],
     effects: hostMutationEffects,

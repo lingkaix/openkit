@@ -161,6 +161,7 @@ import {
   nanohostTarget,
   workspaceTargetOperations,
 } from '../storage/workspace-target.js';
+import { recordConfirmation, recordRestore } from '../vault/restore-history.js';
 import { sealWorkspaceVaultInTx } from '../vault/vault-derived-native.js';
 import { workspaceVaultRestoreId } from '../vault/vault-restore-merge.js';
 import {
@@ -6998,11 +6999,11 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         actor.kind === 'token'
           ? currentAccessTokenActorInTx(ctx.tx, actor)
           : { kind: 'user' as const, id: actor.userId };
-      ctx.tx.run(
-        `UPDATE vault_restores SET confirmed_by_json=?,confirmed_at=? WHERE restore_id=?`,
+      recordConfirmation(
+        ctx.tx,
+        restoreId,
         JSON.stringify({ principal, credentialKind: actor.kind }),
-        ctx.now,
-        restoreId
+        ctx.now
       );
       appendAuditEvent(
         ctx.tx,
@@ -8485,17 +8486,17 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         const id = workspaceVaultRestoreId(activate.workspaceId, actorUserId, activate.requestId);
         if (confirmation.restoreId !== id || confirmation.backupStartedAt !== backupStartedAt)
           throw refusal('recovery_required', 'workspace-vault-report', 'execute');
-        ctx.tx.run(
-          `INSERT INTO vault_restores
-          (restore_id,kind,workspace_id,backup_id,backup_started_at,restored_at,unreadable_owners_json)
-          VALUES (?,'workspace',?,?,?,?,?)`,
-          id,
-          activate.workspaceId,
-          activate.backupId,
-          backupStartedAt,
-          ctx.now,
-          JSON.stringify([activate.workspaceId])
-        );
+        recordRestore(ctx.tx, {
+          restore_id: id,
+          kind: 'workspace',
+          workspace_id: activate.workspaceId,
+          backup_id: activate.backupId,
+          backup_started_at: backupStartedAt,
+          restored_at: ctx.now,
+          unreadable_owners_json: JSON.stringify([activate.workspaceId]),
+          confirmed_at: null,
+          confirmed_by_json: null,
+        });
       }
       const restoreInputHash = sha256CanonicalJson(workspaceRestoreCommand(activate));
       if (w7Intent.inputHash !== restoreInputHash)

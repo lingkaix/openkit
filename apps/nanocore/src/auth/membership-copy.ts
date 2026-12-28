@@ -298,6 +298,13 @@ function projectManagedAudiences(
 export function projectWorkspaceRestoreAuthority(
   input: WorkspaceRestoreAuthorityProjectionInput
 ): WorkspaceRestoreAuthorityProjection {
+  return projectRestoreAuthority(input, 'workspace');
+}
+
+function projectRestoreAuthority(
+  input: WorkspaceRestoreAuthorityProjectionInput,
+  scope: 'workspace' | 'deployment'
+): WorkspaceRestoreAuthorityProjection {
   const issues: RestoreAuthorityBlockingIssue[] = [];
   let hasUnknown = false;
 
@@ -375,10 +382,17 @@ export function projectWorkspaceRestoreAuthority(
 
   if (input.currentServerUsers && normalizedOwnerId) {
     const ownerUserStatus = input.currentServerUsers.get(normalizedOwnerId);
-    if (ownerUserStatus !== 'active') {
+    // A-IDN-22: a disabled owner still owns the captured Workspace until administrator recovery.
+    if (
+      ownerUserStatus !== 'active' &&
+      !(scope === 'deployment' && ownerUserStatus === 'disabled')
+    ) {
       issues.push({
         code: 'owner_user_inactive_or_missing',
-        message: 'Current Workspace registry owner is not an active Server User.',
+        message:
+          scope === 'deployment'
+            ? `Captured Workspace owner ${normalizedOwnerId} is missing from captured Server Users.`
+            : 'Current Workspace registry owner is not an active Server User.',
         workspaceId: input.workspaceId,
         subjectId: normalizedOwnerId,
       });
@@ -433,10 +447,17 @@ export function projectWorkspaceRestoreAuthority(
     const userStatus = input.currentServerUsers
       ? (input.currentServerUsers.get(row.user_id) ?? 'missing')
       : 'missing';
-    if (input.currentServerUsers && row.status === 'active' && userStatus === 'missing') {
+    if (
+      input.currentServerUsers &&
+      (scope === 'deployment' || row.status === 'active') &&
+      userStatus === 'missing'
+    ) {
       issues.push({
         code: 'captured_member_user_missing',
-        message: `Captured active member ${row.user_id} does not exist in current Server Users.`,
+        message:
+          scope === 'deployment'
+            ? `Captured membership references missing Server User ${row.user_id}.`
+            : `Captured active member ${row.user_id} does not exist in current Server Users.`,
         workspaceId: input.workspaceId,
         subjectId: row.user_id,
       });
@@ -696,20 +717,23 @@ export function projectWholeDeploymentRestoreAuthority(
   const workspaces: WorkspaceRestoreAuthorityProjection[] = [];
   const revokedPendingInvitationIds: string[] = [];
   for (const ws of input.capturedWorkspaces) {
-    const projected = projectWorkspaceRestoreAuthority({
-      workspaceId: ws.workspaceId,
-      captured: ws.captured,
-      capturedWorkspacePolicy: ws.capturedWorkspacePolicy,
-      currentServerUsers: input.capturedUsers,
-      currentRegistryOwnerUserId: ws.capturedOwnerUserId,
-      currentServerPolicy:
-        input.capturedServerPolicy === null
-          ? { unreadable: true }
-          : 'invalid' in input.capturedServerPolicy
+    const projected = projectRestoreAuthority(
+      {
+        workspaceId: ws.workspaceId,
+        captured: ws.captured,
+        capturedWorkspacePolicy: ws.capturedWorkspacePolicy,
+        currentServerUsers: input.capturedUsers,
+        currentRegistryOwnerUserId: ws.capturedOwnerUserId,
+        currentServerPolicy:
+          input.capturedServerPolicy === null
             ? { unreadable: true }
-            : input.capturedServerPolicy,
-      capturedThreadIds: ws.capturedThreadIds,
-    });
+            : 'invalid' in input.capturedServerPolicy
+              ? { unreadable: true }
+              : input.capturedServerPolicy,
+        capturedThreadIds: ws.capturedThreadIds,
+      },
+      'deployment'
+    );
     workspaces.push(projected);
     revokedPendingInvitationIds.push(...projected.revokedPendingInvitationIds);
     if (projected.status === 'unknown') hasUnknown = true;
@@ -853,90 +877,45 @@ export function readWorkspaceMembershipForRestoreInTx(
  */
 export function reconcileWorkspaceMembershipOnRestoreInTx(
   stagedTx: StorageWriteTx,
-  input:
-    | {
-        readonly mode: 'capture';
-        readonly workspaceId: string;
-        readonly ownerUserId: string;
-        readonly activeUserIds: ReadonlySet<string>;
-        readonly now: Date;
-      }
-    | {
-        readonly mode: 'compare';
-        readonly workspaceId: string;
-        readonly replaced: RestoreWorkspaceMembershipSnapshot;
-        readonly presentOwnerUserId: string;
-        readonly activeUserIds: ReadonlySet<string>;
-        readonly now: Date;
-      }
-    | {
-        readonly mode: 'deleted';
-        readonly workspaceId: string;
-        readonly presentOwnerUserId: string;
-        readonly activeUserIds: ReadonlySet<string>;
-        readonly now: Date;
-      }
-    | {
-        readonly mode: 'unreadable-backup-accepted';
-        readonly workspaceId: string;
-        readonly presentOwnerUserId: string | null;
-        readonly activeUserIds: ReadonlySet<string> | null;
-        readonly now: Date;
-      }
+  input: {
+    readonly workspaceId: string;
+    readonly ownerUserId: string;
+    readonly capturedUsers: ReadonlyMap<string, 'active' | 'disabled'>;
+    readonly capturedServerPolicy: PolicyDocumentV1;
+    readonly capturedWorkspacePolicy: unknown;
+    readonly now: Date;
+  }
 ): ReconcileWorkspaceMembershipOnRestoreResult {
   const nowIso = input.now.toISOString();
-  let removedWorkspaceMembers = 0;
-
-  // Never revive a pending invitation proof in any restore mode.
-  const revokedWorkspaceInvitations = revokePendingInvitationProofsInTx(
-    stagedTx,
-    input.workspaceId,
-    nowIso
+  const projection = projectRestoreAuthority(
+    {
+      workspaceId: input.workspaceId,
+      captured: readWorkspaceMembershipForRestoreInTx(stagedTx, input.workspaceId),
+      currentRegistryOwnerUserId: input.ownerUserId,
+      currentServerUsers: input.capturedUsers,
+      currentServerPolicy: input.capturedServerPolicy,
+      capturedWorkspacePolicy: input.capturedWorkspacePolicy,
+      capturedThreadIds: new Set(
+        stagedTx
+          .all<{ id: string }>(
+            'SELECT id FROM control_threads WHERE workspace_id = ?',
+            input.workspaceId
+          )
+          .map((row) => row.id)
+      ),
+      nowIso,
+    },
+    'deployment'
   );
-
-  if (input.mode === 'unreadable-backup-accepted') {
-    return { removedWorkspaceMembers, revokedWorkspaceInvitations };
+  if (projection.status !== 'allowed') {
+    throw new RestoreAuthorityBlockedError(projection.blockingIssues);
   }
-
-  const stagedMembers = stagedTx.all<WorkspaceMemberRowData>(
-    'SELECT * FROM workspace_members WHERE workspace_id = ? AND status = ?',
-    input.workspaceId,
-    'active'
-  );
-
-  if (input.mode === 'deleted') {
-    const ownerActive = input.activeUserIds.has(input.presentOwnerUserId);
-    for (const member of stagedMembers) {
-      if (ownerActive && member.user_id === input.presentOwnerUserId) continue;
-      stagedTx.run(
-        `UPDATE workspace_members
-         SET status = 'removed', removed_at = ?, revision = revision + 1, updated_at = ?
-         WHERE workspace_id = ? AND user_id = ? AND status = 'active'`,
-        nowIso,
-        nowIso,
-        input.workspaceId,
-        member.user_id
-      );
-      removedWorkspaceMembers += 1;
-    }
-    return { removedWorkspaceMembers, revokedWorkspaceInvitations };
-  }
-
-  const ownerUserId = input.mode === 'capture' ? input.ownerUserId : input.presentOwnerUserId;
-  const ownerMember = stagedMembers.find((member) => member.user_id === ownerUserId);
-  if (!ownerMember || !input.activeUserIds.has(ownerUserId)) {
-    throw new RestoreAuthorityBlockedError([
-      {
-        code: !ownerMember ? 'owner_not_active_at_capture' : 'owner_user_inactive_or_missing',
-        message: !ownerMember
-          ? 'Workspace owner was not an active member at capture; whole-deployment restore cannot manufacture membership.'
-          : 'Workspace owner is not an active captured Server User.',
-        workspaceId: input.workspaceId,
-        subjectId: ownerUserId,
-      },
-    ]);
-  }
-
-  // A disabled Server account has no access. It does not change the captured membership.
-  return { removedWorkspaceMembers, revokedWorkspaceInvitations };
+  return {
+    removedWorkspaceMembers: 0,
+    revokedWorkspaceInvitations: revokePendingInvitationProofsInTx(
+      stagedTx,
+      input.workspaceId,
+      nowIso
+    ),
+  };
 }
