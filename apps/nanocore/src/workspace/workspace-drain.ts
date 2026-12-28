@@ -316,7 +316,10 @@ export function settleWorkspaceWork(writer: HistoryWriter, input: Drain) {
       target: restored ? 'Failed' : 'Cancelled',
       originalKey: `${reason}:${goalId}`,
     });
-    settleGoal(writer, readGoal(writer.tx, { workspaceId, goalId }) ?? unreadable(), actor);
+    settleGoal(writer, readGoal(writer.tx, { workspaceId, goalId }) ?? unreadable(), {
+      actor,
+      reason: restored ? 'restored_from_snapshot' : 'Workspace archived.',
+    });
   }
   return turns.map(({ turn }) => turn.id).sort();
 }

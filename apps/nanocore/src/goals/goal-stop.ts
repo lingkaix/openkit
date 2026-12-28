@@ -46,6 +46,11 @@ type RestoreSystemActor = {
   readonly id: 'openkit-restore';
   readonly responsibleUserId: null;
 };
+export interface GoalDrainContext {
+  readonly actor: ActorRef;
+  readonly reason: string;
+}
+
 export type GoalEnding = { originalKey: string; actor: ActorRef; reason: string } & (
   | { target: 'Cancelled' | 'Failed' }
   | { target: 'Completed'; completion: Completion }
@@ -254,7 +259,7 @@ export function settleGoalEffects(reader: HistoryReader, row: GoalRow): Lifecycl
  * Ends what waited only for a Worker to stop: Tasks, then their cards, then the Goal. It changes
  * nothing while the Worker still works.
  */
-export function settleGoal(writer: HistoryWriter, row: GoalRow, drainActor?: ActorRef): void {
+export function settleGoal(writer: HistoryWriter, row: GoalRow, drain?: GoalDrainContext): void {
   const { tx, now } = writer;
   const { goal } = row;
   if (goal.disposition) return;
@@ -262,6 +267,7 @@ export function settleGoal(writer: HistoryWriter, row: GoalRow, drainActor?: Act
   const stops = new Map<string, GoalCard['stopping']>(
     readCards(tx, goal.goalId).map(({ cardId, stopping }) => [cardId, stopping])
   );
+  const drainActor = drain?.actor;
   for (const { task } of tasks) {
     const cardStop = stops.get(task.fact.parent.cardId);
     const taskActor: ActorRef =
@@ -280,15 +286,7 @@ export function settleGoal(writer: HistoryWriter, row: GoalRow, drainActor?: Act
         ? {}
         : { disposition: 'cut', dispositionReason: stopping?.reason ?? 'Card stopped.' }),
     });
-  if (
-    endStoppedGoal(
-      writer,
-      goal,
-      drainActor ? { actor: drainActor, reason: 'restored_from_snapshot' } : undefined
-    ) ||
-    cards.length === 0
-  )
-    return;
+  if (endStoppedGoal(writer, goal, drain) || cards.length === 0) return;
   // The Coordinator learns that the card has ended.
   runObjectFactWrite(tx, {
     kind: 'fact',
@@ -309,7 +307,7 @@ export function settleGoal(writer: HistoryWriter, row: GoalRow, drainActor?: Act
 function endStoppedGoal(
   writer: HistoryWriter,
   { workspaceId, goalId }: Pick<GoalFact, 'workspaceId' | 'goalId'>,
-  forcedDrain?: { readonly actor: ActorRef; readonly reason: string }
+  forcedDrain?: GoalDrainContext
 ): boolean {
   const { tx, now } = writer;
   const row = readGoal(tx, { workspaceId, goalId });
@@ -324,24 +322,28 @@ function endStoppedGoal(
   const unresolved = unresolvedChildIds(tx, row.goal);
   if (unresolved.length > 0) {
     const failActor = forcedDrain?.actor ?? actorOfStopping(stop);
-    const disposition: NonNullable<GoalFact['disposition']> =
-      failActor.kind === 'system'
-        ? {
-            kind: 'failed',
-            reason: 'restored_from_snapshot',
-            actor: requireRestoreSystemActor(failActor),
-            at: now,
-            unresolvedIds: unresolved,
-          }
-        : failActor.kind === 'user'
-          ? {
-              kind: 'failed',
-              reason: forcedDrain?.reason ?? stop.reason,
-              actorId: failActor.id,
-              at: now,
-              unresolvedIds: unresolved,
-            }
-          : refuseHistoryConflict('goal-stop-actor');
+    const failReason = forcedDrain?.reason ?? stop.reason;
+    let disposition: NonNullable<GoalFact['disposition']>;
+    if (failActor.kind === 'system') {
+      if (failReason !== 'restored_from_snapshot') refuseHistoryConflict('goal-stop-actor');
+      disposition = {
+        kind: 'failed',
+        reason: 'restored_from_snapshot',
+        actor: requireRestoreSystemActor(failActor),
+        at: now,
+        unresolvedIds: unresolved,
+      };
+    } else if (failActor.kind === 'user') {
+      disposition = {
+        kind: 'failed',
+        reason: failReason,
+        actorId: failActor.id,
+        at: now,
+        unresolvedIds: unresolved,
+      };
+    } else {
+      return refuseHistoryConflict('goal-stop-actor');
+    }
     moveGoal(writer, row, 'G6_', `goal-failed:${goalId}`, {
       stopping: null,
       disposition,

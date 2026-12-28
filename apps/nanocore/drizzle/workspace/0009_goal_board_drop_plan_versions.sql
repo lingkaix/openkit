@@ -97,6 +97,32 @@ WHERE `agent_scopes_json` <> '{}'
       )
   );
 --> statement-breakpoint
+CREATE TEMP TABLE `_mig_0009_contradictory_gate_guard` (
+	`contradictory_pending_goal_request_not_allowed` integer NOT NULL CHECK (`contradictory_pending_goal_request_not_allowed` = 1)
+);
+--> statement-breakpoint
+INSERT INTO `_mig_0009_contradictory_gate_guard`
+SELECT 0
+FROM `pending_requests`
+WHERE `state` = 'pending'
+  AND `kind` = 'approval'
+  AND `server_id` IS NULL
+  AND json_extract(`governed_intent_json`, '$.operation') IN ('goal.plan.approve', 'goal.completion.accept')
+  AND json_extract(`governed_intent_json`, '$.goalId') IN (
+    SELECT `goal_id` FROM `goals`
+    WHERE json_type(`payload_json`, '$.activePlanVersionId') IS NOT NULL
+       OR json_type(`payload_json`, '$.proposedPlanVersionId') IS NOT NULL
+  )
+  AND NOT (
+    `claim` = 'unclaimed'
+    AND `disposition` IS NULL
+    AND `execution_call_id` IS NULL
+    AND `held_result_json` IS NULL
+  )
+LIMIT 1;
+--> statement-breakpoint
+DROP TABLE `_mig_0009_contradictory_gate_guard`;
+--> statement-breakpoint
 UPDATE `pending_requests`
 SET `state` = 'ended',
     `resolution` = 'denied',
@@ -111,6 +137,11 @@ SET `state` = 'ended',
 WHERE `state` = 'pending'
   AND `kind` = 'approval'
   AND `server_id` IS NULL
+  AND `claim` = 'unclaimed'
+  AND `disposition` IS NULL
+  AND `execution_call_id` IS NULL
+  AND `held_result_json` IS NULL
+  AND json_extract(`governed_intent_json`, '$.operation') IN ('goal.plan.approve', 'goal.completion.accept')
   AND json_extract(`governed_intent_json`, '$.goalId') IN (
     SELECT `goal_id` FROM `goals`
     WHERE json_type(`payload_json`, '$.activePlanVersionId') IS NOT NULL

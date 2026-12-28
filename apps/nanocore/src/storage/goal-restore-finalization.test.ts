@@ -1,27 +1,40 @@
-import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { type ActorRef, allocateEntityId } from '@openkit/protocol';
 import { GoalDispositionSchema, GoalRecordSchema } from '@openkit/protocol/retained';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { goalOperations } from '../goals/goal-commands.js';
 import { StoredGoalCardV1Schema, StoredGoalV1Schema } from '../goals/goal-retained-v1.js';
 import { settleGoal, stopGoal } from '../goals/goal-stop.js';
 import { readProjectedGoal } from '../goals/index.js';
-import { settleRestoredWork } from '../workspace/workspace-drain.js';
+import { sealDataRootBackup } from '../workspace/data-root-backup.js';
+import { captureDataRoot } from '../workspace/data-root-capture.js';
+import { restoreDataRootBackup } from '../workspace/data-root-restore.js';
+import { countUnfinishedWorkInTx, settleRestoredWork } from '../workspace/workspace-drain.js';
+import { prepareDatabases } from './boot-preparation.js';
 import { bindStorageTxOwner } from './control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import type { StorageWriteTx } from './core-write-operation-table.js';
-import { workspaceGenerationPath } from './fs-layout.js';
+import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { agentScopeKey, readGoal } from './lifecycle-bindings-agents.js';
-import { withStagedDatabaseWrite } from './migrate.js';
+import { applyNativeScopeMigrations, withStagedDatabaseWrite } from './migrate.js';
 import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
-// A-STO-32, A-POL-77, A-EVO-17: Goal restore actor strictness, Goal-boundary early/late G6_,
-// narrow public projection, and preserved restore-boundary cleanup_unresolved refusal.
+// A-STO-32, A-POL-77, A-EVO-17, A-FLT-64: Goal restore actor strictness, 0009 migration Gate
+// precision + contradictory-row refusal, Goal-boundary early/late G6_ under archive vs restore
+// with real completion/cancellation histories, narrow public projection, and isolated restore
+// refusal without installation.
+
+const NANOCORE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+const WORKSPACE_DRIZZLE_DIR = join(NANOCORE_ROOT, 'drizzle', 'workspace');
 
 const ownerId = 'usr_00000000-0000-7000-8000-000000000001';
 const adminId = 'usr_00000000-0000-7000-8000-000000000002';
@@ -34,10 +47,18 @@ const RESTORE_SYSTEM_ACTOR: ActorRef = {
 const ADMIN_ACTOR: ActorRef = { kind: 'user', id: adminId };
 
 let fixture: StorageFixture;
+const extraTmpDirs: string[] = [];
+
 beforeEach(() => {
   fixture = createStorageFixture([ownerId, adminId]);
 });
-afterEach(() => fixture.close());
+
+afterEach(async () => {
+  await fixture.close();
+  while (extraTmpDirs.length > 0) {
+    rmSync(extraTmpDirs.pop()!, { recursive: true, force: true });
+  }
+});
 
 function wsDbPath() {
   return workspaceGenerationPath(
@@ -113,7 +134,6 @@ function sampleCandidate() {
 it('enforces closed human/system actor rules on StoredGoalV1Schema and public GoalDispositionSchema / GoalStoppingSchema', () => {
   const base = baseStoredGoal(fixture.workspaceId);
 
-  // 1. Accepted human branches + system restore branch + inert passthrough extensions on stored rows.
   expect(
     StoredGoalV1Schema.safeParse({
       ...base,
@@ -167,7 +187,7 @@ it('enforces closed human/system actor rules on StoredGoalV1Schema and public Go
     }).success
   ).toBe(true);
 
-  // 2. Public schemas reject internal unresolvedIds and stopping.completion.
+  // Public schemas reject internal unresolvedIds and stopping.completion.
   expect(
     GoalDispositionSchema.safeParse({
       kind: 'failed',
@@ -190,9 +210,8 @@ it('enforces closed human/system actor rules on StoredGoalV1Schema and public Go
     }).success
   ).toBe(false);
 
-  // 3. Reject mixed actorId + actor, neither actorId nor actor, and unsupported combinations.
+  // Reject mixed actorId + actor, neither actorId nor actor, and unsupported combinations.
   const invalidStoredCases = [
-    // Both actorId and actor on stopping
     {
       ...base,
       stopping: {
@@ -203,12 +222,10 @@ it('enforces closed human/system actor rules on StoredGoalV1Schema and public Go
         target_terminal: 'Failed',
       },
     },
-    // Neither actorId nor actor on stopping
     {
       ...base,
       stopping: { reason: 'restored_from_snapshot', at: AT, target_terminal: 'Failed' },
     },
-    // System actor on non-restore reason or non-Failed target or with completion
     {
       ...base,
       stopping: {
@@ -240,7 +257,6 @@ it('enforces closed human/system actor rules on StoredGoalV1Schema and public Go
         },
       },
     },
-    // Both actorId and actor on failed disposition
     {
       ...base,
       disposition: {
@@ -251,12 +267,10 @@ it('enforces closed human/system actor rules on StoredGoalV1Schema and public Go
         at: AT,
       },
     },
-    // Neither actorId nor actor on failed disposition
     {
       ...base,
       disposition: { kind: 'failed', reason: 'restored_from_snapshot', at: AT },
     },
-    // System actor on accepted or cancelled disposition
     {
       ...base,
       disposition: {
@@ -276,7 +290,6 @@ it('enforces closed human/system actor rules on StoredGoalV1Schema and public Go
         at: AT,
       },
     },
-    // Arbitrary system id, non-null responsibleUserId, or agent/automation kind
     {
       ...base,
       disposition: {
@@ -304,7 +317,6 @@ it('enforces closed human/system actor rules on StoredGoalV1Schema and public Go
         at: AT,
       },
     },
-    // System actor on paused / intentHistory / returnAllowanceChanges
     {
       ...base,
       paused: { reason: 'Paused', actorId: ownerId, actor: RESTORE_SYSTEM_ACTOR, at: AT },
@@ -322,7 +334,6 @@ it('enforces closed human/system actor rules on StoredGoalV1Schema and public Go
     expect(StoredGoalV1Schema.safeParse(candidate).success).toBe(false);
   }
 
-  // Card stopping also rejects system actor.
   expect(
     StoredGoalCardV1Schema.safeParse({
       cardId: 'gc_1',
@@ -355,10 +366,281 @@ it('enforces closed human/system actor rules on StoredGoalV1Schema and public Go
   ).toBe(false);
 });
 
-async function setupHumanStoppingGoalWithUnresolvedChild(options: {
-  readonly taskState: 'Failed' | 'Stopping';
-  readonly targetTerminal: 'Completed' | 'Cancelled';
-  readonly unresolvedId: string;
+it('0009 migration closes only genuine pending unclaimed pre-board plan/completion Gates, keeps unrelated rows untouched, and atomically refuses contradictory execution-evidence rows', () => {
+  const journal = JSON.parse(
+    readFileSync(join(WORKSPACE_DRIZZLE_DIR, 'meta', '_journal.json'), 'utf8')
+  ) as { entries: Array<{ tag: string; when: number }> };
+  const pre0009Entries = journal.entries.filter(
+    (entry) => entry.tag !== '0009_goal_board_drop_plan_versions'
+  );
+
+  function buildPre0009Db() {
+    const db = new Database(':memory:');
+    db.exec(`
+      CREATE TABLE __drizzle_migrations (
+        id integer PRIMARY KEY AUTOINCREMENT,
+        hash text NOT NULL,
+        created_at numeric
+      );
+    `);
+    for (const entry of pre0009Entries) {
+      const sql = readFileSync(join(WORKSPACE_DRIZZLE_DIR, `${entry.tag}.sql`), 'utf8');
+      for (const stmt of sql.split('--> statement-breakpoint')) {
+        const trimmed = stmt.trim();
+        if (trimmed) db.exec(trimmed);
+      }
+      db.prepare('INSERT INTO __drizzle_migrations (hash, created_at) VALUES (?, ?)').run(
+        createHash('sha256').update(sql).digest('hex'),
+        entry.when
+      );
+    }
+    const wsId = allocateEntityId('ws');
+    const oldGoalId = 'g_old_plan_goal';
+    const currentGoalId = 'g_current_board_goal';
+    const oldThreadId = allocateEntityId('th');
+    const currentThreadId = allocateEntityId('th');
+    db.prepare(
+      `INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, '{"kind":"general"}')`
+    ).run(wsId);
+    for (const [tid, name] of [
+      [oldThreadId, 'Old plan Goal'],
+      [currentThreadId, 'Current board Goal'],
+    ] as const) {
+      db.prepare(
+        `INSERT INTO control_threads (id, workspace_id, status, schema_version, revision, record_json)
+         VALUES (?, ?, 'active', 1, 1, ?)`
+      ).run(
+        tid,
+        wsId,
+        JSON.stringify({ id: tid, name, visibility: 'workspace', createdAt: AT, updatedAt: AT })
+      );
+    }
+    db.prepare(
+      `INSERT INTO goals (goal_id, thread_id, payload_json, schema_version) VALUES (?, ?, ?, 1)`
+    ).run(
+      oldGoalId,
+      oldThreadId,
+      JSON.stringify({ ...baseStoredGoal(wsId), goalId: oldGoalId, activePlanVersionId: 'gpv_1' })
+    );
+    db.prepare(
+      `INSERT INTO goals (goal_id, thread_id, payload_json, schema_version) VALUES (?, ?, ?, 1)`
+    ).run(
+      currentGoalId,
+      currentThreadId,
+      JSON.stringify({ ...baseStoredGoal(wsId), goalId: currentGoalId })
+    );
+
+    const insertGate = db.prepare(
+      `INSERT INTO pending_requests (
+         request_id, workspace_id, thread_id, raising_turn_id, request_item_id, kind, requester_kind,
+         responsible_user_id, state, resolution, claim, execution_call_id, disposition,
+         disposition_reason, delivery, server_id, governed_intent_json, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, 'coordinator', ?, ?, ?, ?, ?, ?, ?, 'undelivered', ?, ?, ?, ?)`
+    );
+    const seedRow = (row: {
+      id: string;
+      threadId?: string;
+      kind?: 'approval' | 'user-input';
+      state?: string;
+      resolution?: string | null;
+      claim?: string;
+      executionCallId?: string | null;
+      disposition?: string | null;
+      dispositionReason?: string | null;
+      serverId?: string | null;
+      intent: Record<string, unknown> | null;
+    }) => {
+      insertGate.run(
+        row.id,
+        wsId,
+        row.threadId ?? oldThreadId,
+        allocateEntityId('tu'),
+        `it_${randomUUID()}`,
+        row.kind ?? 'approval',
+        ownerId,
+        row.state ?? 'pending',
+        row.resolution ?? null,
+        row.claim ?? 'unclaimed',
+        row.executionCallId ?? null,
+        row.disposition ?? null,
+        row.dispositionReason ?? null,
+        row.serverId ?? null,
+        row.intent ? JSON.stringify(row.intent) : null,
+        AT,
+        AT
+      );
+    };
+
+    // Genuine pending unclaimed pre-board plan approval & completion acceptance.
+    seedRow({
+      id: 'pr_plan_pending',
+      intent: { operation: 'goal.plan.approve', goalId: oldGoalId, planVersionId: 'gpv_1' },
+    });
+    seedRow({
+      id: 'pr_comp_pending',
+      intent: { operation: 'goal.completion.accept', goalId: oldGoalId },
+    });
+    // Non-target controls that MUST stay untouched.
+    seedRow({
+      id: 'pr_resolved_granted_claimed',
+      state: 'resolved',
+      resolution: 'granted',
+      claim: 'claimed',
+      executionCallId: 'call_exec_1',
+      intent: { operation: 'goal.plan.approve', goalId: oldGoalId },
+    });
+    seedRow({
+      id: 'pr_resolved_denied',
+      state: 'resolved',
+      resolution: 'denied',
+      claim: 'finished',
+      disposition: 'denied-not-executed',
+      intent: { operation: 'goal.plan.approve', goalId: oldGoalId },
+    });
+    seedRow({
+      id: 'pr_user_input',
+      kind: 'user-input',
+      intent: { operation: 'goal.plan.approve', goalId: oldGoalId },
+    });
+    seedRow({
+      id: 'pr_current_goal',
+      threadId: currentThreadId,
+      intent: { operation: 'goal.completion.accept', goalId: currentGoalId },
+    });
+    seedRow({
+      id: 'pr_mcp_server',
+      serverId: 'srv_external',
+      intent: { operation: 'goal.plan.approve', goalId: oldGoalId },
+    });
+    seedRow({
+      id: 'pr_different_op',
+      intent: { operation: 'goal.change.propose', goalId: oldGoalId },
+    });
+
+    return { db, oldGoalId, currentGoalId, seedRow };
+  }
+
+  // 1. Clean pre-0009 DB: closes ONLY pr_plan_pending and pr_comp_pending; all 6 controls stay untouched.
+  const clean = buildPre0009Db();
+  try {
+    applyNativeScopeMigrations(clean.db, 'workspace');
+    const byId = new Map(
+      (
+        clean.db
+          .prepare(
+            'SELECT request_id, state, resolution, claim, disposition, disposition_reason, execution_call_id FROM pending_requests'
+          )
+          .all() as Array<Record<string, unknown>>
+      ).map((r) => [r.request_id as string, r])
+    );
+    for (const closedId of ['pr_plan_pending', 'pr_comp_pending']) {
+      expect(byId.get(closedId)).toMatchObject({
+        state: 'ended',
+        resolution: 'denied',
+        claim: 'finished',
+        disposition: 'denied-not-executed',
+        disposition_reason: 'goal-cancelled',
+      });
+    }
+    expect(byId.get('pr_resolved_granted_claimed')).toMatchObject({
+      state: 'resolved',
+      resolution: 'granted',
+      claim: 'claimed',
+      execution_call_id: 'call_exec_1',
+    });
+    expect(byId.get('pr_resolved_denied')).toMatchObject({
+      state: 'resolved',
+      resolution: 'denied',
+      claim: 'finished',
+    });
+    expect(byId.get('pr_user_input')).toMatchObject({ state: 'pending', claim: 'unclaimed' });
+    expect(byId.get('pr_current_goal')).toMatchObject({ state: 'pending', claim: 'unclaimed' });
+    expect(byId.get('pr_mcp_server')).toMatchObject({ state: 'pending', claim: 'unclaimed' });
+    expect(byId.get('pr_different_op')).toMatchObject({ state: 'pending', claim: 'unclaimed' });
+    expect(clean.db.prepare('SELECT goal_id FROM goals').pluck().all()).toEqual([
+      clean.currentGoalId,
+    ]);
+  } finally {
+    clean.db.close();
+  }
+
+  // 2. Contradictory pending pre-board Goal request (claimed + execution_call_id) refuses atomically and preserves original DB.
+  const damagedClaimed = buildPre0009Db();
+  try {
+    damagedClaimed.seedRow({
+      id: 'pr_contradictory_claimed',
+      state: 'pending',
+      claim: 'claimed',
+      executionCallId: 'call_contradictory_1',
+      intent: { operation: 'goal.plan.approve', goalId: damagedClaimed.oldGoalId },
+    });
+    expect(() => applyNativeScopeMigrations(damagedClaimed.db, 'workspace')).toThrow();
+    // Atomic rollback: old Goal AND contradictory request AND genuine pending requests are all preserved untouched.
+    expect(
+      damagedClaimed.db.prepare('SELECT goal_id FROM goals ORDER BY goal_id').pluck().all()
+    ).toEqual([damagedClaimed.currentGoalId, damagedClaimed.oldGoalId]);
+    expect(
+      damagedClaimed.db
+        .prepare(
+          'SELECT state, claim, disposition, execution_call_id FROM pending_requests WHERE request_id = ?'
+        )
+        .get('pr_contradictory_claimed')
+    ).toEqual({
+      state: 'pending',
+      claim: 'claimed',
+      disposition: null,
+      execution_call_id: 'call_contradictory_1',
+    });
+    expect(
+      damagedClaimed.db
+        .prepare('SELECT state FROM pending_requests WHERE request_id = ?')
+        .pluck()
+        .get('pr_plan_pending')
+    ).toBe('pending');
+  } finally {
+    damagedClaimed.db.close();
+  }
+
+  // 3. Contradictory pending pre-board Goal request (finished + outcome-unknown + execution_call_id) refuses atomically too.
+  const damagedUnknown = buildPre0009Db();
+  try {
+    damagedUnknown.seedRow({
+      id: 'pr_contradictory_unknown',
+      state: 'pending',
+      claim: 'finished',
+      disposition: 'outcome-unknown',
+      executionCallId: 'call_contradictory_2',
+      intent: { operation: 'goal.completion.accept', goalId: damagedUnknown.oldGoalId },
+    });
+    expect(() => applyNativeScopeMigrations(damagedUnknown.db, 'workspace')).toThrow();
+    expect(
+      damagedUnknown.db.prepare('SELECT goal_id FROM goals ORDER BY goal_id').pluck().all()
+    ).toEqual([damagedUnknown.currentGoalId, damagedUnknown.oldGoalId]);
+    expect(
+      damagedUnknown.db
+        .prepare(
+          'SELECT state, claim, disposition, execution_call_id FROM pending_requests WHERE request_id = ?'
+        )
+        .get('pr_contradictory_unknown')
+    ).toEqual({
+      state: 'pending',
+      claim: 'finished',
+      disposition: 'outcome-unknown',
+      execution_call_id: 'call_contradictory_2',
+    });
+  } finally {
+    damagedUnknown.db.close();
+  }
+});
+
+async function setupHumanStoppingGoal(options: {
+  readonly historyKind: 'completion' | 'cancellation';
+  readonly child?:
+    | {
+        readonly taskState: 'Failed' | 'Stopping';
+        readonly unresolvedId: string;
+      }
+    | undefined;
 }) {
   const { dataRoot, workspaceId } = fixture;
   const client = getCoreStorageClient(dataRoot);
@@ -376,7 +658,10 @@ async function setupHumanStoppingGoalWithUnresolvedChild(options: {
     actor,
     operation: 'goal.create',
     requestId: randomUUID(),
-    intent: 'Goal with unresolved child cleanup',
+    intent:
+      options.historyKind === 'completion'
+        ? 'Goal with real completion decision'
+        : 'Goal with real cancellation decision',
   });
   const { goalId, threadId } = created.value.goal!;
   const withCard = await client.write(target, goalOperations.ops['goal.card.create'], {
@@ -387,17 +672,13 @@ async function setupHumanStoppingGoalWithUnresolvedChild(options: {
     actor,
     operation: 'goal.card.create',
     requestId: randomUUID(),
-    description: 'Card with unresolved sandbox',
+    description: 'Card under stop',
     disposition: 'selected',
   });
   const cardId = withCard.value.cards[0]!.cardId;
-  const taskThreadId = allocateEntityId('th');
   const gateRequestId = `pr_${randomUUID()}`;
-  const attemptTurnId = allocateEntityId('tu');
-  const scopeKey = agentScopeKey(workspaceId, 1, 'task', taskThreadId);
+  const candidate = { ...sampleCandidate(), intent: created.value.goal!.intent };
 
-  // Seed human stopping state + Coordinator Stopped + prior human Gate & command Audit + child Task row
-  // via the direct test-arrangement SQLite handle (fixture.workspace).
   const db = fixture.workspace;
   const rawGoalRow = db.prepare('SELECT payload_json FROM goals WHERE goal_id = ?').get(goalId) as {
     payload_json: string;
@@ -420,39 +701,47 @@ async function setupHumanStoppingGoalWithUnresolvedChild(options: {
     threadId
   );
 
-  // Seed prior human decision: acceptance Gate (deciding_actor_id = ownerId) and human cancel Audit event.
-  db.prepare(
-    `INSERT INTO pending_requests (
-       request_id, workspace_id, thread_id, raising_turn_id, request_item_id, kind, requester_kind,
-       responsible_user_id, state, resolution, deciding_actor_id, claim, disposition,
-       delivery, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, 'approval', 'person', ?, 'resolved', 'granted', ?, 'finished', 'approved-executed', 'delivered', ?, ?)`
-  ).run(
-    gateRequestId,
-    workspaceId,
-    threadId,
-    `tu_${randomUUID()}`,
-    `it_${randomUUID()}`,
-    ownerId,
-    ownerId,
-    AT,
-    AT
-  );
-  // Put Goal in human Stopping state (with internal stopping.completion when Completed).
+  // Seed ONLY the real decision matching historyKind (no cross-contamination of fake cancellation + fake completion).
+  if (options.historyKind === 'completion') {
+    const completionIntent = {
+      operation: 'goal.completion.accept',
+      goalId,
+      candidate,
+    };
+    db.prepare(
+      `INSERT INTO pending_requests (
+         request_id, workspace_id, thread_id, raising_turn_id, request_item_id, kind, requester_kind,
+         responsible_user_id, state, resolution, deciding_actor_kind, deciding_actor_id,
+         claim, disposition, delivery, governed_intent_json, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, 'approval', 'person', ?, 'resolved', 'granted', 'user', ?, 'finished', 'approved-executed', 'delivered', ?, ?, ?)`
+    ).run(
+      gateRequestId,
+      workspaceId,
+      threadId,
+      allocateEntityId('tu'),
+      `it_${randomUUID()}`,
+      ownerId,
+      ownerId,
+      JSON.stringify(completionIntent),
+      AT,
+      AT
+    );
+  }
+
   const nextGoal = {
     ...goalPayload,
     stopping: {
       actorId: ownerId,
       reason:
-        options.targetTerminal === 'Completed'
+        options.historyKind === 'completion'
           ? 'The result was accepted.'
-          : 'Human cancelled Goal.',
+          : 'Human owner cancelled Goal.',
       at: AT,
-      target_terminal: options.targetTerminal,
-      ...(options.targetTerminal === 'Completed'
+      target_terminal: options.historyKind === 'completion' ? 'Completed' : 'Cancelled',
+      ...(options.historyKind === 'completion'
         ? {
             completion: {
-              candidate: sampleCandidate(),
+              candidate,
               pendingRequestId: gateRequestId,
             },
           }
@@ -466,315 +755,134 @@ async function setupHumanStoppingGoalWithUnresolvedChild(options: {
     goalId
   );
 
-  // Insert child Task Thread (cloned from Goal Thread record_json) with Stopped agent and cleanup_unresolved: true.
-  const goalRecordRow = db
-    .prepare('SELECT record_json FROM control_threads WHERE id = ?')
-    .get(threadId) as { record_json: string };
-  const taskRecordJson = JSON.stringify({
-    ...(JSON.parse(goalRecordRow.record_json) as Record<string, unknown>),
-    id: taskThreadId,
-    name: 'Unresolved child task',
-    parentThreadId: threadId,
-    createdAt: AT,
-    updatedAt: AT,
-  });
-  const taskAgentScopes = {
-    [scopeKey]: {
+  let taskThreadId: string | null = null;
+  if (options.child) {
+    taskThreadId = allocateEntityId('th');
+    const attemptTurnId = allocateEntityId('tu');
+    const scopeKey = agentScopeKey(workspaceId, 1, 'task', taskThreadId);
+    const goalRecordRow = db
+      .prepare('SELECT record_json FROM control_threads WHERE id = ?')
+      .get(threadId) as { record_json: string };
+    const taskRecordJson = JSON.stringify({
+      ...(JSON.parse(goalRecordRow.record_json) as Record<string, unknown>),
+      id: taskThreadId,
+      name: 'Unresolved child task',
+      parentThreadId: threadId,
+      createdAt: AT,
+      updatedAt: AT,
+    });
+    const taskAgentScopes = {
+      [scopeKey]: {
+        workspaceId,
+        threadId: taskThreadId,
+        scopeKey,
+        dbGeneration: 1,
+        scope_kind: 'task',
+        scope_ref: taskThreadId,
+        original_key: `agent:${taskThreadId}`,
+        state: 'Stopped',
+        active_turn_id: null,
+        revision: 1,
+      },
+    };
+    const taskInstances = {
+      [taskThreadId]: {
+        taskId: taskThreadId,
+        workspaceId,
+        threadId: taskThreadId,
+        dbGeneration: 1,
+        agentScopeKey: scopeKey,
+        originalKey: `task-create:${taskThreadId}`,
+        state: options.child.taskState,
+        target_terminal: 'Failed',
+        terminalReason: 'restored_from_snapshot',
+        cleanup_unresolved: true,
+        unresolvedIds: [options.child.unresolvedId],
+        terminalReceiptKey:
+          options.child.taskState === 'Failed' ? `task-end:${taskThreadId}` : null,
+        parent: { kind: 'goal', goalId, cardId },
+        revision: 1,
+      },
+    };
+    db.prepare(
+      `INSERT INTO control_threads (
+         id, workspace_id, status, schema_version, revision, record_json, agent_scopes_json, task_instances_json
+       ) VALUES (?, ?, 'active', 1, 1, ?, ?, ?)`
+    ).run(
+      taskThreadId,
       workspaceId,
-      threadId: taskThreadId,
-      scopeKey,
-      dbGeneration: 1,
-      scope_kind: 'task',
-      scope_ref: taskThreadId,
-      original_key: `agent:${taskThreadId}`,
-      state: 'Stopped',
-      active_turn_id: null,
-      revision: 1,
-    },
-  };
-  const taskInstances = {
-    [taskThreadId]: {
-      taskId: taskThreadId,
-      workspaceId,
-      threadId: taskThreadId,
-      dbGeneration: 1,
-      agentScopeKey: scopeKey,
-      originalKey: `task-create:${taskThreadId}`,
-      state: options.taskState,
-      target_terminal: 'Failed',
-      terminalReason: 'restored_from_snapshot',
-      cleanup_unresolved: true,
-      unresolvedIds: [options.unresolvedId],
-      terminalReceiptKey: options.taskState === 'Failed' ? `task-end:${taskThreadId}` : null,
-      parent: { kind: 'goal', goalId, cardId },
-      revision: 1,
-    },
-  };
-  db.prepare(
-    `INSERT INTO control_threads (
-       id, workspace_id, status, schema_version, revision, record_json, agent_scopes_json, task_instances_json
-     ) VALUES (?, ?, 'active', 1, 1, ?, ?, ?)`
-  ).run(
-    taskThreadId,
-    workspaceId,
-    taskRecordJson,
-    JSON.stringify(taskAgentScopes),
-    JSON.stringify(taskInstances)
-  );
-  db.prepare(
-    `INSERT INTO goal_card_tasks (thread_id, goal_id, card_id, payload_json, schema_version)
-     VALUES (?, ?, ?, ?, 1)`
-  ).run(
-    taskThreadId,
-    goalId,
-    cardId,
-    JSON.stringify({
+      taskRecordJson,
+      JSON.stringify(taskAgentScopes),
+      JSON.stringify(taskInstances)
+    );
+    db.prepare(
+      `INSERT INTO goal_card_tasks (thread_id, goal_id, card_id, payload_json, schema_version)
+       VALUES (?, ?, ?, ?, 1)`
+    ).run(
+      taskThreadId,
       goalId,
       cardId,
-      threadId: taskThreadId,
-      taskSequence: 1,
-      cardRevision: 0,
-      intentRevision: 1,
-      role: 'worker',
-      deliveryItemId: null,
-      requirementRevision: 0,
-      cadenceTickAt: null,
-      attempts: [
-        {
-          turnId: attemptTurnId,
-          continuesTurnId: null,
-          dependencies: [],
-          taskSequence: 1,
-          cardRevision: 0,
-          intentRevision: 1,
-          role: 'worker',
-          deliveryItemId: null,
-          requirementRevision: 0,
-          cadenceTickAt: null,
-        },
-      ],
-    })
-  );
-
-  await runStagedWorkspaceWrite((tx) => {
-    appendAuditEvent(
-      tx,
-      prepareAuditEvent({
-        workspaceId,
-        threadId,
-        requestId: randomUUID(),
-        actor: { kind: 'user', id: ownerId },
-        category: 'command',
-        action: 'goal.cancel',
-        resource: `goal:${goalId}`,
-        outcome: 'succeeded',
-        summary: 'Human owner requested stop.',
-        now: new Date(AT),
+      JSON.stringify({
+        goalId,
+        cardId,
+        threadId: taskThreadId,
+        taskSequence: 1,
+        cardRevision: 0,
+        intentRevision: 1,
+        role: 'worker',
+        deliveryItemId: null,
+        requirementRevision: 0,
+        cadenceTickAt: null,
+        attempts: [
+          {
+            turnId: attemptTurnId,
+            continuesTurnId: null,
+            dependencies: [],
+            taskSequence: 1,
+            cardRevision: 0,
+            intentRevision: 1,
+            role: 'worker',
+            deliveryItemId: null,
+            requirementRevision: 0,
+            cadenceTickAt: null,
+          },
+        ],
       })
     );
-  });
+  }
 
-  return { goalId, threadId, gateRequestId, taskThreadId, caller };
+  if (options.historyKind === 'cancellation') {
+    // Matches goals/goal-commands.ts:2310 + audit-events.ts:143: bare goalId resource, action 'goal.cancel'.
+    await runStagedWorkspaceWrite((tx) => {
+      appendAuditEvent(
+        tx,
+        prepareAuditEvent({
+          workspaceId,
+          threadId,
+          requestId: randomUUID(),
+          actor: { kind: 'user', id: ownerId },
+          category: 'command',
+          action: 'goal.cancel',
+          resource: goalId,
+          outcome: 'succeeded',
+          summary: 'Recorded a Goal command.',
+          now: new Date(AT),
+        })
+      );
+    });
+  } else {
+    // Ensure workspace handle is cleanly closed/WAL-synced before subsequent reads/writes.
+    await runStagedWorkspaceWrite(() => {});
+  }
+
+  return { goalId, threadId, gateRequestId, candidate, taskThreadId, caller };
 }
 
-it('Goal-boundary early G6_ path (stopGoal) attributes forced failure to drain actor, keeps unresolvedIds & stopping.completion out of public reads, and preserves prior human Gate and Audit', async () => {
+it('Goal-boundary early G6_ path (stopGoal) with real completion history omits stopping.completion & unresolvedIds, attributes forced failure to drain actor, and preserves exact completion Gate; clean completion preserves human decider and frozen result', async () => {
   const { dataRoot, workspaceId } = fixture;
-  const setup = await setupHumanStoppingGoalWithUnresolvedChild({
-    taskState: 'Failed',
-    targetTerminal: 'Completed',
-    unresolvedId: 'sb_stuck_early_1',
-  });
 
-  // Public goal.read BEFORE finalization already omits internal stopping.completion!
-  const beforeView = await readProjectedGoal(
-    dataRoot,
-    { workspaceId, threadId: setup.threadId, goalId: setup.goalId },
-    { caller: setup.caller, outputThreadId: null, toModel: false }
-  );
-  expect(beforeView.goal?.stopping).toMatchObject({
-    actorId: ownerId,
-    target_terminal: 'Completed',
-  });
-  expect(beforeView.goal?.stopping).not.toHaveProperty('completion');
-
-  // Execute early G6_ path directly via stopGoal with openkit-restore system actor.
-  await runStagedWorkspaceWrite((tx) => {
-    bindStorageTxOwner(tx, {
-      ownerModule: 'History',
-      scope: 'workspace',
-      allowedObjects: ['Goal', 'Task', 'Agent', 'Gate', 'Turn', 'Item'],
-    });
-    const row = readGoal(tx, { workspaceId, goalId: setup.goalId })!;
-    stopGoal(
-      {
-        tx,
-        owner: { kind: 'workspace', workspaceId },
-        contentRoot: null,
-        now: AT,
-        requestId: null,
-      },
-      row,
-      {
-        actor: RESTORE_SYSTEM_ACTOR,
-        reason: 'restored_from_snapshot',
-        target: 'Failed',
-        originalKey: `workspace-restored:${setup.goalId}`,
-      }
-    );
-    // Stored Goal carries closed system actor + internal unresolvedIds; prior human Gate & Audit intact.
-    const stored = readGoal(tx, { workspaceId, goalId: setup.goalId })!.goal;
-    expect(stored.stopping).toBeNull();
-    expect(stored.disposition).toMatchObject({
-      kind: 'failed',
-      reason: 'restored_from_snapshot',
-      actor: RESTORE_SYSTEM_ACTOR,
-      unresolvedIds: ['sb_stuck_early_1'],
-    });
-    expect(stored.disposition).not.toHaveProperty('actorId');
-    const gate = tx.get<{ deciding_actor_id: string }>(
-      'SELECT deciding_actor_id FROM pending_requests WHERE request_id = ?',
-      setup.gateRequestId
-    );
-    expect(gate?.deciding_actor_id).toBe(ownerId);
-    const cancelAudit = tx.get<{ actor_id: string }>(
-      `SELECT json_extract(actor_json, '$.id') AS actor_id FROM audit_events WHERE action = 'goal.cancel' AND resource = ?`,
-      `goal:${setup.goalId}`
-    );
-    expect(cancelAudit?.actor_id).toBe(ownerId);
-  });
-
-  // Public goal.read omits internal unresolvedIds and never discloses sb_stuck_early_1.
-  const afterView = await readProjectedGoal(
-    dataRoot,
-    { workspaceId, threadId: setup.threadId, goalId: setup.goalId },
-    { caller: setup.caller, outputThreadId: null, toModel: false }
-  );
-  expect(afterView.goal?.disposition).toMatchObject({
-    kind: 'failed',
-    reason: 'restored_from_snapshot',
-    actor: RESTORE_SYSTEM_ACTOR,
-  });
-  expect(afterView.goal?.disposition).not.toHaveProperty('unresolvedIds');
-  expect(JSON.stringify(afterView)).not.toContain('sb_stuck_early_1');
-
-  // Restore-boundary refusal: settleRestoredWork MUST STILL refuse a Workspace with a terminal cleanup_unresolved child Task!
-  await expect(
-    runStagedWorkspaceWrite((tx) =>
-      settleRestoredWork(
-        {
-          tx,
-          owner: { kind: 'workspace', workspaceId },
-          contentRoot: null,
-          now: AT,
-          requestId: null,
-        },
-        workspaceId,
-        RESTORE_SYSTEM_ACTOR
-      )
-    )
-  ).rejects.toThrow();
-});
-
-it('Goal-boundary late G6_ path (settleGoal) attributes forced failure to drain actor (human admin or system), keeps unresolvedIds internal, and preserves prior human decisions', async () => {
-  const { dataRoot, workspaceId } = fixture;
-  const setup = await setupHumanStoppingGoalWithUnresolvedChild({
-    taskState: 'Stopping',
-    targetTerminal: 'Cancelled',
-    unresolvedId: 'sb_stuck_late_2',
-  });
-
-  // Execute late G6_ path via settleGoal with authenticated human admin actor.
-  await runStagedWorkspaceWrite((tx) => {
-    bindStorageTxOwner(tx, {
-      ownerModule: 'History',
-      scope: 'workspace',
-      allowedObjects: ['Goal', 'Task', 'Agent', 'Gate', 'Turn', 'Item'],
-    });
-    const row = readGoal(tx, { workspaceId, goalId: setup.goalId })!;
-    settleGoal(
-      {
-        tx,
-        owner: { kind: 'workspace', workspaceId },
-        contentRoot: null,
-        now: AT,
-        requestId: null,
-      },
-      row,
-      ADMIN_ACTOR
-    );
-    const stored = readGoal(tx, { workspaceId, goalId: setup.goalId })!.goal;
-    expect(stored.stopping).toBeNull();
-    expect(stored.disposition).toMatchObject({
-      kind: 'failed',
-      reason: 'restored_from_snapshot',
-      actorId: adminId,
-      unresolvedIds: ['sb_stuck_late_2'],
-    });
-    expect(stored.disposition).not.toHaveProperty('actor');
-    const cancelAudit = tx.get<{ actor_id: string }>(
-      `SELECT json_extract(actor_json, '$.id') AS actor_id FROM audit_events WHERE action = 'goal.cancel' AND resource = ?`,
-      `goal:${setup.goalId}`
-    );
-    expect(cancelAudit?.actor_id).toBe(ownerId);
-  });
-
-  const afterView = await readProjectedGoal(
-    dataRoot,
-    { workspaceId, threadId: setup.threadId, goalId: setup.goalId },
-    { caller: setup.caller, outputThreadId: null, toModel: false }
-  );
-  expect(afterView.goal?.disposition).toMatchObject({
-    kind: 'failed',
-    reason: 'restored_from_snapshot',
-    actorId: adminId,
-  });
-  expect(afterView.goal?.disposition).not.toHaveProperty('unresolvedIds');
-  expect(JSON.stringify(afterView)).not.toContain('sb_stuck_late_2');
-});
-
-it('settleRestoredWork preserves an earlier clean human Stopping decision (target Cancelled) without overwriting actorId with openkit-restore', async () => {
-  const { dataRoot, workspaceId } = fixture;
-  const client = getCoreStorageClient(dataRoot);
-  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
-  const caller = {
-    kind: 'user' as const,
-    userId: ownerId,
-    isDeploymentAdministrator: false,
-    closed: EMPTY_CLOSED_THREADS,
-  };
-  const created = await client.write(target, goalOperations.ops['goal.create'], {
-    workspaceId,
-    caller,
-    actor: { kind: 'session', userId: ownerId },
-    operation: 'goal.create',
-    requestId: randomUUID(),
-    intent: 'Clean human-stopping Goal',
-  });
-  const { goalId, threadId } = created.value.goal!;
-
-  const db = fixture.workspace;
-  const rawGoal = db.prepare('SELECT payload_json FROM goals WHERE goal_id = ?').get(goalId) as {
-    payload_json: string;
-  };
-  const goalPayload = JSON.parse(rawGoal.payload_json) as Record<string, unknown> & {
-    changeRevision: number;
-  };
-  const nextGoal = {
-    ...goalPayload,
-    stopping: {
-      actorId: ownerId,
-      reason: 'Owner cancelled cleanly.',
-      at: AT,
-      target_terminal: 'Cancelled' as const,
-    },
-    changeRevision: goalPayload.changeRevision + 1,
-    updatedAt: AT,
-  };
-  db.prepare('UPDATE goals SET payload_json = ? WHERE goal_id = ?').run(
-    JSON.stringify(nextGoal),
-    goalId
-  );
-
+  // 1. Clean human completion control: settleRestoredWork finishes G5_ with original human decider and frozen candidate.
+  const cleanCompletion = await setupHumanStoppingGoal({ historyKind: 'completion' });
   await runStagedWorkspaceWrite((tx) => {
     settleRestoredWork(
       {
@@ -788,17 +896,379 @@ it('settleRestoredWork preserves an earlier clean human Stopping decision (targe
       RESTORE_SYSTEM_ACTOR
     );
   });
+  const cleanView = await readProjectedGoal(
+    dataRoot,
+    { workspaceId, threadId: cleanCompletion.threadId, goalId: cleanCompletion.goalId },
+    { caller: cleanCompletion.caller, outputThreadId: null, toModel: false }
+  );
+  expect(cleanView.goal?.stopping).toBeNull();
+  expect(cleanView.goal?.disposition).toMatchObject({
+    kind: 'accepted',
+    actorId: ownerId,
+    pendingRequestId: cleanCompletion.gateRequestId,
+    candidate: cleanCompletion.candidate,
+  });
+  expect(cleanView.goal?.disposition).not.toHaveProperty('actor');
+
+  // 2. Forced early G6_ failure on a fresh fixture with real completion Gate and terminal cleanup_unresolved child.
+  await fixture.close();
+  fixture = createStorageFixture([ownerId, adminId]);
+  const forced = await setupHumanStoppingGoal({
+    historyKind: 'completion',
+    child: { taskState: 'Failed', unresolvedId: 'sb_stuck_early_1' },
+  });
+
+  // Public goal.read BEFORE finalization omits internal stopping.completion.
+  const beforeView = await readProjectedGoal(
+    fixture.dataRoot,
+    { workspaceId: fixture.workspaceId, threadId: forced.threadId, goalId: forced.goalId },
+    { caller: forced.caller, outputThreadId: null, toModel: false }
+  );
+  expect(beforeView.goal?.stopping).toMatchObject({
+    actorId: ownerId,
+    target_terminal: 'Completed',
+  });
+  expect(beforeView.goal?.stopping).not.toHaveProperty('completion');
+
+  await runStagedWorkspaceWrite((tx) => {
+    bindStorageTxOwner(tx, {
+      ownerModule: 'History',
+      scope: 'workspace',
+      allowedObjects: ['Goal', 'Task', 'Agent', 'Gate', 'Turn', 'Item'],
+    });
+    const row = readGoal(tx, { workspaceId: fixture.workspaceId, goalId: forced.goalId })!;
+    stopGoal(
+      {
+        tx,
+        owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+        contentRoot: null,
+        now: AT,
+        requestId: null,
+      },
+      row,
+      {
+        actor: RESTORE_SYSTEM_ACTOR,
+        reason: 'restored_from_snapshot',
+        target: 'Failed',
+        originalKey: `workspace-restored:${forced.goalId}`,
+      }
+    );
+    const stored = readGoal(tx, { workspaceId: fixture.workspaceId, goalId: forced.goalId })!.goal;
+    expect(stored.stopping).toBeNull();
+    expect(stored.disposition).toMatchObject({
+      kind: 'failed',
+      reason: 'restored_from_snapshot',
+      actor: RESTORE_SYSTEM_ACTOR,
+      unresolvedIds: ['sb_stuck_early_1'],
+    });
+    expect(stored.disposition).not.toHaveProperty('actorId');
+    // Verify the exact real completion Gate bound to this Goal and candidate survives untouched.
+    const gate = tx.get<{
+      deciding_actor_kind: string;
+      deciding_actor_id: string;
+      governed_intent_json: string;
+    }>(
+      'SELECT deciding_actor_kind, deciding_actor_id, governed_intent_json FROM pending_requests WHERE request_id = ?',
+      forced.gateRequestId
+    );
+    expect(gate?.deciding_actor_kind).toBe('user');
+    expect(gate?.deciding_actor_id).toBe(ownerId);
+    expect(JSON.parse(gate!.governed_intent_json)).toEqual({
+      operation: 'goal.completion.accept',
+      goalId: forced.goalId,
+      candidate: forced.candidate,
+    });
+  });
 
   const afterView = await readProjectedGoal(
-    dataRoot,
-    { workspaceId, threadId, goalId },
-    { caller, outputThreadId: null, toModel: false }
+    fixture.dataRoot,
+    { workspaceId: fixture.workspaceId, threadId: forced.threadId, goalId: forced.goalId },
+    { caller: forced.caller, outputThreadId: null, toModel: false }
   );
-  expect(afterView.goal?.stopping).toBeNull();
   expect(afterView.goal?.disposition).toMatchObject({
+    kind: 'failed',
+    reason: 'restored_from_snapshot',
+    actor: RESTORE_SYSTEM_ACTOR,
+  });
+  expect(afterView.goal?.disposition).not.toHaveProperty('unresolvedIds');
+  expect(JSON.stringify(afterView)).not.toContain('sb_stuck_early_1');
+});
+
+it('Goal-boundary late G6_ path (settleGoal) preserves real bare-goalId cancellation Audit and distinguishes archive vs authenticated restore reasons; clean cancellation preserves owner actorId', async () => {
+  // 1. Clean human cancellation control: settleRestoredWork finishes G7_ with original human owner.
+  const cleanCancel = await setupHumanStoppingGoal({ historyKind: 'cancellation' });
+  await runStagedWorkspaceWrite((tx) => {
+    settleRestoredWork(
+      {
+        tx,
+        owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+        contentRoot: null,
+        now: AT,
+        requestId: null,
+      },
+      fixture.workspaceId,
+      RESTORE_SYSTEM_ACTOR
+    );
+  });
+  const cleanView = await readProjectedGoal(
+    fixture.dataRoot,
+    {
+      workspaceId: fixture.workspaceId,
+      threadId: cleanCancel.threadId,
+      goalId: cleanCancel.goalId,
+    },
+    { caller: cleanCancel.caller, outputThreadId: null, toModel: false }
+  );
+  expect(cleanView.goal?.stopping).toBeNull();
+  expect(cleanView.goal?.disposition).toMatchObject({
     kind: 'cancelled',
     actorId: ownerId,
-    reason: 'Owner cancelled cleanly.',
+    reason: 'Human owner cancelled Goal.',
   });
-  expect(afterView.goal?.disposition).not.toHaveProperty('actor');
+  expect(cleanView.goal?.disposition).not.toHaveProperty('actor');
+
+  // 2. Late G6_ path under BOTH Workspace archive and authenticated Workspace restore with human admin actor.
+  for (const [drainReason, unresolvedId] of [
+    ['Workspace archived.', 'sb_stuck_late_archive'],
+    ['restored_from_snapshot', 'sb_stuck_late_restore'],
+  ] as const) {
+    await fixture.close();
+    fixture = createStorageFixture([ownerId, adminId]);
+    const setup = await setupHumanStoppingGoal({
+      historyKind: 'cancellation',
+      child: { taskState: 'Stopping', unresolvedId },
+    });
+
+    await runStagedWorkspaceWrite((tx) => {
+      bindStorageTxOwner(tx, {
+        ownerModule: 'History',
+        scope: 'workspace',
+        allowedObjects: ['Goal', 'Task', 'Agent', 'Gate', 'Turn', 'Item'],
+      });
+      const row = readGoal(tx, { workspaceId: fixture.workspaceId, goalId: setup.goalId })!;
+      settleGoal(
+        {
+          tx,
+          owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+          contentRoot: null,
+          now: AT,
+          requestId: null,
+        },
+        row,
+        { actor: ADMIN_ACTOR, reason: drainReason }
+      );
+      const stored = readGoal(tx, { workspaceId: fixture.workspaceId, goalId: setup.goalId })!.goal;
+      expect(stored.stopping).toBeNull();
+      expect(stored.disposition).toMatchObject({
+        kind: 'failed',
+        reason: drainReason,
+        actorId: adminId,
+        unresolvedIds: [unresolvedId],
+      });
+      expect(stored.disposition).not.toHaveProperty('actor');
+      // Verify the exact bare-goalId goal.cancel Audit event from owner survives untouched.
+      const cancelAudit = tx.get<{ actor_id: string; resource: string }>(
+        `SELECT json_extract(actor_json, '$.id') AS actor_id, resource FROM audit_events WHERE action = 'goal.cancel' AND resource = ?`,
+        setup.goalId
+      );
+      expect(cancelAudit).toEqual({ actor_id: ownerId, resource: setup.goalId });
+    });
+
+    const afterView = await readProjectedGoal(
+      fixture.dataRoot,
+      { workspaceId: fixture.workspaceId, threadId: setup.threadId, goalId: setup.goalId },
+      { caller: setup.caller, outputThreadId: null, toModel: false }
+    );
+    expect(afterView.goal?.disposition).toMatchObject({
+      kind: 'failed',
+      reason: drainReason,
+      actorId: adminId,
+    });
+    expect(afterView.goal?.disposition).not.toHaveProperty('unresolvedIds');
+    expect(JSON.stringify(afterView)).not.toContain(unresolvedId);
+  }
+});
+
+it('isolates terminal cleanup_unresolved as the sole remaining work, refuses with exact History/workspace-drain/execute recovery_required, and installs nothing at the restore boundary', async () => {
+  // 1. Direct drain boundary check: terminal Goal + stopped Agent + ONLY terminal cleanup_unresolved child Task -> countUnfinishedWorkInTx === 1 -> exact refusal.
+  const isolated = await setupHumanStoppingGoal({
+    historyKind: 'cancellation',
+    child: { taskState: 'Failed', unresolvedId: 'sb_isolated_terminal_1' },
+  });
+  await runStagedWorkspaceWrite((tx) => {
+    bindStorageTxOwner(tx, {
+      ownerModule: 'History',
+      scope: 'workspace',
+      allowedObjects: ['Goal', 'Task', 'Agent', 'Gate', 'Turn', 'Item'],
+    });
+    const row = readGoal(tx, { workspaceId: fixture.workspaceId, goalId: isolated.goalId })!;
+    stopGoal(
+      {
+        tx,
+        owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+        contentRoot: null,
+        now: AT,
+        requestId: null,
+      },
+      row,
+      {
+        actor: RESTORE_SYSTEM_ACTOR,
+        reason: 'restored_from_snapshot',
+        target: 'Failed',
+        originalKey: `workspace-restored:${isolated.goalId}`,
+      }
+    );
+    // Goal is now terminal Failed; the ONLY remaining unfinished work is the terminal cleanup_unresolved child Task.
+    expect(countUnfinishedWorkInTx(tx, fixture.workspaceId)).toBe(1);
+  });
+
+  // In a fresh restore transaction, settleRestoredWork binds its own owner and refuses with exact History/workspace-drain/execute.
+  await expect(
+    runStagedWorkspaceWrite((tx) => {
+      expect(countUnfinishedWorkInTx(tx, fixture.workspaceId)).toBe(1);
+      settleRestoredWork(
+        {
+          tx,
+          owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+          contentRoot: null,
+          now: AT,
+          requestId: null,
+        },
+        fixture.workspaceId,
+        RESTORE_SYSTEM_ACTOR
+      );
+    })
+  ).rejects.toMatchObject({
+    code: 'recovery_required',
+    diagnostic: {
+      owner: 'History',
+      check: 'workspace-drain',
+      stage: 'execute',
+    },
+  });
+
+  // 2. Full restore-boundary proof: capture a sealed whole-deployment backup containing a Workspace whose sole
+  //    unfinished work is a terminal cleanup_unresolved child Task, run restoreDataRootBackup, and prove exact
+  //    refusal AND that the target dataRoot is NOT installed.
+  const container = mkdtempSync(join(tmpdir(), 'openkit-restore-refuse-'));
+  const targetParent = mkdtempSync(join(tmpdir(), 'openkit-restore-target-'));
+  extraTmpDirs.push(container, targetParent);
+  const sourceRoot = join(container, 'source');
+  const backupRoot = join(container, 'backup');
+  const targetRoot = join(targetParent, 'restored-must-not-exist');
+  await prepareDatabases(sourceRoot, {
+    freshInitialization: true,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+  });
+  const wsId = allocateEntityId('ws');
+  const taskThreadId = allocateEntityId('th');
+  const scopeKey = agentScopeKey(wsId, 1, 'task', taskThreadId);
+  const coreDb = new Database(coreDbPath(sourceRoot));
+  coreDb
+    .prepare(
+      `INSERT INTO users (id, display_name, email) VALUES (?, 'Owner', 'owner@example.invalid')`
+    )
+    .run(ownerId);
+  coreDb
+    .prepare(
+      `INSERT INTO workspace_registry
+         (workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, revision, created_at, updated_at)
+       VALUES (?, ?, 'active', 'active', 1, 1, ?, ?)`
+    )
+    .run(wsId, ownerId, AT, AT);
+  coreDb.close();
+
+  const wsDir = join(sourceRoot, 'workspaces', wsId);
+  const wsFile = workspaceGenerationPath(wsDir, wsId, 1);
+  mkdirSync(dirname(wsFile), { recursive: true });
+  const wsDb = new Database(wsFile);
+  applyNativeScopeMigrations(wsDb, 'workspace');
+  wsDb
+    .prepare(
+      `INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, '{"kind":"general"}')`
+    )
+    .run(wsId);
+  wsDb
+    .prepare(
+      `INSERT INTO workspace_members (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
+       VALUES (?, ?, 'active', ?, 1, ?, ?)`
+    )
+    .run(wsId, ownerId, AT, AT, AT);
+  wsDb
+    .prepare(
+      `INSERT INTO control_threads (
+         id, workspace_id, status, schema_version, revision, record_json, agent_scopes_json, task_instances_json
+       ) VALUES (?, ?, 'active', 1, 1, ?, ?, ?)`
+    )
+    .run(
+      taskThreadId,
+      wsId,
+      JSON.stringify({
+        id: taskThreadId,
+        owner: { kind: 'workspace', workspaceId: wsId },
+        name: 'Terminal unresolved task',
+        createdAt: AT,
+        updatedAt: AT,
+        status: 'active',
+        visibility: 'workspace',
+      }),
+      JSON.stringify({
+        [scopeKey]: {
+          workspaceId: wsId,
+          threadId: taskThreadId,
+          scopeKey,
+          dbGeneration: 1,
+          scope_kind: 'task',
+          scope_ref: taskThreadId,
+          original_key: `agent:${taskThreadId}`,
+          state: 'Stopped',
+          active_turn_id: null,
+          revision: 1,
+        },
+      }),
+      JSON.stringify({
+        [taskThreadId]: {
+          taskId: taskThreadId,
+          workspaceId: wsId,
+          threadId: taskThreadId,
+          dbGeneration: 1,
+          agentScopeKey: scopeKey,
+          originalKey: `task-create:${taskThreadId}`,
+          state: 'Failed',
+          target_terminal: 'Failed',
+          terminalReason: 'restored_from_snapshot',
+          cleanup_unresolved: true,
+          unresolvedIds: ['sb_restore_boundary_1'],
+          terminalReceiptKey: `task-end:${taskThreadId}`,
+          parent: { kind: 'goal', goalId: 'g_terminal_1', cardId: 'gc_1' },
+          revision: 1,
+        },
+      })
+    );
+  wsDb.close();
+
+  const captured = await captureDataRoot({
+    dataRoot: sourceRoot,
+    backupRoot,
+    earlier: null,
+    isHeld: true,
+  });
+  await sealDataRootBackup({
+    backupId: 'drb_00000000-0000-72d0-89a7-67474a8170dd',
+    backupRoot,
+    captured,
+    startedAt: AT,
+  });
+
+  await expect(
+    restoreDataRootBackup({ backupRoot, dataRoot: targetRoot, replaces: 'none' })
+  ).rejects.toMatchObject({
+    code: 'recovery_required',
+    diagnostic: {
+      owner: 'History',
+      check: 'workspace-drain',
+      stage: 'execute',
+    },
+  });
+  expect(existsSync(targetRoot)).toBe(false);
 });

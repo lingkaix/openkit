@@ -342,20 +342,18 @@ it('ends open Goals with the closed openkit-restore system actor on offline whol
   );
   expect(restoredTerminal.goal.disposition).toEqual(terminalBefore.goal.disposition);
 
-  // Exactly ONE Gate invalidation/ending audit event for the pending Goal Gate with exact openkit-restore system actor.
+  // Count ALL gate.invalidate events for the request before checking actor (catches any duplicate invalidation by another actor too).
   const restoredAudit = await listWorkspaceAudit(restoredCore1, workspaceId, restoredOwner1);
-  const gateEndingEvents = restoredAudit.filter(
-    (ev) =>
-      ev.resource === `gate:${pendingGate.requestId}` &&
-      ev.category === 'approval' &&
-      ev.action !== 'request_created' &&
-      ev.action !== 'approval.request'
+  const allGateInvalidations = restoredAudit.filter(
+    (ev) => ev.resource === `gate:${pendingGate.requestId}` && ev.action === 'gate.invalidate'
   );
-  const systemGateEndings = gateEndingEvents.filter(
-    (ev) => ev.actor?.kind === 'system' && ev.actor?.id === 'openkit-restore'
-  );
-  expect(systemGateEndings).toHaveLength(1);
-  expect(gateEndingEvents.some((ev) => ev.actor?.id === 'archive')).toBe(false);
+  expect(allGateInvalidations).toHaveLength(1);
+  expect(allGateInvalidations[0]?.actor).toMatchObject({
+    kind: 'system',
+    id: 'openkit-restore',
+    responsibleUserId: null,
+  });
+  expect(allGateInvalidations.some((ev) => ev.actor?.id === 'archive')).toBe(false);
 
   const turnsAfterFirstStart = ok(
     await call(
