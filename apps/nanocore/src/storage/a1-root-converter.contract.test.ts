@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   copyFileSync,
   existsSync,
@@ -12,7 +12,12 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { formatSubscriptionInstanceId } from '@openkit/config-schema';
+import {
+  digestMcpConfig,
+  digestOpenKitTree,
+  formatSubscriptionInstanceId,
+  OPENKIT_TREE_DIGEST_FORMAT,
+} from '@openkit/config-schema';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
@@ -21,6 +26,11 @@ import {
 } from '@openkit/protocol/retained';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
+import { verifySkillSnapshotAt } from '../catalog/resource-catalog.js';
+import {
+  readSupplyCatalogDocumentInTx,
+  withdrawSkillCandidateInTx,
+} from '../catalog/supply-catalog-sql.js';
 import {
   type ConvertLightAppSqliteForA1Fn,
   convertA1DataRootInStaging,
@@ -49,22 +59,30 @@ import {
   StoredLightAppSnapshotV1Schema,
   snapshotFile,
 } from '../generative-kernel/snapshots.js';
+import { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import { readSubscriptionAccountObservationInTx } from '../llm/provider-subscription-sql.js';
+import { sealKeyCheck, sealMaterial } from '../vault/vault-material.js';
+import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import {
   getChannelRefusalShutdownFence,
   isChannelReleaseBlockedInSql,
   keepChannelRefusalInSql,
 } from '../workspace/channel-refusal.js';
+import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { applyNativeScopeMigrations, LIGHT_APP_DB_BASENAME } from './migrate.js';
 
 const tempDirs: string[] = [];
+const liveDataRoots: string[] = [];
 function makeDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
 }
 
-afterEach(() => {
+afterEach(async () => {
+  while (liveDataRoots.length > 0) {
+    await shutdownCoreStorageClient(liveDataRoots.pop()!, { drain: true }).catch(() => undefined);
+  }
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -118,6 +136,107 @@ const testSqlRunner: StoppedRootSqlRunner = {
 };
 
 const APP_DRIZZLE_DIR = resolve(process.cwd(), 'drizzle/app');
+const CORE_DRIZZLE_DIR = resolve(process.cwd(), 'drizzle/core');
+
+/**
+ * Applies ONLY the real pre-0015 (0000..0014) native Core SQLite migrations from `drizzle/core/`
+ * immediately before `0015_s2_runtime_config_spine.sql`, so subscription conversion runs against
+ * the real shipped Vault schema (`vault_references.current_version` + `vault_material.material_version`).
+ */
+function createPre0015CoreDb(sqlitePath: string): Database.Database {
+  const pre0015Dir = makeDir('s2-pre0015-core-journal-');
+  mkdirSync(join(pre0015Dir, 'meta'), { recursive: true });
+  const fullJournal = JSON.parse(
+    readFileSync(join(CORE_DRIZZLE_DIR, 'meta', '_journal.json'), 'utf8')
+  ) as {
+    version: string;
+    dialect: string;
+    entries: Array<{
+      idx: number;
+      version: string;
+      when: number;
+      tag: string;
+      breakpoints: boolean;
+    }>;
+  };
+  const preEntries = fullJournal.entries.filter((entry) => entry.tag < '0015_');
+  writeFileSync(
+    join(pre0015Dir, 'meta', '_journal.json'),
+    JSON.stringify({ ...fullJournal, entries: preEntries }, null, 2)
+  );
+  for (const entry of preEntries) {
+    copyFileSync(join(CORE_DRIZZLE_DIR, `${entry.tag}.sql`), join(pre0015Dir, `${entry.tag}.sql`));
+  }
+  const db = new Database(sqlitePath);
+  db.pragma('foreign_keys = ON');
+  applyNativeScopeMigrations(db, 'core', pre0015Dir);
+  return db;
+}
+
+function seedSubscriptionVaultRow(
+  db: Database.Database,
+  input: {
+    readonly referenceId: string;
+    readonly providerId: 'openai-codex' | 'xai';
+    readonly slotId: string;
+    readonly currentVersion: number;
+    readonly materialVersion: number | null;
+    readonly masterKey?: Uint8Array;
+    readonly status?: string;
+  }
+): void {
+  const ts = '2026-01-15T10:00:00.000Z';
+  db.prepare(
+    `INSERT INTO vault_references (
+      reference_id, owner_scope, display_name, secret_kind,
+      status, current_version, created_at, updated_at,
+      subscription_provider_id, subscription_account_slot_id
+    ) VALUES (?, 'server', 'Provider subscription credential', 'provider-subscription-oauth', ?, ?, ?, ?, ?, ?)`
+  ).run(
+    input.referenceId,
+    input.status ?? 'active',
+    input.currentVersion,
+    ts,
+    ts,
+    input.providerId,
+    input.slotId
+  );
+  if (input.materialVersion !== null) {
+    const sealed = input.masterKey
+      ? sealMaterial(
+          input.masterKey,
+          {
+            ownerScope: 'server',
+            referenceId: input.referenceId,
+            version: input.materialVersion,
+            providerSubscriptionAccount: {
+              subscriptionProviderId: input.providerId,
+              accountSlotId: input.slotId,
+            },
+          },
+          JSON.stringify({
+            type: 'oauth',
+            access: 'synthetic-converted-access',
+            refresh: 'synthetic-converted-refresh',
+            expires: Date.now() + 3_600_000,
+            accountId: input.slotId,
+          })
+        )
+      : { formatVersion: 1, nonce: Buffer.alloc(12, 1), ciphertext: Buffer.alloc(32, 2) };
+    db.prepare(
+      `INSERT INTO vault_material (
+        reference_id, material_version, format_version, nonce, ciphertext, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(
+      input.referenceId,
+      input.materialVersion,
+      sealed.formatVersion,
+      sealed.nonce,
+      sealed.ciphertext,
+      ts
+    );
+  }
+}
 
 /**
  * Applies ONLY the real pre-0004 (0000..0003) native App SQLite migrations from `drizzle/app/`
@@ -944,33 +1063,34 @@ describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and 
     expect(goodObserver.calls).toEqual([]);
   });
 
-  it('strictly validates legacy subscription account.json, preserves createdAt, cross-checks active Vault reference and material_version, and refuses malformed or mismatched roots unchanged', () => {
+  it('strictly validates legacy subscription account.json against real pre-0015 Core Vault schema, verifies current_version === material_version, proves live manager read, and refuses damaged roots unchanged', async () => {
     const sourceRoot = makeDir('s2-sub-src-');
     const recoveryRoot = makeDir('s2-sub-rec-');
     const candRoot = makeDir('s2-sub-cand-');
     seedBaselineRoots(sourceRoot, recoveryRoot, 'dep_0195f000-0000-7000-8000-000000000019');
 
-    // Seed core.sqlite with a real vault_references table holding an active subscription pair binding.
+    const vaultRef1 = allocateEntityId('vault');
+    const vaultRef2 = allocateEntityId('vault');
+    const wrongVaultRef = allocateEntityId('vault');
     const corePath = join(sourceRoot, 'server', 'db', 'core.sqlite');
     mkdirSync(join(sourceRoot, 'server', 'db'), { recursive: true });
-    const seedCoreDb = new Database(corePath);
-    seedCoreDb.exec(`
-      CREATE TABLE vault_references (
-        reference_id TEXT PRIMARY KEY,
-        secret_kind TEXT NOT NULL,
-        status TEXT NOT NULL,
-        material_version INTEGER NOT NULL,
-        subscription_provider_id TEXT,
-        subscription_account_slot_id TEXT
-      );
-      INSERT INTO vault_references (
-        reference_id, secret_kind, status, material_version,
-        subscription_provider_id, subscription_account_slot_id
-      ) VALUES (
-        'vref_codex_work_1', 'provider-subscription-oauth', 'active', 2,
-        'openai-codex', 'work-slot'
-      );
-    `);
+    const masterKey = randomBytes(32);
+    const keyCheck = sealKeyCheck(masterKey);
+    const seedCoreDb = createPre0015CoreDb(corePath);
+    seedCoreDb
+      .prepare(
+        `INSERT INTO vault_key_check (id, format_version, nonce, ciphertext, created_at)
+         VALUES (1, ?, ?, ?, '2026-01-15T10:00:00.000Z')`
+      )
+      .run(keyCheck.formatVersion, keyCheck.nonce, keyCheck.ciphertext);
+    seedSubscriptionVaultRow(seedCoreDb, {
+      referenceId: vaultRef1,
+      providerId: 'openai-codex',
+      slotId: 'work-slot',
+      currentVersion: 2,
+      materialVersion: 2,
+      masterKey,
+    });
     seedCoreDb.close();
 
     const accountDir = join(
@@ -991,7 +1111,7 @@ describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and 
       createdAt: '2026-01-15T10:00:00.000Z',
       updatedAt: '2026-12-20T09:00:00.000Z',
       displayName: 'Work Codex',
-      vaultReferenceId: 'vref_codex_work_1',
+      vaultReferenceId: vaultRef1,
       accountLabel: 'team@example.invalid',
       planLabel: 'Pro',
       status: 'logged_in',
@@ -1002,6 +1122,7 @@ describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and 
     writeFileSync(accountFile, `${JSON.stringify(validAccount, null, 2)}\n`);
 
     const sourceBeforeValid = snapshotTreeDigests(sourceRoot);
+    const recoveryBeforeValid = snapshotTreeDigests(recoveryRoot);
     const converted = convertA1DataRootInStaging({
       sourceRoot,
       recoveryCopyRoot: recoveryRoot,
@@ -1011,9 +1132,9 @@ describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and 
       convertedAt: '2026-12-28T09:50:00.000Z',
     });
 
-    // Source remains immutable; account.json is retired in candidate.
     const expectedSubInstanceId = formatSubscriptionInstanceId('openai-codex', 'work-slot');
     expect(snapshotTreeDigests(sourceRoot)).toEqual(sourceBeforeValid);
+    expect(snapshotTreeDigests(recoveryRoot)).toEqual(recoveryBeforeValid);
     expect(converted.convertedServerKinds).toContain(`subscription/${expectedSubInstanceId}`);
     expect(converted.retiredObsoleteFiles).toContain(
       'server/files/provider-subscriptions/openai-codex/accounts/work-slot/account.json'
@@ -1033,11 +1154,8 @@ describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and 
       )
     ).toBe(false);
 
-    // Candidate core.sqlite preserves original createdAt + updatedAt + status in provider_subscription_accounts
-    // AND standing preferences in subscription/openai-codex:work-slot config head.
-    const candCoreDb = new Database(join(candRoot, 'server', 'db', 'core.sqlite'), {
-      readonly: true,
-    });
+    const candCorePath = join(candRoot, 'server', 'db', 'core.sqlite');
+    const candCoreDb = new Database(candCorePath, { readonly: true });
     try {
       const obs = readSubscriptionAccountObservationInTx(wrapDb(candCoreDb), {
         subscriptionProviderId: 'openai-codex',
@@ -1072,69 +1190,614 @@ describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and 
       candCoreDb.close();
     }
 
-    // Negative 1: Mismatched vaultReferenceId MUST fail closed with source untouched.
+    // Apply shipped Core 0015 migration ledger entry on candidate root and prove live manager read
+    // against the converted SQLite root without account.json or reading ciphertext bytes.
+    const candMigrateDb = new Database(candCorePath);
+    try {
+      applyNativeScopeMigrations(candMigrateDb, 'core');
+    } finally {
+      candMigrateDb.close();
+    }
+    liveDataRoots.push(candRoot);
+    const unlockState = createVaultUnlockState({ dataRoot: candRoot });
+    await unlockState.unlock({ masterKey });
+    try {
+      const liveManager = new ProviderSubscriptionAccountManager({
+        coreDb: { dataRoot: candRoot },
+        vaultBackend: () => unlockState.backend(),
+        onReferenceRevoked: async () => {},
+      });
+      await liveManager.load();
+      const listed = await liveManager.listAccounts('openai-codex');
+      expect(listed).toEqual([
+        expect.objectContaining({
+          subscriptionProviderId: 'openai-codex',
+          accountSlotId: 'work-slot',
+          displayName: 'Work Codex',
+          accountLabel: 'team@example.invalid',
+          planLabel: 'Pro',
+          status: 'logged_in',
+          createdAt: '2026-01-15T10:00:00.000Z',
+          updatedAt: '2026-12-20T09:00:00.000Z',
+          codexAutoUseWeeklyReset: true,
+          codexAutoUseExpiringReset: false,
+          codexUseCredits: true,
+        }),
+      ]);
+      expect(
+        liveManager.gatewayUnavailableReason({
+          subscriptionProviderId: 'openai-codex',
+          accountSlotId: 'work-slot',
+        })
+      ).toBeNull();
+      expect(existsSync(join(candRoot, 'server', 'files', 'provider-subscriptions'))).toBe(false);
+    } finally {
+      unlockState.lock();
+    }
+
+    // 1. Mismatched vaultReferenceId -> refused with source & recovery unchanged.
     writeFileSync(
       accountFile,
-      `${JSON.stringify({ ...validAccount, vaultReferenceId: 'vref_wrong_id' }, null, 2)}\n`
+      `${JSON.stringify({ ...validAccount, vaultReferenceId: wrongVaultRef }, null, 2)}\n`
     );
     const mismatchBefore = snapshotTreeDigests(sourceRoot);
-    const candMismatch = makeDir('s2-sub-mismatch-');
+    const recoveryBeforeMismatch = snapshotTreeDigests(recoveryRoot);
     expect(() =>
       convertA1DataRootInStaging({
         sourceRoot,
         recoveryCopyRoot: recoveryRoot,
-        candidateRoot: candMismatch,
+        candidateRoot: makeDir('s2-sub-mismatch-'),
         sqlRunner: testSqlRunner,
         conversionAuditEventId: 'aud_sub_mismatch',
         convertedAt: '2026-12-28T09:51:00.000Z',
       })
-    ).toThrow(/does not match active Vault binding/i);
+    ).toThrow(/does not match active Vault binding|does not match an active Vault reference/i);
     expect(snapshotTreeDigests(sourceRoot)).toEqual(mismatchBefore);
+    expect(snapshotTreeDigests(recoveryRoot)).toEqual(recoveryBeforeMismatch);
 
-    // Negative 2: Malformed / unknown-field legacy account.json MUST fail closed via strict reader.
+    // 2. Malformed legacy account.json (unknown field) -> refused with source & recovery unchanged.
     writeFileSync(
       accountFile,
       `${JSON.stringify({ ...validAccount, unexpectedField: 'boom' }, null, 2)}\n`
     );
     const malformedBefore = snapshotTreeDigests(sourceRoot);
-    const candMalformed = makeDir('s2-sub-malformed-');
+    const recoveryBeforeMalformed = snapshotTreeDigests(recoveryRoot);
     expect(() =>
       convertA1DataRootInStaging({
         sourceRoot,
         recoveryCopyRoot: recoveryRoot,
-        candidateRoot: candMalformed,
+        candidateRoot: makeDir('s2-sub-malformed-'),
         sqlRunner: testSqlRunner,
         conversionAuditEventId: 'aud_sub_malformed',
         convertedAt: '2026-12-28T09:52:00.000Z',
       })
     ).toThrow(/Invalid or unreadable legacy subscription account\.json/i);
     expect(snapshotTreeDigests(sourceRoot)).toEqual(malformedBefore);
+    expect(snapshotTreeDigests(recoveryRoot)).toEqual(recoveryBeforeMalformed);
 
-    // Negative 3: Conflicting duplicate active Vault references for one pair MUST fail closed.
+    // 3. Missing vault_material metadata row -> refused with source & recovery unchanged.
     writeFileSync(accountFile, `${JSON.stringify(validAccount, null, 2)}\n`);
-    const conflictCoreDb = new Database(corePath);
-    conflictCoreDb.exec(`
-      INSERT INTO vault_references (
-        reference_id, secret_kind, status, material_version,
-        subscription_provider_id, subscription_account_slot_id
-      ) VALUES (
-        'vref_codex_work_2', 'provider-subscription-oauth', 'active', 1,
-        'openai-codex', 'work-slot'
-      );
-    `);
-    conflictCoreDb.close();
-    const conflictBefore = snapshotTreeDigests(sourceRoot);
-    const candConflict = makeDir('s2-sub-conflict-');
+    const missingMatDb = new Database(corePath);
+    missingMatDb.prepare('DELETE FROM vault_material WHERE reference_id = ?').run(vaultRef1);
+    missingMatDb.close();
+    const missingMatBefore = snapshotTreeDigests(sourceRoot);
+    const recoveryBeforeMissingMat = snapshotTreeDigests(recoveryRoot);
     expect(() =>
       convertA1DataRootInStaging({
         sourceRoot,
         recoveryCopyRoot: recoveryRoot,
-        candidateRoot: candConflict,
+        candidateRoot: makeDir('s2-sub-missing-mat-'),
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_sub_missing_mat',
+        convertedAt: '2026-12-28T09:52:30.000Z',
+      })
+    ).toThrow(/vault_material|material_version/i);
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(missingMatBefore);
+    expect(snapshotTreeDigests(recoveryRoot)).toEqual(recoveryBeforeMissingMat);
+
+    // 4. Unequal current_version vs vault_material.material_version -> refused with source & recovery unchanged.
+    const unequalDb = new Database(corePath);
+    unequalDb
+      .prepare(
+        `INSERT INTO vault_material (reference_id, material_version, format_version, nonce, ciphertext, created_at)
+         VALUES (?, 1, 1, ?, ?, '2026-01-15T10:00:00.000Z')`
+      )
+      .run(vaultRef1, Buffer.alloc(12, 1), Buffer.alloc(32, 2));
+    unequalDb.close();
+    const unequalBefore = snapshotTreeDigests(sourceRoot);
+    const recoveryBeforeUnequal = snapshotTreeDigests(recoveryRoot);
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot,
+        recoveryCopyRoot: recoveryRoot,
+        candidateRoot: makeDir('s2-sub-unequal-ver-'),
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_sub_unequal_ver',
+        convertedAt: '2026-12-28T09:52:45.000Z',
+      })
+    ).toThrow(/current_version.*material_version|does not match/i);
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(unequalBefore);
+    expect(snapshotTreeDigests(recoveryRoot)).toEqual(recoveryBeforeUnequal);
+
+    // 5. Wrong pair (account.json names an active reference bound to a different slot) -> refused unchanged.
+    const wrongPairDb = new Database(corePath);
+    wrongPairDb.prepare('DELETE FROM vault_material WHERE reference_id = ?').run(vaultRef1);
+    wrongPairDb.prepare('DELETE FROM vault_references WHERE reference_id = ?').run(vaultRef1);
+    seedSubscriptionVaultRow(wrongPairDb, {
+      referenceId: vaultRef1,
+      providerId: 'openai-codex',
+      slotId: 'other-slot',
+      currentVersion: 2,
+      materialVersion: 2,
+    });
+    wrongPairDb.close();
+    const wrongPairBefore = snapshotTreeDigests(sourceRoot);
+    const recoveryBeforeWrongPair = snapshotTreeDigests(recoveryRoot);
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot,
+        recoveryCopyRoot: recoveryRoot,
+        candidateRoot: makeDir('s2-sub-wrong-pair-'),
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_sub_wrong_pair',
+        convertedAt: '2026-12-28T09:52:55.000Z',
+      })
+    ).toThrow(/different subscription pair|does not match active Vault binding/i);
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(wrongPairBefore);
+    expect(snapshotTreeDigests(recoveryRoot)).toEqual(recoveryBeforeWrongPair);
+
+    // 6. Duplicate active Vault references for the same pair -> refused with source & recovery unchanged.
+    const conflictCoreDb = new Database(corePath);
+    conflictCoreDb.prepare('DELETE FROM vault_material WHERE reference_id = ?').run(vaultRef1);
+    conflictCoreDb.prepare('DELETE FROM vault_references WHERE reference_id = ?').run(vaultRef1);
+    seedSubscriptionVaultRow(conflictCoreDb, {
+      referenceId: vaultRef1,
+      providerId: 'openai-codex',
+      slotId: 'work-slot',
+      currentVersion: 2,
+      materialVersion: 2,
+    });
+    seedSubscriptionVaultRow(conflictCoreDb, {
+      referenceId: vaultRef2,
+      providerId: 'openai-codex',
+      slotId: 'work-slot',
+      currentVersion: 1,
+      materialVersion: 1,
+    });
+    conflictCoreDb.close();
+    const conflictBefore = snapshotTreeDigests(sourceRoot);
+    const recoveryBeforeConflict = snapshotTreeDigests(recoveryRoot);
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot,
+        recoveryCopyRoot: recoveryRoot,
+        candidateRoot: makeDir('s2-sub-conflict-'),
         sqlRunner: testSqlRunner,
         conversionAuditEventId: 'aud_sub_conflict',
         convertedAt: '2026-12-28T09:53:00.000Z',
       })
     ).toThrow(/Multiple active Vault references/i);
     expect(snapshotTreeDigests(sourceRoot)).toEqual(conflictBefore);
+    expect(snapshotTreeDigests(recoveryRoot)).toEqual(recoveryBeforeConflict);
+  });
+
+  it('converts Server and Workspace Supply catalogs with retained/purged payload states, terminal Skill candidates, nullable submitter, and masks while refusing uncertain markers and damaged Skill trees unchanged', () => {
+    const sourceRoot = makeDir('s2-supply-src-');
+    const recoveryRoot = makeDir('s2-supply-rec-');
+    const candRoot = makeDir('s2-supply-cand-');
+    seedBaselineRoots(sourceRoot, recoveryRoot, 'dep_0195f000-0000-7000-8000-000000000020');
+
+    const materializeSkill = (catalogRoot: string, entryId: string, body: string) => {
+      const stagingDir = makeDir('s2-skill-stage-');
+      writeFileSync(join(stagingDir, 'SKILL.md'), body);
+      const tree = digestOpenKitTree(stagingDir);
+      const hex = tree.digest.slice('sha256:'.length);
+      const targetDir = join(catalogRoot, 'skill-snapshots', entryId, hex);
+      mkdirSync(targetDir, { recursive: true });
+      writeFileSync(join(targetDir, 'SKILL.md'), body);
+      const inventory = tree.entries.map((entry) => ({
+        executable: entry.kind === 2,
+        kind: entry.kind === 0 ? ('directory' as const) : ('file' as const),
+        path: entry.path,
+        sha256:
+          entry.kind === 0
+            ? null
+            : `sha256:${createHash('sha256')
+                .update(entry.content ?? Buffer.alloc(0))
+                .digest('hex')}`,
+        size: entry.kind === 0 ? 0 : (entry.content?.length ?? 0),
+      }));
+      return { digest: tree.digest, inventory, targetDir };
+    };
+
+    // 1. Seed Server catalog (shared MCP + retained Skill + purged Skill).
+    const srcServerCatalogRoot = join(sourceRoot, 'server', 'catalog');
+    mkdirSync(srcServerCatalogRoot, { recursive: true });
+    const srvRetainedSkill = materializeSkill(
+      srcServerCatalogRoot,
+      'shared-skill',
+      '# Shared Skill v2\n'
+    );
+    const srvPurgedDigest = `sha256:${'a'.repeat(64)}`;
+    const srvMcpDeclaration = {
+      kind: 'http' as const,
+      endpoint: 'https://mcp.example.invalid/shared',
+      headers: { 'X-Client': 'openkit' },
+    };
+    const srvMcpDigest = digestMcpConfig(srvMcpDeclaration, null);
+    const srvCatalogDoc = {
+      schemaVersion: 1,
+      scope: 'server',
+      revision: 3,
+      skills: {
+        entries: [
+          {
+            id: 'shared-skill',
+            displayName: 'Shared Skill',
+            description: 'Server-owned skill',
+            availability: 'available',
+            currentDigest: srvRetainedSkill.digest,
+          },
+        ],
+        versions: [
+          {
+            entryId: 'shared-skill',
+            digest: srvPurgedDigest,
+            digestFormat: OPENKIT_TREE_DIGEST_FORMAT,
+            contentState: 'purged',
+            createdAt: '2026-12-01T00:00:00.000Z',
+            producer: { kind: 'user', id: USR_ALICE_ID },
+            inventory: [],
+            provenance: {
+              baseDigest: null,
+              pluginMemberKey: null,
+              pluginVersionDigest: null,
+              sourceCommit: null,
+              sourceSubpath: null,
+              uploadedSourceId: null,
+            },
+            publisherVersion: '1.0.0',
+          },
+          {
+            entryId: 'shared-skill',
+            digest: srvRetainedSkill.digest,
+            digestFormat: OPENKIT_TREE_DIGEST_FORMAT,
+            contentState: 'retained',
+            createdAt: '2026-12-10T00:00:00.000Z',
+            producer: { kind: 'user', id: USR_ALICE_ID },
+            inventory: srvRetainedSkill.inventory,
+            provenance: {
+              baseDigest: srvPurgedDigest,
+              pluginMemberKey: null,
+              pluginVersionDigest: null,
+              sourceCommit: null,
+              sourceSubpath: null,
+              uploadedSourceId: null,
+            },
+            publisherVersion: '2.0.0',
+          },
+        ],
+        pins: [],
+        candidates: [],
+      },
+      mcp: {
+        entries: [
+          {
+            id: 'shared-docs',
+            displayName: 'Shared Docs MCP',
+            availability: 'available',
+            currentVersionDigest: srvMcpDigest,
+          },
+        ],
+        versions: [
+          {
+            entryId: 'shared-docs',
+            digest: srvMcpDigest,
+            digestFormat: 'openkit-mcp-config-v1',
+            createdAt: '2026-12-05T00:00:00.000Z',
+            declaration: srvMcpDeclaration,
+            packageRootDigest: null,
+            pluginVersionDigest: null,
+            provenance: {
+              pluginMemberKey: null,
+              sourceCommit: null,
+              uploadedSourceId: null,
+            },
+            publisherLabel: null,
+          },
+        ],
+        bindings: [],
+        disabledServerIds: [],
+      },
+      plugins: { entries: [], versions: [], installations: [] },
+      lightApps: { entries: [], versions: [], pins: [] },
+    };
+    writeFileSync(
+      join(srcServerCatalogRoot, 'catalog.json'),
+      `${JSON.stringify(srvCatalogDoc, null, 2)}\n`
+    );
+
+    // 2. Seed Workspace catalog (retained + purged Skill versions, disabled shared MCP mask,
+    //    legacy null-submitter proposed candidate, terminal promoted + rejected candidates).
+    const srcWsCatalogRoot = join(sourceRoot, 'workspaces', WS_TEAM_ID, 'catalog');
+    mkdirSync(srcWsCatalogRoot, { recursive: true });
+    const wsRetainedSkill = materializeSkill(
+      srcWsCatalogRoot,
+      'ws-skill',
+      '# Workspace Skill v2\n'
+    );
+    const wsCandSkill = materializeSkill(srcWsCatalogRoot, 'ws-skill', '# Workspace Skill v3\n');
+    const wsPurgedDigest = `sha256:${'c'.repeat(64)}`;
+    const candNullSubId = allocateEntityId('cand');
+    const candPromotedId = allocateEntityId('cand');
+    const candRejectedId = allocateEntityId('cand');
+    const wsCatalogDoc = {
+      schemaVersion: 1,
+      scope: 'workspace',
+      revision: 5,
+      skills: {
+        entries: [
+          {
+            id: 'ws-skill',
+            displayName: 'Workspace Skill',
+            description: 'Team skill',
+            availability: 'available',
+            currentDigest: wsRetainedSkill.digest,
+          },
+        ],
+        versions: [
+          {
+            entryId: 'ws-skill',
+            digest: wsPurgedDigest,
+            digestFormat: OPENKIT_TREE_DIGEST_FORMAT,
+            contentState: 'purged',
+            createdAt: '2026-12-01T00:00:00.000Z',
+            producer: { kind: 'user', id: USR_ALICE_ID },
+            inventory: [],
+            provenance: {
+              baseDigest: null,
+              pluginMemberKey: null,
+              pluginVersionDigest: null,
+              sourceCommit: null,
+              sourceSubpath: null,
+              uploadedSourceId: null,
+            },
+            publisherVersion: null,
+          },
+          {
+            entryId: 'ws-skill',
+            digest: wsRetainedSkill.digest,
+            digestFormat: OPENKIT_TREE_DIGEST_FORMAT,
+            contentState: 'retained',
+            createdAt: '2026-12-12T00:00:00.000Z',
+            producer: { kind: 'user', id: USR_ALICE_ID },
+            inventory: wsRetainedSkill.inventory,
+            provenance: {
+              baseDigest: wsPurgedDigest,
+              pluginMemberKey: null,
+              pluginVersionDigest: null,
+              sourceCommit: null,
+              sourceSubpath: null,
+              uploadedSourceId: null,
+            },
+            publisherVersion: null,
+          },
+          {
+            entryId: 'ws-skill',
+            digest: wsCandSkill.digest,
+            digestFormat: OPENKIT_TREE_DIGEST_FORMAT,
+            contentState: 'retained',
+            createdAt: '2026-12-15T00:00:00.000Z',
+            producer: { kind: 'agent', id: 'worker-codex' },
+            inventory: wsCandSkill.inventory,
+            provenance: {
+              baseDigest: wsRetainedSkill.digest,
+              pluginMemberKey: null,
+              pluginVersionDigest: null,
+              sourceCommit: null,
+              sourceSubpath: null,
+              uploadedSourceId: null,
+            },
+            publisherVersion: null,
+          },
+        ],
+        pins: [{ entryId: 'ws-skill', digest: wsRetainedSkill.digest }],
+        candidates: [
+          {
+            id: candNullSubId,
+            entryId: 'ws-skill',
+            producer: { kind: 'agent', id: 'worker-codex' },
+            submitter: null,
+            summary: 'Legacy proposed candidate without submitter',
+            createdAt: '2026-12-15T01:00:00.000Z',
+            baseDigest: wsRetainedSkill.digest,
+            candidateDigest: wsCandSkill.digest,
+            disposition: 'proposed',
+            decision: null,
+            evidenceRefs: ['turn_1', 'item_2'],
+          },
+          {
+            id: candPromotedId,
+            entryId: 'ws-skill',
+            producer: { kind: 'agent', id: 'worker-codex' },
+            submitter: { kind: 'user', id: USR_ALICE_ID },
+            summary: 'Already promoted candidate',
+            createdAt: '2026-12-11T00:00:00.000Z',
+            baseDigest: wsPurgedDigest,
+            candidateDigest: wsRetainedSkill.digest,
+            disposition: 'promoted',
+            decision: {
+              actor: { kind: 'user', id: USR_ALICE_ID },
+              auditRef: 'aud_promo_1',
+              decidedAt: '2026-12-12T00:00:00.000Z',
+            },
+            evidenceRefs: ['ev_promo_1'],
+          },
+          {
+            id: candRejectedId,
+            entryId: 'ws-skill',
+            producer: { kind: 'user', id: USR_ALICE_ID },
+            submitter: { kind: 'user', id: USR_ALICE_ID },
+            summary: 'Already rejected candidate',
+            createdAt: '2026-12-09T00:00:00.000Z',
+            baseDigest: wsPurgedDigest,
+            candidateDigest: wsCandSkill.digest,
+            disposition: 'rejected',
+            decision: {
+              actor: { kind: 'user', id: USR_ALICE_ID },
+              auditRef: 'aud_rej_1',
+              decidedAt: '2026-12-10T00:00:00.000Z',
+            },
+            evidenceRefs: [],
+          },
+        ],
+      },
+      mcp: {
+        entries: [],
+        versions: [],
+        bindings: [],
+        disabledServerIds: ['shared-docs'],
+      },
+      plugins: { entries: [], versions: [], installations: [] },
+      lightApps: { entries: [], versions: [], pins: [] },
+    };
+    writeFileSync(
+      join(srcWsCatalogRoot, 'catalog.json'),
+      `${JSON.stringify(wsCatalogDoc, null, 2)}\n`
+    );
+
+    const sourceBefore = snapshotTreeDigests(sourceRoot);
+    const converted = convertA1DataRootInStaging({
+      sourceRoot,
+      recoveryCopyRoot: recoveryRoot,
+      candidateRoot: candRoot,
+      sqlRunner: testSqlRunner,
+      conversionAuditEventId: 'aud_supply_conv',
+      convertedAt: '2026-12-28T10:30:00.000Z',
+    });
+
+    // Source is byte-identical; both server and workspace catalog.json are retired in candidate.
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(sourceBefore);
+    expect(converted.convertedServerKinds).toContain('supply.catalog/default');
+    expect(converted.retiredObsoleteFiles).toContain('server/catalog/catalog.json');
+    expect(converted.retiredObsoleteFiles).toContain(
+      `workspaces/${WS_TEAM_ID}/catalog/catalog.json`
+    );
+    expect(existsSync(join(candRoot, 'server', 'catalog', 'catalog.json'))).toBe(false);
+    expect(existsSync(join(candRoot, 'workspaces', WS_TEAM_ID, 'catalog', 'catalog.json'))).toBe(
+      false
+    );
+
+    // Server SQLite Supply reads back cleanly via S1 readSupplyCatalogDocumentInTx + copied Skill tree passes verification.
+    const candCoreDb = new Database(join(candRoot, 'server', 'db', 'core.sqlite'), {
+      readonly: true,
+    });
+    try {
+      const serverSupply = readSupplyCatalogDocumentInTx(wrapDb(candCoreDb), { kind: 'server' });
+      expect(serverSupply.mcp.entries.map((e) => e.id)).toEqual(['shared-docs']);
+      expect(serverSupply.skills.versions.map((v) => [v.digest, v.contentState])).toEqual([
+        [srvPurgedDigest, 'purged'],
+        [srvRetainedSkill.digest, 'retained'],
+      ]);
+      const retainedSrvVer = serverSupply.skills.versions.find(
+        (v) => v.digest === srvRetainedSkill.digest
+      )!;
+      expect(
+        verifySkillSnapshotAt(join(candRoot, 'server', 'catalog'), retainedSrvVer, true).length
+      ).toBeGreaterThan(0);
+    } finally {
+      candCoreDb.close();
+    }
+
+    // Workspace SQLite Supply preserves masks, retained/purged states, terminal candidate decisions,
+    // and null submitter (cannot acquire withdrawal rights by inference!).
+    const candWsDb = new Database(testSqlRunner.resolveWorkspaceDbPath(candRoot, WS_TEAM_ID));
+    try {
+      const wsTx = wrapDb(candWsDb);
+      const wsSupply = readSupplyCatalogDocumentInTx(wsTx, {
+        kind: 'workspace',
+        workspaceId: WS_TEAM_ID,
+      });
+      expect(wsSupply.mcp.disabledServerIds).toEqual(['shared-docs']);
+      expect(wsSupply.skills.pins).toEqual([
+        { entryId: 'ws-skill', digest: wsRetainedSkill.digest },
+      ]);
+      expect(wsSupply.skills.versions.map((v) => [v.digest, v.contentState])).toEqual([
+        [wsPurgedDigest, 'purged'],
+        [wsRetainedSkill.digest, 'retained'],
+        [wsCandSkill.digest, 'retained'],
+      ]);
+      for (const ver of wsSupply.skills.versions) {
+        if (ver.contentState === 'retained') {
+          expect(
+            verifySkillSnapshotAt(join(candRoot, 'workspaces', WS_TEAM_ID, 'catalog'), ver, true)
+              .length
+          ).toBeGreaterThan(0);
+        }
+      }
+      const byId = new Map(wsSupply.skills.candidates.map((c) => [c.id, c]));
+      expect(byId.get(candNullSubId)?.disposition).toBe('proposed');
+      expect(byId.get(candNullSubId)?.submitter).toBeNull();
+      expect(byId.get(candNullSubId)?.evidenceRefs).toEqual(['turn_1', 'item_2']);
+      expect(byId.get(candPromotedId)?.disposition).toBe('promoted');
+      expect(byId.get(candPromotedId)?.decision).toEqual({
+        actor: { kind: 'user', id: USR_ALICE_ID },
+        auditRef: 'aud_promo_1',
+        decidedAt: '2026-12-12T00:00:00.000Z',
+      });
+      expect(byId.get(candRejectedId)?.disposition).toBe('rejected');
+      expect(byId.get(candRejectedId)?.decision?.auditRef).toBe('aud_rej_1');
+
+      // Producer cannot withdraw a legacy null-submitter candidate by inference!
+      expect(() =>
+        withdrawSkillCandidateInTx(wsTx, {
+          candidateId: candNullSubId,
+          actor: { kind: 'agent', id: 'worker-codex' },
+          hasWriteAuthority: true,
+          isConfigurationOwner: false,
+          decisionAuditRef: 'aud_try_withdraw',
+          decidedAt: '2026-12-28T10:31:00.000Z',
+        })
+      ).toThrow(/submitter|forbidden|withdraw/i);
+    } finally {
+      candWsDb.close();
+    }
+
+    // Negative 1: Uncertain unconfirmed publicationAuditRefs marker refuses conversion unchanged!
+    writeFileSync(
+      join(srcServerCatalogRoot, 'catalog.json'),
+      `${JSON.stringify({ ...srvCatalogDoc, publicationAuditRefs: { 'mcp:shared-docs': allocateEntityId('aud') } }, null, 2)}\n`
+    );
+    const uncertainBefore = snapshotTreeDigests(sourceRoot);
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot,
+        recoveryCopyRoot: recoveryRoot,
+        candidateRoot: makeDir('s2-supply-uncertain-'),
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_supply_uncertain',
+        convertedAt: '2026-12-28T10:32:00.000Z',
+      })
+    ).toThrow(/publicationAuditRefs|Uncertain or unconfirmed/i);
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(uncertainBefore);
+
+    // Restore valid server catalog, then Negative 2: Damaged retained Skill bytes refuses unchanged!
+    writeFileSync(
+      join(srcServerCatalogRoot, 'catalog.json'),
+      `${JSON.stringify(srvCatalogDoc, null, 2)}\n`
+    );
+    writeFileSync(join(wsRetainedSkill.targetDir, 'SKILL.md'), '# TAMPERED BYTES\n');
+    const damagedBefore = snapshotTreeDigests(sourceRoot);
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot,
+        recoveryCopyRoot: recoveryRoot,
+        candidateRoot: makeDir('s2-supply-damaged-'),
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_supply_damaged',
+        convertedAt: '2026-12-28T10:33:00.000Z',
+      })
+    ).toThrow(/Retained Skill payload tree verification failed/i);
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(damagedBefore);
   });
 });
