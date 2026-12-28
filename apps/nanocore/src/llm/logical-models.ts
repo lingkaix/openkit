@@ -451,6 +451,11 @@ function resolveLogicalModelCatalogForConnection(
     byId.set(logicalModel.id, logicalModel);
   }
 
+  const harnessRouteState = {
+    available: false,
+    unavailableReason: 'harness_login_authority_pending',
+  } as const;
+
   const presetCache = new Map<string, PresetTierExpansion>();
   const expandPreset = (
     tierId: GatewayPresetTierId,
@@ -464,16 +469,22 @@ function resolveLogicalModelCatalogForConnection(
       modelPresets,
       providers,
       requireSubscriptionAccountSlot: mode !== 'harness',
-      isProfileConnected: (profile) => {
+      inspectProfileSupply: (profile) => {
         if (mode === 'harness') {
-          return profile.kind === 'oauth' && resolveSubscriptionFamily(profile) === 'openai-codex';
+          return profile.kind === 'oauth' && resolveSubscriptionFamily(profile) === 'openai-codex'
+            ? { state: 'transient', unavailableReason: harnessRouteState.unavailableReason }
+            : { state: 'unavailable' };
         }
         const reason = credentialUnavailableReason(
           profile,
           subscriptionAccounts,
           providerCredentialConfigured
         );
-        return reason === null || unavailableReasonClass(reason) === 'transient';
+        if (reason === null) return { state: 'available' };
+        if (unavailableReasonClass(reason) === 'transient') {
+          return { state: 'transient', unavailableReason: reason };
+        }
+        return { state: 'unavailable' };
       },
       isModelDispatchable: (profile, providerModel) =>
         hasKnownContext(resolveEffectiveModelMetadata(profile, providerModel)),
@@ -514,13 +525,8 @@ function resolveLogicalModelCatalogForConnection(
       ...(logicalModel.routing?.pick === undefined ? {} : { pick: logicalModel.routing.pick }),
     };
 
-    const harnessRouteState = {
-      available: false,
-      unavailableReason: 'harness_login_authority_pending',
-    } as const;
-
     let presetMeta: ResolvedLogicalModel['preset'];
-    let routes: ResolvedLogicalModelRoute[];
+    let routes: readonly ResolvedLogicalModelRoute[];
     if (logicalModel.routes === 'preset') {
       if (!isGatewayPresetTierId(logicalModel.id)) {
         throw new Error(`Preset routes are not permitted for logical model: ${logicalModel.id}.`);
@@ -533,26 +539,8 @@ function resolveLogicalModelCatalogForConnection(
         missingPreset: expanded.missingPreset,
         ...(expanded.emptyReason === undefined ? {} : { emptyReason: expanded.emptyReason }),
       };
-      routes = expanded.members.map((member) => {
-        const profile = providers.get(member.providerProfileId);
-        const unavailableReason =
-          mode === 'harness'
-            ? harnessRouteState.unavailableReason
-            : profile === null
-              ? 'provider_profile_absent'
-              : credentialUnavailableReason(
-                  profile,
-                  subscriptionAccounts,
-                  providerCredentialConfigured
-                );
-        return {
-          id: member.id,
-          providerProfileId: member.providerProfileId,
-          providerModel: member.providerModel,
-          available: mode !== 'harness' && unavailableReason === null,
-          unavailableReason,
-        };
-      });
+      // Reuse the exact same observed availability from preset expansion for every member.
+      routes = expanded.members;
     } else {
       const membersToResolve =
         mode === 'harness'

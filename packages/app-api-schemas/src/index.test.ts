@@ -5811,4 +5811,64 @@ describe('knowledge notebook list and retrieval pagination contracts', () => {
       }).success
     ).toBe(false);
   });
+
+  it('keeps server PresetEntryUnusedReason closed with provider_temporarily_unavailable while clients remain forward-readable', () => {
+    expect(
+      appApiSchemas.PresetEntryUnusedReasonSchema.safeParse('provider_temporarily_unavailable')
+        .success
+    ).toBe(true);
+    expect(
+      appApiSchemas.PresetEntryUnusedReasonSchema.safeParse('future_unseen_reason').success
+    ).toBe(false);
+
+    const serverModel =
+      appApiSchemas.AppDiagnosticsResponseSchema.shape.gateway.shape.models.element;
+    const clientModel =
+      appApiSchemas.AppDiagnosticsClientResponseSchema.shape.gateway.shape.models.element;
+    const base = {
+      id: 'core',
+      displayName: 'Core',
+      capabilities: ['responses'],
+      routes: [],
+    };
+    expect(
+      serverModel.safeParse({
+        ...base,
+        presetEntries: [
+          {
+            provider: 'openai-codex',
+            model: 'gpt-6.2-sol',
+            status: 'unused',
+            reason: 'provider_temporarily_unavailable',
+          },
+        ],
+      }).success
+    ).toBe(true);
+    expect(
+      serverModel.safeParse({
+        ...base,
+        presetEntries: [
+          {
+            provider: 'openai-codex',
+            model: 'gpt-6.2-sol',
+            status: 'unused',
+            reason: 'future_unseen_reason',
+          },
+        ],
+      }).success
+    ).toBe(false);
+    expect(
+      clientModel.safeParse({
+        ...base,
+        presetEntries: [
+          {
+            provider: 'openai-codex',
+            model: 'gpt-6.2-sol',
+            status: 'unused',
+            reason: 'future_unseen_reason',
+          },
+        ],
+      }).success
+    ).toBe(true);
+  });
 });

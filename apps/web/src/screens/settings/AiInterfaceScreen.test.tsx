@@ -3567,6 +3567,12 @@ describe('Gateway dependency and routing completion', () => {
             presetEntries: [
               { provider: 'openai', model: 'gpt-6.2-sol', status: 'active' as const },
               {
+                provider: 'openai-codex',
+                model: 'gpt-6.2-sol',
+                status: 'unused' as const,
+                reason: 'provider_temporarily_unavailable',
+              },
+              {
                 provider: 'anthropic',
                 model: 'claude-sonnet-4-6',
                 status: 'unused' as const,
@@ -3610,6 +3616,9 @@ describe('Gateway dependency and routing completion', () => {
     });
     renderScreen(client);
     expect(await screen.findByText(/openai · gpt-6\.2-sol — active/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/openai-codex · gpt-6\.2-sol — not used: temporarily unavailable/)
+    ).toBeInTheDocument();
     expect(screen.getByText(/not used: provider not connected/)).toBeInTheDocument();
     // Unknown future reason degrades cleanly to plain "not used"
     expect(screen.getByText(/google · gemini-3-flash — not used$/)).toBeInTheDocument();

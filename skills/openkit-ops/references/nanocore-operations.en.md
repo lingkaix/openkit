@@ -67,6 +67,8 @@ Perform this one-time edit while NanoCore is stopped, because `"routes": "shippe
 3. In `DATA_ROOT/config/gateway.jsonc`, replace only `"routes": "shipped"` with `"routes": "preset"`, preserving custom route lists and all other content.
 4. Validate the edited files and start NanoCore.
 
+After restoring a whole-deployment backup made with RC8, repeat this edit before starting NanoCore.
+
 Online creation of `model-presets.jsonc` (through Settings → Models and providers or `runtime.file-create`) applies only to a running server whose `gateway.jsonc` is already valid. Because restarts and updates never overwrite `DATA_ROOT/config/model-presets.jsonc`, copy entries from a newer release's supplied `model-presets.jsonc` (or delete the file and recreate it online when your `gateway.jsonc` is valid) if you want to adopt newer default recommendations.
 
 Derive the staged Web directory layout from the mounted Caddy configuration, including any `current` subdirectory; the image's own asset directory may have a different layout. After switching, fetch a fresh homepage, a deep application route, and their referenced JS/CSS assets, checking content types and matching bytes. An already-open browser page or healthy API does not prove that fresh Web navigation works.
