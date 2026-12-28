@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -730,6 +730,11 @@ if (args[0] === 'pull' && process.env.FAIL_SMOKE === 'pull') {
   leak();
   process.exit(41);
 } else if (args[0] === 'run') {
+  if (process.env.FAIL_SMOKE === 'stderr-spoof') {
+    process.stderr.write('candidate-stage: worker-seed\\nunterminated-child-stderr');
+    leak();
+    process.exit(42);
+  }
   if (process.env.FAIL_SMOKE === 'base' || (process.env.FAIL_SMOKE === 'derivation' && args.some(a=>a.startsWith('openkit/worker-common-derived-smoke:')))) {
     leak();
     process.exit(42);
@@ -738,6 +743,10 @@ if (args[0] === 'pull' && process.env.FAIL_SMOKE === 'pull') {
   if (process.env.FAIL_SMOKE === 'inspect' && !args.includes('--format')) {
     leak();
     process.exit(44);
+  }
+  if (process.env.FAIL_SMOKE === 'inspect-json' && !args.includes('--format')) {
+    process.stdout.write(${JSON.stringify(secretStdout)} + ' not-json');
+    process.exit(0);
   }
   if (args.includes('--format')) console.log(JSON.stringify({'/workspace':{}, '/sandbox':{}, '/openkit/threads':{}}));
   else console.log(JSON.stringify([{Config:{Labels:{
@@ -877,4 +886,104 @@ for (const platform of ['linux/amd64', 'linux/arm64']) {
     assert.ok(calls.some((c) => c.args[0] === 'image' && !c.args.includes('--format')));
     assert.equal(existsSync(join(output, `worker-common-${platform.split('/')[1]}.json`)), false);
   });
+
+  test(`candidate keeps installed-smoke on ${platform} when child stderr spoofs a stage`, (t) => {
+    const { result, calls, output } = candidateStageFixture(t, {
+      platform,
+      fail: 'stderr-spoof',
+    });
+    assertSafeDiagnostic(result, 'installed-smoke', 42);
+    assert.equal(calls.filter((c) => c.args[0] === 'run').length, 1);
+    assert.equal(
+      calls.filter((c) => c.args[0] === 'image' && !c.args.includes('--format')).length,
+      0
+    );
+    assert.equal(existsSync(join(output, `worker-common-${platform.split('/')[1]}.json`)), false);
+    assert.equal(`${result.stdout}${result.stderr}`.includes('unterminated-child-stderr'), false);
+    assert.equal(`${result.stdout}${result.stderr}`.includes('candidate-stage:'), false);
+  });
+
+  test(`candidate refuses unreadable inspect JSON on ${platform} without a record`, (t) => {
+    const { result, output } = candidateStageFixture(t, { platform, fail: 'inspect-json' });
+    const text = `${result.stdout}${result.stderr}`;
+    assert.equal(result.status, 1, text);
+    assert.match(result.stderr, /Candidate operation failed: inspect/);
+    assert.equal(text.includes(secretStdout), false);
+    assert.equal(text.includes('not-json'), false);
+    assert.equal(existsSync(join(output, `worker-common-${platform.split('/')[1]}.json`)), false);
+  });
 }
+
+test('smoke-image writes the trusted stage before a hanging installed command', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'openkit-smoke-stage-fd-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const log = join(directory, 'calls.log');
+  const extractor = fakeCargo(directory, log);
+  writeFileSync(
+    extractor,
+    `#!${process.execPath}
+const fs = require('node:fs');
+const source = fs.readFileSync(process.env.OPENKIT_WORKER_SEED_ARCHIVE, 'utf8').trim();
+fs.appendFileSync(process.env.CALLS, JSON.stringify({args:['extract', source]})+'\\n');
+console.log('test result: ok. 1 passed;');
+`,
+    { mode: 0o755 }
+  );
+  writeFileSync(
+    join(directory, 'sudo'),
+    `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args.shift() !== '-n') process.exit(44);
+const result = require('node:child_process').spawnSync(args[0], args.slice(1), {stdio:'inherit'});
+process.exit(result.status ?? 45);
+`,
+    { mode: 0o755 }
+  );
+  writeFileSync(
+    join(directory, 'docker'),
+    `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.CALLS, JSON.stringify({args})+'\\n');
+if (args[0] === 'run') {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
+  process.exit(42);
+} else if (args[0] === 'image') {
+  if (args.includes('--format')) console.log(JSON.stringify({'/workspace':{}, '/sandbox':{}, '/openkit/threads':{}}));
+} else if (args[0] === 'create') console.log('seed-container-fixture');
+else if (args[0] === 'cp') console.log(args[2]);
+else if (!['rm'].includes(args[0])) process.exit(46);
+`,
+    { mode: 0o755 }
+  );
+  const child = spawn(
+    'bash',
+    ['scripts/docker/smoke-image.sh', 'worker-common', 'openkit/worker-common:stage-fd'],
+    {
+      cwd: process.cwd(),
+      env: { ...process.env, PATH: `${directory}:${process.env.PATH}`, CALLS: log },
+      stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+    }
+  );
+  t.after(() => {
+    if (!child.killed) child.kill('SIGKILL');
+  });
+  const stage = await new Promise((resolve, reject) => {
+    let text = '';
+    const timer = setTimeout(
+      () => reject(new Error('trusted stage not reported before hang')),
+      10000
+    );
+    child.stdio[3].on('data', (chunk) => {
+      text += chunk;
+      if (text.split('\n').includes('installed-smoke')) {
+        clearTimeout(timer);
+        resolve(text);
+      }
+    });
+    child.on('error', reject);
+  });
+  assert.match(stage, /(?:^|\n)worker-seed(?:\n|$)/);
+  assert.match(stage, /(?:^|\n)installed-smoke(?:\n|$)/);
+  child.kill('SIGKILL');
+});
