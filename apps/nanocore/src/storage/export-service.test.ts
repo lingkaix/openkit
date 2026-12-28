@@ -14,7 +14,7 @@ import {
   AGENT_RESOURCE_CATALOG_EXPORT_PATH,
   skillPayloadExportPath,
 } from '../catalog/catalog-portability.js';
-import { createMcpConfig, importWorkspaceSkill } from '../catalog/resource-catalog.js';
+import { createMcpOffMain, importSkillOffMain } from '../catalog/supply-storage.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { createKernelOperations } from '../generative-kernel/commands.js';
 import { artifactStorageOperations } from '../history/artifact-storage-operations.js';
@@ -303,26 +303,34 @@ describe('what an export of a Workspace holds', () => {
 
   it('holds the catalog and the kept bytes of its Skills', async () => {
     const { dataRoot, workspaceId, owner, exportAs, filesOf } = await openWorkspace();
-    const { catalog } = createMcpConfig({
-      dataRoot,
-      owner: { kind: 'workspace', workspaceId },
-      displayName: 'Review Catalog MCP',
-      id: 'review-catalog-mcp',
-      createdAt: NOW,
-      expectedRevision: 0,
-      allowedTools: ['search'],
-      declaration: { kind: 'http', endpoint: 'https://mcp.example.com/review' },
+    const sender = { actor: { kind: 'user' as const, id: owner.userId } };
+    const { value: catalog } = await createMcpOffMain(dataRoot, {
+      caller: owner,
+      sender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        displayName: 'Review Catalog MCP',
+        id: 'review-catalog-mcp',
+        expectedRevision: 0,
+        allowedTools: ['search'],
+        declaration: { kind: 'http', endpoint: 'https://mcp.example.com/review' },
+      },
     });
     const skill = '---\nname: review-skill\ndescription: Kept bytes.\n---\n# Review\n';
-    const { version } = importWorkspaceSkill({
-      dataRoot,
-      workspaceId,
-      displayName: 'Review Skill',
-      id: 'review-skill',
-      createdAt: NOW,
-      expectedRevision: catalog.revision,
-      activate: false,
-      producer: { kind: 'user', id: owner.userId },
+    const {
+      value: { version },
+    } = await importSkillOffMain(dataRoot, {
+      caller: owner,
+      sender,
+      publicInput: {
+        workspaceId,
+        requestId: randomUUID(),
+        displayName: 'Review Skill',
+        id: 'review-skill',
+        expectedRevision: catalog.revision,
+        activate: false,
+      },
       tree: [
         { kind: 'file', path: 'SKILL.md', contentBase64: Buffer.from(skill).toString('base64') },
       ],

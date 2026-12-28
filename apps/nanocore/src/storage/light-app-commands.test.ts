@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type { OperationInput } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createKernelOperations } from '../generative-kernel/commands.js';
 import { createDefinitionOperations } from '../generative-kernel/light-app-commands.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
+import { getCoreStorageClient } from './core-write-entry.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const userId = allocateEntityId('usr');
@@ -287,28 +289,84 @@ it('A-GEN-22: a failed Audit before publication leaves no catalog effect', async
   });
 });
 
-it('A-PRT-106: a failed receipt after publication is unknown and retry cannot publish twice', async () => {
-  // A trigger on this protected table would fail connection admission before the write. An expression index evaluates only at INSERT.
-  fixture.workspace.exec(
-    `CREATE INDEX refuse_receipt ON idempotency_requests(json_extract(command_name,'$.name')) WHERE command_name='catalog.light-app-import'`
-  );
-  await expect(ops['catalog.light-app-import'](proposal, caller)).rejects.toMatchObject({
-    commit: 'unknown',
-  });
-  fixture.workspace.exec('DROP INDEX refuse_receipt');
-  await expect(ops['catalog.light-app-import'](proposal, caller)).rejects.toMatchObject({
-    code: 'revision_conflict',
-    details: { revision: 1 },
-  });
+function expectImportRecords(count: 0 | 1) {
   expect(
-    await ops['catalog.light-app-list']({ workspaceId: fixture.workspaceId }, caller)
-  ).toMatchObject({ revision: 1, entries: [{ id: 'notes' }] });
+    fixture.workspace
+      .prepare(
+        "SELECT count(*) FROM audit_events WHERE request_id=? AND action='catalog.light-app-import'"
+      )
+      .pluck()
+      .get(proposal.requestId)
+  ).toBe(count);
   expect(
     fixture.workspace
       .prepare('SELECT count(*) FROM idempotency_requests WHERE request_id=?')
       .pluck()
       .get(proposal.requestId)
-  ).toBe(0);
+  ).toBe(count);
+}
+
+async function expectOnePublication() {
+  expect(
+    await ops['catalog.light-app-list']({ workspaceId: fixture.workspaceId }, caller)
+  ).toMatchObject({ revision: 1, entries: [{ id: 'notes' }] });
+  expectImportRecords(1);
+}
+
+it('A-PRT-106: a failed receipt rolls back publication and the same request can publish once', async () => {
+  // A trigger on this protected table would fail connection admission before the write. An expression index evaluates only at INSERT.
+  fixture.workspace.exec(
+    `CREATE INDEX refuse_receipt ON idempotency_requests(json_extract(command_name,'$.name')) WHERE command_name='catalog.light-app-import'`
+  );
+  const publish = () => ops['catalog.light-app-import'](proposal, caller);
+  await expect(publish()).rejects.toMatchObject({ commit: 'not-committed' });
+  expect(await ops['catalog.light-app-list']({ workspaceId: fixture.workspaceId }, caller)).toEqual(
+    { revision: 0, entries: [] }
+  );
+  expectImportRecords(0);
+  fixture.workspace.exec('DROP INDEX refuse_receipt');
+  const first = await publish();
+  expect(first.revision).toBe(1);
+  await expectOnePublication();
+  expect(await publish()).toEqual(first);
+  await expect(
+    ops['catalog.light-app-import']({ ...proposal, requestId: randomUUID() }, caller)
+  ).rejects.toMatchObject({
+    code: 'revision_conflict',
+    details: { revision: 1 },
+  });
+  await expectOnePublication();
+});
+
+it('A-PRT-106: a lost reply after commit is unknown and retry cannot publish twice', async () => {
+  const client = getCoreStorageClient(fixture.dataRoot);
+  const write = client.write.bind(client);
+  const publish = () => ops['catalog.light-app-import'](proposal, caller);
+  const lost = new ControlStoreWorkerError('commit-unknown', 'unknown');
+  let committed: unknown;
+  const dropReply = vi.spyOn(client, 'write').mockImplementationOnce(async (...args) => {
+    expect(args[1].op).toBe('catalog.light-app-import');
+    committed = await write(...args);
+    throw lost;
+  });
+  try {
+    await expect(publish()).rejects.toMatchObject({
+      code: 'commit-unknown',
+      commit: 'unknown',
+      cause: lost,
+    });
+  } finally {
+    dropReply.mockRestore();
+  }
+  await expectOnePublication();
+  const recovered = await publish();
+  expect(recovered.revision).toBe(1);
+  expect(committed).toEqual({
+    replayed: false,
+    value: { entryId: proposal.entryId, revision: 1, digest: recovered.version.digest },
+  });
+  expect(await publish()).toEqual(recovered);
+  await expectOnePublication();
 });
 
 it('records the signed-in administrator and checks authority again on replay', async () => {
