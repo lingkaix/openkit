@@ -986,7 +986,7 @@ describe('fresh server defaults (Standard 9)', () => {
         ok(await core.call('diagnostics.app', {}, admin.session)).gateway.modelNotice
       ).toBeNull();
       await host.connect();
-      const preparation = await prepareImage(core, host, admin, 'agents/pi.agent.jsonc');
+      const preparation = await prepareImage(core, host, admin, 'agent_pi');
       expect(preparation.state).toBe('resolved');
       ok(await activateImage(core, admin, preparation.result));
       await host.disconnect();

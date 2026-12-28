@@ -97,12 +97,7 @@ beforeAll(async () => {
   const prepHost = new OutsideHost(place, baseSeed.host);
   prepHost.report = MULTI_HARNESS_REPORT;
   await prepHost.connect();
-  const piPrep = await prepareImage(
-    prepCore,
-    prepHost,
-    baseSeed.team.administrator,
-    'agents/pi.agent.jsonc'
-  );
+  const piPrep = await prepareImage(prepCore, prepHost, baseSeed.team.administrator, PI_AGENT);
   if (piPrep.state !== 'resolved') {
     throw new Error(`Pi image preparation failed: ${JSON.stringify(piPrep)}`);
   }
@@ -2242,7 +2237,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
         host.images.set(originalDigest, { ...host.image, digest: originalDigest });
         host.images.set(digest, { ...host.image, digest });
         host.acquireDigest = digest;
-        const prepared = await prepareImage(core, host, administrator, 'agents/pi.agent.jsonc', {
+        const prepared = await prepareImage(core, host, administrator, PI_AGENT, {
           kind: 'reference',
           ref: 'ghcr.io/openkit/worker-runtimes:s8-updated-v2',
           pullPolicy: 'if-not-present',
@@ -2320,7 +2315,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     host.images.set(originalDigest, { ...host.image, digest: originalDigest });
     host.images.set(updatedDigest, { ...host.image, digest: updatedDigest });
     host.acquireDigest = updatedDigest;
-    const updatedPrep = await prepareImage(core, host, administrator, 'agents/pi.agent.jsonc', {
+    const updatedPrep = await prepareImage(core, host, administrator, PI_AGENT, {
       kind: 'reference',
       ref: 'ghcr.io/openkit/worker-runtimes:s8-updated-v2',
       pullPolicy: 'if-not-present',
