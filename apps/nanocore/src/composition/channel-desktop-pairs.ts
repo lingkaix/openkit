@@ -299,14 +299,27 @@ export function createDesktopPairOperations({
     return { ok: true, token, actor: tokenActor };
   }
 
+  function requirePairMembership(actor: Actor, workspaceId: string) {
+    if (!isCanonicalUserActive(admission, actor.userId)) throw denied();
+    const membership = currentMembershipId(admission, workspaceId, actor.userId);
+    if (!membership) throw denied();
+    if (
+      authorizeWorkspace(admission, actor, workspaceId, {
+        policyOperation: 'workspace.read',
+        mutating: false,
+      }) === null
+    )
+      throw denied();
+    return membership;
+  }
+
   /** Loads fresh membership + grant facts for a Workspace and verifies one candidate end. */
   async function verifyCandidateEnd(
     actor: Actor,
-    workspaceId: string,
-    grantId: string,
-    peerUserId?: string
+    input: OperationInput<'channel.pair-propose'> | OperationInput<'channel.pair-accept'>
   ): Promise<{ end: DesktopEnd; peerMembership: string | null }> {
-    if (runtimeConfig.refusesChannels(workspaceId)) throw invalid(REFUSED_WORKSPACE);
+    const { workspaceId, grantId } = input;
+    const peerUserId = 'peerUserId' in input ? input.peerUserId : undefined;
     const memberUserIds = peerUserId ? [actor.userId, peerUserId] : [actor.userId];
     return withWorkerWorkspaceMembership(
       admission,
@@ -319,16 +332,14 @@ export function createDesktopPairOperations({
         extraTokenIds: [grantId],
       },
       () => {
-        if (!isCanonicalUserActive(admission, actor.userId)) throw denied();
-        const membership = currentMembershipId(admission, workspaceId, actor.userId);
-        if (!membership) throw denied();
-        if (
-          authorizeWorkspace(admission, actor, workspaceId, {
-            policyOperation: 'workspace.read',
-            mutating: false,
-          }) === null
-        )
-          throw denied();
+        const membership = requirePairMembership(actor, workspaceId);
+        if ('ownerUserId' in input) {
+          if (input.ownerUserId === actor.userId)
+            throw invalid('The other Workspace member must accept the pair.');
+          if (grantId === input.ownerGrantId)
+            throw invalid('Each member must choose their own distinct desktop agent grant.');
+        }
+        if (runtimeConfig.refusesChannels(workspaceId)) throw invalid(REFUSED_WORKSPACE);
         if (peerUserId !== undefined) {
           if (peerUserId === actor.userId)
             throw invalid('A desktop Channel pair requires two different Workspace members.');
@@ -638,12 +649,7 @@ export function createDesktopPairOperations({
       context: AdmittedOperationContext
     ): Promise<OperationOutput<'channel.pair-propose'>> =>
       change(context, async (actor) => {
-        const { end: first, peerMembership } = await verifyCandidateEnd(
-          actor,
-          input.workspaceId,
-          input.grantId,
-          input.peerUserId
-        );
+        const { end: first, peerMembership } = await verifyCandidateEnd(actor, input);
         if (!peerMembership) throw denied();
         const offer = unwrapDesktop(
           await ask('pair-offer-propose', {
@@ -665,11 +671,7 @@ export function createDesktopPairOperations({
       context: AdmittedOperationContext
     ): Promise<OperationOutput<'channel.pair-accept'>> =>
       change(context, async (actor) => {
-        if (input.ownerUserId === actor.userId)
-          throw invalid('The other Workspace member must accept the pair.');
-        if (input.grantId === input.ownerGrantId)
-          throw invalid('Each member must choose their own distinct desktop agent grant.');
-        const { end: second } = await verifyCandidateEnd(actor, input.workspaceId, input.grantId);
+        const { end: second } = await verifyCandidateEnd(actor, input);
         if (
           !(await currentOffers(actor)).some(
             (o) => o.id === input.id && o.binding === input.binding
@@ -695,7 +697,6 @@ export function createDesktopPairOperations({
       context: AdmittedOperationContext
     ): Promise<OperationOutput<'channel.pair-confirm'>> =>
       changePair(input.id, context, async (actor) => {
-        if (runtimeConfig.refusesChannels(input.workspaceId)) throw invalid(REFUSED_WORKSPACE);
         const memberUserIds = [actor.userId, input.peerUserId];
         const extraTokenIds = [input.grantId, input.peerGrantId];
         const { firstMembership, peerMembership } = await withWorkerWorkspaceMembership(
@@ -709,9 +710,10 @@ export function createDesktopPairOperations({
             extraTokenIds,
           },
           () => {
-            const mA = currentMembershipId(admission, input.workspaceId, actor.userId);
+            const mA = requirePairMembership(actor, input.workspaceId);
+            if (runtimeConfig.refusesChannels(input.workspaceId)) throw invalid(REFUSED_WORKSPACE);
             const mB = currentMembershipId(admission, input.workspaceId, input.peerUserId);
-            if (!mA || !mB) throw denied();
+            if (!mB) throw denied();
             const first: DesktopEnd = {
               kind: 'desktop',
               workspace: input.workspaceId,

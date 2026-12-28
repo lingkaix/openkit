@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { OperationOutput } from '@openkit/app-api-schemas';
+import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Core,
@@ -107,6 +108,51 @@ async function confirmDesktopPair(
 }
 
 describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18, A-COM-39, A-IDN-13)', () => {
+  it('checks Workspace access before explaining a refused pair (A-POL-23, A-POL-26)', async () => {
+    const core = await start();
+    const { workspaceId, owner, member, outsider } = team;
+    ok(await core.call('workspace.update', { workspaceId, channels: 'off' }, owner.session));
+    const proposal = {
+      workspaceId,
+      grantId: allocateEntityId('tok'),
+      peerUserId: member.userId,
+      sendLimit: 1,
+    };
+    const offer = { id: randomUUID(), binding: randomUUID() };
+    const acceptance = {
+      ...offer,
+      workspaceId,
+      ownerUserId: owner.userId,
+      ownerGrantId: proposal.grantId,
+      grantId: allocateEntityId('tok'),
+      sendLimit: 1,
+    };
+    const confirmation = { ...offer, ...proposal, peerGrantId: acceptance.grantId };
+    for (const [operation, input, caller] of [
+      ['channel.pair-propose', proposal, owner],
+      ['channel.pair-accept', acceptance, member],
+      ['channel.pair-confirm', confirmation, owner],
+    ] as const) {
+      expect(await core.call(operation, input, outsider.session)).toMatchObject({
+        status: 403,
+        body: { code: 'workspace_access_denied' },
+      });
+      expect(await core.call(operation, input, caller.session)).toMatchObject({
+        status: 400,
+        body: { message: 'This Workspace does not allow Channels.' },
+      });
+    }
+    expect(await core.call('channel.pair-accept', acceptance, owner.session)).toMatchObject({
+      status: 400,
+      body: { message: 'The other Workspace member must accept the pair.' },
+    });
+    const sameGrant = { ...acceptance, grantId: acceptance.ownerGrantId };
+    expect(await core.call('channel.pair-accept', sameGrant, member.session)).toMatchObject({
+      status: 400,
+      body: { message: 'Each member must choose their own distinct desktop agent grant.' },
+    });
+  });
+
   it('confirms a pair by both members, exchanges text with receipt cleanup, enforces shared limit race, pause/resume, restart and two-party renewal', async () => {
     let core = await start();
     const { administrator, owner, member, workspaceId } = team;
