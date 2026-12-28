@@ -4,13 +4,16 @@ import type { ResourceCatalogDocument } from '@openkit/config-schema';
 import {
   type ActionField,
   type ConnectorAction,
-  type ConnectorDeclaration,
   ConnectorDeclarationSchema,
+  isGeneralConnectorConnection,
+  isGeneralConnectorDeclaration,
+  type LegacyConnectorDeclaration,
   type ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
 import { canonicalJsonText } from '@openkit/protocol';
 import { z } from 'zod';
 import { connectorEndpoint } from './action-http.js';
+import { compileGeneralConnector } from './connector-compiler.js';
 
 function freeze<T>(value: T): T {
   if (value && typeof value === 'object' && !Object.isFrozen(value)) {
@@ -55,7 +58,7 @@ function checkField(field: ActionField, depth = 0): void {
   }
 }
 
-function validateMapping(action: ConnectorDeclaration['actions'][number]) {
+function validateMapping(action: LegacyConnectorDeclaration['actions'][number]) {
   checkField(action.input);
   checkField(action.output);
   const { body, path, response } = action.http;
@@ -118,6 +121,13 @@ function validateMapping(action: ConnectorDeclaration['actions'][number]) {
 /** Compilation never resolves a grant, touches a network or mutates the declaration supplied by the caller. */
 function compileConnector(input: unknown) {
   const declaration = ConnectorDeclarationSchema.parse(input);
+  if (isGeneralConnectorDeclaration(declaration)) {
+    const compiled = compileGeneralConnector(declaration);
+    return freeze({
+      digest: compiled.digest,
+      declaration: compiled.declaration,
+    });
+  }
   const bytes = canonicalJsonText(declaration);
   if (Buffer.byteLength(bytes) > 512 * 1024) invalid('Connector declaration exceeds the limit.');
   const ids = new Set<string>();
@@ -159,8 +169,37 @@ function* connectorActions(
     if (!selected) invalid('Missing selected connector version.');
     const { digest, declaration } = compileConnector(selected.declaration);
     if (digest !== entry.currentDigest) invalid('Connector content changed.');
+    if (isGeneralConnectorDeclaration(declaration)) {
+      if (!isGeneralConnectorConnection(binding.connection)) {
+        invalid('General connector declaration requires a general connector connection.');
+      }
+      for (const action of declaration.actions) {
+        yield freeze({
+          kind: 'http-openapi' as const,
+          key: {
+            origin: 'connector' as const,
+            scope: { ...scope },
+            entryId: entry.id,
+            actionId: action.id,
+          },
+          workspaceId,
+          version: digest,
+          bindingRevision: binding.revision,
+          connection: structuredClone(binding.connection),
+          dataClass: action.dataClass,
+          authentication: declaration.authentication,
+          connectionFields: declaration.connectionFields ?? [],
+          action,
+        });
+      }
+      continue;
+    }
+    if (isGeneralConnectorConnection(binding.connection)) {
+      invalid('Legacy connector declaration requires a legacy connector connection.');
+    }
     for (const action of declaration.actions) {
       yield freeze({
+        kind: 'http' as const,
         key: {
           origin: 'connector' as const,
           scope: { ...scope },
@@ -213,6 +252,7 @@ function connectorStillBound(
     catalog.scope === pin.key.scope.kind &&
     !!entry &&
     !entry.removed &&
+    entry.currentDigest === pin.version &&
     !!entry.binding?.enabled &&
     entry.binding.revision === pin.bindingRevision &&
     canonicalJsonText(entry.binding.connection) === canonicalJsonText(pin.connection)

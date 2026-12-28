@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { ActionField, ConnectorAction } from '@openkit/config-schema/action-declaration';
+import type { ActionField, LegacyConnectorAction } from '@openkit/config-schema/action-declaration';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 
-type Path = ConnectorAction['action']['http']['path'];
+type Path = LegacyConnectorAction['action']['http']['path'];
 
 const origins = {
   CN: 'https://openapi.restosuite.cn',
@@ -161,7 +161,7 @@ interface GatewaySink {
   readonly secretKey: string;
   readonly signal: AbortSignal;
   /** Null means the pin, audience, grant or account is no longer current. */
-  readonly currentShopIds: (pin: ConnectorAction) => ReadonlySet<string> | null;
+  readonly currentShopIds: (pin: LegacyConnectorAction) => ReadonlySet<string> | null;
   readonly exchange: (request: Request) => Promise<Response>;
 }
 
@@ -171,7 +171,7 @@ function shopId(value: unknown): string {
 }
 
 /** Bind the approved mapping before any credential is supplied. Reports use only the account header. */
-export function prepareConnectorRead(pin: ConnectorAction, args: unknown) {
+export function prepareConnectorRead(pin: LegacyConnectorAction, args: unknown) {
   const { action, connection, workspaceId, key } = pin;
   const { path, method, response } = action.http;
   const endpoint = connectorEndpoint(path);

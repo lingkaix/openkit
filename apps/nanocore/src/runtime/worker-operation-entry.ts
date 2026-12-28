@@ -11,7 +11,7 @@ import type { ToolUse } from './worker-tool-server.js';
 
 /** The Worker as the caller of one operation. What the model sends never names its place. */
 export function workerEntry(
-  { scope, snapshotId }: AgentEnvironmentPackage,
+  { scope, snapshotId, supply }: AgentEnvironmentPackage,
   definition: OperationDefinition,
   requestId: string,
   { authorize, signal, turnMayBeOver }: ToolUse
@@ -19,6 +19,15 @@ export function workerEntry(
   const { workspaceId, threadId, turnId, launchId, triggerActor, delegatedBy } = scope;
   const place = { workspaceId, threadId, turnId };
   const bindings = definition.mutating ? { ...place, requestId } : place;
+  const workerConnectorPins = (supply.connectors ?? []).map((pin) => ({
+    scope:
+      pin.scope === 'server'
+        ? ({ kind: 'server' } as const)
+        : ({ kind: 'workspace', workspaceId } as const),
+    entryId: pin.entryId,
+    version: pin.version,
+    bindingRevision: pin.bindingRevision,
+  }));
   return {
     kind: 'worker',
     actor: triggerActor,
@@ -26,6 +35,7 @@ export function workerEntry(
     lineage: { ...place, launchId, packageSnapshotId: snapshotId },
     turnMayBeOver,
     requestId,
+    workerConnectorPins,
     bindings: Object.fromEntries(
       Object.entries(bindings).filter(([field]) =>
         Object.hasOwn(definition.inputSchema.shape, field)

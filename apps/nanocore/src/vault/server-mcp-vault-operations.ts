@@ -15,6 +15,7 @@ import type { StorageCaller } from '../storage/storage-caller.js';
 import { assertCoreMayRotateCredentialFamily } from './credential-writer.js';
 import {
   normalizeItemDestinations,
+  originOfEndpoint,
   VaultGrantLimitError,
   validateGrantFieldAndDestination,
 } from './destination.js';
@@ -25,6 +26,7 @@ import {
   isActiveServerMcpReference,
   isServerMcpGrant,
   isServerMcpReference,
+  type ServerConnectorTarget,
   serverConnectorCapability,
 } from './server-mcp-authority.js';
 import { isUsableSecret } from './usable-secret.js';
@@ -69,8 +71,7 @@ export interface ServerMcpVaultOperationDependencies {
   readonly closeServerMcpSessions?: (workspaceId?: string, mcpId?: string) => Promise<void>;
   readonly closeMcpCredentialGrants?: (grantIds: readonly string[]) => Promise<void>;
   readonly hasServerConnectorVersion?: (
-    entryId: string,
-    versionDigest: string,
+    target: ServerConnectorTarget,
     caller: StorageCaller,
     signal?: AbortSignal
   ) => Promise<boolean>;
@@ -548,26 +549,27 @@ export function createServerMcpVaultOperationImplementations(
           { ownerScope: 'server' },
           input.referenceId
         );
-        const resolvedConnectorEndpoint = target
-          ? connectorOriginForRegion(target.connection.region)
+        const legacyConnector = target && target.slot !== 'secret' ? target : undefined;
+        const resolvedConnectorEndpoint = legacyConnector
+          ? connectorOriginForRegion(legacyConnector.connection.region)
           : undefined;
+        const destination =
+          target?.slot === 'secret'
+            ? originOfEndpoint(target.connection.endpoint)
+            : input.destination;
         const validatedDestinationAndField = initialRef
           ? validateGrantFieldAndDestination({
               reference: initialRef,
               injectionPath: 'gateway-only',
               field: input.field,
-              destination: input.destination,
+              destination,
               actionMcpEndpoint: actionTarget?.endpoint,
-              connectorDigestVerified: Boolean(target),
+              connectorDigestVerified: Boolean(legacyConnector),
               resolvedConnectorEndpoint,
             })
           : {
               field: input.field ?? null,
-              destination: target
-                ? null
-                : actionTarget
-                  ? actionTarget.endpoint
-                  : (input.destination ?? null),
+              destination: actionTarget?.endpoint ?? destination ?? null,
             };
         const commandInput = {
           caller,
@@ -604,9 +606,9 @@ export function createServerMcpVaultOperationImplementations(
           reference: value,
           injectionPath: 'gateway-only',
           field: input.field,
-          destination: input.destination,
+          destination,
           actionMcpEndpoint: actionTarget?.endpoint,
-          connectorDigestVerified: Boolean(target),
+          connectorDigestVerified: Boolean(legacyConnector),
           resolvedConnectorEndpoint,
         });
         commandInput.field = verifiedLimits.field;
@@ -622,14 +624,7 @@ export function createServerMcpVaultOperationImplementations(
               503
             );
           }
-          if (
-            !(await dependencies.hasServerConnectorVersion(
-              target.entryId,
-              target.versionDigest,
-              callerFromContext(context),
-              context.signal
-            ))
-          ) {
+          if (!(await dependencies.hasServerConnectorVersion(target, caller, context.signal))) {
             throw new OperationError('not_found', 'Server connector version not found.', 404);
           }
         }

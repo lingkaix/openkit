@@ -37,42 +37,9 @@ export {
 } from './mcp-credentials.js';
 
 const SHA256_DIGEST = /^sha256:[a-f0-9]{64}$/;
-const MCP_SLOT_ID = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
-const ENVIRONMENT_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const HTTP_HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const RAW_SECRET =
   /(^|[^A-Za-z0-9_])(sk-[A-Za-z0-9_-]+|hf_[A-Za-z0-9_-]+|ghp_[A-Za-z0-9_-]+|okt_[A-Za-z0-9_-]+)/;
-
-/** Retained stdio configuration, excluded from Gateway resolution. */
-export const WorkspaceMcpStdioTransportSchema = z
-  .object({
-    kind: z.literal('stdio'),
-    command: z.string().min(1),
-    args: z.array(z.string()).default([]),
-    cwd: z.string().min(1).nullable().default(null),
-    environment: z
-      .record(
-        z.string().regex(ENVIRONMENT_NAME),
-        z.object({ credentialSlot: z.string().regex(MCP_SLOT_ID) }).strict()
-      )
-      .default({}),
-    environmentValues: z.record(z.string().regex(ENVIRONMENT_NAME), z.string()).default({}),
-  })
-  .strict()
-  .superRefine((transport, context) => {
-    for (const name of ['PLUGIN_ROOT', 'PLUGIN_DATA']) {
-      if (
-        Object.hasOwn(transport.environment, name) ||
-        Object.hasOwn(transport.environmentValues, name)
-      ) {
-        context.addIssue({
-          code: 'custom',
-          message: `Reserved MCP environment name cannot be configured: ${name}.`,
-          path: ['environmentValues', name],
-        });
-      }
-    }
-  });
 
 /** NanoCore-connected Streamable HTTP MCP transport. */
 export const WorkspaceMcpHttpTransportSchema = z
@@ -89,10 +56,7 @@ export const WorkspaceMcpServerSchema = z
     id: WorkspaceMcpServerIdSchema,
     scope: z.literal('server').optional(),
     enabled: z.boolean(),
-    transport: z.discriminatedUnion('kind', [
-      WorkspaceMcpStdioTransportSchema,
-      WorkspaceMcpHttpTransportSchema,
-    ]),
+    transport: WorkspaceMcpHttpTransportSchema,
     credentialBindings: z.array(WorkspaceMcpCredentialBindingSchema).default([]),
     allowedTools: z.array(WorkspaceMcpToolNameSchema).min(1),
     timeoutMs: z.number().int().positive().max(2_147_483_647).default(60_000),
@@ -106,7 +70,6 @@ export const WorkspaceMcpServerSchema = z
   .strict()
   .superRefine((server, context) => {
     if (
-      server.transport.kind === 'http' &&
       server.credentialBindings.length > 0 &&
       new URL(server.transport.endpoint).protocol === 'http:' &&
       !['localhost', '127.0.0.1', '[::1]'].includes(new URL(server.transport.endpoint).hostname)
@@ -133,47 +96,6 @@ export const WorkspaceMcpServerSchema = z
       ['credentialBindings']
     );
 
-    for (const [index, binding] of server.credentialBindings.entries()) {
-      const compatible =
-        server.transport.kind === 'stdio'
-          ? binding.sink.kind === 'env'
-          : binding.sink.kind === 'header' || binding.sink.kind === 'query';
-      if (!compatible) {
-        context.addIssue({
-          code: 'custom',
-          message: 'MCP credential sink does not match the selected transport.',
-          path: ['credentialBindings', index, 'sink'],
-        });
-      }
-    }
-    if (server.transport.kind === 'stdio') {
-      const bindings = new Map(
-        server.credentialBindings
-          .filter((binding) => binding.sink.kind === 'env')
-          .map((binding) => [binding.slot, binding.sink.name])
-      );
-      for (const [name, template] of Object.entries(server.transport.environment)) {
-        if (bindings.get(template.credentialSlot) !== name) {
-          context.addIssue({
-            code: 'custom',
-            message: 'MCP environment templates must match an env credential binding.',
-            path: ['transport', 'environment', name],
-          });
-        }
-      }
-      for (const binding of server.credentialBindings) {
-        if (
-          binding.sink.kind === 'env' &&
-          server.transport.environment[binding.sink.name]?.credentialSlot !== binding.slot
-        ) {
-          context.addIssue({
-            code: 'custom',
-            message: 'Every MCP env credential binding requires one matching template.',
-            path: ['credentialBindings'],
-          });
-        }
-      }
-    }
     if (containsRawSecret(server)) {
       context.addIssue({
         code: 'custom',
@@ -234,11 +156,6 @@ export function resolveWorkspaceMcpServer(input: {
 }): ResolvedWorkspaceMcpServer {
   const server = input.catalog.servers.find((candidate) => candidate.id === input.serverId);
   if (!server) throw new Error(`Workspace MCP server not found: ${input.serverId}`);
-  if (
-    server.transport.kind !== 'http' ||
-    server.credentialBindings.some((binding) => binding.sink.kind === 'env')
-  )
-    throw new Error('Inactive MCP configuration. Create a new HTTP entry.');
   if (!server.enabled) throw new Error(`Workspace MCP server disabled: ${input.serverId}`);
   const effective = { ...server };
   delete effective.componentVersionDigest;
