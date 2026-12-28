@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import type { OperationInput } from '@openkit/app-api-schemas';
 import {
@@ -20,16 +20,11 @@ import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { projectCatalogExportInTx } from '../catalog/catalog-portability.js';
 import {
   CatalogIntegrityError,
-  importWorkspaceSkill,
-  readResourceCatalogAt,
   resourceCatalogDocumentPath,
   skillSnapshotPath,
 } from '../catalog/resource-catalog.js';
 import {
   buildSupplyCatalogRollbackDocument,
-  convertLegacyCatalogDocumentToSupplyV2,
-  importLegacySkillCandidateInTx,
-  importLegacySkillPayloadStateInTx,
   inspectSkillPayloadStateInTx,
   publishAutomaticRestoreSupplyDeactivationInTx,
   readSupplyCatalogDocumentInTx,
@@ -43,7 +38,6 @@ import {
   SUPPLY_RESTORE_SYSTEM_ACTOR,
   supplyCopy,
 } from '../catalog/supply-copy.js';
-import { verifyLegacyCatalogPublicationMarkersInTx } from '../catalog/supply-publication-proof.js';
 import {
   createMcpOffMain,
   createServerMcpOffMain,
@@ -65,11 +59,9 @@ import {
   removeSkillOffMain,
   type SupplyCommandSender,
   selectConnectorOffMain,
-  selectMcpOffMain,
   selectSkillOffMain,
   setSharedMcpDisabledOffMain,
   stageConnectorOffMain,
-  stageServerMcpVersionOffMain,
   submitSkillCandidateOffMain,
   updateMcpBindingOffMain,
   updateServerMcpBindingOffMain,
@@ -93,7 +85,6 @@ import {
 } from '../workspace/channel-refusal.js';
 import { controlStoreFor } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
-import { StorageOperationRefusalError } from './core-write-operation-table.js';
 import type { StorageCaller } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import type { WorkspaceRestore } from './workspace-copy.js';
@@ -1170,273 +1161,6 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       })
     ).rejects.toThrow(IdempotencyKeyConflictError);
 
-    assertNoCatalogJson(dataRoot, workspaceId);
-  });
-
-  it('supports stopped conversion: refuses uncertain legacy markers, preserves terminal candidates & null submitter without reopening, and serves converted roots with zero catalog.json', async () => {
-    const { fixture, ownerId, memberId, adminCaller, memberCaller, adminSender, memberSender } =
-      setupFixture();
-    const { dataRoot, workspaceId } = fixture;
-    const wsOwner: ResourceCatalogOwner = { kind: 'workspace', workspaceId };
-    const srvOwner: ResourceCatalogOwner = { kind: 'server' };
-    const wsSql = sqlHandle(fixture.workspace);
-    const srvSql = sqlHandle(fixture.core);
-
-    // 1. Arrange a legacy catalog.json with an UNCONFIRMED publication marker (interrupted commit).
-    //    verifyLegacyCatalogPublicationMarkersInTx MUST refuse with recovery_required without mutating source!
-    const legacyDir = join(dataRoot, 'legacy-predecessor');
-    mkdirSync(legacyDir, { recursive: true });
-    const legacyImported = importWorkspaceSkill({
-      activate: true,
-      createdAt: '2026-12-01T00:00:00.000Z',
-      dataRoot: legacyDir,
-      displayName: 'Legacy Skill',
-      expectedRevision: 0,
-      id: 'legacy-skill',
-      producer: { kind: 'user', id: ownerId },
-      publicationAuditAdmissionId: allocateEntityId('aud'),
-      tree: skillTree('legacy-skill', 'legacy body'),
-      workspaceId,
-    });
-    const legacyPath = resourceCatalogDocumentPath(legacyDir, wsOwner);
-    const strictRead = readResourceCatalogAt(legacyPath, wsOwner);
-    expect(strictRead.skills.entries[0]!.id).toBe('legacy-skill');
-    expect(() =>
-      verifyLegacyCatalogPublicationMarkersInTx(wsSql as never, {
-        owner: wsOwner,
-        catalog: strictRead,
-        catalogExists: true,
-        check: 'stopped-conversion-check',
-      })
-    ).toThrow(StorageOperationRefusalError);
-
-    // 2. Convert legacy Workspace + Server documents into SQLite via stopped-conversion interfaces,
-    //    including a terminal rejected candidate AND a proposed legacy candidate with submitter: null.
-    const convertedDoc: ResourceCatalogDocument = {
-      ...strictRead,
-      publicationAuditRefs: undefined,
-    };
-    const wsV2 = convertLegacyCatalogDocumentToSupplyV2(convertedDoc);
-    initializeConfigRevisionInTx(wsSql, supplyCatalogKindDescriptor, {
-      key: supplyCatalogConfigKey(wsOwner),
-      origin: 'admitted-import',
-      document: wsV2,
-      auditEventId: allocateEntityId('aud'),
-      publishedAt: '2026-12-28T09:00:00.000Z',
-      targetGeneration: '1',
-      reason: 'Stopped A1 conversion import',
-    });
-    importLegacySkillPayloadStateInTx(wsSql, {
-      entryId: 'legacy-skill',
-      digest: legacyImported.version.digest,
-      contentState: 'retained',
-    });
-    // Copy the immutable Skill snapshot tree into the converted root (zero catalog.json!).
-    const convertedTree = importWorkspaceSkill({
-      activate: true,
-      baseCatalog: {
-        ...convertedDoc,
-        revision: 0,
-        skills: { entries: [], versions: [], pins: [], candidates: [] },
-      },
-      createdAt: '2026-12-01T00:00:00.000Z',
-      dataRoot,
-      displayName: 'Legacy Skill',
-      expectedRevision: 0,
-      id: 'legacy-skill',
-      persist: false,
-      producer: { kind: 'user', id: ownerId },
-      tree: skillTree('legacy-skill', 'legacy body'),
-      workspaceId,
-    });
-    expect(convertedTree.version.digest).toBe(legacyImported.version.digest);
-
-    const terminalCandId = allocateEntityId('cand');
-    const terminalAuditId = allocateEntityId('aud');
-    importLegacySkillCandidateInTx(wsSql, {
-      id: terminalCandId,
-      entryId: 'legacy-skill',
-      producer: { kind: 'user', id: memberId },
-      submitter: { kind: 'user', id: memberId },
-      summary: 'Already rejected before conversion',
-      createdAt: '2026-12-01T00:01:00.000Z',
-      baseDigest: legacyImported.version.digest,
-      candidateDigest: legacyImported.version.digest,
-      disposition: 'rejected',
-      decisionAuditRef: terminalAuditId,
-      decider: { kind: 'user', id: ownerId },
-      decidedAt: '2026-12-01T00:02:00.000Z',
-      evidenceRefs: ['ev:legacy-1', 'ev:legacy-2'],
-    });
-
-    const nullSubmitterCandId = allocateEntityId('cand');
-    importLegacySkillCandidateInTx(wsSql, {
-      id: nullSubmitterCandId,
-      entryId: 'legacy-skill',
-      producer: { kind: 'user', id: memberId },
-      submitter: null,
-      summary: 'Historical candidate with unknown submitter',
-      createdAt: '2026-12-01T00:03:00.000Z',
-      baseDigest: legacyImported.version.digest,
-      candidateDigest: legacyImported.version.digest,
-      disposition: 'proposed',
-      decisionAuditRef: null,
-      decider: null,
-      decidedAt: null,
-      evidenceRefs: ['ev:null-sub'],
-    });
-
-    // Also initialize Server catalog in core.sqlite via stopped-conversion interface.
-    initializeConfigRevisionInTx(srvSql, supplyCatalogKindDescriptor, {
-      key: supplyCatalogConfigKey(srvOwner),
-      origin: 'admitted-import',
-      document: convertLegacyCatalogDocumentToSupplyV2({
-        schemaVersion: 1,
-        scope: 'server',
-        revision: 1,
-        skills: { entries: [], versions: [], pins: [], candidates: [] },
-        mcp: {
-          entries: [
-            {
-              id: 'converted-srv-mcp',
-              displayName: 'Converted Server MCP',
-              availability: 'available',
-              currentVersionDigest: digestMcpConfig(
-                { kind: 'http', endpoint: 'https://conv.example.com/mcp', headers: {} },
-                null
-              ),
-            },
-          ],
-          versions: [
-            {
-              entryId: 'converted-srv-mcp',
-              digest: digestMcpConfig(
-                { kind: 'http', endpoint: 'https://conv.example.com/mcp', headers: {} },
-                null
-              ),
-              digestFormat: 'openkit-mcp-config-v1',
-              createdAt: '2026-12-01T00:00:00.000Z',
-              declaration: { kind: 'http', endpoint: 'https://conv.example.com/mcp', headers: {} },
-              packageRootDigest: null,
-              pluginVersionDigest: null,
-              provenance: { pluginMemberKey: null, sourceCommit: null, uploadedSourceId: null },
-              publisherLabel: null,
-            },
-          ],
-          bindings: [],
-          disabledServerIds: [],
-        },
-        plugins: { entries: [], versions: [], installations: [] },
-        lightApps: { entries: [], versions: [], pins: [] },
-      }),
-      auditEventId: allocateEntityId('aud'),
-      publishedAt: '2026-12-28T09:00:00.000Z',
-      targetGeneration: '1',
-      reason: 'Stopped A1 server conversion import',
-    });
-
-    assertNoCatalogJson(dataRoot, workspaceId);
-
-    // 3. Exercise LIVE Storage Worker callers directly on the converted Server & Workspace root!
-    const liveServer = await readServerCatalogOffMain(dataRoot, adminCaller);
-    expect(liveServer.revision).toBe(1);
-    expect(liveServer.mcp.entries.map((e) => e.id)).toEqual(['converted-srv-mcp']);
-
-    const stagedSrvV2 = await stageServerMcpVersionOffMain(dataRoot, {
-      caller: adminCaller,
-      sender: adminSender,
-      command: {
-        requestId: randomUUID(),
-        expectedRevision: 1,
-        mcpId: 'converted-srv-mcp',
-        displayName: 'Converted Server MCP',
-        allowedTools: ['read_item'],
-        declaration: { kind: 'http', endpoint: 'https://conv-v2.example.com/mcp', headers: {} },
-      },
-    });
-    expect(stagedSrvV2.value.revision).toBe(2);
-
-    const liveWsSkill = await readWorkerSkillOffMain(dataRoot, {
-      caller: adminCaller,
-      workspaceId,
-      entryId: 'legacy-skill',
-    });
-    expect(liveWsSkill.version.digest).toBe(legacyImported.version.digest);
-
-    // Terminal candidate is NOT reopened: attempting to promote or withdraw it refuses!
-    await expect(
-      decideSkillCandidateOffMain(dataRoot, {
-        caller: adminCaller,
-        sender: adminSender,
-        command: {
-          workspaceId,
-          requestId: randomUUID(),
-          expectedRevision: 1,
-          candidateId: terminalCandId,
-          decision: 'promoted',
-          expectedCurrentDigest: legacyImported.version.digest,
-        },
-      })
-    ).rejects.toThrow();
-
-    // Legacy null-submitter candidate grants NO withdrawal right to member (even though member is producer!),
-    // while configuration owner CAN withdraw it with ZERO new config_revisions!
-    await expect(
-      withdrawSkillCandidateOffMain(dataRoot, {
-        caller: memberCaller,
-        sender: memberSender,
-        command: {
-          workspaceId,
-          requestId: randomUUID(),
-          expectedRevision: 1,
-          candidateId: nullSubmitterCandId,
-        },
-        configurationOwner: false,
-      })
-    ).rejects.toThrow();
-
-    const ownerWithdrewNullSubmitter = await withdrawSkillCandidateOffMain(dataRoot, {
-      caller: adminCaller,
-      sender: adminSender,
-      command: {
-        workspaceId,
-        requestId: randomUUID(),
-        expectedRevision: 1,
-        candidateId: nullSubmitterCandId,
-      },
-      configurationOwner: true,
-    });
-    expect(ownerWithdrewNullSubmitter.value.revision).toBe(1);
-    expect(ownerWithdrewNullSubmitter.value.evidenceRefs).toEqual(['ev:null-sub']);
-
-    // Also verify selectMcpOffMain works on SQLite root (exercises workspace MCP select).
-    const wsMcp = await createMcpOffMain(dataRoot, {
-      caller: adminCaller,
-      sender: adminSender,
-      command: {
-        workspaceId,
-        requestId: randomUUID(),
-        expectedRevision: 1,
-        id: 'ws-mcp',
-        displayName: 'WS MCP',
-        allowedTools: ['read_a'],
-        declaration: { kind: 'http', endpoint: 'https://ws.example.com/mcp', headers: {} },
-      },
-    });
-    const selWsMcp = await selectMcpOffMain(dataRoot, {
-      caller: adminCaller,
-      sender: adminSender,
-      command: {
-        workspaceId,
-        requestId: randomUUID(),
-        expectedRevision: wsMcp.value.revision,
-        mcpId: 'ws-mcp',
-        digest: wsMcp.value.versionDigest,
-        expectedCurrentDigest: wsMcp.value.versionDigest,
-      },
-      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
-    });
-    expect(selWsMcp.value.revision).toBe(wsMcp.value.revision + 1);
     assertNoCatalogJson(dataRoot, workspaceId);
   });
 

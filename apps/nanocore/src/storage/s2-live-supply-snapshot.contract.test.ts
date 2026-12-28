@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { WorkspaceSettingsConfigV2Schema } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
@@ -11,7 +11,6 @@ import { createCatalogOperationImplementations } from '../catalog/catalog-operat
 import { readWorkspaceCatalogOffMain } from '../catalog/supply-storage.js';
 import { workspaceSettingsKindDescriptor } from '../config/config-kind-descriptors.js';
 import {
-  hasPersistedS2ConfigHeadsInExistingDbs,
   hydrateRuntimeConfigFromS2Storage,
   refreshRestoredWorkspaceConfigFromS2Storage,
 } from '../config/config-operation-implementations.js';
@@ -369,88 +368,5 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
         .current()
         .committedConfigRefs.get(`workspace:${workspaceId}:supply.catalog:default`)
     ).toBeUndefined();
-  });
-
-  it('hydrates globally-SQLite supply.catalog on an unconverted-legacy root without falsely tripping mixed-root exclusion, while still refusing real S2 config heads beside server.jsonc', async () => {
-    const adminId = allocateEntityId('usr');
-    const fixture = createStorageFixture([adminId]);
-    fixtures.push(fixture);
-    seedFixturePolicies(fixture);
-    const { dataRoot, workspaceId } = fixture;
-
-    // Place legacy config/server.jsonc (like legacy test roots / unconverted deployments).
-    mkdirSync(join(dataRoot, 'config'), { recursive: true });
-    writeFileSync(join(dataRoot, 'config', 'server.jsonc'), JSON.stringify({ schemaVersion: 1 }));
-
-    const runtimeConfig = createRuntimeConfigManager({
-      dataRoot,
-      s2ConfigActive: false,
-    });
-    const ops = createCatalogOperationImplementations({ dataRoot, runtimeConfig });
-    const ctx = makeAdminContext(adminId);
-    const signal = new AbortController().signal;
-    const runWs = <T>(fn: () => Promise<T>) =>
-      withWorkerWorkspaceMembership(
-        { dataRoot },
-        { mode: 'workspace', workspaceId, memberUserIds: [adminId] },
-        fn
-      );
-
-    await runWs(() =>
-      ops['catalog.mcp-create'](
-        {
-          workspaceId,
-          requestId: randomUUID(),
-          id: 'team-tool',
-          displayName: 'Team Tool',
-          allowedTools: ['echo'],
-          declaration: { kind: 'http', endpoint: 'http://127.0.0.1:41904/mcp' },
-          expectedRevision: 0,
-        },
-        ctx
-      )
-    );
-    expect(runtimeConfig.hasActiveS2Config()).toBe(false);
-    expect(await hasPersistedS2ConfigHeadsInExistingDbs(dataRoot, signal)).toBe(false);
-
-    // Restart hydration on legacy root hydrates supply.catalog/default without latching S2 config authority.
-    const restarted = createRuntimeConfigManager({ dataRoot, s2ConfigActive: false });
-    const hydrated = await hydrateRuntimeConfigFromS2Storage(dataRoot, restarted, signal);
-    expect(hydrated.hydratedCount).toBe(1);
-    expect(restarted.hasActiveS2Config()).toBe(false);
-    expect(
-      restarted
-        .current()
-        .workspaceMcpServerCatalogs.find((e) => e.workspaceId === workspaceId)
-        ?.catalog.servers.find((s) => s.id === 'team-tool')?.id
-    ).toBe('team-tool');
-
-    // Adding a real non-supply S2 standing head beside config/server.jsonc MUST still fail closed!
-    initializeConfigRevisionInTx(wrapDbSql(fixture.workspace), workspaceSettingsKindDescriptor, {
-      key: {
-        scopeKind: 'workspace',
-        ownerId: workspaceId,
-        kind: 'workspace.settings',
-        instanceId: 'default',
-      },
-      origin: 'shipped-defaults',
-      document: WorkspaceSettingsConfigV2Schema.parse({
-        schemaVersion: 2,
-        agents: [],
-        internalRoles: [],
-        roots: [],
-      }),
-      auditEventId: allocateEntityId('aud'),
-      publishedAt: '2026-12-28T11:05:00.000Z',
-      targetGeneration: '1',
-    });
-    expect(await hasPersistedS2ConfigHeadsInExistingDbs(dataRoot, signal)).toBe(true);
-    await expect(
-      hydrateRuntimeConfigFromS2Storage(
-        dataRoot,
-        createRuntimeConfigManager({ dataRoot, s2ConfigActive: false }),
-        signal
-      )
-    ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
   });
 });

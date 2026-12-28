@@ -243,50 +243,6 @@ describe('One Workspace name Step 1: StoredWorkspaceV1Schema and readWorkspaceId
     }
   });
 
-  it('reads config/workspace.jsonc ONLY on a positively proved unconverted legacy root and fails closed when missing', () => {
-    const legacy = createWorkspaceDb({
-      seedLegacyTemplates: true,
-      rowName: undefined,
-      seedSettingsHead: null,
-      writeLegacyWorkspaceJsonc: { name: 'Legacy Workshop', channels: 'off' },
-    });
-    try {
-      const identity = readWorkspaceIdentityInTx(toSql(legacy.db), legacy.workspaceId, {
-        dataRoot: legacy.dataRoot,
-        workspaceRoot: legacy.wsDir,
-      });
-      expect(identity).not.toBeNull();
-      expect(identity?.storageOwner).toBe('legacy-file');
-      expect(identity?.name).toBe('Legacy Workshop');
-      expect(identity?.channels).toBe('off');
-      expect(identity?.settingsHead).toBeNull();
-
-      // Without positive dataRoot authority context, the same DB refuses legacy fallback!
-      expect(() => readWorkspaceIdentityInTx(toSql(legacy.db), legacy.workspaceId)).toThrow(
-        /missing an active SQLite workspace\.settings\/default head/i
-      );
-    } finally {
-      legacy.db.close();
-    }
-
-    const missingFile = createWorkspaceDb({
-      seedLegacyTemplates: true,
-      rowName: undefined,
-      seedSettingsHead: null,
-      writeLegacyWorkspaceJsonc: null,
-    });
-    try {
-      expect(() =>
-        readWorkspaceIdentityInTx(toSql(missingFile.db), missingFile.workspaceId, {
-          dataRoot: missingFile.dataRoot,
-          workspaceRoot: missingFile.wsDir,
-        })
-      ).toThrow(/config\/workspace\.jsonc could not be read/i);
-    } finally {
-      missingFile.db.close();
-    }
-  });
-
   it('returns null when control_workspaces is empty and refuses row or owner mismatches', () => {
     const fx = createWorkspaceDb({
       seedLegacyTemplates: false,

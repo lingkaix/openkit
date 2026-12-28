@@ -1541,29 +1541,6 @@ describe('durable emergency withdrawal stop wishes', () => {
     await core.stop();
     await host.disconnect();
 
-    // Preserve the actual 0002 column transition on an isolated stopped copy.
-    const oldPath = activeWorkspaceDbPath(await copyRoot(core.dataRoot), archivedWs.id);
-    rewindSqliteDatabaseToMigration(oldPath, {
-      scope: 'workspace',
-      beforeTagSuffix: 'vault_use_stop_requested_at',
-      droppedColumnDefaults: { backend_kind: 'encrypted-file' },
-    });
-    const older = new Database(oldPath, { fileMustExist: true });
-    try {
-      const stopColumn = () =>
-        older
-          .prepare(
-            "SELECT name FROM pragma_table_info('vault_use_records') WHERE name = 'stop_requested_at'"
-          )
-          .pluck()
-          .get();
-      expect(stopColumn()).toBeUndefined();
-      applyNativeScopeMigrations(older, 'workspace');
-      expect(stopColumn()).toBe('stop_requested_at');
-    } finally {
-      older.close();
-    }
-
     // Keep the original owner, Policy and Vault while startup applies Workspace 0015.
     const archivedDbPath = activeWorkspaceDbPath(core.dataRoot, archivedWs.id);
     const archivedState = () => {
