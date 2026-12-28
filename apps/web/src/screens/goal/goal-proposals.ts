@@ -8,7 +8,7 @@ import {
 import { z } from 'zod';
 import { cardTitle, formatGoalTimestamp } from './goal-authority';
 
-const ReadableCompletionCandidateSchema = GoalDispositionSchema.options[2].shape.candidate;
+const ReadableCompletionCandidateSchema = GoalDispositionSchema.options[3].shape.candidate;
 const ReadableBoardChangeOpSchema = z.discriminatedUnion('op', [
   GoalBoardChangeOpSchema.options[0].extend({
     upstreamInputs: GoalCardSchema.shape.upstreamInputs.optional(),
