@@ -1648,23 +1648,21 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
             revision: binding.revision + 1,
           })),
         },
-        connectors: initialSupply.connectors
-          ? {
-              ...initialSupply.connectors,
-              entries: initialSupply.connectors.entries.map((entry) =>
-                entry.binding
-                  ? {
-                      ...entry,
-                      binding: {
-                        ...entry.binding,
-                        enabled: false,
-                        revision: entry.binding.revision + 1,
-                      },
-                    }
-                  : entry
-              ),
-            }
-          : undefined,
+        connectors: {
+          ...initialSupply.connectors,
+          entries: initialSupply.connectors.entries.map((entry) =>
+            entry.binding
+              ? {
+                  ...entry,
+                  binding: {
+                    ...entry.binding,
+                    enabled: false,
+                    revision: entry.binding.revision + 1,
+                  },
+                }
+              : entry
+          ),
+        },
       };
 
       // In ONE single restore transaction carrying ONE initiating restore request and ONE genuine

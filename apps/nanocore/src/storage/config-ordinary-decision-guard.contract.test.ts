@@ -15,6 +15,7 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { workspaceSettingsKindDescriptor } from '../config/config-kind-descriptors.js';
+import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import {
   initializeConfigRevisionInTx,
   publishAutomaticRestoreNarrowingInTx,
@@ -22,8 +23,20 @@ import {
   readConfigHeadIdInTx,
   readConfigHeadInTx,
 } from '../config/config-spine-sql.js';
-import { controlStoreFor } from './control-store.js';
+import { controlStoreFor, type StorageReadTx } from './control-store.js';
 import { applyNativeScopeMigrations } from './migrate.js';
+
+function toReadOnlyConfigSql(tx: StorageReadTx): ConfigSqlHandle {
+  return {
+    get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      tx.get<T>(sql, ...params),
+    all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      tx.all<T>(sql, ...params),
+    run: () => {
+      throw new Error('Read-only config SQL handle cannot mutate.');
+    },
+  };
+}
 
 const roots: string[] = [];
 
@@ -79,7 +92,9 @@ describe('publishConfigRevisionInTx ordinary decisionId runtime guard (359c5f1e,
       });
 
       const snapshotCounts = () => ({
-        headId: controlStoreFor(db).read((tx) => readConfigHeadIdInTx(tx, key)),
+        headId: controlStoreFor(db).read((tx) =>
+          readConfigHeadIdInTx(toReadOnlyConfigSql(tx), key)
+        ),
         revisionCount: (
           db.prepare('SELECT COUNT(*) AS c FROM config_revisions').get() as { c: number }
         ).c,
@@ -240,7 +255,7 @@ describe('publishConfigRevisionInTx ordinary decisionId runtime guard (359c5f1e,
       expect(narrowed.replayed).toBe(false);
       expect(narrowed.revision.decisionId).toBeNull();
       const head = controlStoreFor(db).read((tx) =>
-        readConfigHeadInTx(tx, workspaceSettingsKindDescriptor, key)
+        readConfigHeadInTx(toReadOnlyConfigSql(tx), workspaceSettingsKindDescriptor, key)
       );
       expect(head?.revisionId).toBe(narrowed.revision.revisionId);
       expect(head?.decisionId).toBeNull();
