@@ -74,6 +74,7 @@ import {
 } from './worker-storage-binding-records.js';
 import * as volumes from './worker-storage-binding-storage-ops.js';
 import { listWorkerStorageBindingsOffMain } from './worker-storage-binding-storage-ops.js';
+import { admitWorkerStorageContributor } from './worker-storage-bindings.js';
 import { createWorkerTurnRunner } from './worker-turn-runner.js';
 
 const projectionHook = vi.hoisted(() => ({
@@ -2733,14 +2734,17 @@ describe('T1/T2 and J2: reservation inside the original preparation allowance', 
         await expect.poll(async () => (await volume()).state, poll).toBe('idle');
         const { storageRef, revision } = await volume();
         const expire = preparationClock();
+        const reading = Promise.withResolvers<void>();
         if (stage === 'creator parity') {
           vi.spyOn(sharing, 'evaluateCreatorSharingEnvelope').mockImplementationOnce(() => {
+            reading.resolve();
             expire();
             return held.promise;
           });
         } else {
           vi.spyOn(volumes, 'readWorkerStorageBindingOffMain').mockImplementationOnce(
             async (_root, _ref, signal) => {
+              reading.resolve();
               expire();
               if (!signal?.aborted) await held.promise;
               signal?.throwIfAborted();
@@ -2756,6 +2760,7 @@ describe('T1/T2 and J2: reservation inside the original preparation allowance', 
             purpose: 'work',
           },
         });
+        await reading.promise;
         await expect
           .poll(async () => (await getTurnMetadata(ctx.scope, turnId)).error?.code, poll)
           .toBe('worker_image_unavailable');
@@ -2768,6 +2773,110 @@ describe('T1/T2 and J2: reservation inside the original preparation allowance', 
     },
     60_000
   );
+
+  it('J2: never requests replacement after losing the disposal reply for a refused candidate', async () => {
+    const ctx = await setupCapacityAndPressureRunner({ slotCount: 2, shareOwnerSession: true });
+    try {
+      const resident = await ctx.waitForStart((await ctx.enqueueTurn('Resident')).turnId);
+      vi.spyOn(sharing, 'evaluateSharedSandboxCallParity').mockResolvedValueOnce({
+        allowed: false,
+        fastPath: false,
+        action: 'refuse-call-only',
+        reason: 'missing-required-fact',
+      });
+      const attempts = vi.spyOn(execution, 'updateWorkerAttemptOffMain');
+      const mutate = execution.mutateExecutionSandboxLifecycleOffMain;
+      const lost = Promise.withResolvers<void>();
+      vi.spyOn(execution, 'mutateExecutionSandboxLifecycleOffMain').mockImplementation(
+        async (...args) => {
+          const result = await mutate(...args);
+          if (args[1].kind !== 'dispose-participant') return result;
+          lost.resolve();
+          throw new ControlStoreWorkerError('unavailable', 'unknown');
+        }
+      );
+      const { turnId } = await ctx.enqueueTurn('Lose the disposal reply');
+      await lost.promise;
+      const replaced = () =>
+        attempts.mock.calls.some(([, command]) => command.kind === 'replace-pre-t1');
+      await expect
+        .poll(
+          async () => replaced() || (await getTurnMetadata(ctx.scope, turnId)).status === 'failed',
+          poll
+        )
+        .toBe(true);
+      expect(replaced()).toBe(false);
+      expect((await getTurnMetadata(ctx.scope, turnId)).error?.code).toBe('recovery_required');
+      expect(ctx.createCalls).toHaveLength(1);
+      resident.finish();
+    } finally {
+      vi.restoreAllMocks();
+      await ctx.close();
+    }
+  }, 60_000);
+
+  it('T2: a selected Volume conflict survives expiry during join disposal', async () => {
+    const ctx = await setupCapacityAndPressureRunner({ slotCount: 2, shareOwnerSession: true });
+    try {
+      const resident = await ctx.waitForStart((await ctx.enqueueTurn('Resident')).turnId);
+      const { workspaceId, owner } = seed.team;
+      const [binding] = await listWorkerStorageBindingsOffMain(ctx.dataRoot, workspaceId);
+      const { storageRef, revision, layout } = binding!;
+      const expire = preparationClock();
+      const mutate = execution.mutateExecutionSandboxLifecycleOffMain;
+      const disposed = Promise.withResolvers<void>();
+      let advancedRevision = revision;
+      vi.spyOn(execution, 'mutateExecutionSandboxLifecycleOffMain').mockImplementation(
+        async (...args) => {
+          const input = args[1];
+          if (input.kind === 'dispose-participant') expire();
+          const result = await mutate(...args);
+          if (input.kind === 'join-participant') {
+            const advanced = await admitWorkerStorageContributor(
+              { dataRoot: ctx.dataRoot },
+              {
+                storageRef,
+                workspaceId,
+                layout,
+                responsibleUserId: owner.userId,
+                threadId: allocateEntityId('th'),
+                purpose: 'work',
+                expectedRevision: revision,
+                authorizeContributors: async (contributors) => ({
+                  authorizedContributorRefs: contributors.map((one) => one.contributorRef),
+                  proof: null,
+                }),
+              }
+            );
+            advancedRevision = advanced.revision;
+          }
+          if (input.kind === 'dispose-participant') disposed.resolve();
+          return result;
+        }
+      );
+      const { turnId } = await ctx.enqueueTurn('Keep the selected revision', {
+        storageChoice: {
+          kind: 'selected',
+          storageRef,
+          expectedRevision: revision,
+          purpose: 'work',
+        },
+      });
+      await disposed.promise;
+      expect(advancedRevision).toBeGreaterThan(revision);
+      await expect
+        .poll(async () => (await getTurnMetadata(ctx.scope, turnId)).status, poll)
+        .toBe('failed');
+      expect((await getTurnMetadata(ctx.scope, turnId)).error?.code).toBe(
+        'worker_storage_unavailable'
+      );
+      expect(ctx.createCalls).toHaveLength(1);
+      resident.finish();
+    } finally {
+      vi.restoreAllMocks();
+      await ctx.close();
+    }
+  }, 60_000);
 
   it('A-FLT-96: does not publish a contributor after the allowance expires', async () => {
     const ctx = await setupCapacityAndPressureRunner({ slotCount: 2, shareOwnerSession: true });
