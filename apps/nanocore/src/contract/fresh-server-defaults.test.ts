@@ -1,24 +1,26 @@
 // openkit-test-platform: posix
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
-import { parse } from 'jsonc-parser';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  applyStandingConfig,
+  type Caller,
+  type Core,
   copyRoot,
   disposeCores,
+  enableTestWebOrigin,
   endsWhenItsCaseEnds,
   neverInReplies,
   ok,
   openSession,
   type Person,
+  readStandingConfig,
   setUpAdministrator,
   startCore,
-  WEB_ORIGIN,
 } from '../test-support/core-process.js';
 import {
   activateImage,
@@ -224,8 +226,6 @@ globalThis.fetch = (input, init) => {
   return `--import=data:text/javascript,${encodeURIComponent(source)}`;
 }
 
-const sha256 = (bytes: string) => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
-
 let upstream: Awaited<ReturnType<typeof startImitationOfficialUpstream>>;
 let seedRoot: string;
 let seedParent: string;
@@ -237,8 +237,7 @@ beforeAll(async () => {
   seedParent = await mkdtemp(join(tmpdir(), 'openkit-fresh-server-'));
   seedRoot = join(seedParent, 'data');
 
-  // 1. Boot Core on a genuinely empty Data Root so Core itself seeds server.jsonc, gateway.jsonc,
-  // internal-role-profiles.jsonc, agents/*, and providers/*.
+  // 1. Boot Core on a genuinely empty Data Root so Core itself seeds shipped S2 SQLite defaults.
   const firstBoot = await startCore({
     dataRoot: seedRoot,
     mode: 'server',
@@ -250,33 +249,28 @@ beforeAll(async () => {
   );
   const setupToken = /^Token: (\S+)$/m.exec(emission)?.[1];
   if (!setupToken) throw new Error('Core wrote no setup Token.');
-  await firstBoot.stop();
 
-  // 2. Attach only Vault key + Web origin for browser sign-in, leaving defaults, gateway, agents,
-  // internal-role-profiles, and providers untouched.
-  await placeVaultKey(seedRoot);
-  const serverPath = join(seedRoot, 'config', 'server.jsonc');
-  const serverConfig = JSON.parse(await readFile(serverPath, 'utf8'));
-  expect(serverConfig.defaults?.defaultAgentId).toBe('agent_pi');
-  await writeFile(
-    serverPath,
-    JSON.stringify({ ...serverConfig, server: { cors: { origins: [WEB_ORIGIN] } } })
-  );
-
-  // 3. Complete initial administrator setup through the public bootstrap operation.
-  const setupCore = await startCore({
-    dataRoot: seedRoot,
-    mode: 'server',
-    env: { NODE_OPTIONS: officialProviderRedirectImport(upstream.origin) },
+  // 2. Complete initial administrator setup, verify shipped defaultAgentId = agent_pi, and attach Web origin.
+  const setup = ok(await setUpAdministrator(firstBoot, setupToken));
+  const bootstrapCaller = { authorization: `Bearer ${setup.token}` };
+  const runtimeBefore = await readStandingConfig(firstBoot, bootstrapCaller, {
+    scopeKind: 'server',
+    ownerId: 'server',
+    kind: 'server.runtime',
+    instanceId: 'default',
   });
-  ok(await setUpAdministrator(setupCore, setupToken));
-  administrator = await openSession(setupCore, 'administrator');
-  const listed = ok(await setupCore.call('workspace.list', {}, administrator.session))
+  expect(runtimeBefore.document?.defaults?.defaultAgentId).toBe('agent_pi');
+  await enableTestWebOrigin(firstBoot, bootstrapCaller, { requireShippedDefaults: true });
+  administrator = await openSession(firstBoot, 'administrator');
+  const listed = ok(await firstBoot.call('workspace.list', {}, administrator.session))
     .items as Array<{
     readonly workspace: { readonly id: string; readonly kind: string };
   }>;
   workspaceId = listed[0]!.workspace.id;
-  await setupCore.stop();
+  await firstBoot.stop();
+
+  // 3. Attach Vault key in config/boot.jsonc, leaving defaults, gateway, agents, and providers untouched.
+  await placeVaultKey(seedRoot);
 }, 180_000);
 
 afterAll(async () => {
@@ -304,26 +298,35 @@ const NO_CORE_SUPPLY =
 const CONNECT_PROVIDER =
   'No model has a usable provider now. Connect a provider. To use one of your own, choose it in the route of a model.';
 
-async function xaiSecretRef(dataRoot: string): Promise<string> {
-  return parse(
-    await readFile(join(dataRoot, 'config/providers/xai-grok-default.provider.jsonc'), 'utf8')
-  ).secretRef;
+async function xaiSecretRef(core: Core, caller: Caller): Promise<string> {
+  const provider = await readStandingConfig(core, caller, {
+    scopeKind: 'server',
+    ownerId: 'server',
+    kind: 'provider',
+    instanceId: 'xai',
+  });
+  return provider.document.credentialSource.secretRef as string;
 }
 
 describe('fresh server defaults (Standard 9)', () => {
   it('keeps a deleted supplied provider absent across restart and accepts a new connection', async () => {
     const { core, dataRoot, admin, operator } = await openFreshServer();
-    const id = 'providers/openrouter-default.provider.jsonc';
-    const path = join(dataRoot, 'config', id);
+    const providerKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'openrouter',
+    };
     const connect = async (server: typeof core) => {
       const apiKey = randomUUID();
       neverInReplies(apiKey, 'OpenRouter test key');
+      const current = await readStandingConfig(server, operator, providerKey);
       ok(
         await server.call(
           'vault.provider-api-key-set',
           {
             providerId: 'openrouter',
-            expectedSecretRef: parse(await readFile(path, 'utf8')).secretRef,
+            expectedSecretRef: current.document.credentialSource.secretRef,
             apiKey,
           },
           operator
@@ -339,15 +342,25 @@ describe('fresh server defaults (Standard 9)', () => {
       expect(model.routes).toContainEqual(
         expect.objectContaining({ providerProfileId: 'openrouter', available: true })
       );
-    const { file, content } = ok(await core.call('runtime.file-read', { id }, operator));
+    const beforeDelete = await readStandingConfig(core, operator, providerKey);
+    const deleteRequestId = randomUUID();
     ok(
       await core.call(
-        'runtime.file-delete',
-        { id, kind: 'provider', expectedRevision: file.revision },
-        operator
+        'config.apply',
+        {
+          requestId: deleteRequestId,
+          key: providerKey,
+          targetGeneration: beforeDelete.targetGeneration,
+          expectedRevisionId: beforeDelete.currentRevisionId,
+          text: null,
+          remove: true,
+          reason: 'Delete supplied OpenRouter provider to verify absence across restart',
+        },
+        operator,
+        deleteRequestId
       )
     );
-    expect(existsSync(path)).toBe(false);
+    expect((await readStandingConfig(core, operator, providerKey)).document).toBeNull();
     await core.stop();
 
     const restarted = await startCore({
@@ -356,24 +369,28 @@ describe('fresh server defaults (Standard 9)', () => {
       identified: true,
       env: { NODE_OPTIONS: officialProviderRedirectImport(upstream.origin) },
     });
-    expect(existsSync(path)).toBe(false);
+    const afterRestart = await readStandingConfig(restarted, operator, providerKey);
+    expect(afterRestart.document).toBeNull();
     const disconnected = await models(restarted);
     expect(disconnected).toHaveLength(4);
     for (const model of disconnected) expect(model.routes).toEqual([]);
 
-    const profile = parse(content);
-    profile.secretRef = `vault://${allocateEntityId('vault')}`;
-    ok(
-      await restarted.call(
-        'runtime.file-create',
-        { id, kind: 'provider', content: JSON.stringify(profile) },
-        operator
-      )
+    const recreated = {
+      ...beforeDelete.document,
+      credentialSource: {
+        kind: 'vault-key',
+        secretRef: `vault://${allocateEntityId('vault')}`,
+      },
+    };
+    await applyStandingConfig(
+      restarted,
+      operator,
+      providerKey,
+      recreated,
+      afterRestart,
+      'Recreate OpenRouter provider after restart'
     );
     await connect(restarted);
-    expect(ok(await restarted.call('runtime.reload', { mode: 'safe' }, admin.session)).status).toBe(
-      'applied'
-    );
     const reconnected = await models(restarted);
     expect(reconnected).toHaveLength(4);
     for (const model of reconnected)
@@ -384,7 +401,7 @@ describe('fresh server defaults (Standard 9)', () => {
   }, 120_000);
 
   it('starts clean from an empty Data Root and runs Assistant and Administration after connecting one API-key provider with zero hand edits', async () => {
-    const { core, dataRoot, admin, operator } = await openFreshServer();
+    const { core, admin, operator } = await openFreshServer();
     const secretKey = `fixture-fresh-xai-key-${randomBytes(8).toString('hex')}`;
     neverInReplies(secretKey, 'connected official provider API key');
 
@@ -420,14 +437,23 @@ describe('fresh server defaults (Standard 9)', () => {
     expect(beforeDiag.gateway.modelNotice).toBe(CONNECT_PROVIDER);
 
     // Knowledge maintenance stays OFF by default on a fresh server.
-    const serverConfigText = await readFile(join(dataRoot, 'config', 'server.jsonc'), 'utf8');
-    expect(JSON.parse(serverConfigText)).not.toHaveProperty('knowledgeMaintenance');
+    const runtimeHead = await readStandingConfig(core, admin.session, {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'server.runtime',
+      instanceId: 'default',
+    });
+    expect(runtimeHead.document).not.toHaveProperty('knowledgeMaintenance');
 
     // Connect ONE official provider through the public API-key operation; zero config files edited.
     ok(
       await core.call(
         'vault.provider-api-key-set',
-        { providerId: 'xai', expectedSecretRef: await xaiSecretRef(dataRoot), apiKey: secretKey },
+        {
+          providerId: 'xai',
+          expectedSecretRef: await xaiSecretRef(core, operator),
+          apiKey: secretKey,
+        },
         operator
       )
     );
@@ -561,31 +587,32 @@ describe('fresh server defaults (Standard 9)', () => {
       );
       return status.status === 'logged_in' ? status : undefined;
     });
-    ok(
-      await core.call(
-        'runtime.file-create',
-        {
-          id: 'providers/xai-sub.provider.jsonc',
-          kind: 'provider',
-          content: `${JSON.stringify(
-            {
-              schemaVersion: 1,
-              id: 'xai-sub',
-              displayName: 'xAI Subscription',
-              kind: 'oauth',
-              vendor: 'xai',
-              models: ['grok-4.7'],
-              extensions: { openkit: { subscriptionAccount: { accountSlotId: 'team-xai' } } },
-            },
-            null,
-            2
-          )}\n`,
+    const xaiSubKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'xai-sub',
+    };
+    const xaiSubPrior = await readStandingConfig(core, operator, xaiSubKey);
+    await applyStandingConfig(
+      core,
+      operator,
+      xaiSubKey,
+      {
+        schemaVersion: 2,
+        id: 'xai-sub',
+        displayName: 'xAI Subscription',
+        kind: 'oauth',
+        vendor: 'xai',
+        models: ['grok-4.7'],
+        credentialSource: {
+          kind: 'subscription',
+          subscriptionProviderId: 'xai',
+          accountSlotId: 'team-xai',
         },
-        operator
-      )
-    );
-    expect(ok(await core.call('runtime.reload', { mode: 'safe' }, admin.session)).status).toBe(
-      'applied'
+      },
+      xaiSubPrior,
+      'Create xAI subscription provider profile'
     );
 
     const diag = ok(await core.call('diagnostics.app', {}, admin.session));
@@ -639,13 +666,13 @@ describe('fresh server defaults (Standard 9)', () => {
   }, 180_000);
 
   it('runs the default Worker (agent_pi) on core with a ready Host without manual Agent edits', async () => {
-    const { core, dataRoot, admin, operator, place } = await openFreshServer({ withHost: true });
+    const { core, admin, operator, place } = await openFreshServer({ withHost: true });
     ok(
       await core.call(
         'vault.provider-api-key-set',
         {
           providerId: 'xai',
-          expectedSecretRef: await xaiSecretRef(dataRoot),
+          expectedSecretRef: await xaiSecretRef(core, operator),
           apiKey: `fixture-fresh-worker-key-${randomBytes(8).toString('hex')}`,
         },
         operator
@@ -657,52 +684,16 @@ describe('fresh server defaults (Standard 9)', () => {
     await enrollHost(core, admin);
     await host.connect();
     try {
-      // Prepare and activate the shipped default agent_pi image without editing pi.agent.jsonc or server.jsonc.
-      const { receivingThreadId: administrationThreadId } = ok(
-        await core.call(
-          'administration.conversation-submit',
-          { input: 'Prepare Pi.' },
-          admin.session
-        )
-      );
-      const piContent = await readFile(
-        join(dataRoot, 'config', 'agents', 'pi.agent.jsonc'),
-        'utf8'
-      );
-      const piAgent = JSON.parse(piContent);
-      expect(piAgent.id).toBe('agent_pi');
-      expect(piAgent.models.preferredLogicalModelId).toBe('core');
-      const preparedTurn = ok(
-        await core.call(
-          'worker-environment.prepare',
-          {
-            administrationThreadId,
-            configuration: { expectedRevision: sha256(piContent), fileId: 'agents/pi.agent.jsonc' },
-            declaration: piAgent.runtime.image,
-            replaceNow: null,
-            target: { agentId: 'agent_pi', kind: 'agent' },
-          },
-          admin.session
-        )
-      );
-      const preparation = await eventually(
-        'prepared Pi Worker image',
-        async () => {
-          const { preparation: state } = ok(
-            await core.call(
-              'turn.read',
-              {
-                workspaceId: preparedTurn.workspaceId,
-                threadId: administrationThreadId,
-                turnId: preparedTurn.turnId,
-              },
-              admin.session
-            )
-          );
-          return state?.state && state.state !== 'pending' ? state : undefined;
-        },
-        host
-      );
+      // Prepare and activate the shipped default agent_pi image without manual Agent edits.
+      const piHead = await readStandingConfig(core, admin.session, {
+        scopeKind: 'server',
+        ownerId: 'server',
+        kind: 'agent',
+        instanceId: 'agent_pi',
+      });
+      expect(piHead.document.id).toBe('agent_pi');
+      expect(piHead.document.models.preferredLogicalModelId).toBe('core');
+      const preparation = await prepareImage(core, host, admin, 'agent_pi');
       expect(preparation.state).toBe('resolved');
       ok(await activateImage(core, admin, preparation.result));
 
@@ -754,33 +745,30 @@ describe('fresh server defaults (Standard 9)', () => {
     const { core, admin, operator } = await openFreshServer();
 
     // Connect a local/custom provider only; zero official shipped providers connected.
-    ok(
-      await core.call(
-        'runtime.file-create',
-        {
-          id: 'providers/my-local.provider.jsonc',
-          kind: 'provider',
-          content: `${JSON.stringify(
-            {
-              schemaVersion: 1,
-              id: 'my-local',
-              displayName: 'My Local Endpoint',
-              kind: 'local',
-              baseUrl: `${upstream.origin}/v1`,
-              models: ['local-chat'],
-              defaultModel: 'local-chat',
-              modelMetadata: { 'local-chat': { limit: { context: 128_000 }, tool_call: true } },
-              readiness: { status: 'ready' },
-            },
-            null,
-            2
-          )}\n`,
-        },
-        operator
-      )
-    );
-    expect(ok(await core.call('runtime.reload', { mode: 'safe' }, admin.session)).status).toBe(
-      'applied'
+    const localKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'my-local',
+    };
+    const localPrior = await readStandingConfig(core, operator, localKey);
+    await applyStandingConfig(
+      core,
+      operator,
+      localKey,
+      {
+        schemaVersion: 2,
+        id: 'my-local',
+        displayName: 'My Local Endpoint',
+        kind: 'local',
+        baseUrl: `${upstream.origin}/v1`,
+        models: ['local-chat'],
+        defaultModel: 'local-chat',
+        modelMetadata: { 'local-chat': { limit: { context: 128_000 }, tool_call: true } },
+        credentialSource: { kind: 'none' },
+      },
+      localPrior,
+      'Create local provider without authored model routes'
     );
 
     // Shipped tiers stay empty: Core never routes prompts to a custom or local provider without an authored route.
@@ -831,7 +819,11 @@ describe('fresh server defaults (Standard 9)', () => {
       ok(
         await core.call(
           'vault.provider-api-key-set',
-          { providerId: 'xai', expectedSecretRef: await xaiSecretRef(dataRoot), apiKey: secretKey },
+          {
+            providerId: 'xai',
+            expectedSecretRef: await xaiSecretRef(core, operator),
+            apiKey: secretKey,
+          },
           operator
         )
       );
@@ -888,7 +880,11 @@ describe('fresh server defaults (Standard 9)', () => {
       ok(
         await core.call(
           'vault.provider-api-key-set',
-          { providerId: 'xai', expectedSecretRef: await xaiSecretRef(dataRoot), apiKey: secretKey },
+          {
+            providerId: 'xai',
+            expectedSecretRef: await xaiSecretRef(core, operator),
+            apiKey: secretKey,
+          },
           operator
         )
       );
@@ -929,17 +925,6 @@ describe('fresh server defaults (Standard 9)', () => {
   it('keeps the same reason when a member reads a Worker failure after admission (A-MED-21)', async () => {
     const dataRoot = await copyRoot(seedRoot);
     const place = await configureHost(dataRoot);
-    // Enable sign-up so we can exercise an ordinary non-admin member beside the server administrator.
-    const serverPath = join(dataRoot, 'config', 'server.jsonc');
-    const serverJson = JSON.parse(await readFile(serverPath, 'utf8'));
-    await writeFile(
-      serverPath,
-      JSON.stringify({
-        ...serverJson,
-        auth: { ...(serverJson.auth ?? {}), signup: { enabled: true } },
-      })
-    );
-
     const core = await startCore({
       dataRoot,
       mode: 'server',
@@ -947,6 +932,8 @@ describe('fresh server defaults (Standard 9)', () => {
       env: { NODE_OPTIONS: officialProviderRedirectImport(upstream.origin) },
     });
     const admin = await openSession(core, 'administrator');
+    // Enable sign-up so we can exercise an ordinary non-admin member beside the server administrator.
+    await enableTestWebOrigin(core, admin.session, { signup: true });
     const operator = await openOperator(core, admin);
     const member = await openSession(core, 'member', 'sign-up');
     const memberWorkspaces = ok(await core.call('workspace.list', {}, member.session))
@@ -976,7 +963,7 @@ describe('fresh server defaults (Standard 9)', () => {
           'vault.provider-api-key-set',
           {
             providerId: 'xai',
-            expectedSecretRef: await xaiSecretRef(dataRoot),
+            expectedSecretRef: await xaiSecretRef(core, operator),
             apiKey: `fixture-${randomBytes(8).toString('hex')}`,
           },
           operator
@@ -999,13 +986,23 @@ describe('fresh server defaults (Standard 9)', () => {
         })
         .toBe('no_host_connected');
       const task = await startTask(core, memberWorkspaceId, member);
-      const gatewayPath = join(dataRoot, 'config', 'gateway.jsonc');
-      const gateway = JSON.parse(await readFile(gatewayPath, 'utf8'));
+      const gatewayKey = {
+        scopeKind: 'server' as const,
+        ownerId: 'server',
+        kind: 'gateway',
+        instanceId: 'default',
+      };
+      let gatewayHead = await readStandingConfig(core, admin.session, gatewayKey);
+      const gateway = structuredClone(gatewayHead.document);
       const chosen = gateway.logicalModels.find((model: { id: string }) => model.id === 'core');
       const checkUnavailable = async () => {
-        await writeFile(gatewayPath, JSON.stringify(gateway));
-        expect(ok(await core.call('runtime.reload', { mode: 'safe' }, admin.session)).status).toBe(
-          'applied'
+        gatewayHead = await applyStandingConfig(
+          core,
+          admin.session,
+          gatewayKey,
+          gateway,
+          gatewayHead,
+          'Update gateway route constraints to test unavailability reason'
         );
         await checkSupply(member, memberWorkspaceId);
         expect(ok(await core.call('diagnostics.app', {}, admin.session)).gateway.modelNotice).toBe(
@@ -1033,26 +1030,50 @@ describe('fresh server defaults (Standard 9)', () => {
   }, 180_000);
 
   it('checks a requested name before the Agent allowance and keeps the Gateway default when disabled (A-MED-21)', async () => {
-    const { core, admin, dataRoot } = await openFreshServer({ withHost: true });
-    const piPath = join(dataRoot, 'config', 'agents', 'pi.agent.jsonc');
-    const pi = JSON.parse(await readFile(piPath, 'utf8'));
-    pi.models = {
-      ...pi.models,
-      preferredLogicalModelId: 'alpha',
-      allowedLogicalModelIds: ['alpha'],
+    const { core, admin } = await openFreshServer({ withHost: true });
+    const piKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: 'agent_pi',
     };
-    await writeFile(piPath, JSON.stringify(pi));
-    const gatewayPath = join(dataRoot, 'config', 'gateway.jsonc');
-    const gateway = JSON.parse(await readFile(gatewayPath, 'utf8'));
+    const piHead = await readStandingConfig(core, admin.session, piKey);
+    const gatewayKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'gateway',
+      instanceId: 'default',
+    };
+    let gatewayHead = await readStandingConfig(core, admin.session, gatewayKey);
+    const gateway = structuredClone(gatewayHead.document);
     gateway.logicalModels.push({
       id: 'alpha',
       displayName: 'Alpha',
       routes: [],
       contextManagement: [{ type: 'compaction', compactThreshold: 8000 }],
     });
-    await writeFile(gatewayPath, JSON.stringify(gateway));
-    expect(ok(await core.call('runtime.reload', { mode: 'safe' }, admin.session)).status).toBe(
-      'applied'
+    gatewayHead = await applyStandingConfig(
+      core,
+      admin.session,
+      gatewayKey,
+      gateway,
+      gatewayHead,
+      'Add alpha logical model for allowance precedence check'
+    );
+    await applyStandingConfig(
+      core,
+      admin.session,
+      piKey,
+      {
+        ...piHead.document,
+        models: {
+          ...piHead.document.models,
+          preferredLogicalModelId: 'alpha',
+          allowedLogicalModelIds: ['alpha'],
+        },
+      },
+      piHead,
+      'Restrict agent_pi allowed models to alpha'
     );
     const thread = ok(
       await core.call(
@@ -1080,9 +1101,13 @@ describe('fresh server defaults (Standard 9)', () => {
     });
 
     gateway.enabled = false;
-    await writeFile(gatewayPath, JSON.stringify(gateway));
-    expect(ok(await core.call('runtime.reload', { mode: 'safe' }, admin.session)).status).toBe(
-      'applied'
+    await applyStandingConfig(
+      core,
+      admin.session,
+      gatewayKey,
+      gateway,
+      gatewayHead,
+      'Disable gateway to verify default model preservation'
     );
     const diag = ok(await core.call('diagnostics.app', {}, admin.session));
     expect(diag.gateway).toMatchObject({
