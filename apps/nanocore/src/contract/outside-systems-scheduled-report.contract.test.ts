@@ -95,7 +95,7 @@ function localReportsTransport() {
 async function waitForScheduledRun(
   core: Awaited<ReturnType<typeof openWorkers>>['core'],
   workspaceId: string,
-  session: string,
+  session: Readonly<Record<string, string>>,
   automationId: string,
   threadId: string,
   seenTurnIds: ReadonlySet<string>
