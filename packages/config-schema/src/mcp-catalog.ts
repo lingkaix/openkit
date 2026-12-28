@@ -41,8 +41,12 @@ const HTTP_HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const RAW_SECRET =
   /(^|[^A-Za-z0-9_])(sk-[A-Za-z0-9_-]+|hf_[A-Za-z0-9_-]+|ghp_[A-Za-z0-9_-]+|okt_[A-Za-z0-9_-]+)/;
 
-/** NanoCore-connected Streamable HTTP MCP transport. */
-export const WorkspaceMcpHttpTransportSchema = z
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Refuses retired local-process (stdio) MCP transport with a diagnostic naming the setting and removal step (A-SUP-22). */
+const WorkspaceMcpHttpTransportBaseSchema = z
   .object({
     kind: z.literal('http'),
     endpoint: McpHttpEndpointSchema,
@@ -50,8 +54,21 @@ export const WorkspaceMcpHttpTransportSchema = z
   })
   .strict();
 
-/** Workspace-owned MCP server entry, including optional plugin package-root identity. */
-export const WorkspaceMcpServerSchema = z
+/** NanoCore-connected Streamable HTTP MCP transport. */
+export const WorkspaceMcpHttpTransportSchema = z.preprocess((value, ctx) => {
+  if (isRecord(value) && value.kind === 'stdio') {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['kind'],
+      message:
+        'Retired local-process (stdio) MCP server transport is no longer supported (A-SUP-22); remove this stdio entry and configure an HTTP MCP server instead.',
+    });
+    return z.NEVER;
+  }
+  return value;
+}, WorkspaceMcpHttpTransportBaseSchema);
+
+const WorkspaceMcpServerBaseSchema = z
   .object({
     id: WorkspaceMcpServerIdSchema,
     scope: z.literal('server').optional(),
@@ -103,6 +120,20 @@ export const WorkspaceMcpServerSchema = z
       });
     }
   });
+
+/** Workspace-owned MCP server entry, including optional plugin package-root identity. */
+export const WorkspaceMcpServerSchema = z.preprocess((value, ctx) => {
+  if (isRecord(value) && isRecord(value.transport) && value.transport.kind === 'stdio') {
+    const id = typeof value.id === 'string' && value.id.length > 0 ? value.id : 'unknown';
+    ctx.addIssue({
+      code: 'custom',
+      path: ['transport', 'kind'],
+      message: `Retired local-process (stdio) MCP server "${id}" is no longer supported (A-SUP-22); remove this stdio entry and configure an HTTP MCP server instead.`,
+    });
+    return z.NEVER;
+  }
+  return value;
+}, WorkspaceMcpServerBaseSchema);
 
 /** Workspace-owned MCP server catalog. */
 export const WorkspaceMcpServerCatalogSchema = z

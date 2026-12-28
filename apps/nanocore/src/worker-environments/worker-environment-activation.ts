@@ -82,6 +82,7 @@ export interface PublishSelectedAgentConfigInput {
   readonly targetGeneration: string;
   readonly text: string;
   readonly reason: string;
+  readonly expectedWorkerStorage?: readonly WorkerEnvironmentAffectedStorage[] | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -139,6 +140,9 @@ export async function publishSelectedAgentConfigurationOffMain(
       targetGeneration: input.targetGeneration,
       rollbackSourceRevisionId: null,
       approvedCandidateId: null,
+      ...(input.expectedWorkerStorage && input.expectedWorkerStorage.length > 0
+        ? { expectedWorkerStorage: canonicalWorkerEnvAffectedStorage(input.expectedWorkerStorage) }
+        : {}),
     },
     { signal: input.signal }
   );
@@ -422,6 +426,9 @@ export function createWorkerEnvironmentActivation(
             targetGeneration: request.configuration.targetGeneration,
             text: recheckedUpdate.text,
             reason: `Activate Worker environment image ${inspection.imageDigest} for Agent ${request.target.agentId}`,
+            ...(request.replaceNow && request.affectedStorage.length > 0
+              ? { expectedWorkerStorage: request.affectedStorage }
+              : {}),
             signal: context.signal,
           });
           if (!Sha256RevisionPattern.test(written.revisionId)) {
@@ -455,49 +462,74 @@ export function createWorkerEnvironmentActivation(
           replacementAuthorized = true;
         }
       } catch (error) {
-        if (
-          (error instanceof ControlStoreWorkerError && error.commit === 'unknown') ||
-          (error instanceof StorageOperationRefusalError && error.code === 'recovery_required') ||
-          (error instanceof OperationError && error.code === 'recovery_required') ||
-          (error instanceof WorkerEnvironmentOperationError && error.code === 'recovery_required')
-        ) {
-          throw new WorkerEnvironmentOperationError(
-            'recovery_required',
-            'Agent configuration activation outcome is unknown; inspect storage before retrying.',
-            { cause: error }
-          );
+        if (configuration === null) {
+          if (!isProvedNonCommitPublicationRefusal(error)) {
+            throw new WorkerEnvironmentOperationError(
+              'recovery_required',
+              'Agent configuration activation outcome is unknown; inspect storage before retrying.',
+              { cause: error }
+            );
+          }
+          reloadApplied = false;
+          replacementAuthorized = false;
+        } else {
+          // Publication already committed; keep the committed selection intact and skip replacement.
+          reloadApplied = false;
+          replacementAuthorized = false;
         }
-        reloadApplied = false;
-        replacementAuthorized = false;
       }
 
       if (configuration && reloadApplied && replacementAuthorized && request.replaceNow && group) {
-        try {
-          if (!dependencies.replaceResidentWork) {
-            throw new Error('Resident replacement runner is unavailable.');
+        let currentGroup: ResidentGroup | null = null;
+        if (dependencies.replaceResidentWork) {
+          try {
+            await dependencies.requireCurrentAdministrator(context.actor);
+            await requireCurrentCandidateAudiences(dependencies, context, request);
+            const selectedAfterPublish = await dependencies.readSelectedAgentConfig(
+              request.target.agentId,
+              context.signal
+            );
+            if (
+              !selectedAfterPublish ||
+              selectedAfterPublish.revisionId !== configuration.revision ||
+              selectedAfterPublish.targetGeneration !== request.configuration.targetGeneration
+            ) {
+              throw new WorkerEnvironmentOperationError(
+                'revision_conflict',
+                'Selected Agent configuration changed after publication and before replacement.'
+              );
+            }
+            const nextGroup = await deriveResidentGroup(dependencies, context, request.replaceNow);
+            await dependencies.requireCurrentAdministrator(context.actor);
+            await requireExactResolvedCandidate(dependencies, context, request);
+            requireExactAffectedStorage(request.affectedStorage, nextGroup.affectedStorage);
+            currentGroup = nextGroup;
+          } catch {
+            // Pre-interrupt recheck failed before any host effect; report honest observed state
+            // ("fenced" if already idle/released on its own, otherwise "unchanged" — never "unknown").
+            currentGroup = null;
+            affected = await observePreInterruptAffected(dataRoot, request.affectedStorage);
           }
-          await dependencies.requireCurrentAdministrator(context.actor);
-          await requireCurrentCandidateAudiences(dependencies, context, request);
-          const currentGroup = await deriveResidentGroup(dependencies, context, request.replaceNow);
-          await dependencies.requireCurrentAdministrator(context.actor);
-          await requireExactResolvedCandidate(dependencies, context, request);
-          requireExactAffectedStorage(request.affectedStorage, currentGroup.affectedStorage);
-          affected = requireExactAffectedResult(
-            request.affectedStorage,
-            await dependencies.replaceResidentWork({
-              actor: context.actor,
-              affectedStorage: request.affectedStorage,
-              configuration,
-              residentMembers: currentGroup.members,
-              replaceNow: request.replaceNow,
-              requestId: request.requestId,
-              resolvedCandidate: request.resolvedCandidate,
-              target: request.target,
-              targetGeneration: request.configuration.targetGeneration,
-            })
-          );
-        } catch {
-          affected = unknownAffected(request.affectedStorage);
+        }
+        if (currentGroup && dependencies.replaceResidentWork) {
+          try {
+            affected = requireExactAffectedResult(
+              request.affectedStorage,
+              await dependencies.replaceResidentWork({
+                actor: context.actor,
+                affectedStorage: request.affectedStorage,
+                configuration,
+                residentMembers: currentGroup.members,
+                replaceNow: request.replaceNow,
+                requestId: request.requestId,
+                resolvedCandidate: request.resolvedCandidate,
+                target: request.target,
+                targetGeneration: request.configuration.targetGeneration,
+              })
+            );
+          } catch {
+            affected = unknownAffected(request.affectedStorage);
+          }
         }
       }
 
@@ -1125,6 +1157,56 @@ function canonicalAffectedResult(values: readonly AffectedResult[]): AffectedRes
 
 function affectedKey(value: WorkerEnvironmentAffectedStorage): string {
   return `${value.storageRef}:${value.expectedRevision}`;
+}
+
+function isProvedNonCommitPublicationRefusal(error: unknown): boolean {
+  if (error instanceof WorkerEnvironmentOperationError) {
+    return error.code !== 'recovery_required';
+  }
+  if (error instanceof StorageOperationRefusalError) {
+    return error.code !== 'recovery_required';
+  }
+  if (error instanceof OperationError) {
+    return (
+      error.code !== 'recovery_required' &&
+      (error.status === 400 ||
+        error.status === 401 ||
+        error.status === 403 ||
+        error.status === 404 ||
+        error.status === 409)
+    );
+  }
+  if (error instanceof ControlStoreWorkerError) {
+    return error.commit === 'not-committed';
+  }
+  return false;
+}
+
+async function observePreInterruptAffected(
+  dataRoot: string,
+  values: readonly WorkerEnvironmentAffectedStorage[]
+): Promise<AffectedResult[]> {
+  const canonical = canonicalWorkerEnvAffectedStorage(values);
+  if (canonical.length === 0) return [];
+  try {
+    const bindings = await readWorkerStorageBindingsByRefsOffMain(
+      dataRoot,
+      canonical.map(({ storageRef }) => storageRef)
+    );
+    return canonical.map((value, index) => {
+      const binding = bindings[index];
+      const disposition =
+        binding &&
+        binding.storageRef === value.storageRef &&
+        binding.state === 'idle' &&
+        binding.currentSandboxBindingRef === null
+          ? ('fenced' as const)
+          : ('unchanged' as const);
+      return { ...value, disposition };
+    });
+  } catch {
+    return unchangedAffected(canonical);
+  }
 }
 
 function unchangedAffected(values: readonly WorkerEnvironmentAffectedStorage[]): AffectedResult[] {

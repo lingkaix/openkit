@@ -2,7 +2,6 @@ import type { SERVER_MCP_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas'
 import { allocateEntityId } from '@openkit/protocol';
 import { z } from 'zod';
 import { prepareAuditEvent, recordServerAuditEvent } from '../audit-events.js';
-import { connectorOriginForRegion } from '../catalog/action-http.js';
 import {
   type AdmittedOperationContext,
   type FamilyImplementations,
@@ -631,39 +630,29 @@ export function createServerMcpVaultOperationImplementations(
         const caller = callerFromContext(context);
         const target = input.connectorTarget;
         const actionTarget = input.actionMcpTarget;
-        // For a general connector the caller's field and endpoint origin are the receipt
+        // For a connector the caller's field and endpoint origin are the receipt
         // terms. The current item's limits apply only after a miss and version check.
-        const initialRef =
-          target?.slot === 'secret'
-            ? null
-            : await getVaultReferenceOffMain(dataRoot, { ownerScope: 'server' }, input.referenceId);
-        const legacyConnector = target && target.slot !== 'secret' ? target : undefined;
-        const resolvedConnectorEndpoint = legacyConnector
-          ? connectorOriginForRegion(legacyConnector.connection.region)
-          : undefined;
-        const destination =
-          target?.slot === 'secret'
-            ? originOfEndpoint(target.connection.endpoint)
-            : input.destination;
+        const initialRef = target
+          ? null
+          : await getVaultReferenceOffMain(dataRoot, { ownerScope: 'server' }, input.referenceId);
+        const connectorOrigin = target ? originOfEndpoint(target.connection.endpoint) : undefined;
         const validatedDestinationAndField = initialRef
           ? validateGrantFieldAndDestination({
               reference: initialRef,
               injectionPath: 'gateway-only',
               field: input.field,
-              destination,
+              destination: input.destination,
               actionMcpEndpoint: actionTarget?.endpoint,
-              connectorDigestVerified: Boolean(legacyConnector),
-              resolvedConnectorEndpoint,
             })
           : {
               field: input.field ?? null,
-              destination: actionTarget?.endpoint ?? destination ?? null,
+              destination: actionTarget?.endpoint ?? connectorOrigin ?? input.destination ?? null,
             };
         const commandInput = {
           caller,
           actor: context.actorRef,
           commandName: 'vault.server-mcp-grant-create',
-          ...(target?.slot === 'secret' ? { expectedVersion: target.expectedVersion } : {}),
+          ...(target ? { expectedVersion: target.expectedVersion } : {}),
           requestId: input.requestId,
           vaultReferenceId: input.referenceId,
           ownerScope: 'server' as const,
@@ -688,17 +677,17 @@ export function createServerMcpVaultOperationImplementations(
         const existingGrant = await findVaultGrantCommandReplayOffMain(dataRoot, commandInput);
         if (existingGrant) {
           const result = await requireGrant(existingGrant.grantId);
-          if (target?.slot === 'secret') await context.recheckAdmission?.();
+          if (target) await context.recheckAdmission?.();
           return result;
         }
         const { vault, value } = await requireCurrentBackendReference(input.referenceId);
-        if (target?.slot === 'secret' && target.expectedVersion !== value.currentVersion) {
+        if (target && target.expectedVersion !== value.currentVersion) {
           await context.recheckAdmission?.();
           throw versionConflict(value.currentVersion);
         }
         if (!(await isUsableSecret(vault, value))) {
           // A replacement can win between the metadata read and the exact-version value check.
-          if (target?.slot === 'secret') {
+          if (target) {
             const current = await requireReference(input.referenceId);
             if (current.currentVersion !== target.expectedVersion) {
               await context.recheckAdmission?.();
@@ -711,10 +700,9 @@ export function createServerMcpVaultOperationImplementations(
           reference: value,
           injectionPath: 'gateway-only',
           field: input.field,
-          destination,
+          destination: input.destination,
           actionMcpEndpoint: actionTarget?.endpoint,
-          connectorDigestVerified: Boolean(legacyConnector),
-          resolvedConnectorEndpoint,
+          connectorEndpoint: target?.connection.endpoint,
         });
         commandInput.field = verifiedLimits.field;
         commandInput.destination = verifiedLimits.destination;
@@ -755,7 +743,7 @@ export function createServerMcpVaultOperationImplementations(
         return await requireGrant(created.grantId);
       } catch (error) {
         if (
-          input.connectorTarget?.slot === 'secret' &&
+          input.connectorTarget &&
           (error instanceof OperationError || error instanceof StorageOperationRefusalError) &&
           error.code === 'idempotency_key_conflict'
         )

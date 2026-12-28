@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { ensureCanonicalDirectory } from '@openkit/storage';
@@ -6,7 +5,7 @@ import { createApp } from './app.js';
 import { createBetterAuth, resolveBetterAuthSecret } from './auth/better-auth.js';
 import { ensureServerBootstrapTokenForStartup } from './auth/bootstrap-ensure.js';
 import { writeServerBootstrapTokenEmission } from './auth/bootstrap-token.js';
-import { ensureLocalUserOffMain } from './auth/identity-storage.js';
+import { ensureLocalUserOffMain, readAuthSecurityPostureOffMain } from './auth/identity-storage.js';
 import {
   recordBootAuditEvent,
   recordBootStartAuditEvent,
@@ -28,17 +27,11 @@ import { closeWithDeadline, forceShutdownAtDeadline } from './bootstrap/shutdown
 import { checkBootVaultBackend } from './bootstrap/vault.js';
 import { type CoreComposition, composeCore } from './composition/compose.js';
 import type { LiveFacts } from './composition/core-module.js';
-import {
-  bootConfigPath,
-  type DataRootConfigAuthority,
-  legacyMixedServerConfigPath,
-} from './config/boot-config.js';
-import { hasPersistedS2ConfigHeadsInExistingDbs } from './config/config-operation-implementations.js';
+import { assertEarlierReleaseRootRefused } from './config/boot-config.js';
 import { resolveDataRoot } from './config/data-root.js';
 import type { CoreMode } from './config/mode.js';
 import {
   createRuntimeConfigManager,
-  loadRuntimeConfig,
   loadStartupBootAndConfig,
   type RuntimeConfigManager,
 } from './config/runtime-config.js';
@@ -54,11 +47,10 @@ import { unexpectedUnavailableOperations } from './operation-invocation.js';
 import { recordBootPolicySelfCheckDecisions } from './policy/permission-decisions.js';
 import { prepareDatabases } from './storage/boot-preparation.js';
 import { shutdownCoreStorageClient } from './storage/core-write-entry.js';
-import { admitDataRootForBoot } from './storage/db.js';
+import { admitDataRootForBoot, assertDataRootRestoreRecoveryClear } from './storage/db.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from './storage/file-reserve.js';
 import { shutdownFileWorker } from './storage/file-worker-client.js';
 import {
-  ensureConfigTemplateSurface,
   ensureLayout,
   ensureUserLayout,
   readDataRootLayoutMarker,
@@ -87,7 +79,6 @@ let readiness = computeBootReadinessSnapshot({ bootId });
 let shutdownCompletion: Promise<void> | undefined;
 let freshInitialization = false;
 let mode: CoreMode | undefined;
-let configAuthority: DataRootConfigAuthority | undefined;
 let localUserId: string | undefined;
 let bootReleaseIdentity: BootReleaseIdentity | undefined;
 let runtimeConfig: RuntimeConfigManager | undefined;
@@ -120,6 +111,12 @@ const boot = await runBootPhases({
       subsystem: 'storage',
       critical: true,
       run: async () => {
+        // Restore hold, then the Data Root lock, then the earlier-release marker, before any
+        // database open, template, Vault, or listener.
+        assertDataRootRestoreRecoveryClear(dataRoot);
+        ensureCanonicalDirectory(dirname(dataRootLockPath(dataRoot)), 0o777, 'retry-creation');
+        lock = acquireDataRootLock(dataRoot, { bootId });
+        assertEarlierReleaseRootRefused(dataRoot);
         freshInitialization = await admitDataRootForBoot(dataRoot);
         return { status: 'ok' };
       },
@@ -131,59 +128,14 @@ const boot = await runBootPhases({
       run: async () => {
         bootReleaseIdentity = readBootReleaseIdentity();
         const options = { quarantineMalformedWorkspaceConfig: true, version: 1 };
-        // S2 §§4.6/5.4: S2 & mixed roots route through loadBootConfig (refusing mixed roots and
-        // never recreating legacy config/server.jsonc); unconverted legacy roots preserve stopped
-        // conversion while config.apply / config.bundle-apply fail closed at runtime.
-        let hasActiveS2Config = false;
-        if (
-          !freshInitialization &&
-          existsSync(legacyMixedServerConfigPath(dataRoot)) &&
-          !existsSync(bootConfigPath(dataRoot))
-        ) {
-          // Acquire the instance lock before inspecting existing SQLite DBs off-Main so we never
-          // touch storage owned by another running Core process (S-1) and refuse mixed fileless S2
-          // roots before legacy server.jsonc is parsed or affects templates, listeners, Vault, or mode.
-          ensureCanonicalDirectory(dirname(dataRootLockPath(dataRoot)), 0o777, 'retry-creation');
-          lock = acquireDataRootLock(dataRoot, { bootId });
-          let probeError: unknown;
-          try {
-            hasActiveS2Config = await hasPersistedS2ConfigHeadsInExistingDbs(
-              dataRoot,
-              stopping.signal
-            );
-          } catch (error) {
-            probeError = error;
-          }
-          // Drain and close the temporary Storage Worker BEFORE prepareDatabases opens SQLite on
-          // Main; a close failure blocks preparation and leaves the lock owned until process end.
-          let closeError: unknown;
-          try {
-            await shutdownCoreStorageClient(dataRoot, { drain: true });
-          } catch (error) {
-            closeError = error;
-          }
-          if (closeError !== undefined) {
-            logRedactedErrorCause('boot_config_storage_close_failed', closeError, {});
-          }
-          if (probeError !== undefined) throw probeError;
-          if (closeError !== undefined) throw closeError;
-        }
         const startup = loadStartupBootAndConfig({
           dataRoot,
           env: process.env,
           runtimeConfigOptions: options,
-          hasActiveS2Config,
         });
-        configAuthority = startup.authority;
         mode = startup.mode;
         resolveBetterAuthSecret(process.env, mode);
-        let initialSnapshot = startup.initialSnapshot;
-        if (startup.authority === 'unconverted-legacy') {
-          ensureConfigTemplateSurface(dataRoot, {
-            releaseWorkerImage: bootReleaseIdentity.workerImage,
-          });
-          initialSnapshot = loadRuntimeConfig(dataRoot, options);
-        }
+        const initialSnapshot = startup.initialSnapshot;
         listeners = await prepareListeners(process.env, mode, initialSnapshot.openKitConfig);
         runtimeConfig = createRuntimeConfigManager({
           dataRoot,
@@ -217,7 +169,7 @@ const boot = await runBootPhases({
         if (freshInitialization)
           ensureLayout(dataRoot, {
             releaseWorkerImage: required(bootReleaseIdentity, 'release identity').workerImage,
-            seedLegacyConfigTemplates: configAuthority === 'unconverted-legacy',
+            seedLegacyConfigTemplates: false,
           });
         // A restored data root can lack the empty directory that holds the lock.
         else ensureCanonicalDirectory(dirname(dataRootLockPath(dataRoot)), 0o777, 'retry-creation');
@@ -241,7 +193,7 @@ const boot = await runBootPhases({
         const { migrationIds } = await prepareDatabases(dataRoot, {
           freshInitialization,
           releaseWorkerImage: required(bootReleaseIdentity, 'release identity').workerImage,
-          initializeShippedConfigDefaults: configAuthority !== 'unconverted-legacy',
+          initializeShippedConfigDefaults: true,
         });
         databasesReady = true;
         const layout = readDataRootLayoutMarker(dataRoot);
@@ -385,6 +337,21 @@ async function serve(core: CoreComposition, server: CoreListeners): Promise<void
   if (serverMode) {
     const issued = await ensureServerBootstrapTokenForStartup({ dataRoot });
     if (issued) writeServerBootstrapTokenEmission(dataRoot, issued);
+    if (!config().server?.publicBaseUrl && !config().server?.cors?.origins?.length) {
+      const posture = issued
+        ? null
+        : await readAuthSecurityPostureOffMain(dataRoot, { serverMode: true });
+      if (
+        issued ||
+        (posture &&
+          posture.activeUserCount === 0 &&
+          (posture.bootstrapState === 'pending' || posture.bootstrapState === 'expired'))
+      ) {
+        console.warn(
+          'No initial browser origin is configured for server mode before administrator bootstrap. Stop NanoCore and run: openkit-operator bootstrap set-browser-origin --data-root <DATA_ROOT> --origin <exact-origin>'
+        );
+      }
+    }
   }
   const betterAuth = serverMode
     ? createBetterAuth(

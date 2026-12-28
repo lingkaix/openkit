@@ -6,10 +6,10 @@ export type ConnectorCheckInput = OperationInput<'action.connector-check'>;
 export type ConnectorCheckOutput = OperationOutput<'action.connector-check'>;
 export type ConnectorInspectOutput = OperationOutput<'administration.connector-inspect'>;
 export type ConnectorListOutput = OperationOutput<'administration.connector-list'>;
-export type GeneralConnectorDeclaration = ConnectorCheckInput['declaration'];
-export type GeneralConnectorAuth = ConnectorCheckOutput['authentication'];
+export type ConnectorDeclaration = ConnectorCheckInput['declaration'];
+export type ConnectorAuth = ConnectorCheckOutput['authentication'];
 
-/** One compiled constant fixed by Core inside a general HTTP-OpenAPI Action. */
+/** One compiled constant fixed by Core inside an HTTP-OpenAPI Action. */
 export interface PreviewConstantBinding {
   readonly place: string;
   readonly name: string;
@@ -129,7 +129,7 @@ export interface ProjectedConnectorPreview {
   readonly declarationDigest: string;
   readonly entryId: string;
   readonly endpoint: string;
-  readonly authentication: GeneralConnectorAuth;
+  readonly authentication: ConnectorAuth;
   readonly catalogRevision: number | null;
   readonly policyWrites: number | null;
   readonly summary: string;
@@ -228,7 +228,7 @@ export type ParsedProposalDocument =
       readonly ok: true;
       readonly entryId: string;
       readonly endpoint: string;
-      readonly declaration: GeneralConnectorDeclaration;
+      readonly declaration: ConnectorDeclaration;
       readonly declarationFields: readonly {
         readonly name: string;
         readonly required: boolean;
@@ -338,7 +338,7 @@ function matchingAudienceGrant(
 /**
  * Parses a pasted or uploaded proposal JSON document.
  * Accepts either a full proposal (`{ entryId, endpoint, declaration }`) or a bare
- * `GeneralConnectorDeclaration` (`{ kind: 'http-openapi', ... }`) paired with form fields.
+ * `ConnectorDeclaration` (`{ kind: 'http-openapi', ... }`) paired with form fields.
  */
 export function parseProposalText(
   rawText: string,
@@ -428,7 +428,7 @@ export function parseProposalText(
     ok: true,
     entryId,
     endpoint,
-    declaration: declObj as unknown as GeneralConnectorDeclaration,
+    declaration: declObj as unknown as ConnectorDeclaration,
     declarationFields,
   };
 }
@@ -697,13 +697,12 @@ export function projectConnectorPreview(
   };
 }
 
-/** Projects a complete general connector selection from `administration.connector-inspect`. */
+/** Projects a complete connector selection from `administration.connector-inspect`. */
 export function currentSelectionFromInspect(
   inspect: ConnectorInspectOutput | null
 ): ProjectedCurrentSelection | null {
   if (!inspect?.entry.currentDigest || !inspect.entry.binding) return null;
   const { connection, revision, enabled } = inspect.entry.binding;
-  if (!('kind' in connection) || connection.kind !== 'http-openapi') return null;
   return {
     versionDigest: inspect.entry.currentDigest,
     bindingRevision: revision,

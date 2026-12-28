@@ -51,7 +51,7 @@ afterEach(closeWorkerEnvironmentFixtures);
 
 describe('The deletion of a Worker storage', () => {
   it('needs no Host for a storage without one and a proof of the erasure for every other one, and a repeat gets the same answer', async () => {
-    const env = await setupAdminFixture();
+    const env = await setupAdminFixture({ initializePolicy: true });
     const { fixture, actor, caller, admission, workThreadId } = env;
     const targetId = 'nh_purge_test';
     const deploymentId = allocateEntityId('dep');
@@ -226,10 +226,31 @@ describe('The deletion of a Worker storage', () => {
     expect(lostRepeat.environment?.state).toBe('purge-pending');
     expect(purgeStorage).toHaveBeenCalledTimes(3);
 
-    // Expire the purge receipt in idempotency_requests: prior audit decision still governs!
-    fixture.workspace
-      .prepare(`UPDATE idempotency_requests SET expires_at = '2020-01-01T00:00:00.000Z'`)
-      .run();
+    const dayMs = 86_400_000;
+    const agePurgeRequest = (requestId: string) => {
+      const createdMs = Date.now() - 8 * dayMs;
+      const createdAt = new Date(createdMs).toISOString();
+      const expiresAt = new Date(createdMs + 7 * dayMs).toISOString();
+      expect(
+        fixture.workspace
+          .prepare(
+            `UPDATE idempotency_requests SET created_at = ?, expires_at = ?
+             WHERE command_name = 'worker_environment.purge' AND request_id = ?`
+          )
+          .run(createdAt, expiresAt, requestId).changes
+      ).toBe(1);
+      expect(
+        fixture.workspace
+          .prepare(
+            `UPDATE audit_events SET created_at = ?
+             WHERE action = 'worker_environment.purge.recorded' AND request_id = ?`
+          )
+          .run(createdAt, requestId).changes
+      ).toBe(1);
+    };
+
+    // Age only lostReqId (exact 7d receipt lifetime + matching Audit created_at; purge_decided_at unchanged).
+    agePurgeRequest(lostReqId);
 
     // Exact repeat after expiry STILL returns 'unknown' without revision_conflict or second deletion.
     const lostExpiredRepeat = await operations.purge(
@@ -420,15 +441,9 @@ describe('The deletion of a Worker storage', () => {
       ).toEqual(retainedResult);
     };
     await repeatEarlier();
-    fixture.workspace
-      .prepare(`UPDATE idempotency_requests SET expires_at = '2020-01-01T00:00:00.000Z'`)
-      .run();
-    await repeatEarlier();
-    expect(purgeStorage).toHaveBeenCalledTimes(3);
-    expect(inspectStorage).toHaveBeenCalledTimes(4);
 
     // The receipt and the recorded decision commit together, and only the receipt ends, after 7 days.
-    // With one of them gone too early, changed, or in a newer format, nothing is decided.
+    // Before expiry, with one of them gone too early, changed, or in a newer format, nothing is decided.
     const repeatRetained = (expectedRevision = pendingRev) =>
       operations.purge(
         opCtx,
@@ -442,7 +457,6 @@ describe('The deletion of a Worker storage', () => {
     const audit = `UPDATE audit_events SET`;
     const ofRequest = ` WHERE request_id = ?`;
     const run = (sql: string) => fixture.workspace.prepare(sql + ofRequest).run(retainedReqId);
-    run(`${receipt} expires_at = '2999-01-01T00:00:00.000Z'`);
     const outcome = (column: string, value: string) =>
       `${column} = json_set(${column}, '$.purgeResult.outcome', '${value}')`;
     for (const [damage, repair] of [
@@ -464,9 +478,20 @@ describe('The deletion of a Worker storage', () => {
       run(repair!);
       expect(await repeatRetained()).toEqual(retainedResult);
     }
-    // After 7 days the receipt may be pruned. The recorded decision still answers.
-    run(`DELETE FROM idempotency_requests`);
-    run(`${audit} created_at = '2020-01-01T00:00:00.000Z'`);
+
+    // Age only the remaining tested pairs (exact 7d receipt lifetime + matching Audit created_at; purge_decided_at unchanged).
+    agePurgeRequest(bareMissingReqId);
+    agePurgeRequest(retainedReqId);
+    // Retained-expired receipt + aged decision still replay identically and refuse changed input (A-PRT-109).
+    await repeatEarlier();
+    await expect(repeatRetained(pendingRev + 1)).rejects.toMatchObject({
+      code: 'idempotency_key_conflict',
+    });
+    expect(purgeStorage).toHaveBeenCalledTimes(3);
+    expect(inspectStorage).toHaveBeenCalledTimes(4);
+
+    // After 7 days the receipt may be pruned. The aged recorded decision still answers identically.
+    expect(run(`DELETE FROM idempotency_requests`).changes).toBe(1);
     expect(await repeatRetained()).toEqual(retainedResult);
     await expect(repeatRetained(pendingRev + 1)).rejects.toMatchObject({
       code: 'idempotency_key_conflict',
@@ -476,7 +501,7 @@ describe('The deletion of a Worker storage', () => {
   });
 
   it('asks for recovery when Core stopped between the deletion and its receipt (A-PRT-106)', async () => {
-    const env = await setupAdminFixture();
+    const env = await setupAdminFixture({ initializePolicy: true });
     const { fixture, actor, caller, admission, workThreadId } = env;
     const targetId = 'nh_cut_test';
     const deploymentId = allocateEntityId('dep');
@@ -617,7 +642,7 @@ describe('The deletion of a Worker storage', () => {
   });
 
   it('takes a missing object for no proof in the composition that Core uses', async () => {
-    const env = await setupAdminFixture();
+    const env = await setupAdminFixture({ initializePolicy: true });
     const { fixture, actor, caller, admission, workThreadId } = env;
     const targetId = 'nh_composed_v7';
     const deploymentId = allocateEntityId('dep');
@@ -1217,7 +1242,7 @@ describe('The deletion of a Worker storage', () => {
   });
 
   it('stays unknown when the proof comes after its time', async () => {
-    const env = await setupAdminFixture();
+    const env = await setupAdminFixture({ initializePolicy: true });
     const { fixture, actor, caller, admission, workThreadId } = env;
     const targetId = 'nh_v8_late';
     const deploymentId = allocateEntityId('dep');
@@ -1365,7 +1390,7 @@ describe('The deletion of a Worker storage', () => {
   });
 
   it('is complete when the proof was seen in time and settled later', async () => {
-    const env = await setupAdminFixture();
+    const env = await setupAdminFixture({ initializePolicy: true });
     const { fixture, actor, caller, admission, workThreadId } = env;
     const targetId = 'nh_v7_timely';
     const deploymentId = allocateEntityId('dep');

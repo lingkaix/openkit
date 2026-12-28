@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { ConnectorConnectionSchema } from './action-declaration.js';
+import { ConnectorCatalogSchema, ConnectorConnectionSchema } from './action-declaration.js';
+import { SupplyCatalogConfigV2Schema } from './config-kinds.js';
+import { parseWorkspaceMcpServerCatalog, WorkspaceMcpServerCatalogSchema } from './mcp-catalog.js';
 import {
   ActionMcpGrantTargetSchema,
   isKnownMcpPersonActionEffect,
@@ -267,25 +269,174 @@ describe('external Actions stored catalog formats', () => {
     );
   });
 
-  it('accepts optional unique shopIds on ConnectorConnectionSchema and rejects invalid or duplicate entries', () => {
-    const baseConnection = {
-      connectionId: 'pos-main',
-      region: 'US' as const,
-      corporationId: 'corp_1',
+  it('validates http-openapi ConnectorConnectionSchema and refuses stored catalogs with the removed http kind by entry ID', () => {
+    const validConnection = {
+      kind: 'http-openapi' as const,
+      connectionId: 'ledger-main',
+      endpoint: 'https://ledger.example.invalid/api',
+      accountId: 'acct-primary',
+      connectionValues: {},
       workspaceIds: [WORKSPACE_ID],
-      grants: { appKey: GRANT_A, secretKey: GRANT_B },
+      audiences: { people: true, workers: true },
+      grants: { people: { secret: GRANT_A }, workers: { secret: GRANT_B } },
     };
-    expect(ConnectorConnectionSchema.parse(baseConnection).shopIds).toBeUndefined();
+    expect(ConnectorConnectionSchema.parse(validConnection).endpoint).toBe(
+      'https://ledger.example.invalid/api'
+    );
     expect(
-      ConnectorConnectionSchema.parse({ ...baseConnection, shopIds: ['shop_b', 'shop_a'] }).shopIds
-    ).toEqual(['shop_b', 'shop_a']);
-    expect(
-      ConnectorConnectionSchema.safeParse({ ...baseConnection, shopIds: ['shop_a', 'shop_a'] })
-        .success
+      ConnectorConnectionSchema.safeParse({
+        ...validConnection,
+        grants: { people: { secret: GRANT_A }, workers: { secret: GRANT_A } },
+      }).success
     ).toBe(false);
-    expect(
-      ConnectorConnectionSchema.safeParse({ ...baseConnection, shopIds: ['bad shop!'] }).success
-    ).toBe(false);
+
+    const legacyCatalog = {
+      entries: [
+        {
+          id: 'old-billing',
+          removed: false,
+          currentDigest: `sha256:${'a'.repeat(64)}`,
+          binding: {
+            revision: 1,
+            enabled: true,
+            connection: {
+              connectionId: 'old-billing',
+              workspaceIds: [WORKSPACE_ID],
+            },
+          },
+        },
+      ],
+      versions: [
+        {
+          entryId: 'old-billing',
+          digest: `sha256:${'a'.repeat(64)}`,
+          createdAt: '2026-12-28T00:00:00.000Z',
+          declaration: {
+            kind: 'http',
+            authentication: 'custom',
+            actions: [],
+          },
+        },
+      ],
+    };
+    const directResult = ConnectorCatalogSchema.safeParse(legacyCatalog);
+    expect(directResult.success).toBe(false);
+    if (!directResult.success) {
+      expect(directResult.error.issues.some((issue) => issue.message.includes('old-billing'))).toBe(
+        true
+      );
+      expect(
+        directResult.error.issues.some((issue) => issue.message.includes('removed "http"'))
+      ).toBe(true);
+    }
+
+    const readerResult = ResourceCatalogDocumentReaderSchema.safeParse({
+      ...baseCatalog(),
+      connectors: legacyCatalog,
+    });
+    expect(readerResult.success).toBe(false);
+    if (!readerResult.success) {
+      expect(readerResult.error.issues.some((issue) => issue.message.includes('old-billing'))).toBe(
+        true
+      );
+    }
+  });
+
+  it('refuses retired local-process stdio MCP entries on read, write, and stopped upgrade naming the setting and removal step without disclosing command arguments', () => {
+    const retiredCommand = 'node';
+    const retiredArg = 'secret-local-server.js';
+    const retiredStdioVersion = {
+      createdAt: '2026-12-28T00:00:00.000Z',
+      declaration: {
+        kind: 'stdio',
+        command: retiredCommand,
+        args: [retiredArg, '--offline'],
+      },
+      digest: `sha256:${'b'.repeat(64)}`,
+      digestFormat: 'openkit-mcp-config-v1' as const,
+      entryId: 'retired-echo',
+      packageRootDigest: null,
+      pluginVersionDigest: null,
+      provenance: { pluginMemberKey: null, sourceCommit: null, uploadedSourceId: null },
+      publisherLabel: null,
+    };
+
+    for (const [label, result] of [
+      [
+        'catalog-reader',
+        ResourceCatalogDocumentReaderSchema.safeParse({
+          ...baseCatalog(),
+          mcp: {
+            ...baseCatalog().mcp,
+            versions: [retiredStdioVersion],
+          },
+        }),
+      ],
+      [
+        'supply-v2-upgrade',
+        SupplyCatalogConfigV2Schema.safeParse({
+          schemaVersion: 2,
+          scope: 'workspace',
+          skills: { entries: [], versions: [], pins: [] },
+          mcp: {
+            entries: [
+              {
+                availability: 'available',
+                currentVersionDigest: retiredStdioVersion.digest,
+                displayName: 'Retired Echo',
+                id: 'retired-echo',
+              },
+            ],
+            versions: [retiredStdioVersion],
+            bindings: [],
+            disabledServerIds: [],
+          },
+          plugins: { entries: [], versions: [], installations: [] },
+          connectors: { entries: [], versions: [] },
+          lightApps: { entries: [], versions: [], pins: [] },
+        }),
+      ],
+      [
+        'workspace-mcp-catalog',
+        WorkspaceMcpServerCatalogSchema.safeParse({
+          schemaVersion: 1,
+          servers: [
+            {
+              id: 'retired-echo',
+              enabled: false,
+              allowedTools: ['echo'],
+              schemaPolicy: 'tracking',
+              transport: { kind: 'stdio', command: retiredCommand, args: [retiredArg] },
+            },
+          ],
+        }),
+      ],
+    ] as const) {
+      expect(result.success, label).toBe(false);
+      if (!result.success) {
+        const joined = result.error.issues.map((issue) => issue.message).join('\n');
+        expect(joined, label).toContain('retired-echo');
+        expect(joined, label).toContain('stdio');
+        expect(joined, label).toMatch(/remove/i);
+        expect(joined, label).not.toContain(retiredArg);
+        expect(joined, label).not.toContain('--offline');
+      }
+    }
+
+    expect(() =>
+      parseWorkspaceMcpServerCatalog({
+        schemaVersion: 1,
+        servers: [
+          {
+            id: 'retired-echo',
+            enabled: false,
+            allowedTools: ['echo'],
+            schemaPolicy: 'tracking',
+            transport: { kind: 'stdio', command: retiredCommand, args: [retiredArg] },
+          },
+        ],
+      })
+    ).toThrow(/stdio.*retired-echo.*remove/i);
   });
 
   it('validates exact ActionMcpGrantTargetSchema destination fields', () => {

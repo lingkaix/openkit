@@ -1,6 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
@@ -14,18 +12,6 @@ import { historyCopy } from '../history/history-copy.js';
 import type { StorageWriteTx } from './control-store.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 
-const WORKSPACE_S3_SQL = readFileSync(
-  resolve(process.cwd(), 'drizzle/workspace/0013_s3_storage_formats_and_lifetime.sql'),
-  'utf8'
-);
-
-function execMigrationSql(db: Database.Database, sqlText: string): void {
-  for (const statement of sqlText.split('--> statement-breakpoint')) {
-    const trimmed = statement.trim();
-    if (trimmed.length > 0) db.exec(trimmed);
-  }
-}
-
 function openFeedbackTestDb(): {
   db: Database.Database;
   tx: StorageWriteTx;
@@ -35,7 +21,6 @@ function openFeedbackTestDb(): {
   const db = new Database(':memory:');
   db.pragma('foreign_keys = ON');
   applyNativeScopeMigrations(db, 'workspace');
-  execMigrationSql(db, WORKSPACE_S3_SQL);
 
   const workspaceId = allocateEntityId('ws');
   const threadId = allocateEntityId('th');

@@ -6,10 +6,7 @@ import {
   ResourceCatalogDocumentSchema,
   type SupplyCatalogConfigV2,
 } from '@openkit/config-schema';
-import {
-  isGeneralConnectorConnection,
-  type ResourceCatalogOwner,
-} from '@openkit/config-schema/action-declaration';
+import type { ResourceCatalogOwner } from '@openkit/config-schema/action-declaration';
 import type { ActorRef } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
@@ -170,10 +167,7 @@ function audiencesOfTarget(
   const entry = catalog.connectors?.entries.find((e) => e.id === target.targetId);
   const conn = entry?.binding?.connection;
   if (!entry?.binding?.enabled || !conn) return { workers: false, people: false };
-  if (isGeneralConnectorConnection(conn)) {
-    return { workers: conn.audiences.workers, people: conn.audiences.people };
-  }
-  return { workers: false, people: conn.shopIds !== undefined };
+  return { workers: conn.audiences.workers, people: conn.audiences.people };
 }
 
 /**

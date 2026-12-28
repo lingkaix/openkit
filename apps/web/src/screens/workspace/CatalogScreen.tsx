@@ -594,13 +594,10 @@ export function CatalogScreen() {
                       <p className="text-xs text-fg-muted">
                         {`${server.transportKind ?? 'unconfigured'} · ${server.enabled ? 'enabled' : 'inactive'}`}
                       </p>
-                      {server.inactive ? (
-                        <p className="text-xs text-fg-muted">{server.inactive.instruction}</p>
-                      ) : null}
                     </div>
                     <Button
                       size="sm"
-                      isDisabled={!!server.inactive || writeBlocked || updateBinding.isPending}
+                      isDisabled={writeBlocked || updateBinding.isPending}
                       onPress={() => {
                         if (!workspaceId) return;
                         updateBinding.mutate({
@@ -623,7 +620,6 @@ export function CatalogScreen() {
                     revision={revision}
                     server={server}
                     blocked={
-                      !!server.inactive ||
                       writeBlocked ||
                       catalog.isError ||
                       updateBinding.isPending ||
@@ -640,8 +636,6 @@ export function CatalogScreen() {
                       size="sm"
                       isDisabled={
                         writeBlocked ||
-                        !!server.inactive ||
-                        !!version.inactive ||
                         selectMcp.isPending ||
                         version.digest === server.currentVersionDigest
                       }

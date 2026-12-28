@@ -2290,11 +2290,11 @@ export function createVaultOperationImplementations(dependencies: {
       const authority = classifyDataRootConfigAuthority(dataRoot, {
         hasActiveS2Config: dependencies.runtimeConfigManager.hasActiveS2Config(),
       });
-      if (authority === 'unconverted-mixed') {
+      if (authority !== 's2-sqlite') {
         return providerApiKeyError(
           c,
-          'Refusing provider API-key configuration: unconverted mixed legacy config/server.jsonc coexists with S2 configuration authority.',
-          'unconverted_mixed_root',
+          'This Data Root comes from an earlier release. This release supports a fresh install only. Nothing was changed. Install a fresh Data Root, or restore only a whole-Server backup made by this release.',
+          'unconverted_root_requires_stopped_conversion',
           409
         );
       }

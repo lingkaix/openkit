@@ -5597,6 +5597,13 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           earlierWorkspaceUpdate(tx, row.id, input.update.requestId) === 'completed';
         const dataRoot = input.update.dataRoot;
         const authority = dataRoot ? classifyDataRootConfigAuthority(dataRoot) : 's2-sqlite';
+        if (authority !== 's2-sqlite') {
+          throw refusal(
+            'unconverted_root_requires_stopped_conversion',
+            'workspace-record-update-earlier-release',
+            'project'
+          );
+        }
         let baseConfigDigest: string | null = null;
         let settingsRevision: {
           readonly revisionId: string;
@@ -5719,10 +5726,14 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       }
       const dataRoot = ctx.dataRoot ?? input.update.dataRoot;
       const rootAuthority = dataRoot ? classifyDataRootConfigAuthority(dataRoot) : 's2-sqlite';
-      if (rootAuthority === 'unconverted-mixed') {
-        throw refusal('recovery_required', 'workspace-update-mixed-root', 'execute');
+      if (rootAuthority !== 's2-sqlite') {
+        throw refusal(
+          'unconverted_root_requires_stopped_conversion',
+          'workspace-update-earlier-release',
+          'execute'
+        );
       }
-      const isS2Root = rootAuthority === 's2-sqlite';
+      const isS2Root = true;
 
       if (isS2Root) {
         const workspaceRoot = dataRoot
@@ -6425,10 +6436,14 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       const reservedPersonal = isReservedPersonalWorkspaceInTx(ctx.tx, row);
       const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', stage.workspaceId);
       const rootAuthority = classifyDataRootConfigAuthority(dataRoot);
-      if (rootAuthority === 'unconverted-mixed') {
-        throw refusal('recovery_required', 'workspace-stage-mixed-root', 'execute');
+      if (rootAuthority !== 's2-sqlite') {
+        throw refusal(
+          'unconverted_root_requires_stopped_conversion',
+          'workspace-stage-earlier-release',
+          'execute'
+        );
       }
-      const isS2Root = rootAuthority === 's2-sqlite';
+      const isS2Root = true;
 
       const targetPath = workspaceGenerationPath(
         workspaceRoot,
@@ -6906,10 +6921,14 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         throw refusal('revision_conflict', 'workspace-activate-rev', 'execute');
       }
       const rootAuthority = classifyDataRootConfigAuthority(dataRoot);
-      if (rootAuthority === 'unconverted-mixed') {
-        throw refusal('recovery_required', 'workspace-activate-mixed-root', 'execute');
+      if (rootAuthority !== 's2-sqlite') {
+        throw refusal(
+          'unconverted_root_requires_stopped_conversion',
+          'workspace-activate-earlier-release',
+          'execute'
+        );
       }
-      const isS2Root = rootAuthority === 's2-sqlite';
+      const isS2Root = true;
       const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', activate.workspaceId);
       const genPath = workspaceGenerationPath(
         workspaceRoot,

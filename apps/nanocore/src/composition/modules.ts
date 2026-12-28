@@ -67,6 +67,9 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     assistantTurns: assistant.turns,
     execution: execution.turnExecution,
   });
+  execution.bindTurnInterruptAdmission((input, context, options) =>
+    admission.interrupt(input, context, options)
+  );
   const history = createHistoryModule(
     services,
     execution.readTurnFacts,

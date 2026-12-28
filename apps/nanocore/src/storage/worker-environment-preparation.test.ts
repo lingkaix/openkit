@@ -14,6 +14,7 @@ import { effectivePolicyStatementDigest } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { disableCanonicalUserOffMain } from '../auth/identity-storage.js';
 import { createExecutionModule } from '../composition/execution.js';
 import {
   agentKindDescriptor,
@@ -34,7 +35,7 @@ import { putItems } from '../history/history-items.js';
 import { readThreadRow } from '../history/history-records.js';
 import { createTurn as createTurnInTx, endTurn as endTurnInTx } from '../history/history-turns.js';
 import { getTurn, listThreadTurns, workspaceHistory } from '../history/work-history.js';
-import { createTurn, endTurn } from '../history/work-history-writes.js';
+import { createThread, createTurn, endTurn } from '../history/work-history-writes.js';
 import {
   mutateNanoHostDesiredObjectsOffMain,
   recordWorkerImageSettlementOffMain,
@@ -49,11 +50,20 @@ import {
 } from '../policy/policy-revision-kind.js';
 import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import { ProviderRegistry } from '../providers/registry.js';
-import { mutateExecutionSandboxLifecycleOffMain } from '../runtime/execution-turn-storage-ops.js';
+import {
+  claimWorkerTurnOffMain,
+  mutateExecutionSandboxLifecycleOffMain,
+  updateWorkerAttemptOffMain,
+} from '../runtime/execution-turn-storage-ops.js';
 import type { PreparedWorkerEnvironmentImage } from '../runtime/worker-environment-runtime-effects.js';
 import { prepareWorkerStorageContributor } from '../runtime/worker-storage-binding-records.js';
-import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
+import {
+  mutateWorkerStorageBindingOffMain,
+  readWorkerStorageBindingOffMain,
+} from '../runtime/worker-storage-binding-storage-ops.js';
 import { configStorageOperations } from '../storage-operations/config.js';
+import { createTurnAdmission } from '../turns/turn-admission.js';
+import { admitStartedTurn, recordTurnInterruption } from '../turns/turn-commands.js';
 import {
   createWorkerEnvironmentActivation,
   parseRetainedActivationResultBody,
@@ -979,46 +989,23 @@ describe('The preparation of a Worker environment', () => {
       requestId: randomUUID(),
     });
     await endTurn(supHistory, supTurn.id, { outcome: 'completed', completedAt: supNow });
-    const supAttemptId = `att_${randomUUID()}`;
-    const supQueueId = `sched_${randomUUID()}`;
-    fixture.core
-      .prepare(
-        `INSERT INTO scheduler_admission_entries (
-           backend_id, input_hash, queue_entry_id, request_id, trigger_actor_json,
-           server_admin_token_id, credential_ref_json, workspace_cwd, workspace_roots_json,
-           workspace_id, thread_id, turn_id, input_id, input_digest, requested_agent_id,
-           enqueued_at, status, schema_version
-         ) VALUES ('nanohost', ?, ?, ?, ?, NULL, NULL, '/workspace', '[]', ?, ?, ?, ?, ?, 'agent_codex_host', ?, 'dispatched', 1)`
-      )
-      .run(
-        'c'.repeat(64),
-        supQueueId,
-        randomUUID(),
-        JSON.stringify({ kind: 'user', id: env.adminUserId }),
-        fixture.workspaceId,
-        workThreadId,
-        supTurn.id,
-        `in_${supTurn.id}`,
-        'd'.repeat(64),
-        supNow
-      );
-    fixture.core
-      .prepare(
-        `INSERT INTO scheduler_execution_attempts (
-           attempt_id, queue_entry_id, workspace_id, thread_id, turn_id,
-           launch_id, input_ref, phase, disposition, created_at, schema_version
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', 'accepted', ?, 1)`
-      )
-      .run(
-        supAttemptId,
-        supQueueId,
-        fixture.workspaceId,
-        workThreadId,
-        supTurn.id,
-        supLaunchId,
-        `aep_${supTurn.id}`,
-        supNow
-      );
+    const supClaim = await claimWorkerTurnOffMain(fixture.dataRoot, {
+      backendId: 'nanohost',
+      requestId: randomUUID(),
+      workspaceId: fixture.workspaceId,
+      threadId: workThreadId,
+      turnId: supTurn.id,
+      inputId: `in_${supTurn.id}`,
+      inputDigest: 'd'.repeat(64),
+      triggerActor: { kind: 'user', id: env.adminUserId },
+      requestedAgentId: 'agent_codex_host',
+      workspaceRoots: [],
+      credentialRef: null,
+      launchId: supLaunchId,
+      othersWaiting: 0,
+    });
+    expect(supClaim.status).toBe('claimed');
+    if (supClaim.status !== 'claimed') throw new Error('Expected claimed Turn.');
     await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
       kind: 'join-participant',
       sandboxRuntimeId: supSandboxRuntimeId,
@@ -1026,7 +1013,7 @@ describe('The preparation of a Worker environment', () => {
       workspaceId: fixture.workspaceId,
       threadId: workThreadId,
       turnId: supTurn.id,
-      attemptId: supAttemptId,
+      attemptId: supClaim.attemptId,
       launchId: supLaunchId,
       agentId: 'agent_codex_host',
       principalId: env.adminUserId,
@@ -1141,6 +1128,16 @@ describe('The preparation of a Worker environment', () => {
     await expect(
       activation.activate({ actor, caller }, { ...activationRequest, requestId: randomUUID() })
     ).rejects.toMatchObject({ code: 'recovery_required' });
+
+    await closeInterruptedWorkerEnvironmentActivationsOffMain(
+      fixture.dataRoot,
+      fixture.workspaceId
+    );
+    publishAgentConfig.mockRejectedValueOnce(new Error('transport dropped during commit'));
+    await expect(
+      activation.activate({ actor, caller }, { ...activationRequest, requestId: randomUUID() })
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+    expect(replaceResidentWork).not.toHaveBeenCalled();
   });
 
   it('replaces a running environment with the supply that the Gateway observed outside the main thread', async () => {
@@ -1231,51 +1228,25 @@ describe('The preparation of a Worker environment', () => {
       start: true,
       requestId: randomUUID(),
     });
-    await endTurn(history, priorTurn.id, {
-      outcome: 'completed',
-      completedAt: new Date().toISOString(),
+    const priorClaim = await claimWorkerTurnOffMain(fixture.dataRoot, {
+      backendId: 'nanohost',
+      requestId: randomUUID(),
+      workspaceId: fixture.workspaceId,
+      threadId: workThreadId,
+      turnId: priorTurn.id,
+      inputId: `in_${priorTurn.id}`,
+      inputDigest: 'b'.repeat(64),
+      triggerActor: { kind: 'user', id: env.adminUserId },
+      requestedAgentId: 'agent_codex_host',
+      workspaceRoots: [],
+      credentialRef: null,
+      launchId,
+      othersWaiting: 0,
     });
-    const priorAttemptId = `att_${randomUUID()}`;
-    const priorQueueId = `sched_${randomUUID()}`;
-    const priorNow = new Date().toISOString();
-    fixture.core
-      .prepare(
-        `INSERT INTO scheduler_admission_entries (
-           backend_id, input_hash, queue_entry_id, request_id, trigger_actor_json,
-           server_admin_token_id, credential_ref_json, workspace_cwd, workspace_roots_json,
-           workspace_id, thread_id, turn_id, input_id, input_digest, requested_agent_id,
-           enqueued_at, status, schema_version
-         ) VALUES ('nanohost', ?, ?, ?, ?, NULL, NULL, '/workspace', '[]', ?, ?, ?, ?, ?, 'agent_codex_host', ?, 'dispatched', 1)`
-      )
-      .run(
-        'a'.repeat(64),
-        priorQueueId,
-        randomUUID(),
-        JSON.stringify({ kind: 'user', id: env.adminUserId }),
-        fixture.workspaceId,
-        workThreadId,
-        priorTurn.id,
-        `in_${priorTurn.id}`,
-        'b'.repeat(64),
-        priorNow
-      );
-    fixture.core
-      .prepare(
-        `INSERT INTO scheduler_execution_attempts (
-           attempt_id, queue_entry_id, workspace_id, thread_id, turn_id,
-           launch_id, input_ref, phase, disposition, created_at, schema_version
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', 'accepted', ?, 1)`
-      )
-      .run(
-        priorAttemptId,
-        priorQueueId,
-        fixture.workspaceId,
-        workThreadId,
-        priorTurn.id,
-        launchId,
-        `aep_${priorTurn.id}`,
-        priorNow
-      );
+    expect(priorClaim.status).toBe('claimed');
+    if (priorClaim.status !== 'claimed') throw new Error('Expected claimed Turn.');
+    const priorAttemptId = priorClaim.attemptId;
+    const priorParticipantId = `sp_${randomUUID()}`;
     await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
       kind: 'join-participant',
       sandboxRuntimeId,
@@ -1296,10 +1267,17 @@ describe('The preparation of a Worker environment', () => {
       workSlotRef: activatedVol.currentWorkSlotRef!,
       harnessInstanceId: `hinst_${randomUUID()}`,
       harnessHandleId: `hhandle_${randomUUID()}`,
-      participantId: `sp_${randomUUID()}`,
+      participantId: priorParticipantId,
     });
 
-    const initialAgentV2 = sampleAgentV2();
+    const baseAgentV2 = sampleAgentV2();
+    const initialAgentV2: AgentConfigV2 = {
+      ...baseAgentV2,
+      runtime: {
+        ...baseAgentV2.runtime,
+        binaries: [...baseAgentV2.runtime.binaries, { id: 'node', path: '/usr/local/bin/node' }],
+      },
+    };
     const seededAgent = seedCoreAgentInSqlite(fixture, initialAgentV2);
     controlStoreFor(fixture.workspace).write((tx) =>
       ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId: fixture.workspaceId })
@@ -1307,7 +1285,13 @@ describe('The preparation of a Worker environment', () => {
     // Fileless S2 root: zero disk config/agents/*.agent.jsonc file exists.
     expect(existsSync(join(fixture.dataRoot, 'config', 'agents', 'codex.agent.jsonc'))).toBe(false);
 
-    const parsedManifest = JSON.parse(sampleAgentManifestJson());
+    const parsedManifest = {
+      ...JSON.parse(sampleAgentManifestJson()),
+      runtime: {
+        ...JSON.parse(sampleAgentManifestJson()).runtime,
+        binaries: initialAgentV2.runtime.binaries,
+      },
+    };
     const subscriptionProviders = new ProviderRegistry([
       {
         id: 'codex-sub',
@@ -1402,6 +1386,7 @@ describe('The preparation of a Worker environment', () => {
       },
     } as OperationAdmissionOwner;
 
+    const interruptedTurnIds: string[] = [];
     const storedImageObjects = new Map<string, Record<string, unknown>>();
     const shutdown = new AbortController();
     const execution = createExecutionModule(
@@ -1413,7 +1398,86 @@ describe('The preparation of a Worker environment', () => {
         releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
         runtimeConfig: runtimeConfigMock,
         shutdown: shutdown.signal,
-        invoke: vi.fn(async () => ({})),
+        invoke: vi.fn(async (op: string, payload: Record<string, unknown>) => {
+          if (op === 'turn.interrupt') {
+            const turnId = String(payload.turnId);
+            interruptedTurnIds.push(turnId);
+            const nowDone = new Date().toISOString();
+            const stopRequestId = `stop_${randomUUID()}`;
+            const futureIso = new Date(Date.now() + 60_000).toISOString();
+            await endTurn(history, turnId, {
+              outcome: 'interrupted',
+              completedAt: nowDone,
+            });
+            await updateWorkerAttemptOffMain(fixture.dataRoot, {
+              kind: 'closing',
+              attemptId: priorAttemptId,
+              disposition: 'not_accepted',
+            });
+            await updateWorkerAttemptOffMain(fixture.dataRoot, {
+              kind: 'close',
+              attemptId: priorAttemptId,
+            });
+            await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+              kind: 'begin-stop',
+              sandboxRuntimeId,
+              stopRequestId,
+              stopDeadlineAt: futureIso,
+            });
+            // Missing owner seam (TA-7 FINDING): mutateNanoHostDesiredObjectsOffMain has no standalone
+            // sandbox exact_stop settlement entry without a live NanoHost runtime spec; matches
+            // storage/test-support/worker-environment-fixture.ts:280.
+            fixture.core
+              .prepare(
+                `INSERT INTO host_desired_objects (
+                   target_id, object_id, kind, want, spec_json, spec_digest,
+                   desired_revision, ever_contacted, origin_epoch_id,
+                   last_status_json, settlement_meta_json,
+                   created_at, updated_at, settled_at, forgotten_at, schema_version
+                 ) VALUES (?, ?, 'sandbox', 'forget', ?, ?, 2, 2, ?, ?, ?, ?, ?, ?, ?, 1)`
+              )
+              .run(
+                targetId,
+                sandboxRuntimeId,
+                JSON.stringify({
+                  sandboxId: sandboxRuntimeId,
+                  incarnationId: sandboxRuntimeId,
+                  deleteRequestId: stopRequestId,
+                }),
+                `sha256:${'a'.repeat(64)}`,
+                physicalEpoch,
+                JSON.stringify({
+                  id: sandboxRuntimeId,
+                  kind: 'sandbox',
+                  phase: 'absent',
+                  proof: {
+                    kind: 'exact_stop',
+                    incarnationId: sandboxRuntimeId,
+                    sandboxId: sandboxRuntimeId,
+                    originPhysicalEpoch: physicalEpoch,
+                    observingPhysicalEpoch: physicalEpoch,
+                    writerObservation: {},
+                  },
+                }),
+                JSON.stringify({ stopRequestId }),
+                nowDone,
+                nowDone,
+                nowDone,
+                nowDone
+              );
+            await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+              kind: 'complete-stop',
+              sandboxRuntimeId,
+              physicalEpoch,
+              receiptStoreId: STORE_ID,
+              stopProof: {
+                kind: 'exact-stop',
+                stopRequestId,
+              },
+            });
+          }
+          return {};
+        }),
       } as never,
       {
         objectExchange: {
@@ -1550,35 +1614,52 @@ describe('The preparation of a Worker environment', () => {
       ),
     });
 
-    // Activate with replaceNow: MUST resolve subscription supply exclusively via async gateway.observeSupply!
-    const activated = (await actOp(
-      {
+    // Activate with replaceNow: MUST resolve subscription supply exclusively via async gateway.observeSupply,
+    // interrupt the named running Turn, prove storage fencing, admit the ordinary successor, and replay effect-free.
+    const activateRequest = {
+      affectedStorage: resolved.affectedStorage,
+      configuration: resolved.configuration,
+      confirmation: workerEnvironmentActivationConfirmation({
         affectedStorage: resolved.affectedStorage,
         configuration: resolved.configuration,
-        confirmation: workerEnvironmentActivationConfirmation({
-          affectedStorage: resolved.affectedStorage,
-          configuration: resolved.configuration,
-          image: resolved.image,
-          replaceNow: resolved.replaceNow,
-          resolvedCandidate,
-          target: resolved.target,
-        }),
+        image: resolved.image,
         replaceNow: resolved.replaceNow,
-        requestId: randomUUID(),
         resolvedCandidate,
         target: resolved.target,
-      },
-      { kind: 'public', actor, actorRef: { kind: 'user', id: env.adminUserId }, caller } as never
-    )) as {
-      affected: readonly { storageRef: string; disposition: string }[];
+      }),
+      replaceNow: resolved.replaceNow,
+      requestId: randomUUID(),
+      resolvedCandidate,
+      target: resolved.target,
+    };
+    const activateContext = {
+      kind: 'public',
+      actor,
+      actorRef: { kind: 'user', id: env.adminUserId },
+      caller,
+    } as never;
+    const activated = (await actOp(activateRequest, activateContext)) as {
+      affected: readonly { storageRef: string; expectedRevision: number; disposition: string }[];
+      configuration: { readonly revision: string } | null;
+    };
+    const replayedActivated = (await actOp(activateRequest, activateContext)) as {
+      affected: readonly { storageRef: string; expectedRevision: number; disposition: string }[];
       configuration: { readonly revision: string } | null;
     };
     shutdown.abort();
     await execution.stop?.();
 
+    expect(replayedActivated).toEqual(activated);
+    expect(interruptedTurnIds).toEqual([priorTurn.id]);
     expect(activated.configuration?.revision).toMatch(/^sha256:[a-f0-9]{64}$/);
     expect(activated.configuration?.revision).not.toBe(expectedRevision);
     expect(activated.affected).toHaveLength(1);
+    expect(activated.affected[0]).toMatchObject({
+      storageRef,
+      expectedRevision: activatedVol.revision,
+    });
+    // Without a real Host completing the new Sandbox allocation, disposition MUST NOT claim 'reattached'.
+    expect(['fenced', 'unknown']).toContain(activated.affected[0]?.disposition);
     expect(observeSupply).toHaveBeenCalled();
     expect(observedSubscriptionSpy).toHaveBeenCalled();
     expect(syncSubscriptionSpy).not.toHaveBeenCalled();
@@ -1597,12 +1678,696 @@ describe('The preparation of a Worker environment', () => {
     });
     expect(existsSync(join(fixture.dataRoot, 'config', 'agents', 'codex.agent.jsonc'))).toBe(false);
 
-    // Successor Turn was durably admitted on workThreadId with the replaceNow prompt!
+    // Prior Turn is interrupted and exactly one ordinary successor Turn was admitted on workThreadId.
     const turns = await listThreadTurns(
       workspaceHistory(fixture.dataRoot, fixture.workspaceId, caller),
       workThreadId
     );
-    expect(turns.some((turn) => turn.agentId === 'agent_codex_host')).toBe(true);
+    expect(turns).toHaveLength(2);
+    expect(turns.find((t) => t.id === priorTurn.id)?.status).toBe('interrupted');
+    expect(turns.some((t) => t.id !== priorTurn.id && t.agentId === 'agent_codex_host')).toBe(true);
+  });
+
+  it('enforces confirmed publication recheck, per-Turn interrupt admission, finished-Turn no-op, sibling isolation, and proved fencing on immediate replacement', async () => {
+    const env = await setupAdminFixture();
+    const { fixture, actor, caller, admission, adminThreadId, workThreadId } = env;
+    const actorRef = { kind: 'user' as const, id: env.adminUserId };
+    const targetId = 'nh_replace_consensus';
+    const deploymentId = allocateEntityId('dep');
+    const physicalEpoch = allocateEntityId('hepoch');
+    await bringHostOnline(fixture.dataRoot, targetId, deploymentId, physicalEpoch, STORE_ID);
+
+    const history = workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
+    const siblingThreadId = allocateEntityId('th');
+    const nowIso = new Date().toISOString();
+    await createThread(history, {
+      id: siblingThreadId,
+      owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+      name: 'Sibling Work',
+      preview: 'Sibling Work',
+      visibility: 'workspace',
+      entryPath: 'conversation',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      status: 'active',
+    } as never);
+
+    controlStoreFor(fixture.workspace).write((tx) =>
+      ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId: fixture.workspaceId })
+    );
+
+    const imageOld = `sha256:${'1'.repeat(64)}`;
+    const imageV2 = `sha256:${'7'.repeat(64)}`;
+    const imageV3 = `sha256:${'8'.repeat(64)}`;
+    const imageV4 = `sha256:${'9'.repeat(64)}`;
+    let activeResolvedDigest = imageV2;
+
+    const initialAgentV2 = sampleAgentV2(imageOld);
+    const seededAgent = seedCoreAgentInSqlite(fixture, initialAgentV2);
+    const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
+    runtimeConfig.publishCommittedConfigRevision(
+      { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'agent_codex_host' },
+      initialAgentV2,
+      false,
+      { revisionId: seededAgent.revisionId, documentDigest: seededAgent.documentDigest }
+    );
+
+    const originalPublish = runtimeConfig.publishCommittedConfigRevision.bind(runtimeConfig);
+    const wrappedRuntimeConfig = {
+      ...runtimeConfig,
+      current: () => runtimeConfig.current(),
+      hasActiveS2Config: () => true,
+      publishCommittedConfigRevision: (
+        key: Parameters<typeof runtimeConfig.publishCommittedConfigRevision>[0],
+        doc: Parameters<typeof runtimeConfig.publishCommittedConfigRevision>[1],
+        removed: boolean,
+        meta?: Parameters<typeof runtimeConfig.publishCommittedConfigRevision>[3]
+      ) => {
+        originalPublish(key, doc, removed, meta);
+      },
+      status: () => runtimeConfig.status(),
+    };
+
+    const interruptedTurns: string[] = [];
+    const storedImageObjects = new Map<string, Record<string, unknown>>();
+    const shutdown = new AbortController();
+    const admissionWithPersonal = {
+      ...admission,
+      readers: {
+        ...admission.readers,
+        personalWorkspace: async () => fixture.workspaceId,
+      },
+    } as OperationAdmissionOwner;
+
+    const execution = createExecutionModule(
+      {
+        admission: admissionWithPersonal,
+        dataRoot: fixture.dataRoot,
+        mode: 'server',
+        releaseIdentity: { releaseTag: null, sourceCommit: 'a'.repeat(40) },
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+        runtimeConfig: wrappedRuntimeConfig,
+        shutdown: shutdown.signal,
+        invoke: vi.fn(async (op: string, payload: Record<string, unknown>) => {
+          if (op === 'turn.interrupt') {
+            const turnId = String(payload.turnId);
+            interruptedTurns.push(turnId);
+            await endTurn(history, turnId, {
+              outcome: 'interrupted',
+              completedAt: new Date().toISOString(),
+            });
+          }
+          return {};
+        }),
+      } as never,
+      {
+        objectExchange: {
+          waitForSessionReady: async () => {},
+          readImageObjectStatus: async (objectId: string) =>
+            storedImageObjects.get(objectId) ?? null,
+          admitImageObject: async (req: {
+            readonly objectId: string;
+            readonly spec: Record<string, unknown>;
+            readonly settlementMeta?: Record<string, unknown>;
+          }) => {
+            storedImageObjects.set(req.objectId, {
+              targetId,
+              objectId: req.objectId,
+              kind: 'image',
+              spec: req.spec,
+              settlementMeta: req.settlementMeta ?? null,
+              lastStatus: {
+                id: req.objectId,
+                kind: 'image',
+                phase: 'succeeded',
+                attempt: 1,
+                result: { digest: activeResolvedDigest },
+              },
+              settledAt: new Date().toISOString(),
+            });
+            return {
+              targetId,
+              objectId: req.objectId,
+              revision: 1,
+              status: { phase: 'succeeded', attempt: 1, result: { digest: activeResolvedDigest } },
+            };
+          },
+          waitForImageObject: async () => ({ digest: activeResolvedDigest }),
+          runImageObject: async () => ({
+            digest: activeResolvedDigest,
+            platform: SAMPLE_LAYOUT.platform,
+            storageLayout: {
+              family: SAMPLE_LAYOUT.family,
+              version: SAMPLE_LAYOUT.version,
+              uid: SAMPLE_LAYOUT.uid,
+              gid: SAMPLE_LAYOUT.gid,
+              workingDirectory: SAMPLE_LAYOUT.workingDirectory,
+              targets: SAMPLE_LAYOUT.targets,
+            },
+            environmentDefaults: {
+              defaultsDigest: DEFAULTS_DIGEST,
+              values: { NODE_ENV: 'test' },
+            },
+          }),
+        },
+        readCurrentReadiness: () => null,
+      } as never,
+      {
+        dispatcher: {} as never,
+        observeSupply: async () => ({
+          providerCredentialConfigured: () => true,
+          subscriptionAccounts: { gatewayUnavailableReason: () => null },
+          modelsAvailable: true,
+        }),
+        workerMcpGateway: { listServersForWorkspace: async () => [] },
+      } as never
+    );
+
+    const prepOp = execution.operations!['worker-environment.prepare']!;
+    const actOp = execution.operations!['worker-environment.activate']!;
+    const actCtx = { kind: 'public', actor, actorRef, caller } as never;
+
+    const seedAttachedResident = async (input: {
+      readonly threadIds: readonly string[];
+      readonly imageDigest: string;
+    }) => {
+      const storageRef = allocateEntityId('wst');
+      const sandboxBindingRef = `sbx_${randomUUID()}`;
+      const sandboxRuntimeId = allocateEntityId('sbxi');
+      const sandboxCompatibilityKey = `compat-v2:${randomUUID()}`;
+      const launchId = allocateEntityId('launch');
+      const createReqId = randomUUID();
+      const contributors = input.threadIds.map((threadId) =>
+        prepareWorkerStorageContributor(
+          { storageRef, workspaceId: fixture.workspaceId, contributors: [] },
+          {
+            workspaceId: fixture.workspaceId,
+            threadId,
+            responsibleUserId: env.adminUserId,
+            layout: SAMPLE_LAYOUT,
+            purpose: 'work',
+          },
+          new Date().toISOString(),
+          1
+        )
+      );
+      const attached = await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+        kind: 'create-and-reserve',
+        storageRef,
+        expectedRevision: 1,
+        deploymentId,
+        runtimeTargetId: targetId,
+        workspaceId: fixture.workspaceId,
+        layout: SAMPLE_LAYOUT,
+        responsibleUserId: env.adminUserId,
+        threadId: input.threadIds[0]!,
+        purpose: 'work',
+        launchId,
+        sandboxBindingRef,
+        authorizedContributorRefs: contributors.map((c) => c.contributorRef),
+        sandboxAllocation: {
+          sandboxRuntimeId,
+          sandboxBindingRef,
+          sandboxIntegrationBindingRef: `sbxint_${randomUUID()}`,
+          sandboxCompatibilityKey,
+          originPhysicalEpoch: physicalEpoch,
+          imageDigest: input.imageDigest,
+          createRequestId: createReqId,
+          allocDeadlineAt: new Date(Date.now() + 600_000).toISOString(),
+          maxActiveTurns: Math.max(2, input.threadIds.length + 1),
+        },
+        hostStoreId: STORE_ID,
+      });
+      const activatedVol = await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+        kind: 'activate',
+        storageRef,
+        expectedRevision: attached.revision,
+        attachmentGeneration: attached.attachmentGeneration,
+        sandboxBindingRef,
+        targets: attached.targets.map((t) => ({ ...t, initialized: true })),
+        createOriginPhysicalEpoch: physicalEpoch,
+      });
+      await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+        kind: 'sandbox-ready',
+        sandboxRuntimeId,
+        physicalEpoch,
+        receiptStoreId: STORE_ID,
+        createRequestId: createReqId,
+      });
+      // Authorize any sibling contributor threads on the Volume.
+      let currentVol = activatedVol;
+      for (const extraThreadId of input.threadIds.slice(1)) {
+        const extraContributor = prepareWorkerStorageContributor(
+          currentVol,
+          {
+            workspaceId: fixture.workspaceId,
+            threadId: extraThreadId,
+            responsibleUserId: env.adminUserId,
+            layout: SAMPLE_LAYOUT,
+            purpose: 'work',
+          },
+          new Date().toISOString(),
+          currentVol.attachmentGeneration
+        );
+        currentVol = await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+          kind: 'admit-contributor',
+          storageRef,
+          expectedRevision: currentVol.revision,
+          workspaceId: fixture.workspaceId,
+          threadId: extraThreadId,
+          responsibleUserId: env.adminUserId,
+          layout: SAMPLE_LAYOUT,
+          purpose: 'work',
+          authorizedContributorRefs: [
+            ...currentVol.contributors.map((c) => c.contributorRef),
+            extraContributor.contributorRef,
+          ],
+        });
+      }
+      const volRev = currentVol.revision;
+      const turnIdsByThread = new Map<string, string>();
+      for (const [threadIndex, threadId] of input.threadIds.entries()) {
+        const turnId = allocateEntityId('tu');
+        const memberLaunchId = threadIndex === 0 ? launchId : allocateEntityId('launch');
+        const ts = new Date().toISOString();
+        await createTurn(history, {
+          turn: {
+            id: turnId,
+            owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+            threadId,
+            triggerActor: { kind: 'user', id: env.adminUserId },
+            agentId: 'agent_codex_host',
+            configVersion: 1,
+            startedAt: ts,
+            completedAt: null,
+            durationMs: null,
+            error: null,
+          },
+          preview: `Running resident work on ${threadId}`,
+          start: true,
+          requestId: randomUUID(),
+        });
+        const memberClaim = await claimWorkerTurnOffMain(fixture.dataRoot, {
+          backendId: 'nanohost',
+          requestId: randomUUID(),
+          workspaceId: fixture.workspaceId,
+          threadId,
+          turnId,
+          inputId: `in_${turnId}`,
+          inputDigest: createHash('sha256').update(`in_${turnId}`).digest('hex'),
+          triggerActor: actorRef,
+          requestedAgentId: 'agent_codex_host',
+          workspaceRoots: [],
+          credentialRef: { kind: 'session', id: env.sessionId },
+          launchId: memberLaunchId,
+          othersWaiting: 0,
+        });
+        expect(memberClaim.status).toBe('claimed');
+        if (memberClaim.status !== 'claimed') throw new Error('Expected claimed Turn.');
+        const memberWorkSlotRef =
+          currentVol.contributors.find((c) => c.threadId === threadId)?.workSlotRef ??
+          activatedVol.currentWorkSlotRef!;
+        await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+          kind: 'join-participant',
+          sandboxRuntimeId,
+          sandboxBindingRef,
+          workspaceId: fixture.workspaceId,
+          threadId,
+          turnId,
+          attemptId: memberClaim.attemptId,
+          launchId: memberLaunchId,
+          agentId: 'agent_codex_host',
+          principalId: env.adminUserId,
+          adapterId: 'codex',
+          adapterVersion: '0.180.0',
+          runtimeFamily: 'codex',
+          imageDigest: input.imageDigest,
+          storageRef,
+          attachmentGeneration: activatedVol.attachmentGeneration,
+          workSlotRef: memberWorkSlotRef,
+          harnessInstanceId: `hinst_${randomUUID()}`,
+          harnessHandleId: `hhandle_${randomUUID()}`,
+          participantId: `sp_${randomUUID()}`,
+          ...(input.threadIds.length > 1
+            ? {
+                sharing: {
+                  expectedMembershipRevision: threadIndex + 1,
+                  expectedCompatibilityKey: sandboxCompatibilityKey,
+                  sharingGroup: `sharing-v1:session:${env.sessionId}`,
+                  exposureDigest: `sha256:${'e'.repeat(64)}`,
+                  exposureVersion: '2' as const,
+                  launchSpecDigest: `sha256:${'d'.repeat(64)}`,
+                },
+              }
+            : {}),
+        });
+        turnIdsByThread.set(threadId, turnId);
+      }
+      return { storageRef, revision: volRev, sandboxBindingRef, turnIdsByThread };
+    };
+
+    const prepareCandidate = async (input: {
+      readonly expectedRevision: string;
+      readonly targetGeneration: string;
+      readonly refTag: string;
+      readonly resolvedDigest: string;
+      readonly threadId: string;
+      readonly prompt: string;
+    }) => {
+      activeResolvedDigest = input.resolvedDigest;
+      const replaceNow = {
+        workspaceId: fixture.workspaceId,
+        threadId: input.threadId,
+        prompt: input.prompt,
+      };
+      const accepted = (await prepOp(
+        {
+          administrationThreadId: adminThreadId,
+          configuration: {
+            expectedRevision: input.expectedRevision,
+            targetGeneration: input.targetGeneration,
+          },
+          declaration: {
+            kind: 'reference',
+            pullPolicy: 'if-not-present',
+            ref: input.refTag,
+          },
+          replaceNow,
+          requestId: randomUUID(),
+          target: { kind: 'agent', agentId: 'agent_codex_host' },
+        },
+        actCtx
+      )) as { workspaceId: string; turnId: string };
+      let resolvedPrep: Awaited<ReturnType<typeof readWorkerEnvironmentPreparationOffMain>> = null;
+      for (let i = 0; i < 50; i += 1) {
+        resolvedPrep = await readWorkerEnvironmentPreparationOffMain(fixture.dataRoot, {
+          workspaceId: accepted.workspaceId,
+          caller,
+          threadId: adminThreadId,
+          turnId: accepted.turnId,
+        });
+        if (resolvedPrep && resolvedPrep.state !== 'pending') break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      if (!resolvedPrep || resolvedPrep.state !== 'resolved') {
+        throw new Error('Expected resolved preparation candidate.');
+      }
+      const { resolvedBody, resolvedCandidate, authoredCandidate } = resolvedPrep.pair;
+      const resolved = JSON.parse(resolvedBody);
+      await recordSettledImageViaHostOwner({
+        dataRoot: fixture.dataRoot,
+        receiptStoreId: createHash('sha256').update(`store:${input.refTag}`).digest('hex'),
+        objectId: createHash('sha256').update(input.refTag).digest('hex'),
+        imageReference: input.refTag,
+        imageDigest: input.resolvedDigest,
+        authoredArtifactId: authoredCandidate.artifactId,
+        authoredContentDigest: authoredCandidate.contentDigest,
+        inputDigest: commandInputHash(
+          materializeRuntimeImage({
+            kind: 'reference',
+            pullPolicy: 'if-not-present',
+            ref: input.refTag,
+          })
+        ),
+      });
+      return {
+        turnId: accepted.turnId,
+        resolved,
+        resolvedCandidate,
+        activateInput: (requestId = randomUUID()) => ({
+          affectedStorage: resolved.affectedStorage,
+          configuration: resolved.configuration,
+          confirmation: workerEnvironmentActivationConfirmation({
+            affectedStorage: resolved.affectedStorage,
+            configuration: resolved.configuration,
+            image: resolved.image,
+            replaceNow: resolved.replaceNow,
+            resolvedCandidate,
+            target: resolved.target,
+          }),
+          replaceNow: resolved.replaceNow,
+          requestId,
+          resolvedCandidate,
+          target: resolved.target,
+        }),
+      };
+    };
+
+    try {
+      // --- 1. Stale Agent revision with the SAME image refuses at publication; running Turn stays untouched ---
+      const resident1 = await seedAttachedResident({
+        threadIds: [workThreadId],
+        imageDigest: imageOld,
+      });
+      const turnU1 = resident1.turnIdsByThread.get(workThreadId)!;
+      const cand1 = await prepareCandidate({
+        expectedRevision: seededAgent.revisionId,
+        targetGeneration: seededAgent.targetGeneration,
+        refTag: 'openkit/codex:v2',
+        resolvedDigest: imageV2,
+        threadId: workThreadId,
+        prompt: 'Must refuse stale revision with same image',
+      });
+      // Another writer publishes a new revision keeping the exact same runtime image.
+      const sameImageDoc: AgentConfigV2 = {
+        ...initialAgentV2,
+        displayName: 'Codex Host Renamed Same Image',
+      };
+      const revSameImage = await publishSelectedAgentConfigurationOffMain(
+        { dataRoot: fixture.dataRoot, mode: 'server', runtimeConfig },
+        {
+          actor,
+          actorRef,
+          caller,
+          requestId: randomUUID(),
+          agentId: 'agent_codex_host',
+          expectedRevisionId: seededAgent.revisionId,
+          targetGeneration: seededAgent.targetGeneration,
+          text: agentKindDescriptor.formatExportText(sameImageDoc),
+          reason: 'Competing edit preserving the exact same image',
+        }
+      );
+      expect(revSameImage.revisionId).not.toBe(seededAgent.revisionId);
+
+      await expect(actOp(cand1.activateInput(), actCtx)).rejects.toMatchObject({
+        code: 'revision_conflict',
+      });
+      expect(interruptedTurns).toEqual([]);
+      expect((await getTurn(history, turnU1))?.status).toBe('running');
+      expect(await listThreadTurns(history, workThreadId)).toHaveLength(1);
+      expect(
+        (await readSelectedAgentConfigurationOffMain(fixture.dataRoot, 'agent_codex_host'))
+          ?.revisionId
+      ).toBe(revSameImage.revisionId);
+
+      // --- 2. Edit AFTER publication commits and BEFORE interrupt: published stays, replacement not done ("unchanged") ---
+      const cand2 = await prepareCandidate({
+        expectedRevision: revSameImage.revisionId,
+        targetGeneration: seededAgent.targetGeneration,
+        refTag: 'openkit/codex:v2-post-edit',
+        resolvedDigest: imageV2,
+        threadId: workThreadId,
+        prompt: 'Must not interrupt after post-publish edit',
+      });
+
+      // Execute Sequence 5-6 deterministically: `publishAgentConfig` commits `cand2`'s exact ordered Core write
+      // and then a competing ordered Core write advances the Agent before Phase 1 pre-interrupt recheck runs.
+      let committedCand2Rev: string | null = null;
+      let competingAfterCand2Rev: string | null = null;
+      const postEditActivation = createWorkerEnvironmentActivation({
+        dataRoot: fixture.dataRoot,
+        release: null,
+        admission: admissionWithPersonal,
+        runtimeEffects: {
+          inspectImage: async () => ({
+            imageDigest: imageV2,
+            layout: SAMPLE_LAYOUT,
+            layoutDigest: `sha256:${'c'.repeat(64)}`,
+            environmentDefaults: {
+              defaultsDigest: DEFAULTS_DIGEST,
+              values: { NODE_ENV: 'test' },
+            },
+          }),
+        },
+        readSelectedAgentConfig: (agentId, signal) =>
+          readSelectedAgentConfigurationOffMain(fixture.dataRoot, agentId, signal),
+        publishAgentConfig: async (input) => {
+          const committed = await publishSelectedAgentConfigurationOffMain(
+            { dataRoot: fixture.dataRoot, mode: 'server', runtimeConfig },
+            input
+          );
+          committedCand2Rev = committed.revisionId;
+          const postEditDoc: AgentConfigV2 = {
+            ...sameImageDoc,
+            displayName: 'Edited after publication before interrupt',
+            runtime: {
+              ...sameImageDoc.runtime,
+              image: { kind: 'reference', pullPolicy: 'never', ref: imageV2 },
+            },
+          };
+          const competing = await publishSelectedAgentConfigurationOffMain(
+            { dataRoot: fixture.dataRoot, mode: 'server', runtimeConfig },
+            {
+              actor,
+              actorRef,
+              caller,
+              requestId: randomUUID(),
+              agentId: 'agent_codex_host',
+              expectedRevisionId: committed.revisionId,
+              targetGeneration: seededAgent.targetGeneration,
+              text: agentKindDescriptor.formatExportText(postEditDoc),
+              reason: 'Competing edit after publication before interrupt',
+            }
+          );
+          competingAfterCand2Rev = competing.revisionId;
+          // Even if the publisher initially believed its revision was active, Phase 1 pre-interrupt
+          // recheck must detect `competingAfterCand2Rev !== committedCand2Rev` and skip replacement as "unchanged".
+          return { ...committed, publishedRevisionActive: true };
+        },
+        preparation: {
+          readResolved: async (_ctx, ref) => {
+            const p = await readWorkerEnvironmentPreparationOffMain(fixture.dataRoot, {
+              workspaceId: fixture.workspaceId,
+              caller,
+              threadId: adminThreadId,
+              turnId: cand2.turnId,
+            });
+            if (
+              !p ||
+              p.state !== 'resolved' ||
+              p.pair.resolvedCandidate.artifactId !== ref.artifactId
+            ) {
+              throw new Error('Expected cand2 resolved pair');
+            }
+            return {
+              authored: JSON.parse(p.pair.authoredBody),
+              authoredCandidate: p.pair.authoredCandidate,
+              resolved: cand2.resolved,
+              resolvedCandidate: p.pair.resolvedCandidate,
+              threadId: adminThreadId,
+              workspaceId: fixture.workspaceId,
+            };
+          },
+        },
+        requireCurrentAdministrator: async () => {},
+        replaceResidentWork: vi.fn(async () => {
+          throw new Error('replaceResidentWork must NOT run after post-publication edit');
+        }),
+      });
+      const postEditRes = await postEditActivation.activate(
+        { actor, actorRef, caller },
+        cand2.activateInput()
+      );
+      expect(postEditRes.configuration).toEqual({ revision: committedCand2Rev });
+      expect(postEditRes.affected).toEqual([
+        {
+          storageRef: resident1.storageRef,
+          expectedRevision: resident1.revision,
+          disposition: 'unchanged',
+        },
+      ]);
+      expect(interruptedTurns).toEqual([]);
+      expect((await getTurn(history, turnU1))?.status).toBe('running');
+      expect(await listThreadTurns(history, workThreadId)).toHaveLength(1);
+      expect(
+        (await readSelectedAgentConfigurationOffMain(fixture.dataRoot, 'agent_codex_host'))
+          ?.revisionId
+      ).toBe(competingAfterCand2Rev);
+
+      // --- 3. Resident Turn completes on its own before interrupt: keep its own result, zero interrupt, zero successor ---
+      const cand3 = await prepareCandidate({
+        expectedRevision: competingAfterCand2Rev!,
+        targetGeneration: seededAgent.targetGeneration,
+        refTag: 'openkit/codex:v3-self-finish',
+        resolvedDigest: imageV3,
+        threadId: workThreadId,
+        prompt: 'Must not start successor when resident Turn finished on its own',
+      });
+      await endTurn(history, turnU1, {
+        outcome: 'completed',
+        completedAt: new Date().toISOString(),
+      });
+      const selfFinishedRes = (await actOp(cand3.activateInput(), actCtx)) as {
+        configuration: { readonly revision: string } | null;
+        affected: readonly { storageRef: string; expectedRevision: number; disposition: string }[];
+      };
+      expect(selfFinishedRes.configuration?.revision).toMatch(/^sha256:[a-f0-9]{64}$/);
+      expect(selfFinishedRes.configuration?.revision).not.toBe(competingAfterCand2Rev);
+      expect(selfFinishedRes.affected).toEqual([
+        {
+          storageRef: resident1.storageRef,
+          expectedRevision: resident1.revision,
+          disposition: 'unchanged',
+        },
+      ]);
+      expect(interruptedTurns).toEqual([]);
+      expect((await getTurn(history, turnU1))?.status).toBe('completed');
+      expect(await listThreadTurns(history, workThreadId)).toHaveLength(1);
+
+      // --- 4. Sibling resident Turn untouched & unproved Host fence blocks successor ("unknown", never "reattached") ---
+      const revBeforeFence = selfFinishedRes.configuration!.revision;
+      const workThread2 = allocateEntityId('th');
+      await createThread(history, {
+        id: workThread2,
+        owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+        name: 'Named Replacement Thread',
+        preview: 'Named Replacement Thread',
+        visibility: 'workspace',
+        entryPath: 'conversation',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        status: 'active',
+      } as never);
+      const resident2 = await seedAttachedResident({
+        threadIds: [workThread2, siblingThreadId],
+        imageDigest: imageV3,
+      });
+      const namedTurn = resident2.turnIdsByThread.get(workThread2)!;
+      const siblingTurn = resident2.turnIdsByThread.get(siblingThreadId)!;
+
+      const cand4 = await prepareCandidate({
+        expectedRevision: revBeforeFence,
+        targetGeneration: seededAgent.targetGeneration,
+        refTag: 'openkit/codex:v4-unproved-fence',
+        resolvedDigest: imageV4,
+        threadId: workThread2,
+        prompt: 'Must NOT start when Host fence is unproved',
+      });
+      const fenceReqId = randomUUID();
+      const fenceInput = cand4.activateInput(fenceReqId);
+      const unprovedFenceRes = (await actOp(fenceInput, actCtx)) as {
+        configuration: { readonly revision: string } | null;
+        affected: readonly { storageRef: string; expectedRevision: number; disposition: string }[];
+      };
+      // Committed publication stays in place, ONLY namedTurn was interrupted, siblingTurn stays running,
+      // storage stays "unknown" (unproved fence), and ZERO successor Turn started on workThread2!
+      expect(unprovedFenceRes.configuration?.revision).toMatch(/^sha256:[a-f0-9]{64}$/);
+      expect(unprovedFenceRes.configuration?.revision).not.toBe(revBeforeFence);
+      expect(interruptedTurns).toEqual([namedTurn]);
+      expect((await getTurn(history, namedTurn))?.status).toBe('interrupted');
+      expect((await getTurn(history, siblingTurn))?.status).toBe('running');
+      expect(unprovedFenceRes.affected).toEqual([
+        {
+          storageRef: resident2.storageRef,
+          expectedRevision: resident2.revision,
+          disposition: 'unknown',
+        },
+      ]);
+      expect(await listThreadTurns(history, workThread2)).toHaveLength(1);
+      expect(
+        (await readSelectedAgentConfigurationOffMain(fixture.dataRoot, 'agent_codex_host'))
+          ?.revisionId
+      ).toBe(unprovedFenceRes.configuration?.revision);
+
+      // Exact replay returns the first result and repeats zero interrupts or successor admissions.
+      const replayedUnproved = await actOp(fenceInput, actCtx);
+      expect(replayedUnproved).toEqual(unprovedFenceRes);
+      expect(interruptedTurns).toEqual([namedTurn]);
+      expect(await listThreadTurns(history, workThread2)).toHaveLength(1);
+    } finally {
+      shutdown.abort();
+      await execution.stop?.();
+    }
   });
 
   it('ends a background preparation as failed with its real reason on a lasting admission refusal, while transient refusal stays pending (dockerfile-limit-1225)', async () => {
@@ -2560,6 +3325,9 @@ describe('The preparation of a Worker environment', () => {
     expect(auditRow.resource).toBe('server:server:agent:agent_codex_host');
 
     // Real restart: close direct test handles + shut down Core Storage Worker, open a fresh RuntimeConfigManager, hydrate from S2 SQLite, and re-read off-Main.
+    // Missing fixture/owner seam (TA-7 FINDING): createStorageFixture in storage/test-support/storage-fixture.ts:81
+    // seeds control_workspaces.record_json as '{"kind":"general"}', which fails StoredWorkspaceV1Schema so
+    // workspaceUpdate cannot repair it before hydrateRuntimeConfigFromS2Storage.
     const wsNow = new Date().toISOString();
     fixture.workspace.prepare(`UPDATE control_workspaces SET record_json = ? WHERE id = ?`).run(
       JSON.stringify({
@@ -2638,9 +3406,8 @@ describe('The preparation of a Worker environment', () => {
   });
 
   it('publishes automatic Agent image selection under a live standing grant and refuses revocation, expiry, author deactivation, generation drift, head drift, and unknown commit', async () => {
-    const env = await setupAdminFixture();
+    const env = await setupAdminFixture({ userKind: 'human' });
     const { fixture, adminUserId, tokenId } = env;
-    fixture.core.prepare(`UPDATE users SET kind = 'human' WHERE id = ?`).run(adminUserId);
     const oldImage = `sha256:${'1'.repeat(64)}`;
     const nextImage1 = `sha256:${'2'.repeat(64)}`;
     const nextImage2 = `sha256:${'8'.repeat(64)}`;
@@ -2925,7 +3692,7 @@ describe('The preparation of a Worker environment', () => {
     await expect(writeWithExpired()).rejects.toMatchObject({ code: 'conflict' });
     expect(countEvidence()).toEqual(countsBeforeRefusals);
 
-    // 5. Deactivated grant author refuses with zero new rows.
+    // 5. Competing Agent revision change between plan() and write() refuses stale expectedRevisionId.
     const republishedActiveDoc = await publishServerPolicy([activeGrant]);
     const republishedPermission = {
       statementId: activeGrant.id,
@@ -2935,23 +3702,6 @@ describe('The preparation of a Worker environment', () => {
       ),
       responsibleUserId: adminUserId,
     };
-    const writeBeforeDisable = await planWorkerImageSelection({
-      dataRoot: fixture.dataRoot,
-      readSelectedAgentConfig,
-      agent: await currentAgent(),
-      digest: nextImage2,
-      permission: republishedPermission,
-    });
-    fixture.core
-      .prepare(`UPDATE users SET status = 'disabled', disabled_at = ? WHERE id = ?`)
-      .run(new Date().toISOString(), adminUserId);
-    await expect(writeBeforeDisable()).rejects.toMatchObject({ code: 'conflict' });
-    expect(countEvidence()).toEqual(countsBeforeRefusals);
-    fixture.core
-      .prepare(`UPDATE users SET status = 'active', disabled_at = NULL WHERE id = ?`)
-      .run(adminUserId);
-
-    // 6. Competing Agent revision change between plan() and write() refuses stale expectedRevisionId.
     const agentBeforeRace = await currentAgent();
     const writeStaleHead = await planWorkerImageSelection({
       dataRoot: fixture.dataRoot,
@@ -2977,7 +3727,7 @@ describe('The preparation of a Worker environment', () => {
       ref: nextImage2,
     });
 
-    // 7. Unknown storage commit outcome fails closed with recovery_required.
+    // 6. Unknown storage commit outcome fails closed with recovery_required.
     const writeUnknown = await planWorkerImageSelection({
       dataRoot: fixture.dataRoot,
       readSelectedAgentConfig,
@@ -2990,5 +3740,1132 @@ describe('The preparation of a Worker environment', () => {
       new ControlStoreWorkerError('commit-unknown', 'unknown')
     );
     await expect(writeUnknown()).rejects.toMatchObject({ code: 'recovery_required' });
+
+    // 7. Deactivated grant author (disabled via real User lifecycle owner; deactivation is terminal) refuses with zero new rows.
+    const countsBeforeDisableRefusal = countEvidence();
+    const writeBeforeDisable = await planWorkerImageSelection({
+      dataRoot: fixture.dataRoot,
+      readSelectedAgentConfig,
+      agent: await currentAgent(),
+      digest: nextImage3,
+      permission: republishedPermission,
+    });
+    await disableCanonicalUserOffMain(fixture.dataRoot, {
+      actor: env.actor,
+      targetUserId: adminUserId,
+      requestId: randomUUID(),
+    });
+    await expect(writeBeforeDisable()).rejects.toMatchObject({ code: 'conflict' });
+    expect(countEvidence()).toEqual(countsBeforeDisableRefusal);
+  });
+
+  it('refuses stale publication, real interrupt admission, and successor admission inside each admitting transaction while post-commit changes stand', async () => {
+    const env = await setupAdminFixture();
+    const { fixture, actor, caller, admission, adminThreadId } = env;
+    const actorRef = { kind: 'user' as const, id: env.adminUserId };
+
+    const targetId = 'nh_admit_tx_checks';
+    const deploymentId = allocateEntityId('dep');
+    const physicalEpoch = allocateEntityId('hepoch');
+    await bringHostOnline(fixture.dataRoot, targetId, deploymentId, physicalEpoch, STORE_ID);
+
+    const history = workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
+    const userHistory = workspaceHistory(fixture.dataRoot, fixture.workspaceId, caller);
+    controlStoreFor(fixture.workspace).write((tx) =>
+      ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId: fixture.workspaceId })
+    );
+
+    const imageOld = `sha256:${'1'.repeat(64)}`;
+    const imageV2 = `sha256:${'2'.repeat(64)}`;
+    const imageV3 = `sha256:${'3'.repeat(64)}`;
+    const imageV4 = `sha256:${'4'.repeat(64)}`;
+    let activeResolvedDigest = imageV2;
+
+    const rawBaseAgentV2 = sampleAgentV2(imageOld);
+    const baseAgentV2: AgentConfigV2 = {
+      ...rawBaseAgentV2,
+      runtime: {
+        ...rawBaseAgentV2.runtime,
+        binaries: [...rawBaseAgentV2.runtime.binaries, { id: 'node', path: '/usr/local/bin/node' }],
+      },
+    };
+    const seededAgent = seedCoreAgentInSqlite(fixture, baseAgentV2);
+    const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
+    const syncRuntimeAgent = (doc: AgentConfigV2, revisionId: string, documentDigest: string) => {
+      runtimeConfig.publishCommittedConfigRevision(
+        { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'agent_codex_host' },
+        doc,
+        false,
+        { revisionId, documentDigest }
+      );
+    };
+    syncRuntimeAgent(baseAgentV2, seededAgent.revisionId, seededAgent.documentDigest);
+
+    const subscriptionProviders = new ProviderRegistry([
+      {
+        id: 'codex-sub',
+        displayName: 'Codex Subscription',
+        kind: 'oauth',
+        vendor: 'openai-codex',
+        defaultModel: 'openai/gpt-5.1',
+        models: ['openai/gpt-5.1'],
+        extensions: {
+          openkit: { subscriptionAccount: { accountSlotId: 'primary-slot' } },
+        },
+      },
+    ]);
+    const launchableGatewayConfig = {
+      schemaVersion: 1,
+      enabled: true,
+      requiredFeatures: ['gateway.routing.v1'],
+      logicalModels: [
+        {
+          id: 'smart',
+          displayName: 'Smart',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [
+            {
+              id: 'primary',
+              providerProfileId: 'codex-sub',
+              providerModel: 'openai/gpt-5.1',
+            },
+          ],
+        },
+      ],
+      defaultLogicalModelId: 'smart',
+    };
+    const originalPublish = runtimeConfig.publishCommittedConfigRevision.bind(runtimeConfig);
+    const wrappedRuntimeConfig = {
+      ...runtimeConfig,
+      current: () => ({
+        ...runtimeConfig.current(),
+        gatewayConfig: launchableGatewayConfig,
+        providerRegistry: subscriptionProviders,
+      }),
+      hasActiveS2Config: () => true,
+      publishCommittedConfigRevision: (
+        key: Parameters<typeof runtimeConfig.publishCommittedConfigRevision>[0],
+        doc: Parameters<typeof runtimeConfig.publishCommittedConfigRevision>[1],
+        removed: boolean,
+        meta?: Parameters<typeof runtimeConfig.publishCommittedConfigRevision>[3]
+      ) => {
+        originalPublish(key, doc, removed, meta);
+      },
+      status: () => runtimeConfig.status(),
+    };
+
+    const admissionWithPersonal = {
+      ...admission,
+      readers: {
+        ...admission.readers,
+        personalWorkspace: async () => fixture.workspaceId,
+      },
+    } as OperationAdmissionOwner;
+
+    const createWorkThread = async (name: string): Promise<string> => {
+      const threadId = allocateEntityId('th');
+      const now = new Date().toISOString();
+      await createThread(history, {
+        id: threadId,
+        owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+        name,
+        preview: name,
+        visibility: 'workspace',
+        entryPath: 'conversation',
+        createdAt: now,
+        updatedAt: now,
+        status: 'active',
+      } as never);
+      return threadId;
+    };
+
+    const seedAttachedResident = async (threadId: string, imageDigest: string) => {
+      const storageRef = allocateEntityId('wst');
+      const sandboxBindingRef = `sbx_${randomUUID()}`;
+      const sandboxRuntimeId = allocateEntityId('sbxi');
+      const sandboxCompatibilityKey = `compat-v2:${randomUUID()}`;
+      const launchId = allocateEntityId('launch');
+      const createReqId = randomUUID();
+      const contributor = prepareWorkerStorageContributor(
+        { storageRef, workspaceId: fixture.workspaceId, contributors: [] },
+        {
+          workspaceId: fixture.workspaceId,
+          threadId,
+          responsibleUserId: env.adminUserId,
+          layout: SAMPLE_LAYOUT,
+          purpose: 'work',
+        },
+        new Date().toISOString(),
+        1
+      );
+      const attached = await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+        kind: 'create-and-reserve',
+        storageRef,
+        expectedRevision: 1,
+        deploymentId,
+        runtimeTargetId: targetId,
+        workspaceId: fixture.workspaceId,
+        layout: SAMPLE_LAYOUT,
+        responsibleUserId: env.adminUserId,
+        threadId,
+        purpose: 'work',
+        launchId,
+        sandboxBindingRef,
+        authorizedContributorRefs: [contributor.contributorRef],
+        sandboxAllocation: {
+          sandboxRuntimeId,
+          sandboxBindingRef,
+          sandboxIntegrationBindingRef: `sbxint_${randomUUID()}`,
+          sandboxCompatibilityKey,
+          originPhysicalEpoch: physicalEpoch,
+          imageDigest,
+          createRequestId: createReqId,
+          allocDeadlineAt: new Date(Date.now() + 600_000).toISOString(),
+          maxActiveTurns: 2,
+        },
+        hostStoreId: STORE_ID,
+      });
+      const activatedVol = await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+        kind: 'activate',
+        storageRef,
+        expectedRevision: attached.revision,
+        attachmentGeneration: attached.attachmentGeneration,
+        sandboxBindingRef,
+        targets: attached.targets.map((t) => ({ ...t, initialized: true })),
+        createOriginPhysicalEpoch: physicalEpoch,
+      });
+      await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+        kind: 'sandbox-ready',
+        sandboxRuntimeId,
+        physicalEpoch,
+        receiptStoreId: STORE_ID,
+        createRequestId: createReqId,
+      });
+
+      const turnId = allocateEntityId('tu');
+      const ts = new Date().toISOString();
+      await createTurn(history, {
+        turn: {
+          id: turnId,
+          owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+          threadId,
+          triggerActor: { kind: 'user', id: env.adminUserId },
+          agentId: 'agent_codex_host',
+          configVersion: 1,
+          startedAt: ts,
+          completedAt: null,
+          durationMs: null,
+          error: null,
+        },
+        preview: `Running resident work on ${threadId}`,
+        start: true,
+        requestId: randomUUID(),
+      });
+      const claimed = await claimWorkerTurnOffMain(fixture.dataRoot, {
+        backendId: 'nanohost',
+        requestId: randomUUID(),
+        workspaceId: fixture.workspaceId,
+        threadId,
+        turnId,
+        inputId: `in_${turnId}`,
+        inputDigest: createHash('sha256').update(`in_${turnId}`).digest('hex'),
+        triggerActor: actorRef,
+        requestedAgentId: 'agent_codex_host',
+        workspaceRoots: [],
+        credentialRef: { kind: 'session', id: env.sessionId },
+        launchId,
+        othersWaiting: 0,
+      });
+      expect(claimed.status).toBe('claimed');
+      if (claimed.status !== 'claimed') throw new Error('Expected claimed Turn.');
+      await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+        kind: 'join-participant',
+        sandboxRuntimeId,
+        sandboxBindingRef,
+        workspaceId: fixture.workspaceId,
+        threadId,
+        turnId,
+        attemptId: claimed.attemptId,
+        launchId,
+        agentId: 'agent_codex_host',
+        principalId: env.adminUserId,
+        adapterId: 'codex',
+        adapterVersion: '0.180.0',
+        runtimeFamily: 'codex',
+        imageDigest,
+        storageRef,
+        attachmentGeneration: activatedVol.attachmentGeneration,
+        workSlotRef: activatedVol.currentWorkSlotRef!,
+        harnessInstanceId: `hinst_${randomUUID()}`,
+        harnessHandleId: `hhandle_${randomUUID()}`,
+        participantId: `sp_${randomUUID()}`,
+      });
+      return {
+        storageRef,
+        revision: activatedVol.revision,
+        sandboxRuntimeId,
+        sandboxBindingRef,
+        turnId,
+        attemptId: claimed.attemptId,
+      };
+    };
+
+    const completeAuthorizedV2Release = async (
+      resident: Awaited<ReturnType<typeof seedAttachedResident>>,
+      outcome: 'completed' | 'interrupted',
+      alreadyEnded = false
+    ) => {
+      const nowDone = new Date().toISOString();
+      const stopRequestId = `stop_${randomUUID()}`;
+      const futureIso = new Date(Date.now() + 60_000).toISOString();
+      if (!alreadyEnded) {
+        await endTurn(history, resident.turnId, { outcome, completedAt: nowDone });
+      }
+      await updateWorkerAttemptOffMain(fixture.dataRoot, {
+        kind: 'closing',
+        attemptId: resident.attemptId,
+        disposition: 'not_accepted',
+      });
+      await updateWorkerAttemptOffMain(fixture.dataRoot, {
+        kind: 'close',
+        attemptId: resident.attemptId,
+      });
+      await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+        kind: 'begin-stop',
+        sandboxRuntimeId: resident.sandboxRuntimeId,
+        stopRequestId,
+        stopDeadlineAt: futureIso,
+      });
+      // Missing owner seam (TA-7 FINDING): mutateNanoHostDesiredObjectsOffMain has no standalone
+      // sandbox exact_stop settlement entry without a live NanoHost runtime spec; matches
+      // storage/test-support/worker-environment-fixture.ts:280.
+      fixture.core
+        .prepare(
+          `INSERT INTO host_desired_objects (
+             target_id, object_id, kind, want, spec_json, spec_digest,
+             desired_revision, ever_contacted, origin_epoch_id,
+             last_status_json, settlement_meta_json,
+             created_at, updated_at, settled_at, forgotten_at, schema_version
+           ) VALUES (?, ?, 'sandbox', 'forget', ?, ?, 2, 2, ?, ?, ?, ?, ?, ?, ?, 1)`
+        )
+        .run(
+          targetId,
+          resident.sandboxRuntimeId,
+          JSON.stringify({
+            sandboxId: resident.sandboxRuntimeId,
+            incarnationId: resident.sandboxRuntimeId,
+            deleteRequestId: stopRequestId,
+          }),
+          `sha256:${'a'.repeat(64)}`,
+          physicalEpoch,
+          JSON.stringify({
+            id: resident.sandboxRuntimeId,
+            kind: 'sandbox',
+            phase: 'absent',
+            proof: {
+              kind: 'exact_stop',
+              incarnationId: resident.sandboxRuntimeId,
+              sandboxId: resident.sandboxRuntimeId,
+              originPhysicalEpoch: physicalEpoch,
+              observingPhysicalEpoch: physicalEpoch,
+              writerObservation: {},
+            },
+          }),
+          JSON.stringify({ stopRequestId }),
+          nowDone,
+          nowDone,
+          nowDone,
+          nowDone
+        );
+      await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+        kind: 'complete-stop',
+        sandboxRuntimeId: resident.sandboxRuntimeId,
+        physicalEpoch,
+        receiptStoreId: STORE_ID,
+        stopProof: {
+          kind: 'exact-stop',
+          stopRequestId,
+        },
+      });
+      const released = await readWorkerStorageBindingOffMain(fixture.dataRoot, resident.storageRef);
+      expect(released?.state).toBe('idle');
+      expect(released?.revision).toBe(resident.revision + 1);
+      return released!;
+    };
+
+    const publishSameImageEdit = async (
+      expectedRevisionId: string,
+      imageDigest: string,
+      displayName: string
+    ) => {
+      const nextDoc: AgentConfigV2 = {
+        ...baseAgentV2,
+        displayName,
+        runtime: {
+          ...baseAgentV2.runtime,
+          image: { kind: 'reference', pullPolicy: 'never', ref: imageDigest },
+        },
+      };
+      return publishSelectedAgentConfigurationOffMain(
+        { dataRoot: fixture.dataRoot, mode: 'server', runtimeConfig },
+        {
+          actor,
+          actorRef,
+          caller,
+          requestId: randomUUID(),
+          agentId: 'agent_codex_host',
+          expectedRevisionId,
+          targetGeneration: seededAgent.targetGeneration,
+          text: agentKindDescriptor.formatExportText(nextDoc),
+          reason: displayName,
+        }
+      );
+    };
+
+    const countCorePublicationRows = () => ({
+      revisions: (
+        fixture.core.prepare(`SELECT COUNT(*) AS n FROM config_revisions`).get() as { n: number }
+      ).n,
+      decisions: (
+        fixture.core.prepare(`SELECT COUNT(*) AS n FROM permission_decisions`).get() as {
+          n: number;
+        }
+      ).n,
+      audits: (
+        fixture.core.prepare(`SELECT COUNT(*) AS n FROM audit_events`).get() as { n: number }
+      ).n,
+      receipts: (
+        fixture.core.prepare(`SELECT COUNT(*) AS n FROM idempotency_requests`).get() as {
+          n: number;
+        }
+      ).n,
+    });
+
+    const countWorkspaceInterruptEvidence = (turnId: string) => ({
+      audits: (
+        fixture.workspace
+          .prepare(
+            `SELECT COUNT(*) AS n FROM audit_events WHERE action = 'turn.interrupt' AND turn_id = ?`
+          )
+          .get(turnId) as { n: number }
+      ).n,
+      receipts: (
+        fixture.workspace
+          .prepare(
+            `SELECT COUNT(*) AS n FROM idempotency_requests WHERE command_name = 'turn.interrupt' AND response_id = ?`
+          )
+          .get(turnId) as { n: number }
+      ).n,
+    });
+
+    const storedImageObjects = new Map<string, Record<string, unknown>>();
+    let onObserveSupply: (() => Promise<void>) | null = null;
+    let onControlledInterrupt: ((payload: Record<string, unknown>) => Promise<void>) | null = null;
+    const controlledInvokeSpy = vi.fn(async (op: string, payload: Record<string, unknown>) => {
+      if (op === 'turn.interrupt' && onControlledInterrupt) {
+        await onControlledInterrupt(payload);
+      }
+      return {};
+    });
+
+    const shutdown = new AbortController();
+    const sharedServices = {
+      admission: admissionWithPersonal,
+      dataRoot: fixture.dataRoot,
+      mode: 'server' as const,
+      releaseIdentity: { releaseTag: null, sourceCommit: 'a'.repeat(40) },
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+      runtimeConfig: wrappedRuntimeConfig,
+      shutdown: shutdown.signal,
+      invoke: controlledInvokeSpy,
+    };
+
+    const execution = createExecutionModule(
+      sharedServices as never,
+      {
+        objectExchange: {
+          waitForSessionReady: async () => {},
+          readImageObjectStatus: async (objectId: string) =>
+            storedImageObjects.get(objectId) ?? null,
+          admitImageObject: async (req: {
+            readonly objectId: string;
+            readonly spec: Record<string, unknown>;
+            readonly settlementMeta?: Record<string, unknown>;
+          }) => {
+            storedImageObjects.set(req.objectId, {
+              targetId,
+              objectId: req.objectId,
+              kind: 'image',
+              spec: req.spec,
+              settlementMeta: req.settlementMeta ?? null,
+              lastStatus: {
+                id: req.objectId,
+                kind: 'image',
+                phase: 'succeeded',
+                attempt: 1,
+                result: { digest: activeResolvedDigest },
+              },
+              settledAt: new Date().toISOString(),
+            });
+            return {
+              targetId,
+              objectId: req.objectId,
+              kind: 'image',
+              want: 'present',
+              desiredRevision: 1,
+              specDigest: `sha256:${'a'.repeat(64)}`,
+            };
+          },
+          waitForImageObject: async () => ({ digest: activeResolvedDigest }),
+          runImageObject: async () => ({
+            digest: activeResolvedDigest,
+            platform: SAMPLE_LAYOUT.platform,
+            storageLayout: {
+              family: SAMPLE_LAYOUT.family,
+              version: SAMPLE_LAYOUT.version,
+              uid: SAMPLE_LAYOUT.uid,
+              gid: SAMPLE_LAYOUT.gid,
+              workingDirectory: SAMPLE_LAYOUT.workingDirectory,
+              targets: SAMPLE_LAYOUT.targets,
+            },
+            environmentDefaults: {
+              defaultsDigest: DEFAULTS_DIGEST,
+              values: { NODE_ENV: 'test' },
+            },
+          }),
+        },
+        readCurrentReadiness: () => null,
+        listReadyTargets: () => [targetId],
+      } as never,
+      {
+        dispatcher: {} as never,
+        observeSupply: async () => {
+          if (onObserveSupply) await onObserveSupply();
+          return {
+            providerCredentialConfigured: () => true,
+            subscriptionAccounts: {
+              gatewayUnavailableReason: () => null,
+              snapshot: () => ({ accounts: new Map(), pendingStates: new Map() }),
+              hasUsableAccount: () => false,
+            },
+            modelsAvailable: true,
+          };
+        },
+        workerMcpGateway: { listServersForWorkspace: async () => [] },
+      } as never
+    );
+
+    const prepOp = execution.operations!['worker-environment.prepare']!;
+    const actOp = execution.operations!['worker-environment.activate']!;
+    const actCtx = {
+      kind: 'public' as const,
+      actor,
+      actorRef,
+      caller,
+      authentication: { credentialKind: 'session' as const, credentialId: env.sessionId },
+    } as never;
+
+    const prepareCandidate = async (input: {
+      readonly expectedRevision: string;
+      readonly refTag: string;
+      readonly resolvedDigest: string;
+      readonly threadId: string;
+      readonly prompt: string;
+    }) => {
+      activeResolvedDigest = input.resolvedDigest;
+      const replaceNow = {
+        workspaceId: fixture.workspaceId,
+        threadId: input.threadId,
+        prompt: input.prompt,
+      };
+      const accepted = (await prepOp(
+        {
+          administrationThreadId: adminThreadId,
+          configuration: {
+            expectedRevision: input.expectedRevision,
+            targetGeneration: seededAgent.targetGeneration,
+          },
+          declaration: {
+            kind: 'reference',
+            pullPolicy: 'if-not-present',
+            ref: input.refTag,
+          },
+          replaceNow,
+          requestId: randomUUID(),
+          target: { kind: 'agent', agentId: 'agent_codex_host' },
+        },
+        actCtx
+      )) as { workspaceId: string; turnId: string };
+      let resolvedPrep: Awaited<ReturnType<typeof readWorkerEnvironmentPreparationOffMain>> = null;
+      for (let i = 0; i < 50; i += 1) {
+        resolvedPrep = await readWorkerEnvironmentPreparationOffMain(fixture.dataRoot, {
+          workspaceId: accepted.workspaceId,
+          caller,
+          threadId: adminThreadId,
+          turnId: accepted.turnId,
+        });
+        if (resolvedPrep && resolvedPrep.state !== 'pending') break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      if (!resolvedPrep || resolvedPrep.state !== 'resolved') {
+        throw new Error('Expected resolved preparation candidate.');
+      }
+      const { resolvedBody, resolvedCandidate, authoredCandidate } = resolvedPrep.pair;
+      const resolved = JSON.parse(resolvedBody);
+      await recordSettledImageViaHostOwner({
+        dataRoot: fixture.dataRoot,
+        receiptStoreId: createHash('sha256').update(`store:${input.refTag}`).digest('hex'),
+        objectId: createHash('sha256').update(input.refTag).digest('hex'),
+        imageReference: input.refTag,
+        imageDigest: input.resolvedDigest,
+        authoredArtifactId: authoredCandidate.artifactId,
+        authoredContentDigest: authoredCandidate.contentDigest,
+        inputDigest: commandInputHash(
+          materializeRuntimeImage({
+            kind: 'reference',
+            pullPolicy: 'if-not-present',
+            ref: input.refTag,
+          })
+        ),
+      });
+      return {
+        turnId: accepted.turnId,
+        resolved,
+        resolvedCandidate,
+        activateInput: (requestId = randomUUID()) => ({
+          affectedStorage: resolved.affectedStorage,
+          configuration: resolved.configuration,
+          confirmation: workerEnvironmentActivationConfirmation({
+            affectedStorage: resolved.affectedStorage,
+            configuration: resolved.configuration,
+            image: resolved.image,
+            replaceNow: resolved.replaceNow,
+            resolvedCandidate,
+            target: resolved.target,
+          }),
+          replaceNow: resolved.replaceNow,
+          requestId,
+          resolvedCandidate,
+          target: resolved.target,
+        }),
+      };
+    };
+
+    const storageClient = getCoreStorageClient(fixture.dataRoot);
+    const originalClientWrite = storageClient.write.bind(storageClient);
+    const observedStorageWriteRefusals: {
+      readonly op: string;
+      readonly code?: string | undefined;
+      readonly storageCheck?: string | undefined;
+    }[] = [];
+    const writeSpy = vi.spyOn(storageClient, 'write').mockImplementation((async (
+      target: unknown,
+      spec: { readonly op?: string },
+      payload: unknown,
+      options?: unknown
+    ) => {
+      try {
+        return await originalClientWrite(
+          target as never,
+          spec as never,
+          payload as never,
+          options as never
+        );
+      } catch (error) {
+        if (error instanceof OperationError) {
+          observedStorageWriteRefusals.push({
+            op: String(spec?.op ?? ''),
+            code: error.code,
+            storageCheck: (error as { storageCheck?: string }).storageCheck,
+          });
+        }
+        throw error;
+      }
+    }) as never);
+
+    try {
+      // --- 1. Order 1: V2 release advances confirmed storage N -> N+1 right before applyTextCore commits ---
+      const thread1 = await createWorkThread('Order 1 Thread');
+      const resident1 = await seedAttachedResident(thread1, imageOld);
+      const cand1 = await prepareCandidate({
+        expectedRevision: seededAgent.revisionId,
+        refTag: 'openkit/codex:tx-order1',
+        resolvedDigest: imageV2,
+        threadId: thread1,
+        prompt: 'Must refuse publication when storage changed before commit',
+      });
+
+      let countsRightBeforePublish: ReturnType<typeof countCorePublicationRows> | null = null;
+      const replaceSpy1 = vi.fn(async () => []);
+      const order1Activation = createWorkerEnvironmentActivation({
+        dataRoot: fixture.dataRoot,
+        release: null,
+        admission: admissionWithPersonal,
+        runtimeEffects: {
+          inspectImage: async () => ({
+            imageDigest: imageV2,
+            layout: SAMPLE_LAYOUT,
+            layoutDigest: `sha256:${'c'.repeat(64)}`,
+            environmentDefaults: {
+              defaultsDigest: DEFAULTS_DIGEST,
+              values: { NODE_ENV: 'test' },
+            },
+          }),
+        },
+        readSelectedAgentConfig: (agentId, signal) =>
+          readSelectedAgentConfigurationOffMain(fixture.dataRoot, agentId, signal),
+        publishAgentConfig: async (input) => {
+          // V2 release commits AFTER activation's pre-publish storage check and immediately BEFORE applyTextCore.
+          await completeAuthorizedV2Release(resident1, 'interrupted');
+          countsRightBeforePublish = countCorePublicationRows();
+          return publishSelectedAgentConfigurationOffMain(
+            { dataRoot: fixture.dataRoot, mode: 'server', runtimeConfig },
+            input
+          );
+        },
+        preparation: {
+          readResolved: async (_ctx, ref) => {
+            const p = await readWorkerEnvironmentPreparationOffMain(fixture.dataRoot, {
+              workspaceId: fixture.workspaceId,
+              caller,
+              threadId: adminThreadId,
+              turnId: cand1.turnId,
+            });
+            if (
+              !p ||
+              p.state !== 'resolved' ||
+              p.pair.resolvedCandidate.artifactId !== ref.artifactId
+            ) {
+              throw new Error('Expected cand1 resolved pair');
+            }
+            return {
+              authored: JSON.parse(p.pair.authoredBody),
+              authoredCandidate: p.pair.authoredCandidate,
+              resolved: cand1.resolved,
+              resolvedCandidate: p.pair.resolvedCandidate,
+              threadId: adminThreadId,
+              workspaceId: fixture.workspaceId,
+            };
+          },
+        },
+        requireCurrentAdministrator: async () => {},
+        replaceResidentWork: replaceSpy1,
+      });
+
+      const order1Res = await order1Activation.activate(
+        { actor, actorRef, caller },
+        cand1.activateInput()
+      );
+      expect(order1Res.configuration).toBeNull();
+      expect(observedStorageWriteRefusals).toContainEqual({
+        op: 'config.spine.apply.core',
+        code: 'conflict',
+        storageCheck: 'config-expected-worker-storage-stale',
+      });
+      observedStorageWriteRefusals.length = 0;
+      expect(order1Res.affected).toEqual([
+        {
+          storageRef: resident1.storageRef,
+          expectedRevision: resident1.revision,
+          disposition: 'unchanged',
+        },
+      ]);
+      expect(countCorePublicationRows()).toEqual(countsRightBeforePublish);
+      expect(
+        (await readSelectedAgentConfigurationOffMain(fixture.dataRoot, 'agent_codex_host'))
+          ?.revisionId
+      ).toBe(seededAgent.revisionId);
+      expect(replaceSpy1).not.toHaveBeenCalled();
+
+      // Order 1 control: self-finished Turn keeps storage at N=3 -> publication commits cleanly,
+      // and a V2 release committed AFTER applyTextCore does not cancel or roll back the publication.
+      const thread1Ctrl = await createWorkThread('Order 1 Control Thread');
+      const resident1Ctrl = await seedAttachedResident(thread1Ctrl, imageOld);
+      const cand1Ctrl = await prepareCandidate({
+        expectedRevision: seededAgent.revisionId,
+        refTag: 'openkit/codex:tx-order1-ctrl',
+        resolvedDigest: imageV2,
+        threadId: thread1Ctrl,
+        prompt: 'Control self-finished Turn with unchanged storage revision',
+      });
+      await endTurn(history, resident1Ctrl.turnId, {
+        outcome: 'completed',
+        completedAt: new Date().toISOString(),
+      });
+      const order1CtrlActivation = createWorkerEnvironmentActivation({
+        dataRoot: fixture.dataRoot,
+        release: null,
+        admission: admissionWithPersonal,
+        runtimeEffects: {
+          inspectImage: async () => ({
+            imageDigest: imageV2,
+            layout: SAMPLE_LAYOUT,
+            layoutDigest: `sha256:${'c'.repeat(64)}`,
+            environmentDefaults: {
+              defaultsDigest: DEFAULTS_DIGEST,
+              values: { NODE_ENV: 'test' },
+            },
+          }),
+        },
+        readSelectedAgentConfig: (agentId, signal) =>
+          readSelectedAgentConfigurationOffMain(fixture.dataRoot, agentId, signal),
+        publishAgentConfig: async (input) => {
+          const committed = await publishSelectedAgentConfigurationOffMain(
+            { dataRoot: fixture.dataRoot, mode: 'server', runtimeConfig },
+            input
+          );
+          // Storage release AFTER the publication commit must not invalidate the committed revision.
+          await completeAuthorizedV2Release(resident1Ctrl, 'completed', true);
+          return committed;
+        },
+        preparation: {
+          readResolved: async (_ctx, ref) => {
+            const p = await readWorkerEnvironmentPreparationOffMain(fixture.dataRoot, {
+              workspaceId: fixture.workspaceId,
+              caller,
+              threadId: adminThreadId,
+              turnId: cand1Ctrl.turnId,
+            });
+            if (
+              !p ||
+              p.state !== 'resolved' ||
+              p.pair.resolvedCandidate.artifactId !== ref.artifactId
+            ) {
+              throw new Error('Expected cand1Ctrl resolved pair');
+            }
+            return {
+              authored: JSON.parse(p.pair.authoredBody),
+              authoredCandidate: p.pair.authoredCandidate,
+              resolved: cand1Ctrl.resolved,
+              resolvedCandidate: p.pair.resolvedCandidate,
+              threadId: adminThreadId,
+              workspaceId: fixture.workspaceId,
+            };
+          },
+        },
+        requireCurrentAdministrator: async () => {},
+        replaceResidentWork: vi.fn(async () => [
+          {
+            storageRef: resident1Ctrl.storageRef,
+            expectedRevision: resident1Ctrl.revision,
+            disposition: 'fenced' as const,
+          },
+        ]),
+      });
+      const order1CtrlRes = await order1CtrlActivation.activate(
+        { actor, actorRef, caller },
+        cand1Ctrl.activateInput()
+      );
+      const revAfterOrder1Ctrl = order1CtrlRes.configuration?.revision ?? null;
+      expect(revAfterOrder1Ctrl).toMatch(/^sha256:[a-f0-9]{64}$/);
+      expect(revAfterOrder1Ctrl).not.toBe(seededAgent.revisionId);
+      expect(
+        (await readSelectedAgentConfigurationOffMain(fixture.dataRoot, 'agent_codex_host'))
+          ?.revisionId
+      ).toBe(revAfterOrder1Ctrl);
+      expect((await getTurn(history, resident1Ctrl.turnId))?.status).toBe('completed');
+      expect(await listThreadTurns(history, thread1Ctrl)).toHaveLength(1);
+
+      // --- 2A. Order 2 (REAL interrupt admission owner): same-image R -> R2 commits before history.turn-command.interrupt ---
+      const thread2Real = await createWorkThread('Order 2 Real Interrupt Thread');
+      const resident2Real = await seedAttachedResident(thread2Real, imageV2);
+      const cand2Real = await prepareCandidate({
+        expectedRevision: revAfterOrder1Ctrl!,
+        refTag: 'openkit/codex:tx-order2-real',
+        resolvedDigest: imageV3,
+        threadId: thread2Real,
+        prompt: 'Must refuse real interrupt admission when same-image R2 committed first',
+      });
+
+      const stopSpy = vi.spyOn(execution.turnExecution, 'stop');
+      const realTurnAdmission = createTurnAdmission(sharedServices as never, {
+        providerCredentialConfigured: () => true,
+        subscriptionAccounts: {
+          snapshot: () => ({ accounts: new Map(), pendingStates: new Map() }),
+          hasUsableAccount: () => false,
+        } as never,
+        assistantTurns: {
+          runs: () => false,
+          interrupt: async () => false,
+        } as never,
+        execution: execution.turnExecution,
+      });
+
+      let order2RealRevR2: string | null = null;
+      let order2RealR2Injected = false;
+      execution.bindTurnInterruptAdmission(async (interruptInput, interruptCtx, opts) => {
+        if (!order2RealR2Injected && opts?.expectedAgentConfig) {
+          order2RealR2Injected = true;
+          const r2 = await publishSameImageEdit(
+            opts.expectedAgentConfig.expectedRevisionId,
+            imageV3,
+            'Same-image R2 committed right before real turn.interrupt tx'
+          );
+          order2RealRevR2 = r2.revisionId;
+        }
+        return realTurnAdmission.interrupt(interruptInput, interruptCtx, opts);
+      });
+
+      const order2RealRes = (await actOp(cand2Real.activateInput(), actCtx)) as {
+        configuration: { readonly revision: string } | null;
+        affected: readonly { storageRef: string; expectedRevision: number; disposition: string }[];
+      };
+      expect(order2RealR2Injected).toBe(true);
+      expect(observedStorageWriteRefusals).toContainEqual({
+        op: 'history.turn-command.interrupt',
+        code: 'conflict',
+        storageCheck: 'expected-agent-config-stale',
+      });
+      observedStorageWriteRefusals.length = 0;
+      expect(order2RealRevR2).toMatch(/^sha256:[a-f0-9]{64}$/);
+      expect(order2RealRes.configuration?.revision).toMatch(/^sha256:[a-f0-9]{64}$/);
+      expect(order2RealRes.configuration?.revision).not.toBe(order2RealRevR2);
+      expect(order2RealRes.affected).toEqual([
+        {
+          storageRef: resident2Real.storageRef,
+          expectedRevision: resident2Real.revision,
+          disposition: 'unchanged',
+        },
+      ]);
+      expect(countWorkspaceInterruptEvidence(resident2Real.turnId)).toEqual({
+        audits: 0,
+        receipts: 0,
+      });
+      expect(stopSpy).not.toHaveBeenCalled();
+      expect((await getTurn(history, resident2Real.turnId))?.status).toBe('running');
+      expect(await listThreadTurns(history, thread2Real)).toHaveLength(1);
+      expect(
+        (await readSelectedAgentConfigurationOffMain(fixture.dataRoot, 'agent_codex_host'))
+          ?.revisionId
+      ).toBe(order2RealRevR2);
+
+      // Order 2 post-commit control: real turn.interrupt commits with matching expectedAgentConfig;
+      // a same-image edit AFTER that commit does not cancel it, and exact replay stays effect-free.
+      const interruptCtrlReqId = randomUUID();
+      const interruptCtrlCommand = {
+        requestId: interruptCtrlReqId,
+        threadId: thread2Real,
+        turnId: resident2Real.turnId,
+        actor: actorRef,
+        authentication: { credentialKind: 'session' as const, credentialId: env.sessionId },
+        expectedAgentConfig: {
+          agentId: 'agent_codex_host',
+          expectedRevisionId: order2RealRevR2!,
+          targetGeneration: seededAgent.targetGeneration,
+        },
+      };
+      const firstInterruptCommit = await recordTurnInterruption(userHistory, interruptCtrlCommand);
+      expect(firstInterruptCommit.replayed).toBe(false);
+      expect(countWorkspaceInterruptEvidence(resident2Real.turnId)).toEqual({
+        audits: 1,
+        receipts: 1,
+      });
+      const revAfterInterruptCtrl = (
+        await publishSameImageEdit(
+          order2RealRevR2!,
+          imageV3,
+          'Same-image edit AFTER real turn.interrupt committed'
+        )
+      ).revisionId;
+      expect(countWorkspaceInterruptEvidence(resident2Real.turnId)).toEqual({
+        audits: 1,
+        receipts: 1,
+      });
+      const replayedInterruptCommit = await recordTurnInterruption(
+        userHistory,
+        interruptCtrlCommand
+      );
+      expect(replayedInterruptCommit.replayed).toBe(true);
+      expect(countWorkspaceInterruptEvidence(resident2Real.turnId)).toEqual({
+        audits: 1,
+        receipts: 1,
+      });
+      await completeAuthorizedV2Release(resident2Real, 'interrupted');
+
+      // --- 2B. Order 2 (controlled services.invoke without bound TurnAdmission) ---
+      execution.bindTurnInterruptAdmission(null);
+      controlledInvokeSpy.mockClear();
+      const thread2Ctrl = await createWorkThread('Order 2 Controlled Invoke Thread');
+      const resident2Ctrl = await seedAttachedResident(thread2Ctrl, imageV3);
+      const cand2Ctrl = await prepareCandidate({
+        expectedRevision: revAfterInterruptCtrl,
+        refTag: 'openkit/codex:tx-order2-ctrl',
+        resolvedDigest: imageV4,
+        threadId: thread2Ctrl,
+        prompt: 'Must refuse controlled interrupt when same-image R2 commits during Turn read',
+      });
+      const originalClientRead = storageClient.read.bind(storageClient);
+      let order2CtrlRevR2: string | null = null;
+      let order2CtrlInjected = false;
+      const readSpy = vi.spyOn(storageClient, 'read').mockImplementation((async (
+        target: unknown,
+        spec: { readonly op?: string },
+        payload: unknown,
+        options?: unknown
+      ) => {
+        const result = await originalClientRead(
+          target as never,
+          spec as never,
+          payload as never,
+          options as never
+        );
+        if (
+          !order2CtrlInjected &&
+          spec?.op === 'history.turn.get' &&
+          (payload as { readonly turnId?: string })?.turnId === resident2Ctrl.turnId
+        ) {
+          order2CtrlInjected = true;
+          const headNow = await readSelectedAgentConfigurationOffMain(
+            fixture.dataRoot,
+            'agent_codex_host'
+          );
+          const r2 = await publishSameImageEdit(
+            headNow!.revisionId,
+            imageV4,
+            'Same-image R2 during getTurnMetadata before controlled invoke'
+          );
+          order2CtrlRevR2 = r2.revisionId;
+        }
+        return result;
+      }) as never);
+
+      const order2CtrlRes = (await actOp(cand2Ctrl.activateInput(), actCtx)) as {
+        configuration: { readonly revision: string } | null;
+        affected: readonly { storageRef: string; expectedRevision: number; disposition: string }[];
+      };
+      readSpy.mockRestore();
+      expect(order2CtrlInjected).toBe(true);
+      expect(order2CtrlRevR2).toMatch(/^sha256:[a-f0-9]{64}$/);
+      expect(controlledInvokeSpy).not.toHaveBeenCalled();
+      expect(order2CtrlRes.affected).toEqual([
+        {
+          storageRef: resident2Ctrl.storageRef,
+          expectedRevision: resident2Ctrl.revision,
+          disposition: 'unchanged',
+        },
+      ]);
+      expect((await getTurn(history, resident2Ctrl.turnId))?.status).toBe('running');
+      expect(await listThreadTurns(history, thread2Ctrl)).toHaveLength(1);
+      await completeAuthorizedV2Release(resident2Ctrl, 'interrupted');
+
+      // --- 3. Order 3: Same-image R -> R2 commits during gateway.observeSupply before history.turn-command.start ---
+      const thread3 = await createWorkThread('Order 3 Successor Admission Thread');
+      const resident3 = await seedAttachedResident(thread3, imageV4);
+      const cand3 = await prepareCandidate({
+        expectedRevision: order2CtrlRevR2!,
+        refTag: 'openkit/codex:tx-order3',
+        resolvedDigest: imageV2,
+        threadId: thread3,
+        prompt:
+          'Must refuse successor Turn admission inside start tx when same-image R2 commits during observeSupply',
+      });
+      onControlledInterrupt = async () => {
+        await completeAuthorizedV2Release(resident3, 'interrupted');
+      };
+      let order3RevR2: string | null = null;
+      let order3Injected = false;
+      onObserveSupply = async () => {
+        if (!order3Injected) {
+          order3Injected = true;
+          const headNow = await readSelectedAgentConfigurationOffMain(
+            fixture.dataRoot,
+            'agent_codex_host'
+          );
+          const r2 = await publishSameImageEdit(
+            headNow!.revisionId,
+            imageV2,
+            'Same-image R2 committed during gateway.observeSupply before successor start tx'
+          );
+          order3RevR2 = r2.revisionId;
+        }
+      };
+
+      const order3ReqId = randomUUID();
+      const order3Res = (await actOp(cand3.activateInput(order3ReqId), actCtx)) as {
+        configuration: { readonly revision: string } | null;
+        affected: readonly { storageRef: string; expectedRevision: number; disposition: string }[];
+      };
+      onObserveSupply = null;
+      onControlledInterrupt = null;
+      expect(order3Injected).toBe(true);
+      expect(observedStorageWriteRefusals).toContainEqual({
+        op: 'history.turn-command.turn.start',
+        code: 'conflict',
+        storageCheck: 'expected-agent-config-stale',
+      });
+      observedStorageWriteRefusals.length = 0;
+      expect(order3RevR2).toMatch(/^sha256:[a-f0-9]{64}$/);
+      expect(order3Res.configuration?.revision).toMatch(/^sha256:[a-f0-9]{64}$/);
+      expect(order3Res.configuration?.revision).not.toBe(order3RevR2);
+      expect(order3Res.affected).toEqual([
+        {
+          storageRef: resident3.storageRef,
+          expectedRevision: resident3.revision,
+          disposition: 'fenced',
+        },
+      ]);
+      expect(
+        (await readWorkerStorageBindingOffMain(fixture.dataRoot, resident3.storageRef))?.state
+      ).toBe('idle');
+      expect(await listThreadTurns(history, thread3)).toHaveLength(1);
+      expect(
+        (
+          fixture.workspace
+            .prepare(
+              `SELECT COUNT(*) AS n FROM idempotency_requests WHERE command_name = 'turn.start' AND request_id = ?`
+            )
+            .get(order3ReqId) as { n: number }
+        ).n
+      ).toBe(0);
+      expect(
+        (await readSelectedAgentConfigurationOffMain(fixture.dataRoot, 'agent_codex_host'))
+          ?.revisionId
+      ).toBe(order3RevR2);
+
+      // Order 3 post-commit control: real admitStartedTurn commits with matching expectedAgentConfig;
+      // a same-image edit AFTER commit does not cancel the queued Turn, and exact replay stays effect-free.
+      const startCtrlReqId = randomUUID();
+      const startCtrlCommand = {
+        requestId: startCtrlReqId,
+        threadId: thread3,
+        actor: actorRef,
+        authentication: { credentialKind: 'session' as const, credentialId: env.sessionId },
+        expectedAgentConfig: {
+          agentId: 'agent_codex_host',
+          expectedRevisionId: order3RevR2!,
+          targetGeneration: seededAgent.targetGeneration,
+        },
+        choices: { agentId: 'agent_codex_host' },
+        facts: {
+          agentId: 'agent_codex_host',
+          text: 'Post-commit control successor Turn',
+          agentProfileId: null,
+          configVersion: 1,
+          captureCoverage: { scope: 'server' as const, value: 'on' as const },
+        },
+      };
+      const firstStartCommit = await admitStartedTurn(userHistory, 'turn.start', startCtrlCommand);
+      expect(firstStartCommit.replayed).toBe(false);
+      expect(firstStartCommit.turn.status).toBe('pending');
+      expect(await listThreadTurns(history, thread3)).toHaveLength(2);
+      await publishSameImageEdit(
+        order3RevR2!,
+        imageV2,
+        'Same-image edit AFTER real turn.start committed'
+      );
+      expect((await getTurn(history, firstStartCommit.turn.id))?.status).toBe('pending');
+      const replayedStartCommit = await admitStartedTurn(
+        userHistory,
+        'turn.start',
+        startCtrlCommand
+      );
+      expect(replayedStartCommit.replayed).toBe(true);
+      expect(replayedStartCommit.turn.id).toBe(firstStartCommit.turn.id);
+      expect(await listThreadTurns(history, thread3)).toHaveLength(2);
+    } finally {
+      writeSpy.mockRestore();
+      shutdown.abort();
+      await execution.stop?.();
+    }
   });
 });

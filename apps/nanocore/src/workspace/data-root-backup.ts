@@ -20,8 +20,10 @@ import {
   syncCanonicalTreeAsync,
 } from '@openkit/storage';
 import type Database from 'better-sqlite3';
+import { assertEarlierReleaseRootRefused } from '../config/boot-config.js';
 import { writeFileAtomic } from '../storage/atomic-file-write.js';
 import {
+  assertCoreJournalSupportsThisRelease,
   inspectServerOwnerFile,
   openSupportedScopeReadOnlySqlite,
   verifyCoreRestoreCopy,
@@ -187,6 +189,8 @@ export async function sealDataRootBackup({
 /** Checks a stored backup as a restore does, without changing it. */
 export async function verifyDataRootBackup(backupRoot: string): Promise<VerifiedDataRootBackup> {
   const verified = await verifyDataRootInventory(backupRoot);
+  assertEarlierReleaseRootRefused(backupRoot, 'backup');
+  await verifyExistingCoreBaseline(backupRoot, { requireS2Spine: true, kind: 'backup' });
   await assertDatabasesAdmitted(backupRoot, verified.manifest.contentInventory, 'verify');
   return verified;
 }
@@ -435,7 +439,12 @@ async function assertDatabasesAdmitted(
       }
       verifyPortableSqliteIntegrity(dbPath);
       if ('owner' in binding) verifyServerOwnerRestoreCopy(dbPath, binding.owner, options);
-      else if (binding.scope === 'core') verifyCoreRestoreCopy(dbPath, options);
+      else if (binding.scope === 'core') {
+        verifyCoreRestoreCopy(dbPath, options);
+        // Preserve the captured journal before any upgrade. A prefix that stops before 0015 is an
+        // earlier release; pending migrations after 0015 remain ordinary upgrades.
+        if (purpose !== 'seal') assertCoreJournalSupportsThisRelease(dbPath, 'backup');
+      }
 
       // Authenticate the captured bytes before migration. Never update an immutable App snapshot.
       const scope = 'owner' in binding ? SPLIT_STORAGE_JOURNALS[binding.owner] : binding.scope;

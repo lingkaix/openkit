@@ -21,7 +21,11 @@ import {
 import { serverStoragePath } from '../fs-layout.js';
 import { applyServerOwnerJournal } from '../migrate.js';
 import { EMPTY_CLOSED_THREADS, type StorageCaller } from '../storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  type StorageFixture,
+} from './storage-fixture.js';
 
 const fixtures: StorageFixture[] = [];
 
@@ -56,7 +60,10 @@ export function setupNanoHostDb(dataRoot: string): void {
   }
 }
 
-export async function setupAdminFixture() {
+export async function setupAdminFixture(options?: {
+  readonly userKind?: 'server' | 'human' | undefined;
+  readonly initializePolicy?: true | undefined;
+}) {
   const adminUserId = allocateEntityId('usr');
   const sessionId = allocateEntityId('auth');
   const tokenId = allocateEntityId('tok');
@@ -68,14 +75,15 @@ export async function setupAdminFixture() {
   const nowIso = new Date(nowMs).toISOString();
   const futureMs = nowMs + 86_400_000;
   const futureIso = new Date(futureMs).toISOString();
+  const userKind = options?.userKind ?? 'server';
   fixture.core
     .prepare(
       `INSERT INTO users (
          id, display_name, email, email_verified, image,
          created_at, updated_at, kind, last_seen_at, status, disabled_at, personal_workspace_id
-       ) VALUES (?, 'Admin', 'admin@example.invalid', 1, NULL, ?, ?, 'server', ?, 'active', NULL, ?)`
+       ) VALUES (?, 'Admin', 'admin@example.invalid', 1, NULL, ?, ?, ?, ?, 'active', NULL, ?)`
     )
-    .run(adminUserId, nowMs, nowMs, nowIso, fixture.workspaceId);
+    .run(adminUserId, nowMs, nowMs, userKind, nowIso, fixture.workspaceId);
   fixture.core
     .prepare(
       `INSERT INTO session (id, user_id, token, expires_at, created_at, updated_at)
@@ -92,6 +100,8 @@ export async function setupAdminFixture() {
        ) VALUES (?, ?, ?, 'server-admin', 'active', ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, 1, NULL, NULL, NULL)`
     )
     .run(tokenId, 'a'.repeat(64), adminUserId, nowIso, futureIso);
+
+  if (options?.initializePolicy) initializeFixturePolicy(fixture);
 
   const actor: Actor = {
     kind: 'session',

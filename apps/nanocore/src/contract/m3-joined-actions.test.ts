@@ -1,11 +1,11 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import type {
-  GeneralConnectorConnection,
-  GeneralConnectorDeclaration,
+  ConnectorConnection,
+  ConnectorDeclaration,
 } from '@openkit/config-schema/action-declaration';
 import { afterAll, beforeAll, expect, it, onTestFinished } from 'vitest';
-import { compileGeneralConnector } from '../catalog/connector-compiler.js';
+import { compileConnectorDeclaration } from '../catalog/connector-compiler.js';
 import { readSupplyPolicy } from '../catalog/connector-review.js';
 import { selectConnectorOffMain, stageConnectorOffMain } from '../catalog/supply-storage.js';
 import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
@@ -43,7 +43,7 @@ beforeAll(async () => {
 }, 120_000);
 afterAll(disposeCores);
 const person = (userId: string) => team.requester(userId);
-const declaration: GeneralConnectorDeclaration = {
+const declaration: ConnectorDeclaration = {
   kind: 'http-openapi',
   authentication: { kind: 'none' },
   connectionFields: [],
@@ -78,8 +78,8 @@ async function setup() {
   const sender = { actor: { kind: 'user' as const, id: administrator.userId } };
   const entryId = 'orders';
   const scope = { kind: 'server' as const };
-  const version = compileGeneralConnector(declaration).digest;
-  const connection: GeneralConnectorConnection = {
+  const version = compileConnectorDeclaration(declaration).digest;
+  const connection: ConnectorConnection = {
     kind: 'http-openapi',
     connectionId: 'orders-east',
     endpoint: 'https://orders.example.test',
@@ -209,7 +209,7 @@ async function setup() {
   };
   let bindingRevision = 1;
   let catalogRevision = selected.value.revision;
-  const reselect = async (value: GeneralConnectorConnection) => {
+  const reselect = async (value: ConnectorConnection) => {
     const result = await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
       caller: CORE_CALLER,
@@ -591,7 +591,7 @@ it('A-EVD-4/7/8, A-POL-111: only the private Thread reader can join consent, tar
             entryId: 'orders',
             actionId: 'submit',
           },
-          version: compileGeneralConnector(declaration).digest,
+          version: compileConnectorDeclaration(declaration).digest,
           bindingRevision: 1,
         },
         targetKeys: ['orderId'],

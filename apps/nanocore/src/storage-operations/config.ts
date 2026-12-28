@@ -15,6 +15,7 @@ import {
   type GatewayConfigV1,
   isGatewayLogicalRouteMember,
   type ProviderConfigV2,
+  type ServerRuntimeConfigV1,
   type WorkspaceSettingsConfigV2,
 } from '@openkit/config-schema';
 import { type ActorRef, RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
@@ -36,6 +37,7 @@ import {
   gatewayKindDescriptor,
   localAiKindDescriptor,
   providerKindDescriptor,
+  serverRuntimeKindDescriptor,
   subscriptionKindDescriptor,
 } from '../config/config-kind-descriptors.js';
 import { ALL_S2_CONFIG_KIND_DESCRIPTORS } from '../config/config-kind-registry.js';
@@ -60,9 +62,15 @@ import {
 import { OperationError } from '../operation-error-core.js';
 import {
   authorizeConfigPublicationInTx,
+  authorizeInitialBrowserOriginOperatorInTx,
   authorizeWorkerMaintenancePublicationInTx,
   type ConfigPublicationGrant,
   type ConfigPublicationMember,
+  INITIAL_BROWSER_ORIGIN_DECISION_ACTION,
+  INITIAL_BROWSER_ORIGIN_DECISION_REASON,
+  INITIAL_BROWSER_ORIGIN_KEY,
+  INITIAL_BROWSER_ORIGIN_OPERATOR_ACTOR,
+  parseInitialBrowserOrigin,
   workerMaintenancePublicationActor,
 } from '../policy/config-publication-authority.js';
 import { StoragePolicyActorSchema } from '../policy/policy-storage.js';
@@ -85,8 +93,10 @@ import {
   readWorkspaceIdentityInTx,
   type WorkspaceIdentityFromStorage,
 } from '../storage/workspace-identity-read.js';
+import { StoredMaterialSchema, type VaultReferenceRecord } from '../vault/vault-native-codecs.js';
 import {
   inspectServerProviderKeyBindingInTx,
+  provisionServerProviderKeyInTx,
   withdrawServerProviderKeyInTx,
 } from '../vault/vault-storage.js';
 
@@ -284,6 +294,13 @@ const ReadGenerationPayloadSchema = z
   })
   .strict();
 
+const ExpectedWorkerStorageBindingSchema = z
+  .object({
+    storageRef: z.string().min(1),
+    expectedRevision: z.number().int().min(0),
+  })
+  .strict();
+
 const ApplyPayloadRawSchema = z
   .object({
     actor: StoragePolicyActorSchema,
@@ -299,7 +316,16 @@ const ApplyPayloadRawSchema = z
     targetGeneration: z.string().min(1),
     rollbackSourceRevisionId: z.string().min(1).nullable().optional(),
     approvedCandidateId: z.string().min(1).nullable().optional(),
+    expectedWorkerStorage: z.array(ExpectedWorkerStorageBindingSchema).optional(),
     expectedProviderKey: ServerProviderKeyBindingPayloadSchema.optional(),
+    initialProviderKeyRequested: z.boolean().optional(),
+    initialProviderKey: z
+      .object({
+        secretRef: z.string().regex(SERVER_PROVIDER_KEY_SECRET_REF_RE),
+        sealed: StoredMaterialSchema,
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 
@@ -444,6 +470,11 @@ export interface ConfigApplyTextResult {
   readonly horizons: readonly ConfigFieldHorizon[];
   readonly warnings: readonly ConfigExtensionWarning[];
   readonly withdrawnProviderKeyReferenceId?: string | null | undefined;
+  readonly provisionedProviderKeyReference?: VaultReferenceRecord | undefined;
+}
+
+export interface InitialBrowserOriginApplyResult extends ConfigApplyTextResult {
+  readonly previousOrigin: string | null;
 }
 
 type ReadPayload = z.infer<typeof ReadPayloadSchema>;
@@ -509,6 +540,63 @@ function workerMaintenanceToOrderedInput(
   };
 }
 
+const INITIAL_BROWSER_ORIGIN_REASON =
+  'Host operator configured initial server.publicBaseUrl before administrator bootstrap.';
+
+const ApplyInitialBrowserOriginPayloadSchema = z
+  .object({
+    requestId: RequestIdSchema,
+    origin: z.string().min(1),
+    expectedRevisionId: z.string().min(1).optional(),
+    targetGeneration: z.string().min(1).optional(),
+    text: z.string().min(1).optional(),
+  })
+  .strict();
+
+type ApplyInitialBrowserOriginPayload = z.infer<typeof ApplyInitialBrowserOriginPayloadSchema>;
+
+function initialBrowserOriginRequestKey(requestId: string): string {
+  return `config.apply:${INITIAL_BROWSER_ORIGIN_KEY.scopeKind}:${INITIAL_BROWSER_ORIGIN_KEY.ownerId}:${requestId}`;
+}
+
+function canonicalInitialBrowserOriginSemanticInput(input: ApplyInitialBrowserOriginPayload) {
+  return {
+    operation: 'config.apply.initial-browser-origin' as const,
+    actor: INITIAL_BROWSER_ORIGIN_OPERATOR_ACTOR,
+    key: INITIAL_BROWSER_ORIGIN_KEY,
+    origin: input.origin,
+    ...(input.expectedRevisionId !== undefined
+      ? { expectedRevisionId: input.expectedRevisionId }
+      : {}),
+    ...(input.targetGeneration !== undefined ? { targetGeneration: input.targetGeneration } : {}),
+    ...(input.text !== undefined ? { text: input.text } : {}),
+  };
+}
+
+function initialBrowserOriginCommandInputHash(input: ApplyInitialBrowserOriginPayload): string {
+  return policyDigest([
+    'openkit.config-apply.initial-browser-origin.v1',
+    canonicalInitialBrowserOriginSemanticInput(input),
+  ]);
+}
+
+function initialBrowserOriginPlaceholderOrderedInput(
+  input: ApplyInitialBrowserOriginPayload
+): OrderedSingleApplyInput {
+  return {
+    actorRef: INITIAL_BROWSER_ORIGIN_OPERATOR_ACTOR,
+    requestId: input.requestId,
+    key: INITIAL_BROWSER_ORIGIN_KEY,
+    expectedRevisionId: input.expectedRevisionId ?? null,
+    text: input.text ?? null,
+    remove: false,
+    reason: INITIAL_BROWSER_ORIGIN_REASON,
+    targetGeneration: input.targetGeneration ?? '',
+    rollbackSourceRevisionId: null,
+    approvedCandidateId: null,
+  };
+}
+
 type BundleApplyPayload = Omit<z.infer<typeof BundleApplyPayloadRawSchema>, 'caller'> & {
   readonly caller: StorageCaller;
 };
@@ -553,8 +641,20 @@ function canonicalSingleSemanticInput(input: OrderedSingleApplyInput) {
     targetGeneration: input.targetGeneration,
     rollbackSourceRevisionId: input.rollbackSourceRevisionId ?? null,
     approvedCandidateId: input.approvedCandidateId ?? null,
+    ...(input.expectedWorkerStorage && input.expectedWorkerStorage.length > 0
+      ? {
+          expectedWorkerStorage: [...input.expectedWorkerStorage]
+            .map(({ storageRef, expectedRevision }) => ({ storageRef, expectedRevision }))
+            .sort((a, b) =>
+              a.storageRef < b.storageRef ? -1 : a.storageRef > b.storageRef ? 1 : 0
+            ),
+        }
+      : {}),
     ...(input.expectedProviderKey !== undefined
       ? { expectedProviderKey: input.expectedProviderKey }
+      : {}),
+    ...(input.initialProviderKeyRequested === true || input.initialProviderKey !== undefined
+      ? { initialProviderKeyRequested: true }
       : {}),
   };
 }
@@ -674,7 +774,11 @@ interface StagedResultingEntry {
 interface ResolvedDependencyRecord {
   readonly kind: string;
   readonly target: string;
-  readonly status: 'resolved' | 'retained-unavailable' | 'dependent-unavailable';
+  readonly status:
+    | 'resolved'
+    | 'retained-unavailable'
+    | 'dependent-unavailable'
+    | 'initial-provision';
   readonly revisionId?: string | null | undefined;
   readonly digest?: string | null | undefined;
   readonly detail?: string | undefined;
@@ -778,11 +882,21 @@ function resolveAndValidateDependenciesInTx(args: {
   readonly nextDoc: unknown | null;
   readonly previousDoc: unknown | null;
   readonly remove: boolean;
+  readonly initialProviderKeySecretRef?: string | null | undefined;
 }): {
   readonly resolvedDependencies: readonly ResolvedDependencyRecord[];
   readonly unavailableDependents: readonly string[];
 } {
-  const { sql, coreTx, staged, key, nextDoc, previousDoc, remove } = args;
+  const {
+    sql,
+    coreTx,
+    staged,
+    key,
+    nextDoc,
+    previousDoc,
+    remove,
+    initialProviderKeySecretRef = null,
+  } = args;
   const resolved: ResolvedDependencyRecord[] = [];
   const unavailableDependents: string[] = [];
 
@@ -880,7 +994,24 @@ function resolveAndValidateDependenciesInTx(args: {
           });
         }
         const binding = inspectServerProviderKeyBindingInTx(coreTx, cred.secretRef);
-        if (binding.state === 'active') {
+        if (
+          initialProviderKeySecretRef !== null &&
+          initialProviderKeySecretRef === cred.secretRef
+        ) {
+          if (binding.state !== 'absent') {
+            throw new StorageOperationRefusalError('conflict', {
+              owner: 'Entry',
+              check: 'config-initial-provider-key-already-exists',
+              stage: 'validate',
+            });
+          }
+          resolved.push({
+            kind: 'provider-vault-key',
+            target: cred.secretRef,
+            status: 'initial-provision',
+            detail: 'v1',
+          });
+        } else if (binding.state === 'active') {
           resolved.push({
             kind: 'provider-vault-key',
             target: cred.secretRef,
@@ -1377,10 +1508,54 @@ function readTrustedGenerationDigestInTx(
   return generation.generationDigest;
 }
 
+function assertExpectedWorkerStorageInTx(
+  ownerTx: StorageReadTx | undefined,
+  expected: readonly { readonly storageRef: string; readonly expectedRevision: number }[]
+): void {
+  if (!ownerTx) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Entry',
+      check: 'config-expected-worker-storage-unavailable',
+      stage: 'validate',
+    });
+  }
+  const hasTable =
+    ownerTx.get<{ readonly ok: number }>(
+      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'worker_storage_bindings'`
+    )?.ok === 1;
+  if (!hasTable) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Entry',
+      check: 'config-expected-worker-storage-unavailable',
+      stage: 'validate',
+    });
+  }
+  for (const item of expected) {
+    const row = ownerTx.get<{ readonly revision: number; readonly state: string }>(
+      `SELECT revision, state FROM worker_storage_bindings WHERE storage_ref = ?`,
+      item.storageRef
+    );
+    if (
+      !row ||
+      row.revision !== item.expectedRevision ||
+      row.state === 'deleting' ||
+      row.state === 'purged' ||
+      row.state === 'unknown'
+    ) {
+      throw new StorageOperationRefusalError('conflict', {
+        owner: 'Entry',
+        check: 'config-expected-worker-storage-stale',
+        stage: 'validate',
+      });
+    }
+  }
+}
+
 function executeOrderedSingleApply(
   ctx: StorageWriteContext,
   input: OrderedSingleApplyInput,
-  grant: ConfigPublicationGrant
+  grant: ConfigPublicationGrant,
+  options?: { readonly commandInputHashOverride?: string | undefined }
 ): ConfigApplyTextResult {
   if (input.approvedCandidateId !== undefined && input.approvedCandidateId !== null) {
     throw new StorageOperationRefusalError('invalid_request', {
@@ -1414,6 +1589,28 @@ function executeOrderedSingleApply(
     });
   }
 
+  const provisioningInitialProviderKey =
+    input.initialProviderKeyRequested === true || input.initialProviderKey !== undefined;
+  const rollbackSourceRevisionId = input.rollbackSourceRevisionId ?? null;
+  if (provisioningInitialProviderKey) {
+    if (
+      ctx.scope !== 'core' ||
+      input.key.scopeKind !== 'server' ||
+      input.key.ownerId !== 'server' ||
+      input.key.kind !== 'provider' ||
+      input.remove ||
+      input.expectedRevisionId !== null ||
+      rollbackSourceRevisionId !== null ||
+      input.expectedProviderKey !== undefined
+    ) {
+      throw new StorageOperationRefusalError('invalid_request', {
+        owner: 'Entry',
+        check: 'config-initial-provider-key-not-allowed',
+        stage: 'validate',
+      });
+    }
+  }
+
   const currentHead = readConfigHeadInTx(sql, descriptor, input.key);
   const currentHeadId = currentHead?.revisionId ?? null;
   if (input.expectedRevisionId !== currentHeadId) {
@@ -1424,7 +1621,9 @@ function executeOrderedSingleApply(
     });
   }
 
-  const rollbackSourceRevisionId = input.rollbackSourceRevisionId ?? null;
+  if (input.expectedWorkerStorage && input.expectedWorkerStorage.length > 0) {
+    assertExpectedWorkerStorageInTx(ctx.ownerTx, input.expectedWorkerStorage);
+  }
   if (input.remove && rollbackSourceRevisionId !== null) {
     throw new StorageOperationRefusalError('invalid_request', {
       owner: 'Entry',
@@ -1507,6 +1706,29 @@ function executeOrderedSingleApply(
         ? 'rollback'
         : 'replace';
 
+  let initialProviderKeySecretRef: string | null = null;
+  if (provisioningInitialProviderKey) {
+    const candidateProvider = parsedDoc as ProviderConfigV2 | null;
+    if (!candidateProvider || candidateProvider.credentialSource.kind !== 'vault-key') {
+      throw new StorageOperationRefusalError('invalid_request', {
+        owner: 'Entry',
+        check: 'config-initial-provider-key-not-allowed',
+        stage: 'validate',
+      });
+    }
+    initialProviderKeySecretRef = candidateProvider.credentialSource.secretRef;
+    if (
+      input.initialProviderKey !== undefined &&
+      input.initialProviderKey.secretRef !== initialProviderKeySecretRef
+    ) {
+      throw new StorageOperationRefusalError('invalid_request', {
+        owner: 'Entry',
+        check: 'config-initial-provider-key-mismatch',
+        stage: 'validate',
+      });
+    }
+  }
+
   const singleStaged = new Map<string, StagedResultingEntry>([
     [
       `${input.key.kind}/${input.key.instanceId}`,
@@ -1526,7 +1748,16 @@ function executeOrderedSingleApply(
     nextDoc: parsedDoc,
     previousDoc: currentHead?.document ?? null,
     remove: input.remove,
+    initialProviderKeySecretRef,
   });
+
+  if (initialProviderKeySecretRef !== null && input.initialProviderKey === undefined) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Entry',
+      check: 'config-initial-provider-key-missing-material',
+      stage: 'validate',
+    });
+  }
 
   const currentProviderDoc =
     input.key.scopeKind === 'server' &&
@@ -1590,7 +1821,7 @@ function executeOrderedSingleApply(
   }
 
   const commandRequestKey = singleCommandRequestKey(input);
-  const commandInputHash = singleCommandInputHash(input);
+  const commandInputHash = options?.commandInputHashOverride ?? singleCommandInputHash(input);
   const dependenciesDigest = policyDigest([
     'openkit.config-apply.dependencies.v2',
     trustedGeneration,
@@ -1643,11 +1874,22 @@ function executeOrderedSingleApply(
         ? withdrawal.referenceId
         : null;
     }
+    let provisionedProviderKeyReference: VaultReferenceRecord | undefined;
+    if (initialProviderKeySecretRef !== null && input.initialProviderKey) {
+      const provisioned = provisionServerProviderKeyInTx(ctx.tx, {
+        secretRef: initialProviderKeySecretRef,
+        sealed: input.initialProviderKey.sealed,
+        actor: input.actorRef as ActorRef,
+        now: ctx.now,
+      });
+      provisionedProviderKeyReference = provisioned.reference;
+    }
     return {
       revision: published.revision,
       horizons: diff.horizons,
       warnings,
       ...(withdrawnProviderKeyReferenceId ? { withdrawnProviderKeyReferenceId } : {}),
+      ...(provisionedProviderKeyReference ? { provisionedProviderKeyReference } : {}),
     };
   } catch (error) {
     rethrowAsStorageRefusal(error, 'config-publish-revision');
@@ -1660,7 +1902,8 @@ function projectSingleApplyAnswer(
   source: {
     readonly written?: ConfigApplyTextResult | undefined;
     readonly receipt?: StoredIdempotencyReceipt | null | undefined;
-  }
+  },
+  options?: { readonly commandInputHashOverride?: string | undefined }
 ): ConfigApplyTextResult {
   const commandRequestKey = singleCommandRequestKey(input);
   const evidence = verifyConfigPublicationEvidenceInTx(tx, {
@@ -1669,7 +1912,7 @@ function projectSingleApplyAnswer(
     ownerId: input.key.ownerId,
     requestId: input.requestId,
     commandRequestKey,
-    commandInputHash: singleCommandInputHash(input),
+    commandInputHash: options?.commandInputHashOverride ?? singleCommandInputHash(input),
     expectedSingleKey: input.key,
     mode: source.receipt ? 'live-receipt' : 'miss',
     nowMs: Date.now(),
@@ -1749,6 +1992,124 @@ function projectSingleApplyAnswer(
     horizons: diff.horizons,
     warnings,
     ...(withdrawnProviderKeyReferenceId ? { withdrawnProviderKeyReferenceId } : {}),
+  };
+}
+
+function verifyCommittedInitialBrowserOriginRevisionInTx(
+  tx: StorageReadTx,
+  args: {
+    readonly commandRequestKey: string;
+    readonly expectedOrigin?: string | undefined;
+  }
+): { readonly origin: string; readonly previousOrigin: string | null } | null {
+  const row = tx.get<{
+    readonly revision_id: string;
+    readonly decision_id: string | null;
+  }>(
+    `SELECT revision_id, decision_id FROM config_revisions
+     WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ? AND request_key = ?`,
+    INITIAL_BROWSER_ORIGIN_KEY.scopeKind,
+    INITIAL_BROWSER_ORIGIN_KEY.ownerId,
+    INITIAL_BROWSER_ORIGIN_KEY.kind,
+    INITIAL_BROWSER_ORIGIN_KEY.instanceId,
+    args.commandRequestKey
+  );
+  if (!row || !row.decision_id) return null;
+
+  const decision = tx.get<{
+    readonly action: string;
+    readonly reason_code: string;
+  }>(`SELECT action, reason_code FROM permission_decisions WHERE decision_id = ?`, row.decision_id);
+  if (
+    !decision ||
+    decision.action !== INITIAL_BROWSER_ORIGIN_DECISION_ACTION ||
+    decision.reason_code !== INITIAL_BROWSER_ORIGIN_DECISION_REASON
+  ) {
+    return null;
+  }
+
+  const sql = wrapReadTx(tx);
+  const revision = readConfigRevisionInTx(
+    sql,
+    serverRuntimeKindDescriptor,
+    INITIAL_BROWSER_ORIGIN_KEY,
+    row.revision_id
+  );
+  if (!revision || revision.removed || !revision.document || !revision.predecessorId) {
+    return null;
+  }
+  const committedOrigin = parseInitialBrowserOrigin(revision.document.server?.publicBaseUrl);
+  if (!committedOrigin) return null;
+  if (args.expectedOrigin !== undefined && committedOrigin !== args.expectedOrigin) {
+    return null;
+  }
+
+  const predecessor = readConfigRevisionInTx(
+    sql,
+    serverRuntimeKindDescriptor,
+    INITIAL_BROWSER_ORIGIN_KEY,
+    revision.predecessorId
+  );
+  if (!predecessor || predecessor.removed || !predecessor.document) {
+    return null;
+  }
+
+  let expectedDigest: string;
+  try {
+    const expectedDoc = serverRuntimeKindDescriptor.parseDocument(
+      {
+        ...predecessor.document,
+        server: {
+          ...(predecessor.document.server ?? {}),
+          publicBaseUrl: committedOrigin,
+        },
+      },
+      INITIAL_BROWSER_ORIGIN_KEY
+    ).document;
+    expectedDigest = serverRuntimeKindDescriptor.computeDocumentDigest(expectedDoc);
+  } catch {
+    return null;
+  }
+  if (revision.documentDigest !== expectedDigest) {
+    return null;
+  }
+
+  return {
+    origin: committedOrigin,
+    previousOrigin: predecessor.document.server?.publicBaseUrl ?? null,
+  };
+}
+
+function projectInitialBrowserOriginAnswer(
+  tx: StorageReadTx,
+  input: ApplyInitialBrowserOriginPayload,
+  source: {
+    readonly written?: InitialBrowserOriginApplyResult | undefined;
+    readonly receipt?: StoredIdempotencyReceipt | null | undefined;
+  }
+): InitialBrowserOriginApplyResult {
+  const commandRequestKey = initialBrowserOriginRequestKey(input.requestId);
+  const commandInputHash = initialBrowserOriginCommandInputHash(input);
+  const projected = projectSingleApplyAnswer(
+    tx,
+    initialBrowserOriginPlaceholderOrderedInput(input),
+    source,
+    { commandInputHashOverride: commandInputHash }
+  );
+  const verified = verifyCommittedInitialBrowserOriginRevisionInTx(tx, {
+    commandRequestKey,
+    expectedOrigin: input.origin,
+  });
+  if (!verified) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Entry',
+      check: 'initial-browser-origin-replay-integrity',
+      stage: 'replay',
+    });
+  }
+  return {
+    ...projected,
+    previousOrigin: verified.previousOrigin,
   };
 }
 
@@ -1985,12 +2346,34 @@ function makeOrderedSingleApplySpec<TFamily extends 'core' | 'workspace' | 'user
     op: `config.spine.apply.${family}`,
     families: [family] as readonly [TFamily],
     ...(readsCore ? { readsCore: true as const } : {}),
+    ...(family === 'core'
+      ? {
+          readsOwnerOf: (input: ApplyPayload) =>
+            input.expectedWorkerStorage && input.expectedWorkerStorage.length > 0
+              ? ({ scope: 'nanohost' } as const)
+              : null,
+        }
+      : {}),
     validateInput: (payload: unknown): ApplyPayload => {
       const parsed = ApplyPayloadRawSchema.parse(payload);
       if (parsed.key.scopeKind !== expectedScope) {
         throw new StorageOperationRefusalError('invalid_request', {
           owner: 'Entry',
           check: 'config-apply-scope-family-mismatch',
+          stage: 'validate',
+        });
+      }
+      if (family !== 'core' && parsed.expectedWorkerStorage !== undefined) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Entry',
+          check: 'config-expected-worker-storage-scope-unsupported',
+          stage: 'validate',
+        });
+      }
+      if (parsed.initialProviderKey !== undefined && family !== 'core') {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Entry',
+          check: 'config-initial-provider-key-not-allowed',
           stage: 'validate',
         });
       }
@@ -2856,6 +3239,190 @@ export const configStorageOperations = defineOwnerStorageOperations('Entry', {
     beforeCommit: (
       _ctx: StorageReadContext,
       _input: ApplyWorkerMaintenanceAgentPayload,
+      grant: ConfigPublicationGrant
+    ) => {
+      grant.beforeCommit();
+    },
+  },
+
+  applyInitialBrowserOriginCore: {
+    kind: 'write' as const,
+    op: 'config.spine.apply-initial-browser-origin',
+    families: ['core'] as const,
+    validateInput: (payload: unknown): ApplyInitialBrowserOriginPayload => {
+      const parsed = ApplyInitialBrowserOriginPayloadSchema.parse(payload);
+      if (parseInitialBrowserOrigin(parsed.origin) === null) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Entry',
+          check: 'initial-browser-origin-invalid',
+          stage: 'validate',
+        });
+      }
+      return parsed;
+    },
+    bindSubject: () => 'core',
+    authorize: (ctx: StorageReadContext, input: ApplyInitialBrowserOriginPayload) => {
+      const grant = authorizeInitialBrowserOriginOperatorInTx(ctx, {
+        requestId: input.requestId,
+        origin: input.origin,
+      });
+      return { allowed: true as const, grant };
+    },
+    validateOutput: (value: unknown) => value as InitialBrowserOriginApplyResult,
+    receipt: {
+      mode: 'required' as const,
+      commandName: 'config.apply.initial-browser-origin',
+      keyFromInput: (input: ApplyInitialBrowserOriginPayload) => ({
+        requestId: input.requestId,
+        scope: {
+          kind: 'config.apply',
+          scopeKind: INITIAL_BROWSER_ORIGIN_KEY.scopeKind,
+          ownerId: INITIAL_BROWSER_ORIGIN_KEY.ownerId,
+        },
+        semanticInput: canonicalInitialBrowserOriginSemanticInput(input),
+        responseKind: 'config-apply',
+        responseId: initialBrowserOriginRequestKey(input.requestId),
+      }),
+      authorizeReplay: (
+        ctx: StorageReadContext,
+        input: ApplyInitialBrowserOriginPayload,
+        existingReceipt: StoredIdempotencyReceipt | null
+      ) => {
+        const grant = authorizeInitialBrowserOriginOperatorInTx(ctx, {
+          requestId: input.requestId,
+          origin: input.origin,
+        });
+        if (existingReceipt !== null) {
+          const commandRequestKey = initialBrowserOriginRequestKey(input.requestId);
+          const proof = verifyConfigPublicationEvidenceInTx(ctx.tx, {
+            operation: 'config.apply',
+            scopeKind: INITIAL_BROWSER_ORIGIN_KEY.scopeKind,
+            ownerId: INITIAL_BROWSER_ORIGIN_KEY.ownerId,
+            requestId: input.requestId,
+            commandRequestKey,
+            commandInputHash: '',
+            mode: 'live-receipt-proof',
+            nowMs: Date.now(),
+            expiredReceipt: null,
+          });
+          if (
+            typeof proof !== 'object' ||
+            verifyCommittedInitialBrowserOriginRevisionInTx(ctx.tx, { commandRequestKey }) === null
+          ) {
+            throw new StorageOperationRefusalError('recovery_required', {
+              owner: 'Entry',
+              check: 'config-live-receipt-proof-incomplete',
+              stage: 'replay',
+            });
+          }
+        }
+        return { allowed: true as const, grant };
+      },
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        input: ApplyInitialBrowserOriginPayload,
+        expiredReceipt: StoredIdempotencyReceipt | null,
+        nowMs: number
+      ): EarlierRequest => {
+        const commandRequestKey = initialBrowserOriginRequestKey(input.requestId);
+        const result = verifyConfigPublicationEvidenceInTx(tx, {
+          operation: 'config.apply',
+          scopeKind: INITIAL_BROWSER_ORIGIN_KEY.scopeKind,
+          ownerId: INITIAL_BROWSER_ORIGIN_KEY.ownerId,
+          requestId: input.requestId,
+          commandRequestKey,
+          commandInputHash: initialBrowserOriginCommandInputHash(input),
+          expectedSingleKey: INITIAL_BROWSER_ORIGIN_KEY,
+          mode: 'miss',
+          nowMs,
+          expiredReceipt,
+        });
+        if (
+          (result === 'key-used' || typeof result === 'object') &&
+          verifyCommittedInitialBrowserOriginRevisionInTx(tx, { commandRequestKey }) === null
+        ) {
+          return 'unknown';
+        }
+        return result;
+      },
+    },
+    answer: {
+      requested: (_ctx: StorageReadContext, input: ApplyInitialBrowserOriginPayload) =>
+        initialBrowserOriginRequestKey(input.requestId),
+      key: (output: InitialBrowserOriginApplyResult, input: ApplyInitialBrowserOriginPayload) =>
+        output.revision.key.scopeKind === INITIAL_BROWSER_ORIGIN_KEY.scopeKind &&
+        output.revision.key.ownerId === INITIAL_BROWSER_ORIGIN_KEY.ownerId &&
+        output.revision.key.kind === INITIAL_BROWSER_ORIGIN_KEY.kind &&
+        output.revision.key.instanceId === INITIAL_BROWSER_ORIGIN_KEY.instanceId
+          ? initialBrowserOriginRequestKey(input.requestId)
+          : null,
+      project: (
+        tx: StorageReadTx,
+        input: ApplyInitialBrowserOriginPayload,
+        source: {
+          readonly written?: InitialBrowserOriginApplyResult | undefined;
+          readonly receipt?: StoredIdempotencyReceipt | null | undefined;
+        }
+      ) => projectInitialBrowserOriginAnswer(tx, input, source),
+    },
+    handler: (
+      ctx: StorageWriteContext,
+      input: ApplyInitialBrowserOriginPayload,
+      grant: ConfigPublicationGrant
+    ): InitialBrowserOriginApplyResult => {
+      requireConfigTablesInWriteTx(ctx.readTx);
+      const currentHead = readConfigHeadInTx(
+        wrapReadTx(ctx.readTx),
+        serverRuntimeKindDescriptor,
+        INITIAL_BROWSER_ORIGIN_KEY
+      );
+      if (!currentHead || currentHead.removed || !currentHead.document) {
+        throw new StorageOperationRefusalError('recovery_required', {
+          owner: 'Entry',
+          check: 'initial-browser-origin-head-missing',
+          stage: 'validate',
+        });
+      }
+      const currentDoc = currentHead.document as ServerRuntimeConfigV1;
+      const previousOrigin = currentDoc.server?.publicBaseUrl ?? null;
+      const trustedGeneration = readTrustedGenerationDigestInTx(ctx, 'server', 'server');
+      const nextText =
+        input.text ??
+        serverRuntimeKindDescriptor.formatExportText(
+          serverRuntimeKindDescriptor.parseDocument(
+            {
+              ...currentDoc,
+              server: {
+                ...(currentDoc.server ?? {}),
+                publicBaseUrl: input.origin,
+              },
+            },
+            INITIAL_BROWSER_ORIGIN_KEY
+          ).document
+        );
+      const ordered: OrderedSingleApplyInput = {
+        actorRef: INITIAL_BROWSER_ORIGIN_OPERATOR_ACTOR,
+        requestId: input.requestId,
+        key: INITIAL_BROWSER_ORIGIN_KEY,
+        expectedRevisionId: input.expectedRevisionId ?? currentHead.revisionId,
+        text: nextText,
+        remove: false,
+        reason: INITIAL_BROWSER_ORIGIN_REASON,
+        targetGeneration: input.targetGeneration ?? trustedGeneration,
+        rollbackSourceRevisionId: null,
+        approvedCandidateId: null,
+      };
+      const published = executeOrderedSingleApply(ctx, ordered, grant, {
+        commandInputHashOverride: initialBrowserOriginCommandInputHash(input),
+      });
+      return {
+        ...published,
+        previousOrigin,
+      };
+    },
+    beforeCommit: (
+      _ctx: StorageReadContext,
+      _input: ApplyInitialBrowserOriginPayload,
       grant: ConfigPublicationGrant
     ) => {
       grant.beforeCommit();

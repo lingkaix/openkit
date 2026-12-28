@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import type { GeneralConnectorDeclaration } from '@openkit/config-schema/action-declaration';
+import type { ConnectorDeclaration } from '@openkit/config-schema/action-declaration';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { readSupplyPolicy } from '../catalog/connector-review.js';
@@ -35,7 +35,7 @@ let seed: WorkerSeed;
 let provider: ModelProvider;
 const server = 'openkit-generative';
 const scope = { kind: 'server' } as const;
-const connector: GeneralConnectorDeclaration = {
+const connector: ConnectorDeclaration = {
   kind: 'http-openapi',
   authentication: { kind: 'none' },
   actions: (['read', 'write'] as const).map((effect) => ({

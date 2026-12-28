@@ -72,9 +72,54 @@ export function bootConfigPath(dataRoot: string): string {
   return join(dataRoot, 'config', 'boot.jsonc');
 }
 
-/** Exact legacy path rejected on unconverted mixed roots. */
+/** Exact legacy path that marks a Data Root or backup from an earlier release. */
 export function legacyMixedServerConfigPath(dataRoot: string): string {
   return join(dataRoot, 'config', 'server.jsonc');
+}
+
+export const EARLIER_RELEASE_ROOT_REFUSAL =
+  'This Data Root comes from an earlier release. This release supports a fresh install only. Nothing was changed. Install a fresh Data Root, or restore only a whole-Server backup made by this release.';
+
+export const EARLIER_RELEASE_BACKUP_REFUSAL =
+  'This whole-Server backup comes from an earlier release. This release supports a fresh install only. Nothing was changed. Install a fresh Data Root, or restore only a whole-Server backup made by this release.';
+
+export const EARLIER_RELEASE_MARKER_UNSAFE_REFUSAL =
+  'This Data Root cannot be admitted because config/server.jsonc is unreadable or is not a regular file. Nothing was changed.';
+
+/**
+ * One authority decision for startup and whole-Server backup admission.
+ * Presence of `config/server.jsonc` refuses. An unreadable parent or a non-regular entry fails closed.
+ */
+export function assertEarlierReleaseRootRefused(
+  dataRoot: string,
+  kind: 'root' | 'backup' = 'root'
+): void {
+  const markerPath = legacyMixedServerConfigPath(dataRoot);
+  let metadata: ReturnType<typeof lstatSync> | undefined;
+  try {
+    metadata = lstatSync(markerPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return;
+    throw new OperationError(
+      'unconverted_root_requires_stopped_conversion',
+      EARLIER_RELEASE_MARKER_UNSAFE_REFUSAL,
+      409,
+      { cause: error }
+    );
+  }
+  if (!metadata.isFile() || metadata.isSymbolicLink()) {
+    throw new OperationError(
+      'unconverted_root_requires_stopped_conversion',
+      EARLIER_RELEASE_MARKER_UNSAFE_REFUSAL,
+      409
+    );
+  }
+  throw new OperationError(
+    'unconverted_root_requires_stopped_conversion',
+    kind === 'backup' ? EARLIER_RELEASE_BACKUP_REFUSAL : EARLIER_RELEASE_ROOT_REFUSAL,
+    409
+  );
 }
 
 /** Exclusive standing-configuration authority class of one Data Root (S2 §§4.6, 5.4). */
@@ -108,17 +153,10 @@ export function classifyDataRootConfigAuthority(
  */
 export function assertS2ConfigWriteAdmitted(dataRoot: string, hasActiveS2Config = false): void {
   const authority = classifyDataRootConfigAuthority(dataRoot, { hasActiveS2Config });
-  if (authority === 'unconverted-mixed') {
-    throw new OperationError(
-      'unconverted_mixed_root',
-      'Refusing S2 configuration write: unconverted mixed legacy config/server.jsonc coexists with S2 Boot or SQLite configuration authority. Complete stopped conversion or remove legacy config/server.jsonc first.',
-      409
-    );
-  }
-  if (authority === 'unconverted-legacy') {
+  if (authority === 'unconverted-mixed' || authority === 'unconverted-legacy') {
     throw new OperationError(
       'unconverted_root_requires_stopped_conversion',
-      'Refusing S2 configuration write on an unconverted Data Root carrying config/server.jsonc. Complete stopped a1 conversion before using config.apply or config.bundle-apply.',
+      EARLIER_RELEASE_ROOT_REFUSAL,
       409
     );
   }
@@ -318,15 +356,8 @@ export function loadBootConfig(options: {
 }): ResolvedBootConfig {
   const { dataRoot, env = process.env as BootProcessEnv } = options;
 
-  // Reject an unconverted mixed root before touching any database.
-  const mixedPath = legacyMixedServerConfigPath(dataRoot);
-  if (existsSync(mixedPath)) {
-    throw new OperationError(
-      'unconverted_mixed_root',
-      'Refusing startup: unconverted mixed config/server.jsonc is present. Convert the root to config/boot.jsonc and SQLite standing configuration first.',
-      409
-    );
-  }
+  // Any earlier-release marker is refused before Boot is read or a database is opened.
+  assertEarlierReleaseRootRefused(dataRoot);
 
   const bootPath = bootConfigPath(dataRoot);
   const bootFilePresent = existsSync(bootPath);

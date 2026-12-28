@@ -388,14 +388,28 @@ async function callOperation(operationId, env, state, destination) {
     throw usageFailure();
   }
   const rawInput = await readStdinObject();
+  if (
+    operationId === 'config.apply' &&
+    typeof rawInput.initialProviderApiKey === 'string' &&
+    rawInput.initialProviderApiKey
+  ) {
+    state.secrets.push(rawInput.initialProviderApiKey);
+  }
   const { input, headerRequestId } = validateInput(operation, rawInput);
   if (operation.inputSensitivity.startsWith('secret')) {
-    // The validated User ID, invitation delivery path, and replay requestId are public receipts. Keep contact selectors private.
+    // The validated User ID, invitation delivery path, replay requestId, and public configuration
+    // fields are public receipts. Keep contact selectors and initial Provider API keys private.
     let sensitive = { ...input, requestId: undefined };
     if (operationId === 'user.registration-invite')
       sensitive = { ...sensitive, destination: undefined };
     if (operationId === 'user.lookup') {
       sensitive = { ...sensitive, selector: { ...input.selector, targetUserId: undefined } };
+    }
+    if (operationId === 'config.apply') {
+      sensitive =
+        typeof input.initialProviderApiKey === 'string' && input.initialProviderApiKey
+          ? { initialProviderApiKey: input.initialProviderApiKey }
+          : {};
     }
     state.secrets.push(...collectSensitiveStrings(sensitive));
   }

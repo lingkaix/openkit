@@ -1,12 +1,12 @@
 import {
-  AnyConnectorConnectionSchema,
   CatalogScopeSchema,
+  ConnectorConnectionSchema,
   ConnectorDeclarationSchema,
   ConnectorDigestSchema,
+  ConnectorEndpointSchema,
   ConnectorEntrySchema,
   ConnectorIdSchema,
   ConnectorVersionSchema,
-  GeneralConnectorEndpointSchema,
 } from '@openkit/config-schema/action-declaration';
 import { AgentIdSchema, RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
@@ -36,7 +36,7 @@ export const CONNECTOR_OPERATION_DEFINITIONS = {
     inputSchema: command.extend({
       declaration: ConnectorDeclarationSchema,
       expectedProposalDigest: ConnectorDigestSchema.optional(),
-      proposedEndpoint: GeneralConnectorEndpointSchema.optional(),
+      proposedEndpoint: ConnectorEndpointSchema.optional(),
       expectedPolicyWrites: revision.optional(),
     }),
     outputSchema: result.extend({ versionDigest: ConnectorDigestSchema }),
@@ -78,7 +78,7 @@ export const CONNECTOR_OPERATION_DEFINITIONS = {
       'Select a reviewed version and its authorized Connection together. Requires current grant authority.',
     inputSchema: command.extend({
       versionDigest: ConnectorDigestSchema,
-      connection: AnyConnectorConnectionSchema,
+      connection: ConnectorConnectionSchema,
       expectedProposalDigest: ConnectorDigestSchema.optional(),
       expectedPolicyWrites: revision.optional(),
       confirmedVersionHeaders: z

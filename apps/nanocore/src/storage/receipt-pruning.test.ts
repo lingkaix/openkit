@@ -18,6 +18,7 @@ function createPruneTestDb(): { db: Database.Database; tx: StorageWriteTx } {
       request_key TEXT PRIMARY KEY NOT NULL,
       command_name TEXT NOT NULL,
       request_id TEXT NOT NULL,
+      input_hash TEXT NOT NULL,
       response_kind TEXT NOT NULL,
       response_id TEXT NOT NULL,
       created_at TEXT NOT NULL,
@@ -34,9 +35,11 @@ function createPruneTestDb(): { db: Database.Database; tx: StorageWriteTx } {
       retention_class TEXT NOT NULL
     );
     CREATE TABLE workspace_quarantine_records (
-      quarantine_id TEXT PRIMARY KEY NOT NULL,
+      quarantine_record_id TEXT NOT NULL,
+      workspace_id TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
       resolved_at TEXT,
-      retention_class TEXT NOT NULL
+      PRIMARY KEY (workspace_id, quarantine_record_id)
     );
     CREATE TABLE work_policy_statements (
       grant_id TEXT PRIMARY KEY NOT NULL,
@@ -79,7 +82,7 @@ describe('receipt-pruning (S3 §4.5, §5.2, A-PRT-109/115-117)', () => {
         const turnId = `trn_pin_${String(i).padStart(4, '0')}`;
         tx.run(`INSERT INTO control_turns VALUES (?, 'running')`, turnId);
         tx.run(
-          `INSERT INTO idempotency_requests VALUES (?, 'worker_environment.prepare', ?, 'turn', ?, '2026-12-20T00:00:00.000Z', '2026-12-27T00:00:00.000Z', 1)`,
+          `INSERT INTO idempotency_requests VALUES (?, 'worker_environment.prepare', ?, lower(hex(zeroblob(32))), 'turn', ?, '2026-12-20T00:00:00.000Z', '2026-12-27T00:00:00.000Z', 1)`,
           `key_pin_${String(i).padStart(4, '0')}`,
           `req_pin_${i}`,
           turnId
@@ -88,7 +91,7 @@ describe('receipt-pruning (S3 §4.5, §5.2, A-PRT-109/115-117)', () => {
       // 270 newer expired ordinary rows follow behind the 300 pinned rows.
       for (let i = 0; i < 270; i += 1) {
         tx.run(
-          `INSERT INTO idempotency_requests VALUES (?, 'thread.create', ?, 'thread', ?, '2026-12-21T00:00:00.000Z', '2026-12-28T00:00:00.000Z', 1)`,
+          `INSERT INTO idempotency_requests VALUES (?, 'thread.create', ?, lower(hex(zeroblob(32))), 'thread', ?, '2026-12-21T00:00:00.000Z', '2026-12-28T00:00:00.000Z', 1)`,
           `key_due_${String(i).padStart(4, '0')}`,
           `req_due_${i}`,
           `thr_${i}`
@@ -96,10 +99,10 @@ describe('receipt-pruning (S3 §4.5, §5.2, A-PRT-109/115-117)', () => {
       }
       // 1 permanent channel.inbound receipt (expires_at IS NULL) and 1 unexpired receipt.
       tx.run(
-        `INSERT INTO idempotency_requests VALUES ('key_perm', 'channel.inbound', 'req_perm', 'item', 'itm_1', '2026-12-01T00:00:00.000Z', NULL, 1)`
+        `INSERT INTO idempotency_requests VALUES ('key_perm', 'channel.inbound', 'req_perm', lower(hex(zeroblob(32))), 'item', 'itm_1', '2026-12-01T00:00:00.000Z', NULL, 1)`
       );
       tx.run(
-        `INSERT INTO idempotency_requests VALUES ('key_future', 'thread.create', 'req_fut', 'thread', 'thr_fut', '2026-12-28T00:00:00.000Z', '2026-12-29T00:00:00.000Z', 1)`
+        `INSERT INTO idempotency_requests VALUES ('key_future', 'thread.create', 'req_fut', lower(hex(zeroblob(32))), 'thread', 'thr_fut', '2026-12-28T00:00:00.000Z', '2026-12-29T00:00:00.000Z', 1)`
       );
 
       const deleteBatch = (deleteNowIso: string, keys: readonly string[]) => {
@@ -150,7 +153,7 @@ describe('receipt-pruning (S3 §4.5, §5.2, A-PRT-109/115-117)', () => {
     const { db, tx } = createPruneTestDb();
     try {
       tx.run(
-        `INSERT INTO idempotency_requests VALUES ('key_1', 'thread.create', 'req_1', 'thread', 'thr_1', '2026-12-20T00:00:00.000Z', '2026-12-27T00:00:00.000Z', 1)`
+        `INSERT INTO idempotency_requests VALUES ('key_1', 'thread.create', 'req_1', lower(hex(zeroblob(32))), 'thread', 'thr_1', '2026-12-20T00:00:00.000Z', '2026-12-27T00:00:00.000Z', 1)`
       );
       tx.run(`INSERT INTO evidence_bundles VALUES ('evb_1', 'legal-hold')`);
 
@@ -170,7 +173,7 @@ describe('receipt-pruning (S3 §4.5, §5.2, A-PRT-109/115-117)', () => {
 
       // Missing Turn for a prepare receipt is a damaged proof and must NOT be skipped silently.
       tx.run(
-        `INSERT INTO idempotency_requests VALUES ('key_bad_prep', 'worker_environment.prepare', 'req_bad', 'turn', 'trn_missing', '2026-12-19T00:00:00.000Z', '2026-12-26T00:00:00.000Z', 1)`
+        `INSERT INTO idempotency_requests VALUES ('key_bad_prep', 'worker_environment.prepare', 'req_bad', lower(hex(zeroblob(32))), 'turn', 'trn_missing', '2026-12-19T00:00:00.000Z', '2026-12-26T00:00:00.000Z', 1)`
       );
       expect(() =>
         selectEligibleExpiredReceiptKeysInTx(tx, {

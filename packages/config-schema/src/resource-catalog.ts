@@ -1,9 +1,9 @@
 import { AuditEventIdSchema, ResourceCandidateIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import {
+  ConnectorCatalogReaderSchema,
   ConnectorCatalogSchema,
-  ConnectorEntrySchema,
-  ConnectorVersionSchema,
+  ConnectorCatalogViewSchema,
 } from './action-declaration.js';
 import { ResourceDigestSchema } from './config-identity.js';
 import {
@@ -212,8 +212,11 @@ export const SkillCandidateRecordSchema = z
   })
   .strict();
 
-/** Non-secret Streamable HTTP declaration stored on an MCP configuration version. */
-export const McpHttpDeclarationSchema = z
+function isCatalogRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+const McpHttpDeclarationBaseSchema = z
   .object({
     endpoint: McpHttpEndpointSchema,
     headers: z.record(z.string().regex(HTTP_HEADER_NAME), z.string()).default({}),
@@ -228,6 +231,49 @@ export const McpHttpDeclarationSchema = z
       });
     }
   });
+
+/** Non-secret Streamable HTTP declaration stored on an MCP configuration version. */
+export const McpHttpDeclarationSchema = z.preprocess((value, ctx) => {
+  if (isCatalogRecord(value) && value.kind === 'stdio') {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['kind'],
+      message:
+        'Retired local-process (stdio) MCP server transport is no longer supported (A-SUP-22); remove this stdio entry and configure an HTTP MCP server instead.',
+    });
+    return z.NEVER;
+  }
+  return value;
+}, McpHttpDeclarationBaseSchema);
+
+/** Fail closed with an entry-naming diagnostic whenever a stored MCP catalog holds a retired local-process (stdio) entry (A-SUP-22). */
+export function checkRetiredStdioMcpCatalog(value: unknown, ctx: z.RefinementCtx): boolean {
+  if (!isCatalogRecord(value) || !Array.isArray(value.versions)) return false;
+  let foundRetired = false;
+  for (const [index, version] of value.versions.entries()) {
+    if (!isCatalogRecord(version) || !isCatalogRecord(version.declaration)) continue;
+    if (version.declaration.kind === 'stdio') {
+      const entryId =
+        typeof version.entryId === 'string' && version.entryId.length > 0
+          ? version.entryId
+          : 'unknown';
+      ctx.addIssue({
+        code: 'custom',
+        path: ['versions', index, 'declaration', 'kind'],
+        message: `Retired local-process (stdio) MCP server "${entryId}" is no longer supported (A-SUP-22); remove this stdio entry from the catalog before upgrading or starting, and configure an HTTP MCP server instead.`,
+      });
+      foundRetired = true;
+    }
+  }
+  return foundRetired;
+}
+
+export function withRetiredStdioMcpRefusal<T extends z.ZodType>(schema: T) {
+  return z.preprocess((value, ctx) => {
+    if (checkRetiredStdioMcpCatalog(value, ctx)) return z.NEVER;
+    return value;
+  }, schema);
+}
 
 /** Stored MCP declaration. Managed Gateway MCP entries supply HTTP endpoints only (A-SUP-22). */
 export const McpValidatedDeclarationSchema = McpHttpDeclarationSchema;
@@ -328,19 +374,21 @@ export const PluginInstallationRecordSchema = z
   })
   .strict();
 
+const McpCatalogBaseSchema = z
+  .object({
+    bindings: z.array(McpBindingRecordSchema).default([]),
+    disabledServerIds: z.array(ResourceCatalogIdSchema).default([]),
+    entries: z.array(McpEntryRecordSchema).default([]),
+    versions: z.array(McpConfigVersionRecordSchema).default([]),
+  })
+  .strict();
+
 /** One owner-scope catalog document. */
 export const ResourceCatalogDocumentSchema = z
   .object({
     connectors: ConnectorCatalogSchema.optional(),
     lightApps: LightAppDefinitionCatalogSchema.default({ entries: [], pins: [], versions: [] }),
-    mcp: z
-      .object({
-        bindings: z.array(McpBindingRecordSchema).default([]),
-        disabledServerIds: z.array(ResourceCatalogIdSchema).default([]),
-        entries: z.array(McpEntryRecordSchema).default([]),
-        versions: z.array(McpConfigVersionRecordSchema).default([]),
-      })
-      .strict(),
+    mcp: withRetiredStdioMcpRefusal(McpCatalogBaseSchema),
     plugins: z
       .object({
         entries: z.array(PluginEntryRecordSchema).default([]),
@@ -420,12 +468,7 @@ const McpBindingRecordViewSchema = z
 
 /** Retained catalog reader preserving owned descriptive history while keeping effect declarations exact. */
 export const ResourceCatalogDocumentReaderSchema = ResourceCatalogDocumentSchema.extend({
-  connectors: ConnectorCatalogSchema.safeExtend({
-    entries: z.array(ConnectorEntrySchema.passthrough()),
-    versions: z.array(ConnectorVersionSchema.passthrough()),
-  })
-    .passthrough()
-    .optional(),
+  connectors: ConnectorCatalogReaderSchema.optional(),
   lightApps: LightAppDefinitionCatalogSchema.safeExtend({
     entries: z.array(LightAppDefinitionEntryRecordSchema.passthrough()).default([]),
     pins: z.array(LightAppDefinitionPinRecordSchema.passthrough()).default([]),
@@ -454,13 +497,13 @@ export const ResourceCatalogDocumentReaderSchema = ResourceCatalogDocumentSchema
       versions: z.array(PluginVersionRecordReaderSchema).default([]),
     })
     .passthrough(),
-  mcp: ResourceCatalogDocumentSchema.shape.mcp
-    .extend({
+  mcp: withRetiredStdioMcpRefusal(
+    McpCatalogBaseSchema.extend({
       bindings: z.array(McpBindingRecordReaderSchema).default([]),
       entries: z.array(McpEntryRecordSchema.passthrough()).default([]),
       versions: z.array(McpConfigVersionRecordReaderSchema).default([]),
-    })
-    .passthrough(),
+    }).passthrough()
+  ),
 })
   .passthrough()
   .superRefine((value, context) => {
@@ -483,12 +526,7 @@ export const ResourceCatalogDocumentReaderSchema = ResourceCatalogDocumentSchema
 
 /** Known catalog projection for public and effect consumers; retained annotations stay at the owner. */
 export const ResourceCatalogDocumentViewSchema = ResourceCatalogDocumentSchema.extend({
-  connectors: ConnectorCatalogSchema.safeExtend({
-    entries: z.array(ConnectorEntrySchema.strip()),
-    versions: z.array(ConnectorVersionSchema.strip()),
-  })
-    .strip()
-    .optional(),
+  connectors: ConnectorCatalogViewSchema.optional(),
   lightApps: LightAppDefinitionCatalogSchema.safeExtend({
     entries: z.array(LightAppDefinitionEntryRecordSchema.strip()).default([]),
     pins: z.array(LightAppDefinitionPinRecordSchema.strip()).default([]),
@@ -552,8 +590,8 @@ export const ResourceCatalogDocumentViewSchema = ResourceCatalogDocumentSchema.e
         .default([]),
     })
     .strip(),
-  mcp: ResourceCatalogDocumentSchema.shape.mcp
-    .extend({
+  mcp: withRetiredStdioMcpRefusal(
+    McpCatalogBaseSchema.extend({
       bindings: z.array(McpBindingRecordViewSchema).default([]),
       entries: z.array(McpEntryRecordSchema.strip()).default([]),
       versions: z
@@ -563,8 +601,8 @@ export const ResourceCatalogDocumentViewSchema = ResourceCatalogDocumentSchema.e
           }).strip()
         )
         .default([]),
-    })
-    .strip(),
+    }).strip()
+  ),
 }).strip();
 
 /** Empty catalog used when a scope has never published resources. */
