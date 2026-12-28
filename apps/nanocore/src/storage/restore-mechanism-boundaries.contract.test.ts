@@ -1,14 +1,21 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, describe, expect, it } from 'vitest';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import {
   createOpenKitAccessTokenSecret,
   hashOpenKitAccessTokenSecret,
 } from '../auth/access-token.js';
+import {
+  activateWorkPolicyStatementInTx,
+  commitPolicyConsumptionEdgesInTx,
+  inspectWorkPolicyStatementHistoryInTx,
+} from '../policy/work-policy-grants.js';
 import {
   copyRoot,
   disposeCores,
@@ -21,6 +28,7 @@ import {
 } from '../test-support/core-process.js';
 import { sealDataRootBackup } from '../workspace/data-root-backup.js';
 import { captureDataRoot } from '../workspace/data-root-capture.js';
+import type { StorageWriteTx } from './control-store.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { admitDataRootForBoot } from './db.js';
 import {
@@ -382,6 +390,301 @@ describe('RC9 restore mechanism boundaries and retained format invariants', () =
       expect(row.membership_id).not.toBe(originalMemberStayId);
     } finally {
       restoredDb.close();
+    }
+  }, 120_000);
+
+  it('preserves later Policy consumption/closures and Gateway call/usage history across whole restore, refuses contradictions and missing tables, and supports --replaces none (S3 §§4.3-4.5)', async () => {
+    const team = await seedTeam();
+    const { dataRoot, owner, workspaceId } = team;
+    const nowIso = '2026-12-28T01:00:00.000Z';
+    const wsDbPath = (root: string) =>
+      workspaceGenerationPath(workspaceLiveDir(root, workspaceId), workspaceId, 1);
+
+    const wrapTx = (db: Database.Database): StorageWriteTx => ({
+      get: <TRow = unknown>(sqlText: string, ...params: unknown[]) =>
+        db.prepare(sqlText).get(...params) as TRow | undefined,
+      all: <TRow = unknown>(sqlText: string, ...params: unknown[]) =>
+        db.prepare(sqlText).all(...params) as TRow[],
+      run: (sqlText: string, ...params: unknown[]) => {
+        const info = db.prepare(sqlText).run(...params);
+        return { changes: info.changes, lastInsertRowid: info.lastInsertRowid };
+      },
+    });
+
+    const insertDecisionAndAudit = (
+      tx: StorageWriteTx,
+      decisionId: string,
+      auditAt: string
+    ): string => {
+      const event = prepareAuditEvent({
+        workspaceId,
+        action: 'capability.admit',
+        actor: { kind: 'user', id: owner.userId },
+        category: 'system',
+        occurredAt: new Date(auditAt),
+        now: new Date(auditAt),
+        outcome: 'succeeded',
+        resource: `workspace:${workspaceId}`,
+        severity: 'info',
+        summary: `Admitted ${decisionId}`,
+      });
+      appendAuditEvent(tx, event);
+      tx.run(
+        `INSERT INTO permission_decisions (
+           decision_id, owner_scope, workspace_id, policy_engine_version, policy_snapshot_id,
+           subject_summary_json, action, resource_summary_json, context_summary_json,
+           result, reason_code, enforcement_point, required_approval_kind, approval_id,
+           audit_event_id, created_at, schema_version, mediation_json, consumption_count
+         ) VALUES (?, 'workspace', ?, 'openkit-policy-kernel:v1', 'snap-1', ?, 'tool.invoke', ?, ?, 'allow', 'work_grant', 'capability.admit', NULL, NULL, ?, ?, 1, NULL, 1)`,
+        decisionId,
+        workspaceId,
+        JSON.stringify({ kind: 'agent', id: 'worker-1' }),
+        JSON.stringify({ kind: 'mcp_tool', id: 'mcp.ext.send' }),
+        JSON.stringify({ operation: 'tool.invoke' }),
+        event.id,
+        auditAt
+      );
+      return event.id;
+    };
+
+    const grantId = allocateEntityId('aud');
+    const goalId = allocateEntityId('th');
+    const decisionBefore = allocateEntityId('pd');
+    const callBefore = allocateEntityId('cap');
+    const decisionAfter = allocateEntityId('pd');
+    const callAfter = allocateEntityId('cap');
+    const usageAfter = allocateEntityId('use');
+    let auditAfter = '';
+
+    // Seed pre-backup work grant (maxUses: 2), 1st spend, and 1st capability call.
+    {
+      const db = new Database(wsDbPath(dataRoot));
+      try {
+        const tx = wrapTx(db);
+        activateWorkPolicyStatementInTx(tx, {
+          grantId,
+          statementId: 'stmt-send-once',
+          statementDigest: `sha256:${'c'.repeat(64)}`,
+          anchorKind: 'goal',
+          anchorId: goalId,
+          author: { kind: 'user', id: owner.userId },
+          responsibleUserId: owner.userId,
+          effect: 'allow',
+          maxUses: 2,
+          membershipId: 'mem-1',
+          authorityRevision: 'rev-1',
+          createdAt: nowIso,
+          subjects: [{ kind: 'agent', id: 'worker-1' }],
+          actions: ['tool.invoke'],
+          resources: [{ kind: 'mcp_tool', id: 'mcp.ext.send' }],
+        });
+        const auditBefore = insertDecisionAndAudit(tx, decisionBefore, nowIso);
+        commitPolicyConsumptionEdgesInTx(tx, {
+          decisionId: decisionBefore,
+          edges: [
+            {
+              statementId: 'stmt-send-once',
+              statementDigest: `sha256:${'c'.repeat(64)}`,
+              grantId,
+              limit: 2,
+            },
+          ],
+          nowMs: Date.parse(nowIso),
+          auditEventId: auditBefore,
+        });
+        tx.run(
+          `INSERT INTO capability_calls (
+             call_id, workspace_id, thread_id, turn_id, item_id, agent_id, launch_id,
+             family, operation, capability_id, provider_ref, service_ref, status, error_code,
+             redaction_class, request_id, started_at, completed_at, source_ids_json, extensions_json,
+             schema_version
+           ) VALUES (?, ?, NULL, NULL, NULL, NULL, NULL, 'mcp', 'tools/call', 'mcp.ext.send', NULL, 'ext', 'succeeded', NULL, 'metadata-only', ?, ?, ?, '[]', '{}', 1)`,
+          callBefore,
+          workspaceId,
+          randomUUID(),
+          nowIso,
+          nowIso
+        );
+      } finally {
+        db.close();
+      }
+    }
+
+    // Seal a cold backup at use_no = 1 (grant still open).
+    const backupId = allocateEntityId('drb');
+    const sourceBackupRoot = join(await fixtureRoot(), 's3-history-backup');
+    const captured = await captureDataRoot({
+      dataRoot,
+      backupRoot: sourceBackupRoot,
+      earlier: null,
+      isHeld: true,
+    });
+    await sealDataRootBackup({
+      backupId,
+      backupRoot: sourceBackupRoot,
+      captured,
+      startedAt: nowIso,
+    });
+
+    // Advance the live deployment after backup: 2nd spend closes grantId, plus later capability call & usage.
+    const liveAfterRoot = await copyRoot(dataRoot);
+    const laterIso = '2026-12-28T02:00:00.000Z';
+    {
+      const db = new Database(wsDbPath(liveAfterRoot));
+      try {
+        const tx = wrapTx(db);
+        auditAfter = insertDecisionAndAudit(tx, decisionAfter, laterIso);
+        const edges = commitPolicyConsumptionEdgesInTx(tx, {
+          decisionId: decisionAfter,
+          edges: [
+            {
+              statementId: 'stmt-send-once',
+              statementDigest: `sha256:${'c'.repeat(64)}`,
+              grantId,
+              limit: 2,
+            },
+          ],
+          nowMs: Date.parse(laterIso),
+          auditEventId: auditAfter,
+        });
+        expect(edges[0]?.useNo).toBe(2);
+        expect(edges[0]?.exhaustedGrantId).toBe(grantId);
+        tx.run(
+          `INSERT INTO capability_calls (
+             call_id, workspace_id, thread_id, turn_id, item_id, agent_id, launch_id,
+             family, operation, capability_id, provider_ref, service_ref, status, error_code,
+             redaction_class, request_id, started_at, completed_at, source_ids_json, extensions_json,
+             schema_version
+           ) VALUES (?, ?, NULL, NULL, NULL, NULL, NULL, 'mcp', 'tools/call', 'mcp.ext.send', NULL, 'ext', 'succeeded', NULL, 'metadata-only', ?, ?, ?, '[]', '{}', 1)`,
+          callAfter,
+          workspaceId,
+          randomUUID(),
+          laterIso,
+          laterIso
+        );
+        tx.run(
+          `INSERT INTO usage_records (
+             usage_id, workspace_id, thread_id, turn_id, item_id, capability_call_id,
+             request_id, agent_id, launch_id, source_ids_json, category, unit, quantity,
+             model_id, provider_ref, source, recorded_at, responsible_user_id, schema_version
+           ) VALUES (?, ?, NULL, NULL, NULL, ?, ?, NULL, NULL, '[]', 'tool', 'tool_calls', 1, NULL, NULL, 'mcp', ?, ?, 1)`,
+          usageAfter,
+          workspaceId,
+          callAfter,
+          randomUUID(),
+          laterIso,
+          owner.userId
+        );
+      } finally {
+        db.close();
+      }
+    }
+
+    // 1. Replacement restore carries forward use_no=2, keeps grantId closed, and retains later decision/audit/call/usage.
+    const replacedTarget = await copyRoot(liveAfterRoot);
+    const replacedRun = await runRestoreCommand(
+      '--backup-root',
+      await copyRoot(sourceBackupRoot),
+      '--data-root',
+      replacedTarget
+    );
+    expect(replacedRun.code, replacedRun.output).toBe(0);
+    {
+      const db = new Database(wsDbPath(replacedTarget), { readonly: true });
+      try {
+        const tx = wrapTx(db);
+        const history = inspectWorkPolicyStatementHistoryInTx(tx, grantId);
+        expect(history?.useCount).toBe(2);
+        expect(history?.closure?.cause).toBe('uses_exhausted');
+        expect(
+          db.prepare('SELECT 1 FROM scoped_policy_grants WHERE grant_id = ?').get(grantId)
+        ).toBeUndefined();
+        expect(
+          db
+            .prepare('SELECT decision_id FROM permission_decisions WHERE decision_id = ?')
+            .get(decisionAfter)
+        ).toEqual({ decision_id: decisionAfter });
+        expect(
+          db
+            .prepare('SELECT audit_event_id FROM audit_events WHERE audit_event_id = ?')
+            .get(auditAfter)
+        ).toEqual({ audit_event_id: auditAfter });
+        expect(
+          db.prepare('SELECT call_id FROM capability_calls WHERE call_id = ?').get(callAfter)
+        ).toEqual({ call_id: callAfter });
+        expect(
+          db.prepare('SELECT usage_id FROM usage_records WHERE usage_id = ?').get(usageAfter)
+        ).toEqual({ usage_id: usageAfter });
+      } finally {
+        db.close();
+      }
+    }
+
+    // 2. Contradictory overlapping capability call in replaced history refuses restore before publication.
+    const conflictTarget = await copyRoot(liveAfterRoot);
+    {
+      const db = new Database(wsDbPath(conflictTarget));
+      try {
+        db.prepare(
+          "UPDATE capability_calls SET capability_id = 'mcp.other.tool' WHERE call_id = ?"
+        ).run(callBefore);
+      } finally {
+        db.close();
+      }
+    }
+    const conflictRun = await runRestoreCommand(
+      '--backup-root',
+      await copyRoot(sourceBackupRoot),
+      '--data-root',
+      conflictTarget
+    );
+    expect(conflictRun.code).not.toBe(0);
+    expect(conflictRun.output).toContain('contradicts');
+
+    // 3. Missing deciding table (capability_calls) in replaced Workspace DB refuses naming workspace:<wsId>.
+    const missingTableTarget = await copyRoot(liveAfterRoot);
+    {
+      const db = new Database(wsDbPath(missingTableTarget));
+      try {
+        db.pragma('foreign_keys = OFF');
+        db.exec('DROP TABLE capability_calls');
+      } finally {
+        db.close();
+      }
+    }
+    const missingTableRun = await runRestoreCommand(
+      '--backup-root',
+      await copyRoot(sourceBackupRoot),
+      '--data-root',
+      missingTableTarget
+    );
+    expect(missingTableRun.code).not.toBe(0);
+    expect(missingTableRun.output).toContain(`workspace:${workspaceId}`);
+    expect(missingTableRun.output).toContain('required table capability_calls is missing');
+
+    // 4. --replaces none restores cleanly while verifying backup consumption integrity.
+    const noneTarget = join(await fixtureRoot(), 's3-none-target');
+    const noneRun = await runRestoreCommand(
+      '--backup-root',
+      await copyRoot(sourceBackupRoot),
+      '--data-root',
+      noneTarget,
+      '--replaces',
+      'none'
+    );
+    expect(noneRun.code, noneRun.output).toBe(0);
+    {
+      const db = new Database(wsDbPath(noneTarget), { readonly: true });
+      try {
+        const history = inspectWorkPolicyStatementHistoryInTx(wrapTx(db), grantId);
+        expect(history?.useCount).toBe(1);
+        expect(history?.closure).toBeNull();
+        expect(
+          db.prepare('SELECT call_id FROM capability_calls WHERE call_id = ?').get(callBefore)
+        ).toEqual({ call_id: callBefore });
+      } finally {
+        db.close();
+      }
     }
   }, 120_000);
 });

@@ -24,6 +24,7 @@ import {
   readWorkspaceMembershipForRestoreInTx,
   reconcileWorkspaceMembershipOnRestoreInTx,
 } from '../auth/membership-copy.js';
+import { restoreGatewayHistoryInTx } from '../capability/gateway-storage.js';
 import { resourceCatalogDocumentPath } from '../catalog/resource-catalog.js';
 import { disableCatalogToolsOnRestore } from '../catalog/supply-copy.js';
 import { deleteAllChannelMessageSourcesInTx } from '../composition/channel-message-sources-sql.js';
@@ -39,8 +40,10 @@ import {
   readPolicyRevisionInTx,
   WORKSPACE_POLICY_REVISION_TABLES,
 } from '../policy/policy-revision-sql.js';
+import { copyPermissionDecisionRowInTx } from '../policy/policy-storage.js';
 import { readPermissionDecisionRowV1 } from '../policy/retained-records-v1.js';
 import { checkPolicyDocument, UnavailablePolicyFeature } from '../policy/statements.js';
+import { restorePolicyHistoryInTx } from '../policy/work-policy-grants.js';
 import { pauseRestoredAutomations } from '../runtime/automation-storage-ops.js';
 import { settleRestoredSchedulerClaimsInTx } from '../runtime/execution-turn-storage-ops.js';
 import type { StorageReadTx } from '../storage/control-store.js';
@@ -813,7 +816,14 @@ export async function reconcileStagedRestoreEndings(input: {
               (tx) => {
                 inspectCurrentPolicy(tx, wsId);
                 policyInspected = true;
-                requireRestoreTables(tx, ['workspace_members', 'workspace_invitations']);
+                requireRestoreTables(tx, [
+                  'workspace_members',
+                  'workspace_invitations',
+                  'permission_decisions',
+                  'audit_events',
+                  'capability_calls',
+                  'usage_records',
+                ]);
                 readWorkspaceMembershipForRestoreInTx(tx, wsId);
                 try {
                   requireRestoreTables(tx, ['notebook_suppressions']);
@@ -1087,6 +1097,13 @@ export async function reconcileStagedRestoreEndings(input: {
             now,
           });
           restoreWorkspaceVault(vault, tx, current, deleted);
+          restorePolicyHistoryInTx(tx, current, {
+            mode: 'restore',
+            copyDecisionRow: copyPermissionDecisionRowInTx,
+          });
+          if (current) {
+            restoreGatewayHistoryInTx(tx, current);
+          }
           const paused = pauseRestoredAutomations(tx, nowIso);
           const owner = { kind: 'workspace' as const, workspaceId: wsId };
           const disabledWsTargets = disableCatalogToolsOnRestore({

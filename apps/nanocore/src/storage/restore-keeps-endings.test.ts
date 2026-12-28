@@ -656,6 +656,14 @@ describe('whole-deployment restore preserves access endings', () => {
         status: 'invoked',
         ownerSymbol: 'disableCatalogToolsOnRestore',
       },
+      'permission and audit history': {
+        status: 'invoked',
+        ownerSymbol: 'restorePolicyHistoryInTx',
+      },
+      'usage history': {
+        status: 'invoked',
+        ownerSymbol: 'restoreGatewayHistoryInTx',
+      },
       'Vault history': {
         status: 'invoked',
         ownerSymbol: 'restoreWorkspaceVault',
