@@ -703,6 +703,7 @@ test('one catalog covers the checked App API and public Core projection', async 
       'token.create',
       'token.rotate',
       'user.registration-invite',
+      'vault.restore-declare-place',
       'vault.secret-reveal',
       'vault.user-secret-emergency-revoke',
       'vault.user-secret-reveal',
