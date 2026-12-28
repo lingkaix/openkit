@@ -150,7 +150,6 @@ export function createWorkerProof() {
 
   /** Gives the Agent of one Workspace a repository, a Skill, a network rule and a secret. */
   async function setUp({
-    data,
     agentId = AGENT,
     workspaceId,
     ownerUserId,
@@ -219,9 +218,8 @@ export function createWorkerProof() {
       randomUUID()
     );
 
-    const file = path.join(data, 'workspaces', workspaceId, 'config/workspace.jsonc');
-    const config = JSON.parse(await fs.readFile(file, 'utf8'));
-    config.workspace.agents = [
+    // The Agent of this Workspace is bound through Core's Workspace settings, not a file.
+    const agents = [
       {
         agentId,
         skills: [{ id: SKILL }],
@@ -254,8 +252,22 @@ export function createWorkerProof() {
         },
       },
     ];
-    await fs.writeFile(file, JSON.stringify(config));
-    await asOwner('runtime.reload', {});
+    const key = {
+      scopeKind: 'workspace',
+      ownerId: workspaceId,
+      kind: 'workspace.settings',
+      instanceId: 'default',
+    };
+    const settings = await asOwner('config.read', { key });
+    await asOwner('config.apply', {
+      requestId: randomUUID(),
+      key,
+      targetGeneration: 'golden-path',
+      expectedRevisionId: settings.currentRevisionId,
+      text: JSON.stringify({ ...settings.document, schemaVersion: 2, agents }),
+      remove: false,
+      reason: 'Golden path binds the Agent of this Workspace',
+    });
   }
 
   /** What Core accepted of the files of one Turn: these lines at the end of one file, nothing else. */

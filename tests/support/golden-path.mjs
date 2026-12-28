@@ -505,60 +505,27 @@ async function install(providerPort) {
   const slots = path.join(root, 'slots');
   const vaultKey = path.join(root, 'vault.key');
   await fs.writeFile(vaultKey, randomBytes(32), { mode: 0o600 });
-  await fs.mkdir(path.join(data, 'config/providers'), { recursive: true });
+  await fs.mkdir(path.join(data, 'config'), { recursive: true });
   await fs.mkdir(slots, { mode: 0o700 });
   const slot = (name) => ({
     secretPath: path.join(slots, `${name}.token`),
     companionPath: path.join(slots, `${name}.json`),
   });
-  const config = {
-    schemaVersion: 1,
-    mode: 'server',
-    server: appServer,
-    defaults: { defaultAgentId: 'agent_pi' },
-    vault: { encryptedFile: { keyFilePath: VAULT_KEY_PATH } },
-    nanohost: {
-      bind: { host: '127.0.0.1', port: 18081 },
-      credentialRef: 'nanohost-transport:golden-path',
-      credentialSlots: { A: slot('A'), B: slot('B') },
-      identityId: 'golden-path',
-      rendezvousUrl: hostOrigin,
-    },
-  };
-  await fs.writeFile(path.join(data, 'config/server.jsonc'), JSON.stringify(config));
+  // The Boot file carries only what Core needs before its database opens; everything else is
+  // published through Core's configuration operations once the operator holds a token.
   await fs.writeFile(
-    path.join(data, 'config/providers/golden.provider.jsonc'),
+    path.join(data, 'config/boot.jsonc'),
     JSON.stringify({
       schemaVersion: 1,
-      id: 'golden',
-      displayName: 'Runner model stub',
-      kind: 'local',
-      baseUrl: `http://127.0.0.1:${providerPort}/v1`,
-      models: ['golden'],
-      modelMetadata: {
-        golden: {
-          limit: { context: 32000, output: 4096 },
-          tool_call: true,
-          modalities: { input: ['text'], output: ['text'] },
-        },
+      mode: 'server',
+      vault: { encryptedFile: { keyFilePath: VAULT_KEY_PATH } },
+      nanohost: {
+        bind: { host: '127.0.0.1', port: 18081 },
+        credentialRef: 'nanohost-transport:golden-path',
+        credentialSlots: { A: slot('A'), B: slot('B') },
+        identityId: 'golden-path',
+        rendezvousUrl: hostOrigin,
       },
-    })
-  );
-  await fs.writeFile(
-    path.join(data, 'config/gateway.jsonc'),
-    JSON.stringify({
-      schemaVersion: 1,
-      enabled: true,
-      defaultLogicalModelId: 'core',
-      requiredFeatures: ['gateway.routing.v1'],
-      logicalModels: [
-        {
-          id: 'core',
-          displayName: 'Runner model stub',
-          contextManagement: [{ type: 'compaction', compactThreshold: 8000 }],
-          routes: [{ id: 'stub', providerProfileId: 'golden', providerModel: 'golden' }],
-        },
-      ],
     })
   );
   const authSecret = randomBytes(32).toString('hex');
@@ -641,6 +608,7 @@ async function install(providerPort) {
   bearer = admin.token;
   assert.match(bearer ?? '', /^okt_/);
   secrets.push(bearer);
+  await publishSetup(providerPort);
   await operation('nanohost.enroll', {
     hostId: 'golden-path',
     targetSlot: 'A',
@@ -662,6 +630,84 @@ async function install(providerPort) {
   }
   await command('host-start', 'systemctl', ['start', 'openkit-nanohost.service']);
   await readiness();
+}
+
+/** Publishes one standing configuration document through Core over its current head. */
+async function applyConfig(key, change, reason, credentials) {
+  const current = await operation('config.read', { key }, true, credentials);
+  return operation(
+    'config.apply',
+    {
+      requestId: randomUUID(),
+      key,
+      targetGeneration: 'golden-path',
+      expectedRevisionId: current.currentRevisionId,
+      text: JSON.stringify(change(current.document)),
+      remove: false,
+      reason,
+    },
+    true,
+    credentials
+  );
+}
+
+const serverKey = (kind, instanceId = 'default') => ({
+  scopeKind: 'server',
+  ownerId: 'server',
+  kind,
+  instanceId,
+});
+
+/** The App origin, the default Agent and the runner model stub, as an operator publishes them. */
+async function publishSetup(providerPort) {
+  await applyConfig(
+    serverKey('server.runtime'),
+    (document) => ({
+      ...document,
+      schemaVersion: 1,
+      server: { ...document?.server, publicBaseUrl: appServer.publicBaseUrl },
+      defaults: { ...document?.defaults, defaultAgentId: 'agent_pi' },
+    }),
+    'Golden path App origin and default Agent'
+  );
+  await applyConfig(
+    serverKey('provider', 'golden'),
+    () => ({
+      schemaVersion: 2,
+      id: 'golden',
+      displayName: 'Runner model stub',
+      kind: 'local',
+      baseUrl: `http://127.0.0.1:${providerPort}/v1`,
+      models: ['golden'],
+      modelMetadata: {
+        golden: {
+          limit: { context: 32000, output: 4096 },
+          tool_call: true,
+          modalities: { input: ['text'], output: ['text'] },
+        },
+      },
+      credentialSource: { kind: 'none' },
+    }),
+    'Golden path runner model stub'
+  );
+  await applyConfig(
+    serverKey('gateway'),
+    () => ({
+      schemaVersion: 1,
+      enabled: true,
+      defaultLogicalModelId: 'core',
+      requiredFeatures: ['gateway.routing.v1'],
+      logicalModels: [
+        {
+          id: 'core',
+          displayName: 'Runner model stub',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8000 }],
+          routes: [{ id: 'stub', providerProfileId: 'golden', providerModel: 'golden' }],
+        },
+      ],
+    }),
+    'Golden path routes the core model to the stub'
+  );
 }
 
 /** Wait for App boot without treating an unavailable boot response as product success. */
