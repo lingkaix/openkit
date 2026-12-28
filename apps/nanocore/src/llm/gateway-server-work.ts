@@ -7,11 +7,13 @@ import {
 } from '../capability/gateway-storage.js';
 import type {
   CapabilityAuditLineage,
+  CapabilityCallAdmissionProof,
   ServerGatewayCallContext,
   ServerGatewayCallLedgerHandle,
   StartedCapabilityCall,
 } from '../capability/usage-ledger.js';
 import { OperationError } from '../operation-error-core.js';
+import type { PreparedControlPermissionDecision } from '../policy/permission-decisions.js';
 
 /** Minimal structural binding for Server-scoped LLM Gateway calls off Main. */
 export interface ServerWorkCommandBinding {
@@ -62,6 +64,9 @@ export async function openServerGatewayCall(
     readonly context: ServerGatewayCallContext;
     readonly logicalModelId: string;
     readonly credentialRef?: string | null | undefined;
+    readonly decision?: PreparedControlPermissionDecision | undefined;
+    readonly admissionProof?: CapabilityCallAdmissionProof | undefined;
+    readonly requireAdmissionProof?: boolean | undefined;
     readonly systemPromptDigest?: string | undefined;
     readonly auditLineage?: CapabilityAuditLineage | undefined;
     readonly assertAuthority?: (() => void | Promise<void>) | undefined;
@@ -89,6 +94,11 @@ export async function openServerGatewayCall(
   const started = (await startCapabilityCallOffMain(owner, {
     callId,
     context,
+    ...(input.decision !== undefined ? { decision: input.decision } : {}),
+    ...(input.admissionProof !== undefined ? { admissionProof: input.admissionProof } : {}),
+    ...(input.requireAdmissionProof !== undefined
+      ? { requireAdmissionProof: input.requireAdmissionProof }
+      : {}),
     ...(input.auditLineage ? { auditLineage: input.auditLineage } : {}),
     ...(input.systemPromptDigest ? { systemPromptDigest: input.systemPromptDigest } : {}),
   })) as StartedCapabilityCall<ServerGatewayCallContext>;

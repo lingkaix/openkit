@@ -1,5 +1,6 @@
 import type { CapabilityCall, GatewayRouteLineageEntry } from '@openkit/protocol';
 import { OperationError } from '../operation-error.js';
+import type { PreparedControlPermissionDecision } from '../policy/permission-decisions.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import {
   ADMINISTRATION_POLICY_PROPOSE_FAMILY,
@@ -113,7 +114,9 @@ export interface ServerGatewayCallLedgerHandle {
 
 /** Server input for the shared capability-call writer. */
 export interface StartServerCapabilityCallInput extends ServerGatewayCallContext {
+  readonly decision?: PreparedControlPermissionDecision | undefined;
   readonly admissionProof?: CapabilityCallAdmissionProof | undefined;
+  readonly requireAdmissionProof?: boolean | undefined;
   readonly auditLineage?: CapabilityAuditLineage | undefined;
   readonly workspaceDb: Extract<CapabilityLedgerOwner, { readonly scope: 'core' }>;
   readonly callId?: string | undefined;
@@ -123,7 +126,9 @@ export interface StartServerCapabilityCallInput extends ServerGatewayCallContext
 
 /** Input for starting one capability call. */
 export interface StartCapabilityCallInput extends GatewayCallContext {
+  readonly decision?: PreparedControlPermissionDecision | undefined;
   readonly admissionProof?: CapabilityCallAdmissionProof | undefined;
+  readonly requireAdmissionProof?: boolean | undefined;
   readonly auditLineage?: CapabilityAuditLineage | undefined;
   readonly workspaceDb: Extract<CapabilityLedgerOwner, { readonly scope: 'workspace' }>;
   readonly callId?: string | undefined;
@@ -237,8 +242,12 @@ export function startCapabilityCall(
     return startCapabilityCallOffMain(owner, {
       ...(serverInput.callId !== undefined ? { callId: serverInput.callId } : {}),
       context,
+      ...(serverInput.decision !== undefined ? { decision: serverInput.decision } : {}),
       ...(serverInput.admissionProof !== undefined
         ? { admissionProof: serverInput.admissionProof }
+        : {}),
+      ...(serverInput.requireAdmissionProof !== undefined
+        ? { requireAdmissionProof: serverInput.requireAdmissionProof }
         : {}),
       ...(serverInput.auditLineage !== undefined ? { auditLineage: serverInput.auditLineage } : {}),
       ...(serverInput.systemPromptDigest !== undefined
@@ -279,7 +288,11 @@ export function startCapabilityCall(
   return startCapabilityCallOffMain(owner, {
     ...(wsInput.callId !== undefined ? { callId: wsInput.callId } : {}),
     context,
+    ...(wsInput.decision !== undefined ? { decision: wsInput.decision } : {}),
     ...(wsInput.admissionProof !== undefined ? { admissionProof: wsInput.admissionProof } : {}),
+    ...(wsInput.requireAdmissionProof !== undefined
+      ? { requireAdmissionProof: wsInput.requireAdmissionProof }
+      : {}),
     ...(wsInput.auditLineage !== undefined ? { auditLineage: wsInput.auditLineage } : {}),
     ...(systemPromptDigest !== undefined ? { systemPromptDigest } : {}),
     ...(wsInput.initializeRaw !== undefined ? { initializeRaw: wsInput.initializeRaw } : {}),
