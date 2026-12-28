@@ -1,4 +1,5 @@
 import type { WorkerEnvironmentStorageChoice } from '@openkit/app-api-schemas';
+import type { ConfigEntityKey } from '@openkit/config-schema';
 import type { PolicyDecision } from '@openkit/policy-kernel';
 import type { InterruptTurnRequestSchema, SubmitTurnInputRequestSchema } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
@@ -46,11 +47,35 @@ import {
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import { configStorageOperations } from '../storage-operations/config.js';
 import {
   admitStartedTurn,
   isTurnInterruptionRecorded,
   recordTurnInterruption,
 } from './turn-commands.js';
+
+/** Pins the exact standing configuration revisions admitted for one Turn into `turn_config_refs`. */
+export async function pinTurnConfigRefs(
+  dataRoot: string,
+  workspaceId: string,
+  turnId: string,
+  refs: readonly {
+    readonly key: ConfigEntityKey;
+    readonly revisionId: string;
+    readonly documentDigest: string;
+  }[],
+  signal?: AbortSignal
+): Promise<number> {
+  if (refs.length === 0) return 0;
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal });
+  const result = await getCoreStorageClient(dataRoot).write(
+    target,
+    configStorageOperations.ops.recordTurnConfigRefs,
+    { workspaceId, turnId, refs: [...refs] },
+    { signal }
+  );
+  return result.value.count;
+}
 
 /** What a person can choose for one Worker Turn. */
 export type WorkerTurnRequest = Pick<
