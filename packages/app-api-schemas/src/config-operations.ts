@@ -1,12 +1,14 @@
 import {
-  ConfigActivationHorizonSchema,
   ConfigBundleManifestV1Schema,
   ConfigBundleTargetBindingsSchema,
+} from '@openkit/config-schema/config-bundle';
+import {
+  ConfigActivationHorizonSchema,
   ConfigEntityKeySchema,
   ConfigKindIdSchema,
   ConfigScopeKindSchema,
   ResourceDigestSchema,
-} from '@openkit/config-schema';
+} from '@openkit/config-schema/config-identity';
 import { z } from 'zod';
 import type { OperationDefinition } from './operation-contract.js';
 
