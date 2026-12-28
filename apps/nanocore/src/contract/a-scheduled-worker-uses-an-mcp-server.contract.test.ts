@@ -34,18 +34,25 @@ import {
 import { openOperator, registerTool } from '../test-support/stored-credentials.js';
 
 /*
- * Real-use scheduled Worker MCP server path (A-POL-39, A-POL-104, A-PRT-73, A-VLT-17,
- * SUP-MCP-WORKER-ASK-DEFAULT-1228): an administrator connects a keyed HTTP MCP server for Workers,
- * a non-owner member's schedule reads through it, write calls require that member's single
- * approval with and without an explicit require_approval Policy rule, and losing Workspace access
- * stops both waiting writes and subsequent schedule occurrences with zero external contact.
+ * Real-use scheduled Worker MCP server path (A-POL-39, A-POL-104, A-PRT-73, A-VLT-17, A-VLT-28,
+ * A-SBX-60, SUP-MCP-WORKER-ASK-DEFAULT-1228): an administrator connects a keyed HTTP MCP server
+ * for Workers, a non-owner member's schedule reads through it, write calls require that member's
+ * single approval with and without an explicit require_approval Policy rule, losing Workspace
+ * access stops both waiting writes and subsequent schedule occurrences with zero external contact,
+ * and a Workspace-registered MCP server with two gateway-only Workspace Vault credentials delivers
+ * both headers, reflects vault.secret-rotate immediately without rebinding, and never exposes
+ * either credential to the Worker.
  */
 
 const SERVER = 'team-tool';
+const WORKSPACE_SERVER = 'workspace-team-tool';
 const READ_TOOL = 'read_report';
 const WRITE_TOOL = 'write_entry';
 const WORKER_SECRET = `fixture-worker-mcp-secret-${randomUUID()}`;
 const PERSON_SECRET = `fixture-person-mcp-secret-${randomUUID()}`;
+const WORKSPACE_API_KEY = `fixture-workspace-api-key-${randomUUID()}`;
+const WORKSPACE_SESSION_V1 = `fixture-workspace-session-v1-${randomUUID()}`;
+const WORKSPACE_SESSION_V2 = `fixture-workspace-session-v2-${randomUUID()}`;
 
 const MESSAGE_SCHEMA = {
   type: 'object' as const,
@@ -512,5 +519,231 @@ describe('scheduled Worker using an administrator-connected HTTP MCP server', ()
     expect(host.turns).toHaveLength(1);
     expect(received.length).toBe(callsBeforeNextOccurrence);
     expect(callsFor(WRITE_TOOL, revokedMark)).toEqual([]);
+  }, 180_000);
+
+  it('A-VLT-17, A-VLT-28, A-SBX-60: a Workspace MCP server receives two Workspace Vault headers, follows vault.secret-rotate without rebinding, and never exposes either value to the Worker', async () => {
+    const wsReceived: ReceivedCall[] = [];
+    const wsUpstream = await createMcpHttpStub({
+      toolNames: [READ_TOOL],
+      recordEffect: (call) => {
+        wsReceived.push(call as ReceivedCall);
+      },
+    });
+
+    try {
+      const { workspaceId, administrator, member } = seed.team;
+      const { core, host } = await openWorkers(seed, async (dataRoot) => {
+        const agent = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
+        const text = await readFile(agent, 'utf8');
+        await writeFile(
+          agent,
+          text.replace(
+            `"mcp": [{ "id": "${SERVER}" }]`,
+            `"mcp": [{ "id": "${SERVER}" }, { "id": "${WORKSPACE_SERVER}" }]`
+          )
+        );
+      });
+      host.worker = (turn) => turn.start();
+
+      const operator = await openOperator(core, administrator);
+      const { revision: catalogRevision } = ok(
+        await core.call('catalog.read', { workspaceId }, operator)
+      );
+      const created = ok(
+        await core.call(
+          'catalog.mcp-create',
+          {
+            workspaceId,
+            id: WORKSPACE_SERVER,
+            displayName: 'Workspace team tool',
+            allowedTools: [],
+            declaration: { kind: 'http', endpoint: wsUpstream.url },
+            expectedRevision: catalogRevision,
+          },
+          operator
+        )
+      ) as { revision: number; entry: { id: string; bindingRevision: number } };
+
+      const destination = new URL(wsUpstream.url).origin;
+      const { referenceId: apiKeyRefId } = ok(
+        await core.call(
+          'vault.secret-create',
+          {
+            workspaceId,
+            secretKind: 'api-key',
+            material: WORKSPACE_API_KEY,
+          },
+          administrator.session
+        )
+      );
+      const { grantId: apiKeyGrantId } = ok(
+        await core.call(
+          'vault.grant-create',
+          {
+            workspaceId,
+            referenceId: apiKeyRefId,
+            injectionPath: 'gateway-only',
+            destination,
+          },
+          administrator.session
+        )
+      );
+
+      const { referenceId: sessionRefId } = ok(
+        await core.call(
+          'vault.secret-create',
+          {
+            workspaceId,
+            secretKind: 'login-session',
+            material: WORKSPACE_SESSION_V1,
+          },
+          administrator.session
+        )
+      );
+      const { grantId: sessionGrantId } = ok(
+        await core.call(
+          'vault.grant-create',
+          {
+            workspaceId,
+            referenceId: sessionRefId,
+            injectionPath: 'gateway-only',
+            destination,
+          },
+          administrator.session
+        )
+      );
+
+      ok(
+        await core.call(
+          'catalog.mcp-binding',
+          {
+            workspaceId,
+            mcpId: created.entry.id,
+            expectedRevision: created.revision,
+            bindingRevision: created.entry.bindingRevision,
+            allowedTools: [READ_TOOL],
+            enabled: true,
+            schemaPolicy: 'tracking',
+            timeoutMs: 10_000,
+            credentialBindings: [
+              {
+                slot: 'api-key',
+                vaultGrantId: apiKeyGrantId,
+                sink: { kind: 'header', name: 'X-Api-Key' },
+                presentation: 'raw',
+              },
+              {
+                slot: 'login-session',
+                vaultGrantId: sessionGrantId,
+                sink: { kind: 'header', name: 'X-Login-Session' },
+                presentation: 'raw',
+              },
+            ],
+          },
+          operator
+        )
+      );
+
+      const schedule = await scheduleWork(
+        core,
+        workspaceId,
+        member,
+        new Date(Date.now() + 800).toISOString()
+      );
+      const task = await firstRun(core, workspaceId, member, schedule);
+      const turn = await workerTurn(host, task);
+      const headersBeforeFirst = wsUpstream.observedHeaders.length;
+      const told = [await turn.tools(WORKSPACE_SERVER)];
+
+      try {
+        accepted(told[0]!);
+
+        // Before rotation: every request to the Workspace MCP server carries both current values.
+        const beforeMark = `ws-before-rotate-${randomUUID()}`;
+        const firstReply = await turn.tool(
+          WORKSPACE_SERVER,
+          READ_TOOL,
+          { message: beforeMark },
+          'ws-before-rotate'
+        );
+        told.push(firstReply);
+        toolResult(firstReply);
+
+        expect(
+          wsReceived.filter(
+            ({ name, arguments: { message } }) => name === READ_TOOL && message === beforeMark
+          )
+        ).toEqual([{ name: READ_TOOL, arguments: { message: beforeMark } }]);
+
+        const firstHeaders = wsUpstream.observedHeaders.slice(headersBeforeFirst);
+        expect(firstHeaders.length).toBeGreaterThan(0);
+        for (const headers of firstHeaders) {
+          expect(headers.get('x-api-key')).toBe(WORKSPACE_API_KEY);
+          expect(headers.get('x-login-session')).toBe(WORKSPACE_SESSION_V1);
+        }
+
+        // Rotate the session secret in place: same reference, same grants, same binding.
+        ok(
+          await core.call(
+            'vault.secret-rotate',
+            {
+              workspaceId,
+              referenceId: sessionRefId,
+              material: WORKSPACE_SESSION_V2,
+            },
+            administrator.session
+          )
+        );
+
+        // Next call brings the unchanged API key and the rotated session, never the old session.
+        const afterMark = `ws-after-rotate-${randomUUID()}`;
+        const headersBeforeSecond = wsUpstream.observedHeaders.length;
+        const secondReply = await turn.tool(
+          WORKSPACE_SERVER,
+          READ_TOOL,
+          { message: afterMark },
+          'ws-after-rotate'
+        );
+        told.push(secondReply);
+        toolResult(secondReply);
+
+        expect(
+          wsReceived.filter(
+            ({ name, arguments: { message } }) => name === READ_TOOL && message === afterMark
+          )
+        ).toEqual([{ name: READ_TOOL, arguments: { message: afterMark } }]);
+
+        const secondHeaders = wsUpstream.observedHeaders.slice(headersBeforeSecond);
+        expect(secondHeaders.length).toBeGreaterThan(0);
+        for (const headers of secondHeaders) {
+          expect(headers.get('x-api-key')).toBe(WORKSPACE_API_KEY);
+          expect(headers.get('x-login-session')).toBe(WORKSPACE_SESSION_V2);
+          expect(headers.get('x-login-session')).not.toBe(WORKSPACE_SESSION_V1);
+        }
+      } finally {
+        const finished = await turn.finish();
+        told.push(finished);
+        accepted(finished);
+        await endOfTask(core, host, task, member);
+      }
+
+      // The Worker never receives any credential value in its package, environment/commands, or replies.
+      const handed = [
+        ...host.given.map(({ bytes }) => bytes.toString('latin1')),
+        JSON.stringify(host.commands),
+        ...told.map(({ text }) => text),
+      ].join('\n');
+      expect(handed).toContain(turn.capabilityToken);
+      for (const secret of [WORKSPACE_API_KEY, WORKSPACE_SESSION_V1, WORKSPACE_SESSION_V2]) {
+        for (const form of ['utf8', 'base64', 'hex'] as const) {
+          expect(
+            handed.includes(Buffer.from(secret).toString(form).replace(/=+$/, '')),
+            `Worker received Workspace MCP credential as ${form}`
+          ).toBe(false);
+        }
+      }
+    } finally {
+      await wsUpstream.close().catch(() => undefined);
+    }
   }, 180_000);
 });
