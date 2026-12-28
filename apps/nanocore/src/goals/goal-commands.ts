@@ -628,23 +628,33 @@ function authorizeGoalCommand(
     return { allowed: false, check: 'goal-writer' };
   }
   const action = commandAuthority(command);
+  const allowOpenMemberAction = (coordinatorOutput: string | null): GoalCommandAuthorization =>
+    action.kind === 'open' && command.operation !== COMPLETION_ACCEPTANCE
+      ? {
+          allowed: true,
+          mode: command.operation === BOARD_CHANGE_APPROVAL ? 'propose' : 'direct',
+          coordinatorOutput,
+        }
+      : { allowed: false, check: 'goal-responsible-person' };
 
   if (coordinatorTurnId) {
-    if (command.actor.userId !== goal.responsibleUserId) {
-      return { allowed: false, check: 'goal-responsible-person' };
-    }
+    // Check running Turn and two-way Thread transfer before admitting any Coordinator action.
     const coordinatorOutput = verifyRuntime
       ? requireRunningCoordinator(tx, row, coordinatorTurnId, command.caller, true)
       : null;
     if (action.kind === 'person') {
       return { allowed: false, check: 'goal-board-authority' };
     }
-    if (
-      coordinatorOutput &&
-      coordinatorOutput !== goal.threadId &&
-      command.operation === COMPLETION_ACCEPTANCE
-    ) {
+    const isResponsible = command.actor.userId === goal.responsibleUserId;
+    const isLinkedTurn = coordinatorOutput !== null && coordinatorOutput !== goal.threadId;
+    if (command.operation === COMPLETION_ACCEPTANCE && (!isResponsible || isLinkedTurn)) {
       return { allowed: false, check: 'goal-board-authority' };
+    }
+    if (!isResponsible) {
+      if (verifyRuntime && !isLinkedTurn) {
+        return { allowed: false, check: 'goal-responsible-person' };
+      }
+      return allowOpenMemberAction(coordinatorOutput);
     }
     if (action.kind === 'open') {
       return {
@@ -729,14 +739,7 @@ function authorizeGoalCommand(
   if (command.operation === 'goal.conversation.link') {
     return { allowed: true, mode: 'direct', coordinatorOutput: null };
   }
-  if (action.kind === 'open' && command.operation !== COMPLETION_ACCEPTANCE) {
-    return {
-      allowed: true,
-      mode: command.operation === BOARD_CHANGE_APPROVAL ? 'propose' : 'direct',
-      coordinatorOutput: null,
-    };
-  }
-  return { allowed: false, check: 'goal-responsible-person' };
+  return allowOpenMemberAction(null);
 }
 
 function hostTurnOnThread(

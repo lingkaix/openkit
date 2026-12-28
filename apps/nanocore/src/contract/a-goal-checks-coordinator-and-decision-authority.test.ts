@@ -503,3 +503,261 @@ it('A-MED-27: a writing non-responsible member may post an open review finding w
     expect(verdictRes.status, outcome).toBe(403);
   }
 }, 120_000);
+
+it('A-MED-27: a writing non-responsible member in a linked conversation may post open entries and proposals through the Coordinator while binding acts stay denied', async () => {
+  const address = await createGoal('Inspect harbour buoys');
+  const initialGoal = ok(await call('goal.read', address)).goal;
+  provider.answer = () => ({ text: 'Delegation active.' });
+  ok(
+    await call('goal.intent.revise', {
+      ...address,
+      intent: initialGoal.intent,
+      expectedRevision: initialGoal.intentRevision,
+      delegation: workerDelegation(team.workspaceId, address.goalId),
+    })
+  );
+  await expect
+    .poll(async () => (await itemsOf(address.threadId)).at(-1)?.text, patient)
+    .toBe('Delegation active.');
+
+  const withCard = ok(
+    await call('goal.card.create', {
+      ...address,
+      description: 'Check buoy lights',
+      disposition: 'selected',
+    })
+  );
+  const card = withCard.cards.find(
+    (entry: { description: string }) => entry.description === 'Check buoy lights'
+  );
+  const linked = await linkConversation(address, 'Buoys member chat');
+  const { targets } = ok(await call('conversation.targets', { threadId: linked }, team.member));
+  const { targetRef } = targets.find(
+    (target: { kind: string }) => target.kind === 'goal-coordinator'
+  );
+
+  // Exercise both allowed open actions and denied binding acts in one verified linked Coordinator Turn.
+  const steps: ReadonlyArray<{
+    readonly label: string;
+    readonly name: string;
+    readonly arguments: Record<string, unknown>;
+  }> = [
+    {
+      label: 'open-finding',
+      name: 'goal_entry_add',
+      arguments: {
+        entry: {
+          goalId: address.goalId,
+          kind: 'review',
+          cardId: card.cardId,
+          cardRevision: card.revision,
+          outcome: 'finding',
+          category: 'accuracy',
+          deliveryItemId: null,
+          deliveryDigest: null,
+          body: 'East buoy lens is fogged.',
+        },
+      },
+    },
+    {
+      label: 'open-note',
+      name: 'goal_entry_add',
+      arguments: {
+        entry: {
+          goalId: address.goalId,
+          kind: 'note',
+          cardId: card.cardId,
+          cardRevision: card.revision,
+          body: 'Spare lens is in shed B.',
+        },
+      },
+    },
+    {
+      label: 'open-proposed-card',
+      name: 'goal_card_create',
+      arguments: {
+        description: 'Clean east buoy lens',
+        disposition: 'proposed',
+      },
+    },
+    {
+      label: 'open-board-proposal',
+      name: 'goal_change_propose',
+      arguments: { ...mapChange, applyDirectly: false },
+    },
+    {
+      label: 'denied-selected-card',
+      name: 'goal_card_create',
+      arguments: {
+        description: 'Unauthorized selected card',
+        disposition: 'selected',
+      },
+    },
+    {
+      label: 'denied-card-edit',
+      name: 'goal_card_edit',
+      arguments: {
+        cardId: card.cardId,
+        expectedRevision: card.revision,
+        description: 'Unauthorized edited title',
+      },
+    },
+    {
+      label: 'denied-decision',
+      name: 'goal_entry_add',
+      arguments: {
+        entry: {
+          goalId: address.goalId,
+          kind: 'decision',
+          cardId: card.cardId,
+          cardRevision: card.revision,
+          scope: 'card',
+          body: 'Unauthorized linked decision.',
+          rationale: 'Member cannot bind board decisions.',
+          replacesItemId: null,
+        },
+      },
+    },
+    {
+      label: 'denied-formal-verdict',
+      name: 'goal_entry_add',
+      arguments: {
+        entry: {
+          goalId: address.goalId,
+          kind: 'review',
+          cardId: card.cardId,
+          cardRevision: card.revision,
+          outcome: 'accept',
+          category: 'accuracy',
+          deliveryItemId: 'it_00000000-0000-7000-8000-000000000999',
+          deliveryDigest: `sha256:${'a'.repeat(64)}`,
+          body: 'Unauthorized linked accept.',
+        },
+      },
+    },
+    {
+      label: 'denied-direct-board-change',
+      name: 'goal_change_propose',
+      arguments: { ...mapChange, applyDirectly: true },
+    },
+  ];
+
+  // Note: LIMITS.maxModelTurns is 8, so run open actions in one Turn (4 tool calls in one batch)
+  // and denied binding acts in a second Turn (5 tool calls in one batch).
+  const resultsByLabel = new Map<string, unknown>();
+  const runBatch = async (prompt: string, batch: typeof steps) => {
+    let sent = false;
+    provider.answer = (request) => {
+      if (sent && request.raw.includes(prompt)) {
+        const messages = (request.body?.messages ?? []) as Array<{
+          role?: string;
+          content?: string | Array<{ text?: string }>;
+        }>;
+        const toolMessages = messages.filter((entry) => entry.role === 'tool');
+        batch.forEach((step, idx) => {
+          const msg = toolMessages[idx];
+          const text =
+            typeof msg?.content === 'string'
+              ? msg.content
+              : Array.isArray(msg?.content)
+                ? msg.content.map((part) => part.text ?? '').join('')
+                : '';
+          resultsByLabel.set(step.label, text ? JSON.parse(text) : undefined);
+        });
+        return { text: `Done: ${prompt}` };
+      }
+      if (!sent && request.raw.includes(prompt)) {
+        sent = true;
+        return {
+          toolCalls: batch.map((step) => ({ name: step.name, arguments: step.arguments })),
+        };
+      }
+      return { text: 'Noted.' };
+    };
+    const submitted = await call(
+      'conversation.submit',
+      { threadId: linked, targetRef, input: prompt, artifactRefs: [] },
+      team.member
+    );
+    expect(submitted.status).toBe(200);
+    await expect
+      .poll(async () => (await itemsOf(linked, team.member)).at(-1)?.text, patient)
+      .toBe(`Done: ${prompt}`);
+  };
+
+  await runBatch('Post member open entries and proposals.', steps.slice(0, 4));
+  await runBatch('Attempt member binding acts.', steps.slice(4));
+
+  for (const label of ['open-finding', 'open-note', 'open-proposed-card', 'open-board-proposal']) {
+    expect(resultsByLabel.get(label), label).not.toHaveProperty('code');
+  }
+  for (const label of [
+    'denied-selected-card',
+    'denied-card-edit',
+    'denied-decision',
+    'denied-formal-verdict',
+    'denied-direct-board-change',
+  ]) {
+    expect(resultsByLabel.get(label), label).toMatchObject({ code: 'forbidden' });
+  }
+
+  const afterView = ok(await call('goal.read', address));
+  const afterItems = await itemsOf(address.threadId);
+  expect(afterItems).toContainEqual(
+    expect.objectContaining({
+      goalEntry: expect.objectContaining({
+        kind: 'review',
+        outcome: 'finding',
+        cardId: card.cardId,
+        body: 'East buoy lens is fogged.',
+        author: {
+          kind: 'agent',
+          id: 'goal-coordinator',
+          responsibleUserId: team.member.userId,
+        },
+      }),
+    })
+  );
+  expect(afterItems).toContainEqual(
+    expect.objectContaining({
+      goalEntry: expect.objectContaining({
+        kind: 'note',
+        cardId: card.cardId,
+        body: 'Spare lens is in shed B.',
+        author: {
+          kind: 'agent',
+          id: 'goal-coordinator',
+          responsibleUserId: team.member.userId,
+        },
+      }),
+    })
+  );
+  expect(afterView.cards).toContainEqual(
+    expect.objectContaining({
+      description: 'Clean east buoy lens',
+      disposition: 'proposed',
+    })
+  );
+  expect(
+    afterView.requests.some(
+      (req: { state: string; operation: string }) =>
+        req.state === 'pending' && req.operation === 'goal.change.propose'
+    )
+  ).toBe(true);
+  // None of the denied binding acts changed the board or recorded a decision.
+  expect(
+    afterView.cards.find((entry: { cardId: string }) => entry.cardId === card.cardId)?.description
+  ).toBe('Check buoy lights');
+  expect(
+    afterView.cards.some(
+      (entry: { description: string }) => entry.description === 'Unauthorized selected card'
+    )
+  ).toBe(false);
+  expect(
+    afterItems.some(
+      (item: { goalEntry?: { kind?: string; body?: string } }) =>
+        item.goalEntry?.kind === 'decision' &&
+        item.goalEntry?.body === 'Unauthorized linked decision.'
+    )
+  ).toBe(false);
+}, 180_000);
