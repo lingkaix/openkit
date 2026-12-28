@@ -136,7 +136,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const app = createApp({ composition, localUserId });
       const client = createCoreClient({
         baseUrl: 'http://localhost',
-        fetch: (input, init) => app.fetch(new Request(input, init)),
+        fetch: async (input, init) => app.fetch(new Request(input, init)),
       });
 
       const serverRuntimeKey = {

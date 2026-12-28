@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { allocateEntityId, type PolicyDelegationV1Schema } from '@openkit/protocol';
 import Database from 'better-sqlite3';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { z } from 'zod';
 
 type PolicyDelegationV1 = z.output<typeof PolicyDelegationV1Schema>;
@@ -349,7 +349,7 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
 
       // Before deadline with uninterrupted membership: both permit and restriction apply.
       const before = readApplicableWorkGrantsInTx(tx, {
-        anchorChain: [{ kind: 'goal', id: goalId, activePlanVersionId: 'plan_1' }],
+        anchorChain: [{ kind: 'goal', id: goalId }],
         nowMs: deadlineMs - 1,
         continuity: allValidContinuity(),
       });
@@ -358,7 +358,7 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
 
       // At exact deadline equality: permit is ineffective even before cleanup.
       const atDeadline = readApplicableWorkGrantsInTx(tx, {
-        anchorChain: [{ kind: 'goal', id: goalId, activePlanVersionId: 'plan_1' }],
+        anchorChain: [{ kind: 'goal', id: goalId }],
         nowMs: deadlineMs,
         continuity: allValidContinuity(),
       });
@@ -369,7 +369,7 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
       // Remove then reinstate same human (membershipId changed to mem_new, no W visit):
       // old permit is blocked, restriction STILL applies!
       const afterReinstate = readApplicableWorkGrantsInTx(tx, {
-        anchorChain: [{ kind: 'goal', id: goalId, activePlanVersionId: 'plan_1' }],
+        anchorChain: [{ kind: 'goal', id: goalId }],
         nowMs: deadlineMs - 10,
         continuity: allValidContinuity({
           hasUninterruptedMembership: ({ membershipId }) => membershipId === 'mem_new',
@@ -399,7 +399,7 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
       });
       expect(closed).toEqual([allowId]);
       const afterClose = readApplicableWorkGrantsInTx(tx, {
-        anchorChain: [{ kind: 'goal', id: goalId, activePlanVersionId: 'plan_1' }],
+        anchorChain: [{ kind: 'goal', id: goalId }],
         nowMs: deadlineMs - 10,
         continuity: allValidContinuity(),
       });
@@ -635,7 +635,7 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
       const workspaceId = allocateEntityId('ws');
       const userId = allocateEntityId('usr');
       const nowIso = '2026-12-28T04:00:00.000Z';
-      const nowMs = Date.now();
+      let nowMs = Date.parse(nowIso);
       const expiresAt = '2026-12-28T23:00:00.000Z';
       const actor = { userId, kind: 'local' as const };
       const caller = {
@@ -655,12 +655,15 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
 
       const registry = createStorageOperationRegistry([goalOperations]);
       const dbKey = `workspace:${workspaceId}`;
+      vi.useFakeTimers({ toFake: ['Date'] });
       const runGoalOp = <TOp extends keyof typeof goalOperations.ops>(
         op: TOp,
         payload: unknown,
-        atIso = nowIso
-      ) =>
-        executeRegisteredStorageWrite(
+        atIso?: string
+      ) => {
+        if (atIso !== undefined) nowMs = Date.parse(atIso);
+        vi.setSystemTime(nowMs);
+        return executeRegisteredStorageWrite(
           registry,
           db,
           dbKey,
@@ -670,9 +673,9 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
           payload,
           {
             dataRoot: '/tmp/openkit-s3-goal-test',
-            now: atIso,
           }
         );
+      };
 
       // 1. Creation WITHOUT explicit delegation establishes NO work grant.
       const noDelReq = randomUUID();
@@ -1030,6 +1033,7 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
       ).toThrow();
       store.read((tx) => verifyPolicyConsumptionIntegrityInTx(tx));
     } finally {
+      vi.useRealTimers();
       db.close();
     }
   });

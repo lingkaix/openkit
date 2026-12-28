@@ -158,8 +158,11 @@ describe('S2 Supply Catalog SQL spine, binding occurrence (R1 #2), and history/c
                 {
                   name: 'search',
                   effect: 'read',
-                  description: 'Search CRM',
-                  inputSchema: { type: 'object' },
+                  definition: {
+                    name: 'search',
+                    description: 'Search CRM',
+                    inputSchema: { type: 'object' },
+                  },
                 },
               ],
               credentialBindings: [],
