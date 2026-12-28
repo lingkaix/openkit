@@ -2686,4 +2686,199 @@ describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and 
       verifyResumeDb.close();
     }
   });
+
+  it('refuses a pre-existing conflicting control_workspaces name without a workspace.settings/default head or revision while admitting a genuinely unnamed row (98734db0)', () => {
+    const deploymentId = 'dep_0195f000-0000-7000-8000-000000000024';
+    const wsKey = {
+      scopeKind: 'workspace' as const,
+      ownerId: WS_TEAM_ID,
+      kind: 'workspace.settings' as const,
+      instanceId: 'default',
+    };
+
+    // Comparison control: genuinely unnamed candidate row with no settings head or revision succeeds.
+    const unnamedSrc = makeDir('s1-98734db0-unnamed-src-');
+    const unnamedRec = makeDir('s1-98734db0-unnamed-rec-');
+    const unnamedCand = makeDir('s1-98734db0-unnamed-cand-');
+    seedBaselineRoots(unnamedSrc, unnamedRec, deploymentId);
+    const unnamedCandWsDb = testSqlRunner.resolveWorkspaceDbPath(unnamedCand, WS_TEAM_ID);
+    mkdirSync(join(unnamedCand, 'workspaces', WS_TEAM_ID, 'db'), { recursive: true });
+    copyFileSync(testSqlRunner.resolveWorkspaceDbPath(unnamedSrc, WS_TEAM_ID), unnamedCandWsDb);
+
+    const checkUnnamedBefore = new Database(unnamedCandWsDb);
+    try {
+      ensureConfigSpineSchema(wrapDb(checkUnnamedBefore), 'workspace');
+      expect(
+        readConfigHeadInTx(wrapDb(checkUnnamedBefore), workspaceSettingsKindDescriptor, wsKey)
+      ).toBeNull();
+      const revCount = (
+        checkUnnamedBefore
+          .prepare(
+            `SELECT COUNT(*) AS count FROM config_revisions
+             WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'workspace.settings' AND instance_id = 'default'`
+          )
+          .get(WS_TEAM_ID) as { readonly count: number }
+      ).count;
+      expect(revCount).toBe(0);
+      const rawBefore = checkUnnamedBefore
+        .prepare(`SELECT record_json FROM control_workspaces WHERE id = ?`)
+        .get(WS_TEAM_ID) as { readonly record_json: string };
+      expect(JSON.parse(rawBefore.record_json).name).toBeUndefined();
+    } finally {
+      checkUnnamedBefore.close();
+    }
+
+    const unnamedSrcBefore = snapshotTreeDigests(unnamedSrc);
+    const unnamedRecBefore = snapshotTreeDigests(unnamedRec);
+    const unnamedResult = convertA1DataRootInStaging({
+      sourceRoot: unnamedSrc,
+      recoveryCopyRoot: unnamedRec,
+      candidateRoot: unnamedCand,
+      sqlRunner: testSqlRunner,
+      conversionAuditEventId: 'aud_98734db0_unnamed',
+      convertedAt: '2026-12-28T14:18:00.000Z',
+    });
+    expect(unnamedResult.convertedWorkspaceIds).toEqual([WS_TEAM_ID]);
+    expect(snapshotTreeDigests(unnamedSrc)).toEqual(unnamedSrcBefore);
+    expect(snapshotTreeDigests(unnamedRec)).toEqual(unnamedRecBefore);
+    const checkUnnamedAfter = new Database(unnamedCandWsDb, { readonly: true });
+    try {
+      const identity = readWorkspaceIdentityInTx(wrapDb(checkUnnamedAfter), WS_TEAM_ID);
+      expect(identity?.storageOwner).toBe('s2-sqlite');
+      expect(identity?.name).toBe('Team WS');
+      const unnamedHead = readConfigHeadInTx(
+        wrapDb(checkUnnamedAfter),
+        workspaceSettingsKindDescriptor,
+        wsKey
+      );
+      expect(unnamedHead?.origin).toBe('admitted-import');
+      const revCount = (
+        checkUnnamedAfter
+          .prepare(
+            `SELECT COUNT(*) AS count FROM config_revisions
+             WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'workspace.settings' AND instance_id = 'default'`
+          )
+          .get(WS_TEAM_ID) as { readonly count: number }
+      ).count;
+      expect(revCount).toBe(1);
+    } finally {
+      checkUnnamedAfter.close();
+    }
+
+    // Premise probe: valid stopped candidate with a conflicting pre-existing control_workspaces
+    // name and NO workspace.settings/default head or revision row.
+    const conflictSrc = makeDir('s1-98734db0-conflict-src-');
+    const conflictRec = makeDir('s1-98734db0-conflict-rec-');
+    const conflictCand = makeDir('s1-98734db0-conflict-cand-');
+    seedBaselineRoots(conflictSrc, conflictRec, deploymentId);
+    const conflictCandWsDb = testSqlRunner.resolveWorkspaceDbPath(conflictCand, WS_TEAM_ID);
+    mkdirSync(join(conflictCand, 'workspaces', WS_TEAM_ID, 'db'), { recursive: true });
+    copyFileSync(testSqlRunner.resolveWorkspaceDbPath(conflictSrc, WS_TEAM_ID), conflictCandWsDb);
+
+    const prepDb = new Database(conflictCandWsDb);
+    try {
+      ensureConfigSpineSchema(wrapDb(prepDb), 'workspace');
+      setControlWorkspaceNameForConversionInTx(
+        wrapDb(prepDb),
+        WS_TEAM_ID,
+        'Conflicting Existing Name'
+      );
+      // Prove starting state: conflicting name present, zero workspace.settings head or revisions.
+      expect(readConfigHeadInTx(wrapDb(prepDb), workspaceSettingsKindDescriptor, wsKey)).toBeNull();
+      const startingRevCount = (
+        prepDb
+          .prepare(
+            `SELECT COUNT(*) AS count FROM config_revisions
+             WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'workspace.settings' AND instance_id = 'default'`
+          )
+          .get(WS_TEAM_ID) as { readonly count: number }
+      ).count;
+      expect(startingRevCount).toBe(0);
+      const startingControl = prepDb
+        .prepare(`SELECT record_json FROM control_workspaces WHERE id = ?`)
+        .get(WS_TEAM_ID) as { readonly record_json: string };
+      expect(JSON.parse(startingControl.record_json).name).toBe('Conflicting Existing Name');
+    } finally {
+      prepDb.close();
+    }
+
+    const srcBefore = snapshotTreeDigests(conflictSrc);
+    const recBefore = snapshotTreeDigests(conflictRec);
+
+    let thrownError: unknown = null;
+    let returnedWorkspaceIds: readonly string[] | null = null;
+    try {
+      const outcome = convertA1DataRootInStaging({
+        sourceRoot: conflictSrc,
+        recoveryCopyRoot: conflictRec,
+        candidateRoot: conflictCand,
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_98734db0_conflict',
+        convertedAt: '2026-12-28T14:19:00.000Z',
+      });
+      returnedWorkspaceIds = outcome.convertedWorkspaceIds;
+    } catch (error) {
+      thrownError = error;
+    }
+
+    let settingsHeadAfter: ReturnType<typeof readConfigHeadInTx> = null;
+    let settingsRevCountAfter = -1;
+    let controlNameAfter: unknown;
+    const inspectAfter = new Database(conflictCandWsDb, { readonly: true });
+    try {
+      settingsHeadAfter = readConfigHeadInTx(
+        wrapDb(inspectAfter),
+        workspaceSettingsKindDescriptor,
+        wsKey
+      );
+      settingsRevCountAfter = (
+        inspectAfter
+          .prepare(
+            `SELECT COUNT(*) AS count FROM config_revisions
+             WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'workspace.settings' AND instance_id = 'default'`
+          )
+          .get(WS_TEAM_ID) as { readonly count: number }
+      ).count;
+      const rawAfter = inspectAfter
+        .prepare(`SELECT record_json FROM control_workspaces WHERE id = ?`)
+        .get(WS_TEAM_ID) as { readonly record_json: string };
+      controlNameAfter = JSON.parse(rawAfter.record_json).name;
+    } finally {
+      inspectAfter.close();
+    }
+
+    const srcAfter = snapshotTreeDigests(conflictSrc);
+    const recAfter = snapshotTreeDigests(conflictRec);
+    const errRecord = thrownError as {
+      readonly name?: string;
+      readonly code?: string;
+      readonly status?: number;
+    } | null;
+
+    // Record all resulting facts before any failing assertion (P-15 / 98734db0).
+    console.info(
+      'PREMISE_98734DB0_OBSERVATION',
+      JSON.stringify({
+        thrown: thrownError !== null,
+        errorName: errRecord?.name ?? null,
+        errorCode: errRecord?.code ?? null,
+        errorStatus: errRecord?.status ?? null,
+        returnedWorkspaceCount: returnedWorkspaceIds?.length ?? null,
+        settingsHeadCreated: settingsHeadAfter !== null,
+        settingsHeadOrigin: settingsHeadAfter?.origin ?? null,
+        settingsRevCountAfter,
+        controlNameBefore: 'Conflicting Existing Name',
+        controlNameAfter,
+        sourceUnchanged: JSON.stringify(srcAfter) === JSON.stringify(srcBefore),
+        recoveryUnchanged: JSON.stringify(recAfter) === JSON.stringify(recBefore),
+      })
+    );
+
+    expect(thrownError).toMatchObject({ code: 'recovery_required', status: 409 });
+    expect(settingsHeadAfter).toBeNull();
+    expect(settingsRevCountAfter).toBe(0);
+    expect(controlNameAfter).toBe('Conflicting Existing Name');
+    expect(srcAfter).toEqual(srcBefore);
+    expect(recAfter).toEqual(recBefore);
+  });
 });
