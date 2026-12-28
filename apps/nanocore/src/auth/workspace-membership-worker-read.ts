@@ -1,12 +1,19 @@
+import type { PolicyDocumentV1 } from '@openkit/protocol';
+import { OperationError } from '../operation-error-core.js';
 import {
-  compiledServerPolicyFromRuntimeConfig,
+  buildPolicySnapshotFromActiveServerPolicy,
   type PolicyAdmissionSnapshot,
   type PolicySnapshotOwner,
-  readAdmittedPolicyRevisionsOffMain,
+  policyAdmissionFailure,
   runWithAdmittedPolicySnapshot,
 } from '../policy/admitted-document.js';
 import type { Actor } from './identity.js';
-import { readCoreAuthorityOffMain, readWorkspaceMembershipOffMain } from './identity-storage.js';
+import {
+  type ActiveServerPolicyAuthorityFact,
+  readCoreAuthorityOffMain,
+  readWorkspaceMembershipOffMain,
+  type WorkspaceMembershipWithPolicy,
+} from './identity-storage.js';
 import {
   hasRegisteredWorkspaceMembershipReader,
   resolveWorkspaceMembershipSnapshot,
@@ -53,6 +60,9 @@ async function fetchWorkerWorkspaceAuthority(
 ): Promise<{
   readonly snapshots: WorkspaceMembershipSnapshot[];
   readonly authority: WorkspaceAuthorityCoreSnapshot;
+  readonly serverPolicy?: ActiveServerPolicyAuthorityFact | undefined;
+  readonly workspacePolicies: ReadonlyMap<string, PolicyDocumentV1>;
+  readonly workspaceHeadRevisionIds: ReadonlyMap<string, string>;
 }> {
   const { mode, actor, extraUserIds, extraTokenIds, includeAdminTokensForUserIds, ...scope } =
     selector;
@@ -70,6 +80,9 @@ async function fetchWorkerWorkspaceAuthority(
   });
 
   const snapshots: WorkspaceMembershipSnapshot[] = [];
+  const workspacePolicies = new Map<string, PolicyDocumentV1>();
+  const workspaceHeadRevisionIds = new Map<string, string>();
+  const wsPolicyAuthors = new Set<string>();
   let rowCount = 0;
 
   const lineageUserIds = Object.keys(coreResult.authority.users);
@@ -78,7 +91,7 @@ async function fetchWorkerWorkspaceAuthority(
     const mergedUserIds = [
       ...new Set([...(memberUserIds ?? []), ...lineageUserIds, entry.ownerUserId]),
     ];
-    let snapshot: WorkspaceMembershipSnapshot | null = null;
+    let snapshot: WorkspaceMembershipWithPolicy | null = null;
     try {
       snapshot = await readWorkspaceMembershipOffMain(coreDb.dataRoot, {
         dataRoot: coreDb.dataRoot,
@@ -96,6 +109,15 @@ async function fetchWorkerWorkspaceAuthority(
       }
       continue;
     }
+    if (snapshot.workspacePolicy && snapshot.workspacePolicyHeadId) {
+      workspacePolicies.set(entry.workspaceId, snapshot.workspacePolicy);
+      workspaceHeadRevisionIds.set(entry.workspaceId, snapshot.workspacePolicyHeadId);
+      for (const statement of snapshot.workspacePolicy.statements) {
+        if (statement.state !== 'inactive' && statement.author.kind === 'human') {
+          wsPolicyAuthors.add(statement.author.id);
+        }
+      }
+    }
     if (
       mode === 'workspace' ||
       snapshot.invitations.length > 0 ||
@@ -110,7 +132,31 @@ async function fetchWorkerWorkspaceAuthority(
     }
   }
 
-  return { snapshots, authority: coreResult.authority };
+  let authority = coreResult.authority;
+  const missingWsAuthors = [...wsPolicyAuthors].filter(
+    (userId) => authority.users[userId]?.ownedServerAdminTokens === undefined
+  );
+  if (missingWsAuthors.length > 0) {
+    const authorResult = await readCoreAuthorityOffMain(coreDb.dataRoot, {
+      dataRoot: coreDb.dataRoot,
+      mode: 'none',
+      extraUserIds: missingWsAuthors,
+      includeAdminTokensForUserIds: missingWsAuthors,
+    });
+    authority = {
+      ...authority,
+      users: { ...authority.users, ...authorResult.authority.users },
+      tokensById: { ...authority.tokensById, ...authorResult.authority.tokensById },
+    };
+  }
+
+  return {
+    snapshots,
+    authority,
+    workspacePolicies,
+    workspaceHeadRevisionIds,
+    ...(coreResult.serverPolicy !== undefined ? { serverPolicy: coreResult.serverPolicy } : {}),
+  };
 }
 
 /**
@@ -135,13 +181,23 @@ export async function withWorkerWorkspaceMembership<T>(
     coreDb.dataRoot,
     workspaceId,
     async () => {
-      const compiledPolicy = compiledServerPolicyFromRuntimeConfig(coreDb.runtimeConfig);
-      const [result, loadedPolicy] = await Promise.all([
-        fetchWorkerWorkspaceAuthority(coreDb, selector),
-        readAdmittedPolicyRevisionsOffMain(coreDb.dataRoot, compiledPolicy).catch(() => undefined),
-      ]);
+      const result = await fetchWorkerWorkspaceAuthority(coreDb, selector).catch(
+        policyAdmissionFailure
+      );
       generation = result.snapshots[0]?.generation ?? null;
-      policySnapshot = loadedPolicy;
+      if (!result.serverPolicy) {
+        throw new OperationError(
+          'policy_admission_unavailable',
+          'The active Server Policy is missing.',
+          503
+        );
+      }
+      policySnapshot = buildPolicySnapshotFromActiveServerPolicy(
+        coreDb.dataRoot,
+        result.serverPolicy,
+        result.workspacePolicies,
+        result.workspaceHeadRevisionIds
+      );
       return result;
     },
     () => {

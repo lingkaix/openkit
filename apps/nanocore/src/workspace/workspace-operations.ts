@@ -47,6 +47,7 @@ import {
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreModule, CoreServices } from '../composition/core-module.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { workspaceResourcePolicy } from '../history/thread-access.js';
 import { mayRead } from '../knowledge/notebook-audience.js';
 import {
   loadNotebookForHead,
@@ -524,9 +525,7 @@ export function createWorkspaceOperations(
     const personalWorkspaceId =
       authority?.users[actor.userId]?.personalWorkspaceId ??
       deriveEntityId('ws', ['quick_chat', actor.userId]);
-    const policy =
-      findWorkspaceConfig(runtimeConfig.current(), workspaceId)?.config.workspace.policy
-        ?.mediation ?? null;
+    const policy = workspaceResourcePolicy(owner, workspaceId);
     if (mode === 'read') {
       return {
         userId: actor.userId,

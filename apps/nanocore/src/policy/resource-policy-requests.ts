@@ -1,14 +1,10 @@
 import { WorkspaceResourcePolicyChangeSchema as ResourcePolicyChangeSchema } from '@openkit/app-api-schemas';
-import {
-  parseWorkspacePolicyDocument,
-  WORKSPACE_RESOURCE_POLICY_FEATURE,
-  WorkspaceConfigSchema,
-  workspacePolicyRecipient,
-} from '@openkit/config-schema';
+import { parseWorkspacePolicyDocument, workspacePolicyRecipient } from '@openkit/config-schema';
 import {
   AccessTokenIdSchema,
   AuthenticationSessionIdSchema,
   LaunchIdSchema,
+  PolicyDigestV1Schema,
   type PolicyDocumentV1,
   responsibleUserIdForActor,
   ThreadIdSchema,
@@ -18,7 +14,6 @@ import {
   workspaceIdForOwner,
 } from '@openkit/protocol';
 import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
-import { applyEdits, modify, parse } from 'jsonc-parser';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import {
@@ -26,6 +21,12 @@ import {
   resolveWorkspaceMembershipSnapshot,
 } from '../auth/workspace-membership-context.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import {
+  type ConfigurationRevisionService,
+  createConfigurationRevisionRegistry,
+  createConfigurationRevisionService,
+} from '../config/index.js';
+import type { CoreMode } from '../config/mode.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { AsyncRuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { runApprovedCommand } from '../history/approved-commands.js';
@@ -44,7 +45,9 @@ import { findSchedulerAdmissionForTurnOffMain } from '../runtime/scheduler-stora
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { authorizeWorkspace, requireCurrentDeploymentAdmin } from './operation-authorizer.js';
-import { EMPTY_POLICY_DOCUMENT } from './statements.js';
+import { policyRevisionKind } from './policy-revision-kind.js';
+import { toStoragePolicyActor } from './policy-storage.js';
+import { resourcePolicyDocument } from './resource-policy-edit.js';
 import {
   currentWorkerLineageWorkspaceAuthority,
   type SchedulerAdmissionAuthorityRecord,
@@ -94,12 +97,15 @@ export const ResourcePolicyRequestIntentSchema = z
     operation: z.literal('workspace.resource-access-change'),
     origin: ResourcePolicyRequestOriginSchema,
     change: ResourcePolicyChangeSchema,
+    reviewContextDigest: PolicyDigestV1Schema.optional(),
   })
   .strict();
 
-/** Reuses the current off-Main configuration and Gate owners, without a separate grant store or runner. */
+/** Reuses the current off-Main revision, configuration, and Gate owners, without a separate grant store or runner. */
 export interface ResourcePolicyRequestDependencies {
   readonly dataRoot: string;
+  readonly mode?: CoreMode | undefined;
+  readonly revisions?: ConfigurationRevisionService | undefined;
   readonly manager: RuntimeConfigManager;
   readonly files: Pick<AsyncRuntimeConfigFileService, 'readFile' | 'updateFile'>;
   readonly readWorkerAdmission?:
@@ -111,6 +117,38 @@ export interface ResourcePolicyRequestDependencies {
         readonly packageSnapshotId: string;
       }) => Promise<SchedulerAdmissionAuthorityRecord | null>)
     | undefined;
+}
+
+let defaultResourceRevisionService: ConfigurationRevisionService | null = null;
+function resolveResourceRevisionService(
+  provided?: ConfigurationRevisionService
+): ConfigurationRevisionService {
+  if (provided) return provided;
+  if (!defaultResourceRevisionService) {
+    defaultResourceRevisionService = createConfigurationRevisionService(
+      createConfigurationRevisionRegistry([policyRevisionKind])
+    );
+  }
+  return defaultResourceRevisionService;
+}
+
+/** Only creation and stopped conversion may initialize a Workspace Policy. */
+export async function readWorkspacePolicyHeadForResourceRequest(
+  dependencies: Pick<ResourcePolicyRequestDependencies, 'dataRoot' | 'revisions'>,
+  workspaceId: string
+): Promise<{ readonly headRevisionId: string; readonly document: PolicyDocumentV1 }> {
+  const revisions = resolveResourceRevisionService(dependencies.revisions);
+  const scope = { kind: 'workspace' as const, workspaceId };
+  const head = await revisions.readHead<PolicyDocumentV1>(
+    dependencies.dataRoot,
+    'policy',
+    scope,
+    CORE_CALLER
+  );
+  return {
+    headRevisionId: head.headRevisionId,
+    document: parseWorkspacePolicyDocument(workspaceId, head.revision.document),
+  };
 }
 
 /** Input for raising one resource-policy approval Gate. */
@@ -176,17 +214,52 @@ export function parseDecidingActorFromGate(record: PendingRequestRecord): Actor 
   return parsed.data as Actor;
 }
 
+function resourceEdit(
+  workspaceId: string,
+  current: PolicyDocumentV1,
+  change: z.output<typeof ResourcePolicyChangeSchema>,
+  responsibleUserId: string,
+  createdAt: string
+) {
+  return {
+    expectedHeadRevisionId: change.expectedRevision,
+    proposed: resourcePolicyDocument(workspaceId, current, change, responsibleUserId, createdAt),
+    rationale: `Apply approved Workspace resource access change for ${change.resource.family}:${change.resource.id}.`,
+    proposer: { kind: 'human' as const, id: responsibleUserId },
+  };
+}
+
 /** Captures caller-selected terms without resolving the requested resource or disclosing its metadata. */
 export async function raiseResourcePolicyRequest(
-  dependencies: { readonly dataRoot: string; readonly gateCaller?: GateReadCaller },
+  dependencies: {
+    readonly dataRoot: string;
+    readonly gateCaller?: GateReadCaller;
+    readonly revisions?: ConfigurationRevisionService | undefined;
+    readonly current: PolicyDocumentV1;
+  },
   input: RaiseResourcePolicyGateInput,
   change: z.input<typeof ResourcePolicyChangeSchema>,
   origin: z.input<typeof ResourcePolicyRequestOriginSchema>
 ): Promise<PendingRequestRecord> {
+  const edit = resourceEdit(
+    input.workspaceId,
+    dependencies.current,
+    ResourcePolicyChangeSchema.parse(change),
+    input.responsibleUserId,
+    input.now
+  );
+  const preview = await resolveResourceRevisionService(dependencies.revisions).preview(
+    dependencies.dataRoot,
+    'policy',
+    { kind: 'workspace', workspaceId: input.workspaceId },
+    edit,
+    CORE_CALLER
+  );
   const governedIntent = ResourcePolicyRequestIntentSchema.parse({
     operation: 'workspace.resource-access-change',
     change,
     origin,
+    reviewContextDigest: preview.reviewContextDigest,
   });
   const approval = {
     kind: 'permission' as const,
@@ -346,7 +419,7 @@ export async function checkResourcePolicyCommandIntentAsync(
     );
   }
 
-  const { dataRoot, manager, files } = dependencies;
+  const { dataRoot, manager } = dependencies;
   const { origin, change } = ResourcePolicyRequestIntentSchema.parse(record.governedIntent);
   const history = workspaceHistory(dataRoot, record.workspaceId, CORE_CALLER);
 
@@ -388,7 +461,7 @@ export async function checkResourcePolicyCommandIntentAsync(
       return [subject.userId];
     }) ?? [];
 
-  const policyAuthors = policyAuthorFacts({ runtimeConfig: manager }, record.workspaceId);
+  const policyAuthors = policyAuthorFacts(dependencies, record.workspaceId);
   const involvedUserIds = [
     ...new Set([
       actor.userId,
@@ -586,20 +659,18 @@ export async function checkResourcePolicyCommandIntentAsync(
         }
       }
 
-      const file = await files.readFile(`workspaces/${record.workspaceId}/workspace.jsonc`);
-      if (file.file.revision !== change.expectedRevision) {
+      const head = await readWorkspacePolicyHeadForResourceRequest(
+        dependencies,
+        record.workspaceId
+      );
+      if (head.headRevisionId !== change.expectedRevision) {
         throw new PendingRequestCommandError(
           'config_revision_conflict',
           'Workspace configuration changed.',
           409
         );
       }
-      const liveConfig = WorkspaceConfigSchema.parse(parse(file.content));
-      const livePolicy = parseWorkspacePolicyDocument(
-        record.workspaceId,
-        liveConfig.workspace.policy?.mediation ?? EMPTY_POLICY_DOCUMENT
-      );
-      validateWorkspaceResourcePolicyGroups(livePolicy, change.replacement);
+      validateWorkspaceResourcePolicyGroups(head.document, change.replacement);
     }
   );
 }
@@ -627,7 +698,7 @@ export async function applyResourcePolicyRequest(
       409
     );
   }
-  const { dataRoot, manager, files } = dependencies;
+  const { dataRoot } = dependencies;
   const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'write' });
   const prior = await getGate(dataRoot, target, input.requestId, {
     actorId: input.actor.userId,
@@ -664,75 +735,53 @@ export async function applyResourcePolicyRequest(
       await checkResourcePolicyCommandIntentAsync(dependencies, claimedRequest, decidingActor);
       await input.recheckAdmission?.();
 
-      const { change } = ResourcePolicyRequestIntentSchema.parse(claimedRequest.governedIntent);
-      const id = `workspaces/${claimedRequest.workspaceId}/workspace.jsonc`;
-      const file = await files.readFile(id);
-      if (file.file.revision !== change.expectedRevision) {
+      const { change, reviewContextDigest } = ResourcePolicyRequestIntentSchema.parse(
+        claimedRequest.governedIntent
+      );
+      const head = await readWorkspacePolicyHeadForResourceRequest(
+        dependencies,
+        claimedRequest.workspaceId
+      );
+      if (head.headRevisionId !== change.expectedRevision) {
         throw new PendingRequestCommandError(
           'config_revision_conflict',
           'Workspace configuration changed.',
           409
         );
       }
-      const config = WorkspaceConfigSchema.parse(parse(file.content));
-      const current = parseWorkspacePolicyDocument(
-        claimedRequest.workspaceId,
-        config.workspace.policy?.mediation ?? EMPTY_POLICY_DOCUMENT
-      );
+      const current = head.document;
       validateWorkspaceResourcePolicyGroups(current, change.replacement);
-      const statements = current.statements.filter(
-        (statement) =>
-          !statement.scope.resources.some(
-            (resource) =>
-              resource.kind === 'container' &&
-              resource.container.kind === 'thread' &&
-              resource.container.id === change.resource.id
-          )
+      const edit = resourceEdit(
+        claimedRequest.workspaceId,
+        current,
+        change,
+        claimedRequest.responsibleUserId,
+        claimedRequest.createdAt
       );
-      const authoredAt = new Date().toISOString();
-      for (const statement of change.replacement?.statements ?? []) {
-        statements.push({
-          ...statement,
-          author: { kind: 'human', id: input.actor.userId },
-          authority: { kind: 'human', userId: input.actor.userId },
-          authoredAt,
-        });
-      }
-      const mergedGroups = new Map((current.groups ?? []).map((group) => [group.id, group]));
-      for (const group of change.replacement?.groups ?? []) {
-        if (!mergedGroups.has(group.id)) {
-          mergedGroups.set(group.id, group);
-        }
-      }
-      const nextGroups = [...mergedGroups.values()];
-      const document = parseWorkspacePolicyDocument(claimedRequest.workspaceId, {
-        schemaVersion: 1,
-        ...(nextGroups.length > 0 ? { groups: nextGroups } : {}),
-        statements,
-      });
-      let content = applyEdits(
-        file.content,
-        modify(file.content, ['workspace', 'policy', 'mediation'], document, {})
-      );
-      const requiredFeatures = [
-        ...new Set([...(config.requiredFeatures ?? []), WORKSPACE_RESOURCE_POLICY_FEATURE]),
-      ];
-      content = applyEdits(content, modify(content, ['requiredFeatures'], requiredFeatures, {}));
-      WorkspaceConfigSchema.parse(parse(content));
 
-      const applied = await effect(async () => {
-        const saved = await files.updateFile({
-          id,
-          kind: 'workspace',
-          content,
-          expectedRevision: change.expectedRevision,
-        });
-        const reload = await manager.reload({ dryRun: false, mode: 'safe' });
-        return { saved, reload };
+      const revisions = resolveResourceRevisionService(dependencies.revisions);
+      const published = await effect(async () => {
+        return await revisions.publish(
+          dataRoot,
+          'policy',
+          { kind: 'workspace', workspaceId: claimedRequest.workspaceId },
+          {
+            requestId: input.requestId,
+            ...edit,
+            reviewContextDigest,
+            actor: toStoragePolicyActor(input.actor),
+            decidingActor: toStoragePolicyActor(decidingActor),
+            serverMode: dependencies.mode === 'server' || input.actor.kind !== 'local',
+            approvalRequestId: input.requestId,
+            humanConfirmation: input.confirmation,
+            threadId: input.threadId,
+          },
+          CORE_CALLER
+        );
       });
       return {
-        savedRevision: applied.saved.file.revision,
-        reloadStatus: applied.reload.status,
+        savedRevision: published.revisionId,
+        reloadStatus: 'applied' as const,
       };
     }
   );

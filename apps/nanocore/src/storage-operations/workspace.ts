@@ -89,6 +89,10 @@ import {
 } from '../history/work-lineage.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { evaluateThreadVisibility } from '../policy/policy-port.js';
+import {
+  ensureInitialPolicyRevisionInTx,
+  readActiveCompiledPolicyInTx,
+} from '../policy/policy-revision-kind.js';
 import { readWorkerCheckpointInTx } from '../runtime/worker-checkpoint-storage-ops.js';
 import { isTerminalWorkerTurnStage } from '../runtime/worker-stage.js';
 import { CONTENT_BODY_LIMITS, contentMount } from '../storage/content-body.js';
@@ -321,11 +325,6 @@ export type CoreWorkspaceRegistryReadResult =
       readonly kind: 'nanohost-status';
       readonly status: 'never-created' | 'present' | 'unavailable';
     };
-
-const EMPTY_PROJECTION_POLICY_DOCUMENT: PolicyDocumentV1 = {
-  schemaVersion: 1,
-  statements: [],
-};
 
 const LIFECYCLE_STATE_FROM_COLUMN: Readonly<
   Record<CoreWorkspaceRegistryRecord['lifecycleState'], WorkspaceLifecycleState>
@@ -792,12 +791,8 @@ function projectWorkspaceInTx(
   }
   const owner = { kind: 'workspace' as const, workspaceId };
   const mount = contentMount(dataRoot, owner);
-  const authoredPolicy = config.workspace.policy?.mediation ?? EMPTY_PROJECTION_POLICY_DOCUMENT;
-  const failClosedAllThreads =
-    viewer.policyUnavailable === true ||
-    (viewer.policy === null && viewer.hasPolicyProjection && authoredPolicy.statements.length > 0);
-  const effectivePolicy: PolicyDocumentV1 =
-    viewer.policy !== null ? viewer.policy : EMPTY_PROJECTION_POLICY_DOCUMENT;
+  const failClosedAllThreads = viewer.policyUnavailable === true;
+  const effectivePolicy = readActiveCompiledPolicyInTx(tx, owner).revision.document;
   const personalWorkspaceId = metadata.kind === 'personal' ? viewer.personalWorkspaceId : undefined;
   const threadCache = new Map<string, Thread>();
   const getThreadInSnapshot = (targetWorkspaceId: string, threadId: string): Thread => {
@@ -5740,6 +5735,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       const configPath = join(workspaceRoot, 'config', 'workspace.jsonc');
 
       const verifySeededRows = (wsReadTx: StorageReadTx): z.infer<typeof WorkspaceKindSchema> => {
+        readActiveCompiledPolicyInTx(wsReadTx, {
+          kind: 'workspace',
+          workspaceId: stage.workspaceId,
+        });
         const wsRow = wsReadTx.get<{
           readonly schemaVersion: unknown;
           readonly record_json: string;
@@ -5998,6 +5997,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             stage.workspaceId,
             JSON.stringify(retained)
           );
+          ensureInitialPolicyRevisionInTx(wsTx, {
+            kind: 'workspace',
+            workspaceId: stage.workspaceId,
+          });
           wsTx.run(
             `INSERT INTO workspace_members (
                workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at
