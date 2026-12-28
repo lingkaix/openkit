@@ -1653,16 +1653,31 @@ export function createRuntimeConfigManager(
       if (key.kind === 'workspace.settings' && !removed && document) {
         const ws = document as WorkspaceSettingsConfigV2;
         const previous = findWorkspaceConfig(current, key.ownerId);
+        const prevPolicy = previous?.config.workspace.policy;
+        const nextWsPolicy =
+          prevPolicy?.mediation !== undefined || ws.workDataCapture !== undefined
+            ? {
+                ...(prevPolicy?.mediation !== undefined ? { mediation: prevPolicy.mediation } : {}),
+                ...(ws.workDataCapture !== undefined
+                  ? { workDataCapture: ws.workDataCapture }
+                  : {}),
+              }
+            : undefined;
+        const defaultKnowledgeBaseId =
+          previous?.config.workspace.defaultKnowledgeBaseId ??
+          ws.knowledgeMounts?.find((mount) => mount.default)?.knowledgeBaseId;
         const mergedConfig = WorkspaceConfigSchema.parse({
           schemaVersion: 1,
           workspace: {
-            ...(previous?.config.workspace ?? { name: key.ownerId }),
-            ...(ws.channels === 'off' ? { channels: 'off' } : { channels: undefined }),
+            name: previous?.config.workspace.name ?? key.ownerId,
+            ...(defaultKnowledgeBaseId !== undefined ? { defaultKnowledgeBaseId } : {}),
+            ...(ws.channels === 'off' ? { channels: 'off' } : {}),
             ...(ws.defaultAgentId !== undefined ? { defaultAgentId: ws.defaultAgentId } : {}),
             ...(ws.knowledgeMounts !== undefined ? { knowledgeMounts: ws.knowledgeMounts } : {}),
             ...(ws.knowledgeMaintenance !== undefined
               ? { knowledgeMaintenance: ws.knowledgeMaintenance }
               : {}),
+            ...(nextWsPolicy !== undefined ? { policy: nextWsPolicy } : {}),
             agents: ws.agents,
             internalRoles: ws.internalRoles,
             assistant: ws.assistant,
@@ -1694,13 +1709,46 @@ export function createRuntimeConfigManager(
         return;
       }
 
-      if (key.kind === 'user.preferences' && !removed && document) {
+      if (key.kind === 'workspace.data-sources') {
+        const nextCatalogs: LoadedWorkspaceDataSourceCatalog[] =
+          !removed && document
+            ? [
+                {
+                  workspaceId: key.ownerId,
+                  path: `sqlite://workspaces/${key.ownerId}/workspace.data-sources/default`,
+                  catalog: parseWorkspaceDataSourceCatalog({
+                    schemaVersion: 1,
+                    sources: (document as WorkspaceDataSourcesConfigV2).sources,
+                  }),
+                },
+              ]
+            : [];
+        installSnapshot(
+          createRuntimeConfigSnapshot({
+            ...current,
+            dataRoot,
+            version: current.version + 1,
+            loadedAt: now,
+            workspaceDataSourceCatalogs: replaceWorkspaceConfigEntries(
+              current.workspaceDataSourceCatalogs,
+              nextCatalogs,
+              key.ownerId
+            ),
+            committedConfigRefs: nextRefs,
+          })
+        );
+        return;
+      }
+
+      if (key.kind === 'user.preferences') {
         const nextUsers = current.userConfigs.filter((u) => u.userId !== key.ownerId);
-        nextUsers.push({
-          userId: key.ownerId,
-          path: `sqlite://users/${key.ownerId}/user.preferences/default`,
-          config: document as UserConfig,
-        });
+        if (!removed && document) {
+          nextUsers.push({
+            userId: key.ownerId,
+            path: `sqlite://users/${key.ownerId}/user.preferences/default`,
+            config: document as UserConfig,
+          });
+        }
         installSnapshot(
           createRuntimeConfigSnapshot({
             ...current,
@@ -1873,16 +1921,29 @@ export function createRuntimeConfigManager(
       const now = new Date().toISOString();
       const ws = loaded.workspaceSettings.document;
       const previous = findWorkspaceConfig(current, workspaceId);
+      const prevPolicy = previous?.config.workspace.policy;
+      const nextWsPolicy =
+        prevPolicy?.mediation !== undefined || ws.workDataCapture !== undefined
+          ? {
+              ...(prevPolicy?.mediation !== undefined ? { mediation: prevPolicy.mediation } : {}),
+              ...(ws.workDataCapture !== undefined ? { workDataCapture: ws.workDataCapture } : {}),
+            }
+          : undefined;
+      const defaultKnowledgeBaseId =
+        previous?.config.workspace.defaultKnowledgeBaseId ??
+        ws.knowledgeMounts?.find((mount) => mount.default)?.knowledgeBaseId;
       const mergedConfig = WorkspaceConfigSchema.parse({
         schemaVersion: 1,
         workspace: {
-          ...(previous?.config.workspace ?? { name: workspaceId }),
-          ...(ws.channels === 'off' ? { channels: 'off' } : { channels: undefined }),
+          name: previous?.config.workspace.name ?? workspaceId,
+          ...(defaultKnowledgeBaseId !== undefined ? { defaultKnowledgeBaseId } : {}),
+          ...(ws.channels === 'off' ? { channels: 'off' } : {}),
           ...(ws.defaultAgentId !== undefined ? { defaultAgentId: ws.defaultAgentId } : {}),
           ...(ws.knowledgeMounts !== undefined ? { knowledgeMounts: ws.knowledgeMounts } : {}),
           ...(ws.knowledgeMaintenance !== undefined
             ? { knowledgeMaintenance: ws.knowledgeMaintenance }
             : {}),
+          ...(nextWsPolicy !== undefined ? { policy: nextWsPolicy } : {}),
           agents: ws.agents,
           internalRoles: ws.internalRoles,
           assistant: ws.assistant,

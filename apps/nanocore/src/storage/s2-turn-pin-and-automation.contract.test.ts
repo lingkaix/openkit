@@ -1,5 +1,6 @@
 // openkit-test-platform: posix
 
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -17,6 +18,8 @@ import {
   agentKindDescriptor,
   gatewayKindDescriptor,
   providerKindDescriptor,
+  serverRuntimeKindDescriptor,
+  workspaceDataSourcesKindDescriptor,
   workspaceSettingsKindDescriptor,
 } from '../config/config-kind-descriptors.js';
 import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
@@ -42,11 +45,14 @@ import { AutomationStore, type UserStorageCaller } from '../runtime/automation-s
 import { findSchedulerAdmissionForOccurrenceOffMain } from '../runtime/scheduler-storage-ops.js';
 import { configStorageOperations } from '../storage-operations/config.js';
 import { pinTurnConfigRefs } from '../turns/turn-admission.js';
+import { ControlStoreBusyError } from './control-store-config.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import type { CoreDb } from './db.js';
 import { coreDbPath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
+import { StorageOperationRefusalError } from './storage-operation-refusal.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
@@ -451,6 +457,401 @@ describe('Wave 2 Runner Finding 2: off-Main pinned Turn config lookup by (key, r
         reader: transientReader,
       })
     ).rejects.toMatchObject({ status: 503, code: 'storage_busy' });
+
+    // 9. e28a0265 Finding 1: real statusless ControlStoreWorkerError('busy'|'unavailable'),
+    // ControlStoreBusyError, and aborted reads through the real client ALL rethrow (never blocked),
+    // while typed <500 refusals return kind='blocked' with turn_config_ref_unreadable.
+    for (const err of [
+      new ControlStoreWorkerError('busy', 'not-committed'),
+      new ControlStoreWorkerError('unavailable', 'not-committed'),
+      new ControlStoreBusyError(),
+    ]) {
+      await expect(
+        resolvePinnedTurnConfigRevisions({
+          workspaceId,
+          turnId: turn1Id,
+          reader: {
+            readTurnConfigRefs: async () => [
+              {
+                key: agentKey,
+                revisionId: agentRevA.revisionId,
+                documentDigest: agentRevA.documentDigest,
+              },
+            ],
+            readConfigRevision: async () => {
+              throw err;
+            },
+          },
+        })
+      ).rejects.toBe(err);
+    }
+
+    const abortController = new AbortController();
+    abortController.abort(new Error('caller_cancelled'));
+    await expect(
+      readPinnedTurnConfigOffMain({
+        dataRoot,
+        workspaceId,
+        turnId: turn1Id,
+        signal: abortController.signal,
+      })
+    ).rejects.toThrow(/caller_cancelled|aborted/i);
+
+    const typedRefusal = await resolvePinnedTurnConfigRevisions({
+      workspaceId,
+      turnId: turn1Id,
+      reader: {
+        readTurnConfigRefs: async () => [
+          {
+            key: agentKey,
+            revisionId: agentRevA.revisionId,
+            documentDigest: agentRevA.documentDigest,
+          },
+        ],
+        readConfigRevision: async () => {
+          throw new StorageOperationRefusalError('forbidden');
+        },
+      },
+    });
+    expect(typedRefusal).toMatchObject({
+      kind: 'blocked',
+      code: 'turn_config_ref_unreadable',
+    });
+  });
+
+  it('projects pinned workspace.data-sources A and clears absent workspace.settings and server.runtime fields on the overlay while leaving live ambient B unchanged (e28a0265 Finding 2)', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 's2-pin-overlay-ds-'));
+    extraRoots.push(dataRoot);
+    const workspaceId = allocateEntityId('ws');
+    const userId = allocateEntityId('usr');
+    const threadId = allocateEntityId('th');
+    const turnId = allocateEntityId('tu');
+
+    const cPath = coreDbPath(dataRoot);
+    mkdirSync(dirname(cPath), { recursive: true });
+    const core = new Database(cPath);
+    applyNativeScopeMigrations(core, 'core');
+    core
+      .prepare(`INSERT INTO users (id, display_name, email, status) VALUES (?, ?, ?, 'active')`)
+      .run(userId, 'Owner', `${userId}@example.invalid`);
+    core
+      .prepare(
+        `INSERT INTO workspace_registry
+           (workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, revision, created_at, updated_at)
+         VALUES (?, ?, 'active', 'active', 1, 1, '2026-12-28T00:00:00.000Z', '2026-12-28T00:00:00.000Z')`
+      )
+      .run(workspaceId, userId);
+
+    const serverRuntimeKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'server.runtime' as const,
+      instanceId: 'default',
+    };
+    const coreSql = wrapDbSql(core);
+    const srRevA = initializeConfigRevisionInTx(coreSql, serverRuntimeKindDescriptor, {
+      key: serverRuntimeKey,
+      origin: 'admitted-import',
+      document: serverRuntimeKindDescriptor.parseDocument({ schemaVersion: 1 }, serverRuntimeKey)
+        .document,
+      auditEventId: allocateEntityId('aud'),
+      publishedAt: '2026-12-28T00:00:00.000Z',
+      targetGeneration: 'dep_0195f000-0000-7000-8000-000000000002',
+    });
+    const srRevB = publishConfigRevisionInTx(coreSql, serverRuntimeKindDescriptor, {
+      key: serverRuntimeKey,
+      expectedRevisionId: srRevA.revisionId,
+      document: serverRuntimeKindDescriptor.parseDocument(
+        {
+          schemaVersion: 1,
+          defaults: { defaultAgentId: 'agent-b' },
+          knowledgeMounts: [
+            {
+              name: 'kb-b',
+              backend: 'local',
+              root: 'knowledge/main',
+              default: true,
+              knowledgeBaseId: allocateEntityId('kb'),
+            },
+          ],
+        },
+        serverRuntimeKey
+      ).document,
+      proposer: { kind: 'user', id: userId },
+      reason: 'publish server.runtime B with defaults and knowledgeMounts',
+      requestKey: `req_sr_b_${randomUUID()}`,
+      inputHash: `sha256:${'1'.repeat(64)}`,
+      decisionId: allocateEntityId('pd'),
+      auditEventId: allocateEntityId('aud'),
+      publishedAt: '2026-12-28T00:05:00.000Z',
+      targetGeneration: 'dep_0195f000-0000-7000-8000-000000000002',
+    }).revision;
+    core.close();
+
+    const wsPath = workspaceGenerationPath(
+      join(dataRoot, 'workspaces', workspaceId),
+      workspaceId,
+      1
+    );
+    mkdirSync(dirname(wsPath), { recursive: true });
+    const ws = new Database(wsPath);
+    applyNativeScopeMigrations(ws, 'workspace');
+    ws.prepare(
+      `INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, '{"kind":"shared"}')`
+    ).run(workspaceId);
+    ws.prepare(
+      `INSERT INTO workspace_members (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
+       VALUES (?, ?, 'active', '2026-12-28T00:00:00.000Z', 1, '2026-12-28T00:00:00.000Z', '2026-12-28T00:00:00.000Z')`
+    ).run(workspaceId, userId);
+
+    const wsSettingsKey = {
+      scopeKind: 'workspace' as const,
+      ownerId: workspaceId,
+      kind: 'workspace.settings' as const,
+      instanceId: 'default',
+    };
+    const wsDataSourcesKey = {
+      scopeKind: 'workspace' as const,
+      ownerId: workspaceId,
+      kind: 'workspace.data-sources' as const,
+      instanceId: 'default',
+    };
+    const wsSql = wrapDbSql(ws);
+    const settingsRevA = initializeConfigRevisionInTx(wsSql, workspaceSettingsKindDescriptor, {
+      key: wsSettingsKey,
+      origin: 'admitted-import',
+      document: workspaceSettingsKindDescriptor.parseDocument({ schemaVersion: 2 }, wsSettingsKey)
+        .document,
+      auditEventId: allocateEntityId('aud'),
+      publishedAt: '2026-12-28T00:00:00.000Z',
+      targetGeneration: '1',
+    });
+    const settingsRevB = publishConfigRevisionInTx(wsSql, workspaceSettingsKindDescriptor, {
+      key: wsSettingsKey,
+      expectedRevisionId: settingsRevA.revisionId,
+      document: workspaceSettingsKindDescriptor.parseDocument(
+        {
+          schemaVersion: 2,
+          defaultAgentId: 'agent-b',
+          knowledgeMounts: [
+            {
+              name: 'ws-kb-b',
+              backend: 'local',
+              root: 'knowledge/ws',
+              default: true,
+              knowledgeBaseId: allocateEntityId('kb'),
+            },
+          ],
+        },
+        wsSettingsKey
+      ).document,
+      proposer: { kind: 'user', id: userId },
+      reason: 'publish workspace.settings B with defaultAgentId and knowledgeMounts',
+      requestKey: `req_ws_b_${randomUUID()}`,
+      inputHash: `sha256:${'2'.repeat(64)}`,
+      decisionId: allocateEntityId('pd'),
+      auditEventId: allocateEntityId('aud'),
+      publishedAt: '2026-12-28T00:05:00.000Z',
+      targetGeneration: '1',
+    }).revision;
+
+    const dsRevA = initializeConfigRevisionInTx(wsSql, workspaceDataSourcesKindDescriptor, {
+      key: wsDataSourcesKey,
+      origin: 'admitted-import',
+      document: workspaceDataSourcesKindDescriptor.parseDocument(
+        {
+          schemaVersion: 2,
+          sources: [
+            {
+              id: 'repo-a',
+              kind: 'git',
+              displayName: 'Repo A',
+              locator: {
+                kind: 'git',
+                url: 'https://example.invalid/org/repo-a.git',
+                commit: 'a'.repeat(40),
+              },
+              access: 'read-only',
+              sensitivity: 'public',
+              allowedSlotKinds: ['worktree'],
+              status: 'active',
+            },
+          ],
+        },
+        wsDataSourcesKey
+      ).document,
+      auditEventId: allocateEntityId('aud'),
+      publishedAt: '2026-12-28T00:00:00.000Z',
+      targetGeneration: '1',
+    });
+    const dsRevB = publishConfigRevisionInTx(wsSql, workspaceDataSourcesKindDescriptor, {
+      key: wsDataSourcesKey,
+      expectedRevisionId: dsRevA.revisionId,
+      document: workspaceDataSourcesKindDescriptor.parseDocument(
+        {
+          schemaVersion: 2,
+          sources: [
+            {
+              id: 'repo-b',
+              kind: 'git',
+              displayName: 'Repo B',
+              locator: {
+                kind: 'git',
+                url: 'https://example.invalid/org/repo-b.git',
+                commit: 'b'.repeat(40),
+              },
+              access: 'read-only',
+              sensitivity: 'public',
+              allowedSlotKinds: ['worktree'],
+              status: 'active',
+            },
+          ],
+        },
+        wsDataSourcesKey
+      ).document,
+      proposer: { kind: 'user', id: userId },
+      reason: 'publish workspace.data-sources B',
+      requestKey: `req_ds_b_${randomUUID()}`,
+      inputHash: `sha256:${'3'.repeat(64)}`,
+      decisionId: allocateEntityId('pd'),
+      auditEventId: allocateEntityId('aud'),
+      publishedAt: '2026-12-28T00:05:00.000Z',
+      targetGeneration: '1',
+    }).revision;
+
+    ws.close();
+
+    const historyScope = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
+    await createThread(historyScope, {
+      id: threadId,
+      owner: { kind: 'workspace', workspaceId },
+      name: `Pin Overlay Thread ${turnId}`,
+      preview: 'Pin Overlay Thread',
+      status: 'active',
+      entryPath: 'conversation',
+      threadSource: 'conversation',
+      visibility: 'workspace',
+      createdAt: '2026-12-28T00:01:00.000Z',
+      updatedAt: '2026-12-28T00:01:00.000Z',
+    });
+    await createTurn(historyScope, {
+      turn: {
+        id: turnId,
+        owner: { kind: 'workspace', workspaceId },
+        threadId,
+        triggerActor: { kind: 'user', id: userId },
+        error: null,
+        agentId: 'agent-a',
+        agentProfileId: null,
+        configVersion: null,
+        startedAt: null,
+        completedAt: null,
+        durationMs: null,
+      },
+      preview: 'Queued turn under A',
+    });
+    await pinTurnConfigRefs(dataRoot, workspaceId, turnId, [
+      {
+        key: serverRuntimeKey,
+        revisionId: srRevA.revisionId,
+        documentDigest: srRevA.documentDigest,
+      },
+      {
+        key: wsSettingsKey,
+        revisionId: settingsRevA.revisionId,
+        documentDigest: settingsRevA.documentDigest,
+      },
+      {
+        key: wsDataSourcesKey,
+        revisionId: dsRevA.revisionId,
+        documentDigest: dsRevA.documentDigest,
+      },
+    ]);
+
+    // Live ambient RuntimeConfig holds B for all three kinds.
+    const liveManager = createRuntimeConfigManager({
+      dataRoot,
+      s2ConfigActive: true,
+    });
+    liveManager.publishCommittedConfigRevision(serverRuntimeKey, srRevB.document, false, {
+      revisionId: srRevB.revisionId,
+      documentDigest: srRevB.documentDigest,
+    });
+    liveManager.publishCommittedConfigRevision(wsSettingsKey, settingsRevB.document, false, {
+      revisionId: settingsRevB.revisionId,
+      documentDigest: settingsRevB.documentDigest,
+    });
+    liveManager.publishCommittedConfigRevision(wsDataSourcesKey, dsRevB.document, false, {
+      revisionId: dsRevB.revisionId,
+      documentDigest: dsRevB.documentDigest,
+    });
+
+    const liveBefore = liveManager.current();
+    expect(liveBefore.openKitConfig.defaults?.defaultAgentId).toBe('agent-b');
+    expect(liveBefore.openKitConfig.knowledgeMounts).toHaveLength(1);
+    expect(
+      liveBefore.workspaceConfigs.find((entry) => entry.workspaceId === workspaceId)?.config
+        .workspace.defaultAgentId
+    ).toBe('agent-b');
+    expect(
+      liveBefore.workspaceConfigs.find((entry) => entry.workspaceId === workspaceId)?.config
+        .workspace.knowledgeMounts
+    ).toHaveLength(1);
+    expect(
+      liveBefore.workspaceDataSourceCatalogs
+        .find((entry) => entry.workspaceId === workspaceId)
+        ?.catalog.sources.map((s) => s.id)
+    ).toEqual(['repo-b']);
+
+    // Resolve pinned A off-Main and apply to an isolated overlay starting from ambient B.
+    const resolved = await readPinnedTurnConfigOffMain({
+      dataRoot,
+      workspaceId,
+      turnId,
+    });
+    expect(resolved.kind).toBe('resolved');
+    if (resolved.kind !== 'resolved') throw new Error('Expected resolved pinned Turn config');
+
+    const overlay = createRuntimeConfigManager({
+      dataRoot,
+      initialSnapshot: liveBefore,
+      s2ConfigActive: true,
+    });
+    resolved.applyTo(overlay);
+    const overlaySnapshot = overlay.current();
+
+    // Overlay has exact data sources A, cleared absent defaults & knowledgeMounts, and rev A refs.
+    expect(
+      overlaySnapshot.workspaceDataSourceCatalogs
+        .find((entry) => entry.workspaceId === workspaceId)
+        ?.catalog.sources.map((s) => s.id)
+    ).toEqual(['repo-a']);
+    const overlayWs = overlaySnapshot.workspaceConfigs.find(
+      (entry) => entry.workspaceId === workspaceId
+    )?.config.workspace;
+    expect(overlayWs?.defaultAgentId).toBeUndefined();
+    expect(overlayWs?.knowledgeMounts).toBeUndefined();
+    expect(overlaySnapshot.openKitConfig.defaults).toBeUndefined();
+    expect(overlaySnapshot.openKitConfig.knowledgeMounts).toBeUndefined();
+    expect(
+      overlaySnapshot.committedConfigRefs.get(
+        `workspace:${workspaceId}:workspace.data-sources:default`
+      )?.revisionId
+    ).toBe(dsRevA.revisionId);
+
+    // Ambient live B remains completely untouched!
+    const liveAfter = liveManager.current();
+    expect(liveAfter.openKitConfig.defaults?.defaultAgentId).toBe('agent-b');
+    expect(liveAfter.openKitConfig.knowledgeMounts).toHaveLength(1);
+    expect(
+      liveAfter.workspaceConfigs.find((entry) => entry.workspaceId === workspaceId)?.config
+        .workspace.defaultAgentId
+    ).toBe('agent-b');
+    expect(
+      liveAfter.workspaceDataSourceCatalogs
+        .find((entry) => entry.workspaceId === workspaceId)
+        ?.catalog.sources.map((s) => s.id)
+    ).toEqual(['repo-b']);
   });
 });
 

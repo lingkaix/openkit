@@ -3,6 +3,7 @@ import { canonicalJsonText } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { OperationError } from '../operation-error-core.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import { coreTarget, userTarget, workspaceTarget } from '../storage/workspace-target.js';
 import { configStorageOperations } from '../storage-operations/config.js';
 import type { CommittedConfigRevisionRef } from './config-spine-contract.js';
@@ -322,22 +323,24 @@ function pinnedRefMapKey(key: ConfigEntityKey): string {
   return `${key.scopeKind}:${key.ownerId}:${key.kind}:${key.instanceId}`;
 }
 
-function isTransientStorageReadFault(error: unknown): boolean {
-  if (error instanceof OperationError) {
-    return error.status >= 500;
-  }
-  if (typeof error === 'object' && error !== null && 'status' in error) {
-    const status = (error as { readonly status?: unknown }).status;
-    if (typeof status === 'number' && status >= 500) return true;
-  }
-  return false;
+/**
+ * Matches `runtime/launch-permission.ts:121-131`: only a typed refusal below 500 is definitive.
+ * Statusless `ControlStoreWorkerError` (`busy`, `unavailable`, `sql-failed`), `ControlStoreBusyError`,
+ * aborts, and >=500 faults rethrow so the runner's bounded retry/cancellation policy governs them
+ * without permanently killing a healthy Turn or launching on unverified state.
+ */
+function isDefinitiveStorageReadRefusal(error: unknown): boolean {
+  return (
+    (error instanceof StorageOperationRefusalError || error instanceof OperationError) &&
+    error.status < 500
+  );
 }
 
 /**
  * Resolves every stored `(key, revisionId, documentDigest)` reference for a queued or resumed
  * Turn (S2 §4.7 lines 227–232). Never substitutes current settings for a missing, removed,
- * withdrawn, or digest-mismatched required reference; rethrows transient >=500 read faults so the
- * runner's bounded retry policy governs them.
+ * withdrawn, or digest-mismatched required reference; only definitive typed <500 refusals block
+ * directly, while transient/statusless faults and cancellations rethrow for bounded runner handling.
  */
 export async function resolvePinnedTurnConfigRevisions(input: {
   readonly workspaceId: string;
@@ -345,6 +348,7 @@ export async function resolvePinnedTurnConfigRevisions(input: {
   readonly reader: PinnedTurnConfigReader;
   readonly signal?: AbortSignal | undefined;
 }): Promise<PinnedTurnConfigResolution> {
+  input.signal?.throwIfAborted();
   const storedRefs = await input.reader.readTurnConfigRefs(
     input.workspaceId,
     input.turnId,
@@ -384,12 +388,13 @@ export async function resolvePinnedTurnConfigRevisions(input: {
 
   const revisions = new Map<string, ResolvedPinnedConfigRevision>();
   for (const ref of dedupedRefs) {
+    input.signal?.throwIfAborted();
     const mapKey = pinnedRefMapKey(ref.key);
     let read: Awaited<ReturnType<PinnedTurnConfigReader['readConfigRevision']>>;
     try {
       read = await input.reader.readConfigRevision(ref.key, ref.revisionId, input.signal);
     } catch (error) {
-      if (isTransientStorageReadFault(error)) throw error;
+      if (!isDefinitiveStorageReadRefusal(error)) throw error;
       return {
         kind: 'blocked',
         code: 'turn_config_ref_unreadable',
@@ -438,11 +443,12 @@ export async function resolvePinnedTurnConfigRevisions(input: {
       read.currentRevisionId !== ref.revisionId &&
       (ref.key.kind === 'agent' || ref.key.kind === 'provider')
     ) {
+      input.signal?.throwIfAborted();
       let currentHead: Awaited<ReturnType<PinnedTurnConfigReader['readConfigRevision']>>;
       try {
         currentHead = await input.reader.readConfigRevision(ref.key, undefined, input.signal);
       } catch (error) {
-        if (isTransientStorageReadFault(error)) throw error;
+        if (!isDefinitiveStorageReadRefusal(error)) throw error;
         return {
           kind: 'blocked',
           code: 'turn_config_ref_unreadable',
