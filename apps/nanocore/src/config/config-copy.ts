@@ -127,4 +127,77 @@ export const standingConfigRecords: WorkspaceRecords = {
   },
 };
 
-export const configCopy: readonly WorkspaceRecords[] = [standingConfigRecords];
+const SUPPLY_SQL_TABLES = [
+  'supply_versions',
+  'supply_skill_inventory',
+  'supply_mcp_headers',
+  'supply_mcp_stdio_items',
+  'supply_plugin_members',
+  'supply_entries',
+  'supply_revision_versions',
+  'supply_pins',
+  'supply_disabled_shared_mcp',
+  'supply_mcp_bindings',
+  'supply_connector_bindings',
+  'supply_plugin_installations',
+  'supply_payload_state',
+  'skill_candidates',
+  'skill_candidate_evidence',
+] as const;
+
+/**
+ * Workspace backup, restore, and export owner for the S2 relational Supply catalog and Skill
+ * candidate tables introduced alongside `drizzle/workspace/0014_s2_runtime_config_spine.sql`.
+ */
+export const supplyCatalogRecords: WorkspaceRecords = {
+  name: 'supply catalog records',
+  tables: SUPPLY_SQL_TABLES,
+  paths: [],
+  verify: (copy: WorkspaceCopy) => {
+    for (const row of copy.rows<{ readonly definition_json: string | null }>(
+      'supply_versions',
+      'definition_json'
+    )) {
+      if (row.definition_json !== null) JSON.parse(row.definition_json);
+    }
+    for (const row of copy.rows<{
+      readonly allowed_tools_json: string;
+      readonly credential_bindings_json: string;
+      readonly person_actions_json: string | null;
+    }>(
+      'supply_mcp_bindings',
+      'allowed_tools_json, credential_bindings_json, person_actions_json'
+    )) {
+      JSON.parse(row.allowed_tools_json);
+      JSON.parse(row.credential_bindings_json);
+      if (row.person_actions_json !== null) JSON.parse(row.person_actions_json);
+    }
+    for (const row of copy.rows<{ readonly connection_json: string }>(
+      'supply_connector_bindings',
+      'connection_json'
+    )) {
+      JSON.parse(row.connection_json);
+    }
+    for (const row of copy.rows<{
+      readonly selected_package_keys_json: string;
+      readonly member_overrides_json: string;
+    }>('supply_plugin_installations', 'selected_package_keys_json, member_overrides_json')) {
+      JSON.parse(row.selected_package_keys_json);
+      JSON.parse(row.member_overrides_json);
+    }
+    for (const row of copy.rows<{ readonly extensions_json: string | null }>(
+      'skill_candidates',
+      'extensions_json'
+    )) {
+      if (row.extensions_json !== null) JSON.parse(row.extensions_json);
+    }
+  },
+  exports: {
+    rows: SUPPLY_SQL_TABLES,
+  },
+};
+
+export const configCopy: readonly WorkspaceRecords[] = [
+  standingConfigRecords,
+  supplyCatalogRecords,
+];
