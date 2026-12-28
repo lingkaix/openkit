@@ -255,21 +255,20 @@ export function collectExtensionWarnings(
 
 /**
  * Closed list of S2 standing configuration effects a restore may force without a discretionary
- * Policy decision (`SUP-RESTORE-NO-DECISION-1228`, decision log 8999).
+ * Policy decision (`SUP-RESTORE-DECISION-VIA-AUDIT-1228`, decision log 8999/9003).
  */
 export type AutomaticRestoreConfigEffect = 'workspace-channel-refusal' | 'supply-deactivation';
 
 /**
  * Computes the canonical automatic-restore narrowing revision ID binding effect, complete key `K`,
- * target generation, non-null predecessor, optional real initiating decision ID, same-transaction
- * system Audit ID, restore request ID, and resulting document digest (`SUP-RESTORE-NO-DECISION-1228`).
+ * target generation, non-null predecessor, same-transaction system Audit ID, restore request ID,
+ * and resulting document digest (`SUP-RESTORE-DECISION-VIA-AUDIT-1228`, decision log 9003).
  */
 export function deriveConfigAutomaticRestoreRevisionId(args: {
   readonly key: ConfigEntityKey;
   readonly restoreEffect: AutomaticRestoreConfigEffect;
   readonly targetGeneration: string;
   readonly predecessorId: string;
-  readonly initiatingDecisionId: string | null;
   readonly auditEventId: string;
   readonly restoreRequestId: string;
   readonly documentDigest: string;
@@ -284,7 +283,6 @@ export function deriveConfigAutomaticRestoreRevisionId(args: {
     validatedKey.instanceId,
     args.targetGeneration,
     args.predecessorId,
-    args.initiatingDecisionId,
     args.auditEventId,
     args.restoreRequestId,
     args.documentDigest,

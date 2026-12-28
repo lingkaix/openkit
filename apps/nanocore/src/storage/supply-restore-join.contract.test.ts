@@ -1257,8 +1257,41 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
         ).toThrow(/targetGeneration/i);
       }
 
-      // 6. Real initiating Policy decisionId (`pd_...`) IS preserved on config_revisions.decision_id!
+      // 6. Under SUP-RESTORE-DECISION-VIA-AUDIT-1228 (log 9003), even when the restore carries a
+      //    real initiating Policy decision (`pd_...`), `config_revisions.decision_id` MUST remain
+      //    NULL and the initiating decision is linked ONLY via the bound same-tx system Audit!
       const realDecisionId = allocateEntityId('pd');
+      const unlinkedReqId = randomUUID();
+      // First prove fail-closed: claiming a real initiating decision when Audit omits it MUST fail!
+      expect(() =>
+        controlStoreFor(gen1Db).write((tx) => {
+          const unlinkedAud = prepareAuditEvent({
+            workspaceId,
+            action: 'workspace.channels.keep-refusal',
+            category: 'command',
+            actor: WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
+            requestId: unlinkedReqId,
+            outcome: 'succeeded',
+            resource: `workspace:${workspaceId}`,
+            severity: 'info',
+            now: new Date(now),
+            summary: 'Missing permission_decision_id negative.',
+          });
+          appendAuditEvent(tx, unlinkedAud);
+          keepChannelRefusalInSql({
+            stagedTx: sql,
+            workspaceId,
+            targetGeneration: '2',
+            actor: { kind: 'user', id: admin1 },
+            requestId: unlinkedReqId,
+            decisionId: realDecisionId,
+            auditEventId: unlinkedAud.id,
+            publishedAt: now,
+            replacedState: { channels: 'off', hasOpenRefusal: false, liveBlocked: false },
+          });
+        })
+      ).toThrow(/permission_decision_id does not match initiatingDecisionId/i);
+
       const realReqId = randomUUID();
       const result = controlStoreFor(gen1Db).write((tx) => {
         const aud = prepareAuditEvent({
@@ -1272,7 +1305,7 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
           resource: `workspace:${workspaceId}`,
           severity: 'info',
           now: new Date(now),
-          summary: 'Automatic restore narrowing with real initiating Policy decision.',
+          summary: 'Automatic restore narrowing linked to initiating restore decision via Audit.',
         });
         appendAuditEvent(tx, aud);
         return keepChannelRefusalInSql({
@@ -1290,9 +1323,20 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
       expect(result.addedRefusal).toBe(true);
       const updatedHead = readConfigHeadInTx(sql, workspaceSettingsKindDescriptor, settingsKey);
       expect(updatedHead?.revisionId).toBe(result.revisionId);
-      expect(updatedHead?.decisionId).toBe(realDecisionId);
+      expect(updatedHead?.decisionId).toBeNull();
       expect(updatedHead?.targetGeneration).toBe('2');
       expect(updatedHead?.document?.channels).toBe('off');
+      const linkedAudit = gen1Db
+        .prepare(
+          `SELECT audit_event_id, request_id, permission_decision_id FROM audit_events WHERE audit_event_id = ?`
+        )
+        .get(updatedHead!.auditEventId) as {
+        audit_event_id: string;
+        request_id: string;
+        permission_decision_id: string | null;
+      };
+      expect(linkedAudit.request_id).toBe(realReqId);
+      expect(linkedAudit.permission_decision_id).toBe(realDecisionId);
     } finally {
       gen1Db.close();
     }
@@ -1520,6 +1564,244 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
       expect(gen2Head?.targetGeneration).toBe('2');
     } finally {
       gen2Db.close();
+    }
+  });
+
+  it('narrows both Channel settings and Supply catalog together in one restore with distinct bound Audits and zero decision-index collision (SUP-RESTORE-DECISION-VIA-AUDIT-1228)', async () => {
+    const fx = await createFilelessS2WorkspaceFixture();
+    const { dataRoot, workspaceId, admin1 } = fx;
+    const wsDir = workspaceLiveDir(dataRoot, workspaceId);
+    const now = '2026-12-28T11:30:00.000Z';
+
+    await shutdownAllCoreStorageClients({ drain: true });
+    const gen1Db = new Database(workspaceGenerationPath(wsDir, workspaceId, 1));
+    try {
+      const sql = toConfigSqlHandle(gen1Db);
+      const supplyKey = {
+        scopeKind: 'workspace' as const,
+        ownerId: workspaceId,
+        kind: 'supply.catalog' as const,
+        instanceId: 'default',
+      };
+      const settingsKey = {
+        scopeKind: 'workspace' as const,
+        ownerId: workspaceId,
+        kind: 'workspace.settings' as const,
+        instanceId: 'default',
+      };
+      const initialSupply = buildSupplyCatalogWithActiveTargets('workspace', workspaceId, now);
+      const seededSupply = publishConfigRevisionInTx(sql, supplyCatalogKindDescriptor, {
+        key: supplyKey,
+        expectedRevisionId: null,
+        document: initialSupply,
+        proposer: { kind: 'user', id: admin1 },
+        reason: 'Seed active Supply targets before two-key restore narrowing',
+        decisionId: allocateEntityId('pd'),
+        auditEventId: allocateEntityId('aud'),
+        publishedAt: now,
+        targetGeneration: '1',
+        requestKey: randomUUID(),
+        inputHash: sha256CanonicalJson({ step: 'two-key-seed' }),
+      });
+
+      const restoreRequestId = randomUUID();
+      const initiatingDecisionId = allocateEntityId('pd');
+      const supplyActor = {
+        kind: 'system' as const,
+        id: 'supply-restore',
+        responsibleUserId: null,
+      };
+      const narrowedSupply: SupplyCatalogConfigV2 = {
+        ...initialSupply,
+        mcp: {
+          ...initialSupply.mcp,
+          bindings: initialSupply.mcp.bindings.map(({ personActions: _cleared, ...binding }) => ({
+            ...binding,
+            enabled: false,
+            revision: binding.revision + 1,
+          })),
+        },
+        connectors: initialSupply.connectors
+          ? {
+              ...initialSupply.connectors,
+              entries: initialSupply.connectors.entries.map((entry) =>
+                entry.binding
+                  ? {
+                      ...entry,
+                      binding: {
+                        ...entry.binding,
+                        enabled: false,
+                        revision: entry.binding.revision + 1,
+                      },
+                    }
+                  : entry
+              ),
+            }
+          : undefined,
+      };
+
+      // In ONE single restore transaction carrying ONE initiating restore request and ONE genuine
+      // initiating Policy decision, narrow BOTH workspace.settings/default AND supply.catalog/default
+      // with two distinct bound system Audits -> ZERO unique-index collision on config_revisions_decision_idx!
+      const { channelRevId, supplyRevId, channelAuditId, supplyAuditId } = controlStoreFor(
+        gen1Db
+      ).write((tx) => {
+        const chAud = prepareAuditEvent({
+          workspaceId,
+          action: 'workspace.channels.keep-refusal',
+          category: 'command',
+          actor: WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
+          requestId: restoreRequestId,
+          permissionDecisionId: initiatingDecisionId,
+          outcome: 'succeeded',
+          resource: `workspace:${workspaceId}`,
+          severity: 'info',
+          now: new Date(now),
+          summary: 'Two-key restore Channel refusal linked via Audit.',
+        });
+        appendAuditEvent(tx, chAud);
+        const chRes = keepChannelRefusalInSql({
+          stagedTx: sql,
+          workspaceId,
+          targetGeneration: '2',
+          actor: { kind: 'user', id: admin1 },
+          requestId: restoreRequestId,
+          decisionId: initiatingDecisionId,
+          auditEventId: chAud.id,
+          publishedAt: now,
+          replacedState: { channels: 'off', hasOpenRefusal: false, liveBlocked: false },
+        });
+        expect(chRes.addedRefusal).toBe(true);
+
+        const supAud = prepareAuditEvent({
+          workspaceId,
+          action: 'workspace.restore.supply-deactivate',
+          category: 'command',
+          actor: supplyActor,
+          requestId: restoreRequestId,
+          permissionDecisionId: initiatingDecisionId,
+          outcome: 'succeeded',
+          resource: `workspace:${workspaceId}`,
+          severity: 'info',
+          now: new Date(now),
+          summary: 'Two-key restore Supply deactivation linked via Audit.',
+        });
+        appendAuditEvent(tx, supAud);
+        const supRes = publishAutomaticRestoreNarrowingInTx(sql, supplyCatalogKindDescriptor, {
+          key: supplyKey,
+          restoreEffect: 'supply-deactivation',
+          expectedRevisionId: seededSupply.revision.revisionId,
+          document: narrowedSupply,
+          systemActor: supplyActor,
+          restoreCause: `Automatic restore deactivated Supply targets (${restoreRequestId}).`,
+          restoreRequestId,
+          initiatingDecisionId,
+          auditEventId: supAud.id,
+          publishedAt: now,
+          targetGeneration: '2',
+          requestKey: `${restoreRequestId}:supply-deactivate`,
+          inputHash: sha256CanonicalJson({ step: 'two-key-supply', restoreRequestId }),
+          verifyNarrowing: (_prev, next) => {
+            expect(next.mcp.bindings.every((b) => !b.enabled && !b.personActions)).toBe(true);
+            expect(next.connectors?.entries.every((e) => !e.binding?.enabled)).toBe(true);
+          },
+        });
+        return {
+          channelRevId: chRes.revisionId!,
+          supplyRevId: supRes.revision.revisionId,
+          channelAuditId: chAud.id,
+          supplyAuditId: supAud.id,
+        };
+      });
+
+      expect(channelAuditId).not.toBe(supplyAuditId);
+      expect(channelRevId).not.toBe(supplyRevId);
+      const chHead = readConfigHeadInTx(sql, workspaceSettingsKindDescriptor, settingsKey);
+      const supHead = readConfigHeadInTx(sql, supplyCatalogKindDescriptor, supplyKey);
+      expect(chHead?.revisionId).toBe(channelRevId);
+      expect(chHead?.decisionId).toBeNull();
+      expect(chHead?.auditEventId).toBe(channelAuditId);
+      expect(chHead?.targetGeneration).toBe('2');
+      expect(supHead?.revisionId).toBe(supplyRevId);
+      expect(supHead?.decisionId).toBeNull();
+      expect(supHead?.auditEventId).toBe(supplyAuditId);
+      expect(supHead?.targetGeneration).toBe('2');
+
+      // Both distinct bound Audits trace directly to the same restore request and initiating decision!
+      const audits = gen1Db
+        .prepare(
+          `SELECT audit_event_id, action, request_id, permission_decision_id
+           FROM audit_events
+           WHERE audit_event_id IN (?, ?)
+           ORDER BY action ASC`
+        )
+        .all(channelAuditId, supplyAuditId) as Array<{
+        audit_event_id: string;
+        action: string;
+        request_id: string;
+        permission_decision_id: string | null;
+      }>;
+      expect(audits).toEqual([
+        {
+          audit_event_id: channelAuditId,
+          action: 'workspace.channels.keep-refusal',
+          request_id: restoreRequestId,
+          permission_decision_id: initiatingDecisionId,
+        },
+        {
+          audit_event_id: supplyAuditId,
+          action: 'workspace.restore.supply-deactivate',
+          request_id: restoreRequestId,
+          permission_decision_id: initiatingDecisionId,
+        },
+      ]);
+
+      // Negative proof: attempting to re-enable a disabled MCP binding through supply-deactivation
+      // MUST be refused with 403 forbidden even when verifyNarrowing is a no-op!
+      const widenReqId = randomUUID();
+      expect(() =>
+        controlStoreFor(gen1Db).write((tx) => {
+          const widenAud = prepareAuditEvent({
+            workspaceId,
+            action: 'workspace.restore.supply-deactivate',
+            category: 'command',
+            actor: supplyActor,
+            requestId: widenReqId,
+            outcome: 'succeeded',
+            resource: `workspace:${workspaceId}`,
+            severity: 'info',
+            now: new Date(now),
+            summary: 'Illegal Supply re-enable attempt.',
+          });
+          appendAuditEvent(tx, widenAud);
+          publishAutomaticRestoreNarrowingInTx(sql, supplyCatalogKindDescriptor, {
+            key: supplyKey,
+            restoreEffect: 'supply-deactivation',
+            expectedRevisionId: supplyRevId,
+            document: {
+              ...narrowedSupply,
+              mcp: {
+                ...narrowedSupply.mcp,
+                bindings: narrowedSupply.mcp.bindings.map((b, idx) =>
+                  idx === 0 ? { ...b, enabled: true, revision: b.revision + 1 } : b
+                ),
+              },
+            },
+            systemActor: supplyActor,
+            restoreCause: 'Illegal re-enable attempt',
+            restoreRequestId: widenReqId,
+            initiatingDecisionId: null,
+            auditEventId: widenAud.id,
+            publishedAt: now,
+            targetGeneration: '2',
+            requestKey: `${widenReqId}:supply-widen`,
+            inputHash: sha256CanonicalJson({ step: 'supply-widen', widenReqId }),
+            verifyNarrowing: () => {},
+          });
+        })
+      ).toThrow(/widened or modified|must only disable/i);
+    } finally {
+      gen1Db.close();
     }
   });
 });

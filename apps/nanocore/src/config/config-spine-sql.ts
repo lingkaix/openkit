@@ -1013,29 +1013,185 @@ function assertSameTxSystemRestoreAuditInTx(
       409
     );
   }
-  if (
-    args.initiatingDecisionId !== null &&
-    row.permission_decision_id !== null &&
-    row.permission_decision_id !== args.initiatingDecisionId
-  ) {
+  if (row.permission_decision_id !== args.initiatingDecisionId) {
     throw new OperationError(
       'recovery_required',
-      `Automatic restore Audit row ${args.auditEventId} permission_decision_id conflicts with initiatingDecisionId.`,
+      `Automatic restore Audit row ${args.auditEventId} permission_decision_id does not match initiatingDecisionId.`,
       409
     );
   }
 }
 
+function assertSupplyDeactivationNarrowing(previousRaw: unknown, nextRaw: unknown): void {
+  const prev = previousRaw as {
+    readonly schemaVersion?: unknown;
+    readonly scope?: unknown;
+    readonly skills?: unknown;
+    readonly plugins?: unknown;
+    readonly lightApps?: unknown;
+    readonly mcp?: {
+      readonly entries?: unknown;
+      readonly versions?: unknown;
+      readonly disabledServerIds?: unknown;
+      readonly bindings?: readonly Record<string, unknown>[];
+    };
+    readonly connectors?: {
+      readonly versions?: unknown;
+      readonly entries?: readonly Record<string, unknown>[];
+    };
+  };
+  const next = nextRaw as typeof prev;
+
+  if (
+    prev.schemaVersion !== next.schemaVersion ||
+    prev.scope !== next.scope ||
+    !isDeepStrictEqual(prev.skills, next.skills) ||
+    !isDeepStrictEqual(prev.plugins, next.plugins) ||
+    !isDeepStrictEqual(prev.lightApps, next.lightApps)
+  ) {
+    throw new OperationError(
+      'forbidden',
+      'Automatic restore Supply deactivation may not modify skills, plugins, lightApps, scope, or schemaVersion.',
+      403
+    );
+  }
+  if (
+    !prev.mcp ||
+    !next.mcp ||
+    !isDeepStrictEqual(prev.mcp.entries, next.mcp.entries) ||
+    !isDeepStrictEqual(prev.mcp.versions, next.mcp.versions) ||
+    !isDeepStrictEqual(prev.mcp.disabledServerIds, next.mcp.disabledServerIds)
+  ) {
+    throw new OperationError(
+      'forbidden',
+      'Automatic restore Supply deactivation may not modify MCP entries, versions, or disabledServerIds.',
+      403
+    );
+  }
+
+  let narrowedCount = 0;
+  const prevBindings = prev.mcp.bindings ?? [];
+  const nextBindings = next.mcp.bindings ?? [];
+  if (prevBindings.length !== nextBindings.length) {
+    throw new OperationError(
+      'forbidden',
+      'Automatic restore Supply deactivation may not add or remove MCP bindings.',
+      403
+    );
+  }
+  for (let i = 0; i < prevBindings.length; i += 1) {
+    const pb = prevBindings[i]!;
+    const nb = nextBindings[i]!;
+    const hadActive = pb.enabled === true || pb.personActions !== undefined;
+    if (!hadActive) {
+      if (!isDeepStrictEqual(pb, nb)) {
+        throw new OperationError(
+          'forbidden',
+          'Automatic restore Supply deactivation refused: already-disabled MCP binding may not be widened or modified.',
+          403
+        );
+      }
+      continue;
+    }
+    const { personActions: _pActions, ...pbRest } = pb;
+    const expectedBinding = {
+      ...pbRest,
+      enabled: false,
+      revision: Number(pb.revision) + 1,
+    };
+    if (
+      nb.enabled !== false ||
+      nb.personActions !== undefined ||
+      !isDeepStrictEqual(expectedBinding, nb)
+    ) {
+      throw new OperationError(
+        'forbidden',
+        'Automatic restore Supply deactivation must only disable MCP bindings, clear personActions, and increment revision by 1.',
+        403
+      );
+    }
+    narrowedCount += 1;
+  }
+
+  if (prev.connectors === undefined || next.connectors === undefined) {
+    if (!isDeepStrictEqual(prev.connectors, next.connectors)) {
+      throw new OperationError(
+        'forbidden',
+        'Automatic restore Supply deactivation may not add or remove the connectors section.',
+        403
+      );
+    }
+  } else {
+    if (!isDeepStrictEqual(prev.connectors.versions, next.connectors.versions)) {
+      throw new OperationError(
+        'forbidden',
+        'Automatic restore Supply deactivation may not modify connector versions.',
+        403
+      );
+    }
+    const prevEntries = prev.connectors.entries ?? [];
+    const nextEntries = next.connectors.entries ?? [];
+    if (prevEntries.length !== nextEntries.length) {
+      throw new OperationError(
+        'forbidden',
+        'Automatic restore Supply deactivation may not add or remove connector entries.',
+        403
+      );
+    }
+    for (let i = 0; i < prevEntries.length; i += 1) {
+      const pe = prevEntries[i]!;
+      const ne = nextEntries[i]!;
+      const pBinding = pe.binding as Record<string, unknown> | undefined;
+      const nBinding = ne.binding as Record<string, unknown> | undefined;
+      if (!pBinding || pBinding.enabled !== true) {
+        if (!isDeepStrictEqual(pe, ne)) {
+          throw new OperationError(
+            'forbidden',
+            'Automatic restore Supply deactivation refused: inactive connector entry may not be widened or modified.',
+            403
+          );
+        }
+        continue;
+      }
+      const expectedEntry = {
+        ...pe,
+        binding: {
+          ...pBinding,
+          enabled: false,
+          revision: Number(pBinding.revision) + 1,
+        },
+      };
+      if (!nBinding || nBinding.enabled !== false || !isDeepStrictEqual(expectedEntry, ne)) {
+        throw new OperationError(
+          'forbidden',
+          'Automatic restore Supply deactivation must only disable enabled connector bindings and increment revision by 1.',
+          403
+        );
+      }
+      narrowedCount += 1;
+    }
+  }
+
+  if (narrowedCount === 0) {
+    throw new OperationError(
+      'invalid_request',
+      'Automatic restore Supply deactivation must disable at least one active MCP/connector binding or clear MCP personActions.',
+      400
+    );
+  }
+}
+
 /**
- * Publishes one mandatory restore-forced narrowing configuration revision (`SUP-RESTORE-NO-DECISION-1228`,
- * decision log 8999).
+ * Publishes one mandatory restore-forced narrowing configuration revision
+ * (`SUP-RESTORE-DECISION-VIA-AUDIT-1228`, decision logs 8999/9003).
  *
  * Strictly limited to the closed allowlist (`workspace-channel-refusal` on `workspace.settings/default`
- * and `supply-deactivation` on `supply.catalog/default`). Allows `decision_id = NULL` ONLY when no
- * real initiating Policy decision exists, binds a verified same-transaction system Audit row and
- * restore cause, requires a non-null predecessor and real owner generation, and refuses any
- * widening, re-enablement, grant, no-op, or unrelated field edit. Ordinary discretionary
- * publications MUST continue using `publishConfigRevisionInTx`.
+ * and `supply-deactivation` on `supply.catalog/default`). ALWAYS stores `config_revisions.decision_id = NULL`
+ * even when the initiating restore request carried a genuine Policy decision; any initiating decision
+ * is linked ONLY through the bound same-transaction system Audit row (`audit_events.permission_decision_id`).
+ * Requires a non-null predecessor and real owner generation, binds the system Audit and restore cause
+ * in the same transaction, and refuses any widening, re-enablement, grant, no-op, or unrelated field
+ * edit. Ordinary discretionary publications MUST continue using `publishConfigRevisionInTx`.
  */
 export function publishAutomaticRestoreNarrowingInTx<TDoc>(
   tx: ConfigSqlHandle,
@@ -1048,7 +1204,7 @@ export function publishAutomaticRestoreNarrowingInTx<TDoc>(
     readonly systemActor: AutomaticRestoreSystemActor;
     readonly restoreCause: string;
     readonly restoreRequestId: string;
-    readonly initiatingDecisionId: string | null;
+    readonly initiatingDecisionId?: string | null | undefined;
     readonly auditEventId: string;
     readonly publishedAt: string;
     readonly targetGeneration: string;
@@ -1082,8 +1238,9 @@ export function publishAutomaticRestoreNarrowingInTx<TDoc>(
       409
     );
   }
-  if (args.initiatingDecisionId !== null) {
-    const trimmedDecision = args.initiatingDecisionId.trim();
+  const initiatingDecisionId = args.initiatingDecisionId ?? null;
+  if (initiatingDecisionId !== null) {
+    const trimmedDecision = initiatingDecisionId.trim();
     if (trimmedDecision.length === 0 || trimmedDecision.startsWith('aud_')) {
       throw new OperationError(
         'invalid_request',
@@ -1113,7 +1270,7 @@ export function publishAutomaticRestoreNarrowingInTx<TDoc>(
     restoreEffect: args.restoreEffect,
     systemActor: args.systemActor,
     restoreRequestId: args.restoreRequestId,
-    initiatingDecisionId: args.initiatingDecisionId,
+    initiatingDecisionId,
     auditEventId: args.auditEventId,
   });
 
@@ -1148,14 +1305,14 @@ export function publishAutomaticRestoreNarrowingInTx<TDoc>(
     next: args.document,
     remove: false,
   });
-  if (diff.widening) {
-    throw new OperationError(
-      'forbidden',
-      `Automatic restore ${args.restoreEffect} refused: widening or re-enabling requires a discretionary Policy decision.`,
-      403
-    );
-  }
   if (args.restoreEffect === 'workspace-channel-refusal') {
+    if (diff.widening) {
+      throw new OperationError(
+        'forbidden',
+        `Automatic restore ${args.restoreEffect} refused: widening or re-enabling requires a discretionary Policy decision.`,
+        403
+      );
+    }
     const prev = currentHead.document as { readonly channels?: unknown } & Record<string, unknown>;
     const next = args.document as { readonly channels?: unknown } & Record<string, unknown>;
     if (prev.channels === 'off' || next.channels !== 'off') {
@@ -1172,6 +1329,8 @@ export function publishAutomaticRestoreNarrowingInTx<TDoc>(
         403
       );
     }
+  } else if (args.restoreEffect === 'supply-deactivation') {
+    assertSupplyDeactivationNarrowing(currentHead.document, args.document);
   }
   args.verifyNarrowing(currentHead.document, args.document);
 
@@ -1180,7 +1339,6 @@ export function publishAutomaticRestoreNarrowingInTx<TDoc>(
     restoreEffect: args.restoreEffect,
     targetGeneration,
     predecessorId: currentHead.revisionId,
-    initiatingDecisionId: args.initiatingDecisionId,
     auditEventId: args.auditEventId,
     restoreRequestId: args.restoreRequestId,
     documentDigest,
@@ -1195,7 +1353,7 @@ export function publishAutomaticRestoreNarrowingInTx<TDoc>(
        decision_id, audit_event_id, published_at, target_generation,
        request_key, input_hash, approved_candidate_id, rollback_source_revision_id,
        removed, extensions_json
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'publication', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'publication', ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL)`,
     key.scopeKind,
     key.ownerId,
     key.kind,
@@ -1208,7 +1366,6 @@ export function publishAutomaticRestoreNarrowingInTx<TDoc>(
     proposerCols.id,
     proposerCols.responsibleUserId,
     args.restoreCause,
-    args.initiatingDecisionId,
     args.auditEventId,
     args.publishedAt,
     targetGeneration,
@@ -1242,7 +1399,7 @@ export function publishAutomaticRestoreNarrowingInTx<TDoc>(
     persisted.revisionId !== revisionId ||
     persisted.documentDigest !== documentDigest ||
     persisted.targetGeneration !== targetGeneration ||
-    persisted.decisionId !== args.initiatingDecisionId ||
+    persisted.decisionId !== null ||
     persisted.auditEventId !== args.auditEventId
   ) {
     throw new OperationError(

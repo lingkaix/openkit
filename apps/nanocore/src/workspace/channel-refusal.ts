@@ -285,14 +285,14 @@ export const WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR = {
 
 /**
  * S2 SQLite single-Workspace restore Channel refusal preservation (`A-STO-124`, R1 #1,
- * `SUP-RESTORE-NO-DECISION-1228`).
+ * `SUP-RESTORE-DECISION-VIA-AUDIT-1228`, decision logs 8999/9003).
  *
  * Keeps a refusal from either side (open refusal in either history, live block, missing or
  * unreadable current settings or refusal evidence). When the backup allowed Channels, publishes
  * `channels: 'off'` into staged W SQLite through `publishAutomaticRestoreNarrowingInTx` with a
- * same-transaction system `workspace.channels.keep-refusal` Audit event and `decision_id = NULL`
- * (or the real initiating Policy decision when provided) without mutating the backup or its
- * historical revisions.
+ * same-transaction system `workspace.channels.keep-refusal` Audit event and `config_revisions.decision_id = NULL`
+ * (linking any genuine initiating restore decision ONLY through the bound Audit row) without
+ * mutating the backup or its historical revisions.
  */
 export function keepChannelRefusalInSql(args: {
   readonly stagedTx: ConfigSqlHandle;
