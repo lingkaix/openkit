@@ -7,7 +7,6 @@ import {
 } from '@openkit/config-schema';
 import type { ActorRef } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
-import { supplyCatalogKindDescriptor } from '../catalog/supply-catalog-sql.js';
 import { OperationError } from '../operation-error-core.js';
 import {
   applyConfigBundleInTx,
@@ -21,8 +20,8 @@ import {
   type ProviderRemovalVaultHooks,
   providerKindDescriptor,
   removeProviderProfileInCoreTx,
-  STANDARD_CONFIG_KIND_DESCRIPTORS,
 } from './config-kind-descriptors.js';
+import { ALL_S2_CONFIG_KIND_DESCRIPTORS } from './config-kind-registry.js';
 import {
   type ConfigExtensionWarning,
   type ConfigFieldHorizon,
@@ -45,12 +44,7 @@ import {
   ServerConfigSnapshotCache,
 } from './config-view-cache.js';
 
-/** Complete descriptor registry for all 13 non-Policy S2 configuration kinds (including Supply). */
-export const ALL_S2_CONFIG_KIND_DESCRIPTORS: ReadonlyMap<ConfigKindId, AnyConfigKindDescriptor> =
-  new Map<ConfigKindId, AnyConfigKindDescriptor>([
-    ...STANDARD_CONFIG_KIND_DESCRIPTORS,
-    ['supply.catalog', supplyCatalogKindDescriptor as unknown as AnyConfigKindDescriptor],
-  ]);
+export { ALL_S2_CONFIG_KIND_DESCRIPTORS };
 
 /** Transactional database scope port supplied by the owning Storage Worker / host. */
 export interface ConfigServiceStoragePort {

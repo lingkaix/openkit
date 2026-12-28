@@ -11,7 +11,6 @@ import {
 import { type ActorRef, RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { z } from 'zod';
-import { supplyCatalogKindDescriptor } from '../catalog/supply-catalog-sql.js';
 import {
   applyConfigBundleInTx,
   type ConfigBundleApplyResult,
@@ -19,10 +18,8 @@ import {
   type ExportedConfigBundle,
   exportConfigBundleInTx,
 } from '../config/config-bundle.js';
-import {
-  type AnyConfigKindDescriptor,
-  STANDARD_CONFIG_KIND_DESCRIPTORS,
-} from '../config/config-kind-descriptors.js';
+import type { AnyConfigKindDescriptor } from '../config/config-kind-descriptors.js';
+import { ALL_S2_CONFIG_KIND_DESCRIPTORS } from '../config/config-kind-registry.js';
 import {
   type ConfigExtensionWarning,
   type ConfigFieldHorizon,
@@ -66,17 +63,7 @@ import {
   type WorkspaceIdentityFromStorage,
 } from '../storage/workspace-identity-read.js';
 
-/**
- * Local descriptor map assembled directly from `config-kind-descriptors.ts` and
- * `supply-catalog-sql.ts` so `storage-operations/config.ts` stays cycle-free (no `config-service.ts` edge).
- */
-const CONFIG_KIND_DESCRIPTORS: ReadonlyMap<ConfigKindId, AnyConfigKindDescriptor> = new Map<
-  ConfigKindId,
-  AnyConfigKindDescriptor
->([
-  ...STANDARD_CONFIG_KIND_DESCRIPTORS,
-  ['supply.catalog', supplyCatalogKindDescriptor as AnyConfigKindDescriptor],
-]);
+const CONFIG_KIND_DESCRIPTORS = ALL_S2_CONFIG_KIND_DESCRIPTORS;
 
 const ActorRefPayloadSchema = z
   .object({
