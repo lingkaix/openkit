@@ -104,6 +104,34 @@ async function existingTarget(access: Access, appId: string, mode: 'read' | 'wri
   return lightAppTarget(dataRoot, workspace, appId);
 }
 
+const UNAVAILABLE_APP_DB_CODES = new Set(['not-open', 'integrity', 'owner-unsupported']);
+
+function isUnavailableAppDatabaseError(error: unknown): boolean {
+  return (
+    error instanceof ControlStoreWorkerError &&
+    error.commit === 'not-committed' &&
+    UNAVAILABLE_APP_DB_CODES.has(error.code)
+  );
+}
+
+/**
+ * Maps known unavailable App database failures (`not-open`, `integrity`, `owner-unsupported` when
+ * `commit === 'not-committed'`) to the existing `unavailable` 503 contract (`errors.ts:76`), keeping
+ * ambiguous commits (`commit === 'unknown'`), cancellation, authorization, and `inspect` distinct.
+ */
+async function withUnavailableAppDatabase<T>(run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    if (isUnavailableAppDatabaseError(error)) {
+      throw new OperationError('unavailable', 'Light App storage is unavailable.', 503, {
+        cause: error,
+      });
+    }
+    throw error;
+  }
+}
+
 /** Only an identified, damaged app has an unavailable catalog entry. Losing a read is not an empty catalog. */
 async function inspect(access: Access, appId: string): Promise<GetLightAppResponse> {
   const { dataRoot, workspaceId, caller, signal } = access;
@@ -118,8 +146,7 @@ async function inspect(access: Access, appId: string): Promise<GetLightAppRespon
   } catch (error) {
     if (
       (error instanceof OperationError && error.code === 'unavailable') ||
-      (error instanceof ControlStoreWorkerError &&
-        ['not-open', 'integrity', 'owner-unsupported'].includes(error.code))
+      isUnavailableAppDatabaseError(error)
     ) {
       await access.recheckAdmission?.();
       return {
@@ -256,23 +283,25 @@ export function createKernelOperations(dataRoot: string, restrictsActions: Restr
       const preserveExports = await restrictsActions(context, workspaceId);
       const options = { signal: context.signal };
       try {
-        return 'entryId' in input
-          ? (
-              await client().write(
-                db,
-                operations.activate,
-                command({ ...input, proof, preserveExports }, context),
-                options
-              )
-            ).value
-          : (
-              await client().write(
-                db,
-                operations.updateSchema,
-                command({ ...input, proof, preserveExports }, context),
-                options
-              )
-            ).value;
+        return await withUnavailableAppDatabase(async () =>
+          'entryId' in input
+            ? (
+                await client().write(
+                  db,
+                  operations.activate,
+                  command({ ...input, proof, preserveExports }, context),
+                  options
+                )
+              ).value
+            : (
+                await client().write(
+                  db,
+                  operations.updateSchema,
+                  command({ ...input, proof, preserveExports }, context),
+                  options
+                )
+              ).value
+        );
       } catch (error) {
         const message = protectedExportRefusalMessage(error, current, input);
         if (message) {
@@ -358,14 +387,17 @@ export function createKernelOperations(dataRoot: string, restrictsActions: Restr
       const db = await app(input, context, 'write');
       const preserveExports = await restrictsActions(context, workspaceId);
       try {
-        return (
-          await client().write(
-            db,
-            operations.retire,
-            command({ ...input, preserveExports }, context),
-            { signal: context.signal }
-          )
-        ).value;
+        return await withUnavailableAppDatabase(
+          async () =>
+            (
+              await client().write(
+                db,
+                operations.retire,
+                command({ ...input, preserveExports }, context),
+                { signal: context.signal }
+              )
+            ).value
+        );
       } catch (error) {
         const message = protectedExportRefusalMessage(error, current, undefined, 'retire');
         if (message) {
@@ -374,46 +406,52 @@ export function createKernelOperations(dataRoot: string, restrictsActions: Restr
         throw error;
       }
     },
-    'kernel.records.list': async (input, context) =>
-      client().read(
-        await app(input, context, 'read'),
-        operations.listRecords,
-        { caller: context.caller, input },
-        { signal: context.signal }
-      ),
-    'kernel.records.get': async (input, context) =>
-      client().read(
-        await app(input, context, 'read'),
-        operations.getRecord,
-        { caller: context.caller, input },
-        { signal: context.signal }
-      ),
+    'kernel.records.list': async (input, context) => {
+      const db = await app(input, context, 'read');
+      return withUnavailableAppDatabase(() =>
+        client().read(
+          db,
+          operations.listRecords,
+          { caller: context.caller, input },
+          { signal: context.signal }
+        )
+      );
+    },
+    'kernel.records.get': async (input, context) => {
+      const db = await app(input, context, 'read');
+      return withUnavailableAppDatabase(() =>
+        client().read(
+          db,
+          operations.getRecord,
+          { caller: context.caller, input },
+          { signal: context.signal }
+        )
+      );
+    },
     'kernel.records.create': async (input, context) => {
       await requireNoActionRoute(input, context);
-      const { value } = await client().write(
-        await app(input, context, 'write'),
-        operations.createRecord,
-        command(input, context),
-        { signal: context.signal }
+      const db = await app(input, context, 'write');
+      const { value } = await withUnavailableAppDatabase(() =>
+        client().write(db, operations.createRecord, command(input, context), {
+          signal: context.signal,
+        })
       );
       return value;
     },
-    'kernel.records.update': async (input, context) =>
-      (
-        await client().write(
-          await app(input, context, 'write'),
-          operations.updateRecord,
-          command(input, context),
-          { signal: context.signal }
-        )
-      ).value,
+    'kernel.records.update': async (input, context) => {
+      const db = await app(input, context, 'write');
+      const { value } = await withUnavailableAppDatabase(() =>
+        client().write(db, operations.updateRecord, command(input, context), {
+          signal: context.signal,
+        })
+      );
+      return value;
+    },
     'kernel.records.batch': async (input, context) => {
       await requireNoActionRoute(input, context);
-      const { value } = await client().write(
-        await app(input, context, 'write'),
-        operations.batch,
-        command(input, context),
-        { signal: context.signal }
+      const db = await app(input, context, 'write');
+      const { value } = await withUnavailableAppDatabase(() =>
+        client().write(db, operations.batch, command(input, context), { signal: context.signal })
       );
       return value;
     },
@@ -432,14 +470,17 @@ export function createKernelOperations(dataRoot: string, restrictsActions: Restr
         const db = await app(input, context, 'write');
         const preserveExports = await restrictsActions(context, workspaceId);
         try {
-          return (
-            await client().write(
-              db,
-              operations.rollback,
-              command({ ...input, proof, preserveExports }, context),
-              { signal: context.signal }
-            )
-          ).value;
+          return await withUnavailableAppDatabase(
+            async () =>
+              (
+                await client().write(
+                  db,
+                  operations.rollback,
+                  command({ ...input, proof, preserveExports }, context),
+                  { signal: context.signal }
+                )
+              ).value
+          );
         } catch (error) {
           const message = protectedExportRefusalMessage(error, current);
           if (message) {
@@ -452,13 +493,17 @@ export function createKernelOperations(dataRoot: string, restrictsActions: Restr
         return commit(null);
       return withSnapshot(dataRoot, workspaceId, appId, context.signal, commit, snapshotId);
     },
-    'kernel.snapshots.list': async (input, context) =>
-      client().read(
-        await app(input, context, 'read'),
-        operations.snapshots,
-        { caller: context.caller, input },
-        { signal: context.signal }
-      ),
+    'kernel.snapshots.list': async (input, context) => {
+      const db = await app(input, context, 'read');
+      return withUnavailableAppDatabase(() =>
+        client().read(
+          db,
+          operations.snapshots,
+          { caller: context.caller, input },
+          { signal: context.signal }
+        )
+      );
+    },
     'kernel.schema.update': evolve,
     'kernel.schema.activate': evolve,
   } satisfies FamilyImplementations<
@@ -529,22 +574,28 @@ export async function findActionResult(
   context: AdmittedOperationContext,
   input: ActionCall
 ): Promise<{ readonly id: string } | null> {
-  const found = await getCoreStorageClient(access.dataRoot).findReplay(
-    await existingTarget(access, input.appId, 'write'),
-    operations.callAction,
-    actionRequest(context, input),
-    { signal: access.signal }
+  const db = await existingTarget(access, input.appId, 'write');
+  const found = await withUnavailableAppDatabase(() =>
+    getCoreStorageClient(access.dataRoot).findReplay(
+      db,
+      operations.callAction,
+      actionRequest(context, input),
+      { signal: access.signal }
+    )
   );
   return found && (found.value as { readonly id: string });
 }
 
 /** Refuses values that the App would not accept, before a person has to look at them. */
 export async function checkLightAppAction(access: Access, input: ActionCall): Promise<void> {
-  await getCoreStorageClient(access.dataRoot).read(
-    await existingTarget(access, input.appId, 'read'),
-    operations.checkAction,
-    { caller: access.caller, input },
-    { signal: access.signal }
+  const db = await existingTarget(access, input.appId, 'read');
+  await withUnavailableAppDatabase(() =>
+    getCoreStorageClient(access.dataRoot).read(
+      db,
+      operations.checkAction,
+      { caller: access.caller, input },
+      { signal: access.signal }
+    )
   );
 }
 
@@ -557,11 +608,13 @@ export async function callLightAppAction(
   const target = await existingTarget(access, input.appId, 'write');
   // Last, so that what Policy says now is what the write goes out with.
   await access.recheckAdmission?.();
-  const { value } = await getCoreStorageClient(access.dataRoot).write(
-    target,
-    operations.callAction,
-    actionRequest(context, input),
-    { signal: access.signal }
+  const { value } = await withUnavailableAppDatabase(() =>
+    getCoreStorageClient(access.dataRoot).write(
+      target,
+      operations.callAction,
+      actionRequest(context, input),
+      { signal: access.signal }
+    )
   );
   return value;
 }
