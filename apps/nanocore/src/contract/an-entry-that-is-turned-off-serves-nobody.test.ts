@@ -1,37 +1,70 @@
 // openkit-test-platform: posix
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { allocateEntityId, type PolicyDocumentV1 } from '@openkit/protocol';
+import { policyDigest } from '@openkit/protocol/digest';
 import type { SwitchableRoute } from '@openkit/protocol/operations';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  initializeFreshCoreShippedDefaultsInTx,
+  loadVerifiedShippedCoreDefaults,
+} from '../config/fresh-core-defaults.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
+import {
+  ensureInitialPolicyRevisionInTx,
+  readActiveCompiledPolicyInTx,
+} from '../policy/policy-revision-kind.js';
+import { controlStoreFor } from '../storage/control-store.js';
+import { openCoreDb } from '../storage/db.js';
+import { ensureLayout, readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import { requireInstallationAuditIdInTx } from '../storage/installation-audit.js';
+import { applyMigrations } from '../storage/migrate.js';
+import { createNanoHostDatabase } from '../storage/user-database.js';
 import { arrangeSwitchedOff, switchOf } from '../test-support/conversation-policy.js';
 import {
+  applyStandingConfig,
   type Core,
   copyRoot,
   disposeCores,
+  enableTestWebOrigin,
+  fixtureRoot,
+  mergeBootConfig,
   neverInReplies,
   ok,
   openSession,
+  PASSWORD,
   type Person,
+  readStandingConfig,
+  SERVER_RUNTIME_KEY,
   startCore,
   WEB_ORIGIN,
 } from '../test-support/core-process.js';
 import { configureSignIn, connection, registerClient } from '../test-support/mcp-sign-in.js';
 import {
+  configureModelProvider,
+  lastToolResult,
   type ModelProvider,
   proposePolicy,
   startModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { issueToken } from '../test-support/outside-agent.js';
 import {
+  activateImage,
+  configureHost,
   endOfTask,
-  type OutsideHost,
+  enrollHost,
+  OutsideHost,
   openWorkers,
+  prepareImage,
   seedWorkers,
   startTask,
+  WORKER_AGENT,
   type WorkerSeed,
   type WorkerTask,
   type WorkerTurn,
   workerTurn,
 } from '../test-support/outside-host.js';
-import { openOperator } from '../test-support/stored-credentials.js';
+import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
 
 /*
  * An administrator can turn a group of entries off for the whole server. Then nobody gets anything
@@ -196,9 +229,10 @@ const ENTRIES = {
     'route_group_unavailable',
   ],
   'POST /api/oauth/token': [
-    async ({ core, owner }) => {
+    async (deployment) => {
+      const { core } = deployment;
       // An off entry cannot give out a code. Ask it to redeem one made while the entry is on.
-      const from = core === closed.core ? open : { core, owner };
+      const from = core === closed.core ? open : deployment;
       const { issuer } = ok(
         await from.core.request('/.well-known/oauth-authorization-server', { method: 'GET' })
       );
@@ -212,7 +246,7 @@ const ENTRIES = {
             resource: offer.resource,
             choice: {
               decision: 'approve',
-              workspaceIds: [seed.team.workspaceId],
+              workspaceIds: [from.task.workspaceId],
               access: 'read',
               expiresAt: offer.expiresAt,
             },
@@ -297,33 +331,40 @@ const NOT_OFFERED = ['worker-control', 'nanohost'];
 
 describe('a stored switch of a group that Core cannot turn off', () => {
   it('turns nothing off', async () => {
-    const stored = await deploymentWithout(...NOT_OFFERED);
-    const { core, host, owner, task, worker } = stored;
-    for (const [entry, [use]] of Object.entries(ENTRIES))
-      expect([entry, await use(stored)]).toEqual([entry, { status: 200, refusal: '' }]);
-    await worker.finish();
-    expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
+    const stored = await storedDeploymentWithout(...NOT_OFFERED);
+    try {
+      const { core, host, owner, task, worker } = stored;
+      for (const [entry, [use]] of Object.entries(ENTRIES))
+        expect([entry, await use(stored)]).toEqual([entry, { status: 200, refusal: '' }]);
+      await worker.finish();
+      expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
+    } finally {
+      await stored.host.disconnect();
+    }
   });
 
   it('does not block another change of the Policy, and an administrator can remove it', async () => {
-    const core = await coreWithStoredSwitches();
-    const added = switchOf(administrator.userId, 'thread');
-    await change(core, (statements) => [...statements, added]);
-    expect(await switchedOff(core)).toEqual([...NOT_OFFERED, 'thread']);
+    const { core, admin } = await coreWithStoredSwitches();
+    const added = switchOf(admin.userId, 'thread');
+    await change(core, (statements) => [...statements, added], admin);
+    expect(await switchedOff(core, admin)).toEqual([...NOT_OFFERED, 'thread']);
     for (const [index, group] of NOT_OFFERED.entries()) {
-      await change(core, (statements) => statements.filter((one) => groupOf(one) !== group));
-      expect(await switchedOff(core)).toEqual([...NOT_OFFERED.slice(index + 1), 'thread']);
+      await change(core, (statements) => statements.filter((one) => groupOf(one) !== group), admin);
+      expect(await switchedOff(core, admin)).toEqual([...NOT_OFFERED.slice(index + 1), 'thread']);
     }
   });
 
   it.each(NOT_OFFERED)('is not changed by a new version of it: %s', async (group) => {
-    const core = await coreWithStoredSwitches();
-    const refusal = await refusalOf(core, (statements) =>
-      statements.map((one) => (groupOf(one) === group ? { ...one, state: 'inactive' } : one))
+    const { core, admin } = await coreWithStoredSwitches();
+    const refusal = await refusalOf(
+      core,
+      (statements) =>
+        statements.map((one) => (groupOf(one) === group ? { ...one, state: 'inactive' } : one)),
+      admin
     );
-    const { id } = switchOf(administrator.userId, group);
+    const { id } = switchOf(admin.userId, group);
     for (const told of ['policy_switch_not_offered', group, id]) expect(refusal).toContain(told);
-    expect(await switchedOff(core)).toEqual(NOT_OFFERED);
+    expect(await switchedOff(core, admin)).toEqual(NOT_OFFERED);
   });
 });
 
@@ -333,27 +374,28 @@ describe('a stored switch of a retired group closing channel', () => {
   it.each(RETIRED_TO_CHANNEL)(
     'stays readable and shown, keeps other entries open, refuses edits, and can be removed: %s',
     async (group) => {
-      const root = await copyRoot(seed.team.dataRoot);
-      await arrangeSwitchedOff(root, administrator.userId, group);
-      const core = await startCore({ dataRoot: root, mode: 'server', identified: true });
-      expect(await switchedOff(core)).toEqual([group]);
+      const { core, admin } = await coreWithStoredSwitches(group);
+      expect(await switchedOff(core, admin)).toEqual([group]);
 
       // Adding an unrelated switch keeps the stored retired switch intact.
-      const added = switchOf(administrator.userId, 'thread');
-      await change(core, (statements) => [...statements, added]);
-      expect(await switchedOff(core)).toEqual([group, 'thread']);
+      const added = switchOf(admin.userId, 'thread');
+      await change(core, (statements) => [...statements, added], admin);
+      expect(await switchedOff(core, admin)).toEqual([group, 'thread']);
 
       // Modifying the retired switch is refused.
-      const editRefusal = await refusalOf(core, (statements) =>
-        statements.map((one) => (groupOf(one) === group ? { ...one, state: 'inactive' } : one))
+      const editRefusal = await refusalOf(
+        core,
+        (statements) =>
+          statements.map((one) => (groupOf(one) === group ? { ...one, state: 'inactive' } : one)),
+        admin
       );
-      const { id } = switchOf(administrator.userId, group);
+      const { id } = switchOf(admin.userId, group);
       for (const told of ['policy_switch_not_offered', group, id])
         expect(editRefusal).toContain(told);
 
       // Removing the retired switch succeeds.
-      await change(core, (statements) => statements.filter((one) => groupOf(one) !== group));
-      expect(await switchedOff(core)).toEqual(['thread']);
+      await change(core, (statements) => statements.filter((one) => groupOf(one) !== group), admin);
+      expect(await switchedOff(core, admin)).toEqual(['thread']);
     }
   );
 });
@@ -394,36 +436,256 @@ function groupOf({ scope }: Statement): string | undefined {
 }
 
 /** Prepares a change of the Policy with the steps of an administrator. */
-const propose = (core: Core, revise: Revision) =>
-  proposePolicy(core, provider, administrator, (document) => ({
+const propose = (core: Core, revise: Revision, admin = administrator) =>
+  proposePolicy(core, provider, admin, (document) => ({
     ...document,
     statements: revise(document.statements),
   }));
 
-async function change(core: Core, revise: Revision): Promise<void> {
-  const { session } = administrator;
-  const proposal = await propose(core, revise);
-  ok(await core.call('administration.configuration-apply', proposal, session));
+async function change(core: Core, revise: Revision, admin = administrator): Promise<void> {
+  const proposal = await propose(core, revise, admin);
+  ok(await core.call('administration.configuration-apply', proposal, admin.session));
 }
 
 /** What an administrator is told when Core prepares no candidate for a change. */
-async function refusalOf(core: Core, revise: Revision): Promise<string> {
-  const outcome = await propose(core, revise).catch((error: Error) => error);
+async function refusalOf(core: Core, revise: Revision, admin = administrator): Promise<string> {
+  const outcome = await propose(core, revise, admin).catch((error: Error) => error);
   if (!(outcome instanceof Error)) throw new Error('Core prepared a candidate for this change.');
   return outcome.message;
 }
 
-/** The groups for which the Policy file has a switch. */
-async function switchedOff(core: Core): Promise<string[]> {
-  const { session } = administrator;
-  const { content } = ok(await core.call('runtime.file-read', { id: 'server.jsonc' }, session));
-  const statements: Statement[] = JSON.parse(content).policy?.mediation?.statements ?? [];
+/** The groups for which the selected active Server Policy has a switch. */
+async function switchedOff(core: Core, admin: Person = administrator): Promise<string[]> {
+  const before = provider.answer;
+  let statements: readonly Statement[] | undefined;
+  let refusal: unknown;
+  provider.answer = (request) => {
+    // biome-ignore lint/suspicious/noExplicitAny: The tool result is read by its documented members.
+    const result = lastToolResult(request) as any;
+    if (!result)
+      return {
+        toolCalls: [
+          {
+            name: 'administration_configuration_read',
+            arguments: { targetFamily: 'policy', targetId: 'server' },
+          },
+        ],
+      };
+    if (Array.isArray(result.configuration?.statements)) {
+      statements = result.configuration.statements as readonly Statement[];
+      return { text: 'The current Policy has been read.' };
+    }
+    refusal = result;
+    return { text: 'Could not read the current Policy.' };
+  };
+  try {
+    ok(
+      await core.call(
+        'administration.conversation-submit',
+        { input: 'Read the current Policy.' },
+        admin.session
+      )
+    );
+  } finally {
+    provider.answer = before;
+  }
+  if (!statements) {
+    throw new Error(`Could not read the active Server Policy: ${JSON.stringify(refusal)}`);
+  }
   return statements.flatMap((statement) => groupOf(statement) ?? []);
 }
 
-/** A running Core whose Policy still has the switches of the earlier version. */
-async function coreWithStoredSwitches(): Promise<Core> {
-  const root = await copyRoot(seed.team.dataRoot);
-  await arrangeSwitchedOff(root, administrator.userId, ...NOT_OFFERED);
-  return startCore({ dataRoot: root, mode: 'server', identified: true });
+interface PredecessorPolicySeed {
+  readonly dataRoot: string;
+  readonly administrator: Person;
+  readonly place?: Awaited<ReturnType<typeof configureHost>> | undefined;
+}
+
+/**
+ * Seeds a stopped current-shape Data Root whose initial Server Policy head is an admitted
+ * predecessor import carrying the given route-group switches before first Core boot, then
+ * bootstraps its administrator and configures current standing Server config via public owners.
+ */
+async function seedPredecessorPolicyRoot(
+  groups: readonly string[],
+  options: { readonly withNanoHost?: boolean } = {}
+): Promise<PredecessorPolicySeed> {
+  const dataRoot = join(await fixtureRoot(), 'data');
+  const adminId = allocateEntityId('usr');
+  const document: PolicyDocumentV1 = {
+    schemaVersion: 1,
+    statements: groups.map((group) => switchOf(adminId, group)),
+  };
+
+  ensureLayout(dataRoot, {
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    seedLegacyConfigTemplates: false,
+  });
+  await mergeBootConfig(dataRoot, { mode: 'server' });
+
+  const coreDb = openCoreDb(dataRoot, {
+    freshInitialization: true,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+  });
+  try {
+    applyMigrations(coreDb);
+    const shippedDefaults = loadVerifiedShippedCoreDefaults(SOURCE_BUILD_WORKER_IMAGE);
+    const deploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
+    const initializedAt = new Date().toISOString();
+    controlStoreFor(coreDb.sqlite).write((tx) => {
+      const expectedDigest = policyDigest(document);
+      const seeded = ensureInitialPolicyRevisionInTx(
+        tx,
+        { kind: 'server' },
+        {
+          origin: 'admitted-import',
+          sourceFormat: 'legacy-server-jsonc-v1',
+          sourceDigest: expectedDigest,
+          document,
+        }
+      );
+      const active = readActiveCompiledPolicyInTx(tx, { kind: 'server' });
+      if (
+        active.headRevisionId !== seeded.revisionId ||
+        active.revision.contentDigest !== expectedDigest ||
+        active.revision.document.statements.length !== document.statements.length
+      ) {
+        throw new Error('Predecessor Policy import did not activate the requested statements.');
+      }
+      initializeFreshCoreShippedDefaultsInTx(tx, {
+        deploymentId,
+        auditEventId: requireInstallationAuditIdInTx(tx),
+        publishedAt: initializedAt,
+        defaults: shippedDefaults,
+      });
+    });
+    if (options.withNanoHost) {
+      createNanoHostDatabase(coreDb.sqlite, dataRoot);
+    }
+  } finally {
+    coreDb.sqlite.close();
+  }
+
+  let place: Awaited<ReturnType<typeof configureHost>> | undefined;
+  if (options.withNanoHost) {
+    await placeVaultKey(dataRoot);
+    place = await configureHost(dataRoot);
+  }
+
+  const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  try {
+    const emission = await readFile(
+      join(dataRoot, 'server', 'files', 'auth', 'bootstrap-token.txt'),
+      'utf8'
+    );
+    const setupToken = /^Token: (\S+)$/m.exec(emission)?.[1];
+    if (!setupToken) throw new Error('Core wrote no setup Token.');
+    const setup = ok(
+      await core.call('bootstrap.consume', {
+        displayName: 'administrator',
+        email: 'administrator@example.invalid',
+        ownerUserId: adminId,
+        password: PASSWORD,
+        token: setupToken,
+        tokenExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      })
+    );
+    await enableTestWebOrigin(core, { authorization: `Bearer ${setup.token}` }, { signup: true });
+    const rootAdmin = await openSession(core, 'administrator');
+    expect(rootAdmin.userId).toBe(adminId);
+    await configureModelProvider(core, rootAdmin.session, provider);
+    if (options.withNanoHost) {
+      const operator = await openOperator(core, rootAdmin);
+      await configureSignIn(core, operator, WEB_ORIGIN);
+      const currentRuntime = await readStandingConfig(core, operator, SERVER_RUNTIME_KEY);
+      if (!currentRuntime.currentRevisionId || !currentRuntime.document) {
+        throw new Error('Expected selected Server runtime configuration before default Agent.');
+      }
+      await applyStandingConfig(
+        core,
+        operator,
+        SERVER_RUNTIME_KEY,
+        {
+          ...currentRuntime.document,
+          defaults: { ...(currentRuntime.document.defaults ?? {}), defaultAgentId: WORKER_AGENT },
+        },
+        currentRuntime,
+        `Select ${WORKER_AGENT} as default Worker Agent for stored predecessor Policy fixture.`
+      );
+    }
+    return { dataRoot, administrator: rootAdmin, place };
+  } finally {
+    await core.stop();
+  }
+}
+
+let storedNotOfferedSeed: Promise<PredecessorPolicySeed> | undefined;
+
+/** A running Core whose Policy still has the switches of the earlier version (no Worker). */
+async function coreWithStoredSwitches(
+  ...groups: readonly string[]
+): Promise<{ readonly core: Core; readonly admin: Person }> {
+  const targetGroups = groups.length > 0 ? groups : NOT_OFFERED;
+  if (
+    targetGroups.length === NOT_OFFERED.length &&
+    targetGroups.every((group, index) => group === NOT_OFFERED[index])
+  ) {
+    storedNotOfferedSeed ??= seedPredecessorPolicyRoot(NOT_OFFERED);
+    const seeded = await storedNotOfferedSeed;
+    const root = await copyRoot(seeded.dataRoot);
+    const core = await startCore({ dataRoot: root, mode: 'server', identified: true });
+    return { core, admin: seeded.administrator };
+  }
+  const seeded = await seedPredecessorPolicyRoot(targetGroups);
+  const core = await startCore({ dataRoot: seeded.dataRoot, mode: 'server', identified: true });
+  return { core, admin: seeded.administrator };
+}
+
+/** A running deployment with Worker whose initial Policy holds predecessor non-switchable groups. */
+async function storedDeploymentWithout(...groups: readonly string[]): Promise<Deployment> {
+  seed.needHost();
+  const { dataRoot, place } = await seedPredecessorPolicyRoot(groups, { withNanoHost: true });
+  if (!place) throw new Error('Expected configured Host for predecessor Worker deployment.');
+  const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  const rootAdmin = await openSession(core, 'administrator');
+  expect(await switchedOff(core, rootAdmin)).toEqual([...groups]);
+  const owner = await openSession(core, 'owner', 'sign-up');
+  const workspaceId = ok(await core.call('workspace.create', { name: 'Shared' }, owner.session))
+    .id as string;
+  const { token } = await issueToken(core, rootAdmin, owner, {
+    scope: 'workspace',
+    workspaceIds: [workspaceId],
+  });
+  const { key: programKey } = ok(
+    await core.call(
+      'channel.connection-add',
+      { name: 'Test', owner: { kind: 'user', id: owner.userId }, program: 'own', settings: {} },
+      owner.session
+    )
+  );
+  if (!programKey) throw new Error('Expected a key for the connection');
+  neverInReplies(programKey, 'the key of a program');
+  const { id: threadId } = ok(
+    await core.call(
+      'thread.create',
+      { workspaceId, name: 'Work', visibility: 'workspace' },
+      owner.session
+    )
+  );
+  const host = new OutsideHost(place);
+  await enrollHost(core, rootAdmin);
+  await host.connect();
+  try {
+    const preparation = await prepareImage(core, host, rootAdmin);
+    if (preparation.state !== 'resolved') {
+      throw new Error(`The preparation failed: ${JSON.stringify(preparation)}`);
+    }
+    ok(await activateImage(core, rootAdmin, preparation.result));
+    host.worker = (turn) => turn.start();
+    const task = await startTask(core, workspaceId, owner, threadId);
+    return { core, host, owner, token, programKey, task, worker: await workerTurn(host, task) };
+  } catch (error) {
+    await host.disconnect();
+    throw error;
+  }
 }
