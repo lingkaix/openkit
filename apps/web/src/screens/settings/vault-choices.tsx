@@ -160,6 +160,7 @@ type Grant = {
   expiresAt: string | null;
   status: string;
   allowedInjectionPaths?: readonly string[];
+  destination?: string | null;
   lifetime?: string;
 };
 
@@ -171,6 +172,7 @@ export function VaultInventory({
   vaultLocked = false,
   server,
   delivery,
+  destination,
   restricting,
   restrictions,
   grantBlocked,
@@ -188,6 +190,7 @@ export function VaultInventory({
   vaultLocked?: boolean;
   server?: boolean;
   delivery?: string;
+  destination?: string | undefined;
   restricting: boolean;
   restrictions: string;
   grantBlocked: boolean;
@@ -220,6 +223,7 @@ export function VaultInventory({
       grant.targetCapabilityId || 'Any capability',
       grant.lifetime ?? 'Server',
       visibility,
+      ...(grant.destination ? [grant.destination] : []),
       expires,
     ].join(' · ');
   }
@@ -284,6 +288,9 @@ export function VaultInventory({
                 >
                   <p>{label}</p>
                   <p>{delivery ?? 'Gateway only'}</p>
+                  {!server && delivery === 'gateway-only' ? (
+                    <p>Destination: {destination || 'Not entered'}</p>
+                  ) : null}
                   {delivery && handsOutSecretValue(delivery) ? (
                     <p>{GRANT_VALUE_HANDOUT_DISCLOSURE}</p>
                   ) : null}
