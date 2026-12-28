@@ -838,7 +838,11 @@ export class CoreStorageClient {
     deadline: AbsoluteMonotonicDeadline,
     allowWhileClosed = false
   ): void {
-    if ((!allowWhileClosed && this.closed) || this.atRestProofPending || signal?.aborted) {
+    if (
+      (!allowWhileClosed && this.closed) ||
+      (this.atRestProofPending && !allowWhileClosed) ||
+      signal?.aborted
+    ) {
       throw new ControlStoreWorkerError('unavailable', 'not-committed');
     }
     if (!hasRemainingTime(deadline)) {
@@ -1175,10 +1179,11 @@ export async function shutdownCoreStorageClient(
   options?: CoreStorageShutdownOptions
 ): Promise<void> {
   const key = resolve(dataRoot);
-  const client = clientsByRoot.get(key);
+  let client = clientsByRoot.get(key);
   if (!client) {
-    if (!(await canonicalDatabasesAreAtRest(key))) throw atRestUnproved();
-    return;
+    // Inspection without a registered owner lets a successor open mid-proof.
+    client = new CoreStorageClient(key);
+    clientsByRoot.set(key, client);
   }
   try {
     await client.shutdown(options);
@@ -1200,7 +1205,7 @@ export async function shutdownAllCoreStorageClients(
   } finally {
     for (const [key, client] of entries) {
       // Dropping the client while occupancy remains or a worker has not exited lets a successor start too early.
-      if (clientsByRoot.get(key) === client && !client.keepsRoot()) {
+      if (clientsByRoot.get(key) === client && !client.keepsRoot() && !client.keepsUnprovedRoot()) {
         clientsByRoot.delete(key);
       }
     }
