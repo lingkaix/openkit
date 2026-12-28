@@ -8,6 +8,7 @@ import type { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import {
   insertOpenKitAccessTokenRecordInTx,
+  resolveSessionDeploymentAdminTokenIdInTx,
   revokeOpenKitAccessTokenRecordInTx,
   setDefaultServerAdminTokenIdInTx,
 } from '../auth/identity-tx.js';
@@ -636,24 +637,65 @@ describe('NC4 #176: Goal work-policy grant authority occurrences & continuity (9
         })
       ).toBe(false);
 
-      // Unrelated preferred-token change (A -> B) alone does NOT end or replace the session grant
-      // while both original sessionA and original selected tokenA remain usable (d8c904d0/3472943d).
+      // Explicit A -> B -> A preferred-token selection: prove the live selection itself at each
+      // step and verify the same grant bound to (sessionA, tokenA) stays valid before, during B,
+      // and back on A (d8c904d0/3472943d, LINE-Q V-5 8d972ea5).
       expect(
-        setDefaultServerAdminTokenIdInTx(core.tx, adminId, tokenB, new Date(Date.parse(t2) + 2_000))
-      ).toBe(true);
+        resolveSessionDeploymentAdminTokenIdInTx(core.tx, adminId, new Date(Date.parse(t2) + 1_500))
+      ).toBe(tokenA);
       expect(
         verifyGoalDelegationWorkGrantInTx(ws.tx, {
           workspaceId: wsId,
           goalId: goalSessId,
           responsibleUserId: adminId,
           delegation: delSess,
-          nowMs: Date.parse(t2) + 3_000,
+          nowMs: Date.parse(t2) + 1_500,
+          coreTx: core.tx,
+          coreMode: 'server',
+        })
+      ).toBe(true);
+      expect(
+        setDefaultServerAdminTokenIdInTx(core.tx, adminId, tokenB, new Date(Date.parse(t2) + 2_000))
+      ).toBe(true);
+      expect(
+        resolveSessionDeploymentAdminTokenIdInTx(core.tx, adminId, new Date(Date.parse(t2) + 2_200))
+      ).toBe(tokenB);
+      expect(
+        verifyGoalDelegationWorkGrantInTx(ws.tx, {
+          workspaceId: wsId,
+          goalId: goalSessId,
+          responsibleUserId: adminId,
+          delegation: delSess,
+          nowMs: Date.parse(t2) + 2_200,
+          coreTx: core.tx,
+          coreMode: 'server',
+        })
+      ).toBe(true);
+      expect(
+        setDefaultServerAdminTokenIdInTx(core.tx, adminId, tokenA, new Date(Date.parse(t2) + 2_500))
+      ).toBe(true);
+      expect(
+        resolveSessionDeploymentAdminTokenIdInTx(core.tx, adminId, new Date(Date.parse(t2) + 2_700))
+      ).toBe(tokenA);
+      expect(
+        verifyGoalDelegationWorkGrantInTx(ws.tx, {
+          workspaceId: wsId,
+          goalId: goalSessId,
+          responsibleUserId: adminId,
+          delegation: delSess,
+          nowMs: Date.parse(t2) + 2_700,
           coreTx: core.tx,
           coreMode: 'server',
         })
       ).toBe(true);
 
       // A real replacement (goal.intent.revise) uses the live selected token (tokenB).
+      expect(
+        setDefaultServerAdminTokenIdInTx(core.tx, adminId, tokenB, new Date(Date.parse(t2) + 3_000))
+      ).toBe(true);
+      expect(
+        resolveSessionDeploymentAdminTokenIdInTx(core.tx, adminId, new Date(Date.parse(t2) + 3_200))
+      ).toBe(tokenB);
       const reqSessRevise = randomUUID();
       const delSessRevise = makeGoalDelegation({
         workspaceId: wsId,
@@ -1156,6 +1198,9 @@ describe('NC4 #176: Goal work-policy grant authority occurrences & continuity (9
         credentialId: tokA,
       });
       expect(
+        resolveSessionDeploymentAdminTokenIdInTx(core.tx, adminId, new Date(Date.parse(t1) + 1_000))
+      ).toBe(tokA);
+      expect(
         verifyGoalDelegationWorkGrantInTx(copy.tx, {
           workspaceId: wsId,
           goalId,
@@ -1167,8 +1212,9 @@ describe('NC4 #176: Goal work-policy grant authority occurrences & continuity (9
         })
       ).toBe(true);
 
-      // Issue newer server-admin tokB and switch preferred default to tokB: unrelated preference
-      // change alone keeps the grant valid while original sessA and original tokA remain usable.
+      // Fallback selection A -> B -> A without an explicit default: issuing newer server-admin
+      // tokB switches live fallback selection to tokB, and revoking tokB returns fallback to tokA.
+      // The grant bound to (sessA, tokA) stays valid before, during tokB, and back on tokA.
       insertOpenKitAccessTokenRecordInTx(core.tx, {
         tokenId: tokB,
         tokenHash: 'b'.repeat(64),
@@ -1179,22 +1225,160 @@ describe('NC4 #176: Goal work-policy grant authority occurrences & continuity (9
         issuedAt: t2,
         expiresAt: '2026-12-28T12:00:00.000Z',
       });
-      expect(setDefaultServerAdminTokenIdInTx(core.tx, adminId, tokB, new Date(t2))).toBe(true);
+      expect(
+        resolveSessionDeploymentAdminTokenIdInTx(core.tx, adminId, new Date(Date.parse(t2) + 200))
+      ).toBe(tokB);
       expect(
         verifyGoalDelegationWorkGrantInTx(copy.tx, {
           workspaceId: wsId,
           goalId,
           responsibleUserId: adminId,
           delegation: del,
-          nowMs: Date.parse(t2) + 500,
+          nowMs: Date.parse(t2) + 200,
+          coreTx: core.tx,
+          coreMode: 'server',
+        })
+      ).toBe(true);
+      revokeOpenKitAccessTokenRecordInTx(core.tx, tokB, new Date(Date.parse(t2) + 400));
+      expect(
+        resolveSessionDeploymentAdminTokenIdInTx(core.tx, adminId, new Date(Date.parse(t2) + 600))
+      ).toBe(tokA);
+      expect(
+        verifyGoalDelegationWorkGrantInTx(copy.tx, {
+          workspaceId: wsId,
+          goalId,
+          responsibleUserId: adminId,
+          delegation: del,
+          nowMs: Date.parse(t2) + 600,
           coreTx: core.tx,
           coreMode: 'server',
         })
       ).toBe(true);
 
-      // Revoking original tokA immediately ends the grant even though usable alternative tokB
-      // remains active and preferred!
+      // Independent loss causes with an independently usable alternative server-admin Token tokAlt
+      // and session sessAlt (LINE-Q V-5 8d972ea5):
+      // (a) Ending the exact original session refuses use while tokA, tokAlt, and sessAlt stay usable.
+      const sessForLoss = allocateEntityId('auth');
+      const sessAlt = allocateEntityId('auth');
+      const tokAlt = allocateEntityId('tok');
+      insertSession(core.tx, {
+        sessionId: sessForLoss,
+        userId: adminId,
+        expiresAtMs: Date.parse('2026-12-28T12:00:00.000Z'),
+      });
+      insertSession(core.tx, {
+        sessionId: sessAlt,
+        userId: adminId,
+        expiresAtMs: Date.parse('2026-12-28T12:00:00.000Z'),
+      });
+      const goalSessLossId = 'goal-sess-loss';
+      const reqSessLoss = randomUUID();
+      const delSessLoss = makeGoalDelegation({
+        workspaceId: wsId,
+        goalId: goalSessLossId,
+        userId: adminId,
+        requestId: reqSessLoss,
+        now: new Date(Date.parse(t2) + 700).toISOString(),
+      });
+      const audSessLoss = insertFoundingGoalAudit(copy.tx, {
+        workspaceId: wsId,
+        goalId: goalSessLossId,
+        userId: adminId,
+        requestId: reqSessLoss,
+        action: 'goal.create',
+        now: new Date(Date.parse(t2) + 700).toISOString(),
+      });
+      syncGoalDelegationWorkGrantInTx(copy.tx, {
+        workspaceId: wsId,
+        goalId: goalSessLossId,
+        responsibleUserId: adminId,
+        actor: { kind: 'user', id: adminId },
+        authActor: {
+          userId: adminId,
+          kind: 'session',
+          sessionId: sessForLoss,
+          adminTokenId: tokA,
+        },
+        coreTx: core.tx,
+        coreMode: 'server',
+        commandAuditEventId: audSessLoss,
+        commandRequestId: reqSessLoss,
+        now: new Date(Date.parse(t2) + 700).toISOString(),
+        mode: 'create',
+        delegation: delSessLoss,
+        credentialId: tokA,
+      });
+      insertOpenKitAccessTokenRecordInTx(core.tx, {
+        tokenId: tokAlt,
+        tokenHash: 'c'.repeat(64),
+        ownerUserId: adminId,
+        scope: 'server-admin',
+        workspaceIds: [],
+        issuerRef: null,
+        issuedAt: new Date(Date.parse(t2) + 800).toISOString(),
+        expiresAt: '2026-12-28T12:00:00.000Z',
+      });
+      expect(
+        resolveSessionDeploymentAdminTokenIdInTx(core.tx, adminId, new Date(Date.parse(t2) + 900))
+      ).toBe(tokAlt);
+      core.tx.run(`DELETE FROM session WHERE id = ?`, sessForLoss);
+      expect(
+        verifyGoalDelegationWorkGrantInTx(copy.tx, {
+          workspaceId: wsId,
+          goalId: goalSessLossId,
+          responsibleUserId: adminId,
+          delegation: delSessLoss,
+          nowMs: Date.parse(t2) + 950,
+          coreTx: core.tx,
+          coreMode: 'server',
+        })
+      ).toBe(false);
+      // Unrelated grant bound to live sessA + tokA remains valid while sessForLoss is ended.
+      expect(
+        verifyGoalDelegationWorkGrantInTx(copy.tx, {
+          workspaceId: wsId,
+          goalId,
+          responsibleUserId: adminId,
+          delegation: del,
+          nowMs: Date.parse(t2) + 950,
+          coreTx: core.tx,
+          coreMode: 'server',
+        })
+      ).toBe(true);
+
+      // (b) Revoking original tokA ends goalId's grant despite usable sessA and tokAlt, and
+      // reissuing a new server-admin token cannot revive the old grant.
       revokeOpenKitAccessTokenRecordInTx(core.tx, tokA, new Date(Date.parse(t2) + 1_000));
+      expect(
+        verifyGoalDelegationWorkGrantInTx(copy.tx, {
+          workspaceId: wsId,
+          goalId,
+          responsibleUserId: adminId,
+          delegation: del,
+          nowMs: Date.parse(t2) + 1_500,
+          coreTx: core.tx,
+          coreMode: 'server',
+        })
+      ).toBe(false);
+      const tokReissued = allocateEntityId('tok');
+      insertOpenKitAccessTokenRecordInTx(core.tx, {
+        tokenId: tokReissued,
+        tokenHash: 'd'.repeat(64),
+        ownerUserId: adminId,
+        scope: 'server-admin',
+        workspaceIds: [],
+        issuerRef: null,
+        issuedAt: new Date(Date.parse(t2) + 1_800).toISOString(),
+        expiresAt: '2026-12-28T12:00:00.000Z',
+      });
+      expect(
+        setDefaultServerAdminTokenIdInTx(
+          core.tx,
+          adminId,
+          tokReissued,
+          new Date(Date.parse(t2) + 1_900)
+        )
+      ).toBe(true);
       expect(
         verifyGoalDelegationWorkGrantInTx(copy.tx, {
           workspaceId: wsId,
