@@ -18,6 +18,7 @@ import { ProviderRegistry } from '../providers/registry.js';
 import { workspaceDbPath } from '../storage/db.js';
 import { coreDbPath } from '../storage/fs-layout.js';
 import { withReadOnlyTxInWorker } from '../storage/migrate.js';
+import { EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { gateway, leaf, model, profile, supply } from '../test-support/gateway-routing-fixture.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { GATEWAY_PRECOMMIT_DEADLINE_MS, GatewayAttemptFailure } from './gateway-execution.js';
@@ -215,7 +216,12 @@ for (const endpoint of ['chat/completions', 'responses'] as const) {
     onTestFinished(fixture.close);
     const workspaceId = fixture.workspaceId;
     const owner = { kind: 'workspace' as const, workspaceId };
-    const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+    const caller = {
+      kind: 'user' as const,
+      userId,
+      isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
+    };
     const actor = { kind: 'user' as const, id: userId };
     const nowIso = new Date().toISOString();
     const thread = await createThread(workspaceHistory(fixture.dataRoot, workspaceId, caller), {

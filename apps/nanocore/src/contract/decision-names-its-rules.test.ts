@@ -264,7 +264,12 @@ describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () =
     const wsPublic = ok(
       await core.call('permission.workspace-list', { workspaceId }, owner.session)
     );
-    expect(wsPublic.permissionDecisions.length).toBeGreaterThanOrEqual(2);
+    const toolDecisions = wsPublic.permissionDecisions.filter(
+      (row: { enforcementPoint: string }) => row.enforcementPoint === 'worker.tool-call'
+    );
+    expect(toolDecisions).toMatchObject([
+      { ownerScope: 'workspace', workspaceId, action: 'tool.use', result: 'deny' },
+    ]);
     for (const row of wsPublic.permissionDecisions) {
       expect(row).not.toHaveProperty('evaluatedRules');
     }
@@ -318,6 +323,10 @@ describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () =
     const deniedDecision = wsStored.find(
       (row) => row.enforcementPoint === 'worker.tool-call' && row.result === 'deny'
     );
+    expect(deniedDecision).toMatchObject({
+      decisionId: toolDecisions[0].decisionId,
+      auditEventId: toolDecisions[0].auditEventId,
+    });
     expect(deniedDecision?.evaluatedRules).toEqual({
       schemaVersion: 1,
       entries: [
