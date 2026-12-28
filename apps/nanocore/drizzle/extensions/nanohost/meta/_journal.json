@@ -50,6 +50,13 @@
       "when": 1798410001000,
       "tag": "0006_rename_last_used_entry",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1798500000000,
+      "tag": "0007_s3_storage_formats_and_lifetime",
+      "breakpoints": true
     }
   ]
 }

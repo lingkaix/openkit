@@ -1,6 +1,7 @@
 import {
   ArtifactIdSchema,
   LaunchIdSchema,
+  PolicyDigestV1Schema,
   PolicyDocumentV1Schema,
   PolicyWriteProposalV1Schema,
   RequestIdSchema,
@@ -11,6 +12,7 @@ import {
 import { z } from 'zod';
 
 import { SubmitConversationResponseSchema } from './chat-mode.js';
+import { PolicyRevisionScopeSchema } from './policy-revisions.js';
 
 /** Request body for one turn in the current user's private administration entry. */
 export const SubmitAdministrationConversationRequestSchema = z
@@ -87,13 +89,23 @@ export const WorkerGitReadConfigurationProposalSchema = z
   })
   .strict();
 
-/** Only the registered Policy section is proposed; paths and unrelated server fields are absent. */
-const PolicyConfigurationProposalSchema = z
+/** The whole document contains the exact targets, selectors and audiences submitted for review. */
+export const ValidatedPolicyEditSchema = z.strictObject({
+  proposed: PolicyDocumentV1Schema,
+  rationale: z.string().min(1),
+  rollbackSourceRevisionId: PolicyDigestV1Schema.optional(),
+});
+export type ValidatedPolicyEdit = z.infer<typeof ValidatedPolicyEditSchema>;
+
+/** The private Administration Tool cannot choose a file, principal or generation. */
+export const PolicyConfigurationProposalSchema = z
   .object({
     targetFamily: z.literal('policy'),
     targetId: z.literal('server'),
-    expectedRevision: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-    changes: z.object({ proposed: PolicyDocumentV1Schema, rationale: z.string().min(1) }).strict(),
+    scope: PolicyRevisionScopeSchema.optional(),
+    expectedRevision: PolicyDigestV1Schema,
+    reviewContextDigest: PolicyDigestV1Schema.optional(),
+    changes: ValidatedPolicyEditSchema,
   })
   .strict();
 
@@ -201,6 +213,8 @@ export const ConfigurationCandidateArtifactSchema = z.union([
   PolicyConfigurationProposalSchema.extend({
     ...CandidateFields,
     policyProposal: PolicyWriteProposalV1Schema,
+    reviewContextDigest: PolicyDigestV1Schema,
+    originalEdit: ValidatedPolicyEditSchema,
     warnings: z.array(PolicyConfigurationWarningSchema).optional(),
     /** Present exactly while the shipped defaults apply. Core writes it, and no proposal can. */
     shippedDefaults: ShippedDefaultsSchema.optional(),

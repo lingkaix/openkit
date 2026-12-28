@@ -8,10 +8,12 @@ import {
 import type { Thread } from '@openkit/protocol';
 import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
 import type { AgentManifest } from '../agents/manifest.js';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import type { WorkspaceSnapshotCursor } from '../files/workspace-snapshot-chain.js';
 import { getThread, type HistoryScope } from '../history/work-history.js';
 import { OperationError } from '../operation-error.js';
+import { requireScopedPolicy } from '../policy/admitted-document.js';
 import {
   hasUnprovedWorkspaceSourcePolicy,
   requireWorkspaceRepositoryLocator,
@@ -103,11 +105,12 @@ export async function readWorkerSource(
 
   const scopes = await threadScopes(history, threadId);
   const thread = { threadId, resolveThreadScopes: () => scopes };
-  const workspace = config.workspaceConfigs.find((entry) => entry.workspaceId === workspaceId);
-  for (const policy of [
-    config.openKitConfig.policy?.mediation,
-    workspace?.config.workspace.policy?.mediation,
-  ])
+  const { server, workspace } = await withWorkerWorkspaceMembership(
+    history,
+    { mode: 'workspace', workspaceId },
+    () => requireScopedPolicy(history.dataRoot, workspaceId)
+  );
+  for (const policy of [server, workspace])
     if (hasUnprovedWorkspaceSourcePolicy(policy, workspaceId, thread))
       blocked('Core cannot prove that the current Policy permits this source.', exit);
 

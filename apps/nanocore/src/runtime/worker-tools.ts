@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   type CallToolResult,
   ProtocolError,
@@ -14,6 +15,7 @@ import {
   type PolicyEvaluatedRulesV1,
   type PolicyEvaluatedRuleV1,
   PolicySubjectV1Schema,
+  RequestIdSchema,
   responsibleUserIdForActor,
 } from '@openkit/protocol';
 import {
@@ -177,8 +179,28 @@ interface CallEnd {
 /** One call as the Worker sent it. */
 interface ToolCall {
   readonly id: string;
+  readonly requestId?: string | undefined;
   readonly toolName: string;
   readonly input: unknown;
+}
+
+/** Derives a deterministic RFC 4122 v5 UUID for calls whose MCP id is not a UUID, preserving replay matching. */
+function resolveWorkerCallRequestId(
+  candidate: unknown,
+  headerRequestId: string | undefined,
+  stableSeed: string
+): string {
+  if (typeof candidate === 'string' && RequestIdSchema.safeParse(candidate).success) {
+    return candidate;
+  }
+  if (headerRequestId && RequestIdSchema.safeParse(headerRequestId).success) {
+    return headerRequestId;
+  }
+  const bytes = createHash('sha256').update(`openkit-worker-tool-request:${stableSeed}`).digest();
+  bytes[6] = (bytes[6]! & 0x0f) | 0x50;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytes.subarray(0, 16).toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
 /** What a check before a call decided: what the call can use, or how it ends without an effect. */
@@ -733,7 +755,7 @@ export function createWorkerTools(
   async function callTool(
     environment: AgentEnvironmentPackage,
     server: ToolServer,
-    { id, toolName, input }: ToolCall,
+    { id, requestId, toolName, input }: ToolCall,
     authorize: AuthorizeWorker,
     approval: Pick<
       GateRecord,
@@ -1113,15 +1135,37 @@ export function createWorkerTools(
         };
     }
     const waitsForPerson = !first.refusal && first.needsApproval;
+    // S3 §4.4: A routine baseline allow (final, successful built-in baseline with proved empty,
+    // non-truncated authored-rule list, no approval, no gate, no finite use) relies on the call
+    // admission record + `capability.admit` Audit without writing a redundant `permission_decisions`
+    // row. Any refusal, approval, authored rule, truncated explanation, or unknown provenance retains
+    // its linked immutable PermissionDecision.
+    const isRoutineBaselineAllow =
+      !approval &&
+      !first.refusal &&
+      !waitsForPerson &&
+      !gateRecorded &&
+      first.evaluatedRules !== undefined &&
+      first.evaluatedRules.entries.length === 0 &&
+      !first.evaluatedRules.truncated;
     const startDecision = approval
       ? decisionOf(first, approval, true)
-      : recordsTeamDecision && !waitsForPerson && !gateRecorded
+      : recordsTeamDecision && !waitsForPerson && !gateRecorded && !isRoutineBaselineAllow
         ? decidedOf(
             first.refusal && !first.decided
               ? { policyRevision: first.policyRevision, evaluatedRules: first.evaluatedRules }
               : first,
             true
           )
+        : undefined;
+    const startWasAllowed = startDecision?.result === 'allow' || isRoutineBaselineAllow;
+    const baselineAdmissionProof =
+      isRoutineBaselineAllow && recordsTeamDecision
+        ? ({
+            kind: 'baseline',
+            policySnapshotId: first.policyRevision,
+            enforcementPoint: 'worker.tool-call',
+          } as const)
         : undefined;
     const started = await startCapabilityCallOffMain(owner, {
       callId: id,
@@ -1133,6 +1177,7 @@ export function createWorkerTools(
         turnId,
         agentId,
         launchId,
+        ...(requestId && RequestIdSchema.safeParse(requestId).success ? { requestId } : {}),
         packageSnapshotId: environment.snapshotId,
         family: 'mcp',
         operation: TOOL_CALL,
@@ -1143,6 +1188,7 @@ export function createWorkerTools(
         redactionClass: 'metadata-only',
       },
       ...(startDecision ? { decision: startDecision } : {}),
+      ...(baselineAdmissionProof ? { admissionProof: baselineAdmissionProof } : {}),
     });
     if (!started.inserted)
       return (
@@ -1169,7 +1215,7 @@ export function createWorkerTools(
         const now = await check();
         if (now.refusal) {
           if (approval) await storeLater(decisionOf(now, approval, false));
-          else if (recordsTeamDecision && now.decided && startDecision?.result === 'allow')
+          else if (recordsTeamDecision && now.decided && startWasAllowed)
             await storeLater(decidedOf(now, false));
           return now.refusal;
         }
@@ -1201,7 +1247,7 @@ export function createWorkerTools(
                   false
                 )
               );
-            else if (recordsTeamDecision && startDecision?.result === 'allow')
+            else if (recordsTeamDecision && startWasAllowed)
               await storeLater(
                 decidedOf(
                   {
@@ -1217,7 +1263,7 @@ export function createWorkerTools(
           }
         }
         if (needsApproval && !approval && !connector) {
-          if (recordsTeamDecision && startDecision?.result === 'allow')
+          if (recordsTeamDecision && startWasAllowed)
             await storeLater(
               decidedOf(
                 {
@@ -1243,7 +1289,14 @@ export function createWorkerTools(
           );
           return { status: 'denied', code: 'approval_required', result };
         }
-        if (recordsTeamDecision && !startDecision && !gateRecorded)
+        const nowIsRoutineBaselineAllow =
+          !approval &&
+          !needsApproval &&
+          !gateRecorded &&
+          now.evaluatedRules !== undefined &&
+          now.evaluatedRules.entries.length === 0 &&
+          !now.evaluatedRules.truncated;
+        if (recordsTeamDecision && !startDecision && !gateRecorded && !nowIsRoutineBaselineAllow)
           await storeLater(decidedOf(now, true));
         try {
           isSending = true;
@@ -1270,11 +1323,7 @@ export function createWorkerTools(
           if (pendingAction)
             return { status: 'denied', code: 'approval_required', result: pendingAction };
           used = !isWithoutContact(error, server);
-          if (
-            recordsTeamDecision &&
-            isDecisionRefusal(error) &&
-            startDecision?.result === 'allow'
-          ) {
+          if (recordsTeamDecision && isDecisionRefusal(error) && startWasAllowed) {
             const evidence = decisionEvidenceOf(error);
             await storeLater(
               decidedOf(
@@ -1344,10 +1393,15 @@ export function createWorkerTools(
       const readAdmission = server.worksAfterTurn?.(toolName)
         ? ports.readAdmissionOfApprovedCall
         : ports.readWorkerAdmission;
+      const callRequestId = resolveWorkerCallRequestId(
+        request.requestId,
+        undefined,
+        executionCallId
+      );
       return callTool(
         environment,
         server,
-        { id: executionCallId, toolName, input },
+        { id: executionCallId, requestId: callRequestId, toolName, input },
         (operation) =>
           server.needsRunningTurn
             ? actingFor(environment, operation, readAdmission)
@@ -1373,6 +1427,7 @@ export function createWorkerTools(
     readonly worker: PolicyWorker;
     readonly authorize: AuthorizeWorker;
     readonly signal: AbortSignal;
+    readonly requestId?: string | undefined;
   }
 
   /** The Tools of a server that this Worker may use now, without what Policy prohibits. */
@@ -1384,7 +1439,7 @@ export function createWorkerTools(
 
   /** Runs one call that the Worker numbered, whichever way it came. */
   async function numberedCall(
-    { worker: { environment }, authorize, signal }: Connection,
+    { worker: { environment }, authorize, signal, requestId: headerRequestId }: Connection,
     server: ToolServer,
     protocolId: string | number | ReturnType<typeof discoveryNumber>,
     call: Omit<ToolCall, 'id'>
@@ -1398,8 +1453,18 @@ export function createWorkerTools(
       // A client that starts again counts from the start, so the number alone names no call.
       sha256CanonicalJson(call),
     ]);
+    const callRequestId = resolveWorkerCallRequestId(protocolId, headerRequestId, id);
     return asMcpResult(
-      await endOf(() => callTool(environment, server, { id, ...call }, authorize, null, signal))
+      await endOf(() =>
+        callTool(
+          environment,
+          server,
+          { id, requestId: callRequestId, ...call },
+          authorize,
+          null,
+          signal
+        )
+      )
     );
   }
 
@@ -1488,7 +1553,12 @@ export function createWorkerTools(
             .json()
             .catch(() => null);
           const signal = AbortSignal.any([c.req.raw.signal, shutdown]);
-          const connection = { worker, authorize, signal };
+          const rawHeaderRequestId = c.req.header('x-request-id');
+          const headerRequestId =
+            rawHeaderRequestId && RequestIdSchema.safeParse(rawHeaderRequestId).success
+              ? rawHeaderRequestId
+              : undefined;
+          const connection = { worker, authorize, signal, requestId: headerRequestId };
           return await serveStatelessMcp(c.req.raw, body, () =>
             server ? createServer(connection, server) : createDiscovery(connection)
           );

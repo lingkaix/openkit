@@ -8,11 +8,13 @@ import {
   allocateEntityId,
   POLICY_EVALUATED_RULES_MAX_ENTRIES,
   type PolicyDocumentV1,
+  RequestIdSchema,
 } from '@openkit/protocol';
 import { effectivePolicyStatementDigest, policyDigest } from '@openkit/protocol/digest';
 import { parse } from 'jsonc-parser';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { loadBootPolicyKernel } from '../bootstrap/policy.js';
+import { readCapabilityAdmissionProofInTx } from '../capability/gateway-storage.js';
 import { comparePermissionDecisionRules } from '../policy/decision-rules.js';
 import { PolicyInterception } from '../policy/interception.js';
 import {
@@ -24,6 +26,8 @@ import {
 } from '../policy/permission-decisions.js';
 import { evaluatePolicyKernel } from '../policy/workspace-access.js';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
+import { workspaceDbPath } from '../storage/db.js';
+import { withReadOnlyTxInWorker } from '../storage/migrate.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
@@ -174,7 +178,7 @@ afterAll(async () => {
 });
 
 describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () => {
-  it('records evaluated_rules_json on ordinary Team Tool calls, policy writes, boot self-checks, and gateway decisions while keeping public list endpoints stripped', async () => {
+  it('keeps baseline Team Tool proof and evaluated rules on denials, policy writes, boot self-checks and gateway decisions while stripping public lists', async () => {
     const { workspaceId, owner, administrator } = seed.team;
     const { core, host } = await openWorkers(seed);
 
@@ -191,7 +195,7 @@ describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () =
     const task = await startTask(core, workspaceId, owner);
     const turn: WorkerTurn = await workerTurn(host, task);
 
-    // 1. Allowed Team Tool call with no authored rule -> recorded empty list ([]), not NULL.
+    // 1. The routine Team Tool allow is proved by the call and its admission Audit (A-EVD-3, A-EVD-8).
     const allowedReply = await turn.tool(SERVER, 'echo', { message: 'first' }, randomUUID());
     expect(allowedReply.status).toBe(200);
     expect(JSON.parse(allowedReply.text).result.isError).not.toBe(true);
@@ -306,14 +310,11 @@ describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () =
       workspaceId,
       CORE_CALLER
     );
-    const allowedDecision = wsStored.find(
-      (row) => row.enforcementPoint === 'worker.tool-call' && row.result === 'allow'
-    );
-    expect(allowedDecision?.evaluatedRules).toEqual({
-      schemaVersion: 1,
-      entries: [],
-      truncated: false,
-    });
+    expect(
+      wsStored.filter(
+        (row) => row.enforcementPoint === 'worker.tool-call' && row.result === 'allow'
+      )
+    ).toEqual([]);
     const deniedDecision = wsStored.find(
       (row) => row.enforcementPoint === 'worker.tool-call' && row.result === 'deny'
     );
@@ -329,6 +330,73 @@ describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () =
       ],
       truncated: false,
     });
+
+    withReadOnlyTxInWorker(workspaceDbPath(core.dataRoot, workspaceId), (tx) => {
+      const capability = `mcp.${SERVER}.echo`;
+      const calls = tx.all<{ call_id: string; request_id: string; started_at: string }>(
+        `SELECT call_id, request_id, started_at, agent_id, package_snapshot_id, admission_decision_id
+         FROM capability_calls WHERE workspace_id = ? AND thread_id = ? AND turn_id = ? AND launch_id = ?
+         AND family = 'mcp' AND operation = 'tools/call' AND capability_id = ? AND service_ref = ?
+         AND status = 'succeeded'`,
+        workspaceId,
+        task.threadId,
+        task.turnId,
+        turn.lineage.launchId,
+        capability,
+        SERVER
+      );
+      expect(calls).toMatchObject([
+        {
+          agent_id: turn.package.agent.agentId,
+          package_snapshot_id: turn.lineage.packageSnapshotId,
+          admission_decision_id: null,
+        },
+      ]);
+      const call = calls[0]!;
+      const requestId = RequestIdSchema.parse(call.request_id);
+      const proof = readCapabilityAdmissionProofInTx(tx, call.call_id);
+      expect(proof).toMatchObject({
+        kind: 'baseline',
+        callId: call.call_id,
+        enforcementPoint: 'worker.tool-call',
+        policySnapshotId: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
+        actor: { kind: 'agent', id: turn.package.agent.agentId, responsibleUserId: owner.userId },
+        requestId,
+        occurredAt: call.started_at,
+      });
+      if (proof.kind !== 'baseline') throw new Error('Missing Team Tool admission proof.');
+      expect(
+        tx.all(
+          `SELECT audit_event_id, action, resource, request_id, permission_decision_id
+         FROM audit_events WHERE capability_call_id = ? AND action IN ('capability.admit', 'permission.decision')`,
+          call.call_id
+        )
+      ).toEqual([
+        {
+          audit_event_id: proof.auditEventId,
+          action: 'capability.admit',
+          resource: `capability:${capability}`,
+          request_id: requestId,
+          permission_decision_id: null,
+        },
+      ]);
+
+      // A refusal still names its own deciding rule and Audit after the copy.
+      expect(
+        tx.all(
+          `SELECT audit_event_id, action, resource, outcome FROM audit_events WHERE permission_decision_id = ? AND action = 'permission.decision'`,
+          deniedDecision!.decisionId
+        )
+      ).toEqual([
+        {
+          audit_event_id: deniedDecision!.auditEventId,
+          action: 'permission.decision',
+          resource: 'permission:tool.use',
+          outcome: 'denied',
+        },
+      ]);
+    });
+
     // Stored evaluatedRules never contains statement text fields like scope/effect/author or userId.
     const serializedRules = JSON.stringify(deniedDecision!.evaluatedRules);
     expect(serializedRules).not.toContain('scope');

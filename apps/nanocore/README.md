@@ -32,6 +32,8 @@ Light App discovery and calls check the App and exported Action against current 
 
 After a lost connector reply, use `audit.workspace-list` without issuing the Action again. History joins visible Gate and Gateway records to the returned events. A Core success does not prove completion at the destination. `administration.connector-worker-check` uses the same selection and grant checks as Worker launch. It describes current setup, not the cause of an earlier failure.
 
+[Policy](src/policy/README.md) reads each active revision in its owning database. [Configuration](src/config/README.md) publishes a reviewed change and inspects the original request after a lost reply. Reloading bootstrap files does not change the active Policy.
+
 ## How The Process Is Built
 
 1. `src/index.ts` runs the start and the end of the process. [Bootstrap](src/bootstrap/README.md) has the order of the steps. Startup and reload use the same [configuration reader](src/config/README.md) for Gateway settings.

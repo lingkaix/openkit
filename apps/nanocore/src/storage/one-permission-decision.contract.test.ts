@@ -1,16 +1,18 @@
 // openkit-test-platform: posix
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import {
   allocateEntityId,
   buildPolicyEvaluatedRules,
+  PolicyDocumentV1Schema,
   type PolicyEvaluatedRulesV1,
 } from '@openkit/protocol';
 import { effectivePolicyStatementDigest, policyDigest } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
-import { parse } from 'jsonc-parser';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { recordPermissionDecisionOffMain } from '../policy/policy-storage.js';
+import {
+  readActiveServerPolicyOffMain,
+  recordPermissionDecisionOffMain,
+} from '../policy/policy-storage.js';
+import { publishServerPolicy } from '../test-support/conversation-policy.js';
 import {
   type Caller,
   type Core,
@@ -21,12 +23,12 @@ import {
 } from '../test-support/core-process.js';
 import {
   type ModelProvider,
-  proposePolicy,
   startModelProvider,
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
-import { workspaceTarget } from './workspace-target.js';
+import { CORE_CALLER } from './storage-caller.js';
+import { coreTarget, workspaceTarget } from './workspace-target.js';
 
 // A-POL-69, A-POL-85: a member reads a decision as the list gives it; only an administrator gets its comparison with the present Policy.
 // It is a storage test because no operation can make a damaged record of a decision, and a reader must not learn that one exists.
@@ -81,12 +83,12 @@ const serverRules = (role: 'decided' | 'matched', ...statements: ReturnType<type
     statements.map(({ id, digest }) => ({ document: 'server', statementId: id, digest, role }))
   );
 
-const configuration = () => join(team.dataRoot, 'config', 'server.jsonc');
-
 /** The statement as Core saved it, with the author and the time that it added. */
 async function savedStatement(id: string): Promise<{ readonly id: string }> {
-  const { policy } = parse(await readFile(configuration(), 'utf8'));
-  return policy.mediation.statements.find((statement: { id: string }) => statement.id === id);
+  const active = await readActiveServerPolicyOffMain(team.dataRoot, CORE_CALLER);
+  const statement = active.document?.statements.find((entry) => entry.id === id);
+  if (!active.headRevisionId || !statement) throw new Error(`Missing active statement ${id}.`);
+  return statement;
 }
 
 /** Records decisions as Core does, the last one with a record that is damaged afterwards. */
@@ -220,13 +222,22 @@ beforeAll(async () => {
   provider = await startModelProvider();
   team = await seedTeam();
   await useModelProvider(team.dataRoot, provider);
-  core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
-  const { workspaceId, administrator, owner } = team;
-  const proposal = await proposePolicy(core, provider, administrator, (document) => ({
-    ...document,
-    statements: [...document.statements, gate('kept'), gate('revised', 1, 2_000)],
-  }));
-  ok(await core.call('administration.configuration-apply', proposal, administrator.session));
+  const { dataRoot, workspaceId, administrator, owner } = team;
+  try {
+    const { document } = await readActiveServerPolicyOffMain(dataRoot, CORE_CALLER);
+    if (!document) throw new Error('Missing initial Server Policy.');
+    await publishServerPolicy(
+      dataRoot,
+      administrator.userId,
+      PolicyDocumentV1Schema.parse({
+        ...document,
+        statements: [...document.statements, gate('kept'), gate('revised', 1, 2_000)],
+      })
+    );
+  } finally {
+    await shutdownCoreStorageClient(dataRoot);
+  }
+  core = await startCore({ dataRoot, mode: 'server' });
   const thread = async (visibility: string): Promise<string> =>
     ok(await core.call('thread.create', { workspaceId, name: 'Notes', visibility }, owner.session))
       .id;
@@ -324,10 +335,28 @@ it('gives one same answer for every decision that a member may not read', async 
 
 it('gives no decision to anybody while the present Policy cannot be read', async () => {
   await core.stop();
-  const path = configuration();
-  const admitted = await readFile(path, 'utf8');
-  expect(admitted).toContain('"timeoutMs": 2000');
-  await writeFile(path, admitted.replace('"timeoutMs": 2000', '"timeoutMs": 3000'));
+  const db = new Database(coreTarget(team.dataRoot).dbPath, { fileMustExist: true });
+  try {
+    const trigger = db
+      .prepare(
+        "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = 'policy_revision_bindings_no_update'"
+      )
+      .pluck()
+      .get() as string;
+    db.exec('BEGIN IMMEDIATE; DROP TRIGGER policy_revision_bindings_no_update');
+    const damage = db.prepare(`UPDATE policy_revision_bindings SET timeout_ms = 3000
+      WHERE scope_kind = 'server' AND scope_id = 'server' AND timeout_ms = 2000
+        AND (revision_id, statement_ordinal) IN (
+          SELECT revision_id, statement_ordinal FROM policy_heads
+          JOIN policy_revision_statements USING (scope_kind, scope_id, revision_id)
+          WHERE scope_kind = 'server' AND scope_id = 'server' AND statement_id = 'revised'
+        )`);
+    expect(damage.run().changes).toBe(1);
+    db.exec(trigger);
+    db.exec('COMMIT');
+  } finally {
+    db.close();
+  }
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
 
   for (const { session } of [team.administrator, team.member])

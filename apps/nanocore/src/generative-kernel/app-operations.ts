@@ -28,6 +28,7 @@ import {
   type StorageReadTx,
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
+import { encodePrincipalColumns } from '../storage/retained-format-codec.js';
 import {
   assertActorIsCaller,
   authorizeWorkspaceCaller,
@@ -48,6 +49,7 @@ import {
   parseSchema,
   projectApp,
   projectRecord,
+  type RawAppMetadataRow,
   readRecordRow,
   verifyMetadata,
 } from './app-model.js';
@@ -227,10 +229,23 @@ export function authorize(ctx: StorageReadContext, { input, caller }: Read<Works
 function appSubject({ input }: Read<AppInput>) {
   return `app:${input.workspaceId}:${input.appId}`;
 }
-function metadata(tx: StorageReadTx) {
-  const row = tx.get<AppMetadataRow>(METADATA_SQL);
-  if (!row) throw new StorageOperationRefusalError('recovery_required');
-  return row;
+/** Maps each active app read transaction to its verified app root directory (or creation stage). */
+const appRootByTx = new WeakMap<
+  StorageReadTx,
+  { readonly appRoot: string; readonly workspaceId: string; readonly appId: string }
+>();
+
+function metadata(tx: StorageReadTx): AppMetadataRow {
+  const binding = appRootByTx.get(tx);
+  if (!binding) throw new StorageOperationRefusalError('recovery_required');
+  return kernel(() =>
+    verifyMetadata(
+      tx.all<RawAppMetadataRow>(METADATA_SQL),
+      binding.appRoot,
+      binding.workspaceId,
+      binding.appId
+    )
+  );
 }
 function root(ctx: StorageReadContext | StorageWriteContext): string {
   if (!ctx.dataRoot) throw new StorageOperationRefusalError('unavailable');
@@ -241,13 +256,10 @@ function authorizeApp(ctx: StorageReadContext, request: Read<AppInput>) {
   const decision = authorize(ctx, request);
   if (!decision.allowed) return decision;
   const { workspaceId, appId } = request.input;
+  const appRoot = lightAppRoot(root(ctx), workspaceId, appId);
+  appRootByTx.set(ctx.tx, { appRoot, workspaceId, appId });
   const grant = kernel(() =>
-    verifyMetadata(
-      ctx.tx.all<AppMetadataRow>(METADATA_SQL),
-      lightAppRoot(root(ctx), workspaceId, appId),
-      workspaceId,
-      appId
-    )
+    verifyMetadata(ctx.tx.all<RawAppMetadataRow>(METADATA_SQL), appRoot, workspaceId, appId)
   );
   return { allowed: true as const, grant };
 }
@@ -346,6 +358,8 @@ function creation<I extends { workspaceId: string; requestId: string }>(
       const appId = createdId(request);
       if (inventory(root(ctx), workspaceId).length >= LIGHT_APP_CAPABILITIES.maxAppDirectories)
         throw new StorageOperationRefusalError('limit_exceeded');
+      if (!ctx.appStage) throw new StorageOperationRefusalError('recovery_required');
+      appRootByTx.set(ctx.readTx, { appRoot: ctx.appStage, workspaceId, appId });
       kernel(() =>
         initializeApp(ctx, {
           appId,
@@ -736,11 +750,14 @@ export const kernelOperations = defineOwnerStorageOperations('Light Apps', {
             stage: 'execute',
           });
         }
+        const actorCols = encodePrincipalColumns(sender.actor);
         if (
           tx.run(
-            `UPDATE app_metadata SET lifecycle='retired',app_revision=app_revision+1,updated_at=?,last_mutator_json=?,last_request_id=? WHERE app_id=? AND app_revision=? AND lifecycle='active'`,
+            `UPDATE app_metadata SET lifecycle='retired',app_revision=app_revision+1,updated_at=?,last_mutator_kind=?,last_mutator_id=?,last_mutator_responsible_user_id=?,last_request_id=? WHERE app_id=? AND app_revision=? AND lifecycle='active'`,
             now,
-            JSON.stringify(sender.actor),
+            actorCols.kind,
+            actorCols.id,
+            actorCols.responsibleUserId,
             input.requestId,
             input.appId,
             input.expectedAppRevision

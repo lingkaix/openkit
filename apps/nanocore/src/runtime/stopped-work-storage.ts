@@ -26,7 +26,6 @@ import { isCurrentDeploymentAdministratorInTx, presentControlFacts } from '../au
 import {
   compareWithEarlier,
   defineOwnerStorageOperations,
-  onlyReceiptTells,
   type StorageAuthorityDecision,
   StorageOperationRefusalError,
   type StorageReadContext,
@@ -856,9 +855,11 @@ export const stoppedWorkStorageOperations = defineOwnerStorageOperations('Execut
       ) => {
         const auditEventId = abandonmentAuditId(input);
         const earlier = readAbandonment(tx, auditEventId);
-        return earlier
-          ? compareWithEarlier(auditEventId, earlier.requested, requestedBy(input))
-          : onlyReceiptTells(expired);
+        if (earlier) {
+          return compareWithEarlier(auditEventId, earlier.requested, requestedBy(input));
+        }
+        // The abandonment Audit commits atomically and outlives receipt pruning.
+        return expired ? 'unknown' : 'never-happened';
       },
     },
     handler: (ctx: StorageWriteContext, input: AbandonAttemptInput): void => {

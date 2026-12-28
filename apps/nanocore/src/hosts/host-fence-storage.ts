@@ -10,12 +10,12 @@ import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { isCurrentDeploymentAdministratorInTx, presentControlFacts } from '../auth/identity-tx.js';
 import { countUncollectedWorkers } from '../files/workspace-snapshot-chain.js';
+import { pruneSettledWorkerControlStateInTx } from '../runtime/worker-control-storage-ops.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
   compareWithEarlier,
   defineOwnerStorageOperations,
-  onlyReceiptTells,
   type StorageAuthorityDecision,
   StorageOperationRefusalError,
   type StorageReadContext,
@@ -628,13 +628,15 @@ export const hostFenceStorageOperations = defineOwnerStorageOperations('Hosts', 
         expired: StoredIdempotencyReceipt | null
       ) => {
         const earlier = readRequestRow(tx, requestAuditId(input.requestId));
-        return earlier
-          ? compareWithEarlier(
-              earlier.auditEventId,
-              recordOf(earlier).requested,
-              requestedBy(input)
-            )
-          : onlyReceiptTells(expired);
+        if (earlier) {
+          return compareWithEarlier(
+            earlier.auditEventId,
+            recordOf(earlier).requested,
+            requestedBy(input)
+          );
+        }
+        // The Audit event commits atomically and outlives receipt pruning.
+        return expired ? 'unknown' : 'never-happened';
       },
     },
     handler: (ctx: StorageWriteContext, input: FenceRequestInput): void => {
@@ -706,6 +708,8 @@ export const hostFenceStorageOperations = defineOwnerStorageOperations('Hosts', 
         refuse('revision_conflict', 'host-fence.revision', 'load');
       endHostCredentialsInTx(ctx.tx, host, ctx.now);
       fenceHostInTx(ctx, hostId);
+      // Bounded cleanup of settled H control rows whose superseding epoch fence proof is retained (S3 §4.5).
+      pruneSettledWorkerControlStateInTx(ctx.tx);
     },
   },
 

@@ -1,7 +1,7 @@
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isMainThread } from 'node:worker_threads';
 import {
   assertCanonicalDirectory,
@@ -358,8 +358,112 @@ export async function verifyExistingCoreBaseline(dataRoot: string): Promise<void
   }
 }
 
+const RESTORE_STOPPED_HOLD_GUIDE =
+  'See Recover A Stopped Restore Hold in the NanoCore operations guide.';
+
+interface RestoreInProgressMarker {
+  readonly dataRoot: string;
+  readonly replacedRoot: string | null;
+  readonly stagingRoot: string;
+  readonly backupId: string;
+}
+
+function restorePathEntryExists(path: string): boolean | null {
+  try {
+    return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+  } catch {
+    return null;
+  }
+}
+
+function readRestoreInProgressMarker(path: string): RestoreInProgressMarker | null {
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as Partial<RestoreInProgressMarker>;
+    if (typeof parsed.dataRoot !== 'string' || typeof parsed.stagingRoot !== 'string') return null;
+    return {
+      dataRoot: parsed.dataRoot,
+      replacedRoot: typeof parsed.replacedRoot === 'string' ? parsed.replacedRoot : null,
+      stagingRoot: parsed.stagingRoot,
+      backupId: typeof parsed.backupId === 'string' ? parsed.backupId : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function describeRestoreHoldState(
+  resolvedDataRoot: string,
+  marker: RestoreInProgressMarker | null
+): string | null {
+  if (!marker) return null;
+  const targetExists = restorePathEntryExists(marker.dataRoot || resolvedDataRoot);
+  if (targetExists === null) return null;
+  if (marker.replacedRoot) {
+    const replacedExists = restorePathEntryExists(marker.replacedRoot);
+    if (replacedExists === null) return null;
+    if (targetExists && !replacedExists) {
+      return 'State: target present, replaced Data Root absent (nothing was moved; remove the staging tree and marker, then start NanoCore or repeat openkit-restore).';
+    }
+    if (!targetExists && replacedExists) {
+      return 'State: target absent, replaced Data Root present (move the replaced Data Root back to target or restore to a fresh sibling, then remove the marker).';
+    }
+    if (targetExists && replacedExists) {
+      const stagingExists = restorePathEntryExists(marker.stagingRoot);
+      if (stagingExists === null) return null;
+      if (stagingExists) {
+        return 'State: target present, replaced Data Root present, staging tree still present (the restore was not published; the target is not the restored deployment—leave the marker, move the target aside, and treat the hold as target absent / replaced Data Root present).';
+      }
+      return 'State: target present, replaced Data Root present, staging tree absent (restore was published; verify the target, then remove only the marker).';
+    }
+    return 'State: target absent, replaced Data Root absent (inspect both paths and the staging tree before proceeding).';
+  }
+  if (targetExists) {
+    return 'State: target present, no replaced Data Root recorded (verify the target, remove the staging tree if unused, then remove the marker).';
+  }
+  return 'State: target absent, no replaced Data Root recorded (remove the staging tree and marker, then repeat openkit-restore).';
+}
+
+/**
+ * Fails closed when an unfinished whole-deployment restore hold requires operator recovery.
+ * Shared by NanoCore boot admission and `openkit-restore`.
+ *
+ * @param dataRoot Target data root whose stopped-restore markers must be absent.
+ * @throws Error naming the kept predecessor or in-progress marker.
+ */
+export function assertDataRootRestoreRecoveryClear(dataRoot: string): void {
+  const resolvedDataRoot = resolve(dataRoot);
+  const targetParent = dirname(resolvedDataRoot);
+  const previousRoot = `${dataRoot}.restore-previous`;
+  const inProgressPath = `${dataRoot}.restore-in-progress`;
+  const entries = readLayoutDirectory(targetParent);
+  if (entries.some((entry) => entry.name === basename(previousRoot))) {
+    throw new Error(
+      `Restore predecessor already exists at ${previousRoot}. Recovery is required. ${RESTORE_STOPPED_HOLD_GUIDE}`
+    );
+  }
+  if (entries.some((entry) => entry.name === basename(inProgressPath))) {
+    const marker = readRestoreInProgressMarker(inProgressPath);
+    const details: string[] = [];
+    if (marker?.replacedRoot) {
+      details.push(`Replaced Data Root: ${marker.replacedRoot}.`);
+    }
+    if (marker?.stagingRoot) {
+      details.push(`Staging tree: ${marker.stagingRoot}.`);
+    }
+    const stateDescription = describeRestoreHoldState(resolvedDataRoot, marker);
+    if (stateDescription) {
+      details.push(stateDescription);
+    }
+    const suffix = details.length > 0 ? ` ${details.join(' ')}` : '';
+    throw new Error(
+      `A previous restore did not finish (marker ${inProgressPath}).${suffix} Recovery is required. ${RESTORE_STOPPED_HOLD_GUIDE}`
+    );
+  }
+}
+
 /** Checks whether this root can be seeded or booted before either caller may write. */
 export async function admitDataRootForBoot(dataRoot: string): Promise<boolean> {
+  assertDataRootRestoreRecoveryClear(dataRoot);
   if (isFreshCoreInitializationScope(dataRoot)) return true;
   await verifyExistingCoreBaseline(dataRoot);
   assertCanonicalDirectory(resolveDataRootPath(dataRoot, 'server'));

@@ -10,13 +10,18 @@ import {
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { sha256Hex } from '@openkit/protocol/digest';
-import { LIGHT_APP_KERNEL_FORMAT_VERSION } from '@openkit/protocol/retained';
+import {
+  LIGHT_APP_KERNEL_FORMAT_VERSION,
+  type LightAppAdmittedSchema,
+  LightAppAdmittedSchemaSchema,
+} from '@openkit/protocol/retained';
 
 import Database from 'better-sqlite3';
 
 import { BootConfigError } from '../config/mode.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { assertSupportedNativeLedger } from '../storage/migrate.js';
+import { parseStrictJsonText } from '../storage/retained-format-codec.js';
 import { KernelCommandError } from './errors.js';
 
 /** Open app-scoped SQLite handle collocating Kernel data, receipts, and audit. */
@@ -165,6 +170,21 @@ export function readVerifiedAppDefinition(
     throw new KernelCommandError('unavailable', 'App definition digest does not match.');
   }
   return bytes;
+}
+
+/** Verifies and decodes the immutable Light App definition bytes at `definitions/<sha256>.json`. */
+export function readVerifiedAppDefinitionSchema(
+  appRoot: string,
+  schemaDigest: string | undefined
+): LightAppAdmittedSchema {
+  const bytes = readVerifiedAppDefinition(appRoot, schemaDigest);
+  try {
+    return LightAppAdmittedSchemaSchema.parse(parseStrictJsonText(bytes.toString('utf8')));
+  } catch (error) {
+    throw new KernelCommandError('unavailable', 'App definition bytes are invalid.', undefined, {
+      cause: error,
+    });
+  }
 }
 
 /**

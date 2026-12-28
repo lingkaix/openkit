@@ -100,6 +100,14 @@ interface InterceptionFacts {
     readonly deciderId: string;
     readonly binding: z.infer<typeof PolicyApprovalBindingV1Schema>;
   };
+  /**
+   * True ONLY when this evaluation directly admits a real capability call that will carry the
+   * baseline `policy_snapshot_id` proof on `capability_calls` (S3 §4.4). An evaluated operation
+   * without a call never uses the call exemption.
+   */
+  readonly forAdmittedCall?: boolean | undefined;
+  /** True when the operation involves a managed exception or governed repair (requires decision row). */
+  readonly requiresDecisionRow?: boolean | undefined;
   readonly authorCurrent: (userId: string) => boolean;
   readonly anchorCurrent: (anchor: PolicyBindingV1['lifetime']['anchor']) => boolean;
   /** Kernel-only participant admission: no bindings or investigative recursion. */
@@ -134,6 +142,48 @@ export interface InterceptionDecision {
   readonly evaluatedRules?: PolicyEvaluatedRulesV1 | undefined;
   /** Present only for the current Goal Task association gap, never a human/participant refusal. */
   readonly escalation?: GoalTaskAccessResult['escalation'];
+  /**
+   * True when this final allow qualified for the S3 §4.4 routine baseline call proof (no
+   * `permission_decisions` row inserted; caller records `policy_snapshot_id` on `capability_calls`).
+   */
+  readonly routineBaselineCallAllow?: boolean | undefined;
+  /** Policy snapshot ID that proved a routine baseline call allow or recorded decision. */
+  readonly policySnapshotId?: string | undefined;
+}
+
+/**
+ * Classifies whether a final Policy evaluation qualifies for the S3 §4.4 routine baseline call
+ * proof exemption (direct `policy_snapshot_id` on `capability_calls`, no `permission_decisions`
+ * row). Inspects actual contributors rather than a reason string, route, or display-array emptiness.
+ */
+export function isRoutineBaselineCallAllow(facts: {
+  readonly forAdmittedCall: boolean;
+  readonly requiresDecisionRow: boolean;
+  readonly current: boolean;
+  readonly result: PermissionDecisionResult;
+  readonly kernelEvaluated: boolean;
+  readonly evaluatedRules: PolicyEvaluatedRulesV1 | undefined;
+  readonly participantCount: number;
+  readonly consumedCount: number;
+  readonly humanApproved: boolean;
+  readonly hasDelegation: boolean;
+  readonly hasApprovalLineage: boolean;
+}): boolean {
+  return (
+    facts.forAdmittedCall &&
+    !facts.requiresDecisionRow &&
+    facts.current &&
+    facts.result === 'allow' &&
+    facts.kernelEvaluated &&
+    facts.evaluatedRules !== undefined &&
+    !facts.evaluatedRules.truncated &&
+    facts.evaluatedRules.entries.length === 0 &&
+    facts.participantCount === 0 &&
+    facts.consumedCount === 0 &&
+    !facts.humanApproved &&
+    !facts.hasDelegation &&
+    !facts.hasApprovalLineage
+  );
 }
 
 /** Bounded process-local availability state; restart never replays participant work. */
@@ -154,8 +204,17 @@ export class PolicyInterception {
       | { readonly kind: 'independent'; readonly owner: string }
       | undefined;
   }): boolean {
-    const validated = PolicyInterception.checkExposureOpen(input);
-    if (validated.open) return true;
+    const { exposure } = input;
+    if (!exposure?.owner.trim()) throw new Error('Operation exposure owner is unavailable.');
+    if (exposure.kind === 'independent') return true;
+    if (exposure.kind !== 'switchable' || !exposure.group.trim())
+      throw new Error('Operation exposure group is unavailable.');
+    const document = input.coreDb
+      ? readAdmittedPolicyDocument(input.coreDb, input.policy)
+      : validatePolicyDocument(input.policy ?? EMPTY_POLICY_DOCUMENT);
+    if (!compiledPolicyDocument(document).closedExposureGroups.has(exposure.group)) {
+      return true;
+    }
     // A control's author identifies its native admission, not the evaluated caller.
     // Losing that author's current authority never restores shared availability.
     if (!input.coreDb) {
@@ -165,26 +224,7 @@ export class PolicyInterception {
         503
       );
     }
-    readAdmittedPolicyDocument(input.coreDb, validated.document);
     return false;
-  }
-
-  /** Whether the configured Policy has no control for this group, which needs no stored decision. */
-  private static checkExposureOpen({
-    exposure,
-    policy: configured,
-  }: Pick<Parameters<typeof PolicyInterception.isExposureAvailable>[0], 'exposure' | 'policy'>):
-    | { readonly open: true }
-    | { readonly open: false; readonly document: PolicyDocumentV1 } {
-    if (!exposure?.owner.trim()) throw new Error('Operation exposure owner is unavailable.');
-    if (exposure.kind === 'independent') return { open: true };
-    if (exposure.kind !== 'switchable' || !exposure.group.trim())
-      throw new Error('Operation exposure group is unavailable.');
-    const document = validatePolicyDocument(configured ?? EMPTY_POLICY_DOCUMENT);
-    if (!compiledPolicyDocument(document).closedExposureGroups.has(exposure.group)) {
-      return { open: true };
-    }
-    return { open: false, document };
   }
 
   /** Async off-Main convenience wrapper for `isExposureAvailable` outside an active authority snapshot. */
@@ -196,11 +236,13 @@ export class PolicyInterception {
       | { readonly kind: 'independent'; readonly owner: string }
       | undefined;
   }): Promise<boolean> {
-    const validated = PolicyInterception.checkExposureOpen(input);
-    if (validated.open) return true;
+    if (!input.exposure?.owner.trim()) throw new Error('Operation exposure owner is unavailable.');
+    if (input.exposure.kind === 'independent') return true;
+    if (input.exposure.kind !== 'switchable' || !input.exposure.group.trim())
+      throw new Error('Operation exposure group is unavailable.');
     if (!input.coreDb) return PolicyInterception.isExposureAvailable(input);
     return withAdmittedPolicySnapshot(input.coreDb.dataRoot, () =>
-      PolicyInterception.isExposureAvailable({ ...input, policy: validated.document })
+      PolicyInterception.isExposureAvailable(input)
     );
   }
 
@@ -218,7 +260,7 @@ export class PolicyInterception {
     if (!input.coreDb) return false;
     const thread = input.store.getThread(input.workspaceId, input.threadId);
     if (thread.visibility !== 'private' && thread.visibility !== 'workspace') return false;
-    const document = validatePolicyDocument(input.policy ?? EMPTY_POLICY_DOCUMENT);
+    const document = readAdmittedPolicyDocument(input.coreDb, input.policy);
     const now = new Date();
     const decision = evaluateProductAuthorization(
       input.coreDb,
@@ -237,10 +279,7 @@ export class PolicyInterception {
         authorCurrent: (id) => isCurrentServerPolicyAuthor(input.coreDb!, id),
       }
     );
-    if (decision.effect !== 'allow') return false;
-    // File presence is not human admission. Only the original confirmed native change enables it.
-    readAdmittedPolicyDocument(input.coreDb, document);
-    return true;
+    return decision.effect === 'allow';
   }
 
   /** Repeats the existing whole-volume audience meaning using actual native SQL readers. */
@@ -344,7 +383,9 @@ export class PolicyInterception {
       results.push(effectiveResult);
     }
     const preparedDecision = this.prepareFinalDecision(input, prepared);
-    await recordProductPermissionDecision(preparedDecision.record);
+    if (!preparedDecision.decision.routineBaselineCallAllow) {
+      await recordProductPermissionDecision(preparedDecision.record);
+    }
     return preparedDecision.decision;
   }
 
@@ -551,6 +592,21 @@ export class PolicyInterception {
           }
         : {}),
     };
+    const routineBaselineCallAllow = isRoutineBaselineCallAllow({
+      forAdmittedCall: input.forAdmittedCall === true,
+      requiresDecisionRow: input.requiresDecisionRow === true,
+      current,
+      result,
+      kernelEvaluated: kernel !== null,
+      evaluatedRules,
+      participantCount: used.length + invocations.length + evaluatedGates.length,
+      consumedCount: consumed.length,
+      humanApproved: humanApproved === true,
+      hasDelegation:
+        (input.auditDelegatedBy !== undefined && input.auditDelegatedBy.length > 0) ||
+        input.proposal.subject.onBehalfOf !== null,
+      hasApprovalLineage: input.decisionLineage !== undefined,
+    });
     return {
       record,
       decision: {
@@ -561,6 +617,8 @@ export class PolicyInterception {
         authorizationRevision: input.authorizationRevision,
         ...(evaluatedRules !== undefined ? { evaluatedRules } : {}),
         ...(result === 'require_escalation' && escalation ? { escalation } : {}),
+        ...(routineBaselineCallAllow ? { routineBaselineCallAllow: true } : {}),
+        policySnapshotId: record.policySnapshotId,
       },
     };
   }

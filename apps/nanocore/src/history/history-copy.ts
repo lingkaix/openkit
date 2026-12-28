@@ -30,6 +30,12 @@ import {
   removeUnacceptedVersions,
   requireAcceptedVersions,
 } from './artifact-version-records.js';
+import {
+  hasTurnFeedbackTableInTx,
+  listTurnFeedbackRowsInTx,
+  restoreTurnFeedbackInTx,
+  verifyTurnFeedbackTableInTx,
+} from './feedback.js';
 import { rowToGateRecord } from './gate.js';
 import {
   type HistoryReader,
@@ -166,6 +172,9 @@ async function exportConversations(copy: WorkspaceCopy, out: WorkspaceExportWrit
   if (isCut || copy.tx.get('SELECT 1 FROM control_work_observations LIMIT 1'))
     out.requires('openkit.work-observations.v1');
   if (isCut) out.requires(WORK_OBSERVATION_TRUNCATION_FEATURE);
+  if (hasTurnFeedbackTableInTx(copy.tx)) {
+    await out.lines('records/turn-feedback.jsonl', listTurnFeedbackRowsInTx(copy.tx));
+  }
 }
 
 /** The Turn that keeps the files which a Turn names: itself, or the one that its message came from. */
@@ -194,14 +203,22 @@ const conversations: WorkspaceRecords = {
     'control_product_entries',
     'control_work_observations',
     'pending_requests',
+    'turn_feedback',
   ],
   // Texts that are too long for their rows.
   paths: [`${EVIDENCE}/sha256`],
   removeUnaccepted: removeFilesWithoutTurn,
   // Nothing that ran when the backup was made still runs. What it did outside stays unknown.
-  restore: ({ copy, now, restoredBy, interruptedTurnIds }) => {
+  restore: ({ copy, replaced, now, restoredBy, interruptedTurnIds }) => {
     const writer = { ...historyOf(copy), tx: copy.tx, now, requestId: null };
     interruptedTurnIds.push(...settleRestoredWork(writer, copy.workspaceId, restoredBy.userId));
+    if (
+      replaced?.isReadable(conversations.name) &&
+      hasTurnFeedbackTableInTx(copy.tx) &&
+      hasTurnFeedbackTableInTx(replaced.tx)
+    ) {
+      restoreTurnFeedbackInTx(copy.tx, replaced.tx);
+    }
   },
   verify: (copy) => {
     const history = historyOf(copy);
@@ -244,6 +261,9 @@ const conversations: WorkspaceRecords = {
     for (const row of copy.rows<ObservationRow>('control_work_observations'))
       readKeptObservation(history, row);
     for (const row of copy.rows<StoredGateRow>('pending_requests')) rowToGateRecord(row);
+    if (hasTurnFeedbackTableInTx(copy.tx)) {
+      verifyTurnFeedbackTableInTx(copy.tx);
+    }
   },
   exports: {
     written: [
@@ -251,6 +271,7 @@ const conversations: WorkspaceRecords = {
       'control_turns',
       'control_product_entries',
       'control_work_observations',
+      'turn_feedback',
       `${EVIDENCE}/sha256`,
     ],
     write: exportConversations,

@@ -1,18 +1,23 @@
-// Gateway route layers §4 unit 6. Chat and Responses Policy decisions record the selected
-// Profile or null when no member is eligible.
+// Gateway route layers §4 unit 6 and A-EVD-3. Inspect the admitted call and its route before any fallback.
 import { randomUUID } from 'node:crypto';
 import { createModels, fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai';
 import { allocateEntityId } from '@openkit/protocol';
+import { policyDigest } from '@openkit/protocol/digest';
 import { Hono } from 'hono';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { type AuthVariables, createAuthMiddleware } from '../auth/middleware.js';
+import {
+  listCapabilityCallsOffMain,
+  readCapabilityAdmissionProofInTx,
+} from '../capability/gateway-storage.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn } from '../history/work-history-writes.js';
-import { listServerPermissionDecisionsOffMain } from '../policy/permission-decisions.js';
 import { resolveProviderProfileToLLMConfig } from '../providers/llm-config.js';
 import { ProviderRegistry } from '../providers/registry.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { workspaceDbPath } from '../storage/db.js';
+import { coreDbPath } from '../storage/fs-layout.js';
+import { withReadOnlyTxInWorker } from '../storage/migrate.js';
 import { gateway, leaf, model, profile, supply } from '../test-support/gateway-routing-fixture.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { GATEWAY_PRECOMMIT_DEADLINE_MS, GatewayAttemptFailure } from './gateway-execution.js';
@@ -25,9 +30,113 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+async function expectAdmissions(
+  { dataRoot, workspaceId }: { dataRoot: string; workspaceId: string },
+  userId: string,
+  endpoint: 'chat/completions' | 'responses',
+  requests: readonly { requestId: string; attempts: readonly [string, 'succeeded' | 'failed'][] }[],
+  lineage?: { threadId: string; turnId: string }
+) {
+  const operation = endpoint === 'responses' ? 'responses' : 'chat_completions';
+  const action = `llm.gateway.${operation}`;
+  const capability = `llm.${operation}`;
+  const workspacePath = workspaceDbPath(dataRoot, workspaceId);
+  const calls = (
+    await listCapabilityCallsOffMain(
+      { scope: 'workspace', dataRoot, workspaceId },
+      { family: 'llm' }
+    )
+  ).filter((call) => call.operation === operation);
+  expect(calls).toHaveLength(requests.length);
+  for (const path of [coreDbPath(dataRoot), workspacePath]) {
+    withReadOnlyTxInWorker(path, (tx) => {
+      expect(
+        tx.all('SELECT decision_id FROM permission_decisions WHERE action = ?', action)
+      ).toEqual([]);
+      expect(
+        tx.all(
+          "SELECT audit_event_id FROM audit_events WHERE action = 'permission.decision' AND resource = ?",
+          `permission:${action}`
+        )
+      ).toEqual([]);
+      if (path !== workspacePath) {
+        expect(
+          tx.all(
+            "SELECT call_id FROM capability_calls WHERE family = 'llm' AND operation = ?",
+            operation
+          )
+        ).toHaveLength(0);
+        return;
+      }
+      for (const { requestId, attempts: expected } of requests) {
+        const matches = calls.filter((call) => call.requestId === requestId);
+        expect(matches).toHaveLength(1);
+        const call = matches[0]!;
+        expect(call).toMatchObject({
+          owner: { kind: 'workspace', workspaceId },
+          capabilityId: capability,
+          serviceRef: 'llm-gateway',
+          threadId: lineage?.threadId ?? null,
+          turnId: lineage?.turnId ?? null,
+        });
+        const proof = readCapabilityAdmissionProofInTx(tx, call.id);
+        expect(proof).toMatchObject({
+          kind: 'baseline',
+          callId: call.id,
+          requestId,
+          policySnapshotId: policyDigest({ schemaVersion: 1, statements: [] }),
+          enforcementPoint: action,
+          actor: { kind: 'user', id: userId },
+          occurredAt: call.startedAt,
+        });
+        if (proof.kind !== 'baseline') throw new Error('Missing gateway admission proof.');
+        expect(
+          tx.all(
+            `SELECT audit_event_id, request_id, resource, permission_decision_id FROM audit_events
+           WHERE capability_call_id = ? AND action = 'capability.admit'`,
+            call.id
+          )
+        ).toEqual([
+          {
+            audit_event_id: proof.auditEventId,
+            request_id: requestId,
+            resource: `capability:${capability}`,
+            permission_decision_id: null,
+          },
+        ]);
+
+        // The first dispatched Profile can differ from the one that reports usage after failover.
+        const attempts =
+          call.extensions?.['openkit.gateway/routeLineage']?.entries.filter(
+            (entry) => entry.kind === 'attempt'
+          ) ?? [];
+        expect(
+          attempts.map(({ providerProfileId, terminalResult }) => [
+            providerProfileId,
+            terminalResult,
+          ])
+        ).toEqual(expected);
+        expect(
+          tx.all(
+            `SELECT source_ref FROM call_route_entries
+           WHERE call_id = ? AND kind = 'attempt' ORDER BY ordinal`,
+            call.id
+          )
+        ).toEqual(expected.map(([source_ref]) => ({ source_ref })));
+        if (expected.length === 0) {
+          expect(['failed', 'timed-out']).toContain(call.status);
+          expect(call.providerRef).toBeNull();
+        } else {
+          expect(call.status).toBe('succeeded');
+        }
+      }
+    });
+  }
+}
+
 for (const endpoint of ['chat/completions', 'responses'] as const) {
   it.each([true, false])(
-    `${endpoint} Policy names the selected Profile or null when none is eligible (ready=%s)`,
+    `${endpoint} admission records the selected Profile or null when none is eligible (ready=%s)`,
     async (ready) => {
       const userId = allocateEntityId('usr');
       const fixture = await createWorkspaceFixture([userId]);
@@ -77,12 +186,13 @@ for (const endpoint of ['chat/completions', 'responses'] as const) {
           piAiClient: new PiAiGatewayClient({ models }),
         }),
       });
+      const requestId = randomUUID();
       const response = await app.request(`/v1/${endpoint}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           model: 'work',
-          metadata: { openkit: { workspaceId: fixture.workspaceId, requestId: randomUUID() } },
+          metadata: { openkit: { workspaceId: fixture.workspaceId, requestId } },
           ...(endpoint === 'responses'
             ? { input: 'Hello' }
             : { messages: [{ role: 'user', content: 'Hello' }] }),
@@ -91,19 +201,15 @@ for (const endpoint of ['chat/completions', 'responses'] as const) {
       expect(response.status).toBe(ready ? 200 : 503);
       if (ready) expect(remote.state.callCount).toBeGreaterThan(0);
       else expect(remote.state.callCount).toBe(0);
-      const action =
-        endpoint === 'responses' ? 'llm.gateway.responses' : 'llm.gateway.chat_completions';
-      const decisions = await listServerPermissionDecisionsOffMain(fixture.dataRoot, CORE_CALLER);
-      const providers = decisions
-        .filter((d) => d.action === action)
-        .map((d) => (d.resourceSummary as { providerId: string | null }).providerId);
-      expect(new Set(providers)).toEqual(new Set([ready ? 'selected' : null]));
+      await expectAdmissions(fixture, userId, endpoint, [
+        { requestId, attempts: ready ? [['selected', 'succeeded']] : [] },
+      ]);
     }
   );
 }
 
 for (const endpoint of ['chat/completions', 'responses'] as const) {
-  it(`${endpoint} Policy records the warm Thread Provider rather than the cold preview guess`, async () => {
+  it(`${endpoint} admission records the warm Thread Provider after the first route recovers`, async () => {
     const userId = allocateEntityId('usr');
     const fixture = await createWorkspaceFixture([userId]);
     onTestFinished(fixture.close);
@@ -241,7 +347,9 @@ for (const endpoint of ['chat/completions', 'responses'] as const) {
       llmGatewayDispatcher: dispatcher,
     });
 
-    const post = () => {
+    const first = randomUUID();
+    const second = randomUUID();
+    const post = (requestId: string) => {
       callNumber += 1;
       return app.request(`/v1/${endpoint}`, {
         method: 'POST',
@@ -253,7 +361,7 @@ for (const endpoint of ['chat/completions', 'responses'] as const) {
               workspaceId,
               threadId: thread.id,
               turnId: turn.id,
-              requestId: randomUUID(),
+              requestId,
             },
           },
           ...(endpoint === 'responses'
@@ -263,24 +371,31 @@ for (const endpoint of ['chat/completions', 'responses'] as const) {
       });
     };
 
-    expect((await post()).status).toBe(200);
+    expect((await post(first)).status).toBe(200);
     // Advance past warm-first's 20s cooldown so a cold preview would guess warm-first, while the warm Thread plans warm-second.
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(Date.now() + 25_000);
-    expect((await post()).status).toBe(200);
+    expect((await post(second)).status).toBe(200);
 
-    const action =
-      endpoint === 'responses' ? 'llm.gateway.responses' : 'llm.gateway.chat_completions';
-    const decisions = (
-      await listServerPermissionDecisionsOffMain(fixture.dataRoot, CORE_CALLER)
-    ).filter((d) => d.action === action);
-    expect(decisions).toHaveLength(2);
-    expect((decisions[1]!.resourceSummary as { providerId: string | null }).providerId).toBe(
-      'warm-second'
+    await expectAdmissions(
+      fixture,
+      userId,
+      endpoint,
+      [
+        {
+          requestId: first,
+          attempts: [
+            ['warm-first', 'failed'],
+            ['warm-second', 'succeeded'],
+          ],
+        },
+        { requestId: second, attempts: [['warm-second', 'succeeded']] },
+      ],
+      { threadId: thread.id, turnId: turn.id }
     );
   });
 
-  it(`${endpoint} Policy record is still written with null Provider when planning fails before any route can be used`, async () => {
+  it(`${endpoint} admission is retained with null Provider when planning fails before any route can be used`, async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     const userId = allocateEntityId('usr');
     const fixture = await createWorkspaceFixture([userId]);
@@ -295,6 +410,11 @@ for (const endpoint of ['chat/completions', 'responses'] as const) {
       openKitConfig: { schemaVersion: 1 },
     } as unknown as RuntimeConfigSnapshot;
 
+    const dispatcher = new LLMGatewayProviderDispatcher({});
+    const dispatch = vi.spyOn(
+      dispatcher,
+      endpoint === 'responses' ? 'createResponses' : 'createChatCompletion'
+    );
     const app = new Hono<{ Variables: AuthVariables }>();
     app.use('*', createAuthMiddleware('local', undefined, { localUserId: userId }));
     registerLlmGatewayRoutes({
@@ -306,30 +426,24 @@ for (const endpoint of ['chat/completions', 'responses'] as const) {
         vi.setSystemTime(Date.now() + GATEWAY_PRECOMMIT_DEADLINE_MS + 1_000);
         return routes.provider(id);
       },
-      llmGatewayDispatcher: new LLMGatewayProviderDispatcher({}),
+      llmGatewayDispatcher: dispatcher,
     });
 
+    const requestId = randomUUID();
     const response = await app.request(`/v1/${endpoint}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         model: `no-plan-${endpoint}`,
-        metadata: { openkit: { workspaceId: fixture.workspaceId, requestId: randomUUID() } },
+        metadata: { openkit: { workspaceId: fixture.workspaceId, requestId } },
         ...(endpoint === 'responses'
           ? { input: 'Hello' }
           : { messages: [{ role: 'user', content: 'Hello' }] }),
       }),
     });
     expect(response.status).toBe(503);
+    expect(dispatch).not.toHaveBeenCalled();
 
-    const action =
-      endpoint === 'responses' ? 'llm.gateway.responses' : 'llm.gateway.chat_completions';
-    const decisions = (
-      await listServerPermissionDecisionsOffMain(fixture.dataRoot, CORE_CALLER)
-    ).filter((d) => d.action === action);
-    expect(decisions).toHaveLength(1);
-    expect(decisions[0]!.result).toBe('allow');
-    expect(decisions[0]!.reasonCode).toBe('gateway_allowed');
-    expect((decisions[0]!.resourceSummary as { providerId: string | null }).providerId).toBeNull();
+    await expectAdmissions(fixture, userId, endpoint, [{ requestId, attempts: [] }]);
   });
 }

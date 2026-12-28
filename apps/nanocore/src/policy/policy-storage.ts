@@ -57,18 +57,23 @@ import {
   type StorageCaller,
 } from '../storage/storage-caller.js';
 import { coreTarget, userTarget, workspaceTarget } from '../storage/workspace-target.js';
-import {
-  RestoreSourceUnreadableError,
-  restoreRecord,
-} from '../workspace/data-root-restore-record.js';
 import { compiledPolicyDigest } from './compiled-policy.js';
 import { isServerUserProhibitionStatement } from './default-policy.js';
 import {
-  decodePermissionDecisionRowV1,
+  countPublishedPolicyRevisionsInTx,
+  getCachedCompiledPolicyDocument,
+  readPolicyHeadIdInTx,
+  readPolicyRevisionInTx,
+} from './policy-revision-sql.js';
+import {
   PermissionDecisionRetainedV1Schema,
   readAuditEventRowV1,
   readPermissionDecisionRowV1,
 } from './retained-records-v1.js';
+import {
+  commitPolicyConsumptionEdgesInTx,
+  readVerifiedStatementUseCountInTx,
+} from './work-policy-grants.js';
 import {
   buildEvaluatedRulesOrUndefined,
   canPersonChangePolicy,
@@ -487,7 +492,7 @@ export function toStoragePolicyActor(actor: Actor): StoragePolicyActor {
   });
 }
 
-function toRuntimeActor(actor: StoragePolicyActor): Actor {
+export function toRuntimeActor(actor: StoragePolicyActor): Actor {
   return {
     kind: actor.kind,
     userId: actor.userId,
@@ -1149,51 +1154,6 @@ function readConfigApplyStartAudit(
   return rows[0]!;
 }
 
-const PolicyWriteEffectSchema = z.enum(['none', 'took-effect', 'unknown']);
-
-/**
- * Whether a Policy write ever took effect on this server. A write that was admitted and then refused
- * did not; `unknown` is a write that began, no longer runs and has no recorded outcome.
- */
-export type PolicyWriteEffect = z.infer<typeof PolicyWriteEffectSchema>;
-
-function readPolicyWriteEffectInTx(
-  tx: StorageReadTx,
-  running: readonly string[]
-): PolicyWriteEffect {
-  let effect: PolicyWriteEffect = 'none';
-  for (const { decisionId, contextSummary } of listServerPermissionDecisionsInTx(tx, {
-    kind: 'policy-write',
-  })) {
-    const finish = tx.get<{ readonly outcome: string; readonly recorded: string | null }>(
-      `SELECT outcome, policy_write_outcome_json AS recorded FROM audit_events
-       WHERE permission_decision_id = ? AND action = 'policy.write'`,
-      decisionId
-    );
-    if (finish) {
-      const written =
-        finish.recorded === null
-          ? finish.outcome === 'succeeded'
-          : PolicyWriteOutcomeV1Schema.parse(JSON.parse(finish.recorded)).persistedRevision !==
-            null;
-      if (written) return 'took-effect';
-      continue;
-    }
-    const { requestId } = contextSummary as { readonly requestId?: unknown };
-    const begun =
-      typeof requestId === 'string' &&
-      !running.includes(decisionId) &&
-      tx.get(
-        `SELECT 1 FROM audit_events
-         WHERE request_id = ? AND action = 'administration.configuration.apply.start'
-           AND resource = 'policy:server'`,
-        requestId
-      );
-    if (begun) effect = 'unknown';
-  }
-  return effect;
-}
-
 function readConfigApplyFinishAudit(
   tx: StorageReadTx,
   requestId: string,
@@ -1262,12 +1222,53 @@ export function readPermissionDecisionResultInTx(
 }
 
 /** Counts exact statement consumption from immutable final allows inside a read or write tx. */
+function hasPolicyStatementUsesTableInTx(tx: StorageReadTx): boolean {
+  return (
+    tx.get(
+      `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'policy_statement_uses'`
+    ) !== undefined
+  );
+}
+
+function hasConsumptionCountColumnInTx(tx: StorageReadTx): boolean {
+  const row = tx.get<{ readonly sql: string | null }>(
+    `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'permission_decisions'`
+  );
+  return typeof row?.sql === 'string' && /\bconsumption_count\b/.test(row.sql);
+}
+
+/**
+ * Copies one validated `permission_decisions` row into a restore target via the single decision
+ * writer (S3 §4.5). Preserves `consumption_count` when present in both databases.
+ */
+export function copyPermissionDecisionRowInTx(
+  tx: StorageWriteTx,
+  row: Record<string, unknown>
+): void {
+  readPermissionDecisionRowV1(row);
+  const columns = hasConsumptionCountColumnInTx(tx)
+    ? Object.keys(row)
+    : Object.keys(row).filter((col) => col !== 'consumption_count');
+  const placeholders = columns.map(() => '?').join(', ');
+  tx.run(
+    `INSERT INTO permission_decisions (${columns.join(', ')}) VALUES (${placeholders})`,
+    ...columns.map((col) => row[col])
+  );
+}
+
 export function readPolicyStatementUseCountInTx(
   tx: StorageReadTx,
   scope: { readonly kind: 'user' } | { readonly kind: 'workspace'; readonly workspaceId: string },
   reference: PolicyDecisionV1['consumedStatements'][number]
 ): number {
   const statement = PolicyStatementReferenceV1Schema.parse(reference);
+  if (hasPolicyStatementUsesTableInTx(tx)) {
+    return readVerifiedStatementUseCountInTx(tx, {
+      kind: 'standing',
+      statementId: statement.id,
+      statementDigest: statement.digest,
+    });
+  }
   const rows =
     scope.kind === 'user'
       ? tx.all(
@@ -1401,63 +1402,129 @@ export function recordProductPermissionDecisionInTx(
     }
   }
 
-  for (const { statement, limit } of uses) {
-    const count = readPolicyStatementUseCountInTx(
-      tx,
-      ownerScope === 'user' ? { kind: 'user' } : { kind: 'workspace', workspaceId: workspaceId! },
-      statement
-    );
-    if (count >= limit) {
-      throw new StorageOperationRefusalError('conflict', {
-        owner: 'Policy',
-        check: 'statement-uses',
-        stage: 'apply',
-      });
+  const hasConsumptionCol = hasConsumptionCountColumnInTx(tx);
+  const hasUsesTable = hasPolicyStatementUsesTableInTx(tx);
+  const isWorkGrantDecision = decision.policyEngineVersion === 'openkit-goal-work-grant-v1';
+  if (!isWorkGrantDecision) {
+    for (const { statement, limit } of uses) {
+      const count = readPolicyStatementUseCountInTx(
+        tx,
+        ownerScope === 'user' ? { kind: 'user' } : { kind: 'workspace', workspaceId: workspaceId! },
+        statement
+      );
+      if (count >= limit) {
+        throw new StorageOperationRefusalError('conflict', {
+          owner: 'Policy',
+          check: 'statement-uses',
+          stage: 'apply',
+        });
+      }
     }
   }
 
-  tx.run(
-    `INSERT INTO permission_decisions (
-      decision_id,
-      schema_version,
-      owner_scope,
-      workspace_id,
-      policy_engine_version,
-      policy_snapshot_id,
-      subject_summary_json,
-      action,
-      resource_summary_json,
-      context_summary_json,
-      result,
-      reason_code,
-      enforcement_point,
-      mediation_json,
-      evaluated_rules_json,
-      required_approval_kind,
-      approval_id,
-      audit_event_id,
-      created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    decision.decisionId,
-    retained.schemaVersion,
-    ownerScope,
-    workspaceId,
-    decision.policyEngineVersion,
-    decision.policySnapshotId,
-    JSON.stringify(mediation ? null : decision.subjectSummary),
-    decision.action,
-    JSON.stringify(decision.resourceSummary),
-    JSON.stringify(decision.contextSummary),
-    decision.result,
-    decision.reasonCode,
-    mediation ? '' : decision.enforcementPoint,
-    mediation === undefined ? null : JSON.stringify(mediation),
-    evaluatedRules === undefined ? null : JSON.stringify(evaluatedRules),
-    decision.requiredApprovalKind ?? null,
-    decision.approvalId ?? null,
-    auditEventId,
-    createdAt
-  );
+  if (hasConsumptionCol) {
+    tx.run(
+      `INSERT INTO permission_decisions (
+        decision_id,
+        schema_version,
+        owner_scope,
+        workspace_id,
+        policy_engine_version,
+        policy_snapshot_id,
+        subject_summary_json,
+        action,
+        resource_summary_json,
+        context_summary_json,
+        result,
+        reason_code,
+        enforcement_point,
+        mediation_json,
+        evaluated_rules_json,
+        required_approval_kind,
+        approval_id,
+        audit_event_id,
+        consumption_count,
+        created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      decision.decisionId,
+      retained.schemaVersion,
+      ownerScope,
+      workspaceId,
+      decision.policyEngineVersion,
+      decision.policySnapshotId,
+      JSON.stringify(mediation ? null : decision.subjectSummary),
+      decision.action,
+      JSON.stringify(decision.resourceSummary),
+      JSON.stringify(decision.contextSummary),
+      decision.result,
+      decision.reasonCode,
+      mediation ? '' : decision.enforcementPoint,
+      mediation === undefined ? null : JSON.stringify(mediation),
+      evaluatedRules === undefined ? null : JSON.stringify(evaluatedRules),
+      decision.requiredApprovalKind ?? null,
+      decision.approvalId ?? null,
+      auditEventId,
+      uses.length,
+      createdAt
+    );
+  } else {
+    tx.run(
+      `INSERT INTO permission_decisions (
+        decision_id,
+        schema_version,
+        owner_scope,
+        workspace_id,
+        policy_engine_version,
+        policy_snapshot_id,
+        subject_summary_json,
+        action,
+        resource_summary_json,
+        context_summary_json,
+        result,
+        reason_code,
+        enforcement_point,
+        mediation_json,
+        evaluated_rules_json,
+        required_approval_kind,
+        approval_id,
+        audit_event_id,
+        created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      decision.decisionId,
+      retained.schemaVersion,
+      ownerScope,
+      workspaceId,
+      decision.policyEngineVersion,
+      decision.policySnapshotId,
+      JSON.stringify(mediation ? null : decision.subjectSummary),
+      decision.action,
+      JSON.stringify(decision.resourceSummary),
+      JSON.stringify(decision.contextSummary),
+      decision.result,
+      decision.reasonCode,
+      mediation ? '' : decision.enforcementPoint,
+      mediation === undefined ? null : JSON.stringify(mediation),
+      evaluatedRules === undefined ? null : JSON.stringify(evaluatedRules),
+      decision.requiredApprovalKind ?? null,
+      decision.approvalId ?? null,
+      auditEventId,
+      createdAt
+    );
+  }
+  if (uses.length > 0 && hasUsesTable && !isWorkGrantDecision) {
+    commitPolicyConsumptionEdgesInTx(tx, {
+      decisionId: decision.decisionId,
+      edges: uses.map(({ statement, limit }) => ({
+        statementId: statement.id,
+        statementDigest: statement.digest,
+        grantId: null,
+        limit,
+      })),
+      nowMs: now.getTime(),
+      auditEventId,
+      actor: decision.auditActor ?? null,
+    });
+  }
 
   const existingAudit = decision.auditEventId
     ? tx.get<{
@@ -1654,8 +1721,12 @@ function listWorkspacePermissionDecisionsInTx(
   });
 }
 
-/** Same Server decisions as admittedPolicyWrites, read inside the switch transaction. */
+/** Same Server Policy publication count, preferring authoritative `policy_revisions`. */
 export function policyWritesInTx(tx: StorageReadTx): number {
+  const headId = readPolicyHeadIdInTx(tx, { kind: 'server' });
+  if (headId) {
+    return countPublishedPolicyRevisionsInTx(tx, { kind: 'server' });
+  }
   return listServerPermissionDecisionsInTx(tx, { kind: 'policy-write' }).length;
 }
 
@@ -1861,25 +1932,67 @@ export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
     },
   },
 
-  policyWriteEffect: {
+  activeServerPolicyRead: {
     kind: 'read',
-    op: 'policy.write-effect',
+    op: 'policy.active-server.read',
     families: ['core'],
-    validateInput: (
-      payload: unknown
-    ): { readonly caller: StorageCaller; readonly running: readonly string[] } => {
-      const input = z.strictObject({ caller: z.unknown(), running: z.array(z.string()) });
-      const { caller, running } = input.parse(payload);
-      return { caller: parseStorageCaller(caller), running };
+    validateInput: (payload: unknown): { readonly caller: StorageCaller } => {
+      const input = z.strictObject({ caller: z.unknown() }).parse(payload);
+      return { caller: parseStorageCaller(input.caller) };
     },
     bindSubject: () => 'core',
     authorize: (_ctx: StorageReadContext, payload: { readonly caller: StorageCaller }) =>
       authorizeServerCaller(payload.caller),
-    validateOutput: (value: unknown) => PolicyWriteEffectSchema.parse(value),
-    handler: (
-      ctx: StorageReadContext,
-      { running }: { readonly running: readonly string[] }
-    ): PolicyWriteEffect => readPolicyWriteEffectInTx(ctx.tx, running),
+    validateOutput: (value: unknown) =>
+      value as {
+        readonly initialized: boolean;
+        readonly headRevisionId: string | null;
+        readonly contentDigest: string | null;
+        readonly origin: 'shipped-defaults' | 'admitted-import' | 'publication' | null;
+        readonly document: PolicyDocumentV1 | null;
+        readonly shippedDefaultsApply: boolean;
+        readonly writes: number;
+      },
+    handler: (ctx: StorageReadContext) => {
+      const headId = readPolicyHeadIdInTx(ctx.tx, { kind: 'server' });
+      if (!headId) {
+        return {
+          initialized: false,
+          headRevisionId: null,
+          contentDigest: null,
+          origin: null,
+          document: null,
+          shippedDefaultsApply: false,
+          writes: 0,
+        };
+      }
+      const revision = readPolicyRevisionInTx(ctx.tx, { kind: 'server' }, headId);
+      if (!revision) {
+        throw new StorageOperationRefusalError('recovery_required', {
+          owner: 'Policy',
+          check: 'active-server-policy-missing',
+          stage: 'load',
+        });
+      }
+      // Warm worker-side bounded compiled Policy cache for subsequent evaluations.
+      getCachedCompiledPolicyDocument(
+        'server',
+        revision.documentSchemaVersion,
+        revision.contentDigest,
+        revision.document
+      );
+      const writes = countPublishedPolicyRevisionsInTx(ctx.tx, { kind: 'server' });
+      return {
+        initialized: true,
+        headRevisionId: revision.revisionId,
+        contentDigest: revision.contentDigest,
+        origin: revision.origin,
+        document: revision.document,
+        shippedDefaultsApply:
+          revision.origin === 'shipped-defaults' && revision.document.statements.length === 0,
+        writes,
+      };
+    },
   },
 
   permissionDecisionPage: {
@@ -2400,23 +2513,21 @@ export async function listServerPermissionDecisionsOffMain(
   });
 }
 
-const runningPolicyWrites = new Map<string, Set<string>>();
-
-/** Marks one admitted Policy write as running until the returned function is called. Its missing outcome is not an unknown one until then. */
-export function beginPolicyWrite(dataRoot: string, decisionId: string): () => void {
-  const running = runningPolicyWrites.get(dataRoot) ?? new Set();
-  runningPolicyWrites.set(dataRoot, running.add(decisionId));
-  return () => running.delete(decisionId);
-}
-
-/** Reads whether a Policy write ever took effect on this server. */
-export async function readPolicyWriteEffectOffMain(
+/** Reads the authoritative active Server Policy revision off-Main from Core SQLite. */
+export async function readActiveServerPolicyOffMain(
   dataRoot: string,
   caller: StorageCaller
-): Promise<PolicyWriteEffect> {
-  return getCoreStorageClient(dataRoot).read(coreTarget(dataRoot), ops.policyWriteEffect, {
+): Promise<{
+  readonly initialized: boolean;
+  readonly headRevisionId: string | null;
+  readonly contentDigest: string | null;
+  readonly origin: 'shipped-defaults' | 'admitted-import' | 'publication' | null;
+  readonly document: PolicyDocumentV1 | null;
+  readonly shippedDefaultsApply: boolean;
+  readonly writes: number;
+}> {
+  return getCoreStorageClient(dataRoot).read(coreTarget(dataRoot), ops.activeServerPolicyRead, {
     caller,
-    running: [...(runningPolicyWrites.get(dataRoot) ?? [])],
   });
 }
 
@@ -2580,84 +2691,4 @@ export async function finishConfigApplyOffMain(
     payload,
     { signal }
   );
-}
-
-/** Evidence for inspection only. The captured decisions and Audit rows stay together. */
-export interface RestoreServerPolicyAdmissionsSnapshot {
-  readonly admittedRevisions: ReadonlySet<string>;
-  readonly policyWriteEffect: PolicyWriteEffect;
-}
-
-/** Reads admitted Server `policy.write` decisions, write effect, and linked Audits from one Core DB. */
-export function inspectServerPolicyAdmissionsInTx(
-  tx: StorageReadTx
-): RestoreServerPolicyAdmissionsSnapshot {
-  if (
-    tx.get(`SELECT 1 FROM permission_decisions
-      WHERE owner_scope = 'server' AND action = 'workspace.configure' AND result = 'allow'
-        AND NOT json_valid(context_summary_json) LIMIT 1`)
-  )
-    throw new RestoreSourceUnreadableError('Server Policy decision: invalid context JSON');
-  const decisionRows = tx.all<PermissionDecisionRow>(
-    `SELECT ${PERMISSION_DECISION_COLUMNS}
-     FROM permission_decisions
-     WHERE owner_scope = 'server'
-       AND action = 'workspace.configure'
-       AND result = 'allow'
-       AND json_extract(context_summary_json, '$.operation') = 'policy.write'
-     ORDER BY created_at ASC, decision_id ASC`
-  );
-  const admittedRevisions = new Set<string>();
-
-  for (const row of decisionRows) {
-    const decision = decodePermissionDecisionRowV1(
-      row,
-      restoreRecord('Server Policy decision', row.schema_version)
-    );
-    const summary = decision.resourceSummary;
-    const revision =
-      summary && typeof summary === 'object' && 'policyRevision' in summary
-        ? (summary as { policyRevision?: unknown }).policyRevision
-        : undefined;
-    if (typeof revision === 'string' && revision.length > 0) {
-      admittedRevisions.add(revision);
-    }
-    if (row.audit_event_id) {
-      const linked = tx.get<Record<string, unknown>>(
-        'SELECT * FROM audit_events WHERE audit_event_id = ?',
-        row.audit_event_id
-      );
-      if (linked) {
-        readAuditEventRowV1(linked, restoreRecord('Server Policy audit', linked.schema_version));
-      }
-    }
-    const finishRows = tx.all<Record<string, unknown>>(
-      `SELECT * FROM audit_events
-       WHERE permission_decision_id = ? AND action = 'policy.write'`,
-      row.decision_id
-    );
-    for (const auditRow of finishRows) {
-      readAuditEventRowV1(auditRow, restoreRecord('Server Policy audit', auditRow.schema_version));
-    }
-    const { requestId } = decision.contextSummary as { readonly requestId?: unknown };
-    if (typeof requestId === 'string') {
-      const startRows = tx.all<Record<string, unknown>>(
-        `SELECT * FROM audit_events
-         WHERE request_id = ? AND action = 'administration.configuration.apply.start'
-           AND resource = 'policy:server'`,
-        requestId
-      );
-      for (const auditRow of startRows) {
-        readAuditEventRowV1(
-          auditRow,
-          restoreRecord('Server Policy audit', auditRow.schema_version)
-        );
-      }
-    }
-  }
-
-  return {
-    admittedRevisions,
-    policyWriteEffect: readPolicyWriteEffectInTx(tx, []),
-  };
 }

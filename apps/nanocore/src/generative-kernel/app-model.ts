@@ -1,18 +1,21 @@
-import { sha256Hex } from '@openkit/protocol/digest';
 import {
   type CreateLightAppResponse,
   LIGHT_APP_CAPABILITIES,
   LIGHT_APP_KERNEL_FORMAT_VERSION,
   type LightAppAdmittedCollection,
   type LightAppAdmittedSchema,
-  LightAppAdmittedSchemaSchema,
   type LightAppBatchRequest,
   type LightAppCatalogItem,
   LightAppDefinitionSourceSchema,
   type LightAppRecord,
 } from '@openkit/protocol/retained';
 import type { StorageReadTx } from '../storage/core-write-operation-table.js';
-import { isSqliteBusy, readVerifiedAppDefinition } from './app-db.js';
+import {
+  assertAggregateSchemaVersion,
+  decodePrincipalColumns,
+  validateExtensionsJson,
+} from '../storage/retained-format-codec.js';
+import { isSqliteBusy, readVerifiedAppDefinitionSchema } from './app-db.js';
 import { KernelCommandError } from './errors.js';
 import { collectionTableName, fieldColumnName, quoteIdent } from './native.js';
 
@@ -49,19 +52,32 @@ export function boundedKernelResponse<T>(response: T): T {
   return response;
 }
 
-/** Current admitted app metadata stored with Kernel data. */
-export type AppMetadataRow = {
+/** Raw relational `app_metadata` row loaded from SQLite (no duplicate schema/title/purpose). */
+export type RawAppMetadataRow = {
   appId: string;
   workspaceId: string;
-  title: string;
-  purpose: string;
+  schemaVersion: number;
   appRevision: number;
   schemaRevision: number;
   schemaDigest: string;
-  schemaJson: string;
   lifecycle: 'active' | 'retired';
   kernelFormatVersion: number;
-  definitionSourceJson: string | null;
+  creatorKind: string;
+  creatorId: string;
+  creatorResponsibleUserId: string | null;
+  lastMutatorKind: string;
+  lastMutatorId: string;
+  lastMutatorResponsibleUserId: string | null;
+  definitionSourceEntryId: string | null;
+  definitionSourceDigest: string | null;
+  extensionsJson: string | null;
+};
+
+/** Verified admitted app metadata joined with its verified `definitions/<sha256>.json` schema. */
+export type AppMetadataRow = RawAppMetadataRow & {
+  readonly schema: LightAppAdmittedSchema;
+  readonly title: string;
+  readonly purpose: string;
 };
 
 export type ParsedBatchEntry =
@@ -215,20 +231,26 @@ export function projectApp(metadata: AppMetadataRow): CreateLightAppResponse {
 export const METADATA_SQL = `SELECT
         app_id AS appId,
         workspace_id AS workspaceId,
-        title,
-        purpose,
+        schema_version AS schemaVersion,
         app_revision AS appRevision,
         schema_revision AS schemaRevision,
         schema_digest AS schemaDigest,
-        schema_json AS schemaJson,
         kernel_format_version AS kernelFormatVersion,
-        definition_source_json AS definitionSourceJson,
+        creator_kind AS creatorKind,
+        creator_id AS creatorId,
+        creator_responsible_user_id AS creatorResponsibleUserId,
+        last_mutator_kind AS lastMutatorKind,
+        last_mutator_id AS lastMutatorId,
+        last_mutator_responsible_user_id AS lastMutatorResponsibleUserId,
+        definition_source_entry_id AS definitionSourceEntryId,
+        definition_source_digest AS definitionSourceDigest,
+        extensions_json AS extensionsJson,
         lifecycle
        FROM app_metadata LIMIT 2`;
 
-/** One physical app, one admissible metadata row and the exact retained definition. */
+/** One physical app, one admissible metadata row and the exact verified definition file. */
 export function verifyMetadata(
-  rows: AppMetadataRow[],
+  rows: RawAppMetadataRow[],
   appRoot: string,
   workspaceId: string,
   appId: string
@@ -243,32 +265,49 @@ export function verifyMetadata(
     !Number.isSafeInteger(row.appRevision) ||
     row.appRevision < 1 ||
     !['active', 'retired'].includes(row.lifecycle) ||
-    row.schemaDigest !== `sha256:${sha256Hex(row.schemaJson)}`
+    (row.definitionSourceEntryId === null) !== (row.definitionSourceDigest === null)
   )
     throw new KernelCommandError('unavailable', 'Invalid Light App metadata.');
-  const schema = parseSchema(row);
-  if (
-    schema.appId !== appId ||
-    schema.schemaRevision !== row.schemaRevision ||
-    schema.title !== row.title ||
-    schema.purpose !== row.purpose
-  )
+  try {
+    assertAggregateSchemaVersion(row.schemaVersion, 1);
+    validateExtensionsJson(row.extensionsJson, { authority: 'authority', owner: 'Light Apps' });
+    decodePrincipalColumns({
+      kind: row.creatorKind,
+      id: row.creatorId,
+      responsibleUserId: row.creatorResponsibleUserId,
+    });
+    decodePrincipalColumns({
+      kind: row.lastMutatorKind,
+      id: row.lastMutatorId,
+      responsibleUserId: row.lastMutatorResponsibleUserId,
+    });
+  } catch (error) {
+    throw new KernelCommandError('unavailable', 'Invalid Light App metadata.', undefined, {
+      cause: error,
+    });
+  }
+  const schema = readVerifiedAppDefinitionSchema(appRoot, row.schemaDigest);
+  if (schema.appId !== appId || schema.schemaRevision !== row.schemaRevision)
     throw new KernelCommandError(
       'unavailable',
       'Light App definition does not match its metadata.'
     );
-  readVerifiedAppDefinition(appRoot, row.schemaDigest);
-  return row;
+  return {
+    ...row,
+    schema,
+    title: schema.title,
+    purpose: schema.purpose,
+  };
 }
 
 /**
- * Parses the admitted schema document.
+ * Returns the verified admitted schema decoded from `definitions/<sha256>.json`.
  *
- * @param metadata Metadata row.
+ * @param metadata Verified metadata row.
  * @returns Admitted schema.
  */
 export function parseSchema(metadata: AppMetadataRow): LightAppAdmittedSchema {
-  return LightAppAdmittedSchemaSchema.parse(JSON.parse(metadata.schemaJson));
+  return metadata.schema;
 }
 
 /**
@@ -395,9 +434,13 @@ export function catalogItemFromMetadata(metadata: AppMetadataRow) {
     schemaDigest: metadata.schemaDigest,
     kernelFormatVersion: metadata.kernelFormatVersion,
     definitionVersion: metadata.schemaDigest,
-    definitionSource: metadata.definitionSourceJson
-      ? LightAppDefinitionSourceSchema.parse(JSON.parse(metadata.definitionSourceJson))
-      : null,
+    definitionSource:
+      metadata.definitionSourceEntryId !== null && metadata.definitionSourceDigest !== null
+        ? LightAppDefinitionSourceSchema.parse({
+            entryId: metadata.definitionSourceEntryId,
+            digest: metadata.definitionSourceDigest,
+          })
+        : null,
     lifecycle: metadata.lifecycle,
   };
 }

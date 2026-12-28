@@ -807,7 +807,14 @@ async function compareClosedWorkspace(
                 : undefined,
         preview: {
           server,
-          live: liveAuthority,
+          live: {
+            ...liveAuthority,
+            members:
+              liveDamage.failedChecks.includes(DATABASE_CHECK) ||
+              liveDamage.failedChecks.includes('members and invitations')
+                ? null
+                : liveAuthority.members,
+          },
           liveMaskPageIds:
             live.readable && !live.unreadableFamilies.includes('Knowledge masks')
               ? live.knowledge.activeMasks.map((m) => m.pageId).sort(compareCodeUnits)
