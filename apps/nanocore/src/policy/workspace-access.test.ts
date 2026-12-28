@@ -849,6 +849,32 @@ function registerServerAccessTests() {
     });
 
     it.each([
+      'channel.open',
+      'channel.confirm',
+      'channel.update',
+      'channel.connection-add',
+      'channel.connection-update',
+    ] as const)('only a signed-in person can select readers with %s', (operationId) => {
+      const base = {
+        operationId,
+        policyOperation: OPERATION_DEFINITIONS[operationId].policyOperation,
+        input: {},
+        modelRole: null,
+        administrator: true,
+        delegated: true,
+        principal: 'user:owner',
+      };
+      for (const tokenScope of ['user', 'workspace', 'server-admin'] as const) {
+        expect(entryClasses({ ...base, actor: { kind: 'token', tokenScope } })).toEqual([
+          ['identity', false],
+        ]);
+      }
+      for (const kind of ['local', 'session'] as const) {
+        expect(entryClasses({ ...base, actor: { kind } })).toEqual([['identity', true]]);
+      }
+    });
+
+    it.each([
       'provider-subscription.account-use-reset',
       'provider-subscription.codex-settings',
     ] as const)('limits %s to human callers like its subscription siblings', (operationId) => {
@@ -906,6 +932,22 @@ function registerServerAccessTests() {
           actor: { kind: 'session' },
         })
       ).toEqual([['decision', true]]);
+    });
+
+    it('refuses model-driven connection removal even for an administrator Token', () => {
+      const base = {
+        operationId: 'channel.connection-remove' as const,
+        policyOperation: OPERATION_DEFINITIONS['channel.connection-remove'].policyOperation,
+        input: {},
+        administrator: true,
+        delegated: true,
+        principal: 'user:admin',
+        actor: { kind: 'token' as const, tokenScope: 'server-admin' as const },
+      };
+      for (const modelRole of ['worker', 'coordinator', 'other'] as const) {
+        expect(entryClasses({ ...base, modelRole })).toEqual([['connection-removal', false]]);
+      }
+      expect(entryClasses({ ...base, modelRole: null })).toEqual([['connection-removal', true]]);
     });
 
     it('keeps workspace.backup-remove closed to model callers while allowing non-model administrators', () => {

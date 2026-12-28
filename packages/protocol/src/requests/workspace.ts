@@ -21,6 +21,8 @@ export const UpdateWorkspaceRequestSchema = z
     requestId: RequestIdSchema,
     name: z.string().min(1).optional(),
     kind: WorkspaceKindSchema.optional(),
+    /** `off` refuses every Channel of every member in this Workspace. `on` allows them again. */
+    channels: z.enum(['on', 'off']).optional(),
     status: z.enum(['active', 'archived']).optional(),
   })
   .strict();

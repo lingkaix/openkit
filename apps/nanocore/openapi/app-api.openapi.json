@@ -8,10 +8,15 @@
   "x-openkit-protocol-version": "0.7.0",
   "x-openkit-operation-stability": {
     "caller.read": "settled",
-    "channel.discord.status": "release-coupled",
-    "channel.discord.pair": "release-coupled",
-    "notification.list": "release-coupled",
-    "notification.send": "release-coupled",
+    "channel.list": "release-coupled",
+    "channel.open": "release-coupled",
+    "channel.confirm": "release-coupled",
+    "channel.update": "release-coupled",
+    "channel.close": "release-coupled",
+    "channel.connection-add": "release-coupled",
+    "channel.connection-update": "release-coupled",
+    "channel.connection-retry": "release-coupled",
+    "channel.connection-remove": "release-coupled",
     "runtime.agent-environment-read": "release-coupled",
     "runtime.agent-environment-update": "release-coupled",
     "runtime.reload": "settled",
@@ -604,14 +609,14 @@
         }
       }
     },
-    "/api/app/operations/channel.discord.status": {
+    "/api/app/operations/channel.list": {
       "post": {
-        "operationId": "channel.discord.status",
+        "operationId": "channel.list",
         "x-openkit-stability": "release-coupled",
         "tags": [
           "channel"
         ],
-        "summary": "Read your Discord binding and deployment availability.",
+        "summary": "List your Channels, available connections and their programs.",
         "security": [
           {
             "bearerAuth": []
@@ -625,18 +630,18 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/channel.discord.status.input"
+                "$ref": "#/components/schemas/channel.list.input"
               }
             }
           }
         },
         "responses": {
           "200": {
-            "description": "Read your Discord binding and deployment availability.",
+            "description": "List your Channels, available connections and their programs.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/channel.discord.status.output"
+                  "$ref": "#/components/schemas/channel.list.output"
                 }
               }
             }
@@ -654,18 +659,15 @@
         }
       }
     },
-    "/api/app/operations/channel.discord.pair": {
+    "/api/app/operations/channel.open": {
       "post": {
-        "operationId": "channel.discord.pair",
+        "operationId": "channel.open",
         "x-openkit-stability": "release-coupled",
         "tags": [
           "channel"
         ],
-        "summary": "Start a short-lived one-use Discord account pairing challenge.",
+        "summary": "Start confirmation of an outside place for your inbox or agent.",
         "security": [
-          {
-            "bearerAuth": []
-          },
           {
             "sessionCookie": []
           }
@@ -675,18 +677,18 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/channel.discord.pair.input"
+                "$ref": "#/components/schemas/channel.open.input"
               }
             }
           }
         },
         "responses": {
           "200": {
-            "description": "Start a short-lived one-use Discord account pairing challenge.",
+            "description": "Start confirmation of an outside place for your inbox or agent.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/channel.discord.pair.output"
+                  "$ref": "#/components/schemas/channel.open.output"
                 }
               }
             }
@@ -704,18 +706,15 @@
         }
       }
     },
-    "/api/app/operations/notification.list": {
+    "/api/app/operations/channel.confirm": {
       "post": {
-        "operationId": "notification.list",
+        "operationId": "channel.confirm",
         "x-openkit-stability": "release-coupled",
         "tags": [
-          "notification"
+          "channel"
         ],
-        "summary": "List your currently authorized Pending Request delivery observations.",
+        "summary": "Confirm the exact outside place and sender or enter the code delivered there.",
         "security": [
-          {
-            "bearerAuth": []
-          },
           {
             "sessionCookie": []
           }
@@ -725,18 +724,18 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/notification.list.input"
+                "$ref": "#/components/schemas/channel.confirm.input"
               }
             }
           }
         },
         "responses": {
           "200": {
-            "description": "List your currently authorized Pending Request delivery observations.",
+            "description": "Confirm the exact outside place and sender or enter the code delivered there.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/notification.list.output"
+                  "$ref": "#/components/schemas/channel.confirm.output"
                 }
               }
             }
@@ -754,14 +753,61 @@
         }
       }
     },
-    "/api/app/operations/notification.send": {
+    "/api/app/operations/channel.update": {
       "post": {
-        "operationId": "notification.send",
+        "operationId": "channel.update",
         "x-openkit-stability": "release-coupled",
         "tags": [
-          "notification"
+          "channel"
         ],
-        "summary": "Send one attention link, or explicitly retry a proved no-send attempt using its exact identity.",
+        "summary": "Pause, resume, renew or change either end of your Channel.",
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/channel.update.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Pause, resume, renew or change either end of your Channel.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/channel.update.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/channel.close": {
+      "post": {
+        "operationId": "channel.close",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "channel"
+        ],
+        "summary": "Close your Channel and revoke its authority.",
         "security": [
           {
             "bearerAuth": []
@@ -775,18 +821,212 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/notification.send.input"
+                "$ref": "#/components/schemas/channel.close.input"
               }
             }
           }
         },
         "responses": {
           "200": {
-            "description": "Send one attention link, or explicitly retry a proved no-send attempt using its exact identity.",
+            "description": "Close your Channel and revoke its authority.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/notification.send.output"
+                  "$ref": "#/components/schemas/channel.close.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/channel.connection-add": {
+      "post": {
+        "operationId": "channel.connection-add",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "channel"
+        ],
+        "summary": "Add a connection and show the key once for an outside program.",
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/channel.connection-add.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Add a connection and show the key once for an outside program.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/channel.connection-add.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/channel.connection-update": {
+      "post": {
+        "operationId": "channel.connection-update",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "channel"
+        ],
+        "summary": "Change connection settings, declare an account change or replace the program key.",
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/channel.connection-update.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Change connection settings, declare an account change or replace the program key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/channel.connection-update.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/channel.connection-retry": {
+      "post": {
+        "operationId": "channel.connection-retry",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "channel"
+        ],
+        "summary": "Try the unchanged connection again.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/channel.connection-retry.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Try the unchanged connection again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/channel.connection-retry.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/channel.connection-remove": {
+      "post": {
+        "operationId": "channel.connection-remove",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "channel"
+        ],
+        "summary": "Remove the connection and close the Channels that use it.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/channel.connection-remove.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Remove the connection and close the Channels that use it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/channel.connection-remove.output"
                 }
               }
             }
@@ -21602,7 +21842,7 @@
         "tags": [
           "credential"
         ],
-        "summary": "List owned inbound credentials and administrator-visible transport credentials.",
+        "summary": "List owned inbound credentials, keys of external programs that the caller manages, and administrator-visible transport credentials.",
         "security": [
           {
             "bearerAuth": []
@@ -21623,7 +21863,7 @@
         },
         "responses": {
           "200": {
-            "description": "List owned inbound credentials and administrator-visible transport credentials.",
+            "description": "List owned inbound credentials, keys of external programs that the caller manages, and administrator-visible transport credentials.",
             "content": {
               "application/json": {
                 "schema": {
@@ -21652,7 +21892,7 @@
         "tags": [
           "credential"
         ],
-        "summary": "Revoke an owned inbound credential or end its original Worker run.",
+        "summary": "Revoke an owned inbound credential, end the key of an external program, or end an original Worker run.",
         "security": [
           {
             "bearerAuth": []
@@ -21673,7 +21913,7 @@
         },
         "responses": {
           "200": {
-            "description": "Revoke an owned inbound credential or end its original Worker run.",
+            "description": "Revoke an owned inbound credential, end the key of an external program, or end an original Worker run.",
             "content": {
               "application/json": {
                 "schema": {
@@ -22954,237 +23194,47 @@
         ],
         "additionalProperties": false
       },
-      "channel.discord.status.input": {
+      "channel.list.input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {},
         "additionalProperties": false
       },
-      "channel.discord.status.output": {
+      "channel.list.output": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
-          "configured": {
-            "type": "boolean"
-          },
-          "sendingAvailable": {
-            "type": "boolean"
-          },
-          "binding": {
-            "anyOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "discordUserId": {
-                    "type": "string",
-                    "minLength": 1
-                  },
-                  "pairedAt": {
-                    "type": "integer",
-                    "minimum": -9007199254740991,
-                    "maximum": 9007199254740991
-                  }
-                },
-                "required": [
-                  "discordUserId",
-                  "pairedAt"
-                ],
-                "additionalProperties": false
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "configured",
-          "sendingAvailable",
-          "binding"
-        ],
-        "additionalProperties": false
-      },
-      "channel.discord.pair.input": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "properties": {},
-        "additionalProperties": false
-      },
-      "channel.discord.pair.output": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "properties": {
-          "challenge": {
-            "type": "string",
-            "minLength": 1
-          },
-          "expiresAt": {
-            "type": "integer",
-            "minimum": -9007199254740991,
-            "maximum": 9007199254740991
-          }
-        },
-        "required": [
-          "challenge",
-          "expiresAt"
-        ],
-        "additionalProperties": false
-      },
-      "notification.list.input": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "properties": {
-          "limit": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 100
-          },
-          "cursor": {
-            "type": "string",
-            "minLength": 1
-          }
-        },
-        "additionalProperties": false
-      },
-      "notification.list.output": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "properties": {
-          "items": {
-            "maxItems": 100,
+          "channels": {
             "type": "array",
             "items": {
               "type": "object",
               "properties": {
                 "id": {
                   "type": "string",
-                  "format": "uuid",
-                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                  "minLength": 1
                 },
-                "appPath": {
+                "connection": {
                   "type": "string",
-                  "format": "starts_with",
-                  "pattern": "^\\/.*"
+                  "minLength": 1
                 },
-                "source": {
-                  "type": "object",
-                  "properties": {
-                    "workspaceId": {
-                      "type": "string",
-                      "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                    },
-                    "threadId": {
-                      "type": "string",
-                      "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                    },
-                    "requestId": {
-                      "anyOf": [
-                        {
-                          "type": "string",
-                          "minLength": 1
-                        },
-                        {
-                          "type": "string",
-                          "minLength": 1
-                        }
-                      ]
-                    },
-                    "kind": {
-                      "type": "string",
-                      "enum": [
-                        "approval-request",
-                        "user-input-request",
-                        "security-notice"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "workspaceId",
-                    "threadId",
-                    "requestId",
-                    "kind"
-                  ],
-                  "additionalProperties": false
-                },
-                "recipientUserId": {
-                  "type": "string",
-                  "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                },
-                "channel": {
-                  "anyOf": [
-                    {
-                      "type": "string",
-                      "enum": [
-                        "discord",
-                        "email"
-                      ]
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "status": {
-                  "type": "string",
-                  "enum": [
-                    "queued",
-                    "sending",
-                    "sent",
-                    "failed-no-send",
-                    "delivery-unknown"
-                  ]
-                },
-                "createdAt": {
-                  "type": "string",
-                  "format": "date-time",
-                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
-                },
-                "attempt": {
-                  "anyOf": [
+                "inside": {
+                  "oneOf": [
                     {
                       "type": "object",
                       "properties": {
-                        "id": {
-                          "type": "integer",
-                          "exclusiveMinimum": 0,
-                          "maximum": 9007199254740991
-                        },
-                        "status": {
+                        "kind": {
                           "type": "string",
-                          "enum": [
-                            "sending",
-                            "sent",
-                            "failed-no-send",
-                            "delivery-unknown"
-                          ]
+                          "const": "inbox"
                         },
-                        "failureCode": {
+                        "workspaces": {
                           "anyOf": [
                             {
-                              "type": "string",
-                              "enum": [
-                                "authority-unavailable",
-                                "transport-refused",
-                                "transport-unknown",
-                                "restart"
-                              ]
-                            },
-                            {
-                              "type": "null"
-                            }
-                          ]
-                        },
-                        "startedAt": {
-                          "type": "string",
-                          "format": "date-time",
-                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
-                        },
-                        "finishedAt": {
-                          "anyOf": [
-                            {
-                              "type": "string",
-                              "format": "date-time",
-                              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                              "minItems": 1,
+                              "type": "array",
+                              "items": {
+                                "type": "string",
+                                "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              }
                             },
                             {
                               "type": "null"
@@ -23193,13 +23243,220 @@
                         }
                       },
                       "required": [
-                        "id",
-                        "status",
-                        "failureCode",
-                        "startedAt",
-                        "finishedAt"
+                        "kind",
+                        "workspaces"
                       ],
                       "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "const": "agent"
+                        },
+                        "workspace": {
+                          "type": "string",
+                          "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        "thread": {
+                          "type": "string",
+                          "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        "target": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "workspace",
+                        "thread",
+                        "target"
+                      ],
+                      "additionalProperties": false
+                    }
+                  ]
+                },
+                "outside": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "place": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "sender": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      },
+                      "required": [
+                        "place",
+                        "sender"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "waiting",
+                    "open",
+                    "paused"
+                  ]
+                },
+                "since": {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                },
+                "expiresAt": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "format": "date-time",
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "While waiting, the expiry of the live confirmation code, or null if no code is live. While open or paused, the expiry of the Channel Token, or null if unavailable."
+                },
+                "problem": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "connection",
+                "inside",
+                "outside",
+                "state",
+                "since",
+                "expiresAt",
+                "problem"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "connections": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "name": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "program": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "owner": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "const": "server"
+                        }
+                      },
+                      "required": [
+                        "kind"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "const": "workspace"
+                        },
+                        "id": {
+                          "type": "string",
+                          "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "id"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "const": "user"
+                        },
+                        "id": {
+                          "type": "string",
+                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "id"
+                      ],
+                      "additionalProperties": false
+                    }
+                  ]
+                },
+                "enabled": {
+                  "type": "boolean"
+                },
+                "canManage": {
+                  "type": "boolean"
+                },
+                "ready": {
+                  "type": "boolean"
+                },
+                "input": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "account": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "problem": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "lastRequestAt": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "format": "date-time",
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
                     },
                     {
                       "type": "null"
@@ -23209,190 +23466,162 @@
               },
               "required": [
                 "id",
-                "appPath",
-                "source",
-                "recipientUserId",
-                "channel",
-                "status",
-                "createdAt",
-                "attempt"
+                "name",
+                "program",
+                "owner",
+                "enabled",
+                "canManage",
+                "ready",
+                "input",
+                "account",
+                "problem",
+                "lastRequestAt"
               ],
               "additionalProperties": false
             }
           },
-          "nextCursor": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "additionalProperties": false
-      },
-      "notification.send.input": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "properties": {
-          "deliveryId": {
-            "type": "string",
-            "format": "uuid",
-            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-          },
-          "expectedAttemptId": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "exclusiveMinimum": 0,
-                "maximum": 9007199254740991
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "deliveryId",
-          "expectedAttemptId"
-        ],
-        "additionalProperties": false
-      },
-      "notification.send.output": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string",
-            "format": "uuid",
-            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-          },
-          "appPath": {
-            "type": "string",
-            "format": "starts_with",
-            "pattern": "^\\/.*"
-          },
-          "source": {
-            "type": "object",
-            "properties": {
-              "workspaceId": {
-                "type": "string",
-                "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-              },
-              "threadId": {
-                "type": "string",
-                "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-              },
-              "requestId": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "minLength": 1
+          "connectionOwners": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "const": "server"
+                    }
                   },
-                  {
-                    "type": "string",
-                    "minLength": 1
+                  "required": [
+                    "kind"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "const": "workspace"
+                    },
+                    "id": {
+                      "type": "string",
+                      "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "id"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "const": "user"
+                    },
+                    "id": {
+                      "type": "string",
+                      "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "id"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            }
+          },
+          "programs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "name": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "fields": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "label": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "secret": {
+                        "type": "boolean"
+                      },
+                      "required": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "label",
+                      "secret",
+                      "required"
+                    ],
+                    "additionalProperties": false
                   }
-                ]
+                }
               },
-              "kind": {
-                "type": "string",
-                "enum": [
-                  "approval-request",
-                  "user-input-request",
-                  "security-notice"
-                ]
-              }
-            },
-            "required": [
-              "workspaceId",
-              "threadId",
-              "requestId",
-              "kind"
-            ],
-            "additionalProperties": false
-          },
-          "recipientUserId": {
+              "required": [
+                "id",
+                "name",
+                "fields"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "channels",
+          "connections",
+          "connectionOwners",
+          "programs"
+        ],
+        "additionalProperties": false
+      },
+      "channel.open.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "connection": {
             "type": "string",
-            "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+            "minLength": 1
           },
-          "channel": {
-            "anyOf": [
-              {
-                "type": "string",
-                "enum": [
-                  "discord",
-                  "email"
-                ]
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "status": {
-            "type": "string",
-            "enum": [
-              "queued",
-              "sending",
-              "sent",
-              "failed-no-send",
-              "delivery-unknown"
-            ]
-          },
-          "createdAt": {
-            "type": "string",
-            "format": "date-time",
-            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
-          },
-          "attempt": {
-            "anyOf": [
+          "inside": {
+            "oneOf": [
               {
                 "type": "object",
                 "properties": {
-                  "id": {
-                    "type": "integer",
-                    "exclusiveMinimum": 0,
-                    "maximum": 9007199254740991
-                  },
-                  "status": {
+                  "kind": {
                     "type": "string",
-                    "enum": [
-                      "sending",
-                      "sent",
-                      "failed-no-send",
-                      "delivery-unknown"
-                    ]
+                    "const": "inbox"
                   },
-                  "failureCode": {
+                  "workspaces": {
                     "anyOf": [
                       {
-                        "type": "string",
-                        "enum": [
-                          "authority-unavailable",
-                          "transport-refused",
-                          "transport-unknown",
-                          "restart"
-                        ]
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
-                  "startedAt": {
-                    "type": "string",
-                    "format": "date-time",
-                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
-                  },
-                  "finishedAt": {
-                    "anyOf": [
-                      {
-                        "type": "string",
-                        "format": "date-time",
-                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                        "minItems": 1,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        }
                       },
                       {
                         "type": "null"
@@ -23401,13 +23630,1322 @@
                   }
                 },
                 "required": [
-                  "id",
-                  "status",
-                  "failureCode",
-                  "startedAt",
-                  "finishedAt"
+                  "kind",
+                  "workspaces"
                 ],
                 "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "agent"
+                  },
+                  "workspace": {
+                    "type": "string",
+                    "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  },
+                  "thread": {
+                    "type": "string",
+                    "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  },
+                  "target": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "kind",
+                  "workspace",
+                  "thread",
+                  "target"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "place": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "required": [
+          "connection",
+          "inside"
+        ],
+        "additionalProperties": false
+      },
+      "channel.open.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "channel": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "connection": {
+                "type": "string",
+                "minLength": 1
+              },
+              "inside": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "inbox"
+                      },
+                      "workspaces": {
+                        "anyOf": [
+                          {
+                            "minItems": 1,
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                            }
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "workspaces"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "agent"
+                      },
+                      "workspace": {
+                        "type": "string",
+                        "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      "thread": {
+                        "type": "string",
+                        "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      "target": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "workspace",
+                      "thread",
+                      "target"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "outside": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "place": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "sender": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "required": [
+                      "place",
+                      "sender"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "waiting",
+                  "open",
+                  "paused"
+                ]
+              },
+              "since": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              "expiresAt": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "While waiting, the expiry of the live confirmation code, or null if no code is live. While open or paused, the expiry of the Channel Token, or null if unavailable."
+              },
+              "problem": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "connection",
+              "inside",
+              "outside",
+              "state",
+              "since",
+              "expiresAt",
+              "problem"
+            ],
+            "additionalProperties": false
+          },
+          "code": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "channel",
+          "code"
+        ],
+        "additionalProperties": false
+      },
+      "channel.confirm.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "answer": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "place": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "sender": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "place",
+                  "sender"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "string",
+                "minLength": 1
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "answer"
+        ],
+        "additionalProperties": false
+      },
+      "channel.confirm.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "connection": {
+            "type": "string",
+            "minLength": 1
+          },
+          "inside": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "inbox"
+                  },
+                  "workspaces": {
+                    "anyOf": [
+                      {
+                        "minItems": 1,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        }
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "workspaces"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "agent"
+                  },
+                  "workspace": {
+                    "type": "string",
+                    "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  },
+                  "thread": {
+                    "type": "string",
+                    "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  },
+                  "target": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "kind",
+                  "workspace",
+                  "thread",
+                  "target"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "outside": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "place": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "sender": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "place",
+                  "sender"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "waiting",
+              "open",
+              "paused"
+            ]
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+          },
+          "expiresAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "While waiting, the expiry of the live confirmation code, or null if no code is live. While open or paused, the expiry of the Channel Token, or null if unavailable."
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "connection",
+          "inside",
+          "outside",
+          "state",
+          "since",
+          "expiresAt",
+          "problem"
+        ],
+        "additionalProperties": false
+      },
+      "channel.update.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "change": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "pause"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "resume"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "renew"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "inside"
+                  },
+                  "inside": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "type": "string",
+                            "const": "inbox"
+                          },
+                          "workspaces": {
+                            "anyOf": [
+                              {
+                                "minItems": 1,
+                                "type": "array",
+                                "items": {
+                                  "type": "string",
+                                  "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                }
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "workspaces"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "type": "string",
+                            "const": "agent"
+                          },
+                          "workspace": {
+                            "type": "string",
+                            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          },
+                          "thread": {
+                            "type": "string",
+                            "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          },
+                          "target": {
+                            "type": "string",
+                            "minLength": 1
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "workspace",
+                          "thread",
+                          "target"
+                        ],
+                        "additionalProperties": false
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "inside"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "outside"
+                  },
+                  "connection": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "place": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256
+                  }
+                },
+                "required": [
+                  "kind",
+                  "connection"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "change"
+        ],
+        "additionalProperties": false
+      },
+      "channel.update.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "channel": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "connection": {
+                "type": "string",
+                "minLength": 1
+              },
+              "inside": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "inbox"
+                      },
+                      "workspaces": {
+                        "anyOf": [
+                          {
+                            "minItems": 1,
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                            }
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "workspaces"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "agent"
+                      },
+                      "workspace": {
+                        "type": "string",
+                        "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      "thread": {
+                        "type": "string",
+                        "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      "target": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "workspace",
+                      "thread",
+                      "target"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "outside": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "place": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "sender": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "required": [
+                      "place",
+                      "sender"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "waiting",
+                  "open",
+                  "paused"
+                ]
+              },
+              "since": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              "expiresAt": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "While waiting, the expiry of the live confirmation code, or null if no code is live. While open or paused, the expiry of the Channel Token, or null if unavailable."
+              },
+              "problem": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "connection",
+              "inside",
+              "outside",
+              "state",
+              "since",
+              "expiresAt",
+              "problem"
+            ],
+            "additionalProperties": false
+          },
+          "code": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "channel",
+          "code"
+        ],
+        "additionalProperties": false
+      },
+      "channel.close.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "channel.close.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "channel.connection-add.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "owner": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "server"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "workspace"
+                  },
+                  "id": {
+                    "type": "string",
+                    "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "user"
+                  },
+                  "id": {
+                    "type": "string",
+                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "program": {
+            "type": "string",
+            "minLength": 1
+          },
+          "settings": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "name",
+          "owner",
+          "program",
+          "settings"
+        ],
+        "additionalProperties": false
+      },
+      "channel.connection-add.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "connection": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "program": {
+                "type": "string",
+                "minLength": 1
+              },
+              "owner": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "server"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "workspace"
+                      },
+                      "id": {
+                        "type": "string",
+                        "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "id"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "user"
+                      },
+                      "id": {
+                        "type": "string",
+                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "id"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "canManage": {
+                "type": "boolean"
+              },
+              "ready": {
+                "type": "boolean"
+              },
+              "input": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "account": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "problem": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "lastRequestAt": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "program",
+              "owner",
+              "enabled",
+              "canManage",
+              "ready",
+              "input",
+              "account",
+              "problem",
+              "lastRequestAt"
+            ],
+            "additionalProperties": false
+          },
+          "key": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "connection",
+          "key"
+        ],
+        "additionalProperties": false
+      },
+      "channel.connection-update.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "change": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "settings"
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "settings": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                  },
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "name",
+                  "settings",
+                  "enabled"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "account"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "key"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "change"
+        ],
+        "additionalProperties": false
+      },
+      "channel.connection-update.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "connection": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "program": {
+                "type": "string",
+                "minLength": 1
+              },
+              "owner": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "server"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "workspace"
+                      },
+                      "id": {
+                        "type": "string",
+                        "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "id"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "user"
+                      },
+                      "id": {
+                        "type": "string",
+                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "id"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "canManage": {
+                "type": "boolean"
+              },
+              "ready": {
+                "type": "boolean"
+              },
+              "input": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "account": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "problem": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "lastRequestAt": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "program",
+              "owner",
+              "enabled",
+              "canManage",
+              "ready",
+              "input",
+              "account",
+              "problem",
+              "lastRequestAt"
+            ],
+            "additionalProperties": false
+          },
+          "key": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "connection",
+          "key"
+        ],
+        "additionalProperties": false
+      },
+      "channel.connection-retry.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "channel.connection-retry.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "program": {
+            "type": "string",
+            "minLength": 1
+          },
+          "owner": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "server"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "workspace"
+                  },
+                  "id": {
+                    "type": "string",
+                    "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "user"
+                  },
+                  "id": {
+                    "type": "string",
+                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "canManage": {
+            "type": "boolean"
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "input": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "account": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lastRequestAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
               },
               {
                 "type": "null"
@@ -23417,13 +24955,44 @@
         },
         "required": [
           "id",
-          "appPath",
-          "source",
-          "recipientUserId",
-          "channel",
-          "status",
-          "createdAt",
-          "attempt"
+          "name",
+          "program",
+          "owner",
+          "enabled",
+          "canManage",
+          "ready",
+          "input",
+          "account",
+          "problem",
+          "lastRequestAt"
+        ],
+        "additionalProperties": false
+      },
+      "channel.connection-remove.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "channel.connection-remove.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "id"
         ],
         "additionalProperties": false
       },
@@ -48401,6 +49970,10 @@
             ],
             "additionalProperties": false
           },
+          "channels": {
+            "type": "string",
+            "const": "off"
+          },
           "createdAt": {
             "type": "string",
             "minLength": 1
@@ -48553,6 +50126,10 @@
             ],
             "additionalProperties": false
           },
+          "channels": {
+            "type": "string",
+            "const": "off"
+          },
           "createdAt": {
             "type": "string",
             "minLength": 1
@@ -48667,6 +50244,13 @@
               "personal"
             ]
           },
+          "channels": {
+            "type": "string",
+            "enum": [
+              "on",
+              "off"
+            ]
+          },
           "workspaceId": {
             "type": "string",
             "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
@@ -48769,6 +50353,10 @@
               "manifestDigest"
             ],
             "additionalProperties": false
+          },
+          "channels": {
+            "type": "string",
+            "const": "off"
           },
           "createdAt": {
             "type": "string",
@@ -49316,6 +50904,10 @@
                   "manifestDigest"
                 ],
                 "additionalProperties": false
+              },
+              "channels": {
+                "type": "string",
+                "const": "off"
               },
               "createdAt": {
                 "type": "string",
@@ -49882,6 +51474,10 @@
                         "manifestDigest"
                       ],
                       "additionalProperties": false
+                    },
+                    "channels": {
+                      "type": "string",
+                      "const": "off"
                     },
                     "createdAt": {
                       "type": "string",
@@ -59975,6 +61571,10 @@
                       "manifestDigest"
                     ],
                     "additionalProperties": false
+                  },
+                  "channels": {
+                    "type": "string",
+                    "const": "off"
                   },
                   "createdAt": {
                     "type": "string",
@@ -196161,7 +197761,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -196198,7 +197798,7 @@
               "rotationOverlapExpiresAt",
               "responsibleServerAdminActorId",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -196444,7 +198044,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -196481,7 +198081,7 @@
               "rotationOverlapExpiresAt",
               "responsibleServerAdminActorId",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -196655,7 +198255,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -196692,7 +198292,7 @@
               "rotationOverlapExpiresAt",
               "responsibleServerAdminActorId",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -196794,7 +198394,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -196831,7 +198431,7 @@
               "rotationOverlapExpiresAt",
               "responsibleServerAdminActorId",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -196961,7 +198561,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -196998,7 +198598,7 @@
               "rotationOverlapExpiresAt",
               "responsibleServerAdminActorId",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -197100,7 +198700,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -197137,7 +198737,7 @@
               "rotationOverlapExpiresAt",
               "responsibleServerAdminActorId",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -202129,7 +203729,7 @@
                     }
                   ]
                 },
-                "lastUsedChannel": {
+                "lastUsedEntry": {
                   "anyOf": [
                     {
                       "type": "string",
@@ -202164,7 +203764,7 @@
                 "predecessorTokenId",
                 "rotatedGraceExpiresAt",
                 "lastUsedAt",
-                "lastUsedChannel",
+                "lastUsedEntry",
                 "lastUsedSource"
               ],
               "additionalProperties": false
@@ -202301,7 +203901,7 @@
                     }
                   ]
                 },
-                "lastUsedChannel": {
+                "lastUsedEntry": {
                   "anyOf": [
                     {
                       "type": "string",
@@ -202336,7 +203936,7 @@
                 "predecessorTokenId",
                 "rotatedGraceExpiresAt",
                 "lastUsedAt",
-                "lastUsedChannel",
+                "lastUsedEntry",
                 "lastUsedSource"
               ],
               "additionalProperties": false
@@ -202541,7 +204141,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -202576,7 +204176,7 @@
               "predecessorTokenId",
               "rotatedGraceExpiresAt",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -202746,7 +204346,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -202781,7 +204381,7 @@
               "predecessorTokenId",
               "rotatedGraceExpiresAt",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -202879,7 +204479,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -202914,7 +204514,7 @@
               "predecessorTokenId",
               "rotatedGraceExpiresAt",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -203077,7 +204677,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -203112,7 +204712,7 @@
               "predecessorTokenId",
               "rotatedGraceExpiresAt",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -203242,7 +204842,7 @@
                             }
                           ]
                         },
-                        "lastUsedChannel": {
+                        "lastUsedEntry": {
                           "anyOf": [
                             {
                               "type": "string",
@@ -203277,7 +204877,7 @@
                         "predecessorTokenId",
                         "rotatedGraceExpiresAt",
                         "lastUsedAt",
-                        "lastUsedChannel",
+                        "lastUsedEntry",
                         "lastUsedSource"
                       ],
                       "additionalProperties": false
@@ -203361,31 +204961,6 @@
                     "expiresAt",
                     "status",
                     "current"
-                  ],
-                  "additionalProperties": false
-                },
-                {
-                  "type": "object",
-                  "properties": {
-                    "kind": {
-                      "type": "string",
-                      "const": "discord-pairing"
-                    },
-                    "id": {
-                      "type": "string",
-                      "format": "uuid",
-                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                    },
-                    "issuedAt": {
-                      "type": "string",
-                      "format": "date-time",
-                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
-                    }
-                  },
-                  "required": [
-                    "kind",
-                    "id",
-                    "issuedAt"
                   ],
                   "additionalProperties": false
                 },
@@ -203562,7 +205137,7 @@
                             }
                           ]
                         },
-                        "lastUsedChannel": {
+                        "lastUsedEntry": {
                           "anyOf": [
                             {
                               "type": "string",
@@ -203599,7 +205174,7 @@
                         "rotationOverlapExpiresAt",
                         "responsibleServerAdminActorId",
                         "lastUsedAt",
-                        "lastUsedChannel",
+                        "lastUsedEntry",
                         "lastUsedSource"
                       ],
                       "additionalProperties": false
@@ -203611,6 +205186,43 @@
                     "record"
                   ],
                   "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "const": "extension-key"
+                    },
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\\.[0-9a-f]{32}$"
+                    },
+                    "name": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "lastUsedAt": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Null if the key was not used since the server started or the connection changed."
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "id",
+                    "name",
+                    "lastUsedAt"
+                  ],
+                  "additionalProperties": false
                 }
               ]
             }
@@ -203620,6 +205232,11 @@
           },
           "canManageOperationsDelegation": {
             "type": "boolean"
+          },
+          "extensionKeysUnavailable": {
+            "description": "The extension did not answer, so its keys are missing from this list.",
+            "type": "boolean",
+            "const": true
           }
         },
         "required": [
@@ -203637,9 +205254,9 @@
             "enum": [
               "access-token",
               "auth-session",
-              "discord-pairing",
               "worker-run",
-              "nanohost-transport"
+              "nanohost-transport",
+              "extension-key"
             ]
           },
           "id": {
@@ -205548,6 +207165,10 @@
                     ],
                     "additionalProperties": false
                   },
+                  "channels": {
+                    "type": "string",
+                    "const": "off"
+                  },
                   "createdAt": {
                     "type": "string",
                     "minLength": 1
@@ -207030,5 +208651,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:77587134425b04031d862c4322862923ee1279abcb08802dc9aa27e33448365c"
+  "x-openkit-source-digest": "sha256:8ce16015362d97b945fb8a7994edfc1923c01b59de05395f9b85108c09104560"
 }

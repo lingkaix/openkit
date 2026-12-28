@@ -104,6 +104,9 @@ importers:
       '@openkit/app-api-schemas':
         specifier: workspace:*
         version: link:../../packages/app-api-schemas
+      '@openkit/channels':
+        specifier: workspace:*
+        version: link:../../packages/channels
       '@openkit/config-schema':
         specifier: workspace:*
         version: link:../../packages/config-schema
@@ -378,6 +381,28 @@ importers:
     devDependencies:
       '@types/node':
         specifier: ^26.6.12
+        version: 26.6.12
+      '@vitest/coverage-v8':
+        specifier: 5.1.0
+        version: 5.1.0(vitest@5.1.0)
+      vitest:
+        specifier: 5.1.0
+        version: 5.1.0(@opentelemetry/api@1.10.0)(@types/node@26.6.12)(@vitest/coverage-v8@5.1.0)(jsdom@31.3.0(@napi-rs/canvas@1.2.1)(@noble/hashes@2.5.1))(vite@8.4.5(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1))
+
+  packages/channels:
+    dependencies:
+      '@openkit/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+      '@openkit/storage':
+        specifier: workspace:*
+        version: link:../storage
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@types/node':
+        specifier: 26.6.12
         version: 26.6.12
       '@vitest/coverage-v8':
         specifier: 5.1.0

@@ -12,6 +12,7 @@ import {
   responsibleUserIdForActor,
   type TurnStatus,
 } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { CoreMode } from '../config/mode.js';
 import type { NanoHostTransportSessionAuthority } from '../hosts/nanohost-transport-session.js';
 import type { NanoHostTransportTokenRecord } from '../hosts/nanohost-transport-token-store.js';
@@ -86,7 +87,7 @@ function publicTokenRecord(record: OpenKitAccessTokenRecord): PublicOpenKitAcces
     predecessorTokenId: record.predecessorTokenId,
     rotatedGraceExpiresAt: record.rotatedGraceExpiresAt,
     lastUsedAt: record.lastUsedAt,
-    lastUsedChannel: record.lastUsedChannel,
+    lastUsedEntry: record.lastUsedEntry,
     lastUsedSource: record.lastUsedSource,
   };
 }
@@ -96,20 +97,32 @@ async function publicOwnedAdminTokens(coreDb: Pick<CoreDb, 'dataRoot'>, userId: 
   return { defaultTokenId: listed.defaultTokenId, items: listed.items.map(publicTokenRecord) };
 }
 
-/** Credential projection from the deployment's admitted communication owner. */
-export interface CommunicationCredentials {
-  readBinding(
-    userId: string
-  ): Promise<{ readonly revision: string; readonly pairedAt: number } | null>;
-  unbind(input: { readonly actor: Actor; readonly bindingRevision: string }): Promise<void>;
-}
-
 /** Minimal turn lookup/interrupt seam for worker-run credential observation & revocation. */
 export interface WorkerRunTurnPort {
   getTurnById?(run: {
     readonly workspaceId: string;
     readonly turnId: string;
   }): Promise<{ readonly status: TurnStatus } | null>;
+}
+
+/** How long the list waits for an extension before it shows every other credential without its keys. */
+const EXTENSION_KEYS_LIMIT_MS = 5_000;
+
+/** The owner of keys that let external programs reach OpenKit through an extension. */
+export interface ExtensionKeys {
+  /**
+   * Reads the keys, and gives the function that decides which of them this person can manage at the
+   * moment of its call. A caller that sees a key cannot always end it: `credential.revoke` has its
+   * own rule of entry.
+   */
+  read(
+    context: AdmittedOperationContext
+  ): Promise<() => Promise<{ id: string; name: string; lastUsedAt: string | null }[]>>;
+  /**
+   * Ends exactly this key, its session and a waiting request. A key that has ended already stays so,
+   * and a later key of the same connection goes on.
+   */
+  end(id: string, context: AdmittedOperationContext): Promise<void>;
 }
 
 /** Existing owners supplied by App assembly. */
@@ -135,9 +148,8 @@ export interface InboundCredentialOwners {
 }
 
 /** Joins the human credential family to independently admitted storage owners. */
-export function createCommunicationCredentialOperationImplementations(
+export function createCredentialOperationImplementations(
   owners: InboundCredentialOwners & {
-    readonly communicationCredentials: CommunicationCredentials;
     // A rejected read reaches the caller as a typed storage failure, never as an empty list.
     readonly listNanoHostTransportTokens?: (
       signal?: AbortSignal
@@ -146,6 +158,7 @@ export function createCommunicationCredentialOperationImplementations(
       tokenId: string,
       context: AdmittedOperationContext
     ) => Promise<void>;
+    readonly extensionKeys?: ExtensionKeys;
   }
 ) {
   const { coreDb, mode } = owners;
@@ -180,6 +193,25 @@ export function createCommunicationCredentialOperationImplementations(
     return owned;
   };
 
+  /** A-IDN-12: without the extension a person must still see and end every other credential. */
+  const readExtensionKeys = async (context: AdmittedOperationContext) => {
+    if (!owners.extensionKeys) return async () => [];
+    const failed = (cause: unknown) => {
+      logRedactedErrorCause('extension_keys_unavailable', cause);
+      return null;
+    };
+    const limit = Promise.withResolvers<null>();
+    const timer = setTimeout(() => limit.resolve(null), EXTENSION_KEYS_LIMIT_MS);
+    const decide = await Promise.race([
+      owners.extensionKeys.read(context).catch(failed),
+      limit.promise,
+    ]);
+    clearTimeout(timer);
+    context.signal?.throwIfAborted();
+    await context.recheckAdmission?.();
+    return decide && (() => decide().catch(failed));
+  };
+
   const readOptionalServerPolicy = (db: ReturnType<typeof storage>) => {
     try {
       return { policy: readAdmittedServerPolicy(db), unavailable: false as const };
@@ -195,6 +227,7 @@ export function createCommunicationCredentialOperationImplementations(
     'credential.list': async (_input, context) => {
       const actor = publicOperationActor(context);
       const db = storage();
+      const decideExtensionKeys = await readExtensionKeys(context);
       const { policy: serverPolicy, unavailable: serverPolicyUnavailable } =
         readOptionalServerPolicy(db);
       const initialSnapshot = await readCredentialSnapshotOffMain(db.dataRoot, {
@@ -257,14 +290,6 @@ export function createCommunicationCredentialOperationImplementations(
           current: actor.kind === 'session' && actor.sessionId === session.id,
         });
       }
-      const binding = await owners.communicationCredentials.readBinding(actor.userId);
-      if (binding) {
-        items.push({
-          kind: 'discord-pairing',
-          id: binding.revision,
-          issuedAt: new Date(binding.pairedAt).toISOString(),
-        });
-      }
       for (const run of await runs(actor.userId)) {
         const turn = await owners.store?.getTurnById?.({
           workspaceId: run.workspaceId,
@@ -287,7 +312,15 @@ export function createCommunicationCredentialOperationImplementations(
           items.push({ kind: 'nanohost-transport', id: record.tokenId, record });
         }
       }
-      return { items, canManageServerCredentials: administrator, canManageOperationsDelegation };
+      // Every other read is done, so a right that ended meanwhile hides its key.
+      const extensionKeys = decideExtensionKeys && (await decideExtensionKeys());
+      for (const key of extensionKeys ?? []) items.push({ kind: 'extension-key', ...key });
+      return {
+        items,
+        canManageServerCredentials: administrator,
+        canManageOperationsDelegation,
+        ...(extensionKeys ? {} : { extensionKeysUnavailable: true as const }),
+      };
     },
 
     'credential.revoke': async (input, context) => {
@@ -337,15 +370,6 @@ export function createCommunicationCredentialOperationImplementations(
           });
           return { status: 'revoked' as const };
         }
-        case 'discord-pairing': {
-          const binding = await owners.communicationCredentials.readBinding(actor.userId);
-          if (binding?.revision !== input.id) throw missing();
-          await owners.communicationCredentials.unbind({
-            actor,
-            bindingRevision: input.id,
-          });
-          return { status: 'revoked' as const };
-        }
         case 'nanohost-transport': {
           if (!baselineAdmin) throw missing();
           const serverPolicy = readAdmittedServerPolicy(db);
@@ -367,6 +391,21 @@ export function createCommunicationCredentialOperationImplementations(
             );
           }
           await owners.revokeNanoHostTransportToken(input.id, context);
+          return { status: 'revoked' as const };
+        }
+        case 'extension-key': {
+          if (!owners.extensionKeys) throw missing();
+          try {
+            await owners.extensionKeys.end(input.id, context);
+          } catch (error) {
+            if (error instanceof OperationError && error.status < 500) throw error;
+            throw new OperationError(
+              'extension_key_end_unconfirmed',
+              'OpenKit could not confirm that this key was ended, so its program may still use it. Try again.',
+              503,
+              { cause: error }
+            );
+          }
           return { status: 'revoked' as const };
         }
         case 'worker-run': {
@@ -587,7 +626,3 @@ export function createCommunicationCredentialOperationImplementations(
     typeof ACCESS_TOKEN_OPERATION_DEFINITIONS & typeof INBOUND_CREDENTIAL_OPERATION_DEFINITIONS
   >;
 }
-
-/** Composes the ordinary credential operations when optional owners are held. */
-export const createCredentialOperationImplementations =
-  createCommunicationCredentialOperationImplementations;

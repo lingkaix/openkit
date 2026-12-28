@@ -805,8 +805,10 @@ describe('NanoHost upgrade from 0003', () => {
     nh.prepare(
       `INSERT INTO nanohost_transport_tokens (
          token_id, token_hash, owner_nanohost_identity_id, token_type, scope,
-         deployment_id, status, issued_at, expires_at, responsible_server_admin_actor_id
-       ) VALUES ('tok_1', ?, ?, 'nanohost-transport', 'gateway', 'dep_1', 'active', ?, ?, 'usr_admin')`
+         deployment_id, status, issued_at, expires_at, responsible_server_admin_actor_id,
+         last_used_channel
+       ) VALUES ('tok_1', ?, ?, 'nanohost-transport', 'gateway', 'dep_1', 'active', ?, ?, 'usr_admin',
+         'used-entry')`
     ).run(digest, targetId, NOW, NOW);
     nh.prepare(
       `INSERT INTO sandbox_runtime_records (
@@ -985,6 +987,12 @@ describe('NanoHost upgrade from 0003', () => {
     await prepareDatabases(dataRoot, {
       freshInitialization: false,
       releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
+
+    // 0006 renames one column and keeps its value.
+    beforeRows.nanohost_transport_tokens = beforeRows.nanohost_transport_tokens!.map((row) => {
+      const { last_used_channel: last_used_entry, ...kept } = row as Record<string, unknown>;
+      return { ...kept, last_used_entry };
     });
 
     const upgraded = new Database(nhPath, { readonly: true });

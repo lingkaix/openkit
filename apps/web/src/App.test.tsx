@@ -185,7 +185,7 @@ describe('app shell — build-tier gating (DESIGN.md §11)', () => {
   it('shows published settings without concept demos', async () => {
     await renderAt('/settings');
     expect(screen.queryByText('Concept demos')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Channels' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'My channels' })).toBeInTheDocument();
   });
 
   it('opens the component gallery under Settings → Appearance → All components', async () => {

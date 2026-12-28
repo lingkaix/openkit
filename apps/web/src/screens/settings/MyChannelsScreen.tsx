@@ -1,0 +1,573 @@
+import { ApiCallError } from '@openkit/core-client';
+import { useQueryClient } from '@tanstack/react-query';
+import { type ReactNode, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useConnection, useCoreClient } from '../../app/core-client';
+import {
+  ActionButton,
+  Button,
+  Card,
+  EmptyState,
+  InlineAlert,
+  isObservedAccessDenied,
+  Menu,
+  type MenuItem,
+  ObservedState,
+  Page,
+  PageHeader,
+  Skeleton,
+  Switch,
+  TextField,
+  useObservedQuery,
+} from '../../primitives';
+import { accountGeneration } from '../account/generation';
+import { useAccountAdmission, useAccountIdentity } from '../account/session';
+import { ChannelFacts, ConnectionFacts, MyChannelsDialog } from './MyChannelsDialogs';
+import {
+  basisOf,
+  belongs,
+  type Channel,
+  type ChannelList,
+  channelLabel,
+  connectionLabel,
+  connectionOf,
+  isListOf,
+  type Secret,
+  type Target,
+  usableConnections,
+  type View,
+  viewOf,
+  type Workspace,
+  when,
+} from './my-channels-model';
+import { isOffline, useMyChannelsSession, withoutCode } from './my-channels-session';
+
+const STALE_AFTER_MS = 60_000;
+const WAITING_READ_MS = 5_000;
+const FOCUS_RETURN_MS = 50;
+const OFFLINE =
+  'You are offline. Nothing is sent, closing a channel included, until you reconnect.';
+
+function Frame({
+  actions,
+  children,
+}: {
+  readonly actions?: ReactNode;
+  readonly children: ReactNode;
+}) {
+  return (
+    <Page>
+      <PageHeader
+        title="My channels"
+        subtitle="Connect your OpenKit inbox to chat apps and external programs. Approvals and decisions always stay in OpenKit."
+        actions={actions}
+      />
+      {children}
+    </Page>
+  );
+}
+
+function Refused({ error }: { readonly error: unknown }) {
+  const signedOut = error instanceof ApiCallError && error.status === 401;
+  return (
+    <Frame>
+      <EmptyState
+        icon="key"
+        title={signedOut ? 'Sign in required' : 'Access denied'}
+        hint={
+          signedOut
+            ? 'Sign in to view and manage your channels.'
+            : 'Your account does not have permission to view channels.'
+        }
+      />
+    </Frame>
+  );
+}
+
+/**
+ * The Channels of the signed-in person. The page state lives as long as the confirmed sign-in: a
+ * check of the same identity hides it, and only another person, another sign-in or a refusal ends it.
+ */
+export function MyChannelsScreen() {
+  const identity = useAccountIdentity();
+  const admission = useAccountAdmission({ enabled: false });
+  const generation = accountGeneration();
+  const [signIn, setSignIn] = useState<string | null>(null);
+  const checking = admission.isFetching || identity.isFetching;
+  const caller = identity.isSuccess && !checking ? identity.data : undefined;
+  const refused = isObservedAccessDenied(identity.error);
+  const confirmed = caller
+    ? `${generation}:${caller.userId}`
+    : !refused && signIn?.startsWith(`${generation}:`)
+      ? signIn
+      : null;
+  if (confirmed !== signIn) setSignIn(confirmed);
+  const workspaces = useMemo<readonly Workspace[]>(
+    () => admission.data?.items.map(({ workspace }) => workspace) ?? [],
+    [admission.data]
+  );
+
+  return (
+    <>
+      {confirmed ? (
+        <MyChannels
+          key={confirmed}
+          user={confirmed.slice(confirmed.indexOf(':') + 1)}
+          generation={generation}
+          workspaces={workspaces}
+          hidden={!caller}
+        />
+      ) : null}
+      {caller ? null : refused ? (
+        <Refused error={identity.error} />
+      ) : (
+        <Frame>
+          {identity.isError ? (
+            <InlineAlert
+              message="Couldn't verify your account."
+              onRetry={() => void identity.refetch()}
+            />
+          ) : (
+            <Skeleton lines={5} />
+          )}
+        </Frame>
+      )}
+    </>
+  );
+}
+
+/**
+ * The newest successful channel.list is the only knowledge of this page. After every action the page
+ * offers no other one, except closing a Channel, until a list that was read afterwards has arrived.
+ * What the person has open, and everything that is sent, belongs to the session.
+ */
+function MyChannels({
+  user,
+  generation,
+  workspaces,
+  hidden,
+}: {
+  readonly user: string;
+  readonly generation: number;
+  readonly workspaces: readonly Workspace[];
+  readonly hidden: boolean;
+}) {
+  const { operations } = useCoreClient();
+  const queryClient = useQueryClient();
+  const offline = useConnection().posture === 'offline' || isOffline();
+  // Sign-in and sign-out clear the queries of the settings.
+  const listKey = useMemo(
+    () => ['settings', 'my-channels', generation, user] as const,
+    [generation, user]
+  );
+
+  const { session, held, running } = useMyChannelsSession(generation, user, listKey);
+  const { draft, secrets, notice } = held;
+  const page = useRef<HTMLDivElement>(null);
+
+  const list = useObservedQuery<ChannelList>(
+    {
+      queryKey: listKey,
+      enabled: !hidden,
+      retry: false,
+      queryFn: async ({ signal }) => {
+        const answer = await operations['channel.list']({}, { signal });
+        signal.throwIfAborted();
+        if (generation !== accountGeneration()) throw new Error('The account changed.');
+        if (!isListOf(answer, user)) throw new ApiCallError(403, 'Access denied');
+        return answer;
+      },
+      refetchInterval: ({ state }) =>
+        !state.error && state.data?.channels.some((channel) => channel.state === 'waiting')
+          ? WAITING_READ_MS
+          : false,
+    },
+    { staleAfterMs: STALE_AFTER_MS, scope: { kind: 'user' } }
+  );
+  const invalid = useSyncExternalStore(
+    (changed) => queryClient.getQueryCache().subscribe(changed),
+    () => queryClient.getQueryState(listKey)?.isInvalidated === true
+  );
+  const newestList = list.kind === 'observed' ? list.data : null;
+  const view = useMemo(
+    () => newestList && viewOf(newestList, workspaces),
+    [newestList, workspaces]
+  );
+
+  // Focus goes back to the control that opened the dialog, or to the heading when it is gone.
+  const isOpen = draft !== null;
+  useEffect(() => {
+    if (!isOpen) return;
+    return () => {
+      setTimeout(() => {
+        const heading = page.current?.querySelector('h1');
+        if (!heading || document.activeElement !== document.body) return;
+        heading.tabIndex = -1;
+        heading.focus();
+      }, FOCUS_RETURN_MS);
+    };
+  }, [isOpen]);
+
+  if (hidden) return null;
+  if (list.kind === 'denied') return <Refused error={list.error} />;
+  if (!session || !view || list.kind !== 'observed') {
+    return (
+      <Frame>
+        {list.kind === 'failed' ? (
+          <InlineAlert message="Couldn't load your channels." onRetry={() => void list.refetch()} />
+        ) : (
+          <Skeleton lines={5} />
+        )}
+      </Frame>
+    );
+  }
+
+  const changing = running.has('change');
+  const closing = running.has('close');
+  const locked = offline || changing || closing || invalid || list.retained;
+  const unseen = secrets.some(({ shown }) => !shown)
+    ? ' Your new key or code is shown after that.'
+    : '';
+  const reload = () => void list.refetch();
+  const blocked = offline ? (
+    <InlineAlert variant="notice" message={OFFLINE} />
+  ) : changing || closing ? (
+    <InlineAlert variant="informative" message="Sending your change. Waiting for the answer." />
+  ) : list.retained && !list.isFetching ? (
+    <InlineAlert
+      variant="notice"
+      message={`Couldn't load the current list. Until it loads, you can only close channels.${unseen}`}
+      onRetry={reload}
+    />
+  ) : invalid || list.retained ? (
+    <InlineAlert variant="informative" message={`Checking the current list…${unseen}`} />
+  ) : null;
+
+  const start = (target: Target) => {
+    const basis = basisOf(target, view);
+    if (basis === null) return;
+    if (['retry', 'accept', 'pause', 'resume', 'renew'].includes(target.kind))
+      session.send({ target, basis, entered: {} });
+    else
+      session.update(() => ({
+        draft: { target, basis, entered: {}, refusal: null },
+        notice: null,
+      }));
+  };
+  const secretOf = (channel: string | undefined, connection: string) => {
+    const secret = secrets.find(
+      (item) =>
+        item.shown &&
+        item.channel === channel &&
+        item.connection === connection &&
+        belongs(item, view.list)
+    );
+    return secret ? (
+      <SecretPanel
+        key={secret.value}
+        secret={secret}
+        onDone={() =>
+          session.update((now) => ({ secrets: now.secrets.filter((other) => other !== secret) }))
+        }
+      />
+    ) : null;
+  };
+  const { channels, connections } = view.list;
+  const canOpen = usableConnections(view).length > 0;
+
+  return (
+    <div ref={page}>
+      <Frame
+        actions={
+          <>
+            <ActionButton isDisabled={list.isFetching || offline} onPress={reload}>
+              Refresh
+            </ActionButton>
+            <Button
+              variant="secondary"
+              isDisabled={locked || basisOf({ kind: 'add' }, view) === null}
+              onPress={() => start({ kind: 'add' })}
+            >
+              Add connection
+            </Button>
+            <Button
+              variant="primary"
+              isDisabled={locked || !canOpen}
+              onPress={() => start({ kind: 'open' })}
+            >
+              Open channel
+            </Button>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-3">
+          <ObservedState
+            observedAt={list.observedAt}
+            staleAfterMs={STALE_AFTER_MS}
+            retained={list.retained}
+          />
+          {blocked}
+          {notice ? (
+            <InlineAlert
+              {...notice}
+              action={
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onPress={() => session.update(() => ({ notice: null }))}
+                >
+                  Dismiss
+                </Button>
+              }
+            />
+          ) : null}
+        </div>
+
+        <section className="flex flex-col gap-3" aria-labelledby="my-channels-heading">
+          <h2 id="my-channels-heading" className="text-sm font-bold text-fg-strong">
+            Channels
+          </h2>
+          {channels.length === 0 ? (
+            <EmptyState
+              icon="chat"
+              title="No channels yet"
+              hint={
+                canOpen
+                  ? 'Open a channel to get your OpenKit inbox on a connection that is ready.'
+                  : 'Add a connection and wait until it is ready, then open a channel.'
+              }
+            />
+          ) : (
+            channels.map((channel) => (
+              <Card key={channel.id}>
+                <ChannelRow
+                  channel={channel}
+                  view={view}
+                  locked={locked}
+                  offline={offline}
+                  code={secretOf(channel.id, channel.connection)}
+                  onStart={start}
+                />
+              </Card>
+            ))
+          )}
+        </section>
+
+        <section className="flex flex-col gap-3" aria-labelledby="my-connections-heading">
+          <h2 id="my-connections-heading" className="text-sm font-bold text-fg-strong">
+            Connections
+          </h2>
+          {connections.length === 0 ? (
+            <EmptyState
+              icon="connect"
+              title="No connections yet"
+              hint="Add a connection for your own program to link an outside account to your inbox."
+            />
+          ) : (
+            connections.map((connection) => (
+              <Card key={connection.id}>
+                <div className="flex flex-col gap-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <ConnectionFacts connection={connection} view={view} />
+                    {connection.canManage ? (
+                      <Menu
+                        icon="more"
+                        label={`Actions for ${connectionLabel(connection, view)}`}
+                        onAction={(kind) =>
+                          start({
+                            kind: kind as 'edit' | 'key' | 'account' | 'remove' | 'retry',
+                            connection: connection.id,
+                          })
+                        }
+                        items={[
+                          { id: 'edit', label: 'Edit settings', isDisabled: locked },
+                          { id: 'retry', label: 'Try again', isDisabled: locked },
+                          ...(connection.program === 'own'
+                            ? [{ id: 'key', label: 'Replace key', isDisabled: locked }]
+                            : []),
+                          { id: 'account', label: 'Declare account change', isDisabled: locked },
+                          { id: 'remove', label: 'Remove connection', isDisabled: locked },
+                        ]}
+                      />
+                    ) : null}
+                  </div>
+                  {connection.problem ? (
+                    <InlineAlert variant="notice" message={connection.problem} />
+                  ) : null}
+                  {connection.lastRequestAt ? (
+                    <p className="text-xs text-fg-muted">
+                      Last activity: {when(connection.lastRequestAt)}
+                    </p>
+                  ) : null}
+                  {secretOf(undefined, connection.id)}
+                </div>
+              </Card>
+            ))
+          )}
+        </section>
+
+        {draft ? (
+          <MyChannelsDialog
+            draft={draft}
+            view={view}
+            sending={draft.target.kind === 'close' ? closing : changing}
+            blocked={draft.target.kind === 'close' && !offline ? null : blocked}
+            onEnter={(entry) =>
+              session.update(({ draft: open }) => ({
+                draft: open && {
+                  ...open,
+                  entered: { ...open.entered, ...entry },
+                  refusal: null,
+                },
+              }))
+            }
+            onReview={() =>
+              session.update(({ draft: open }) => {
+                const basis = open && basisOf(open.target, view);
+                return basis ? { draft: { ...withoutCode(open), basis } } : {};
+              })
+            }
+            onCancel={() => session.update(() => ({ draft: null }))}
+            onSend={() => session.send()}
+          />
+        ) : null}
+      </Frame>
+    </div>
+  );
+}
+
+function ChannelRow({
+  channel,
+  view,
+  locked,
+  offline,
+  code,
+  onStart,
+}: {
+  readonly channel: Channel;
+  readonly view: View;
+  readonly locked: boolean;
+  readonly offline: boolean;
+  readonly code: ReactNode;
+  readonly onStart: (target: Target) => void;
+}) {
+  const { id, state, outside, expiresAt } = channel;
+  const connection = connectionOf(channel, view);
+  const label = channelLabel(channel, view);
+  const closeOnly = !connection || channel.inside.kind === 'agent';
+  const waiting = !closeOnly && state === 'waiting';
+  const item = (key: string, text: string): MenuItem => ({
+    id: key,
+    label: text,
+    isDisabled: locked,
+  });
+  const answer = (kind: 'move' | 'code' | 'accept', text: string, hint: string) => (
+    <div className="flex flex-wrap items-center gap-3 text-xs text-fg-muted">
+      <Button
+        variant={kind === 'move' ? 'secondary' : 'primary'}
+        size="sm"
+        aria-label={`${text}: ${label}`}
+        isDisabled={locked}
+        onPress={() => onStart({ kind, channel: id })}
+      >
+        {text}
+      </Button>
+      {hint}
+    </div>
+  );
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex items-start justify-between gap-2">
+        <ChannelFacts channel={channel} view={view} />
+        {closeOnly ? (
+          <Button
+            variant="secondary"
+            size="sm"
+            aria-label={`Close channel: ${label}`}
+            isDisabled={offline}
+            onPress={() => onStart({ kind: 'close', channel: id })}
+          >
+            Close channel
+          </Button>
+        ) : (
+          <Menu
+            icon="more"
+            label={`Actions for ${label}`}
+            onAction={(kind) =>
+              onStart({
+                kind: kind as 'pause' | 'resume' | 'renew' | 'inside' | 'move' | 'close',
+                channel: id,
+              })
+            }
+            items={[
+              ...(state === 'open' ? [item('pause', 'Pause')] : []),
+              ...(state === 'paused' ? [item('resume', 'Resume')] : []),
+              ...(state === 'waiting' ? [] : [item('renew', 'Renew access')]),
+              item('inside', 'Choose Workspaces'),
+              item('move', 'Move or start again'),
+              { id: 'close', label: 'Close channel', isDisabled: offline },
+            ]}
+          />
+        )}
+      </div>
+      {channel.problem ? <InlineAlert variant="notice" message={channel.problem} /> : null}
+      {code}
+      {!waiting ? null : expiresAt === null ? (
+        answer('move', 'Start again', 'The confirmation has ended. Start again for a new one.')
+      ) : connection.input === false ? (
+        answer(
+          'code',
+          'Enter confirmation code',
+          'The code goes to this place. Enter it here once it arrives.'
+        )
+      ) : connection.input === true && outside ? (
+        answer('accept', 'Confirm account', 'Accept only if this is you.')
+      ) : connection.input === true && !code ? (
+        <p className="text-xs text-fg-muted">Waiting for the code from your outside account.</p>
+      ) : null}
+    </div>
+  );
+}
+
+function SecretPanel({ secret, onDone }: { readonly secret: Secret; readonly onDone: () => void }) {
+  const [revealed, setRevealed] = useState(false);
+  const [copied, setCopied] = useState<boolean | null>(null);
+  const isKey = secret.channel === undefined;
+  const word = isKey ? 'key' : 'code';
+  const label = isKey ? 'Connection key' : 'Confirmation code';
+  const copy = () =>
+    navigator.clipboard.writeText(secret.value).then(
+      () => setCopied(true),
+      () => setCopied(false)
+    );
+  return (
+    <section
+      className="relative flex flex-col gap-2 rounded-ok border border-info-fg bg-sunken/50 p-3 text-xs"
+      aria-label={`${label} (shown once)`}
+    >
+      <p className="font-bold text-fg-strong">{label} (shown once)</p>
+      <p className="text-fg-muted">
+        {isKey
+          ? 'Copy this key into your program now. It is not shown again after Done or after you leave this page.'
+          : 'Send this code from your outside account. Then confirm the account once it appears here.'}
+      </p>
+      <Switch isSelected={revealed} onChange={setRevealed}>
+        {`Reveal ${word}`}
+      </Switch>
+      {revealed ? (
+        <TextField label={label} value={secret.value} autoComplete="off" isReadOnly />
+      ) : null}
+      {copied ? <p role="status">Copied.</p> : null}
+      {copied === false ? (
+        <InlineAlert message={`Couldn't copy the ${word}. Reveal it and copy it yourself.`} />
+      ) : null}
+      <div className="flex flex-wrap items-center gap-2">
+        <Button variant="secondary" size="sm" onPress={() => void copy()}>
+          Copy
+        </Button>
+        <Button variant="primary" size="sm" onPress={onDone}>
+          Done
+        </Button>
+      </div>
+    </section>
+  );
+}

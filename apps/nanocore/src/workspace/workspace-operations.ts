@@ -72,9 +72,10 @@ import {
   isWorkspaceOperationAuthorized,
 } from '../policy/operation-authorizer.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import {
   fileWorkerListNotebookPageOrigins,
-  fileWorkerSyncWorkspaceConfigName,
+  fileWorkerSyncWorkspaceConfig,
   withTrackedFileWork,
 } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
@@ -553,6 +554,12 @@ export function createWorkspaceOperations(
     return offer;
   };
 
+  /** Shows a refusal that stands although the settings could not take it over. */
+  const asItStands = <T extends { readonly id: string }>(workspace: T) =>
+    runtimeConfig.isBlockingChannels(workspace.id)
+      ? { ...workspace, channels: 'off' as const }
+      : workspace;
+
   const repositorySupply = createWorkspaceRepositoryOperations({
     dataRoot,
     runtimeConfig,
@@ -625,7 +632,7 @@ export function createWorkspaceOperations(
                 return {
                   workspaceId,
                   workspace: WorkspaceRecordSchema.parse({
-                    ...projection.metadata,
+                    ...asItStands(projection.metadata),
                     counts: {
                       knowledgeEntryCount: await listedKnowledgeEntryCount(
                         dataRoot,
@@ -718,7 +725,7 @@ export function createWorkspaceOperations(
         if (pending && finalRelation.accessCause === 'membership' && membershipStatus !== 'active')
           throw accessDenied();
         const workspaceRecord = WorkspaceRecordSchema.parse({
-          ...projection.metadata,
+          ...asItStands(projection.metadata),
           counts: {
             knowledgeEntryCount: await listedKnowledgeEntryCount(
               dataRoot,
@@ -794,7 +801,7 @@ export function createWorkspaceOperations(
       try {
         const actor = publicOperationActor(context);
         const caller = userCaller(actor, context);
-        const { workspaceId, requestId, name, kind } = input;
+        const { workspaceId, requestId, name, kind, channels } = input;
         await context.recheckAdmission?.();
         return await withWorkspaceUpdateGate(workspaceId, async () => {
           const client = getCoreStorageClient(dataRoot);
@@ -806,7 +813,10 @@ export function createWorkspaceOperations(
               access: 'write',
               signal: context.signal,
             });
-            const committed = await client.write(
+            const block = () => {
+              if (channels === 'off') runtimeConfig.blockChannels(workspaceId);
+            };
+            const write = client.write(
               target,
               workspaceStorageOperations.ops.recordUpdate,
               {
@@ -818,16 +828,32 @@ export function createWorkspaceOperations(
                   updatedAt: new Date().toISOString(),
                   ...(name !== undefined ? { name } : {}),
                   ...(kind !== undefined ? { kind } : {}),
+                  ...(channels !== undefined ? { channels } : {}),
                 },
               },
               { signal: context.signal }
             );
+            const committed = await write.catch((error: unknown) => {
+              if (channels !== 'off' || error instanceof StorageOperationRefusalError) throw error;
+              // Without a record of the request, the refusal ends with this process.
+              block();
+              const { code, status } = projectOperationError(error) ?? {
+                code: 'recovery_required',
+                status: 409,
+              };
+              throw new OperationError(
+                code,
+                'OpenKit could not confirm that it saved the refusal of Channels. This Workspace refuses them now, but possibly only until OpenKit stops. Refuse Channels again.',
+                status,
+                { cause: error }
+              );
+            });
             // workspace.jsonc is the single owner of editable names (review2-n1-4f0842d45 A1/B2, S-5):
             // - Completed replay: zero file writes, project current authored name.
             // - Unconfirmed replay: refuse 409 recovery_required with zero file writes.
             // - Fresh commit: CAS-write workspace.jsonc off-Main, refuse 409 recovery_required on error or base-changed,
             //   then durably confirm completion in SQLite before returning 200.
-            if (name !== undefined) {
+            if (name !== undefined || channels !== undefined) {
               if (committed.replayed) {
                 if (!committed.value.configSyncCompleted) {
                   throw new OperationError(
@@ -837,6 +863,8 @@ export function createWorkspaceOperations(
                   );
                 }
               } else {
+                // A refusal holds from here on, also when one of the next steps fails.
+                block();
                 const expectedBaseDigest = committed.value.baseConfigDigest;
                 if (!expectedBaseDigest) {
                   throw new OperationError(
@@ -845,14 +873,14 @@ export function createWorkspaceOperations(
                     409
                   );
                 }
-                let synced: Awaited<ReturnType<typeof fileWorkerSyncWorkspaceConfigName>>;
+                let synced: Awaited<ReturnType<typeof fileWorkerSyncWorkspaceConfig>>;
                 try {
                   synced = await withTrackedFileWork(() =>
-                    fileWorkerSyncWorkspaceConfigName(
+                    fileWorkerSyncWorkspaceConfig(
                       {
                         dataRoot,
                         workspaceId,
-                        name,
+                        edit: { name, channels },
                         expectedBaseDigest,
                       },
                       context.signal
@@ -873,6 +901,17 @@ export function createWorkspaceOperations(
                     409
                   );
                 }
+                if (channels !== undefined)
+                  await runtimeConfig
+                    .publishWorkspaceChannels(workspaceId, channels)
+                    .catch((publishError: unknown) => {
+                      throw new OperationError(
+                        'recovery_required',
+                        'Workspace configuration updated, but the running server did not take it over. Change the setting again.',
+                        409,
+                        { cause: publishError }
+                      );
+                    });
                 try {
                   await client.write(
                     target,
@@ -882,6 +921,7 @@ export function createWorkspaceOperations(
                       confirm: {
                         workspaceId,
                         requestId,
+                        ...(channels !== undefined ? { channels } : {}),
                       },
                     },
                     { signal: context.signal }
@@ -894,7 +934,10 @@ export function createWorkspaceOperations(
                     { cause: confirmError }
                   );
                 }
-                await publishConfig(workspaceId, name).catch(() => undefined);
+                // The whole choice is stored now, so nothing else decides any more.
+                if (channels !== undefined) runtimeConfig.unblockChannels(workspaceId);
+                if (name !== undefined)
+                  await publishConfig(workspaceId, name).catch(() => undefined);
               }
             }
             const administratorEligible = isCurrentDeploymentAdministrator(owner, actor);
@@ -917,7 +960,7 @@ export function createWorkspaceOperations(
               throw new StoreRecordNotFoundError(`Workspace not found: ${workspaceId}`);
             }
             return WorkspaceRecordSchema.parse({
-              ...projection.metadata,
+              ...asItStands(projection.metadata),
               counts: {
                 knowledgeEntryCount: await listedKnowledgeEntryCount(
                   dataRoot,
@@ -979,7 +1022,7 @@ export function createWorkspaceOperations(
           ),
         };
         return WorkspaceDashboardResponseSchema.parse({
-          workspace: WorkspaceRecordSchema.parse({ ...projection.metadata, counts }),
+          workspace: WorkspaceRecordSchema.parse({ ...asItStands(projection.metadata), counts }),
           counts: {
             ...counts,
             providerCount: snapshot.providerRegistry.list().length,
@@ -1616,7 +1659,7 @@ export function createWorkspaceOperations(
         }
         const administratorEligible = isCurrentDeploymentAdministrator(owner, actor);
         const workspace = WorkspaceRecordSchema.parse({
-          ...projection.metadata,
+          ...asItStands(projection.metadata),
           counts: {
             knowledgeEntryCount: await listedKnowledgeEntryCount(
               dataRoot,
@@ -1864,6 +1907,7 @@ export function createWorkspaceOperations(
           acceptDamagedState: value.acceptDamagedState,
           fileAdmission,
           reloadRecoveredWorkspace,
+          channelsBlocked: () => runtimeConfig.isBlockingChannels(value.workspaceId),
           signal: context.signal,
         });
       } catch (error) {
@@ -1903,6 +1947,7 @@ export function createWorkspaceOperations(
           requestId: lifecycleRequestId(context),
           fileAdmission,
           reloadRecoveredWorkspace,
+          channelsBlocked: () => runtimeConfig.isBlockingChannels(value.workspaceId),
           signal: context.signal,
         });
       } catch (error) {
