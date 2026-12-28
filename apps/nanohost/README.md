@@ -29,7 +29,7 @@ Each directory of `src/` uses only the ones above it in this table. `main.rs` jo
 | `session/` | The connection to NanoCore. |
 | `workers/` | One attempt each: start and stop a Sandbox, get or build an image, move files, collect the changes of a Worker. |
 
-[Worker file collection](src/workers/workspace_collect.rs) compares files with the previous head. One collection admits 256 MiB of changed content across both scans. Each scan can read 2 GiB, including rereads. An unchanged file uses read capacity only. The 120-second collection deadline and the 2 GiB physical store limit apply independently.
+[Worker file collection](src/workers/workspace_collect.rs) compares files with the previous head. One collection admits 256 MiB of changed content across both scans. Each scan can read 2 GiB, including ignore files and rereads. An unchanged file uses read capacity only. Collection uses the earlier of the transfer deadline and 120 seconds from the start of collection through candidate staging, including Git child waits. A scan timeout returns `effect_failed` without shortening the transfer budget. The 2 GiB physical store limit applies separately.
 
 The code calls some parts "dormant": the renewal of provider credentials by OpenShell (`contract/openshell_provider*.rs`). Production does not use them to renew a credential.
 

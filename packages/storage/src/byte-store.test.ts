@@ -8,7 +8,6 @@ import {
   type ByteStoreLeaseAuditEvent,
   ByteStoreLeaseManager,
   type ByteStoreMountScope,
-  cleanupExecutorStoreAfterCanonicalProof,
   createLocalByteStore,
   createMemoryByteStore,
   replicateVerifiedBackup,
@@ -61,8 +60,8 @@ describe('portable ByteStore public contract across local and second stores (A-S
         tamper(relPath: string, bytes: Uint8Array) {
           writeFileSync(join(root, relPath), bytes);
         },
-        injectSymlink(relPath: string, target: string) {
-          symlinkSync(target, join(root, relPath));
+        drop(relPath: string) {
+          rmSync(join(root, relPath));
         },
       };
     }
@@ -76,7 +75,7 @@ describe('portable ByteStore public contract across local and second stores (A-S
       tamper(relPath: string, bytes: Uint8Array) {
         handle.corruptObjectForTest(relPath, bytes);
       },
-      injectSymlink: null,
+      drop: handle.dropObjectForTest,
     };
   }
 
@@ -271,47 +270,63 @@ describe('portable ByteStore public contract across local and second stores (A-S
   });
 
   it.each(['local', 'memory'] as const)(
-    '%s cleanup keeps a reused path, refuses shared custody and reports failed removal',
+    '%s read and verify reject wrong scope, missing bytes and a stale reference without disturbing its replacement',
     async (kind) => {
-      const { store } = createStorePair(kind, new ByteStoreLeaseManager());
+      const { store, drop } = createStorePair(kind, new ByteStoreLeaseManager());
       const canonical = createMemoryByteStore({ backendId: 'canonical', scope: SCOPE_A }).store;
       const locator = { ...SCOPE_A, path: 'same' };
       const original = await store.put(locator, Buffer.from('A'));
       if (!original.ok) throw new Error('Failed to create original');
       const ref = original.value.reference;
       expect((await canonical.put(locator, Buffer.from('A'))).ok).toBe(true);
-      const shared = await cleanupExecutorStoreAfterCanonicalProof(store, store, [ref]);
-      expect(shared.retainedWithoutCanonicalProof).toHaveLength(1);
       expect((await store.verify(ref)).ok).toBe(true);
       const other = { ...ref, knowledgeBaseId: 'kb_00000000-0000-7000-8000-000000000002' };
-      expect(
-        (await cleanupExecutorStoreAfterCanonicalProof(store, canonical, [other])).cleanedPaths
-      ).toEqual([]);
+      const denied = { ok: false, failure: { status: 'denied' } };
+      expect(await store.verify(other)).toEqual(denied);
+      expect(await store.read(other)).toEqual(denied);
       const unrelated = createMemoryByteStore({ backendId: 'unrelated', scope: SCOPE_B }).store;
       expect((await unrelated.put({ ...SCOPE_B, path: locator.path }, Buffer.from('A'))).ok).toBe(
         true
       );
-      expect(
-        (await cleanupExecutorStoreAfterCanonicalProof(store, unrelated, [ref])).cleanedPaths
-      ).toEqual([]);
-      expect(await store.delete(ref)).toEqual({ ok: true, value: { deleted: true } });
-      expect(
-        (await cleanupExecutorStoreAfterCanonicalProof(store, canonical, [ref]))
-          .retainedWithoutCanonicalProof
-      ).toMatchObject([{ path: 'same', failure: { reason: 'missing' } }]);
+      expect(await unrelated.verify(ref)).toEqual(denied);
+      expect(await unrelated.read(ref)).toEqual(denied);
+      expect((await store.read(ref)).ok).toBe(true);
+      drop(locator.path);
+      const missing = {
+        ok: false,
+        failure: { status: 'unavailable', reason: 'missing', reference: ref },
+      };
+      expect(await store.verify(ref)).toEqual(missing);
+      expect(await store.read(ref)).toEqual(missing);
       const replacement = await store.put(locator, Buffer.from('B'));
       if (!replacement.ok) throw new Error('Failed to reuse path');
-      const retry = await cleanupExecutorStoreAfterCanonicalProof(store, canonical, [ref]);
-      expect(retry.cleanedPaths).toEqual([]);
-      expect(retry.retainedWithoutCanonicalProof).toMatchObject([
-        { path: 'same', failure: { reason: 'changed' } },
-      ]);
+      const changed = {
+        ok: false,
+        failure: { status: 'unavailable', reason: 'changed', reference: ref },
+      };
+      expect(await store.verify(ref)).toEqual(changed);
+      expect(await store.read(ref)).toEqual(changed);
       expect((await store.verify(replacement.value.reference)).ok).toBe(true);
       expect((await canonical.verify(ref)).ok).toBe(true);
     }
   );
 
-  it('replicates verified backups from local store to a second store, detects replica corruption and missing bytes, and enforces separate executor cleanup after canonical proof', async () => {
+  it('refuses a matching object reached through a linked directory below the local root', async () => {
+    const root = makeRoot('openkit-bytestore-local-');
+    const outside = makeRoot('openkit-bytestore-outside-');
+    const store = createLocalByteStore({ backendId: 'local', root, scope: SCOPE_A });
+    const source = createLocalByteStore({ backendId: 'outside', root: outside, scope: SCOPE_A });
+    const locator = { ...SCOPE_A, path: 'linked/nested/file' };
+    const bytes = Buffer.from('A');
+    const written = await source.put(locator, bytes);
+    if (!written.ok) throw new Error('Failed to create independent object');
+    symlinkSync(join(outside, 'linked'), join(root, 'linked'));
+    expect((await store.read(written.value.reference)).ok).toBe(false);
+    expect((await store.verify(written.value.reference)).ok).toBe(false);
+    expect((await store.put(locator, bytes)).ok).toBe(false);
+  });
+
+  it('keeps returned bytes independently of the executor copy and detects missing or corrupt backup replicas', async () => {
     const localRoot = makeRoot('openkit-bytestore-canonical-');
     const executorRoot = makeRoot('openkit-bytestore-executor-');
     const canonicalStore: ByteStore = createLocalByteStore({
@@ -335,24 +350,32 @@ describe('portable ByteStore public contract across local and second stores (A-S
     // Executor produces both A and B; only A returns to canonical storage.
     const execA = await executorStore.put({ ...SCOPE_A, path: 'outputs/a.txt' }, bytesA);
     const execB = await executorStore.put({ ...SCOPE_A, path: 'outputs/b.txt' }, bytesB);
-    const canonA = await canonicalStore.put({ ...SCOPE_A, path: 'outputs/a.txt' }, bytesA);
+    if (!execA.ok || !execB.ok) throw new Error('Failed to create executor objects');
+    const returned = await executorStore.read(execA.value.reference);
+    if (!returned.ok) throw new Error('Failed to read executor A');
+    const canonA = await canonicalStore.put(
+      { ...SCOPE_A, path: 'outputs/a.txt' },
+      returned.value.bytes
+    );
     expect(execA.ok && execB.ok && canonA.ok).toBe(true);
-    if (!execA.ok || !execB.ok || !canonA.ok) return;
+    if (!canonA.ok) throw new Error('Failed to store canonical A');
+    expect(canonA.value.reference).toEqual(execA.value.reference);
+    expect((await canonicalStore.verify(execA.value.reference)).ok).toBe(true);
+    expect(await canonicalStore.verify(execB.value.reference)).toMatchObject({
+      ok: false,
+      failure: { status: 'unavailable', reason: 'missing' },
+    });
 
-    // Separate executor cleanup deletes A (proved in canonical store) and RETAINS B (missing in canonical store).
-    const cleanup = await cleanupExecutorStoreAfterCanonicalProof(executorStore, canonicalStore, [
-      execA.value.reference,
-      execB.value.reference,
-    ]);
-    expect(cleanup.cleanedPaths).toEqual(['outputs/a.txt']);
-    expect(cleanup.retainedWithoutCanonicalProof).toEqual([
-      {
-        path: 'outputs/b.txt',
-        failure: expect.objectContaining({ status: 'unavailable', reason: 'missing' }),
-      },
-    ]);
-    // Verify executor copy of A is gone while canonical copy of A and executor copy of B survive intact.
-    expect((await executorStore.read(execA.value.reference)).ok).toBe(false);
+    // A second backend name for the executor loses A with it. Only the separate root keeps A.
+    const alias = createLocalByteStore({ backendId: 'alias', root: executorRoot, scope: SCOPE_A });
+    expect((await alias.verify(execA.value.reference)).ok).toBe(true);
+    rmSync(join(executorRoot, 'outputs/a.txt'));
+    const absent = { ok: false, failure: { status: 'unavailable', reason: 'missing' } };
+    expect(await alias.verify(execA.value.reference)).toMatchObject(absent);
+    expect(await executorStore.read(execA.value.reference)).toMatchObject(absent);
+    const kept = await canonicalStore.read(execA.value.reference);
+    if (!kept.ok) throw new Error('Canonical A was not readable');
+    expect(Uint8Array.from(kept.value.bytes)).toEqual(bytesA);
     expect((await canonicalStore.verify(canonA.value.reference)).ok).toBe(true);
     expect((await executorStore.verify(execB.value.reference)).ok).toBe(true);
 

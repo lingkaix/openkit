@@ -12,8 +12,7 @@ import { STORAGE_LIMITS, type StorageContent, type StorageFailure } from './cont
 import {
   assertCanonicalDirectoryAsync,
   ensureTreeDirectory,
-  readCanonicalFileAsync,
-  removePrivateFileAsync,
+  readConfinedFile,
   writeCanonicalFileAtomicAsync,
 } from './local.js';
 
@@ -91,7 +90,6 @@ export interface ByteStore {
     }
   ): Promise<ByteStoreResult<{ readonly bytes: Uint8Array; readonly content: StorageContent }>>;
   verify(reference: ContentReference): Promise<ByteStoreResult<ByteStoreReplicaVerification>>;
-  delete(reference: ContentReference): Promise<ByteStoreResult<{ readonly deleted: boolean }>>;
   listMount(prefix?: string): Promise<ByteStoreResult<readonly ByteStoreListedEntry[]>>;
 }
 
@@ -297,11 +295,6 @@ function validateReferenceForStore(
   return { ok: true, value: ref };
 }
 
-// Reopening the same directory does not establish independent custody.
-const localRoots = new WeakMap<ByteStore, string>();
-// Puts only create. Exclude competing removals until the checked object has been unlinked.
-const deleting = new Set<string>();
-
 /** Local filesystem ByteStore backed by existing verified `@openkit/storage` local.ts helpers. */
 export function createLocalByteStore(options: {
   readonly backendId: string;
@@ -320,7 +313,7 @@ export function createLocalByteStore(options: {
     return target;
   };
 
-  const store: ByteStore = {
+  return {
     backendId,
     scope,
 
@@ -341,7 +334,7 @@ export function createLocalByteStore(options: {
         await assertCanonicalDirectoryAsync(root);
         // Check if an immutable object already exists at this locator; refuse silent replacement.
         try {
-          const existing = await readCanonicalFileAsync(target);
+          const existing = await readConfinedFile(root, locator.path, STORAGE_LIMITS.contentBytes);
           if (sha256Digest(existing) !== digest) {
             return {
               ok: false,
@@ -409,11 +402,10 @@ export function createLocalByteStore(options: {
       ) {
         return { ok: false, failure: { status: 'invalid-request' } };
       }
-      const target = resolveConfined(locator.path);
-      if (!target) return { ok: false, failure: { status: 'invalid-request' } };
+      if (!resolveConfined(locator.path))
+        return { ok: false, failure: { status: 'invalid-request' } };
       try {
-        await assertCanonicalDirectoryAsync(root);
-        const bytes = await readCanonicalFileAsync(target, undefined, undefined, maxBytes);
+        const bytes = await readConfinedFile(root, locator.path, maxBytes);
         if (sha256Digest(bytes) !== ref.contentDigest) {
           return {
             ok: false,
@@ -451,25 +443,6 @@ export function createLocalByteStore(options: {
       };
     },
 
-    async delete(reference) {
-      const checked = validateReferenceForStore(scope, reference);
-      if (!checked.ok) return checked;
-      const target = resolveConfined(checked.value.locator!.path);
-      if (!target) return { ok: false, failure: { status: 'invalid-request' } };
-      if (deleting.has(target)) return { ok: false, failure: { status: 'rescan-required' } };
-      deleting.add(target);
-      try {
-        const current = await store.read(checked.value);
-        if (!current.ok) return current;
-        await removePrivateFileAsync(target);
-        return { ok: true, value: { deleted: true } };
-      } catch (error) {
-        return { ok: false, failure: failureFromLocalError(error) };
-      } finally {
-        deleting.delete(target);
-      }
-    },
-
     async listMount(prefix = '') {
       if (!isSafeRelativePath(prefix, true)) {
         return { ok: false, failure: { status: 'invalid-request' } };
@@ -502,7 +475,7 @@ export function createLocalByteStore(options: {
             if (found.length >= STORAGE_LIMITS.scanEntries) {
               throw { result: { status: 'resource-limited' } satisfies StorageFailure };
             }
-            const bytes = await readCanonicalFileAsync(join(root, relPath));
+            const bytes = await readConfinedFile(root, relPath, STORAGE_LIMITS.contentBytes);
             found.push({
               path: relPath,
               byteLength: bytes.byteLength,
@@ -517,8 +490,6 @@ export function createLocalByteStore(options: {
       }
     },
   };
-  localRoots.set(store, root);
-  return store;
 }
 
 /** Second ByteStore implementation backed by an isolated in-memory object map (non-local store proof). */
@@ -643,17 +614,6 @@ export function createMemoryByteStore(options: {
       };
     },
 
-    async delete(reference) {
-      const checked = validateReferenceForStore(scope, reference);
-      if (!checked.ok) return checked;
-      const path = checked.value.locator!.path;
-      const entry = objects.get(path);
-      if (entry && sha256Digest(entry.bytes) !== checked.value.contentDigest) {
-        return { ok: false, failure: { status: 'unavailable', reason: 'changed', reference } };
-      }
-      return { ok: true, value: { deleted: objects.delete(path) } };
-    },
-
     async listMount(prefix = '') {
       if (!isSafeRelativePath(prefix, true)) {
         return { ok: false, failure: { status: 'invalid-request' } };
@@ -752,63 +712,4 @@ export async function replicateVerifiedBackup(
     unavailable,
     totalBytes,
   };
-}
-
-/** Outcome of separate executor cleanup after proving canonical custody (A-STO-44). */
-export interface ExecutorCleanupReport {
-  readonly cleanedPaths: readonly string[];
-  readonly retainedWithoutCanonicalProof: readonly {
-    readonly path: string;
-    readonly failure: StorageFailure;
-  }[];
-}
-
-/**
- * Removes executor-side copies only after the canonical ByteStore independently verifies each digest.
- * Any reference missing or altered in canonical storage keeps its executor copy intact.
- */
-export async function cleanupExecutorStoreAfterCanonicalProof(
-  executorStore: ByteStore,
-  canonicalStore: ByteStore,
-  references: readonly ContentReference[]
-): Promise<ExecutorCleanupReport> {
-  const cleanedPaths: string[] = [];
-  const retainedWithoutCanonicalProof: {
-    readonly path: string;
-    readonly failure: StorageFailure;
-  }[] = [];
-
-  const root = localRoots.get(executorStore);
-  const shared =
-    executorStore.backendId === canonicalStore.backendId ||
-    (root !== undefined && root === localRoots.get(canonicalStore));
-  for (const reference of references) {
-    const checked = validateReferenceForStore(executorStore.scope, reference);
-    const path = reference.locator?.path ?? '';
-    if (shared || !checked.ok) {
-      retainedWithoutCanonicalProof.push({
-        path,
-        failure: checked.ok ? { status: 'denied' } : checked.failure,
-      });
-      continue;
-    }
-    const proof = await canonicalStore.verify(checked.value);
-    if (!proof.ok) {
-      retainedWithoutCanonicalProof.push({ path, failure: proof.failure });
-      continue;
-    }
-    const removed = await executorStore.delete(checked.value);
-    if (removed.ok && removed.value.deleted) {
-      cleanedPaths.push(path);
-    } else {
-      retainedWithoutCanonicalProof.push({
-        path,
-        failure: removed.ok
-          ? { status: 'unavailable', reason: 'missing', reference: checked.value }
-          : removed.failure,
-      });
-    }
-  }
-
-  return { cleanedPaths, retainedWithoutCanonicalProof };
 }
