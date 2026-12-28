@@ -8,6 +8,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -31,6 +32,7 @@ import {
   readSupplyCatalogDocumentInTx,
   withdrawSkillCandidateInTx,
 } from '../catalog/supply-catalog-sql.js';
+import { supplyCopy } from '../catalog/supply-copy.js';
 import {
   type ConvertLightAppSqliteForA1Fn,
   convertA1DataRootInStaging,
@@ -70,6 +72,7 @@ import {
 } from '../workspace/channel-refusal.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { applyNativeScopeMigrations, LIGHT_APP_DB_BASENAME } from './migrate.js';
+import { WorkspaceCopy } from './workspace-copy.js';
 
 const tempDirs: string[] = [];
 const liveDataRoots: string[] = [];
@@ -1799,5 +1802,300 @@ describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and 
       })
     ).toThrow(/Retained Skill payload tree verification failed/i);
     expect(snapshotTreeDigests(sourceRoot)).toEqual(damagedBefore);
+  });
+
+  it('verifies every active and inactive retained plugin digest before and after copy, preserves valid .tmp payload files, passes supplyCopy.verify, and refuses missing/altered/symlinked trees unchanged', () => {
+    const sourceRoot = makeDir('s2-plugin-bytes-src-');
+    const recoveryRoot = makeDir('s2-plugin-bytes-rec-');
+    const candRoot = makeDir('s2-plugin-bytes-cand-');
+    seedBaselineRoots(sourceRoot, recoveryRoot, 'dep_0195f000-0000-7000-8000-000000000021');
+
+    const writePluginTree = (
+      catalogRoot: string,
+      entryId: string,
+      files: Readonly<Record<string, string>>
+    ): { readonly digest: string; readonly targetDir: string } => {
+      const staging = makeDir(`s2-plugin-tree-${entryId}-`);
+      for (const [relPath, body] of Object.entries(files)) {
+        const full = join(staging, relPath);
+        mkdirSync(join(full, '..'), { recursive: true });
+        writeFileSync(full, body, 'utf8');
+      }
+      const { digest } = digestOpenKitTree(staging);
+      const targetDir = join(
+        catalogRoot,
+        'plugin-snapshots',
+        entryId,
+        digest.slice('sha256:'.length)
+      );
+      mkdirSync(targetDir, { recursive: true });
+      for (const [relPath, body] of Object.entries(files)) {
+        const full = join(targetDir, relPath);
+        mkdirSync(join(full, '..'), { recursive: true });
+        writeFileSync(full, body, 'utf8');
+      }
+      return { digest, targetDir };
+    };
+
+    const writeSkillWithTmp = (catalogRoot: string, entryId: string) => {
+      const staging = makeDir(`s2-skill-tmp-${entryId}-`);
+      writeFileSync(
+        join(staging, 'SKILL.md'),
+        `---\nname: ${entryId}\ndescription: Skill with .tmp asset\n---\n# ${entryId}\n`
+      );
+      writeFileSync(join(staging, 'notes.tmp'), 'retained skill note with .tmp suffix\n');
+      writeFileSync(join(staging, '.tmp-header'), 'retained dot-tmp prefix asset\n');
+      const tree = digestOpenKitTree(staging);
+      const targetDir = join(
+        catalogRoot,
+        'skill-snapshots',
+        entryId,
+        tree.digest.slice('sha256:'.length)
+      );
+      mkdirSync(targetDir, { recursive: true });
+      copyFileSync(join(staging, 'SKILL.md'), join(targetDir, 'SKILL.md'));
+      copyFileSync(join(staging, 'notes.tmp'), join(targetDir, 'notes.tmp'));
+      copyFileSync(join(staging, '.tmp-header'), join(targetDir, '.tmp-header'));
+      const inventory = tree.entries.map((entry) => ({
+        executable: entry.kind === 2,
+        kind: entry.kind === 0 ? ('directory' as const) : ('file' as const),
+        path: entry.path,
+        sha256:
+          entry.kind === 0
+            ? null
+            : `sha256:${createHash('sha256')
+                .update(entry.content ?? Buffer.alloc(0))
+                .digest('hex')}`,
+        size: entry.kind === 0 ? 0 : (entry.content?.length ?? 0),
+      }));
+      return { digest: tree.digest, inventory, targetDir };
+    };
+
+    const srcWsCatalogRoot = join(sourceRoot, 'workspaces', WS_TEAM_ID, 'catalog');
+    mkdirSync(srcWsCatalogRoot, { recursive: true });
+    const skillWithTmp = writeSkillWithTmp(srcWsCatalogRoot, 'tmp-skill');
+    const pluginInactiveV1 = writePluginTree(srcWsCatalogRoot, 'pack-alpha', {
+      'plugin.json': JSON.stringify({ name: 'pack-alpha', version: '1' }),
+      'templates/example.tmp': 'inactive plugin template with .tmp suffix\n',
+      '.tmp-manifest': 'dot-tmp prefix payload\n',
+    });
+    const pluginActiveV2 = writePluginTree(srcWsCatalogRoot, 'pack-alpha', {
+      'plugin.json': JSON.stringify({ name: 'pack-alpha', version: '2' }),
+      'assets/data.tmp': 'active plugin payload with .tmp suffix\n',
+    });
+
+    const wsCatalogDoc = {
+      schemaVersion: 1,
+      scope: 'workspace',
+      revision: 3,
+      skills: {
+        entries: [
+          {
+            id: 'tmp-skill',
+            displayName: 'Tmp Skill',
+            description: 'Skill retaining .tmp payload files',
+            availability: 'available',
+            currentDigest: skillWithTmp.digest,
+          },
+        ],
+        versions: [
+          {
+            entryId: 'tmp-skill',
+            digest: skillWithTmp.digest,
+            digestFormat: OPENKIT_TREE_DIGEST_FORMAT,
+            contentState: 'retained',
+            createdAt: '2026-12-28T10:00:00.000Z',
+            producer: { kind: 'user', id: USR_ALICE_ID },
+            inventory: skillWithTmp.inventory,
+            provenance: {
+              baseDigest: null,
+              pluginMemberKey: null,
+              pluginVersionDigest: null,
+              sourceCommit: null,
+              sourceSubpath: null,
+              uploadedSourceId: null,
+            },
+            publisherVersion: null,
+          },
+        ],
+        pins: [{ entryId: 'tmp-skill', digest: skillWithTmp.digest }],
+        candidates: [],
+      },
+      mcp: { entries: [], versions: [], bindings: [], disabledServerIds: [] },
+      plugins: {
+        entries: [
+          {
+            id: 'pack-alpha',
+            displayName: 'Pack Alpha',
+            description: 'Plugin with active and inactive retained versions',
+            availability: 'available',
+          },
+        ],
+        versions: [
+          {
+            entryId: 'pack-alpha',
+            digest: pluginInactiveV1.digest,
+            digestFormat: OPENKIT_TREE_DIGEST_FORMAT,
+            createdAt: '2026-12-27T10:00:00.000Z',
+            members: [],
+            provenance: { sourceCommit: null, uploadedSourceId: pluginInactiveV1.digest },
+            publisherLabel: 'local',
+          },
+          {
+            entryId: 'pack-alpha',
+            digest: pluginActiveV2.digest,
+            digestFormat: OPENKIT_TREE_DIGEST_FORMAT,
+            createdAt: '2026-12-28T10:00:00.000Z',
+            members: [],
+            provenance: { sourceCommit: null, uploadedSourceId: pluginActiveV2.digest },
+            publisherLabel: 'local',
+          },
+        ],
+        installations: [
+          {
+            pluginId: 'pack-alpha',
+            versionDigest: pluginActiveV2.digest,
+            selectedPackageKeys: [],
+            memberOverrides: [],
+          },
+        ],
+      },
+      lightApps: { entries: [], versions: [], pins: [] },
+    };
+    writeFileSync(
+      join(srcWsCatalogRoot, 'catalog.json'),
+      `${JSON.stringify(wsCatalogDoc, null, 2)}\n`
+    );
+
+    const sourceBefore = snapshotTreeDigests(sourceRoot);
+    convertA1DataRootInStaging({
+      sourceRoot,
+      recoveryCopyRoot: recoveryRoot,
+      candidateRoot: candRoot,
+      sqlRunner: testSqlRunner,
+      conversionAuditEventId: 'aud_plugin_bytes_ok',
+      convertedAt: '2026-12-28T12:15:00.000Z',
+    });
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(sourceBefore);
+
+    // Exact .tmp payloads survive in both Skill and Plugin trees, and catalog/supply-copy.ts verify passes!
+    const candWsRoot = join(candRoot, 'workspaces', WS_TEAM_ID);
+    expect(
+      readFileSync(
+        join(
+          candWsRoot,
+          'catalog',
+          'skill-snapshots',
+          'tmp-skill',
+          skillWithTmp.digest.slice('sha256:'.length),
+          'notes.tmp'
+        ),
+        'utf8'
+      )
+    ).toBe('retained skill note with .tmp suffix\n');
+    expect(
+      readFileSync(
+        join(
+          candWsRoot,
+          'catalog',
+          'plugin-snapshots',
+          'pack-alpha',
+          pluginInactiveV1.digest.slice('sha256:'.length),
+          'templates',
+          'example.tmp'
+        ),
+        'utf8'
+      )
+    ).toBe('inactive plugin template with .tmp suffix\n');
+    expect(
+      readFileSync(
+        join(
+          candWsRoot,
+          'catalog',
+          'plugin-snapshots',
+          'pack-alpha',
+          pluginInactiveV1.digest.slice('sha256:'.length),
+          '.tmp-manifest'
+        ),
+        'utf8'
+      )
+    ).toBe('dot-tmp prefix payload\n');
+
+    const candWsDb = new Database(testSqlRunner.resolveWorkspaceDbPath(candRoot, WS_TEAM_ID), {
+      readonly: true,
+    });
+    try {
+      const wsTx = wrapDb(candWsDb);
+      supplyCopy[0]!.verify(
+        new WorkspaceCopy(WS_TEAM_ID, candWsRoot, new Set(), wsTx as never, false)
+      );
+    } finally {
+      candWsDb.close();
+    }
+
+    // Negative 1: Altered inactive retained plugin bytes refuse with source & recovery unchanged.
+    const recoveryBefore = snapshotTreeDigests(recoveryRoot);
+    writeFileSync(
+      join(pluginInactiveV1.targetDir, 'templates', 'example.tmp'),
+      'TAMPERED INACTIVE PLUGIN BYTES\n'
+    );
+    const alteredBefore = snapshotTreeDigests(sourceRoot);
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot,
+        recoveryCopyRoot: recoveryRoot,
+        candidateRoot: makeDir('s2-plugin-altered-'),
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_plugin_altered',
+        convertedAt: '2026-12-28T12:16:00.000Z',
+      })
+    ).toThrow(/Retained Plugin payload tree verification failed/i);
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(alteredBefore);
+    expect(snapshotTreeDigests(recoveryRoot)).toEqual(recoveryBefore);
+
+    // Negative 2: Missing active plugin tree refuses with source & recovery unchanged.
+    writeFileSync(
+      join(pluginInactiveV1.targetDir, 'templates', 'example.tmp'),
+      'inactive plugin template with .tmp suffix\n'
+    );
+    rmSync(pluginActiveV2.targetDir, { recursive: true, force: true });
+    const missingBefore = snapshotTreeDigests(sourceRoot);
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot,
+        recoveryCopyRoot: recoveryRoot,
+        candidateRoot: makeDir('s2-plugin-missing-'),
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_plugin_missing',
+        convertedAt: '2026-12-28T12:17:00.000Z',
+      })
+    ).toThrow(/Retained Plugin payload tree verification failed/i);
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(missingBefore);
+    expect(snapshotTreeDigests(recoveryRoot)).toEqual(recoveryBefore);
+
+    // Negative 3: Symlink inside retained catalog directory refuses with source & recovery unchanged.
+    mkdirSync(join(pluginActiveV2.targetDir, 'assets'), { recursive: true });
+    writeFileSync(
+      join(pluginActiveV2.targetDir, 'plugin.json'),
+      JSON.stringify({ name: 'pack-alpha', version: '2' })
+    );
+    writeFileSync(
+      join(pluginActiveV2.targetDir, 'assets', 'data.tmp'),
+      'active plugin payload with .tmp suffix\n'
+    );
+    symlinkSync('/etc/hosts', join(srcWsCatalogRoot, 'escape-link'));
+    const symlinkBefore = snapshotTreeDigests(sourceRoot);
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot,
+        recoveryCopyRoot: recoveryRoot,
+        candidateRoot: makeDir('s2-plugin-symlink-'),
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_plugin_symlink',
+        convertedAt: '2026-12-28T12:18:00.000Z',
+      })
+    ).toThrow(/Unsupported retained catalog filesystem entry|symbolic link/i);
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(symlinkBefore);
+    expect(snapshotTreeDigests(recoveryRoot)).toEqual(recoveryBefore);
   });
 });
