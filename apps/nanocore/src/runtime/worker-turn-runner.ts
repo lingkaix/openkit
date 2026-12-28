@@ -4068,6 +4068,7 @@ export function createWorkerTurnRunner(deps: {
       });
       return;
     }
+    const responsibleUserId = responsibleUserIdForActor(storedTurn.triggerActor);
     if (pinnedResolution.kind === 'unpinned') {
       if (runtimeConfig.hasActiveS2Config()) {
         job.queueWait.finish('rejected');
@@ -4101,6 +4102,15 @@ export function createWorkerTurnRunner(deps: {
           ref.key.kind === 'workspace.data-sources' &&
           ref.key.instanceId === 'default'
       );
+      const hasPinnedUserPreferences =
+        responsibleUserId !== undefined &&
+        pinnedResolution.refs.some(
+          (ref) =>
+            ref.key.scopeKind === 'user' &&
+            ref.key.ownerId === responsibleUserId &&
+            ref.key.kind === 'user.preferences' &&
+            ref.key.instanceId === 'default'
+        );
       try {
         // A pinned Turn with no stored workspace.data-sources reference had no data sources at
         // admission; clear the overlay catalog so a repository added later in live B cannot leak.
@@ -4110,6 +4120,21 @@ export function createWorkerTurnRunner(deps: {
               scopeKind: 'workspace',
               ownerId: workspaceId,
               kind: 'workspace.data-sources',
+              instanceId: 'default',
+            },
+            null,
+            true
+          );
+        }
+        // A pinned Turn with no stored user.preferences reference for its responsible User had no
+        // saved preferences at admission; clear that User's entry in the isolated overlay so
+        // preferences saved while the Turn waited cannot alter its model or profile.
+        if (responsibleUserId && !hasPinnedUserPreferences) {
+          overlayManager.publishCommittedConfigRevision(
+            {
+              scopeKind: 'user',
+              ownerId: responsibleUserId,
+              kind: 'user.preferences',
               instanceId: 'default',
             },
             null,
@@ -4164,7 +4189,6 @@ export function createWorkerTurnRunner(deps: {
       return;
     }
     const workspaceConfig = findWorkspaceConfig(setupSnapshot, workspaceId)?.config;
-    const responsibleUserId = responsibleUserIdForActor(storedTurn.triggerActor);
     const userConfig = responsibleUserId
       ? setupSnapshot.userConfigs.find(({ userId }) => userId === responsibleUserId)?.config
       : undefined;

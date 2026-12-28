@@ -687,6 +687,40 @@ export function createExecutionModule(
       goalId: null,
       taskId: null,
     };
+    const providerIds = collectResolvedProviderIds(setup.logicalModels.allowed);
+    const allowedModelIds = new Set(setup.logicalModels.allowed.map((model) => model.id));
+    const usesModelPresets = snapshot.gatewayConfig.logicalModels.some(
+      (model) => allowedModelIds.has(model.id) && model.routes === 'preset'
+    );
+    const catalogProviderKeys = new Set(Object.keys(snapshot.modelCatalog.providers));
+    const usesModelCatalog =
+      catalogProviderKeys.size > 0 &&
+      providerIds.some((providerId) => {
+        const profile = snapshot.providerRegistry.get(providerId);
+        return (
+          catalogProviderKeys.has(providerId) ||
+          (profile?.vendor !== undefined && catalogProviderKeys.has(profile.vendor))
+        );
+      });
+    const usesSupplyCatalog =
+      (setup.manifest.skills?.length ?? 0) > 0 ||
+      (setup.manifest.mcp?.length ?? 0) > 0 ||
+      snapshot.workspaceMcpServerCatalogs.some(
+        (c) => c.workspaceId === replaceNow.workspaceId && c.catalog.servers.length > 0
+      );
+    const usesWorkspaceDataSources = snapshot.workspaceDataSourceCatalogs.some(
+      (c) => c.workspaceId === replaceNow.workspaceId && c.catalog.sources.length > 0
+    );
+    const configRefs = selectAdmittedTurnConfigRefs(snapshot, {
+      workspaceId: replaceNow.workspaceId,
+      userId: actor.userId,
+      agentId: selectedAgent.id,
+      providerIds,
+      usesModelPresets,
+      usesModelCatalog,
+      usesSupplyCatalog,
+      usesWorkspaceDataSources,
+    });
     const { turn } = await admitStartedTurn(history, 'turn.start', {
       requestId,
       threadId: replaceNow.threadId,
@@ -702,6 +736,7 @@ export function createExecutionModule(
         agentProfileId: null,
         configVersion: snapshot.version,
         captureCoverage: captureCoverageOf(snapshot, replaceNow.workspaceId),
+        configRefs,
         ...(setup.manifest.models.reasoningEffort === undefined
           ? {}
           : { reasoningEffort: setup.manifest.models.reasoningEffort }),
