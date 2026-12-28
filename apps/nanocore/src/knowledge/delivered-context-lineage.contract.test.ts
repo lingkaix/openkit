@@ -16,7 +16,7 @@ import {
   toolNames,
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
-import { page } from '../test-support/workspace-content.js';
+import { contentDigest, page } from '../test-support/workspace-content.js';
 
 /*
  * M7 Slice D (A-KNW-17..19, A-KNW-27..30, A-PRT-20, A-EVD-4/7/8):
@@ -51,6 +51,7 @@ async function extractExportSections(archive: Buffer): Promise<{
   readonly knowledgePages: string;
   readonly knowledgeSources: string;
   readonly conversations: string;
+  readonly items: unknown[];
   readonly all: string;
 }> {
   const entries = extract();
@@ -59,6 +60,7 @@ async function extractExportSections(archive: Buffer): Promise<{
   let knowledgePages = '';
   let knowledgeSources = '';
   let conversations = '';
+  const items: unknown[] = [];
   let all = '';
   for await (const entry of entries) {
     const { name } = entry.header;
@@ -69,10 +71,13 @@ async function extractExportSections(archive: Buffer): Promise<{
       knowledgePages += `${name}\n${content}\n`;
     if (/^knowledge\/sources\/|^records\/knowledge-sources\.jsonl$/.test(name))
       knowledgeSources += `${name}\n${content}\n`;
+    if (name === 'records/items.jsonl') {
+      for (const row of content.trim().split('\n')) items.push(JSON.parse(row));
+    }
     if (/^records\/(?:items|item-revisions|threads|turns)\.jsonl$/.test(name))
       conversations += `${name}\n${content}\n`;
   }
-  return { entryNames, knowledgePages, knowledgeSources, conversations, all };
+  return { entryNames, knowledgePages, knowledgeSources, conversations, items, all };
 }
 
 beforeAll(async () => {
@@ -92,7 +97,8 @@ it('traces Source revision -> notebook revision -> delivered excerpt -> export, 
   const { workspaceId, owner, administrator } = team;
   const SOURCE_TOKEN = 'amber-compass-742';
   const EXCERPT_TOKEN = 'cobalt-harbor-918';
-  const QUOTED_ANSWER = `Verified from the notebook: ${EXCERPT_TOKEN} is stored in vault bay 4.`;
+  const fact = `${EXCERPT_TOKEN} is stored in vault bay 4.`;
+  const quotedAnswer = `Verified from the notebook: ${fact}`;
 
   // 1. Register an attributed Source revision.
   const registered = ok(
@@ -131,7 +137,7 @@ it('traces Source revision -> notebook revision -> delivered excerpt -> export, 
     )
   );
   const head2 = created.notebookRevision as string;
-  ok(
+  const indexed = ok(
     await core.call(
       'knowledge.notebook.create',
       {
@@ -164,24 +170,38 @@ it('traces Source revision -> notebook revision -> delivered excerpt -> export, 
     )
   ).id as string;
 
+  const published = ok(await core.call('knowledge.notebook.list', { workspaceId }, owner.session));
+  const vault = published.pages.find((entry: { id: string }) => entry.id === 'harbor-vault');
+  const revision = indexed.notebookRevision;
+  expect(published.notebookRevision).toBe(revision);
+  const pageIdentity = {
+    revision,
+    contentDigest: contentDigest(vault.content),
+    sourceReferences: [sourceRef],
+  };
+  let delivered: unknown;
+  let managerAnswer: unknown;
   provider.answer = (request) => {
+    const result = lastToolResult(request) as Any;
     if (isManager(request)) {
-      const result = lastToolResult(request) as Any;
       if (result === undefined) return use('knowledge_retrieval', { query: EXCERPT_TOKEN });
-      if (result.selected) return use('knowledge_page_read', { pageId: 'harbor-vault' });
+      if (result.selected)
+        return use('knowledge_page_read', { pageId: result.selected[0]?.pageId });
+      delivered = result;
+      const excerpt = result.content?.match(/The manifest states ([^\n]+)/)?.[1];
       return use('knowledge_result', {
-        answer: QUOTED_ANSWER,
-        citationIds: ['harbor-vault'],
+        answer: excerpt,
+        citationIds: [result.pageId],
         uncertainty: null,
       });
     }
-    const result = lastToolResult(request) as Any;
     if (result === undefined)
       return use('knowledge_ask', { question: `Where is ${EXCERPT_TOKEN}?` });
-    return { text: QUOTED_ANSWER };
+    managerAnswer = result;
+    return { text: `Verified from the notebook: ${result.answer}` };
   };
 
-  ok(
+  const submitted = ok(
     await core.call(
       'conversation.submit',
       {
@@ -194,6 +214,9 @@ it('traces Source revision -> notebook revision -> delivered excerpt -> export, 
     )
   );
 
+  expect(delivered).toMatchObject({ ...pageIdentity, content: vault.content });
+  expect(managerAnswer).toMatchObject({ answer: fact, citations: [pageIdentity] });
+  const expectedItem = { id: submitted.item.id, type: 'assistant-message', text: quotedAnswer };
   const itemsAfterAnswer = ok(
     await core.call('thread.items', { workspaceId, threadId }, owner.session)
   ).items as Array<{ id: string; turnId: string; type: string; text?: string }>;
@@ -201,6 +224,7 @@ it('traces Source revision -> notebook revision -> delivered excerpt -> export, 
     .reverse()
     .find((item) => item.type !== 'user-message' && item.text?.includes(EXCERPT_TOKEN));
   expect(answerItem).toBeDefined();
+  expect(answerItem).toMatchObject(expectedItem);
 
   // Run one maintenance turn to advance learning cursor, then confirm learning cursor is stripped
   // from public turn.read and workspace.export.
@@ -283,6 +307,7 @@ it('traces Source revision -> notebook revision -> delivered excerpt -> export, 
     await core.call('thread.items', { workspaceId, threadId }, owner.session)
   ).items as Array<{ text?: string }>;
   expect(itemsAfterMask.some((item) => item.text?.includes(EXCERPT_TOKEN))).toBe(true);
+  expect(itemsAfterMask).toContainEqual(expect.objectContaining(expectedItem));
 
   // Export excludes masked Knowledge page, excludes internal learning cursor / turn-knowledge
   // traces, and preserves quoted conversation history.
@@ -302,6 +327,9 @@ it('traces Source revision -> notebook revision -> delivered excerpt -> export, 
   expect(sections.knowledgeSources).toContain(registered.id);
   expect(sections.knowledgeSources).toContain(registered.contentDigest);
   expect(sections.conversations).toContain(EXCERPT_TOKEN);
+  expect(sections.items).toContainEqual(
+    expect.objectContaining({ ...expectedItem, turnId: answerItem!.turnId })
+  );
   expect(sections.all).not.toContain('learnedThroughAdmissionOrder');
   expect(sections.all).not.toMatch(/knowledgeTraces|turn-knowledge/);
 
@@ -321,6 +349,15 @@ it('traces Source revision -> notebook revision -> delivered excerpt -> export, 
   expect(traceFiles.length).toBeGreaterThan(0);
   const traceBody = readFileSync(join(traceDir, traceFiles[0]!), 'utf8');
   expect(traceBody).toContain('harbor-vault');
+  const selected = traceFiles.flatMap(
+    (name) => JSON.parse(readFileSync(join(traceDir, name), 'utf8')).selected
+  );
+  expect(selected.filter((entry) => !entry.delivery)).toContainEqual(
+    expect.objectContaining({
+      reference: expect.objectContaining({ objectId: 'harbor-vault' }),
+      ...pageIdentity,
+    })
+  );
   renameSync(traceDir, `${traceDir}-missing`);
 
   let seenPrompt = '';

@@ -51,33 +51,27 @@ export interface ByteStoreListedEntry {
 }
 
 /** Lifecycle-only audit event for storage access leases (A-STO-108: per lifecycle, never per byte). */
-export interface ByteStoreLeaseAuditEvent {
+export interface ByteStoreLeaseAuditEvent extends ByteStoreMountScope {
   readonly kind: 'lease.issued' | 'lease.revoked' | 'lease.expired';
   readonly leaseId: string;
   readonly grantId: string;
-  readonly ownerScope: KnowledgeOwnerScope;
-  readonly mount: string;
   readonly allowedPrefix: string;
   readonly occurredAtMs: number;
 }
 
 /** Active read-only lease binding a Policy grant to one confined mount prefix and expiry. */
-export interface ByteStoreLease {
+export interface ByteStoreLease extends ByteStoreMountScope {
   readonly leaseId: string;
   readonly grantId: string;
-  readonly ownerScope: KnowledgeOwnerScope;
-  readonly mount: string;
   readonly allowedPrefix: string;
   readonly mode: 'read-only';
   readonly issuedAtMs: number;
   readonly expiresAtMs: number;
-  revokedAtMs: number | null;
 }
 
 /** Read-only lease reference passed to ByteStore.read when scoped lease enforcement applies. */
 export interface ByteStoreLeaseCheck {
   readonly leaseId: string;
-  readonly nowMs?: number;
 }
 
 /** Portable byte-store interface shared by local and non-local backends (A-STO-106..108). */
@@ -97,7 +91,7 @@ export interface ByteStore {
     }
   ): Promise<ByteStoreResult<{ readonly bytes: Uint8Array; readonly content: StorageContent }>>;
   verify(reference: ContentReference): Promise<ByteStoreResult<ByteStoreReplicaVerification>>;
-  delete(locator: ByteStoreLocator): Promise<ByteStoreResult<{ readonly deleted: boolean }>>;
+  delete(reference: ContentReference): Promise<ByteStoreResult<{ readonly deleted: boolean }>>;
   listMount(prefix?: string): Promise<ByteStoreResult<readonly ByteStoreListedEntry[]>>;
 }
 
@@ -154,6 +148,12 @@ function failureFromLocalError(error: unknown, reference?: ContentReference): St
     }
     return failure;
   }
+  if (
+    error instanceof Error &&
+    error.message === 'Canonical input size exceeds its allowed byte bound.'
+  ) {
+    return { status: 'resource-limited' };
+  }
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
   if (code === 'ENOENT') {
     return { status: 'unavailable', reason: 'missing', ...(reference ? { reference } : {}) };
@@ -166,7 +166,7 @@ function failureFromLocalError(error: unknown, reference?: ContentReference): St
 
 /** Manages in-memory read-only storage access leases under existing Policy grants (A-STO-108). */
 export class ByteStoreLeaseManager {
-  readonly #leases = new Map<string, ByteStoreLease>();
+  readonly #leases = new Map<string, { lease: ByteStoreLease; timer: NodeJS.Timeout }>();
   readonly #onLifecycleEvent: ((event: ByteStoreLeaseAuditEvent) => void) | undefined;
 
   constructor(options?: {
@@ -176,14 +176,13 @@ export class ByteStoreLeaseManager {
   }
 
   /** Issues one time-bounded read-only lease for a confined mount prefix. */
-  issueLease(input: {
-    readonly grantId: string;
-    readonly ownerScope: KnowledgeOwnerScope;
-    readonly mount: string;
-    readonly allowedPrefix: string;
-    readonly ttlMs: number;
-    readonly nowMs?: number;
-  }): ByteStoreLease {
+  issueLease(
+    input: ByteStoreMountScope & {
+      readonly grantId: string;
+      readonly allowedPrefix: string;
+      readonly ttlMs: number;
+    }
+  ): ByteStoreLease {
     if (
       !input.grantId.trim() ||
       !input.mount.trim() ||
@@ -193,78 +192,74 @@ export class ByteStoreLeaseManager {
     ) {
       throw new Error('Invalid storage lease parameters.');
     }
-    const issuedAtMs = input.nowMs ?? Date.now();
-    const lease: ByteStoreLease = {
+    const issuedAtMs = Date.now();
+    const lease: ByteStoreLease = Object.freeze({
       leaseId: `lease_${randomUUID()}`,
       grantId: input.grantId,
-      ownerScope: input.ownerScope,
+      ownerScope: Object.freeze({ ...input.ownerScope }),
+      knowledgeBaseId: input.knowledgeBaseId,
       mount: input.mount,
       allowedPrefix: input.allowedPrefix,
       mode: 'read-only',
       issuedAtMs,
       expiresAtMs: issuedAtMs + input.ttlMs,
-      revokedAtMs: null,
-    };
-    this.#leases.set(lease.leaseId, lease);
-    this.#onLifecycleEvent?.({
-      kind: 'lease.issued',
-      leaseId: lease.leaseId,
-      grantId: lease.grantId,
-      ownerScope: lease.ownerScope,
-      mount: lease.mount,
-      allowedPrefix: lease.allowedPrefix,
-      occurredAtMs: issuedAtMs,
     });
+    this.#schedule(lease, input.ttlMs);
+    this.#audit('lease.issued', lease, issuedAtMs);
     return lease;
   }
 
-  /** Revokes one active lease immediately and emits a single lifecycle audit event. */
-  revokeLease(leaseId: string, nowMs = Date.now()): boolean {
-    const lease = this.#leases.get(leaseId);
-    if (!lease || lease.revokedAtMs !== null) return false;
-    lease.revokedAtMs = nowMs;
+  #audit(kind: ByteStoreLeaseAuditEvent['kind'], lease: ByteStoreLease, occurredAtMs: number) {
     this.#onLifecycleEvent?.({
-      kind: 'lease.revoked',
+      kind,
+      knowledgeBaseId: lease.knowledgeBaseId,
       leaseId: lease.leaseId,
       grantId: lease.grantId,
       ownerScope: lease.ownerScope,
       mount: lease.mount,
       allowedPrefix: lease.allowedPrefix,
-      occurredAtMs: nowMs,
+      occurredAtMs,
     });
+  }
+
+  #schedule(lease: ByteStoreLease, delay: number) {
+    const timer = setTimeout(
+      () => {
+        const now = Date.now();
+        if (this.#active(lease.leaseId, now)) this.#schedule(lease, lease.expiresAtMs - now);
+      },
+      Math.min(delay, 2_147_483_647)
+    );
+    this.#leases.set(lease.leaseId, { lease, timer: timer.unref() });
+  }
+
+  // A read or revoke can run after the deadline but before the timer callback.
+  #active(leaseId: string, now: number) {
+    const entry = this.#leases.get(leaseId);
+    if (!entry || now < entry.lease.expiresAtMs) return entry;
+    clearTimeout(entry.timer);
+    this.#leases.delete(leaseId);
+    this.#audit('lease.expired', entry.lease, entry.lease.expiresAtMs);
+    return undefined;
+  }
+
+  /** Revokes one active lease immediately and emits a single lifecycle audit event. */
+  revokeLease(leaseId: string): boolean {
+    const now = Date.now();
+    const entry = this.#active(leaseId, now);
+    if (!entry) return false;
+    clearTimeout(entry.timer);
+    this.#leases.delete(leaseId);
+    this.#audit('lease.revoked', entry.lease, now);
     return true;
   }
 
   /** Validates one lease against target scope, mount, confined path prefix, expiry, and revocation. */
-  validateRead(
-    leaseId: string,
-    target: {
-      readonly ownerScope: KnowledgeOwnerScope;
-      readonly mount: string;
-      readonly path: string;
-    },
-    nowMs = Date.now()
-  ): ByteStoreResult<ByteStoreLease> {
-    const lease = this.#leases.get(leaseId);
-    if (!lease || lease.revokedAtMs !== null) {
-      return { ok: false, failure: { status: 'denied' } };
-    }
-    if (nowMs >= lease.expiresAtMs) {
-      lease.revokedAtMs = nowMs;
-      this.#onLifecycleEvent?.({
-        kind: 'lease.expired',
-        leaseId: lease.leaseId,
-        grantId: lease.grantId,
-        ownerScope: lease.ownerScope,
-        mount: lease.mount,
-        allowedPrefix: lease.allowedPrefix,
-        occurredAtMs: nowMs,
-      });
-      return { ok: false, failure: { status: 'denied' } };
-    }
+  validateRead(leaseId: string, target: ByteStoreLocator): ByteStoreResult<ByteStoreLease> {
+    const lease = this.#active(leaseId, Date.now())?.lease;
     if (
-      lease.mount !== target.mount ||
-      !isDeepStrictEqual(lease.ownerScope, target.ownerScope) ||
+      !lease ||
+      !sameMountScope(lease, target) ||
       !isSafeRelativePath(target.path, false) ||
       !pathWithinPrefix(target.path, lease.allowedPrefix)
     ) {
@@ -302,6 +297,11 @@ function validateReferenceForStore(
   return { ok: true, value: ref };
 }
 
+// Reopening the same directory does not establish independent custody.
+const localRoots = new WeakMap<ByteStore, string>();
+// Puts only create. Exclude competing removals until the checked object has been unlinked.
+const deleting = new Set<string>();
+
 /** Local filesystem ByteStore backed by existing verified `@openkit/storage` local.ts helpers. */
 export function createLocalByteStore(options: {
   readonly backendId: string;
@@ -320,7 +320,7 @@ export function createLocalByteStore(options: {
     return target;
   };
 
-  return {
+  const store: ByteStore = {
     backendId,
     scope,
 
@@ -333,7 +333,8 @@ export function createLocalByteStore(options: {
       }
       const target = resolveConfined(locator.path);
       if (!target) return { ok: false, failure: { status: 'invalid-request' } };
-      const digest = sha256Digest(bytes);
+      const copy = Buffer.from(bytes);
+      const digest = sha256Digest(copy);
       const reference = buildContentReference(locator, digest);
 
       try {
@@ -368,8 +369,8 @@ export function createLocalByteStore(options: {
         await ensureTreeDirectory(dirname(target));
         await writeCanonicalFileAtomicAsync(
           target,
-          Buffer.from(bytes),
-          bytes.byteLength,
+          copy,
+          copy.byteLength,
           undefined,
           0o600,
           'create'
@@ -378,7 +379,7 @@ export function createLocalByteStore(options: {
           ok: true,
           value: {
             reference,
-            byteLength: bytes.byteLength,
+            byteLength: copy.byteLength,
             mediaType: putOptions?.mediaType ?? 'application/octet-stream',
           },
         };
@@ -394,11 +395,10 @@ export function createLocalByteStore(options: {
       const locator = ref.locator!;
       if (readOptions?.lease) {
         if (!leases) return { ok: false, failure: { status: 'denied' } };
-        const leaseCheck = leases.validateRead(
-          readOptions.lease.leaseId,
-          { ownerScope: locator.ownerScope, mount: locator.mount, path: locator.path },
-          readOptions.lease.nowMs
-        );
+        const leaseCheck = leases.validateRead(readOptions.lease.leaseId, {
+          ...locator,
+          knowledgeBaseId: ref.knowledgeBaseId,
+        });
         if (!leaseCheck.ok) return leaseCheck;
       }
       const maxBytes = readOptions?.maxBytes ?? STORAGE_LIMITS.contentBytes;
@@ -413,10 +413,7 @@ export function createLocalByteStore(options: {
       if (!target) return { ok: false, failure: { status: 'invalid-request' } };
       try {
         await assertCanonicalDirectoryAsync(root);
-        const bytes = await readCanonicalFileAsync(target);
-        if (bytes.byteLength > maxBytes) {
-          return { ok: false, failure: { status: 'resource-limited' } };
-        }
+        const bytes = await readCanonicalFileAsync(target, undefined, undefined, maxBytes);
         if (sha256Digest(bytes) !== ref.contentDigest) {
           return {
             ok: false,
@@ -454,27 +451,22 @@ export function createLocalByteStore(options: {
       };
     },
 
-    async delete(locator) {
-      if (!sameMountScope(locator, scope) || !isSafeRelativePath(locator.path, false)) {
-        return { ok: false, failure: { status: 'invalid-request' } };
-      }
-      const target = resolveConfined(locator.path);
+    async delete(reference) {
+      const checked = validateReferenceForStore(scope, reference);
+      if (!checked.ok) return checked;
+      const target = resolveConfined(checked.value.locator!.path);
       if (!target) return { ok: false, failure: { status: 'invalid-request' } };
+      if (deleting.has(target)) return { ok: false, failure: { status: 'rescan-required' } };
+      deleting.add(target);
       try {
-        await assertCanonicalDirectoryAsync(root);
-        try {
-          await readCanonicalFileAsync(target);
-        } catch (error) {
-          const failure = failureFromLocalError(error);
-          if (failure.status === 'unavailable' && failure.reason === 'missing') {
-            return { ok: true, value: { deleted: false } };
-          }
-          return { ok: false, failure };
-        }
+        const current = await store.read(checked.value);
+        if (!current.ok) return current;
         await removePrivateFileAsync(target);
         return { ok: true, value: { deleted: true } };
       } catch (error) {
         return { ok: false, failure: failureFromLocalError(error) };
+      } finally {
+        deleting.delete(target);
       }
     },
 
@@ -525,6 +517,8 @@ export function createLocalByteStore(options: {
       }
     },
   };
+  localRoots.set(store, root);
+  return store;
 }
 
 /** Second ByteStore implementation backed by an isolated in-memory object map (non-local store proof). */
@@ -591,11 +585,10 @@ export function createMemoryByteStore(options: {
       const locator = ref.locator!;
       if (readOptions?.lease) {
         if (!leases) return { ok: false, failure: { status: 'denied' } };
-        const leaseCheck = leases.validateRead(
-          readOptions.lease.leaseId,
-          { ownerScope: locator.ownerScope, mount: locator.mount, path: locator.path },
-          readOptions.lease.nowMs
-        );
+        const leaseCheck = leases.validateRead(readOptions.lease.leaseId, {
+          ...locator,
+          knowledgeBaseId: ref.knowledgeBaseId,
+        });
         if (!leaseCheck.ok) return leaseCheck;
       }
       const maxBytes = readOptions?.maxBytes ?? STORAGE_LIMITS.contentBytes;
@@ -650,11 +643,15 @@ export function createMemoryByteStore(options: {
       };
     },
 
-    async delete(locator) {
-      if (!sameMountScope(locator, scope) || !isSafeRelativePath(locator.path, false)) {
-        return { ok: false, failure: { status: 'invalid-request' } };
+    async delete(reference) {
+      const checked = validateReferenceForStore(scope, reference);
+      if (!checked.ok) return checked;
+      const path = checked.value.locator!.path;
+      const entry = objects.get(path);
+      if (entry && sha256Digest(entry.bytes) !== checked.value.contentDigest) {
+        return { ok: false, failure: { status: 'unavailable', reason: 'changed', reference } };
       }
-      return { ok: true, value: { deleted: objects.delete(locator.path) } };
+      return { ok: true, value: { deleted: objects.delete(path) } };
     },
 
     async listMount(prefix = '') {
@@ -781,32 +778,35 @@ export async function cleanupExecutorStoreAfterCanonicalProof(
     readonly failure: StorageFailure;
   }[] = [];
 
+  const root = localRoots.get(executorStore);
+  const shared =
+    executorStore.backendId === canonicalStore.backendId ||
+    (root !== undefined && root === localRoots.get(canonicalStore));
   for (const reference of references) {
-    if (!reference.locator) {
+    const checked = validateReferenceForStore(executorStore.scope, reference);
+    const path = reference.locator?.path ?? '';
+    if (shared || !checked.ok) {
       retainedWithoutCanonicalProof.push({
-        path: '',
-        failure: { status: 'unavailable', reason: 'missing', reference },
+        path,
+        failure: checked.ok ? { status: 'denied' } : checked.failure,
       });
       continue;
     }
-    const canonicalRef = buildContentReference(
-      { ...canonicalStore.scope, path: reference.locator.path },
-      reference.contentDigest
-    );
-    const proof = await canonicalStore.verify(canonicalRef);
+    const proof = await canonicalStore.verify(checked.value);
     if (!proof.ok) {
-      retainedWithoutCanonicalProof.push({
-        path: reference.locator.path,
-        failure: proof.failure,
-      });
+      retainedWithoutCanonicalProof.push({ path, failure: proof.failure });
       continue;
     }
-    const removed = await executorStore.delete({
-      ...executorStore.scope,
-      path: reference.locator.path,
-    });
+    const removed = await executorStore.delete(checked.value);
     if (removed.ok && removed.value.deleted) {
-      cleanedPaths.push(reference.locator.path);
+      cleanedPaths.push(path);
+    } else {
+      retainedWithoutCanonicalProof.push({
+        path,
+        failure: removed.ok
+          ? { status: 'unavailable', reason: 'missing', reference: checked.value }
+          : removed.failure,
+      });
     }
   }
 

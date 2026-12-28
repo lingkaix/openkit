@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { allocateEntityId, type KnowledgeNotebookAdmission } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { prepareAuditEvent, readTellEvents } from '../audit-events.js';
+import { prepareAuditEvent, readTellEvents, recordWorkspaceAuditEvent } from '../audit-events.js';
 import { workspaceHistory } from '../history/work-history.js';
 import {
   getCoreStorageClient,
@@ -17,11 +17,13 @@ import { workspaceNotebookStorageOperations } from '../storage-operations/knowle
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import {
+  lastToolResult,
   type ModelProvider,
   startModelProvider,
   toolNames,
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
+import { page } from '../test-support/workspace-content.js';
 import { notebookAuditEventId } from './knowledge-records.js';
 import { KnowledgeNotebook } from './notebook.js';
 import { maintenanceThread, waitingTells } from './pending-tells.js';
@@ -156,7 +158,7 @@ it('L152: isolates a tell missing its register Audit event and a malformed point
         originatingTurnId: null,
         originatingFileId: null,
       },
-      summary: '[]\n',
+      summary: `${JSON.stringify(id === healthyId ? [`source:${missingAuditId}@${missingAuditRaw.digest}`] : [])}\n`,
     });
 
   const publishRequestId = randomUUID();
@@ -257,4 +259,99 @@ it('L152: isolates a tell missing its register Audit event and a malformed point
       { id: malformedId, reason: 'pointer_unreadable' },
     ])
   );
+
+  await shutdownAllCoreStorageClients();
+  const deliveries: unknown[] = [];
+  let edit: unknown;
+  provider.answer = (request) => {
+    const prior = lastToolResult(request);
+    if (prior !== undefined) edit = prior;
+    else {
+      const texts = JSON.stringify(request.body?.messages ?? []).matchAll(/"((?:[^"\\]|\\.)*)"/g);
+      for (const [encoded] of texts) {
+        const text = JSON.parse(encoded);
+        if (!text.startsWith('{"task":"maintenance"')) continue;
+        const { information, sources } = JSON.parse(text);
+        if (!information) break;
+        deliveries.push({ information, sources });
+        return {
+          toolCalls: [
+            {
+              name: 'knowledge_notebook_edit',
+              arguments: {
+                changes: [
+                  {
+                    path: 'healthy.md',
+                    content: page('Healthy', information.content, ownerScope, [
+                      information.reference,
+                    ]),
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+    }
+    return {
+      toolCalls: [
+        { name: 'knowledge_notebook_update', arguments: { summary: 'Maintain healthy tells.' } },
+      ],
+    };
+  };
+  core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+  // Boot can already be processing this same queue when the explicit request arrives.
+  const trigger = await core.call(
+    'knowledge.maintain',
+    { workspaceId, instruction: 'Process outstanding tells.' },
+    owner.session
+  );
+  if (trigger.status === 409) expect(trigger.body.code).toBe('thread_busy');
+  else expect(ok(trigger)).toMatchObject({ outcome: 'no-change' });
+  await expect
+    .poll(
+      async () => {
+        const { runs } = ok(
+          await core.call(
+            'thread.timeline',
+            { workspaceId, threadId: maintenanceThreadId, view: 'runs' },
+            owner.session
+          )
+        );
+        return (
+          edit !== undefined && runs.every((run: { status: string }) => run.status === 'completed')
+        );
+      },
+      { timeout: 20_000 }
+    )
+    .toBe(true);
+  expect(edit).toMatchObject({ changedPaths: ['healthy.md'] });
+  expect(deliveries).toMatchObject([
+    {
+      information: {
+        reference: `source:${healthyId}@${healthyRaw.digest}`,
+        content: 'Healthy waiting tell body.',
+      },
+      sources: expect.arrayContaining([
+        { reference: `source:${missingAuditId}@${missingAuditRaw.digest}`, isAvailable: false },
+      ]),
+    },
+  ]);
+  await core.stop();
+  const after = await waitingTells(history, ownerScope, maintenanceThreadId);
+  expect(after.waiting).toEqual([]);
+  expect(after.damaged).toEqual(result.damaged);
+  await recordWorkspaceAuditEvent(team.dataRoot, {
+    workspaceId,
+    actor,
+    authentication: registerAudit!.authentication,
+    action: 'knowledge.source.register',
+    resource: `knowledge-source:${missingAuditId}`,
+    outcome: 'succeeded',
+    summary: 'Restored teller record.',
+  });
+  const repaired = await waitingTells(history, ownerScope, maintenanceThreadId);
+  expect(repaired.revision).toBe(after.revision);
+  expect(repaired.waiting.map((entry) => entry.id)).toEqual([missingAuditId]);
+  expect(repaired.damaged).toEqual([{ id: malformedId, reason: 'pointer_unreadable' }]);
 }, 120_000);

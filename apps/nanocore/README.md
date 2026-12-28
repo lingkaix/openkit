@@ -29,6 +29,8 @@ The [module map](../../docs/core/module-map.md) lists the modules, their respons
 
 Execution sends Worker image changes that need judgment to the [administration entry](src/administration/README.md). The [Server Policy](src/policy/README.md) controls which operations that entry can use.
 
+For `knowledge.maintain`, see [Knowledge maintenance](src/knowledge/README.md#boundaries) for the handling of waiting Sources and missing Audit records.
+
 ## Interfaces
 
 | Interface | Who uses it |

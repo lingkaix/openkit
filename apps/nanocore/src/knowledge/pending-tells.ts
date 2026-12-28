@@ -64,6 +64,11 @@ export interface DamagedWaitingTell {
   readonly id: string;
   readonly reason: 'pointer_unreadable' | 'missing_teller_audit';
 }
+/** Only the exact pointer inspected during selection can be withheld from a maintenance edit. */
+export type WithheldSources = ReadonlyMap<
+  string,
+  { reason: DamagedWaitingTell['reason']; content: string }
+>;
 interface FollowUp {
   requestId: string;
   denied?: boolean;
@@ -74,6 +79,7 @@ interface FollowUp {
   skip?: Waiting | undefined;
   revision: string;
   pending: string[];
+  withheldSources: WithheldSources;
 }
 // A public request with the same id never joins Core's invocation.
 const followUps = new AsyncLocalStorage<FollowUp>();
@@ -162,6 +168,7 @@ export async function waitingTells(
   const ids = added && [...new Set([...(prior?.pendingTellSourceIds ?? []), ...added])];
   const waiting: Waiting[] = [];
   const damaged: DamagedWaitingTell[] = [];
+  let withheldSources: WithheldSources = new Map();
   if (!ids || ids.length) {
     const pointers = await notebook.readSourcePointersAsync(revision, ids ?? undefined);
     const parsedSchema = parseScopeKnowledgeSchema(scopeSchemaText);
@@ -233,8 +240,11 @@ export async function waitingTells(
         waiting.push({ id, event, bytes: fields.byteLength, threadId: threadIdOfSource, turnId });
       }
     }
+    withheldSources = new Map(
+      damaged.map(({ id, reason }) => [id, { reason, content: pointers[id]! }])
+    );
   }
-  return { waiting, damaged, revision, state };
+  return { waiting, damaged, withheldSources, revision, state };
 }
 
 /** Reconstruct only the credential presented at capture. Ordinary operation admission decides the rights. */
@@ -385,7 +395,11 @@ export async function followTells(
         : 'knowledge.server.maintain';
   const tried = new Set<string>();
   for (let left = MAX_PENDING_TELL_SOURCES; left > 0 && !shutdown.aborted; left--) {
-    const { waiting, revision, state } = await waitingTells(scope, owner, thread.id);
+    const { waiting, withheldSources, revision, state } = await waitingTells(
+      scope,
+      owner,
+      thread.id
+    );
     if (state.busy) return;
     const first = waiting.find((entry) => !tried.has(entry.id));
     if (!first) return;
@@ -413,9 +427,12 @@ export async function followTells(
     const pending = waiting
       .filter((entry) => entry !== skip && !sources.includes(entry))
       .map((entry) => entry.id);
+    // The next revision scan finds additions only. A repaired pointer or Audit is not an addition.
+    pending.push(...withheldSources.keys());
     if (actor) {
       const follow: FollowUp = {
         requestId,
+        withheldSources,
         sources,
         skip,
         pending,

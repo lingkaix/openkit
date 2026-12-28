@@ -56,6 +56,7 @@ const MAX_WALK_ENTRIES: usize = 100_000;
 const MAX_WALK_DEPTH: usize = 64;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_METADATA_BYTES: usize = 32 * 1024 * 1024;
+// New regular-file content per collection, then all regular-file reads per scan.
 const MAX_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_SCAN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_STORE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -980,6 +981,7 @@ pub(super) struct WorkspaceCollector {
     limits: CollectLimits,
     attempt: bool,
     attempt_bytes: u64,
+    changed_files: BTreeMap<Vec<u8>, (u64, String)>,
     scanned_bytes: u64,
     #[cfg(test)]
     hooks: CollectHooks,
@@ -1033,6 +1035,7 @@ impl WorkspaceCollector {
             limits: CollectLimits::production(),
             attempt: false,
             attempt_bytes: 0,
+            changed_files: BTreeMap::new(),
             scanned_bytes: 0,
             #[cfg(test)]
             hooks: CollectHooks::default(),
@@ -1314,9 +1317,13 @@ impl WorkspaceCollector {
         command: &CollectCommand,
         fault: ScanFault,
     ) -> WorkspaceCollectDelivery {
+        let timed_out = matches!(fault, ScanFault::Failed) && Instant::now() >= self.deadline_at();
         let cleanup_failed = self.attempt && self.remove_attempt().is_err();
         if cleanup_failed {
             return effect_failed(&command.request_id, "cleanup of the attempt failed");
+        }
+        if timed_out {
+            return effect_failed(&command.request_id, "the collection deadline elapsed");
         }
         map_fault(&command.request_id, fault)
     }
@@ -1329,7 +1336,6 @@ impl WorkspaceCollector {
         if self.expired() {
             return Err(ScanFault::Failed);
         }
-        self.attempt_bytes = 0;
         self.scanned_bytes = 0;
         let tracked = self.cursor_tree.keys().cloned().collect::<BTreeSet<_>>();
         let tracked_dirs = tracked_directories(&tracked);
@@ -1515,7 +1521,6 @@ impl WorkspaceCollector {
         }
         self.before_file();
         let size = u64::try_from(opened_stat.st_size).map_err(|_| ScanFault::Failed)?;
-        self.charge_scan(size)?;
         let oid = self.hash_or_reuse_fd(rel, opened, &opened_stat, size)?;
         out.push(KeptEntry {
             rel: rel.to_vec(),
@@ -1547,7 +1552,7 @@ impl WorkspaceCollector {
 
     /// Copies only contained ignore inputs into a private worktree for Git's own pattern engine.
     fn load_ignore(
-        &self,
+        &mut self,
         dir: &OwnedFd,
         rel_dir: &[u8],
         budget: &mut WalkBudget,
@@ -1559,9 +1564,12 @@ impl WorkspaceCollector {
             .join(OsStr::from_bytes(rel_dir));
         self.check_capacity(8192, 2)?;
         create_private_dir(&directory)?;
-        let Some(bytes) = read_regular_at(dir, ".gitignore", MAX_IGNORE_BYTES)? else {
+        let remaining = self.limits.scan_bytes - self.scanned_bytes;
+        let cap = remaining.min(MAX_IGNORE_BYTES as u64) as usize;
+        let Some(bytes) = read_regular_at(dir, ".gitignore", cap)? else {
             return Ok(());
         };
+        self.charge_scan(bytes.len() as u64)?;
         budget.ignore_bytes = budget
             .ignore_bytes
             .checked_add(bytes.len())
@@ -2056,7 +2064,7 @@ impl WorkspaceCollector {
         create_private_dir(&self.git.attempt.join("objects"))?;
         self.attempt = true;
         self.attempt_bytes = 0;
-        self.scanned_bytes = 0;
+        self.changed_files.clear();
         self.clear_attempt_notes();
         Ok(())
     }
@@ -2184,7 +2192,13 @@ impl WorkspaceCollector {
         let candidate_oid = self.cursor_tree.get(rel).and_then(|entry| {
             (entry.kind == "blob" && entry.size == Some(size)).then(|| entry.oid.clone())
         });
-        if let Some(expected_oid) = candidate_oid {
+        // Validation can reuse a change already charged in this collection, not a second allowance.
+        let staged = self
+            .changed_files
+            .get(rel)
+            .and_then(|(len, oid)| (*len == size).then(|| oid.clone()));
+        if candidate_oid.is_some() || staged.is_some() {
+            self.charge_scan(size)?;
             let read_fd = fd.try_clone().map_err(|_| ScanFault::Failed)?;
             let mut command = self.git.command(self.attempt);
             command.args(["hash-object", "--no-filters", "--stdin"]);
@@ -2203,7 +2217,10 @@ impl WorkspaceCollector {
                 return Err(ScanFault::Failed);
             }
             let observed_oid = parse_oid(&outcome.stdout)?;
-            if observed_oid == expected_oid && self.object_type(&observed_oid)? == "blob" {
+            if (candidate_oid.as_ref() == Some(&observed_oid)
+                || staged.as_ref() == Some(&observed_oid))
+                && self.object_type(&observed_oid)? == "blob"
+            {
                 self.note_scanned_blob(&observed_oid);
                 return Ok(observed_oid);
             }
@@ -2212,11 +2229,14 @@ impl WorkspaceCollector {
                 return Err(ScanFault::Failed);
             }
         }
-        self.hash_fd_sized(fd, size)
+        self.charge(size)?;
+        self.charge_scan(size)?;
+        let oid = self.hash_fd_sized(fd, size)?;
+        self.changed_files.insert(rel.to_vec(), (size, oid.clone()));
+        Ok(oid)
     }
 
     fn hash_fd_sized(&mut self, fd: OwnedFd, size: u64) -> Result<String, ScanFault> {
-        self.charge(size)?;
         self.check_capacity(size.saturating_add(65536), 2)?;
         let mut command = self.git.command(self.attempt);
         command.args(["hash-object", "-w", "--no-filters", "--stdin"]);
@@ -2919,16 +2939,21 @@ impl StdinFeeder {
             match &mut self.source {
                 StdinFeederSource::Bytes => return Ok(true),
                 StdinFeederSource::File(file) => {
-                    self.buf.resize(65_536, 0);
+                    // Do not read past the charged length even if the file grew after open.
+                    let remaining = self.limit - self.written;
+                    if remaining == 0 {
+                        return match file.metadata() {
+                            Ok(stat) if stat.len() == self.limit => Ok(true),
+                            _ => Err(()),
+                        };
+                    }
+                    self.buf.resize(remaining.min(65_536) as usize, 0);
                     match file.read(&mut self.buf) {
-                        Ok(0) => return Ok(true),
+                        Ok(0) => return Err(()),
                         Ok(n) => {
                             self.buf.truncate(n);
                             self.offset = 0;
                             self.written = self.written.saturating_add(n as u64);
-                            if self.written > self.limit {
-                                return Err(());
-                            }
                         }
                         Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                         Err(_) => return Err(()),
@@ -8089,6 +8114,42 @@ mod tests {
         let cand = candidate(&delivery);
         assert!(cand.unstable);
         assert_ne!(cand.head, base);
+    }
+
+    #[test]
+    fn m7_same_size_edit_charges_both_reads_but_only_one_change() {
+        let fixture = Fixture::new();
+        let file = fixture.worktree().join("same-size.bin");
+        write_file(&file, &[b'a'; 48], 0o644);
+        let mut collector = fixture.open();
+        let base = collector.retain_worktree_as_base();
+        write_file(&file, &[b'b'; 48], 0o644);
+        collector.limits.source_bytes = 64;
+        collector.limits.scan_bytes = 64;
+        assert_outcome(
+            &collector.collect(&command_for(&base, &base)),
+            &failed_json(),
+        );
+        assert_eq!(collector.state.as_ref().unwrap().head, base);
+
+        collector.limits.scan_bytes = 96;
+        collector.limits.source_bytes = 48;
+        candidate(&collector.collect(&command_for(&base, &base)));
+    }
+
+    #[test]
+    fn m7_validation_cannot_spend_the_changed_content_allowance_again() {
+        let fixture = Fixture::new();
+        let mut collector = fixture.open();
+        let base = collector.retain_worktree_as_base();
+        let file = fixture.worktree().join("new.bin");
+        write_file(&file, &[b'a'; 48], 0o644);
+        collector.limits.source_bytes = 64;
+        let result = collector.collect_between(&command_for(&base, &base), || {
+            write_file(&file, &[b'b'; 48], 0o644);
+        });
+        assert_outcome(&result, &recovery("candidate_too_large"));
+        assert_eq!(collector.state.as_ref().unwrap().head, base);
     }
 
     #[test]

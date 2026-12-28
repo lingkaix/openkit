@@ -24,8 +24,8 @@
 
 - `createLocalByteStore` wraps the verified file helpers in `local.ts` under an explicit mount table, enforcing scope/mount confinement, SHA-256 digest checks, and tamper/substitution refusal.
 - `createMemoryByteStore` provides a second in-memory implementation of the same `ByteStore` contract for deterministic portability and backup-replication proofs.
-- `createByteStoreLeaseManager` issues short-lived, scope- and prefix-bound read leases with per-lifecycle audit events (`lease.issued`, `lease.expired`, `lease.revoked`) and no access outside the granted scope.
-- `verifyByteStoreReplica`, `replicateVerifiedBackupToByteStore`, and `cleanupExecutorCopyAfterCanonicalProof` verify replica digests, replicate verified backups across stores, and keep executor cleanup strictly separate from canonical proof.
+- `ByteStoreLeaseManager` issues read leases for one owner, Knowledge Base, mount and path prefix. The manager checks its own clock and emits `lease.issued` and one terminal event, `lease.expired` or `lease.revoked`, even if nobody reads.
+- `store.verify` checks a replica against a `ContentReference`. `replicateVerifiedBackup` copies and verifies the target bytes. `cleanupExecutorStoreAfterCanonicalProof` requires independent canonical custody, then calls `store.delete(reference)` on the executor. A changed path stays intact. The report lists each unsuccessful removal and its reason.
 
 ## Verification
 

@@ -2,7 +2,7 @@
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   type ByteStore,
   type ByteStoreLeaseAuditEvent,
@@ -33,6 +33,8 @@ const SCOPE_B: ByteStoreMountScope = {
 const tempRoots: string[] = [];
 
 afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
   for (const root of tempRoots.splice(0)) {
     rmSync(root, { recursive: true, force: true });
   }
@@ -132,16 +134,17 @@ describe('portable ByteStore public contract across local and second stores (A-S
       if (!siblingRes.ok) return;
 
       // Issue a scoped lease for `reports/q4` and verify multiple reads emit ONLY the issue event (not per byte).
+      vi.useFakeTimers({ now: 1_000, toFake: ['Date', 'setTimeout', 'clearTimeout'] });
       const lease = leases.issueLease({
+        ...SCOPE_A,
         grantId: 'grant_001',
-        ownerScope: SCOPE_A.ownerScope,
-        mount: SCOPE_A.mount,
         allowedPrefix: 'reports/q4',
         ttlMs: 10_000,
-        nowMs: 1_000,
       });
-      const read1 = await store.read(ref, { lease: { leaseId: lease.leaseId, nowMs: 2_000 } });
-      const read2 = await store.read(ref, { lease: { leaseId: lease.leaseId, nowMs: 3_000 } });
+      vi.setSystemTime(2_000);
+      const read1 = await store.read(ref, { lease });
+      vi.setSystemTime(3_000);
+      const read2 = await store.read(ref, { lease });
       expect(read1.ok && read2.ok).toBe(true);
       if (read1.ok)
         expect(new TextDecoder().decode(read1.value.bytes)).toBe('Verified table v1: revenue=42\n');
@@ -150,28 +153,29 @@ describe('portable ByteStore public contract across local and second stores (A-S
 
       // Sibling path `reports-secret/private.csv` is refused under the `reports/q4` lease.
       const siblingRead = await store.read(siblingRes.value.reference, {
-        lease: { leaseId: lease.leaseId, nowMs: 3_000 },
+        lease,
       });
       expect(siblingRead).toEqual({ ok: false, failure: { status: 'denied' } });
 
       // Expiry ends the lease immediately and emits one lease.expired event.
-      const expiredRead = await store.read(ref, {
-        lease: { leaseId: lease.leaseId, nowMs: 11_000 },
-      });
+      vi.setSystemTime(11_000);
+      const staleClock = { leaseId: lease.leaseId, nowMs: 3_000 };
+      const expiredRead = await store.read(ref, { lease: staleClock });
       expect(expiredRead).toEqual({ ok: false, failure: { status: 'denied' } });
       expect(auditEvents.map((event) => event.kind)).toEqual(['lease.issued', 'lease.expired']);
 
       // Explicit revocation ends an active lease immediately and emits one lease.revoked event.
+      vi.setSystemTime(20_000);
       const lease2 = leases.issueLease({
+        ...SCOPE_A,
         grantId: 'grant_002',
-        ownerScope: SCOPE_A.ownerScope,
-        mount: SCOPE_A.mount,
         allowedPrefix: 'reports',
         ttlMs: 60_000,
-        nowMs: 20_000,
       });
-      expect(leases.revokeLease(lease2.leaseId, 21_000)).toBe(true);
-      expect(await store.read(ref, { lease: { leaseId: lease2.leaseId, nowMs: 22_000 } })).toEqual({
+      vi.setSystemTime(21_000);
+      expect(leases.revokeLease(lease2.leaseId)).toBe(true);
+      vi.setSystemTime(22_000);
+      expect(await store.read(ref, { lease: lease2 })).toEqual({
         ok: false,
         failure: { status: 'denied' },
       });
@@ -201,6 +205,109 @@ describe('portable ByteStore public contract across local and second stores (A-S
         ok: false,
         failure: { status: 'unavailable', reason: 'changed', reference: ref },
       });
+    }
+  );
+
+  it.each(['local', 'memory'] as const)(
+    '%s refuses another base’s lease and expires an unused grant exactly once',
+    async (kind) => {
+      const events: ByteStoreLeaseAuditEvent[] = [];
+      const leases = new ByteStoreLeaseManager({ onLifecycleEvent: (event) => events.push(event) });
+      const { store } = createStorePair(kind, leases);
+      const stored = await store.put({ ...SCOPE_A, path: 'same/file' }, Buffer.from('A'));
+      if (!stored.ok) throw new Error('Failed to create the leased object');
+      vi.useFakeTimers({ now: 1_000 });
+      const knowledgeBaseId = 'kb_00000000-0000-7000-8000-000000000002';
+      const grant = {
+        ...SCOPE_A,
+        knowledgeBaseId,
+        grantId: 'grant',
+        allowedPrefix: 'same',
+        ttlMs: 100,
+      };
+      const lease = leases.issueLease(grant);
+      Reflect.set(lease, 'knowledgeBaseId', KB_A);
+      expect(await store.read(stored.value.reference, { lease })).toEqual({
+        ok: false,
+        failure: { status: 'denied' },
+      });
+      const unused = leases.issueLease(grant);
+      Reflect.set(unused, 'expiresAtMs', 9_999);
+      vi.advanceTimersByTime(100);
+      expect(
+        events.map(({ kind, knowledgeBaseId, occurredAtMs }) => [
+          kind,
+          knowledgeBaseId,
+          occurredAtMs,
+        ])
+      ).toEqual([
+        ['lease.issued', knowledgeBaseId, 1_000],
+        ['lease.issued', knowledgeBaseId, 1_000],
+        ['lease.expired', knowledgeBaseId, 1_100],
+        ['lease.expired', knowledgeBaseId, 1_100],
+      ]);
+      expect(leases.revokeLease(unused.leaseId)).toBe(false);
+      expect(events).toHaveLength(4);
+    }
+  );
+
+  it('snapshots a pending local put and refuses oversize reads before allocating the body', async () => {
+    const { store } = createStorePair('local', new ByteStoreLeaseManager());
+    const bytes = Buffer.alloc(123457, 65);
+    const pending = store.put({ ...SCOPE_A, path: 'snapshot' }, bytes);
+    bytes.fill(66);
+    const written = await pending;
+    if (!written.ok) throw new Error('Failed to write the snapshot');
+    const read = await store.read(written.value.reference);
+    expect(read.ok && Buffer.from(read.value.bytes).equals(Buffer.alloc(bytes.length, 65))).toBe(
+      true
+    );
+    const allocation = vi.spyOn(Buffer, 'allocUnsafe');
+    expect(await store.read(written.value.reference, { maxBytes: 1 })).toEqual({
+      ok: false,
+      failure: { status: 'resource-limited' },
+    });
+    expect(allocation).not.toHaveBeenCalledWith(bytes.length);
+  });
+
+  it.each(['local', 'memory'] as const)(
+    '%s cleanup keeps a reused path, refuses shared custody and reports failed removal',
+    async (kind) => {
+      const { store } = createStorePair(kind, new ByteStoreLeaseManager());
+      const canonical = createMemoryByteStore({ backendId: 'canonical', scope: SCOPE_A }).store;
+      const locator = { ...SCOPE_A, path: 'same' };
+      const original = await store.put(locator, Buffer.from('A'));
+      if (!original.ok) throw new Error('Failed to create original');
+      const ref = original.value.reference;
+      expect((await canonical.put(locator, Buffer.from('A'))).ok).toBe(true);
+      const shared = await cleanupExecutorStoreAfterCanonicalProof(store, store, [ref]);
+      expect(shared.retainedWithoutCanonicalProof).toHaveLength(1);
+      expect((await store.verify(ref)).ok).toBe(true);
+      const other = { ...ref, knowledgeBaseId: 'kb_00000000-0000-7000-8000-000000000002' };
+      expect(
+        (await cleanupExecutorStoreAfterCanonicalProof(store, canonical, [other])).cleanedPaths
+      ).toEqual([]);
+      const unrelated = createMemoryByteStore({ backendId: 'unrelated', scope: SCOPE_B }).store;
+      expect((await unrelated.put({ ...SCOPE_B, path: locator.path }, Buffer.from('A'))).ok).toBe(
+        true
+      );
+      expect(
+        (await cleanupExecutorStoreAfterCanonicalProof(store, unrelated, [ref])).cleanedPaths
+      ).toEqual([]);
+      expect(await store.delete(ref)).toEqual({ ok: true, value: { deleted: true } });
+      expect(
+        (await cleanupExecutorStoreAfterCanonicalProof(store, canonical, [ref]))
+          .retainedWithoutCanonicalProof
+      ).toMatchObject([{ path: 'same', failure: { reason: 'missing' } }]);
+      const replacement = await store.put(locator, Buffer.from('B'));
+      if (!replacement.ok) throw new Error('Failed to reuse path');
+      const retry = await cleanupExecutorStoreAfterCanonicalProof(store, canonical, [ref]);
+      expect(retry.cleanedPaths).toEqual([]);
+      expect(retry.retainedWithoutCanonicalProof).toMatchObject([
+        { path: 'same', failure: { reason: 'changed' } },
+      ]);
+      expect((await store.verify(replacement.value.reference)).ok).toBe(true);
+      expect((await canonical.verify(ref)).ok).toBe(true);
     }
   );
 

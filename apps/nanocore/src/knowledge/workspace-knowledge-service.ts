@@ -132,7 +132,7 @@ import {
 } from './notebook-suppressions.js';
 import { pageDigest } from './notebook-validation.js';
 import { attributedNotebookPageBytes, createDefaultScopeKnowledgeSchemaText } from './okf.js';
-import type { SourceRegistrationContext } from './pending-tells.js';
+import type { SourceRegistrationContext, WithheldSources } from './pending-tells.js';
 import { buildProposalAttentionRows } from './proposal-attention.js';
 import { projectKnowledgeProposalPreview } from './proposal-preview.js';
 import {
@@ -732,16 +732,18 @@ export function assertNoReviewRequired(
 /** How many Sources one step decodes before other work gets its turn. */
 const SOURCES_PER_STEP = 4;
 
-/** Decodes every Source of one revision. A Source that does not fit its owner refuses them all. */
+/** Decode strictly, excluding only the Sources already isolated by maintenance. */
 export async function decodeWorkspaceSourcePointers(
   workspaceId: string,
   head: NotebookHeadRecord,
   scopeSchemaText: string,
-  rawPointers: Readonly<Record<string, string>>
+  rawPointers: Readonly<Record<string, string>>,
+  withheldSources?: WithheldSources
 ): Promise<Map<string, SourcePointer>> {
   const result = new Map<string, SourcePointer>();
   const parsedSchema = await fileWorkerParseScopeSchema(scopeSchemaText);
   for (const [id, content] of Object.entries(rawPointers)) {
+    if (withheldSources?.has(id)) continue;
     result.set(
       id,
       decodeSourcePointer({
@@ -952,6 +954,7 @@ async function prepareNotebookEdit(
   input: Pick<NotebookEdit, 'workspaceId' | 'baseRevision' | 'computeChanges' | 'context'> & {
     readonly target: StorageDbTarget<'workspace'>;
     readonly reviewState: 'user-authored' | 'delegated';
+    readonly withheldSources?: WithheldSources;
     readonly stampGenerated?: boolean;
     readonly reviewRequiredPageIds?: (() => readonly string[]) | undefined;
   }
@@ -983,7 +986,8 @@ async function prepareNotebookEdit(
     workspaceId,
     loaded.head,
     loaded.scopeSchemaText,
-    rawSources
+    rawSources,
+    input.withheldSources
   );
   const lineage = await checkSourcesLineageVisibility(
     dataRoot,
@@ -1009,6 +1013,23 @@ async function prepareNotebookEdit(
   });
   const paths = Object.keys(changes);
   assertTouchedPathsUnchanged(seenFiles, headFiles, paths);
+  // Validate the healthy edit without parsing an unchanged broken pointer again. The commit
+  // still applies only the checked changes to the full head, including the withheld originals.
+  let validationBase = headFiles;
+  if (input.withheldSources?.size) {
+    const visible = { ...headFiles };
+    for (const [id, withheld] of input.withheldSources) {
+      const path = `@sources/${id}.md`;
+      if (
+        Object.hasOwn(changes, path) ||
+        seenFiles[path] !== withheld.content ||
+        headFiles[path] !== withheld.content
+      )
+        throw new NotebookError('conflict');
+      if (withheld.reason === 'pointer_unreadable') delete visible[path];
+    }
+    validationBase = visible;
+  }
   const suppressions = indexActiveSuppressions('workspace', readRes.suppressions);
   if (suppressions.records.length > 0) {
     const blockedIds: string[] = [];
@@ -1033,7 +1054,7 @@ async function prepareNotebookEdit(
     ownerScope: { kind: 'workspace', workspaceId },
     knowledgeBaseId: loaded.head.knowledgeBaseId,
     scopeSchemaText: loaded.scopeSchemaText,
-    baseFiles: headFiles,
+    baseFiles: validationBase,
     changes,
     sources: readablePointers,
     reviewState,
@@ -1236,6 +1257,7 @@ async function publishNotebookEdit(dataRoot: string, input: NotebookEdit) {
 /** An edit that one run of the Knowledge Manager made of the notebook that it started from. */
 export interface MaintainedNotebookEdit {
   readonly workspaceId: string;
+  readonly withheldSources?: WithheldSources;
   /** The same for each attempt of one run, so that the run changes the notebook at most once. */
   readonly requestId: string;
   readonly proposalId?: string | undefined;
