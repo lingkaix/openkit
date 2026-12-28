@@ -9,8 +9,15 @@ import type {
 } from '@openkit/protocol/retained';
 import type { JoinedWorkspaceRestoreAccessProjection } from '../auth/membership-copy.js';
 import { isScopeAdmitted, scopeAuthorityFailure } from '../bootstrap/readiness.js';
+import { gatewayCopy } from '../capability/gateway-copy.js';
 import type { FileStorageAdmission } from '../files/file-admission.js';
 import { OperationError } from '../operation-error.js';
+import { decisions } from '../policy/policy-copy.js';
+import {
+  type PolicyRestoreLoss,
+  type PolicyRestorePlan,
+  planPolicyRestoreNarrowing,
+} from '../policy/policy-revision-sql.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   fileWorkerFindWorkspaceDamage,
@@ -165,6 +172,14 @@ export interface WorkspaceRestoreResetFacts {
     readonly effectiveRefused: boolean;
     readonly addedRefusal: boolean;
     readonly reconnectRequiresPerson: true;
+  };
+  readonly authorityNarrowing?: {
+    readonly status: 'not_needed' | 'planned' | 'blocked' | 'unknown';
+    readonly lostPolicyHistory: boolean;
+    readonly lostGatewayHistory: boolean;
+    readonly closedWorkAllowGrantIds: readonly string[];
+    readonly removedServerPolicyStatements: PolicyRestorePlan['removed'];
+    readonly blockedServerPolicyStatements: PolicyRestorePlan['blocked'];
   };
 }
 
@@ -444,7 +459,8 @@ function comparisonFacts(
   liveDamage: WorkspaceRestoreCoverageFacts['liveDamage'],
   channelFact: Awaited<ReturnType<WorkspaceRestoreChannelRefusalProvider>>,
   hasChannelEvidence: boolean,
-  grants: InspectedRestoreCopy['grants']
+  grants: InspectedRestoreCopy['grants'],
+  authorityNarrowing?: NonNullable<WorkspaceRestoreResetFacts['authorityNarrowing']>
 ) {
   const vaultHistoryUnreadable =
     !backup.inventory.readable ||
@@ -489,6 +505,9 @@ function comparisonFacts(
       ...channelFact,
       reconnectRequiresPerson: true,
     },
+    ...(authorityNarrowing && authorityNarrowing.status !== 'not_needed'
+      ? { authorityNarrowing }
+      : {}),
   };
 
   const unknowns: string[] = [];
@@ -852,16 +871,113 @@ async function compareClosedWorkspace(
         })
       : unknownChannelState;
 
+    const gatewayHistoryFamilyName = gatewayCopy[0]!.name;
+    const narrowingBlockers: WorkspaceRestoreBlocker[] = [];
+    let authorityNarrowing: NonNullable<WorkspaceRestoreResetFacts['authorityNarrowing']>;
+    if (effectiveGeneration === null || liveDamage.status === 'inspection_failed') {
+      authorityNarrowing = {
+        status: 'unknown',
+        lostPolicyHistory: false,
+        lostGatewayHistory: false,
+        closedWorkAllowGrantIds: [],
+        removedServerPolicyStatements: [],
+        blockedServerPolicyStatements: [],
+      };
+    } else {
+      const lostPolicyHistory =
+        !live.readable ||
+        live.unreadableFamilies.includes(decisions.name) ||
+        liveDamage.failedChecks.includes(DATABASE_CHECK) ||
+        liveDamage.failedChecks.includes(decisions.name);
+      const lostGatewayHistory =
+        !live.readable ||
+        live.unreadableFamilies.includes(gatewayHistoryFamilyName) ||
+        liveDamage.failedChecks.includes(DATABASE_CHECK) ||
+        liveDamage.failedChecks.includes(gatewayHistoryFamilyName);
+      if (!lostPolicyHistory && !lostGatewayHistory) {
+        authorityNarrowing = {
+          status: 'not_needed',
+          lostPolicyHistory: false,
+          lostGatewayHistory: false,
+          closedWorkAllowGrantIds: [],
+          removedServerPolicyStatements: [],
+          blockedServerPolicyStatements: [],
+        };
+      } else if (!server.currentServerPolicy || 'unreadable' in server.currentServerPolicy) {
+        narrowingBlockers.push({
+          code: 'access_reference_invalid',
+          message:
+            'Current Server Policy is unreadable; continuity narrowing cannot be planned before restore.',
+        });
+        authorityNarrowing = {
+          status: 'unknown',
+          lostPolicyHistory,
+          lostGatewayHistory,
+          closedWorkAllowGrantIds: [],
+          removedServerPolicyStatements: [],
+          blockedServerPolicyStatements: [],
+        };
+      } else {
+        const loss: PolicyRestoreLoss = {
+          finite: lostPolicyHistory ? [{ kind: 'workspace', workspaceId: input.workspaceId }] : [],
+          writes: lostGatewayHistory ? [{ workspaceId: input.workspaceId }] : [],
+        };
+        const plan = planPolicyRestoreNarrowing(
+          server.currentServerPolicy,
+          loss,
+          input.workspaceId
+        );
+        const closedWorkAllowGrantIds = lostPolicyHistory
+          ? backup.inventory.capturedLiveWorkAllowGrantIds
+          : [];
+        if (lostPolicyHistory && closedWorkAllowGrantIds === null) {
+          narrowingBlockers.push({
+            code: 'backup_unreadable',
+            message:
+              'Backup permission and audit history could not be read to determine captured work-scoped permissions to close.',
+          });
+        }
+        if (plan.blocked.length > 0) {
+          narrowingBlockers.push({
+            code: 'access_reference_invalid',
+            message: `Server Policy rules affecting this Workspace also cover another Workspace or the Server and cannot be narrowed by a single-Workspace restore (${plan.blocked.map((s) => s.id).join(', ')}). A Server administrator must change those rules first or run a whole-deployment restore.`,
+            details: {
+              reason: 'policy_narrowing_blocked',
+              blockedStatementIds: plan.blocked.map((s) => s.id),
+            },
+          });
+          authorityNarrowing = {
+            status: 'blocked',
+            lostPolicyHistory,
+            lostGatewayHistory,
+            closedWorkAllowGrantIds: closedWorkAllowGrantIds ?? [],
+            removedServerPolicyStatements: plan.removed,
+            blockedServerPolicyStatements: plan.blocked,
+          };
+        } else {
+          authorityNarrowing = {
+            status: 'planned',
+            lostPolicyHistory,
+            lostGatewayHistory,
+            closedWorkAllowGrantIds: closedWorkAllowGrantIds ?? [],
+            removedServerPolicyStatements: plan.removed,
+            blockedServerPolicyStatements: [],
+          };
+        }
+      }
+    }
+
     const { coverage, resets } = comparisonFacts(
       backup,
       live,
       liveDamage,
       channelFact,
       !!input.channelRefusalProvider,
-      grants
+      grants,
+      authorityNarrowing
     );
 
-    const blockers: WorkspaceRestoreBlocker[] = [...access.blockingIssues];
+    const blockers: WorkspaceRestoreBlocker[] = [...access.blockingIssues, ...narrowingBlockers];
     if (backup.asFound || (backup.purpose !== 'backup' && backup.purpose !== 'preservation')) {
       blockers.push({
         code: 'backup_not_restorable',

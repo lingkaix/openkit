@@ -13,7 +13,11 @@ import { auditEvents } from './audit-events.js';
 import { permissionDecisions } from './permission-decisions.js';
 
 /** Closed origin branch of an immutable Policy revision. */
-export type PolicyRevisionOrigin = 'shipped-defaults' | 'admitted-import' | 'publication';
+export type PolicyRevisionOrigin =
+  | 'shipped-defaults'
+  | 'admitted-import'
+  | 'publication'
+  | 'restore-authority-narrowing';
 
 /**
  * Immutable scoped Policy revisions across Core (`server`) and Workspace (`workspace`) SQLite.

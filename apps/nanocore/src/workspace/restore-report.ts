@@ -255,6 +255,23 @@ function differences(
     });
   }
   if (
+    both('settings') &&
+    backup.settings.workspaceName !== null &&
+    live.settings.workspaceName !== null &&
+    backup.settings.workspaceName !== live.settings.workspaceName
+  ) {
+    comesBack.push({
+      kind: 'settings',
+      change: 'reverts',
+      label: `Workspace name “${backup.settings.workspaceName}”`,
+    });
+    willBeLost.push({
+      kind: 'settings',
+      change: 'lost',
+      label: `Workspace name “${live.settings.workspaceName}”`,
+    });
+  }
+  if (
     (both('settings') &&
       (backup.settings.workspaceConfigDigest !== live.settings.workspaceConfigDigest ||
         backup.settings.policyStatementsDigest !== live.settings.policyStatementsDigest)) ||
@@ -452,6 +469,19 @@ function previewText(
     reset.push('Tool and connector permissions end.');
   if (resets.inFlightWork.interruptedTurnIds.length)
     reset.push('Unfinished work stops without replay.');
+  const narrowing = comparison.resets.authorityNarrowing;
+  if (narrowing?.status === 'planned') {
+    if (narrowing.closedWorkAllowGrantIds.length > 0) {
+      reset.push(
+        'Captured work-scoped permissions end because later permission history could not be read.'
+      );
+    }
+    if (narrowing.removedServerPolicyStatements.length > 0) {
+      reset.push(
+        `Server Policy allowances limited to this Workspace end because later continuity could not be read (${narrowing.removedServerPolicyStatements.map((s) => s.id).join(', ')}).`
+      );
+    }
+  }
   return {
     header: `${name} · copy from ${timestamp(backup.capturedAt)} · ${backup.ageLabel} · ${backup.verified ? 'checked' : 'not verified'}`,
     comesBack: `${list.format(returns)}.${needsKey ? ' The secrets need their separate key.' : ''} ${conversationNotice}`,
@@ -560,7 +590,7 @@ export function compare(
       },
       unknowns,
       resets: {
-        ...resets,
+        stage: resets.stage,
         schedules: {
           ...resets.schedules,
           activeScheduleIdsToPause: [...resets.schedules.activeScheduleIdsToPause],
@@ -574,6 +604,8 @@ export function compare(
           ...resets.toolsAndConnectors,
           targetsToDisable: [...resets.toolsAndConnectors.targetsToDisable],
         },
+        vaultGrants: { ...resets.vaultGrants },
+        channelRefusal: { ...resets.channelRefusal },
       },
       kept: {
         kind:

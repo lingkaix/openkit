@@ -29,18 +29,85 @@ const WORK_POLICY_EXPORT_TABLES = [
   'policy_statement_uses',
 ] as const;
 
+/**
+ * Explicit Policy narrowing proof supplied by the restore orchestrator when replaced Workspace
+ * permission/audit history (or the whole replaced Workspace database) is unreadable.
+ *
+ * Connects S3 work-grant closure with C's `planPolicyRestoreNarrowing`: restore refuses before
+ * swap unless the matching finite-loss Workspace narrowing plan was evaluated with zero
+ * cross-scope blockers (S3 §4.5, SUP-DAMAGE-RESTORE-NARROW-1228 / 9000,
+ * SUP-SCOPED-RESTORE-CORE-NARROW-1228 / dcd83e52).
+ */
+export interface PolicyHistoryRestoreNarrowingPlan {
+  readonly finiteLossWorkspaceIds: readonly string[];
+  readonly blockedCount: number;
+  readonly systemActorId?: string | undefined;
+}
+
+/**
+ * Extended `WorkspaceRestore` view read and populated by `decisions.restore` when replaced
+ * Policy history is unreadable. Structurally compatible with `WorkspaceRestore`.
+ */
+export type WorkspaceRestoreWithPolicyNarrowing = WorkspaceRestore & {
+  readonly policyRestoreNarrowing?: PolicyHistoryRestoreNarrowingPlan | undefined;
+  closedWorkAllowGrantIds?: readonly string[] | undefined;
+  workAllowClosureAuditEventId?: string | null | undefined;
+};
+
 function restoreDecisions(restore: WorkspaceRestore): void {
   const { copy, replaced } = restore;
-  if (!replaced) return;
-  if (!replaced.isReadable(decisions.name)) {
+  if (replaced && replaced.isReadable(decisions.name)) {
+    restorePolicyHistoryInTx(copy.tx, replaced.tx, {
+      mode: 'restore',
+      copyDecisionRow: copyPermissionDecisionRowInTx,
+    });
+    return;
+  }
+
+  const extended = restore as WorkspaceRestoreWithPolicyNarrowing;
+  const plan = extended.policyRestoreNarrowing;
+  if (!plan) {
     throw new Error(
-      'Cannot prove continuity of replaced permission and audit history during restore.'
+      'Cannot prove continuity of replaced permission and audit history during restore without a matching Policy narrowing plan.'
     );
   }
-  restorePolicyHistoryInTx(copy.tx, replaced.tx, {
+  if (!Number.isSafeInteger(plan.blockedCount) || plan.blockedCount !== 0) {
+    throw new Error(
+      'Cannot narrow replaced permission and audit history during restore while cross-scope Policy blockers remain.'
+    );
+  }
+  if (!plan.finiteLossWorkspaceIds.includes(copy.workspaceId)) {
+    throw new Error(
+      'Cannot prove continuity of replaced permission and audit history during restore: narrowing plan does not cover the restored Workspace.'
+    );
+  }
+  if (plan.systemActorId !== undefined && plan.systemActorId.trim().length === 0) {
+    throw new Error(
+      'Cannot close captured work allow grants during restore without a valid system actor id.'
+    );
+  }
+
+  const result = restorePolicyHistoryInTx(copy.tx, null, {
     mode: 'restore',
     copyDecisionRow: copyPermissionDecisionRowInTx,
+    unknownContinuity: {
+      cause: 'authority_lost',
+      actor: {
+        kind: 'system',
+        id: plan.systemActorId ?? 'openkit-workspace-restore',
+        responsibleUserId: restore.restoredBy.userId,
+      },
+      requestId: restore.restoredBy.requestId,
+      now: restore.now,
+      workspaceId: copy.workspaceId,
+      standingFiniteNarrowing: {
+        planned: true,
+        blockedCount: 0,
+      },
+    },
   });
+  extended.closedWorkAllowGrantIds = result.closedAllowGrantIds;
+  extended.workAllowClosureAuditEventId = result.closureAuditEventId;
 }
 
 async function exportWorkPolicyTables(

@@ -21,7 +21,7 @@ import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   fileWorkerFindUnsupportedWorkspaceRecord,
   fileWorkerInspectAndReverseWorkspaceRestore,
-  fileWorkerReadWorkspaceConfigFiles,
+  fileWorkerReadRestoredWorkspaceSqlConfig,
   fileWorkerRetireWorkspaceRestoreSlot,
   fileWorkerStageWorkspaceRestoreTree,
   fileWorkerSwapWorkspaceRestoreRoots,
@@ -29,7 +29,7 @@ import {
 } from '../storage/file-worker-client.js';
 import type {
   FileWorkerKeptWorkspace,
-  RawWorkspaceConfigFiles,
+  FileWorkerRestoredWorkspaceSqlConfigResult,
 } from '../storage/file-worker-protocol.js';
 import { workspaceRestoreSlotDir } from '../storage/fs-layout.js';
 import {
@@ -37,7 +37,7 @@ import {
   type StorageCaller,
   type UserStorageCaller,
 } from '../storage/storage-caller.js';
-import { coreTarget } from '../storage/workspace-target.js';
+import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 import {
   type CoreWorkspaceRegistryRecord,
   type WorkspaceRestoreCanonicalChoice,
@@ -116,10 +116,10 @@ export async function readRestoreServerAuthority(
 const DEFAULT_WORKSPACE_RESTORE_BUDGET_MS = 120_000;
 const RESTORABLE_PURPOSES = ['backup', 'preservation'] as const;
 
-/** Loads the configuration of a Workspace whose files a restore moved into the running Core. */
+/** Refreshes the running Core's configuration view of a Workspace whose restore moved into place. */
 export type ReloadRestoredWorkspace = (
   workspaceId: string,
-  configFiles: RawWorkspaceConfigFiles
+  loaded: FileWorkerRestoredWorkspaceSqlConfigResult
 ) => void | Promise<void>;
 
 /**
@@ -436,8 +436,20 @@ async function loadConfiguration(
   workspaceId: string,
   reload: ReloadRestoredWorkspace | undefined
 ): Promise<void> {
-  const configFiles = await fileWorkerReadWorkspaceConfigFiles({ dataRoot, workspaceId });
-  await reload?.(workspaceId, configFiles);
+  const wsTarget = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+  if (wsTarget.generation === undefined) {
+    throw new OperationError(
+      'recovery_required',
+      `Restored Workspace ${workspaceId} has no active database generation.`,
+      409
+    );
+  }
+  const loaded = await fileWorkerReadRestoredWorkspaceSqlConfig({
+    dataRoot,
+    workspaceId,
+    generation: wsTarget.generation,
+  });
+  await reload?.(workspaceId, loaded);
 }
 
 /**

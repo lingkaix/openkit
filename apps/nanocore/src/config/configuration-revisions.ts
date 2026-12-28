@@ -33,7 +33,11 @@ export type RevisionScope =
   | { readonly kind: 'workspace'; readonly workspaceId: string };
 
 /** Closed origin discriminator for immutable revisions. */
-export type RevisionOrigin = 'shipped-defaults' | 'admitted-import' | 'publication';
+export type RevisionOrigin =
+  | 'shipped-defaults'
+  | 'admitted-import'
+  | 'publication'
+  | 'restore-authority-narrowing';
 
 /** Typed initial provenance (no untyped JSON bag). */
 export interface RevisionInitialProvenance {
@@ -75,6 +79,17 @@ export interface StoredRevisionRecord<TDoc> {
   readonly document: TDoc;
   readonly initial: RevisionInitialProvenance | null;
   readonly publication: RevisionPublicationProvenance | null;
+  /** A mandatory restore effect is not a discretionary publication. Its Audit links the restore. */
+  readonly restore?: {
+    readonly decidingActor: {
+      readonly kind: 'system';
+      readonly id: 'openkit-restore';
+      readonly responsibleUserId: string | null;
+    };
+    readonly requestKey: string;
+    readonly originalInputHash: string;
+    readonly targetGenerationDigest: string;
+  };
   readonly auditEventId: string;
   readonly publishedAt: string;
   readonly extensions: { readonly schemaVersion: 1 } | null;

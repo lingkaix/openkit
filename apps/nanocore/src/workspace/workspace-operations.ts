@@ -448,8 +448,8 @@ export function createWorkspaceOperations(
   const userCaller = (actor: Actor, context: AdmittedOperationContext): UserStorageCaller =>
     makeUserCaller(owner, actor, context);
 
-  const reloadRecoveredWorkspace: ReloadRestoredWorkspace = (workspaceId, configFiles) => {
-    runtimeConfig.reloadRecoveredWorkspaceFromFiles(workspaceId, configFiles, () => undefined);
+  const reloadRecoveredWorkspace: ReloadRestoredWorkspace = (workspaceId, loaded) => {
+    runtimeConfig.reloadRecoveredWorkspaceFromSql(workspaceId, loaded, () => undefined);
   };
 
   const lifecycleRequestId = (context: AdmittedOperationContext) => {

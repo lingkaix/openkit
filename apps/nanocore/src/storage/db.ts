@@ -7,7 +7,6 @@ import {
   assertCanonicalDirectory,
   copyFileForCut,
   createPrivateTree,
-  readCanonicalTextFileAsync,
   readLayoutDirectory,
   removePrivateTree,
 } from '@openkit/storage';
@@ -15,7 +14,6 @@ import Database from 'better-sqlite3';
 import { eq } from 'drizzle-orm';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
-import { parse as parseJsonc } from 'jsonc-parser';
 import { assertScopeAdmitted, isScopeAdmitted } from '../bootstrap/readiness.js';
 import { BootConfigError } from '../config/mode.js';
 import type { ReleaseWorkerImageResolution } from '../diagnostics/release-identity.js';
@@ -34,6 +32,8 @@ import {
   serverStoragePath,
   userDbPath,
   workspaceDbPath,
+  workspaceGenerationPath,
+  workspaceLiveDir,
 } from './fs-layout.js';
 import {
   assertCurrentCoreSchema,
@@ -47,6 +47,7 @@ import {
   withPrivateReadOnlyDatabase,
 } from './migrate.js';
 import * as schema from './schema/index.js';
+import { readWorkspaceIdentityInTx } from './workspace-identity-read.js';
 
 export { inspectServerOwnerFile, isScopeAdmitted, serverStoragePath, workspaceDbPath };
 
@@ -812,9 +813,11 @@ export async function listDataRootEntitiesReadOnly(
         const workspaceRows = tx.all<{
           readonly id: string;
           readonly lifecycleState: string;
+          readonly activeDbGeneration: number | null;
         }>(
           `SELECT workspace_id AS id,
-                  lifecycle_state AS lifecycleState
+                  lifecycle_state AS lifecycleState,
+                  active_db_generation AS activeDbGeneration
            FROM workspace_registry
            WHERE status <> 'deleted' AND lifecycle_state <> 'deleted'
            ORDER BY workspace_id`
@@ -837,25 +840,20 @@ export async function listDataRootEntitiesReadOnly(
         }> = [];
         for (const row of workspaceRows) {
           let name: string | null = null;
-          try {
-            const configPath = resolveDataRootPath(
-              dataRoot,
-              'workspaces',
-              row.id,
-              'config',
-              'workspace.jsonc'
-            );
-            const parsed = parseJsonc(await readCanonicalTextFileAsync(configPath)) as {
-              readonly workspace?: { readonly name?: unknown };
-            } | null;
-            if (
-              typeof parsed?.workspace?.name === 'string' &&
-              parsed.workspace.name.trim().length > 0
-            ) {
-              name = parsed.workspace.name.trim();
+          if (row.activeDbGeneration !== null) {
+            try {
+              const workspaceRoot = workspaceLiveDir(dataRoot, row.id);
+              const dbPath = workspaceGenerationPath(workspaceRoot, row.id, row.activeDbGeneration);
+              const identity = await withPrivateReadOnlyDatabase(
+                dbPath,
+                (wsTx) => readWorkspaceIdentityInTx(wsTx, row.id, { dataRoot, workspaceRoot }),
+                tmpdir(),
+                'workspace'
+              );
+              name = identity?.name ?? null;
+            } catch {
+              name = null;
             }
-          } catch {
-            name = null;
           }
           workspaces.push({ id: row.id, name, lifecycleState: row.lifecycleState });
         }
