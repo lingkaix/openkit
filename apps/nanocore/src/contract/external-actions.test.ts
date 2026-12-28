@@ -35,6 +35,7 @@ import { OperationError } from '../operation-error.js';
 import { createOperationEngine } from '../operation-invocation.js';
 import {
   EMPTY_COMPILED_SERVER_POLICY,
+  readAdmittedPolicyDocumentOffMain,
   registerLoadedServerPolicy,
 } from '../policy/admitted-document.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
@@ -1611,7 +1612,14 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       )
     );
     await core.stop();
-    await arrangeActionRules(core.dataRoot, team.administrator.userId, []);
+    try {
+      expect(await readAdmittedPolicyDocumentOffMain(core.dataRoot)).toEqual({
+        schemaVersion: 1,
+        statements: [],
+      });
+    } finally {
+      await shutdownCoreStorageClient(core.dataRoot, { drain: true });
+    }
     core = await startCore({ dataRoot: core.dataRoot, mode: 'server', env: local.env });
     agent = await agentOf(core, team.member);
     // The repeat still requires recovery without another approval or send.
