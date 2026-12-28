@@ -280,11 +280,10 @@ function matchingPeopleGrant(
 ): ProjectedUsableGrant | null {
   if (!options.connectionCheckedByCore) return null;
   if (preview.authentication.kind !== 'header') return null;
-  const expectedHeader = preview.authentication.headerName.toLowerCase();
   for (const grant of preview.usableGrants) {
     if (grant.audience !== 'people' || !grant.usable || !grant.grantId) continue;
-    const fieldLower = grant.field.toLowerCase();
-    if (fieldLower !== expectedHeader && fieldLower !== 'secret') continue;
+    // Core verifies the Vault field for this connection. Its ID is not the HTTP header name.
+    if (!grant.field || !grant.referenceId || !grant.secretVersion) continue;
     if (
       options.expectedSecretReferenceId !== null &&
       grant.referenceId !== options.expectedSecretReferenceId
@@ -596,18 +595,25 @@ export function projectConnectorPreview(
       }
     : (fallback?.currentSelection ?? null);
 
-  const usableGrants: ProjectedUsableGrant[] = raw.usableGrants
-    .map((item) => asRecord(item))
-    .filter((item): item is Record<string, unknown> => item !== null)
-    .map((item) => ({
-      audience: item.audience === 'workers' ? 'workers' : 'people',
-      field: asString(item.field, 'secret'),
+  const usableGrants: ProjectedUsableGrant[] = [];
+  for (const item of raw.usableGrants) {
+    const { audience, secretVersion } = item;
+    if (audience !== 'people' && audience !== 'workers') continue;
+    usableGrants.push({
+      audience,
+      field: asString(item.field),
       grantId: typeof item.grantId === 'string' ? item.grantId : null,
       referenceId: typeof item.referenceId === 'string' ? item.referenceId : null,
-      secretVersion: typeof item.secretVersion === 'number' ? item.secretVersion : null,
+      secretVersion:
+        typeof secretVersion === 'number' &&
+        Number.isSafeInteger(secretVersion) &&
+        secretVersion > 0
+          ? secretVersion
+          : null,
       usable: asBoolean(item.usable),
       reason: asString(item.reason),
-    }));
+    });
+  }
 
   const coreActivationSteps = raw.activationSteps
     .map((item) => asRecord(item))
