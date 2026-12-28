@@ -236,6 +236,43 @@ export function keepChannelRefusal(
 }
 
 /**
+ * Reads the replaced Workspace's current Channel setting directly from its SQLite
+ * `workspace.settings/default` head. Fails closed to `'unreadable'` when the replaced database,
+ * head, or body is absent, removed, or unreadable so single-Workspace restore preserves refusal
+ * conservatively (A-STO-124, R1 #1).
+ */
+export function readReplacedWorkspaceChannelsStateInSql(
+  tx: StorageReadTx | ConfigSqlHandle | null,
+  workspaceId: string
+): 'on' | 'off' | 'unreadable' {
+  if (!tx) return 'unreadable';
+  const readSql: ConfigSqlHandle =
+    'run' in tx
+      ? tx
+      : {
+          get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+            tx.get<T>(sql, ...params),
+          all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+            tx.all<T>(sql, ...params),
+          run: () => {
+            throw new OperationError('invalid_request', 'Channel state read is read-only.', 400);
+          },
+        };
+  try {
+    const head = readConfigHeadInTx(readSql, workspaceSettingsKindDescriptor, {
+      scopeKind: 'workspace',
+      ownerId: workspaceId,
+      kind: 'workspace.settings',
+      instanceId: 'default',
+    });
+    if (!head || head.removed || !head.document) return 'unreadable';
+    return head.document.channels === 'off' ? 'off' : 'on';
+  } catch {
+    return 'unreadable';
+  }
+}
+
+/**
  * S2 SQLite single-Workspace restore Channel refusal preservation (A-STO-124, R1 #1).
  *
  * Keeps a refusal from either side (open refusal in either history, live block, missing or

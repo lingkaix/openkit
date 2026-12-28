@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { ConfigScopeKind } from '@openkit/config-schema';
 import { createCoreClient } from '@openkit/core-client';
-import { allocateEntityId } from '@openkit/protocol';
+import { allocateEntityId, deriveEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
@@ -24,8 +24,13 @@ import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readine
 import { composeCore } from '../composition/compose.js';
 import { convertA1DataRootInStaging } from '../config/a1-root-converter.js';
 import { bootConfigPath, legacyMixedServerConfigPath } from '../config/boot-config.js';
+import { workspaceSettingsKindDescriptor } from '../config/config-kind-descriptors.js';
+import { refreshRestoredWorkspaceConfigFromS2Storage } from '../config/config-operation-implementations.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
-import { ensureConfigSpineSchema } from '../config/config-spine-sql.js';
+import {
+  ensureConfigSpineSchema,
+  initializeConfigRevisionInTx,
+} from '../config/config-spine-sql.js';
 import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
   readBootReleaseIdentity,
@@ -34,13 +39,22 @@ import {
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { startedTurnIdForCommand } from '../history/history-tx.js';
 import { workspaceUserCaller } from '../history/thread-access.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { createAutomationTurn } from '../history/work-history-writes.js';
 import { workspaceAuthority } from '../operation-admission.js';
+import { AutomationStore } from '../runtime/automation-store.js';
+import { enqueueSchedulerAdmissionOffMain } from '../runtime/scheduler-storage-ops.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import { configStorageOperations } from '../storage-operations/config.js';
 import { createTurnAdmission, pinTurnConfigRefs } from '../turns/turn-admission.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import {
+  keepChannelRefusalInSql,
+  readReplacedWorkspaceChannelsStateInSql,
+} from '../workspace/channel-refusal.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
-import { admitDataRootForBoot } from './db.js';
+import { admitDataRootForBoot, type CoreDb } from './db.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from './file-reserve.js';
 import { shutdownFileWorker } from './file-worker-client.js';
 import {
@@ -1750,6 +1764,463 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       );
     } finally {
       inst2.vault.lock();
+    }
+  });
+
+  it('captures selective atomic Turn config refs inside history.turn.create-for-automation, replays identically, rejects conflicting refs, and leaves zero stray rows on refused admission', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-auto-refs-'));
+    tempRoots.push(dataRoot);
+    const freshInit = await admitDataRootForBoot(dataRoot);
+    ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
+    await prepareDatabases(dataRoot, {
+      freshInitialization: freshInit,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
+    const localUserId = await ensureLocalUserOffMain(dataRoot, { freshInitialization: freshInit });
+    ensureUserLayout(dataRoot, localUserId);
+
+    const startup = loadStartupBootAndConfig({
+      dataRoot,
+      env: { OPENKIT_CORE_MODE: 'local' },
+    });
+    const bootId = createBootId();
+    const stopping = new AbortController();
+    const vault = createVaultUnlockState({ dataRoot });
+    const runtimeConfig = createRuntimeConfigManager({
+      dataRoot,
+      initialSnapshot: startup.initialSnapshot,
+      s2ConfigActive: startup.s2ConfigActive,
+    });
+    const composition = composeCore(
+      {
+        dataRoot,
+        deploymentId: 'dep_0195f000-0000-7000-8000-000000000125',
+        mode: startup.mode,
+        bootId,
+        releaseIdentity: readBootReleaseIdentity().build,
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+        runtimeConfig,
+        vault,
+        fileAdmission: new FileStorageAdmission(dataRoot, () => BigInt(DEFAULT_FILE_RESERVE_BYTES)),
+        readiness: () => computeBootReadinessSnapshot({ bootId }),
+        listenerPosture: () => ({
+          app: {
+            bindHost: '127.0.0.1',
+            port: 0,
+            loopback: true,
+            tlsEnabled: false,
+            certificateNotAfter: null,
+          },
+          nanoHost: null,
+        }),
+        shutdown: stopping.signal,
+      },
+      {}
+    );
+    for (const module of composition.modules) await module.recover?.();
+    const app = createApp({ composition, localUserId });
+    const client = createCoreClient({
+      baseUrl: 'http://localhost',
+      fetch: (input, init) => Promise.resolve(app.fetch(new Request(input, init))),
+    });
+
+    try {
+      const ws = await client.operations['workspace.create']({
+        name: 'Automation Refs WS',
+        requestId: randomUUID(),
+      });
+      const thread = await client.operations['thread.create']({
+        workspaceId: ws.id,
+        requestId: randomUUID(),
+        name: 'Auto Thread',
+        visibility: 'workspace',
+      });
+      const wsKey = {
+        scopeKind: 'workspace' as const,
+        ownerId: ws.id,
+        kind: 'workspace.settings' as const,
+        instanceId: 'default',
+      };
+      const wsInitial = await client.operations['config.read']({ key: wsKey });
+      const wsRev1 = await client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: wsKey,
+        targetGeneration: 'gen_1',
+        expectedRevisionId: wsInitial.currentRevisionId,
+        text: JSON.stringify({
+          schemaVersion: 2,
+          agents: [],
+          internalRoles: [],
+          roots: [],
+        }),
+        remove: false,
+        reason: 'Seed ws settings rev1 for automation turn',
+      });
+      const srvRev = await client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'server.runtime',
+          instanceId: 'default',
+        },
+        targetGeneration: 'srv_gen_1',
+        expectedRevisionId: null,
+        text: JSON.stringify({ schemaVersion: 1, security: { pauseAgentWork: false } }),
+        remove: false,
+        reason: 'Seed server.runtime for automation turn',
+      });
+
+      const store = new AutomationStore(
+        { dataRoot } as unknown as CoreDb,
+        () => '2026-12-28T10:00:00.000Z'
+      );
+      const memberCaller = await workspaceUserCaller(
+        { dataRoot, runtimeConfig },
+        ws.id,
+        localUserId
+      );
+      const memberAuth = {
+        caller: memberCaller,
+        actor: { kind: 'local' as const, userId: localUserId },
+        userId: localUserId,
+        requestId: randomUUID(),
+        authentication: { credentialKind: 'local' as const, credentialId: null },
+      };
+      const createdAuto = await store.createAutomation(memberAuth, {
+        workspaceId: ws.id,
+        name: 'Pinned Schedule',
+        threadId: thread.id,
+        intervalSeconds: 300,
+        prompt: 'Check status.',
+      });
+      await store.updateAutomation(memberAuth, ws.id, createdAuto.id, {
+        expectedRevision: 1,
+        status: 'active',
+        scheduledAt: '2026-12-28T10:00:00.000Z',
+      });
+      const [occ] = await store.collectScanCandidates('2026-12-28T10:10:00.000Z');
+      expect(occ).toBeDefined();
+
+      const admittedRefs = [
+        {
+          key: {
+            scopeKind: 'server' as const,
+            ownerId: 'server',
+            kind: 'server.runtime' as const,
+            instanceId: 'default',
+          },
+          revisionId: srvRev.revisionId,
+          documentDigest: srvRev.documentDigest,
+        },
+        {
+          key: wsKey,
+          revisionId: wsRev1.revisionId,
+          documentDigest: wsRev1.documentDigest,
+        },
+      ];
+
+      const historyScope = workspaceHistory(dataRoot, ws.id, CORE_CALLER);
+      const wsTargetRead = await workspaceTarget(dataRoot, ws.id, { access: 'read' });
+
+      // 1. Refused automation admission (missing Core scheduler reservation) MUST leave ZERO stray turn_config_refs rows!
+      await expect(
+        createAutomationTurn(historyScope, {
+          queueEntryId: occ!.queueEntryId,
+          generation: occ!.generation,
+          turnId: occ!.turnId,
+          threadId: occ!.snapshot.threadId,
+          triggerActor: occ!.snapshot.actor,
+          agentId: 'agent-auto',
+          agentProfileId: null,
+          captureCoverage: { scope: 'server', value: 'off' },
+          configRefs: admittedRefs,
+          requestId: occ!.requestId,
+        })
+      ).rejects.toThrow();
+      expect(
+        await getCoreStorageClient(dataRoot).read(
+          wsTargetRead,
+          configStorageOperations.ops.readTurnConfigRefs,
+          { workspaceId: ws.id, turnId: occ!.turnId }
+        )
+      ).toEqual([]);
+
+      // 2. Real Core scheduler reservation + createAutomationTurn commits Turn + turn_config_refs atomically in one Workspace tx!
+      await enqueueSchedulerAdmissionOffMain(
+        dataRoot,
+        {
+          queueEntryId: occ!.queueEntryId,
+          backendId: 'nanohost',
+          requestId: occ!.requestId,
+          workspaceId: ws.id,
+          threadId: thread.id,
+          turnId: occ!.turnId,
+          inputRef: {
+            owner: { kind: 'workspace', workspaceId: ws.id },
+            inputId: deriveEntityId('it', ['task-user', occ!.turnId]),
+            digest: occ!.inputDigest,
+          },
+          workerStorageChoice: { kind: 'fresh', goalId: null, taskId: null },
+          requestedAgentId: 'agent-auto',
+          triggerActor: occ!.snapshot.actor,
+          now: () => '2026-12-28T10:10:01.000Z',
+        },
+        CORE_CALLER
+      );
+      const autoTurn = await createAutomationTurn(historyScope, {
+        queueEntryId: occ!.queueEntryId,
+        generation: occ!.generation,
+        turnId: occ!.turnId,
+        threadId: occ!.snapshot.threadId,
+        triggerActor: occ!.snapshot.actor,
+        agentId: 'agent-auto',
+        agentProfileId: null,
+        captureCoverage: { scope: 'server', value: 'off' },
+        configRefs: admittedRefs,
+        requestId: occ!.requestId,
+      });
+      expect(autoTurn.id).toBe(occ!.turnId);
+
+      const storedAutoRefs = await getCoreStorageClient(dataRoot).read(
+        wsTargetRead,
+        configStorageOperations.ops.readTurnConfigRefs,
+        { workspaceId: ws.id, turnId: occ!.turnId }
+      );
+      expect(storedAutoRefs).toEqual(admittedRefs);
+
+      // 3. Exact replay succeeds idempotently; conflicting ref on replay is rejected without overwriting!
+      await expect(
+        createAutomationTurn(historyScope, {
+          queueEntryId: occ!.queueEntryId,
+          generation: occ!.generation,
+          turnId: occ!.turnId,
+          threadId: occ!.snapshot.threadId,
+          triggerActor: occ!.snapshot.actor,
+          agentId: 'agent-auto',
+          agentProfileId: null,
+          captureCoverage: { scope: 'server', value: 'off' },
+          configRefs: admittedRefs,
+          requestId: occ!.requestId,
+        })
+      ).resolves.toMatchObject({ id: occ!.turnId });
+
+      await expect(
+        createAutomationTurn(historyScope, {
+          queueEntryId: occ!.queueEntryId,
+          generation: occ!.generation,
+          turnId: occ!.turnId,
+          threadId: occ!.snapshot.threadId,
+          triggerActor: occ!.snapshot.actor,
+          agentId: 'agent-auto',
+          agentProfileId: null,
+          captureCoverage: { scope: 'server', value: 'off' },
+          configRefs: [
+            {
+              key: wsKey,
+              revisionId: 'crev_conflicting',
+              documentDigest: 'sha256:conflicting',
+            },
+          ],
+          requestId: occ!.requestId,
+        })
+      ).rejects.toThrow();
+      expect(
+        await getCoreStorageClient(dataRoot).read(
+          wsTargetRead,
+          configStorageOperations.ops.readTurnConfigRefs,
+          { workspaceId: ws.id, turnId: occ!.turnId }
+        )
+      ).toEqual(admittedRefs);
+    } finally {
+      vault.lock();
+    }
+  });
+
+  it('refreshes a restored fileless Workspace off-Main from SQLite without reading legacy files and preserves Channel refusal across restore and unreadable replaced state', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-ws-refresh-'));
+    tempRoots.push(dataRoot);
+    const freshInit = await admitDataRootForBoot(dataRoot);
+    ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
+    await prepareDatabases(dataRoot, {
+      freshInitialization: freshInit,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
+    const localUserId = await ensureLocalUserOffMain(dataRoot, { freshInitialization: freshInit });
+    ensureUserLayout(dataRoot, localUserId);
+
+    const startup = loadStartupBootAndConfig({
+      dataRoot,
+      env: { OPENKIT_CORE_MODE: 'local' },
+    });
+    const bootId = createBootId();
+    const stopping = new AbortController();
+    const vault = createVaultUnlockState({ dataRoot });
+    const runtimeConfig = createRuntimeConfigManager({
+      dataRoot,
+      initialSnapshot: startup.initialSnapshot,
+      s2ConfigActive: startup.s2ConfigActive,
+    });
+    const composition = composeCore(
+      {
+        dataRoot,
+        deploymentId: 'dep_0195f000-0000-7000-8000-000000000126',
+        mode: startup.mode,
+        bootId,
+        releaseIdentity: readBootReleaseIdentity().build,
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+        runtimeConfig,
+        vault,
+        fileAdmission: new FileStorageAdmission(dataRoot, () => BigInt(DEFAULT_FILE_RESERVE_BYTES)),
+        readiness: () => computeBootReadinessSnapshot({ bootId }),
+        listenerPosture: () => ({
+          app: {
+            bindHost: '127.0.0.1',
+            port: 0,
+            loopback: true,
+            tlsEnabled: false,
+            certificateNotAfter: null,
+          },
+          nanoHost: null,
+        }),
+        shutdown: stopping.signal,
+      },
+      {}
+    );
+    for (const module of composition.modules) await module.recover?.();
+    const app = createApp({ composition, localUserId });
+    const client = createCoreClient({
+      baseUrl: 'http://localhost',
+      fetch: (input, init) => Promise.resolve(app.fetch(new Request(input, init))),
+    });
+
+    try {
+      const ws = await client.operations['workspace.create']({
+        name: 'Restored SQLite WS',
+        requestId: randomUUID(),
+      });
+      const wsSettingsKey = {
+        scopeKind: 'workspace' as const,
+        ownerId: ws.id,
+        kind: 'workspace.settings' as const,
+        instanceId: 'default',
+      };
+      const initial = await client.operations['config.read']({ key: wsSettingsKey });
+      const appliedSettings = await client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: wsSettingsKey,
+        targetGeneration: 'gen_2',
+        expectedRevisionId: initial.currentRevisionId,
+        text: JSON.stringify({
+          schemaVersion: 2,
+          channels: 'off',
+          agents: [],
+          internalRoles: [],
+          roots: [],
+        }),
+        remove: false,
+        reason: 'Commit channels: off on fileless Workspace',
+      });
+
+      // Remove the Workspace config/ directory to prove post-swap SQLite refresh reads ZERO files!
+      rmSync(join(dataRoot, 'workspaces', ws.id, 'config'), { recursive: true, force: true });
+      expect(existsSync(join(dataRoot, 'workspaces', ws.id, 'config', 'workspace.jsonc'))).toBe(
+        false
+      );
+      expect(existsSync(join(dataRoot, 'workspaces', ws.id, 'config', 'data-sources.jsonc'))).toBe(
+        false
+      );
+
+      // Fresh RuntimeConfigManager (simulating pre-swap stale view) refreshes atomically off-Main from SQLite!
+      const staleManager = createRuntimeConfigManager({
+        dataRoot,
+        initialSnapshot: startup.initialSnapshot,
+        s2ConfigActive: true,
+      });
+      expect(staleManager.current().workspaceConfigs).toEqual([]);
+
+      let assertRan = false;
+      const refreshed = await refreshRestoredWorkspaceConfigFromS2Storage(
+        dataRoot,
+        ws.id,
+        staleManager,
+        {
+          assertCurrent: () => {
+            assertRan = true;
+          },
+        }
+      );
+      expect(assertRan).toBe(true);
+      expect(staleManager.refusesChannels(ws.id)).toBe(true);
+      expect(
+        refreshed.committedConfigRefs.get(`workspace:${ws.id}:workspace.settings:default`)
+      ).toEqual({
+        key: wsSettingsKey,
+        revisionId: appliedSettings.revisionId,
+        documentDigest: appliedSettings.documentDigest,
+      });
+
+      // Channel refusal SQL helper: null/unreadable replaced DB fails closed to 'unreadable' and keeps refusal in staged SQLite!
+      expect(readReplacedWorkspaceChannelsStateInSql(null, ws.id)).toBe('unreadable');
+      const stagedMem = new Database(':memory:');
+      try {
+        stagedMem.exec(
+          `CREATE TABLE audit_events (workspace_id TEXT, action TEXT, summary TEXT, resource_revision INTEGER);`
+        );
+        const stagedSql: ConfigSqlHandle = {
+          get: <T = Record<string, unknown>>(s: string, ...p: unknown[]) =>
+            stagedMem.prepare(s).get(...p) as T | undefined,
+          all: <T = Record<string, unknown>>(s: string, ...p: unknown[]) =>
+            stagedMem.prepare(s).all(...p) as T[],
+          run: (s: string, ...p: unknown[]) => ({
+            changes: stagedMem.prepare(s).run(...p).changes,
+          }),
+        };
+        ensureConfigSpineSchema(stagedSql, 'workspace');
+        initializeConfigRevisionInTx(stagedSql, workspaceSettingsKindDescriptor, {
+          key: wsSettingsKey,
+          origin: 'shipped-defaults',
+          document: {
+            schemaVersion: 2,
+            agents: [],
+            internalRoles: [],
+            assistant: { repositoryInspection: { enabled: true, excludedPaths: [] } },
+            roots: [],
+          },
+          auditEventId: 'aud_backup_on',
+          publishedAt: '2026-12-28T09:00:00.000Z',
+          targetGeneration: '1',
+        });
+        expect(readReplacedWorkspaceChannelsStateInSql(stagedSql, ws.id)).toBe('on');
+
+        let auditHookCalled = false;
+        const kept = keepChannelRefusalInSql({
+          stagedTx: stagedSql,
+          workspaceId: ws.id,
+          targetGeneration: '2',
+          actor: { kind: 'user', id: localUserId },
+          requestId: 'req_keep_unreadable',
+          decisionId: 'dec_keep_unreadable',
+          auditEventId: 'aud_keep_unreadable',
+          publishedAt: '2026-12-28T10:00:00.000Z',
+          replacedState: {
+            channels: readReplacedWorkspaceChannelsStateInSql(null, ws.id),
+            hasOpenRefusal: false,
+            liveBlocked: false,
+          },
+          onRecordKeepRefusalAudit: () => {
+            auditHookCalled = true;
+          },
+        });
+        expect(kept.addedRefusal).toBe(true);
+        expect(kept.revisionId).toBeTruthy();
+        expect(auditHookCalled).toBe(true);
+        expect(readReplacedWorkspaceChannelsStateInSql(stagedSql, ws.id)).toBe('off');
+      } finally {
+        stagedMem.close();
+      }
+    } finally {
+      vault.lock();
     }
   });
 });

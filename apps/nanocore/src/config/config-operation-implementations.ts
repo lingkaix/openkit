@@ -5,6 +5,8 @@ import {
   type ConfigEntityKey,
   ConfigEntityKeySchema,
   type ConfigScopeKind,
+  type WorkspaceDataSourcesConfigV2,
+  type WorkspaceSettingsConfigV2,
 } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import type { Actor } from '../auth/identity.js';
@@ -31,7 +33,7 @@ import { configStorageOperations } from '../storage-operations/config.js';
 import { assertS2ConfigWriteAdmitted, classifyDataRootConfigAuthority } from './boot-config.js';
 import type { ConfigStoredRevision } from './config-spine-contract.js';
 import type { RawRevisionRow } from './config-spine-sql.js';
-import type { RuntimeConfigManager } from './runtime-config.js';
+import type { RuntimeConfigManager, RuntimeConfigSnapshot } from './runtime-config.js';
 
 function toRevisionSummary(record: ConfigStoredRevision<unknown>) {
   return {
@@ -679,4 +681,84 @@ export async function hydrateRuntimeConfigFromS2Storage(
   }
 
   return { hydratedCount };
+}
+
+/**
+ * Refreshes one Workspace's live standing-configuration snapshot off-Main from its currently active
+ * (post-swap) SQLite generation without reading any legacy file on disk (S2 §§4.6–4.8, A-STO-124).
+ */
+export async function refreshRestoredWorkspaceConfigFromS2Storage(
+  dataRoot: string,
+  workspaceId: string,
+  runtimeConfig: RuntimeConfigManager,
+  options?: {
+    readonly assertCurrent?: () => void;
+    readonly signal?: AbortSignal;
+  }
+): Promise<RuntimeConfigSnapshot> {
+  const client = getCoreStorageClient(dataRoot);
+  const wsTarget = await workspaceTarget(dataRoot, workspaceId, {
+    access: 'read',
+    signal: options?.signal,
+  });
+
+  const settingsKey: ConfigEntityKey = {
+    scopeKind: 'workspace',
+    ownerId: workspaceId,
+    kind: 'workspace.settings',
+    instanceId: 'default',
+  };
+  const settingsRead = await client.read(
+    wsTarget,
+    configStorageOperations.ops.readHeadOrRevision,
+    { key: settingsKey },
+    { signal: options?.signal }
+  );
+  if (
+    !settingsRead.selected ||
+    settingsRead.selected.removed ||
+    settingsRead.selected.document === null
+  ) {
+    throw new OperationError(
+      'recovery_required',
+      `Restored Workspace ${workspaceId} is missing an active SQLite workspace.settings/default head.`,
+      503
+    );
+  }
+
+  const dataSourcesKey: ConfigEntityKey = {
+    scopeKind: 'workspace',
+    ownerId: workspaceId,
+    kind: 'workspace.data-sources',
+    instanceId: 'default',
+  };
+  const dataSourcesRead = await client.read(
+    wsTarget,
+    configStorageOperations.ops.readHeadOrRevision,
+    { key: dataSourcesKey },
+    { signal: options?.signal }
+  );
+  const workspaceDataSources =
+    dataSourcesRead.selected &&
+    !dataSourcesRead.selected.removed &&
+    dataSourcesRead.selected.document !== null
+      ? {
+          revisionId: dataSourcesRead.selected.revisionId,
+          documentDigest: dataSourcesRead.selected.documentDigest,
+          document: dataSourcesRead.selected.document as WorkspaceDataSourcesConfigV2,
+        }
+      : null;
+
+  return runtimeConfig.reloadRecoveredWorkspaceFromSql(
+    workspaceId,
+    {
+      workspaceSettings: {
+        revisionId: settingsRead.selected.revisionId,
+        documentDigest: settingsRead.selected.documentDigest,
+        document: settingsRead.selected.document as WorkspaceSettingsConfigV2,
+      },
+      workspaceDataSources,
+    },
+    options?.assertCurrent
+  );
 }
