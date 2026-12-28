@@ -44,7 +44,7 @@ For the standard local dogfooding setup, use the repo-level helper:
 pnpm run app:run
 ```
 
-The helper starts server mode and creates `~/nano-data` when it does not exist, loads `~/nano-data/secrets/openkit.env` when that file exists, seeds deployment defaults in `config/server.jsonc`, an OpenRouter profile in `config/providers/openrouter.provider.jsonc`, a logical route in `config/gateway.jsonc`, and `config/internal-role-profiles.jsonc`, mounts that data root into the app container, and serves the web UI at `http://127.0.0.1:7080`.
+The helper starts server mode and creates `~/nano-data` when it does not exist, loads `~/nano-data/secrets/openkit.env` when that file exists, writes `config/server.jsonc` only when that file is absent, mounts that data root into the app container, and serves the web UI at `http://127.0.0.1:7080`. On a fresh Data Root, Core then seeds the shipped Provider profiles, Gateway routes, role profiles and Agent manifests. The helper does not write those files.
 
 Rebuild the app image before starting it with:
 
@@ -52,9 +52,9 @@ Rebuild the app image before starting it with:
 pnpm run app:run --rebuild
 ```
 
-Before using real provider-backed turns, put `OPENROUTER_API_KEY='...'` in `~/nano-data/secrets/openkit.env`, or export it in the host shell that runs `pnpm run app:run`.
+A fresh local App starts with official Provider profiles and no connected API keys. Putting a key in `~/nano-data/secrets/openkit.env` or exporting it in the host shell does not connect the default OpenRouter profile, because that profile names a Vault reference. As the administrator, connect the Provider in **Settings → Models and providers** and store the API key through Vault, following [Connect Your First Working Model](../../skills/openkit-ops/references/getting-started.en.md#connect-your-first-working-model).
 
-If you use several Provider accounts, give each Provider file its own `secretRef`, add the desired private Provider routes to `gateway.jsonc`, and put referenced `env:NAME` assignments in `~/nano-data/secrets/openkit.env` or export them before starting the app.
+The helper forwards a nonempty Provider environment variable into the container only when an existing Provider file already names that variable as `secretRef: "env:NAME"`. If you use several Provider accounts, give each Provider file its own `secretRef`, add the desired private Provider routes to `gateway.jsonc`, and put referenced `env:NAME` assignments in `~/nano-data/secrets/openkit.env` or export them before starting the app.
 
 Existing app provider entries that still contain inline credential fields such as `apiKey` fail clearly and must be changed to `secretRef`.
 

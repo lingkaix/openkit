@@ -289,20 +289,22 @@ Sandbox network grants reach public addresses only. The Sandbox supervisor resol
 
 ### Verify An npm Grant Update
 
-An authorized administrator can opt an existing npm grant into scoped package reads by adding `"allowEncodedSlash": true` to its REST, read-only access grant without rules, preserving the host, port and binary list, then validating and reloading the manifest and using a newly materialized Sandbox; omission stays strict and template upgrades never edit existing manifests.
+An authorized administrator first reads the selected Agent file and inspects the existing `npm-registry-read` grant. The shipped Codex template already sets `"allowEncodedSlash": true` on that grant. Omission stays strict, and a template upgrade never edits an existing manifest.
 
-Use this verification for that single-grant edit. It does not create a parallel grant, rewrite unrelated configuration, or prove that an existing Sandbox changed.
+Use this verification for that single-grant check or edit. It does not create a parallel grant, rewrite unrelated configuration, or prove that an existing Sandbox changed. Configuration verification and proof of effective access stay separate.
 
-1. Read the selected Agent file through `runtime.file-read`. For the shipped Codex template, the file id is `agents/codex.agent.jsonc`.
-2. Edit only the existing `npm-registry-read` object. Add `"allowEncodedSlash": true`, preserve every other field, and keep the object free of `rules`.
-3. Compare the complete edited file with the readback. Stop when anything outside that one object changed.
-4. Validate the complete edited file through `runtime.validate`. Stop when validation reports an error.
-5. Save the file through `runtime.file-update` with `update.expectedRevision = read.file.revision`. Reload with `runtime.reload` in `safe` mode.
-6. Require `valid: true` from validation and no `rejected` entry from reload. The `agents` change may be `deferred` because it applies to later composed setups and Turns.
-7. Read the file again. Confirm that the write response `file.revision` differs from the first `read.file.revision` and equals the second `read.file.revision`. Confirm that `npm-registry-read` has `"allowEncodedSlash": true`, names only `registry.npmjs.org` port `443`, keeps `access: "read-only"` and the unchanged binary list, has no `rules`, and is the only changed network grant.
-8. Start a bounded Task in a fresh Thread after reload and select the edited Agent. A network-envelope change requires Sandbox replacement, so a pre-reload Sandbox is not evidence.
+1. Read the selected Agent file through `runtime.file-read`. For the shipped Codex template, the file id is `agents/codex.agent.jsonc`. Record the complete file bytes and `read.file.revision`.
+2. Inspect only the existing `npm-registry-read` object. Continue only when it is a REST grant with `access: "read-only"`, no `rules`, host `registry.npmjs.org` and port `443`.
+3. If `"allowEncodedSlash": true` is already present, make no edit. Read the file again and confirm that the bytes and `read.file.revision` are unchanged. Do not save or reload. Stop after this confirmation unless you need evidence of effective access. When you need that evidence, skip steps 4 through 9 and continue at step 10.
+4. If the flag is absent or `false` on that eligible grant, change only that flag to `true` under current administrator authority. Preserve every other field, and keep the object free of `rules`.
+5. Compare the complete edited file with the first readback. Stop when anything outside that one flag changed.
+6. Validate the complete edited file through `runtime.validate`. Stop when validation reports an error. Require `valid: true`.
+7. Save the file through `runtime.file-update` with `update.expectedRevision` equal to the original `read.file.revision`. A saved file is not the loaded snapshot.
+8. Reload with `runtime.reload` in `safe` mode as a separate step. Require no `rejected` entry from reload. The `agents` change may be `deferred` because it applies to later composed setups and Turns.
+9. Read the file again. Confirm that the write response `file.revision` is the exact new revision, that it differs from the original `read.file.revision`, and that it equals the second `read.file.revision`. Confirm that `npm-registry-read` has `"allowEncodedSlash": true`, names only `registry.npmjs.org` port `443`, keeps `access: "read-only"` and the unchanged binary list, has no `rules`, and is the only changed network grant.
+10. Start a bounded Task in a fresh Thread and select the Agent from step 1. Use a fresh Sandbox. When steps 4 through 9 changed the grant, start that Task only after the safe reload; a network-envelope change requires Sandbox replacement, so a pre-reload Sandbox is not evidence of the edited grant. When step 3 confirmed the flag already true, do not reload.
 
-The verification calls have these input shapes:
+The verification calls have these input shapes. Read the Agent file on both paths. Reload only after an actual edit in steps 4 through 9. List runtime evidence after the bounded Task.
 
 ```bash
 printf '%s' '{"id":"agents/codex.agent.jsonc"}' | openkit ops call runtime.file-read --input -
