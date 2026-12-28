@@ -176,10 +176,10 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
         (left, right) => rank(left) - rank(right) || (left.id < right.id ? -1 : 1)
       )) {
         if (!isAgentLaunchable(computeReadiness(manifest))) continue;
-        const { setup, diagnostics } = setupOf(manifest);
+        const { setup, diagnostics, productRefusal } = setupOf(manifest);
         if (setup !== null && diagnostics.length === 0) return { agent: manifest, refusal: null };
-        if (firstRefusal === null && diagnostics.length > 0) {
-          firstRefusal = diagnostics.map(({ message }) => message).join(' ');
+        if (firstRefusal === null && productRefusal !== null) {
+          firstRefusal = productRefusal;
         }
       }
       return { agent: undefined, refusal: firstRefusal };
@@ -224,9 +224,9 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
         400
       );
 
-    const { setup, diagnostics } = setupOf(agent);
+    const { setup, diagnostics, productRefusal } = setupOf(agent);
     if (!setup || diagnostics.length > 0)
-      throw notReady(diagnostics.map(({ message }) => message).join(' '));
+      throw notReady(productRefusal ?? 'The Worker is not ready.');
     const included = new Set((setup.manifest.skills ?? []).map(({ id }) => id));
     if (request.skillSelections?.some(({ skillId }) => !included.has(skillId)))
       throw new OperationError(

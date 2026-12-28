@@ -151,6 +151,7 @@ export function NewTaskDialog({
   const [createdThreadId, setCreatedThreadId] = useState<string | null>(null);
   const [targetRef, setTargetRef] = useState('');
   const [picked, setPicked] = useState(false);
+  const [pickedLabel, setPickedLabel] = useState('');
   const [logicalModelId, setLogicalModelId] = useState('');
   const [effort, setEffort] = useState<ReasoningEffort | ''>('');
   const [sandboxKey, setSandboxKey] = useState('fresh');
@@ -169,6 +170,7 @@ export function NewTaskDialog({
     setCreatedThreadId(null);
     setTargetRef('');
     setPicked(false);
+    setPickedLabel('');
     setLogicalModelId('');
     setEffort('');
     setSandboxKey('fresh');
@@ -183,10 +185,24 @@ export function NewTaskDialog({
   const catalog = targets.data?.targets ?? [];
   const newTaskTarget = catalog.find((target) => target.kind === 'new-task-worker');
   const fallback = newTaskTarget?.availability === 'available' ? newTaskTarget : undefined;
-  const chosen = catalog.find(
-    (target) => target.targetRef === targetRef && target.availability === 'available'
-  );
-  const selected = chosen ?? fallback;
+  const matchedTarget = targetRef
+    ? catalog.find((target) => target.targetRef === targetRef)
+    : undefined;
+  const chosen = matchedTarget?.availability === 'available' ? matchedTarget : undefined;
+  // Reserve fallback for initial selection only — never silently retarget a deliberate Worker choice.
+  const selected = picked ? chosen : (chosen ?? fallback);
+  const unavailableNotice =
+    !selected && !submissionHold && targets.data !== undefined
+      ? picked
+        ? matchedTarget
+          ? matchedTarget.unavailableReason
+            ? `${matchedTarget.label} is unavailable: ${matchedTarget.unavailableReason} Choose another Worker to continue.`
+            : `${matchedTarget.label} is unavailable right now. Choose another Worker to continue.`
+          : `${pickedLabel || 'The chosen Worker'} is no longer available. Choose another Worker to continue.`
+        : newTaskTarget?.availability === 'unavailable' && newTaskTarget.unavailableReason
+          ? newTaskTarget.unavailableReason
+          : null
+      : null;
   const model = selected?.logicalModels.find((item) => item.id === logicalModelId);
   const effortLevels = model?.capabilities.includes('reasoning')
     ? REASONING_EFFORT_LEVELS.filter((level) => model.reasoningEffortLevels?.includes(level))
@@ -223,6 +239,7 @@ export function NewTaskDialog({
   function chooseTarget(target: ConversationTarget) {
     setPicked(true);
     setTargetRef(target.targetRef);
+    setPickedLabel(target.kind === 'new-task-worker' ? 'New Task worker' : target.label);
     setLogicalModelId(target.defaultLogicalModelId ?? '');
     setEffort('');
   }
@@ -437,11 +454,7 @@ export function NewTaskDialog({
             ))}
           </div>
         </details>
-        {!selected &&
-        newTaskTarget?.availability === 'unavailable' &&
-        newTaskTarget.unavailableReason ? (
-          <InlineAlert variant="notice" message={newTaskTarget.unavailableReason} />
-        ) : null}
+        {unavailableNotice ? <InlineAlert variant="notice" message={unavailableNotice} /> : null}
         {error ? (
           <InlineAlert
             message={error}

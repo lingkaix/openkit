@@ -377,7 +377,8 @@ it('surfaces model settings refusals and missing limit.context warnings through 
     })
   );
 
-  // 2. conversation.targets keeps Assistant available while explaining why New Task cannot start.
+  // 2. conversation.targets keeps Assistant available while explaining why New Task cannot start
+  //    using only the logical model ID (no provider profile or provider-native model ID, mediation.md).
   const targets = ok(await core.call('conversation.targets', { workspaceId }, owner.session));
   const assistant = targets.targets.find((target: { kind: string }) => target.kind === 'assistant');
   const newTask = targets.targets.find(
@@ -385,9 +386,12 @@ it('surfaces model settings refusals and missing limit.context warnings through 
   );
   expect(assistant.availability).toBe('available');
   expect(newTask.availability).toBe('unavailable');
-  expect(newTask.unavailableReason).toContain('local-custom/local/image-only (image)');
+  expect(newTask.unavailableReason).toContain('image-only');
+  expect(newTask.unavailableReason).toContain('text input');
+  expect(newTask.unavailableReason).not.toContain('local-custom');
+  expect(newTask.unavailableReason).not.toContain('local/image-only');
 
-  // 3. task.start without agentId returns the exact model refusal instead of a generic no-agent error.
+  // 3. task.start without agentId returns the member-facing model refusal without private route IDs.
   const threadId = ok(
     await core.call(
       'thread.create',
@@ -402,7 +406,10 @@ it('surfaces model settings refusals and missing limit.context warnings through 
   );
   expect(refused.status).toBe(409);
   expect(refused.body.code).toBe('task_mode_not_delegated');
-  expect(refused.body.message).toContain('local-custom/local/image-only (image)');
+  expect(refused.body.message).toContain('image-only');
+  expect(refused.body.message).toContain('text input');
+  expect(refused.body.message).not.toContain('local-custom');
+  expect(refused.body.message).not.toContain('local/image-only');
 
   // 4. Saving a provider listing two uncatalogued chat models without limit.context warns about both.
   const created = ok(

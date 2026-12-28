@@ -1041,15 +1041,27 @@ function readMetadataLeaf(metadata: unknown, path: string): unknown {
 }
 
 /**
- * Returns a plain refusal reason when contributing concrete members of a logical model share
- * no common input kind or do not accept text input, reusing the single reachable-members walk.
- * Momentarily away members that still count for a running Worker are named as such.
+ * Paired administrator and member-facing explanations when a logical model cannot start a Worker
+ * because of its input kinds (docs/core/mediation.md keeps provider and native IDs admin-only).
  */
-export function workerModelInputRefusal(
+export interface WorkerModelInputRefusal {
+  /** Administrator diagnostic naming every contributing concrete member and its input kinds. */
+  readonly adminMessage: string;
+  /** Member-facing product reason naming only the logical model and why it cannot take Worker text. */
+  readonly memberMessage: string;
+}
+
+/**
+ * Returns both administrator and member-facing refusal reasons when contributing concrete members
+ * of a logical model share no common input kind or do not accept text input, reusing the single
+ * reachable-members walk. Momentarily away members that still count for a running Worker are named
+ * as such in the administrator diagnostic.
+ */
+export function workerModelInputRefusalDetail(
   model: ResolvedLogicalModel,
   providers: ProviderRegistry,
   isLogicalModelAllowed?: (logicalModelId: string) => boolean
-): string | null {
+): WorkerModelInputRefusal | null {
   const seen = new Set<string>();
   const entries: {
     readonly label: string;
@@ -1081,10 +1093,33 @@ export function workerModelInputRefusal(
     .join(', ');
   if (commonInputKinds.length === 0) {
     return entries.length > 1
-      ? `Model ${model.id} cannot start a Worker because its reachable members have no input kinds in common: ${members}.`
-      : `Model ${model.id} cannot start a Worker because its reachable member accepts no input kinds: ${members}.`;
+      ? {
+          adminMessage: `Model ${model.id} cannot start a Worker because its reachable members have no input kinds in common: ${members}.`,
+          memberMessage: `Model "${model.id}" cannot start a Worker because its configured routes do not share text input. Choose another model or ask an administrator to check it in Models and providers.`,
+        }
+      : {
+          adminMessage: `Model ${model.id} cannot start a Worker because its reachable member accepts no input kinds: ${members}.`,
+          memberMessage: `Model "${model.id}" cannot start a Worker because it does not accept text input. Choose another model or ask an administrator to check it in Models and providers.`,
+        };
   }
-  return `Model ${model.id} cannot start a Worker because its reachable members do not accept text input: ${members}.`;
+  return {
+    adminMessage: `Model ${model.id} cannot start a Worker because its reachable members do not accept text input: ${members}.`,
+    memberMessage: `Model "${model.id}" cannot start a Worker because it does not accept text input. Choose another model or ask an administrator to check it in Models and providers.`,
+  };
+}
+
+/**
+ * Returns the administrator diagnostic string when contributing concrete members of a logical model
+ * share no common input kind or do not accept text input.
+ */
+export function workerModelInputRefusal(
+  model: ResolvedLogicalModel,
+  providers: ProviderRegistry,
+  isLogicalModelAllowed?: (logicalModelId: string) => boolean
+): string | null {
+  return (
+    workerModelInputRefusalDetail(model, providers, isLogicalModelAllowed)?.adminMessage ?? null
+  );
 }
 
 /**
