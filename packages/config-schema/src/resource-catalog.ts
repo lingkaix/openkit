@@ -5,6 +5,7 @@ import {
   ConnectorEntrySchema,
   ConnectorVersionSchema,
 } from './action-declaration.js';
+import { ResourceDigestSchema } from './config-identity.js';
 import {
   digestMcpConfig,
   McpPersonActionsReaderSchema,
@@ -18,14 +19,12 @@ import { McpHttpEndpointSchema } from './mcp-credentials.js';
 import { OPENKIT_TREE_DIGEST_FORMAT } from './tree-digest.js';
 
 const CATALOG_ID = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
-const SHA256_DIGEST = /^sha256:[a-f0-9]{64}$/;
 const HTTP_HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 
 /** Stable scoped catalog identifier. */
 export const ResourceCatalogIdSchema = z.string().regex(CATALOG_ID);
 
-/** Canonical lowercase SHA-256 digest. */
-export const ResourceDigestSchema = z.string().regex(SHA256_DIGEST);
+export { ResourceDigestSchema };
 
 /** Closed Supply catalog target kinds tracked by per-target publication audit proofs. */
 export const CatalogTargetKindSchema = z.enum([

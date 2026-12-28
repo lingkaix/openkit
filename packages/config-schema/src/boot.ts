@@ -1,5 +1,6 @@
 import { DeploymentIdSchema, RETAINED_FORMAT_VERSION } from '@openkit/protocol';
 import { z } from 'zod';
+import { ClosedAuthorityExtensionEnvelopeSchema } from './config-identity.js';
 import { AuthoredConfigRequiredFeaturesSchema } from './schema-evolution.js';
 import {
   CoreModeSchema,
@@ -48,12 +49,7 @@ function addRawSecretIssues(
   }
 }
 
-/** Closed authority extension envelope: v1 accepts no unregistered keys. */
-export const ClosedAuthorityExtensionEnvelopeSchema = z
-  .object({
-    schemaVersion: z.literal(RETAINED_FORMAT_VERSION),
-  })
-  .strict();
+export { ClosedAuthorityExtensionEnvelopeSchema };
 
 /** Pre-database server bind section in `DATA_ROOT/config/boot.jsonc`. */
 export const BootServerConfigSchema = z
