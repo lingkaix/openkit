@@ -42,6 +42,7 @@ import {
   assertCurrentCoreSchema,
   assertCurrentServerOwnerSchema,
   assertNativeBaseline,
+  assertSupportedNativeLedger,
   hasPendingScopedMigrations,
   inspectWorkspacePolicyHeadReadOnly,
   listAppliedMigrationIds,
@@ -335,6 +336,7 @@ function prepareScope(
       const inspect = new Database(dbPath, { fileMustExist: true, readonly: true, timeout: 5 });
       try {
         inspect.pragma('query_only = ON');
+        assertSupportedNativeLedger(inspect, scope);
         assertNativeBaseline(inspect, scope);
         if (scope === 'workspace') {
           workspacePolicyState = inspectWorkspacePolicyHeadReadOnly(inspect, id);
@@ -343,18 +345,23 @@ function prepareScope(
       } finally {
         inspect.close();
       }
-      // A-FLT-65 / A-FLT-68: an isolated Workspace missing an active Policy head on a converted
-      // root holds ONLY that Workspace with zero byte changes (never mutating pre-Policy bytes via
-      // migrations and never bypassing the check on the clean-at-rest archived fast return).
+      // A-FLT-64 / A-FLT-65 / A-FLT-68: an isolated Workspace missing an active Policy head on a
+      // converted root holds ONLY that Workspace with zero byte changes (never mutating pre-Policy
+      // bytes via migrations and never bypassing the check on the clean-at-rest archived fast
+      // return). Only a supported native ledger predating `0012_policy_revisions` is `unsupported`;
+      // a missing table or missing head after `0012_policy_revisions` is `corrupt`.
       if (scope === 'workspace' && workspacePolicyState !== 'present') {
+        const isPrePolicyLedger = workspacePolicyState === 'pre-policy-ledger';
         refuseScope(dataRoot, {
           scope: 'workspace',
           id,
           check: 'database',
-          reasonCategory: workspacePolicyState === 'missing-table' ? 'unsupported' : 'corrupt',
+          reasonCategory: isPrePolicyLedger ? 'unsupported' : 'corrupt',
           cause: new BootConfigError(
-            'policy_upgrade_required',
-            'Workspace Policy has no active revision. Verify the stopped Policy conversion before startup.'
+            isPrePolicyLedger ? 'policy_upgrade_required' : 'policy_head_missing',
+            isPrePolicyLedger
+              ? 'Workspace Policy has no active revision. Verify the stopped Policy conversion before startup.'
+              : 'Workspace Policy tables or active head are missing after 0012_policy_revisions.'
           ),
         });
         return;
