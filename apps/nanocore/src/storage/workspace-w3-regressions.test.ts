@@ -2647,7 +2647,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     expect(lstatSync(nestedDir).mode & 0o777).toBe(0o750);
   });
 
-  it('disables restored Workspace MCP servers while preserving declarations and backup, requires explicit re-authorization per server, and fences scope with recovery_required when post-W1 reload fails', async () => {
+  it('disables restored Workspace MCP servers while preserving declarations and backup, and requires explicit re-authorization per server', async () => {
     const { dataRoot, seedUser } = createTestRoot({ currentRoot: true });
     const adminId = allocateEntityId('usr');
     seedUser(adminId, 'rev-b3b9-a1@example.com');
@@ -2913,19 +2913,50 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     await expect(
       readTeamToolSupply(dataRoot, ws.id, ['mcp-beta'], supplySignal)
     ).rejects.toMatchObject({ status: 409, code: 'mcp-server-unavailable' });
+  });
 
-    // Part 2 (review2-n1-5f8803c28 A1): ONE-SHOT reload failure after W1 runs the callback ONCE,
-    // keeps W1 committed (Active gen 3), fences ONLY this Workspace, throws 409 recovery_required,
-    // and leaves the completed publication readable on an exact repeat despite the fence.
+  it('fences only the restored Workspace when its reload fails after the restore commits, and a replay neither reloads again nor lifts the fence', async () => {
+    const { dataRoot, seedUser } = createTestRoot({ currentRoot: true });
+    const adminId = allocateEntityId('usr');
+    seedUser(adminId, 'restore-reload-fence@example.com');
+    const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+    const actor = seedRestoreActor(dataRoot, admin);
+    const ws = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'Restored',
+    });
+    const peer = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'Peer',
+    });
+    const bakId = allocateEntityId('wsbak');
+    await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId: bakId,
+      purpose: 'backup',
+      requestId: randomUUID(),
+    });
+    const generationOf = async (workspaceId: string) => {
+      const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+        kind: 'registry',
+        workspaceId,
+      });
+      return reg.kind === 'registry' ? reg.record : undefined;
+    };
+    const before = await generationOf(ws.id);
     await archiveWorkspaceOffMain(dataRoot, {
       modelRole: null,
       caller: admin,
       workspaceId: ws.id,
       requestId: randomUUID(),
     });
+
     const failingReqId = randomUUID();
     let reloadCalls = 0;
-    const beforeReloadFailure = await reviewedStorageRestore(dataRoot, {
+    const reviewed = await reviewedStorageRestore(dataRoot, {
       caller: admin,
       actor,
       recheck: async () => {},
@@ -2934,7 +2965,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     await expect(
       restoreWorkspaceWithChoice(dataRoot, {
-        ...beforeReloadFailure,
+        ...reviewed,
         requestId: failingReqId,
         reloadRecoveredWorkspace: () => {
           reloadCalls += 1;
@@ -2945,18 +2976,17 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       })
     ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
     expect(reloadCalls).toBe(1);
-    const regAfter = await readCoreWorkspaceRegistryOffMain(dataRoot, {
-      kind: 'registry',
-      workspaceId: ws.id,
-    });
-    expect(regAfter.kind === 'registry' && regAfter.record?.lifecycleState).toBe('active');
-    expect(regAfter.kind === 'registry' && regAfter.record?.activeDbGeneration).toBe(3);
+    // The restore stays committed; only the restored Workspace is fenced.
+    const committed = await generationOf(ws.id);
+    expect(committed?.lifecycleState).toBe('active');
+    expect(committed?.activeDbGeneration).toBeGreaterThan(before?.activeDbGeneration ?? 0);
     expect(isScopeAdmitted(dataRoot, 'workspace', ws.id)).toBe(false);
+    expect(isScopeAdmitted(dataRoot, 'workspace', peer.id)).toBe(true);
+    expect((await generationOf(peer.id))?.lifecycleState).toBe('active');
 
-    // A-PRT-105: replay the proved W1 publication without repeating the effect or lifting the fence.
-    const publishedRevision = regAfter.kind === 'registry' && regAfter.record?.registryRevision;
+    // A-PRT-105: the same request answers from the records without repeating the reload.
     const replay = await restoreWorkspaceWithChoice(dataRoot, {
-      ...beforeReloadFailure,
+      ...reviewed,
       requestId: failingReqId,
       reloadRecoveredWorkspace: () => {
         reloadCalls += 1;
@@ -2967,40 +2997,38 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       requestedBy: adminId,
       requestId: failingReqId,
       restoreOriginalKey: workspaceRestoreW7OriginalKey(ws.id, adminId, failingReqId),
-      w7Revision: beforeReloadFailure.confirmedChoice.targetRegistryRevision + 1,
+      w7Revision: reviewed.confirmedChoice.targetRegistryRevision + 1,
     });
     expect(replay.attempt).toMatchObject({
       state: 'completed',
       source: { backupId: bakId },
-      outcome: { kind: 'completed', toGeneration: 3, toRevision: publishedRevision },
+      outcome: {
+        kind: 'completed',
+        toGeneration: committed?.activeDbGeneration,
+        toRevision: committed?.registryRevision,
+      },
     });
     expect(replay.report).toMatchObject({
       disposition: 'restored',
       nextAction: 'inspect',
-      currentRevision: publishedRevision,
+      currentRevision: committed?.registryRevision,
     });
     expect(reloadCalls).toBe(1);
-    const afterReplay = await readCoreWorkspaceRegistryOffMain(dataRoot, {
-      kind: 'registry',
-      workspaceId: ws.id,
-    });
-    expect(afterReplay).toMatchObject({
-      kind: 'registry',
-      record: {
-        lifecycleState: 'active',
-        activeDbGeneration: 3,
-        registryRevision: publishedRevision,
-      },
+    expect(await generationOf(ws.id)).toMatchObject({
+      lifecycleState: 'active',
+      activeDbGeneration: committed?.activeDbGeneration,
+      registryRevision: committed?.registryRevision,
     });
     const holds = await inspectWorkspaceCurrentHolds(dataRoot, {
       caller: admin,
       actor,
-      recheck: beforeReloadFailure.recheck,
+      recheck: reviewed.recheck,
       workspaceId: ws.id,
     });
     expect(holds.scopeAdmitted).toBe(false);
     expect(holds.admissionFailureCheck).toBe('recovery');
     expect(isScopeAdmitted(dataRoot, 'workspace', ws.id)).toBe(false);
+    expect(isScopeAdmitted(dataRoot, 'workspace', peer.id)).toBe(true);
   });
 
   it('review2-n1-b3b95754f A2: reverses a lost W7 reply live under freeze and enforces monotonic restore budget before W1', async () => {
