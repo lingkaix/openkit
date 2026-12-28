@@ -1174,7 +1174,7 @@ describe('Supply storage and composition contract', () => {
     const decidedCandidate = summarySql.skills.candidates.find(
       (c) => c.id === candidate.candidate.id
     );
-    expect(decidedCandidate?.disposition).toBe('pending');
+    expect(decidedCandidate?.disposition).toBe('proposed');
 
     const auditsAfterDecide = await listWorkspaceAuditEvents(
       fixture.dataRoot,
