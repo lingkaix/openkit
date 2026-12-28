@@ -91,8 +91,8 @@ import {
 import { applyNativeScopeMigrations } from './migrate.js';
 import { type StorageWorkerReply, wireStorageWorker } from './storage-worker.js';
 import {
-  consumeDeclaredShutdownRejections,
   declareShutdownRejection,
+  finishDeclaredShutdown,
 } from './test-support/declared-shutdown-rejection.js';
 import { workspaceGenerationTarget } from './workspace-target.js';
 
@@ -559,16 +559,25 @@ function createPublicGateFixture(
 
 afterEach(async () => {
   const roots = [...tempRoots];
+  let failure: unknown;
+  for (const dataRoot of roots) {
+    try {
+      await finishDeclaredShutdown(dataRoot, [
+        () => shutdownCoreStorageClient(dataRoot, { drain: true }),
+      ]);
+    } catch (error) {
+      failure ??= error;
+    }
+  }
   try {
     await shutdownAllCoreStorageClients();
   } catch (error) {
-    if (!consumeDeclaredShutdownRejections(roots)) throw error;
-  } finally {
-    consumeDeclaredShutdownRejections(roots);
+    failure ??= error;
   }
   for (const dir of tempRoots.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
   }
+  if (failure !== undefined) throw failure;
 });
 
 // ---------------------------------------------------------------------------
@@ -3172,6 +3181,14 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
       if (readerConn.inTransaction) readerConn.exec('ROLLBACK');
       readerConn.close();
     }
+    await expect(
+      shutdownCoreStorageClient(fixture.dataRoot, { drain: true })
+    ).rejects.toMatchObject({
+      name: 'ControlStoreWorkerError',
+      code: 'unavailable',
+      commit: 'unknown',
+    });
+    declareShutdownRejection(fixture.dataRoot);
   });
 
   it('Inv4-A1: refuses lifecycle registration, invocation, and raw writes for every lifecycle object without its effects and missing table', () => {
@@ -3883,7 +3900,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
 // ---------------------------------------------------------------------------
 
 describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () => {
-  it('Stop Check 1: blocks all raw protected SQL forms (CTE, UPSERT, OR REPLACE, DELETE, indirect trigger, RETURNING, caught refusal, DDL/PRAGMA/multi-stmt) on cold and reused writers', () => {
+  it('Stop Check 1: blocks all raw protected SQL forms (CTE, UPSERT, OR REPLACE, DELETE, indirect trigger, RETURNING, caught refusal, DDL/PRAGMA/multi-stmt) on cold and reused writers', async () => {
     const root = mkdtempSync(join(tmpdir(), 'openkit-stop1-'));
     tempRoots.push(root);
     const dbPath = workspaceGenerationPath(join(root, 'workspaces', WORKSPACE_ID), WORKSPACE_ID, 1);
@@ -4317,6 +4334,12 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
     } finally {
       verify.close();
     }
+    await expect(shutdownCoreStorageClient(root, { drain: true })).rejects.toMatchObject({
+      name: 'ControlStoreWorkerError',
+      code: 'unavailable',
+      commit: 'unknown',
+    });
+    declareShutdownRejection(root);
   });
 
   it('Stop Check 2 + Gate business fixes (G-A1..G-A6, RG-TA-4): enforces invalidated proposals, command-intent vs captured call, owning-gate Turn rules, expiry sweep projection, T4/T5 guards, and contradictory history recovery', async () => {
@@ -4842,6 +4865,12 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
     expect((contradictoryReplay.json.error as Record<string, unknown>).code).toBe(
       'recovery_required'
     );
+    await expect(shutdownCoreStorageClient(rollbackRoot, { drain: true })).rejects.toMatchObject({
+      name: 'ControlStoreWorkerError',
+      code: 'unavailable',
+      commit: 'unknown',
+    });
+    declareShutdownRejection(rollbackRoot);
   });
 
   it('Stop Check 3: blocks two-Item stream-slot collision under BOTH recursive_triggers OFF and ON, plus wrong Turn, old body edit, head flip, terminal reopen, and tampered main trigger', () => {

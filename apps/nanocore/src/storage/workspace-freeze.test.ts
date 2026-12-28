@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MessageChannel, type MessagePort, type Worker } from 'node:worker_threads';
@@ -45,7 +45,14 @@ beforeEach(() => {
 });
 afterEach(async () => {
   fixture.core.close();
-  await finishDeclaredShutdown(fixture.dataRoot, [() => client.shutdown(), () => fixture.close()]);
+  try {
+    await finishDeclaredShutdown(fixture.dataRoot, [
+      () => client.shutdown(),
+      () => fixture.close(),
+    ]);
+  } finally {
+    rmSync(fixture.dataRoot, { recursive: true, force: true });
+  }
 });
 
 const workspace = (generation = 1) =>

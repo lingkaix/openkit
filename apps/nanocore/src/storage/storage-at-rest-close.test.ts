@@ -8,6 +8,7 @@
  * and a worker-loss seam that replaces the Worker class of node:worker_threads. Sidecars and damage
  * may be written directly, because these are damage cases.
  */
+import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import {
   chmodSync,
@@ -16,15 +17,24 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  rmSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { MessageChannel } from 'node:worker_threads';
+import { allocateEntityId } from '@openkit/protocol';
+import { policyDigest } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { auditStorageOperations, prepareAuditEvent } from '../audit-events.js';
 import { recordShutdownAuditEvent } from '../bootstrap/audit.js';
+import {
+  admitPolicyWriteOffMain,
+  type PolicyWriteAdmitInput,
+  readPolicyReviewedGenerationOffMain,
+} from '../policy/policy-storage.js';
+import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
 import { configStorageOperations } from '../storage-operations/config.js';
 import { storageOperationRegistry } from '../storage-worker-entry.js';
 import { disposeCores, seedTeam, startCore } from '../test-support/core-process.js';
@@ -53,6 +63,12 @@ const spawn = vi.hoisted(() => ({
   worker: undefined as undefined | ((dataRoot: string) => unknown),
 }));
 
+const inspection = vi.hoisted(() => ({
+  pauseRoot: undefined as string | undefined,
+  entered: undefined as (() => void) | undefined,
+  wait: undefined as Promise<void> | undefined,
+}));
+
 vi.mock('node:worker_threads', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:worker_threads')>();
   function Worker(url: string | URL, options?: { workerData?: { dataRoot?: string } }) {
@@ -63,8 +79,23 @@ vi.mock('node:worker_threads', async (importOriginal) => {
   return { ...actual, Worker };
 });
 
+vi.mock('./cold-databases.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./cold-databases.js')>();
+  return {
+    ...actual,
+    canonicalDatabasesAreAtRest: async (dataRoot: string) => {
+      if (inspection.pauseRoot === dataRoot && inspection.wait) {
+        inspection.entered?.();
+        await inspection.wait;
+      }
+      return actual.canonicalDatabasesAreAtRest(dataRoot);
+    },
+  };
+});
+
 const MEMBER = 'usr_00000000-0000-7000-8000-000000000001';
 const UNPROVED = { code: 'unavailable', commit: 'unknown' };
+const ADMISSION_REFUSED = { code: 'unavailable', commit: 'not-committed' };
 
 interface Control {
   dropCloseReply: boolean;
@@ -76,13 +107,25 @@ class ControlledWorker extends EventEmitter {
   private readonly channel = new MessageChannel();
   private readonly kinds = new Map<number, string>();
   private exited = false;
+  private portClosed = false;
+  private readonly closed: Promise<void>;
+  readonly posted: Array<{ readonly kind: string; readonly dbKey?: string }> = [];
+  terminateAt = -1;
 
   constructor(
     dataRoot: string,
     private readonly control: Control
   ) {
     super();
+    let resolveClosed!: () => void;
+    this.closed = new Promise((resolve) => {
+      resolveClosed = resolve;
+    });
     wireStorageWorker(this.channel.port2, storageOperationRegistry, { dataRoot });
+    this.channel.port2.on('close', () => {
+      this.portClosed = true;
+      resolveClosed();
+    });
     this.channel.port1.on('message', (reply: { readonly id?: number; readonly ok?: boolean }) => {
       if (
         this.control.dropCloseReply &&
@@ -98,12 +141,22 @@ class ControlledWorker extends EventEmitter {
     });
   }
 
-  postMessage(message: { readonly id: number; readonly kind: string }): void {
+  postMessage(message: {
+    readonly id: number;
+    readonly kind: string;
+    readonly dbKey?: string;
+  }): void {
     this.kinds.set(message.id, message.kind);
+    this.posted.push(
+      message.dbKey === undefined
+        ? { kind: message.kind }
+        : { kind: message.kind, dbKey: message.dbKey }
+    );
     this.channel.port1.postMessage(message);
   }
 
   async terminate(): Promise<number> {
+    this.terminateAt = this.posted.length;
     if (this.control.terminate === 'wait') {
       await new Promise(() => undefined);
     }
@@ -123,6 +176,11 @@ class ControlledWorker extends EventEmitter {
     this.emit('exit', 1);
   }
 
+  async quiesce(): Promise<void> {
+    if (!this.portClosed) await this.closed;
+    await settle();
+  }
+
   unref(): this {
     return this;
   }
@@ -136,9 +194,13 @@ let control: Control;
 let fixture: StorageFixture;
 const pinned: Database.Database[] = [];
 const lockedDirs: string[] = [];
+const extraRoots: string[] = [];
 
 beforeEach(() => {
   control = { dropCloseReply: false, terminate: 'exit', workers: [] };
+  inspection.pauseRoot = undefined;
+  inspection.entered = undefined;
+  inspection.wait = undefined;
   spawn.worker = (dataRoot) => {
     const worker = new ControlledWorker(dataRoot, control);
     control.workers.push(worker);
@@ -150,17 +212,28 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  inspection.pauseRoot = undefined;
+  inspection.wait = undefined;
   for (const db of pinned.splice(0)) db.close();
   for (const dir of lockedDirs.splice(0)) chmodSync(dir, 0o755);
   control.terminate = 'exit';
   for (const worker of control.workers) worker.exit();
-  await finishDeclaredShutdown(fixture.dataRoot, [
-    () => shutdownAllCoreStorageClients({ drain: true }),
-    () => fixture.close(),
-  ]);
+  try {
+    await finishDeclaredShutdown(fixture.dataRoot, [
+      () => shutdownAllCoreStorageClients({ drain: true }),
+      () => fixture.close(),
+    ]);
+  } finally {
+    rmSync(fixture.dataRoot, { recursive: true, force: true });
+    for (const root of extraRoots.splice(0)) rmSync(root, { recursive: true, force: true });
+  }
   spawn.worker = undefined;
   await disposeCores();
 });
+
+async function settle(): Promise<void> {
+  for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setImmediate(resolve));
+}
 
 function root() {
   return getCoreStorageClient(fixture.dataRoot);
@@ -189,6 +262,28 @@ function writeCore() {
   });
 }
 
+async function openWorkspaceThroughPolicyWrite(): Promise<void> {
+  const { reviewedGeneration } = await readPolicyReviewedGenerationOffMain(fixture.dataRoot);
+  const digest = policyDigest(EMPTY_POLICY_DOCUMENT);
+  const input: PolicyWriteAdmitInput = {
+    actor: { kind: 'local', userId: MEMBER },
+    serverMode: true,
+    loadedPolicyDocument: EMPTY_POLICY_DOCUMENT,
+    proposedDocument: EMPTY_POLICY_DOCUMENT,
+    baseRevision: digest,
+    proposedRevision: digest,
+    decisionId: allocateEntityId('pd'),
+    candidateArtifactId: allocateEntityId('ar'),
+    proposalDigest: digest,
+    requestId: randomUUID(),
+    threadId: allocateEntityId('th'),
+    turnId: allocateEntityId('tu'),
+    expectedReviewedGeneration: reviewedGeneration,
+    affectedWorkspaces: [{ workspaceId: fixture.workspaceId, expectedGeneration: 1 }],
+  };
+  await admitPolicyWriteOffMain(fixture.dataRoot, input).catch(() => undefined);
+}
+
 function workspacePath(generation = 1): string {
   return workspaceGenerationPath(
     join(fixture.dataRoot, 'workspaces', fixture.workspaceId),
@@ -197,18 +292,23 @@ function workspacePath(generation = 1): string {
   );
 }
 
-function pinWal(path: string): void {
+function sidecarPresent(path: string): boolean {
+  return existsSync(`${path}-wal`) || existsSync(`${path}-shm`) || existsSync(`${path}-journal`);
+}
+
+/** Holds the database open without planting a table or a row. */
+function holdOpen(path: string): void {
   const db = new Database(path);
   db.pragma('journal_mode = WAL');
-  db.exec(
-    'CREATE TABLE IF NOT EXISTS at_rest_pin (id INTEGER PRIMARY KEY); INSERT INTO at_rest_pin DEFAULT VALUES;'
-  );
+  db.prepare('SELECT count(*) AS n FROM sqlite_master').get();
   pinned.push(db);
 }
 
-function loseWorker(): void {
-  control.workers[0]!.fail();
-  control.workers[0]!.exit();
+async function loseWorker(): Promise<void> {
+  const worker = control.workers[0]!;
+  worker.fail();
+  worker.exit();
+  await worker.quiesce();
 }
 
 function listCopiedFiles(dir: string): string[] {
@@ -232,11 +332,34 @@ async function expectUnprovedShutdown(): Promise<void> {
   declareShutdownRejection(fixture.dataRoot);
 }
 
+function pauseInspection(dataRoot: string): { entered: Promise<void>; resume: () => void } {
+  let resume!: () => void;
+  let markEntered!: () => void;
+  inspection.pauseRoot = dataRoot;
+  inspection.wait = new Promise((resolve) => {
+    resume = resolve;
+  });
+  const entered = new Promise<void>((resolve) => {
+    markEntered = resolve;
+  });
+  inspection.entered = markEntered;
+  return {
+    entered,
+    resume: () => {
+      inspection.pauseRoot = undefined;
+      inspection.wait = undefined;
+      resume();
+    },
+  };
+}
+
 describe('at-rest close after a lost storage worker', () => {
   it('rejects shutdown after a lost worker leaves a Workspace sidecar and Audit starts a replacement that opens only Core', async () => {
     await readWorkspace();
-    loseWorker();
-    pinWal(workspacePath());
+    holdOpen(workspacePath());
+    expect(sidecarPresent(workspacePath())).toBe(true);
+    await loseWorker();
+    expect(sidecarPresent(workspacePath())).toBe(true);
     await recordShutdownAuditEvent({
       dataRoot: fixture.dataRoot,
       bootId: 'boot_at_rest_audit',
@@ -246,68 +369,117 @@ describe('at-rest close after a lost storage worker', () => {
     });
     expect(control.workers.length).toBeGreaterThan(1);
     await expectUnprovedShutdown();
-    expect(existsSync(`${workspacePath()}-wal`)).toBe(true);
+    expect(sidecarPresent(workspacePath())).toBe(true);
   });
 
   it('rejects shutdown after a Core request opened a Workspace and the lost worker left that Workspace sidecar', async () => {
-    await readCore();
-    await readWorkspace();
-    loseWorker();
-    pinWal(workspacePath());
+    await openWorkspaceThroughPolicyWrite();
+    expect(sidecarPresent(workspacePath())).toBe(true);
+    holdOpen(workspacePath());
+    await loseWorker();
+    expect(sidecarPresent(workspacePath())).toBe(true);
     await readCore();
     expect(control.workers.length).toBeGreaterThan(1);
     await expectUnprovedShutdown();
-    expect(existsSync(`${workspacePath()}-wal`)).toBe(true);
+    expect(sidecarPresent(workspacePath())).toBe(true);
   });
 
   it('rejects shutdown after a lost worker leaves a Core sidecar and no replacement starts', async () => {
     await writeCore();
-    loseWorker();
-    pinWal(coreDbPath(fixture.dataRoot));
+    holdOpen(coreDbPath(fixture.dataRoot));
+    expect(sidecarPresent(coreDbPath(fixture.dataRoot))).toBe(true);
+    await loseWorker();
     expect(control.workers).toHaveLength(1);
+    expect(sidecarPresent(coreDbPath(fixture.dataRoot))).toBe(true);
     await expectUnprovedShutdown();
-    expect(existsSync(`${coreDbPath(fixture.dataRoot)}-wal`)).toBe(true);
+    expect(sidecarPresent(coreDbPath(fixture.dataRoot))).toBe(true);
   });
 
   it('accepts shutdown after a lost close reply when the disk has no sidecar', async () => {
     await readCore();
     control.dropCloseReply = true;
-    await expect(root().closeDb('*', { checkpoint: true })).rejects.toBeTruthy();
-    expect(existsSync(`${coreDbPath(fixture.dataRoot)}-wal`)).toBe(false);
-    expect(existsSync(`${coreDbPath(fixture.dataRoot)}-shm`)).toBe(false);
     await expect(
       shutdownCoreStorageClient(fixture.dataRoot, { drain: true })
     ).resolves.toBeUndefined();
+    expect(existsSync(`${coreDbPath(fixture.dataRoot)}-wal`)).toBe(false);
+    expect(existsSync(`${coreDbPath(fixture.dataRoot)}-shm`)).toBe(false);
   });
 
   it('rejects shutdown while a pinned Workspace sidecar remains, keeps the sidecar, and still rejects a second shutdown', async () => {
     await readWorkspace();
-    pinWal(workspacePath());
-    const client = root();
-    let shutdownSettled = false;
-    const shutdown = shutdownCoreStorageClient(fixture.dataRoot, { drain: true }).finally(() => {
-      shutdownSettled = true;
-    });
-    const secondShutdown = shutdownCoreStorageClient(fixture.dataRoot, { drain: true });
-    const openedDuringProof = readCore().then(
-      () => shutdownSettled,
-      () => true
-    );
+    holdOpen(workspacePath());
+    expect(sidecarPresent(workspacePath())).toBe(true);
+    const worker = control.workers[0]!;
+    const paused = pauseInspection(fixture.dataRoot);
+    const shutdown = shutdownCoreStorageClient(fixture.dataRoot, { drain: true });
+    await paused.entered;
+    await expect(readCore()).rejects.toMatchObject(ADMISSION_REFUSED);
+    const duringProof = shutdownCoreStorageClient(fixture.dataRoot, { drain: true });
+    paused.resume();
     await expect(shutdown).rejects.toMatchObject(UNPROVED);
-    await expect(secondShutdown).rejects.toMatchObject(UNPROVED);
-    expect(await openedDuringProof).toBe(true);
-    expect(client.keepsRoot()).toBe(false);
-    expect(existsSync(`${workspacePath()}-wal`)).toBe(true);
-    await expect(readCore()).resolves.toBeDefined();
-    await expect(
-      shutdownCoreStorageClient(fixture.dataRoot, { drain: true })
-    ).rejects.toMatchObject(UNPROVED);
+    await expect(duringProof).rejects.toMatchObject(UNPROVED);
+    const closeAt = worker.posted.findIndex(
+      (message) => message.kind === 'close' && message.dbKey === '*'
+    );
+    expect(closeAt).toBeGreaterThanOrEqual(0);
+    expect(worker.terminateAt).toBeGreaterThan(closeAt);
+    expect(sidecarPresent(workspacePath())).toBe(true);
+
+    const pausedAgain = pauseInspection(fixture.dataRoot);
+    const afterEviction = shutdownCoreStorageClient(fixture.dataRoot, { drain: true });
+    await pausedAgain.entered;
+    await expect(readCore()).rejects.toMatchObject(ADMISSION_REFUSED);
+    pausedAgain.resume();
+    await expect(afterEviction).rejects.toMatchObject(UNPROVED);
+
+    const other = createStorageFixture([MEMBER]);
+    extraRoots.push(other.dataRoot);
+    other.workspace.close();
+    other.core.close();
+    await getCoreStorageClient(other.dataRoot).read(
+      coreTarget(other.dataRoot),
+      auditStorageOperations.ops.list,
+      { dbKey: 'core', caller: CORE_CALLER }
+    );
+    holdOpen(
+      workspaceGenerationPath(
+        join(other.dataRoot, 'workspaces', other.workspaceId),
+        other.workspaceId,
+        1
+      )
+    );
+    const pausedA = pauseInspection(fixture.dataRoot);
+    const shutdownA = shutdownCoreStorageClient(fixture.dataRoot, { drain: true });
+    await pausedA.entered;
+    const all = shutdownAllCoreStorageClients({ drain: true });
+    const allFailed = all.then(
+      () => {
+        throw new Error('shutdownAll resolved while a root was unproved.');
+      },
+      (error: unknown) => error
+    );
+    await expect(shutdownCoreStorageClient(other.dataRoot, { drain: true })).rejects.toMatchObject(
+      UNPROVED
+    );
+    pausedA.resume();
+    await expect(shutdownA).rejects.toMatchObject(UNPROVED);
+    expect(await allFailed).toMatchObject(UNPROVED);
     declareShutdownRejection(fixture.dataRoot);
+    declareShutdownRejection(other.dataRoot);
+    try {
+      await finishDeclaredShutdown(other.dataRoot, [
+        () => shutdownCoreStorageClient(other.dataRoot, { drain: true }),
+        () => other.close(),
+      ]);
+    } finally {
+      rmSync(other.dataRoot, { recursive: true, force: true });
+    }
   });
 
   it('keeps rejecting reuse shutdown until the pinned sidecar is gone and a later close can prove the disk', async () => {
     await readWorkspace();
-    pinWal(workspacePath());
+    holdOpen(workspacePath());
+    expect(sidecarPresent(workspacePath())).toBe(true);
     await expectUnprovedShutdown();
     await expect(
       shutdownCoreStorageClient(fixture.dataRoot, { drain: true })
@@ -322,9 +494,9 @@ describe('at-rest close after a lost storage worker', () => {
 
   it('rejects shutdown of a dirty database with an unsupported journal and leaves the files untouched', async () => {
     await readWorkspace();
-    loseWorker();
+    await loseWorker();
     const path = workspacePath();
-    pinWal(path);
+    holdOpen(path);
     const journal = new Database(path);
     try {
       journal.exec(
@@ -337,32 +509,36 @@ describe('at-rest close after a lost storage worker', () => {
       journal.close();
     }
     const before = readFileSync(path);
+    const walBefore = existsSync(`${path}-wal`) ? readFileSync(`${path}-wal`) : undefined;
     await expectUnprovedShutdown();
     expect(readFileSync(path).equals(before)).toBe(true);
-    expect(existsSync(`${path}-wal`)).toBe(true);
+    if (walBefore) expect(readFileSync(`${path}-wal`).equals(walBefore)).toBe(true);
+    expect(sidecarPresent(path)).toBe(true);
   });
 
   it('rejects shutdown of a dirty database with corrupt pages and leaves the files untouched', async () => {
     await readWorkspace();
-    loseWorker();
+    await loseWorker();
     const path = workspacePath();
     writeFileSync(path, 'not a database, and long enough to have content');
     writeFileSync(`${path}-wal`, 'wal');
     const damaged = readFileSync(path);
+    const wal = readFileSync(`${path}-wal`);
     await expectUnprovedShutdown();
     expect(readFileSync(path).equals(damaged)).toBe(true);
-    expect(existsSync(`${path}-wal`)).toBe(true);
+    expect(readFileSync(`${path}-wal`).equals(wal)).toBe(true);
   });
 
   it('rejects shutdown of a dirty database with a missing main file and leaves the sidecar untouched', async () => {
     await readWorkspace();
-    loseWorker();
+    await loseWorker();
     const path = workspacePath();
     writeFileSync(`${path}-wal`, 'wal');
     unlinkSync(path);
+    const wal = readFileSync(`${path}-wal`);
     await expectUnprovedShutdown();
     expect(existsSync(path)).toBe(false);
-    expect(readFileSync(`${path}-wal`, 'utf8')).toBe('wal');
+    expect(readFileSync(`${path}-wal`).equals(wal)).toBe(true);
   });
 
   it('refuses a hold when a lost worker left a User sidecar', async () => {
@@ -372,8 +548,10 @@ describe('at-rest close after a lost storage worker', () => {
       dbKey: user.dbKey,
       caller: CORE_CALLER,
     });
-    loseWorker();
-    pinWal(userDbPath(fixture.dataRoot, MEMBER));
+    holdOpen(userDbPath(fixture.dataRoot, MEMBER));
+    expect(sidecarPresent(userDbPath(fixture.dataRoot, MEMBER))).toBe(true);
+    await loseWorker();
+    expect(sidecarPresent(userDbPath(fixture.dataRoot, MEMBER))).toBe(true);
     await readCore();
     let held = false;
     await expect(
@@ -382,13 +560,14 @@ describe('at-rest close after a lost storage worker', () => {
       })
     ).rejects.toMatchObject(UNPROVED);
     expect(held).toBe(false);
-    expect(existsSync(`${userDbPath(fixture.dataRoot, MEMBER)}-wal`)).toBe(true);
+    expect(sidecarPresent(userDbPath(fixture.dataRoot, MEMBER))).toBe(true);
     await expectUnprovedShutdown();
   });
 
   it('refuses a backup before copying when a Workspace sidecar remains', async () => {
     spawn.worker = undefined;
     const team = await seedTeam();
+    extraRoots.push(team.dataRoot, `${team.dataRoot}.backups`);
     const core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
     try {
       const liveWorkspace = workspaceGenerationPath(
@@ -402,14 +581,21 @@ describe('at-rest close after a lost storage worker', () => {
         2
       );
       copyFileSync(liveWorkspace, leftover);
-      pinWal(leftover);
+      holdOpen(leftover);
+      expect(sidecarPresent(leftover)).toBe(true);
       const backups = `${team.dataRoot}.backups`;
       const before = listCopiedFiles(backups);
+      let sawCopy = false;
+      const watch = setInterval(() => {
+        if (listCopiedFiles(backups).join('\0') !== before.join('\0')) sawCopy = true;
+      }, 1);
       const backup = await core.call('backup.create', {}, team.administrator.session);
+      clearInterval(watch);
       expect(backup.status).toBe(400);
       expect(backup.body).toMatchObject({ code: 'data_root_backup_failed' });
+      expect(sawCopy).toBe(false);
       expect(listCopiedFiles(backups)).toEqual(before);
-      expect(existsSync(`${leftover}-wal`)).toBe(true);
+      expect(sidecarPresent(leftover)).toBe(true);
     } finally {
       await core.stop();
     }
@@ -418,31 +604,37 @@ describe('at-rest close after a lost storage worker', () => {
   it('refuses the backup seal when a captured database has paired WAL and SHM sidecars', async () => {
     spawn.worker = undefined;
     const team = await seedTeam();
+    extraRoots.push(team.dataRoot);
     const backupRoot = join(team.dataRoot, '..', `seal-${team.workspaceId}`);
+    extraRoots.push(backupRoot);
     mkdirSync(backupRoot, { recursive: true });
-    const captured = await captureDataRoot({
-      dataRoot: team.dataRoot,
-      backupRoot,
-      earlier: null,
-      isHeld: true,
-    });
-    const coreCopy = coreDbPath(backupRoot);
-    writeFileSync(`${coreCopy}-wal`, 'wal');
-    writeFileSync(`${coreCopy}-shm`, 'shm');
-    await expect(
-      sealDataRootBackup({
-        backupId: 'drb_00000000-0000-7000-8000-000000000001',
+    try {
+      const captured = await captureDataRoot({
+        dataRoot: team.dataRoot,
         backupRoot,
-        captured,
-        startedAt: '2026-12-28T00:00:00.000Z',
-      })
-    ).rejects.toMatchObject({ code: 'recovery_required' });
+        earlier: null,
+        isHeld: true,
+      });
+      const coreCopy = coreDbPath(backupRoot);
+      writeFileSync(`${coreCopy}-wal`, 'wal');
+      writeFileSync(`${coreCopy}-shm`, 'shm');
+      await expect(
+        sealDataRootBackup({
+          backupId: 'drb_00000000-0000-7000-8000-000000000001',
+          backupRoot,
+          captured,
+          startedAt: '2026-12-28T00:00:00.000Z',
+        })
+      ).rejects.toMatchObject({ code: 'recovery_required' });
+    } finally {
+      rmSync(backupRoot, { recursive: true, force: true });
+    }
   });
 
   it('fails closed when a User database directory cannot be inspected', async () => {
     addUserDatabase(fixture, MEMBER);
     await readCore();
-    loseWorker();
+    await loseWorker();
     const dir = dirname(userDbPath(fixture.dataRoot, MEMBER));
     chmodSync(dir, 0);
     lockedDirs.push(dir);
@@ -502,9 +694,11 @@ describe('at-rest close after a lost storage worker', () => {
   });
 
   it('never reports a clean shutdown when the worker failed and exited before a verified close', async () => {
-    await readCore();
-    loseWorker();
-    pinWal(coreDbPath(fixture.dataRoot));
+    await writeCore();
+    holdOpen(coreDbPath(fixture.dataRoot));
+    expect(sidecarPresent(coreDbPath(fixture.dataRoot))).toBe(true);
+    await loseWorker();
+    expect(sidecarPresent(coreDbPath(fixture.dataRoot))).toBe(true);
     await expectUnprovedShutdown();
   });
 });
