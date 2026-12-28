@@ -43,6 +43,7 @@ import {
   assertCurrentServerOwnerSchema,
   assertNativeBaseline,
   hasPendingScopedMigrations,
+  inspectWorkspacePolicyHeadReadOnly,
   listAppliedMigrationIds,
   readServerOwnerJournal,
   readWorkspaceCopyDatabase,
@@ -328,17 +329,42 @@ function prepareScope(
   try {
     const dbPath = scope === 'user' ? userDbPath(dataRoot, id) : workspaceDbPath(dataRoot, id);
     assertSqliteIntegrity(dbPath);
-    if (options.requireCleanAtRest) {
+    if (scope === 'workspace' || options.requireCleanAtRest) {
       let pending = false;
+      let workspacePolicyState: ReturnType<typeof inspectWorkspacePolicyHeadReadOnly> = 'present';
       const inspect = new Database(dbPath, { fileMustExist: true, readonly: true, timeout: 5 });
       try {
         inspect.pragma('query_only = ON');
         assertNativeBaseline(inspect, scope);
+        if (scope === 'workspace') {
+          workspacePolicyState = inspectWorkspacePolicyHeadReadOnly(inspect, id);
+        }
         pending = hasPendingScopedMigrations(inspect, scope);
       } finally {
         inspect.close();
       }
-      if (!pending && !existsSync(`${dbPath}-wal`) && !existsSync(`${dbPath}-shm`)) {
+      // A-FLT-65 / A-FLT-68: an isolated Workspace missing an active Policy head on a converted
+      // root holds ONLY that Workspace with zero byte changes (never mutating pre-Policy bytes via
+      // migrations and never bypassing the check on the clean-at-rest archived fast return).
+      if (scope === 'workspace' && workspacePolicyState !== 'present') {
+        refuseScope(dataRoot, {
+          scope: 'workspace',
+          id,
+          check: 'database',
+          reasonCategory: workspacePolicyState === 'missing-table' ? 'unsupported' : 'corrupt',
+          cause: new BootConfigError(
+            'policy_upgrade_required',
+            'Workspace Policy has no active revision. Verify the stopped Policy conversion before startup.'
+          ),
+        });
+        return;
+      }
+      if (
+        options.requireCleanAtRest &&
+        !pending &&
+        !existsSync(`${dbPath}-wal`) &&
+        !existsSync(`${dbPath}-shm`)
+      ) {
         return;
       }
     }
@@ -351,10 +377,17 @@ function prepareScope(
           readPolicyHeadIdInTx(tx, { kind: 'workspace', workspaceId: id })
         )
       ) {
-        throw new BootConfigError(
-          'policy_upgrade_required',
-          'Workspace Policy has no active revision. Verify the stopped Policy conversion before startup.'
-        );
+        refuseScope(dataRoot, {
+          scope: 'workspace',
+          id,
+          check: 'database',
+          reasonCategory: 'corrupt',
+          cause: new BootConfigError(
+            'policy_upgrade_required',
+            'Workspace Policy has no active revision. Verify the stopped Policy conversion before startup.'
+          ),
+        });
+        return;
       }
       if (options.requireCleanAtRest) {
         controlStoreFor(database.sqlite).closeClean({ requireCleanAtRest: true });
@@ -363,8 +396,7 @@ function prepareScope(
       if (database.sqlite.open) database.sqlite.close();
     }
   } catch (error) {
-    if (error instanceof BootConfigError && error.code === 'policy_upgrade_required') throw error;
-    refuseScope(dataRoot, { scope, id, check: 'database' });
+    refuseScope(dataRoot, { scope, id, check: 'database', cause: error });
   }
 }
 

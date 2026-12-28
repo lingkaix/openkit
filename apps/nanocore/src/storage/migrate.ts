@@ -29,6 +29,7 @@ import {
   hasTransientChannelMessageSources,
 } from '../composition/channel-message-sources-sql.js';
 import { BootConfigError } from '../config/mode.js';
+import { readPolicyHeadIdInTx } from '../policy/policy-revision-sql.js';
 import { RestoreSourceUnreadableError } from '../workspace/data-root-restore-record.js';
 import {
   controlStoreFor,
@@ -1086,10 +1087,78 @@ function isProvenIncompleteWorkspaceDbError(error: unknown): boolean {
   return false;
 }
 
+/** Read-only classification of a Workspace database's active Policy head state. */
+export type WorkspacePolicyHeadReadState = 'present' | 'missing-table' | 'missing-head';
+
+/**
+ * Inspects a Workspace SQLite database read-only to classify its Policy head without mutating any
+ * bytes or requiring migrations to have run first (`A-FLT-65`, `A-FLT-68`, `A-STO-58`).
+ */
+export function inspectWorkspacePolicyHeadReadOnly(
+  sqlite: Database.Database,
+  workspaceId?: string
+): WorkspacePolicyHeadReadState {
+  const hasPolicyHeads =
+    sqlite
+      .prepare(`SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'policy_heads'`)
+      .get() !== undefined;
+  if (!hasPolicyHeads) return 'missing-table';
+  const expectedOwnerId =
+    workspaceId ??
+    (
+      sqlite.prepare(`SELECT id FROM control_workspaces LIMIT 1`).get() as
+        | { readonly id: string }
+        | undefined
+    )?.id;
+  if (!expectedOwnerId) return 'missing-head';
+  try {
+    const headId = readPolicyHeadIdInTx(createStagingReadTx(sqlite), {
+      kind: 'workspace',
+      workspaceId: expectedOwnerId,
+    });
+    return headId ? 'present' : 'missing-head';
+  } catch {
+    return 'missing-head';
+  }
+}
+
+function hasIntactPrePolicyWorkspaceCandidateRows(sqlite: Database.Database): boolean {
+  const hasWorkspaceTable =
+    sqlite
+      .prepare(
+        `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'control_workspaces'`
+      )
+      .get() !== undefined;
+  const hasMembersTable =
+    sqlite
+      .prepare(
+        `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'workspace_members'`
+      )
+      .get() !== undefined;
+  if (!hasWorkspaceTable || !hasMembersTable) return false;
+  const wsRow = sqlite.prepare(`SELECT id, record_json FROM control_workspaces LIMIT 1`).get() as
+    | { readonly id: string; readonly record_json: string }
+    | undefined;
+  if (!wsRow || typeof wsRow.id !== 'string' || wsRow.id.length === 0) return false;
+  try {
+    const parsed = JSON.parse(wsRow.record_json) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  } catch {
+    return false;
+  }
+  const activeMember = sqlite
+    .prepare(
+      `SELECT 1 AS ok FROM workspace_members WHERE workspace_id = ? AND status = 'active' LIMIT 1`
+    )
+    .get(wsRow.id);
+  return activeMember !== undefined;
+}
+
 /**
  * Inspects an unpublished staged Workspace generation read-only without creating any file.
  * Distinguishes a candidate proven missing, empty, corrupt, or incomplete from one that could not
- * be checked (permission denied, busy, read error, newer format, or any unclassified error).
+ * be checked (permission denied, busy, read error, newer format, or an intact pre-Policy creation
+ * candidate awaiting stopped conversion).
  */
 export function inspectExistingWorkspaceGeneration(
   targetPath: string,
@@ -1118,6 +1187,22 @@ export function inspectExistingWorkspaceGeneration(
       const check = existing.pragma('quick_check', { simple: true });
       if (check !== 'ok') return { status: 'incomplete' };
       assertSupportedNativeLedger(existing, 'workspace');
+      // A-STO-58: an intact pending creation staged on an earlier release predating Policy
+      // revisions (`0012_policy_revisions`) is NOT proven incomplete and must never be discarded;
+      // keep its files and hold only this Workspace as unsupported until stopped conversion runs.
+      if (inspectWorkspacePolicyHeadReadOnly(existing) === 'missing-table') {
+        if (hasIntactPrePolicyWorkspaceCandidateRows(existing)) {
+          return {
+            status: 'unverifiable',
+            reasonCategory: 'unsupported',
+            cause: new BootConfigError(
+              'policy_upgrade_required',
+              'Staged Workspace candidate predates Policy revisions and requires stopped conversion before publication.'
+            ),
+          };
+        }
+        return { status: 'incomplete' };
+      }
       verifyExisting(createStagingReadTx(existing));
       return { status: 'verified' };
     } finally {
@@ -1163,6 +1248,15 @@ export function migrateWorkspaceGenerationFile(
     }
     assertSupportedNativeLedger(inspect, 'workspace');
     assertNativeBaseline(inspect, 'workspace');
+    // Refuse returned or activated Workspace generations lacking an active Policy head read-only
+    // before mutating any database bytes so recovery holds only this Workspace instead of serving
+    // an empty Thread list (`A-FLT-64`, `A-FLT-65`, `A-FLT-68`).
+    if (inspectWorkspacePolicyHeadReadOnly(inspect) !== 'present') {
+      throw new BootConfigError(
+        'policy_upgrade_required',
+        'Workspace Policy has no active revision. Verify the stopped Policy conversion before startup.'
+      );
+    }
     pending = hasPendingScopedMigrations(inspect, 'workspace');
   } finally {
     inspect.close();
