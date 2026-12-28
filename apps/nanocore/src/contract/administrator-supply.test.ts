@@ -1,8 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { parse } from 'jsonc-parser';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { arrangePolicy } from '../test-support/conversation-policy.js';
 import {
@@ -14,6 +12,7 @@ import {
   neverInReplies,
   ok,
   openSession,
+  readStandingConfig,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
@@ -33,18 +32,17 @@ it('lets a signed-in administrator manage supply', async () => {
   const dataRoot = await copyRoot(team.dataRoot);
   await placeVaultKey(dataRoot);
   const core = await startCore({ dataRoot, mode: 'server' });
-  const source = ok(
-    await core.call(
-      'runtime.file-read',
-      { id: 'providers/openai-default.provider.jsonc' },
-      team.administrator.session
-    )
-  );
+  const source = await readStandingConfig(core, team.administrator.session, {
+    scopeKind: 'server',
+    ownerId: 'server',
+    kind: 'provider',
+    instanceId: 'openai',
+  });
   const response = await core.call(
     'vault.provider-api-key-set',
     {
       providerId: 'openai',
-      expectedSecretRef: parse(source.content).secretRef,
+      expectedSecretRef: source.document.credentialSource.secretRef,
       apiKey: `fixture-${randomUUID()}`,
     },
     team.administrator.session
@@ -60,14 +58,13 @@ it('refuses a stale provider reference without disclosing the current one', asyn
   await placeVaultKey(dataRoot);
   const core = await startCore({ dataRoot, mode: 'server' });
   const administrator = team.administrator.session;
-  const source = ok(
-    await core.call(
-      'runtime.file-read',
-      { id: 'providers/openai-default.provider.jsonc' },
-      administrator
-    )
-  );
-  const { secretRef } = parse(source.content);
+  const source = await readStandingConfig(core, administrator, {
+    scopeKind: 'server',
+    ownerId: 'server',
+    kind: 'provider',
+    instanceId: 'openai',
+  });
+  const secretRef = source.document.credentialSource.secretRef as string;
   expect(secretRef).toMatch(/^vault:\/\//);
   const apiKey = randomUUID();
   neverInReplies(apiKey, 'submitted provider key');
@@ -265,8 +262,6 @@ it('admits a signed-in administrator and a delegated administrator Token for eve
 
 it('admits the local user for every supply command', async () => {
   const dataRoot = join(await fixtureRoot(), 'data');
-  await mkdir(join(dataRoot, 'config'), { recursive: true, mode: 0o700 });
-  await writeFile(join(dataRoot, 'config', 'server.jsonc'), JSON.stringify({ schemaVersion: 1 }));
   await placeVaultKey(dataRoot);
   const core = await startCore({ dataRoot, mode: 'local' });
   const workspace = ok(await core.call('workspace.create', { name: 'Shared' }));

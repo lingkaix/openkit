@@ -7,16 +7,17 @@ import { isDeepStrictEqual } from 'node:util';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
-import { parse } from 'jsonc-parser';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
+  applyStandingConfig,
   type Core,
   copyRoot,
   disposeCores,
   fixtureRoot,
   mergeBootConfig,
   ok,
+  readStandingConfig,
   seedTeam,
   snapshotDataRoot,
   startCore,
@@ -182,10 +183,15 @@ it('keeps both earlier and recorded withdrawals and the live item through backup
 async function stoppedProviderWithKey() {
   const dataRoot = await copyRoot(team.dataRoot);
   const session = team.administrator.session;
-  const id = 'providers/openrouter-default.provider.jsonc';
+  const key = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'provider',
+    instanceId: 'openrouter',
+  };
   const first = await startCore({ dataRoot, mode: 'server' });
-  const { file, content } = ok(await first.call('runtime.file-read', { id }, session));
-  const { secretRef } = parse(content);
+  const prior = await readStandingConfig(first, session, key);
+  const secretRef = prior.document.credentialSource.secretRef as string;
   ok(
     await first.call(
       'vault.provider-api-key-set',
@@ -200,12 +206,12 @@ async function stoppedProviderWithKey() {
   await first.stop();
 
   const referenceId = secretRef.slice('vault://'.length);
-  return { dataRoot, session, id, file, content, referenceId };
+  return { dataRoot, session, key, prior, referenceId };
 }
 
 // A-VLT-2, A-VLT-7. A missing record with retained material is not an unused provider.
 it('keeps the provider and its encrypted value when the reference record is missing', async () => {
-  const { dataRoot, session, id, file, content, referenceId } = await stoppedProviderWithKey();
+  const { dataRoot, session, key, prior, referenceId } = await stoppedProviderWithKey();
   const material = 'SELECT 1 FROM vault_material WHERE reference_id = ?';
   const db = new Database(coreDbPath(dataRoot), { fileMustExist: true });
   try {
@@ -217,18 +223,26 @@ it('keeps the provider and its encrypted value when the reference record is miss
     db.close();
   }
   const restarted = await startCore({ dataRoot, mode: 'server' });
+  const removeRequestId = randomUUID();
   const reply = await restarted.call(
-    'runtime.file-delete',
+    'config.apply',
     {
-      id,
-      kind: 'provider',
-      expectedRevision: file.revision,
+      requestId: removeRequestId,
+      key,
+      targetGeneration: prior.targetGeneration,
+      expectedRevisionId: prior.currentRevisionId,
+      text: null,
+      remove: true,
+      reason: 'Remove provider with missing Vault reference record',
     },
-    session
+    session,
+    removeRequestId
   );
   expect(reply.status).toBe(409);
   expect(reply.body.code).toBe('vault_mutation_failed');
-  expect(ok(await restarted.call('runtime.file-read', { id }, session)).content).toBe(content);
+  const after = await readStandingConfig(restarted, session, key);
+  expect(after.currentRevisionId).toBe(prior.currentRevisionId);
+  expect(after.document).toEqual(prior.document);
   await restarted.stop();
   const inspection = new Database(coreDbPath(dataRoot), { readonly: true });
   try {
@@ -240,7 +254,7 @@ it('keeps the provider and its encrypted value when the reference record is miss
 
 // A-VLT-7, A-VLT-10. An active status cannot override an earlier ending.
 it('keeps the prior ending, encrypted value and provider file when an active key records an ending', async () => {
-  const { dataRoot, session, id, file, content, referenceId } = await stoppedProviderWithKey();
+  const { dataRoot, session, key, prior, referenceId } = await stoppedProviderWithKey();
   const ending = {
     ended_at: '2026-01-01T00:00:00.000Z',
     ended_by_json: JSON.stringify({ kind: 'system', id: 'core', responsibleUserId: null }),
@@ -268,16 +282,22 @@ it('keeps the prior ending, encrypted value and provider file when an active key
   }
 
   const restarted = await startCore({ dataRoot, mode: 'server' });
+  const removeRequestId = randomUUID();
   const reply = await restarted.call(
-    'runtime.file-delete',
+    'config.apply',
     {
-      id,
-      kind: 'provider',
-      expectedRevision: file.revision,
+      requestId: removeRequestId,
+      key,
+      targetGeneration: prior.targetGeneration,
+      expectedRevisionId: prior.currentRevisionId,
+      text: null,
+      remove: true,
+      reason: 'Remove provider whose active Vault reference has a prior ending',
     },
-    session
+    session,
+    removeRequestId
   );
-  const current = await restarted.call('runtime.file-read', { id }, session);
+  const current = await readStandingConfig(restarted, session, key);
   await restarted.stop();
   const inspection = new Database(coreDbPath(dataRoot), { readonly: true });
   try {
@@ -290,7 +310,8 @@ it('keeps the prior ending, encrypted value and provider file when an active key
     expect
       .soft(isDeepStrictEqual(inspection.prepare(material).get(referenceId), before))
       .toBe(true);
-    expect.soft(current.body?.content === content).toBe(true);
+    expect.soft(current.currentRevisionId).toBe(prior.currentRevisionId);
+    expect.soft(isDeepStrictEqual(current.document, prior.document)).toBe(true);
   } finally {
     inspection.close();
   }
@@ -300,19 +321,29 @@ it('keeps the prior ending, encrypted value and provider file when an active key
 it('records the administrator Token and its responsible person on provider removal', async () => {
   const caller = await openOperator(core, team.administrator);
   const referenceId = allocateEntityId('vault');
-  const id = 'providers/example.provider.jsonc';
-  const content = JSON.stringify({
-    schemaVersion: 1,
-    id: 'example',
-    displayName: 'Example',
-    kind: 'custom',
-    baseUrl: 'https://example.org/api/v1',
-    models: ['example'],
-    defaultModel: 'example',
-    secretRef: `vault://${referenceId}`,
-  });
-  const { file } = ok(
-    await core.call('runtime.file-create', { id, kind: 'provider', content }, caller)
+  const key = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'provider',
+    instanceId: 'example',
+  };
+  const initial = await readStandingConfig(core, caller, key);
+  const created = await applyStandingConfig(
+    core,
+    caller,
+    key,
+    {
+      schemaVersion: 2,
+      id: 'example',
+      displayName: 'Example',
+      kind: 'custom',
+      baseUrl: 'https://example.org/api/v1',
+      models: ['example'],
+      defaultModel: 'example',
+      credentialSource: { kind: 'vault-key', secretRef: `vault://${referenceId}` },
+    },
+    initial,
+    'Create provider profile for administrator token removal test'
   );
   ok(
     await core.call(
@@ -321,11 +352,21 @@ it('records the administrator Token and its responsible person on provider remov
       caller
     )
   );
+  const removeRequestId = randomUUID();
   ok(
     await core.call(
-      'runtime.file-delete',
-      { id, kind: 'provider', expectedRevision: file.revision },
-      caller
+      'config.apply',
+      {
+        requestId: removeRequestId,
+        key,
+        targetGeneration: created.targetGeneration,
+        expectedRevisionId: created.currentRevisionId,
+        text: null,
+        remove: true,
+        reason: 'Remove example provider profile through administrator token',
+      },
+      caller,
+      removeRequestId
     )
   );
   const db = new Database(coreDbPath(core.dataRoot), { readonly: true });

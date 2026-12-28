@@ -30,6 +30,7 @@ import {
   startCore,
   stopCores,
 } from '../test-support/core-process.js';
+import { mcpToolDef } from '../test-support/mcp-action-fixture.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
 import {
   lastToolResult,
@@ -130,6 +131,23 @@ beforeAll(async () => {
   );
   const operator = await openOperator(core, administrator);
   await registerTool(core, operator, { kind: 'server' }, upstream.url);
+  const { referenceId: personRef } = ok(
+    await core.call(
+      'vault.server-mcp-secret-create',
+      { material: `fixture-person-${randomUUID()}` },
+      operator
+    )
+  );
+  const { grantId: personGrantId } = ok(
+    await core.call(
+      'vault.server-mcp-grant-create',
+      {
+        referenceId: personRef,
+        actionMcpTarget: { serverId: SERVER, endpoint: upstream.url, slot: 'token' },
+      },
+      operator
+    )
+  );
   const { entry, revision, credentialBindings } = ok(
     await core.call('administration.server-mcp-read', { mcpId: SERVER }, operator)
   );
@@ -144,6 +162,17 @@ beforeAll(async () => {
         enabled: true,
         schemaPolicy: 'tracking',
         timeoutMs: 10_000,
+        personActions: {
+          tools: [{ name: 'echo', effect: 'read', definition: mcpToolDef('echo') }],
+          credentialBindings: [
+            {
+              slot: 'token',
+              vaultGrantId: personGrantId,
+              sink: { kind: 'header', name: 'Authorization' },
+              presentation: 'bearer',
+            },
+          ],
+        },
         credentialBindings,
       },
       operator
