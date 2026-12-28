@@ -45,7 +45,7 @@ import { deadlineFromTimeoutMs } from './core-write-time.js';
 import { userDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { admitGoalWorker } from './test-support/goal-worker.js';
-import { createStorageFixture } from './test-support/storage-fixture.js';
+import { createStorageFixture, initializeFixturePolicy } from './test-support/storage-fixture.js';
 
 const ACCESS = 'access-token-of-the-login-owner';
 const REFRESH = 'refresh-token-that-never-leaves-core';
@@ -90,6 +90,7 @@ async function runningWorker(
     )
     .run(ownerId, `${ownerId}@example.test`);
 
+  initializeFixturePolicy(fixture);
   const vault = createVaultUnlockState({
     dataRoot,
   });
@@ -485,6 +486,14 @@ it('gives the login to the Harness of the running Turn and records that it arriv
   expectNoCredentialLeft(worker);
 });
 
+// A working Worker on its own root leaves the refusal case with no prior login or receipt.
+async function checkLoginAvailable() {
+  const control = await runningWorker();
+  expect((await control.send(control.requests.acquire)).status).toBe(200);
+  expect((await control.send(control.requests.complete)).status).toBe(204);
+  expect(await control.receipts()).toHaveLength(1);
+}
+
 const callers: Record<
   string,
   (
@@ -541,6 +550,7 @@ const callers: Record<
 
 // A-VLT-13, A-VLT-15, A-VLT-19
 it.each(Object.keys(callers))('refuses %s with the same answer and no login', async (name) => {
+  await checkLoginAvailable();
   const worker = await runningWorker();
   const caller = callers[name];
   if (!caller) throw new Error('Unknown case.');
@@ -558,6 +568,7 @@ it.each([
 ])('refuses a login %s', async (_name, material) => {
   const worker = await runningWorker(material);
   expect(await worker.send(worker.requests.acquire)).toEqual(refused);
+  expect(await worker.uses()).toMatchObject([{ outcome: 'succeeded', deliveredAt: null }]);
   expect(await worker.receipts()).toEqual([]);
   expect(worker.secrets).toEqual([]);
 });
@@ -1619,6 +1630,7 @@ function packageWithLogin(
 
 it('refuses a planned Login after the owner takes back its share', async () => {
   // A-VLT-34
+  await checkLoginAvailable();
   const worker = await runningWorker();
   await vaultStorage.revokeVaultShareOffMain(worker.dataRoot, {
     userId: worker.ownerId,
