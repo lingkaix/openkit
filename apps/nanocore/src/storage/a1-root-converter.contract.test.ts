@@ -1,12 +1,27 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+// openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
+import {
+  LIGHT_APP_KERNEL_FORMAT_VERSION,
+  LightAppAdmittedSchemaSchema,
+} from '@openkit/protocol/retained';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  type ConvertLightAppSqliteForA1Fn,
   convertA1DataRootInStaging,
-  type RetainedLightAppSnapshotMetadata,
   type StoppedRootSqlRunner,
 } from '../config/a1-root-converter.js';
 import {
@@ -16,11 +31,25 @@ import {
 } from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { ensureConfigSpineSchema, readConfigHeadInTx } from '../config/config-spine-sql.js';
+import { openAppDbReadOnly } from '../generative-kernel/app-db.js';
+import {
+  type AppMetadataRow,
+  METADATA_SQL,
+  verifyMetadata,
+} from '../generative-kernel/app-model.js';
+import { collectionTableName } from '../generative-kernel/native.js';
+import {
+  assertSnapshotRelations,
+  readLightAppSnapshots,
+  StoredLightAppSnapshotV1Schema,
+  snapshotFile,
+} from '../generative-kernel/snapshots.js';
 import {
   getChannelRefusalShutdownFence,
   isChannelReleaseBlockedInSql,
   keepChannelRefusalInSql,
 } from '../workspace/channel-refusal.js';
+import { applyNativeScopeMigrations, LIGHT_APP_DB_BASENAME } from './migrate.js';
 
 const tempDirs: string[] = [];
 function makeDir(prefix: string): string {
@@ -47,6 +76,22 @@ function wrapDb(db: Database.Database): ConfigSqlHandle {
   };
 }
 
+function snapshotTreeDigests(root: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  const walk = (dir: string, prefix: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name)
+    )) {
+      const full = join(dir, entry.name);
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) walk(full, rel);
+      else if (entry.isFile()) result[rel] = sha256Hex(readFileSync(full));
+    }
+  };
+  if (existsSync(root)) walk(root, '');
+  return result;
+}
+
 const WS_FENCE_ID = 'ws_0195f000-0000-7000-8000-000000000001';
 const WS_TEAM_ID = 'ws_0195f000-0000-7000-8000-000000000002';
 const USR_ALICE_ID = 'usr_0195f000-0000-7000-8000-000000000001';
@@ -66,69 +111,281 @@ const testSqlRunner: StoppedRootSqlRunner = {
   },
 };
 
-function testConvertLightAppSqlite(input: {
-  readonly sqlitePath: string;
-  readonly targetKernelFormatVersion: number;
-}): void {
-  const snapDb = new Database(input.sqlitePath);
-  try {
-    snapDb
-      .prepare(`UPDATE app_metadata SET kernel_format_version = ?`)
-      .run(input.targetKernelFormatVersion);
-  } finally {
-    snapDb.close();
-  }
-}
+/**
+ * Isolated test harness converter conforming to the S2 <-> S3 `ConvertLightAppSqliteForA1Fn`
+ * signature. Verifies the staged DB and definition, preserves all business rows and identities,
+ * and exercises real SQLite write + `targetKernelFormatVersion` verification.
+ */
+const makeHarnessAppConverter = (options?: {
+  readonly failOnCall?: number | undefined;
+  readonly corruptMetadata?: boolean | undefined;
+}): {
+  readonly fn: ConvertLightAppSqliteForA1Fn;
+  readonly calls: Array<{ readonly role: 'live' | 'snapshot'; readonly snapshotId: string | null }>;
+} => {
+  const calls: Array<{ readonly role: 'live' | 'snapshot'; readonly snapshotId: string | null }> =
+    [];
+  let count = 0;
+  const fn: ConvertLightAppSqliteForA1Fn = (input) => {
+    count += 1;
+    calls.push({ role: input.role, snapshotId: input.snapshotId });
+    if (options?.failOnCall === count) {
+      throw new Error(`Simulated conversion interruption on call ${count}`);
+    }
+    const db = new Database(input.sqlitePath);
+    try {
+      const row = db.prepare<[], AppMetadataRow>(METADATA_SQL).get();
+      if (!row) throw new Error('Missing app_metadata row in staged Light App DB');
+      if (row.schemaDigest !== input.expectedDefinitionVersion) {
+        throw new Error('Definition digest mismatch inside staged Light App DB');
+      }
+      // Touch a real committed write (e.g. updated_at / kernel_format_version) while keeping all rows intact.
+      if (options?.corruptMetadata) {
+        db.prepare(`UPDATE app_metadata SET schema_digest = ?`).run(`sha256:${'0'.repeat(64)}`);
+      } else {
+        db.prepare(`UPDATE app_metadata SET kernel_format_version = ?`).run(
+          input.targetKernelFormatVersion
+        );
+      }
+      return {
+        appRevision: row.appRevision,
+        schemaRevision: row.schemaRevision,
+        definitionVersion: row.schemaDigest,
+        kernelFormatVersion: input.targetKernelFormatVersion,
+      };
+    } finally {
+      db.close();
+    }
+  };
+  return { fn, calls };
+};
 
-function seedMinimalAppSnapshot(args: {
+/**
+ * Seeds a real pre-0004 populated Light App directory using real `applyNativeScopeMigrations(db, 'app')`,
+ * real `app_metadata`, real typed collection table rows, real `definitions/<sha256>.json` for TWO
+ * schema revisions (historic v1 snapshot + live v2 DB), and a real `StoredLightAppSnapshotV1Schema`
+ * sealed historic snapshot pair.
+ */
+function seedPopulatedPre0004LightApp(args: {
   readonly appDir: string;
   readonly workspaceId: string;
   readonly appId: string;
-  readonly snapshotId: string;
-}): { readonly oldDigest: string; readonly defDigest: string } {
+  readonly historicSnapshotId: string;
+}): {
+  readonly colId: string;
+  readonly rev1Digest: string;
+  readonly rev2Digest: string;
+  readonly historicOldDigest: string;
+} {
   const snapDir = join(args.appDir, 'snapshots');
   const defDir = join(args.appDir, 'definitions');
   mkdirSync(snapDir, { recursive: true });
   mkdirSync(defDir, { recursive: true });
 
-  const definitionJson = JSON.stringify({
+  const colId = allocateEntityId('col');
+  const fldId = allocateEntityId('fld');
+
+  const schemaV1 = LightAppAdmittedSchemaSchema.parse({
     format: 'openkit.light-app',
     schemaVersion: 1,
-    title: 'Tasks',
-  });
-  const defHex = sha256Hex(definitionJson);
-  const defDigest = `sha256:${defHex}`;
-  writeFileSync(join(defDir, `${defHex}.json`), definitionJson);
-
-  const sqlitePath = join(snapDir, `${args.snapshotId}.sqlite`);
-  const db = new Database(sqlitePath);
-  db.exec(`CREATE TABLE app_metadata (app_id TEXT PRIMARY KEY, kernel_format_version INTEGER NOT NULL);
-           INSERT INTO app_metadata VALUES ('${args.appId}', 1);
-           CREATE TABLE c_items (id TEXT PRIMARY KEY, title TEXT NOT NULL);
-           INSERT INTO c_items VALUES ('row_1', 'Keep me');`);
-  db.close();
-
-  const bytes = readFileSync(sqlitePath);
-  const oldDigest = `sha256:${sha256Hex(bytes)}`;
-  const meta: RetainedLightAppSnapshotMetadata = {
-    schemaVersion: 1,
-    snapshotId: args.snapshotId,
-    workspaceId: args.workspaceId,
     appId: args.appId,
-    createdAt: '2026-12-27T00:00:00.000Z',
-    reason: 'pre-migration',
-    kernelFormatVersion: 1,
-    appRevision: 3,
+    schemaRevision: 1,
+    title: 'Tasks',
+    purpose: 'Track workspace tasks',
+    references: [],
+    exports: [],
+    collections: [
+      {
+        id: colId,
+        name: 'tasks',
+        type: 'base',
+        description: 'Tasks',
+        fields: [
+          {
+            id: fldId,
+            name: 'title',
+            type: 'text',
+            required: true,
+            description: 'Task title',
+          },
+        ],
+        indexes: [],
+      },
+    ],
+  });
+  const schemaV2 = LightAppAdmittedSchemaSchema.parse({
+    ...schemaV1,
     schemaRevision: 2,
-    definitionDigest: defDigest,
-    sqliteSha256: oldDigest,
-    sqliteByteLength: bytes.byteLength,
+    purpose: 'Track workspace tasks (v2)',
+  });
+
+  const rev1Json = JSON.stringify(schemaV1);
+  const rev1Hex = sha256Hex(rev1Json);
+  const rev1Digest = `sha256:${rev1Hex}`;
+  writeFileSync(join(defDir, `${rev1Hex}.json`), rev1Json);
+
+  const rev2Json = JSON.stringify(schemaV2);
+  const rev2Hex = sha256Hex(rev2Json);
+  const rev2Digest = `sha256:${rev2Hex}`;
+  writeFileSync(join(defDir, `${rev2Hex}.json`), rev2Json);
+
+  const tableName = collectionTableName(colId);
+  const writeAppDb = (
+    sqlitePath: string,
+    opts: {
+      readonly appRevision: number;
+      readonly schemaRevision: number;
+      readonly schemaDigest: string;
+      readonly schemaJson: string;
+      readonly purpose: string;
+      readonly taskTitle: string;
+    }
+  ) => {
+    const db = new Database(sqlitePath);
+    try {
+      applyNativeScopeMigrations(db, 'app');
+      db.prepare(
+        `INSERT INTO app_metadata (
+           app_id, workspace_id, title, purpose, app_revision, schema_revision,
+           schema_digest, schema_json, lifecycle, created_at, updated_at,
+           creator_json, last_mutator_json, create_request_id, last_request_id,
+           kernel_format_version, definition_source_json
+         ) VALUES (?, ?, 'Tasks', ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, NULL)`
+      ).run(
+        args.appId,
+        args.workspaceId,
+        opts.purpose,
+        opts.appRevision,
+        opts.schemaRevision,
+        opts.schemaDigest,
+        opts.schemaJson,
+        '2026-12-27T00:00:00.000Z',
+        '2026-12-27T01:00:00.000Z',
+        JSON.stringify({ kind: 'user', id: USR_ALICE_ID }),
+        JSON.stringify({ kind: 'user', id: USR_ALICE_ID }),
+        randomUUID(),
+        randomUUID(),
+        LIGHT_APP_KERNEL_FORMAT_VERSION
+      );
+      db.exec(
+        `CREATE TABLE "${tableName}" (id TEXT PRIMARY KEY NOT NULL, "${fldId}" TEXT NOT NULL);`
+      );
+      db.prepare(`INSERT INTO "${tableName}" (id, "${fldId}") VALUES (?, ?)`).run(
+        'rec_1',
+        opts.taskTitle
+      );
+    } finally {
+      db.close();
+    }
   };
-  writeFileSync(join(snapDir, `${args.snapshotId}.json`), JSON.stringify(meta, null, 2));
-  return { oldDigest, defDigest };
+
+  // Seed historic v1 snapshot pair using real StoredLightAppSnapshotV1Schema + writeRetainedV1.
+  const historicSqlitePath = join(snapDir, snapshotFile(args.historicSnapshotId));
+  writeAppDb(historicSqlitePath, {
+    appRevision: 2,
+    schemaRevision: 1,
+    schemaDigest: rev1Digest,
+    schemaJson: rev1Json,
+    purpose: 'Track workspace tasks',
+    taskTitle: 'Historic v1 task',
+  });
+  const historicOldDigest = `sha256:${sha256Hex(readFileSync(historicSqlitePath))}`;
+  const historicMeta = StoredLightAppSnapshotV1Schema.parse({
+    snapshotId: args.historicSnapshotId,
+    createdAt: '2026-12-27T00:30:00.000Z',
+    reason: 'definition-migration',
+    appRevision: 2,
+    schemaRevision: 1,
+    definitionVersion: rev1Digest,
+    kernelFormatVersion: LIGHT_APP_KERNEL_FORMAT_VERSION,
+    digest: historicOldDigest,
+  });
+  writeFileSync(
+    join(snapDir, `${args.historicSnapshotId}.json`),
+    `${JSON.stringify(writeRetainedV1(historicMeta))}\n`
+  );
+
+  // Seed live v2 app.sqlite.
+  writeAppDb(join(args.appDir, LIGHT_APP_DB_BASENAME), {
+    appRevision: 5,
+    schemaRevision: 2,
+    schemaDigest: rev2Digest,
+    schemaJson: rev2Json,
+    purpose: 'Track workspace tasks (v2)',
+    taskTitle: 'Live v2 task',
+  });
+
+  return { colId, rev1Digest, rev2Digest, historicOldDigest };
 }
 
-describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and Inner App snapshot resealing (R1 #4)', () => {
+function seedBaselineRoots(sourceRoot: string, recoveryRoot: string, deploymentId: string): void {
+  mkdirSync(join(sourceRoot, 'server', 'db'), { recursive: true });
+  mkdirSync(join(sourceRoot, 'config', 'providers'), { recursive: true });
+  mkdirSync(join(sourceRoot, 'config', 'agents'), { recursive: true });
+  mkdirSync(join(sourceRoot, 'workspaces', WS_TEAM_ID, 'config'), { recursive: true });
+  mkdirSync(join(sourceRoot, 'workspaces', WS_TEAM_ID, 'db'), { recursive: true });
+  mkdirSync(join(sourceRoot, 'users', USR_ALICE_ID, 'config'), { recursive: true });
+  mkdirSync(join(sourceRoot, 'users', USR_ALICE_ID, 'db'), { recursive: true });
+  mkdirSync(join(recoveryRoot, 'server'), { recursive: true });
+
+  const layout = JSON.stringify({ layoutVersion: 1, deploymentId });
+  writeFileSync(join(sourceRoot, 'server', 'layout.json'), layout);
+  writeFileSync(join(recoveryRoot, 'server', 'layout.json'), layout);
+
+  writeFileSync(
+    join(sourceRoot, 'config', 'server.jsonc'),
+    JSON.stringify({
+      schemaVersion: 1,
+      mode: 'local',
+      channels: { discord: { tokenRef: 'retired_secret_never_logged' } },
+      nanohost: { maxSandboxes: 6 },
+    })
+  );
+  writeFileSync(
+    join(sourceRoot, 'config', 'providers', 'openai.provider.jsonc'),
+    JSON.stringify({
+      schemaVersion: 1,
+      id: 'openai',
+      kind: 'direct',
+      vendor: 'openai',
+      displayName: 'OpenAI',
+      models: ['gpt-5'],
+      secretRef: 'sec_openai',
+    })
+  );
+  writeFileSync(
+    join(sourceRoot, 'workspaces', WS_TEAM_ID, 'config', 'workspace.jsonc'),
+    JSON.stringify({
+      schemaVersion: 1,
+      workspace: { name: 'Team WS', channels: 'off', agents: [], internalRoles: [], roots: [] },
+    })
+  );
+  writeFileSync(
+    join(sourceRoot, 'workspaces', WS_TEAM_ID, 'config', 'data-sources.jsonc'),
+    JSON.stringify({
+      schemaVersion: 1,
+      sources: [
+        {
+          id: 'repo-main',
+          kind: 'git',
+          displayName: 'OpenKit Core Repo',
+          locator: { url: 'https://github.com/openkit/core.git', commit: 'a'.repeat(40) },
+          access: 'read-only',
+          sensitivity: 'internal',
+          allowedSlotKinds: ['worktree'],
+          status: 'active',
+          extensions: { repository: { role: 'primary' } },
+        },
+      ],
+    })
+  );
+  writeFileSync(
+    join(sourceRoot, 'users', USR_ALICE_ID, 'config', 'user.jsonc'),
+    JSON.stringify({ schemaVersion: 1, defaultKnowledgeBaseId: 'kb_legacy', workspaces: [] })
+  );
+}
+
+describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and Populated Light Apps (S2 §§5.4–5.5, R1 #4, A-GEN-20/21)', () => {
   it('fences new updates on shutdown, drains admitted updates, holds cutover on live-only Channel refusal, and keeps refusal across single-W restore', async () => {
     const sourceRoot = makeDir('s2-src-fence-');
     const recoveryRoot = makeDir('s2-rec-fence-');
@@ -142,31 +399,26 @@ describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and 
     const fence = getChannelRefusalShutdownFence(sourceRoot);
     fence.resetForTest();
 
-    // Simulate an in-flight update that records a live-only refusal whose durable write fails.
     const leave = fence.enterAdmittedUpdate(WS_FENCE_ID);
     fence.recordLiveOnlyRefusal(WS_FENCE_ID);
     const drainPromise = fence.fenceAndDrainForShutdown();
-    // New request after fence begins is refused immediately!
     expect(() => fence.enterAdmittedUpdate(WS_FENCE_ID)).toThrow(/fencing updates for shutdown/i);
     leave();
     const drained = await drainPromise;
     expect(drained.liveOnlyRefusals).toEqual([WS_FENCE_ID]);
 
-    // Cutover refuses to proceed while a live-only Channel refusal exists!
     expect(() =>
       convertA1DataRootInStaging({
         sourceRoot,
         recoveryCopyRoot: recoveryRoot,
         candidateRoot: candRoot,
         sqlRunner: testSqlRunner,
-        convertLightAppSqlite: testConvertLightAppSqlite,
         conversionAuditEventId: 'aud_conv',
         convertedAt: '2026-12-28T05:00:00.000Z',
       })
     ).toThrow(/live-only Channel refusal/i);
     fence.resetForTest();
 
-    // Single-Workspace SQLite restore preserves refusal from replaced Workspace without mutating backup.
     const stagedDb = new Database(':memory:');
     stagedDb.exec(
       `CREATE TABLE audit_events (workspace_id TEXT, action TEXT, summary TEXT, resource_revision INTEGER);`
@@ -226,7 +478,6 @@ describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and 
         recoveryCopyRoot: recoveryRoot,
         candidateRoot: candRoot,
         sqlRunner: testSqlRunner,
-        convertLightAppSqlite: testConvertLightAppSqlite,
         conversionAuditEventId: 'aud_conv',
         convertedAt: '2026-12-28T05:00:00.000Z',
       })
@@ -240,93 +491,69 @@ describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and 
         recoveryCopyRoot: recoveryRoot,
         candidateRoot: candRoot,
         sqlRunner: testSqlRunner,
-        convertLightAppSqlite: testConvertLightAppSqlite,
         conversionAuditEventId: 'aud_conv',
         convertedAt: '2026-12-28T05:00:00.000Z',
       })
     ).toThrow(/nanocore\.lock/i);
   });
 
-  it('converts a1 root with retired Discord stripped, Provider lifted, source displayName kept, Agent command rejected, and App snapshots resealed + resumable without duplicates', () => {
+  it('keeps non-App roots usable without an App converter, and refuses populated Light App roots when convertLightAppSqlite is absent', () => {
+    const sourceRoot = makeDir('s2-nonapp-src-');
+    const recoveryRoot = makeDir('s2-nonapp-rec-');
+    const candRoot = makeDir('s2-nonapp-cand-');
+    seedBaselineRoots(sourceRoot, recoveryRoot, 'dep_0195f000-0000-7000-8000-000000000010');
+
+    // Non-App root succeeds cleanly without convertLightAppSqlite.
+    const nonAppResult = convertA1DataRootInStaging({
+      sourceRoot,
+      recoveryCopyRoot: recoveryRoot,
+      candidateRoot: candRoot,
+      sqlRunner: testSqlRunner,
+      conversionAuditEventId: 'aud_nonapp',
+      convertedAt: '2026-12-28T07:55:00.000Z',
+    });
+    expect(nonAppResult.convertedLightApps).toEqual([]);
+    expect(nonAppResult.convertedWorkspaceIds).toEqual([WS_TEAM_ID]);
+
+    // Adding a populated Light App without supplying convertLightAppSqlite MUST fail closed with zero source mutation!
+    const appId = randomUUID();
+    seedPopulatedPre0004LightApp({
+      appDir: join(sourceRoot, 'workspaces', WS_TEAM_ID, 'light-apps', appId),
+      workspaceId: WS_TEAM_ID,
+      appId,
+      historicSnapshotId: randomUUID(),
+    });
+    const sourceBefore = snapshotTreeDigests(sourceRoot);
+    const candRoot2 = makeDir('s2-missing-conv-cand-');
+
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot,
+        recoveryCopyRoot: recoveryRoot,
+        candidateRoot: candRoot2,
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_missing_conv',
+        convertedAt: '2026-12-28T07:56:00.000Z',
+      })
+    ).toThrow(/convertLightAppSqlite is not configured/i);
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(sourceBefore);
+    expect(readdirSync(candRoot2)).toEqual([]);
+  });
+
+  it('protects automatic pre-change snapshot, converts live + historic Light App snapshots via real rollback reader, handles interruption/resume, and keeps source immutable', () => {
     const sourceRoot = makeDir('s2-a1-src-');
     const recoveryRoot = makeDir('s2-a1-rec-');
     const candRoot = makeDir('s2-a1-cand-');
+    seedBaselineRoots(sourceRoot, recoveryRoot, 'dep_0195f000-0000-7000-8000-000000000003');
 
-    mkdirSync(join(sourceRoot, 'server', 'db'), { recursive: true });
-    mkdirSync(join(sourceRoot, 'config', 'providers'), { recursive: true });
-    mkdirSync(join(sourceRoot, 'config', 'agents'), { recursive: true });
-    mkdirSync(join(sourceRoot, 'workspaces', WS_TEAM_ID, 'config'), { recursive: true });
-    mkdirSync(join(sourceRoot, 'workspaces', WS_TEAM_ID, 'db'), { recursive: true });
-    mkdirSync(join(sourceRoot, 'users', USR_ALICE_ID, 'config'), { recursive: true });
-    mkdirSync(join(sourceRoot, 'users', USR_ALICE_ID, 'db'), { recursive: true });
-    mkdirSync(join(recoveryRoot, 'server'), { recursive: true });
-
-    const layout = JSON.stringify({
-      layoutVersion: 1,
-      deploymentId: 'dep_0195f000-0000-7000-8000-000000000003',
-    });
-    writeFileSync(join(sourceRoot, 'server', 'layout.json'), layout);
-    writeFileSync(join(recoveryRoot, 'server', 'layout.json'), layout);
-
-    writeFileSync(
-      join(sourceRoot, 'config', 'server.jsonc'),
-      JSON.stringify({
-        schemaVersion: 1,
-        mode: 'local',
-        channels: { discord: { tokenRef: 'retired_secret_never_logged' } },
-        nanohost: { maxSandboxes: 6 },
-      })
-    );
-    writeFileSync(
-      join(sourceRoot, 'config', 'providers', 'openai.provider.jsonc'),
-      JSON.stringify({
-        schemaVersion: 1,
-        id: 'openai',
-        kind: 'direct',
-        vendor: 'openai',
-        displayName: 'OpenAI',
-        models: ['gpt-5'],
-        secretRef: 'sec_openai',
-      })
-    );
-    writeFileSync(
-      join(sourceRoot, 'workspaces', WS_TEAM_ID, 'config', 'workspace.jsonc'),
-      JSON.stringify({
-        schemaVersion: 1,
-        workspace: { name: 'Team WS', channels: 'off', agents: [], internalRoles: [], roots: [] },
-      })
-    );
-    writeFileSync(
-      join(sourceRoot, 'workspaces', WS_TEAM_ID, 'config', 'data-sources.jsonc'),
-      JSON.stringify({
-        schemaVersion: 1,
-        sources: [
-          {
-            id: 'repo-main',
-            kind: 'git',
-            displayName: 'OpenKit Core Repo',
-            locator: { url: 'https://github.com/openkit/core.git', commit: 'a'.repeat(40) },
-            access: 'read-only',
-            sensitivity: 'internal',
-            allowedSlotKinds: ['worktree'],
-            status: 'active',
-            extensions: { repository: { role: 'primary' } },
-          },
-        ],
-      })
-    );
-    writeFileSync(
-      join(sourceRoot, 'users', USR_ALICE_ID, 'config', 'user.jsonc'),
-      JSON.stringify({ schemaVersion: 1, defaultKnowledgeBaseId: 'kb_legacy', workspaces: [] })
-    );
-
-    // Seed a retained Light App snapshot pair + historical definition.
-    const appDir = join(sourceRoot, 'workspaces', WS_TEAM_ID, 'light-apps', 'app_tasks');
-    const seededSnap = seedMinimalAppSnapshot({
+    const appId = randomUUID();
+    const historicSnapshotId = randomUUID();
+    const appDir = join(sourceRoot, 'workspaces', WS_TEAM_ID, 'light-apps', appId);
+    const seeded = seedPopulatedPre0004LightApp({
       appDir,
       workspaceId: WS_TEAM_ID,
-      appId: 'app_tasks',
-      snapshotId: 'snap_pre_cut_1',
+      appId,
+      historicSnapshotId,
     });
 
     // Reject authored Agent runtime.command during conversion (R1 #6)!
@@ -346,58 +573,114 @@ describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and 
         },
       })
     );
+    const badHarness = makeHarnessAppConverter();
     expect(() =>
       convertA1DataRootInStaging({
         sourceRoot,
         recoveryCopyRoot: recoveryRoot,
         candidateRoot: candRoot,
         sqlRunner: testSqlRunner,
-        convertLightAppSqlite: testConvertLightAppSqlite,
+        convertLightAppSqlite: badHarness.fn,
         conversionAuditEventId: 'aud_conv_1',
-        convertedAt: '2026-12-28T05:00:00.000Z',
+        convertedAt: '2026-12-28T07:55:00.000Z',
       })
     ).toThrow(/runtime\.command is rejected/i);
-
-    // Fix bad agent (remove command) and run clean conversion into fresh candidate.
     rmSync(join(sourceRoot, 'config', 'agents', 'bad.agent.jsonc'));
+
+    const sourceDigestsBefore = snapshotTreeDigests(sourceRoot);
+
+    // Simulate interruption mid-conversion (fail on 2nd snapshot after 1st historic snapshot finishes!).
     const candRoot2 = makeDir('s2-a1-cand2-');
+    const interruptedHarness = makeHarnessAppConverter({ failOnCall: 2 });
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot,
+        recoveryCopyRoot: recoveryRoot,
+        candidateRoot: candRoot2,
+        sqlRunner: testSqlRunner,
+        convertLightAppSqlite: interruptedHarness.fn,
+        conversionAuditEventId: 'aud_conv_2',
+        convertedAt: '2026-12-28T07:55:00.000Z',
+      })
+    ).toThrow(/Simulated conversion interruption/i);
+
+    // Even after interruption, frozen source is 100% untouched AND pre-change automatic snapshot is already protected in recoveryCopyRoot!
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(sourceDigestsBefore);
+    const recoveryAppDir = join(recoveryRoot, 'workspaces', WS_TEAM_ID, 'light-apps', appId);
+    const recoverySnaps = readLightAppSnapshots(join(recoveryAppDir, 'snapshots'));
+    const autoRecoverySnap = recoverySnaps.find((s) => s.reason === 'kernel-format-migration');
+    expect(autoRecoverySnap).toBeDefined();
+    expect(autoRecoverySnap?.definitionVersion).toBe(seeded.rev2Digest);
+
+    // Resume on the SAME candidate directory: reuses already-verified historic snapshot AND same automatic pre-change snapshot!
+    const resumeHarness = makeHarnessAppConverter();
     const result = convertA1DataRootInStaging({
       sourceRoot,
       recoveryCopyRoot: recoveryRoot,
       candidateRoot: candRoot2,
       sqlRunner: testSqlRunner,
-      convertLightAppSqlite: testConvertLightAppSqlite,
+      convertLightAppSqlite: resumeHarness.fn,
       conversionAuditEventId: 'aud_conv_2',
-      convertedAt: '2026-12-28T05:00:00.000Z',
-      verifyConvertedSnapshotRollback: ({ sqlitePath, metadata }) => {
-        const db = new Database(sqlitePath, { readonly: true });
-        try {
-          const row = db.prepare(`SELECT kernel_format_version FROM app_metadata`).get() as {
-            kernel_format_version: number;
-          };
-          expect(row.kernel_format_version).toBe(2);
-          const item = db.prepare(`SELECT title FROM c_items WHERE id = 'row_1'`).get() as {
-            title: string;
-          };
-          expect(item.title).toBe('Keep me');
-          expect(metadata.snapshotId).toBe('snap_pre_cut_1');
-        } finally {
-          db.close();
-        }
-      },
+      convertedAt: '2026-12-28T07:55:00.000Z',
     });
 
+    // Source remains 100% byte-for-byte immutable!
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(sourceDigestsBefore);
+    // Resume skipped re-converting the already-verified historic snapshot (only converted pre-change snap + live DB!).
+    expect(resumeHarness.calls).toHaveLength(2);
     expect(result.extractedBoot.retiredDiscordPresent).toBe(true);
     expect(result.warnings.join(' ')).not.toContain('retired_secret_never_logged');
     expect(result.convertedWorkspaceIds).toEqual([WS_TEAM_ID]);
     expect(result.convertedUserIds).toEqual([USR_ALICE_ID]);
-    expect(result.resealedAppSnapshots).toHaveLength(1);
-    expect(result.resealedAppSnapshots[0]?.snapshotId).toBe('snap_pre_cut_1');
-    expect(result.resealedAppSnapshots[0]?.oldSqliteSha256).toBe(seededSnap.oldDigest);
-    expect(result.resealedAppSnapshots[0]?.newSqliteSha256).not.toBe(seededSnap.oldDigest);
-    expect(result.resealedAppSnapshots[0]?.newKernelFormatVersion).toBe(2);
+    expect(result.convertedLightApps).toHaveLength(1);
+    expect(result.convertedLightApps[0]?.automaticPreChangeSnapshotId).toBe(
+      autoRecoverySnap?.snapshotId
+    );
+    expect(result.resealedAppSnapshots).toHaveLength(2);
+    expect(result.resealedAppSnapshots.map((s) => s.snapshotId).sort()).toEqual(
+      [historicSnapshotId, autoRecoverySnap!.snapshotId].sort()
+    );
 
-    // Verify converted Provider & Data Source displayName survived intact in candidate SQLite!
+    // Verify EVERY resealed candidate snapshot + live app.sqlite opens cleanly via REAL App owner rollback reader!
+    const candAppDir = join(candRoot2, 'workspaces', WS_TEAM_ID, 'light-apps', appId);
+    const listedCandidateSnaps = readLightAppSnapshots(join(candAppDir, 'snapshots'));
+    expect(listedCandidateSnaps).toHaveLength(2);
+    for (const snap of listedCandidateSnaps) {
+      const db = openAppDbReadOnly(join(candAppDir, 'snapshots', snapshotFile(snap.snapshotId)));
+      try {
+        assertSnapshotRelations(db);
+        const verified = verifyMetadata(
+          db.prepare<[], AppMetadataRow>(METADATA_SQL).all(),
+          candAppDir,
+          WS_TEAM_ID,
+          appId
+        );
+        expect(verified.schemaDigest).toBe(snap.definitionVersion);
+        expect(verified.appRevision).toBe(snap.appRevision);
+        expect(verified.schemaRevision).toBe(snap.schemaRevision);
+      } finally {
+        db.close();
+      }
+    }
+    const liveDb = openAppDbReadOnly(join(candAppDir, LIGHT_APP_DB_BASENAME));
+    try {
+      assertSnapshotRelations(liveDb);
+      const liveVerified = verifyMetadata(
+        liveDb.prepare<[], AppMetadataRow>(METADATA_SQL).all(),
+        candAppDir,
+        WS_TEAM_ID,
+        appId
+      );
+      expect(liveVerified.schemaDigest).toBe(seeded.rev2Digest);
+      const businessRow = liveDb
+        .prepare(`SELECT * FROM "${collectionTableName(seeded.colId)}" WHERE id = 'rec_1'`)
+        .get() as Record<string, unknown>;
+      expect(Object.values(businessRow)).toContain('Live v2 task');
+    } finally {
+      liveDb.close();
+    }
+
+    // Verify converted Server Provider + Workspace Data Source + Channels refusal survived intact in candidate SQLite!
     const coreDb = new Database(join(candRoot2, 'server', 'db', 'core.sqlite'), { readonly: true });
     const provHead = readConfigHeadInTx(wrapDb(coreDb), providerKindDescriptor, {
       scopeKind: 'server',
@@ -431,19 +714,73 @@ describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and 
     expect(wsSettingsHead?.document?.channels).toBe('off');
     wsDb.close();
 
-    // Resuming conversion on the same candidate inspects resealed files separately and duplicates nothing!
-    const resumed = convertA1DataRootInStaging({
-      sourceRoot,
-      recoveryCopyRoot: recoveryRoot,
-      candidateRoot: candRoot2,
-      sqlRunner: testSqlRunner,
-      convertLightAppSqlite: testConvertLightAppSqlite,
-      conversionAuditEventId: 'aud_conv_2',
-      convertedAt: '2026-12-28T05:00:00.000Z',
-    });
-    expect(resumed.resealedAppSnapshots).toHaveLength(1);
-    expect(resumed.resealedAppSnapshots[0]?.newSqliteSha256).toBe(
-      result.resealedAppSnapshots[0]?.newSqliteSha256
+    // Idempotent second full resume duplicates zero automatic snapshots!
+    const recoverySnapsAfter = readLightAppSnapshots(join(recoveryAppDir, 'snapshots'));
+    expect(recoverySnapsAfter.filter((s) => s.reason === 'kernel-format-migration')).toHaveLength(
+      1
     );
+  });
+
+  it('refuses mismatched historical definitions and corrupted converter output without damaging source or recovery originals', () => {
+    const sourceRoot = makeDir('s2-baddef-src-');
+    const recoveryRoot = makeDir('s2-baddef-rec-');
+    const candRoot = makeDir('s2-baddef-cand-');
+    seedBaselineRoots(sourceRoot, recoveryRoot, 'dep_0195f000-0000-7000-8000-000000000011');
+
+    const appId = randomUUID();
+    const historicSnapshotId = randomUUID();
+    const appDir = join(sourceRoot, 'workspaces', WS_TEAM_ID, 'light-apps', appId);
+    const seeded = seedPopulatedPre0004LightApp({
+      appDir,
+      workspaceId: WS_TEAM_ID,
+      appId,
+      historicSnapshotId,
+    });
+
+    // Case 1: Converter produces corrupted metadata -> real rollback verifier refuses closed and cleans partial output!
+    const sourceBefore = snapshotTreeDigests(sourceRoot);
+    const badOutputHarness = makeHarnessAppConverter({ corruptMetadata: true });
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot,
+        recoveryCopyRoot: recoveryRoot,
+        candidateRoot: candRoot,
+        sqlRunner: testSqlRunner,
+        convertLightAppSqlite: badOutputHarness.fn,
+        conversionAuditEventId: 'aud_bad_out',
+        convertedAt: '2026-12-28T07:57:00.000Z',
+      })
+    ).toThrow(/Invalid Light App metadata|digest/i);
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(sourceBefore);
+    // No broken partial snapshot left in candidate snapshots dir!
+    const candSnapFiles = existsSync(
+      join(candRoot, 'workspaces', WS_TEAM_ID, 'light-apps', appId, 'snapshots')
+    )
+      ? readdirSync(join(candRoot, 'workspaces', WS_TEAM_ID, 'light-apps', appId, 'snapshots'))
+      : [];
+    expect(candSnapFiles).toEqual([]);
+
+    // Case 2: Tampered historical definition bytes -> refuses closed before conversion with source & recovery originals intact!
+    const rev1Hex = seeded.rev1Digest.slice('sha256:'.length);
+    writeFileSync(join(appDir, 'definitions', `${rev1Hex}.json`), '{"tampered":true}\n');
+    const tamperedSourceBefore = snapshotTreeDigests(sourceRoot);
+    const recoveryBefore = snapshotTreeDigests(recoveryRoot);
+    const goodHarness = makeHarnessAppConverter();
+    const candRoot2 = makeDir('s2-baddef-cand2-');
+
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot,
+        recoveryCopyRoot: recoveryRoot,
+        candidateRoot: candRoot2,
+        sqlRunner: testSqlRunner,
+        convertLightAppSqlite: goodHarness.fn,
+        conversionAuditEventId: 'aud_tampered_def',
+        convertedAt: '2026-12-28T07:58:00.000Z',
+      })
+    ).toThrow(/App definition digest does not match/i);
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(tamperedSourceBefore);
+    expect(snapshotTreeDigests(recoveryRoot)).toEqual(recoveryBefore);
+    expect(goodHarness.calls).toEqual([]);
   });
 });

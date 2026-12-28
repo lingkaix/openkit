@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   copyFileSync,
   existsSync,
@@ -24,13 +25,29 @@ import {
   WorkspaceDataSourcesConfigV2Schema,
   WorkspaceSettingsConfigV2Schema,
 } from '@openkit/config-schema';
+import { readRetainedV1, TimestampSchema, writeRetainedV1 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
+import { LIGHT_APP_KERNEL_FORMAT_VERSION } from '@openkit/protocol/retained';
+import { z } from 'zod';
 import {
   ensureSupplyCatalogSchema,
   proposeSkillCandidateInTx,
   supplyCatalogKindDescriptor,
 } from '../catalog/supply-catalog-sql.js';
-import { snapshotFile } from '../generative-kernel/snapshots.js';
+import { openAppDbReadOnly, readVerifiedAppDefinition } from '../generative-kernel/app-db.js';
+import {
+  type AppMetadataRow,
+  METADATA_SQL,
+  parseSchema,
+  verifyMetadata,
+} from '../generative-kernel/app-model.js';
+import {
+  assertSnapshotRelations,
+  MAX_RESTORE_BYTES,
+  readLightAppSnapshots,
+  StoredLightAppSnapshotV1Schema,
+  snapshotFile,
+} from '../generative-kernel/snapshots.js';
 import {
   ensureProviderSubscriptionAccountsSchema,
   upsertSubscriptionAccountObservationInTx,
@@ -38,6 +55,7 @@ import {
 import { OperationError } from '../operation-error-core.js';
 import { writeFileAtomic } from '../storage/atomic-file-write.js';
 import { coreDbPath, userDbPath } from '../storage/fs-layout.js';
+import { LIGHT_APP_DB_BASENAME, snapshotSqliteToPortableCopy } from '../storage/migrate.js';
 import { getChannelRefusalShutdownFence } from '../workspace/channel-refusal.js';
 import { bootConfigPath, loadBootConfig } from './boot-config.js';
 import {
@@ -64,21 +82,62 @@ import {
 /** Required baseline layout marker proving an admitted v0.2.0 a1 Data Root (not pre-baseline). */
 export const ADMITTED_A1_LAYOUT_VERSION = 1;
 
-/** Metadata for one retained Light App snapshot pair `snapshots/<id>.{sqlite,json}` (R1 #4). */
-export interface RetainedLightAppSnapshotMetadata {
-  readonly schemaVersion: 1;
-  readonly snapshotId: string;
+/**
+ * Prior-format Light App snapshot metadata schema (identical to `StoredLightAppSnapshotV1Schema`
+ * except `kernelFormatVersion` accepts any positive integer from an earlier format before reseal).
+ */
+const PriorLightAppSnapshotV1Schema = z.object({
+  snapshotId: z.string().uuid(),
+  createdAt: TimestampSchema,
+  reason: z.enum(['definition-migration', 'kernel-format-migration']),
+  appRevision: z.number().int().positive(),
+  schemaRevision: z.number().int().positive(),
+  definitionVersion: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+  kernelFormatVersion: z.number().int().positive(),
+  digest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+});
+
+/** Retained Light App snapshot metadata matching `StoredLightAppSnapshotV1Schema` (A-GEN-20/21). */
+export type RetainedLightAppSnapshotMetadata = z.output<typeof PriorLightAppSnapshotV1Schema>;
+
+/**
+ * Shared S2 <-> S3 stopped Light App SQLite conversion input (S2 §§5.4–5.5, A-GEN-20/21).
+ *
+ * S3 (`generative-kernel/app-database.ts`) owns the implementation; S2 (`a1-root-converter.ts`)
+ * invokes it strictly on private staged copies (live App DB and every historic/pre-change snapshot)
+ * after verifying original seals, definitions, and protecting originals in `recoveryCopyRoot`.
+ */
+export interface ConvertLightAppSqliteInput {
   readonly workspaceId: string;
   readonly appId: string;
-  readonly createdAt: string;
-  readonly reason: string;
-  readonly kernelFormatVersion: number;
+  /** Staged SQLite file path to convert in place (private candidate staging only). */
+  readonly sqlitePath: string;
+  /** Directory of the staged Light App containing `definitions/<sha256>.json`. */
+  readonly appRoot: string;
+  /** Whether this staged file is the live app database or a retained snapshot copy. */
+  readonly role: 'live' | 'snapshot';
+  /** Snapshot UUID when `role === 'snapshot'`, otherwise `null`. */
+  readonly snapshotId: string | null;
+  /** Verified retained definition JSON bytes (`sha256:` matches `expectedDefinitionVersion`). */
+  readonly definitionJson: string;
+  /** Expected `sha256:<64hex>` definition digest from snapshot metadata or live `app_metadata`. */
+  readonly expectedDefinitionVersion: string;
+  /** Target `kernel_format_version` (current `LIGHT_APP_KERNEL_FORMAT_VERSION`). */
+  readonly targetKernelFormatVersion: number;
+}
+
+/** Verified identity & revision facts returned by S3's `convertLightAppSqliteForA1`. */
+export interface ConvertLightAppSqliteResult {
   readonly appRevision: number;
   readonly schemaRevision: number;
-  readonly definitionDigest: string;
-  readonly sqliteSha256: string;
-  readonly sqliteByteLength: number;
+  readonly definitionVersion: string;
+  readonly kernelFormatVersion: number;
 }
+
+/** Shared S2 <-> S3 stopped Light App SQLite conversion callback signature. */
+export type ConvertLightAppSqliteForA1Fn = (
+  input: ConvertLightAppSqliteInput
+) => ConvertLightAppSqliteResult;
 
 /** Conversion evidence binding an original Light App snapshot digest to its resealed counterpart. */
 export interface ResealedLightAppSnapshotProof {
@@ -87,9 +146,23 @@ export interface ResealedLightAppSnapshotProof {
   readonly snapshotId: string;
   readonly oldSqliteSha256: string;
   readonly newSqliteSha256: string;
-  readonly definitionDigest: string;
+  readonly definitionVersion: string;
   readonly oldKernelFormatVersion: number;
   readonly newKernelFormatVersion: number;
+  readonly automaticPreChange: boolean;
+}
+
+/** Conversion evidence for one populated Light App (live DB + automatic pre-change snapshot). */
+export interface ConvertedLightAppProof {
+  readonly workspaceId: string;
+  readonly appId: string;
+  readonly automaticPreChangeSnapshotId: string;
+  readonly oldLiveDigest: string;
+  readonly newLiveDigest: string;
+  readonly definitionVersion: string;
+  readonly oldKernelFormatVersion: number;
+  readonly newKernelFormatVersion: number;
+  readonly resealedSnapshotCount: number;
 }
 
 /** Non-secret boot field summary surfaced for the operator to provision `config/boot.jsonc`. */
@@ -127,27 +200,27 @@ export interface ConvertA1DataRootOptions {
   /** Audited conversion request identity and timestamp. */
   readonly conversionAuditEventId: string;
   readonly convertedAt: string;
-  /** Target kernel format version for resealed Light App snapshots (default 2). */
+  /** Target kernel format version for resealed Light Apps (defaults to current `LIGHT_APP_KERNEL_FORMAT_VERSION`). */
   readonly targetAppKernelFormatVersion?: number | undefined;
-  /** Existing App owner callback publishing the automatic pre-change snapshot before kernel change. */
-  readonly publishPreChangeAppSnapshot?: (args: {
-    readonly workspaceId: string;
-    readonly appId: string;
-    readonly appDir: string;
-  }) => RetainedLightAppSnapshotMetadata;
-  /** Light App owner hook transforming a staged Light App SQLite file in place to the current kernel format. */
-  readonly convertLightAppSqlite: (args: {
-    readonly sqlitePath: string;
-    readonly metadata: RetainedLightAppSnapshotMetadata;
-    readonly definitionJson: string;
-    readonly targetKernelFormatVersion: number;
-  }) => void;
-  /** Current rollback reader verifier ensuring each resealed pair + definition opens cleanly. */
-  readonly verifyConvertedSnapshotRollback?: (args: {
-    readonly sqlitePath: string;
-    readonly metadata: RetainedLightAppSnapshotMetadata;
-    readonly definitionJson: string;
-  }) => void;
+  /**
+   * Light App owner conversion hook (`S3` `convertLightAppSqliteForA1`).
+   * Required whenever any Workspace in `sourceRoot` has a populated Light App; omitted only for
+   * non-App Data Roots.
+   */
+  readonly convertLightAppSqlite?: ConvertLightAppSqliteForA1Fn | undefined;
+  /**
+   * Optional override for automatic pre-change snapshot publishing; defaults to the real
+   * production `publishPreChangeLightAppSnapshot` (which always runs for every populated App).
+   */
+  readonly publishPreChangeAppSnapshot?: typeof publishPreChangeLightAppSnapshot | undefined;
+  /**
+   * Optional override for post-conversion rollback verification; defaults to the real production
+   * `verifyConvertedLightAppSnapshotWithRollbackReader` (which always runs for every resealed
+   * snapshot and live App database).
+   */
+  readonly verifyConvertedSnapshotRollback?:
+    | typeof verifyConvertedLightAppSnapshotWithRollbackReader
+    | undefined;
 }
 
 /** Complete summary of one stopped a1 Data Root conversion run in private staging. */
@@ -157,6 +230,7 @@ export interface A1ConversionResult {
   readonly convertedServerKinds: readonly string[];
   readonly convertedWorkspaceIds: readonly string[];
   readonly convertedUserIds: readonly string[];
+  readonly convertedLightApps: readonly ConvertedLightAppProof[];
   readonly resealedAppSnapshots: readonly ResealedLightAppSnapshotProof[];
   readonly retiredObsoleteFiles: readonly string[];
   readonly warnings: readonly string[];
@@ -254,22 +328,385 @@ export function verifyFrozenA1Source(options: {
   return { deploymentId: layout.deploymentId };
 }
 
+/** Verifies a pre-change Light App database read-only (accepting prior kernelFormatVersion >= 1). */
+function inspectPriorLightAppDb(
+  dbPath: string,
+  appRoot: string,
+  workspaceId: string,
+  appId: string
+): { readonly metadata: AppMetadataRow; readonly definitionJson: string } {
+  const db = openAppDbReadOnly(dbPath);
+  try {
+    assertSnapshotRelations(db);
+    const rows = db.prepare<[], AppMetadataRow>(METADATA_SQL).all();
+    const row = rows[0];
+    if (
+      rows.length !== 1 ||
+      !row ||
+      row.appId !== appId ||
+      row.workspaceId !== workspaceId ||
+      !Number.isSafeInteger(row.kernelFormatVersion) ||
+      row.kernelFormatVersion < 1 ||
+      !Number.isSafeInteger(row.appRevision) ||
+      row.appRevision < 1 ||
+      !Number.isSafeInteger(row.schemaRevision) ||
+      row.schemaRevision < 1 ||
+      !['active', 'retired'].includes(row.lifecycle) ||
+      row.schemaDigest !== `sha256:${sha256Hex(row.schemaJson)}`
+    ) {
+      throw new OperationError(
+        'damaged_app_source',
+        `Light App "${appId}" in Workspace "${workspaceId}" failed pre-change metadata verification.`,
+        409
+      );
+    }
+    const schema = parseSchema(row);
+    if (
+      schema.appId !== appId ||
+      schema.schemaRevision !== row.schemaRevision ||
+      schema.title !== row.title ||
+      schema.purpose !== row.purpose
+    ) {
+      throw new OperationError(
+        'damaged_app_definition',
+        `Light App "${appId}" definition does not match its stored app_metadata.`,
+        409
+      );
+    }
+    const defBytes = readVerifiedAppDefinition(appRoot, row.schemaDigest);
+    return { metadata: row, definitionJson: defBytes.toString('utf8') };
+  } finally {
+    db.close();
+  }
+}
+
+function readPriorSnapshotMetadataFile(
+  metaPath: string,
+  expectedSnapshotId: string
+): RetainedLightAppSnapshotMetadata {
+  const parsed = readRetainedV1(JSON.parse(readFileSync(metaPath, 'utf8')), (value) =>
+    PriorLightAppSnapshotV1Schema.parse(value)
+  );
+  if (parsed.snapshotId !== expectedSnapshotId) {
+    throw new OperationError(
+      'damaged_app_snapshot',
+      `Light App snapshot "${expectedSnapshotId}" metadata identity mismatch.`,
+      409
+    );
+  }
+  return parsed;
+}
+
 /**
- * Verifies one retained Light App snapshot pair `snapshots/<id>.{sqlite,json}` and its historical
- * `definitions/<sha256>.json`, stages a converted SQLite copy, reseals it with its OWN digest and
- * current kernel format under the SAME snapshot ID, and verifies rollback readability (R1 #4).
+ * Production stopped-root pre-change automatic snapshot publisher (S2 §5.4, A-GEN-20/21).
+ *
+ * Inspects the frozen source live App database read-only, creates a WAL-free portable copy via
+ * `snapshotSqliteToPortableCopy`, verifies metadata and definition bytes, and protects the
+ * automatic `kernel-format-migration` snapshot byte-exact under `recoveryOriginalsAppDir` without
+ * mutating `sourceAppDir`. Idempotent on resume: reuses an existing verified pre-change snapshot
+ * matching the live database's digest and revision instead of duplicating it.
  */
-export function convertAndResealLightAppSnapshots(args: {
+export function publishPreChangeLightAppSnapshot(args: {
+  readonly workspaceId: string;
+  readonly appId: string;
+  readonly sourceAppDir: string;
+  readonly recoveryOriginalsAppDir: string;
+  readonly createdAt: string;
+}): {
+  readonly metadata: RetainedLightAppSnapshotMetadata;
+  readonly snapshotSqlitePath: string;
+  readonly liveDigest: string;
+  readonly definitionJson: string;
+} {
+  const sourceLiveDbPath = join(args.sourceAppDir, LIGHT_APP_DB_BASENAME);
+  if (!existsSync(sourceLiveDbPath)) {
+    throw new OperationError(
+      'damaged_app_source',
+      `Populated Light App "${args.appId}" is missing its live database file.`,
+      409
+    );
+  }
+
+  const recoverySnapshotsDir = join(args.recoveryOriginalsAppDir, 'snapshots');
+  const recoveryDefinitionsDir = join(args.recoveryOriginalsAppDir, 'definitions');
+  mkdirSync(recoverySnapshotsDir, { recursive: true });
+  mkdirSync(recoveryDefinitionsDir, { recursive: true });
+
+  // Copy frozen source DB (plus any existing WAL/SHM sidecars) into private recovery temp staging
+  // so SQLite NEVER opens a handle or creates -shm/-wal files inside the frozen source directory!
+  const tempSnapshotId = randomUUID();
+  const stagedSrcCopyPath = join(recoverySnapshotsDir, `.${tempSnapshotId}.src.tmp`);
+  const stagedCopyPath = join(recoverySnapshotsDir, `.${tempSnapshotId}.prechange.tmp`);
+  try {
+    copyFileSync(sourceLiveDbPath, stagedSrcCopyPath);
+    for (const suffix of ['-wal', '-shm'] as const) {
+      if (existsSync(`${sourceLiveDbPath}${suffix}`)) {
+        copyFileSync(`${sourceLiveDbPath}${suffix}`, `${stagedSrcCopyPath}${suffix}`);
+      }
+    }
+    snapshotSqliteToPortableCopy(stagedSrcCopyPath, stagedCopyPath);
+    const { metadata: liveMeta, definitionJson } = inspectPriorLightAppDb(
+      stagedCopyPath,
+      args.sourceAppDir,
+      args.workspaceId,
+      args.appId
+    );
+
+    // Protect the verified live definition byte-exact in recovery originals.
+    const defHex = liveMeta.schemaDigest.slice('sha256:'.length);
+    const srcDefPath = join(args.sourceAppDir, 'definitions', `${defHex}.json`);
+    const recDefPath = join(recoveryDefinitionsDir, `${defHex}.json`);
+    if (!existsSync(recDefPath)) {
+      copyFileSync(srcDefPath, recDefPath);
+    }
+
+    const bytes = readFileSync(stagedCopyPath);
+    if (bytes.byteLength > MAX_RESTORE_BYTES) {
+      throw new OperationError(
+        'limit_exceeded',
+        `Light App "${args.appId}" exceeds maximum snapshot restore size (${MAX_RESTORE_BYTES} bytes).`,
+        409
+      );
+    }
+    const liveDigest = `sha256:${sha256Hex(bytes)}`;
+
+    // Protect original live DB portable copy in recovery originals if not already present.
+    const recoveryLiveCopyPath = join(args.recoveryOriginalsAppDir, LIGHT_APP_DB_BASENAME);
+    if (!existsSync(recoveryLiveCopyPath)) {
+      writeFileAtomic(recoveryLiveCopyPath, bytes);
+    }
+
+    // Resume idempotence: reuse an already-protected kernel-format-migration snapshot matching this exact live state.
+    for (const existingName of readdirSync(recoverySnapshotsDir)
+      .filter((name) => /^[a-f0-9-]{36}\.json$/.test(name))
+      .sort()) {
+      const existingId = existingName.slice(0, -'.json'.length);
+      const existingDbPath = join(recoverySnapshotsDir, snapshotFile(existingId));
+      if (!existsSync(existingDbPath)) continue;
+      const existingMeta = readPriorSnapshotMetadataFile(
+        join(recoverySnapshotsDir, existingName),
+        existingId
+      );
+      if (
+        existingMeta.reason === 'kernel-format-migration' &&
+        existingMeta.appRevision === liveMeta.appRevision &&
+        existingMeta.schemaRevision === liveMeta.schemaRevision &&
+        existingMeta.definitionVersion === liveMeta.schemaDigest &&
+        existingMeta.kernelFormatVersion === liveMeta.kernelFormatVersion &&
+        existingMeta.digest === liveDigest
+      ) {
+        const existingBytes = readFileSync(existingDbPath);
+        if (`sha256:${sha256Hex(existingBytes)}` === liveDigest) {
+          return {
+            metadata: existingMeta,
+            snapshotSqlitePath: existingDbPath,
+            liveDigest,
+            definitionJson,
+          };
+        }
+      }
+    }
+
+    const metadata = PriorLightAppSnapshotV1Schema.parse({
+      snapshotId: tempSnapshotId,
+      createdAt: args.createdAt,
+      reason: 'kernel-format-migration',
+      appRevision: liveMeta.appRevision,
+      schemaRevision: liveMeta.schemaRevision,
+      definitionVersion: liveMeta.schemaDigest,
+      kernelFormatVersion: liveMeta.kernelFormatVersion,
+      digest: liveDigest,
+    });
+
+    const finalSqlitePath = join(recoverySnapshotsDir, snapshotFile(tempSnapshotId));
+    const finalMetaPath = join(recoverySnapshotsDir, `${tempSnapshotId}.json`);
+    writeFileAtomic(finalSqlitePath, bytes);
+    writeFileAtomic(finalMetaPath, `${JSON.stringify(writeRetainedV1(metadata))}\n`);
+
+    return {
+      metadata,
+      snapshotSqlitePath: finalSqlitePath,
+      liveDigest,
+      definitionJson,
+    };
+  } finally {
+    for (const base of [stagedSrcCopyPath, stagedCopyPath]) {
+      rmSync(base, { force: true });
+      rmSync(`${base}-wal`, { force: true });
+      rmSync(`${base}-shm`, { force: true });
+    }
+  }
+}
+
+/**
+ * Production rollback-reader verifier matching `app-snapshot-worker.ts:verifySelected` and
+ * `app-database.ts:restoreSnapshot` (A-GEN-21).
+ *
+ * Opens the candidate snapshot strictly through the existing App owner read path
+ * (`readLightAppSnapshots`, `openAppDbReadOnly`, `assertSnapshotRelations`, `verifyMetadata`,
+ * `readVerifiedAppDefinition`) and proves exact 4-field metadata parity against the snapshot seal.
+ */
+export function verifyConvertedLightAppSnapshotWithRollbackReader(args: {
+  readonly workspaceId: string;
+  readonly appId: string;
+  readonly candidateAppDir: string;
+  readonly snapshotId: string;
+  readonly expectedDefinitionVersion: string;
+  readonly expectedAppRevision: number;
+  readonly expectedSchemaRevision: number;
+  readonly targetKernelFormatVersion: number;
+}): RetainedLightAppSnapshotMetadata {
+  const snapshotsDir = join(args.candidateAppDir, 'snapshots');
+  const listed = readLightAppSnapshots(snapshotsDir);
+  const metadata = listed.find((entry) => entry.snapshotId === args.snapshotId);
+  if (!metadata) {
+    throw new OperationError(
+      'recovery_required',
+      `Resealed snapshot "${args.snapshotId}" was not returned by readLightAppSnapshots.`,
+      409
+    );
+  }
+  const sqlitePath = join(snapshotsDir, snapshotFile(args.snapshotId));
+  if (!existsSync(sqlitePath)) {
+    throw new OperationError(
+      'recovery_required',
+      `Resealed snapshot "${args.snapshotId}" SQLite file is missing.`,
+      409
+    );
+  }
+  const bytes = readFileSync(sqlitePath);
+  if (bytes.byteLength > MAX_RESTORE_BYTES) {
+    throw new OperationError(
+      'limit_exceeded',
+      `Resealed snapshot "${args.snapshotId}" exceeds restore byte limit.`,
+      409
+    );
+  }
+  const actualDigest = `sha256:${sha256Hex(bytes)}`;
+  if (actualDigest !== metadata.digest) {
+    throw new OperationError(
+      'recovery_required',
+      `Resealed snapshot "${args.snapshotId}" digest does not match its metadata seal.`,
+      409
+    );
+  }
+
+  const candidateDb = openAppDbReadOnly(sqlitePath);
+  try {
+    assertSnapshotRelations(candidateDb);
+    const saved = verifyMetadata(
+      candidateDb.prepare<[], AppMetadataRow>(METADATA_SQL).all(),
+      args.candidateAppDir,
+      args.workspaceId,
+      args.appId
+    );
+    if (
+      saved.appRevision !== metadata.appRevision ||
+      saved.schemaRevision !== metadata.schemaRevision ||
+      saved.schemaDigest !== metadata.definitionVersion ||
+      saved.kernelFormatVersion !== metadata.kernelFormatVersion ||
+      saved.appRevision !== args.expectedAppRevision ||
+      saved.schemaRevision !== args.expectedSchemaRevision ||
+      saved.schemaDigest !== args.expectedDefinitionVersion ||
+      saved.kernelFormatVersion !== args.targetKernelFormatVersion
+    ) {
+      throw new OperationError(
+        'recovery_required',
+        `Resealed snapshot "${args.snapshotId}" metadata does not match its converted SQLite content.`,
+        409
+      );
+    }
+  } finally {
+    candidateDb.close();
+  }
+
+  return metadata;
+}
+
+/** Verifies a converted live Light App database through the real App owner read path. */
+function verifyConvertedLiveLightApp(args: {
+  readonly workspaceId: string;
+  readonly appId: string;
+  readonly candidateAppDir: string;
+  readonly expectedDefinitionVersion: string;
+  readonly expectedAppRevision: number;
+  readonly expectedSchemaRevision: number;
+  readonly targetKernelFormatVersion: number;
+}): { readonly liveDigest: string } {
+  const liveDbPath = join(args.candidateAppDir, LIGHT_APP_DB_BASENAME);
+  if (!existsSync(liveDbPath)) {
+    throw new OperationError(
+      'recovery_required',
+      `Converted live Light App "${args.appId}" database is missing.`,
+      409
+    );
+  }
+  const db = openAppDbReadOnly(liveDbPath);
+  try {
+    assertSnapshotRelations(db);
+    const saved = verifyMetadata(
+      db.prepare<[], AppMetadataRow>(METADATA_SQL).all(),
+      args.candidateAppDir,
+      args.workspaceId,
+      args.appId
+    );
+    if (
+      saved.appRevision !== args.expectedAppRevision ||
+      saved.schemaRevision !== args.expectedSchemaRevision ||
+      saved.schemaDigest !== args.expectedDefinitionVersion ||
+      saved.kernelFormatVersion !== args.targetKernelFormatVersion
+    ) {
+      throw new OperationError(
+        'recovery_required',
+        `Converted live Light App "${args.appId}" metadata does not match expected revision/definition.`,
+        409
+      );
+    }
+  } finally {
+    db.close();
+  }
+  const liveDigest = `sha256:${sha256Hex(readFileSync(liveDbPath))}`;
+  return { liveDigest };
+}
+
+/** Checks whether any Workspace in `sourceRoot` holds a populated Light App directory. */
+function hasPopulatedLightApps(sourceRoot: string): boolean {
+  const workspacesDir = join(sourceRoot, 'workspaces');
+  if (!existsSync(workspacesDir)) return false;
+  for (const workspaceId of readdirSync(workspacesDir).filter((id) => id.startsWith('ws_'))) {
+    const lightAppsDir = join(workspacesDir, workspaceId, 'light-apps');
+    if (!existsSync(lightAppsDir) || !statSync(lightAppsDir).isDirectory()) continue;
+    for (const appId of readdirSync(lightAppsDir)) {
+      const appDir = join(lightAppsDir, appId);
+      if (statSync(appDir).isDirectory()) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Converts one populated Light App (live database + protected pre-change automatic snapshot +
+ * every retained historic snapshot) inside private staging, resealing each snapshot with its OWN
+ * digest and current kernel format under the SAME snapshot ID and verifying every converted DB
+ * through the existing App owner rollback reader (S2 §§5.4–5.5, R1 #4, A-GEN-20/21).
+ */
+export function convertAndResealLightApp(args: {
   readonly workspaceId: string;
   readonly appId: string;
   readonly sourceAppDir: string;
   readonly candidateAppDir: string;
   readonly recoveryOriginalsAppDir: string;
+  readonly convertedAt: string;
   readonly targetKernelFormatVersion: number;
-  readonly publishPreChangeAppSnapshot?: ConvertA1DataRootOptions['publishPreChangeAppSnapshot'];
-  readonly convertLightAppSqlite: ConvertA1DataRootOptions['convertLightAppSqlite'];
-  readonly verifyConvertedSnapshotRollback?: ConvertA1DataRootOptions['verifyConvertedSnapshotRollback'];
-}): readonly ResealedLightAppSnapshotProof[] {
+  readonly convertLightAppSqlite: ConvertLightAppSqliteForA1Fn;
+  readonly publishPreChangeAppSnapshot?: typeof publishPreChangeLightAppSnapshot | undefined;
+  readonly verifyConvertedSnapshotRollback?:
+    | typeof verifyConvertedLightAppSnapshotWithRollbackReader
+    | undefined;
+}): {
+  readonly appProof: ConvertedLightAppProof;
+  readonly snapshotProofs: readonly ResealedLightAppSnapshotProof[];
+} {
   const sourceSnapshotsDir = join(args.sourceAppDir, 'snapshots');
   const sourceDefinitionsDir = join(args.sourceAppDir, 'definitions');
   const candidateSnapshotsDir = join(args.candidateAppDir, 'snapshots');
@@ -282,190 +719,327 @@ export function convertAndResealLightAppSnapshots(args: {
   mkdirSync(recoverySnapshotsDir, { recursive: true });
   mkdirSync(recoveryDefinitionsDir, { recursive: true });
 
-  // Publish automatic consistent pre-change snapshot BEFORE kernel change (failure stops conversion!).
-  const extraPreChangeSnapshots: RetainedLightAppSnapshotMetadata[] = [];
-  if (args.publishPreChangeAppSnapshot) {
-    const autoMeta = args.publishPreChangeAppSnapshot({
-      workspaceId: args.workspaceId,
-      appId: args.appId,
-      appDir: args.sourceAppDir,
-    });
-    extraPreChangeSnapshots.push(autoMeta);
-    // Protect the automatic pre-change snapshot byte-exact in recovery originals!
-    const snapDbName = snapshotFile(autoMeta.snapshotId);
-    const srcSql = join(sourceSnapshotsDir, snapDbName);
-    const srcJson = join(sourceSnapshotsDir, `${autoMeta.snapshotId}.json`);
-    if (existsSync(srcSql) && !existsSync(join(recoverySnapshotsDir, snapDbName))) {
-      copyFileSync(srcSql, join(recoverySnapshotsDir, snapDbName));
-    }
-    if (
-      existsSync(srcJson) &&
-      !existsSync(join(recoverySnapshotsDir, `${autoMeta.snapshotId}.json`))
-    ) {
-      copyFileSync(srcJson, join(recoverySnapshotsDir, `${autoMeta.snapshotId}.json`));
+  const publishPreChange = args.publishPreChangeAppSnapshot ?? publishPreChangeLightAppSnapshot;
+  const verifyRollback =
+    args.verifyConvertedSnapshotRollback ?? verifyConvertedLightAppSnapshotWithRollbackReader;
+
+  // Step 1: Always publish & protect an automatic pre-change snapshot BEFORE any kernel conversion!
+  const preChange = publishPreChange({
+    workspaceId: args.workspaceId,
+    appId: args.appId,
+    sourceAppDir: args.sourceAppDir,
+    recoveryOriginalsAppDir: args.recoveryOriginalsAppDir,
+    createdAt: args.convertedAt,
+  });
+
+  // Ensure the live app's verified definition is copied into candidate definitions/.
+  const liveDefHex = preChange.metadata.definitionVersion.slice('sha256:'.length);
+  const srcLiveDefPath = join(sourceDefinitionsDir, `${liveDefHex}.json`);
+  copyFileSync(srcLiveDefPath, join(candidateDefinitionsDir, `${liveDefHex}.json`));
+
+  // Build ordered list of snapshots to convert & reseal: every historic snapshot in source + pre-change auto snapshot.
+  interface PendingSnapshot {
+    readonly snapshotId: string;
+    readonly sourceSqlitePath: string;
+    readonly metadata: RetainedLightAppSnapshotMetadata;
+    readonly definitionJson: string;
+    readonly automaticPreChange: boolean;
+  }
+
+  const pendingSnapshots: PendingSnapshot[] = [];
+
+  if (existsSync(sourceSnapshotsDir)) {
+    for (const metaFilename of readdirSync(sourceSnapshotsDir)
+      .filter((name) => name.endsWith('.json'))
+      .sort()) {
+      const snapshotId = metaFilename.slice(0, -'.json'.length);
+      const snapDbName = snapshotFile(snapshotId);
+      const sourceMetaPath = join(sourceSnapshotsDir, metaFilename);
+      const sourceSqlitePath = join(sourceSnapshotsDir, snapDbName);
+
+      if (!existsSync(sourceSqlitePath)) {
+        throw new OperationError(
+          'damaged_app_snapshot',
+          `Light App snapshot "${snapshotId}" is missing its SQLite file.`,
+          409
+        );
+      }
+
+      const meta = readPriorSnapshotMetadataFile(sourceMetaPath, snapshotId);
+
+      // Verify old seal over exact original SQLite bytes (never trust unverified bytes).
+      const originalBytes = readFileSync(sourceSqlitePath);
+      if (originalBytes.byteLength > MAX_RESTORE_BYTES) {
+        throw new OperationError(
+          'limit_exceeded',
+          `Light App snapshot "${snapshotId}" exceeds restore byte limit.`,
+          409
+        );
+      }
+      const actualOldDigest = `sha256:${sha256Hex(originalBytes)}`;
+      if (actualOldDigest !== meta.digest) {
+        throw new OperationError(
+          'damaged_app_snapshot',
+          `Light App snapshot "${snapshotId}" failed original seal verification (expected ${meta.digest}, got ${actualOldDigest}).`,
+          409
+        );
+      }
+
+      // Verify prior snapshot DB metadata & historical definition on a private temp copy
+      // so SQLite NEVER opens a handle or writes -shm/-wal inside sourceAppDir!
+      const inspectTempPath = join(candidateSnapshotsDir, `.${snapshotId}.inspect.tmp`);
+      let inspectedSnap: ReturnType<typeof inspectPriorLightAppDb>;
+      try {
+        writeFileAtomic(inspectTempPath, originalBytes);
+        inspectedSnap = inspectPriorLightAppDb(
+          inspectTempPath,
+          args.sourceAppDir,
+          args.workspaceId,
+          args.appId
+        );
+      } finally {
+        rmSync(inspectTempPath, { force: true });
+        rmSync(`${inspectTempPath}-wal`, { force: true });
+        rmSync(`${inspectTempPath}-shm`, { force: true });
+      }
+      if (
+        inspectedSnap.metadata.appRevision !== meta.appRevision ||
+        inspectedSnap.metadata.schemaRevision !== meta.schemaRevision ||
+        inspectedSnap.metadata.schemaDigest !== meta.definitionVersion ||
+        inspectedSnap.metadata.kernelFormatVersion !== meta.kernelFormatVersion
+      ) {
+        throw new OperationError(
+          'damaged_app_snapshot',
+          `Light App snapshot "${snapshotId}" SQLite metadata does not match its metadata JSON.`,
+          409
+        );
+      }
+
+      // Protect original historic snapshot & historical definition byte-exact in recovery originals.
+      const defHex = meta.definitionVersion.slice('sha256:'.length);
+      const sourceDefPath = join(sourceDefinitionsDir, `${defHex}.json`);
+      const recoveryDefPath = join(recoveryDefinitionsDir, `${defHex}.json`);
+      if (!existsSync(recoveryDefPath)) copyFileSync(sourceDefPath, recoveryDefPath);
+      copyFileSync(sourceDefPath, join(candidateDefinitionsDir, `${defHex}.json`));
+      const recoverySnapSql = join(recoverySnapshotsDir, snapDbName);
+      const recoverySnapJson = join(recoverySnapshotsDir, metaFilename);
+      if (!existsSync(recoverySnapSql)) copyFileSync(sourceSqlitePath, recoverySnapSql);
+      if (!existsSync(recoverySnapJson)) copyFileSync(sourceMetaPath, recoverySnapJson);
+
+      pendingSnapshots.push({
+        snapshotId,
+        sourceSqlitePath,
+        metadata: meta,
+        definitionJson: inspectedSnap.definitionJson,
+        automaticPreChange: false,
+      });
     }
   }
 
-  if (!existsSync(sourceSnapshotsDir)) {
-    return [];
-  }
+  pendingSnapshots.push({
+    snapshotId: preChange.metadata.snapshotId,
+    sourceSqlitePath: preChange.snapshotSqlitePath,
+    metadata: preChange.metadata,
+    definitionJson: preChange.definitionJson,
+    automaticPreChange: true,
+  });
 
-  const jsonFiles = readdirSync(sourceSnapshotsDir)
-    .filter((name) => name.endsWith('.json'))
-    .sort();
-  const proofs: ResealedLightAppSnapshotProof[] = [];
-
-  for (const metaFilename of jsonFiles) {
-    const snapshotId = metaFilename.slice(0, -'.json'.length);
+  // Step 2: Convert, reseal under the exact original snapshot ID, and verify via real rollback reader.
+  const snapshotProofs: ResealedLightAppSnapshotProof[] = [];
+  for (const item of pendingSnapshots) {
+    const { snapshotId, metadata: meta, definitionJson, sourceSqlitePath } = item;
     const snapDbName = snapshotFile(snapshotId);
-    const sourceMetaPath = join(sourceSnapshotsDir, metaFilename);
-    const sourceSqlitePath = join(sourceSnapshotsDir, snapDbName);
-
-    if (!existsSync(sourceSqlitePath)) {
-      throw new OperationError(
-        'damaged_app_snapshot',
-        `Light App snapshot "${snapshotId}" is missing its SQLite file.`,
-        409
-      );
-    }
-
-    const meta = JSON.parse(
-      readFileSync(sourceMetaPath, 'utf8')
-    ) as RetainedLightAppSnapshotMetadata;
-    if (
-      meta.schemaVersion !== 1 ||
-      meta.snapshotId !== snapshotId ||
-      meta.workspaceId !== args.workspaceId ||
-      meta.appId !== args.appId
-    ) {
-      throw new OperationError(
-        'damaged_app_snapshot',
-        `Light App snapshot "${snapshotId}" metadata identity mismatch.`,
-        409
-      );
-    }
-
-    // Verify old seal over exact original SQLite bytes (never trust unverified bytes).
-    const originalBytes = readFileSync(sourceSqlitePath);
-    const actualOldDigest = `sha256:${sha256Hex(originalBytes)}`;
-    if (
-      actualOldDigest !== meta.sqliteSha256 ||
-      originalBytes.byteLength !== meta.sqliteByteLength
-    ) {
-      throw new OperationError(
-        'damaged_app_snapshot',
-        `Light App snapshot "${snapshotId}" failed original seal verification (expected ${meta.sqliteSha256}/${meta.sqliteByteLength}B, got ${actualOldDigest}/${originalBytes.byteLength}B).`,
-        409
-      );
-    }
-
-    // Verify and retain the exact historical definitions/<sha256>.json even when no live App selects it!
-    const defHex = meta.definitionDigest.startsWith('sha256:')
-      ? meta.definitionDigest.slice('sha256:'.length)
-      : meta.definitionDigest;
-    const sourceDefPath = join(sourceDefinitionsDir, `${defHex}.json`);
-    if (!existsSync(sourceDefPath)) {
-      throw new OperationError(
-        'missing_app_definition',
-        `Light App snapshot "${snapshotId}" references missing historical definition ${meta.definitionDigest}.`,
-        409
-      );
-    }
-    const defBytes = readFileSync(sourceDefPath);
-    const actualDefDigest = `sha256:${sha256Hex(defBytes)}`;
-    if (actualDefDigest !== meta.definitionDigest) {
-      throw new OperationError(
-        'damaged_app_definition',
-        `Historical definition ${meta.definitionDigest} failed digest verification.`,
-        409
-      );
-    }
-    const definitionJson = defBytes.toString('utf8');
-
-    // Protect original definition byte-exact in recovery originals and copy into candidate.
-    const recoveryDefPath = join(recoveryDefinitionsDir, `${defHex}.json`);
-    if (!existsSync(recoveryDefPath)) copyFileSync(sourceDefPath, recoveryDefPath);
-    copyFileSync(sourceDefPath, join(candidateDefinitionsDir, `${defHex}.json`));
-
-    // Separate inspection of interrupted file publication vs SQL on resume:
-    // If candidate already holds a fully verified resealed pair for this snapshotId, reuse it without duplicating!
     const candSqlitePath = join(candidateSnapshotsDir, snapDbName);
     const candMetaPath = join(candidateSnapshotsDir, `${snapshotId}.json`);
+
+    // Resume idempotence: if candidate already holds a fully verified resealed pair, reuse it!
     if (existsSync(candSqlitePath) && existsSync(candMetaPath)) {
-      const existingCandMeta = JSON.parse(
-        readFileSync(candMetaPath, 'utf8')
-      ) as RetainedLightAppSnapshotMetadata;
-      const existingCandBytes = readFileSync(candSqlitePath);
-      const existingCandDigest = `sha256:${sha256Hex(existingCandBytes)}`;
-      if (
-        existingCandMeta.snapshotId === snapshotId &&
-        existingCandMeta.kernelFormatVersion === args.targetKernelFormatVersion &&
-        existingCandMeta.sqliteSha256 === existingCandDigest &&
-        existingCandMeta.sqliteByteLength === existingCandBytes.byteLength
-      ) {
-        args.verifyConvertedSnapshotRollback?.({
-          sqlitePath: candSqlitePath,
-          metadata: existingCandMeta,
-          definitionJson,
+      let reusable = false;
+      try {
+        const verifiedExisting = verifyRollback({
+          workspaceId: args.workspaceId,
+          appId: args.appId,
+          candidateAppDir: args.candidateAppDir,
+          snapshotId,
+          expectedDefinitionVersion: meta.definitionVersion,
+          expectedAppRevision: meta.appRevision,
+          expectedSchemaRevision: meta.schemaRevision,
+          targetKernelFormatVersion: args.targetKernelFormatVersion,
         });
-        proofs.push({
+        snapshotProofs.push({
           workspaceId: args.workspaceId,
           appId: args.appId,
           snapshotId,
-          oldSqliteSha256: meta.sqliteSha256,
-          newSqliteSha256: existingCandDigest,
-          definitionDigest: meta.definitionDigest,
+          oldSqliteSha256: meta.digest,
+          newSqliteSha256: verifiedExisting.digest,
+          definitionVersion: meta.definitionVersion,
           oldKernelFormatVersion: meta.kernelFormatVersion,
-          newKernelFormatVersion: existingCandMeta.kernelFormatVersion,
+          newKernelFormatVersion: verifiedExisting.kernelFormatVersion,
+          automaticPreChange: item.automaticPreChange,
         });
-        continue;
+        reusable = true;
+      } catch {
+        // Interrupted/partial candidate snapshot will be rebuilt cleanly below.
+        reusable = false;
       }
+      if (reusable) continue;
     }
 
     // Build current-format counterpart ONLY in private staging, preserving original snapshot ID.
     const stagingSqlitePath = join(candidateSnapshotsDir, `.${snapshotId}.staging.db`);
-    copyFileSync(sourceSqlitePath, stagingSqlitePath);
-    args.convertLightAppSqlite({
-      sqlitePath: stagingSqlitePath,
-      metadata: meta,
-      definitionJson,
-      targetKernelFormatVersion: args.targetKernelFormatVersion,
-    });
+    try {
+      copyFileSync(sourceSqlitePath, stagingSqlitePath);
+      const converted = args.convertLightAppSqlite({
+        workspaceId: args.workspaceId,
+        appId: args.appId,
+        sqlitePath: stagingSqlitePath,
+        appRoot: args.candidateAppDir,
+        role: 'snapshot',
+        snapshotId,
+        definitionJson,
+        expectedDefinitionVersion: meta.definitionVersion,
+        targetKernelFormatVersion: args.targetKernelFormatVersion,
+      });
+      if (
+        converted.appRevision !== meta.appRevision ||
+        converted.schemaRevision !== meta.schemaRevision ||
+        converted.definitionVersion !== meta.definitionVersion ||
+        converted.kernelFormatVersion !== args.targetKernelFormatVersion
+      ) {
+        throw new OperationError(
+          'recovery_required',
+          `Light App snapshot "${snapshotId}" converter returned mismatched revision/definition/kernelFormatVersion.`,
+          409
+        );
+      }
 
-    const convertedBytes = readFileSync(stagingSqlitePath);
-    const newSqliteSha256 = `sha256:${sha256Hex(convertedBytes)}`;
-    const resealedMeta: RetainedLightAppSnapshotMetadata = {
-      ...meta,
-      kernelFormatVersion: args.targetKernelFormatVersion,
-      sqliteSha256: newSqliteSha256,
-      sqliteByteLength: convertedBytes.byteLength,
-    };
+      const convertedBytes = readFileSync(stagingSqlitePath);
+      const newSqliteSha256 = `sha256:${sha256Hex(convertedBytes)}`;
+      const resealedMeta = StoredLightAppSnapshotV1Schema.parse({
+        snapshotId: meta.snapshotId,
+        createdAt: meta.createdAt,
+        reason: meta.reason,
+        appRevision: converted.appRevision,
+        schemaRevision: converted.schemaRevision,
+        definitionVersion: converted.definitionVersion,
+        kernelFormatVersion: converted.kernelFormatVersion,
+        digest: newSqliteSha256,
+      });
 
-    // Publish converted SQLite and NEW seal under the exact original snapshot ID.
-    writeFileAtomic(candSqlitePath, convertedBytes);
-    writeFileAtomic(candMetaPath, `${JSON.stringify(resealedMeta, null, 2)}\n`);
-    rmSync(stagingSqlitePath, { force: true });
+      // Publish converted SQLite and NEW seal under the exact original snapshot ID.
+      writeFileAtomic(candSqlitePath, convertedBytes);
+      writeFileAtomic(candMetaPath, `${JSON.stringify(writeRetainedV1(resealedMeta))}\n`);
 
-    // Verify current rollback reader accepts the converted pair + historical definition BEFORE swap!
-    args.verifyConvertedSnapshotRollback?.({
-      sqlitePath: candSqlitePath,
-      metadata: resealedMeta,
-      definitionJson,
-    });
+      // Always verify through the real existing rollback reader BEFORE continuing!
+      verifyRollback({
+        workspaceId: args.workspaceId,
+        appId: args.appId,
+        candidateAppDir: args.candidateAppDir,
+        snapshotId,
+        expectedDefinitionVersion: meta.definitionVersion,
+        expectedAppRevision: meta.appRevision,
+        expectedSchemaRevision: meta.schemaRevision,
+        targetKernelFormatVersion: args.targetKernelFormatVersion,
+      });
 
-    proofs.push({
-      workspaceId: args.workspaceId,
-      appId: args.appId,
-      snapshotId,
-      oldSqliteSha256: meta.sqliteSha256,
-      newSqliteSha256,
-      definitionDigest: meta.definitionDigest,
-      oldKernelFormatVersion: meta.kernelFormatVersion,
-      newKernelFormatVersion: resealedMeta.kernelFormatVersion,
-    });
+      snapshotProofs.push({
+        workspaceId: args.workspaceId,
+        appId: args.appId,
+        snapshotId,
+        oldSqliteSha256: meta.digest,
+        newSqliteSha256,
+        definitionVersion: meta.definitionVersion,
+        oldKernelFormatVersion: meta.kernelFormatVersion,
+        newKernelFormatVersion: resealedMeta.kernelFormatVersion,
+        automaticPreChange: item.automaticPreChange,
+      });
+    } catch (error) {
+      rmSync(candSqlitePath, { force: true });
+      rmSync(`${candSqlitePath}-wal`, { force: true });
+      rmSync(`${candSqlitePath}-shm`, { force: true });
+      rmSync(candMetaPath, { force: true });
+      throw error;
+    } finally {
+      rmSync(stagingSqlitePath, { force: true });
+      rmSync(`${stagingSqlitePath}-wal`, { force: true });
+      rmSync(`${stagingSqlitePath}-shm`, { force: true });
+    }
   }
 
-  return proofs;
+  // Step 3: Convert and verify the live App database in private staging from the verified pre-change copy.
+  const candLiveDbPath = join(args.candidateAppDir, LIGHT_APP_DB_BASENAME);
+  const liveStagingPath = join(args.candidateAppDir, `.${LIGHT_APP_DB_BASENAME}.staging.db`);
+  let newLiveDigest: string;
+  try {
+    copyFileSync(preChange.snapshotSqlitePath, liveStagingPath);
+    const convertedLive = args.convertLightAppSqlite({
+      workspaceId: args.workspaceId,
+      appId: args.appId,
+      sqlitePath: liveStagingPath,
+      appRoot: args.candidateAppDir,
+      role: 'live',
+      snapshotId: null,
+      definitionJson: preChange.definitionJson,
+      expectedDefinitionVersion: preChange.metadata.definitionVersion,
+      targetKernelFormatVersion: args.targetKernelFormatVersion,
+    });
+    if (
+      convertedLive.appRevision !== preChange.metadata.appRevision ||
+      convertedLive.schemaRevision !== preChange.metadata.schemaRevision ||
+      convertedLive.definitionVersion !== preChange.metadata.definitionVersion ||
+      convertedLive.kernelFormatVersion !== args.targetKernelFormatVersion
+    ) {
+      throw new OperationError(
+        'recovery_required',
+        `Converted live Light App "${args.appId}" returned mismatched revision/definition/kernelFormatVersion.`,
+        409
+      );
+    }
+    writeFileAtomic(candLiveDbPath, readFileSync(liveStagingPath));
+    newLiveDigest = verifyConvertedLiveLightApp({
+      workspaceId: args.workspaceId,
+      appId: args.appId,
+      candidateAppDir: args.candidateAppDir,
+      expectedDefinitionVersion: preChange.metadata.definitionVersion,
+      expectedAppRevision: preChange.metadata.appRevision,
+      expectedSchemaRevision: preChange.metadata.schemaRevision,
+      targetKernelFormatVersion: args.targetKernelFormatVersion,
+    }).liveDigest;
+  } catch (error) {
+    rmSync(candLiveDbPath, { force: true });
+    rmSync(`${candLiveDbPath}-wal`, { force: true });
+    rmSync(`${candLiveDbPath}-shm`, { force: true });
+    throw error;
+  } finally {
+    rmSync(liveStagingPath, { force: true });
+    rmSync(`${liveStagingPath}-wal`, { force: true });
+    rmSync(`${liveStagingPath}-shm`, { force: true });
+  }
+
+  // Step 4: Verify the full candidate snapshots directory opens cleanly through readLightAppSnapshots.
+  const finalListed = readLightAppSnapshots(candidateSnapshotsDir);
+  if (finalListed.length < snapshotProofs.length) {
+    throw new OperationError(
+      'recovery_required',
+      `Candidate Light App "${args.appId}" snapshot inventory is incomplete after conversion.`,
+      409
+    );
+  }
+
+  return {
+    appProof: {
+      workspaceId: args.workspaceId,
+      appId: args.appId,
+      automaticPreChangeSnapshotId: preChange.metadata.snapshotId,
+      oldLiveDigest: preChange.liveDigest,
+      newLiveDigest,
+      definitionVersion: preChange.metadata.definitionVersion,
+      oldKernelFormatVersion: preChange.metadata.kernelFormatVersion,
+      newKernelFormatVersion: args.targetKernelFormatVersion,
+      resealedSnapshotCount: snapshotProofs.length,
+    },
+    snapshotProofs,
+  };
 }
 
 /**
@@ -735,10 +1309,19 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
     candidateRoot: options.candidateRoot,
   });
 
+  if (hasPopulatedLightApps(options.sourceRoot) && !options.convertLightAppSqlite) {
+    throw new OperationError(
+      'missing_app_converter',
+      'Refusing a1 conversion: populated Light Apps are present but convertLightAppSqlite is not configured.',
+      409
+    );
+  }
+
   const warnings: string[] = [];
   const convertedServerKinds: string[] = [];
   const convertedWorkspaceIds: string[] = [];
   const convertedUserIds: string[] = [];
+  const convertedLightApps: ConvertedLightAppProof[] = [];
   const resealedAppSnapshots: ResealedLightAppSnapshotProof[] = [];
   const retiredObsoleteFiles: string[] = [];
 
@@ -1239,13 +1822,21 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
         }
       });
 
-      // Inner Light App snapshots (R1 #4): verify seals & historical definitions, reseal under same ID!
+      // Populated Light Apps (S2 §§5.4–5.5, R1 #4, A-GEN-20/21): automatic pre-change snapshot,
+      // live DB + historic snapshot conversion, reseal under same IDs, and real rollback verification.
       const lightAppsDir = join(srcWsDir, 'light-apps');
       if (existsSync(lightAppsDir)) {
         for (const appId of readdirSync(lightAppsDir).sort()) {
           const srcAppDir = join(lightAppsDir, appId);
           if (!statSync(srcAppDir).isDirectory()) continue;
-          const proofs = convertAndResealLightAppSnapshots({
+          if (!options.convertLightAppSqlite) {
+            throw new OperationError(
+              'missing_app_converter',
+              `Refusing a1 conversion for Light App "${appId}": convertLightAppSqlite is required.`,
+              409
+            );
+          }
+          const { appProof, snapshotProofs } = convertAndResealLightApp({
             workspaceId,
             appId,
             sourceAppDir: srcAppDir,
@@ -1257,12 +1848,15 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
               'light-apps',
               appId
             ),
-            targetKernelFormatVersion: options.targetAppKernelFormatVersion ?? 2,
+            convertedAt: options.convertedAt,
+            targetKernelFormatVersion:
+              options.targetAppKernelFormatVersion ?? LIGHT_APP_KERNEL_FORMAT_VERSION,
             publishPreChangeAppSnapshot: options.publishPreChangeAppSnapshot,
             convertLightAppSqlite: options.convertLightAppSqlite,
             verifyConvertedSnapshotRollback: options.verifyConvertedSnapshotRollback,
           });
-          resealedAppSnapshots.push(...proofs);
+          convertedLightApps.push(appProof);
+          resealedAppSnapshots.push(...snapshotProofs);
         }
       }
 
@@ -1321,6 +1915,7 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
     convertedServerKinds,
     convertedWorkspaceIds,
     convertedUserIds,
+    convertedLightApps,
     resealedAppSnapshots,
     retiredObsoleteFiles,
     warnings,
