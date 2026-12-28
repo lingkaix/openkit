@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /** Build evidence for digest-only prerelease candidates and refuse promotion across source identities. */
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -128,8 +128,48 @@ function validatePlatform(entry, { repository, sha, tag, image }) {
     );
 }
 
+/** Map a child failure to a closed status token; never copy command output. */
+function safeStatus(error) {
+  const source = error?.error ?? error;
+  if (source?.code === 'ETIMEDOUT' || error?.killed) return 'timeout';
+  if (typeof error?.signal === 'string' && error.signal) return `signal ${error.signal}`;
+  if (typeof source?.signal === 'string' && source.signal) return `signal ${source.signal}`;
+  if (Number.isInteger(error?.status)) return `status ${error.status}`;
+  if (Number.isInteger(source?.status)) return `status ${source.status}`;
+  return 'status unknown';
+}
+
+/** Read the last trusted smoke stage written before the failing command; ignore command output. */
+function trustedSmokeStage(text) {
+  let stage = 'smoke';
+  for (const line of String(text ?? '').split('\n')) {
+    if (line === 'worker-seed' || line === 'installed-smoke') stage = line;
+  }
+  return stage;
+}
+
+/** Parse inspect output without echoing unreadable stdout. */
+function readInspect(text) {
+  try {
+    const parsed = JSON.parse(text);
+    requireFact(
+      Array.isArray(parsed) &&
+        parsed[0] &&
+        parsed[0].Config &&
+        parsed[0].Config.Labels &&
+        typeof parsed[0].Config.Labels === 'object',
+      'inspect labels'
+    );
+    return parsed[0];
+  } catch (error) {
+    if (typeof error?.message === 'string' && error.message.startsWith('Candidate refused:'))
+      throw error;
+    throw Error('Candidate operation failed: inspect status unknown');
+  }
+}
+
 /** Capture only non-secret program output; transport errors never print command environments. */
-function run(executable, args, { env = process.env } = {}) {
+function run(executable, args, { env = process.env, stage } = {}) {
   try {
     return execFileSync(executable, args, {
       encoding: 'utf8',
@@ -138,9 +178,25 @@ function run(executable, args, { env = process.env } = {}) {
       stdio: ['ignore', 'pipe', 'pipe'],
       env,
     }).trim();
-  } catch {
+  } catch (error) {
+    if (stage) throw Error(`Candidate operation failed: ${stage} ${safeStatus(error)}`);
     throw Error(`Candidate operation failed: ${executable}`);
   }
+}
+
+/** Run the smoke owner with a trusted stage channel that children cannot write. */
+function runSmoke(args, env) {
+  const result = spawnSync('bash', args, {
+    encoding: 'utf8',
+    timeout: 600000,
+    maxBuffer: 32 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+    env,
+  });
+  if (result.status === 0) return (result.stdout ?? '').trim();
+  throw Error(
+    `Candidate operation failed: ${trustedSmokeStage(result.output?.[3])} ${safeStatus(result)}`
+  );
 }
 
 /** Read the existing catalog; no second image or platform owner exists. */
@@ -269,12 +325,16 @@ export function candidateReference({ image, sha, runId, attempt }) {
 function smokePlatform({ image, digest, platform, definition, workerImage }) {
   requireFact(digestPattern.test(digest), 'built platform digest');
   const reference = `${image}@${digest}`;
-  run('docker', ['pull', '--platform', platform, reference]);
+  run('docker', ['pull', '--platform', platform, reference], { stage: 'pull' });
   // The catalog smoke owner also proves network-free Worker-base derivation; do not replace it with only the installed smoke command.
-  run('bash', ['scripts/docker/smoke-image.sh', definition.id, reference], {
-    env: { ...process.env, DOCKER_DEFAULT_PLATFORM: platform },
+  runSmoke(['scripts/docker/smoke-image.sh', definition.id, reference], {
+    ...process.env,
+    DOCKER_DEFAULT_PLATFORM: platform,
+    OPENKIT_CANDIDATE_SMOKE_STAGE: '1',
   });
-  const observed = JSON.parse(run('docker', ['image', 'inspect', reference]))[0];
+  const observed = readInspect(
+    run('docker', ['image', 'inspect', reference], { stage: 'inspect' })
+  );
   const result = {
     platform,
     digest,
@@ -282,18 +342,23 @@ function smokePlatform({ image, digest, platform, definition, workerImage }) {
     smoke: { sha: process.env.GITHUB_SHA, digest, conclusion: 'success' },
   };
   if (definition.kind === 'app') {
-    result.appIdentity = JSON.parse(
-      run('docker', [
-        'run',
-        '--rm',
-        '--platform',
-        platform,
-        '--entrypoint',
-        'cat',
-        reference,
-        '/usr/local/lib/openkit/release-identity.json',
-      ])
-    );
+    try {
+      result.appIdentity = JSON.parse(
+        run('docker', [
+          'run',
+          '--rm',
+          '--platform',
+          platform,
+          '--entrypoint',
+          'cat',
+          reference,
+          '/usr/local/lib/openkit/release-identity.json',
+        ])
+      );
+    } catch (error) {
+      if (typeof error?.message === 'string' && error.message.startsWith('Candidate ')) throw error;
+      throw Error('Candidate refused: App identity');
+    }
     requireFact(
       isDeepStrictEqual(result.appIdentity.workerImage, workerImage),
       'Worker image that the App carries'
