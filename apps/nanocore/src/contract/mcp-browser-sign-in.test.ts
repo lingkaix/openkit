@@ -38,9 +38,9 @@ import {
   clientState as state,
 } from '../test-support/mcp-sign-in.js';
 import {
+  configureModelProvider,
   proposePolicy,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { closeAgents, connectAgent, issueToken } from '../test-support/outside-agent.js';
 import { openOperator } from '../test-support/stored-credentials.js';
@@ -533,10 +533,10 @@ it('withdraws discovery and both browser operations when the MCP entry is off', 
 it('checks a new Server Policy prohibition at preview, approval and exchange', async () => {
   const dataRoot = await copyRoot(team.dataRoot);
   const provider = await startModelProvider();
-  await useModelProvider(dataRoot, provider);
   const { administrator, member } = team;
   await arrangeConversationPolicy(dataRoot, administrator.userId);
   const at = await startCore({ dataRoot, mode: 'server' });
+  await configureModelProvider(at, administrator.session, provider);
   const { offer, query, exchange } = await connection(at, browser);
   const pending = ok(await decide(at, offer));
   const anchor = { owner: { kind: 'server' }, kind: 'server', id: 'server' };
