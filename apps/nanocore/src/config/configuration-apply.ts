@@ -30,7 +30,6 @@ import {
   DeploymentAdminRequiredError,
   requireAdministratorOperation,
 } from '../policy/operation-authorizer.js';
-import { extractReferencedWorkspaceIds } from '../policy/policy-proposal.js';
 import { policyRevisionKind } from '../policy/policy-revision-kind.js';
 import {
   findConfigApplyReplayOffMain,
@@ -319,8 +318,8 @@ async function applyCandidate(
                 if (body.scope && body.scope.kind !== 'server')
                   fail('configuration_candidate_conflict');
                 const target = { kind: 'server' } as const;
-                const before = PolicyDocumentV1Schema.safeParse(body.before);
-                if (!before.success) fail('configuration_candidate_conflict');
+                if (!PolicyDocumentV1Schema.safeParse(body.before).success)
+                  fail('configuration_candidate_conflict');
                 const input = {
                   requestId: request.requestId,
                   expectedHeadRevisionId: body.expectedRevision,
@@ -333,9 +332,6 @@ async function applyCandidate(
                   turnId,
                   historyWorkspaceId: workspaceId,
                   reviewContextDigest: body.reviewContextDigest,
-                  affectedWorkspaces: extractReferencedWorkspaceIds(target, before.data).map(
-                    (workspaceId) => ({ workspaceId })
-                  ),
                 };
                 const revisions = resolveRevisionService(configurationRevisions);
                 const result = (revision: string) =>

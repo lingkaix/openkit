@@ -139,10 +139,19 @@ export function writeInstallationAuditIdInTx(
  */
 export function readRevisionGenerationContextInTx(
   coreTx: StorageReadTx,
-  workspaceIds: readonly string[]
+  workspaceIds: readonly string[],
+  predecessorWorkspaceIds: readonly string[] = []
 ): RevisionGenerationContext {
   const installationAuditId = requireInstallationAuditIdInTx(coreTx);
-  const distinctSorted = [...new Set(workspaceIds)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const required = new Set(workspaceIds);
+  const distinctSorted = [...new Set([...required, ...predecessorWorkspaceIds])].sort();
+  const ended: {
+    workspaceId: string;
+    ownerUserId: string;
+    status: string;
+    lifecycleState: string;
+    revision: number;
+  }[] = [];
   const workspaces: {
     readonly workspaceId: string;
     readonly activeDbGeneration: number;
@@ -155,14 +164,31 @@ export function readRevisionGenerationContextInTx(
       readonly active_db_generation: number | null;
       readonly lifecycle_state: string;
       readonly status: string;
+      readonly revision: number;
     }>(
-      `SELECT workspace_id, owner_user_id, active_db_generation, lifecycle_state, status
+      `SELECT workspace_id, owner_user_id, active_db_generation, lifecycle_state, status, revision
        FROM workspace_registry
        WHERE workspace_id = ?`,
       workspaceId
     );
+    // Only a positive terminal registry fact can replace a live, predecessor-only view.
+    if (
+      row &&
+      !required.has(workspaceId) &&
+      (row.status === 'retired' || (row.status === 'deleted' && row.lifecycle_state === 'deleted'))
+    ) {
+      ended.push({
+        workspaceId,
+        ownerUserId: row.owner_user_id,
+        status: row.status,
+        lifecycleState: row.lifecycle_state,
+        revision: row.revision,
+      });
+      continue;
+    }
     if (
       !row ||
+      row.status === 'deleted' ||
       row.active_db_generation === null ||
       !Number.isSafeInteger(row.active_db_generation) ||
       row.active_db_generation < 1 ||
@@ -185,6 +211,7 @@ export function readRevisionGenerationContextInTx(
     'openkit.config-revision.generation.v1',
     installationAuditId,
     workspaces,
+    ...(ended.length ? [ended] : []),
   ]);
   return {
     installationAuditId,

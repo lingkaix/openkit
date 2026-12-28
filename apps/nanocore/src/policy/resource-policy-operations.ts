@@ -357,6 +357,7 @@ export function createResourcePolicyOperationImplementations(
         );
         return await applyResourcePolicyRequest(requestDeps, {
           requestId: input.approvalRequestId,
+          publicRequestId: context.publicRequestId,
           workspaceId: input.workspaceId,
           threadId: input.threadId,
           actor: context.actor,
