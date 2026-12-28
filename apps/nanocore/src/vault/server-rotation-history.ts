@@ -1,5 +1,10 @@
 import { isDeepStrictEqual } from 'node:util';
-import { ActorRefSchema, VaultReferenceIdSchema } from '@openkit/protocol';
+import {
+  ActorRefSchema,
+  UserIdSchema,
+  VaultReferenceIdSchema,
+  WorkspaceIdSchema,
+} from '@openkit/protocol';
 import { z } from 'zod';
 import {
   DEFAULT_IDEMPOTENCY_TTL_MS,
@@ -10,6 +15,9 @@ import {
   storageIdempotencyKey,
 } from '../storage/core-write-operation-table.js';
 
+// Private allocation bound shared with the stopped inventory's payload preflight.
+export const MAX_TRANSFER_BYTES = 64 * 1024 * 1024;
+const CREATE_REFERENCE = 'vault.reference.create';
 export const ROTATE_SERVER = 'vault.server-mcp-secret-rotate';
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const proof = z.strictObject({ requestKey: digest, inputHash: digest });
@@ -23,6 +31,19 @@ const creationScope = z.strictObject({
   ...scopeFields,
   commandName: z.literal('vault.server-mcp-secret-create'),
 });
+
+const otherCreationScope = creationScope
+  .extend({
+    owner: z.string(),
+    commandName: z.enum(['vault.secret-create', 'vault.user-secret-create']),
+  })
+  .refine(({ owner, commandName }) =>
+    commandName === 'vault.secret-create'
+      ? owner.startsWith('workspace:') &&
+        WorkspaceIdSchema.safeParse(owner.slice('workspace:'.length)).success
+      : owner.startsWith('user:') && UserIdSchema.safeParse(owner.slice('user:'.length)).success
+  );
+const referenceScopes = z.union([creationScope, otherCreationScope]);
 
 export function invalidHistory(
   check: 'server-rotation-history' | 'server-rotation-transfer-size' = 'server-rotation-history'
@@ -107,6 +128,48 @@ export function serverRotationHistory(tx: StorageReadTx, id: string) {
   return rows;
 }
 
+/** Reconstruct the admitted scope before trusting it to identify a different owner. */
+function receiptOwner(receipt: StoredIdempotencyReceipt) {
+  if (
+    !z.uuid().safeParse(receipt.requestId).success ||
+    receipt.responseKind !== 'vault-reference' ||
+    !VaultReferenceIdSchema.safeParse(receipt.responseId).success ||
+    !digest.safeParse(receipt.requestKey).success
+  )
+    invalidHistory();
+  let scope: unknown;
+  try {
+    scope = JSON.parse(receipt.scopeJson);
+  } catch {
+    invalidHistory();
+  }
+  const parsed = (
+    receipt.commandName === ROTATE_SERVER ? rotationScope : referenceScopes
+  ).safeParse(scope);
+  if (
+    !parsed.success ||
+    !ActorRefSchema.safeParse({
+      kind: parsed.data.actorKind,
+      id: parsed.data.actorId,
+      ...(parsed.data.actorKind === 'user' ? {} : { responsibleUserId: null }),
+    }).success ||
+    ('referenceId' in parsed.data && parsed.data.referenceId !== receipt.responseId) ||
+    storageIdempotencyKey(receipt.commandName, receipt.requestId, parsed.data) !==
+      receipt.requestKey
+  )
+    invalidHistory();
+  return parsed.data.owner;
+}
+
+const timestamp = z.iso.datetime({ offset: true });
+function ordinaryExpiry(start: string, end: string | null) {
+  if (!end || !timestamp.safeParse(start).success || !timestamp.safeParse(end).success)
+    invalidHistory();
+  const expiry = Date.parse(end);
+  if (expiry - Date.parse(start) !== DEFAULT_IDEMPOTENCY_TTL_MS) invalidHistory();
+  return expiry;
+}
+
 /** Only the ordinary live pair is transferable. No new evidence is constructed from an expired row. */
 function livePair(
   tx: StorageReadTx,
@@ -121,11 +184,12 @@ function livePair(
   if (!Number.isSafeInteger(nowMs)) invalidHistory();
   if (nowMs >= until) {
     // An earlier owner timestamp cannot expire a still-live receipt.
-    const retained = tx.get<{ expiresAt: string }>(
-      'SELECT expires_at AS expiresAt FROM idempotency_requests WHERE request_key=?',
+    const retained = tx.get<{ createdAt: string; expiresAt: string | null }>(
+      'SELECT created_at AS createdAt, expires_at AS expiresAt FROM idempotency_requests WHERE request_key=?',
       key
     );
-    if (retained && instant(retained.expiresAt) > nowMs) invalidHistory();
+    if (retained && ordinaryExpiry(retained.createdAt, retained.expiresAt) > nowMs)
+      invalidHistory();
     return null;
   }
   const receipt = tx.get<StoredIdempotencyReceipt>(
@@ -146,30 +210,12 @@ function livePair(
     receipt.responseId !== id ||
     receipt.responseKind !== 'vault-reference' ||
     receipt.inputHash !== hash ||
-    !z.uuid().safeParse(receipt.requestId).success ||
     instant(receipt.createdAt) !== instant(start) ||
     !receipt.expiresAt ||
     instant(receipt.expiresAt) !== until
   )
     invalidHistory();
-  let scope: unknown;
-  try {
-    scope = JSON.parse(receipt.scopeJson);
-  } catch {
-    invalidHistory();
-  }
-  const parsed = (command === ROTATE_SERVER ? rotationScope : creationScope).safeParse(scope);
-  if (
-    !parsed.success ||
-    !ActorRefSchema.safeParse({
-      kind: parsed.data.actorKind,
-      id: parsed.data.actorId,
-      ...(parsed.data.actorKind === 'user' ? {} : { responsibleUserId: null }),
-    }).success ||
-    ('referenceId' in parsed.data && parsed.data.referenceId !== id) ||
-    storageIdempotencyKey(command, receipt.requestId, parsed.data) !== key
-  )
-    invalidHistory();
+  if (receiptOwner(receipt) !== 'core') invalidHistory();
   return receipt;
 }
 
@@ -240,7 +286,7 @@ export function serverCreationReceipt(
   const pair = livePair(
     tx,
     id,
-    'vault.reference.create',
+    CREATE_REFERENCE,
     parsed.data.requestKey,
     parsed.data.inputHash,
     createdAt,
@@ -259,45 +305,75 @@ export function serverCreationReceipt(
   return pair;
 }
 
-/** A migration boundary cannot account for a receipt from a proof-bearing writer. */
-export function assertLiveRotationLinks(tx: StorageReadTx, nowMs: number, referenceId?: string) {
+// Neither the inventory size query nor an owner-first walk covers orphaned or apparently
+// expired rows. Bound the descriptor before projecting it and keep only one row at a time.
+function assertReceiptLinks(
+  tx: StorageReadTx,
+  command: string,
+  nowMs: number,
+  referenceId?: string
+) {
   if (!Number.isSafeInteger(nowMs)) invalidHistory();
+  const filter = referenceId === undefined ? 'command_name=?' : 'command_name=? AND response_id=?';
+  const params = referenceId === undefined ? [command] : [command, referenceId];
   if (
     tx.get(
-      `SELECT 1 FROM idempotency_requests r LEFT JOIN vault_server_rotations h
-       ON h.request_key=r.request_key AND h.reference_id=r.response_id
-       WHERE r.command_name=? AND r.expires_at>? AND h.request_key IS NULL
-       ${referenceId === undefined ? '' : 'AND r.response_id=?'} LIMIT 1`,
-      ROTATE_SERVER,
-      new Date(nowMs).toISOString(),
-      ...(referenceId === undefined ? [] : [referenceId])
+      `SELECT 1 FROM idempotency_requests WHERE ${filter} AND
+    2048 + 2 * (octet_length(request_key)+octet_length(command_name)+octet_length(request_id)
+      +octet_length(scope_json)+octet_length(input_hash)+octet_length(response_kind)
+      +octet_length(response_id)+octet_length(created_at)+coalesce(octet_length(expires_at),0)) > ? LIMIT 1`,
+      ...params,
+      MAX_TRANSFER_BYTES
     )
   )
-    invalidHistory();
+    invalidHistory('server-rotation-transfer-size');
+  let after: string | undefined;
+  for (;;) {
+    const receipt: StoredIdempotencyReceipt | undefined = tx.get<StoredIdempotencyReceipt>(
+      `SELECT request_key AS requestKey, command_name AS commandName, request_id AS requestId,
+        scope_json AS scopeJson, input_hash AS inputHash, response_kind AS responseKind,
+        response_id AS responseId, created_at AS createdAt, expires_at AS expiresAt
+       FROM idempotency_requests WHERE ${filter} ${after === undefined ? '' : 'AND request_key>?'}
+       ORDER BY request_key LIMIT 1`,
+      ...params,
+      ...(after === undefined ? [] : [after])
+    );
+    if (!receipt) return;
+    const owner = receiptOwner(receipt);
+    after = receipt.requestKey;
+    if (owner !== 'core') {
+      if (
+        tx.get(
+          "SELECT 1 FROM vault_references WHERE reference_id=? AND owner_scope='server' AND secret_kind='mcp-credential'",
+          receipt.responseId
+        )
+      )
+        invalidHistory();
+      continue;
+    }
+    if (ordinaryExpiry(receipt.createdAt, receipt.expiresAt) <= nowMs) continue;
+    // Only proved expiry permits other timestamp spellings. Live transfer retains the
+    // original canonical pair and still requires the forward owner checks below.
+    instant(receipt.createdAt);
+    instant(receipt.expiresAt!);
+    const link =
+      command === ROTATE_SERVER
+        ? 'SELECT 1 FROM vault_server_rotations WHERE reference_id=? AND request_key=?'
+        : `SELECT 1 FROM vault_references WHERE reference_id=? AND owner_scope='server'
+          AND secret_kind='mcp-credential' AND CASE WHEN json_valid(creation_request_json)
+          THEN json_extract(creation_request_json,'$.requestKey') END=?`;
+    if (!tx.get(link, receipt.responseId, receipt.requestKey)) invalidHistory();
+  }
+}
+
+export function assertLiveRotationLinks(tx: StorageReadTx, nowMs: number, referenceId?: string) {
+  assertReceiptLinks(tx, ROTATE_SERVER, nowMs, referenceId);
 }
 
 export function assertServerRotationIndex(tx: StorageReadTx, nowMs?: number): void {
   if (nowMs !== undefined) {
     assertLiveRotationLinks(tx, nowMs);
-    // A withdrawn version-one item has neither material nor rotation history. Start at the
-    // receipt so losing the reference cannot hide its creation. Either Server scope field
-    // requires a match. An unreadable scope cannot establish that the receipt is unrelated.
-    if (
-      tx.get(
-        `SELECT 1 FROM idempotency_requests i LEFT JOIN vault_references r
-           ON r.reference_id=i.response_id AND r.owner_scope='server' AND r.secret_kind='mcp-credential'
-         WHERE i.command_name='vault.reference.create' AND i.expires_at>?
-           AND (r.reference_id IS NOT NULL OR CASE WHEN json_valid(i.scope_json) THEN
-             coalesce(json_extract(i.scope_json,'$.owner')=? OR json_extract(i.scope_json,'$.commandName')=?, 1)
-             ELSE 1 END)
-           AND i.request_key IS NOT CASE WHEN json_valid(r.creation_request_json)
-             THEN json_extract(r.creation_request_json,'$.requestKey') END LIMIT 1`,
-        new Date(nowMs).toISOString(),
-        creationScope.shape.owner.value,
-        creationScope.shape.commandName.value
-      )
-    )
-      invalidHistory();
+    assertReceiptLinks(tx, CREATE_REFERENCE, nowMs);
   }
   if (
     tx.get(`SELECT 1 FROM vault_server_rotations h LEFT JOIN vault_references r

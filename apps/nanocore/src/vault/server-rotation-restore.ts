@@ -9,6 +9,7 @@ import {
   appendServerRotation,
   assertServerRotationIndex,
   invalidHistory,
+  MAX_TRANSFER_BYTES,
   ROTATE_SERVER,
   type RotationRow,
   serverCreationReceipt,
@@ -35,7 +36,6 @@ type Item<T> = {
 // Private payload budget per pinned view, independent of any public inventory or backup limit.
 // Two KiB per row bounds even empty records to 32,768 per view. Each text byte is charged twice
 // for JS strings. The receipt projection and the receipt owner's original coexist during transfer.
-const MAX_TRANSFER_BYTES = 64 * 1024 * 1024;
 const SERVER_ITEMS = "owner_scope='server' AND secret_kind='mcp-credential'";
 
 function checkTransferSize(tx: StorageReadTx, nowMs: number) {

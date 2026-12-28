@@ -1248,3 +1248,179 @@ it('accepts a pre-creation migration withdrawal and ignores unrelated receipt co
       old.close();
     }
   }));
+
+const receiptFaults = [
+  ['creation', 'zero interval'],
+  ['creation', 'offset'],
+  ['creation', 'numeric scope'],
+  ['creation', 'other scope with original key'],
+  ['rotation', 'zero interval'],
+  ['rotation', 'offset'],
+] as const;
+
+for (const side of ['source', 'stage'] as const) {
+  it.each(receiptFaults)(
+    `checks %s identity and lifetime before excluding an orphan on the ${side} (%s, A-PRT-102/106/109)`,
+    (kind, fault) =>
+      scenario(async ({ core, home, create, context, ops, rotate, caller, effects }) => {
+        const path = join(home.dataRoot, 'counterpart.sqlite');
+        const creation = kind === 'creation';
+        if (creation) await core.backup(path);
+        const { referenceId } = await create();
+        const ledger = creation ? 'vault.reference.create' : command;
+        if (creation) {
+          await ops['vault.server-mcp-secret-revoke'](
+            { referenceId, requestId: randomUUID() },
+            context
+          );
+        } else {
+          await rotate(
+            { referenceId, requestId: randomUUID(), expectedVersion: 1, material: value() },
+            context
+          );
+        }
+        const receipt = core
+          .prepare(
+            `SELECT created_at AS start,expires_at AS expiry,scope_json AS scope,request_key AS key,request_id AS id FROM idempotency_requests WHERE response_id=? AND command_name=?`
+          )
+          .get(referenceId, ledger) as {
+          start: string;
+          expiry: string;
+          scope: string;
+          key: string;
+          id: string;
+        };
+        const scope = JSON.parse(receipt.scope);
+        expect(storageIdempotencyKey(ledger, receipt.id, scope)).toBe(receipt.key);
+        const expiry = Date.parse(receipt.expiry);
+        expect(expiry - Date.parse(receipt.start)).toBe(DEFAULT_IDEMPOTENCY_TTL_MS);
+        const nowMs = expiry - 1;
+        assertServerRotationHistory(view(core), nowMs);
+        if (creation) {
+          expect(
+            core
+              .prepare(
+                "DELETE FROM vault_references WHERE reference_id=? AND current_version=1 AND status='revoked'"
+              )
+              .run(referenceId).changes
+          ).toBe(1);
+        } else {
+          expect(
+            core
+              .prepare(
+                'UPDATE vault_server_rotations SET request_key=NULL,input_hash=NULL,created_at=NULL WHERE reference_id=? AND material_version=2'
+              )
+              .run(referenceId).changes
+          ).toBe(1);
+          await core.backup(path);
+        }
+        const other = new Database(path);
+        try {
+          if (!creation)
+            expect(
+              other.prepare('DELETE FROM idempotency_requests WHERE request_key=?').run(receipt.key)
+                .changes
+            ).toBe(1);
+          assertServerRotationHistory(view(other), nowMs);
+          if (fault === 'offset' || fault === 'zero interval') {
+            const offset = new Date(expiry - 3600000).toISOString().replace('Z', '-01:00');
+            expect(Date.parse(offset)).toBe(expiry);
+            expect(offset < new Date(nowMs).toISOString()).toBe(true);
+            expect(
+              core
+                .prepare('UPDATE idempotency_requests SET expires_at=? WHERE request_key=?')
+                .run(fault === 'offset' ? offset : receipt.start, receipt.key).changes
+            ).toBe(1);
+          } else {
+            const changed =
+              fault === 'numeric scope'
+                ? { ...scope, owner: 0, commandName: 0 }
+                : {
+                    ...scope,
+                    owner: `workspace:${home.workspaceId}`,
+                    commandName: 'vault.secret-create',
+                  };
+            expect(storageIdempotencyKey(ledger, receipt.id, changed)).not.toBe(receipt.key);
+            expect(
+              core
+                .prepare('UPDATE idempotency_requests SET scope_json=? WHERE request_key=?')
+                .run(JSON.stringify(changed), receipt.key).changes
+            ).toBe(1);
+          }
+          const [source, stage] = side === 'source' ? [core, other] : [other, core];
+          const changes = () => stage.prepare('SELECT total_changes()').pluck().get();
+          const recovery = expect.objectContaining({ code: 'recovery_required' });
+          let reads = 0;
+          let transfers = 0;
+          const take = (at: number) =>
+            readServerRotationSource(view(source), at, (receipt) => {
+              if (source === core) reads++;
+              return receipt;
+            });
+          const carry = stage.transaction((at: number) =>
+            reconcileServerRotations(view(stage), take(at), {
+              nowMs: at,
+              transferReceipt: () => {
+                transfers++;
+              },
+            })
+          );
+          const before = changes();
+          expect.soft(() => assertServerRotationHistory(view(core), nowMs)).toThrow(recovery);
+          if (side === 'source') expect.soft(() => take(nowMs)).toThrow(recovery);
+          expect.soft(() => carry(nowMs)).toThrow(recovery);
+          expect.soft(reads).toBe(0);
+          expect(transfers).toBe(0);
+          expect(changes()).toBe(before);
+          if (fault === 'offset') {
+            const beforeExpiry = changes();
+            assertServerRotationHistory(view(core), expiry);
+            carry(expiry);
+            expect(transfers).toBe(0);
+            expect(changes()).toBe(beforeExpiry);
+          }
+          if (!creation && side === 'source') {
+            const registry = createStorageOperationRegistry([vaultStorageOperations]);
+            const fields = JSON.parse(
+              core
+                .prepare('SELECT fields_json FROM vault_references WHERE reference_id=?')
+                .pluck()
+                .get(referenceId) as string
+            );
+            const input = {
+              ownerScope: 'server',
+              referenceId,
+              requestId: randomUUID(),
+              caller,
+              actor: context.actorRef,
+              fields,
+              serverReplacement: { expectedVersion: 2, confirmedAccounts: [] },
+            };
+            const previous = await effects();
+            try {
+              vi.useFakeTimers({ toFake: ['Date'], now: nowMs });
+              expect
+                .soft(() =>
+                  executeRegisteredStorageWrite(
+                    registry,
+                    core,
+                    'core',
+                    'core',
+                    1,
+                    vaultStorageOperations.ops.serverRotationCommand.op,
+                    input,
+                    { replayOnly: true }
+                  )
+                )
+                .toThrow(recovery);
+            } finally {
+              vi.useRealTimers();
+            }
+            expect(await effects()).toEqual(previous);
+          }
+        } finally {
+          other.close();
+        }
+      })
+  );
+}
