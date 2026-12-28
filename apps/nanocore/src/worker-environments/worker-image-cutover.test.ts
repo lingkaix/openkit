@@ -1,19 +1,19 @@
 // openkit-test-platform: posix
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { afterAll, expect, it } from 'vitest';
 import {
+  applyStandingConfig,
   type Core,
   disposeCores,
   ok,
   type Person,
+  readStandingConfig,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   proposePolicy,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -128,25 +128,38 @@ it('keeps the current Turn on its image, selects the paired image for the next T
   const provider = await startModelProvider();
   try {
     const { administrator, owner, workspaceId, dataRoot } = await seedTeam();
-    await useModelProvider(dataRoot, provider);
     await placeVaultKey(dataRoot);
-    const path = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-    const readAgent = async () => JSON.parse(await readFile(path, 'utf8'));
-    const agent = await readAgent();
-    await writeFile(
-      path,
-      JSON.stringify({ ...agent, runtime: { ...agent.runtime, image: original } })
-    );
+    const agentKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: WORKER_AGENT,
+    };
+    const readAgent = async (at: Core) =>
+      (await readStandingConfig(at, administrator.session, agentKey)).document;
     const base = { dataRoot, mode: 'server' as const, identified: true };
     const first = await configureNewHost(await startCore(base), 'paired-image');
     try {
+      await configureModelProvider(first.core, administrator.session, provider);
+      const currentAgent = await readStandingConfig(first.core, administrator.session, agentKey);
+      await applyStandingConfig(
+        first.core,
+        administrator.session,
+        agentKey,
+        {
+          ...currentAgent.document,
+          runtime: { ...(currentAgent.document?.runtime ?? {}), image: original },
+        },
+        currentAgent,
+        'Set initial Worker image declaration.'
+      );
       await enrollHost(first.core, administrator);
       images(first.host);
       await first.host.connect();
       const prepared = await prepareImage(first.core, first.host, administrator);
       expect(prepared.state).toBe('resolved');
       ok(await activateImage(first.core, administrator, prepared.result));
-      expect((await readAgent()).runtime.image.ref).toBe(previous);
+      expect((await readAgent(first.core)).runtime.image.ref).toBe(previous);
       const proposal = await proposePolicy(first.core, provider, administrator, (document) => ({
         ...document,
         statements: [...document.statements, permission(administrator)],
@@ -195,7 +208,7 @@ it('keeps the current Turn on its image, selects the paired image for the next T
       const selected = await eventually(
         'the selection of the paired Worker image',
         async () => {
-          const ref = (await readAgent()).runtime.image.ref;
+          const ref = (await readAgent(core)).runtime.image.ref;
           if (ref === next) return ref;
           const agent = await diagnostics(core, administrator);
           return agent.setup.diagnostics.find((entry: { code: string }) =>
@@ -214,7 +227,7 @@ it('keeps the current Turn on its image, selects the paired image for the next T
       expect(following.place.spec.storage.storageRef).toBe(running.place.spec.storage.storageRef);
       await endOfTask(core, host, later, owner);
       await rollback(core, host, administrator);
-      expect((await readAgent()).runtime.image.ref).toBe(previous);
+      expect((await readAgent(core)).runtime.image.ref).toBe(previous);
     } finally {
       finish.resolve();
       await host.disconnect();
@@ -244,7 +257,7 @@ it('keeps the current Turn on its image, selects the paired image for the next T
           code: 'worker_image_update_already_selected_previously',
         })
       );
-      expect((await readAgent()).runtime.image.ref).toBe(previous);
+      expect((await readAgent(restarted)).runtime.image.ref).toBe(previous);
     } finally {
       await connected.disconnect();
       await restarted.stop();

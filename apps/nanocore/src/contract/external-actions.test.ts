@@ -17,7 +17,7 @@ import {
   recoverRunningCapabilityCallsOffMain,
 } from '../capability/usage-ledger.js';
 import { composeCore } from '../composition/compose.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
   readBootReleaseIdentity,
   SOURCE_BUILD_WORKER_IMAGE,
@@ -61,10 +61,10 @@ import {
 import { localMcp, mcpToolDef, workspaceMcpSetup } from '../test-support/mcp-action-fixture.js';
 import { createMcpHttpStub } from '../test-support/mcp-http-stub.js';
 import {
+  configureModelProvider,
   type ModelProvider,
   proposePolicy,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import {
   closeAgents,
@@ -92,7 +92,9 @@ beforeAll(async () => {
   setupWorkspaceMcpServer = workspaceMcpSetup(team);
   await placeVaultKey(team.dataRoot);
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
+  const setupCore = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  await configureModelProvider(setupCore, team.administrator.session, provider);
+  await setupCore.stop();
 });
 
 afterAll(async () => {
@@ -1940,12 +1942,12 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     const memberAuth = `Bearer ${memberToken}`;
     await bootstrapCore.stop();
 
-    const serverConfig = JSON.parse(
-      await readFile(join(dataRoot, 'config', 'server.jsonc'), 'utf8')
+    const bootConfig = JSON.parse(
+      await readFile(join(dataRoot, 'config', 'boot.jsonc'), 'utf8')
     ) as {
       readonly vault?: { readonly encryptedFile?: { readonly keyFilePath?: string } };
     };
-    const keyFilePath = serverConfig.vault?.encryptedFile?.keyFilePath;
+    const keyFilePath = bootConfig.vault?.encryptedFile?.keyFilePath;
     if (!keyFilePath) throw new Error('Expected vault keyFilePath on seeded Data Root.');
     const masterKey = await readFile(keyFilePath);
 
@@ -1960,6 +1962,10 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     let onExchange: (() => Promise<void>) | undefined;
     const stopping = new AbortController();
     const bootId = createBootId();
+    const startup = loadStartupBootAndConfig({
+      dataRoot,
+      env: { BETTER_AUTH_SECRET: 'external-actions-test-secret-0123456789abcdef' },
+    });
 
     const composition = composeCore(
       {
@@ -1969,7 +1975,11 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         bootId,
         releaseIdentity: readBootReleaseIdentity().build,
         releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-        runtimeConfig: createRuntimeConfigManager({ dataRoot }),
+        runtimeConfig: createRuntimeConfigManager({
+          dataRoot,
+          initialSnapshot: startup.initialSnapshot,
+          s2ConfigActive: startup.s2ConfigActive,
+        }),
         vault,
         fileAdmission: new FileStorageAdmission(dataRoot, () => BigInt(DEFAULT_FILE_RESERVE_BYTES)),
         readiness: () => computeBootReadinessSnapshot({ bootId }),

@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
+  applyStandingConfig,
   type Caller,
   type Core,
   copyRoot,
@@ -18,16 +19,18 @@ import {
   type Person,
   partOfSetup,
   type Reply,
+  readStandingConfig,
   runRestoreCommand,
+  SERVER_RUNTIME_KEY,
   seedTeam,
   startCore,
   WEB_ORIGIN,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { placeVaultKey } from '../test-support/stored-credentials.js';
 import { openThreeNotebooks, THREE_NOTEBOOKS } from '../test-support/three-notebooks.js';
@@ -223,10 +226,10 @@ describe('a backup of the whole deployment', () => {
   it('gives back the text of each notebook and what waits for a decision', async () => {
     // A-FLT-57, A-KNW-26
     const dataRoot = await copyRoot(made.dataRoot);
-    await useModelProvider(dataRoot, provider);
     await arrangeConversationPolicy(dataRoot, team.administrator.userId);
     const open = (root: string) => startCore({ dataRoot: root, mode: 'server', identified: true });
     let core = await open(dataRoot);
+    await configureModelProvider(core, team.administrator.session, provider);
     // Memory is used from a private conversation of its person.
     const mine = { workspaceId: team.workspaceId, name: 'Mine' };
     ok(await core.call('thread.create', mine, team.owner.session));
@@ -352,9 +355,9 @@ describe('a backup of the whole deployment', () => {
     // A-STO-34, A-FLT-57
     const dataRoot = await copyRoot(made.dataRoot);
     await placeVaultKey(dataRoot);
-    await useModelProvider(dataRoot, provider);
     await arrangeConversationPolicy(dataRoot, team.administrator.userId);
     let core = await start(dataRoot);
+    await configureModelProvider(core, team.administrator.session, provider);
     /** What Core accepted so far: how it is read again, and what the answer shows. */
     const accepted: { operation: string; input: object; reader: Caller; marker: string }[] = [];
     let atWork = true;
@@ -407,17 +410,7 @@ describe('a backup of the whole deployment', () => {
       const input = { workspaceId: place, query: marker, sourceScope: 'server' };
       accepted.push({ operation: 'knowledge.retrieval', input, reader, marker });
     });
-    // A change of the configuration is a file, and Core keeps its Audit in a database.
-    const configure = work(async (turn) => {
-      const origin = `https://web-${turn}.example.invalid`;
-      const { session } = administrator;
-      const id = 'server.jsonc';
-      const { content, file: state } = ok(await core.call('runtime.file-read', { id }, session));
-      const server = { ...JSON.parse(content).server, cors: { origins: [WEB_ORIGIN, origin] } };
-      const next = JSON.stringify({ ...JSON.parse(content), server });
-      const change = { id, kind: 'server', content: next, expectedRevision: state.revision };
-      ok(await core.call('runtime.file-update', change, session));
-    });
+    // A change of the configuration is published through config.apply, and Core keeps its Audit in a database.
     /** How many changes of the configuration the Audit of a deployment names. */
     const recordedChanges = async (from: Core, caller: Caller) => {
       let count = 0;
@@ -425,11 +418,29 @@ describe('a backup of the whole deployment', () => {
         const input = { limit: 100, ...(cursor === undefined ? {} : { cursor }) };
         const listed = ok(await call(from, 'audit.server-list', input, caller));
         const actions = listed.auditEvents.map(({ action }: { action: string }) => action);
-        count += actions.filter((action: string) => action === 'server.config.update').length;
+        count += actions.filter((action: string) => action === 'config.apply').length;
         if (!listed.nextCursor) return count;
         cursor = listed.nextCursor;
       }
     };
+    const initialChanges = await recordedChanges(core, administrator.session);
+    const configure = work(async (turn) => {
+      const origin = `https://web-${turn}.example.invalid`;
+      const { session } = administrator;
+      const current = await readStandingConfig(core, session, SERVER_RUNTIME_KEY);
+      const server = {
+        ...(current.document?.server ?? {}),
+        cors: { origins: [WEB_ORIGIN, origin] },
+      };
+      await applyStandingConfig(
+        core,
+        session,
+        SERVER_RUNTIME_KEY,
+        { ...current.document, server },
+        current,
+        `Allow origin ${origin}`
+      );
+    });
     const people = Promise.all([
       keepSecrets,
       upkeep,
@@ -473,11 +484,15 @@ describe('a backup of the whole deployment', () => {
         );
         expect(ok(reply) && reply.raw).toContain(marker);
       }
-      const { content } = ok(
-        await call(core, 'runtime.file-read', { id: 'server.jsonc' }, reopenedAdmin)
+      const { document: restoredServerRuntime } = await readStandingConfig(
+        core,
+        reopenedAdmin,
+        SERVER_RUNTIME_KEY
       );
-      const last = /web-(\d+)\.example/.exec(content);
-      expect(await recordedChanges(core, reopenedAdmin)).toBe(last ? Number(last[1]) + 1 : 0);
+      const last = /web-(\d+)\.example/.exec(JSON.stringify(restoredServerRuntime));
+      expect((await recordedChanges(core, reopenedAdmin)) - initialChanges).toBe(
+        last ? Number(last[1]) + 1 : 0
+      );
       await core.stop();
     }
   });
@@ -571,9 +586,9 @@ describe('a backup of the whole deployment', () => {
 
   it('restores a pre-Server-Knowledge backup over a deployment that used Server Knowledge, and refuses a backup missing a recorded Server Knowledge store even on an empty target', async () => {
     const dataRoot = await copyRoot(made.dataRoot);
-    await useModelProvider(dataRoot, provider);
     await arrangeConversationPolicy(dataRoot, team.administrator.userId);
     let core = await start(dataRoot);
+    await configureModelProvider(core, team.administrator.session, provider);
     // The backup does not hold every Workspace of this list, and the order of the list says nothing.
     const { workspace: inTheBackup } = ok(await call(core, 'workspace.list', {})).items.find(
       ({ workspace }: { workspace: { name: string } }) =>

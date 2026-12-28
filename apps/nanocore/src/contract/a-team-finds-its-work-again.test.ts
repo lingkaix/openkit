@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
+  enableTestWebOrigin,
   fixtureRoot,
   joinWorkspace,
   ok,
@@ -17,9 +18,9 @@ import {
 } from '../test-support/core-process.js';
 import {
   admitConversations,
+  configureModelProvider,
   type ModelProvider,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import {
   type ContentRead,
@@ -88,11 +89,10 @@ describe('the ordinary work of', () => {
   it('a team goes from the first start through invitation, shared content and a conversation to a restart', async () => {
     // A-IDN-1, A-FLT-57, A-PRT-25
     let { core, setupToken } = await startEmptyDeployment(false);
-    ok(await setUpAdministrator(core, setupToken));
-    await core.stop();
-    await useModelProvider(core.dataRoot, provider);
-    core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
+    const setup = ok(await setUpAdministrator(core, setupToken));
+    await enableTestWebOrigin(core, { authorization: `Bearer ${setup.token}` }, { signup: true });
     const administrator = await openSession(core, 'administrator');
+    await configureModelProvider(core, administrator.session, provider);
     await admitConversations(core, provider, administrator);
     const lead = await admit(core, administrator, 'lead');
     const guest = await admit(core, administrator, 'guest');
@@ -128,9 +128,7 @@ describe('the ordinary work of', () => {
     // A-FLT-57, A-PRT-25
     const dataRoot = join(await fixtureRoot(), 'data');
     let core = await startCore({ dataRoot });
-    await core.stop();
-    await useModelProvider(dataRoot, provider);
-    core = await startCore({ dataRoot });
+    await configureModelProvider(core, {}, provider);
     const local = { userId: '', email: '', session: {} };
     await admitConversations(core, provider, local);
     const { id: workspaceId } = ok(await core.call('workspace.create', { name: 'Notes' }));
