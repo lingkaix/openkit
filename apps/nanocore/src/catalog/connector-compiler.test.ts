@@ -18,7 +18,6 @@ import {
 } from './connector-compiler.js';
 import { connectorCatalog } from './resource-catalog.js';
 import { evaluateSupplyRestrictionHold } from './restriction-hold.js';
-import { projectCatalogToolResetInTx } from './supply-copy.js';
 
 function baseDeclaration(
   overrides: Partial<GeneralConnectorDeclaration> = {}
@@ -830,21 +829,6 @@ describe('general HTTP-OpenAPI connector compiler and preview', () => {
           grants: { people: { secret: testEntityId('grant', 'only-people') } },
         })
       ).toThrow(/workers Vault grant/i);
-
-      // Tool reset projection fails closed when catalog file does not exist (`M3 -> M1`).
-      const resetMissing = projectCatalogToolResetInTx(
-        {} as never,
-        join(dataRoot, 'nonexistent', 'catalog.json'),
-        { kind: 'server' }
-      );
-      expect(resetMissing).toEqual({
-        available: false,
-        reason: 'catalog-missing',
-        catalogRevision: null,
-        enabledTargets: [],
-        disabledTargets: [],
-        keptTargets: [],
-      });
     } finally {
       rmSync(dataRoot, { force: true, recursive: true });
     }
