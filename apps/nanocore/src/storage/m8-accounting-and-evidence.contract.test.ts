@@ -425,18 +425,6 @@ describe('M8 accounting, narrow budget boundaries, additive extensions, Audit pr
     // Late finish attempt after restart recovery must not overwrite `unknown` to `succeeded`
     // or emit a second capability.finish Audit event.
     await finishCapabilityCall({ workspaceDb: owner, callId: crashedCall.id, status: 'succeeded' });
-    const afterLate = (await listCapabilityCallsOffMain(owner)).find(
-      (c) => c.id === crashedCall.id
-    );
-    expect(afterLate?.status).toBe('unknown');
-    const crashFinishAudits = (
-      await listWorkspaceAuditEvents(fixture.dataRoot, fixture.workspaceId, CORE_CALLER)
-    )
-      .filter(
-        (event) => event.capabilityCallId === crashedCall.id && event.action === 'capability.finish'
-      )
-      .map((event) => ({ outcome: event.outcome }));
-    expect(crashFinishAudits).toEqual([{ outcome: 'unknown' }]);
 
     await expect(readWorkerRawOutputOffMain(fixture.dataRoot, crashScope)).rejects.toBeInstanceOf(
       WorkerRawOutputAuthorityError
@@ -464,9 +452,33 @@ describe('M8 accounting, narrow budget boundaries, additive extensions, Audit pr
       now: unmeteredAt,
     });
     expect(replayReqIds).toEqual(reqIds);
+
+    // A-MED-16/17, A-EVD-7/8: neither a late finish nor a replay can replace or repeat a finish.
+    const calls = await listCapabilityCallsOffMain(owner);
+    const audits = await listWorkspaceAuditEvents(
+      fixture.dataRoot,
+      fixture.workspaceId,
+      CORE_CALLER
+    );
+    for (const [id, scope, status, outcome] of [
+      [exactCall.id, exactScope, 'succeeded', 'succeeded'],
+      [plusOneCall.id, exactScope, 'aborted', 'cancelled'],
+      [crashedCall.id, crashScope, 'unknown', 'unknown'],
+    ] as const) {
+      const { threadId, turnId } = scope;
+      expect(calls.find((call) => call.id === id)).toMatchObject({ threadId, turnId, status });
+      const finishes = audits.filter(
+        (event) => event.capabilityCallId === id && event.action === 'capability.finish'
+      );
+      expect(finishes).toMatchObject([
+        { ...scope, outcome, actor: { kind: 'user', id: memberId } },
+      ]);
+    }
     const usageRows = await listUsageRecordsOffMain(owner);
     expect(usageRows).toHaveLength(1);
     expect(usageRows[0]).toMatchObject({
+      ...exactScope,
+      responsibleUserId: memberId,
       capabilityCallId: exactCall.id,
       unit: 'requests',
       quantity: 1,
@@ -826,12 +838,27 @@ describe('M8 accounting, narrow budget boundaries, additive extensions, Audit pr
       stage: 'launching',
       startedAt: '2026-12-28T00:01:00.000Z',
     };
+    const sessionId = allocateEntityId('auth');
+    const startAudit = {
+      action: 'app.update.start',
+      outcome: 'succeeded',
+      actor: { kind: 'user', id: adminId },
+      authentication: { credentialKind: 'session', credentialId: sessionId },
+    };
+    const updateAudits = async () =>
+      (await listServerAuditEvents(fixture.dataRoot, CORE_CALLER)).filter(
+        (event) => event.requestId === requestId
+      );
     let hostHasReceipt = true;
     const transport: AppUpdateHostTransport = {
       configured: true,
       invoke: async (command): Promise<AppUpdateHostResult> => {
         seenCommands.push(command);
-        if (command.op === 'start') return { ok: true, status: receipt };
+        if (command.op === 'start') {
+          // A crash at host contact must leave the authorized start, but no receipt yet.
+          expect(await updateAudits()).toMatchObject([startAudit]);
+          return { ok: true, status: receipt };
+        }
         if (command.op === 'status') {
           return hostHasReceipt
             ? { ok: true, status: receipt }
@@ -844,7 +871,6 @@ describe('M8 accounting, narrow budget boundaries, additive extensions, Audit pr
       dataRoot: fixture.dataRoot,
       transport,
     });
-    const sessionId = allocateEntityId('auth');
     const humanCtx = {
       kind: 'public' as const,
       actor: { kind: 'session' as const, userId: adminId, sessionId },
@@ -873,19 +899,12 @@ describe('M8 accounting, narrow budget boundaries, additive extensions, Audit pr
     expect(started.requestId).toBe(requestId);
     expect(seenCommands).toEqual([{ maintenanceConsent: true, op: 'start', requestId }]);
 
-    const serverAudits = await listServerAuditEvents(fixture.dataRoot, CORE_CALLER);
-    const updateAudits = serverAudits.filter((event) => event.requestId === requestId);
-    expect(updateAudits.map((event) => ({ action: event.action, outcome: event.outcome }))).toEqual(
-      [
-        { action: 'app.update.start', outcome: 'succeeded' },
-        { action: 'app.update.start.handoff', outcome: 'succeeded' },
-      ]
+    const afterHandoff = await updateAudits();
+    expect(afterHandoff).toHaveLength(2);
+    expect(afterHandoff).toContainEqual(expect.objectContaining(startAudit));
+    expect(afterHandoff).toContainEqual(
+      expect.objectContaining({ ...startAudit, action: 'app.update.start.handoff' })
     );
-    expect(updateAudits[0]?.actor).toEqual({ kind: 'user', id: adminId });
-    expect(updateAudits[0]?.authentication).toEqual({
-      credentialKind: 'session',
-      credentialId: sessionId,
-    });
 
     // Restart Core storage worker and simulate host receipt disappearing -> status must refuse
     // with app_update_recovery_required (409) instead of app_update_not_found (404).
