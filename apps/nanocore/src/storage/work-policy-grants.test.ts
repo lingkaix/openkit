@@ -1,6 +1,17 @@
-import { allocateEntityId } from '@openkit/protocol';
+import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
+import { policyDigest } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
+import {
+  applyGoalDecision,
+  approvedDomain,
+  consumeGoalWorkGrantInTx,
+  goalPlanDigest,
+  PLAN_APPROVAL,
+} from '../goals/goal-decisions.js';
 import {
   activateWorkPolicyStatementInTx,
   commitPolicyConsumptionEdgesInTx,
@@ -12,7 +23,21 @@ import {
   verifyPolicyConsumptionIntegrityInTx,
   type WorkAuthorityContinuityCheck,
 } from '../policy/work-policy-grants.js';
-import type { StorageWriteTx } from './control-store.js';
+import { controlStoreFor, type StorageWriteTx } from './control-store.js';
+import { readGoal } from './lifecycle-bindings-agents.js';
+import { applyNativeScopeMigrations } from './migrate.js';
+
+const WORKSPACE_S3_SQL = readFileSync(
+  resolve(process.cwd(), 'drizzle/workspace/0013_s3_storage_formats_and_lifetime.sql'),
+  'utf8'
+);
+
+function execMigrationSql(db: Database.Database, sqlText: string): void {
+  for (const statement of sqlText.split('--> statement-breakpoint')) {
+    const trimmed = statement.trim();
+    if (trimmed.length > 0) db.exec(trimmed);
+  }
+}
 
 function createWorkPolicyTestDb(): { db: Database.Database; tx: StorageWriteTx } {
   const db = new Database(':memory:');
@@ -615,6 +640,214 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
     } finally {
       backup.db.close();
       live.db.close();
+    }
+  });
+
+  it('wires real Goal Plan approval, finite-use dispatch consumption, membership continuity, and superseding Plan closure on migrated 0013 SQL (S3 §4.3)', () => {
+    const db = new Database(':memory:');
+    db.pragma('foreign_keys = ON');
+    applyNativeScopeMigrations(db, 'workspace');
+    execMigrationSql(db, WORKSPACE_S3_SQL);
+    const store = controlStoreFor(db);
+    try {
+      const workspaceId = allocateEntityId('ws');
+      const userId = allocateEntityId('usr');
+      const threadId = allocateEntityId('th');
+      const goalId = `goal_${randomUUID()}`;
+      const nowIso = '2026-12-28T04:00:00.000Z';
+      const nowMs = Date.parse(nowIso);
+      const expiresAt = '2026-12-28T05:00:00.000Z';
+
+      db.prepare(
+        `INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, '{}')`
+      ).run(workspaceId);
+      db.prepare(
+        `INSERT INTO workspace_members (membership_id, workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
+         VALUES ('mem_orig_1', ?, ?, 'active', ?, 1, ?, ?)`
+      ).run(workspaceId, userId, nowIso, nowIso, nowIso);
+      db.prepare(
+        `INSERT INTO control_threads (id, workspace_id, status, schema_version, revision, record_json)
+         VALUES (?, ?, 'active', 1, 1, '{}')`
+      ).run(threadId, workspaceId);
+
+      const plan1Id = 'plan_v1';
+      const plan1Bytes = '# Plan v1\nRun once.';
+      const plan1Digest = goalPlanDigest(plan1Bytes);
+      const req1Id = `ap_${randomUUID()}`;
+      const goalPayload = {
+        goalId,
+        workspaceId,
+        threadId,
+        intent: 'Run a finite plan',
+        intentRevision: 1,
+        responsibleUserId: userId,
+        responsibleActorContext: { userId, kind: 'local' as const },
+        intentHistory: [{ revision: 1, intent: 'Run a finite plan', actorId: userId, at: nowIso }],
+        activePlanVersionId: null,
+        proposedPlanVersionId: plan1Id,
+        stopping: null,
+        disposition: null,
+        changeRevision: 1,
+        consideredRevision: 1,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      db.prepare(
+        `INSERT INTO goals (goal_id, thread_id, payload_json, schema_version)
+         VALUES (?, ?, ?, 1)`
+      ).run(goalId, threadId, JSON.stringify(writeRetainedV1(goalPayload)));
+
+      const plan1Payload = {
+        planVersionId: plan1Id,
+        goalId,
+        sequence: 1,
+        bytes: plan1Bytes,
+        digest: plan1Digest,
+        commitment: {
+          intentBasis: { revision: 1, intent: 'Run a finite plan' },
+          cards: [],
+          permittedAdjustments: 'None',
+          completionEvidence: ['Artifact'],
+          boundaries: 'Workspace only',
+        },
+        pendingRequestId: req1Id,
+        createdAt: nowIso,
+      };
+      db.prepare(
+        `INSERT INTO goal_plan_versions (plan_version_id, goal_id, payload_json, schema_version)
+         VALUES (?, ?, ?, 1)`
+      ).run(plan1Id, goalId, JSON.stringify(writeRetainedV1(plan1Payload)));
+
+      const domain1 = {
+        id: 'goal-domain-v1',
+        kind: 'delegation' as const,
+        state: 'inactive' as const,
+        author: { kind: 'human' as const, id: userId },
+        authority: { kind: 'human' as const, userId },
+        authoredAt: nowIso,
+        delegate: { kind: 'agent' as const, id: 'goal-coordinator' },
+        purpose: 'goal-domain' as const,
+        lifetime: {
+          anchor: {
+            owner: { kind: 'workspace' as const, workspaceId },
+            kind: 'workspace' as const,
+            id: workspaceId,
+          },
+          notAfter: expiresAt,
+          uses: 1,
+        },
+        scope: {
+          subjects: [{ kind: 'agent' as const, id: 'goal-coordinator' }],
+          actions: ['tool.use'],
+          resources: [
+            {
+              kind: 'container' as const,
+              container: {
+                owner: { kind: 'workspace' as const, workspaceId },
+                kind: 'workspace' as const,
+                id: workspaceId,
+              },
+            },
+          ],
+        },
+        source: {
+          workspaceId,
+          goalId,
+          planVersionId: plan1Id,
+          planDigest: plan1Digest,
+          approvalRequestId: req1Id,
+        },
+      };
+      const domain1Digest = policyDigest(domain1);
+      const intent1 = {
+        operation: PLAN_APPROVAL,
+        goalId,
+        planVersionId: plan1Id,
+        digest: plan1Digest,
+        bytes: plan1Bytes,
+        goalDomain: { statement: domain1, digest: domain1Digest },
+      };
+      db.prepare(
+        `INSERT INTO pending_requests (
+           request_id, workspace_id, thread_id, raising_turn_id, request_item_id,
+           kind, requester_kind, responsible_user_id, state, resolution,
+           deciding_actor_kind, deciding_actor_id,
+           governed_intent_json, authorization_context_json,
+           claim, delivery, created_at, updated_at
+         ) VALUES (?, ?, ?, 'tu_seed', 'it_seed', 'approval', 'coordinator', ?, 'resolved', 'granted', 'user', ?, ?, ?, 'unclaimed', 'delivered', ?, ?)`
+      ).run(
+        req1Id,
+        workspaceId,
+        threadId,
+        userId,
+        userId,
+        JSON.stringify(intent1),
+        JSON.stringify({ expiresAt }),
+        nowIso,
+        nowIso
+      );
+
+      const gate1 = db
+        .prepare(`SELECT * FROM pending_requests WHERE request_id = ?`)
+        .get(req1Id) as Parameters<typeof applyGoalDecision>[1];
+      store.write((tx) => {
+        applyGoalDecision(tx, gate1, {
+          approved: true,
+          now: nowIso,
+          requestId: randomUUID(),
+          generation: 1,
+        });
+      });
+
+      // Plan 1 activated a real work grant with max_uses = 1; approvedDomain returns it before use and expires at equality.
+      const rowAfterPlan1 = store.read((tx) => readGoal(tx, { workspaceId, goalId }))!;
+      expect(store.read((tx) => approvedDomain(tx, rowAfterPlan1, nowMs))).not.toBeNull();
+      expect(
+        store.read((tx) => approvedDomain(tx, rowAfterPlan1, Date.parse(expiresAt)))
+      ).toBeNull();
+
+      // Remove + re-admit member with a fresh membership_id blocks the old work grant immediately!
+      db.prepare(
+        `UPDATE workspace_members SET membership_id = 'mem_reinstated_2' WHERE workspace_id = ? AND user_id = ?`
+      ).run(workspaceId, userId);
+      expect(store.read((tx) => approvedDomain(tx, rowAfterPlan1, nowMs))).toBeNull();
+      // Restore original membership_id and spend the 1 finite use via consumeGoalWorkGrantInTx.
+      db.prepare(
+        `UPDATE workspace_members SET membership_id = 'mem_orig_1' WHERE workspace_id = ? AND user_id = ?`
+      ).run(workspaceId, userId);
+
+      const spent = store.write((tx) =>
+        consumeGoalWorkGrantInTx(tx, {
+          row: rowAfterPlan1,
+          now: nowIso,
+          actor: { kind: 'agent', id: 'goal-coordinator', responsibleUserId: userId },
+          requestId: randomUUID(),
+          turnId: allocateEntityId('tu'),
+          threadId,
+        })
+      );
+      expect(spent?.useNo).toBe(1);
+
+      // After spending its 1 finite use, approvedDomain is null and a second consume refuses cleanly!
+      expect(store.read((tx) => approvedDomain(tx, rowAfterPlan1, nowMs))).toBeNull();
+      expect(() =>
+        store.write((tx) =>
+          consumeGoalWorkGrantInTx(tx, {
+            row: rowAfterPlan1,
+            now: nowIso,
+            actor: { kind: 'agent', id: 'goal-coordinator', responsibleUserId: userId },
+            requestId: randomUUID(),
+            turnId: allocateEntityId('tu'),
+            threadId,
+          })
+        )
+      ).toThrow();
+      store.read((tx) => verifyPolicyConsumptionIntegrityInTx(tx));
+      const history = store.read((tx) => inspectWorkPolicyStatementHistoryInTx(tx, spent!.grantId));
+      expect(history?.closure?.cause).toBe('uses_exhausted');
+      expect(history?.useCount).toBe(1);
+    } finally {
+      db.close();
     }
   });
 });

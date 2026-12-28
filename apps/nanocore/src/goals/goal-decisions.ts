@@ -1,9 +1,26 @@
 import { createHash } from 'node:crypto';
-import { PolicyDelegationV1Schema, readRetainedV1 } from '@openkit/protocol';
+import {
+  type ActorRef,
+  allocateEntityId,
+  PolicyDelegationV1Schema,
+  readRetainedV1,
+} from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { z } from 'zod';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { endPendingGate, SELECT_GATE_COLUMNS, selectGateRow } from '../history/gate-records.js';
 import type { HistoryReader } from '../history/history-events.js';
+import { recordProductPermissionDecisionInTx } from '../policy/permission-decisions.js';
+import {
+  activateWorkPolicyStatementInTx,
+  commitPolicyConsumptionEdgesInTx,
+  endWorkGrantsForOwnerInTx,
+  hasWorkPolicyTablesInTx,
+  readApplicableWorkGrantsInTx,
+  type WorkAuthorityContinuityCheck,
+  type WorkPolicyResourceSelector,
+  type WorkPolicySubjectSelector,
+} from '../policy/work-policy-grants.js';
 import {
   StorageOperationRefusalError,
   type StorageReadTx,
@@ -95,17 +112,78 @@ function bindsDomain(gate: StoredGateRow, intent: PlanApproval): boolean {
   );
 }
 
+function encodeWorkGrantSubject(
+  subject: GoalDomainStatement['scope']['subjects'][number]
+): WorkPolicySubjectSelector {
+  if (subject.kind === 'process') {
+    const id = [subject.workspaceId ?? '*', subject.threadId ?? '*', subject.turnId ?? '*'].join(
+      ':'
+    );
+    return { kind: 'process', id };
+  }
+  return { kind: subject.kind, id: subject.id };
+}
+
+function encodeWorkGrantResource(
+  resource: GoalDomainStatement['scope']['resources'][number]
+): WorkPolicyResourceSelector {
+  if (resource.kind === 'mcp-tool') {
+    return {
+      kind: 'mcp-tool',
+      id: `${resource.workspaceId}:${resource.serverId}:${resource.toolName}`,
+    };
+  }
+  const container = resource.container;
+  const ownerKey =
+    container.owner.kind === 'workspace'
+      ? `workspace:${container.owner.workspaceId}`
+      : container.owner.kind === 'user'
+        ? `user:${container.owner.userId}`
+        : 'server';
+  return { kind: 'container', id: `${ownerKey}:${container.kind}:${container.id}` };
+}
+
+function readActiveMemberInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  userId: string
+): { readonly membershipId: string; readonly revision: number } | null {
+  return (
+    tx.get<{ readonly membershipId: string; readonly revision: number }>(
+      `SELECT membership_id AS membershipId, revision
+       FROM workspace_members
+       WHERE workspace_id = ? AND user_id = ? AND status = 'active'`,
+      workspaceId,
+      userId
+    ) ?? null
+  );
+}
+
+function buildGoalContinuityCheck(
+  tx: StorageReadTx,
+  workspaceId: string
+): WorkAuthorityContinuityCheck {
+  return {
+    hasUninterruptedMembership: ({ responsibleUserId, membershipId }) => {
+      const active = readActiveMemberInTx(tx, workspaceId, responsibleUserId);
+      return active !== null && active.membershipId === membershipId;
+    },
+    hasUninterruptedAuthority: ({ responsibleUserId }) =>
+      readActiveMemberInTx(tx, workspaceId, responsibleUserId) !== null,
+  };
+}
+
 /**
  * What the active Plan of a Goal lets its Coordinator give to a Worker now, or null while it gives
  * nothing. It is the exact domain that a person approved with this Plan version. A Goal that stops
- * gives nothing any more, and neither does a Plan whose time is over.
+ * gives nothing any more, and neither does a Plan whose time is over or whose finite uses ended.
  */
 export function approvedDomain(
   tx: StorageReadTx,
   row: GoalRow,
   now: number
 ): GoalDomainStatement | null {
-  const { goalId, activePlanVersionId } = row.goal;
+  const { workspaceId, goalId, activePlanVersionId } = row.goal;
   const plan =
     isOpenGoal(row) && activePlanVersionId
       ? readPlanVersion(tx, goalId, activePlanVersionId)
@@ -120,11 +198,161 @@ export function approvedDomain(
     !bindsDomain(gate, intent)
   )
     return null;
-  const { statement } = capturedDomain.parse(intent.goalDomain);
+  const { statement, digest } = capturedDomain.parse(intent.goalDomain);
   const { notAfter, uses } = statement.lifetime;
-  // Nothing counts how often a domain was used, so one that names a number gives nothing.
-  if (uses !== undefined || (notAfter !== undefined && Date.parse(notAfter) <= now)) return null;
+  if (notAfter !== undefined && Date.parse(notAfter) <= now) return null;
+  if (hasWorkPolicyTablesInTx(tx)) {
+    const applicable = readApplicableWorkGrantsInTx(tx, {
+      anchorChain: [{ kind: 'goal', id: goalId, activePlanVersionId }],
+      nowMs: now,
+      continuity: buildGoalContinuityCheck(tx, workspaceId),
+    });
+    const matched = applicable.permits.find(
+      (permit) =>
+        permit.statementId === statement.id &&
+        permit.statementDigest === digest &&
+        permit.planVersionId === activePlanVersionId
+    );
+    if (!matched) return null;
+    return { ...statement, state: 'active' };
+  }
+  // Pre-migration fallback before `work_policy_statements` exists.
+  if (uses !== undefined) return null;
   return { ...statement, state: 'active' };
+}
+
+/**
+ * Atomically consumes one finite use of the Goal's active work grant inside the deciding Workspace
+ * write transaction (S3 §4.3). Refuses fail-closed if the grant is closed, expired, exhausted, or
+ * its responsible member lost uninterrupted membership continuity.
+ */
+export function consumeGoalWorkGrantInTx(
+  tx: StorageWriteTx,
+  input: {
+    readonly row: GoalRow;
+    readonly now: string;
+    readonly actor: ActorRef;
+    readonly requestId: string;
+    readonly turnId: string;
+    readonly threadId: string;
+  }
+): { readonly decisionId: string; readonly grantId: string; readonly useNo: number } | null {
+  if (!hasWorkPolicyTablesInTx(tx)) return null;
+  const { row, now, actor, requestId, turnId, threadId } = input;
+  const { workspaceId, goalId, activePlanVersionId } = row.goal;
+  const nowMs = Date.parse(now);
+  const applicable = readApplicableWorkGrantsInTx(tx, {
+    anchorChain: [{ kind: 'goal', id: goalId, activePlanVersionId }],
+    nowMs,
+    continuity: buildGoalContinuityCheck(tx, workspaceId),
+  });
+  const finitePermit = applicable.permits.find(
+    (permit) => permit.planVersionId === activePlanVersionId && permit.maxUses !== null
+  );
+  if (!finitePermit || finitePermit.maxUses === null) {
+    throw new StorageOperationRefusalError('goal_not_active', {
+      owner: 'Policy',
+      check: 'goal-work-grant-unavailable',
+      stage: 'authorize',
+    });
+  }
+  const decisionId = allocateEntityId('pd');
+  const statementRef = {
+    id: finitePermit.statementId,
+    digest: finitePermit.statementDigest,
+  };
+  const proposalDigest = policyDigest({
+    operation: 'goal.task.dispatch',
+    goalId,
+    planVersionId: activePlanVersionId,
+    grantId: finitePermit.grantId,
+    requestId,
+    turnId,
+  });
+  const principal =
+    actor.kind === 'user'
+      ? ({ kind: 'human', id: actor.id } as const)
+      : ({ kind: 'agent', id: actor.id } as const);
+  recordProductPermissionDecisionInTx(tx, {
+    ownerScope: 'workspace',
+    workspaceId,
+    decision: {
+      decisionId,
+      policyEngineVersion: 'openkit-goal-work-grant-v1',
+      policySnapshotId: finitePermit.statementDigest,
+      subjectSummary: {
+        principal: actor,
+        process: { workspaceId, threadId, turnId },
+      },
+      action: 'goal.task.dispatch',
+      resourceSummary: {
+        goalId,
+        planVersionId: activePlanVersionId,
+        grantId: finitePermit.grantId,
+      },
+      contextSummary: { requestId, threadId, turnId },
+      result: 'allow',
+      reasonCode: 'work_grant_allowed',
+      enforcementPoint: 'goal.task.dispatch@decide',
+      mediation: {
+        operation: 'goal.task.dispatch',
+        stage: 'decide',
+        proposalDigest,
+        authorizationRevision: policyDigest({
+          membershipId: finitePermit.membershipId,
+          authorityRevision: finitePermit.authorityRevision,
+        }),
+        subject: {
+          principal,
+          actor,
+          process: { workspaceId, threadId, turnId },
+          onBehalfOf: null,
+          credentialKind: 'worker-package',
+          responsibleHumanId: row.goal.responsibleUserId,
+        },
+        role: 'final',
+        kernel: { effect: 'allow', reason: 'granted' },
+        invocations: [],
+        consumedStatements: [statementRef],
+      },
+      uses: [{ statement: statementRef, limit: finitePermit.maxUses }],
+      auditActor: actor,
+      now,
+    },
+  });
+  const linkedAudit = tx.get<{ readonly auditEventId: string }>(
+    `SELECT audit_event_id AS auditEventId FROM permission_decisions WHERE decision_id = ?`,
+    decisionId
+  );
+  if (!linkedAudit?.auditEventId) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Policy',
+      check: 'goal-work-grant-audit',
+      stage: 'execute',
+    });
+  }
+  const [edge] = commitPolicyConsumptionEdgesInTx(tx, {
+    decisionId,
+    edges: [
+      {
+        statementId: finitePermit.statementId,
+        statementDigest: finitePermit.statementDigest,
+        grantId: finitePermit.grantId,
+        limit: finitePermit.maxUses,
+      },
+    ],
+    nowMs,
+    auditEventId: linkedAudit.auditEventId,
+    actor,
+  });
+  if (!edge) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Policy',
+      check: 'goal-work-grant-edge',
+      stage: 'execute',
+    });
+  }
+  return { decisionId, grantId: finitePermit.grantId, useNo: edge.useNo };
 }
 
 /** Reads one immutable Plan version of a Goal. */
@@ -317,6 +545,82 @@ export function applyGoalDecision(
       evidence: { generation, policyAllows: true, deadlineAt: expiryOf(gate) },
     });
   else runObjectFactWrite(tx, { ...write, kind: 'fact' });
+
+  // S3 §4.3: Activate the approved Plan's work-scoped Policy grant in the same deciding Workspace
+  // transaction, superseding any prior Plan's permits while preserving restrictions.
+  if (approved && intent.operation === PLAN_APPROVAL && hasWorkPolicyTablesInTx(tx)) {
+    const actorId = gate.deciding_actor_id ?? goal.responsibleUserId;
+    const decidingActor: ActorRef = { kind: 'user', id: actorId };
+    const member = readActiveMemberInTx(tx, goal.workspaceId, goal.responsibleUserId);
+    if (!member) {
+      throw new StorageOperationRefusalError('goal_request_stale', {
+        owner: 'Policy',
+        check: 'goal-plan-member-active',
+        stage: 'authorize',
+      });
+    }
+    const supersedeAudit = prepareAuditEvent({
+      workspaceId: goal.workspaceId,
+      threadId: goal.threadId,
+      requestId,
+      actor: decidingActor,
+      category: 'system',
+      action: 'work_policy.grant.end',
+      resource: `goal:${goal.goalId}`,
+      outcome: 'succeeded',
+      summary: `Superseded prior work grants for Goal ${goal.goalId} on Plan ${intent.planVersionId}.`,
+      now: new Date(now),
+    });
+    const closedPrior = endWorkGrantsForOwnerInTx(tx, {
+      anchorKind: 'goal',
+      anchorId: goal.goalId,
+      cause: 'plan_superseded',
+      effectiveAt: now,
+      auditEventId: supersedeAudit.id,
+      actor: decidingActor,
+      preserveRestrictions: true,
+    });
+    if (closedPrior.length > 0) {
+      appendAuditEvent(tx, supersedeAudit);
+    }
+
+    const { statement, digest } = capturedDomain.parse(intent.goalDomain);
+    const foundingAudit = prepareAuditEvent({
+      workspaceId: goal.workspaceId,
+      threadId: goal.threadId,
+      requestId,
+      actor: decidingActor,
+      category: 'system',
+      action: 'work_policy.grant.activate',
+      resource: `goal:${goal.goalId}`,
+      outcome: 'succeeded',
+      summary: `Activated work grant for Goal ${goal.goalId} Plan ${intent.planVersionId}.`,
+      now: new Date(now),
+    });
+    appendAuditEvent(tx, foundingAudit);
+    activateWorkPolicyStatementInTx(tx, {
+      grantId: foundingAudit.id,
+      statementId: statement.id,
+      statementDigest: digest,
+      anchorKind: 'goal',
+      anchorId: goal.goalId,
+      author: decidingActor,
+      responsibleUserId: goal.responsibleUserId,
+      effect: 'allow',
+      notAfterMs:
+        statement.lifetime.notAfter !== undefined ? Date.parse(statement.lifetime.notAfter) : null,
+      maxUses: statement.lifetime.uses ?? null,
+      planVersionId: intent.planVersionId,
+      approvalId: gate.request_id,
+      foundingDecisionId: null,
+      membershipId: member.membershipId,
+      authorityRevision: String(member.revision),
+      createdAt: now,
+      subjects: statement.scope.subjects.map(encodeWorkGrantSubject),
+      actions: [...statement.scope.actions],
+      resources: statement.scope.resources.map(encodeWorkGrantResource),
+    });
+  }
 }
 
 function expiryOf(gate: StoredGateRow): string {

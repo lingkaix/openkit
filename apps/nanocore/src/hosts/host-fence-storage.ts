@@ -10,6 +10,7 @@ import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { isCurrentDeploymentAdministratorInTx, presentControlFacts } from '../auth/identity-tx.js';
 import { countUncollectedWorkers } from '../files/workspace-snapshot-chain.js';
+import { pruneSettledWorkerControlStateInTx } from '../runtime/worker-control-storage-ops.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
@@ -519,6 +520,8 @@ export const hostFenceStorageOperations = defineOwnerStorageOperations('Hosts', 
         refuse('revision_conflict', 'host-fence.revision', 'load');
       endHostCredentialsInTx(ctx.tx, host, ctx.now);
       fenceHostInTx(ctx, hostId);
+      // Bounded cleanup of settled H control rows whose superseding epoch fence proof is retained (S3 §4.5).
+      pruneSettledWorkerControlStateInTx(ctx.tx);
     },
   },
 

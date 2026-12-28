@@ -162,15 +162,29 @@ export function prepareAuditEvent(input: AuditEventInput): PreparedAuditEvent {
   return { ...event, createdAt, occurredAt };
 }
 
+/** Typed Worker-environment purge decision columns carried on Workspace `audit_events` (S3 §4.5). */
+export interface PurgeAuditColumns {
+  readonly inputHash: string;
+  readonly outcome: 'purged' | 'retained' | 'unknown';
+  readonly state: 'purge-pending' | 'purged' | 'unknown';
+  readonly revision: number;
+  readonly decidedAt: string;
+}
+
 /**
  * Appends one prepared audit event inside the caller's own storage operation.
  *
  * Use this for every audit that belongs to an effect, so that both commit or neither does. The
  * function grants no authority. The event keeps the identity that `prepareAuditEvent` gave it.
  */
-export function appendAuditEvent(tx: Pick<StorageWriteTx, 'run'>, input: KernelAuditEvent): void {
+export function appendAuditEvent(
+  tx: Pick<StorageWriteTx, 'run'>,
+  input: KernelAuditEvent,
+  extras?: { readonly purgeDecision?: PurgeAuditColumns | undefined }
+): void {
   assertNoUnsafeAuditValue(input);
   const event = KernelAuditEventSchema.parse(input);
+  const purge = extras?.purgeDecision;
   // Omit unknown optional authentication so snapshot rollback keeps its captured native format.
   const values = {
     audit_event_id: event.id,
@@ -210,6 +224,15 @@ export function appendAuditEvent(tx: Pick<StorageWriteTx, 'run'>, input: KernelA
     ...(event.supplyPublication === undefined
       ? {}
       : { supply_publication_json: JSON.stringify(event.supplyPublication) }),
+    ...(purge === undefined
+      ? {}
+      : {
+          purge_input_hash: purge.inputHash,
+          purge_outcome: purge.outcome,
+          purge_state: purge.state,
+          purge_revision: purge.revision,
+          purge_decided_at: purge.decidedAt,
+        }),
     outcome: event.outcome,
     severity: event.severity,
     summary: event.summary,

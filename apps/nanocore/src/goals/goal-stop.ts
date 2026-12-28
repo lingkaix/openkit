@@ -1,9 +1,14 @@
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { stopAgent, stopAgentEffects } from '../history/agent-stop.js';
 import {
   type HistoryReader,
   type HistoryWriter,
   refuseHistoryConflict,
 } from '../history/history-events.js';
+import {
+  endWorkGrantsForOwnerInTx,
+  hasWorkPolicyTablesInTx,
+} from '../policy/work-policy-grants.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import {
   type AgentRow,
@@ -77,6 +82,40 @@ export function stopGoalEffects(reader: HistoryReader, row: GoalRow): LifecycleE
   ];
 }
 
+function closeGoalWorkGrants(
+  writer: HistoryWriter,
+  goal: Pick<GoalFact, 'workspaceId' | 'threadId' | 'goalId'>,
+  actorId: string,
+  target: 'Completed' | 'Failed' | 'Cancelled'
+): void {
+  if (!hasWorkPolicyTablesInTx(writer.tx)) return;
+  const actor = { kind: 'user' as const, id: actorId };
+  const closeAudit = prepareAuditEvent({
+    workspaceId: goal.workspaceId,
+    threadId: goal.threadId,
+    requestId: writer.requestId,
+    actor,
+    category: 'system',
+    action: 'work_policy.grant.end',
+    resource: `goal:${goal.goalId}`,
+    outcome: 'succeeded',
+    summary: `Closed work grants for Goal ${goal.goalId} (${target}).`,
+    now: new Date(writer.now),
+  });
+  const closed = endWorkGrantsForOwnerInTx(writer.tx, {
+    anchorKind: 'goal',
+    anchorId: goal.goalId,
+    cause: target === 'Cancelled' ? 'cancelled' : 'container_closed',
+    effectiveAt: writer.now,
+    auditEventId: closeAudit.id,
+    actor,
+    preserveRestrictions: true,
+  });
+  if (closed.length > 0) {
+    appendAuditEvent(writer.tx, closeAudit);
+  }
+}
+
 /**
  * Stops a Goal and everything that works for it. The Goal has ended when this returns, unless
  * something still works for it. Then `settleGoal` ends it. A drain of the whole Workspace takes the
@@ -96,6 +135,7 @@ export function stopGoal(writer: HistoryWriter, row: GoalRow, input: GoalEnding)
         ...(input.target === 'Completed' ? { completion: input.completion } : {}),
       },
     });
+  closeGoalWorkGrants(writer, goal, input.actorId, input.target);
   stopAgent(writer, coordinator, deadlineOf(now));
   for (const task of openTasks(tx, goal)) stopTask(writer, task, input);
   endStoppedGoal(writer, goal);
@@ -226,6 +266,7 @@ function endStoppedGoal(
     stopping: null,
     disposition,
   });
+  closeGoalWorkGrants(writer, row.goal, actorId, target);
   return true;
 }
 

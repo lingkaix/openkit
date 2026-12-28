@@ -1,25 +1,16 @@
-import { mkdir, readFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
-import {
-  type SubmitTurnFeedbackRequest,
-  type TurnFeedbackResponse,
-  TurnFeedbackResponseSchema,
-} from '@openkit/app-api-schemas';
+import type { SubmitTurnFeedbackRequest, TurnFeedbackResponse } from '@openkit/app-api-schemas';
 import {
   type ActorRef,
   ActorRefSchema,
-  AutomationIdSchema,
   RequestIdSchema,
-  readRetainedV1,
   TurnIdSchema,
-  UserIdSchema,
   WorkspaceIdSchema,
-  writeRetainedV1,
 } from '@openkit/protocol';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
-import { writeFileAtomicAsync } from '../storage/atomic-file-write.js';
+import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/control-store.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   defineOwnerStorageOperations,
   type EarlierRequest,
@@ -28,7 +19,6 @@ import {
   type StorageWriteContext,
   type StoredIdempotencyReceipt,
 } from '../storage/core-write-operation-table.js';
-import { resolveDataRootPath } from '../storage/fs-layout.js';
 import {
   assertAggregateSchemaVersion,
   decodePrincipalColumns,
@@ -38,33 +28,31 @@ import {
 import {
   assertActorIsCaller,
   authorizeWorkspaceCaller,
+  mayReadThreadRecord,
   parseStorageCaller,
+  type StorageCaller,
 } from '../storage/storage-caller.js';
-import { getTurnMetadata, type WorkspaceHistoryScope } from './work-history.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
+import { readThreadRow, readTurnRow } from './history-records.js';
+import type { WorkspaceHistoryScope } from './work-history.js';
 
-/** Canonical DDL for `turn_feedback` in Workspace SQLite (S3 §§4.2, 4.5). */
-export const TURN_FEEDBACK_TABLE_DDL = `
-CREATE TABLE IF NOT EXISTS turn_feedback (
-  turn_id TEXT NOT NULL REFERENCES control_turns(id) ON DELETE RESTRICT,
-  ordinal INTEGER NOT NULL CHECK (typeof(ordinal) = 'integer' AND ordinal >= 0),
-  schema_version INTEGER NOT NULL DEFAULT 1 CHECK (schema_version = 1),
-  request_id TEXT,
-  actor_kind TEXT NOT NULL CHECK (actor_kind IN ('user', 'agent', 'automation', 'integration', 'system')),
-  actor_id TEXT NOT NULL,
-  responsible_user_id TEXT,
-  submitted_at TEXT NOT NULL,
-  rating TEXT CHECK (rating IS NULL OR rating IN ('good', 'bad')),
-  note TEXT,
-  extensions_json TEXT,
-  PRIMARY KEY (turn_id, ordinal),
-  CHECK ((actor_kind = 'user' AND responsible_user_id IS NULL) OR actor_kind <> 'user')
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_turn_feedback_turn_request
-  ON turn_feedback(turn_id, request_id)
-  WHERE request_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_turn_feedback_turn_ordinal
-  ON turn_feedback(turn_id, ordinal);
-`;
+const FeedbackRatingSchema = z.enum(['good', 'bad']).nullable();
+
+const FeedbackResponseSchema = z.object({
+  turnId: TurnIdSchema,
+  agentId: z.string().min(1).nullable(),
+  rating: FeedbackRatingSchema,
+  note: z.string().nullable(),
+  createdAt: z.string().min(1),
+  history: z.array(
+    z.object({
+      actor: ActorRefSchema,
+      submittedAt: z.string().min(1),
+      rating: FeedbackRatingSchema,
+      note: z.string().nullable(),
+    })
+  ),
+});
 
 interface RawTurnFeedbackRow {
   readonly turnId: string;
@@ -78,6 +66,17 @@ interface RawTurnFeedbackRow {
   readonly rating: 'good' | 'bad' | null;
   readonly note: string | null;
   readonly extensionsJson: string | null;
+}
+
+/** One decoded relational `turn_feedback` submission row. */
+export interface DecodedTurnFeedbackRow {
+  readonly turnId: string;
+  readonly ordinal: number;
+  readonly requestId: string | null;
+  readonly actor: ActorRef;
+  readonly submittedAt: string;
+  readonly rating: 'good' | 'bad' | null;
+  readonly note: string | null;
 }
 
 const FEEDBACK_SELECT = `SELECT
@@ -102,7 +101,7 @@ function feedbackIntegrityError(check: string): never {
   });
 }
 
-function decodeFeedbackRow(row: RawTurnFeedbackRow) {
+function decodeFeedbackRow(row: RawTurnFeedbackRow): DecodedTurnFeedbackRow {
   assertAggregateSchemaVersion(row.schemaVersion, 1);
   validateExtensionsJson(row.extensionsJson, { authority: 'descriptive', owner: 'History' });
   if (row.rating !== null && row.rating !== 'good' && row.rating !== 'bad') {
@@ -138,6 +137,67 @@ function readTurnAgentIdInTx(tx: StorageReadTx, turnId: string): string | null |
   }
 }
 
+function requireVisibleTurnInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  turnId: string,
+  caller: StorageCaller
+): void {
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const turn = readTurnRow(tx, owner, turnId);
+  if (!turn) {
+    throw new StorageOperationRefusalError('not_found', {
+      owner: 'History',
+      check: 'turn-feedback-turn',
+      stage: 'authorize',
+    });
+  }
+  const thread = readThreadRow(tx, owner, turn.turn.threadId);
+  if (!thread || !mayReadThreadRecord(thread.thread, caller)) {
+    throw new StorageOperationRefusalError('not_found', {
+      owner: 'History',
+      check: 'turn-feedback-visibility',
+      stage: 'authorize',
+    });
+  }
+}
+
+/** Returns true when the migrated `turn_feedback` table is present in this Workspace DB. */
+export function hasTurnFeedbackTableInTx(tx: StorageReadTx): boolean {
+  return (
+    tx.get(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turn_feedback'`) !==
+    undefined
+  );
+}
+
+/** Verifies every retained `turn_feedback` row and ordinal contiguity per Turn (backup/copy check). */
+export function verifyTurnFeedbackTableInTx(tx: StorageReadTx): void {
+  const rows = tx.all<RawTurnFeedbackRow>(`${FEEDBACK_SELECT} ORDER BY turn_id ASC, ordinal ASC`);
+  let currentTurnId: string | null = null;
+  let expectedOrdinal = 0;
+  for (const row of rows) {
+    const entry = decodeFeedbackRow(row);
+    if (entry.turnId !== currentTurnId) {
+      if (readTurnAgentIdInTx(tx, entry.turnId) === undefined) {
+        feedbackIntegrityError('turn-feedback-dangling-turn');
+      }
+      currentTurnId = entry.turnId;
+      expectedOrdinal = 0;
+    }
+    if (entry.ordinal !== expectedOrdinal) {
+      feedbackIntegrityError('turn-feedback-ordinal-gap');
+    }
+    expectedOrdinal += 1;
+  }
+}
+
+/** Lists all decoded `turn_feedback` rows in deterministic `(turn_id, ordinal)` export order. */
+export function listTurnFeedbackRowsInTx(tx: StorageReadTx): readonly DecodedTurnFeedbackRow[] {
+  return tx
+    .all<RawTurnFeedbackRow>(`${FEEDBACK_SELECT} ORDER BY turn_id ASC, ordinal ASC`)
+    .map(decodeFeedbackRow);
+}
+
 /**
  * Reads the ordered feedback history and current latest rating/note for one Turn directly from
  * `turn_feedback` in Workspace SQLite (S3 §§4.2, 4.5). Agent identity comes from the Turn.
@@ -160,7 +220,7 @@ export function readTurnFeedbackInTx(
   });
   const first = decoded[0]!;
   const last = decoded[decoded.length - 1]!;
-  return TurnFeedbackResponseSchema.parse({
+  return FeedbackResponseSchema.parse({
     turnId,
     agentId,
     rating: last.rating,
@@ -418,7 +478,7 @@ export const turnFeedbackOperations = defineOwnerStorageOperations('History', {
     },
     authorize: (ctx: StorageReadContext, input: AppendFeedbackInput) =>
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    validateOutput: (value: unknown) => TurnFeedbackResponseSchema.parse(value),
+    validateOutput: (value: unknown) => FeedbackResponseSchema.parse(value),
     receipt: {
       mode: 'required',
       commandName: 'turn.feedback',
@@ -445,12 +505,14 @@ export const turnFeedbackOperations = defineOwnerStorageOperations('History', {
       requested: (_ctx: StorageReadContext, input: AppendFeedbackInput) => input.turnId,
       key: (response: TurnFeedbackResponse) => response.turnId,
       project: (tx: StorageReadTx, input: AppendFeedbackInput) => {
+        requireVisibleTurnInTx(tx, input.workspaceId, input.turnId, input.caller);
         const current = readTurnFeedbackInTx(tx, input.turnId);
         if (!current) feedbackIntegrityError('turn-feedback-project-missing');
         return current;
       },
     },
     handler: (ctx: StorageWriteContext, input: AppendFeedbackInput): void => {
+      requireVisibleTurnInTx(ctx.tx, input.workspaceId, input.turnId, input.caller);
       appendTurnFeedbackInTx(ctx.tx, {
         workspaceId: input.workspaceId,
         turnId: input.turnId,
@@ -481,115 +543,76 @@ export const turnFeedbackOperations = defineOwnerStorageOperations('History', {
     authorize: (ctx: StorageReadContext, input: ReadFeedbackInput) =>
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
     validateOutput: (value: unknown) =>
-      value === null ? null : TurnFeedbackResponseSchema.parse(value),
-    handler: (ctx: StorageReadContext, input: ReadFeedbackInput) =>
-      readTurnFeedbackInTx(ctx.tx, input.turnId),
+      value === null ? null : FeedbackResponseSchema.parse(value),
+    handler: (ctx: StorageReadContext, input: ReadFeedbackInput) => {
+      requireVisibleTurnInTx(ctx.tx, input.workspaceId, input.turnId, input.caller);
+      return readTurnFeedbackInTx(ctx.tx, input.turnId);
+    },
   },
 });
 
-// Temporary pre-journal cutover shim while drizzle/workspace is held by C-POLICY-BUILD (1054);
-// deleted immediately when drizzle/workspace migration adds `turn_feedback`.
-const StoredFeedbackActorV1Schema = z.union([
-  z.object({ kind: z.literal('user'), id: UserIdSchema }).strict(),
-  z
-    .object({
-      kind: z.enum(['agent', 'integration', 'system']),
-      id: z.string().min(1),
-      responsibleUserId: UserIdSchema.nullable(),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal('automation'),
-      id: AutomationIdSchema,
-      responsibleUserId: UserIdSchema.nullable(),
-    })
-    .strict(),
-]);
-const StoredFeedbackRatingV1Schema = z.enum(['good', 'bad']).nullable();
-const StoredTurnFeedbackV1Schema = z
-  .object({
-    turnId: TurnIdSchema,
-    agentId: z.string().min(1).nullable(),
-    rating: StoredFeedbackRatingV1Schema,
-    note: z.string().nullable(),
-    createdAt: z.string().min(1),
-    history: z.array(
-      z
-        .object({
-          actor: StoredFeedbackActorV1Schema,
-          submittedAt: z.string().min(1),
-          rating: StoredFeedbackRatingV1Schema,
-          note: z.string().nullable(),
-        })
-        .passthrough()
-    ),
-  })
-  .passthrough();
-
-const submissions = new Map<string, Promise<unknown>>();
-
 /**
- * Adds one submission to the feedback of a Turn that the caller may see, and makes it the current one.
- *
- * Every earlier submission stays in the history with its author.
+ * Adds one authenticated submission to the relational `turn_feedback` table of a visible Turn
+ * inside a serialized Workspace storage transaction with required idempotency receipt (S3 §§4.2, 4.5).
  */
 export async function submitTurnFeedback(
   scope: WorkspaceHistoryScope,
   turnId: string,
-  { rating, note }: SubmitTurnFeedbackRequest,
+  submission: SubmitTurnFeedbackRequest & { readonly requestId: string },
   actor: ActorRef
 ): Promise<TurnFeedbackResponse> {
-  const turn = await getTurnMetadata(scope, turnId);
-  const path = resolveDataRootPath(
-    scope.dataRoot,
-    'workspaces',
-    scope.owner.workspaceId,
-    'threads',
-    turn.threadId,
-    'turns',
-    turn.id,
-    'feedback.json'
-  );
-  const submit = async (): Promise<TurnFeedbackResponse> => {
-    const submittedAt = new Date().toISOString();
-    const current = (await readFeedback(path, turn.id)) ?? {
-      createdAt: submittedAt,
-      turnId: turn.id,
-      agentId: turn.agentId ?? null,
-      history: [],
-    };
-    const updated = {
-      ...current,
-      note,
-      rating,
-      history: [...current.history, { actor, submittedAt, rating, note }],
-    };
-    await mkdir(dirname(path), { recursive: true });
-    await writeFileAtomicAsync(path, `${JSON.stringify(writeRetainedV1(updated), null, 2)}\n`);
-    return TurnFeedbackResponseSchema.parse(updated);
-  };
-  const submission = (submissions.get(path) ?? Promise.resolve()).then(submit, submit);
-  submissions.set(path, submission);
+  const target = await workspaceTarget(scope.dataRoot, scope.owner.workspaceId, {
+    access: 'write',
+    signal: scope.signal,
+  });
   try {
-    return await submission;
-  } finally {
-    if (submissions.get(path) === submission) submissions.delete(path);
+    const { value } = await getCoreStorageClient(scope.dataRoot).write(
+      target,
+      turnFeedbackOperations.ops.append,
+      {
+        workspaceId: scope.owner.workspaceId,
+        turnId,
+        requestId: submission.requestId,
+        rating: submission.rating,
+        note: submission.note,
+        actor,
+        caller: scope.caller,
+      },
+      { signal: scope.signal }
+    );
+    return value;
+  } catch (error) {
+    if (error instanceof StorageOperationRefusalError && error.code === 'not_found') {
+      throw new StoreRecordNotFoundError(`Turn not found: ${turnId}`, { cause: error });
+    }
+    throw error;
   }
 }
 
-async function readFeedback(path: string, turnId: string) {
-  let text: string;
+/** Reads the relational `turn_feedback` history of one visible Turn off-Main. */
+export async function readTurnFeedback(
+  scope: WorkspaceHistoryScope,
+  turnId: string
+): Promise<TurnFeedbackResponse | null> {
+  const target = await workspaceTarget(scope.dataRoot, scope.owner.workspaceId, {
+    access: 'read',
+    signal: scope.signal,
+  });
   try {
-    text = await readFile(path, 'utf8');
+    return await getCoreStorageClient(scope.dataRoot).read(
+      target,
+      turnFeedbackOperations.ops.read,
+      {
+        workspaceId: scope.owner.workspaceId,
+        turnId,
+        caller: scope.caller,
+      },
+      { signal: scope.signal }
+    );
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    if (error instanceof StorageOperationRefusalError && error.code === 'not_found') {
+      throw new StoreRecordNotFoundError(`Turn not found: ${turnId}`, { cause: error });
+    }
     throw error;
   }
-  const feedback = readRetainedV1(JSON.parse(text), (value) =>
-    StoredTurnFeedbackV1Schema.parse(value)
-  );
-  if (feedback.turnId !== turnId)
-    throw new Error('Feedback Turn identity does not match its owner.');
-  return feedback;
 }

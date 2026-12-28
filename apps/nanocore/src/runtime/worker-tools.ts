@@ -1022,6 +1022,15 @@ export function createWorkerTools(
             true
           )
         : undefined;
+    const startWasAllowed = startDecision?.result === 'allow' || isRoutineBaselineAllow;
+    const baselineAdmissionProof =
+      isRoutineBaselineAllow && recordsTeamDecision
+        ? ({
+            kind: 'baseline',
+            policySnapshotId: first.policyRevision,
+            enforcementPoint: 'worker.tool-call',
+          } as const)
+        : undefined;
     const started = await startCapabilityCallOffMain(owner, {
       callId: id,
       context: {
@@ -1042,6 +1051,7 @@ export function createWorkerTools(
         redactionClass: 'metadata-only',
       },
       ...(startDecision ? { decision: startDecision } : {}),
+      ...(baselineAdmissionProof ? { admissionProof: baselineAdmissionProof } : {}),
     });
     if (!started.inserted)
       return (
@@ -1068,7 +1078,7 @@ export function createWorkerTools(
         const now = await check();
         if (now.refusal) {
           if (approval) await storeLater(decisionOf(now, approval, false));
-          else if (recordsTeamDecision && now.decided && startDecision?.result === 'allow')
+          else if (recordsTeamDecision && now.decided && startWasAllowed)
             await storeLater(decidedOf(now, false));
           return now.refusal;
         }
@@ -1100,7 +1110,7 @@ export function createWorkerTools(
                   false
                 )
               );
-            else if (recordsTeamDecision && startDecision?.result === 'allow')
+            else if (recordsTeamDecision && startWasAllowed)
               await storeLater(
                 decidedOf(
                   {
@@ -1116,7 +1126,7 @@ export function createWorkerTools(
           }
         }
         if (needsApproval && !approval) {
-          if (recordsTeamDecision && startDecision?.result === 'allow')
+          if (recordsTeamDecision && startWasAllowed)
             await storeLater(
               decidedOf(
                 {
@@ -1142,7 +1152,14 @@ export function createWorkerTools(
           );
           return { status: 'denied', code: 'approval_required', result };
         }
-        if (recordsTeamDecision && !startDecision && !gateRecorded)
+        const nowIsRoutineBaselineAllow =
+          !approval &&
+          !needsApproval &&
+          !gateRecorded &&
+          now.evaluatedRules !== undefined &&
+          now.evaluatedRules.entries.length === 0 &&
+          !now.evaluatedRules.truncated;
+        if (recordsTeamDecision && !startDecision && !gateRecorded && !nowIsRoutineBaselineAllow)
           await storeLater(decidedOf(now, true));
         try {
           isSending = true;
@@ -1167,11 +1184,7 @@ export function createWorkerTools(
           return end;
         } catch (error) {
           used = !isWithoutContact(error, server);
-          if (
-            recordsTeamDecision &&
-            isDecisionRefusal(error) &&
-            startDecision?.result === 'allow'
-          ) {
+          if (recordsTeamDecision && isDecisionRefusal(error) && startWasAllowed) {
             const evidence = decisionEvidenceOf(error);
             await storeLater(
               decidedOf(

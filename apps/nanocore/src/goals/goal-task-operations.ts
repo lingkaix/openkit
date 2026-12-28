@@ -50,7 +50,7 @@ import {
   type StorageCaller,
 } from '../storage/storage-caller.js';
 import { readCard, readTaskLink, readTaskLinks, writeTaskLink } from './goal-cards.js';
-import { approvedDomain } from './goal-decisions.js';
+import { approvedDomain, consumeGoalWorkGrantInTx } from './goal-decisions.js';
 import { requireTaskTakesWork, taskKey } from './goal-task-state.js';
 import { createTask, createTaskEffects } from './goal-tasks.js';
 
@@ -437,13 +437,28 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
       const row = requireGoal(tx, input);
       const { goal } = row;
       if (!generation) throw new StorageOperationRefusalError('recovery_required');
-      // The domain of one Plan version never changes, so only its time can be over since `plan`.
-      if (!approvedDomain(tx, row, Date.parse(now))) refuse('goal_not_active', 'goal-domain');
+      // The domain of one Plan version never changes, so only its time or finite uses can end since `plan`.
+      const domain = approvedDomain(tx, row, Date.parse(now));
+      if (!domain) {
+        refuse('goal_not_active', 'goal-domain');
+        return;
+      }
       // Without other work nothing would wake the Coordinator to ask again, so such a Task always waits.
       if (!input.hasRoom && hasWork(tx, input)) refuse('scheduler_queue_full', 'goal-task-room');
       const owner = ownerOf(input);
       const writer = { tx, now, owner, contentRoot, requestId, generation };
       const { threadId, turnId } = idsOf(input);
+      const coordinatorActor = triggerActorOf(input);
+      if (domain.lifetime.uses !== undefined) {
+        consumeGoalWorkGrantInTx(tx, {
+          row,
+          now,
+          actor: coordinatorActor,
+          requestId,
+          turnId,
+          threadId,
+        });
+      }
       const link = { goalId, cardId, threadId, planVersionId, cardRevision, intentRevision };
       if (input.taskThreadId) writeTaskLink(tx, link);
       else {
@@ -464,7 +479,6 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
       }
       const thread = readThreadRow(tx, owner, threadId);
       if (!thread) throw historyIntegrityError('goal-task-thread');
-      const coordinatorActor = triggerActorOf(input);
       const coordinatorDelegatedBy = resolveDelegatedBy({
         kind: 'direct',
         actor: coordinatorActor,

@@ -1,3 +1,4 @@
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { stopAgent, stopAgentEffects } from '../history/agent-stop.js';
 import {
   closeOutRequests,
@@ -14,6 +15,10 @@ import {
 } from '../history/history-events.js';
 import { readActiveTurnRow, readThreadRow } from '../history/history-records.js';
 import { cancelTurn, cancelTurnEffects, stopsAtOnce } from '../history/history-turns.js';
+import {
+  endWorkGrantsForOwnerInTx,
+  hasWorkPolicyTablesInTx,
+} from '../policy/work-policy-grants.js';
 import { agentScopeKey } from '../storage/lifecycle-bindings-agents.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import {
@@ -146,6 +151,49 @@ export function stopTaskEffects(reader: HistoryReader, task: TaskRow): Lifecycle
   ];
 }
 
+function closeTaskWorkGrants(
+  writer: HistoryWriter,
+  task: { readonly workspaceId: string; readonly threadId: string; readonly taskId: string },
+  actorId: string,
+  cause: 'cancelled' | 'container_closed'
+): void {
+  if (!hasWorkPolicyTablesInTx(writer.tx)) return;
+  const actor = { kind: 'user' as const, id: actorId };
+  const closeAudit = prepareAuditEvent({
+    workspaceId: task.workspaceId,
+    threadId: task.threadId,
+    requestId: writer.requestId,
+    actor,
+    category: 'system',
+    action: 'work_policy.grant.end',
+    resource: `task:${task.taskId}`,
+    outcome: 'succeeded',
+    summary: `Closed work grants for Task ${task.taskId} (${cause}).`,
+    now: new Date(writer.now),
+  });
+  const closedByTask = endWorkGrantsForOwnerInTx(writer.tx, {
+    anchorKind: 'task',
+    anchorId: task.taskId,
+    cause,
+    effectiveAt: writer.now,
+    auditEventId: closeAudit.id,
+    actor,
+    preserveRestrictions: true,
+  });
+  const closedByThread = endWorkGrantsForOwnerInTx(writer.tx, {
+    anchorKind: 'thread',
+    anchorId: task.threadId,
+    cause,
+    effectiveAt: writer.now,
+    auditEventId: closeAudit.id,
+    actor,
+    preserveRestrictions: true,
+  });
+  if (closedByTask.length > 0 || closedByThread.length > 0) {
+    appendAuditEvent(writer.tx, closeAudit);
+  }
+}
+
 /**
  * Stops a Task: it takes no message any more, nobody can approve its open requests, and what can end
  * at once ends. `settleTask` ends it when its Worker has stopped.
@@ -173,6 +221,7 @@ export function stopTask(
       patch: { target_terminal: 'Cancelled', terminalReason: reason },
     }),
   });
+  closeTaskWorkGrants(writer, fact, actorId, 'cancelled');
   for (const gate of requests)
     endPendingGate(tx, gate, {
       reason: 'task-stopped',
@@ -236,6 +285,12 @@ export function settleTask(writer: HistoryWriter, task: TaskRow, actorId: string
     requestId: writer.requestId,
     decide: () => ({ authorized: true, patch: { terminalReceiptKey: originalKey } }),
   });
+  closeTaskWorkGrants(
+    writer,
+    { workspaceId, threadId, taskId },
+    actorId,
+    end.failed ? 'container_closed' : 'cancelled'
+  );
   if (end.closed.length > 0) {
     const thread = readThreadRow(writer.tx, writer.owner, threadId);
     if (!thread) return refuseHistoryConflict('goal-task-thread');

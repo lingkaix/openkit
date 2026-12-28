@@ -214,6 +214,34 @@ function policyConflictError(check: string): never {
   });
 }
 
+/** Returns true when the migrated `work_policy_statements` tables exist in this database. */
+export function hasWorkPolicyTablesInTx(tx: StorageReadTx): boolean {
+  return (
+    tx.get(
+      `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'work_policy_statements'`
+    ) !== undefined
+  );
+}
+
+/** Verifies every work-policy statement, selector child, live key, and consumption edge in `tx`. */
+export function verifyWorkPolicyTablesInTx(tx: StorageReadTx): void {
+  verifyPolicyConsumptionIntegrityInTx(tx);
+  for (const { grantId } of tx.all<{ readonly grantId: string }>(
+    'SELECT grant_id AS grantId FROM work_policy_statements ORDER BY created_at ASC, grant_id ASC'
+  )) {
+    const loaded = loadStatementWithChildrenInTx(tx, grantId);
+    if (!loaded) policyIntegrityError('work-grant-verify-missing');
+  }
+  const danglingLive = tx.get<{ readonly grantId: string }>(
+    `SELECT g.grant_id AS grantId
+     FROM scoped_policy_grants g
+     LEFT JOIN work_policy_statements s ON s.grant_id = g.grant_id
+     WHERE s.grant_id IS NULL
+     LIMIT 1`
+  );
+  if (danglingLive) policyIntegrityError('work-grant-dangling-live-key');
+}
+
 /** Proves whether `child` selectors lie strictly inside `parent` selectors (S3 §4.3). */
 export function workGrantScopeContains(
   parent: Pick<WorkPolicyStatementRecord, 'subjects' | 'actions' | 'resources'>,
@@ -460,6 +488,14 @@ export function activateWorkPolicyStatementInTx(
   return loaded;
 }
 
+function hasMediationJsonColumn(tx: StorageReadTx): boolean {
+  return (
+    tx.get(
+      `SELECT 1 FROM pragma_table_info('permission_decisions') WHERE name = 'mediation_json'`
+    ) !== undefined
+  );
+}
+
 /**
  * Verifies complete consumption integrity across `permission_decisions` and `policy_statement_uses`
  * inside `tx` before trusting any index tail (S3 §4.3, Verdict R1 finding 3).
@@ -476,6 +512,14 @@ export function verifyPolicyConsumptionIntegrityInTx(
   tx: StorageReadTx,
   excludePendingDecisionId?: string
 ): void {
+  const expectedExpr = hasMediationJsonColumn(tx)
+    ? `CASE
+         WHEN d.consumption_count > 0 THEN d.consumption_count
+         WHEN d.mediation_json IS NOT NULL AND json_valid(d.mediation_json)
+           THEN coalesce(json_array_length(d.mediation_json, '$.consumedStatements'), 0)
+         ELSE 0
+       END`
+    : 'd.consumption_count';
   const badCardinality = excludePendingDecisionId
     ? tx.get<{ readonly decisionId: string }>(
         `SELECT d.decision_id AS decisionId
@@ -487,7 +531,7 @@ export function verifyPolicyConsumptionIntegrityInTx(
          ) u ON u.decision_id = d.decision_id
          WHERE d.decision_id <> ?
            AND (
-             d.consumption_count <> coalesce(u.actual_count, 0)
+             (${expectedExpr}) <> coalesce(u.actual_count, 0)
              OR (coalesce(u.actual_count, 0) > 0 AND (d.result <> 'allow' OR u.min_ord <> 0 OR u.max_ord <> u.actual_count - 1))
            )
          LIMIT 1`,
@@ -501,7 +545,7 @@ export function verifyPolicyConsumptionIntegrityInTx(
            FROM policy_statement_uses
            GROUP BY decision_id
          ) u ON u.decision_id = d.decision_id
-         WHERE d.consumption_count <> coalesce(u.actual_count, 0)
+         WHERE (${expectedExpr}) <> coalesce(u.actual_count, 0)
             OR (coalesce(u.actual_count, 0) > 0 AND (d.result <> 'allow' OR u.min_ord <> 0 OR u.max_ord <> u.actual_count - 1))
          LIMIT 1`
       );
@@ -745,8 +789,16 @@ export function commitPolicyConsumptionEdgesInTx(
   if (input.edges.length === 0) return [];
   verifyPolicyConsumptionIntegrityInTx(tx, input.decisionId);
 
+  const expectedExpr = hasMediationJsonColumn(tx)
+    ? `CASE
+         WHEN consumption_count > 0 THEN consumption_count
+         WHEN mediation_json IS NOT NULL AND json_valid(mediation_json)
+           THEN coalesce(json_array_length(mediation_json, '$.consumedStatements'), 0)
+         ELSE 0
+       END`
+    : 'consumption_count';
   const decision = tx.get<{ readonly result: string; readonly consumptionCount: number }>(
-    `SELECT result, consumption_count AS consumptionCount
+    `SELECT result, (${expectedExpr}) AS consumptionCount
      FROM permission_decisions
      WHERE decision_id = ?`,
     input.decisionId

@@ -15,6 +15,7 @@ import { conversationActivityOperations } from '../history/conversation-activity
 import { conversationTurnOperations } from '../history/conversation-turn-operations.js';
 import { conversationWorkerTurnOperations } from '../history/conversation-worker-turn-operations.js';
 import { evidenceBundleReadOperations } from '../history/evidence-bundle-reads.js';
+import { turnFeedbackOperations } from '../history/feedback.js';
 import { gateStorageOperations } from '../history/gate.js';
 import { gateDeliveryOperations } from '../history/gate-delivery-operations.js';
 import { historySearchOperations } from '../history/history-message-search.js';
@@ -72,6 +73,7 @@ export const historyStorageBundles: readonly SealedStorageOperationBundle[] = [
   threadReceiptOperations,
   threadTimelineOperations,
   turnCommandOperations,
+  turnFeedbackOperations,
   turnObservationOperations,
   turnSteerOperations,
   workerEnvironmentHistoryStorageOperations,

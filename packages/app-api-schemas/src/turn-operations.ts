@@ -1,6 +1,7 @@
 import {
   InterruptTurnRequestSchema,
   ProductTurnSchema,
+  RequestIdSchema,
   StrictTurnReadProjectionSchema,
   SubmitTurnInputRequestSchema,
   ThreadIdSchema,
@@ -149,7 +150,10 @@ export const TURN_OPERATION_DEFINITIONS = {
     successStatus: 200,
     description:
       'Update feedback for one opaque Turn under its current Workspace and Thread authority.',
-    inputSchema: SubmitTurnFeedbackRequestSchema.extend({ turnId: TurnIdSchema }).strict(),
+    inputSchema: SubmitTurnFeedbackRequestSchema.extend({
+      turnId: TurnIdSchema,
+      requestId: RequestIdSchema,
+    }).strict(),
     outputSchema: TurnFeedbackResponseSchema,
     invalidInputCode: 'invalid_feedback',
     credentials: publicCredentials,

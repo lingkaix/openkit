@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
@@ -6,10 +8,23 @@ import {
   appendTurnFeedbackInTx,
   readTurnFeedbackInTx,
   restoreTurnFeedbackInTx,
-  TURN_FEEDBACK_TABLE_DDL,
+  verifyTurnFeedbackTableInTx,
 } from '../history/feedback.js';
+import { historyCopy } from '../history/history-copy.js';
 import type { StorageWriteTx } from './control-store.js';
 import { applyNativeScopeMigrations } from './migrate.js';
+
+const WORKSPACE_S3_SQL = readFileSync(
+  resolve(process.cwd(), 'drizzle/workspace/0013_s3_storage_formats_and_lifetime.sql'),
+  'utf8'
+);
+
+function execMigrationSql(db: Database.Database, sqlText: string): void {
+  for (const statement of sqlText.split('--> statement-breakpoint')) {
+    const trimmed = statement.trim();
+    if (trimmed.length > 0) db.exec(trimmed);
+  }
+}
 
 function openFeedbackTestDb(): {
   db: Database.Database;
@@ -20,7 +35,7 @@ function openFeedbackTestDb(): {
   const db = new Database(':memory:');
   db.pragma('foreign_keys = ON');
   applyNativeScopeMigrations(db, 'workspace');
-  db.exec(TURN_FEEDBACK_TABLE_DDL);
+  execMigrationSql(db, WORKSPACE_S3_SQL);
 
   const workspaceId = allocateEntityId('ws');
   const threadId = allocateEntityId('th');
@@ -289,6 +304,9 @@ describe('turn_feedback (S3 §§4.2, 4.5, 5.2, Verdict R1 #4)', () => {
       });
 
       restoreTurnFeedbackInTx(backup.tx, live.tx);
+      verifyTurnFeedbackTableInTx(backup.tx);
+      const conversationsOwner = historyCopy.find((entry) => entry.name === 'conversations');
+      expect(conversationsOwner?.tables).toContain('turn_feedback');
       const afterRestore = readTurnFeedbackInTx(backup.tx, sharedTurnId);
       expect(afterRestore?.rating).toBeNull();
       expect(afterRestore?.history).toHaveLength(2);

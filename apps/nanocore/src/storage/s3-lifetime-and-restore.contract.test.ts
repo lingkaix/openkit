@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { gatewayCopy } from '../capability/gateway-copy.js';
 import {
   readCapabilityAdmissionProofInTx,
@@ -9,6 +12,7 @@ import {
 } from '../capability/gateway-storage.js';
 import { pruneGoneWorkspaceReadReceiptsInTx } from '../history/thread-read-receipts.js';
 import { isRoutineBaselineCallAllow } from '../policy/interception.js';
+import { decisions as policyDecisionsCopy } from '../policy/policy-copy.js';
 import {
   isLaunchEpochClosedAndFencedInTx,
   pruneSettledWorkerControlStateInTx,
@@ -371,6 +375,91 @@ describe('S3 lifetime and restore preservation contracts (§4.5, §5.2)', () => 
       });
     } finally {
       db.close();
+    }
+  });
+
+  it('applies all 5 native S3 SQL migration files cleanly on top of real migrated DBs and supports typed purge Audit columns (S3 §§4.1-4.5)', () => {
+    const migrations = [
+      { scope: 'core' as const, file: 'drizzle/core/0014_s3_storage_formats_and_lifetime.sql' },
+      {
+        scope: 'workspace' as const,
+        file: 'drizzle/workspace/0013_s3_storage_formats_and_lifetime.sql',
+      },
+      { scope: 'user' as const, file: 'drizzle/user/0009_s3_storage_formats_and_lifetime.sql' },
+      {
+        scope: 'services/server-knowledge' as const,
+        file: 'drizzle/services/server-knowledge/0003_s3_storage_formats_and_lifetime.sql',
+      },
+      {
+        scope: 'extensions/nanohost' as const,
+        file: 'drizzle/extensions/nanohost/0007_s3_storage_formats_and_lifetime.sql',
+      },
+    ];
+
+    for (const { scope, file } of migrations) {
+      const db = new Database(':memory:');
+      try {
+        db.pragma('foreign_keys = ON');
+        applyNativeScopeMigrations(db, scope);
+        const sqlText = readFileSync(resolve(process.cwd(), file), 'utf8');
+        for (const stmt of sqlText.split('--> statement-breakpoint')) {
+          const trimmed = stmt.trim();
+          if (trimmed.length > 0) db.exec(trimmed);
+        }
+
+        if (scope === 'workspace') {
+          const tx = wrapTx(db);
+          const wsId = allocateEntityId('ws');
+          const userId = allocateEntityId('usr');
+          const reqId = randomUUID();
+          const now = '2026-12-28T04:15:00.000Z';
+          const inputHash = 'a'.repeat(64);
+          db.prepare(
+            `INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, '{}')`
+          ).run(wsId);
+          appendAuditEvent(
+            tx,
+            prepareAuditEvent({
+              workspaceId: wsId,
+              requestId: reqId,
+              actor: { kind: 'user', id: userId },
+              category: 'system',
+              action: 'worker_environment.purge.recorded',
+              resource: 'wsstore_demo',
+              outcome: 'succeeded',
+              summary: 'Recorded Worker environment purge (purged, purged, revision 2).',
+              now: new Date(now),
+            }),
+            {
+              purgeDecision: {
+                inputHash,
+                outcome: 'purged',
+                state: 'purged',
+                revision: 2,
+                decidedAt: now,
+              },
+            }
+          );
+          const stored = db
+            .prepare(
+              `SELECT summary, purge_input_hash, purge_outcome, purge_state, purge_revision, purge_decided_at
+               FROM audit_events WHERE request_id = ?`
+            )
+            .get(reqId) as Record<string, unknown>;
+          expect(stored).toEqual({
+            summary: 'Recorded Worker environment purge (purged, purged, revision 2).',
+            purge_input_hash: inputHash,
+            purge_outcome: 'purged',
+            purge_state: 'purged',
+            purge_revision: 2,
+            purge_decided_at: now,
+          });
+          expect(policyDecisionsCopy.tables).toContain('work_policy_statements');
+          expect(policyDecisionsCopy.tables).toContain('policy_statement_uses');
+        }
+      } finally {
+        db.close();
+      }
     }
   });
 });

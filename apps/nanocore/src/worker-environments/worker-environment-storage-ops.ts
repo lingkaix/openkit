@@ -607,6 +607,13 @@ const StoredPurgeDecisionSchema = z.strictObject({
   storageRef: z.string().min(1),
 });
 
+function hasTypedPurgeAuditColumns(tx: StorageReadTx): boolean {
+  return (
+    tx.get(`SELECT 1 FROM pragma_table_info('audit_events') WHERE name = 'purge_input_hash'`) !==
+    undefined
+  );
+}
+
 function readPriorPurgeDecisionInTx(
   tx: StorageReadTx,
   input: {
@@ -616,21 +623,38 @@ function readPriorPurgeDecisionInTx(
     readonly requestId: string;
   }
 ): (z.infer<typeof StoredPurgeDecisionSchema> & { readonly decidedAt: string }) | null {
+  const hasTyped = hasTypedPurgeAuditColumns(tx);
   const rows = tx.all<{
     readonly version: number;
     readonly decidedAt: string;
     readonly actorJson: string | null;
     readonly resource: string | null;
     readonly summary: string;
+    readonly purgeInputHash?: string | null;
+    readonly purgeOutcome?: string | null;
+    readonly purgeState?: string | null;
+    readonly purgeRevision?: number | null;
+    readonly purgeDecidedAt?: string | null;
   }>(
-    `SELECT schema_version AS version, created_at AS decidedAt, actor_json AS actorJson, resource,
-            summary
-     FROM audit_events
-     WHERE workspace_id = ?
-       AND action = 'worker_environment.purge.recorded'
-       AND request_id = ?
-       AND resource = ?
-     ORDER BY created_at ASC, audit_event_id ASC`,
+    hasTyped
+      ? `SELECT schema_version AS version, created_at AS decidedAt, actor_json AS actorJson, resource,
+                summary, purge_input_hash AS purgeInputHash, purge_outcome AS purgeOutcome,
+                purge_state AS purgeState, purge_revision AS purgeRevision,
+                purge_decided_at AS purgeDecidedAt
+         FROM audit_events
+         WHERE workspace_id = ?
+           AND action = 'worker_environment.purge.recorded'
+           AND request_id = ?
+           AND resource = ?
+         ORDER BY created_at ASC, audit_event_id ASC`
+      : `SELECT schema_version AS version, created_at AS decidedAt, actor_json AS actorJson, resource,
+                summary
+         FROM audit_events
+         WHERE workspace_id = ?
+           AND action = 'worker_environment.purge.recorded'
+           AND request_id = ?
+           AND resource = ?
+         ORDER BY created_at ASC, audit_event_id ASC`,
     input.workspaceId,
     input.requestId,
     input.storageRef
@@ -651,6 +675,22 @@ function readPriorPurgeDecisionInTx(
       (actor as { id?: unknown }).id !== input.actorId
     ) {
       continue;
+    }
+    if (hasTyped && row.purgeInputHash !== null && row.purgeInputHash !== undefined) {
+      const parsedTyped = StoredPurgeDecisionSchema.safeParse({
+        inputHash: row.purgeInputHash,
+        storageRef: row.resource,
+        purgeResult: {
+          outcome: row.purgeOutcome,
+          state: row.purgeState,
+          revision: row.purgeRevision,
+          updatedAt: row.purgeDecidedAt,
+        },
+      });
+      if (!parsedTyped.success || parsedTyped.data.storageRef !== input.storageRef) {
+        refuseWorkerEnv('recovery_required', 'purge-prior-typed-shape', 'load');
+      }
+      return { ...parsedTyped.data, decidedAt: row.decidedAt };
     }
     let summary: unknown;
     try {
@@ -3043,6 +3083,8 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
     },
     handler: (ctx, input: RecordPurgeReceiptInput, grant): void => {
       const caller = grant as Extract<StorageCaller, { readonly kind: 'user' }>;
+      const inputHash = sha256CanonicalJson(input.semanticInput);
+      const useTypedColumns = hasTypedPurgeAuditColumns(ctx.tx);
       appendAuditEvent(
         ctx.tx,
         prepareAuditEvent({
@@ -3053,13 +3095,26 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
           action: 'worker_environment.purge.recorded',
           resource: input.storageRef,
           outcome: input.purgeResult.outcome === 'unknown' ? 'unknown' : 'succeeded',
-          summary: JSON.stringify({
-            inputHash: sha256CanonicalJson(input.semanticInput),
-            purgeResult: input.purgeResult,
-            storageRef: input.storageRef,
-          }),
+          summary: useTypedColumns
+            ? `Recorded Worker environment purge (${input.purgeResult.outcome}, ${input.purgeResult.state}, revision ${input.purgeResult.revision}).`
+            : JSON.stringify({
+                inputHash,
+                purgeResult: input.purgeResult,
+                storageRef: input.storageRef,
+              }),
           now: new Date(ctx.now),
-        })
+        }),
+        useTypedColumns
+          ? {
+              purgeDecision: {
+                inputHash,
+                outcome: input.purgeResult.outcome,
+                state: input.purgeResult.state,
+                revision: input.purgeResult.revision,
+                decidedAt: input.purgeResult.updatedAt,
+              },
+            }
+          : undefined
       );
     },
   },
