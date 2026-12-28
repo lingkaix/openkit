@@ -51,7 +51,7 @@ afterEach(closeWorkerEnvironmentFixtures);
 
 describe('The deletion of a Worker storage', () => {
   it('needs no Host for a storage without one and a proof of the erasure for every other one, and a repeat gets the same answer', async () => {
-    const env = await setupAdminFixture();
+    const env = await setupAdminFixture({ initializePolicy: true });
     const { fixture, actor, caller, admission, workThreadId } = env;
     const targetId = 'nh_purge_test';
     const deploymentId = allocateEntityId('dep');
@@ -476,7 +476,7 @@ describe('The deletion of a Worker storage', () => {
   });
 
   it('asks for recovery when Core stopped between the deletion and its receipt (A-PRT-106)', async () => {
-    const env = await setupAdminFixture();
+    const env = await setupAdminFixture({ initializePolicy: true });
     const { fixture, actor, caller, admission, workThreadId } = env;
     const targetId = 'nh_cut_test';
     const deploymentId = allocateEntityId('dep');
@@ -617,7 +617,7 @@ describe('The deletion of a Worker storage', () => {
   });
 
   it('takes a missing object for no proof in the composition that Core uses', async () => {
-    const env = await setupAdminFixture();
+    const env = await setupAdminFixture({ initializePolicy: true });
     const { fixture, actor, caller, admission, workThreadId } = env;
     const targetId = 'nh_composed_v7';
     const deploymentId = allocateEntityId('dep');
@@ -1217,7 +1217,7 @@ describe('The deletion of a Worker storage', () => {
   });
 
   it('stays unknown when the proof comes after its time', async () => {
-    const env = await setupAdminFixture();
+    const env = await setupAdminFixture({ initializePolicy: true });
     const { fixture, actor, caller, admission, workThreadId } = env;
     const targetId = 'nh_v8_late';
     const deploymentId = allocateEntityId('dep');
@@ -1365,7 +1365,7 @@ describe('The deletion of a Worker storage', () => {
   });
 
   it('is complete when the proof was seen in time and settled later', async () => {
-    const env = await setupAdminFixture();
+    const env = await setupAdminFixture({ initializePolicy: true });
     const { fixture, actor, caller, admission, workThreadId } = env;
     const targetId = 'nh_v7_timely';
     const deploymentId = allocateEntityId('dep');
