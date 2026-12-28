@@ -2,16 +2,18 @@ import { randomUUID } from 'node:crypto';
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   rmSync,
   statSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
   AgentConfigV2Schema,
   type BootV1,
+  digestOpenKitTree,
   formatSubscriptionInstanceId,
   GatewayConfigV1Schema,
   InternalRolesConfigV1WriteSchema,
@@ -22,20 +24,29 @@ import {
   ProviderSubscriptionAccountSlotIdSchema,
   ServerRuntimeConfigV1Schema,
   SubscriptionProviderIdSchema,
-  SupplyCatalogConfigV2Schema,
   UserPreferencesConfigV1Schema,
+  WorkspaceConfigSchema,
   WorkspaceDataSourcesConfigV2Schema,
   WorkspaceSettingsConfigV2Schema,
 } from '@openkit/config-schema';
-import { readRetainedV1, TimestampSchema, writeRetainedV1 } from '@openkit/protocol';
+import {
+  readRetainedV1,
+  TimestampSchema,
+  WorkspaceIdSchema,
+  writeRetainedV1,
+} from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { LIGHT_APP_KERNEL_FORMAT_VERSION } from '@openkit/protocol/retained';
 import { z } from 'zod';
+import { readResourceCatalogAt, verifySkillSnapshotAt } from '../catalog/resource-catalog.js';
 import {
+  convertLegacyCatalogDocumentToSupplyV2,
   ensureSupplyCatalogSchema,
-  proposeSkillCandidateInTx,
+  importLegacySkillCandidateInTx,
+  importLegacySkillPayloadStateInTx,
   supplyCatalogKindDescriptor,
 } from '../catalog/supply-catalog-sql.js';
+import { verifyLegacyCatalogPublicationMarkersInTx } from '../catalog/supply-publication-proof.js';
 import {
   type ConvertLightAppSqliteForA1Fn,
   type ConvertLightAppSqliteInput,
@@ -59,6 +70,7 @@ import {
   StoredLightAppSnapshotV1Schema,
   snapshotFile,
 } from '../generative-kernel/snapshots.js';
+import { StoredWorkspaceV1Schema } from '../history/retained-work-metadata-v1.js';
 import {
   ProviderSubscriptionAccountRecordError,
   readProviderSubscriptionAccountRecordFromDisk,
@@ -70,8 +82,11 @@ import {
 } from '../llm/provider-subscription-sql.js';
 import { OperationError } from '../operation-error-core.js';
 import { writeFileAtomic } from '../storage/atomic-file-write.js';
+import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 import { coreDbPath, serverStoragePath, userDbPath } from '../storage/fs-layout.js';
 import { LIGHT_APP_DB_BASENAME, snapshotSqliteToPortableCopy } from '../storage/migrate.js';
+import { readWorkspaceIdentityInTx } from '../storage/workspace-identity-read.js';
+import { setControlWorkspaceNameForConversionInTx } from '../storage-operations/workspace.js';
 import { getChannelRefusalShutdownFence } from '../workspace/channel-refusal.js';
 import { bootConfigPath, loadBootConfig } from './boot-config.js';
 import {
@@ -88,11 +103,16 @@ import {
   workspaceDataSourcesKindDescriptor,
   workspaceSettingsKindDescriptor,
 } from './config-kind-descriptors.js';
-import { type ConfigSqlHandle, parseStrictConfigJsonc } from './config-spine-contract.js';
+import {
+  type ConfigSqlHandle,
+  deriveConfigInitialRevisionId,
+  parseStrictConfigJsonc,
+} from './config-spine-contract.js';
 import {
   ensureConfigSpineSchema,
   initializeConfigRevisionInTx,
   readConfigHeadIdInTx,
+  readConfigHeadInTx,
 } from './config-spine-sql.js';
 
 /** Required baseline layout marker proving an admitted v0.2.0 a1 Data Root (not pre-baseline). */
@@ -1327,6 +1347,291 @@ export function convertLegacyDataSourcesToV2(
   });
 }
 
+function hasAuditEventsTableInTx(tx: ConfigSqlHandle): boolean {
+  return (
+    tx.get<{ readonly ok: number }>(
+      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'audit_events'`
+    )?.ok === 1
+  );
+}
+
+function asStorageReadTx(tx: ConfigSqlHandle): StorageReadTx {
+  return {
+    get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      tx.get<T>(sql, ...params),
+    all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      tx.all<T>(sql, ...params),
+  };
+}
+
+const PLUGIN_TREE_LIMITS = { maxBytes: 64 * 1024 * 1024, maxEntries: 4096 } as const;
+
+function assertWithinDirectoryBoundary(
+  rootDir: string,
+  candidatePath: string,
+  label: string
+): void {
+  const resolvedRoot = resolve(rootDir);
+  const resolvedCandidate = resolve(candidatePath);
+  const rel = relative(resolvedRoot, resolvedCandidate);
+  if (rel.length === 0 || rel === '..' || rel.startsWith(`..${'/'}`) || isAbsolute(rel)) {
+    throw new OperationError(
+      'recovery_required',
+      `Retained catalog path escaped ${label} directory boundary.`,
+      409
+    );
+  }
+}
+
+function verifyPluginSnapshotAt(
+  catalogRoot: string,
+  version: { readonly entryId: string; readonly digest: string }
+): void {
+  if (!version.digest.startsWith('sha256:')) {
+    throw new Error(`Unsupported plugin digest format: ${version.digest}`);
+  }
+  const hex = version.digest.slice('sha256:'.length);
+  if (!/^[a-f0-9]{64}$/.test(hex)) {
+    throw new Error(`Invalid plugin digest hex: ${version.digest}`);
+  }
+  const pluginsRoot = resolve(catalogRoot, 'plugin-snapshots');
+  const directory = resolve(pluginsRoot, version.entryId, hex);
+  assertWithinDirectoryBoundary(pluginsRoot, directory, 'plugin-snapshots');
+  if (digestOpenKitTree(directory, PLUGIN_TREE_LIMITS).digest !== version.digest) {
+    throw new Error('A plugin does not hold the files of its record.');
+  }
+}
+
+function copyDirectoryTreeExcluding(
+  sourceDir: string,
+  targetDir: string,
+  excludeNames: ReadonlySet<string>
+): void {
+  if (!existsSync(sourceDir)) return;
+  const resolvedSource = resolve(sourceDir);
+  const resolvedTarget = resolve(targetDir);
+  for (const name of readdirSync(resolvedSource).sort()) {
+    if (excludeNames.has(name)) continue;
+    const srcPath = resolve(resolvedSource, name);
+    const dstPath = resolve(resolvedTarget, name);
+    assertWithinDirectoryBoundary(resolvedSource, srcPath, 'source catalog');
+    assertWithinDirectoryBoundary(resolvedTarget, dstPath, 'candidate catalog');
+    const stat = lstatSync(srcPath);
+    if (stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile())) {
+      throw new OperationError(
+        'recovery_required',
+        `Unsupported retained catalog filesystem entry: ${name}.`,
+        409
+      );
+    }
+    if (stat.isDirectory()) {
+      mkdirSync(dstPath, { recursive: true });
+      copyDirectoryTreeExcluding(srcPath, dstPath, new Set());
+    } else {
+      mkdirSync(dirname(dstPath), { recursive: true });
+      copyFileSync(srcPath, dstPath);
+    }
+  }
+}
+
+/**
+ * Validates and converts one Server or Workspace legacy `catalog/catalog.json` into SQLite
+ * `supply.catalog/default`, explicit `supply_payload_state` rows, and (for Workspace) operational
+ * `skill_candidates` preserving terminal decisions and nullable submitter (S2 §§4.7, 5.4, R1 #3).
+ *
+ * Pre-flight checks run BEFORE any candidate copy or SQLite write so uncertain publication markers,
+ * malformed legacy JSON, or missing/damaged retained Skill payload trees refuse with zero mutation.
+ */
+function convertLegacySupplyCatalogInTx(args: {
+  readonly tx: ConfigSqlHandle;
+  readonly owner: Parameters<typeof readResourceCatalogAt>[1];
+  readonly sourceCatalogRoot: string;
+  readonly candidateCatalogRoot: string;
+  readonly targetGeneration: string;
+  readonly conversionAuditEventId: string;
+  readonly convertedAt: string;
+}): { readonly converted: boolean; readonly retiredRelativePath: string | null } {
+  const catalogPath = join(args.sourceCatalogRoot, 'catalog.json');
+  const catalogExists = existsSync(catalogPath);
+  const scopeLabel =
+    args.owner.kind === 'server' ? 'server' : `workspace:${args.owner.workspaceId}`;
+  const retiredRelativePath =
+    args.owner.kind === 'server'
+      ? 'server/catalog/catalog.json'
+      : `workspaces/${args.owner.workspaceId}/catalog/catalog.json`;
+
+  // Strictly read legacy catalog (also refuses published residue when catalog.json is missing).
+  let legacyCatalog: ReturnType<typeof readResourceCatalogAt>;
+  try {
+    legacyCatalog = readResourceCatalogAt(catalogPath, args.owner);
+  } catch (error) {
+    throw new OperationError(
+      'recovery_required',
+      `Invalid or inconsistent legacy Supply catalog for ${scopeLabel}.`,
+      409,
+      { cause: error }
+    );
+  }
+
+  // Confirm historical publication markers against committed Audit rows before projecting.
+  const hasAudits = hasAuditEventsTableInTx(args.tx);
+  if (hasAudits) {
+    try {
+      verifyLegacyCatalogPublicationMarkersInTx(asStorageReadTx(args.tx), {
+        owner: args.owner,
+        catalog: legacyCatalog,
+        catalogExists,
+        check: 'a1-supply-convert',
+      });
+    } catch (error) {
+      throw new OperationError(
+        'recovery_required',
+        `Uncertain or unconfirmed legacy Supply publication markers for ${scopeLabel}.`,
+        409,
+        { cause: error }
+      );
+    }
+  } else if (catalogExists && Object.keys(legacyCatalog.publicationAuditRefs ?? {}).length > 0) {
+    throw new OperationError(
+      'recovery_required',
+      `Legacy Supply catalog for ${scopeLabel} carries publicationAuditRefs without audit_events confirmation evidence.`,
+      409
+    );
+  }
+
+  if (!catalogExists) {
+    return { converted: false, retiredRelativePath: null };
+  }
+
+  // Verify every retained Skill and Plugin payload tree in source BEFORE any candidate copy or SQLite write.
+  for (const version of legacyCatalog.skills.versions) {
+    if (version.contentState === 'retained') {
+      try {
+        verifySkillSnapshotAt(args.sourceCatalogRoot, version, true);
+      } catch (error) {
+        throw new OperationError(
+          'recovery_required',
+          `Retained Skill payload tree verification failed for ${scopeLabel} (${version.entryId}/${version.digest}).`,
+          409,
+          { cause: error }
+        );
+      }
+    }
+  }
+  for (const version of legacyCatalog.plugins.versions) {
+    if (!version.digest) continue;
+    try {
+      verifyPluginSnapshotAt(args.sourceCatalogRoot, version);
+    } catch (error) {
+      throw new OperationError(
+        'recovery_required',
+        `Retained Plugin payload tree verification failed for ${scopeLabel} (${version.entryId}/${version.digest}).`,
+        409,
+        { cause: error }
+      );
+    }
+  }
+
+  // Copy retained payload directories (skill-snapshots, plugin-snapshots, etc.) into candidate WITHOUT catalog.json.
+  copyDirectoryTreeExcluding(
+    args.sourceCatalogRoot,
+    args.candidateCatalogRoot,
+    new Set(['catalog.json'])
+  );
+  for (const version of legacyCatalog.skills.versions) {
+    if (version.contentState === 'retained') {
+      try {
+        verifySkillSnapshotAt(args.candidateCatalogRoot, version, true);
+      } catch (error) {
+        throw new OperationError(
+          'recovery_required',
+          `Copied candidate Skill payload tree verification failed for ${scopeLabel} (${version.entryId}/${version.digest}).`,
+          409,
+          { cause: error }
+        );
+      }
+    }
+  }
+  for (const version of legacyCatalog.plugins.versions) {
+    if (!version.digest) continue;
+    try {
+      verifyPluginSnapshotAt(args.candidateCatalogRoot, version);
+    } catch (error) {
+      throw new OperationError(
+        'recovery_required',
+        `Copied candidate Plugin payload tree verification failed for ${scopeLabel} (${version.entryId}/${version.digest}).`,
+        409,
+        { cause: error }
+      );
+    }
+  }
+
+  // Project standing Supply catalog into SQLite using S1's canonical V2 converter.
+  const supplyDoc = convertLegacyCatalogDocumentToSupplyV2(legacyCatalog);
+  const key =
+    args.owner.kind === 'server'
+      ? {
+          scopeKind: 'server' as const,
+          ownerId: 'server',
+          kind: 'supply.catalog' as const,
+          instanceId: 'default',
+        }
+      : {
+          scopeKind: 'workspace' as const,
+          ownerId: args.owner.workspaceId,
+          kind: 'supply.catalog' as const,
+          instanceId: 'default',
+        };
+  if (!readConfigHeadIdInTx(args.tx, key)) {
+    initializeConfigRevisionInTx(args.tx, supplyCatalogKindDescriptor, {
+      key,
+      origin: 'admitted-import',
+      document: supplyDoc,
+      auditEventId: args.conversionAuditEventId,
+      publishedAt: args.convertedAt,
+      targetGeneration: args.targetGeneration,
+      reason: `One-time a1 conversion from ${retiredRelativePath}`,
+    });
+  }
+
+  // Preserve explicit retained and purged Skill payload states (never inferring purged from missing files).
+  for (const version of legacyCatalog.skills.versions) {
+    importLegacySkillPayloadStateInTx(args.tx, {
+      entryId: version.entryId,
+      digest: version.digest,
+      contentState: version.contentState,
+    });
+  }
+
+  // Preserve Workspace operational Skill candidates including terminal dispositions and nullable submitter.
+  if (args.owner.kind === 'workspace') {
+    for (const candidate of legacyCatalog.skills.candidates) {
+      const existing = args.tx.get(`SELECT 1 FROM skill_candidates WHERE id = ?`, candidate.id);
+      if (!existing) {
+        importLegacySkillCandidateInTx(args.tx, {
+          id: candidate.id,
+          entryId: candidate.entryId,
+          producer: candidate.producer,
+          submitter: candidate.submitter ?? null,
+          summary: candidate.summary,
+          createdAt: candidate.createdAt,
+          baseDigest: candidate.baseDigest ?? null,
+          candidateDigest: candidate.candidateDigest,
+          disposition: candidate.disposition,
+          decisionAuditRef: candidate.decision?.auditRef ?? null,
+          decider: candidate.decision
+            ? { kind: candidate.decision.actor.kind, id: candidate.decision.actor.id }
+            : null,
+          decidedAt: candidate.decision?.decidedAt ?? null,
+          evidenceRefs: candidate.evidenceRefs,
+        });
+      }
+    }
+  }
+
+  return { converted: true, retiredRelativePath };
+}
+
 /**
  * Runs the stopped one-time a1 Data Root conversion into private staging (`candidateRoot`) per
  * S2 §5.4 and R1 #1–#6.
@@ -1650,7 +1955,8 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
             );
           }
 
-          // S2 §5.4 #4: cross-check legacy vaultReferenceId and material_version against Core Vault references.
+          // S2 §5.4 #4: cross-check legacy vaultReferenceId, active pair binding, and metadata versions
+          // (`vault_references.current_version === vault_material.material_version > 0`, never reading ciphertext).
           const vaultBinding = resolveActiveSubscriptionVaultBindingInTx(tx, pair);
           if (vaultBinding.status === 'conflict') {
             throw new OperationError(
@@ -1660,7 +1966,49 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
             );
           }
           if (record.vaultReferenceId !== undefined) {
+            const hasVaultTables =
+              tx.get<{ readonly name: string }>(
+                `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'vault_references'`
+              ) !== undefined &&
+              tx.get<{ readonly name: string }>(
+                `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'vault_material'`
+              ) !== undefined;
+            const vaultRow = hasVaultTables
+              ? tx.get<{
+                  readonly reference_id: string;
+                  readonly status: string;
+                  readonly secret_kind: string;
+                  readonly current_version: number;
+                  readonly subscription_provider_id: string | null;
+                  readonly subscription_account_slot_id: string | null;
+                  readonly material_version: number | null;
+                }>(
+                  `SELECT r.reference_id, r.status, r.secret_kind, r.current_version,
+                          r.subscription_provider_id, r.subscription_account_slot_id,
+                          m.material_version
+                   FROM vault_references r
+                   LEFT JOIN vault_material m ON m.reference_id = r.reference_id
+                   WHERE r.reference_id = ?`,
+                  record.vaultReferenceId
+                )
+              : undefined;
             if (
+              vaultRow &&
+              vaultRow.status === 'active' &&
+              vaultRow.secret_kind === 'provider-subscription-oauth' &&
+              (vaultRow.subscription_provider_id !== providerId ||
+                vaultRow.subscription_account_slot_id !== slotId)
+            ) {
+              throw new OperationError(
+                'recovery_required',
+                `Legacy subscription ${providerId}/${slotId} vaultReferenceId "${record.vaultReferenceId}" is bound to a different subscription pair in Core Vault storage.`,
+                409
+              );
+            }
+            if (
+              !vaultRow ||
+              vaultRow.status !== 'active' ||
+              vaultRow.secret_kind !== 'provider-subscription-oauth' ||
               vaultBinding.status !== 'bound' ||
               vaultBinding.referenceId !== record.vaultReferenceId
             ) {
@@ -1670,19 +2018,32 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
                 409
               );
             }
-            const vaultRow = tx.get<{ readonly material_version: number }>(
-              `SELECT material_version FROM vault_references
-               WHERE reference_id = ? AND status = 'active' AND secret_kind = 'provider-subscription-oauth'`,
-              record.vaultReferenceId
-            );
             if (
-              !vaultRow ||
+              typeof vaultRow.current_version !== 'number' ||
+              !Number.isInteger(vaultRow.current_version) ||
+              vaultRow.current_version < 1
+            ) {
+              throw new OperationError(
+                'recovery_required',
+                `Active Vault reference "${record.vaultReferenceId}" for subscription ${providerId}/${slotId} has invalid current_version.`,
+                409
+              );
+            }
+            if (
               typeof vaultRow.material_version !== 'number' ||
+              !Number.isInteger(vaultRow.material_version) ||
               vaultRow.material_version < 1
             ) {
               throw new OperationError(
                 'recovery_required',
-                `Active Vault reference "${record.vaultReferenceId}" for subscription ${providerId}/${slotId} has no valid material_version.`,
+                `Active Vault reference "${record.vaultReferenceId}" for subscription ${providerId}/${slotId} has no valid vault_material metadata row.`,
+                409
+              );
+            }
+            if (vaultRow.current_version !== vaultRow.material_version) {
+              throw new OperationError(
+                'recovery_required',
+                `Active Vault reference "${record.vaultReferenceId}" for subscription ${providerId}/${slotId} current_version (${vaultRow.current_version}) does not match vault_material.material_version (${vaultRow.material_version}).`,
                 409
               );
             }
@@ -1752,6 +2113,21 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
       }
     }
 
+    // server/catalog/catalog.json -> C supply.catalog/default + operational supply_payload_state
+    const convertedServerSupply = convertLegacySupplyCatalogInTx({
+      tx,
+      owner: { kind: 'server' },
+      sourceCatalogRoot: join(options.sourceRoot, 'server', 'catalog'),
+      candidateCatalogRoot: join(options.candidateRoot, 'server', 'catalog'),
+      targetGeneration: deploymentId,
+      conversionAuditEventId: options.conversionAuditEventId,
+      convertedAt: options.convertedAt,
+    });
+    if (convertedServerSupply.converted && convertedServerSupply.retiredRelativePath) {
+      convertedServerKinds.push('supply.catalog/default');
+      retiredObsoleteFiles.push(convertedServerSupply.retiredRelativePath);
+    }
+
     // local-ai/state.json
     const localAiFile = join(options.sourceRoot, 'server', 'files', 'local-ai', 'state.json');
     if (existsSync(localAiFile)) {
@@ -1796,206 +2172,358 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
   });
 
   // Step 4 & 6 (Workspaces W + Light App Snapshots A):
-  const workspacesDir = join(options.sourceRoot, 'workspaces');
-  if (existsSync(workspacesDir)) {
-    for (const workspaceId of readdirSync(workspacesDir)
-      .filter((id) => id.startsWith('ws_'))
-      .sort()) {
-      const srcWsDir = join(workspacesDir, workspaceId);
-      if (!statSync(srcWsDir).isDirectory()) continue;
-      const candWsDir = join(options.candidateRoot, 'workspaces', workspaceId);
-      mkdirSync(join(candWsDir, 'db'), { recursive: true });
-
-      const srcWsDb = options.sqlRunner.resolveWorkspaceDbPath(options.sourceRoot, workspaceId);
-      const candWsDb = options.sqlRunner.resolveWorkspaceDbPath(options.candidateRoot, workspaceId);
-      if (existsSync(srcWsDb) && !existsSync(candWsDb)) {
-        copyFileSync(srcWsDb, candWsDb);
+  // Collect and validate all retained Workspace IDs across Core storage workspace_registry and
+  // workspaces/ directories BEFORE any path resolution or candidate writes (S2 §5.4).
+  const registeredWorkspaceIds = new Set<string>();
+  options.sqlRunner.runInTransaction(candCoreDb, (tx) => {
+    const hasRegistry =
+      tx.get<{ readonly ok: number }>(
+        `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'workspace_registry'`
+      )?.ok === 1;
+    if (!hasRegistry) return;
+    for (const row of tx.all<{ readonly workspace_id: string }>(
+      `SELECT workspace_id FROM workspace_registry WHERE status <> 'deleted' AND lifecycle_state <> 'deleted'`
+    )) {
+      const parsedId = WorkspaceIdSchema.safeParse(row.workspace_id);
+      if (!parsedId.success) {
+        throw new OperationError(
+          'recovery_required',
+          `Core storage workspace_registry contains an invalid Workspace ID (${JSON.stringify(row.workspace_id)}).`,
+          409
+        );
       }
-
-      options.sqlRunner.runInTransaction(candWsDb, (tx) => {
-        ensureConfigSpineSchema(tx, 'workspace');
-        ensureSupplyCatalogSchema(tx, 'workspace');
-
-        // W/config/workspace.jsonc -> workspace.settings/default
-        const legacyWsConfig = join(srcWsDir, 'config', 'workspace.jsonc');
-        if (existsSync(legacyWsConfig)) {
-          const raw = readJsoncFileStrict(legacyWsConfig);
-          const wsObj = (raw.workspace ?? {}) as Record<string, unknown>;
-          const wsPolicy = (wsObj.policy ?? {}) as Record<string, unknown>;
-          const settingsDoc = WorkspaceSettingsConfigV2Schema.parse({
-            schemaVersion: 2,
-            ...(wsObj.channels === 'off' ? { channels: 'off' } : {}),
-            ...(wsObj.defaultAgentId !== undefined ? { defaultAgentId: wsObj.defaultAgentId } : {}),
-            ...(wsPolicy.workDataCapture !== undefined
-              ? { workDataCapture: wsPolicy.workDataCapture }
-              : {}),
-            ...(wsObj.knowledgeMounts !== undefined
-              ? { knowledgeMounts: wsObj.knowledgeMounts }
-              : {}),
-            ...(wsObj.knowledgeMaintenance !== undefined
-              ? { knowledgeMaintenance: wsObj.knowledgeMaintenance }
-              : {}),
-            agents: Array.isArray(wsObj.agents) ? wsObj.agents : [],
-            internalRoles: Array.isArray(wsObj.internalRoles) ? wsObj.internalRoles : [],
-            ...(wsObj.assistant !== undefined ? { assistant: wsObj.assistant } : {}),
-            roots: Array.isArray(wsObj.roots) ? wsObj.roots : [],
-          });
-          const key = {
-            scopeKind: 'workspace' as const,
-            ownerId: workspaceId,
-            kind: 'workspace.settings' as const,
-            instanceId: 'default',
-          };
-          if (!readConfigHeadIdInTx(tx, key)) {
-            initializeConfigRevisionInTx(tx, workspaceSettingsKindDescriptor, {
-              key,
-              origin: 'admitted-import',
-              document: settingsDoc,
-              auditEventId: options.conversionAuditEventId,
-              publishedAt: options.convertedAt,
-              targetGeneration: deploymentId,
-              reason: 'One-time a1 conversion from workspace.jsonc',
-            });
-          }
-          retiredObsoleteFiles.push(`workspaces/${workspaceId}/config/workspace.jsonc`);
-        }
-
-        // W/config/data-sources.jsonc -> workspace.data-sources/default (preserves displayName!)
-        const legacySources = join(srcWsDir, 'config', 'data-sources.jsonc');
-        if (existsSync(legacySources)) {
-          const raw = readJsoncFileStrict(legacySources);
-          const converted = WorkspaceDataSourcesConfigV2Schema.parse(
-            convertLegacyDataSourcesToV2(raw)
-          );
-          const key = {
-            scopeKind: 'workspace' as const,
-            ownerId: workspaceId,
-            kind: 'workspace.data-sources' as const,
-            instanceId: 'default',
-          };
-          if (!readConfigHeadIdInTx(tx, key)) {
-            initializeConfigRevisionInTx(tx, workspaceDataSourcesKindDescriptor, {
-              key,
-              origin: 'admitted-import',
-              document: converted,
-              auditEventId: options.conversionAuditEventId,
-              publishedAt: options.convertedAt,
-              targetGeneration: deploymentId,
-              reason: 'One-time a1 conversion from data-sources.jsonc',
-            });
-          }
-          retiredObsoleteFiles.push(`workspaces/${workspaceId}/config/data-sources.jsonc`);
-        }
-
-        // W/catalog/catalog.json -> supply.catalog/default + operational skill_candidates
-        const legacySupply = join(srcWsDir, 'catalog', 'catalog.json');
-        if (existsSync(legacySupply)) {
-          const raw = JSON.parse(readFileSync(legacySupply, 'utf8')) as Record<string, unknown>;
-          const rawSkills = (raw.skills ?? {}) as Record<string, unknown>;
-          const rawSkillVersions = Array.isArray(rawSkills.versions) ? rawSkills.versions : [];
-          const strippedSkillVersions = rawSkillVersions.map((v) => {
-            const { contentState: _cs, ...rest } = v as Record<string, unknown>;
-            return rest;
-          });
-          const supplyDoc = SupplyCatalogConfigV2Schema.parse({
-            schemaVersion: 2,
-            scope: 'workspace',
-            skills: {
-              entries: Array.isArray(rawSkills.entries) ? rawSkills.entries : [],
-              versions: strippedSkillVersions,
-              pins: Array.isArray(rawSkills.pins) ? rawSkills.pins : [],
-            },
-            mcp: raw.mcp ?? { entries: [], versions: [], bindings: [], disabledServerIds: [] },
-            plugins: raw.plugins ?? { entries: [], versions: [], installations: [] },
-            connectors: raw.connectors ?? { entries: [], versions: [] },
-            lightApps: raw.lightApps ?? { entries: [], versions: [], pins: [] },
-          });
-          const key = {
-            scopeKind: 'workspace' as const,
-            ownerId: workspaceId,
-            kind: 'supply.catalog' as const,
-            instanceId: 'default',
-          };
-          if (!readConfigHeadIdInTx(tx, key)) {
-            initializeConfigRevisionInTx(tx, supplyCatalogKindDescriptor, {
-              key,
-              origin: 'admitted-import',
-              document: supplyDoc,
-              auditEventId: options.conversionAuditEventId,
-              publishedAt: options.convertedAt,
-              targetGeneration: deploymentId,
-              reason: 'One-time a1 conversion from catalog.json',
-            });
-          }
-          // Convert operational Skill candidates with submitter & disposition outside standing revisions.
-          const rawCandidates = Array.isArray(rawSkills.candidates) ? rawSkills.candidates : [];
-          for (const c of rawCandidates as Array<Record<string, unknown>>) {
-            const existing = tx.get(`SELECT 1 FROM skill_candidates WHERE id = ?`, c.id);
-            if (!existing) {
-              proposeSkillCandidateInTx(tx, {
-                id: String(c.id),
-                entryId: String(c.entryId),
-                producer: c.producer as {
-                  kind: 'user' | 'agent' | 'system' | 'integration';
-                  id: string;
-                },
-                submitter:
-                  (c.submitter as {
-                    kind: 'user' | 'agent' | 'system' | 'integration';
-                    id: string;
-                  } | null) ?? null,
-                summary: String(c.summary),
-                createdAt: String(c.createdAt),
-                baseDigest: (c.baseDigest as string | null) ?? null,
-                candidateDigest: String(c.candidateDigest),
-                evidenceRefs: Array.isArray(c.evidenceRefs) ? (c.evidenceRefs as string[]) : [],
-              });
-            }
-          }
-          retiredObsoleteFiles.push(`workspaces/${workspaceId}/catalog/catalog.json`);
-        }
-      });
-
-      // Populated Light Apps (S2 §§5.4–5.5, R1 #4, A-GEN-20/21): automatic pre-change snapshot,
-      // live DB + historic snapshot conversion, reseal under same IDs, and real rollback verification.
-      const lightAppsDir = join(srcWsDir, 'light-apps');
-      if (existsSync(lightAppsDir)) {
-        for (const appId of readdirSync(lightAppsDir).sort()) {
-          const srcAppDir = join(lightAppsDir, appId);
-          if (!statSync(srcAppDir).isDirectory()) continue;
-          if (!appConverter) {
-            throw new OperationError(
-              'missing_app_converter',
-              `Refusing a1 conversion for Light App "${appId}": convertLightAppSqlite is required.`,
-              409
-            );
-          }
-          const { appProof, snapshotProofs } = convertAndResealLightApp({
-            workspaceId,
-            appId,
-            sourceAppDir: srcAppDir,
-            candidateAppDir: join(candWsDir, 'light-apps', appId),
-            recoveryOriginalsAppDir: join(
-              options.recoveryCopyRoot,
-              'workspaces',
-              workspaceId,
-              'light-apps',
-              appId
-            ),
-            convertedAt: options.convertedAt,
-            targetKernelFormatVersion:
-              options.targetAppKernelFormatVersion ?? LIGHT_APP_KERNEL_FORMAT_VERSION,
-            publishPreChangeAppSnapshot: options.publishPreChangeAppSnapshot,
-            convertLightAppSqlite: appConverter,
-            verifyConvertedSnapshotRollback: options.verifyConvertedSnapshotRollback,
-          });
-          convertedLightApps.push(appProof);
-          resealedAppSnapshots.push(...snapshotProofs);
-        }
-      }
-
-      convertedWorkspaceIds.push(workspaceId);
+      registeredWorkspaceIds.add(parsedId.data);
     }
+  });
+  const workspacesDir = join(options.sourceRoot, 'workspaces');
+  const workspaceIds = new Set<string>(registeredWorkspaceIds);
+  if (existsSync(workspacesDir)) {
+    for (const entry of readdirSync(workspacesDir).filter((id) => id.startsWith('ws_'))) {
+      const parsedId = WorkspaceIdSchema.safeParse(entry);
+      if (!parsedId.success) {
+        throw new OperationError(
+          'recovery_required',
+          `Source workspaces directory contains an invalid Workspace ID entry (${JSON.stringify(entry)}).`,
+          409
+        );
+      }
+      const entryPath = join(workspacesDir, parsedId.data);
+      const entryStat = lstatSync(entryPath);
+      if (entryStat.isSymbolicLink()) {
+        throw new OperationError(
+          'recovery_required',
+          `Source workspaces directory contains a symbolic link Workspace entry (${parsedId.data}).`,
+          409
+        );
+      }
+      if (entryStat.isDirectory()) {
+        workspaceIds.add(parsedId.data);
+      }
+    }
+  }
+  for (const workspaceId of [...workspaceIds].sort()) {
+    const srcWsDir = join(workspacesDir, workspaceId);
+    if (!existsSync(srcWsDir) || !lstatSync(srcWsDir).isDirectory()) {
+      throw new OperationError(
+        'recovery_required',
+        `Retained Workspace ${workspaceId} is registered in Core storage but missing its source directory.`,
+        409
+      );
+    }
+    const legacyWsConfig = join(srcWsDir, 'config', 'workspace.jsonc');
+    if (!existsSync(legacyWsConfig)) {
+      throw new OperationError(
+        'recovery_required',
+        `Retained Workspace ${workspaceId} is missing config/workspace.jsonc for stopped name and settings conversion.`,
+        409
+      );
+    }
+    // Single frozen read of config/workspace.jsonc for BOTH schema validation and projection (S2 §5.4 step 2).
+    let rawWsConfig: Record<string, unknown>;
+    let parsedWsConfig: ReturnType<typeof WorkspaceConfigSchema.parse>;
+    try {
+      rawWsConfig = readJsoncFileStrict(legacyWsConfig);
+      parsedWsConfig = WorkspaceConfigSchema.parse(rawWsConfig);
+    } catch (cause) {
+      throw new OperationError(
+        'recovery_required',
+        `Retained Workspace ${workspaceId} has an invalid config/workspace.jsonc during stopped conversion.`,
+        409,
+        { cause }
+      );
+    }
+    const sourceWorkspaceName = parsedWsConfig.workspace.name.trim();
+    if (sourceWorkspaceName.length === 0) {
+      throw new OperationError(
+        'recovery_required',
+        `Retained Workspace ${workspaceId} config/workspace.jsonc has an empty workspace name.`,
+        409
+      );
+    }
+
+    const candWsDir = join(options.candidateRoot, 'workspaces', workspaceId);
+    mkdirSync(join(candWsDir, 'db'), { recursive: true });
+
+    const srcWsDb = options.sqlRunner.resolveWorkspaceDbPath(options.sourceRoot, workspaceId);
+    if (!existsSync(srcWsDb)) {
+      throw new OperationError(
+        'recovery_required',
+        `Retained Workspace ${workspaceId} is missing its Workspace SQLite database for stopped conversion.`,
+        409
+      );
+    }
+    const candWsDb = options.sqlRunner.resolveWorkspaceDbPath(options.candidateRoot, workspaceId);
+    const candidateDbExisted = existsSync(candWsDb);
+    if (!candidateDbExisted) {
+      copyFileSync(srcWsDb, candWsDb);
+    }
+
+    options.sqlRunner.runInTransaction(candWsDb, (tx) => {
+      ensureConfigSpineSchema(tx, 'workspace');
+      ensureSupplyCatalogSchema(tx, 'workspace');
+
+      // W/config/workspace.jsonc -> workspace.settings/default + validated name in control_workspaces
+      // atomically inside the SAME candidate Workspace transaction using the single frozen read.
+      const wsObj = (rawWsConfig.workspace ?? {}) as Record<string, unknown>;
+      const wsPolicy = (wsObj.policy ?? {}) as Record<string, unknown>;
+      const settingsDoc = WorkspaceSettingsConfigV2Schema.parse({
+        schemaVersion: 2,
+        ...(wsObj.channels === 'off' ? { channels: 'off' } : {}),
+        ...(wsObj.defaultAgentId !== undefined ? { defaultAgentId: wsObj.defaultAgentId } : {}),
+        ...(wsPolicy.workDataCapture !== undefined
+          ? { workDataCapture: wsPolicy.workDataCapture }
+          : {}),
+        ...(wsObj.knowledgeMounts !== undefined ? { knowledgeMounts: wsObj.knowledgeMounts } : {}),
+        ...(wsObj.knowledgeMaintenance !== undefined
+          ? { knowledgeMaintenance: wsObj.knowledgeMaintenance }
+          : {}),
+        agents: Array.isArray(wsObj.agents) ? wsObj.agents : [],
+        internalRoles: Array.isArray(wsObj.internalRoles) ? wsObj.internalRoles : [],
+        ...(wsObj.assistant !== undefined ? { assistant: wsObj.assistant } : {}),
+        roots: Array.isArray(wsObj.roots) ? wsObj.roots : [],
+      });
+      const expectedSettingsDigest =
+        workspaceSettingsKindDescriptor.computeDocumentDigest(settingsDoc);
+      const key = {
+        scopeKind: 'workspace' as const,
+        ownerId: workspaceId,
+        kind: 'workspace.settings' as const,
+        instanceId: 'default',
+      };
+
+      // Guard BEFORE writing: validate candidate control_workspaces and read any pre-existing
+      // workspace.settings/default head/history before mutating either settings or name.
+      const existingSettingsHead = readConfigHeadInTx(tx, workspaceSettingsKindDescriptor, key);
+      const existingSettingsRevCount =
+        tx.get<{ readonly count: number }>(
+          `SELECT COUNT(*) AS count FROM config_revisions
+           WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'workspace.settings' AND instance_id = 'default'`,
+          workspaceId
+        )?.count ?? 0;
+
+      const controlRow = tx.get<{
+        readonly id: string;
+        readonly schemaVersion: unknown;
+        readonly record_json: string;
+      }>(
+        `SELECT id, schema_version AS schemaVersion, record_json FROM control_workspaces WHERE id = ?`,
+        workspaceId
+      );
+      if (!controlRow || controlRow.id !== workspaceId) {
+        throw new OperationError(
+          'recovery_required',
+          `Workspace ${workspaceId} control_workspaces row is missing or mismatched during conversion.`,
+          409
+        );
+      }
+      let parsedExistingControl: ReturnType<typeof StoredWorkspaceV1Schema.parse>;
+      try {
+        parsedExistingControl = readRetainedV1(controlRow, () =>
+          StoredWorkspaceV1Schema.parse(JSON.parse(controlRow.record_json))
+        );
+      } catch (cause) {
+        throw new OperationError(
+          'recovery_required',
+          `Retained Workspace ${workspaceId} has corrupt control_workspaces during stopped conversion.`,
+          409,
+          { cause }
+        );
+      }
+      if (parsedExistingControl.id !== workspaceId) {
+        throw new OperationError(
+          'recovery_required',
+          `Retained Workspace ${workspaceId} control_workspaces record id ${parsedExistingControl.id} does not match expected owner.`,
+          409
+        );
+      }
+      // On a reused candidate database (or any database that already carries workspace.settings
+      // state), a conflicting pre-existing control_workspaces name must be refused before either
+      // branch initializes settings or writes the name. On a fresh pre-S2 source copy with zero
+      // settings state, workspace.jsonc is authoritative over any stale legacy row name.
+      if (
+        (candidateDbExisted || existingSettingsHead !== null || existingSettingsRevCount > 0) &&
+        parsedExistingControl.name !== undefined &&
+        parsedExistingControl.name.trim() !== sourceWorkspaceName
+      ) {
+        throw new OperationError(
+          'recovery_required',
+          `Retained Workspace ${workspaceId} has conflicting pre-existing control_workspaces name; refusing to overwrite.`,
+          409
+        );
+      }
+
+      // Guard BEFORE writing: refuse pre-existing conflicting settings head or revision history
+      // without overwriting; accept only the sole matching initial admitted-import revision
+      // verified against the actual initializer (preserving its revision identity on resume).
+      if (existingSettingsHead !== null || existingSettingsRevCount > 0) {
+        const expectedInitialRevisionId =
+          existingSettingsHead && existingSettingsHead.auditEventId.length > 0
+            ? deriveConfigInitialRevisionId({
+                key,
+                origin: 'admitted-import',
+                targetGeneration: deploymentId,
+                documentVersion: workspaceSettingsKindDescriptor.documentVersion,
+                documentDigest: expectedSettingsDigest,
+                auditEventId: existingSettingsHead.auditEventId,
+              })
+            : null;
+        if (
+          !existingSettingsHead ||
+          existingSettingsRevCount !== 1 ||
+          existingSettingsHead.predecessorId !== null ||
+          existingSettingsHead.removed ||
+          existingSettingsHead.key.scopeKind !== key.scopeKind ||
+          existingSettingsHead.key.ownerId !== key.ownerId ||
+          existingSettingsHead.key.kind !== key.kind ||
+          existingSettingsHead.key.instanceId !== key.instanceId ||
+          existingSettingsHead.origin !== 'admitted-import' ||
+          existingSettingsHead.documentDigest !== expectedSettingsDigest ||
+          existingSettingsHead.documentVersion !==
+            workspaceSettingsKindDescriptor.documentVersion ||
+          existingSettingsHead.targetGeneration !== deploymentId ||
+          existingSettingsHead.proposer !== null ||
+          existingSettingsHead.decisionId !== null ||
+          existingSettingsHead.requestKey !== null ||
+          expectedInitialRevisionId === null ||
+          existingSettingsHead.revisionId !== expectedInitialRevisionId
+        ) {
+          throw new OperationError(
+            'recovery_required',
+            `Retained Workspace ${workspaceId} has pre-existing conflicting workspace.settings/default state; refusing to overwrite.`,
+            409
+          );
+        }
+      } else {
+        initializeConfigRevisionInTx(tx, workspaceSettingsKindDescriptor, {
+          key,
+          origin: 'admitted-import',
+          document: settingsDoc,
+          auditEventId: options.conversionAuditEventId,
+          publishedAt: options.convertedAt,
+          targetGeneration: deploymentId,
+          reason: 'One-time a1 conversion from workspace.jsonc',
+        });
+      }
+
+      // Single-owner control_workspaces write (check-storage-path single writer invariant).
+      setControlWorkspaceNameForConversionInTx(tx, workspaceId, sourceWorkspaceName);
+
+      // Verify converted identity via M1's single-owner reader BEFORE retiring workspace.jsonc.
+      const verifiedIdentity = readWorkspaceIdentityInTx(tx, workspaceId);
+      if (
+        !verifiedIdentity ||
+        verifiedIdentity.storageOwner !== 's2-sqlite' ||
+        verifiedIdentity.name !== sourceWorkspaceName
+      ) {
+        throw new OperationError(
+          'recovery_required',
+          `Retained Workspace ${workspaceId} failed post-conversion identity verification.`,
+          409
+        );
+      }
+      retiredObsoleteFiles.push(`workspaces/${workspaceId}/config/workspace.jsonc`);
+
+      // W/config/data-sources.jsonc -> workspace.data-sources/default (preserves displayName!)
+      const legacySources = join(srcWsDir, 'config', 'data-sources.jsonc');
+      if (existsSync(legacySources)) {
+        const srcRaw = readJsoncFileStrict(legacySources);
+        const converted = WorkspaceDataSourcesConfigV2Schema.parse(
+          convertLegacyDataSourcesToV2(srcRaw)
+        );
+        const dsKey = {
+          scopeKind: 'workspace' as const,
+          ownerId: workspaceId,
+          kind: 'workspace.data-sources' as const,
+          instanceId: 'default',
+        };
+        if (!readConfigHeadIdInTx(tx, dsKey)) {
+          initializeConfigRevisionInTx(tx, workspaceDataSourcesKindDescriptor, {
+            key: dsKey,
+            origin: 'admitted-import',
+            document: converted,
+            auditEventId: options.conversionAuditEventId,
+            publishedAt: options.convertedAt,
+            targetGeneration: deploymentId,
+            reason: 'One-time a1 conversion from data-sources.jsonc',
+          });
+        }
+        retiredObsoleteFiles.push(`workspaces/${workspaceId}/config/data-sources.jsonc`);
+      }
+
+      // W/catalog/catalog.json -> supply.catalog/default + operational supply_payload_state + skill_candidates
+      const convertedWorkspaceSupply = convertLegacySupplyCatalogInTx({
+        tx,
+        owner: { kind: 'workspace', workspaceId },
+        sourceCatalogRoot: join(srcWsDir, 'catalog'),
+        candidateCatalogRoot: join(candWsDir, 'catalog'),
+        targetGeneration: deploymentId,
+        conversionAuditEventId: options.conversionAuditEventId,
+        convertedAt: options.convertedAt,
+      });
+      if (convertedWorkspaceSupply.converted && convertedWorkspaceSupply.retiredRelativePath) {
+        retiredObsoleteFiles.push(convertedWorkspaceSupply.retiredRelativePath);
+      }
+    });
+
+    // Populated Light Apps (S2 §§5.4–5.5, R1 #4, A-GEN-20/21): automatic pre-change snapshot,
+    // live DB + historic snapshot conversion, reseal under same IDs, and real rollback verification.
+    const lightAppsDir = join(srcWsDir, 'light-apps');
+    if (existsSync(lightAppsDir)) {
+      for (const appId of readdirSync(lightAppsDir).sort()) {
+        const srcAppDir = join(lightAppsDir, appId);
+        if (!statSync(srcAppDir).isDirectory()) continue;
+        if (!appConverter) {
+          throw new OperationError(
+            'missing_app_converter',
+            `Refusing a1 conversion for Light App "${appId}": convertLightAppSqlite is required.`,
+            409
+          );
+        }
+        const { appProof, snapshotProofs } = convertAndResealLightApp({
+          workspaceId,
+          appId,
+          sourceAppDir: srcAppDir,
+          candidateAppDir: join(candWsDir, 'light-apps', appId),
+          recoveryOriginalsAppDir: join(
+            options.recoveryCopyRoot,
+            'workspaces',
+            workspaceId,
+            'light-apps',
+            appId
+          ),
+          convertedAt: options.convertedAt,
+          targetKernelFormatVersion:
+            options.targetAppKernelFormatVersion ?? LIGHT_APP_KERNEL_FORMAT_VERSION,
+          publishPreChangeAppSnapshot: options.publishPreChangeAppSnapshot,
+          convertLightAppSqlite: appConverter,
+          verifyConvertedSnapshotRollback: options.verifyConvertedSnapshotRollback,
+        });
+        convertedLightApps.push(appProof);
+        resealedAppSnapshots.push(...snapshotProofs);
+      }
+    }
+
+    convertedWorkspaceIds.push(workspaceId);
   }
 
   // Step 4 & 6 (Users U):
