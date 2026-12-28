@@ -26,7 +26,10 @@ import {
 } from '../policy/action-conditions.js';
 import { compileServerPolicy, withAdmittedPolicySnapshot } from '../policy/admitted-document.js';
 import { preparePolicyConfiguration } from '../policy/configuration.js';
-import { policyWritesInTx } from '../policy/permission-decisions.js';
+import {
+  listServerPermissionDecisionsOffMain,
+  policyWritesInTx,
+} from '../policy/permission-decisions.js';
 import {
   ensureInitialPolicyRevisionInTx,
   policyRevisionKind,
@@ -121,6 +124,7 @@ const readHead = (dataRoot: string) =>
 
 function initializePolicy(target: StorageFixture, adminId: string, adminTokenId: string) {
   const sessionId = allocateEntityId('auth');
+  const credentialExpiry = new Date(Date.now() + 86_400_000).toISOString();
   target.core
     .prepare(
       `INSERT INTO users (id, display_name, email, status, kind, personal_workspace_id) VALUES (?, 'Admin', 'admin@example.test', 'active', 'human', ?)`
@@ -130,12 +134,25 @@ function initializePolicy(target: StorageFixture, adminId: string, adminTokenId:
     .prepare(
       `INSERT INTO session (id, expires_at, token, created_at, updated_at, user_id) VALUES (?, ?, ?, ?, ?, ?)`
     )
-    .run(sessionId, Date.parse(FUTURE), randomUUID(), Date.parse(PAST), Date.parse(PAST), adminId);
+    .run(
+      sessionId,
+      Date.parse(credentialExpiry),
+      randomUUID(),
+      Date.parse(PAST),
+      Date.parse(PAST),
+      adminId
+    );
   target.core
     .prepare(
       `INSERT INTO openkit_access_tokens (token_id, token_hash, owner_user_id, scope, schema_version, workspace_ids_json, status, issued_at, expires_at) VALUES (?, ?, ?, 'server-admin', 1, '[]', 'active', ?, ?)`
     )
-    .run(adminTokenId, hashOpenKitAccessTokenSecret(`okt_${randomUUID()}`), adminId, PAST, FUTURE);
+    .run(
+      adminTokenId,
+      hashOpenKitAccessTokenSecret(`okt_${randomUUID()}`),
+      adminId,
+      PAST,
+      credentialExpiry
+    );
   controlStoreFor(target.core).write((tx) => ensureInitialPolicyRevisionInTx(tx, server));
   controlStoreFor(target.workspace).write((tx) =>
     ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId: target.workspaceId })
@@ -498,14 +515,26 @@ describe('Policy edits, bidirectional Audit, non-caching pending answers, and is
       ).decision
     ).toBe('allow');
 
-    // Both forward and reverse Policy write decisions produced distinct Server Audit events.
+    // A-POL-34. Each publication links its deciding permission to its own Server Audit event.
     const audit = await listServerAuditEvents(dataRoot, CORE_CALLER);
-    const policyAudits = audit.filter(
-      (event) =>
-        event.action === 'permission.decision' &&
-        event.resource === 'permission:workspace.configure'
-    );
-    expect(policyAudits.length).toBeGreaterThanOrEqual(2);
+    const decisions = await listServerPermissionDecisionsOffMain(dataRoot, CORE_CALLER);
+    expect(removeDecision.auditEventId).not.toBe(addDecision.auditEventId);
+    for (const { auditEventId, decisionId } of [addDecision, removeDecision]) {
+      expect(decisions.find((row) => row.decisionId === decisionId)).toMatchObject({
+        action: 'workspace.configure',
+        result: 'allow',
+        auditEventId,
+      });
+      expect(audit.filter((event) => event.permissionDecisionId === decisionId)).toEqual([
+        expect.objectContaining({
+          id: auditEventId,
+          action: 'policy.write',
+          resource: 'policy:server',
+          actor: { kind: 'user', id: adminId },
+          outcome: 'succeeded',
+        }),
+      ]);
+    }
   });
 
   it('never caches a pending answer across queued revocation or restart, and isolates revocation of one damaged/revoked Token', async () => {
