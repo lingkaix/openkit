@@ -495,11 +495,70 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     expect(exported.catalog.lightApps.entries.map((e) => e.id)).toEqual(['notes']);
     expect(exported.payloads).toHaveLength(2);
 
-    // Restore projection reports disabled MCP carrying personActions & fails closed on bad tx.
-    expect(projectSupplyToolResetInTx({} as never, wsOwner)).toMatchObject({
+    // Restore projection reports empty SQLite cleanly (no targets), fails closed on damaged SQLite,
+    // and reports disabled MCP carrying personActions on populated SQLite.
+    const emptyFixture = createStorageFixture([ownerId]);
+    fixtures.push(emptyFixture);
+    expect(
+      projectSupplyToolResetInTx(sqlHandle(emptyFixture.workspace) as never, {
+        kind: 'workspace',
+        workspaceId: emptyFixture.workspaceId,
+      })
+    ).toEqual({
+      available: true,
+      reason: 'confirmed',
+      catalogRevision: 0,
+      enabledTargets: [],
+      disabledTargets: [],
+      keptTargets: [],
+    });
+    expect(
+      projectSupplyToolResetInTx(sqlHandle(emptyFixture.core) as never, { kind: 'server' })
+    ).toEqual({
+      available: true,
+      reason: 'confirmed',
+      catalogRevision: 0,
+      enabledTargets: [],
+      disabledTargets: [],
+      keptTargets: [],
+    });
+    // Corrupt ONLY supply_entries on a copy of a populated SQLite catalog -> fails closed with proof-unverified.
+    const damagedFixture = createStorageFixture([ownerId]);
+    fixtures.push(damagedFixture);
+    const damagedWsOwner: ResourceCatalogOwner = {
+      kind: 'workspace',
+      workspaceId: damagedFixture.workspaceId,
+    };
+    const damagedWsSql = sqlHandle(damagedFixture.workspace);
+    initializeConfigRevisionInTx(damagedWsSql, supplyCatalogKindDescriptor, {
+      key: supplyCatalogConfigKey(damagedWsOwner),
+      origin: 'admitted-import',
+      document: {
+        schemaVersion: 2,
+        scope: 'workspace',
+        skills: { entries: [], versions: [], pins: [] },
+        mcp: { entries: [], versions: [], bindings: [], disabledServerIds: ['shared-a'] },
+        plugins: { entries: [], versions: [], installations: [] },
+        connectors: { entries: [], versions: [] },
+        lightApps: { entries: [], versions: [], pins: [] },
+      },
+      auditEventId: allocateEntityId('aud'),
+      publishedAt: '2026-12-28T00:00:00.000Z',
+      targetGeneration: 'gen_1',
+      reason: 'Seed workspace supply catalog before simulating digest corruption',
+    });
+    damagedFixture.workspace
+      .prepare(`UPDATE supply_disabled_shared_mcp SET server_id = 'tampered'`)
+      .run();
+    expect(projectSupplyToolResetInTx(damagedWsSql as never, damagedWsOwner)).toEqual({
       available: false,
       reason: 'proof-unverified',
+      catalogRevision: null,
+      enabledTargets: [],
+      disabledTargets: [],
+      keptTargets: [],
     });
+
     const resetProjection = projectSupplyToolResetInTx(wsSql as never, wsOwner);
     expect(resetProjection.available).toBe(true);
     expect(resetProjection.disabledTargets).toEqual([

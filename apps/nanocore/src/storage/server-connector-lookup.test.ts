@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { SERVER_MCP_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import type { GeneralConnectorDeclaration } from '@openkit/config-schema/action-declaration';
 import { allocateEntityId } from '@openkit/protocol';
@@ -11,6 +11,7 @@ import {
   withWorkerWorkspaceMembership,
 } from '../auth/workspace-membership-worker-read.js';
 import { createServerMcpOperationImplementations } from '../capability/server-mcp-operations.js';
+import { actionRegistry } from '../catalog/action-registry.js';
 import * as reviews from '../catalog/connector-review.js';
 import { reviewConnectorProposal } from '../catalog/connector-review.js';
 import * as resourceCatalog from '../catalog/resource-catalog.js';
@@ -24,7 +25,11 @@ import { claimVaultValue } from '../vault/vault-claim.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { coreDbPath } from './fs-layout.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
 
 function connectorDeclaration(summary: string) {
   return {
@@ -89,6 +94,7 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
          VALUES (?, ?, ?, 1, 'human', 'active', ?, ?)`
       )
       .run(adminA, adminA, `${adminA}@example.test`, 1_766_361_600_000, 1_766_361_600_000);
+    initializeFixturePolicy(fixture);
 
     const serverOps = createServerMcpOperationImplementations({
       dataRoot: fixture.dataRoot,
@@ -604,13 +610,16 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
       expect(createdA1.grantId).toBeTruthy();
       expect(mainLoadSpy).not.toHaveBeenCalled();
 
-      // Simulate Commit 2 failure after server/catalog/catalog.json publishes v2 of srv-conn-a.
+      // Simulate Commit 2 failure after Commit 1 admits v2 of srv-conn-a in SQLite (zero catalog.json).
+      const v2Decl = connectorDeclaration('Version 2 unconfirmed');
+      const v2Digest = actionRegistry.compileConnector(v2Decl).digest;
+      const v2ReqId = randomUUID();
       coreDb.exec(`
         CREATE TRIGGER fail_srv_conn_a_v2_complete
         BEFORE INSERT ON audit_events
         WHEN NEW.action = 'administration.connector-stage'
         BEGIN
-          SELECT RAISE(ABORT, 'simulated commit 2 failure after server connector file publish');
+          SELECT RAISE(ABORT, 'simulated commit 2 failure on server connector sqlite publish');
         END;
       `);
       await expect(
@@ -619,8 +628,8 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
             catalogScope: { kind: 'server' },
             entryId: 'srv-conn-a',
             expectedRevision: stagedB1.revision,
-            requestId: randomUUID(),
-            declaration: connectorDeclaration('Version 2 unconfirmed'),
+            requestId: v2ReqId,
+            declaration: v2Decl,
           },
           makeServerContext(adminA)
         )
@@ -634,13 +643,23 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
       const serverPath = resourceCatalog.resourceCatalogDocumentPath(fixture.dataRoot, {
         kind: 'server',
       });
-      const unconfirmedDoc = JSON.parse(readFileSync(serverPath, 'utf8'));
-      const v2Version = unconfirmedDoc.connectors.versions.find(
-        (v: { entryId: string; digest: string }) =>
-          v.entryId === 'srv-conn-a' && v.digest !== stagedA1.versionDigest
-      );
-      expect(v2Version?.digest).toBeTruthy();
+      expect(existsSync(serverPath)).toBe(false);
 
+      // Exact retry of the interrupted stage request still refuses recovery_required (uncompleted admission).
+      await expect(
+        serverOps['administration.connector-stage'](
+          {
+            catalogScope: { kind: 'server' },
+            entryId: 'srv-conn-a',
+            expectedRevision: stagedB1.revision,
+            requestId: v2ReqId,
+            declaration: v2Decl,
+          },
+          makeServerContext(adminA)
+        )
+      ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+      // Atomic SQLite Commit 2 rollback left v2Digest uncommitted, so grant creation refuses 404 not_found.
       await expect(
         runVaultServer((ctx) =>
           grantCreate(
@@ -649,7 +668,7 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
               referenceId: secretRef.referenceId,
               connectorTarget: {
                 entryId: 'srv-conn-a',
-                versionDigest: v2Version.digest,
+                versionDigest: v2Digest,
                 slot: 'secretKey',
                 connection: {
                   connectionId: 'conn-primary',
@@ -662,7 +681,7 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
             ctx
           )
         )
-      ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+      ).rejects.toMatchObject({ code: 'not_found', status: 404 });
 
       const createdB1 = (await runVaultServer((ctx) =>
         grantCreate(

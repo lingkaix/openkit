@@ -67,7 +67,11 @@ import { getCoreStorageClient } from './core-write-entry.js';
 import { shutdownFileWorker } from './file-worker-client.js';
 import { serverStoragePath } from './fs-layout.js';
 import { applyServerOwnerJournal } from './migrate.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
 import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 import { userTarget, workspaceTarget } from './workspace-target.js';
 
@@ -102,6 +106,7 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
          VALUES (?, 'Ada', 'ada@example.com', 'active')`
       )
       .run(ADMIN_ACTOR.id);
+    initializeFixturePolicy(fixture);
     const unlock = createVaultUnlockState({ dataRoot: fixture.dataRoot });
     const backend = await unlock.unlock({ masterKey: randomBytes(32) });
     return { fixture, unlock, backend };
