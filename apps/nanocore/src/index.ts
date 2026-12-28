@@ -241,6 +241,7 @@ const boot = await runBootPhases({
         const { migrationIds } = await prepareDatabases(dataRoot, {
           freshInitialization,
           releaseWorkerImage: required(bootReleaseIdentity, 'release identity').workerImage,
+          initializeShippedConfigDefaults: configAuthority !== 'unconverted-legacy',
         });
         databasesReady = true;
         const layout = readDataRootLayoutMarker(dataRoot);
