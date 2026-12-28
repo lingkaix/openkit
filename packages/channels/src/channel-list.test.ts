@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { channelList } from './channel-list.js';
 import { Confirmations } from './confirmation.js';
-import type { Channel, Configuration, Connection } from './records.js';
+import type { ProgramChannel as Channel, Configuration, Connection } from './records.js';
 
 const now = Date.parse('2026-12-26T08:00:00Z');
 const previous = { place: 'old-place', sender: 'old-sender' };
@@ -9,10 +9,11 @@ const waiting: Channel = {
   id: 'one',
   owner: 'owner',
   binding: 'moved',
-  connection: 'bot',
   state: 'waiting',
-  outside: previous,
-  inside: { kind: 'inbox', workspaces: null },
+  ends: [
+    { kind: 'program', connection: 'bot', outside: previous },
+    { kind: 'inbox', workspaces: null },
+  ],
   since: new Date(now).toISOString(),
 };
 const bot: Connection = {
@@ -27,7 +28,7 @@ const bot: Connection = {
   held: 'private-diagnostic',
 };
 const configuration: Configuration = {
-  version: 1,
+  version: 2,
   set: 'set',
   connections: [bot],
   channels: [waiting],
@@ -43,7 +44,7 @@ it('shows only the current candidate to its owner, never the previous end or a s
   const read = (time = now) =>
     channelList(configuration, proofs, member, time).channels[0]?.outside;
   expect(read()).toBeNull();
-  const sign = (outside: NonNullable<Channel['outside']>) => {
+  const sign = (outside: NonNullable<Channel['ends'][0]['outside']>) => {
     const code = proofs.issue(waiting, now);
     if (!code) throw new Error('Expected an incoming challenge');
     expect(proofs.receive('bot', outside, code, now)).toBe(true);
@@ -54,7 +55,10 @@ it('shows only the current candidate to its owner, never the previous end or a s
   expect(channelList(configuration, proofs, { ...member, user: 'other' }, now).channels).toEqual(
     []
   );
-  for (const change of [{ binding: 'after-account-change' }, { connection: 'another-bot' }]) {
+  for (const change of [
+    { binding: 'after-account-change' },
+    { ends: [{ ...waiting.ends[0], connection: 'another-bot' }, waiting.ends[1]] },
+  ] satisfies Partial<Channel>[]) {
     const moved = { ...configuration, channels: [{ ...waiting, ...change }] };
     expect(channelList(moved, proofs, member, now).channels[0]?.outside).toBeNull();
   }
@@ -88,7 +92,13 @@ it('reports the live code expiry while waiting, and none after confirmation', ()
   expect(proofs.confirm(waiting, waiting.owner, end, issued + 3)).toEqual(end);
   expect(read(issued + 4)?.expiresAt).toBeNull();
   for (const state of ['open', 'paused'] as const) {
-    expect(read(issued + 4, proofs, { ...waiting, state, outside: end })?.expiresAt).toBeNull();
+    expect(
+      read(issued + 4, proofs, {
+        ...waiting,
+        state,
+        ends: [{ ...waiting.ends[0], outside: end }, waiting.ends[1]],
+      })?.expiresAt
+    ).toBeNull();
   }
 });
 
@@ -116,7 +126,16 @@ it('shows the destination of a live send-only challenge and keeps the code out o
     expiresAt: null,
   });
   for (const state of ['open', 'paused'] as const) {
-    const confirmed = { ...configuration, channels: [{ ...waiting, state, outside: destination }] };
+    const confirmed: Configuration = {
+      ...configuration,
+      channels: [
+        {
+          ...waiting,
+          state,
+          ends: [{ ...waiting.ends[0], outside: destination }, waiting.ends[1]],
+        },
+      ],
+    };
     expect(channelList(confirmed, proofs, member, now).channels[0]?.outside).toEqual(destination);
   }
 });

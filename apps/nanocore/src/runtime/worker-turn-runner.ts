@@ -3589,7 +3589,7 @@ export function createWorkerTurnRunner(deps: {
             providerCredentialConfigured: gateway.providerCredentialConfigured,
             subscriptionAccounts: gateway.providerSubscriptionAccountManager,
           };
-    const { setup, diagnostics } = resolveAgentSetup(agent, {
+    const { setup, diagnostics, productRefusal } = resolveAgentSetup(agent, {
       supportedRequiredFeatures: DEFAULT_SUPPORTED_FEATURES,
       releaseWorkerImage,
       gatewayConfig: snapshot.gatewayConfig,
@@ -3605,8 +3605,7 @@ export function createWorkerTurnRunner(deps: {
     });
     if (!setup || diagnostics.length > 0) {
       job.queueWait.finish('rejected');
-      const message =
-        diagnostics.map((d) => d.message).join(' ') || 'Agent setup could not be resolved.';
+      const message = productRefusal || 'Agent setup could not be resolved.';
       await closeUnplacedAttempt(turn, {
         kind: 'close',
         attemptId,

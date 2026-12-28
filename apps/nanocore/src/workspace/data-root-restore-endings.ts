@@ -42,6 +42,7 @@ import {
   disableCatalogToolsOnRestore,
   inspectConfirmedEnabledSupplyDigestsInTx,
 } from '../catalog/supply-copy.js';
+import { deleteAllChannelMessageSourcesInTx } from '../composition/channel-message-sources-sql.js';
 import { BootConfigError } from '../config/mode.js';
 import {
   type RestoreNanoHostCredentialsSnapshot,
@@ -1144,6 +1145,9 @@ export async function reconcileStagedRestoreEndings(input: {
         if (await restoreFileStat(stagedWsDbPath)) {
           const wsResult = withStagedDatabaseWrite(stagedWsDbPath, 'workspace', (tx) => {
             const paused = pauseRestoredAutomations(tx, nowIso);
+            // Hot backups already scrub pending Channel message text at sealing; clear it again
+            // on restore so a cold or foreign Data Root copy can never carry waiting text (A-STO-123).
+            deleteAllChannelMessageSourcesInTx(tx);
             const disabledWsTargets = disableCatalogToolsOnRestore({
               tx,
               catalogPath: resourceCatalogDocumentPath(input.stagingRoot, {

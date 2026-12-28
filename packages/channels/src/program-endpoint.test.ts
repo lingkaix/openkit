@@ -13,7 +13,7 @@ import { Incoming } from './incoming.js';
 import { Outgoing } from './outgoing.js';
 import { programRequest } from './program-endpoint.js';
 import { parseProgramRequest } from './program-request.js';
-import type { Channel, Connection } from './records.js';
+import { type ProgramChannel as Channel, type Connection, isProgramChannel } from './records.js';
 import { Sessions } from './sessions.js';
 
 const now = Date.parse('2026-12-26T08:00:00Z');
@@ -22,10 +22,11 @@ const previous = { place: 'room', sender: 'sender' };
 const initial: Channel = {
   id: 'one',
   binding: 'old',
-  connection: 'bot',
   owner: 'person',
-  outside: previous,
-  inside: { kind: 'agent', workspace: 'space', thread: 'thread', target: 'agent' },
+  ends: [
+    { kind: 'program', connection: 'bot', outside: previous },
+    { kind: 'agent', workspace: 'space', thread: 'thread', target: 'agent' },
+  ],
   since: time,
   state: 'open',
 };
@@ -73,8 +74,17 @@ function setup(connection = bot) {
     channels: [
       initial,
       { ...initial, id: 'two', owner: 'other-user', state: 'paused' },
-      { ...initial, id: 'three', state: 'waiting', outside: null },
-      { ...initial, id: 'four', connection: 'other' },
+      {
+        ...initial,
+        id: 'three',
+        state: 'waiting',
+        ends: [{ ...initial.ends[0], outside: null }, initial.ends[1]],
+      },
+      {
+        ...initial,
+        id: 'four',
+        ends: [{ ...initial.ends[0], connection: 'other' }, initial.ends[1]],
+      },
     ],
   });
   const sessions = new Sessions(files, now);
@@ -268,7 +278,7 @@ it('does not count an empty account as ready or replace the account shown to the
 it('changes every binding of that connection before acknowledging a new account and survives restart', async () => {
   const { directory, call, files, submit, proofs, sessions } = setup();
   const session = randomUUID();
-  const pending = files.configuration.channels[2]!;
+  const pending = files.configuration.channels.filter(isProgramChannel)[2]!;
   const code = proofs.issue(pending, now);
   if (!code) throw new Error('Missing incoming confirmation');
   expect(proofs.receive('bot', previous, code, now)).toBe(true);
@@ -285,17 +295,19 @@ it('changes every binding of that connection before acknowledging a new account 
   expect(restarted.configuration.connections[0]?.account).toBe('changed');
   expect(restarted.history.last.get('bot')?.open).toBeUndefined();
   expect(restarted.history.attempts.get('item')?.[0]?.result?.state).toBe('unknown');
-  const affected = restarted.configuration.channels.filter((c) => c.connection === 'bot');
+  const affected = restarted.configuration.channels
+    .filter(isProgramChannel)
+    .filter((c) => c.ends[0].connection === 'bot');
   expect(affected).toHaveLength(3);
   for (const channel of affected) {
-    expect(channel).toMatchObject({ state: 'waiting', outside: null });
+    expect(channel).toMatchObject({ state: 'waiting', ends: [{ outside: null }, initial.ends[1]] });
     expect(channel.binding).not.toBe('old');
     expect(proofs.confirm(channel, channel.owner, previous, now)).toBeNull();
   }
   expect(restarted.configuration.channels[3]).toEqual({
     ...initial,
     id: 'four',
-    connection: 'other',
+    ends: [{ ...initial.ends[0], connection: 'other' }, initial.ends[1]],
   });
   await call({ method: 'status', params: report });
   expect(files.configuration).toEqual(restarted.configuration);

@@ -59,6 +59,7 @@ describe('storage layout report', () => {
         'workspace_0006_drop_unused_fields',
         'workspace_0007_vault_use_open_stop_wish_idx',
         'workspace_0008_drop_old_vault_forms',
+        'workspace_0009_channel_message_sources',
       ]);
       expect(report.serverDb.appliedMigrations).toEqual([
         'core_0000_baseline',
@@ -150,6 +151,7 @@ describe('storage layout report', () => {
               'workspace_0006_drop_unused_fields',
               'workspace_0007_vault_use_open_stop_wish_idx',
               'workspace_0008_drop_old_vault_forms',
+              'workspace_0009_channel_message_sources',
             ],
           }),
           indexesDir: expect.objectContaining({ exists: true, entryCount: 0 }),

@@ -169,27 +169,31 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       new OperationError(forTask ? 'task_mode_not_delegated' : 'agent_not_ready', message, 409);
     const defaultAgentId = resolveDefaultAgentId(snapshot, workspaceId, userId);
     /** The choice of the Workflow Coordinator: the first ready Agent, the default one before others. */
-    const firstReady = () => {
+    const pickReady = (): { agent: AgentManifest | undefined; refusal: string | null } => {
       const rank = ({ id }: AgentManifest) => (id === defaultAgentId ? 0 : 1);
-      return [...snapshot.agentManifests]
-        .sort((left, right) => rank(left) - rank(right) || (left.id < right.id ? -1 : 1))
-        .find((manifest) => {
-          if (!isAgentLaunchable(computeReadiness(manifest))) return false;
-          const { setup, diagnostics } = setupOf(manifest);
-          return setup !== null && diagnostics.length === 0;
-        });
+      let firstRefusal: string | null = null;
+      for (const manifest of [...snapshot.agentManifests].sort(
+        (left, right) => rank(left) - rank(right) || (left.id < right.id ? -1 : 1)
+      )) {
+        if (!isAgentLaunchable(computeReadiness(manifest))) continue;
+        const { setup, diagnostics, productRefusal } = setupOf(manifest);
+        if (setup !== null && diagnostics.length === 0) return { agent: manifest, refusal: null };
+        if (firstRefusal === null && productRefusal !== null) {
+          firstRefusal = productRefusal;
+        }
+      }
+      return { agent: undefined, refusal: firstRefusal };
     };
     let agent: AgentManifest | undefined;
     if (forTask) {
-      agent = request.agentId
-        ? snapshot.agentManifests.find(({ id }) => id === request.agentId)
-        : firstReady();
-      if (!agent)
-        throw notReady(
-          request.agentId
-            ? `Agent not found: ${request.agentId}.`
-            : 'No Agent is ready for this Task.'
-        );
+      if (request.agentId) {
+        agent = snapshot.agentManifests.find(({ id }) => id === request.agentId);
+        if (!agent) throw notReady(`Agent not found: ${request.agentId}.`);
+      } else {
+        const picked = pickReady();
+        agent = picked.agent;
+        if (!agent) throw notReady(picked.refusal ?? 'No Agent is ready for this Task.');
+      }
     } else {
       const selected = selectAgent(
         { defaultAgentId },
@@ -220,9 +224,9 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
         400
       );
 
-    const { setup, diagnostics } = setupOf(agent);
+    const { setup, diagnostics, productRefusal } = setupOf(agent);
     if (!setup || diagnostics.length > 0)
-      throw notReady(diagnostics.map(({ message }) => message).join(' '));
+      throw notReady(productRefusal ?? 'The Worker is not ready.');
     const included = new Set((setup.manifest.skills ?? []).map(({ id }) => id));
     if (request.skillSelections?.some(({ skillId }) => !included.has(skillId)))
       throw new OperationError(

@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { type ReactNode, useState } from 'react';
 import {
   Button,
   Dialog,
@@ -11,6 +11,7 @@ import {
   Tag,
   TextField,
 } from '../../primitives';
+import { type CredentialsState, DesktopPairFields } from './MyChannelsPairs';
 import {
   addablePrograms,
   basisOf,
@@ -21,10 +22,12 @@ import {
   type Draft,
   type Entered,
   hasOuterSpace,
+  isCloseAction,
   named,
   namedOwners,
   ownerKey,
   ownerLabel,
+  type PairDialogTarget,
   programName,
   requestOf,
   spelledOut,
@@ -182,34 +185,74 @@ const COPY: Partial<Record<Target['kind'], readonly [title: string, submit: stri
   inside: ['Choose Workspaces', 'Save Workspaces'],
   code: ['Enter confirmation code', 'Confirm code'],
   close: ['Close channel?', 'Close channel'],
+  'pair-propose': ['Connect two desktop agents', 'Propose pair'],
+  'pair-renew': ['Renew send limit', 'Propose new limit'],
+  'pair-accept': ['Accept desktop agent pair', 'Accept pair'],
+  'pair-confirm': ['Confirm desktop agent pair', 'Confirm this pair'],
+  'pair-cancel': ['Cancel proposal?', 'Cancel proposal'],
+  'pair-close': ['Close this pair?', 'Close this pair'],
+  'pair-restore-authority': ['Restore access?', 'Restore access'],
 };
 
+const isPairDialogTarget = (target: Target): target is PairDialogTarget =>
+  target.kind === 'pair-propose' ||
+  target.kind === 'pair-accept' ||
+  target.kind === 'pair-confirm' ||
+  target.kind === 'pair-cancel' ||
+  target.kind === 'pair-renew' ||
+  target.kind === 'pair-close' ||
+  target.kind === 'pair-restore-authority';
+
 export function MyChannelsDialog({
-  draft: { target, basis, entered, refusal },
+  draft: { target, basis, entered, refusal, pendingMessages, reSetup },
   view,
+  generation,
+  viewerName,
+  credentials,
   sending,
+  offline,
   blocked,
   onEnter,
   onReview,
+  onCloseAndReSetup,
   onCancel,
   onSend,
 }: {
   readonly draft: Draft;
   readonly view: View;
+  readonly generation: number;
+  readonly viewerName: string | null;
+  readonly credentials: CredentialsState;
   readonly sending: boolean;
+  readonly offline: boolean;
   /** Why nothing can be sent now, or null. */
   readonly blocked: ReactNode;
   readonly onEnter: (change: Entered) => void;
   readonly onReview: () => void;
+  readonly onCloseAndReSetup?: () => void;
   readonly onCancel: () => void;
   readonly onSend: () => void;
 }) {
+  const [pairReady, setPairReady] = useState(false);
   const { kind } = target;
   const [title, submit] = COPY[kind] ?? ['Channels', 'Continue'];
   const now = basisOf(target, view);
   const gone = now === null;
   const changed = !gone && now !== basis;
   const frozen = sending || gone || changed || blocked !== null;
+  const pairTarget = isPairDialogTarget(target);
+  const canCloseAndReSetup =
+    pendingMessages != null &&
+    onCloseAndReSetup != null &&
+    target.kind === 'pair-confirm' &&
+    (() => {
+      const offer = view.list.offers.find(({ id }) => id === target.offer);
+      return (
+        offer?.replacesId != null &&
+        offer.second !== null &&
+        view.list.pairs.some(({ id }) => id === offer.replacesId)
+      );
+    })();
   return (
     <Modal
       isOpen
@@ -242,8 +285,38 @@ export function MyChannelsDialog({
         ) : (
           blocked
         )}
+        {pendingMessages ? (
+          <InlineAlert
+            message={pendingMessages.message}
+            action={
+              canCloseAndReSetup ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  isDisabled={sending || offline}
+                  onPress={onCloseAndReSetup}
+                >
+                  Close and set up again
+                </Button>
+              ) : undefined
+            }
+          />
+        ) : null}
         {refusal ? <InlineAlert message={refusal} /> : null}
-        {gone ? null : (
+        {gone ? null : pairTarget ? (
+          <DesktopPairFields
+            target={target}
+            entered={entered}
+            view={view}
+            generation={generation}
+            viewerName={viewerName}
+            credentials={credentials}
+            reSetup={reSetup}
+            frozen={frozen}
+            onEnter={onEnter}
+            onValidityChange={setPairReady}
+          />
+        ) : (
           <Fields target={target} entered={entered} view={view} frozen={frozen} onEnter={onEnter} />
         )}
         <DialogFooter>
@@ -252,8 +325,10 @@ export function MyChannelsDialog({
           </Button>
           {gone ? null : (
             <Button
-              variant={kind === 'close' || kind === 'remove' ? 'negative' : 'primary'}
-              isDisabled={frozen || requestOf(target, entered, view) === null}
+              variant={isCloseAction(kind) || kind === 'remove' ? 'negative' : 'primary'}
+              isDisabled={
+                frozen || (pairTarget && !pairReady) || requestOf(target, entered, view) === null
+              }
               onPress={onSend}
             >
               {sending ? 'Working…' : submit}

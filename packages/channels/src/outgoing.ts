@@ -1,6 +1,6 @@
 import type { ChannelFiles } from './files.js';
 import type { History, Session } from './history.js';
-import type { InboxItem } from './records.js';
+import { type InboxItem, isProgramChannel } from './records.js';
 import type { Sessions } from './sessions.js';
 
 type Claim = NonNullable<Session['open']>;
@@ -70,7 +70,8 @@ export class Outgoing {
     if (receipt.do !== 'work' || receipt.state !== 'arrived') return false;
     return !this.files.configuration.channels.some(
       (c) =>
-        c.connection === this.connection &&
+        isProgramChannel(c) &&
+        c.ends[0].connection === this.connection &&
         c.id === receipt.channel &&
         c.binding === receipt.binding &&
         c.state === 'open'

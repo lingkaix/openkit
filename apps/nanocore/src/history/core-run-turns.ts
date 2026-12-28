@@ -30,6 +30,16 @@ export function conversationMessageId(turnId: string): string {
   return deriveEntityId('it', ['conversation-message', turnId]);
 }
 
+/** The Item that tells a conversation Thread where a direct Task handoff went. */
+export function conversationHandoffItemId(turnId: string): string {
+  return deriveEntityId('it', ['conversation-handoff', turnId]);
+}
+
+/** Whether a Turn recorded a direct Task handoff from a conversation Thread. */
+export function isConversationHandoffTurn(tx: StorageReadTx, turnId: string): boolean {
+  return hasItem(tx, conversationHandoffItemId(turnId));
+}
+
 /** The Item that tells why a Turn of the Goal Coordinator started. */
 export function goalWakeItemId(turnId: string): string {
   return deriveEntityId('it', ['goal-wake', turnId]);

@@ -207,6 +207,28 @@ export const OPERATION_METADATA = deepFreeze({
   'channel.connection-update': channelWrite,
   'channel.connection-retry': channelWrite,
   'channel.connection-remove': channelWrite,
+  'channel.pair-list': channelRead,
+  'channel.pair-propose': channelWrite,
+  'channel.pair-accept': channelWrite,
+  'channel.pair-confirm': channelWrite,
+  'channel.pair-update': channelWrite,
+  'channel.pair-close': channelWrite,
+  'channel.send': {
+    binding: 'json',
+    scope: { kind: 'authorized-workspace-set' },
+    mutating: true,
+    policyOperation: 'workspace.write',
+    usesBootstrapSecret: false,
+    exposure: { kind: 'switchable', owner: 'channel', group: 'channel' },
+  },
+  'channel.receive': {
+    binding: 'json',
+    scope: { kind: 'authorized-workspace-set' },
+    mutating: false,
+    policyOperation: 'workspace.read',
+    usesBootstrapSecret: false,
+    exposure: { kind: 'switchable', owner: 'channel', group: 'channel' },
+  },
   'runtime.agent-environment-read': {
     binding: 'json',
     scope: {
