@@ -20,9 +20,12 @@ const calls: WorkspaceRecords = {
     written: ['capability_calls'],
     write: async (copy, out) => {
       function* projectedCalls() {
-        for (const { copy_rowid: _position, ...row } of copy.rows<
-          CapabilityCallRow & { readonly copy_rowid?: number }
-        >('capability_calls')) {
+        for (const {
+          copy_rowid: _position,
+          step_ordinal: _ordinal,
+          invocation_input_hash: _inputHash,
+          ...row
+        } of copy.rows<CapabilityCallRow & { readonly copy_rowid?: number }>('capability_calls')) {
           yield stripActionReceiptResultFromRow(row);
         }
       }

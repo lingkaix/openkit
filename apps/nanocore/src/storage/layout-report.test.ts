@@ -62,6 +62,7 @@ describe('storage layout report', () => {
         'workspace_0009_channel_message_sources',
         'workspace_0010_vault_creation_request',
         'workspace_0011_policy_revisions',
+        'workspace_0012_administration_tool_invocation',
       ]);
       expect(report.serverDb.appliedMigrations).toEqual([
         'core_0000_baseline',
@@ -163,6 +164,7 @@ describe('storage layout report', () => {
               'workspace_0009_channel_message_sources',
               'workspace_0010_vault_creation_request',
               'workspace_0011_policy_revisions',
+              'workspace_0012_administration_tool_invocation',
             ],
           }),
           indexesDir: expect.objectContaining({ exists: true, entryCount: 0 }),

@@ -85,6 +85,13 @@
       "when": 1798410002000,
       "tag": "0011_policy_revisions",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1798438147244,
+      "tag": "0012_administration_tool_invocation",
+      "breakpoints": true
     }
   ]
 }

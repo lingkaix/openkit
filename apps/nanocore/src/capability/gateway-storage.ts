@@ -288,6 +288,9 @@ export type CapabilityLedgerOwner =
 
 /** Raw SQLite row layout for `capability_calls`. */
 export interface CapabilityCallRow {
+  /** Workspace only. Both columns are absent from Core and from sanitized exports. */
+  step_ordinal?: number | null;
+  invocation_input_hash?: string | null;
   schema_version: number;
   call_id: string;
   workspace_id: string | null;
