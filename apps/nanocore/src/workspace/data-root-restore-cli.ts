@@ -102,13 +102,16 @@ export async function runDataRootRestoreCli(
       replaceExistingTarget,
     });
     const backupCreatedAt = restored.manifest.backupCompletedAt ?? restored.manifest.createdAt;
+    const hasUnknownSuppressions = restored.reconciliation.unknownSuppressionOwners.length > 0;
     const summary: DataRootRestoreCliSummary = {
       backupId: restored.manifest.id,
       backupCreatedAt,
       backupMode: restored.manifest.backupMode,
       consistency: restored.manifest.consistency,
       checkedFiles: restored.checkedFiles,
-      notice: `Restored backup from ${backupCreatedAt}. Every forget and mask made after this backup was lost and must be made again.`,
+      notice: hasUnknownSuppressions
+        ? `Restored backup from ${backupCreatedAt}. Replaced Knowledge and Memory stores could not all be compared; whether later forgets or masks existed after this backup is unknown and any needed ones must be made again.`
+        : `Restored backup from ${backupCreatedAt}. Every forget and mask made after this backup was lost and must be made again.`,
       notices: restored.reconciliation.notices,
       restored: true,
       replacedDataRoot: restored.replacedDataRoot,
