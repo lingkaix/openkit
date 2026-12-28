@@ -29,6 +29,20 @@ async function digests(root: string): Promise<Record<string, string>> {
   return files;
 }
 
+function assertEarlierReleaseRootRefusal(message: string): void {
+  expect(message).toMatch(/This Data Root comes from an earlier release/i);
+  expect(message).toMatch(/fresh install only/i);
+  expect(message).toMatch(/Nothing was changed/i);
+  expect(message).toMatch(/whole-Server backup made by this release/i);
+}
+
+function assertEarlierReleaseBackupRefusal(message: string): void {
+  expect(message).toMatch(/This whole-Server backup comes from an earlier release/i);
+  expect(message).toMatch(/fresh install only/i);
+  expect(message).toMatch(/Nothing was changed/i);
+  expect(message).toMatch(/restore only a whole-Server backup made by this release/i);
+}
+
 describe('a Data Root that an older release wrote', () => {
   let parent: string;
 
@@ -42,9 +56,8 @@ describe('a Data Root that an older release wrote', () => {
   });
 
   it.each(['v0.1.1', 'v0.2.0-rc.4'])(
-    'is refused at the start and keeps every byte, for %s',
+    'is refused plainly at startup before database open and keeps every byte, for %s',
     async (release) => {
-      // A-EVO-26, A-EVO-27
       const dataRoot = join(parent, release);
       await mkdir(dataRoot);
       await promisify(execFile)('tar', [
@@ -53,6 +66,33 @@ describe('a Data Root that an older release wrote', () => {
         '-C',
         dataRoot,
       ]);
+      const before = await digests(dataRoot);
+      expect(Object.keys(before)).toContain('/config/server.jsonc');
+      expect(Object.keys(before)).toContain('/server/db/core.sqlite');
+
+      const bootErr = await startCore({
+        dataRoot,
+        env: { OPENKIT_CORE_MODE: '' },
+      }).catch((error: unknown) => error);
+      expect(bootErr).toBeInstanceOf(Error);
+      assertEarlierReleaseRootRefusal((bootErr as Error).message);
+      expect(await digests(dataRoot)).toEqual(before);
+    }
+  );
+
+  it.each(['v0.1.1', 'v0.2.0-rc.4'])(
+    'is still refused by the Core database baseline when config/server.jsonc is absent and keeps every byte, for %s',
+    async (release) => {
+      // A-EVO-26, A-EVO-27
+      const dataRoot = join(parent, `${release}-no-server-jsonc`);
+      await mkdir(dataRoot);
+      await promisify(execFile)('tar', [
+        '-xzf',
+        join(ARCHIVES, `${release}.tar.gz`),
+        '-C',
+        dataRoot,
+      ]);
+      await rm(join(dataRoot, 'config', 'server.jsonc'));
       const before = await digests(dataRoot);
       expect(Object.keys(before)).toContain('/server/db/core.sqlite');
 
@@ -85,10 +125,7 @@ describe('a Data Root that an older release wrote', () => {
       env: { OPENKIT_CORE_MODE: '' },
     }).catch((error: unknown) => error);
     expect(bootErr).toBeInstanceOf(Error);
-    const message = (bootErr as Error).message;
-    expect(message).toMatch(/earlier release/i);
-    expect(message).toMatch(/fresh install/i);
-    expect(message).toMatch(/nothing.*changed|was not changed|unchanged/i);
+    assertEarlierReleaseRootRefusal((bootErr as Error).message);
     expect(await digests(dataRoot)).toEqual(before);
   });
 
@@ -124,9 +161,7 @@ describe('a Data Root that an older release wrote', () => {
       destinationRoot
     );
     expect(refused.code).not.toBe(0);
-    expect(refused.output).toMatch(/earlier release/i);
-    expect(refused.output).toMatch(/fresh install|backup made by this release/i);
-    expect(refused.output).toMatch(/nothing.*changed|was not changed|unchanged/i);
+    assertEarlierReleaseBackupRefusal(refused.output);
     expect(await digests(destinationRoot)).toEqual(destinationBefore);
     expect(await digests(backupRoot)).toEqual(backupBefore);
 

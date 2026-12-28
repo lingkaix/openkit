@@ -7,16 +7,21 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, describe, expect, it } from 'vitest';
+import { pauseAgentWork } from '../test-support/agent-work-pause.js';
 import {
+  applyStandingConfig,
   type Caller,
   type Core,
   copyRoot,
   disposeCores,
   freePort,
+  mergeBootConfig,
   neverInReplies,
   ok,
   openSession,
   PASSWORD,
+  readStandingConfig,
+  SERVER_RUNTIME_KEY,
   startCore,
   WEB_ORIGIN,
 } from '../test-support/core-process.js';
@@ -29,13 +34,21 @@ const OLDER_DATA_ROOT_ARCHIVE = fileURLToPath(
   new URL('../test-support/older-data-roots/v0.2.0-rc.4.tar.gz', import.meta.url)
 );
 
-async function updateServerJsonc(
-  dataRoot: string,
-  mutate: (config: Record<string, unknown>) => Record<string, unknown>
+async function applyServerRuntime(
+  core: Core,
+  caller: Caller,
+  mutate: (doc: Record<string, unknown>) => Record<string, unknown>,
+  reason: string
 ): Promise<void> {
-  const path = join(dataRoot, 'config', 'server.jsonc');
-  const current = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
-  await writeFile(path, `${JSON.stringify(mutate(current), null, 2)}\n`);
+  const current = await readStandingConfig(core, caller, SERVER_RUNTIME_KEY);
+  await applyStandingConfig(
+    core,
+    caller,
+    SERVER_RUNTIME_KEY,
+    mutate((current.document ?? {}) as Record<string, unknown>),
+    current,
+    reason
+  );
 }
 
 async function waitForAllWorkspaceBackups(core: Core, caller: Caller): Promise<void> {
@@ -98,21 +111,45 @@ async function createSelfSignedTlsPair(dir: string, days: number) {
   return { certPath, keyPath };
 }
 
+let healthySeed: ReturnType<typeof createHealthyServerSeed> | undefined;
+
+async function createHealthyServerSeed() {
+  const team = await copyTeam();
+  const core = await startCore({
+    dataRoot: team.dataRoot,
+    mode: 'server',
+    identified: true,
+    releaseTag: RELEASE_TAG,
+  });
+  try {
+    const adminBearer: Caller = { authorization: `Bearer ${team.setup.token}` };
+    await applyServerRuntime(
+      core,
+      adminBearer,
+      (doc) => ({
+        ...doc,
+        server: {
+          ...((doc.server as Record<string, unknown> | undefined) ?? {}),
+          publicBaseUrl: WEB_ORIGIN,
+        },
+        auth: {
+          ...((doc.auth as Record<string, unknown> | undefined) ?? {}),
+          signup: { enabled: false },
+        },
+      }),
+      'Configure HTTPS publicBaseUrl and disable open sign-up for healthy posture baseline.'
+    );
+  } finally {
+    await core.stop();
+  }
+  return team;
+}
+
 /** Prepares a well-run server Data Root that reaches overall `ok` once backed up. */
 async function seedHealthyServerRoot() {
-  const team = await copyTeam();
-  await updateServerJsonc(team.dataRoot, (config) => ({
-    ...config,
-    server: {
-      ...((config.server as Record<string, unknown> | undefined) ?? {}),
-      publicBaseUrl: WEB_ORIGIN,
-    },
-    auth: {
-      ...((config.auth as Record<string, unknown> | undefined) ?? {}),
-      signup: { enabled: false },
-    },
-  }));
-  return team;
+  healthySeed ??= createHealthyServerSeed();
+  const team = await healthySeed;
+  return { ...team, dataRoot: await copyRoot(team.dataRoot) };
 }
 
 describe('Configuration posture report contract (gh-662; A-SEC-4, A-SEC-12)', () => {
@@ -171,10 +208,6 @@ describe('Configuration posture report contract (gh-662; A-SEC-4, A-SEC-12)', ()
   it('Case 2: reaches overall ok with zero findings on a well-run server, including short-lived tokens, Vault without a key file, and paused agent work as facts', async () => {
     const team = await seedHealthyServerRoot();
     // No keyFilePath configured (Vault stays locked / could be unlocked by key bytes) and agent work paused.
-    await updateServerJsonc(team.dataRoot, (config) => ({
-      ...config,
-      security: { pauseAgentWork: true },
-    }));
     const core = await startCore({
       dataRoot: team.dataRoot,
       mode: 'server',
@@ -183,6 +216,7 @@ describe('Configuration posture report contract (gh-662; A-SEC-4, A-SEC-12)', ()
     });
     try {
       const admin = await openSession(core, 'administrator');
+      await pauseAgentWork(core, admin, true);
       // Short-lived 5-day token must NOT warn (Rule A); locked Vault and pauseAgentWork must NOT warn (Rules B, C).
       ok(
         await core.call(
@@ -230,13 +264,7 @@ describe('Configuration posture report contract (gh-662; A-SEC-4, A-SEC-12)', ()
     const nanoHostPort = await freePort();
     const tlsDir = await mkdtemp(join(tmpdir(), 'openkit-posture-tls-'));
     const tls = await createSelfSignedTlsPair(tlsDir, 10);
-    await updateServerJsonc(team.dataRoot, (config) => ({
-      ...config,
-      auth: { signup: { enabled: true } },
-      server: {
-        ...((config.server as Record<string, unknown> | undefined) ?? {}),
-        cors: { origins: ['http://remote-browser.example.invalid'] },
-      },
+    await mergeBootConfig(team.dataRoot, {
       nanohost: {
         identityId: 'nh_posture',
         bind: { host: '127.0.0.1', port: nanoHostPort },
@@ -253,7 +281,7 @@ describe('Configuration posture report contract (gh-662; A-SEC-4, A-SEC-12)', ()
           },
         },
       },
-    }));
+    });
 
     const core = await startCore({
       dataRoot: team.dataRoot,
@@ -266,36 +294,31 @@ describe('Configuration posture report contract (gh-662; A-SEC-4, A-SEC-12)', ()
       },
     });
     try {
-      // Trigger a pending listener restart via runtime.file-update + runtime.reload.
-      const file = ok(
-        await core.call('runtime.file-read', { id: 'server.jsonc' }, team.administrator.session)
-      );
-      const parsed = JSON.parse(file.content) as Record<string, unknown>;
-      const nextPort = await freePort(new Set([nanoHostPort]));
-      const updated = {
-        ...parsed,
-        server: {
-          ...((parsed.server as Record<string, unknown> | undefined) ?? {}),
-          bind: { host: '127.0.0.1', port: nextPort },
-        },
-      };
-      ok(
-        await core.call(
-          'runtime.file-update',
-          {
-            id: 'server.jsonc',
-            kind: 'server',
-            content: `${JSON.stringify(updated, null, 2)}\n`,
-            expectedRevision: file.file.revision,
+      const admin = await openSession(core, 'administrator');
+      await applyServerRuntime(
+        core,
+        admin.session,
+        (doc) => ({
+          ...doc,
+          auth: {
+            ...((doc.auth as Record<string, unknown> | undefined) ?? {}),
+            signup: { enabled: true },
           },
-          team.administrator.session
-        )
+          server: {
+            ...((doc.server as Record<string, unknown> | undefined) ?? {}),
+            cors: { origins: ['http://remote-browser.example.invalid'] },
+          },
+        }),
+        'Enable open sign-up and insecure HTTP CORS origin for posture findings.'
       );
-      ok(await core.call('runtime.reload', {}, team.administrator.session));
 
-      const report = ok(
-        await core.call('diagnostics.security-posture', {}, team.administrator.session)
-      );
+      // Trigger a pending listener restart via an external operator edit to config/boot.jsonc.
+      const nextPort = await freePort(new Set([nanoHostPort]));
+      await mergeBootConfig(team.dataRoot, {
+        server: { bind: { host: '127.0.0.1', port: nextPort } },
+      });
+
+      const report = ok(await core.call('diagnostics.security-posture', {}, admin.session));
       const codes = report.findings.map((finding: { code: string }) => finding.code);
       expect(report.overall).toBe('attention');
       expect(codes).toContain('signup_open');
@@ -670,14 +693,22 @@ describe('Configuration posture report contract (gh-662; A-SEC-4, A-SEC-12)', ()
         )
       );
       adminBearer = { authorization: `Bearer ${token}` };
+      await applyServerRuntime(
+        setupCore,
+        admin.session,
+        (doc) => ({
+          ...doc,
+          auth: {
+            ...((doc.auth as Record<string, unknown> | undefined) ?? {}),
+            signup: { enabled: true },
+          },
+        }),
+        'Enable open sign-up so day-1 posture audit records both warning and unknown area.'
+      );
     } finally {
       await setupCore.stop();
     }
 
-    await updateServerJsonc(team.dataRoot, (config) => ({
-      ...config,
-      auth: { signup: { enabled: true } },
-    }));
     // Replace `<dataRoot>.backups` with a regular file so backup inspection fails closed as unknown.
     const backupRoot = `${team.dataRoot}.backups`;
     await rm(backupRoot, { recursive: true, force: true });

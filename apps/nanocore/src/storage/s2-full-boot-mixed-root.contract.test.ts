@@ -52,11 +52,20 @@ function treeDigests(root: string): Record<string, string> {
   return out;
 }
 
-/** Asserts the design-confirm operator refusal for any root carrying `config/server.jsonc`. */
-function assertEarlierReleaseRefusal(message: string): void {
-  expect(message).toMatch(/earlier release/i);
-  expect(message).toMatch(/fresh install/i);
-  expect(message).toMatch(/nothing.*changed|was not changed|unchanged/i);
+/** Asserts the design-confirm operator refusal for any root carrying regular `config/server.jsonc`. */
+function assertEarlierReleaseRootRefusal(message: string): void {
+  expect(message).toMatch(/This Data Root comes from an earlier release/i);
+  expect(message).toMatch(/fresh install only/i);
+  expect(message).toMatch(/Nothing was changed/i);
+  expect(message).toMatch(/whole-Server backup made by this release/i);
+}
+
+/** Asserts the design-confirm fail-closed refusal for unreadable parent or non-regular `config/server.jsonc`. */
+function assertUnreadableOrNonRegularServerConfigRefusal(message: string): void {
+  expect(message).toMatch(
+    /cannot be admitted because config\/server\.jsonc is unreadable or is not a regular file/i
+  );
+  expect(message).toMatch(/Nothing was changed/i);
 }
 
 /** Seeds a minimal rollback-journal Core SQLite DB so any accidental DB open changes journal bytes. */
@@ -109,7 +118,7 @@ describe('S2 full-boot mixed-root startup refusal (A-STO-43 / S2 §§4.6, 5.4)',
           {
             requestId: applyRequestId,
             key: wsKey,
-            targetGeneration: 'gen_1',
+            targetGeneration: initialRead.targetGeneration,
             expectedRevisionId: initialRead.currentRevisionId,
             text: JSON.stringify({
               schemaVersion: 2,
@@ -228,7 +237,7 @@ describe('S2 full-boot mixed-root startup refusal (A-STO-43 / S2 §§4.6, 5.4)',
       env: { OPENKIT_CORE_MODE: '' },
     }).catch((error: unknown) => error);
     expect(aloneErr).toBeInstanceOf(Error);
-    assertEarlierReleaseRefusal((aloneErr as Error).message);
+    assertEarlierReleaseRootRefusal((aloneErr as Error).message);
     expect(existsSync(`${aloneDbPath}-wal`)).toBe(false);
     expect(existsSync(`${aloneDbPath}-shm`)).toBe(false);
     expect(treeDigests(aloneRoot)).toEqual(aloneBefore);
@@ -251,7 +260,7 @@ describe('S2 full-boot mixed-root startup refusal (A-STO-43 / S2 §§4.6, 5.4)',
       env: { OPENKIT_CORE_MODE: '' },
     }).catch((error: unknown) => error);
     expect(besideErr).toBeInstanceOf(Error);
-    assertEarlierReleaseRefusal((besideErr as Error).message);
+    assertEarlierReleaseRootRefusal((besideErr as Error).message);
     expect(existsSync(`${besideDbPath}-wal`)).toBe(false);
     expect(existsSync(`${besideDbPath}-shm`)).toBe(false);
     expect(treeDigests(besideRoot)).toEqual(besideBefore);
@@ -270,6 +279,7 @@ describe('S2 full-boot mixed-root startup refusal (A-STO-43 / S2 §§4.6, 5.4)',
       env: { OPENKIT_CORE_MODE: '' },
     }).catch((error: unknown) => error);
     expect(linkErr).toBeInstanceOf(Error);
+    assertUnreadableOrNonRegularServerConfigRefusal((linkErr as Error).message);
     expect(existsSync(`${linkDbPath}-wal`)).toBe(false);
     expect(existsSync(`${linkDbPath}-shm`)).toBe(false);
     expect(treeDigests(linkRoot)).toEqual(linkBefore);
@@ -284,6 +294,7 @@ describe('S2 full-boot mixed-root startup refusal (A-STO-43 / S2 §§4.6, 5.4)',
       env: { OPENKIT_CORE_MODE: '' },
     }).catch((error: unknown) => error);
     expect(dirErr).toBeInstanceOf(Error);
+    assertUnreadableOrNonRegularServerConfigRefusal((dirErr as Error).message);
     expect(existsSync(`${dirDbPath}-wal`)).toBe(false);
     expect(existsSync(`${dirDbPath}-shm`)).toBe(false);
     expect(treeDigests(dirRoot)).toEqual(dirBefore);
@@ -301,6 +312,7 @@ describe('S2 full-boot mixed-root startup refusal (A-STO-43 / S2 §§4.6, 5.4)',
       env: { OPENKIT_CORE_MODE: '' },
     }).catch((error: unknown) => error);
     expect(unreadableErr).toBeInstanceOf(Error);
+    assertUnreadableOrNonRegularServerConfigRefusal((unreadableErr as Error).message);
     expect(existsSync(`${unreadableDbPath}-wal`)).toBe(false);
     expect(existsSync(`${unreadableDbPath}-shm`)).toBe(false);
     expect(readFileSync(unreadableDbPath)).toEqual(dbBytesBefore);

@@ -28,11 +28,39 @@ describe('S2 Boot contract (loadBootConfig)', () => {
     expect(existsSync(bootConfigPath(root))).toBe(false);
   });
 
-  it('refuses an unconverted mixed config/server.jsonc root instead of treating it as fresh local', () => {
-    const root = makeRoot();
-    mkdirSync(join(root, 'config'), { recursive: true });
-    writeFileSync(join(root, 'config', 'server.jsonc'), '{"schemaVersion":1,"mode":"local"}\n');
-    expect(() => loadBootConfig({ dataRoot: root, env: {} })).toThrow(/unconverted mixed/i);
+  it('refuses an earlier-release root carrying config/server.jsonc (regular file or directory) with exact code and plain operator wording', () => {
+    const fileRoot = makeRoot();
+    mkdirSync(join(fileRoot, 'config'), { recursive: true });
+    writeFileSync(join(fileRoot, 'config', 'server.jsonc'), '{"schemaVersion":1,"mode":"local"}\n');
+    let fileErr: unknown;
+    try {
+      loadBootConfig({ dataRoot: fileRoot, env: {} });
+    } catch (error) {
+      fileErr = error;
+    }
+    expect(fileErr).toMatchObject({
+      code: 'unconverted_root_requires_stopped_conversion',
+    });
+    expect((fileErr as Error).message).toMatch(/This Data Root comes from an earlier release/i);
+    expect((fileErr as Error).message).toMatch(/fresh install only/i);
+    expect((fileErr as Error).message).toMatch(/Nothing was changed/i);
+    expect((fileErr as Error).message).toMatch(/whole-Server backup made by this release/i);
+
+    const dirRoot = makeRoot();
+    mkdirSync(join(dirRoot, 'config', 'server.jsonc'), { recursive: true });
+    let dirErr: unknown;
+    try {
+      loadBootConfig({ dataRoot: dirRoot, env: {} });
+    } catch (error) {
+      dirErr = error;
+    }
+    expect(dirErr).toMatchObject({
+      code: 'unconverted_root_requires_stopped_conversion',
+    });
+    expect((dirErr as Error).message).toMatch(
+      /cannot be admitted because config\/server\.jsonc is unreadable or is not a regular file/i
+    );
+    expect((dirErr as Error).message).toMatch(/Nothing was changed/i);
   });
 
   it('refuses an established server root missing explicit mode rather than inferring local', () => {

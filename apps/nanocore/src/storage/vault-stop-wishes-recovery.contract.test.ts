@@ -1511,10 +1511,10 @@ describe('durable emergency withdrawal stop wishes', () => {
     180_000
   );
 
-  // Archived-Workspace upgrade proof (A-VLT-13): a Workspace archived before migration 0002 is
-  // migrated at Core startup so vault.homes.list, the stop-wish watcher, and emergency withdrawal
-  // never hit an unread store and return a complete answer.
-  it('migrates a stopped pre-0002 copy and returns a complete withdrawal answer after archived Workspace startup migration', async () => {
+  // Archived-Workspace upgrade proof (A-VLT-13): an archived Workspace is migrated at Core startup
+  // so vault.homes.list, the stop-wish watcher, and emergency withdrawal never hit an unread store
+  // and return a complete answer.
+  it('migrates an archived Workspace at startup and returns a complete withdrawal answer', async () => {
     const secret = await storeSecret(seed, `archived-ws-upgrade-${randomUUID()}`, 'runtime-file');
     const { core, host } = await openWorkersWithSecret(seed, secret);
     const { workspaceId, owner, administrator } = seed.team;

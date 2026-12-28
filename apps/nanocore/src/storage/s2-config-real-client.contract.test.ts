@@ -394,7 +394,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
     }
   });
 
-  it('persists fresh and stopped-converted S2 values across real startup restarts while refusing legacy file mutations and reload', async () => {
+  it('persists fresh S2 values across real startup restarts while refusing legacy file mutations and reload', async () => {
     const startFreshInstance = async (
       dataRoot: string,
       localUserId: string,
