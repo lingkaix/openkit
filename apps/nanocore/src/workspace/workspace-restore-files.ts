@@ -190,11 +190,19 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
     knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
   } = {};
   const failed = new Set(input.failedChecks);
+  if (!Number.isInteger(input.nextGeneration) || input.nextGeneration <= 0) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Workspace restore staging requires a valid positive next database generation.'
+    );
+  }
+  const targetGeneration = String(input.nextGeneration);
   const liveDir = workspaceLiveDir(input.dataRoot, input.workspaceId);
   const restore = (replaced: ReplacedWorkspace | null) =>
     finishRestoredWorkspaceGeneration(databasePath, (write) => {
       const params = {
         workspaceId: input.workspaceId,
+        targetGeneration,
         root: stageDir,
         files: new Set(copied.keys()),
         replaced,

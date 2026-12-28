@@ -1,4 +1,11 @@
-import type { AgentEnvironmentPackage, WorkspaceExportManifest } from '@openkit/config-schema';
+import type {
+  AgentEnvironmentPackage,
+  ResourceCatalogDocument,
+  WorkspaceDataSourcesConfigV2,
+  WorkspaceExportManifest,
+  WorkspaceMcpServerCatalog,
+  WorkspaceSettingsConfigV2,
+} from '@openkit/config-schema';
 import type { KnowledgeOwnerScope } from '@openkit/protocol';
 import type {
   WorkspaceRestoreKnowledgeSchemaChange,
@@ -571,6 +578,13 @@ export type FileWorkerRequest =
     }
   | {
       readonly id: number;
+      readonly kind: 'read-restored-workspace-sql-config';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+      readonly generation: number;
+    }
+  | {
+      readonly id: number;
       readonly kind: 'prepare-backup-download-stream';
       readonly dataRoot: string;
       readonly workspaceId: string;
@@ -835,6 +849,38 @@ export interface FileWorkerBackupDownloadChunkResult {
 export type FileWorkerSyncWorkspaceConfigResult =
   | { readonly synced: true; readonly changed: boolean }
   | { readonly synced: false; readonly reason: 'base-changed' };
+
+/**
+ * Typed restored Workspace S2 SQLite configuration read strictly off-Main under restore freeze
+ * (`537b87c3`). Carries only the validated configuration documents needed by
+ * `RuntimeConfigManager.reloadRecoveredWorkspaceFromSql`, with zero raw database bytes on Main.
+ */
+export interface FileWorkerRestoredWorkspaceSqlConfigResult {
+  readonly workspaceId: string;
+  readonly generation: number;
+  readonly workspaceSettings: {
+    readonly revisionId: string;
+    readonly documentDigest: string;
+    readonly document: WorkspaceSettingsConfigV2;
+  };
+  readonly workspaceDataSources: {
+    readonly revisionId: string;
+    readonly documentDigest: string;
+    readonly document: WorkspaceDataSourcesConfigV2;
+  } | null;
+  readonly workspaceMcpCatalog: {
+    readonly revisionId: string;
+    readonly documentDigest: string;
+    readonly catalog: WorkspaceMcpServerCatalog;
+    readonly entryIdentities: ReadonlyMap<
+      string,
+      Pick<
+        ResourceCatalogDocument['mcp']['entries'][number],
+        'availability' | 'currentVersionDigest'
+      > & { bindingRevision: number | null }
+    >;
+  } | null;
+}
 
 /** What the closure of a Workspace takes from Core, and what identifies it. */
 export interface FileWorkerSealClosureInput {
