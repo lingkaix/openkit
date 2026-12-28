@@ -28,17 +28,60 @@ const SECRET_FIELD_NAMES = new Set([
 const RAW_SECRET_PATTERN =
   /(^|[^A-Za-z0-9_])(sk-[A-Za-z0-9_-]+|hf_[A-Za-z0-9_-]+|ghp_[A-Za-z0-9_-]+|okt_[A-Za-z0-9_-]+)/g;
 
+/** Matches whitespace-bounded tokens that carry a URL scheme for credential parsing. */
+const SCHEME_URL_TOKEN_PATTERN = /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'`<>()[\]{}]+/g;
+
 /** Replacement shown when a secret-shaped substring is redacted. */
 export const REDACTED_LABEL = '[redacted]';
 
+function parsedUrlHasCredentials(candidate: string): boolean {
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.username !== '' || parsed.password !== '') return true;
+  } catch {
+    const trimmedPunctuation = candidate.replace(/[.,;!?]+$/, '');
+    if (trimmedPunctuation !== candidate) {
+      try {
+        const parsed = new URL(trimmedPunctuation);
+        if (parsed.username !== '' || parsed.password !== '') return true;
+      } catch {
+        // Not a valid absolute URL.
+      }
+    }
+  }
+  return false;
+}
+
 /**
- * Redacts secret-shaped substrings from free text.
+ * Returns true when a URL or destination input carries a username or password when parsed.
+ *
+ * @param value Candidate URL or destination text.
+ * @returns True when parsed URL userinfo is non-empty.
+ */
+export function hasUrlCredentials(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (parsedUrlHasCredentials(trimmed)) return true;
+  if (!trimmed.includes('://') && trimmed.includes('@')) {
+    if (parsedUrlHasCredentials(`https://${trimmed}`)) return true;
+  }
+  for (const match of trimmed.matchAll(SCHEME_URL_TOKEN_PATTERN)) {
+    if (parsedUrlHasCredentials(match[0])) return true;
+  }
+  return false;
+}
+
+/**
+ * Redacts secret-shaped substrings and credential-bearing URLs from free text.
  *
  * @param value Candidate display string.
- * @returns Text with raw-secret prefixes replaced.
+ * @returns Text with raw-secret prefixes and credential-bearing URLs replaced.
  */
 export function redactSecretShapedText(value: string): string {
-  return value.replace(RAW_SECRET_PATTERN, `$1${REDACTED_LABEL}`);
+  const withoutCredentialUrls = value.replace(SCHEME_URL_TOKEN_PATTERN, (token) =>
+    parsedUrlHasCredentials(token) ? REDACTED_LABEL : token
+  );
+  return withoutCredentialUrls.replace(RAW_SECRET_PATTERN, `$1${REDACTED_LABEL}`);
 }
 
 /**

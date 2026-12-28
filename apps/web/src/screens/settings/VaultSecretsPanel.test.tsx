@@ -9,6 +9,7 @@ import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { hasUrlCredentials, redactSecretShapedText } from './secret-safe';
 import { VaultScreen } from './VaultScreen';
 import { VaultSecretsPanel } from './VaultSecretsPanel';
 
@@ -208,6 +209,93 @@ describe('Vault secret administration', () => {
         injectionPath: 'runtime-file',
       })
     );
+  });
+
+  it('shows outcome unknown when a grant creation reply is lost and refreshes inventory without replaying', async () => {
+    const { operations, cache } = setup();
+    const savedGrant = {
+      ...grant,
+      grantId: 'grant_00000000-0000-7384-bb27-4e38ade00999',
+      destination: 'https://tools.example.test:8443',
+      handsOutSecretValue: false,
+      valueDisclosure: null,
+    };
+    const destination = await screen.findByLabelText('Grant destination (scheme://host[:port])');
+    await waitFor(() => expect(destination).toBeEnabled());
+
+    // Simulate a lost reply (even with secret-shaped error text) after Core already persisted the grant.
+    operations['vault.grant-create'].mockRejectedValueOnce(new Error(`socket hang up ${SECRET}`));
+    operations['vault.grant-list'].mockResolvedValueOnce({
+      items: [{ ...grant, handsOutSecretValue: false, valueDisclosure: null }, savedGrant],
+    });
+
+    await userEvent.type(destination, 'https://tools.example.test:8443');
+    await userEvent.click(screen.getByRole('button', { name: 'Create grant' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
+
+    const notice = await screen.findByRole('status');
+    expect(notice).toHaveTextContent('Outcome unknown');
+    expect(notice).toHaveTextContent(/reply from OpenKit was lost/i);
+    expect(notice).toHaveTextContent(/Refresh inventory/i);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(document.body.textContent).not.toMatch(/Vault request failed/i);
+    expect(cacheBytes(cache)).not.toContain(SECRET);
+    expect(document.body.textContent).not.toContain(SECRET);
+
+    // Mutating actions stay disabled until the person inspects current grants via Refresh inventory.
+    expect(screen.getByRole('button', { name: 'Create grant' })).toBeDisabled();
+    const refreshButton = screen.getByRole('button', { name: 'Refresh inventory' });
+    expect(refreshButton).toBeEnabled();
+    await userEvent.click(refreshButton);
+
+    await screen.findByText(/https:\/\/tools\.example\.test:8443/);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Create grant' })).toBeEnabled());
+    // Refreshing never replays the grant creation request.
+    expect(operations['vault.grant-create']).toHaveBeenCalledTimes(1);
+  });
+
+  it('withholds and clears credential-bearing destination URLs before preview or mutation', async () => {
+    const { operations, cache } = setup();
+    const destination = await screen.findByLabelText('Grant destination (scheme://host[:port])');
+    await waitFor(() => expect(destination).toBeEnabled());
+
+    // Shared URL credential parser detects ordinary userinfo/password without relying on prefixes.
+    const userPassUrl = ['https://', 'alice', ':', 'fixturePass', '@tools.example.test'].join('');
+    const userOnlyUrl = ['https://', 'alice', '@tools.example.test'].join('');
+    const passOnlyUrl = ['https://', ':', 'fixturePass', '@tools.example.test:8443'].join('');
+    const schemelessCredUrl = ['alice', ':', 'fixturePass', '@tools.example.test:8443'].join('');
+    expect(hasUrlCredentials(userPassUrl)).toBe(true);
+    expect(hasUrlCredentials(userOnlyUrl)).toBe(true);
+    expect(hasUrlCredentials(passOnlyUrl)).toBe(true);
+    expect(hasUrlCredentials(schemelessCredUrl)).toBe(true);
+    expect(hasUrlCredentials('https://tools.example.test:8443')).toBe(false);
+    expect(hasUrlCredentials('https://tools.example.test/users/alice@example.test')).toBe(false);
+    expect(redactSecretShapedText(`Failed at ${userPassUrl}/mcp`)).toBe('Failed at [redacted]');
+    expect(redactSecretShapedText('Contact admin@example.test')).toBe('Contact admin@example.test');
+
+    for (const credentialUrl of [userPassUrl, userOnlyUrl, passOnlyUrl]) {
+      await userEvent.click(destination);
+      await userEvent.paste(credentialUrl);
+
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'Destination addresses cannot include a username or password. Enter only scheme://host[:port].'
+      );
+      expect(destination).toHaveValue('');
+      expect(document.body.textContent).not.toContain('alice');
+      expect(document.body.textContent).not.toContain('fixturePass');
+      expect(cacheBytes(cache)).not.toContain('alice');
+      expect(cacheBytes(cache)).not.toContain('fixturePass');
+
+      // Opening the preview dialog never previews the rejected credential-bearing URL.
+      await userEvent.click(screen.getByRole('button', { name: 'Create grant' }));
+      const previewDialog = within(await screen.findByRole('dialog'));
+      expect(previewDialog.getByText('Destination: Not entered')).toBeInTheDocument();
+      expect(previewDialog.queryByText(/alice|fixturePass/)).toBeNull();
+      await userEvent.click(previewDialog.getByRole('button', { name: 'Cancel' }));
+    }
+
+    expect(operations['vault.grant-create']).not.toHaveBeenCalled();
+    expect(cache.getMutationCache().getAll()).toHaveLength(0);
   });
 
   it('issues exact entered restrictions instead of first creating a broad grant', async () => {
