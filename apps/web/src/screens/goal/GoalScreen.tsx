@@ -942,7 +942,7 @@ export function GoalScreen() {
               {settingsOpen ? 'Hide settings' : 'Goal settings'}
             </ActionButton>
           ) : null}
-          {isResponsible && !closed ? (
+          {!closed ? (
             <ActionButton
               isQuiet
               isDisabled={writesDisabled}

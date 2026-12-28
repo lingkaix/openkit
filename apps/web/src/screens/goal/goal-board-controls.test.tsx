@@ -199,6 +199,7 @@ function mountGoal(
     'goal.create': vi.fn(async () => currentView),
     'goal.card.create': vi.fn(async () => currentView),
     'goal.card.edit': vi.fn(async () => currentView),
+    'goal.conversation.link': vi.fn(async () => currentView),
     'goal.entry.add': vi.fn(async () => currentView),
     'approval.respond': vi.fn(async () => ({})),
     'goal.completion.accept': vi.fn(async () => currentView),
@@ -1504,7 +1505,6 @@ describe('Goal Web — Role mention delivery states in Goal feed (#5)', () => {
     ).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Add card' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Goal settings' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Start conversation' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Save intent' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Pause Goal' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Resume Goal' })).toBeNull();
@@ -1512,6 +1512,19 @@ describe('Goal Web — Role mention delivery states in Goal feed (#5)', () => {
     expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Reject' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Cancel Goal' })).toBeNull();
+
+    // Starting a parallel conversation stays available to a writing teammate.
+    await user.click(screen.getByRole('button', { name: 'Start conversation' }));
+    await waitFor(() => {
+      expect(operations['goal.conversation.link']).toHaveBeenCalledTimes(1);
+      expect(operations['goal.conversation.link']).toHaveBeenCalledWith(
+        expect.objectContaining({
+          workspaceId: WS,
+          threadId: GOAL_THREAD,
+          goalId: 'g1',
+        })
+      );
+    });
 
     // Pending proposal details stay readable even though decision buttons are withheld.
     expect(screen.getByText('Add trail index check')).toBeInTheDocument();
