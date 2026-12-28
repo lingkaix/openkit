@@ -602,6 +602,7 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
         contentRoot,
         cardsById: allCardsById,
         reviewThreadId: thread.thread.id,
+        onNarrower: 'goal_attachment_unavailable',
       });
       const coordinatorActor = triggerActorOf(input);
       const coordinatorDelegatedBy = resolveDelegatedBy({

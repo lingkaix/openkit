@@ -257,6 +257,11 @@ export interface UpstreamInputVerificationOptions {
   readonly goalThreadId?: string | undefined;
   /** Existing RC8 restricted Goal Thread on read. */
   readonly goalThread?: Thread | undefined;
+  /** Refusal code when an input is narrower than the whole Workspace (default: link-time visibility refusal). */
+  readonly onNarrower?:
+    | 'goal_workspace_visibility_required'
+    | 'goal_attachment_unavailable'
+    | undefined;
 }
 
 export interface VerifiedUpstreamInput {
@@ -590,6 +595,13 @@ export function assertValidUpstreamInputsInTx(
       goalThread: undefined,
     });
     if (result.exists && !result.workspaceWide) {
+      if (options?.onNarrower === 'goal_attachment_unavailable') {
+        throw new StorageOperationRefusalError('goal_attachment_unavailable', {
+          owner: 'History',
+          check: 'goal-upstream-input-unavailable',
+          stage: 'execute',
+        });
+      }
       throw workspaceVisibilityRefusal('goal-upstream-input-workspace-wide');
     }
     if (!result.readable || !result.exists || !result.digestMatches) {

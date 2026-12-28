@@ -54,6 +54,8 @@ const normalizePageId = (pageRef: string): string =>
   pageRef.endsWith('.md') ? pageRef.slice(0, -3) : pageRef;
 const visibilityError = () =>
   new OperationError('goal_workspace_visibility_required', GOAL_WORKSPACE_VISIBILITY_MESSAGE, 409);
+const attachmentUnavailableError = () =>
+  new OperationError('goal_attachment_unavailable', 'This attachment is no longer available.', 409);
 
 type ResolvedGoal = {
   goalId: string;
@@ -128,10 +130,11 @@ async function assertPagesOpen(
   );
   const targetPages = pagesToCheck ?? resolved?.cardPages ?? [];
   if (!resolved || targetPages.length === 0) return;
-  if (!resolved.isOpenToWorkspace) throw visibilityError();
+  const fail = pagesToCheck === null ? attachmentUnavailableError : visibilityError;
+  if (!resolved.isOpenToWorkspace) throw fail();
   const available = new Set(pages);
   for (const pageRef of targetPages) {
-    if (!available.has(normalizePageId(pageRef))) throw visibilityError();
+    if (!available.has(normalizePageId(pageRef))) throw fail();
   }
 }
 
