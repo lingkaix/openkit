@@ -1,10 +1,17 @@
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import type { MessagePort } from 'node:worker_threads';
+import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { withAppPublication } from '../generative-kernel/app-database.js';
 import type { ColdDatabase } from './cold-databases.js';
-import { ControlStoreBusyError, configureOwnedSqlite, controlStoreFor } from './control-store.js';
+import {
+  ControlStoreBusyError,
+  configureOwnedSqlite,
+  controlStoreFor,
+  executeRunnerIdempotencyReceiptDelete,
+  type StorageReadTx,
+} from './control-store.js';
 import {
   ControlStoreWorkerError,
   WORKSPACE_SELECTION_CHANGED,
@@ -39,6 +46,7 @@ import {
   assertCurrentServerOwnerSchema,
   assertSupportedNativeLedger,
 } from './migrate.js';
+import { pruneExpiredReceiptsInTx, pruneExpiredWorkGrantsInTx } from './receipt-pruning.js';
 import {
   createServerKnowledgeDatabase,
   createUserDatabase,
@@ -396,6 +404,111 @@ export function wireStorageWorker(
   >();
   /** Workspaces whose databases stay closed until `thaw`, and whether their freeze is complete. */
   const frozen = new Map<string, 'closing' | 'held'>();
+  /** Deduplicates yielding continuation prune passes per open writable database (S3 §4.5 #3). */
+  const pendingPruneDbKeys = new Set<string>();
+
+  const hasActiveWorkspaceLegalHoldInTx = (tx: StorageReadTx, workspaceId: string): boolean => {
+    const hasEvidenceTable =
+      tx.get(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'evidence_bundles'`) !==
+      undefined;
+    if (
+      hasEvidenceTable &&
+      tx.get(
+        `SELECT 1 FROM evidence_bundles WHERE workspace_id = ? AND retention_class = 'legal-hold' LIMIT 1`,
+        workspaceId
+      ) !== undefined
+    ) {
+      return true;
+    }
+    const hasQuarantineTable =
+      tx.get(
+        `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspace_quarantine_records'`
+      ) !== undefined;
+    if (hasQuarantineTable) {
+      const qRows = tx.all<{ readonly payloadJson: string }>(
+        `SELECT payload_json AS payloadJson FROM workspace_quarantine_records WHERE workspace_id = ?`,
+        workspaceId
+      );
+      for (const row of qRows) {
+        try {
+          const parsed = JSON.parse(row.payloadJson) as { readonly retentionClass?: unknown };
+          if (parsed.retentionClass === 'legal-hold') return true;
+        } catch {
+          // Fail closed: damaged quarantine proof blocks physical deletion.
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const runBoundedPruneBatch = (entry: OpenDbEntry): void => {
+    if (!entry.sqlite.open || openDbs.get(entry.dbKey) !== entry) return;
+    if (entry.scope === 'workspace') {
+      if (frozen.has(entry.subjectId)) return;
+      if (readWorkspaceSelection(entry.subjectId)?.state !== 'active') return;
+    }
+    if (
+      entry.sqlite
+        .prepare(
+          `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'idempotency_requests'`
+        )
+        .get() === undefined
+    ) {
+      return;
+    }
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    let hasMore = false;
+    try {
+      hasMore = controlStoreFor(entry.sqlite).write((tx) => {
+        const hasActiveLegalHold =
+          entry.scope === 'workspace'
+            ? hasActiveWorkspaceLegalHoldInTx(tx, entry.subjectId)
+            : false;
+        const receiptPass = pruneExpiredReceiptsInTx(tx, {
+          scope: entry.scope,
+          nowIso,
+          legalHold: hasActiveLegalHold,
+          executePrivateDelete: (deleteNowIso, keys) =>
+            executeRunnerIdempotencyReceiptDelete(tx, deleteNowIso, keys).changes,
+        });
+        let grantHasMore = false;
+        if (
+          (entry.scope === 'workspace' || entry.scope === 'user') &&
+          tx.get(
+            `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'scoped_policy_grants'`
+          ) !== undefined
+        ) {
+          const grantPass = pruneExpiredWorkGrantsInTx(tx, {
+            nowMs,
+            auditEventId: allocateEntityId('aud'),
+            legalHold: hasActiveLegalHold,
+          });
+          grantHasMore = grantPass.hasMoreEligible;
+        }
+        return receiptPass.hasMoreEligible || grantHasMore;
+      });
+    } catch {
+      // Contention or damaged proof rolls the batch back and leaves ineligible rows untouched.
+      return;
+    }
+    if (hasMore) {
+      scheduleBoundedPrunePass(entry);
+    }
+  };
+
+  const scheduleBoundedPrunePass = (entry: OpenDbEntry): void => {
+    if (pendingPruneDbKeys.has(entry.dbKey)) return;
+    pendingPruneDbKeys.add(entry.dbKey);
+    setImmediate(() => {
+      pendingPruneDbKeys.delete(entry.dbKey);
+      const current = openDbs.get(entry.dbKey);
+      if (current === entry && current.sqlite.open) {
+        runBoundedPruneBatch(current);
+      }
+    });
+  };
 
   const recordKnownFile = (
     dbKey: string,
@@ -788,6 +901,9 @@ export function wireStorageWorker(
       };
       openDbs.set(dbKey, entry);
       recordKnownFile(dbKey, entry.resolvedPath, normalizedGeneration, entry.fileIdentity);
+      if (access === 'write') {
+        scheduleBoundedPrunePass(entry);
+      }
       return entry;
     } catch (error) {
       if (sqlite.open) sqlite.close();
@@ -1220,12 +1336,16 @@ export function wireStorageWorker(
                   accessOf(prepared.entry)
                 );
                 try {
-                  return withOtherView(
+                  const writeResult = withOtherView(
                     message,
                     prepared,
                     (view) => executeWithView(entry.sqlite, view),
                     needed
                   );
+                  if (accessOf(prepared.entry) === 'write' && entry.sqlite.open) {
+                    scheduleBoundedPrunePass(entry);
+                  }
+                  return writeResult;
                 } finally {
                   if (!entry.sqlite.open && openDbs.get(entry.dbKey) === entry)
                     openDbs.delete(entry.dbKey);

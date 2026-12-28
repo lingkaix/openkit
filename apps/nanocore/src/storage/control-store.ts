@@ -111,6 +111,8 @@ interface ConnectionBarrier {
   readonly protectedTables: ReadonlySet<string>;
   readonly getActivePermits: () => readonly RunnerWritePermit[] | null;
   readonly setActivePermits: (permits: readonly RunnerWritePermit[] | null) => void;
+  readonly isReceiptDeletePermitted: () => boolean;
+  readonly setReceiptDeletePermitted: (permitted: boolean) => void;
 }
 
 interface InternalTxState {
@@ -351,12 +353,19 @@ function installConnectionLifecycleBarrier(sqlite: Database.Database): Connectio
   auditProtectedMainTriggers(sqlite);
 
   let activePermits: readonly RunnerWritePermit[] | null = null;
+  let receiptDeletePermitted = false;
   sqlite.function(
     '_openkit_lp_allow',
     { deterministic: false, varargs: false },
     (table: unknown, action: unknown): number => {
-      if (activePermits === null) return 0;
       if (typeof table !== 'string' || typeof action !== 'string') return 0;
+      if (action === 'DELETE') {
+        // S3 §4.5 #4: ONLY the private runner receipt-pruning statement may delete from
+        // `idempotency_requests`. No other table (including `lifecycle_original_commits`) is
+        // ever permitted a DELETE through this barrier.
+        return table === 'idempotency_requests' && receiptDeletePermitted ? 1 : 0;
+      }
+      if (activePermits === null) return 0;
       if (action !== 'INSERT' && action !== 'UPDATE') return 0;
       for (const permit of activePermits) {
         if (permit.table === table && permit.action === action) {
@@ -409,6 +418,10 @@ function installConnectionLifecycleBarrier(sqlite: Database.Database): Connectio
     getActivePermits: () => activePermits,
     setActivePermits: (permits) => {
       activePermits = permits;
+    },
+    isReceiptDeletePermitted: () => receiptDeletePermitted,
+    setReceiptDeletePermitted: (permitted) => {
+      receiptDeletePermitted = permitted;
     },
   };
 }
@@ -769,12 +782,99 @@ export function executeRunnerStatement(
   }
 }
 
+/** Maximum number of expired receipt keys deleted in one bounded runner statement (S3 §4.5 #3). */
+const RUNNER_RECEIPT_DELETE_MAX_KEYS = 256;
+
+/**
+ * Private runner-only parameterized DELETE on `idempotency_requests` (S3 §4.5 #4).
+ *
+ * Accepts NO arbitrary SQL and NO table name. Opens the narrow `idempotency_requests` DELETE
+ * permit ONLY around the single fixed `stmt.run`, clears it unconditionally in `finally`, and
+ * marks the transaction aborted on any failure so the permit can never be reused after error.
+ */
+export function executeRunnerIdempotencyReceiptDelete(
+  tx: StorageWriteTx,
+  nowIso: string,
+  requestKeys: readonly string[]
+): StorageStatementRunResult {
+  const state = readInternalTxState(tx);
+  if (!state || state.mode !== 'write' || !state.barrier) {
+    throw new ControlStoreWorkerError('precondition', 'not-committed');
+  }
+  assertTxStateAlive(state);
+  if (
+    state.barrier.getActivePermits() !== null ||
+    state.barrier.isReceiptDeletePermitted() ||
+    !state.barrier.protectedTables.has('idempotency_requests')
+  ) {
+    state.aborted = true;
+    throw new ControlStoreWorkerError('precondition', 'not-committed');
+  }
+  if (
+    typeof nowIso !== 'string' ||
+    nowIso.length === 0 ||
+    !Array.isArray(requestKeys) ||
+    requestKeys.length === 0 ||
+    requestKeys.length > RUNNER_RECEIPT_DELETE_MAX_KEYS
+  ) {
+    state.aborted = true;
+    throw new ControlStoreWorkerError('precondition', 'not-committed');
+  }
+  const uniqueKeys: string[] = [];
+  const seen = new Set<string>();
+  for (const key of requestKeys) {
+    if (typeof key !== 'string' || key.length === 0 || seen.has(key)) {
+      state.aborted = true;
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
+    }
+    seen.add(key);
+    uniqueKeys.push(key);
+  }
+  const placeholders = uniqueKeys.map(() => '?').join(', ');
+  const fixedSql = `DELETE FROM idempotency_requests
+WHERE expires_at IS NOT NULL
+  AND expires_at <= ?
+  AND request_key IN (
+    SELECT request_key
+    FROM idempotency_requests
+    WHERE expires_at IS NOT NULL
+      AND expires_at <= ?
+      AND request_key IN (${placeholders})
+  )`;
+  const materialized = materializeSqlPrimitives([nowIso, nowIso, ...uniqueKeys]);
+  try {
+    const stmt = state.sqlite.prepare(fixedSql);
+    state.barrier.setReceiptDeletePermitted(true);
+    let info: Database.RunResult;
+    try {
+      info = stmt.run(...materialized);
+    } finally {
+      state.barrier.setReceiptDeletePermitted(false);
+    }
+    state.mutationCount += info.changes;
+    if (!state.sqlite.inTransaction) {
+      state.aborted = true;
+      state.expired = true;
+      throw new ControlStoreWorkerError('sql-failed', 'not-committed');
+    }
+    return { changes: info.changes, lastInsertRowid: info.lastInsertRowid };
+  } catch (error) {
+    state.aborted = true;
+    throw error;
+  }
+}
+
 /** Options bounding one synchronous single-file write transaction inside `ControlStore.write`. */
 export interface ControlStoreWriteOptions {
   readonly deadline?: AbsoluteMonotonicDeadline | undefined;
   readonly localLockCapMs?: number | undefined;
   readonly binding?: StorageTxBinding | undefined;
   readonly dependsOn?: readonly (StorageReadTx | undefined)[] | undefined;
+  /**
+   * Synchronous final check invoked after the handler, receipt write, and answer projection,
+   * immediately before `COMMIT`. Throwing rolls back the transaction before any visible commit.
+   */
+  readonly beforeCommit?: (() => void) | undefined;
 }
 
 /** Options bounding one synchronous single-file read transaction inside `ControlStore.read`. */
@@ -949,8 +1049,22 @@ export class ControlStore {
       ) {
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       }
-      if (this.barrier.getActivePermits() !== null) {
+      if (this.barrier.getActivePermits() !== null || this.barrier.isReceiptDeletePermitted()) {
         throw new ControlStoreWorkerError('precondition', 'not-committed');
+      }
+
+      if (options.beforeCommit) {
+        assertSynchronousValue(options.beforeCommit());
+        if (
+          state.aborted ||
+          options.dependsOn?.some(hasFailed) ||
+          !this.sqlite.open ||
+          !this.sqlite.inTransaction ||
+          this.barrier.getActivePermits() !== null ||
+          this.barrier.isReceiptDeletePermitted()
+        ) {
+          throw new ControlStoreWorkerError('precondition', 'not-committed');
+        }
       }
 
       // Freeze participant handle before COMMIT so no callback side-channel can touch it during commit.

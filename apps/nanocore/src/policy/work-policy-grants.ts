@@ -1,0 +1,1445 @@
+import type { ActorRef } from '@openkit/protocol';
+import { appendAuditEvent, auditEventFromRow } from '../audit-events.js';
+import type { StorageReadTx, StorageWriteTx } from '../storage/control-store.js';
+import {
+  assertAggregateSchemaVersion,
+  assertSafeSqlInteger,
+  encodePrincipalColumns,
+  serializeExtensionsJson,
+  validateExtensionsJson,
+} from '../storage/retained-format-codec.js';
+import type {
+  WorkPolicyAnchorKind,
+  WorkPolicyClosureCause,
+  WorkPolicyEffect,
+} from '../storage/schema/work-policy.js';
+import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
+
+/** Typed selector subject member stored in `work_policy_statement_subjects`. */
+export interface WorkPolicySubjectSelector {
+  readonly kind: string;
+  readonly id: string;
+}
+
+/** Typed selector resource member stored in `work_policy_statement_resources`. */
+export interface WorkPolicyResourceSelector {
+  readonly kind: string;
+  readonly id: string;
+}
+
+/** One trusted work container anchor in the live work chain. */
+export interface WorkAnchorRef {
+  readonly kind: WorkPolicyAnchorKind;
+  readonly id: string;
+  /** Current active plan version when `kind === 'goal'`, used to reject superseded Plans. */
+  readonly activePlanVersionId?: string | null | undefined;
+}
+
+/** Immutable typed work-scoped Policy statement loaded from SQLite. */
+export interface WorkPolicyStatementRecord {
+  readonly grantId: string;
+  readonly schemaVersion: 1;
+  readonly statementId: string;
+  readonly statementDigest: string;
+  readonly anchorKind: WorkPolicyAnchorKind;
+  readonly anchorId: string;
+  readonly parentGrantId: string | null;
+  readonly authorKind: ActorRef['kind'];
+  readonly authorId: string;
+  readonly responsibleUserId: string;
+  readonly effect: WorkPolicyEffect;
+  readonly notAfterMs: number | null;
+  readonly maxUses: number | null;
+  readonly planVersionId: string | null;
+  readonly approvalId: string | null;
+  readonly foundingDecisionId: string | null;
+  readonly membershipId: string;
+  readonly authorityRevision: string;
+  readonly credentialId: string | null;
+  readonly createdAt: string;
+  readonly subjects: readonly WorkPolicySubjectSelector[];
+  readonly actions: readonly string[];
+  readonly resources: readonly WorkPolicyResourceSelector[];
+}
+
+/** Retained closing link for an ended work grant. */
+export interface WorkPolicyClosureRecord {
+  readonly grantId: string;
+  readonly auditEventId: string;
+  readonly cause: WorkPolicyClosureCause;
+  readonly actorKind: ActorRef['kind'] | null;
+  readonly actorId: string | null;
+  readonly responsibleUserId: string | null;
+  readonly effectiveAt: string;
+  readonly recordedAt: string;
+}
+
+/** Input to create and activate one immutable work-scoped Policy statement. */
+export interface CreateWorkPolicyStatementInput {
+  readonly grantId: string;
+  readonly statementId: string;
+  readonly statementDigest: string;
+  readonly anchorKind: WorkPolicyAnchorKind;
+  readonly anchorId: string;
+  readonly parentGrantId?: string | null | undefined;
+  readonly author: ActorRef;
+  readonly responsibleUserId: string;
+  readonly effect: WorkPolicyEffect;
+  readonly notAfterMs?: number | null | undefined;
+  readonly maxUses?: number | null | undefined;
+  readonly planVersionId?: string | null | undefined;
+  readonly approvalId?: string | null | undefined;
+  readonly foundingDecisionId?: string | null | undefined;
+  readonly membershipId: string;
+  readonly authorityRevision: string;
+  readonly credentialId?: string | null | undefined;
+  readonly createdAt: string;
+  readonly subjects: readonly WorkPolicySubjectSelector[];
+  readonly actions: readonly string[];
+  readonly resources: readonly WorkPolicyResourceSelector[];
+  readonly extensions?: Record<string, unknown> | null | undefined;
+}
+
+/**
+ * Continuity oracle supplied by the owning authority view at evaluation and commit time (S3 §4.3).
+ *
+ * Equality of User ID or role name never establishes continuity: every check must verify the exact
+ * issuing occurrence (`membershipId`, `authorityRevision`, `credentialId`) and confirm zero
+ * intervening loss/disable/revocation transitions since `createdAt`.
+ */
+export interface WorkAuthorityContinuityCheck {
+  /**
+   * Returns true ONLY when the authorizing Workspace membership occurrence is still active AND
+   * had zero intervening removal/loss events since `createdAt`.
+   */
+  readonly hasUninterruptedMembership: (input: {
+    readonly responsibleUserId: string;
+    readonly membershipId: string;
+    readonly since: string;
+  }) => boolean;
+  /**
+   * Returns true ONLY when the responsible human and issuing authority/credential occurrence
+   * remained uninterrupted since `createdAt` (disable -> re-enable or revoke -> regrant is false).
+   */
+  readonly hasUninterruptedAuthority: (input: {
+    readonly responsibleUserId: string;
+    readonly authorityRevision: string;
+    readonly credentialId: string | null;
+    readonly since: string;
+  }) => boolean;
+  /**
+   * Optional explicit live-container verifier. When omitted, presence in `anchorChain` decides.
+   */
+  readonly isAnchorOpen?: ((anchor: WorkAnchorRef) => boolean) | undefined;
+}
+
+/** One finite-use identity consumed by a final allowing decision. */
+export interface FiniteConsumptionEdgeInput {
+  readonly statementId: string;
+  readonly statementDigest: string;
+  /** Null for standing Policy statements; exact founding `grantId` for work-scoped statements. */
+  readonly grantId: string | null;
+  /** Verified positive finite bound (`uses` / `max_uses`). */
+  readonly limit: number;
+}
+
+/** Committed consumption edge returned after atomic spend. */
+export interface CommittedConsumptionEdge {
+  readonly decisionId: string;
+  readonly ordinal: number;
+  readonly statementId: string;
+  readonly statementDigest: string;
+  readonly grantId: string | null;
+  readonly useNo: number;
+  readonly exhaustedGrantId: string | null;
+}
+
+/** Result of reading applicable work grants for one trusted anchor chain. */
+export interface ApplicableWorkGrants {
+  /** Active permits (`effect === 'allow'`) whose bounds, containment, and continuity all hold. */
+  readonly permits: readonly WorkPolicyStatementRecord[];
+  /** Active restrictions (`prohibit` / `require_approval`); survive author/membership loss. */
+  readonly restrictions: readonly WorkPolicyStatementRecord[];
+  /** Permits blocked by expired bound, exhausted uses, superseded Plan, or lost continuity. */
+  readonly blockedPermitIds: readonly string[];
+}
+
+interface RawWorkStatementRow {
+  readonly grantId: string;
+  readonly schemaVersion: number;
+  readonly statementId: string;
+  readonly statementDigest: string;
+  readonly anchorKind: WorkPolicyAnchorKind;
+  readonly anchorId: string;
+  readonly parentGrantId: string | null;
+  readonly authorKind: ActorRef['kind'];
+  readonly authorId: string;
+  readonly responsibleUserId: string;
+  readonly effect: WorkPolicyEffect;
+  readonly notAfterMs: number | null;
+  readonly maxUses: number | null;
+  readonly planVersionId: string | null;
+  readonly approvalId: string | null;
+  readonly foundingDecisionId: string | null;
+  readonly membershipId: string;
+  readonly authorityRevision: string;
+  readonly credentialId: string | null;
+  readonly createdAt: string;
+  readonly extensionsJson: string | null;
+}
+
+const VALID_ANCHOR_KINDS: ReadonlySet<string> = new Set([
+  'goal',
+  'task',
+  'thread',
+  'light_app_action',
+  'turn',
+]);
+
+const VALID_EFFECTS: ReadonlySet<string> = new Set(['allow', 'prohibit', 'require_approval']);
+
+function policyIntegrityError(check: string): never {
+  throw new StorageOperationRefusalError('recovery_required', {
+    owner: 'Policy',
+    check,
+    stage: 'validate',
+  });
+}
+
+function policyConflictError(check: string): never {
+  throw new StorageOperationRefusalError('conflict', {
+    owner: 'Policy',
+    check,
+    stage: 'apply',
+  });
+}
+
+/** Proves whether `child` selectors lie strictly inside `parent` selectors (S3 §4.3). */
+export function workGrantScopeContains(
+  parent: Pick<WorkPolicyStatementRecord, 'subjects' | 'actions' | 'resources'>,
+  child: Pick<WorkPolicyStatementRecord, 'subjects' | 'actions' | 'resources'>
+): boolean {
+  const parentSubjects = new Set(parent.subjects.map((s) => `${s.kind}\0${s.id}`));
+  if (!child.subjects.every((s) => parentSubjects.has(`${s.kind}\0${s.id}`))) return false;
+  const parentActions = new Set(parent.actions);
+  if (!child.actions.every((a) => parentActions.has(a))) return false;
+  const parentResources = new Set(parent.resources.map((r) => `${r.kind}\0${r.id}`));
+  return child.resources.every((r) => parentResources.has(`${r.kind}\0${r.id}`));
+}
+
+function loadStatementWithChildrenInTx(
+  tx: StorageReadTx,
+  grantId: string
+): WorkPolicyStatementRecord | null {
+  const row = tx.get<RawWorkStatementRow>(
+    `SELECT
+       grant_id AS grantId,
+       schema_version AS schemaVersion,
+       statement_id AS statementId,
+       statement_digest AS statementDigest,
+       anchor_kind AS anchorKind,
+       anchor_id AS anchorId,
+       parent_grant_id AS parentGrantId,
+       author_kind AS authorKind,
+       author_id AS authorId,
+       responsible_user_id AS responsibleUserId,
+       effect,
+       not_after_ms AS notAfterMs,
+       max_uses AS maxUses,
+       plan_version_id AS planVersionId,
+       approval_id AS approvalId,
+       founding_decision_id AS foundingDecisionId,
+       membership_id AS membershipId,
+       authority_revision AS authorityRevision,
+       credential_id AS credentialId,
+       created_at AS createdAt,
+       extensions_json AS extensionsJson
+     FROM work_policy_statements
+     WHERE grant_id = ?`,
+    grantId
+  );
+  if (!row) return null;
+  assertAggregateSchemaVersion(row.schemaVersion, 1);
+  if (!VALID_ANCHOR_KINDS.has(row.anchorKind)) policyIntegrityError('work-grant-anchor-kind');
+  if (!VALID_EFFECTS.has(row.effect)) policyIntegrityError('work-grant-effect');
+  validateExtensionsJson(row.extensionsJson, { authority: 'authority', owner: 'Policy' });
+  if (row.notAfterMs !== null) assertSafeSqlInteger(row.notAfterMs, 'not_after_ms', { min: 1 });
+  if (row.maxUses !== null) assertSafeSqlInteger(row.maxUses, 'max_uses', { min: 1 });
+
+  const subjects = tx.all<WorkPolicySubjectSelector & { readonly ordinal: number }>(
+    `SELECT ordinal, subject_kind AS kind, subject_id AS id
+     FROM work_policy_statement_subjects
+     WHERE grant_id = ?
+     ORDER BY ordinal ASC`,
+    grantId
+  );
+  const actions = tx.all<{ readonly ordinal: number; readonly action: string }>(
+    `SELECT ordinal, action
+     FROM work_policy_statement_actions
+     WHERE grant_id = ?
+     ORDER BY ordinal ASC`,
+    grantId
+  );
+  const resources = tx.all<WorkPolicyResourceSelector & { readonly ordinal: number }>(
+    `SELECT ordinal, resource_kind AS kind, resource_id AS id
+     FROM work_policy_statement_resources
+     WHERE grant_id = ?
+     ORDER BY ordinal ASC`,
+    grantId
+  );
+  // Enforce contiguous 0..N-1 child ordinals.
+  for (let i = 0; i < subjects.length; i += 1) {
+    if (subjects[i]?.ordinal !== i) policyIntegrityError('work-grant-subject-ordinal');
+  }
+  for (let i = 0; i < actions.length; i += 1) {
+    if (actions[i]?.ordinal !== i) policyIntegrityError('work-grant-action-ordinal');
+  }
+  for (let i = 0; i < resources.length; i += 1) {
+    if (resources[i]?.ordinal !== i) policyIntegrityError('work-grant-resource-ordinal');
+  }
+  return {
+    grantId: row.grantId,
+    schemaVersion: 1,
+    statementId: row.statementId,
+    statementDigest: row.statementDigest,
+    anchorKind: row.anchorKind,
+    anchorId: row.anchorId,
+    parentGrantId: row.parentGrantId,
+    authorKind: row.authorKind,
+    authorId: row.authorId,
+    responsibleUserId: row.responsibleUserId,
+    effect: row.effect,
+    notAfterMs: row.notAfterMs,
+    maxUses: row.maxUses,
+    planVersionId: row.planVersionId,
+    approvalId: row.approvalId,
+    foundingDecisionId: row.foundingDecisionId,
+    membershipId: row.membershipId,
+    authorityRevision: row.authorityRevision,
+    credentialId: row.credentialId,
+    createdAt: row.createdAt,
+    subjects: subjects.map(({ kind, id }) => ({ kind, id })),
+    actions: actions.map(({ action }) => action),
+    resources: resources.map(({ kind, id }) => ({ kind, id })),
+  };
+}
+
+/**
+ * Inserts one immutable work-scoped Policy statement, its typed selector children, and activates it
+ * in `scoped_policy_grants` inside the founding decision transaction (S3 §4.3).
+ */
+export function activateWorkPolicyStatementInTx(
+  tx: StorageWriteTx,
+  input: CreateWorkPolicyStatementInput
+): WorkPolicyStatementRecord {
+  if (!VALID_ANCHOR_KINDS.has(input.anchorKind)) {
+    throw new StorageOperationRefusalError('invalid_request', {
+      owner: 'Policy',
+      check: 'work-grant-anchor-kind',
+      stage: 'validate',
+    });
+  }
+  if (!VALID_EFFECTS.has(input.effect)) {
+    throw new StorageOperationRefusalError('invalid_request', {
+      owner: 'Policy',
+      check: 'work-grant-effect',
+      stage: 'validate',
+    });
+  }
+  if (input.subjects.length === 0 || input.actions.length === 0 || input.resources.length === 0) {
+    throw new StorageOperationRefusalError('invalid_request', {
+      owner: 'Policy',
+      check: 'work-grant-empty-selectors',
+      stage: 'validate',
+    });
+  }
+  if (input.notAfterMs !== undefined && input.notAfterMs !== null) {
+    assertSafeSqlInteger(input.notAfterMs, 'not_after_ms', { min: 1 });
+  }
+  if (input.maxUses !== undefined && input.maxUses !== null) {
+    assertSafeSqlInteger(input.maxUses, 'max_uses', { min: 1 });
+  }
+  const extensionsJson = serializeExtensionsJson(input.extensions ?? null, {
+    authority: 'authority',
+    owner: 'Policy',
+  });
+  if (input.parentGrantId) {
+    const parentLive = tx.get<{ readonly grantId: string }>(
+      `SELECT g.grant_id AS grantId
+       FROM scoped_policy_grants g
+       LEFT JOIN work_policy_grant_closures c ON c.grant_id = g.grant_id
+       WHERE g.grant_id = ? AND c.grant_id IS NULL`,
+      input.parentGrantId
+    );
+    if (!parentLive) {
+      policyConflictError('work-grant-parent-inactive');
+    }
+    const parent = loadStatementWithChildrenInTx(tx, input.parentGrantId);
+    if (!parent) policyIntegrityError('work-grant-parent-missing');
+    if (input.effect === 'allow') {
+      if (parent.effect !== 'allow') policyConflictError('work-grant-parent-not-allow');
+      if (!workGrantScopeContains(parent, input)) {
+        policyConflictError('work-grant-exceeds-parent');
+      }
+      if (
+        parent.notAfterMs !== null &&
+        (input.notAfterMs === undefined ||
+          input.notAfterMs === null ||
+          input.notAfterMs > parent.notAfterMs)
+      ) {
+        policyConflictError('work-grant-exceeds-parent-deadline');
+      }
+    }
+  }
+  const authorCols = encodePrincipalColumns(input.author);
+  tx.run(
+    `INSERT INTO work_policy_statements (
+       grant_id, schema_version, statement_id, statement_digest,
+       anchor_kind, anchor_id, parent_grant_id,
+       author_kind, author_id, responsible_user_id,
+       effect, not_after_ms, max_uses,
+       plan_version_id, approval_id, founding_decision_id,
+       membership_id, authority_revision, credential_id,
+       created_at, extensions_json
+     ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    input.grantId,
+    input.statementId,
+    input.statementDigest,
+    input.anchorKind,
+    input.anchorId,
+    input.parentGrantId ?? null,
+    authorCols.kind,
+    authorCols.id,
+    input.responsibleUserId,
+    input.effect,
+    input.notAfterMs ?? null,
+    input.maxUses ?? null,
+    input.planVersionId ?? null,
+    input.approvalId ?? null,
+    input.foundingDecisionId ?? null,
+    input.membershipId,
+    input.authorityRevision,
+    input.credentialId ?? null,
+    input.createdAt,
+    extensionsJson
+  );
+  for (let i = 0; i < input.subjects.length; i += 1) {
+    const s = input.subjects[i]!;
+    tx.run(
+      `INSERT INTO work_policy_statement_subjects (grant_id, ordinal, subject_kind, subject_id)
+       VALUES (?, ?, ?, ?)`,
+      input.grantId,
+      i,
+      s.kind,
+      s.id
+    );
+  }
+  for (let i = 0; i < input.actions.length; i += 1) {
+    tx.run(
+      `INSERT INTO work_policy_statement_actions (grant_id, ordinal, action)
+       VALUES (?, ?, ?)`,
+      input.grantId,
+      i,
+      input.actions[i]!
+    );
+  }
+  for (let i = 0; i < input.resources.length; i += 1) {
+    const r = input.resources[i]!;
+    tx.run(
+      `INSERT INTO work_policy_statement_resources (grant_id, ordinal, resource_kind, resource_id)
+       VALUES (?, ?, ?, ?)`,
+      input.grantId,
+      i,
+      r.kind,
+      r.id
+    );
+  }
+  tx.run(`INSERT INTO scoped_policy_grants (grant_id) VALUES (?)`, input.grantId);
+  const loaded = loadStatementWithChildrenInTx(tx, input.grantId);
+  if (!loaded) policyIntegrityError('work-grant-readback');
+  return loaded;
+}
+
+/**
+ * Verifies complete consumption integrity across `permission_decisions` and `policy_statement_uses`
+ * inside `tx` before trusting any index tail (S3 §4.3, Verdict R1 finding 3).
+ *
+ * Detects:
+ * - Any decision whose `consumption_count` disagrees with actual `policy_statement_uses` row count
+ *   (catches a dropped sole edge!).
+ * - Any consumption edge attached to a non-`allow` decision.
+ * - Any non-contiguous ordinal sequence on a decision.
+ * - Any gap in `1..N` `use_no` for any standing `(statement_id, statement_digest)` or work `grant_id`.
+ * - Any work consumption edge whose `(statement_id, statement_digest)` disagrees with its statement.
+ */
+export function verifyPolicyConsumptionIntegrityInTx(
+  tx: StorageReadTx,
+  excludePendingDecisionId?: string
+): void {
+  const badCardinality = excludePendingDecisionId
+    ? tx.get<{ readonly decisionId: string }>(
+        `SELECT d.decision_id AS decisionId
+         FROM permission_decisions d
+         LEFT JOIN (
+           SELECT decision_id, count(*) AS actual_count, min(ordinal) AS min_ord, max(ordinal) AS max_ord
+           FROM policy_statement_uses
+           GROUP BY decision_id
+         ) u ON u.decision_id = d.decision_id
+         WHERE d.decision_id <> ?
+           AND (
+             d.consumption_count <> coalesce(u.actual_count, 0)
+             OR (coalesce(u.actual_count, 0) > 0 AND (d.result <> 'allow' OR u.min_ord <> 0 OR u.max_ord <> u.actual_count - 1))
+           )
+         LIMIT 1`,
+        excludePendingDecisionId
+      )
+    : tx.get<{ readonly decisionId: string }>(
+        `SELECT d.decision_id AS decisionId
+         FROM permission_decisions d
+         LEFT JOIN (
+           SELECT decision_id, count(*) AS actual_count, min(ordinal) AS min_ord, max(ordinal) AS max_ord
+           FROM policy_statement_uses
+           GROUP BY decision_id
+         ) u ON u.decision_id = d.decision_id
+         WHERE d.consumption_count <> coalesce(u.actual_count, 0)
+            OR (coalesce(u.actual_count, 0) > 0 AND (d.result <> 'allow' OR u.min_ord <> 0 OR u.max_ord <> u.actual_count - 1))
+         LIMIT 1`
+      );
+  if (badCardinality) {
+    policyIntegrityError('consumption-cardinality');
+  }
+
+  const mismatchedWorkEdge = tx.get<{ readonly decisionId: string }>(
+    `SELECT u.decision_id AS decisionId
+     FROM policy_statement_uses u
+     LEFT JOIN work_policy_statements s ON s.grant_id = u.grant_id
+     WHERE u.grant_id IS NOT NULL
+       AND (s.grant_id IS NULL OR s.statement_id <> u.statement_id OR s.statement_digest <> u.statement_digest)
+     LIMIT 1`
+  );
+  if (mismatchedWorkEdge) {
+    policyIntegrityError('consumption-work-statement-mismatch');
+  }
+
+  const standingGap = tx.get<{ readonly statementId: string }>(
+    `SELECT statement_id AS statementId
+     FROM policy_statement_uses
+     WHERE grant_id IS NULL
+     GROUP BY statement_id, statement_digest
+     HAVING min(use_no) <> 1 OR max(use_no) <> count(*)
+     LIMIT 1`
+  );
+  if (standingGap) {
+    policyIntegrityError('consumption-standing-sequence-gap');
+  }
+
+  const workGap = tx.get<{ readonly grantId: string }>(
+    `SELECT grant_id AS grantId
+     FROM policy_statement_uses
+     WHERE grant_id IS NOT NULL
+     GROUP BY grant_id
+     HAVING min(use_no) <> 1 OR max(use_no) <> count(*)
+     LIMIT 1`
+  );
+  if (workGap) {
+    policyIntegrityError('consumption-work-sequence-gap');
+  }
+}
+
+/**
+ * Reads the exact verified finite-use count from the single indexed `policy_statement_uses`
+ * tail after proving owner consumption completeness and contiguity (S3 §4.3).
+ */
+export function readVerifiedStatementUseCountInTx(
+  tx: StorageReadTx,
+  identity:
+    | { readonly kind: 'standing'; readonly statementId: string; readonly statementDigest: string }
+    | { readonly kind: 'work'; readonly grantId: string }
+): number {
+  verifyPolicyConsumptionIntegrityInTx(tx);
+  if (identity.kind === 'standing') {
+    const tail = tx.get<{ readonly useNo: number }>(
+      `SELECT use_no AS useNo
+       FROM policy_statement_uses
+       WHERE grant_id IS NULL AND statement_id = ? AND statement_digest = ?
+       ORDER BY use_no DESC
+       LIMIT 1`,
+      identity.statementId,
+      identity.statementDigest
+    );
+    return tail?.useNo ?? 0;
+  }
+  const tail = tx.get<{ readonly useNo: number }>(
+    `SELECT use_no AS useNo
+     FROM policy_statement_uses
+     WHERE grant_id = ?
+     ORDER BY use_no DESC
+     LIMIT 1`,
+    identity.grantId
+  );
+  return tail?.useNo ?? 0;
+}
+
+/**
+ * Reads currently applicable work-scoped Policy grants for one trusted anchor chain (`readApplicable`,
+ * S3 §§4.3, 5.1).
+ *
+ * Returns current candidates, never dispatch rights. Enforces:
+ * - Key-only `scoped_policy_grants` lookup excluding indexed `work_policy_grant_closures`.
+ * - Time-bound expiry at equality (`nowMs >= notAfterMs` is ineffective immediately).
+ * - Finite-use exhaustion via verified `policy_statement_uses` index tail.
+ * - Uninterrupted membership and issuing authority continuity (removal + re-admission or
+ *   disable + re-enable blocks old permits).
+ * - Parent grant liveness, active Plan match, and strict selector containment.
+ * - Asymmetric survival: author/membership/parent loss never drops a restriction.
+ */
+export function readApplicableWorkGrantsInTx(
+  tx: StorageReadTx,
+  input: {
+    readonly anchorChain: readonly WorkAnchorRef[];
+    readonly nowMs: number;
+    readonly continuity: WorkAuthorityContinuityCheck;
+  }
+): ApplicableWorkGrants {
+  verifyPolicyConsumptionIntegrityInTx(tx);
+  if (input.anchorChain.length === 0) {
+    return { permits: [], restrictions: [], blockedPermitIds: [] };
+  }
+  const anchorMap = new Map<string, WorkAnchorRef>();
+  for (const anchor of input.anchorChain) {
+    if (!VALID_ANCHOR_KINDS.has(anchor.kind)) policyIntegrityError('work-grant-anchor-kind');
+    anchorMap.set(`${anchor.kind}\0${anchor.id}`, anchor);
+  }
+
+  // Load candidate grant IDs from the live key-only set excluding indexed closures.
+  const candidateRows: { readonly grantId: string }[] = [];
+  for (const anchor of anchorMap.values()) {
+    const rows = tx.all<{ readonly grantId: string }>(
+      `SELECT s.grant_id AS grantId
+       FROM scoped_policy_grants g
+       JOIN work_policy_statements s ON s.grant_id = g.grant_id
+       LEFT JOIN work_policy_grant_closures c ON c.grant_id = g.grant_id
+       WHERE c.grant_id IS NULL
+         AND s.anchor_kind = ?
+         AND s.anchor_id = ?
+       ORDER BY s.created_at ASC, s.grant_id ASC`,
+      anchor.kind,
+      anchor.id
+    );
+    candidateRows.push(...rows);
+  }
+
+  const statements = new Map<string, WorkPolicyStatementRecord>();
+  for (const { grantId } of candidateRows) {
+    const stmt = loadStatementWithChildrenInTx(tx, grantId);
+    if (!stmt) policyIntegrityError('work-grant-dangling-live-key');
+    statements.set(grantId, stmt);
+  }
+
+  const permits: WorkPolicyStatementRecord[] = [];
+  const restrictions: WorkPolicyStatementRecord[] = [];
+  const blockedPermitIds: string[] = [];
+
+  const isPermitValid = (stmt: WorkPolicyStatementRecord, visiting: Set<string>): boolean => {
+    if (visiting.has(stmt.grantId)) policyIntegrityError('work-grant-parent-cycle');
+    visiting.add(stmt.grantId);
+    const anchor = anchorMap.get(`${stmt.anchorKind}\0${stmt.anchorId}`);
+    if (!anchor) return false;
+    if (input.continuity.isAnchorOpen && !input.continuity.isAnchorOpen(anchor)) return false;
+    // Elapsed deadline is ineffective at equality.
+    if (stmt.notAfterMs !== null && input.nowMs >= stmt.notAfterMs) return false;
+    // Active Plan must still match when bound to a Plan version.
+    if (
+      stmt.planVersionId !== null &&
+      anchor.activePlanVersionId !== undefined &&
+      anchor.activePlanVersionId !== stmt.planVersionId
+    ) {
+      return false;
+    }
+    // Check finite-use exhaustion via verified index tail.
+    if (stmt.maxUses !== null) {
+      const used = readVerifiedStatementUseCountInTx(tx, { kind: 'work', grantId: stmt.grantId });
+      if (used >= stmt.maxUses) return false;
+    }
+    // Check uninterrupted membership and issuing authority occurrence.
+    if (
+      !input.continuity.hasUninterruptedMembership({
+        responsibleUserId: stmt.responsibleUserId,
+        membershipId: stmt.membershipId,
+        since: stmt.createdAt,
+      })
+    ) {
+      return false;
+    }
+    if (
+      !input.continuity.hasUninterruptedAuthority({
+        responsibleUserId: stmt.responsibleUserId,
+        authorityRevision: stmt.authorityRevision,
+        credentialId: stmt.credentialId,
+        since: stmt.createdAt,
+      })
+    ) {
+      return false;
+    }
+    // Sub-grants require a live, valid parent and strict containment.
+    if (stmt.parentGrantId !== null) {
+      const parentLive = tx.get<{ readonly grantId: string }>(
+        `SELECT g.grant_id AS grantId
+         FROM scoped_policy_grants g
+         LEFT JOIN work_policy_grant_closures c ON c.grant_id = g.grant_id
+         WHERE g.grant_id = ? AND c.grant_id IS NULL`,
+        stmt.parentGrantId
+      );
+      if (!parentLive) return false;
+      const parent =
+        statements.get(stmt.parentGrantId) ?? loadStatementWithChildrenInTx(tx, stmt.parentGrantId);
+      if (!parent || parent.effect !== 'allow') return false;
+      if (!workGrantScopeContains(parent, stmt)) return false;
+      if (!isPermitValid(parent, visiting)) return false;
+    }
+    return true;
+  };
+
+  for (const stmt of statements.values()) {
+    if (stmt.effect !== 'allow') {
+      // Restrictions survive author/membership/parent loss; only their own explicit deadline ends them.
+      if (stmt.notAfterMs !== null && input.nowMs >= stmt.notAfterMs) {
+        continue;
+      }
+      restrictions.push(stmt);
+      continue;
+    }
+    if (isPermitValid(stmt, new Set())) {
+      permits.push(stmt);
+    } else {
+      blockedPermitIds.push(stmt.grantId);
+    }
+  }
+
+  return { permits, restrictions, blockedPermitIds };
+}
+
+/**
+ * Atomically appends finite consumption edges for a final allowing decision (`commitAdmission`,
+ * S3 §§4.3, 5.1) inside the serialized deciding transaction.
+ *
+ * Enforces:
+ * - Integrity completeness before trusting any index tail.
+ * - Deduplicated exact identity set matching `permission_decisions.consumption_count`.
+ * - For work grants: live presence, no closure link, `nowMs < notAfterMs`, matching statement
+ *   ID/digest, and `max_uses` bound.
+ * - `ORDER BY use_no DESC LIMIT 1`, `N < limit`, insert `N + 1` under UNIQUE index serialization.
+ * - Consuming the final use closes that work grant atomically (respecting `legalHold`).
+ */
+export function commitPolicyConsumptionEdgesInTx(
+  tx: StorageWriteTx,
+  input: {
+    readonly decisionId: string;
+    readonly edges: readonly FiniteConsumptionEdgeInput[];
+    readonly nowMs: number;
+    readonly auditEventId: string;
+    readonly actor?: ActorRef | null | undefined;
+    readonly legalHold?: boolean | undefined;
+  }
+): readonly CommittedConsumptionEdge[] {
+  if (input.edges.length === 0) return [];
+  verifyPolicyConsumptionIntegrityInTx(tx, input.decisionId);
+
+  const decision = tx.get<{ readonly result: string; readonly consumptionCount: number }>(
+    `SELECT result, consumption_count AS consumptionCount
+     FROM permission_decisions
+     WHERE decision_id = ?`,
+    input.decisionId
+  );
+  if (!decision || decision.result !== 'allow') {
+    policyIntegrityError('consumption-requires-final-allow');
+  }
+  if (decision.consumptionCount !== input.edges.length) {
+    policyIntegrityError('consumption-count-mismatch');
+  }
+
+  const seenIdentities = new Set<string>();
+  const committed: CommittedConsumptionEdge[] = [];
+  const recordedAt = new Date(input.nowMs).toISOString();
+
+  for (let ordinal = 0; ordinal < input.edges.length; ordinal += 1) {
+    const edge = input.edges[ordinal]!;
+    const limit = assertSafeSqlInteger(edge.limit, 'limit', { min: 1 });
+    const identityKey =
+      edge.grantId === null
+        ? `S\0${edge.statementId}\0${edge.statementDigest}`
+        : `W\0${edge.grantId}`;
+    if (seenIdentities.has(identityKey)) {
+      policyIntegrityError('consumption-duplicate-identity');
+    }
+    seenIdentities.add(identityKey);
+
+    let currentCount = 0;
+    let exhaustedGrantId: string | null = null;
+
+    if (edge.grantId !== null) {
+      const live = tx.get<{ readonly grantId: string }>(
+        `SELECT g.grant_id AS grantId
+         FROM scoped_policy_grants g
+         LEFT JOIN work_policy_grant_closures c ON c.grant_id = g.grant_id
+         WHERE g.grant_id = ? AND c.grant_id IS NULL`,
+        edge.grantId
+      );
+      if (!live) {
+        policyConflictError('work-grant-not-live');
+      }
+      const stmt = loadStatementWithChildrenInTx(tx, edge.grantId);
+      if (!stmt) policyIntegrityError('work-grant-missing');
+      if (stmt.statementId !== edge.statementId || stmt.statementDigest !== edge.statementDigest) {
+        policyIntegrityError('work-grant-identity-mismatch');
+      }
+      if (stmt.effect !== 'allow') {
+        policyIntegrityError('work-grant-non-allow-spend');
+      }
+      if (stmt.notAfterMs !== null && input.nowMs >= stmt.notAfterMs) {
+        policyConflictError('work-grant-expired');
+      }
+      if (stmt.maxUses === null || stmt.maxUses !== limit) {
+        policyIntegrityError('work-grant-limit-mismatch');
+      }
+      const tail = tx.get<{ readonly useNo: number }>(
+        `SELECT use_no AS useNo
+         FROM policy_statement_uses
+         WHERE grant_id = ?
+         ORDER BY use_no DESC
+         LIMIT 1`,
+        edge.grantId
+      );
+      currentCount = tail?.useNo ?? 0;
+      if (currentCount >= limit) {
+        policyConflictError('statement-uses');
+      }
+      const nextUse = currentCount + 1;
+      const inserted = tx.run(
+        `INSERT INTO policy_statement_uses (
+           decision_id, ordinal, statement_id, statement_digest, grant_id, use_no
+         ) VALUES (?, ?, ?, ?, ?, ?)`,
+        input.decisionId,
+        ordinal,
+        edge.statementId,
+        edge.statementDigest,
+        edge.grantId,
+        nextUse
+      );
+      if (inserted.changes !== 1) policyIntegrityError('consumption-insert-failed');
+
+      if (nextUse === limit) {
+        exhaustedGrantId = edge.grantId;
+        closeSingleWorkGrantInTx(tx, {
+          grantId: edge.grantId,
+          auditEventId: input.auditEventId,
+          cause: 'uses_exhausted',
+          actor: input.actor ?? null,
+          effectiveAt: recordedAt,
+          recordedAt,
+          legalHold: input.legalHold === true,
+        });
+      }
+      committed.push({
+        decisionId: input.decisionId,
+        ordinal,
+        statementId: edge.statementId,
+        statementDigest: edge.statementDigest,
+        grantId: edge.grantId,
+        useNo: nextUse,
+        exhaustedGrantId,
+      });
+    } else {
+      const tail = tx.get<{ readonly useNo: number }>(
+        `SELECT use_no AS useNo
+         FROM policy_statement_uses
+         WHERE grant_id IS NULL AND statement_id = ? AND statement_digest = ?
+         ORDER BY use_no DESC
+         LIMIT 1`,
+        edge.statementId,
+        edge.statementDigest
+      );
+      currentCount = tail?.useNo ?? 0;
+      if (currentCount >= limit) {
+        policyConflictError('statement-uses');
+      }
+      const nextUse = currentCount + 1;
+      const inserted = tx.run(
+        `INSERT INTO policy_statement_uses (
+           decision_id, ordinal, statement_id, statement_digest, grant_id, use_no
+         ) VALUES (?, ?, ?, ?, NULL, ?)`,
+        input.decisionId,
+        ordinal,
+        edge.statementId,
+        edge.statementDigest,
+        nextUse
+      );
+      if (inserted.changes !== 1) policyIntegrityError('consumption-insert-failed');
+      committed.push({
+        decisionId: input.decisionId,
+        ordinal,
+        statementId: edge.statementId,
+        statementDigest: edge.statementDigest,
+        grantId: null,
+        useNo: nextUse,
+        exhaustedGrantId: null,
+      });
+    }
+  }
+
+  // Final cardinality and completeness check inside the transaction before returning.
+  verifyPolicyConsumptionIntegrityInTx(tx);
+  const actualCount = tx.get<{ readonly count: number }>(
+    `SELECT count(*) AS count FROM policy_statement_uses WHERE decision_id = ?`,
+    input.decisionId
+  );
+  if (actualCount?.count !== input.edges.length) {
+    policyIntegrityError('consumption-final-cardinality');
+  }
+  return committed;
+}
+
+function closeSingleWorkGrantInTx(
+  tx: StorageWriteTx,
+  input: {
+    readonly grantId: string;
+    readonly auditEventId: string;
+    readonly cause: WorkPolicyClosureCause;
+    readonly actor: ActorRef | null;
+    readonly effectiveAt: string;
+    readonly recordedAt: string;
+    readonly legalHold: boolean;
+  }
+): void {
+  const actorCols = input.actor ? encodePrincipalColumns(input.actor) : null;
+  tx.run(
+    `INSERT OR IGNORE INTO work_policy_grant_closures (
+       grant_id, audit_event_id, cause, actor_kind, actor_id, responsible_user_id,
+       effective_at, recorded_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    input.grantId,
+    input.auditEventId,
+    input.cause,
+    actorCols?.kind ?? null,
+    actorCols?.id ?? null,
+    actorCols?.responsibleUserId ?? null,
+    input.effectiveAt,
+    input.recordedAt
+  );
+  if (!input.legalHold) {
+    tx.run(`DELETE FROM scoped_policy_grants WHERE grant_id = ?`, input.grantId);
+  }
+}
+
+/**
+ * Ends affected work grants and all dependent sub-grants in the same owner transaction
+ * (`endForOwner`, S3 §§4.3, 5.1).
+ *
+ * When `preserveRestrictions` is true (default for author/parent/plan loss), only `allow` grants
+ * and their descendant permits are closed; prohibitions and approval requirements survive until
+ * explicitly released by an authorized human.
+ */
+export function endWorkGrantsForOwnerInTx(
+  tx: StorageWriteTx,
+  input: {
+    readonly anchorKind: WorkPolicyAnchorKind;
+    readonly anchorId: string;
+    readonly cause: WorkPolicyClosureCause;
+    readonly effectiveAt: string;
+    readonly recordedAt?: string | undefined;
+    readonly auditEventId: string;
+    readonly actor?: ActorRef | null | undefined;
+    /** Defaults to true so author/parent loss never drops a restriction. */
+    readonly preserveRestrictions?: boolean | undefined;
+    /** Explicit single grant withdrawal or quarantine release overrides anchor scan. */
+    readonly grantId?: string | undefined;
+    readonly legalHold?: boolean | undefined;
+  }
+): readonly string[] {
+  const preserveRestrictions = input.preserveRestrictions ?? true;
+  const recordedAt = input.recordedAt ?? input.effectiveAt;
+  const rows = input.grantId
+    ? tx.all<{ readonly grantId: string; readonly effect: WorkPolicyEffect }>(
+        `WITH RECURSIVE tree(grant_id) AS (
+           SELECT grant_id FROM work_policy_statements WHERE grant_id = ?
+           UNION ALL
+           SELECT s.grant_id
+           FROM work_policy_statements s
+           JOIN tree t ON s.parent_grant_id = t.grant_id
+         )
+         SELECT s.grant_id AS grantId, s.effect AS effect
+         FROM tree t
+         JOIN work_policy_statements s ON s.grant_id = t.grant_id
+         LEFT JOIN work_policy_grant_closures c ON c.grant_id = s.grant_id
+         WHERE c.grant_id IS NULL`,
+        input.grantId
+      )
+    : tx.all<{ readonly grantId: string; readonly effect: WorkPolicyEffect }>(
+        `WITH RECURSIVE tree(grant_id) AS (
+           SELECT grant_id FROM work_policy_statements
+           WHERE anchor_kind = ? AND anchor_id = ?
+           UNION ALL
+           SELECT s.grant_id
+           FROM work_policy_statements s
+           JOIN tree t ON s.parent_grant_id = t.grant_id
+         )
+         SELECT s.grant_id AS grantId, s.effect AS effect
+         FROM tree t
+         JOIN work_policy_statements s ON s.grant_id = t.grant_id
+         LEFT JOIN work_policy_grant_closures c ON c.grant_id = s.grant_id
+         WHERE c.grant_id IS NULL`,
+        input.anchorKind,
+        input.anchorId
+      );
+
+  const closed: string[] = [];
+  for (const row of rows) {
+    if (preserveRestrictions && row.effect !== 'allow') {
+      continue;
+    }
+    closeSingleWorkGrantInTx(tx, {
+      grantId: row.grantId,
+      auditEventId: input.auditEventId,
+      cause: input.cause,
+      actor: input.actor ?? null,
+      effectiveAt: input.effectiveAt,
+      recordedAt,
+      legalHold: input.legalHold === true,
+    });
+    closed.push(row.grantId);
+  }
+  return closed;
+}
+
+/**
+ * Historical inspection of one work-scoped Policy statement, its closing evidence, and its
+ * consumption history. Reads only retained tables, never `scoped_policy_grants`, and never
+ * restores live authority (S3 §4.3).
+ */
+export function inspectWorkPolicyStatementHistoryInTx(
+  tx: StorageReadTx,
+  grantId: string
+): {
+  readonly statement: WorkPolicyStatementRecord;
+  readonly closure: WorkPolicyClosureRecord | null;
+  readonly useCount: number;
+} | null {
+  const statement = loadStatementWithChildrenInTx(tx, grantId);
+  if (!statement) return null;
+  const closure =
+    tx.get<WorkPolicyClosureRecord>(
+      `SELECT
+         grant_id AS grantId,
+         audit_event_id AS auditEventId,
+         cause,
+         actor_kind AS actorKind,
+         actor_id AS actorId,
+         responsible_user_id AS responsibleUserId,
+         effective_at AS effectiveAt,
+         recorded_at AS recordedAt
+       FROM work_policy_grant_closures
+       WHERE grant_id = ?`,
+      grantId
+    ) ?? null;
+  const useCount = readVerifiedStatementUseCountInTx(tx, { kind: 'work', grantId });
+  return { statement, closure, useCount };
+}
+
+/**
+ * Restores Policy consumption and grant-closure history across Workspace/User replacement or MOVE
+ * (S3 §4.5, Verdict R1 findings 1 & 3).
+ *
+ * - Verifies complete `policy_statement_uses` integrity on both backup (`copyTx`) and live
+ *   (`replacedTx`) before trusting any sequence.
+ * - Requires `copyTx`'s spend sequence `1..K` for every standing `(statement_id, statement_digest)`
+ *   and work `grant_id` to be an exact prefix of `replacedTx`'s `1..M` sequence (matching exact
+ *   `(decision_id, ordinal, use_no)` on overlapping keys); refuses on any branch fork or mismatch.
+ * - Carries forward all later `permission_decisions`, `work_policy_statements` (+ selector children),
+ *   `policy_statement_uses`, `work_policy_grant_closures`, and linked `audit_events` from
+ *   `replacedTx` into `copyTx`, and removes any closed `grant_id` from `scoped_policy_grants` so a
+ *   backup can never reactivate a spent, expired, or revoked permit.
+ * - On `mode === 'move'`, excludes ALL live permit rows (`effect = 'allow'`) from
+ *   `scoped_policy_grants` while preserving restrictions, closures, and spent consumption edges.
+ */
+export function restorePolicyHistoryInTx(
+  copyTx: StorageWriteTx,
+  replacedTx: StorageReadTx | null,
+  options: {
+    readonly mode: 'restore' | 'move';
+    readonly copyAuditRow?:
+      | ((tx: StorageWriteTx, row: Record<string, unknown>) => void)
+      | undefined;
+    readonly copyDecisionRow?:
+      | ((tx: StorageWriteTx, row: Record<string, unknown>) => void)
+      | undefined;
+  }
+): void {
+  const hasUsesTable = (tx: StorageReadTx): boolean =>
+    tx.get(
+      `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'policy_statement_uses'`
+    ) !== undefined;
+
+  const copyHasUses = hasUsesTable(copyTx);
+  if (copyHasUses) {
+    verifyPolicyConsumptionIntegrityInTx(copyTx);
+  }
+
+  if (replacedTx) {
+    const replacedHasUses = hasUsesTable(replacedTx);
+    if (replacedHasUses) {
+      verifyPolicyConsumptionIntegrityInTx(replacedTx);
+    }
+
+    // 1. Carry forward later `audit_events` through the single Audit owner (`appendAuditEvent`),
+    //    refusing contradictory overlapping audit IDs.
+    const copyAuditIds = new Map<string, { readonly action: string; readonly outcome: string }>();
+    for (const row of copyTx.all<{
+      readonly audit_event_id: string;
+      readonly action: string;
+      readonly outcome: string;
+    }>('SELECT audit_event_id, action, outcome FROM audit_events')) {
+      copyAuditIds.set(row.audit_event_id, { action: row.action, outcome: row.outcome });
+    }
+    for (const row of replacedTx.all<Record<string, unknown>>('SELECT * FROM audit_events')) {
+      const id = String(row.audit_event_id);
+      const existing = copyAuditIds.get(id);
+      if (existing) {
+        if (existing.action !== row.action || existing.outcome !== row.outcome) {
+          policyIntegrityError('restore-audit-contradiction');
+        }
+        continue;
+      }
+      if (options.copyAuditRow) {
+        options.copyAuditRow(copyTx, row);
+      } else {
+        appendAuditEvent(copyTx, auditEventFromRow(row));
+      }
+      copyAuditIds.set(id, { action: String(row.action), outcome: String(row.outcome) });
+    }
+
+    // 2. Verify overlapping `permission_decisions` and carry forward later decisions through the
+    //    single decision writer callback when supplied (never a second SQL writer).
+    const copyDecisions = new Map<
+      string,
+      { readonly action: string; readonly result: string; readonly consumption_count?: number }
+    >();
+    const hasConsumptionCountCol =
+      copyTx.get(
+        `SELECT 1 FROM pragma_table_info('permission_decisions') WHERE name = 'consumption_count'`
+      ) !== undefined;
+    for (const row of copyTx.all<{
+      readonly decision_id: string;
+      readonly action: string;
+      readonly result: string;
+      readonly consumption_count?: number;
+    }>(
+      hasConsumptionCountCol
+        ? 'SELECT decision_id, action, result, consumption_count FROM permission_decisions'
+        : 'SELECT decision_id, action, result FROM permission_decisions'
+    )) {
+      copyDecisions.set(row.decision_id, row);
+    }
+    for (const row of replacedTx.all<Record<string, unknown>>(
+      'SELECT * FROM permission_decisions'
+    )) {
+      const id = String(row.decision_id);
+      const existing = copyDecisions.get(id);
+      if (existing) {
+        if (
+          existing.action !== row.action ||
+          existing.result !== row.result ||
+          (hasConsumptionCountCol && existing.consumption_count !== row.consumption_count)
+        ) {
+          policyIntegrityError('restore-decision-contradiction');
+        }
+        continue;
+      }
+      if (options.copyDecisionRow) {
+        options.copyDecisionRow(copyTx, row);
+      }
+      copyDecisions.set(id, {
+        action: String(row.action),
+        result: String(row.result),
+        ...(hasConsumptionCountCol
+          ? { consumption_count: Number(row.consumption_count ?? 0) }
+          : {}),
+      });
+    }
+
+    if (copyHasUses && replacedHasUses) {
+      // 3. Carry forward `work_policy_statements` + selector children referenced by replaced uses/closures.
+      const copyStatementIds = new Set(
+        copyTx
+          .all<{ readonly grant_id: string }>('SELECT grant_id FROM work_policy_statements')
+          .map((r) => r.grant_id)
+      );
+      for (const stmtRow of replacedTx.all<Record<string, unknown>>(
+        'SELECT * FROM work_policy_statements'
+      )) {
+        const grantId = String(stmtRow.grant_id);
+        if (copyStatementIds.has(grantId)) {
+          const existing = copyTx.get<{
+            readonly statement_id: string;
+            readonly statement_digest: string;
+            readonly effect: string;
+          }>(
+            `SELECT statement_id, statement_digest, effect FROM work_policy_statements WHERE grant_id = ?`,
+            grantId
+          );
+          if (
+            !existing ||
+            existing.statement_id !== stmtRow.statement_id ||
+            existing.statement_digest !== stmtRow.statement_digest ||
+            existing.effect !== stmtRow.effect
+          ) {
+            policyIntegrityError('restore-work-statement-contradiction');
+          }
+          continue;
+        }
+        const columns = Object.keys(stmtRow);
+        const placeholders = columns.map(() => '?').join(', ');
+        copyTx.run(
+          `INSERT INTO work_policy_statements (${columns.join(', ')}) VALUES (${placeholders})`,
+          ...columns.map((col) => stmtRow[col])
+        );
+        for (const childTable of [
+          'work_policy_statement_subjects',
+          'work_policy_statement_actions',
+          'work_policy_statement_resources',
+        ] as const) {
+          for (const childRow of replacedTx.all<Record<string, unknown>>(
+            `SELECT * FROM ${childTable} WHERE grant_id = ? ORDER BY ordinal ASC`,
+            grantId
+          )) {
+            const cCols = Object.keys(childRow);
+            const cPh = cCols.map(() => '?').join(', ');
+            copyTx.run(
+              `INSERT INTO ${childTable} (${cCols.join(', ')}) VALUES (${cPh})`,
+              ...cCols.map((col) => childRow[col])
+            );
+          }
+        }
+        copyStatementIds.add(grantId);
+      }
+
+      // 4. Verify exact prefix equality of `policy_statement_uses` for every standing and work
+      //    identity, then carry forward all later uses (`K+1..M`).
+      type UseEdgeRow = {
+        readonly decision_id: string;
+        readonly ordinal: number;
+        readonly statement_id: string;
+        readonly statement_digest: string;
+        readonly grant_id: string | null;
+        readonly use_no: number;
+      };
+      const edgeKey = (row: UseEdgeRow): string =>
+        row.grant_id === null
+          ? `standing\0${row.statement_id}\0${row.statement_digest}`
+          : `work\0${row.grant_id}`;
+
+      const copyByIdentity = new Map<string, UseEdgeRow[]>();
+      for (const row of copyTx.all<UseEdgeRow>(
+        'SELECT decision_id, ordinal, statement_id, statement_digest, grant_id, use_no FROM policy_statement_uses ORDER BY use_no ASC'
+      )) {
+        const k = edgeKey(row);
+        const list = copyByIdentity.get(k) ?? [];
+        list.push(row);
+        copyByIdentity.set(k, list);
+      }
+
+      const replacedByIdentity = new Map<string, UseEdgeRow[]>();
+      for (const row of replacedTx.all<UseEdgeRow>(
+        'SELECT decision_id, ordinal, statement_id, statement_digest, grant_id, use_no FROM policy_statement_uses ORDER BY use_no ASC'
+      )) {
+        const k = edgeKey(row);
+        const list = replacedByIdentity.get(k) ?? [];
+        list.push(row);
+        replacedByIdentity.set(k, list);
+      }
+
+      // Every identity present in backup MUST be an exact prefix of replaced!
+      for (const [identity, copyEdges] of copyByIdentity) {
+        const replacedEdges = replacedByIdentity.get(identity);
+        if (!replacedEdges || replacedEdges.length < copyEdges.length) {
+          policyIntegrityError('restore-consumption-prefix-missing');
+        }
+        for (let i = 0; i < copyEdges.length; i += 1) {
+          const c = copyEdges[i]!;
+          const r = replacedEdges[i]!;
+          if (
+            c.use_no !== r.use_no ||
+            c.decision_id !== r.decision_id ||
+            c.ordinal !== r.ordinal ||
+            c.statement_id !== r.statement_id ||
+            c.statement_digest !== r.statement_digest ||
+            c.grant_id !== r.grant_id
+          ) {
+            policyIntegrityError('restore-consumption-prefix-fork');
+          }
+        }
+      }
+
+      // Insert every later edge (`K+1..M`) from replaced into copy.
+      for (const [identity, replacedEdges] of replacedByIdentity) {
+        const prefixLen = copyByIdentity.get(identity)?.length ?? 0;
+        for (let i = prefixLen; i < replacedEdges.length; i += 1) {
+          const edge = replacedEdges[i]!;
+          copyTx.run(
+            `INSERT INTO policy_statement_uses (
+               decision_id, ordinal, statement_id, statement_digest, grant_id, use_no
+             ) VALUES (?, ?, ?, ?, ?, ?)`,
+            edge.decision_id,
+            edge.ordinal,
+            edge.statement_id,
+            edge.statement_digest,
+            edge.grant_id,
+            edge.use_no
+          );
+        }
+      }
+
+      // 5. Carry forward closures and remove any closed grant from `scoped_policy_grants` so a
+      //    backup can never reactivate an ended, expired, or revoked permit.
+      for (const closureRow of replacedTx.all<Record<string, unknown>>(
+        'SELECT * FROM work_policy_grant_closures'
+      )) {
+        const grantId = String(closureRow.grant_id);
+        const existing = copyTx.get<{ readonly audit_event_id: string; readonly cause: string }>(
+          `SELECT audit_event_id, cause FROM work_policy_grant_closures WHERE grant_id = ?`,
+          grantId
+        );
+        if (existing) {
+          if (
+            existing.audit_event_id !== closureRow.audit_event_id ||
+            existing.cause !== closureRow.cause
+          ) {
+            policyIntegrityError('restore-closure-contradiction');
+          }
+        } else {
+          const columns = Object.keys(closureRow);
+          const placeholders = columns.map(() => '?').join(', ');
+          copyTx.run(
+            `INSERT INTO work_policy_grant_closures (${columns.join(', ')}) VALUES (${placeholders})`,
+            ...columns.map((col) => closureRow[col])
+          );
+        }
+        copyTx.run('DELETE FROM scoped_policy_grants WHERE grant_id = ?', grantId);
+      }
+
+      // Preserve live restriction grants from replaced even if added after backup.
+      for (const liveRestriction of replacedTx.all<{ readonly grant_id: string }>(
+        `SELECT g.grant_id
+         FROM scoped_policy_grants g
+         JOIN work_policy_statements s ON s.grant_id = g.grant_id
+         WHERE s.effect <> 'allow'`
+      )) {
+        copyTx.run(
+          'INSERT OR IGNORE INTO scoped_policy_grants (grant_id) VALUES (?)',
+          liveRestriction.grant_id
+        );
+      }
+    }
+  }
+
+  // 6. On MOVE: exclude ALL live permits (`effect = 'allow'`), preserving restrictions, closures,
+  //    and spent consumption edges (S3 §4.5 #4, Verdict R1 finding 1).
+  if (options.mode === 'move' && copyHasUses) {
+    copyTx.run(
+      `DELETE FROM scoped_policy_grants
+       WHERE grant_id IN (
+         SELECT grant_id FROM work_policy_statements WHERE effect = 'allow'
+       )`
+    );
+  }
+
+  if (copyHasUses) {
+    verifyPolicyConsumptionIntegrityInTx(copyTx);
+  }
+}
+
+/** Result of one bounded expired-work-grant settlement pass inside a serialized owner transaction. */
+export interface ExpiredWorkGrantCleanupResult {
+  readonly settledGrantIds: readonly string[];
+  readonly deletedLiveRows: number;
+  readonly hasMoreEligible: boolean;
+}
+
+const WORK_GRANT_PRUNE_BATCH_LIMIT = 256;
+
+/**
+ * Settles up to `limit` (default 256) deferred expired work grants in W or U: records the closing
+ * link with `effective_at` equal to the actual elapsed `not_after_ms` bound (not discovery time)
+ * and removes the operational `scoped_policy_grants` row when not under legal hold (S3 §§4.3, 4.5).
+ *
+ * Lives in `work-policy-grants.ts` as the single writer of `scoped_policy_grants` and
+ * `work_policy_grant_closures`.
+ */
+export function pruneExpiredWorkGrantsInTx(
+  tx: StorageWriteTx,
+  input: {
+    readonly nowMs: number;
+    readonly auditEventId: string;
+    readonly limit?: number | undefined;
+    readonly legalHold?: boolean | undefined;
+  }
+): ExpiredWorkGrantCleanupResult {
+  const limit = input.limit ?? WORK_GRANT_PRUNE_BATCH_LIMIT;
+  if (limit <= 0) return { settledGrantIds: [], deletedLiveRows: 0, hasMoreEligible: false };
+  const legalHold = input.legalHold === true;
+  const recordedAt = new Date(input.nowMs).toISOString();
+
+  let deletedLiveRows = 0;
+  if (!legalHold) {
+    const alreadyClosed = tx.all<{ readonly grantId: string }>(
+      `SELECT g.grant_id AS grantId
+       FROM scoped_policy_grants g
+       JOIN work_policy_grant_closures c ON c.grant_id = g.grant_id
+       ORDER BY g.grant_id ASC
+       LIMIT ?`,
+      limit
+    );
+    for (const row of alreadyClosed) {
+      const res = tx.run(`DELETE FROM scoped_policy_grants WHERE grant_id = ?`, row.grantId);
+      deletedLiveRows += res.changes;
+    }
+  }
+
+  const due = tx.all<{ readonly grantId: string; readonly notAfterMs: number }>(
+    `SELECT s.grant_id AS grantId, s.not_after_ms AS notAfterMs
+     FROM scoped_policy_grants g
+     JOIN work_policy_statements s ON s.grant_id = g.grant_id
+     LEFT JOIN work_policy_grant_closures c ON c.grant_id = g.grant_id
+     WHERE c.grant_id IS NULL
+       AND s.not_after_ms IS NOT NULL
+       AND s.not_after_ms <= ?
+     ORDER BY s.not_after_ms ASC, s.grant_id ASC
+     LIMIT ?`,
+    input.nowMs,
+    limit + 1
+  );
+
+  const hasMoreEligible = due.length > limit;
+  const batch = hasMoreEligible ? due.slice(0, limit) : due;
+  const settledGrantIds: string[] = [];
+
+  for (const row of batch) {
+    const effectiveAt = new Date(row.notAfterMs).toISOString();
+    tx.run(
+      `INSERT OR IGNORE INTO work_policy_grant_closures (
+         grant_id, audit_event_id, cause, actor_kind, actor_id, responsible_user_id,
+         effective_at, recorded_at
+       ) VALUES (?, ?, 'expired', NULL, NULL, NULL, ?, ?)`,
+      row.grantId,
+      input.auditEventId,
+      effectiveAt,
+      recordedAt
+    );
+    if (!legalHold) {
+      const res = tx.run(`DELETE FROM scoped_policy_grants WHERE grant_id = ?`, row.grantId);
+      deletedLiveRows += res.changes;
+    }
+    settledGrantIds.push(row.grantId);
+  }
+
+  return { settledGrantIds, deletedLiveRows, hasMoreEligible };
+}

@@ -234,6 +234,8 @@ interface DurableLlmGatewayCall extends GatewayCallLedgerBinding {
 async function startPublicLlmGatewayCall(input: {
   /** Exact authenticated actor that authorized the workspace call. */
   authorityActor: ActorRef;
+  /** Authenticated credential used to resolve the owning store (S3 §4.4). */
+  requestActor?: Actor;
   /** Non-secret credential identity from the same authenticated request. */
   authentication: NonNullable<AuditEvent['authentication']>;
   /** Optional Core data root for durable off-Main storage. */
@@ -253,7 +255,7 @@ async function startPublicLlmGatewayCall(input: {
     return null;
   }
 
-  const lineage = readPublicLlmGatewayLineage(input.metadata);
+  const lineage = resolvePublicLlmGatewayLineage(input.requestActor, input.metadata);
   if (!lineage) {
     const serverWorkCall = await openServerGatewayCall(input.serverWork, {
       logicalModelId: input.logicalModelId,
@@ -666,6 +668,52 @@ function readPublicLlmGatewayLineage(metadata: unknown): PublicLlmGatewayLineage
  * @param input Authenticated actor, request metadata, and current Core authority.
  * @returns True only when explicit Workspace attribution is present but no longer authorized.
  */
+/**
+ * Resolves the owning store lineage for public `/v1/chat/completions` and `/v1/responses` calls
+ * from the authenticated credential and optional metadata (S3 §4.4).
+ *
+ * A Workspace-scoped Token (`workspace` or `workspace-readonly`) MUST target one exact authorized
+ * Workspace (W) and NEVER falls back to C: ambiguous (multiple Workspaces without selection),
+ * missing (empty scope), or contradictory bindings are refused. Direct API calls never manufacture
+ * a Thread or Turn.
+ */
+function resolvePublicLlmGatewayLineage(
+  requestActor: Actor | undefined,
+  metadata: unknown
+): PublicLlmGatewayLineage | null {
+  const metadataLineage = readPublicLlmGatewayLineage(metadata);
+  if (
+    requestActor?.kind === 'token' &&
+    (requestActor.tokenScope === 'workspace' || requestActor.tokenScope === 'workspace-readonly')
+  ) {
+    const allowed = requestActor.tokenWorkspaceIds ?? [];
+    if (metadataLineage) {
+      if (!allowed.includes(metadataLineage.workspaceId)) {
+        throw new OpenAICompatibleProviderError({
+          ...WORKSPACE_ACCESS_DENIED,
+          type: 'invalid_request_error',
+        });
+      }
+      return metadataLineage;
+    }
+    if (allowed.length === 1) {
+      return {
+        workspaceId: allowed[0]!,
+      };
+    }
+    throw new OpenAICompatibleProviderError({
+      code: 'workspace_scope_ambiguous',
+      message:
+        allowed.length === 0
+          ? 'Workspace-scoped Token has no authorized Workspace binding.'
+          : 'Workspace-scoped Token spans multiple Workspaces; specify metadata.openkit.workspaceId.',
+      status: 400,
+      type: 'invalid_request_error',
+    });
+  }
+  return metadataLineage;
+}
+
 async function publicGatewayAuthorityDenied(input: {
   /** Fresh authenticated actor responsible for the pending provider effect. */
   actor: ActorRef;
@@ -678,7 +726,7 @@ async function publicGatewayAuthorityDenied(input: {
   /** OpenAI-compatible request metadata. */
   metadata: unknown;
 }): Promise<boolean> {
-  const lineage = readPublicLlmGatewayLineage(input.metadata);
+  const lineage = resolvePublicLlmGatewayLineage(input.requestActor, input.metadata);
   const selectorActor =
     input.requestActor.kind === 'token'
       ? {
@@ -4276,13 +4324,16 @@ export function registerLlmGatewayRoutes({
 
       if (!(await isGatewayEnabled())) {
         const metadata = (input as { metadata?: unknown }).metadata;
-        const producer = coreDb && !readPublicLlmGatewayLineage(metadata) ? serverWork : undefined;
+        const requestActor = c.get('actor');
+        const resolvedLineage = resolvePublicLlmGatewayLineage(requestActor, metadata);
+        const producer = coreDb && !resolvedLineage ? serverWork : undefined;
         return await withServerGatewayResponseProducer(producer, async () => {
           // Policy refusal is still a call, but never a Provider-contact admission.
           const durableCall = await startPublicLlmGatewayCall({
             ...(coreDb ? { coreDb } : {}),
             authorityActor,
-            authentication: auditAuthenticationFromActor(c.get('actor')),
+            requestActor,
+            authentication: auditAuthenticationFromActor(requestActor),
             serverWork,
             logicalModelId: input.model,
             assertAuthority: async () => {
@@ -4342,12 +4393,15 @@ export function registerLlmGatewayRoutes({
       };
 
       const metadata = (request as { metadata?: unknown }).metadata;
-      const producer = coreDb && !readPublicLlmGatewayLineage(metadata) ? serverWork : undefined;
+      const requestActor = c.get('actor');
+      const resolvedLineage = resolvePublicLlmGatewayLineage(requestActor, metadata);
+      const producer = coreDb && !resolvedLineage ? serverWork : undefined;
       return await withServerGatewayResponseProducer(producer, async (retainProducer) => {
         const durableCall = await startPublicLlmGatewayCall({
           ...(coreDb ? { coreDb } : {}),
           authorityActor,
-          authentication: auditAuthenticationFromActor(c.get('actor')),
+          requestActor,
+          authentication: auditAuthenticationFromActor(requestActor),
           serverWork,
           retainProducer: input.stream ? retainProducer : undefined,
           logicalModelId: logicalModel.id,
@@ -4357,30 +4411,12 @@ export function registerLlmGatewayRoutes({
           request,
         });
         if (durableCall) durableCall.assertAuthority = assertAuthority;
-        let admitted = false;
-        let policyRecorded = false;
-        const recordAllowedPolicy = async (providerId: string | null) => {
-          if (policyRecorded) return;
-          policyRecorded = true;
-          await recordLlmGatewayPolicyDecision({
-            action: 'llm.gateway.chat_completions',
-            ...(durableCall ? { capabilityCallId: durableCall.call.id } : {}),
-            providerId,
-            reasonCode: 'gateway_allowed',
-            result: 'allow',
-            route: '/v1/chat/completions',
-          });
-        };
         try {
           await assertAuthority();
-          admitted = true;
           const recordedEffort = await recordedEffortForCall(durableCall);
           const result = await dispatchLogicalModel<Response>({
             ...(durableCall ? { ledger: durableCall } : {}),
-            onPlanSelected: async (selections) => {
-              const selectedProviderId =
-                selections.find((selection) => selection.selected)?.route.providerProfileId ?? null;
-              await recordAllowedPolicy(selectedProviderId);
+            onPlanSelected: async () => {
               await assertAuthority();
             },
             reasoningEffort: {
@@ -4505,13 +4541,6 @@ export function registerLlmGatewayRoutes({
           }
           return result;
         } catch (error) {
-          if (admitted && !policyRecorded) {
-            try {
-              await recordAllowedPolicy(null);
-            } catch {
-              // Preserve the original failure and guarantee durable closeout still runs.
-            }
-          }
           const cancelled = await finishDurableLlmGatewayFailure(
             durableCall,
             error,
@@ -4552,13 +4581,16 @@ export function registerLlmGatewayRoutes({
 
       if (!(await isGatewayEnabled())) {
         const metadata = (input as { metadata?: unknown }).metadata;
-        const producer = coreDb && !readPublicLlmGatewayLineage(metadata) ? serverWork : undefined;
+        const requestActor = c.get('actor');
+        const resolvedLineage = resolvePublicLlmGatewayLineage(requestActor, metadata);
+        const producer = coreDb && !resolvedLineage ? serverWork : undefined;
         return await withServerGatewayResponseProducer(producer, async () => {
           // Policy refusal is still a call, but never a Provider-contact admission.
           const durableCall = await startPublicLlmGatewayCall({
             ...(coreDb ? { coreDb } : {}),
             authorityActor,
-            authentication: auditAuthenticationFromActor(c.get('actor')),
+            requestActor,
+            authentication: auditAuthenticationFromActor(requestActor),
             serverWork,
             logicalModelId: input.model,
             assertAuthority: async () => {
@@ -4615,12 +4647,15 @@ export function registerLlmGatewayRoutes({
       };
 
       const metadata = (request as { metadata?: unknown }).metadata;
-      const producer = coreDb && !readPublicLlmGatewayLineage(metadata) ? serverWork : undefined;
+      const requestActor = c.get('actor');
+      const resolvedLineage = resolvePublicLlmGatewayLineage(requestActor, metadata);
+      const producer = coreDb && !resolvedLineage ? serverWork : undefined;
       return await withServerGatewayResponseProducer(producer, async (retainProducer) => {
         const durableCall = await startPublicLlmGatewayCall({
           ...(coreDb ? { coreDb } : {}),
           authorityActor,
-          authentication: auditAuthenticationFromActor(c.get('actor')),
+          requestActor,
+          authentication: auditAuthenticationFromActor(requestActor),
           serverWork,
           retainProducer: input.stream ? retainProducer : undefined,
           logicalModelId: logicalModel.id,
@@ -4630,30 +4665,12 @@ export function registerLlmGatewayRoutes({
           request,
         });
         if (durableCall) durableCall.assertAuthority = assertAuthority;
-        let admitted = false;
-        let policyRecorded = false;
-        const recordAllowedPolicy = async (providerId: string | null) => {
-          if (policyRecorded) return;
-          policyRecorded = true;
-          await recordLlmGatewayPolicyDecision({
-            action: 'llm.gateway.responses',
-            ...(durableCall ? { capabilityCallId: durableCall.call.id } : {}),
-            providerId,
-            reasonCode: 'gateway_allowed',
-            result: 'allow',
-            route: '/v1/responses',
-          });
-        };
         try {
           await assertAuthority();
-          admitted = true;
           const recordedEffort = await recordedEffortForCall(durableCall);
           const result = await dispatchLogicalModel<Response>({
             ...(durableCall ? { ledger: durableCall } : {}),
-            onPlanSelected: async (selections) => {
-              const selectedProviderId =
-                selections.find((selection) => selection.selected)?.route.providerProfileId ?? null;
-              await recordAllowedPolicy(selectedProviderId);
+            onPlanSelected: async () => {
               await assertAuthority();
             },
             reasoningEffort: {
@@ -4778,13 +4795,6 @@ export function registerLlmGatewayRoutes({
           }
           return result;
         } catch (error) {
-          if (admitted && !policyRecorded) {
-            try {
-              await recordAllowedPolicy(null);
-            } catch {
-              // Preserve the original failure and guarantee durable closeout still runs.
-            }
-          }
           const cancelled = await finishDurableLlmGatewayFailure(
             durableCall,
             error,

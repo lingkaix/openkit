@@ -15,7 +15,6 @@ import {
   ANSWERS_NO_RECORD,
   compareWithEarlier,
   defineOwnerStorageOperations,
-  onlyReceiptTells,
   type StorageAuthorityDecision,
   StorageOperationRefusalError,
   type StorageReadContext,
@@ -440,13 +439,15 @@ export const hostFenceStorageOperations = defineOwnerStorageOperations('Hosts', 
         expired: StoredIdempotencyReceipt | null
       ) => {
         const earlier = readRequestRow(tx, requestAuditId(input.requestId));
-        return earlier
-          ? compareWithEarlier(
-              earlier.auditEventId,
-              recordOf(earlier).requested,
-              requestedBy(input)
-            )
-          : onlyReceiptTells(expired);
+        if (earlier) {
+          return compareWithEarlier(
+            earlier.auditEventId,
+            recordOf(earlier).requested,
+            requestedBy(input)
+          );
+        }
+        // The Audit event commits atomically and outlives receipt pruning.
+        return expired ? 'unknown' : 'never-happened';
       },
     },
     handler: (ctx: StorageWriteContext, input: FenceRequestInput): void => {

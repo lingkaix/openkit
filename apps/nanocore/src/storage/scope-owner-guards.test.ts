@@ -144,10 +144,12 @@ function seedWorkspaceOwner(db: Database.Database, workspaceId: string): void {
 function seedAppMetadata(db: Database.Database, appId: string, workspaceId: string): void {
   db.prepare(
     `INSERT INTO app_metadata (
-       app_id, workspace_id, title, purpose, app_revision, schema_revision,
-       schema_digest, schema_json, lifecycle, created_at, updated_at,
-       creator_json, last_mutator_json, create_request_id, last_request_id
-     ) VALUES (?, ?, 'Notes', 'Notes app', 1, 1, 'sha256:aaa', '{}', 'active', ?, ?, '{}', '{}', ?, ?)`
+       app_id, workspace_id, schema_version, app_revision, schema_revision,
+       schema_digest, lifecycle, created_at, updated_at,
+       creator_kind, creator_id, creator_responsible_user_id,
+       last_mutator_kind, last_mutator_id, last_mutator_responsible_user_id,
+       create_request_id, last_request_id
+     ) VALUES (?, ?, 1, 1, 1, 'sha256:aaa', 'active', ?, ?, 'user', 'usr_owner', NULL, 'user', 'usr_owner', NULL, ?, ?)`
   ).run(appId, workspaceId, NOW, NOW, randomUUID(), randomUUID());
 }
 
@@ -631,31 +633,35 @@ describe('App store owner guards (scope-moves-1224)', () => {
     // Same-(app_id, workspace_id) upsert and replace MUST pass (correction 2).
     db.prepare(
       `INSERT INTO app_metadata (
-         app_id, workspace_id, title, purpose, app_revision, schema_revision,
-         schema_digest, schema_json, lifecycle, created_at, updated_at,
-         creator_json, last_mutator_json, create_request_id, last_request_id
-       ) VALUES ('app_1', 'ws_owner', 'Renamed', 'Notes app', 2, 1, 'sha256:aaa', '{}', 'active', ?, ?, '{}', '{}', ?, ?)
-       ON CONFLICT(app_id) DO UPDATE SET title = excluded.title, app_revision = excluded.app_revision`
+         app_id, workspace_id, schema_version, app_revision, schema_revision,
+         schema_digest, lifecycle, created_at, updated_at,
+         creator_kind, creator_id, creator_responsible_user_id,
+         last_mutator_kind, last_mutator_id, last_mutator_responsible_user_id,
+         create_request_id, last_request_id
+       ) VALUES ('app_1', 'ws_owner', 1, 2, 1, 'sha256:bbb', 'active', ?, ?, 'user', 'usr_owner', NULL, 'user', 'usr_owner', NULL, ?, ?)
+       ON CONFLICT(app_id) DO UPDATE SET schema_digest = excluded.schema_digest, app_revision = excluded.app_revision`
     ).run(NOW, NOW, randomUUID(), randomUUID());
     db.prepare(
       `INSERT OR REPLACE INTO app_metadata (
-         app_id, workspace_id, title, purpose, app_revision, schema_revision,
-         schema_digest, schema_json, lifecycle, created_at, updated_at,
-         creator_json, last_mutator_json, create_request_id, last_request_id
-       ) VALUES ('app_1', 'ws_owner', 'Replaced Same Owner', 'Notes app', 3, 1, 'sha256:aaa', '{}', 'active', ?, ?, '{}', '{}', ?, ?)`
+         app_id, workspace_id, schema_version, app_revision, schema_revision,
+         schema_digest, lifecycle, created_at, updated_at,
+         creator_kind, creator_id, creator_responsible_user_id,
+         last_mutator_kind, last_mutator_id, last_mutator_responsible_user_id,
+         create_request_id, last_request_id
+       ) VALUES ('app_1', 'ws_owner', 1, 3, 1, 'sha256:ccc', 'active', ?, ?, 'user', 'usr_owner', NULL, 'user', 'usr_owner', NULL, ?, ?)`
     ).run(NOW, NOW, randomUUID(), randomUUID());
     const meta = db
-      .prepare(`SELECT app_id, workspace_id, title, app_revision FROM app_metadata`)
+      .prepare(`SELECT app_id, workspace_id, schema_digest, app_revision FROM app_metadata`)
       .get() as {
       readonly app_id: string;
       readonly workspace_id: string;
-      readonly title: string;
+      readonly schema_digest: string;
       readonly app_revision: number;
     };
     expect(meta).toEqual({
       app_id: 'app_1',
       workspace_id: 'ws_owner',
-      title: 'Replaced Same Owner',
+      schema_digest: 'sha256:ccc',
       app_revision: 3,
     });
 
@@ -665,10 +671,12 @@ describe('App store owner guards (scope-moves-1224)', () => {
       db
         .prepare(
           `INSERT OR REPLACE INTO app_metadata (
-             app_id, workspace_id, title, purpose, app_revision, schema_revision,
-             schema_digest, schema_json, lifecycle, created_at, updated_at,
-             creator_json, last_mutator_json, create_request_id, last_request_id
-           ) VALUES ('app_1', 'ws_other', 'Hijacked', 'Notes app', 4, 1, 'sha256:aaa', '{}', 'active', ?, ?, '{}', '{}', ?, ?)`
+             app_id, workspace_id, schema_version, app_revision, schema_revision,
+             schema_digest, lifecycle, created_at, updated_at,
+             creator_kind, creator_id, creator_responsible_user_id,
+             last_mutator_kind, last_mutator_id, last_mutator_responsible_user_id,
+             create_request_id, last_request_id
+           ) VALUES ('app_1', 'ws_other', 1, 4, 1, 'sha256:ddd', 'active', ?, ?, 'user', 'usr_owner', NULL, 'user', 'usr_owner', NULL, ?, ?)`
         )
         .run(NOW, NOW, randomUUID(), randomUUID())
     ).toThrow(/app_metadata/);
@@ -676,11 +684,13 @@ describe('App store owner guards (scope-moves-1224)', () => {
       db
         .prepare(
           `INSERT INTO app_metadata (
-             app_id, workspace_id, title, purpose, app_revision, schema_revision,
-             schema_digest, schema_json, lifecycle, created_at, updated_at,
-             creator_json, last_mutator_json, create_request_id, last_request_id
-           ) VALUES ('app_1', 'ws_other', 'Upsert Hijack', 'Notes app', 4, 1, 'sha256:aaa', '{}', 'active', ?, ?, '{}', '{}', ?, ?)
-           ON CONFLICT(app_id) DO UPDATE SET title = excluded.title`
+             app_id, workspace_id, schema_version, app_revision, schema_revision,
+             schema_digest, lifecycle, created_at, updated_at,
+             creator_kind, creator_id, creator_responsible_user_id,
+             last_mutator_kind, last_mutator_id, last_mutator_responsible_user_id,
+             create_request_id, last_request_id
+           ) VALUES ('app_1', 'ws_other', 1, 4, 1, 'sha256:ddd', 'active', ?, ?, 'user', 'usr_owner', NULL, 'user', 'usr_owner', NULL, ?, ?)
+           ON CONFLICT(app_id) DO UPDATE SET schema_digest = excluded.schema_digest`
         )
         .run(NOW, NOW, randomUUID(), randomUUID())
     ).toThrow(/app_metadata/);

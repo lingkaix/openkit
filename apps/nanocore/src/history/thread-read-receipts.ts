@@ -8,9 +8,45 @@ import {
   type StorageReadContext,
   type StorageReadTx,
   type StorageWriteContext,
+  type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
+import { RECEIPT_PRUNE_BATCH_LIMIT } from '../storage/receipt-pruning.js';
 import { parseStorageCaller, type StorageCaller } from '../storage/storage-caller.js';
 import { userTarget } from '../storage/workspace-target.js';
+
+/** Exact `server_settings` key written by Core only after proved physical Workspace absence (S3 §4.5). */
+const goneWorkspaceSettingKey = (workspaceId: string) => `storage.workspace-gone:${workspaceId}`;
+
+/**
+ * Removes User `thread_read_receipts` ONLY for Workspaces that Core proves physically gone via the
+ * exact `storage.workspace-gone:<workspaceId>` setting key (S3 §4.5).
+ *
+ * A cold, archived, or still-cleaning Workspace without that exact key is never pruned.
+ */
+export function pruneGoneWorkspaceReadReceiptsInTx(
+  tx: StorageWriteTx,
+  coreTx: StorageReadTx,
+  limit: number = RECEIPT_PRUNE_BATCH_LIMIT
+): readonly string[] {
+  const candidates = tx.all<{ readonly workspaceId: string }>(
+    `SELECT DISTINCT workspace_id AS workspaceId
+     FROM thread_read_receipts
+     ORDER BY workspace_id ASC
+     LIMIT ?`,
+    limit
+  );
+  const pruned: string[] = [];
+  for (const { workspaceId } of candidates) {
+    const gone = coreTx.get<{ readonly present: number }>(
+      'SELECT 1 AS present FROM server_settings WHERE key = ?',
+      goneWorkspaceSettingKey(workspaceId)
+    );
+    if (!gone) continue;
+    tx.run('DELETE FROM thread_read_receipts WHERE workspace_id = ?', workspaceId);
+    pruned.push(workspaceId);
+  }
+  return pruned;
+}
 
 /** Which messages of one Thread its reader has seen. The record lives in the reader's own database. */
 interface ReceiptScope {
@@ -154,8 +190,26 @@ export const threadReceiptOperations = defineOwnerStorageOperations('History', {
         input.threadId,
         JSON.stringify(input.itemIds)
       );
+      if (ctx.coreTx) {
+        pruneGoneWorkspaceReadReceiptsInTx(ctx.tx, ctx.coreTx);
+      }
       return null;
     },
+  },
+  pruneGone: {
+    ...shared,
+    kind: 'write',
+    op: 'history.read-receipt.prune-gone',
+    bindSubject: ({ caller }: { readonly caller: StorageCaller }) =>
+      `user:${caller.kind === 'user' ? caller.userId : 'none'}`,
+    validateInput: (payload: unknown) => ({
+      caller: parseStorageCaller((payload as { caller?: unknown } | null)?.caller),
+    }),
+    receipt: { mode: 'none' },
+    answer: ANSWERS_NO_RECORD,
+    validateOutput: (value: unknown) => value as readonly string[],
+    handler: (ctx: StorageWriteContext): readonly string[] =>
+      ctx.coreTx ? pruneGoneWorkspaceReadReceiptsInTx(ctx.tx, ctx.coreTx) : [],
   },
 });
 

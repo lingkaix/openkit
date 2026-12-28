@@ -21,6 +21,7 @@ import {
   WorkspaceRecoveryDecisionSchema,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { recordWorkspaceEvidenceBundle } from '../files/evidence-bundle-records.js';
 import {
   listWorkspaceApplyPlans,
@@ -114,8 +115,9 @@ import {
 import {
   ANSWERS_NO_RECORD,
   type ApprovedStorageRefusalCode,
+  compareWithEarlier,
   defineOwnerStorageOperations,
-  onlyReceiptTells,
+  type EarlierRequest,
   type SealedStorageOperationBundle,
   StorageOperationRefusalError,
   type StorageReadTx,
@@ -997,16 +999,57 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
         input: { readonly workspaceId: string; readonly caller: StorageCaller }
       ) => authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
       checkPriorEffectOnMiss: (
-        _tx: unknown,
-        _input: unknown,
+        tx: StorageReadTx,
+        input: {
+          readonly workspaceId: string;
+          readonly reconciliationRecordId: string;
+          readonly requestId: string;
+          readonly decision: WorkspaceRecoveryDecision;
+        },
         expired: StoredIdempotencyReceipt | null
-      ) => onlyReceiptTells(expired),
+      ): EarlierRequest => {
+        const audit = tx.get<{ readonly summary: string }>(
+          `SELECT summary
+           FROM audit_events
+           WHERE workspace_id = ?
+             AND action = 'workspace_sync.recovery.decide'
+             AND request_id = ?
+             AND resource = ?
+           ORDER BY created_at ASC, audit_event_id ASC
+           LIMIT 1`,
+          input.workspaceId,
+          input.requestId,
+          input.reconciliationRecordId
+        );
+        if (audit) {
+          let recorded: unknown;
+          try {
+            recorded = JSON.parse(audit.summary);
+          } catch {
+            return 'unknown';
+          }
+          if (
+            !recorded ||
+            typeof recorded !== 'object' ||
+            typeof (recorded as { decision?: unknown }).decision !== 'string'
+          ) {
+            return 'unknown';
+          }
+          return compareWithEarlier(
+            input.reconciliationRecordId,
+            { decision: (recorded as { decision: string }).decision },
+            { decision: input.decision }
+          );
+        }
+        return expired ? 'unknown' : 'never-happened';
+      },
     },
     handler: (
       ctx,
       input: {
         readonly workspaceId: string;
         readonly reconciliationRecordId: string;
+        readonly requestId: string;
         readonly decision: WorkspaceRecoveryDecision;
         readonly decidedAt: string;
         readonly caller: StorageCaller;
@@ -1038,6 +1081,23 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
           decidedAt: input.decidedAt,
           workerOutputManifests: listWorkerOutputManifests(ctx.tx, input.workspaceId),
         });
+        appendAuditEvent(
+          ctx.tx,
+          prepareAuditEvent({
+            workspaceId: input.workspaceId,
+            requestId: input.requestId,
+            actor:
+              input.caller.kind === 'user'
+                ? { kind: 'user', id: input.caller.userId }
+                : { kind: 'system', id: 'nanocore-files', responsibleUserId: null },
+            category: 'command',
+            action: 'workspace_sync.recovery.decide',
+            resource: input.reconciliationRecordId,
+            outcome: 'succeeded',
+            summary: JSON.stringify({ decision: input.decision }),
+            now: new Date(ctx.now),
+          })
+        );
       } catch (error: unknown) {
         mapFilesError(error, 'execute');
       }

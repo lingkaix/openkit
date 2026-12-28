@@ -274,7 +274,64 @@ export interface CapabilityCallRow {
   started_at: string | null;
   completed_at: string | null;
   system_prompt_digest: string | null;
+  policy_snapshot_id?: string | null;
+  admission_decision_id?: string | null;
   extensions_json: string | null;
+}
+
+/**
+ * Exactly-one-branch admission proof attached to an admitted governed capability call (S3 §§4.4, 5.1).
+ * A routine baseline allow carries only `policySnapshotId` + `enforcementPoint`; any governed
+ * decision (authored rule, finite use, approval, delegation, denial, repair) carries only its
+ * exact `admissionDecisionId`. Never both.
+ */
+export type CapabilityCallAdmissionProof =
+  | {
+      readonly kind: 'baseline';
+      readonly policySnapshotId: string;
+      readonly enforcementPoint: string;
+    }
+  | {
+      readonly kind: 'decision';
+      readonly admissionDecisionId: string;
+    };
+
+/** Result of `readCapabilityAdmissionProofInTx` (`readAdmission`, S3 §§4.4, 5.1). */
+export type CapabilityAdmissionProofRead =
+  | {
+      readonly kind: 'baseline';
+      readonly callId: string;
+      readonly policySnapshotId: string;
+      readonly auditEventId: string;
+      readonly actor: AuditEvent['actor'];
+      readonly delegatedBy?: AuditEvent['delegatedBy'];
+      readonly requestId: string | null;
+      readonly occurredAt: string;
+    }
+  | {
+      readonly kind: 'decision';
+      readonly callId: string;
+      readonly admissionDecisionId: string;
+      readonly decisionPresent: boolean;
+      readonly decisionResult: string | null;
+      readonly auditEventId: string | null;
+      readonly actor: AuditEvent['actor'];
+      readonly delegatedBy?: AuditEvent['delegatedBy'];
+      readonly requestId: string | null;
+      readonly occurredAt: string | null;
+    }
+  | {
+      readonly kind: 'missing';
+      readonly callId: string;
+      readonly reason: 'call-not-found' | 'conflicting-proof' | 'no-proof' | 'missing-admit-audit';
+    };
+
+function hasCapabilityAdmissionProofColumnsInTx(tx: StorageReadTx): boolean {
+  const row = tx.get<{ readonly count: number }>(
+    `SELECT count(*) AS count FROM pragma_table_info('capability_calls')
+     WHERE name IN ('policy_snapshot_id', 'admission_decision_id')`
+  );
+  return row?.count === 2;
 }
 
 /** Storage/export-only validation preserves other canonical namespaces; live projections strip them. */
@@ -1000,6 +1057,133 @@ export function readCapabilityAdmissionAttributionInTx(
   };
 }
 
+/**
+ * Reads the exact admission proof branch for one capability call (`readAdmission`, S3 §§4.4, 5.1).
+ *
+ * Distinguishes direct baseline snapshot proof (`policy_snapshot_id`) from a linked governed
+ * decision (`admission_decision_id` / `capability.admit.permission_decision_id`), reports missing
+ * links as missing without inventing a decision, and never depends on OTel telemetry.
+ */
+export function readCapabilityAdmissionProofInTx(
+  tx: StorageReadTx,
+  callId: string
+): CapabilityAdmissionProofRead {
+  const call = findCapabilityCallByIdInTx(tx, callId);
+  if (!call) {
+    return { kind: 'missing', callId, reason: 'call-not-found' };
+  }
+  const auditRow = tx.get(
+    "SELECT * FROM audit_events WHERE capability_call_id = ? AND action = 'capability.admit' ORDER BY created_at, audit_event_id LIMIT 1",
+    callId
+  );
+  const admitEvent = auditRow ? readAuditEventRowV1(auditRow) : undefined;
+  const policySnapshotId = call.policy_snapshot_id ?? null;
+  const admissionDecisionId =
+    call.admission_decision_id ?? admitEvent?.permissionDecisionId ?? null;
+
+  if (policySnapshotId !== null && admissionDecisionId !== null) {
+    return { kind: 'missing', callId, reason: 'conflicting-proof' };
+  }
+  if (policySnapshotId !== null) {
+    if (!admitEvent || !admitEvent.actor) {
+      return { kind: 'missing', callId, reason: 'missing-admit-audit' };
+    }
+    return {
+      kind: 'baseline',
+      callId,
+      policySnapshotId,
+      auditEventId: admitEvent.id,
+      actor: admitEvent.actor,
+      ...(admitEvent.delegatedBy ? { delegatedBy: admitEvent.delegatedBy } : {}),
+      requestId: admitEvent.requestId ?? call.request_id ?? null,
+      occurredAt: admitEvent.occurredAt,
+    };
+  }
+  if (admissionDecisionId !== null) {
+    const decisionRow = tx.get<{ readonly result: string }>(
+      'SELECT result FROM permission_decisions WHERE decision_id = ?',
+      admissionDecisionId
+    );
+    return {
+      kind: 'decision',
+      callId,
+      admissionDecisionId,
+      decisionPresent: decisionRow !== undefined,
+      decisionResult: decisionRow?.result ?? null,
+      auditEventId: admitEvent?.id ?? null,
+      actor: admitEvent?.actor ?? null,
+      ...(admitEvent?.delegatedBy ? { delegatedBy: admitEvent.delegatedBy } : {}),
+      requestId: admitEvent?.requestId ?? call.request_id ?? null,
+      occurredAt: admitEvent?.occurredAt ?? call.started_at ?? null,
+    };
+  }
+  return { kind: 'missing', callId, reason: 'no-proof' };
+}
+
+/**
+ * Carries forward surviving and uncertain capability calls (including external Action calls,
+ * exact inputs/targets, and replay receipts) and their usage from the replaced Workspace into
+ * the staged restore copy so restoring a pre-effect backup can never erase a delivered or
+ * uncertain effect (S3 §4.5, Verdict R1 finding 1).
+ *
+ * Lives in `gateway-storage.ts` as the single writer of `capability_calls` and `usage_records`.
+ */
+export function restoreGatewayHistoryInTx(copyTx: StorageWriteTx, replacedTx: StorageReadTx): void {
+  const copyCalls = new Map<string, CapabilityCallRow>();
+  for (const row of copyTx.all<CapabilityCallRow>('SELECT * FROM capability_calls')) {
+    copyCalls.set(row.call_id, row);
+  }
+
+  for (const row of replacedTx.all<CapabilityCallRow>('SELECT * FROM capability_calls')) {
+    capabilityCallFromRow(row);
+    const existing = copyCalls.get(row.call_id);
+    if (existing) {
+      if (
+        existing.family !== row.family ||
+        existing.operation !== row.operation ||
+        existing.capability_id !== row.capability_id
+      ) {
+        throw new Error(`Restored capability call ${row.call_id} contradicts replaced history.`);
+      }
+      if (existing.status !== row.status || existing.extensions_json !== row.extensions_json) {
+        copyTx.run(
+          `UPDATE capability_calls
+           SET status = ?, error_code = ?, completed_at = ?, extensions_json = ?
+           WHERE call_id = ?`,
+          row.status,
+          row.error_code,
+          row.completed_at,
+          row.extensions_json,
+          row.call_id
+        );
+      }
+      continue;
+    }
+
+    const columns = Object.keys(row);
+    const placeholders = columns.map(() => '?').join(', ');
+    copyTx.run(
+      `INSERT INTO capability_calls (${columns.join(', ')}) VALUES (${placeholders})`,
+      ...columns.map((col) => (row as unknown as Record<string, unknown>)[col])
+    );
+  }
+
+  const existingUsageIds = new Set(
+    copyTx.all<{ readonly id: string }>('SELECT usage_id AS id FROM usage_records').map((r) => r.id)
+  );
+  for (const row of replacedTx.all<Record<string, unknown>>('SELECT * FROM usage_records')) {
+    usageRecordFromRow(row);
+    const id = String(row.usage_id);
+    if (existingUsageIds.has(id)) continue;
+    const columns = Object.keys(row);
+    const placeholders = columns.map(() => '?').join(', ');
+    copyTx.run(
+      `INSERT INTO usage_records (${columns.join(', ')}) VALUES (${placeholders})`,
+      ...columns.map((col) => row[col])
+    );
+  }
+}
+
 /** Removes any external MCP Action write result from an extensions object without failing on a damaged receipt. */
 export function stripActionReceiptResultFromExtensions(
   extensions: z.infer<typeof CanonicalCapabilityCallExtensionsSchema> | undefined
@@ -1188,6 +1372,8 @@ export function startCapabilityCallInTx(
     readonly context: GatewayCallContext | ServerGatewayCallContext;
     /** The decision that let this call run or refused it. It is stored with the call or not at all. */
     readonly decision?: PreparedControlPermissionDecision | undefined;
+    /** S3 §4.4 XOR admission proof: direct baseline snapshot OR governed decision ID, never both. */
+    readonly admissionProof?: CapabilityCallAdmissionProof | undefined;
     readonly auditLineage?: CapabilityAuditLineage | undefined;
     readonly systemPromptDigest?: string | undefined;
     readonly initializeRaw?: boolean | undefined;
@@ -1203,6 +1389,41 @@ export function startCapabilityCallInTx(
     family: context.family,
     authorityActor: incomingActor,
   });
+
+  // S3 §4.4: enforce strict XOR between direct baseline `policy_snapshot_id` and linked
+  // governed `admission_decision_id`, and refuse missing required actor/proof before dispatch.
+  let resolvedPolicySnapshotId: string | null = null;
+  let resolvedAdmissionDecisionId: string | null = null;
+  if (input.admissionProof) {
+    if (!incomingActor) {
+      refuse('invalid_request', 'admit-proof-missing-actor', 'validate');
+    }
+    if (input.admissionProof.kind === 'baseline') {
+      if (input.decision) {
+        refuse('invalid_request', 'admit-proof-conflicting-decision', 'validate');
+      }
+      if (!input.admissionProof.policySnapshotId || !input.admissionProof.enforcementPoint) {
+        refuse('invalid_request', 'admit-proof-baseline-incomplete', 'validate');
+      }
+      resolvedPolicySnapshotId = input.admissionProof.policySnapshotId;
+    } else {
+      if (
+        input.decision &&
+        input.decision.decisionId !== input.admissionProof.admissionDecisionId
+      ) {
+        refuse('invalid_request', 'admit-proof-decision-mismatch', 'validate');
+      }
+      if (!input.admissionProof.admissionDecisionId) {
+        refuse('invalid_request', 'admit-proof-decision-missing', 'validate');
+      }
+      resolvedAdmissionDecisionId = input.admissionProof.admissionDecisionId;
+    }
+  } else if (input.decision) {
+    resolvedAdmissionDecisionId = input.decision.decisionId;
+  }
+  if (resolvedPolicySnapshotId !== null && resolvedAdmissionDecisionId !== null) {
+    refuse('invalid_request', 'admit-proof-xor-violation', 'validate');
+  }
   const {
     authorityActor: _authorityActor,
     delegatedBy: _delegatedBy,
@@ -1268,73 +1489,146 @@ export function startCapabilityCallInTx(
           })
         );
 
-  const insertion = tx.run(
-    `INSERT OR IGNORE INTO capability_calls (
-       schema_version,
-       call_id,
-       workspace_id,
-       thread_id,
-       turn_id,
-       item_id,
-       agent_id,
-       launch_id,
-       request_id,
-       source_ids_json,
-       capability_id,
-       family,
-       operation,
-       status,
-       summary,
-       provider_ref,
-       service_ref,
-       redaction_class,
-       error_code,
-       started_at,
-       completed_at,
-       package_snapshot_id,
-       schema_snapshot_id,
-       runtime_origin_ref,
-       runtime_cache_lineage_ref,
-       system_prompt_digest,
-       extensions_json
-     ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-     WHERE CASE WHEN ? THEN (
-       SELECT count(*) FROM capability_calls
-       WHERE workspace_id = ? AND family = 'llm' AND operation = 'decision'
-         AND capability_id = 'llm.decision' AND started_at >= ? AND started_at < ?
-     ) < 2000 ELSE 1 END`,
-    writeRetainedV1(protocolCall).schemaVersion,
-    protocolCall.id,
-    protocolCall.owner.kind === 'workspace' ? protocolCall.owner.workspaceId : null,
-    protocolCall.threadId,
-    protocolCall.turnId,
-    protocolCall.itemId,
-    protocolCall.agentId,
-    protocolCall.launchId,
-    protocolCall.requestId,
-    sourceIdsJson(protocolCall.sourceIds),
-    protocolCall.capabilityId,
-    context.family,
-    context.operation,
-    protocolCall.status,
-    protocolCall.summary,
-    context.providerRef ?? null,
-    context.serviceRef ?? null,
-    context.redactionClass,
-    protocolCall.errorCode,
-    protocolCall.startedAt,
-    protocolCall.completedAt,
-    protocolCall.packageSnapshotId,
-    protocolCall.schemaSnapshotId,
-    protocolCall.runtimeOriginRef,
-    protocolCall.runtimeCacheLineageRef,
-    protocolCall.systemPromptDigest ?? null,
-    initialExtensionsJson,
-    decisionBudget ? 1 : 0,
-    protocolCall.owner.kind === 'workspace' ? protocolCall.owner.workspaceId : null,
-    dayStart,
-    dayEnd
-  );
+  const hasProofColumns = hasCapabilityAdmissionProofColumnsInTx(tx);
+  const insertion = hasProofColumns
+    ? tx.run(
+        `INSERT OR IGNORE INTO capability_calls (
+           schema_version,
+           call_id,
+           workspace_id,
+           thread_id,
+           turn_id,
+           item_id,
+           agent_id,
+           launch_id,
+           request_id,
+           source_ids_json,
+           capability_id,
+           family,
+           operation,
+           status,
+           summary,
+           provider_ref,
+           service_ref,
+           redaction_class,
+           error_code,
+           started_at,
+           completed_at,
+           package_snapshot_id,
+           schema_snapshot_id,
+           runtime_origin_ref,
+           runtime_cache_lineage_ref,
+           system_prompt_digest,
+           policy_snapshot_id,
+           admission_decision_id,
+           extensions_json
+         ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+         WHERE CASE WHEN ? THEN (
+           SELECT count(*) FROM capability_calls
+           WHERE workspace_id = ? AND family = 'llm' AND operation = 'decision'
+             AND capability_id = 'llm.decision' AND started_at >= ? AND started_at < ?
+         ) < 2000 ELSE 1 END`,
+        writeRetainedV1(protocolCall).schemaVersion,
+        protocolCall.id,
+        protocolCall.owner.kind === 'workspace' ? protocolCall.owner.workspaceId : null,
+        protocolCall.threadId,
+        protocolCall.turnId,
+        protocolCall.itemId,
+        protocolCall.agentId,
+        protocolCall.launchId,
+        protocolCall.requestId,
+        sourceIdsJson(protocolCall.sourceIds),
+        protocolCall.capabilityId,
+        context.family,
+        context.operation,
+        protocolCall.status,
+        protocolCall.summary,
+        context.providerRef ?? null,
+        context.serviceRef ?? null,
+        context.redactionClass,
+        protocolCall.errorCode,
+        protocolCall.startedAt,
+        protocolCall.completedAt,
+        protocolCall.packageSnapshotId,
+        protocolCall.schemaSnapshotId,
+        protocolCall.runtimeOriginRef,
+        protocolCall.runtimeCacheLineageRef,
+        protocolCall.systemPromptDigest ?? null,
+        resolvedPolicySnapshotId,
+        resolvedAdmissionDecisionId,
+        initialExtensionsJson,
+        decisionBudget ? 1 : 0,
+        protocolCall.owner.kind === 'workspace' ? protocolCall.owner.workspaceId : null,
+        dayStart,
+        dayEnd
+      )
+    : tx.run(
+        `INSERT OR IGNORE INTO capability_calls (
+           schema_version,
+           call_id,
+           workspace_id,
+           thread_id,
+           turn_id,
+           item_id,
+           agent_id,
+           launch_id,
+           request_id,
+           source_ids_json,
+           capability_id,
+           family,
+           operation,
+           status,
+           summary,
+           provider_ref,
+           service_ref,
+           redaction_class,
+           error_code,
+           started_at,
+           completed_at,
+           package_snapshot_id,
+           schema_snapshot_id,
+           runtime_origin_ref,
+           runtime_cache_lineage_ref,
+           system_prompt_digest,
+           extensions_json
+         ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+         WHERE CASE WHEN ? THEN (
+           SELECT count(*) FROM capability_calls
+           WHERE workspace_id = ? AND family = 'llm' AND operation = 'decision'
+             AND capability_id = 'llm.decision' AND started_at >= ? AND started_at < ?
+         ) < 2000 ELSE 1 END`,
+        writeRetainedV1(protocolCall).schemaVersion,
+        protocolCall.id,
+        protocolCall.owner.kind === 'workspace' ? protocolCall.owner.workspaceId : null,
+        protocolCall.threadId,
+        protocolCall.turnId,
+        protocolCall.itemId,
+        protocolCall.agentId,
+        protocolCall.launchId,
+        protocolCall.requestId,
+        sourceIdsJson(protocolCall.sourceIds),
+        protocolCall.capabilityId,
+        context.family,
+        context.operation,
+        protocolCall.status,
+        protocolCall.summary,
+        context.providerRef ?? null,
+        context.serviceRef ?? null,
+        context.redactionClass,
+        protocolCall.errorCode,
+        protocolCall.startedAt,
+        protocolCall.completedAt,
+        protocolCall.packageSnapshotId,
+        protocolCall.schemaSnapshotId,
+        protocolCall.runtimeOriginRef,
+        protocolCall.runtimeCacheLineageRef,
+        protocolCall.systemPromptDigest ?? null,
+        initialExtensionsJson,
+        decisionBudget ? 1 : 0,
+        protocolCall.owner.kind === 'workspace' ? protocolCall.owner.workspaceId : null,
+        dayStart,
+        dayEnd
+      );
 
   if (insertion.changes === 1 && incomingActor) {
     const auditEvent = prepareAuditEvent({
@@ -1345,6 +1639,7 @@ export function startCapabilityCallInTx(
       agentId: protocolCall.agentId,
       launchId: protocolCall.launchId,
       capabilityCallId: protocolCall.id,
+      ...(resolvedAdmissionDecisionId ? { permissionDecisionId: resolvedAdmissionDecisionId } : {}),
       category: 'capability',
       itemId: protocolCall.itemId,
       now: new Date(startedAt),
@@ -3884,6 +4179,8 @@ export async function startCapabilityCallOffMain(
     readonly context: GatewayCallContext | ServerGatewayCallContext;
     /** The decision that let this call run or refused it. It is stored with the call or not at all. */
     readonly decision?: PreparedControlPermissionDecision | undefined;
+    /** S3 §4.4 XOR admission proof: direct baseline snapshot OR governed decision ID, never both. */
+    readonly admissionProof?: CapabilityCallAdmissionProof | undefined;
     readonly auditLineage?: CapabilityAuditLineage | undefined;
     readonly systemPromptDigest?: string | undefined;
     readonly initializeRaw?: boolean | undefined;

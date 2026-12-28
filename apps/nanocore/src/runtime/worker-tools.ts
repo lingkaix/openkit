@@ -999,9 +999,22 @@ export function createWorkerTools(
         };
     }
     const waitsForPerson = !first.refusal && first.needsApproval;
+    // S3 §4.4: A routine baseline allow (final, successful built-in baseline with proved empty,
+    // non-truncated authored-rule list, no approval, no gate, no finite use) relies on the call
+    // admission record + `capability.admit` Audit without writing a redundant `permission_decisions`
+    // row. Any refusal, approval, authored rule, truncated explanation, or unknown provenance retains
+    // its linked immutable PermissionDecision.
+    const isRoutineBaselineAllow =
+      !approval &&
+      !first.refusal &&
+      !waitsForPerson &&
+      !gateRecorded &&
+      first.evaluatedRules !== undefined &&
+      first.evaluatedRules.entries.length === 0 &&
+      !first.evaluatedRules.truncated;
     const startDecision = approval
       ? decisionOf(first, approval, true)
-      : recordsTeamDecision && !waitsForPerson && !gateRecorded
+      : recordsTeamDecision && !waitsForPerson && !gateRecorded && !isRoutineBaselineAllow
         ? decidedOf(
             first.refusal && !first.decided
               ? { policyRevision: first.policyRevision, evaluatedRules: first.evaluatedRules }

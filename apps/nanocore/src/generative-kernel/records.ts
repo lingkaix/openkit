@@ -6,6 +6,7 @@ import {
   type LightAppAdmittedSchema,
 } from '@openkit/protocol/retained';
 import type { StorageReadTx, StorageWriteContext } from '../storage/core-write-operation-table.js';
+import { encodePrincipalColumns } from '../storage/retained-format-codec.js';
 import {
   type AppMetadataRow,
   assertPage,
@@ -210,7 +211,7 @@ export function storeChanges(
   }: { requestId: string; schemaRevision: number; actor: ActorRef }
 ) {
   const admitted = admitChanges(tx, metadata, schema, changes);
-  const actorJson = JSON.stringify(actor);
+  const actorCols = encodePrincipalColumns(actor);
   for (const [index, change] of changes.entries()) {
     const { id, collection, expectedRevision } = change;
     const values = admitted[index]!;
@@ -222,8 +223,12 @@ export function storeChanges(
         'revision',
         'created',
         'updated',
-        'creator_json',
-        'last_mutator_json',
+        'creator_kind',
+        'creator_id',
+        'creator_responsible_user_id',
+        'last_mutator_kind',
+        'last_mutator_id',
+        'last_mutator_responsible_user_id',
         'create_request_id',
         'last_request_id',
         'write_schema_revision',
@@ -235,8 +240,12 @@ export function storeChanges(
         1,
         now,
         now,
-        actorJson,
-        actorJson,
+        actorCols.kind,
+        actorCols.id,
+        actorCols.responsibleUserId,
+        actorCols.kind,
+        actorCols.id,
+        actorCols.responsibleUserId,
         requestId,
         requestId,
         schemaRevision,
@@ -246,7 +255,9 @@ export function storeChanges(
       const assignments = [
         'revision=revision+1',
         'updated=?',
-        'last_mutator_json=?',
+        'last_mutator_kind=?',
+        'last_mutator_id=?',
+        'last_mutator_responsible_user_id=?',
         'last_request_id=?',
         'write_schema_revision=?',
         ...fields.map((field) => `${field}=?`),
@@ -254,7 +265,9 @@ export function storeChanges(
       const result = tx.run(
         `UPDATE ${table} SET ${assignments.join(',')} WHERE id=? AND revision=?`,
         now,
-        actorJson,
+        actorCols.kind,
+        actorCols.id,
+        actorCols.responsibleUserId,
         requestId,
         schemaRevision,
         ...values,
