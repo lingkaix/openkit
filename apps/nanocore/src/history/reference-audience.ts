@@ -36,7 +36,7 @@ function walkWorkspaceThreads(
 
 /**
  * Uniform full-facts availability of `targetThreadId` for Goal history Items on `itemThreadId`
- * (Point 34): open Goals require whole-Workspace visibility for every member; existing RC8
+ * (`A-POL-53`, `A-WRK-37`): open Goals require whole-Workspace visibility for every member; existing RC8
  * restricted Goals require `mayPassOn` to the Goal Thread's readers.
  */
 function isGoalReferenceThreadAvailable(
@@ -62,7 +62,7 @@ function isGoalReferenceThreadAvailable(
 
 /**
  * Uniformly hides Goal Task handoff Items and Goal review Status Items whose cited Task Thread,
- * delivery Thread, or reviewed Artifact was later narrowed below the Goal's audience (Point 34),
+ * delivery Thread, or reviewed Artifact was later narrowed below the Goal's audience (`A-WRK-37`),
  * so `thread.items`, `thread.timeline`, `turn.read`, and `thread.item-body` agree with `goal.read`.
  */
 export function mayReadGoalHistoryItem(

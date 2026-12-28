@@ -1231,9 +1231,11 @@ it('marks a later-narrowed attachment as no longer available uniformly for all m
         })
       );
       await expect.poll(() => blockedDispatchResult, patient).toBeDefined();
-      expect(blockedDispatchResult, `${label} returns refusal error`).toHaveProperty('code');
+      expect(blockedDispatchResult, `${label} returns refusal error`).toMatchObject({
+        code: 'goal_attachment_unavailable',
+      });
       expect(JSON.stringify(blockedDispatchResult), `${label} names unavailable reason`).toMatch(
-        /no longer available|unavailable|not readable|replace|cannot start|visible to the whole Workspace/i
+        /no longer available|unavailable/i
       );
       expect(ok(await wCall('goal.read', goal.address, owner)).tasks).toHaveLength(
         tasksBeforeBlockedDispatch
@@ -1270,14 +1272,18 @@ it('marks a later-narrowed attachment as no longer available uniformly for all m
         expect(turnText).not.toContain('later-masked-guide');
         expect(turnText).not.toContain(laterRestrictedPin.itemId);
         expect(turnText).not.toContain(deliveryA2.itemId);
-        const itemBody = ok(
-          await wCall(
-            'thread.item-body',
-            { threadId: goal.address.threadId, turnId: targetItem.turnId, itemId: targetItem.id },
-            reader
-          )
+        const itemBodyReply = await wCall(
+          'thread.item-body',
+          { threadId: goal.address.threadId, turnId: targetItem.turnId, itemId: targetItem.id },
+          reader
         );
-        const itemBodyText = JSON.stringify(itemBody);
+        if (targetItem.id === a2ReviewItem!.id) {
+          // A review item citing a later-narrowed delivery is hidden uniformly from all readers.
+          expect(itemBodyReply.status).toBe(404);
+        } else {
+          expect(itemBodyReply.status).toBe(200);
+        }
+        const itemBodyText = JSON.stringify(itemBodyReply.body);
         expect(itemBodyText).not.toContain('later-masked-guide');
         expect(itemBodyText).not.toContain(laterRestrictedPin.itemId);
         expect(itemBodyText).not.toContain(deliveryA2.itemId);

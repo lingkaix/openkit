@@ -1386,7 +1386,7 @@ function collectAffectedCardRevisions(
 
 /**
  * Single pre-write Workspace visibility boundary check for everything a Goal command links
- * (Point 34): upstream inputs, Knowledge pages, linked conversations, target Threads, and
+ * (`A-POL-53`): upstream inputs, Knowledge pages, linked conversations, target Threads, and
  * reviewed deliveries/artifacts. Runs once before any mutation in `apply()`.
  */
 function assertCommandLinksWorkspaceWideInTx(

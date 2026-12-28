@@ -165,7 +165,7 @@ const normalizePageId = (pageRef: string): string =>
   pageRef.endsWith('.md') ? pageRef.slice(0, -3) : pageRef;
 
 /**
- * Uniform full-facts availability predicates for one Goal (Point 34).
+ * Uniform full-facts availability predicates for one Goal (`A-POL-53`, `A-WRK-37`).
  * Every Workspace member (or every reader of an existing RC8 restricted Goal) receives the exact
  * same availability decisions; narrower or missing attachments project uniformly as unavailable.
  */
@@ -441,7 +441,7 @@ function workerVisibleCards(
 }
 
 /**
- * Single uniform Goal view projection (Point 34).
+ * Single uniform Goal view projection (`A-WRK-37`).
  * Computes board state once and projects every field explicitly (zero spreads of stored records).
  * Every Workspace member receives the identical board; leaf Workers are narrowed to `workerTaskScope`.
  */

@@ -35,7 +35,7 @@ export type {
   WorkerTaskReadScope,
 };
 
-/** Exact Point 34 refusal message when material linked to a Goal is narrower than the Workspace. */
+/** Exact refusal message (`A-POL-53`) when material linked to a Goal is narrower than the Workspace. */
 export const GOAL_WORKSPACE_VISIBILITY_MESSAGE =
   'Goal work is visible to the whole Workspace. Share the selected material, or work in private and share the result.';
 
@@ -138,7 +138,7 @@ async function assertPagesOpen(
   }
 }
 
-/** Single write-time boundary check for Knowledge pages linked to a Goal (Point 34). */
+/** Single write-time boundary check for Knowledge pages linked to a Goal (`A-POL-53`). */
 export const assertWorkspaceWideKnowledgePages = (
   dataRoot: string,
   input: {

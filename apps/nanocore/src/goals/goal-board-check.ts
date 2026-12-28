@@ -409,13 +409,13 @@ export function queryCardGraph(
   return { blockers, ancestors, descendants, replacedChain };
 }
 
-/** Uniform board check result derived once for every reader of a Goal (Point 34). */
+/** Uniform board check result derived once for every reader of a Goal (`A-WRK-37`). */
 export interface ProjectedGoalBoard extends GoalBoardCheckResult {
   readonly visibleLinks: readonly GoalTaskLink[];
 }
 
 /**
- * Computes card states and board issues in one pass against the full Goal board (Point 34).
+ * Computes card states and board issues in one pass against the full Goal board (`A-WRK-37`).
  * Uses uniform Workspace availability predicates; `visibleCardIds` narrows only leaf Worker
  * Task context (`A-POL-91`).
  */

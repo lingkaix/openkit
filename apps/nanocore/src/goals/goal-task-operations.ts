@@ -510,7 +510,7 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
       const nowMs = Date.parse(now);
       if (input.caller.kind !== 'user' || input.caller.userId !== goal.responsibleUserId)
         refuse('forbidden', 'goal-responsible-person');
-      // Point 34: starting or continuing a Task is a link onto the Goal and requires Workspace-wide visibility.
+      // Starting or continuing a Task is a link onto the Goal and requires Workspace-wide visibility (A-POL-53).
       assertThreadOpenToWholeWorkspaceInTx(
         tx,
         workspaceId,
@@ -596,7 +596,7 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
       }
       const thread = readThreadRow(tx, owner, threadId);
       if (!thread) throw historyIntegrityError('goal-task-thread');
-      // Point 25 + Point 34: every pinned upstream input must exist, match its recorded digest,
+      // Every pinned upstream input must exist, match its recorded digest,
       // and be open to the whole Workspace before starting work.
       assertValidUpstreamInputsInTx(tx, workspaceId, pinnedInputs, input.caller, {
         contentRoot,

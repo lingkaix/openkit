@@ -33,7 +33,7 @@ interface FoundEvidence {
   readonly threadId: string | null;
 }
 
-/** Standard Point 34 write-boundary refusal when material is narrower than the whole Workspace. */
+/** Standard write-boundary refusal (`A-POL-53`) when material is narrower than the whole Workspace. */
 export function workspaceVisibilityRefusal(check: string): StorageOperationRefusalError {
   return new StorageOperationRefusalError('goal_workspace_visibility_required', {
     owner: 'History',
@@ -569,7 +569,7 @@ export function verifyUpstreamInputInTx(
 }
 
 /**
- * Refuses any pinned upstream input that is narrower than the whole Workspace (Point 34), missing,
+ * Refuses any pinned upstream input that is narrower than the whole Workspace (`A-POL-53`), missing,
  * or digest-mismatched. Also refuses new links onto an existing restricted Goal.
  */
 export function assertValidUpstreamInputsInTx(

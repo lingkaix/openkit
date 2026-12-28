@@ -359,7 +359,7 @@ describe('Finding 10: explicit removal of a missing card input', () => {
       })
     );
 
-    // Under Point 34, a private Thread input cannot be kept or added (even by its owner),
+    // Under A-POL-53, a private Thread input cannot be kept or added (even by its owner),
     // while explicitly removing an older unavailable/narrower input is allowed so cards can unblock.
     expect(() =>
       assertValidUpstreamInputsInTx(readTx, workspaceId, [privateGonePin], caller, {
