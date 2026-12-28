@@ -50,6 +50,7 @@ import {
   NANOHOST_OBJECT_EXCHANGE_PATH,
 } from '@openkit/worker-protocol';
 import { describe, it, onTestFailed, onTestFinished } from 'vitest';
+import transportRevision from '../src/hosts/nanohost-transport-revision.json' with { type: 'json' };
 import { releaseHostPorts, reserveHostPort } from '../src/test-support/host-port.js';
 import { createMcpHttpStub, type McpHttpStub } from '../src/test-support/mcp-http-stub.js';
 import { fetchWhenCaptureAllows } from './_lib/capture-fence.js';
@@ -74,7 +75,6 @@ const runtimeImage = {
 };
 // The fixture image and shim report the running Core build, read once from public Diagnostics.
 let workerReleaseIdentity: unknown = null;
-const transportRevision = 6;
 const TEST_CREATE_RECEIPT_STORE_ID = 'b'.repeat(64);
 
 /** The Host reports its own observed census; a reconnect supplies its next sequence. */
@@ -2158,6 +2158,17 @@ async function syncPeerExchange(client: ClientHttp2Session): Promise<PeerExchang
   state.desired = [...desiredSet.objects];
   for (const desired of state.desired) {
     if (desired.want === 'run' && !state.statuses.has(desired.id)) {
+      if (desired.kind === 'image' && desired.spec.operation === 'presence') {
+        assert.equal(desired.spec.imageDigest, smokeImageDigest);
+        state.statuses.set(desired.id, {
+          id: desired.id,
+          kind: 'image',
+          phase: 'succeeded',
+          attempt: 1,
+          result: { digest: smokeImageDigest, presence: 'present' },
+        });
+        continue;
+      }
       state.statuses.set(desired.id, {
         id: desired.id,
         kind: desired.kind,
