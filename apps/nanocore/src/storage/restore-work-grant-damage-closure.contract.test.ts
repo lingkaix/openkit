@@ -387,6 +387,7 @@ describe('Restore accepted-damage narrowing and work-grant closure (A-FLT-64, A-
         narrowing?: WorkspaceRestoreWithPolicyNarrowing['policyRestoreNarrowing']
       ): WorkspaceRestoreWithPolicyNarrowing => ({
         copy: new WorkspaceCopy(wsId, '/tmp/fake-copy', new Set(), backup.tx, true),
+        targetGeneration: '1', // First standalone staged generation.
         replaced: {
           tx: replaced.tx,
           root: '/tmp/fake-live',
@@ -608,6 +609,7 @@ describe('Restore accepted-damage narrowing and work-grant closure (A-FLT-64, A-
         narrowing?: WorkspaceRestoreWithGatewayNarrowing['gatewayRestoreNarrowing']
       ): WorkspaceRestoreWithGatewayNarrowing => ({
         copy: new WorkspaceCopy(wsId, '/tmp/fake-copy', new Set(), backup.tx, true),
+        targetGeneration: '1', // First standalone staged generation.
         replaced: {
           tx: replaced.tx,
           root: '/tmp/fake-live',
@@ -708,6 +710,7 @@ describe('Restore accepted-damage narrowing and work-grant closure (A-FLT-64, A-
 
       const baseRestore = {
         copy: new WorkspaceCopy(wsId, '/tmp/fake-copy', new Set(), backup.tx, true),
+        targetGeneration: '1', // First standalone staged generation.
         replaced: null,
         liveRoot: '/tmp/fake-live',
         channelsBlocked: false,
@@ -1056,6 +1059,7 @@ describe('Restore accepted-damage narrowing and work-grant closure (A-FLT-64, A-
       const readableRestore: WorkspaceRestoreWithPolicyNarrowing &
         WorkspaceRestoreWithGatewayNarrowing = {
         copy: new WorkspaceCopy(wsId, '/tmp/fake-copy', new Set(), backup.tx, true),
+        targetGeneration: '1', // First standalone staged generation.
         replaced: {
           tx: replaced.tx,
           root: '/tmp/fake-live',
