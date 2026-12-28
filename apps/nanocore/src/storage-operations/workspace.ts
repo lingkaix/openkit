@@ -986,7 +986,14 @@ function projectWorkspaceInTx(
 
         let completionIndex = 0;
         for (const turn of turns) {
-          if (turn.status === 'completed' && turn.completedAt) {
+          // A Task handoff ends the origin Turn as completed. The work lives on the receiving Task.
+          const handedOff = items.some(
+            (item) =>
+              item.turnId === turn.id &&
+              item.type === 'status' &&
+              item.title === 'Task Mode handoff'
+          );
+          if (turn.status === 'completed' && turn.completedAt && !handedOff) {
             const turnArtifacts = threadArtifacts.filter((artifact) => artifact.turnId === turn.id);
             const latestTurnArtifact = selectNewestOrigin(turnArtifacts) ?? newestArtifact;
             insertBoundedTop(
