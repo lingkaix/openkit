@@ -215,6 +215,7 @@ it('requires new consent after restoring a Workspace to a capture where the memb
     replaced: null,
     liveRoot: fixture.dataRoot,
     channelsBlocked: false,
+    targetGeneration: '1', // This fixture restores in place on generation 1.
     ownerUserId,
     now,
     restoredBy: { userId: ownerUserId, requestId: randomUUID() },
@@ -280,6 +281,7 @@ async function checkRestoredShare(stay: 'same' | 'different' | 'unreadable') {
       replaced,
       liveRoot: fixture.dataRoot,
       channelsBlocked: false,
+      targetGeneration: '1', // This fixture restores in place on generation 1.
       ownerUserId,
       now,
       restoredBy: { userId: ownerUserId, requestId: randomUUID() },

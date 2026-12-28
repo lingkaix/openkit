@@ -759,6 +759,7 @@ describe('RC9 restore mechanism boundaries and retained format invariants', () =
             channelsBlocked: false,
             ownerUserId: userId,
             now,
+            targetGeneration: '1', // First standalone in-memory generation.
             restoredBy: { userId, requestId: randomUUID() },
             interruptedTurnIds: [],
           });
