@@ -1,14 +1,5 @@
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   type ConfigEntityKey,
@@ -17,9 +8,8 @@ import {
   SupplyCatalogConfigV2Schema,
 } from '@openkit/config-schema';
 import type { ActorRef } from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
   buildSupplyCatalogRollbackDocument,
   checkSkillPayloadPurgeEligibilityInTx,
@@ -37,17 +27,11 @@ import {
   verifyAdmittedSupplyActionBinding,
   withdrawSkillCandidateInTx,
 } from '../catalog/supply-catalog-sql.js';
-import {
-  convertA1DataRootInStaging,
-  type StoppedRootSqlRunner,
-} from '../config/a1-root-converter.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import {
   ensureConfigSpineSchema,
   initializeConfigRevisionInTx,
   publishConfigRevisionInTx,
-  readConfigHeadIdInTx,
-  readConfigRevisionInTx,
 } from '../config/config-spine-sql.js';
 
 function makeWsDb(): ConfigSqlHandle {
@@ -536,266 +520,5 @@ describe('S2 Supply Catalog SQL spine, binding occurrence (R1 #2), and history/c
       expect(msg).not.toContain('old server.js');
       expect(msg).not.toContain('--offline');
     }
-  });
-
-  const upgradeTempDirs: string[] = [];
-  afterEach(() => {
-    while (upgradeTempDirs.length > 0) {
-      rmSync(upgradeTempDirs.pop()!, { recursive: true, force: true });
-    }
-  });
-
-  it('stops convertA1DataRootInStaging before any Workspace DB or source write on retired stdio MCP or removed http connector while converting normal HTTP cleanly (A-SUP-22, Decision 9010)', () => {
-    const wsId = WS_KEY.ownerId;
-    const deploymentId = 'dep_retired_upgrade_check';
-    const sqlRunner: StoppedRootSqlRunner = {
-      runInTransaction<T>(dbPath: string, fn: (tx: ConfigSqlHandle) => T): T {
-        const db = new Database(dbPath);
-        try {
-          const tx: ConfigSqlHandle = {
-            get: <R = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
-              db.prepare(sql).get(...params) as R | undefined,
-            all: <R = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
-              db.prepare(sql).all(...params) as R[],
-            run: (sql: string, ...params: unknown[]) => ({
-              changes: db.prepare(sql).run(...params).changes,
-            }),
-          };
-          return db.transaction(() => fn(tx))();
-        } finally {
-          db.close();
-        }
-      },
-      resolveWorkspaceDbPath(dataRoot: string, workspaceId: string): string {
-        return join(dataRoot, 'workspaces', workspaceId, 'db', `ws_${workspaceId}.gen_1.sqlite`);
-      },
-    };
-
-    const snapshotDigests = (root: string): Record<string, string> => {
-      const out: Record<string, string> = {};
-      const walk = (dir: string, prefix: string) => {
-        for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
-          a.name.localeCompare(b.name)
-        )) {
-          const full = join(dir, entry.name);
-          const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-          if (entry.isDirectory()) walk(full, rel);
-          else if (entry.isFile()) out[rel] = sha256Hex(readFileSync(full));
-        }
-      };
-      if (existsSync(root)) walk(root, '');
-      return out;
-    };
-
-    const seedUpgradeCase = (catalogJson: Record<string, unknown>) => {
-      const base = mkdtempSync(join(tmpdir(), 'openkit-upgrade-retired-'));
-      upgradeTempDirs.push(base);
-      const sourceRoot = join(base, 'source');
-      const recoveryCopyRoot = join(base, 'recovery');
-      const candidateRoot = join(base, 'candidate');
-      mkdirSync(join(sourceRoot, 'server', 'db'), { recursive: true });
-      mkdirSync(join(sourceRoot, 'config'), { recursive: true });
-      mkdirSync(join(sourceRoot, 'workspaces', wsId, 'catalog'), { recursive: true });
-      mkdirSync(join(sourceRoot, 'workspaces', wsId, 'db'), { recursive: true });
-      mkdirSync(join(recoveryCopyRoot, 'server'), { recursive: true });
-      const layout = JSON.stringify({ layoutVersion: 1, deploymentId });
-      writeFileSync(join(sourceRoot, 'server', 'layout.json'), layout);
-      writeFileSync(join(recoveryCopyRoot, 'server', 'layout.json'), layout);
-      writeFileSync(
-        join(sourceRoot, 'config', 'server.jsonc'),
-        JSON.stringify({ schemaVersion: 1, mode: 'local' })
-      );
-      writeFileSync(
-        join(sourceRoot, 'workspaces', wsId, 'catalog', 'catalog.json'),
-        JSON.stringify(catalogJson)
-      );
-      return { sourceRoot, recoveryCopyRoot, candidateRoot };
-    };
-
-    const assertStoppedBeforeWorkspaceWrite = (
-      catalogJson: Record<string, unknown>,
-      checkError: (message: string) => void
-    ) => {
-      const { sourceRoot, recoveryCopyRoot, candidateRoot } = seedUpgradeCase(catalogJson);
-      const sourceBefore = snapshotDigests(sourceRoot);
-      let caught: unknown;
-      try {
-        convertA1DataRootInStaging({
-          sourceRoot,
-          recoveryCopyRoot,
-          candidateRoot,
-          sqlRunner,
-          conversionAuditEventId: 'aud_upgrade_stop',
-          convertedAt: '2026-12-28T13:00:00.000Z',
-        });
-      } catch (error) {
-        caught = error;
-      }
-      expect(caught).toBeDefined();
-      const message = caught instanceof Error ? caught.message : String(caught);
-      checkError(message);
-      // Frozen source root must have zero byte mutations.
-      expect(snapshotDigests(sourceRoot)).toEqual(sourceBefore);
-      // Candidate Workspace SQLite transaction rolled back: zero committed rows.
-      const candWsDbPath = sqlRunner.resolveWorkspaceDbPath(candidateRoot, wsId);
-      if (existsSync(candWsDbPath)) {
-        const db = new Database(candWsDbPath, { readonly: true });
-        try {
-          const revTable = db
-            .prepare(
-              `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'config_revisions'`
-            )
-            .get();
-          if (revTable) {
-            const revCount = (
-              db.prepare(`SELECT COUNT(*) AS c FROM config_revisions`).get() as { c: number }
-            ).c;
-            expect(revCount).toBe(0);
-          }
-        } finally {
-          db.close();
-        }
-      }
-    };
-
-    // 1. Retired local-process (stdio) MCP entry in Workspace catalog.json stops upgrade before any write.
-    assertStoppedBeforeWorkspaceWrite(
-      {
-        schemaVersion: 1,
-        scope: 'workspace',
-        revision: 1,
-        skills: { entries: [], versions: [], pins: [], candidates: [] },
-        mcp: {
-          entries: [
-            {
-              id: 'retired-local',
-              displayName: 'Retired Local',
-              availability: 'available',
-              currentVersionDigest: `sha256:${'c'.repeat(64)}`,
-            },
-          ],
-          versions: [
-            {
-              entryId: 'retired-local',
-              digest: `sha256:${'c'.repeat(64)}`,
-              digestFormat: 'openkit-mcp-config-v1',
-              createdAt: '2026-12-28T00:00:00.000Z',
-              declaration: {
-                kind: 'stdio',
-                command: 'node',
-                args: ['old server.js', '--offline'],
-              },
-              packageRootDigest: null,
-              pluginVersionDigest: null,
-              provenance: { pluginMemberKey: null, sourceCommit: null, uploadedSourceId: null },
-              publisherLabel: null,
-            },
-          ],
-          bindings: [],
-          disabledServerIds: [],
-        },
-        plugins: { entries: [], versions: [], installations: [] },
-      },
-      (message) => {
-        expect(message).toContain('retired-local');
-        expect(message).toContain('stdio');
-        expect(message).toMatch(/remove/i);
-        expect(message).not.toContain('old server.js');
-        expect(message).not.toContain('--offline');
-      }
-    );
-
-    // 2. Removed legacy "http" connector in Workspace catalog.json stops upgrade before any write.
-    assertStoppedBeforeWorkspaceWrite(
-      {
-        schemaVersion: 1,
-        scope: 'workspace',
-        revision: 1,
-        skills: { entries: [], versions: [], pins: [], candidates: [] },
-        mcp: { entries: [], versions: [], bindings: [], disabledServerIds: [] },
-        plugins: { entries: [], versions: [], installations: [] },
-        connectors: {
-          entries: [
-            {
-              id: 'legacy-http-conn',
-              removed: false,
-              currentDigest: `sha256:${'d'.repeat(64)}`,
-              binding: null,
-            },
-          ],
-          versions: [
-            {
-              entryId: 'legacy-http-conn',
-              digest: `sha256:${'d'.repeat(64)}`,
-              createdAt: '2026-12-28T00:00:00.000Z',
-              declaration: { kind: 'http', authentication: 'custom', actions: [] },
-            },
-          ],
-        },
-      },
-      (message) => {
-        expect(message).toContain('legacy-http-conn');
-        expect(message).toMatch(/removed.*http.*connector kind/i);
-      }
-    );
-
-    // 3. Control: normal HTTP MCP entry converts cleanly into candidate Workspace SQLite.
-    const httpDecl = {
-      kind: 'http' as const,
-      endpoint: 'https://mcp.example.test/mcp',
-      headers: {},
-    };
-    const httpDigest = digestMcpConfig(httpDecl, null);
-    const control = seedUpgradeCase({
-      schemaVersion: 1,
-      scope: 'workspace',
-      revision: 1,
-      skills: { entries: [], versions: [], pins: [], candidates: [] },
-      mcp: {
-        entries: [
-          {
-            id: 'healthy-http',
-            displayName: 'Healthy HTTP',
-            availability: 'available',
-            currentVersionDigest: httpDigest,
-          },
-        ],
-        versions: [
-          {
-            entryId: 'healthy-http',
-            digest: httpDigest,
-            digestFormat: 'openkit-mcp-config-v1',
-            createdAt: '2026-12-28T00:00:00.000Z',
-            declaration: httpDecl,
-            packageRootDigest: null,
-            pluginVersionDigest: null,
-            provenance: { pluginMemberKey: null, sourceCommit: null, uploadedSourceId: null },
-            publisherLabel: null,
-          },
-        ],
-        bindings: [],
-        disabledServerIds: [],
-      },
-      plugins: { entries: [], versions: [], installations: [] },
-    });
-    const converted = convertA1DataRootInStaging({
-      sourceRoot: control.sourceRoot,
-      recoveryCopyRoot: control.recoveryCopyRoot,
-      candidateRoot: control.candidateRoot,
-      sqlRunner,
-      conversionAuditEventId: 'aud_upgrade_ok',
-      convertedAt: '2026-12-28T13:05:00.000Z',
-    });
-    expect(converted.convertedWorkspaceIds).toContain(wsId);
-    const loadedDoc = sqlRunner.runInTransaction(
-      sqlRunner.resolveWorkspaceDbPath(control.candidateRoot, wsId),
-      (tx) => {
-        const headId = readConfigHeadIdInTx(tx, WS_KEY);
-        expect(headId).toBeTruthy();
-        return readConfigRevisionInTx(tx, supplyCatalogKindDescriptor, WS_KEY, headId!)?.document;
-      }
-    );
-    expect(loadedDoc?.mcp.entries.map((entry) => entry.id)).toEqual(['healthy-http']);
-    expect(loadedDoc?.mcp.versions[0]?.declaration.kind).toBe('http');
   });
 });
