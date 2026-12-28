@@ -428,9 +428,9 @@
       "predecessorLocation": "Core/Workspace SQLite",
       "predecessorOwner": "pre-reset audit usage and evidence owner; docs/core/evidence.md",
       "class": "retained effect/metering evidence",
-      "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(scope): J(core) or J(workspace), according to the owning database; call/provider/model/request identities",
-      "readerBoundary": "Shared marker check before JSON decode; C/capability/usage-ledger.ts derives explicit call owner from the selected database scope, validates owner before import writes and preserves descriptive namespace additions; attribution and accountability remain closed",
-      "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
+      "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(scope): J(core) or J(workspace), according to the owning database; call/provider/model/request identities. J(workspace) 0015_administration_tool_invocation adds the paired step_ordinal and invocation_input_hash on capability_calls for the Administration proposal Tool.",
+      "readerBoundary": "Shared marker check before JSON decode; C/capability/usage-ledger.ts derives explicit call owner from the selected database scope, validates owner before import writes and preserves descriptive namespace additions; attribution and accountability remain closed. The Workspace journal excludes older readers and writers. Only the original Turn position and input digest together bind a proposal call. Historical rows with neither field supply no invocation proof.",
+      "fixtureSources": "C/storage/administration-policy-history.contract.test.ts",
       "gapOrLimit": "Measurements remain producer-dependent; identities do not version payloads."
     },
     {
@@ -708,7 +708,7 @@
       "predecessorLocation": "`__drizzle_migrations` in each Core/User/Workspace/App/Server Knowledge/NanoHost database",
       "predecessorOwner": "L",
       "class": "canonical setup metadata",
-      "versionMarkerOrIdentity": "J(core): 0000_baseline..0015_s2_runtime_config_spine; J(workspace): 0000_baseline..0014_s2_runtime_config_spine; J(user): 0000_baseline..0010_s2_runtime_config_spine; J(services/server-knowledge): 0000_baseline..0003_s3_storage_formats_and_lifetime; J(app): 0000_baseline..0004_s3_light_app_metadata; J(extensions/nanohost): 0000_baseline..0007_s3_storage_formats_and_lifetime",
+      "versionMarkerOrIdentity": "J(core): 0000_baseline..0015_s2_runtime_config_spine; J(workspace): 0000_baseline..0015_administration_tool_invocation; J(user): 0000_baseline..0010_s2_runtime_config_spine; J(services/server-knowledge): 0000_baseline..0003_s3_storage_formats_and_lifetime; J(app): 0000_baseline..0004_s3_light_app_metadata; J(extensions/nanohost): 0000_baseline..0007_s3_storage_formats_and_lifetime",
       "readerBoundary": "C/storage/migrate.ts delegates current DDL and ledger publication to Drizzle; missing SQL, malformed metadata and unsupported identities refuse before product admission",
       "fixtureSources": "C/storage/layout-report.test.ts",
       "gapOrLimit": "Last baseline reset before v0.2.0 across `core`, `user`, and `workspace` alongside the new `services/server-knowledge` journal; NanoHost and Light App journals stay unchanged. Core refuses older prerelease Data Roots at `core.sqlite` before any write. SQL hashes remain informational; journal identity does not version every JSON payload."

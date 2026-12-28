@@ -143,5 +143,13 @@ export function computePolicyProposalReviewInTx(
     generationDigest: generation.generationDigest,
   });
   if (reviewContextDigest !== digest) refuse('policy-proposal-stale-review');
-  return policyDigest(['openkit.policy.proposal.v1', origin, proposal.originalEdit, digest]);
+  return policyProposalReviewHash(origin, proposal.originalEdit, digest);
+}
+
+export function policyProposalReviewHash(
+  origin: ProposalOrigin,
+  originalEdit: ValidatedPolicyEdit,
+  digest: string
+): string {
+  return policyDigest(['openkit.policy.proposal.v1', origin, originalEdit, digest]);
 }

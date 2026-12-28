@@ -65,6 +65,7 @@ describe('storage layout report', () => {
         'workspace_0012_policy_revisions',
         'workspace_0013_s3_storage_formats_and_lifetime',
         'workspace_0014_s2_runtime_config_spine',
+        'workspace_0015_administration_tool_invocation',
       ]);
       expect(report.serverDb.appliedMigrations).toEqual([
         'core_0000_baseline',
@@ -175,6 +176,7 @@ describe('storage layout report', () => {
               'workspace_0012_policy_revisions',
               'workspace_0013_s3_storage_formats_and_lifetime',
               'workspace_0014_s2_runtime_config_spine',
+              'workspace_0015_administration_tool_invocation',
             ],
           }),
           indexesDir: expect.objectContaining({ exists: true, entryCount: 0 }),

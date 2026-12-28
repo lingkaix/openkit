@@ -62,6 +62,10 @@ export const capabilityCalls = sqliteTable(
     runtimeCacheLineageRef: text('runtime_cache_lineage_ref'),
     /** Request id used for idempotency when available. */
     requestId: text('request_id'),
+    /** The original Administration Tool position in this Turn, absent on unrelated calls. */
+    stepOrdinal: integer('step_ordinal'),
+    /** Private digest of the validated invocation before proposal preparation. */
+    invocationInputHash: text('invocation_input_hash'),
     /** Workspace data source ids touched by the call. */
     sourceIdsJson: text('source_ids_json').notNull().default('[]'),
     /** Product capability id. */
@@ -96,6 +100,25 @@ export const capabilityCalls = sqliteTable(
       table.requestId,
       table.family,
       table.operation
+    ),
+    uniqueIndex('capability_calls_turn_step_idx')
+      .on(table.workspaceId, table.turnId, table.stepOrdinal)
+      .where(sql`${table.stepOrdinal} IS NOT NULL`),
+    check(
+      'capability_calls_invocation_check',
+      sql`(${table.stepOrdinal} IS NULL AND ${table.invocationInputHash} IS NULL) OR (
+        typeof(${table.stepOrdinal}) = 'integer' AND ${table.stepOrdinal} BETWEEN 1 AND 9007199254740991
+        AND typeof(${table.invocationInputHash}) = 'text'
+        AND length(${table.invocationInputHash}) = 71
+        AND length(CAST(${table.invocationInputHash} AS BLOB)) = 71
+        AND substr(${table.invocationInputHash}, 1, 7) = 'sha256:'
+        AND substr(${table.invocationInputHash}, 8) NOT GLOB '*[^0-9a-f]*'
+        AND ${table.schemaVersion} = 1 AND ${table.family} = 'workspace'
+        AND ${table.capabilityId} = 'administration.configuration.propose'
+        AND ${table.operation} = ${table.capabilityId}
+        AND ${table.threadId} IS NOT NULL AND ${table.turnId} IS NOT NULL
+        AND ${table.requestId} IS NOT NULL AND ${table.itemId} IS NOT NULL
+      )`
     ),
     index('capability_calls_workspace_idx').on(table.workspaceId, table.status, table.startedAt),
     // Current raw accounting and ordered MCP binding reads stay within the exact Turn/family.
