@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { allocateEntityId } from '@openkit/protocol';
+import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import {
   EMPTY_COMPILED_SERVER_POLICY,
@@ -80,9 +80,14 @@ function openWorkspace(
   );
   workspace
     .prepare(
-      `INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, '{"kind":"general"}')`
+      `INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, ?)`
     )
-    .run(workspaceId);
+    .run(
+      workspaceId,
+      JSON.stringify(
+        writeRetainedV1({ id: workspaceId, kind: 'general', createdAt: TIME, updatedAt: TIME })
+      )
+    );
   for (const userId of memberIds) {
     workspace
       .prepare(
