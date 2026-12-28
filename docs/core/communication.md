@@ -117,7 +117,7 @@ The assessment of a security notice, the position up to which events were assess
 
 - A connection program MUST authenticate its external input before it uses an account or event identity. The extension MUST verify the connection and current session before accepting input. Proof on one connection grants nothing on another. (`A-COM-9`; tier 1; enforced by: `packages/channels/src/program-request.test.ts` case "checks frame bytes, encoding, envelope, method and arguments before session authority", review)
 
-- A receipt, delivery, acknowledgement or message on a Channel MUST NOT change or prove a request decision. An unknown, stale, unauthorized or unsupported response MUST leave the request's existing outcome truthful. (`A-COM-10`; tier 1; enforced by: `apps/nanocore/src/storage/remote-mcp-routes.test.ts` case "leaves out what does not fit an agent, and what only a person decides", review)
+- A receipt, delivery, acknowledgement or message on a Channel MUST NOT change or prove a request decision. An unknown, stale, unauthorized or unsupported response MUST leave the request's existing outcome truthful. (`A-COM-10`; tier 1; enforced by: `apps/nanocore/src/contract/an-inbox-receives-only-current-attention.test.ts` case "sends one unlinked question across a restart, ignores chat replies and omits a question answered in the App", review)
 
 ## Turn Communication Flow
 
