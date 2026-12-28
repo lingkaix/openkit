@@ -1256,18 +1256,12 @@ describe('NC4 #176: Goal work-policy grant authority occurrences & continuity (9
       ).toBe(true);
 
       // Independent loss causes with an independently usable alternative server-admin Token tokAlt
-      // and session sessAlt (LINE-Q V-5 8d972ea5):
-      // (a) Ending the exact original session refuses use while tokA, tokAlt, and sessAlt stay usable.
+      // and live session sessA (LINE-Q V-5 8d972ea5 / 65ca5fd4):
+      // (a) Ending the exact original session refuses use while tokA, tokAlt, and sessA stay usable.
       const sessForLoss = allocateEntityId('auth');
-      const sessAlt = allocateEntityId('auth');
       const tokAlt = allocateEntityId('tok');
       insertSession(core.tx, {
         sessionId: sessForLoss,
-        userId: adminId,
-        expiresAtMs: Date.parse('2026-12-28T12:00:00.000Z'),
-      });
-      insertSession(core.tx, {
-        sessionId: sessAlt,
         userId: adminId,
         expiresAtMs: Date.parse('2026-12-28T12:00:00.000Z'),
       });
@@ -1321,18 +1315,19 @@ describe('NC4 #176: Goal work-policy grant authority occurrences & continuity (9
       expect(
         resolveSessionDeploymentAdminTokenIdInTx(core.tx, adminId, new Date(Date.parse(t2) + 900))
       ).toBe(tokAlt);
+      const sessLossVerifyInput = {
+        workspaceId: wsId,
+        goalId: goalSessLossId,
+        responsibleUserId: adminId,
+        delegation: delSessLoss,
+        nowMs: Date.parse(t2) + 950,
+        coreTx: core.tx,
+        coreMode: 'server' as const,
+      };
+      // Positive control immediately before deletion: identical grant, clock, and inputs succeed while sessForLoss is live and tokAlt is selected.
+      expect(verifyGoalDelegationWorkGrantInTx(copy.tx, sessLossVerifyInput)).toBe(true);
       core.tx.run(`DELETE FROM session WHERE id = ?`, sessForLoss);
-      expect(
-        verifyGoalDelegationWorkGrantInTx(copy.tx, {
-          workspaceId: wsId,
-          goalId: goalSessLossId,
-          responsibleUserId: adminId,
-          delegation: delSessLoss,
-          nowMs: Date.parse(t2) + 950,
-          coreTx: core.tx,
-          coreMode: 'server',
-        })
-      ).toBe(false);
+      expect(verifyGoalDelegationWorkGrantInTx(copy.tx, sessLossVerifyInput)).toBe(false);
       // Unrelated grant bound to live sessA + tokA remains valid while sessForLoss is ended.
       expect(
         verifyGoalDelegationWorkGrantInTx(copy.tx, {
