@@ -69,17 +69,23 @@ export async function readConversationNavigation(
   const needsPerson = ({ decisionThreadIds, goalOpen }: ConversationActivity): boolean =>
     decisionThreadIds.some((id) => waiting.has(id) || (goalOpen && inReview.has(id)));
 
-  // No record of an Agent is no evidence of a chat.
-  const activityOf = ({ goal, agentId }: ConversationActivity): NavigationItem['activity'] =>
+  // No record of an Agent is no evidence of a chat, unless Core recorded a conversation handoff.
+  const activityOf = ({
+    goal,
+    agentId,
+    handoff,
+  }: ConversationActivity): NavigationItem['activity'] =>
     goal
       ? 'goal'
-      : agentId === null
-        ? 'unknown'
-        : INTERNAL_AGENTS.has(agentId)
+      : agentId !== null
+        ? INTERNAL_AGENTS.has(agentId)
           ? 'chat'
           : current.isWorker(agentId)
             ? 'task'
-            : 'unknown';
+            : 'unknown'
+        : handoff
+          ? 'chat'
+          : 'unknown';
   const rows = activities
     .map((activity) => ({
       thread: activity.thread,

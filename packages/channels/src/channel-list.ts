@@ -1,6 +1,6 @@
 import { sha256Hex } from '@openkit/protocol/digest';
 import type { Confirmations } from './confirmation.js';
-import type { Configuration, Connection } from './records.js';
+import { type Configuration, type Connection, isProgramChannel } from './records.js';
 import type { Sessions } from './sessions.js';
 
 interface ListContext {
@@ -24,14 +24,20 @@ export function channelList(
   now: number
 ) {
   const channels = configuration.channels
+    .filter(isProgramChannel)
     .filter((channel) => channel.owner === user)
     .map((channel) => {
-      const { id, connection, inside, state, since } = channel;
+      const {
+        id,
+        ends: [{ connection }, inside],
+        state,
+        since,
+      } = channel;
       // A move can leave a former end on the record. Only the live proof names a waiting end.
       const { outside, expiresAt } =
         state === 'waiting'
           ? confirmations.waitingEnd(channel, now)
-          : { outside: channel.outside, expiresAt: null };
+          : { outside: channel.ends[0].outside, expiresAt: null };
       return { id, connection, inside, outside, state, since, expiresAt };
     });
   const connections = configuration.connections.flatMap((connection) => {

@@ -718,7 +718,7 @@ describe('a change that was not finished', () => {
     const id = await openChannel(core, member, own);
     const path = join(files(core), 'channels.json');
     const good = await readFile(path, 'utf8');
-    const newer = good.replace('"version":1', '"version":2');
+    const newer = good.replace('"version":2', '"version":3');
     expect(newer).not.toBe(good);
     for (const damaged of ['', good.slice(0, -20), newer]) {
       core = await restart(core, () => writeFile(path, damaged));

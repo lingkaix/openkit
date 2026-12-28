@@ -1,6 +1,7 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import { createStorageOperationRegistry } from './storage/core-write-operation-table.js';
 import { wireStorageWorker } from './storage/storage-worker.js';
+import { channelsStorageBundles } from './storage-operations/channels.js';
 import { entryStorageBundles } from './storage-operations/entry.js';
 import { executionStorageBundles } from './storage-operations/execution.js';
 import { filesStorageBundles } from './storage-operations/files.js';
@@ -36,6 +37,7 @@ export const storageOperationRegistry = createStorageOperationRegistry([
   ...supplyStorageBundles,
   ...knowledgeStorageBundles,
   ...lightAppsStorageBundles,
+  ...channelsStorageBundles,
   ...entryStorageBundles,
 ]);
 

@@ -20,6 +20,7 @@ import {
   resolveLogicalModelCatalog,
   summarizeGatewayModelSupply,
   workerModelInputRefusal,
+  workerModelInputRefusalDetail,
 } from './logical-models.js';
 
 const SUPPLIED_MODEL_PRESETS: ModelPresetsConfig = parseModelPresetsFromText(
@@ -1777,6 +1778,15 @@ describe('single reachable-members owner', () => {
     expect(workerModelInputRefusal(model!, new ProviderRegistry([richPrimary, audioOnly]))).toBe(
       'Model local-free cannot start a Worker because its reachable members have no input kinds in common: primary/rich (text, image), audio/audio (audio).'
     );
+    const detail = workerModelInputRefusalDetail(
+      model!,
+      new ProviderRegistry([richPrimary, audioOnly])
+    );
+    expect(detail?.memberMessage).toContain('local-free');
+    expect(detail?.memberMessage).toContain('text input');
+    expect(detail?.memberMessage).not.toContain('primary');
+    expect(detail?.memberMessage).not.toContain('rich');
+    expect(detail?.memberMessage).not.toContain('audio');
   });
 
   it('names a momentarily away member in Worker input-kind refusals and applies one bounded unstated-output rule for a single member', () => {
@@ -1814,6 +1824,12 @@ describe('single reachable-members owner', () => {
     expect(workerModelInputRefusal(paired!, providers)).toBe(
       'Model mixed-away cannot start a Worker because its reachable members have no input kinds in common: primary/rich (text, image), local-audio/audio-local (audio, momentarily away).'
     );
+    const awayDetail = workerModelInputRefusalDetail(paired!, providers);
+    expect(awayDetail?.memberMessage).toContain('mixed-away');
+    expect(awayDetail?.memberMessage).toContain('text input');
+    expect(awayDetail?.memberMessage).not.toContain('primary');
+    expect(awayDetail?.memberMessage).not.toContain('local-audio');
+    expect(awayDetail?.memberMessage).not.toContain('audio-local');
 
     const customSmall = profile({
       id: 'custom-small',

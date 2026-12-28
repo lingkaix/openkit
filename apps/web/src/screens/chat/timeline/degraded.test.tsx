@@ -281,6 +281,38 @@ describe('send states', () => {
     expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Edit' })).toBeInTheDocument();
   });
+
+  it.each([
+    [
+      'agent_not_ready',
+      409,
+      'Model image-only cannot start a Worker because its reachable members do not accept text input: local/image-only (image).',
+    ],
+    [
+      'task_mode_not_delegated',
+      409,
+      'Model "local-chat" has no usable provider now. An administrator can connect or check one in Models and providers.',
+    ],
+    [
+      'model_not_supported_by_agent',
+      400,
+      'Agent agent_pi does not support model override: image-only.',
+    ],
+  ])(
+    'shows Core setup refusal reason for %s without exposing arbitrary errors',
+    (code, status, reason) => {
+      render(
+        <SendFailure
+          error={new ApiCallError(status, reason, { code })}
+          targetRef="new-task-worker"
+          requestId="req-original"
+          onRetry={() => {}}
+          onEdit={() => {}}
+        />
+      );
+      expect(screen.getByRole('alert')).toHaveTextContent(reason);
+    }
+  );
 });
 
 describe('admission and reconnect', () => {

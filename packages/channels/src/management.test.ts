@@ -9,6 +9,7 @@ import { ChannelFiles } from './files.js';
 import { Incoming } from './incoming.js';
 import { type Manage, type ManagementContext, runManagement } from './management.js';
 import { Outgoing } from './outgoing.js';
+import { isProgramChannel } from './records.js';
 import { Sessions } from './sessions.js';
 
 const now = Date.parse('2026-12-26T09:00:00Z');
@@ -96,7 +97,8 @@ function setup() {
     );
     return id;
   }
-  const stored = (id: string) => files.configuration.channels.find((c) => c.id === id);
+  const stored = (id: string) =>
+    files.configuration.channels.filter(isProgramChannel).find((c) => c.id === id);
   const connectionOf = (id: string) => files.configuration.connections.find((c) => c.id === id);
   const isRunning = (id: string) => {
     const last = files.history.last.get(id);
@@ -118,10 +120,16 @@ it('a Channel is open only after its owner confirms the place where the code arr
   confirmations.receive(connection, person, code, now);
   const change = await manage('confirm', { id, owner, answer: person });
   // The answer to a confirmation is only a proposal. Core stores the Token before the commit.
-  expect(stored(id)).toMatchObject({ state: 'waiting', outside: null });
+  expect(stored(id)).toMatchObject({
+    state: 'waiting',
+    ends: [{ outside: null }, expect.anything()],
+  });
   if ('refused' in change) throw new Error(change.refused);
   await manage('commit', { current: change.current, next: change.next, account: null });
-  expect(stored(id)).toMatchObject({ state: 'open', outside: person });
+  expect(stored(id)).toMatchObject({
+    state: 'open',
+    ends: [{ outside: person }, expect.anything()],
+  });
   expect(stored(id)?.binding).not.toBe(change.current.binding);
 });
 
@@ -162,7 +170,10 @@ it('a renewal keeps the end, and a change of either end does not', async () => {
   if ('refused' in moved) throw new Error(moved.refused);
   expect(moved.next.binding).not.toBe(before?.binding);
   await manage('move', { id, owner, connection });
-  expect(stored(id)).toMatchObject({ state: 'waiting', outside: null });
+  expect(stored(id)).toMatchObject({
+    state: 'waiting',
+    ends: [{ outside: null }, expect.anything()],
+  });
   expect(stored(id)?.binding).not.toBe(before?.binding);
 });
 
@@ -199,7 +210,7 @@ it('a program that only sends delivers its code itself and cannot lead to an age
   if (!waiting) throw new Error('Expected a waiting Channel');
   const answer = confirmations.outgoing(waiting, now)?.text.match(/okc_[\w-]+/u)?.[0] ?? '';
   expect(await manage('confirm', { id: opened.channel, owner, answer })).toMatchObject({
-    next: { state: 'open', outside: { place: 'room' } },
+    next: { state: 'open', ends: [{ outside: { place: 'room' } }, expect.anything()] },
   });
 });
 
@@ -318,7 +329,10 @@ it('another account makes every Channel of the connection wait for a new confirm
   const untouched = await open(other.connection);
   await changed('connection-account', { id: connection });
   expect(connectionOf(connection)).toMatchObject({ account: null, held: null });
-  expect(stored(id)).toMatchObject({ state: 'waiting', outside: null });
+  expect(stored(id)).toMatchObject({
+    state: 'waiting',
+    ends: [{ outside: null }, expect.anything()],
+  });
   expect(confirmations.receive(connection, person, waiting.code, now)).toBe(false);
   expect(stored(untouched)?.state).toBe('open');
 });
@@ -334,7 +348,11 @@ it('a new inside end goes on with the same confirmation, its start and its code'
   if ('refused' in step) throw new Error(step.refused);
   const { current, next } = step;
   expect(await manage('commit', { current, next, account: null })).toBe(true);
-  expect(stored(id)).toMatchObject({ inside: change.inside, state: 'waiting', since });
+  expect(stored(id)).toMatchObject({
+    ends: [expect.anything(), change.inside],
+    state: 'waiting',
+    since,
+  });
   expect(confirmations.receive(connection, person, code, now)).toBe(true);
 });
 

@@ -1200,6 +1200,310 @@ describe('P3 New Task dialog', () => {
     expect(dialog).toBeVisible();
   });
 
+  it('shows why New Task cannot start when Worker model settings are incompatible', async () => {
+    const user = userEvent.setup();
+    const reason =
+      'Model "image-only" cannot start a Worker because it does not accept text input. Choose another model or ask an administrator to check it in Models and providers.';
+    renderAt(
+      '/needs-you',
+      makeClient({
+        targets: {
+          workspaceId: WORKSPACE_ID,
+          threadId: null,
+          defaultTargetRef: ASSISTANT_TARGET.targetRef,
+          targets: [
+            ASSISTANT_TARGET,
+            {
+              ...NEW_TASK_TARGET,
+              availability: 'unavailable' as const,
+              unavailableReason: reason,
+              logicalModels: [],
+            },
+          ],
+        },
+      })
+    );
+
+    const dialog = await openDesktopNewTask(user);
+    expect(await within(dialog).findByText(reason)).toBeVisible();
+    expect(within(dialog).getByRole('button', { name: 'Start Task' })).toBeDisabled();
+  });
+
+  it('explains why Model and Start Task are disabled when the server has no default Agent', async () => {
+    const user = userEvent.setup();
+    const reason =
+      'No default Worker is set. Name one as the Workspace default (workspace.defaultAgentId) or the server default (defaults.defaultAgentId in server.jsonc).';
+    renderAt(
+      '/needs-you',
+      makeClient({
+        targets: {
+          workspaceId: WORKSPACE_ID,
+          threadId: null,
+          defaultTargetRef: ASSISTANT_TARGET.targetRef,
+          targets: [
+            ASSISTANT_TARGET,
+            {
+              ...NEW_TASK_TARGET,
+              availability: 'unavailable' as const,
+              unavailableReason: reason,
+              logicalModels: [],
+              defaultLogicalModelId: null,
+            },
+          ],
+        },
+      })
+    );
+
+    const dialog = await openDesktopNewTask(user);
+    expect(await within(dialog).findByText(reason)).toBeVisible();
+    expect(within(dialog).getByRole('button', { name: /Model/ })).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: 'Start Task' })).toBeDisabled();
+  });
+
+  it('shows Core setup refusal reason when New Task submit is refused by model settings', async () => {
+    const user = userEvent.setup();
+    const reason =
+      'Model "image-only" cannot start a Worker because it does not accept text input. Choose another model or ask an administrator to check it in Models and providers.';
+    const submitConversation = vi
+      .fn()
+      .mockRejectedValue(new ApiCallError(409, reason, { code: 'agent_not_ready' }));
+    renderAt(
+      '/needs-you',
+      makeClient({
+        submitConversation,
+      })
+    );
+
+    const dialog = await openDesktopNewTask(user);
+    await user.type(within(dialog).getByRole('textbox', { name: 'Brief' }), 'Start blocked task');
+    await user.click(within(dialog).getByRole('button', { name: 'Start Task' }));
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(reason);
+  });
+
+  it('does not retarget a picked warm Worker when it becomes unavailable on refresh, keeps the brief, and requires deliberate reselection', async () => {
+    const user = userEvent.setup();
+    const warmWorker = {
+      ...NEW_TASK_TARGET,
+      targetRef: 'warm-worker:agent_codex_host:default',
+      kind: 'warm-worker' as const,
+      label: 'Codex Agent',
+      logicalModels: [
+        {
+          id: 'codex-model',
+          label: 'Codex Model',
+          capabilities: ['chat', 'reasoning'],
+          reasoningEffortLevels: ['low', 'high'],
+        },
+      ],
+      defaultLogicalModelId: 'codex-model',
+    };
+    let catalog: {
+      workspaceId: string;
+      threadId: null;
+      defaultTargetRef: string;
+      targets: object[];
+    } = {
+      workspaceId: WORKSPACE_ID,
+      threadId: null,
+      defaultTargetRef: ASSISTANT_TARGET.targetRef,
+      targets: [ASSISTANT_TARGET, NEW_TASK_TARGET, warmWorker],
+    };
+    const targetsRead = vi.fn().mockImplementation(async () => catalog);
+    const submitConversation = vi
+      .fn()
+      .mockResolvedValue(
+        chatResponse(DRAFT_THREAD_ID, RECEIVING_THREAD_ID, NEW_TASK_TARGET.targetRef)
+      );
+    const { queryClient } = renderAt(
+      '/needs-you',
+      makeClient({
+        navigation: [navigationRow(RECEIVING_THREAD_ID, 'Receiving task', 'task')],
+        targetsRead,
+        submitConversation,
+      })
+    );
+
+    const dialog = await openDesktopNewTask(user);
+    await user.type(within(dialog).getByRole('textbox', { name: 'Brief' }), 'Audit deploy script');
+    await user.click(within(dialog).getByText('Someone already available'));
+    await user.click(within(dialog).getByRole('button', { name: 'Codex Agent' }));
+    expect(
+      within(dialog).getByRole('button', { name: 'Codex Agent', pressed: true })
+    ).toBeVisible();
+
+    // Refresh makes the chosen warm Worker unavailable while new-task-worker stays available.
+    catalog = {
+      ...catalog,
+      targets: [
+        ASSISTANT_TARGET,
+        NEW_TASK_TARGET,
+        {
+          ...warmWorker,
+          availability: 'unavailable' as const,
+          unavailableReason: 'Agent agent_codex_host is disabled.',
+          logicalModels: [],
+          defaultLogicalModelId: null,
+        },
+      ],
+    };
+    await queryClient.invalidateQueries();
+
+    expect(
+      await within(dialog).findByText(
+        'Codex Agent is unavailable: Agent agent_codex_host is disabled. Choose another Worker to continue.'
+      )
+    ).toBeVisible();
+    expect(within(dialog).getByRole('button', { name: /Model/ })).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: 'Start Task' })).toBeDisabled();
+    expect(
+      within(dialog).getByRole('button', { name: 'New Task worker', pressed: false })
+    ).toBeVisible();
+    expect(within(dialog).getByRole('textbox', { name: 'Brief' })).toHaveValue(
+      'Audit deploy script'
+    );
+    expect(submitConversation).not.toHaveBeenCalled();
+
+    // Deliberately choosing New Task worker adopts its model and submits the retained brief.
+    await user.click(within(dialog).getByRole('button', { name: 'New Task worker' }));
+    expect(within(dialog).getByRole('button', { name: 'Start Task' })).toBeEnabled();
+    await user.click(within(dialog).getByRole('button', { name: 'Start Task' }));
+
+    await waitFor(() => expect(submitConversation).toHaveBeenCalledOnce());
+    expect(submitConversation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        input: 'Audit deploy script',
+        targetRef: NEW_TASK_TARGET.targetRef,
+        logicalModelId: NEW_TASK_TARGET.defaultLogicalModelId,
+      })
+    );
+    expect(submitConversation.mock.calls[0]![0]).not.toHaveProperty('reasoningEffort');
+  });
+
+  it('does not retarget a picked warm Worker when it disappears on refresh, preserves uncertain Check identity, and requires deliberate reselection', async () => {
+    const user = userEvent.setup();
+    const warmWorker = {
+      ...NEW_TASK_TARGET,
+      targetRef: 'warm-worker:agent_codex_host:default',
+      kind: 'warm-worker' as const,
+      label: 'Codex Agent',
+    };
+    let catalog: {
+      workspaceId: string;
+      threadId: null;
+      defaultTargetRef: string;
+      targets: object[];
+    } = {
+      workspaceId: WORKSPACE_ID,
+      threadId: null,
+      defaultTargetRef: ASSISTANT_TARGET.targetRef,
+      targets: [ASSISTANT_TARGET, NEW_TASK_TARGET, warmWorker],
+    };
+    const targetsRead = vi.fn().mockImplementation(async () => catalog);
+    const submitConversation = vi
+      .fn()
+      .mockResolvedValue(
+        chatResponse(DRAFT_THREAD_ID, RECEIVING_THREAD_ID, NEW_TASK_TARGET.targetRef)
+      );
+    const { queryClient } = renderAt(
+      '/needs-you',
+      makeClient({
+        navigation: [navigationRow(RECEIVING_THREAD_ID, 'Receiving task', 'task')],
+        targetsRead,
+        submitConversation,
+      })
+    );
+
+    const dialog = await openDesktopNewTask(user);
+    await user.type(within(dialog).getByRole('textbox', { name: 'Brief' }), 'Verify migration');
+    await user.click(within(dialog).getByText('Someone already available'));
+    await user.click(within(dialog).getByRole('button', { name: 'Codex Agent' }));
+
+    // Refresh removes the chosen warm Worker while new-task-worker stays available.
+    catalog = {
+      ...catalog,
+      targets: [ASSISTANT_TARGET, NEW_TASK_TARGET],
+    };
+    await queryClient.invalidateQueries();
+
+    expect(
+      await within(dialog).findByText(
+        'Codex Agent is no longer available. Choose another Worker to continue.'
+      )
+    ).toBeVisible();
+    expect(within(dialog).getByRole('button', { name: /Model/ })).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: 'Start Task' })).toBeDisabled();
+    expect(within(dialog).getByRole('textbox', { name: 'Brief' })).toHaveValue('Verify migration');
+
+    // Deliberately choosing New Task worker allows starting the retained brief.
+    await user.click(within(dialog).getByRole('button', { name: 'New Task worker' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Start Task' }));
+    await waitFor(() => expect(submitConversation).toHaveBeenCalledOnce());
+    expect(submitConversation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        input: 'Verify migration',
+        targetRef: NEW_TASK_TARGET.targetRef,
+      })
+    );
+  });
+
+  it('preserves the uncertain Check targetRef and requestId even if the picked warm Worker vanishes on refresh', async () => {
+    const user = userEvent.setup();
+    const warmWorker = {
+      ...NEW_TASK_TARGET,
+      targetRef: 'warm-worker:agent_codex_host:default',
+      kind: 'warm-worker' as const,
+      label: 'Codex Agent',
+    };
+    let catalog: {
+      workspaceId: string;
+      threadId: null;
+      defaultTargetRef: string;
+      targets: object[];
+    } = {
+      workspaceId: WORKSPACE_ID,
+      threadId: null,
+      defaultTargetRef: ASSISTANT_TARGET.targetRef,
+      targets: [ASSISTANT_TARGET, NEW_TASK_TARGET, warmWorker],
+    };
+    const targetsRead = vi.fn().mockImplementation(async () => catalog);
+    const submitConversation = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('fetch failed'))
+      .mockResolvedValueOnce(
+        chatResponse(DRAFT_THREAD_ID, RECEIVING_THREAD_ID, warmWorker.targetRef)
+      );
+    const { queryClient } = renderAt(
+      '/needs-you',
+      makeClient({
+        navigation: [navigationRow(RECEIVING_THREAD_ID, 'Receiving task', 'task')],
+        targetsRead,
+        submitConversation,
+      })
+    );
+
+    const dialog = await openDesktopNewTask(user);
+    await user.type(within(dialog).getByRole('textbox', { name: 'Brief' }), 'Run nightly check');
+    await user.click(within(dialog).getByText('Someone already available'));
+    await user.click(within(dialog).getByRole('button', { name: 'Codex Agent' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Start Task' }));
+
+    const checkButton = await within(dialog).findByRole('button', { name: 'Check' });
+    catalog = {
+      ...catalog,
+      targets: [ASSISTANT_TARGET, NEW_TASK_TARGET],
+    };
+    await queryClient.invalidateQueries();
+
+    await user.click(checkButton);
+    await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
+    expect(submitConversation.mock.calls[0]![0]).toEqual(submitConversation.mock.calls[1]![0]);
+    expect(submitConversation.mock.calls[1]![0]).toMatchObject({
+      input: 'Run nightly check',
+      targetRef: warmWorker.targetRef,
+    });
+  });
+
   it('freezes an uncertain New Task start and checks it with the same request after reconnect', async () => {
     const user = userEvent.setup();
     const createThread = vi.fn().mockResolvedValue(threadRecord(DRAFT_THREAD_ID, 'Task draft'));
