@@ -53,7 +53,14 @@ import {
 } from '@openkit/storage';
 import { applyEdits, modify } from 'jsonc-parser';
 import { ZodError } from 'zod';
-import { parseLoadedResourceCatalogText } from '../catalog/resource-catalog.js';
+import {
+  parseLoadedResourceCatalogText,
+  projectEffectiveWorkspaceMcpCatalog,
+} from '../catalog/resource-catalog.js';
+import {
+  readSupplyCatalogDocumentInTx,
+  supplyCatalogKindDescriptor,
+} from '../catalog/supply-catalog-sql.js';
 import { projectSupplyToolResetInTx } from '../catalog/supply-copy.js';
 import {
   workspaceDataSourcesKindDescriptor,
@@ -708,6 +715,41 @@ async function readRestoredWorkspaceSqlConfigAsync(input: {
           `Restored Workspace ${workspaceId} has an unreadable SQLite supply.catalog/default head.`
         );
       }
+      const supplyHead = readConfigHeadInTx(readSql, supplyCatalogKindDescriptor, {
+        scopeKind: 'workspace',
+        ownerId: workspaceId,
+        kind: 'supply.catalog',
+        instanceId: 'default',
+      });
+      if (supplyHead && (supplyHead.removed || !supplyHead.document)) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Restored Workspace ${workspaceId} has an invalid SQLite supply.catalog/default head.`
+        );
+      }
+      let workspaceMcpCatalog: FileWorkerRestoredWorkspaceSqlConfigResult['workspaceMcpCatalog'] =
+        null;
+      if (supplyHead?.document) {
+        const resourceCatalog = readSupplyCatalogDocumentInTx(readSql, {
+          kind: 'workspace',
+          workspaceId,
+        });
+        const bindings = new Map(
+          resourceCatalog.mcp.bindings.map(({ entryId, revision }) => [entryId, revision])
+        );
+        const entryIdentities = new Map(
+          resourceCatalog.mcp.entries.map(({ id, availability, currentVersionDigest }) => [
+            id,
+            { availability, currentVersionDigest, bindingRevision: bindings.get(id) ?? null },
+          ])
+        );
+        workspaceMcpCatalog = {
+          revisionId: supplyHead.revisionId,
+          documentDigest: supplyHead.documentDigest,
+          catalog: projectEffectiveWorkspaceMcpCatalog(resourceCatalog),
+          entryIdentities,
+        };
+      }
       return {
         workspaceId,
         generation: input.generation,
@@ -723,6 +765,7 @@ async function readRestoredWorkspaceSqlConfigAsync(input: {
               document: dataSourcesHead.document,
             }
           : null,
+        workspaceMcpCatalog,
       };
     });
   } catch (error) {

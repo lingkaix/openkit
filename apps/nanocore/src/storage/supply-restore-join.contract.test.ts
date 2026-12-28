@@ -560,7 +560,8 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
     expect(existsSync(join(wsDir, 'config', 'workspace.jsonc'))).toBe(false);
     expect(existsSync(join(wsDir, 'catalog', 'catalog.json'))).toBe(false);
 
-    // Live RuntimeConfigManager immediately holds the restored SQLite settings & data-sources!
+    // Live RuntimeConfigManager immediately holds the restored SQLite settings, data-sources,
+    // AND projected workspaceMcpCatalog + entryIdentities BEFORE any later refresh (Q c13282cc)!
     const liveSnap = runtimeConfig.current();
     expect(
       liveSnap.committedConfigRefs.has(`workspace:${workspaceId}:workspace.settings:default`)
@@ -569,6 +570,26 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
       liveSnap.committedConfigRefs.get(`workspace:${workspaceId}:workspace.data-sources:default`)
         ?.documentDigest
     ).toBe(expectedDataSourcesDigest);
+    expect(
+      liveSnap.committedConfigRefs.has(`workspace:${workspaceId}:supply.catalog:default`)
+    ).toBe(true);
+    const liveMcpEntry = liveSnap.workspaceMcpServerCatalogs.find(
+      (entry) => entry.workspaceId === workspaceId
+    );
+    expect(liveMcpEntry).toBeDefined();
+    expect(liveMcpEntry?.entryIdentities?.get('ws-mcp-live')).toMatchObject({
+      availability: 'available',
+      bindingRevision: 2,
+    });
+    expect(liveMcpEntry?.entryIdentities?.get('ws-mcp-person-only')).toMatchObject({
+      availability: 'available',
+      bindingRevision: 2,
+    });
+    expect(liveMcpEntry?.catalog.servers.every((server) => server.enabled === false)).toBe(true);
+    expect(liveMcpEntry?.catalog.servers.map((server) => server.id).sort()).toEqual([
+      'ws-mcp-live',
+      'ws-mcp-person-only',
+    ]);
 
     // Restored gen-2 SQLite Supply catalog disabled all enabled MCP/connectors AND cleared MCP personActions!
     await shutdownAllCoreStorageClients({ drain: true });

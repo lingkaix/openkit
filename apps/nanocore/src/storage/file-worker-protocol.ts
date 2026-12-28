@@ -1,7 +1,9 @@
 import type {
   AgentEnvironmentPackage,
+  ResourceCatalogDocument,
   WorkspaceDataSourcesConfigV2,
   WorkspaceExportManifest,
+  WorkspaceMcpServerCatalog,
   WorkspaceSettingsConfigV2,
 } from '@openkit/config-schema';
 import type { KnowledgeOwnerScope } from '@openkit/protocol';
@@ -865,6 +867,18 @@ export interface FileWorkerRestoredWorkspaceSqlConfigResult {
     readonly revisionId: string;
     readonly documentDigest: string;
     readonly document: WorkspaceDataSourcesConfigV2;
+  } | null;
+  readonly workspaceMcpCatalog: {
+    readonly revisionId: string;
+    readonly documentDigest: string;
+    readonly catalog: WorkspaceMcpServerCatalog;
+    readonly entryIdentities: ReadonlyMap<
+      string,
+      Pick<
+        ResourceCatalogDocument['mcp']['entries'][number],
+        'availability' | 'currentVersionDigest'
+      > & { bindingRevision: number | null }
+    >;
   } | null;
 }
 
