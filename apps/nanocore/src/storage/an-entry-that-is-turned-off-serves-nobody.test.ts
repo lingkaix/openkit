@@ -14,12 +14,6 @@ import {
   ensureInitialPolicyRevisionInTx,
   readActiveCompiledPolicyInTx,
 } from '../policy/policy-revision-kind.js';
-import { controlStoreFor } from '../storage/control-store.js';
-import { openCoreDb } from '../storage/db.js';
-import { ensureLayout, readDataRootLayoutMarker } from '../storage/fs-layout.js';
-import { requireInstallationAuditIdInTx } from '../storage/installation-audit.js';
-import { applyMigrations } from '../storage/migrate.js';
-import { createNanoHostDatabase } from '../storage/user-database.js';
 import { arrangeSwitchedOff, switchOf } from '../test-support/conversation-policy.js';
 import {
   applyStandingConfig,
@@ -65,6 +59,12 @@ import {
   workerTurn,
 } from '../test-support/outside-host.js';
 import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
+import { controlStoreFor } from './control-store.js';
+import { openCoreDb } from './db.js';
+import { ensureLayout, readDataRootLayoutMarker } from './fs-layout.js';
+import { requireInstallationAuditIdInTx } from './installation-audit.js';
+import { applyMigrations } from './migrate.js';
+import { createNanoHostDatabase } from './user-database.js';
 
 /*
  * An administrator can turn a group of entries off for the whole server. Then nobody gets anything
