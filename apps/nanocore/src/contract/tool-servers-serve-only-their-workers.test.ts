@@ -1,9 +1,14 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { copyRoot, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import {
+  applyStandingConfig,
+  copyRoot,
+  disposeCores,
+  ok,
+  readStandingConfig,
+  startCore,
+} from '../test-support/core-process.js';
 import { mcpToolDef } from '../test-support/mcp-action-fixture.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
 import {
@@ -18,6 +23,7 @@ import {
   seedWorkers,
   startTask,
   toolResult,
+  WORKER_AGENT,
   type WorkerSeed,
   type WorkerTurn,
   workerTurn,
@@ -106,9 +112,26 @@ beforeAll(async () => {
   await core.stop();
 
   without = { ...seed, team: { ...seed.team, dataRoot: await copyRoot(dataRoot) } };
-  const agent = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-  const text = await readFile(agent, 'utf8');
-  await writeFile(agent, text.replace(/"mcp":\s*\[\]/, `"mcp": [{ "id": "${SERVER}" }]`));
+  const withServer = await startCore({ dataRoot, mode: 'server', identified: true });
+  try {
+    const agentKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: WORKER_AGENT,
+    };
+    const currentAgent = await readStandingConfig(withServer, administrator.session, agentKey);
+    await applyStandingConfig(
+      withServer,
+      administrator.session,
+      agentKey,
+      { ...currentAgent.document, mcp: [{ id: SERVER }] },
+      currentAgent,
+      `Attach MCP server ${SERVER} to ${WORKER_AGENT}`
+    );
+  } finally {
+    await withServer.stop();
+  }
 });
 
 afterAll(async () => {
