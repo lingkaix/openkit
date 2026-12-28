@@ -6,7 +6,10 @@ import { policyDigest } from '@openkit/protocol/digest';
 import type { SwitchableRoute } from '@openkit/protocol/operations';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
-import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
+import {
+  ensureInitialPolicyRevisionInTx,
+  readActiveCompiledPolicyInTx,
+} from '../policy/policy-revision-kind.js';
 import { controlStoreFor } from '../storage/control-store.js';
 import { openCoreDb } from '../storage/db.js';
 import { ensureConfigTemplateSurface, ensureLayout } from '../storage/fs-layout.js';
@@ -314,14 +317,14 @@ const NOT_OFFERED = ['worker-control', 'nanohost'];
 describe('a stored switch of a group that Core cannot turn off', () => {
   it('turns nothing off', async () => {
     const stored = await storedDeploymentWithout(...NOT_OFFERED);
-    const { core, host, owner, task, worker } = stored;
     try {
+      const { core, host, owner, task, worker } = stored;
       for (const [entry, [use]] of Object.entries(ENTRIES))
         expect([entry, await use(stored)]).toEqual([entry, { status: 200, refusal: '' }]);
       await worker.finish();
       expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
     } finally {
-      await host.disconnect();
+      await stored.host.disconnect();
     }
   });
 
@@ -523,16 +526,25 @@ async function seedPredecessorPolicyRoot(
   try {
     applyMigrations(coreDb);
     controlStoreFor(coreDb.sqlite).write((tx) => {
-      ensureInitialPolicyRevisionInTx(
+      const expectedDigest = policyDigest(document);
+      const seeded = ensureInitialPolicyRevisionInTx(
         tx,
         { kind: 'server' },
         {
           origin: 'admitted-import',
           sourceFormat: 'legacy-server-jsonc-v1',
-          sourceDigest: policyDigest(document),
+          sourceDigest: expectedDigest,
           document,
         }
       );
+      const active = readActiveCompiledPolicyInTx(tx, { kind: 'server' });
+      if (
+        active.headRevisionId !== seeded.revisionId ||
+        active.revision.contentDigest !== expectedDigest ||
+        active.revision.document.statements.length !== document.statements.length
+      ) {
+        throw new Error('Predecessor Policy import did not activate the requested statements.');
+      }
     });
     if (options.withNanoHost) {
       createNanoHostDatabase(coreDb.sqlite, dataRoot);
@@ -599,6 +611,7 @@ async function storedDeploymentWithout(...groups: readonly string[]): Promise<De
   const place = await configureHost(dataRoot);
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
   const rootAdmin = await openSession(core, 'administrator');
+  expect(await switchedOff(core, rootAdmin)).toEqual([...groups]);
   const owner = await openSession(core, 'owner', 'sign-up');
   const workspaceId = ok(await core.call('workspace.create', { name: 'Shared' }, owner.session))
     .id as string;
@@ -625,12 +638,17 @@ async function storedDeploymentWithout(...groups: readonly string[]): Promise<De
   const host = new OutsideHost(place);
   await enrollHost(core, rootAdmin);
   await host.connect();
-  const preparation = await prepareImage(core, host, rootAdmin);
-  if (preparation.state !== 'resolved') {
-    throw new Error(`The preparation failed: ${JSON.stringify(preparation)}`);
+  try {
+    const preparation = await prepareImage(core, host, rootAdmin);
+    if (preparation.state !== 'resolved') {
+      throw new Error(`The preparation failed: ${JSON.stringify(preparation)}`);
+    }
+    ok(await activateImage(core, rootAdmin, preparation.result));
+    host.worker = (turn) => turn.start();
+    const task = await startTask(core, workspaceId, owner, threadId);
+    return { core, host, owner, token, programKey, task, worker: await workerTurn(host, task) };
+  } catch (error) {
+    await host.disconnect();
+    throw error;
   }
-  ok(await activateImage(core, rootAdmin, preparation.result));
-  host.worker = (turn) => turn.start();
-  const task = await startTask(core, workspaceId, owner, threadId);
-  return { core, host, owner, token, programKey, task, worker: await workerTurn(host, task) };
 }
