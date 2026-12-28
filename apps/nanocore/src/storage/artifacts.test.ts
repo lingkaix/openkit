@@ -22,6 +22,7 @@ import { artifactFilePayloadPath } from '../files/file-records.js';
 import { readArtifactFolder } from '../history/artifact-folders.js';
 import { openThread } from '../history/thread-commands.js';
 import { listThreadItems, workspaceHistory } from '../history/work-history.js';
+import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const OWNER = 'usr_00000000-0000-7000-8000-000000000001';
@@ -36,6 +37,7 @@ const as = (userId: string) =>
     kind: 'user',
     userId,
     isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
   });
 const actor = (id: string) => ({ kind: 'user' as const, id });
 const digestOf = (bytes: string) => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;

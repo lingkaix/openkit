@@ -1287,7 +1287,7 @@ export function writeTaskLinkRecord(tx: StorageWriteTx, input: WriteTaskLinkReco
       ],
       `INSERT INTO goal_card_tasks(thread_id,goal_id,card_id,payload_json,schema_version)
        VALUES(?,?,?,?,1)
-       ON CONFLICT(thread_id) DO UPDATE SET payload_json=json_patch(payload_json,excluded.payload_json)
+       ON CONFLICT(thread_id) DO UPDATE SET payload_json=excluded.payload_json
        WHERE goal_id=excluded.goal_id AND card_id=excluded.card_id`,
       [threadId, goalId, cardId, JSON.stringify(payload)]
     );

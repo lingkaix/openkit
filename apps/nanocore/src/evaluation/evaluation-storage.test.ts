@@ -12,7 +12,7 @@ import {
 import { openThread } from '../history/thread-commands.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createTurn, endTurn } from '../history/work-history-writes.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import {
   createWorkspaceFixture,
   type WorkspaceFixture,
@@ -42,6 +42,7 @@ describe('Evaluation internal storage checks', () => {
         kind: 'user',
         userId,
         isDeploymentAdministrator: false,
+        closed: EMPTY_CLOSED_THREADS,
       });
     const ctxFor = (userId: string, delivery: 'human' | 'model' = 'human') => ({
       kind: 'public' as const,
@@ -51,7 +52,12 @@ describe('Evaluation internal storage checks', () => {
         sessionId: 'auth_00000000-0000-7000-8000-000000000099',
       },
       actorRef: { kind: 'user' as const, id: userId },
-      caller: { kind: 'user' as const, userId, isDeploymentAdministrator: false },
+      caller: {
+        kind: 'user' as const,
+        userId,
+        isDeploymentAdministrator: false,
+        closed: EMPTY_CLOSED_THREADS,
+      },
       delivery,
       scope: { kind: 'workspace' as const, workspaceId: fixture.workspaceId },
     });
@@ -205,7 +211,12 @@ describe('Evaluation internal storage checks', () => {
           expiresAt,
         },
       }),
-      { kind: 'user', userId: OWNER, isDeploymentAdministrator: false }
+      {
+        kind: 'user',
+        userId: OWNER,
+        isDeploymentAdministrator: false,
+        closed: EMPTY_CLOSED_THREADS,
+      }
     );
     if (createdMat.mode !== 'create') throw new Error('Expected material create');
 

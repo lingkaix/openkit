@@ -265,7 +265,6 @@ describe('an outside agent of a person', () => {
     const { intentRevision: expectedRevision } = view.goal;
     for (const [operation, input] of [
       ['goal.intent.revise', { ...address, expectedRevision, intent: 'Compare three plans.' }],
-      ['goal.plan.approve', decide],
       ['goal.completion.accept', decide],
     ] as const) {
       const refused = await agent.call(operation, input, randomUUID());

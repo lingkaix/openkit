@@ -18,6 +18,7 @@ import { OperationError } from '../operation-error.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
+import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
 
 const tempRoots: string[] = [];
 
@@ -146,16 +147,19 @@ describe('Files Material off-Main storage operations', () => {
       kind: 'user' as const,
       userId: ownerId,
       isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
     };
     const memberCaller = {
       kind: 'user' as const,
       userId: memberId,
       isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
     };
     const outsiderCaller = {
       kind: 'user' as const,
       userId: outsiderId,
       isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
     };
     const expiresAt = '2026-12-29T08:00:00.000Z';
     const createRequestId = '11111111-1111-4111-8111-111111111111';
@@ -351,7 +355,12 @@ describe('Files Material off-Main storage operations', () => {
   it('A-PRT-105: makes no second change when a request comes again after its receipt is gone', async () => {
     const { dataRoot, workspaceId, ownerId, threadId } = createMaterialFixture();
     const operations = createMaterialOperationImplementations({ dataRoot });
-    const caller = { kind: 'user', userId: ownerId, isDeploymentAdministrator: false } as const;
+    const caller = {
+      kind: 'user',
+      userId: ownerId,
+      isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
+    } as const;
     const context = {
       kind: 'public',
       actor: { userId: ownerId, displayName: 'Owner', authMethod: 'session' },

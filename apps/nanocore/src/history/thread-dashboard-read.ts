@@ -1,6 +1,7 @@
 import type { ThreadTaskInput, TimelineItem } from '@openkit/app-api-schemas';
 import { type Item, type Thread, ThreadIdSchema } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
+import { readGoalThreadSummaryInTx } from '../goals/goal-task-state.js';
 import { StructuredWorkerDelegationRequestSchema } from '../internal-agents/delegation.js';
 import { contentMount } from '../storage/content-body.js';
 import {
@@ -8,7 +9,6 @@ import {
   StorageOperationRefusalError,
   type StorageReadContext,
 } from '../storage/core-write-operation-table.js';
-import { readGoalOfThread } from '../storage/lifecycle-bindings-agents.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import { mayReadThreadRecord, type StorageCaller } from '../storage/storage-caller.js';
 import { isReviewBackingArtifact } from './artifact-storage-operations.js';
@@ -135,7 +135,7 @@ function readDashboard(ctx: StorageReadContext, request: DashboardRequest): Stor
     placedItems: new Map(),
   };
   const activeRow = readActiveTurnRow(tx, owner, threadId);
-  const work = readGoalOfThread(tx, { workspaceId: owner.workspaceId, threadId });
+  const work = readGoalThreadSummaryInTx(tx, owner.workspaceId, threadId, caller);
   const current = activeRow ?? listTurnRowsBefore(tx, owner, threadId, END, 1)[0];
   return {
     thread: row.thread,
@@ -155,7 +155,7 @@ function readDashboard(ctx: StorageReadContext, request: DashboardRequest): Stor
     artifacts: readNewestOutputs(reader),
     taskInputCandidates: readTaskInputCandidates(reader),
     requests: readRequests(reader, caller, current?.turn.id ?? null),
-    goal: work && { open: work.goal.disposition === null, taskThreadIds: work.taskThreadIds },
+    goal: work && { open: work.open, taskThreadIds: work.taskThreadIds },
   };
 }
 

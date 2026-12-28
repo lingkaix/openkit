@@ -29,7 +29,7 @@ Workspace -> Thread -> Turn -> Item[]
 
 Agent workflow organizes that backbone into reusable mechanisms.
 
-Goal Mode is OpenKit's default workflow setup over those mechanisms: the person keeps the intent, one approved Plan version authorizes the work, and the Coordinator admits ordinary Tasks. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the entry rule. That setup is optimized for low-configuration, reviewable worker-agent work, but it is not the only valid workflow shape. [Architecture](architecture.md#app-and-channel) owns the App and Channel boundary.
+Goal Mode is OpenKit's default workflow setup over those mechanisms: the person keeps the intent and grants human delegation on the Goal, work lives on a living board of durable cards, optional board change batches may request approval, and the Coordinator admits ordinary Tasks within that delegation. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the entry rule. That setup is optimized for low-configuration, reviewable worker-agent work, but it is not the only valid workflow shape. [Architecture](architecture.md#app-and-channel) owns the App and Channel boundary.
 
 ## Principles
 
@@ -45,7 +45,7 @@ Goal Mode is OpenKit's default workflow setup over those mechanisms: the person 
 - Keep the default backbone small. Use workspace, thread, turn, item, artifact, approval, and Sandbox participant records before promoting richer workflow objects.
 - Move work forward in bounded, reviewable steps. A worker step should produce observable items, artifacts, evidence, pending human attention, or a terminal state before the next step begins.
 - Deliver the accepted worker request itself. A Turn-owned worker input must preserve the exact Coordinator-composed request; routing summaries, dashboard projections, context summaries, and checkpoints cannot substitute for that request or prove its delivery.
-- Keep human decisions explicit. Plan approval, user input, sensitive action approval, review, retry, refinement, acceptance, and stop decisions must be visible and auditable.
+- Keep human decisions explicit. Delegation, board change approval, user input, sensitive action approval, review, retry, refinement, acceptance, pause, and stop decisions must be visible and auditable.
 - Treat entries as projections. Web UI, desktop apps, automations, and future integrations may operate the same workflow mechanisms, but they do not redefine them. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the remote MCP and administrator CLI rule.
 - Keep agent-private loops private until Core needs them. Tool retries, model self-reflection, private planner traces, and runtime-native task graphs should not become core records unless Core must schedule, retry, show, approve, audit, or attach artifacts to them.
 - Avoid a `Core Agent` concept by default. Workflow orchestration is a Core responsibility, not a separate canonical agent unless a future design proves that abstraction is necessary.
@@ -105,7 +105,7 @@ This document owns:
 - reusable workflow mechanisms for Core-led worker-agent work
 - workflow mode and recipe composition boundaries
 - default workflow setup semantics
-- planning and the human approval of one exact Plan version as workflow mechanisms, ordinary bounded Tasks, gate, decision, evidence, checkpoint, context compaction, handoff, retry, refinement, stop, and closeout semantics. This document does not own the Goal record or the person's approval record.
+- living-board planning and human delegation as workflow mechanisms, ordinary bounded Tasks, gate, decision, evidence, checkpoint, context compaction, handoff, retry, refinement, stop, and closeout semantics. This document does not own the Goal record or the person's approval record.
 - the relationship between workflow mechanisms, current Goal Mode, worker execution, artifacts, evidence, and review. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the entry rule
 - the rule that prevents premature `TaskRun`-style core concepts
 - the concept-level meanings of `Judgement Grounding`, `Judgement`, `Candidate Set`, and `Improvement Input` as the human ground truth for improvement
@@ -209,7 +209,7 @@ The Core Assistant may handle quick replies, clarification, simple state reads, 
 
 When the request becomes a Goal, it calls the Goal owner's create operation.
 
-The Assistant chooses conversational mode within its admitted authority. Workflow Coordinator accepts only trusted explicit Task delegation, selects an eligible worker and composes the exact request without semantic reclassification; its outcomes are `worker_turn` and `blocked`. The mode service derives entry intent from the operation or accepted handoff, never from prose, and validates and applies effects under the existing admission and safety owners. Workflow Coordinator does not own Goal truth, a Goal Plan, or a Goal stop. It does not persist mode state, execute progression effects, or materialize and deliver worker context. The owning workflow boundary performs those effects through Core-owned records and services.
+The Assistant chooses conversational mode within its admitted authority. Workflow Coordinator accepts only trusted explicit Task delegation, selects an eligible worker and composes the exact request without semantic reclassification; its outcomes are `worker_turn` and `blocked`. The mode service derives entry intent from the operation or accepted handoff, never from prose, and validates and applies effects under the existing admission and safety owners. Workflow Coordinator does not own Goal truth, a Goal board or delegation, or a Goal stop. It does not persist mode state, execute progression effects, or materialize and deliver worker context. The owning workflow boundary performs those effects through Core-owned records and services.
 
 The Knowledge Manager owns knowledge retrieval support and knowledge maintenance. Before a bounded step, the owning workflow boundary may ask the Knowledge Manager for relevant knowledge or source material and supply the authorized result to the Workflow Coordinator. The Knowledge Manager returns source-traceable material, exclusions, uncertainty, or proposals; the Workflow Coordinator owns semantic inclusion and composition, while the workflow boundary owns persistence, materialization, and delivery.
 
@@ -232,12 +232,13 @@ Product modes are user-facing projections over the same Core work backbone.
 | --- | --- |
 | Chat Mode | Immediate answers, clarification, and lightweight state lookup inside Core. It does not start worker execution unless an explicit visible handoff enters another mode. |
 | Task Mode | Bounded, near-term delegated work with worker execution when needed. It does not require plan negotiation by default and escalates when work becomes multi-step, ambiguous, high-risk, multi-agent, or long-running. |
-| Goal Mode | One continuous outcome. The person states the outcome and its work-intent cards, approves one exact Plan version, and accepts an evidence-backed completion. A Coordinator admits ordinary Tasks inside that version. The board is a projection. There is no invisible autonomous loop. |
+| Goal Mode | One continuous outcome. The person states the outcome, living board cards, and human delegation, approves board change batches under the Goal approval policy, and accepts an evidence-backed completion. A Coordinator admits ordinary Tasks under that live delegation. The board is a projection over durable cards and change history. There is no invisible autonomous loop. |
 | Plan Mode | A product label for planning-heavy interaction. It does not require every workflow to begin with a plan or create a separate runtime. |
 
 - Chat Mode MUST NOT hide the execution of a Worker. Entry into Task Mode or Goal Mode MUST be explicit in Thread history, and each transition between modes MUST stay visible there. (`A-WRK-8`; tier 1; enforced by: review)
 - Task Mode MUST remain bounded delegated work. Goal Mode MUST remain one durable outcome, and its completion is the decision of a human. (`A-WRK-9`; tier 1; enforced by: `apps/nanocore/src/goals/goal-coordinator.test.ts` case "A-FLT-58: only a person ends a Goal as complete, and only by the exact result that still holds", review)
 - A product action that delegates new work to a Worker MUST create a Task execution Thread and MUST NOT create a parallel task lifecycle. (`A-WRK-10`; tier 2; enforced by: review)
+- Under A-POL-53 in [Policy](policy.md), a Goal MUST project one board for every active member and eligible administrator, while a Worker's view is bounded to its Task scope (A-POL-91 in [Policy](policy.md)). An attachment that later becomes unavailable MUST count for nothing in readiness, results, or approval without reviving an older result or reopening a finished Goal; a pending request citing it stays visible, refuses approval when it depends on what is gone, and MAY always be declined. (`A-WRK-37`; tier 1; enforced by: `apps/nanocore/src/contract/a-goal-projects-every-exit.test.ts` cases "every Workspace member and eligible administrator reads the same Goal board and graph including Goal-scoped Knowledge pages, while a non-member gets nothing", "marks a later-narrowed attachment as no longer available uniformly for all members, blocks start and revival, preserves finished Goals, and allows declining pending requests", "keeps an existing restricted Goal closed to unnamed readers, refuses new links until lifted, and still allows named readers to read, stop, and complete", and "bounds a Worker to its Task scope on Goal reads and graphs and returns concise receipts from Worker Goal writes", review)
 
 Task Mode is a non-trivial work path. It should route to a Workflow Coordinator and use bounded worker steps when worker-agent execution is required. A Task is its Thread and all of its Turns. A pending request's outcome, a later user message, or, when the Task was admitted under a Goal, an authorized Coordinator request, continues the same Task on a new Turn. Standalone Task Mode does not gain a loop.
 
@@ -245,7 +246,7 @@ Core should keep the routing decision explicit enough to explain why a request s
 
 An entry may operate Goal Mode. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states that rule. NanoCore remains the source of truth for Goal state.
 
-The Goal is one continuous outcome, its work-intent cards, and immutable Plan versions. Records outside that ownership stay usable.
+The Goal is one continuous outcome, its durable living-board cards, human delegations, and change history. Records outside that ownership stay usable.
 
 ## Workflow Modes And Recipes
 
@@ -263,8 +264,10 @@ The current default workflow setup is:
 
 ```text
 Goal Mode
-  + one approved Plan version before the Coordinator admits Tasks
-  + ordinary Tasks inside that version
+  + a living board of cards and human delegation on the Goal
+  + ordinary Tasks admitted within that delegation
+  + board change proposals for what lies outside that delegation
+  + completion only by a person's acceptance
   + Action Center projections for human attention
   + artifacts and evidence bundles
   + remote MCP guide as an entry. See Remote MCP Loop Projection.
@@ -272,7 +275,7 @@ Goal Mode
 
 This setup is recommended when the user wants reviewable worker-agent work without custom workflow configuration.
 
-The built-in default setup combines one approved Plan version for a Goal, ordinary Tasks inside that version, Action Center projections, artifacts, evidence bundles, and workspace review and apply records. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the entry rule. Its entries follow the [App and Channel boundary](architecture.md#app-and-channel). Approving the Plan version does not require a separate approval of each Task. An additional editorial review of Plan wording may be optional, and it never substitutes for the exact Plan approval.
+The built-in default setup combines a living board of cards and human delegation on a Goal, ordinary Tasks admitted within that delegation, board change proposals, Action Center projections, artifacts, evidence bundles, and workspace review and apply records. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the entry rule. Its entries follow the [App and Channel boundary](architecture.md#app-and-channel). The delegation is a person's decision, and no Task starts without it. A Task inside it needs no approval of its own. A change outside it, the completion of the Goal and each external effect that Policy reserves still need their own decision.
 
 That setup is a recommended composition of Core workflow mechanisms, not the definition of Agent Workflow itself.
 
@@ -395,7 +398,7 @@ OpenKit uses four human-attention kinds:
 
 Only Approval Gate and Elicitation Gate are pending human requests. When a step requests a blocking Gate, the Turn enters `Waiting`; approval or a continuable denial returns it to `Queued`, gate expiry fails it, and cancellation cancels it. A Gate carries an expiry bounded by its Turn deadline. Its outcome re-enters the same Turn when the lifecycle contract requeues it, as `docs/core/protocol.md` defines. The four kinds may compose without becoming four new Core objects or a parallel workflow engine.
 
-Action Center is a product and App API projection over pending human attention across these kinds. Plan approval and completion acceptance appear as pending requests. It helps users find required attention.
+Action Center is a product and App API projection over pending human attention across these kinds. Board change approval and completion acceptance appear as pending requests. It helps users find required attention.
 
 - Human attention MUST use the four kinds. Action Center MUST NOT become a new authority or replace the Thread narrative, the Item history, or the owning decision records. (`A-WRK-23`; tier 1; enforced by: review)
 - A human decision MUST be represented through visible workflow state, approval records, user-input records, review records, or other promoted projections of human attention. (`A-WRK-24`; tier 1; enforced by: review)

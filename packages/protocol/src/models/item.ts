@@ -14,6 +14,12 @@ import {
 } from '../common/ids.js';
 import { TimestampSchema } from '../common/timestamps.js';
 import { ActorRefSchema, UserActorRefSchema } from './actor.js';
+import {
+  GoalBoardChangeOpSchema,
+  GoalPinnedArtifactRefSchema,
+  GoalRoleMentionSchema,
+  GoalTaskRoleSchema,
+} from './goal-records.js';
 import { RetainedKnowledgeMaintenanceOutcomeSchema } from './knowledge-notebook.js';
 import { WorkOwnerSchema } from './work-owner.js';
 
@@ -309,6 +315,223 @@ export const ToolCallItemSchema = BaseItemSchema.extend({
   durationMs: z.number().int().nonnegative().nullable(),
 });
 
+export { GoalPinnedArtifactRefSchema, GoalTaskRoleSchema };
+
+const GoalEntryIdSchema = z.string().min(1).max(160);
+const GoalEntryRevisionSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+const GoalEntryDigestSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
+const GoalEntryTextSchema = z.string().trim().min(1).max(16_000);
+
+/** Stable mention target: Goal holder, a card role, or a person — never a transient agent instance. */
+export const GoalMentionTargetSchema = z.discriminatedUnion('kind', [
+  ...GoalRoleMentionSchema.options,
+  z
+    .object({
+      kind: z.literal('person'),
+      userId: UserIdSchema,
+    })
+    .strict(),
+]);
+
+/** Structured Goal handoff context carried on an agent-handoff Item. */
+export const GoalHandoffPayloadSchema = z
+  .object({
+    /** The receiving Turn identifies the exact start; a handoff is not a delivery. */
+    turnId: TurnIdSchema,
+  })
+  .strict();
+
+const goalEntryBase = {
+  author: ActorRefSchema,
+  goalId: GoalEntryIdSchema,
+  cardId: GoalEntryIdSchema.nullable(),
+  cardRevision: GoalEntryRevisionSchema.nullable(),
+  mentions: z.array(GoalMentionTargetSchema).max(20).optional(),
+  referencedCardIds: z.array(GoalEntryIdSchema).max(50).optional(),
+};
+
+/** Closed five structured Goal entry kinds plus fail-closed unknown placeholder on read. */
+export const GoalEntryPayloadSchema = z
+  .discriminatedUnion('kind', [
+    z
+      .object({
+        ...goalEntryBase,
+        kind: z.literal('note'),
+        body: GoalEntryTextSchema,
+      })
+      .strict(),
+    z
+      .object({
+        ...goalEntryBase,
+        kind: z.literal('decision'),
+        scope: z.enum(['card', 'line', 'goal']),
+        line: z.string().trim().min(1).max(120).nullable().optional(),
+        body: GoalEntryTextSchema,
+        rationale: z.string().trim().min(1).max(8_000),
+        replacesItemId: ItemIdSchema.nullable(),
+      })
+      .strict(),
+    z
+      .object({
+        ...goalEntryBase,
+        kind: z.literal('review'),
+        changeRevision: GoalEntryRevisionSchema,
+        outcome: z.enum(['accept', 'reject', 'request-changes', 'finding']),
+        category: z.string().trim().min(1).max(120).nullable(),
+        /** Card requirementRevision that this review verdict evaluates (prevents cross-requirement drift). */
+        requirementRevision: GoalEntryRevisionSchema.nullable(),
+        deliveryItemId: ItemIdSchema.nullable(),
+        deliveryDigest: GoalEntryDigestSchema.nullable(),
+        artifactRefs: z.array(GoalPinnedArtifactRefSchema).max(50).optional(),
+        body: GoalEntryTextSchema,
+      })
+      .strict(),
+    z
+      .object({
+        ...goalEntryBase,
+        kind: z.literal('measurement'),
+        metric: z.string().trim().min(1).max(160),
+        value: z.number().finite(),
+        unit: z.string().trim().min(1).max(64),
+        body: z.string().trim().min(1).max(4_000).optional(),
+      })
+      .strict(),
+    z
+      .object({
+        author: ActorRefSchema,
+        goalId: GoalEntryIdSchema,
+        cardId: GoalEntryIdSchema,
+        cardRevision: GoalEntryRevisionSchema,
+        requirementRevision: GoalEntryRevisionSchema,
+        /** Monotonic per-card node sequence assigned by Goals in tx; orders summaries across Threads without clocks. */
+        nodeOrder: z.number().int().positive(),
+        /** Monotonic Task sequence on this card (0 when authored on the Goal Thread). */
+        taskSequence: z.number().int().nonnegative(),
+        supersedesItemId: ItemIdSchema.nullable(),
+        body: GoalEntryTextSchema,
+        mentions: z.array(GoalMentionTargetSchema).max(20).optional(),
+        referencedCardIds: z.array(GoalEntryIdSchema).max(50).optional(),
+        kind: z.literal('summary'),
+      })
+      .strict(),
+    z
+      .object({
+        goalId: GoalEntryIdSchema,
+        cardId: GoalEntryIdSchema.nullable(),
+        cardRevision: GoalEntryRevisionSchema.nullable(),
+        kind: z.literal('unknown'),
+        unknownKind: z.string().min(1).max(160),
+      })
+      .strict(),
+  ])
+  .superRefine((entry, ctx) => {
+    if (entry.kind === 'decision') {
+      if (entry.scope === 'line' && !entry.line) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['line'],
+          message: 'A line-scoped decision requires a non-empty line.',
+        });
+      }
+      if (entry.scope === 'card' && entry.cardId === null) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['cardId'],
+          message: 'A card-scoped decision requires a cardId.',
+        });
+      }
+    }
+    if (entry.kind === 'review' && entry.outcome !== 'finding') {
+      if (entry.cardId === null) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['cardId'],
+          message: 'A formal review verdict requires a cardId.',
+        });
+      }
+      if (entry.deliveryItemId === null) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['deliveryItemId'],
+          message: 'A formal review verdict requires a deliveryItemId.',
+        });
+      }
+      if (entry.deliveryDigest === null) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['deliveryDigest'],
+          message: 'A formal review requires an exact delivery digest.',
+        });
+      }
+      if (entry.requirementRevision === null) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['requirementRevision'],
+          message: 'A formal review verdict requires requirementRevision.',
+        });
+      }
+    }
+  });
+
+/** The reviewer selects a delivery. Core resolves its requirement and Artifact versions. */
+const [note, decision, review, measurement, summary] = GoalEntryPayloadSchema.options;
+export const GoalEntryCommandSchema = z.discriminatedUnion('kind', [
+  note.omit({ author: true }),
+  decision.omit({ author: true }),
+  review.omit({
+    author: true,
+    changeRevision: true,
+    requirementRevision: true,
+    artifactRefs: true,
+  }),
+  measurement.omit({ author: true }),
+  summary.omit({ author: true }),
+]);
+
+// Exact inputs stay on the protected card revision, never in the shared Thread.
+const [create, edit, cut, replace, archive, restore] = GoalBoardChangeOpSchema.options;
+const boardAuditOperation = z.discriminatedUnion('op', [
+  create.omit({ upstreamInputs: true }).extend({ cardId: GoalEntryIdSchema.optional() }),
+  edit.omit({ upstreamInputs: true }),
+  cut,
+  replace,
+  archive,
+  restore,
+]);
+
+/** Durable planning-history record written on a Goal Thread Status Item for every committed board change. */
+export const GoalBoardChangeAuditSchema = z
+  .object({
+    goalId: GoalEntryIdSchema,
+    intentRevision: GoalEntryRevisionSchema,
+    changeRevision: GoalEntryRevisionSchema,
+    summary: GoalEntryTextSchema,
+    actorId: UserIdSchema,
+    operations: z.array(boardAuditOperation).min(1).max(100),
+    affectedCardRevisions: z
+      .array(
+        z
+          .object({
+            cardId: GoalEntryIdSchema,
+            revision: GoalEntryRevisionSchema,
+          })
+          .strict()
+      )
+      .max(200),
+    assignedCardIds: z.record(z.string(), GoalEntryIdSchema),
+  })
+  .strict();
+
+/** Periodic scan and wake metadata carried on a Coordinator wake Status Item. */
+export const GoalWakeTickPayloadSchema = z
+  .object({
+    goalId: GoalEntryIdSchema,
+    cadenceTickAt: TimestampSchema.nullable(),
+    missedTicks: z.number().int().nonnegative(),
+    reasons: z.array(z.string().min(1).max(160)).max(32),
+  })
+  .strict();
+
 /**
  * Handoff between agents.
  */
@@ -317,6 +540,7 @@ export const AgentHandoffItemSchema = BaseItemSchema.extend({
   fromAgentId: AgentIdSchema,
   toAgentId: AgentIdSchema,
   reason: z.string().nullable(),
+  goalHandoff: GoalHandoffPayloadSchema.optional(),
 });
 
 /**
@@ -325,6 +549,9 @@ export const AgentHandoffItemSchema = BaseItemSchema.extend({
 export const StatusItemSchema = BaseItemSchema.extend({
   /** Actual native result, never model-authored authority; the existing command receipt points to this Turn. */
   knowledgeMaintenanceResult: RetainedKnowledgeMaintenanceOutcomeSchema.optional(),
+  goalEntry: GoalEntryPayloadSchema.optional(),
+  goalBoardChange: GoalBoardChangeAuditSchema.optional(),
+  goalWakeTick: GoalWakeTickPayloadSchema.optional(),
   type: z.literal('status'),
   level: z.enum(['info', 'warning', 'error']),
   title: z.string().min(1),

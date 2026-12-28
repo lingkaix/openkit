@@ -7,6 +7,7 @@ import { StrictMode } from 'react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { boardDefaults } from '../../test/goal-fixtures';
 import { CascadeImpactList } from './CascadeImpactList';
 
 const WORKSPACE_ID = 'ws_00000000-0000-7b10-9af8-12fd37a880e0';
@@ -171,9 +172,8 @@ describe('CascadeImpactList (#978)', () => {
         },
         intent: 'Ship rc7 release',
         intentRevision: 0,
+        ...boardDefaults,
         intentHistory: [],
-        proposedPlanVersionId: null,
-        activePlanVersionId: null,
         disposition: 'cancelled',
         changeRevision: 2,
         consideredRevision: 0,
@@ -181,7 +181,6 @@ describe('CascadeImpactList (#978)', () => {
         updatedAt: '2026-12-24T00:00:00.000Z',
       },
       cards: [],
-      versions: [],
       tasks: [],
       requests: [],
       affected: RUNNING_PREVIEW.affected,
@@ -208,9 +207,8 @@ describe('CascadeImpactList (#978)', () => {
             },
             intent: 'Ship rc7 release',
             intentRevision: 0,
+            ...boardDefaults,
             intentHistory: [],
-            proposedPlanVersionId: null,
-            activePlanVersionId: null,
             disposition: null,
             changeRevision: 1,
             consideredRevision: 0,
@@ -218,7 +216,6 @@ describe('CascadeImpactList (#978)', () => {
             updatedAt: '2026-12-24T00:00:00.000Z',
           },
           cards: [],
-          versions: [],
           tasks: [],
           requests: [],
         }),
@@ -410,9 +407,7 @@ describe('CascadeImpactList (#978)', () => {
         }),
         'conversation.targets': vi.fn().mockResolvedValue({ targets: [] }),
         'attention.list': vi.fn().mockResolvedValue({ items: [] }),
-        'goal.read': vi
-          .fn()
-          .mockResolvedValue({ goal: null, cards: [], versions: [], tasks: [], requests: [] }),
+        'goal.read': vi.fn().mockResolvedValue({ goal: null, cards: [], tasks: [], requests: [] }),
         'workspace.list': vi.fn().mockResolvedValue({
           items: [
             {

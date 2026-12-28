@@ -11,7 +11,7 @@ import {
   showOutcomesEffects,
   unshownParts,
 } from './gate-outcomes.js';
-import { endPendingGatesOfTurn, SELECT_GATE_COLUMNS } from './gate-records.js';
+import { endPendingGate, SELECT_GATE_COLUMNS } from './gate-records.js';
 import type { HistoryReader, HistoryWriter } from './history-events.js';
 import type { ThreadRow } from './history-records.js';
 
@@ -136,17 +136,29 @@ export function closeOutRequests(
 ): void {
   const { tx, now } = writer;
   const { turnId, actor } = input;
-  const reason = closed.find(({ ends }) => ends)?.endsBy ?? 'thread-archived';
-  const raisingTurns = new Set(
-    closed.filter(({ ends }) => ends).map(({ gate }) => gate.raising_turn_id)
-  );
-  for (const raisingTurn of raisingTurns) {
-    endPendingGatesOfTurn(tx, {
-      turnId: raisingTurn,
-      reason,
-      endingActor: actor.kind === 'user' ? actor : { kind: 'system', id: 'archive' },
+  const endingActor =
+    actor.kind === 'user'
+      ? actor
+      : actor.kind === 'system'
+        ? { kind: 'system' as const, id: actor.id }
+        : { kind: 'system' as const, id: 'archive' };
+  const liveUpdatedAt = new Map<string, string>();
+  for (const { gate, ends, endsBy } of closed) {
+    if (!ends) continue;
+    const live = tx.get<{ state: string; updated_at: string }>(
+      'SELECT state, updated_at FROM pending_requests WHERE request_id = ?',
+      gate.request_id
+    );
+    if (!live || live.state !== 'pending') {
+      if (live) liveUpdatedAt.set(gate.request_id, live.updated_at);
+      continue;
+    }
+    endPendingGate(tx, gate, {
+      reason: endsBy ?? 'thread-archived',
+      endingActor,
       now,
     });
+    liveUpdatedAt.set(gate.request_id, now);
   }
   showOutcomes(
     writer,
@@ -158,7 +170,7 @@ export function closeOutRequests(
     },
     closed
   );
-  for (const { gate, ends, revokes, undelivered, outcome, unusedBecause } of closed) {
+  for (const { gate, revokes, undelivered, outcome, unusedBecause } of closed) {
     const requestId = gate.request_id;
     const patch: GateFactPatch = {
       ...(undelivered ? { delivery: 'closed-out' } : {}),
@@ -178,7 +190,7 @@ export function closeOutRequests(
       object: 'Gate',
       ownerModule: 'History',
       subjectKey: { requestId },
-      expectedVersion: ends ? now : gate.updated_at,
+      expectedVersion: liveUpdatedAt.get(requestId) ?? gate.updated_at,
       originalKey: `gate-closeout:${requestId}`,
       requestId,
       committedAt: now,

@@ -651,7 +651,12 @@ const gateMayBeApproved: EdgeGuard<'Gate'> = ({ tx, current, at }) => {
     current.raising_turn_id,
     current.thread_id
   );
-  if (!parent || !DECIDABLE_TURN_STATES.has(parent.status)) {
+  const outlivesFailedTurn =
+    current.kind === 'approval' &&
+    current.server_id === null &&
+    current.requester_kind === 'person' &&
+    current.governed_intent_json !== null;
+  if (!parent || (!outlivesFailedTurn && !DECIDABLE_TURN_STATES.has(parent.status))) {
     return 'a Turn that did not fail and was not stopped';
   }
   if (

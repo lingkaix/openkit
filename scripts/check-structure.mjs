@@ -115,6 +115,7 @@ export function analyzeStructure(repoRoot, options = {}) {
   }
 
   const uncheckedOwners = checkModuleEntries(directories, sources, ctx.moduleImports);
+  checkGoalRecordBoundary(sources);
   const parsedSet = new Set(parsed);
   const valueEdges = resolveEdges(ctx.valueImports, parsedSet);
   addCycles(findings, valueEdges, tarjan(parsed, valueEdges));
@@ -917,6 +918,61 @@ function checkModuleEntries(directories, sources, imports) {
   if (unused.size) fail(`unused entries: ${[...unused].join(', ')}`);
   const checked = new Set(byDirectory.values());
   return [...owners].filter((owner) => !checked.has(owner)).sort();
+}
+
+const GOAL_RECORD_READ_ALLOWLIST = new Set([
+  `${CORE_SRC}storage/lifecycle-bindings-agents.ts`,
+  `${CORE_SRC}storage/control-store.ts`,
+  `${CORE_SRC}storage-operations/workspace.ts`,
+  `${CORE_SRC}workspace/workspace-drain.ts`,
+  `${CORE_SRC}history/history-copy.ts`,
+  `${CORE_SRC}history/source-lineage-read.ts`,
+]);
+const RAW_GOAL_READER_SYMBOLS = new Set(['readGoal', 'readGoalOfThread']);
+const RAW_GOAL_TABLE_SQL = /\bFROM\s+(?:goals|goal_cards|goal_card_tasks)\b/i;
+
+/**
+ * Ensures no production exit outside `apps/nanocore/src/goals/` can read stored Goal rows
+ * directly via `readGoal`/`readGoalOfThread` or raw SQL on Goal tables.
+ */
+function checkGoalRecordBoundary(sources) {
+  for (const [rel, source] of sources) {
+    if (!rel.startsWith(CORE_SRC)) continue;
+    if (rel.startsWith(`${CORE_SRC}goals/`)) continue;
+    if (GOAL_RECORD_READ_ALLOWLIST.has(rel)) continue;
+    const visit = (node) => {
+      if (ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly) {
+        const bindings = node.importClause?.namedBindings;
+        if (bindings && ts.isNamedImports(bindings)) {
+          for (const element of bindings.elements) {
+            if (element.isTypeOnly) continue;
+            const imported = (element.propertyName ?? element.name).text;
+            if (RAW_GOAL_READER_SYMBOLS.has(imported)) {
+              const line = source.getLineAndCharacterOfPosition(element.getStart(source)).line + 1;
+              throw new Error(
+                `Goal record boundary: ${rel}:${line} imports raw ${imported} outside goals/ (use apps/nanocore/src/goals/index.ts)`
+              );
+            }
+          }
+        }
+      }
+      if (
+        (ts.isStringLiteral(node) ||
+          ts.isNoSubstitutionTemplateLiteral(node) ||
+          ts.isTemplateHead(node) ||
+          ts.isTemplateMiddle(node) ||
+          ts.isTemplateTail(node)) &&
+        RAW_GOAL_TABLE_SQL.test(node.text)
+      ) {
+        const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+        throw new Error(
+          `Goal record boundary: ${rel}:${line} queries raw Goal tables outside goals/ (use apps/nanocore/src/goals/index.ts)`
+        );
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+  }
 }
 
 function applyDigest(item, canonicalNames, source, rel, ctx) {

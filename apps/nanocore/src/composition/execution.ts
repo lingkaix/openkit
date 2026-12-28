@@ -19,6 +19,7 @@ import {
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { reportWorkerImageNotice } from '../diagnostics/setup.js';
 import type { CapturedCall } from '../history/approved-commands.js';
+import { closedThreadsOf, policyAuthorFacts } from '../history/thread-access.js';
 import type { ReadTurnExecutionFacts } from '../history/turn-operations.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from '../history/work-history.js';
 import { createHostFenceOperations } from '../hosts/host-fence.js';
@@ -54,6 +55,7 @@ import {
   findWorkerAdmissionForInferenceOffMain,
   type LiveTurnSandboxDrainInput,
   listOpenExecutionSandboxesOffMain,
+  readEffectiveLaunchOffMain,
   readLiveTurnSandboxDrainOffMain,
 } from '../runtime/execution-turn-storage-ops.js';
 import { createExternalTriggerOperationImplementations } from '../runtime/external-trigger-operations.js';
@@ -67,6 +69,7 @@ import { DEFINITION_REVIEW } from '../runtime/tool-definition-review.js';
 import { TOO_MANY_WAIT, type TurnExecution, type TurnStart } from '../runtime/turn-execution.js';
 import { concludeInstruction } from '../runtime/turn-steer-obligations.js';
 import { findWorkerCheckpointByTurnOffMain } from '../runtime/worker-checkpoints.js';
+import { readerOf } from '../runtime/worker-context.js';
 import { readTakenContext } from '../runtime/worker-context-record.js';
 import type { WorkerControlGateway } from '../runtime/worker-control-gateway.js';
 import { createWorkerCredentialHelper } from '../runtime/worker-credential-helper.js';
@@ -140,6 +143,8 @@ export interface ExecutionCoreModule extends CoreModule {
   bindWorkerImageOutcome(handler: WorkerImageOutcomeHandler): void;
   /** The existing scan wakes one other pass. Null removes it. */
   bindKnowledgeScan(scan: (() => void) | null): void;
+  /** The existing scan wakes the Goal timed-check pass (startAt, dueAt, review cadence). Null removes it. */
+  bindGoalScan(scan: (() => void) | null): void;
 }
 
 /** When Core looks at the time limits of the Volume deletions again after a look failed. */
@@ -164,6 +169,34 @@ export function createExecutionModule(
     );
   };
 
+  const loadAdminClosed = (actor: Actor, workspaceIds: readonly string[]) => {
+    const uniqueWorkspaceIds = [...new Set(workspaceIds.filter((id) => id.length > 0))];
+    const extraUserIds = new Set<string>([actor.userId]);
+    const includeAdminTokensForUserIds = new Set<string>();
+    for (const workspaceId of uniqueWorkspaceIds) {
+      const authors = policyAuthorFacts({ runtimeConfig }, workspaceId);
+      for (const userId of authors.includeAdminTokensForUserIds ?? []) {
+        includeAdminTokensForUserIds.add(userId);
+      }
+      for (const userId of authors.extraUserIds ?? []) extraUserIds.add(userId);
+    }
+    return withWorkerWorkspaceMembership(
+      admission,
+      {
+        ...workspaceAuthority(admission, actor),
+        ...(includeAdminTokensForUserIds.size > 0
+          ? { includeAdminTokensForUserIds: [...includeAdminTokensForUserIds] }
+          : {}),
+        ...(uniqueWorkspaceIds.length === 1
+          ? { mode: 'workspace' as const, workspaceId: uniqueWorkspaceIds[0]! }
+          : { mode: 'all' as const }),
+        extraUserIds: [...extraUserIds],
+      },
+      () =>
+        closedThreadsOf({ dataRoot, runtimeConfig }, { kind: 'public', actor }, uniqueWorkspaceIds)
+    );
+  };
+
   const resumePreparationActor = async (
     workspaceId: string,
     userId: string,
@@ -183,9 +216,10 @@ export function createExecutionModule(
         }
         const actor: Actor = { kind: 'local', userId };
         await requireCurrentAdministrator(actor);
+        const closed = await loadAdminClosed(actor, [workspaceId]);
         return {
           actor,
-          caller: { kind: 'user', userId, isDeploymentAdministrator: true },
+          caller: { kind: 'user', userId, isDeploymentAdministrator: true, closed },
           signal: shutdown,
         };
       }
@@ -224,9 +258,10 @@ export function createExecutionModule(
           ...(adminTokenId ? { adminTokenId } : {}),
         };
         await requireCurrentAdministrator(actor);
+        const closed = await loadAdminClosed(actor, [workspaceId]);
         return {
           actor,
-          caller: { kind: 'user', userId, isDeploymentAdministrator: true },
+          caller: { kind: 'user', userId, isDeploymentAdministrator: true, closed },
           signal: shutdown,
         };
       }
@@ -251,9 +286,10 @@ export function createExecutionModule(
         tokenScope: 'server-admin',
       };
       await requireCurrentAdministrator(actor);
+      const closed = await loadAdminClosed(actor, [workspaceId]);
       return {
         actor,
-        caller: { kind: 'user', userId, isDeploymentAdministrator: true },
+        caller: { kind: 'user', userId, isDeploymentAdministrator: true, closed },
         signal: shutdown,
       };
     } catch {
@@ -451,10 +487,17 @@ export function createExecutionModule(
       throw new Error('Resident storage group is unavailable.');
     }
     const expected = affectedStorage[0]!;
+    const personalWorkspaceId = await resolvePersonalWorkspaceId(actor.userId);
     const caller: StorageCaller = {
       kind: 'user',
       userId: actor.userId,
       isDeploymentAdministrator: isDeploymentAdminActor(actor),
+      closed: await loadAdminClosed(
+        actor,
+        personalWorkspaceId
+          ? [personalWorkspaceId, replaceNow.workspaceId]
+          : [replaceNow.workspaceId]
+      ),
     };
     const requireAuthority = async () => {
       const candidate = await workerEnvironmentPreparation.readResolved(
@@ -772,11 +815,57 @@ export function createExecutionModule(
         });
       const history = { ...workspaceHistory(dataRoot, workspaceId, CORE_CALLER), signal: shutdown };
       const turn = await getTurn(history, turnId);
+      const effectiveLaunch = await readEffectiveLaunchOffMain(
+        dataRoot,
+        { workspaceId, threadId: turn.threadId, turnId },
+        shutdown
+      );
+      const packageSnapshotId =
+        effectiveLaunch?.launchId === launchId ? effectiveLaunch.inputRef : null;
+      const workerAdmission = packageSnapshotId
+        ? await readWorkerAdmission({
+            workspaceId,
+            threadId: turn.threadId,
+            turnId,
+            launchId,
+            packageSnapshotId,
+          })
+        : null;
+      if (!workerAdmission || !packageSnapshotId) {
+        throw new OperationError(
+          'recovery_required',
+          'The active admission for this Worker input report could not be found.',
+          409
+        );
+      }
+      const reader = await readerOf(
+        { dataRoot, runtimeConfig },
+        {
+          workspaceId,
+          turn,
+          agentId: turn.agentId ?? 'agent_codex_host',
+          launchId,
+          packageSnapshotId,
+          requestId: effectiveLaunch?.requestId ?? submissionId,
+          authority: {
+            workspaceId,
+            triggerActor: workerAdmission.triggerActor,
+            credentialRef: workerAdmission.credentialRef ?? null,
+            serverAdminTokenId: workerAdmission.serverAdminTokenId,
+          },
+        }
+      );
+      const readerHistory = {
+        ...workspaceHistory(dataRoot, workspaceId, reader.caller),
+        signal: shutdown,
+      };
       await recordInputConsumed(
         history,
         turn,
         { launchId, leaseId },
-        { submissionId, inputDigest }
+        { submissionId, inputDigest },
+        readerHistory,
+        reader.isOwnOpen ? readerHistory : history
       );
     },
     observationKeeper: ({ workspaceId, turnId }) =>
@@ -906,12 +995,18 @@ export function createExecutionModule(
   let automationScanTimer: ReturnType<typeof setInterval> | null = null;
   let automationScanInFlight: Promise<void> | null = null;
   let knowledgeScan: (() => void) | null = null;
+  let goalScan: (() => void) | null = null;
   const runScheduledScanTick = (): void => {
     if (!shutdown.aborted) {
       try {
         knowledgeScan?.();
       } catch (error) {
         logRedactedErrorCause('knowledge_daily_maintenance_failed', error, {});
+      }
+      try {
+        goalScan?.();
+      } catch (error) {
+        logRedactedErrorCause('goal_timed_scan_failed', error, {});
       }
     }
     if (shutdown.aborted || automationScanInFlight) return;
@@ -1021,6 +1116,9 @@ export function createExecutionModule(
     },
     bindKnowledgeScan: (scan) => {
       knowledgeScan = scan;
+    },
+    bindGoalScan: (scan) => {
+      goalScan = scan;
     },
     stopWorkersOf: turnRunner.stopWorkersOf,
     replaceSecretFile: turnRunner.replaceSecretFile,

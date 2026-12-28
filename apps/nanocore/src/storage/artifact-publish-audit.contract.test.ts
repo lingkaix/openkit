@@ -58,7 +58,7 @@ import { getCoreStorageClient } from './core-write-entry.js';
 import type { StorageWriteTx } from './core-write-operation-table.js';
 import { openWorkspaceDb } from './db.js';
 import { resolveDataRootPath } from './fs-layout.js';
-import { CORE_CALLER, type StorageCaller } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS, type StorageCaller } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
@@ -119,6 +119,7 @@ async function setupAdminWorkspace() {
     kind: 'user',
     userId: adminUserId,
     isDeploymentAdministrator: true,
+    closed: EMPTY_CLOSED_THREADS,
   };
   const actor: ActorRef = { kind: 'user', id: adminUserId };
   const adminScope = workspaceHistory(fixture.dataRoot, fixture.workspaceId, caller);
@@ -961,6 +962,7 @@ describe('artifact publication Audit event (A-EVD-1, A-EVD-4, A-EVD-6, A-EVD-7, 
           kind: 'user',
           userId: actor.id,
           isDeploymentAdministrator: true,
+          closed: EMPTY_CLOSED_THREADS,
         }),
         {
           actor,

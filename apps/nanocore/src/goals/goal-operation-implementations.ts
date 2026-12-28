@@ -2,38 +2,64 @@ import type { GOAL_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import type { CoreServices } from '../composition/core-module.js';
 import { formatCascadeConfirmationRefusal, previewCascadeImpact } from '../history/work-lineage.js';
 import type { NameNewThread } from '../llm/title-generation.js';
+import { admitRequest } from '../operation-admission.js';
 import {
   type AdmittedOperationContext,
   type FamilyImplementations,
   publicOperationActor,
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { type Change, goalOperations } from './goal-commands.js';
 import type { GoalCoordinator } from './goal-coordinator.js';
-import { COMPLETION_ACCEPTANCE, PLAN_APPROVAL } from './goal-decisions.js';
+import { BOARD_CHANGE_APPROVAL, COMPLETION_ACCEPTANCE } from './goal-decisions.js';
+import {
+  assertWorkspaceWideKnowledgePages,
+  readProjectedGoal,
+  readProjectedGoalGraph,
+} from './index.js';
 
 type OmitAuthority<T> = T extends Change
   ? Omit<T, 'caller' | 'actor' | 'coordinatorTurnId'>
   : never;
 
-/** Work that the Coordinator does itself. Everything else about a Goal is for a person to decide. */
+/** Work that the Coordinator does itself. Delegation, settings, pause/resume and approvals belong to people. */
 const COORDINATOR_WORK: readonly string[] = [
   'goal.card.create',
   'goal.card.edit',
   'goal.card.cancel',
-  'goal.plan.propose',
+  BOARD_CHANGE_APPROVAL,
+  'goal.entry.add',
   COMPLETION_ACCEPTANCE,
 ] satisfies Change['operation'][];
 
 /** Only the operation entry supplies who gives a command: a person, or a Turn of the Coordinator. */
 export function createGoalOperationImplementations(
-  { dataRoot, invoke }: Pick<CoreServices, 'dataRoot' | 'invoke'>,
+  { admission, dataRoot, invoke }: Pick<CoreServices, 'admission' | 'dataRoot' | 'invoke'>,
   coordinator: GoalCoordinator,
   nameNewThread: NameNewThread
 ) {
+  const readContextOf = (context: AdmittedOperationContext) => ({
+    caller: context.caller,
+    toModel: context.kind === 'coordinator' || context.delivery === 'model',
+    signal: context.signal,
+  });
+
+  const linkedKnowledgePagesOf = (input: OmitAuthority<Change>): readonly string[] => {
+    if (input.operation === 'goal.card.create' || input.operation === 'goal.card.edit') {
+      return input.designatedKnowledgePages ?? [];
+    }
+    if (input.operation === BOARD_CHANGE_APPROVAL) {
+      return input.operations.flatMap((op) =>
+        op.op === 'card.create' || op.op === 'card.edit' ? (op.designatedKnowledgePages ?? []) : []
+      );
+    }
+    return [];
+  };
+
   async function commandWithReplay(
     context: AdmittedOperationContext,
     input: OmitAuthority<Change>
@@ -42,23 +68,78 @@ export function createGoalOperationImplementations(
       context.kind === 'coordinator' && COORDINATOR_WORK.includes(input.operation);
     if (context.kind !== 'public' && !byCoordinator)
       throw new OperationError('forbidden', 'A person must issue this Goal command.', 403);
-    const target = await workspaceTarget(dataRoot, input.workspaceId, {
-      access: 'write',
-      signal: context.signal,
-    });
+    const actor = publicOperationActor(context);
+    // A creation may publish a handoff on its origin. An entry can be written on a Task.
+    const destination =
+      input.operation === 'goal.create'
+        ? input.originThreadId
+        : input.operation === 'goal.entry.add' && input.targetThreadId !== input.threadId
+          ? input.targetThreadId
+          : undefined;
     await context.recheckAdmission?.();
-    const result = await getCoreStorageClient(dataRoot).write(
-      target,
-      goalOperations.ops[input.operation],
-      {
-        ...input,
-        ...(byCoordinator ? { coordinatorTurnId: context.turnId } : {}),
-        caller: context.caller,
-        actor: publicOperationActor(context),
-      },
-      { signal: context.signal }
-    );
-    const { goal } = result.value;
+    const linkedKnowledgePages = linkedKnowledgePagesOf(input);
+    if (linkedKnowledgePages.length > 0 && input.operation !== 'goal.create') {
+      await assertWorkspaceWideKnowledgePages(
+        dataRoot,
+        {
+          workspaceId: input.workspaceId,
+          threadId: input.threadId,
+          goalId: input.goalId,
+          pages: linkedKnowledgePages,
+        },
+        context.caller,
+        context.signal
+      );
+    }
+    const write = async (caller: typeof context.caller) => {
+      const target = await workspaceTarget(dataRoot, input.workspaceId, {
+        access: 'write',
+        signal: context.signal,
+      });
+      return getCoreStorageClient(dataRoot).write(
+        target,
+        goalOperations.ops[input.operation],
+        {
+          ...input,
+          ...(byCoordinator ? { coordinatorTurnId: context.turnId } : {}),
+          contentRoot: contentMount(dataRoot, { kind: 'workspace', workspaceId: input.workspaceId })
+            .root,
+          caller,
+          actor,
+        },
+        { signal: context.signal }
+      );
+    };
+    const result = destination
+      ? await admitRequest(
+          admission,
+          actor,
+          {
+            workspaceId: input.workspaceId,
+            threadId: destination,
+            policyOperation: 'workspace.write',
+            mutating: true,
+          },
+          write
+        )
+      : await write(context.caller);
+    const writtenGoal = result.value.goal;
+    const projectedValue = writtenGoal
+      ? {
+          ...(await readProjectedGoal(
+            dataRoot,
+            {
+              workspaceId: writtenGoal.workspaceId,
+              threadId: writtenGoal.threadId,
+              goalId: writtenGoal.goalId,
+            },
+            readContextOf(context)
+          )),
+          ...(result.value.affected !== undefined ? { affected: result.value.affected } : {}),
+        }
+      : result.value;
+    const projectedResult = { ...result, value: projectedValue };
+    const { goal } = projectedValue;
     if (goal) void coordinator.changed(goal.workspaceId, goal.threadId);
     if (goal && !result.replayed && input.operation === 'goal.create')
       nameNewThread({
@@ -66,7 +147,7 @@ export function createGoalOperationImplementations(
         actor: context.actorRef,
         requestActor: publicOperationActor(context),
       });
-    return result;
+    return projectedResult;
   }
   async function command(context: AdmittedOperationContext, input: OmitAuthority<Change>) {
     return (await commandWithReplay(context, input)).value;
@@ -131,24 +212,25 @@ export function createGoalOperationImplementations(
       workspaceId,
       threadId,
       goalId,
-    }: { workspaceId: string; threadId: string; goalId?: string | undefined }
+      inputAt,
+    }: {
+      workspaceId: string;
+      threadId: string;
+      goalId?: string | undefined;
+      inputAt?: { cardId: string; revision: number } | undefined;
+    }
   ) {
-    const target = await workspaceTarget(dataRoot, workspaceId, {
-      access: 'read',
-      signal: context.signal,
-    });
     await context.recheckAdmission?.();
-    return getCoreStorageClient(dataRoot).read(
-      target,
-      goalOperations.ops.read,
-      { workspaceId, threadId, goalId, caller: context.caller },
-      { signal: context.signal }
+    return readProjectedGoal(
+      dataRoot,
+      { workspaceId, threadId, goalId, inputAt },
+      readContextOf(context)
     );
   }
   /** The same decision as `approval.respond`, answered with the Goal that it changed. */
   async function decide(
     context: AdmittedOperationContext,
-    operation: typeof PLAN_APPROVAL | typeof COMPLETION_ACCEPTANCE,
+    operation: typeof BOARD_CHANGE_APPROVAL | typeof COMPLETION_ACCEPTANCE,
     input: {
       workspaceId: string;
       threadId: string;
@@ -188,15 +270,45 @@ export function createGoalOperationImplementations(
     'goal.create': (input, context) => command(context, { ...input, operation: 'goal.create' }),
     'goal.intent.revise': (input, context) =>
       command(context, { ...input, operation: 'goal.intent.revise' }),
+    'goal.settings.update': (input, context) =>
+      command(context, { ...input, operation: 'goal.settings.update' }),
+    'goal.pause': (input, context) => command(context, { ...input, operation: 'goal.pause' }),
+    'goal.resume': (input, context) => command(context, { ...input, operation: 'goal.resume' }),
     'goal.card.create': (input, context) =>
       command(context, { ...input, operation: 'goal.card.create' }),
     'goal.card.edit': (input, context) =>
       command(context, { ...input, operation: 'goal.card.edit' }),
     'goal.card.cancel': (input, context) =>
       runCascadingGoalCommand(context, 'goal.card.cancel', input),
-    'goal.plan.propose': (input, context) =>
-      command(context, { ...input, operation: 'goal.plan.propose' }),
-    'goal.plan.approve': (input, context) => decide(context, PLAN_APPROVAL, input),
+    'goal.change.propose': (input, context) => {
+      const { summary, operations, applyDirectly, pendingRequestId, decision, ...address } = input;
+      if (summary && operations && !pendingRequestId && !decision) {
+        return command(context, {
+          ...address,
+          summary,
+          operations,
+          ...(applyDirectly !== undefined ? { applyDirectly } : {}),
+          operation: BOARD_CHANGE_APPROVAL,
+        });
+      }
+      if (summary || operations || !pendingRequestId || !decision) {
+        throw new OperationError(
+          'invalid_request',
+          'Give either a board change batch (summary and operations), or a pendingRequestId and decision.',
+          400
+        );
+      }
+      return decide(context, BOARD_CHANGE_APPROVAL, { ...address, pendingRequestId, decision });
+    },
+    'goal.entry.add': (input, context) => {
+      return command(context, {
+        ...input,
+        entry: input.entry,
+        operation: 'goal.entry.add',
+      });
+    },
+    'goal.conversation.link': (input, context) =>
+      command(context, { ...input, operation: 'goal.conversation.link' }),
     'goal.completion.accept': (input, context) => {
       const { candidate, pendingRequestId, decision, ...address } = input;
       if (candidate && !pendingRequestId && !decision)
@@ -211,5 +323,18 @@ export function createGoalOperationImplementations(
     },
     'goal.cancel': (input, context) => runCascadingGoalCommand(context, 'goal.cancel', input),
     'goal.read': (input, context) => view(context, input),
-  } satisfies Partial<FamilyImplementations<typeof GOAL_OPERATION_DEFINITIONS>>;
+    'goal.graph': async (input, context) => {
+      await context.recheckAdmission?.();
+      return readProjectedGoalGraph(
+        dataRoot,
+        {
+          workspaceId: input.workspaceId,
+          threadId: input.threadId,
+          goalId: input.goalId,
+          cardId: input.cardId,
+        },
+        readContextOf(context)
+      );
+    },
+  } satisfies FamilyImplementations<typeof GOAL_OPERATION_DEFINITIONS>;
 }

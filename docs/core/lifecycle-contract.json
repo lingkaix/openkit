@@ -1236,15 +1236,15 @@
       "object": "Goal",
       "from": "Blocked",
       "to": "Active",
-      "trigger": "Interim Gate(goal_milestone | escalation) resolved via G_1 (Approved) or actionable G_2 (Denied(changes_requested)).",
-      "guard": "Goal == Blocked, Workspace == Active, clamped now < Goal.deadline_at, 0 Pending Goal Gates, and Policy/ceiling valid.",
+      "trigger": "Authorized human resumes a paused Goal.",
+      "guard": "Goal == Blocked (paused), Workspace == Active, and acting human's current Policy permits Goal resume.",
       "writer": "Core Workspace Runtime",
       "protocol": "none",
-      "effects": "Single Workspace DB transaction sets Goal = Active and enqueues unique wakeup in coordinator Agent Thread inbox -> Turn(Queued).",
+      "effects": "Single Workspace DB transaction clears Goal.paused, sets Goal = Active, and advances changeRevision so the Coordinator resumes at the next due wake.",
       "premises": ["PM1", "PM2", "PM7", "PM9"],
       "exit": {
-        "deadline": "Clamped Goal.deadline_at (and Gate.expires_at) at zero compute",
-        "disposition": "G1_ -> Active on interim approval/feedback, or G4_ -> Stopping on final sign-off, rejection, expiry, or cancel."
+        "deadline": "Explicit human resume or cancel",
+        "disposition": "G1_ -> Active on authorized human resume, or G4_ -> Stopping on final sign-off, failure, or cancel."
       }
     },
     {
@@ -1252,15 +1252,15 @@
       "object": "Goal",
       "from": "Active",
       "to": "Blocked",
-      "trigger": "Coordinator opens Goal-level Gate (goal_milestone | final_signoff | escalation).",
-      "guard": "Goal == Active, 0 non-terminal coordinator Turns, and clamped now < Goal.deadline_at.",
+      "trigger": "Authorized human pauses an active Goal.",
+      "guard": "Goal == Active, Workspace == Active, and acting human's current Policy permits Goal pause.",
       "writer": "Core Workspace Runtime",
       "protocol": "none",
-      "effects": "Single Workspace DB transaction creates Gate(Pending, expires_at <= Goal.deadline_at) and sets Goal = Blocked.",
+      "effects": "Single Workspace DB transaction records Goal.paused and sets Goal = Blocked, preventing new Worker dispatches until resumed.",
       "premises": ["PM1", "PM2", "PM7", "PM9"],
       "exit": {
-        "deadline": "Clamped Goal.deadline_at, conditional next_wakeup_at timer, and aggregate ceiling budget",
-        "disposition": "G2_ -> Blocked on human gate, or G3_ -> Stopping on completion, failure/expiry, or cancel."
+        "deadline": "Explicit human resume or cancel",
+        "disposition": "G2_ -> Blocked on human pause, or G3_ -> Stopping on accepted completion, failure, or cancel."
       }
     },
     {

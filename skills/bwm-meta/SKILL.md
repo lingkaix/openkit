@@ -9,7 +9,7 @@ Help a human move their business into OpenKit through a reviewable Workspace set
 
 ## Establish the work
 
-The human creates an empty Workspace, loads this Skill and starts an onboarding Goal. Confirm the Workspace, Goal, responsible human, requested outcomes, supplied materials, system connections and effect limits. Read the current Plan and work only on the ordinary Task admitted after its exact approval. Do not create a Workspace as a Worker. Ask the responsible human about work outside that Plan; only that person completes the Goal.
+The human creates an empty Workspace, loads this Skill and starts an onboarding Goal. Confirm the Workspace, Goal, responsible human, requested outcomes, supplied materials, system connections and effect limits. Read the assigned card and active Goal constraints and work only on the ordinary Task admitted under the responsible human's Goal delegation. Do not create a Workspace as a Worker. Ask the responsible human about work outside that card or delegation; only that person completes the Goal.
 
 For an existing Workspace, read its current setup before proposing changes. Use only capabilities supplied to this Worker. Discover and describe public operations and use the Tool names actually supplied, rather than deriving aliases. Return unavailable management actions as retained proposals to an authorized coordinator or human; do not acquire management credentials or add a tool path.
 

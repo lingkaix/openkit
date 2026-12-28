@@ -6,7 +6,13 @@ import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/
 import { useRef } from 'react';
 import { useCoreClient } from '../../app/core-client';
 import { accountGeneration } from '../account/generation';
+import { useAccountIdentity } from '../account/session';
 import { workspaceKeys } from '../workspace/data';
+import {
+  type GoalAgentChoice,
+  type GoalDelegationProposal,
+  withGoalContainer,
+} from './goal-authority';
 
 export { useCurrentWorkspaceId } from '../chat/data';
 /** One server-owned, version-keyed Artifact Review projection. */
@@ -27,6 +33,58 @@ export const goalKeys = {
   reviews: (workspaceId: string, artifactId: string) =>
     ['artifact-reviews', workspaceId, artifactId] as const,
 };
+const EMPTY_AGENTS: readonly GoalAgentChoice[] = [];
+
+/** Lists enabled Worker agents available in one Workspace for explicit Goal permission selection. */
+export function useGoalWorkspaceAgents(workspaceId: string | null, enabled: boolean) {
+  const client = useCoreClient();
+  const hasOp = typeof client.operations?.['workspace.resources'] === 'function';
+  const query = useQuery<readonly GoalAgentChoice[]>({
+    queryKey: ['goal-workspace-agents', workspaceId ?? ''],
+    enabled: enabled && Boolean(workspaceId) && hasOp,
+    retry: false,
+    queryFn: async ({ signal }) => {
+      const response = await client.operations['workspace.resources'](
+        { workspaceId: workspaceId as string },
+        { signal }
+      );
+      return response.agents
+        .filter((agent) => agent.status === 'enabled' && agent.id !== 'goal-coordinator')
+        .map((agent) => ({ id: agent.id, name: agent.name }));
+    },
+  });
+  return {
+    agents: query.data ?? EMPTY_AGENTS,
+    isLoading: hasOp && enabled && Boolean(workspaceId) && query.isPending,
+    isError: query.isError,
+    refetch: () => void query.refetch(),
+  };
+}
+
+/**
+ * Resolves the signed-in user ID for Goal authority gating. Fails closed (`null`) whenever identity
+ * is pending, errored, or unverified so non-responsible readers never see permission controls.
+ */
+export function useGoalViewerUserId(enabled: boolean): string | null {
+  const client = useCoreClient();
+  const identity = useAccountIdentity();
+  const hasCallerRead = typeof client.operations?.['caller.read'] === 'function';
+  const fallbackCaller = useQuery<string | null>({
+    queryKey: ['goal-viewer-caller', accountGeneration()],
+    enabled: enabled && !identity.isSuccess && !identity.isError && hasCallerRead,
+    retry: false,
+    gcTime: 0,
+    queryFn: async ({ signal }) => {
+      const caller = await client.operations['caller.read']({}, { signal });
+      return caller.userId;
+    },
+  });
+  if (identity.isSuccess) return identity.data.userId;
+  if (identity.isError) return null;
+  if (fallbackCaller.isSuccess) return fallbackCaller.data;
+  return null;
+}
+
 /** Reads only current owner projections; reading never proposes or admits work. */
 export function useGoalView(workspaceId: string | null, threadId: string) {
   const client = useCoreClient();
@@ -48,7 +106,107 @@ export function useGoalView(workspaceId: string | null, threadId: string) {
     refetchIntervalInBackground: false,
   });
 }
-type Command = Exclude<keyof typeof GOAL_OPERATION_DEFINITIONS, 'goal.read'>;
+export interface CreateGoalResult {
+  readonly view: GoalView;
+  readonly permissionGrantFailed: boolean;
+}
+
+/**
+ * Creates a Goal without delegation first so Core assigns the authoritative Goal ID, then applies
+ * any explicitly chosen Coordinator permission via `goal.intent.revise` using Core's returned ID.
+ * If the permission step fails, returns the created Goal view with `permissionGrantFailed: true`
+ * so the caller opens the Goal and directs the person to grant permission on the page.
+ */
+export async function createGoalWithOptionalPermission(
+  client: CoreClient,
+  input: {
+    readonly workspaceId: string;
+    readonly intent: string;
+    readonly originThreadId?: string;
+    readonly createRequestId: string;
+    readonly reviseRequestId: string;
+    readonly delegation?: GoalDelegationProposal;
+  }
+): Promise<CreateGoalResult> {
+  const created = await client.operations['goal.create']({
+    workspaceId: input.workspaceId,
+    requestId: input.createRequestId,
+    intent: input.intent,
+    ...(input.originThreadId ? { originThreadId: input.originThreadId } : {}),
+  });
+  const goal = created.goal;
+  if (!goal || !input.delegation) {
+    return { view: created, permissionGrantFailed: false };
+  }
+  if (!goal.goalId) {
+    return { view: created, permissionGrantFailed: true };
+  }
+  try {
+    const revised = await client.operations['goal.intent.revise']({
+      workspaceId: input.workspaceId,
+      threadId: goal.threadId,
+      goalId: goal.goalId,
+      intent: goal.intent,
+      expectedRevision: goal.intentRevision,
+      delegation: withGoalContainer(input.delegation, input.workspaceId, goal.goalId),
+      requestId: input.reviseRequestId,
+    });
+    return { view: revised, permissionGrantFailed: false };
+  } catch {
+    return { view: created, permissionGrantFailed: true };
+  }
+}
+
+/** Two-step Goal creation with stable retry identity so repeats never create a second Goal. */
+export function useCreateGoal(workspaceId: string, originThreadId?: string) {
+  const client = useCoreClient();
+  const cache = useQueryClient();
+  const createSlot = useRef<{ signature: string; id: string } | null>(null);
+  const reviseSlot = useRef<{ signature: string; id: string } | null>(null);
+  return useMutation({
+    mutationFn: async (input: {
+      readonly intent: string;
+      readonly delegation?: GoalDelegationProposal;
+    }): Promise<CreateGoalResult> => {
+      const createSignature = JSON.stringify({
+        workspaceId,
+        intent: input.intent,
+        originThreadId,
+      });
+      if (createSlot.current?.signature !== createSignature) {
+        createSlot.current = { signature: createSignature, id: createRequestId() };
+      }
+      const reviseSignature = JSON.stringify({
+        workspaceId,
+        intent: input.intent,
+        originThreadId,
+        delegation: input.delegation,
+      });
+      if (reviseSlot.current?.signature !== reviseSignature) {
+        reviseSlot.current = { signature: reviseSignature, id: createRequestId() };
+      }
+      return createGoalWithOptionalPermission(client, {
+        workspaceId,
+        intent: input.intent,
+        ...(originThreadId ? { originThreadId } : {}),
+        createRequestId: createSlot.current.id,
+        reviseRequestId: reviseSlot.current.id,
+        ...(input.delegation ? { delegation: input.delegation } : {}),
+      });
+    },
+    onSuccess: (result) => {
+      createSlot.current = null;
+      reviseSlot.current = null;
+      if (result.view.goal) {
+        cache.setQueryData(goalKeys.view(workspaceId, result.view.goal.threadId), result.view);
+      }
+    },
+  });
+}
+
+type Command =
+  | Exclude<keyof typeof GOAL_OPERATION_DEFINITIONS, 'goal.read' | 'goal.graph' | 'goal.create'>
+  | 'approval.respond';
 type GoalCommandInput = {
   [K in Command]: { operation: K; input: Omit<OperationInput<K>, 'requestId'> };
 }[Command];
@@ -58,18 +216,21 @@ export function useGoalCommand(workspaceId: string, threadId: string) {
   const cache = useQueryClient();
   const pending = useRef<{ signature: string; requestId: string } | null>(null);
   return useMutation({
-    mutationFn: async (command: GoalCommandInput): Promise<GoalView> => {
+    mutationFn: async (command: GoalCommandInput): Promise<GoalView | null> => {
       const signature = JSON.stringify(command);
       if (pending.current?.signature !== signature)
         pending.current = { signature, requestId: createRequestId() };
-      return await client.operations[command.operation]({
+      const result = await client.operations[command.operation]({
         ...command.input,
         requestId: pending.current.requestId,
       } as never);
+      return command.operation === 'approval.respond' ? null : (result as GoalView);
     },
     onSuccess: (view) => {
       pending.current = null;
-      cache.setQueryData(goalKeys.view(workspaceId, view.goal?.threadId ?? threadId), view);
+      if (view) {
+        cache.setQueryData(goalKeys.view(workspaceId, view.goal?.threadId ?? threadId), view);
+      }
       void cache.invalidateQueries({ queryKey: goalKeys.view(workspaceId, threadId) });
     },
   });

@@ -331,12 +331,15 @@ export function settleWorkspaceWork(writer: HistoryWriter, input: Drain) {
   for (const row of goals(writer.tx, workspaceId)) {
     const { goalId } = row.goal;
     stopGoal(writer, row, {
-      actorId: actorUserId,
+      actor,
       reason: restored ? 'restored_from_snapshot' : 'Workspace archived.',
       target: restored ? 'Failed' : 'Cancelled',
       originalKey: `${reason}:${goalId}`,
     });
-    settleGoal(writer, readGoal(writer.tx, { workspaceId, goalId }) ?? unreadable());
+    settleGoal(writer, readGoal(writer.tx, { workspaceId, goalId }) ?? unreadable(), {
+      actor,
+      reason: restored ? 'restored_from_snapshot' : 'Workspace archived.',
+    });
   }
   return turns.map(({ turn }) => turn.id).sort();
 }

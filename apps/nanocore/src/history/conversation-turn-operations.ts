@@ -1,7 +1,7 @@
 import type { Item, Thread, Turn, UserMessageItemSchema } from '@openkit/protocol';
 import { deriveEntityId } from '@openkit/protocol';
 import type { z } from 'zod';
-import { visibleGoal } from '../goals/goal-owner.js';
+import { readConversationGoalLinkInTx } from '../goals/goal-task-state.js';
 import {
   defineOwnerStorageOperations,
   type ReceiptDescriptor,
@@ -9,7 +9,6 @@ import {
   type StorageReadTx,
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
-import { isOpenGoal } from '../storage/lifecycle-bindings-agents.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import { artifactReferenceItemId } from './artifact-reference-id.js';
 import {
@@ -116,8 +115,13 @@ export interface ConversationPlace {
   readonly activeTurn: TurnMetadata | null;
   /** The last Turn of a Worker. Its Agent is the Worker of this Thread. */
   readonly workerTurn: TurnMetadata | null;
-  /** The open Goal that this Thread belongs to. */
-  readonly goal: { readonly goalId: string; readonly intentRevision: number } | null;
+  /** The open Goal that this Thread belongs to (either the Goal work Thread or a linked conversation Thread). */
+  readonly goal: {
+    readonly goalId: string;
+    readonly intentRevision: number;
+    readonly goalThreadId: string;
+    readonly isLinkedConversation: boolean;
+  } | null;
 }
 
 /** What identifies one message, wherever it is asked for. */
@@ -456,17 +460,14 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
       const { thread } = visibleThread(tx, input, input.threadId);
       const goal =
         owner.kind === 'workspace'
-          ? visibleGoal(tx, { workspaceId: owner.workspaceId, threadId: thread.id }, caller)
+          ? readConversationGoalLinkInTx(tx, owner.workspaceId, thread, caller)
           : null;
       return {
         thread,
         assistantAnswered: hasAssistantAnswer(tx, listThreadTurnRows(tx, owner, thread.id)),
         activeTurn: readActiveTurnRow(tx, owner, thread.id)?.turn ?? null,
         workerTurn: lastWorkerTurn(tx, owner, thread.id),
-        goal:
-          goal && isOpenGoal(goal)
-            ? { goalId: goal.goal.goalId, intentRevision: goal.goal.intentRevision }
-            : null,
+        goal,
       };
     },
   },

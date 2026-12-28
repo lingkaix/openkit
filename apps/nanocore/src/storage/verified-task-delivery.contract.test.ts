@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import { disposeCores, ok, stopCores } from '../test-support/core-process.js';
-import { dispatchFor, openGoal, patient, planFirst } from '../test-support/goal-work.js';
+import { dispatchFor, openGoal, patient } from '../test-support/goal-work.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import { seedWorkers, type WorkerSeed } from '../test-support/outside-host.js';
 import { workspaceGenerationPath } from './fs-layout.js';
@@ -32,15 +32,10 @@ it.each([
   'A-WRK-20, A-STO-30: Task objective with $evidence',
   async ({ evidence, visible }) => {
     const objective = 'Check the original delivery.';
-    const goal = await openGoal(seed, model, (view) => {
-      const planning = planFirst(view);
-      if (planning) return planning;
-      const { record, results } = view;
-      return record.tasks.length || results.length
-        ? { text: 'Waiting.' }
-        : dispatchFor(record, objective);
-    });
-    await goal.decide('goal.plan.approve');
+    const goal = await openGoal(seed, model, ({ record, results }) =>
+      record.tasks.length || results.length ? { text: 'Waiting.' } : dispatchFor(record, objective)
+    );
+    await goal.selectCard();
     const worker = await goal.worker();
     const { threadId, turnId } = worker.lineage;
     await expect
@@ -133,17 +128,14 @@ it.each([
   async (disagreement) => {
     const objective = 'Check the original delivery.';
     const nextObjective = 'Review the follow-up.';
-    const goal = await openGoal(seed, model, (view) => {
-      const planning = planFirst(view);
-      if (planning) return planning;
-      const { record, results } = view;
+    const goal = await openGoal(seed, model, ({ record, results }) => {
       const [task] = record.tasks;
       if (!results.length && !task) return dispatchFor(record, objective);
       if (!results.length && task?.turns.length === 1 && task.turns[0].completedAt)
         return dispatchFor(record, nextObjective, { threadId: task.threadId });
       return { text: 'Waiting.' };
     });
-    await goal.decide('goal.plan.approve');
+    await goal.selectCard();
     const first = await goal.worker();
     const { threadId, turnId } = first.lineage;
     const finish = async (worker: typeof first) => {

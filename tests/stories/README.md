@@ -97,7 +97,7 @@ The first command checks every story and is part of `pnpm check:repo`. The secon
 | `provider-credential-subscription-reply` | Connect one provider and get one reply without seeing the credential |
 | `issue-and-revoke-workspace-access` | Give an outside helper access to one Workspace and take it back |
 | `external-agent-grounded-record` | Let an outside agent explain a recorded result |
-| `goal-completion-with-plan-approval` | Get a small piece of work done with an approved plan |
+| `goal-board-to-accepted-result` | Keep two lines of work moving and accept the reviewed result |
 | `issue-to-reviewed-merge` | Fix an issue and merge the reviewed pull request |
 | `capture-knowledge-and-cite-it` | Save a source and get an answer that cites it |
 | `review-diagnostics-and-health` | See whether a deployment is healthy, without a secret on the screen |

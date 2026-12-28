@@ -349,10 +349,14 @@ describe('a confirmed proposal', () => {
     }[];
     expect(more).toEqual([]);
     const threadId = /th_[0-9a-f-]+/.exec(handoff?.summary ?? '')?.[0];
-    const { goal: created } = ok(
+    const goalView = ok(
       await talking.call('goal.read', { threadId, goalId: handoff?.causationId })
     );
-    expect(created.intent).toBe(INTENT);
+    expect(goalView.goal.intent).toBe(INTENT);
+    const goalItems = ok(await talking.call('thread.items', { threadId })).items;
+    expect(goalView.conversationThreadIds ?? []).not.toContain(talking.threadId);
+    expect(JSON.stringify(goalView)).not.toContain(talking.threadId);
+    expect(JSON.stringify(goalItems)).not.toContain(talking.threadId);
   });
 
   it('starts in the Workspace that the question names', async () => {

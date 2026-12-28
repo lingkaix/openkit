@@ -30,7 +30,11 @@ import {
   type SchedulerAdmissionAuthorityRecord,
   selectorForSchedulerAdmission,
 } from '../policy/worker-lineage-authorizer.js';
-import { type ClosedThreads, CORE_CALLER } from '../storage/storage-caller.js';
+import {
+  type ClosedThreads,
+  CORE_CALLER,
+  type UserStorageCaller,
+} from '../storage/storage-caller.js';
 import type { ThreadAudience } from './history-operations.js';
 import { getThreadAudience, listThreadFamilyAudiences, workspaceHistory } from './work-history.js';
 
@@ -292,24 +296,49 @@ export async function closedThreadsOf(
   entry: ThreadAccessEntry,
   workspaceIds: readonly string[],
   worker?: WorkerAgent | null
-): Promise<ClosedThreads | undefined> {
+): Promise<ClosedThreads> {
   const threadIds: string[] = [];
   const restrictedThreadIds: string[] = [];
+  const restrictedBoundaries: Record<string, readonly string[]> = {};
   const unreadable: string[] = [];
   for (const workspaceId of workspaceIds) {
     const managed = managedThreadIds(owner, workspaceId);
     if (!managed) unreadable.push(workspaceId);
     if (!managed?.length) continue;
+    const managedSet = new Set(managed);
     const history = workspaceHistory(owner.dataRoot, workspaceId, CORE_CALLER);
     for (const audience of await listThreadFamilyAudiences(history, managed)) {
-      restrictedThreadIds.push(audience.thread.id);
+      const id = audience.thread.id;
+      restrictedThreadIds.push(id);
+      restrictedBoundaries[id] = [id, ...audience.ancestorThreadIds].filter((candidate) =>
+        managedSet.has(candidate)
+      );
       if (!mayUseThread(owner, entry, workspaceId, audience, 'thread.read', worker))
-        threadIds.push(audience.thread.id);
+        threadIds.push(id);
     }
   }
-  return restrictedThreadIds.length || unreadable.length
-    ? { threadIds, restrictedThreadIds, workspaceIds: unreadable }
-    : undefined;
+  return { threadIds, restrictedThreadIds, workspaceIds: unreadable, restrictedBoundaries };
+}
+
+/** Builds a Workspace `UserStorageCaller` with loaded closed-Thread facts for one user. */
+export async function workspaceUserCaller(
+  owner: ThreadAccessOwner,
+  workspaceId: string,
+  userId: string
+): Promise<UserStorageCaller> {
+  const authors = policyAuthorFacts(owner, workspaceId);
+  const closed = await withWorkerWorkspaceMembership(
+    owner,
+    {
+      mode: 'workspace',
+      workspaceId,
+      ...authors,
+      extraUserIds: [...new Set([userId, ...(authors.extraUserIds ?? [])])],
+    },
+    () =>
+      closedThreadsOf(owner, { kind: 'public', actor: { kind: 'local', userId } }, [workspaceId])
+  );
+  return { kind: 'user', userId, isDeploymentAdministrator: false, closed };
 }
 
 /** Threads that have a boundary of their own in the Policy of a Workspace; null if it cannot be read. */

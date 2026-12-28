@@ -24,7 +24,7 @@ import {
   canonicalIdentifierName,
   expandPolicyScopeSubjects,
   type PolicyBindingV1,
-  type PolicyDelegationV1Schema,
+  PolicyDelegationV1Schema,
   type PolicyDocumentScopeV1,
   type PolicyDocumentV1,
   PolicyDocumentV1Schema,
@@ -191,6 +191,72 @@ function switchClosesGroup(switchGroupId: string, exposureGroup: string): boolea
 /** Existing Goal-domain delegation statement shape consumed by Goal/Task access compilation. */
 export type GoalDomainStatement = z.infer<typeof PolicyDelegationV1Schema>;
 
+/** Static Goal boundaries. The Goal owner separately checks current Thread and Turn readability. */
+export function validGoalDomain(domain: GoalDomainStatement): boolean {
+  const {
+    source,
+    lifetime: { anchor, uses },
+    scope,
+  } = domain;
+  return (
+    domain.author.kind === 'human' &&
+    domain.authority.kind === 'human' &&
+    domain.author.id === domain.authority.userId &&
+    domain.delegate.kind === 'agent' &&
+    anchor.owner.kind === 'workspace' &&
+    anchor.owner.workspaceId === source.workspaceId &&
+    anchor.kind === 'goal' &&
+    anchor.id === source.goalId &&
+    uses === undefined &&
+    scope.subjects.every((subject) => subject.kind === 'agent') &&
+    scope.resources.every((resource) => {
+      if (resource.kind === 'mcp-tool') return resource.workspaceId === source.workspaceId;
+      if (resource.kind !== 'container') return false;
+      const { owner, kind, id } = resource.container;
+      return (
+        owner.kind === 'workspace' &&
+        owner.workspaceId === source.workspaceId &&
+        ((kind === 'workspace' && id === source.workspaceId) ||
+          (kind === 'goal' && id === source.goalId) ||
+          kind === 'thread' ||
+          kind === 'turn')
+      );
+    })
+  );
+}
+
+/** Current facts from the native Goal owner, never from a Task request or retained path. */
+interface CurrentGoal {
+  readonly goalId: string;
+  readonly intentRevision: number;
+  /** Inclusive path from the affected card to the current root, checked by the Goal owner. */
+  readonly currentCardPath?: readonly string[] | undefined;
+}
+
+function admitsGoal(
+  domain: GoalDomainStatement,
+  current: Partial<CurrentGoal>,
+  workspaceId: string | undefined,
+  agentId: string,
+  operation: string
+): boolean {
+  if (!PolicyDelegationV1Schema.safeParse(domain).success || !validGoalDomain(domain)) return false;
+  const {
+    source,
+    lifetime: { notAfter },
+  } = domain;
+  return (
+    domain.state === 'active' &&
+    source.workspaceId === workspaceId &&
+    source.goalId === current.goalId &&
+    source.intentRevision === current.intentRevision &&
+    (source.rootCardId === null || current.currentCardPath?.includes(source.rootCardId) === true) &&
+    (notAfter === undefined || Date.parse(notAfter) > Date.now()) &&
+    domain.scope.actions.includes(operation) &&
+    domain.scope.subjects.some((subject) => subject.kind === 'agent' && subject.id === agentId)
+  );
+}
+
 /** Exact finite selectors make disclosure containment decidable without a wildcard language. */
 export function policyScopeContains(
   scope: {
@@ -222,8 +288,8 @@ export function policyScopeContains(
 }
 
 /** Trusted native input after current Goal-domain read and exact scheduler admission readback. */
-export interface GoalTaskAccessInput {
-  /** Must come from GoalDomainPolicyService.read for this attempt, never cached/model input. */
+export interface GoalTaskAccessInput extends Partial<CurrentGoal> {
+  /** Current Goal and intent revision are mandatory unless the Task owner proves a standalone Task. */
   readonly domain: GoalDomainStatement | null;
   /** Existing Goal class stays mandatory unless the native Task owner proves no Goal. */
   readonly goalRequired?: boolean;
@@ -276,18 +342,19 @@ export function evaluateGoalTaskAccess(input: GoalTaskAccessInput): GoalTaskAcce
   const goalRequired = input.goalRequired !== false;
   const inGoalEnvelope = Boolean(
     goalRequired &&
-      domain?.state === 'active' &&
-      domain.author.kind === 'human' &&
+      domain !== null &&
       subject.principal.kind === 'agent' &&
       subject.onBehalfOf === null &&
       subject.actor.kind === 'agent' &&
       subject.actor.id === subject.principal.id &&
       subject.responsibleHumanId === responsibleHumanId &&
-      subject.process?.workspaceId === domain.source.workspaceId &&
-      domain.scope.subjects.some(
-        (value) => value.kind === 'agent' && value.id === subject.principal.id
+      admitsGoal(
+        domain,
+        input,
+        subject.process?.workspaceId,
+        subject.principal.id,
+        input.operation
       ) &&
-      domain.scope.actions.includes(input.operation) &&
       domain.scope.resources.some((value) => policyDigest(value) === resourceDigest)
   );
   const standaloneSubject =
@@ -303,7 +370,7 @@ export function evaluateGoalTaskAccess(input: GoalTaskAccessInput): GoalTaskAcce
     (goalRequired || standaloneSubject) &&
     resources.some((value) => policyDigest(value) === resourceDigest);
   const exceptions =
-    !domain || !goalRequired
+    !domain || !inGoalEnvelope
       ? []
       : (input.permissions ?? []).flatMap((value) => {
           const candidate = PolicyPermissionV1Schema.parse(value);
@@ -366,6 +433,13 @@ export function evaluateGoalTaskAccess(input: GoalTaskAccessInput): GoalTaskAcce
       subject,
       responsibleHumanId,
       goalRequired,
+      ...(goalRequired
+        ? {
+            goalId: input.goalId ?? null,
+            intentRevision: input.intentRevision ?? null,
+            currentCardPath: input.currentCardPath ?? null,
+          }
+        : {}),
       resources,
       permission: permission ? { id: permission.id, digest: policyDigest(permission) } : null,
       ...(prohibitions.length > 0
@@ -576,15 +650,14 @@ export function evaluatePolicyKernel(
               /** Exact delegated restriction identifiers selected by the owning Goal/Task adapter. */
               readonly prohibitions?: readonly { readonly id: string }[];
             }
-          | {
+          | (CurrentGoal & {
               /** Current prepared admission has no Worker process or effect credential yet. */
               readonly domain: GoalDomainStatement | null;
               readonly workspaceId: string;
-              readonly planVersionId: string;
               readonly agentId: string;
               readonly resources: readonly z.infer<typeof PolicyResourceV1Schema>[];
               readonly humanKernel: PolicyDecision;
-            };
+            });
       }
     | {
         readonly subject: Pick<z.infer<typeof PolicySubjectV1Schema>, 'principal' | 'process'> &
@@ -1213,12 +1286,9 @@ function compilePolicyGraphInternal(
             process: undefined,
             goalRequired: true,
             inGoalEnvelope: Boolean(
-              domain?.state === 'active' &&
-                domain.source.workspaceId === native.workspaceId &&
-                domain.source.planVersionId === native.planVersionId &&
-                domain.scope.subjects.some(
-                  (value) => value.kind === 'agent' && value.id === agentId
-                )
+              domain &&
+                agentId &&
+                admitsGoal(domain, native, native.workspaceId, agentId, input.operation)
             ),
             selectedByTask: Boolean(
               domain &&

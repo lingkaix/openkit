@@ -1440,7 +1440,7 @@ export function createKnowledgeMaintenanceOperations(
         ).notebookCommit;
       },
       read: (threadId, during, withheld) =>
-        readNotebookPages({ ...history, signal: during }, threadId, withheld),
+        readNotebookPages({ ...history, signal: during }, threadId, { withheldSources: withheld }),
       setting: () =>
         findWorkspaceConfig(runtimeConfig.current(), workspaceId)?.config.workspace
           .knowledgeMaintenance,

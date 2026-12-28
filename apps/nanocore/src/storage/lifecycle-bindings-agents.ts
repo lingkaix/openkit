@@ -180,8 +180,8 @@ export function readGoalOfThread(
   return { goal, taskThreadIds: tasks.map(({ id }) => id) };
 }
 
-/** G1_ and G2_ derive from the Coordinator Gate; no second writer stores its state on the Goal. */
-export function goalState({ goal, pending }: GoalRow) {
+/** G1_ and G2_ derive from explicit Goal pause; open card or change requests never block the Goal. */
+export function goalState({ goal }: GoalRow) {
   if (goal.disposition)
     return goal.disposition.kind === 'accepted'
       ? 'Completed'
@@ -189,9 +189,9 @@ export function goalState({ goal, pending }: GoalRow) {
         ? 'Cancelled'
         : 'Failed';
   if (goal.stopping) return 'Stopping';
-  return !goal.activePlanVersionId || pending ? 'Blocked' : 'Active';
+  return goal.paused ? 'Blocked' : 'Active';
 }
-/** A Goal that still takes work, also while it waits for a Plan or for a person. */
+/** A Goal that has not started stopping or ended, including while paused. */
 export const isOpenGoal = ({ goal }: GoalRow) => !goal.disposition && !goal.stopping;
 
 function activeGoal(tx: StorageReadTx, workspaceId: string, goalId: string, threadId?: string) {
@@ -207,25 +207,19 @@ function invalidGoal(message: string): never {
 }
 
 export function goalGateGuard(
-  tx: StorageReadTx,
+  _tx: StorageReadTx,
   row: GoalRow,
   edge: 'G1_' | 'G2_',
-  at: string,
+  _at: string,
   evidence: GoalEvidence | undefined
 ) {
-  if (!evidence?.deadlineAt || !(Date.parse(at) < Date.parse(evidence.deadlineAt)))
-    return 'time before the Goal deadline';
   if (edge === 'G1_')
-    return row.pending === 0 && evidence.policyAllows
+    return goalState(row) === 'Blocked' && evidence?.policyAllows
       ? null
-      : 'current Policy, ceiling and no other Goal Gate';
-  return goalState(row) === 'Active' &&
-    !tx.get(
-      `SELECT 1 FROM control_turns WHERE thread_id=? AND status NOT IN ('Completed','Failed','Cancelled') LIMIT 1`,
-      row.goal.threadId
-    )
+      : 'a paused Goal and authorized human resume';
+  return goalState(row) === 'Active' && evidence?.policyAllows
     ? null
-    : 'an active Goal and no unfinished Coordinator Turn';
+    : 'an active Goal and authorized human pause';
 }
 
 function goalMayFinish(
@@ -336,7 +330,7 @@ export const GOAL_BINDING: DeclarativeLifecycleBinding<'Goal'> = {
   object: 'Goal',
   table: 'goals',
   scopes: ['workspace'],
-  initialStates: ['Blocked'],
+  initialStates: ['Active'],
   mode: 'in-place',
   versionKind: 'revision',
   subjectIdOf: (key) => requireNonEmptyId(key.goalId, 'History', 'Goal', 'goalId'),
@@ -358,11 +352,11 @@ export const GOAL_BINDING: DeclarativeLifecycleBinding<'Goal'> = {
     if (
       goal.goalId !== key.goalId ||
       goal.workspaceId !== key.workspaceId ||
-      goal.activePlanVersionId ||
+      goal.paused !== null ||
       goal.stopping ||
       goal.disposition
     )
-      invalidGoal('Only a blocked Goal may be created.');
+      invalidGoal('Only an active unpaused Goal may be created.');
     return {
       permits: [
         { table: 'goals', action: 'INSERT' },

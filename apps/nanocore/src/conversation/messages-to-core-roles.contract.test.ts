@@ -215,7 +215,7 @@ it('A-FLT-60: a question that a stopped server left is not asked again', async (
   });
 });
 
-it('A-FLT-60: a message to a Goal becomes its intent, once for one request', async () => {
+it('A-FLT-60: an explicit message on the work Thread revises the Goal intent once', async () => {
   const { threadId, goalId, targetRef, read, settled } = await openGoal();
   const before = await read();
   const requestId = randomUUID();
@@ -231,63 +231,190 @@ it('A-FLT-60: a message to a Goal becomes its intent, once for one request', asy
       targetRef,
       turn: { status: 'completed', threadId },
       item: { type: 'status', causationId: goalId },
+      explanation: 'The Goal took this message as its intent.',
     },
   });
-  expect(await read()).toMatchObject({ intent, intentRevision: before.intentRevision + 1 });
-  // The Coordinator starts from the new intent.
+  const revised = { intent, intentRevision: before.intentRevision + 1 };
+  expect(await read()).toMatchObject(revised);
   await expect
     .poll(() => provider.requests.map((request) => recordOf(request).goal.intent), patient)
     .toContain(intent);
   await settled();
   const shown = await itemsOf(threadId);
   expect(shown.filter(({ text }: { text?: string }) => text === intent)).toHaveLength(1);
-
-  expect(await say(message, requestId)).toMatchObject({ status: 202, body: reply.body });
+  const replay = { status: 202, body: reply.body };
+  expect(await say(message, requestId)).toMatchObject(replay);
   expect(await say({ ...message, input: 'In French' }, requestId)).toMatchObject({
     status: 409,
     body: { code: 'idempotency_key_conflict' },
   });
-  expect(await read()).toMatchObject({ intent, intentRevision: before.intentRevision + 1 });
+  expect(await read()).toMatchObject(revised);
+  const later = 'Publish it in Danish';
+  ok(
+    await call('goal.intent.revise', {
+      threadId,
+      goalId,
+      expectedRevision: revised.intentRevision,
+      intent: later,
+    })
+  );
+  expect(await say(message, requestId)).toMatchObject(replay);
+  expect(await read()).toMatchObject({ intent: later });
+  await settled();
+  ok(
+    await call('goal.cancel', {
+      threadId,
+      goalId,
+      expectedRevision: (await read()).changeRevision,
+      reason: 'No guide',
+    })
+  );
+  expect(await targetIn(threadId, 'goal-coordinator')).toBeUndefined();
+  expect(await say(message)).toMatchObject({ status: 409, body: { code: 'target_missing' } });
+  expect(await say(message, requestId)).toMatchObject(replay);
+});
 
-  // Somebody changes the intent again. A repeat still tells only what happened to its message.
+async function linkConversation(threadId: string, goalId: string) {
+  const { conversationThreadIds } = ok(
+    await call('goal.conversation.link', { threadId, goalId, title: 'Guide questions' })
+  );
+  expect(conversationThreadIds).toHaveLength(1);
+  const [linked] = conversationThreadIds;
+  expect(linked).not.toBe(threadId);
+  return linked as string;
+}
+
+it('A-FLT-60: a status question in a linked conversation does not replace the Goal intent', async () => {
+  const { threadId, goalId, read, settled } = await openGoal();
+  const linked = await linkConversation(threadId, goalId);
+  const target = await targetIn(linked, 'goal-coordinator');
+  expect(target).toMatchObject({ availability: 'available' });
+  const before = await read();
+  const requestId = randomUUID();
+  const input = 'How far along is the field guide?';
+  const message = { threadId: linked, targetRef: target.targetRef, input };
+  const reply = await say(message, requestId);
+  const { receivingThreadId } = ok(reply);
+  expect(receivingThreadId).toBe(linked);
+  expect(reply.body).toMatchObject({ originatingThreadId: linked, targetRef: target.targetRef });
+  await expect
+    .poll(async () => (await itemsOf(receivingThreadId)).at(-1)?.text, patient)
+    .toBe('Considered.');
+  const shown = await itemsOf(receivingThreadId);
+  expect(shown.filter(({ text }: { text?: string }) => text === input)).toHaveLength(1);
+  const replay = { status: reply.status, body: reply.body };
+  expect(await say(message, requestId)).toMatchObject(replay);
+  expect(await say({ ...message, input: 'In French' }, requestId)).toMatchObject({
+    status: 409,
+    body: { code: 'idempotency_key_conflict' },
+  });
+  expect(await itemsOf(receivingThreadId)).toEqual(shown);
+  expect(await read()).toMatchObject({
+    intent: before.intent,
+    intentRevision: before.intentRevision,
+  });
+
+  // A later explicit revision must not retarget the retry of a conversation.
   const later = 'Publish it in Danish';
   const { intentRevision } = await read();
   const revision = { threadId, goalId, expectedRevision: intentRevision, intent: later };
   ok(await call('goal.intent.revise', revision));
-  expect(await say(message, requestId)).toMatchObject({ status: 202, body: reply.body });
-  expect(reply.body.explanation).toBe('The Goal took this message as its intent.');
+  expect(await say(message, requestId)).toMatchObject(replay);
   expect(await read()).toMatchObject({ intent: later });
   await settled();
 
   // A Goal that has ended takes no message. What it took before keeps its result.
   const { changeRevision: expectedRevision } = await read();
   ok(await call('goal.cancel', { threadId, goalId, expectedRevision, reason: 'No guide' }));
-  expect(await targetIn(threadId, 'goal-coordinator')).toBeUndefined();
+  expect(await targetIn(linked, 'goal-coordinator')).toBeUndefined();
   expect(await say(message)).toMatchObject({ status: 409, body: { code: 'target_missing' } });
-  expect(await say(message, requestId)).toMatchObject({ status: 202, body: reply.body });
+  expect(await say(message, requestId)).toMatchObject(replay);
 });
 
-it('conversation.targets: a Goal is a target in its own Thread only, and not while a Turn runs there', async () => {
-  const { threadId, targetRef, settled } = await openGoal();
+it('A-FLT-60: two linked conversations retain separate identities and cannot be reassigned to another Goal', async () => {
+  const { threadId, goalId } = await openGoal();
+  const other = await openGoal('Publish the timetable');
+  const address = { threadId, goalId };
+  const link = (title: string, id = randomUUID()) =>
+    call('goal.conversation.link', { ...address, title }, team.owner, id);
+  const id = randomUUID();
+  const first = ok(await link('Map questions', id));
+  expect(first.conversationThreadIds).toHaveLength(1);
+  const [maps] = first.conversationThreadIds;
+  expect(maps).not.toBe(threadId);
+  const second = ok(await link('Index questions'));
+  expect(second.conversationThreadIds).toHaveLength(2);
+  const index = second.conversationThreadIds.find((candidate: string) => candidate !== maps);
+  expect(index).toBeTruthy();
+  for (const [child, name] of [
+    [maps, 'Map questions'],
+    [index, 'Index questions'],
+  ]) {
+    expect(ok(await call('thread.read', { threadId: child }))).toMatchObject({
+      name,
+      parentThreadId: threadId,
+      entryPath: 'conversation',
+    });
+  }
+  ok(await link('Map questions', id));
+  const otherAddress = { threadId: other.threadId, goalId: other.goalId };
+  const before = ok(await call('goal.read', otherAddress));
+  expect(
+    await call('goal.conversation.link', { ...otherAddress, conversationThreadId: maps })
+  ).toMatchObject({ status: 404, body: { code: 'not_found' } });
+  expect(ok(await call('goal.read', otherAddress)).conversationThreadIds).toEqual(
+    before.conversationThreadIds
+  );
+  const after = ok(await call('goal.read', address));
+  expect(after.conversationThreadIds.toSorted()).toEqual([maps, index].toSorted());
+  expect(after.tasks).toEqual([]);
+  expect(after.cards).toEqual([]);
+});
+
+it('A-RUN-12: a person can ask about the board while the work Turn and its signals wait', async () => {
+  const { threadId, goalId, targetRef } = await openGoal();
   const elsewhere = await openThread('workspace');
   expect(await targetIn(elsewhere, 'goal-coordinator')).toBeUndefined();
   expect(await say({ threadId: elsewhere, targetRef, input: 'In German' })).toMatchObject({
     status: 409,
     body: { code: 'target_missing' },
   });
-  provider.answer = () => ({ text: 'Considered.', hold: true });
-  ok(await say({ threadId, targetRef, input: 'In German' }));
-  await expect.poll(provider.waiting, patient).toBe(1);
-  expect(await targetIn(threadId, 'goal-coordinator')).toMatchObject({
-    availability: 'busy',
-    steerAvailability: 'unsupported',
-  });
-  expect(await say({ threadId, targetRef, input: 'In French' })).toMatchObject({
-    status: 409,
-    body: { code: 'thread_busy' },
-  });
-  provider.settle('complete');
-  await settled();
+  const linked = await linkConversation(threadId, goalId);
+  const add = (description: string) =>
+    call('goal.card.create', { threadId, goalId, description, disposition: 'selected' });
+  provider.answer = () => ({ text: 'Work in progress', hold: true });
+  try {
+    ok(await add('Prepare trail maps'));
+    await expect.poll(provider.waiting, patient).toBe(1);
+    for (const note of ['Draw the coast', 'Mark the railway', 'Add a scale']) ok(await add(note));
+    const input = 'Which maps need my help?';
+    const asked = provider.requests.length;
+    provider.answer = () => ({ text: 'The coast map needs a decision.' });
+    expect(await targetIn(threadId, 'goal-coordinator')).toMatchObject({
+      availability: 'busy',
+      steerAvailability: 'unsupported',
+    });
+    expect(await say({ threadId, targetRef, input: 'In French' })).toMatchObject({
+      status: 409,
+      body: { code: 'thread_busy' },
+    });
+    const target = await targetIn(linked, 'goal-coordinator');
+    expect(target).toMatchObject({ availability: 'available' });
+    const { receivingThreadId } = ok(
+      await say({ threadId: linked, targetRef: target.targetRef, input })
+    );
+    expect(receivingThreadId).toBe(linked);
+    await expect
+      .poll(async () => (await itemsOf(receivingThreadId)).at(-1)?.text, patient)
+      .toBe('The coast map needs a decision.');
+    expect(provider.waiting()).toBe(1);
+    const prompt = provider.requests.slice(asked).find((request) => request.raw.includes(input));
+    expect(prompt?.raw).toContain('Draw the coast');
+    expect(prompt?.raw).not.toContain('Work in progress');
+  } finally {
+    provider.answer = answer;
+    provider.settle('complete');
+  }
 });
 
 it('conversation.targets: nobody is available in a Thread that takes no message', async () => {

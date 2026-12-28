@@ -16,7 +16,7 @@ import { deliverOutcomes, recoverOutcomes } from '../history/gate-delivery.js';
 import { changeThread, openThread } from '../history/thread-commands.js';
 import { getTurn, listThreadTurns, workspaceHistory } from '../history/work-history.js';
 import { cancelTurn, createTurn, endTurn } from '../history/work-history-writes.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
@@ -48,6 +48,7 @@ const person = () =>
     kind: 'user',
     userId: USER,
     isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
   });
 const target = () => workspaceTarget(fixture.dataRoot, fixture.workspaceId, { access: 'write' });
 const deliver = () => deliverOutcomes(fixture.dataRoot, fixture.workspaceId, threadId);

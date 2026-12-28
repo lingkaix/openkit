@@ -52,6 +52,21 @@ export function gateNeedsRunningTurn(
   return gate.kind === 'approval' && toolCallNeedsRunningTurn(gate.server_id, gate.tool_name);
 }
 
+/**
+ * Whether a person-raised non-blocking governed-intent approval (e.g. a human `goal.change.propose`
+ * hosted on the active Goal Coordinator Turn) stays decidable even if that background Turn fails.
+ */
+export function gateOutlivesFailedTurn(
+  gate: Pick<StoredGateRow, 'kind' | 'server_id' | 'requester_kind' | 'governed_intent_json'>
+): boolean {
+  return (
+    gate.kind === 'approval' &&
+    gate.server_id === null &&
+    gate.requester_kind === 'person' &&
+    gate.governed_intent_json !== null
+  );
+}
+
 /** Pending Gates of one Turn that must end with it. Normal completion ends only Turn-bound ones. */
 export function pendingGatesEndingWithTurn(
   tx: StorageReadTx,
@@ -63,7 +78,9 @@ export function pendingGatesEndingWithTurn(
      WHERE raising_turn_id = ? AND state = 'pending'`,
     turnId
   );
-  return completed ? pending.filter(gateNeedsRunningTurn) : pending;
+  return completed
+    ? pending.filter(gateNeedsRunningTurn)
+    : pending.filter((gate) => !gateOutlivesFailedTurn(gate));
 }
 
 /**
@@ -73,14 +90,16 @@ export function pendingGatesEndingWithTurn(
  * Turn-bound approvals and leaves every other request pending (`A-PRT-72`, `A-POL-106`).
  */
 export function pendingGatesOfEndedTurns(tx: StorageReadTx): StoredGateRow[] {
-  const ofStoppedTurns = tx.all<StoredGateRow>(
-    `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
-     WHERE state = 'pending'
-       AND raising_turn_id IN (
-         SELECT id FROM control_turns WHERE status IN ('Failed', 'Cancelled')
-       )
-     ORDER BY created_at, request_id`
-  );
+  const ofStoppedTurns = tx
+    .all<StoredGateRow>(
+      `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
+       WHERE state = 'pending'
+         AND raising_turn_id IN (
+           SELECT id FROM control_turns WHERE status IN ('Failed', 'Cancelled')
+         )
+       ORDER BY created_at, request_id`
+    )
+    .filter((gate) => !gateOutlivesFailedTurn(gate));
   const ofCompletedTurns = tx
     .all<StoredGateRow>(
       `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests

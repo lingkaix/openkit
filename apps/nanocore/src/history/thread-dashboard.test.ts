@@ -15,37 +15,18 @@ afterAll(async () => {
 
 const patient = { timeout: 20_000 };
 
-/** The Coordinator proposes one Plan and then keeps its run open. */
-async function arrangeGoalWithOpenPlan() {
+/** Keep the work Turn open after it has requested a board decision. */
+async function arrangeGoalWithOpenChange() {
   const team = await seedTeam();
   const provider = await startModelProvider((request) => {
-    if (lastToolResult(request) !== undefined) return { text: 'The Plan waits.', hold: true };
-    const last = request.body.messages.findLast(({ role }: { role: string }) => role === 'user');
-    const { goal } = JSON.parse(last.content.map(({ text }: { text: string }) => text).join(''));
-    const owner = { kind: 'workspace', workspaceId: goal.workspaceId };
-    const container = { kind: 'goal', id: goal.goalId, owner };
+    if (lastToolResult(request) !== undefined) return { text: 'The map waits.', hold: true };
     return {
       toolCalls: [
         {
-          name: 'goal_plan_propose',
+          name: 'goal_change_propose',
           arguments: {
-            expectedRevision: goal.changeRevision,
-            commitment: {
-              intentBasis: { revision: goal.intentRevision, intent: goal.intent },
-              cards: [],
-              permittedAdjustments: 'The order of the walks',
-              completionEvidence: ['The published guide'],
-              boundaries: 'Local walks only',
-            },
-            goalDomain: {
-              id: 'field-guide',
-              scope: {
-                subjects: [{ kind: 'agent', id: 'local-worker' }],
-                actions: ['knowledge.read'],
-                resources: [{ kind: 'container', container }],
-              },
-              lifetime: { anchor: container },
-            },
+            summary: 'Update the guide',
+            operations: [{ op: 'card.create', description: 'Local walks only' }],
           },
         },
       ],
@@ -65,7 +46,7 @@ async function arrangeGoalWithOpenPlan() {
 
 it('A-POL-52: a dashboard shows the run of its Thread and the decision to the person who may take it', async () => {
   const { core, provider, goal, address, owner, member, outsider } =
-    await arrangeGoalWithOpenPlan();
+    await arrangeGoalWithOpenChange();
   const show = async (person: typeof owner) =>
     core.call('thread.dashboard', address, person.session);
 
@@ -82,7 +63,7 @@ it('A-POL-52: a dashboard shows the run of its Thread and the decision to the pe
   expect(live.participants).toEqual(
     expect.arrayContaining([{ kind: 'agent', id: 'goal-coordinator', displayName: 'Coordinator' }])
   );
-  // The effect is the exact Plan that an approval puts in force, not a description of it.
+  // The summary alone omits the proposed card.
   const [request] = live.pendingRequests;
   expect(request.approvalEffect.detail).toContain('Local walks only');
   expect(request.approvalEffect.detail).toContain(goal.goalId);

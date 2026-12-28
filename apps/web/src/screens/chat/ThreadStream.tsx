@@ -41,7 +41,7 @@ import {
   useThreadItems,
 } from './data';
 import { GenerativePresentationView } from './GenerativePresentationView';
-import { ItemView } from './ItemView';
+import { type GoalMentionDelivery, ItemView } from './ItemView';
 import { readStateQueryKey, ThreadReadReceipts, useThreadUnreadIds } from './ThreadReadReceipts';
 import { AlignmentHeader } from './timeline/AlignmentHeader';
 import { CatchUpDivider, EarlierMessages } from './timeline/CatchUpDivider';
@@ -410,6 +410,8 @@ export interface ThreadStreamProps {
    * A pending read with no cache still shows its own checking state.
    */
   holdContent?: boolean;
+  /** Sender-only role-mention delivery outcomes from GoalView when already loaded. */
+  mentionDeliveries?: readonly GoalMentionDelivery[];
 }
 
 /**
@@ -450,6 +452,7 @@ export function ThreadStream({
   updatesHost,
   chromeHost,
   holdContent = false,
+  mentionDeliveries,
 }: ThreadStreamProps) {
   const phone = !usePersistentNavigation();
   const [internalLens, setInternalLens] = useState<LensName>(() =>
@@ -2159,6 +2162,8 @@ export function ThreadStream({
       <ItemView
         item={item}
         viewerUserId={dashboard?.viewerUserId}
+        participantNames={participantNames}
+        mentionDeliveries={mentionDeliveries}
         authorName={authorFor(item)}
         requestObjective={matchedObjective ?? parsedObjective ?? undefined}
         readOnly={

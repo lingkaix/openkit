@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
-import { dispatchFor, openGoal, patient, planFirst } from '../test-support/goal-work.js';
+import { dispatchFor, openGoal, patient } from '../test-support/goal-work.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   endOfTask,
@@ -274,8 +274,6 @@ describe('what waits for the end of a Worker that reported it before Core died',
     // A-FLT-1, A-FLT-57, A-FLT-60
     const seen: string[] = [];
     const goal = await openGoal(seed, provider, (view) => {
-      const planning = planFirst(view);
-      if (planning) return planning;
       const [task] = view.record.tasks;
       if (task) seen.push(task.turns.map(({ status }: { status: string }) => status).join());
       return task || view.results.length > 0
@@ -283,7 +281,7 @@ describe('what waits for the end of a Worker that reported it before Core died',
         : dispatchFor(view.record, 'Write the guide.');
     });
     const { host } = goal;
-    await goal.decide('goal.plan.approve');
+    await goal.selectCard();
     const worker = await goal.worker();
     const isDead = loseCoreAtTheAnswer(host, goal.crash);
     worker.say(ANSWER);

@@ -6,6 +6,7 @@ import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
+import { boardDefaults } from '../../test/goal-fixtures';
 import { useWorkspaceStore } from '../workspace-store';
 import { chatKeys } from './data';
 
@@ -205,9 +206,8 @@ function goalView(intent: string) {
       intent,
       intentRevision: 1,
       responsibleActorContext: { userId: USER_ID, kind: 'local' as const },
+      ...boardDefaults,
       intentHistory: [],
-      proposedPlanVersionId: null,
-      activePlanVersionId: null,
       disposition: null,
       changeRevision: 1,
       consideredRevision: 1,
@@ -215,7 +215,6 @@ function goalView(intent: string) {
       updatedAt: TIMESTAMP,
     },
     cards: [],
-    versions: [],
     tasks: [],
     requests: [],
   };

@@ -3409,6 +3409,51 @@ export const OPERATION_METADATA = deepFreeze({
       group: 'goal',
     },
   },
+  'goal.settings.update': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: true,
+    policyOperation: 'workspace.write',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'goal',
+      group: 'goal',
+    },
+  },
+  'goal.pause': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: true,
+    policyOperation: 'workspace.write',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'goal',
+      group: 'goal',
+    },
+  },
+  'goal.resume': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: true,
+    policyOperation: 'workspace.write',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'goal',
+      group: 'goal',
+    },
+  },
   'goal.card.create': {
     binding: 'json',
     scope: {
@@ -3454,7 +3499,7 @@ export const OPERATION_METADATA = deepFreeze({
       group: 'goal',
     },
   },
-  'goal.plan.propose': {
+  'goal.change.propose': {
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -3469,7 +3514,22 @@ export const OPERATION_METADATA = deepFreeze({
       group: 'goal',
     },
   },
-  'goal.plan.approve': {
+  'goal.entry.add': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: true,
+    policyOperation: 'workspace.write',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'goal',
+      group: 'goal',
+    },
+  },
+  'goal.conversation.link': {
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -3515,6 +3575,21 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'goal.read': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: false,
+    policyOperation: 'thread.read',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'goal',
+      group: 'goal',
+    },
+  },
+  'goal.graph': {
     binding: 'json',
     scope: {
       kind: 'body-workspace',

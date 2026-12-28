@@ -528,7 +528,7 @@
     "conversation.submit": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:ec9d505df972ddb3e31ec9ea46a77b8635c2b6cfccfdd2f936971fc15a663c8b"
+      "digest": "sha256:d67f9ae4dcadb623a7a184aee322dc01040ef3bfb867d5bb09652b99ccc7d497"
     },
     "conversation.targets": {
       "stability": "settled",
@@ -629,33 +629,61 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "goal.change.propose": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "goal.completion.accept": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:fe9d4c6f977ca3e9307a425cfd1c6a6617e4b7ef4dbf5a908ef22b06637af0f7"
+      "digest": "sha256:1083b5c5532b49742a68dd349012d9dab2c6f373fb877ebf6dd6f18226f7b2d1"
+    },
+    "goal.conversation.link": {
+      "stability": "release-coupled",
+      "state": "active"
     },
     "goal.create": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:c260111434e93ed9269512fa983657becd2c9da3f69aa2d6055932dd79795df7"
+      "digest": "sha256:73d2a21aa3ebaf9daba976177d40454ea9a9b20c0f034377d801884e065ed374"
+    },
+    "goal.entry.add": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "goal.graph": {
+      "stability": "release-coupled",
+      "state": "active"
     },
     "goal.intent.revise": {
       "stability": "release-coupled",
       "state": "active"
     },
+    "goal.pause": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "goal.plan.approve": {
       "stability": "settled",
-      "state": "active",
+      "state": "retired",
       "digest": "sha256:6fb9eac0941162244431b7963e91218b8f890146dca8609448a293fd1d8c24ae"
     },
     "goal.plan.propose": {
       "stability": "release-coupled",
-      "state": "active"
+      "state": "retired"
     },
     "goal.read": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:7a0f360498aac5fff696eb4eae8c1090e4abc0cc2752b8497f823ab725c234e6"
+      "digest": "sha256:918b95685b1f79b518b6ec545d614864bbd221627891684500751e64627352d7"
+    },
+    "goal.resume": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "goal.settings.update": {
+      "stability": "release-coupled",
+      "state": "active"
     },
     "kernel.apps.create": {
       "stability": "release-coupled",
@@ -1313,7 +1341,7 @@
     "task.start": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:0d4a052853c5e869fee800751d97b387a4530e30e1075e8732887156f1a19caf"
+      "digest": "sha256:47846539f305dbce5e6678d2a48befee46085fb8d14259d0c40780304d0b5a7e"
     },
     "task.steer": {
       "stability": "settled",
@@ -1332,7 +1360,7 @@
     "thread.dashboard": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:e553c3a18f8459444dfc98e89a9e4d41ae94feb4bbeb34427dff53626b7a2d31"
+      "digest": "sha256:d369585337d1ae6f825ebb513690175b2aed5c344137ce2285f16eef3ce29eea"
     },
     "thread.item-body": {
       "stability": "release-coupled",
@@ -1370,7 +1398,7 @@
     "thread.server.read": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:a6f493000d1ec98f10d5088ebebb3e264344dc05d7fd851db1b623f8eed9b526"
+      "digest": "sha256:9e5cbaab805dd90bba4cdd0c69d007f40954a03b85a23d03e8a09ca46d68e0c2"
     },
     "thread.timeline": {
       "stability": "release-coupled",
@@ -1417,7 +1445,7 @@
     "turn.interrupt": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:02f932535a4b4a721daeafb15196664fab51a05b460d24583e72c92cdd80f631"
+      "digest": "sha256:efe0cf8f502aa2ac83906b3fd778038de1c83a217bb674117e8ddb4e9c3455f4"
     },
     "turn.read": {
       "stability": "release-coupled",
@@ -1888,7 +1916,7 @@
     "workspace.resource-access-request": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:66dc75ed8cfa2136233c64efada5978ec5127d9c149a291f7fe50c1c95550a6a"
+      "digest": "sha256:81b8d501099f32571e0ea230b37d19ba21e1947216dce34b4341839ba8d9e6d4"
     },
     "workspace.resources": {
       "stability": "settled",

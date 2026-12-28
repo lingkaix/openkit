@@ -102,7 +102,7 @@ export function createHistoryModule(
         ? await pendingRequestAttention(
             dataRoot,
             request,
-            { actorId: actor.userId, actorAuthority },
+            { actorId: actor.userId, actorAuthority, reader: request.context.caller },
             (gate) => passesCommandIntentCheck(() => checkCommandIntent(gate, actor))
           )
         : []),
