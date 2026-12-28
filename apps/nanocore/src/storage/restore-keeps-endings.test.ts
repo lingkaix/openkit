@@ -1752,6 +1752,7 @@ function workspaceScope() {
 type PolicyTable =
   | 'policy_revisions'
   | 'policy_revision_statements'
+  | 'policy_revision_statement_subjects'
   | 'policy_revision_statement_resources'
   | 'policy_revision_statement_actions'
   | 'policy_revision_permissions';
@@ -1802,6 +1803,7 @@ async function setServerControls(root: string, kind: string, ids: string[]) {
   await installAdmittedServerPolicy(root, administrator.userId, statements);
   const preset = kind === 'context-preset';
   for (const [i, control] of statements.entries()) {
+    control.scope.subjects[0]!.id = administrator.userId;
     if (preset) control.effect = 'allow';
     control.scope.resources[0]!.container = { owner: { kind: 'server' }, kind, id: ids[i]! };
   }
@@ -1813,6 +1815,12 @@ async function setServerControls(root: string, kind: string, ids: string[]) {
       ids.length,
       kind,
       ids[0]!
+    );
+    update(
+      'policy_revision_statement_subjects',
+      'principal_id=?',
+      ids.length,
+      administrator.userId
     );
     if (preset) update('policy_revision_permissions', "effect='allow'", ids.length);
     update('policy_revisions', 'content_digest=?', 1, policyDigest(document));
