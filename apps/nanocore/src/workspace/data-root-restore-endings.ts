@@ -523,6 +523,7 @@ export async function reconcileStagedRestoreEndings(input: {
   mkdirSync(scratchParentDir, { recursive: true, mode: 0o700 });
 
   try {
+    const stagedDeploymentId = readDataRootLayoutMarker(input.stagingRoot).deploymentId;
     // Inspect staged Core to learn which non-deleted Workspaces and Users exist in the backup.
     const { stagedWorkspaces, stagedUserIds } = await withPrivateReadOnlyDatabase(
       coreDbPath(input.stagingRoot),
@@ -927,6 +928,7 @@ export async function reconcileStagedRestoreEndings(input: {
           now: nowIso,
           actor: restoreSystemActor,
           requestId: `backup-restore:${input.backupId}:server`,
+          targetGeneration: stagedDeploymentId,
           actionPrefix: 'backup.restore.supply-deactivate',
         });
         const users = tx.all<{ id: string; status: 'active' | 'disabled' }>(
@@ -1101,6 +1103,7 @@ export async function reconcileStagedRestoreEndings(input: {
             now: nowIso,
             actor: restoreSystemActor,
             requestId: `backup-restore:${input.backupId}:${wsId}`,
+            targetGeneration: String(stagedWs.active_db_generation),
             actionPrefix: 'backup.restore.supply-deactivate',
           });
           return {
