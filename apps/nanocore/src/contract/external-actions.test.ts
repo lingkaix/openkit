@@ -6,7 +6,15 @@ import { digestMcpConfig } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
+import { listWorkspaceAuditEvents } from '../audit-events.js';
 import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
+import {
+  findActionReceiptOffMain,
+  finishCapabilityCallOffMain,
+  listCapabilityCallsOffMain,
+  listUsageRecordsOffMain,
+  recoverRunningCapabilityCallsOffMain,
+} from '../capability/usage-ledger.js';
 import { composeCore } from '../composition/compose.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import {
@@ -14,6 +22,16 @@ import {
   SOURCE_BUILD_WORKER_IMAGE,
 } from '../diagnostics/release-identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
+import { createActionCalls } from '../generative-kernel/action-calls.js';
+import { createActionOperations } from '../generative-kernel/action-operations.js';
+import { getGate } from '../history/gate.js';
+import {
+  createCommandIntentCheck,
+  createPendingRequestOperationImplementations,
+} from '../history/pending-request-operations.js';
+import { listThreadItems, workspaceHistory } from '../history/work-history.js';
+import { OperationError } from '../operation-error.js';
+import { createOperationEngine } from '../operation-invocation.js';
 import {
   EMPTY_COMPILED_SERVER_POLICY,
   registerLoadedServerPolicy,
@@ -21,7 +39,10 @@ import {
 import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from '../storage/file-reserve.js';
 import { fileWorkerCaptureWorkspaceBackup } from '../storage/file-worker-client.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
 import { readCoreWorkspaceRegistryOffMain } from '../storage-operations/workspace.js';
+import { seedActionRequesters } from '../test-support/action-requester.js';
 import { arrangeActionRules } from '../test-support/conversation-policy.js';
 import {
   type Caller,
@@ -2564,3 +2585,279 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     );
   }, 120_000);
 });
+
+for (const first of ['unknown', 'succeeded'] as const) {
+  it(`A-MED-17, A-PRT-58/106: approved remote MCP write keeps its first finish (${first} first)`, async () => {
+    const people = await seedActionRequesters();
+    const { dataRoot, workspaceId, member } = people;
+    const keyPath = await placeVaultKey(dataRoot);
+    const toolName = 'write_note';
+    const stub = await createMcpHttpStub({ toolNames: [toolName] });
+    const local = localMcp(stub);
+    const core = await startCore({ dataRoot, mode: 'server', env: local.env });
+    try {
+      await workspaceMcpSetup(people)(core, await openOperator(core, people.administrator), {
+        mcpId: 'notes',
+        endpoint: local.endpoint(stub),
+        allowedTools: [toolName],
+        personTools: [{ name: toolName, effect: 'write' }],
+      });
+    } finally {
+      await core.stop();
+      await stub.close();
+    }
+
+    // Recovery and approval must use the same storage owner. Hold only the Tool reply.
+    const vault = createVaultUnlockState({ dataRoot });
+    const unregister = registerLoadedServerPolicy(dataRoot, () => EMPTY_COMPILED_SERVER_POLICY);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let expired = false;
+    let calls = 0;
+    try {
+      await vault.unlock({ masterKey: await readFile(keyPath) });
+      const owner = {
+        dataRoot,
+        runtimeConfig: createRuntimeConfigManager({ dataRoot }),
+        readers: {},
+      };
+      const result = { content: [{ type: 'text' as const, text: 'delayed' }] };
+      const actions = createActionCalls(owner, {
+        vault,
+        workerMcpGateway: {
+          listTools: async () => ({ serverVersion: null, tools: [mcpToolDef(toolName)] }),
+          callTool: async (request) => {
+            calls++;
+            expect(request.toolName).toBe(toolName);
+            expect(request.arguments).toEqual({ message: 'delayed' });
+            entered.resolve();
+            await release.promise;
+            if (expired) throw new Error('Tool reply held too long.');
+            return result;
+          },
+        },
+      });
+      const actorAuthority = {
+        isDeploymentAdministrator: false,
+        policyPermits: true,
+        policyVersionId: 'current',
+      };
+      const invoke = createOperationEngine(
+        {
+          ...createActionOperations(dataRoot, actions),
+          ...createPendingRequestOperationImplementations({
+            dataRoot,
+            resolveWorkspaceTarget: async (id) =>
+              workspaceTarget(dataRoot, id, { access: 'write' }),
+            evaluateActorAuthority: () => actorAuthority,
+            checkCommandIntent: createCommandIntentCheck({}),
+            capturedCall: actions.runApproved,
+          }),
+        },
+        owner
+      );
+      const person = people.requester(member.userId);
+      const search = await invoke('action.search', { workspaceId, query: '', limit: 100 }, person);
+      const pin = search.items.find(({ key }) => key.origin === 'mcp' && key.toolName === toolName);
+      if (!pin) throw new Error('Missing remote write.');
+      const { key, version, bindingRevision } = pin;
+      const requestId = randomUUID();
+      const write = () =>
+        invoke(
+          'action.call',
+          {
+            workspaceId,
+            key,
+            version,
+            bindingRevision,
+            arguments: { message: 'delayed' },
+            requestId,
+          },
+          person
+        );
+      const asked = await write().then(
+        () => {
+          throw new Error('Expected approval.');
+        },
+        (error: unknown) => {
+          if (!(error instanceof OperationError) || error.code !== 'approval_required') throw error;
+          return error.details as { approvalRequestId: string; threadId: string; turnId: string };
+        }
+      );
+      expect(calls).toBe(0);
+      const { approvalRequestId, threadId, turnId } = asked;
+      const ledger = { scope: 'workspace' as const, dataRoot, workspaceId };
+      const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+      const observe = async () => {
+        const stored = await findActionReceiptOffMain(ledger, requestId);
+        if (!stored) throw new Error('Missing remote write receipt.');
+        const { callId, status, receipt } = stored;
+        const actor = { kind: 'user', id: member.userId };
+        expect(receipt).toMatchObject({
+          actorRef: actor,
+          targetKey: { ...key, version, bindingRevision },
+          argumentsDigest: expect.any(String),
+        });
+        const rows = await listCapabilityCallsOffMain(ledger);
+        const matching = rows.filter((row) => row.requestId === requestId);
+        expect(matching).toMatchObject([
+          {
+            id: callId,
+            operation: 'action.call',
+            family: 'mcp',
+            threadId,
+            turnId,
+            status,
+            itemId: null,
+            errorCode: stored.errorCode,
+            completedAt: status === 'running' ? null : expect.any(String),
+          },
+        ]);
+        expect(rows.filter((row) => row.status === 'running').map((row) => row.id)).toEqual(
+          status === 'running' ? [callId] : []
+        );
+        const events = await listWorkspaceAuditEvents(dataRoot, workspaceId, CORE_CALLER);
+        const linked = events.filter((event) => event.capabilityCallId === callId);
+        const admitted = linked.filter((event) => event.action === 'capability.admit');
+        const finished = linked.filter((event) => event.action === 'capability.finish');
+        const answers = events.filter(
+          (event) =>
+            event.action === 'gate.respond' && event.resource === `gate:${approvalRequestId}`
+        );
+        const attribution = { workspaceId, threadId, turnId, actor };
+        expect(admitted).toMatchObject([{ ...attribution, requestId }]);
+        expect(answers).toMatchObject([{ ...attribution, requestId: null, outcome: 'succeeded' }]);
+        expect(finished).toMatchObject(
+          status === 'running'
+            ? []
+            : [{ ...attribution, requestId, outcome: status, errorCode: stored.errorCode }]
+        );
+        const ids = [...admitted, ...answers, ...finished].map((event) => event.id);
+        expect(new Set(ids).size).toBe(ids.length);
+        const items = await listThreadItems(
+          workspaceHistory(dataRoot, workspaceId, CORE_CALLER),
+          threadId
+        );
+        expect(
+          items.filter((item) => item.type === 'tool-call' && item.causationId === callId)
+        ).toEqual([]);
+        const usage = (await listUsageRecordsOffMain(ledger)).filter(
+          (row) => row.capabilityCallId === callId
+        );
+        const gate = await getGate(dataRoot, target, approvalRequestId, {
+          actorId: member.userId,
+          actorAuthority,
+        });
+        expect(gate).toMatchObject({
+          requestId: approvalRequestId,
+          threadId,
+          raisingTurnId: turnId,
+          decidingActorId: member.userId,
+          resolution: 'granted',
+        });
+        return {
+          stored,
+          completedAt: matching[0]!.completedAt,
+          ids,
+          usage,
+          claim: gate?.claim,
+          disposition: gate?.disposition,
+        };
+      };
+
+      const answer = invoke(
+        'approval.respond',
+        { ...asked, workspaceId, decision: 'granted', requestId: randomUUID() },
+        person
+      );
+      const timer = setTimeout(() => {
+        expired = true;
+        entered.reject(new Error('Tool invocation did not start.'));
+        release.resolve();
+      }, 10_000);
+      try {
+        await Promise.race([
+          entered.promise,
+          answer.then(() => {
+            throw new Error('Approval ended before invocation.');
+          }),
+        ]);
+        expect(calls).toBe(1);
+        const start = await observe();
+        expect(start).toMatchObject({
+          claim: 'claimed',
+          disposition: null,
+          usage: [],
+          stored: { status: 'running', errorCode: null },
+        });
+        const { callId, receipt } = start.stored;
+        expect(receipt.result).toBeUndefined();
+        expect(receipt.resultOmitted).toBeUndefined();
+        const accept = async () => {
+          expect(expired).toBe(false);
+          release.resolve();
+          const response = await answer;
+          expect(response).toMatchObject({
+            id: approvalRequestId,
+            threadId,
+            turnId,
+            status: 'granted',
+          });
+          expect(response).not.toHaveProperty('result');
+        };
+        if (first === 'unknown') expect(await recoverRunningCapabilityCallsOffMain(ledger)).toBe(1);
+        else await accept();
+        const winner = await observe();
+        expect(winner.ids.slice(0, 2)).toEqual(start.ids);
+        expect(winner.stored).toStrictEqual({
+          callId,
+          status: first,
+          errorCode: first === 'unknown' ? 'capability_call_recovered_after_restart' : null,
+          receipt: first === 'unknown' ? receipt : { ...receipt, result },
+        });
+        if (first === 'unknown') {
+          expect(winner).toMatchObject({ usage: [], claim: 'claimed', disposition: null });
+          await accept();
+        } else {
+          expect(winner).toMatchObject({
+            claim: 'finished',
+            disposition: 'approved-executed',
+            usage: [
+              {
+                id: expect.any(String),
+                category: 'tool',
+                unit: 'tool_calls',
+                quantity: 1,
+                source: 'mcp-gateway-request-dispatched',
+              },
+            ],
+          });
+          await finishCapabilityCallOffMain(ledger, {
+            callId,
+            status: 'unknown',
+            errorCode: 'outcome_unknown',
+          });
+        }
+        const final = await observe();
+        expect.soft(final).toStrictEqual({
+          ...winner,
+          claim: 'finished',
+          disposition: first === 'unknown' ? 'outcome-unknown' : 'approved-executed',
+        });
+        if (first === 'unknown')
+          await expect(write()).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+        else expect(await write()).toEqual({ result, externallyInfluenced: true });
+        expect(calls).toBe(1);
+        expect(await observe()).toStrictEqual(final);
+      } finally {
+        clearTimeout(timer);
+        release.resolve();
+        await Promise.allSettled([answer]);
+      }
+    } finally {
+      vault.lock();
+      unregister();
+      await shutdownCoreStorageClient(dataRoot);
+    }
+  }, 120_000);
+}

@@ -3037,15 +3037,20 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
         refuse('capability_call_not_found', 'finish-call-missing');
       }
       if (targetCall.completed_at !== null) {
-        // Only a fresh connector finish may authorize disclosure of its local reply.
+        // Only a fresh Action finish may authorize disclosure of its local reply.
         // Equal receipts do not identify the winner, especially for omitted results.
         if (
           targetCall.family === 'mcp' &&
           targetCall.operation === 'action.call' &&
           payload.status === 'succeeded' &&
-          payload.actionReceipt?.targetKey.origin === 'connector'
+          payload.actionReceipt !== undefined
         )
-          refuse('recovery_required', 'connector-write-already-finished');
+          refuse(
+            'recovery_required',
+            payload.actionReceipt.targetKey.origin === 'connector'
+              ? 'connector-write-already-finished'
+              : 'mcp-write-already-finished'
+          );
         return;
       }
       if (payload.schemaSnapshotId !== undefined)

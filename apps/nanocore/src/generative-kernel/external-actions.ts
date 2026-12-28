@@ -1150,7 +1150,7 @@ export async function executeMcpActionWrite(
 
   const inFlightKey = JSON.stringify([input.workspaceId, input.requestId]);
   activeMcpWriteKeys.add(inFlightKey);
-  let recorded = false;
+  let finishing = false;
   try {
     const jsonResult = await ready.invoke();
     const resultBytes = Buffer.byteLength(JSON.stringify(jsonResult), 'utf8');
@@ -1163,6 +1163,8 @@ export async function executeMcpActionWrite(
             resultOmittedReason: 'result_too_large',
           };
     const now = new Date().toISOString();
+    // A refused or unacknowledged finish cannot publish the reply or start another finish.
+    finishing = true;
     await finishCapabilityCallOffMain(prepared.owner, {
       callId: started.id,
       status: 'succeeded',
@@ -1170,14 +1172,20 @@ export async function executeMcpActionWrite(
       actionReceipt: finalReceipt,
       usage: { call: started, ...mcpToolContactUsage(now) },
       now,
+    }).catch((cause: unknown) => {
+      throw new OperationError(
+        'recovery_required',
+        'The MCP write outcome could not be confirmed. Inspect the external system before making a new request.',
+        409,
+        { details: { capabilityCallId: started.id }, cause }
+      );
     });
-    recorded = true;
     context.actionAudit?.onWriteRecorded?.();
     // Independent disclosure recheck after recording the completed write receipt (Withdrawal rule).
     await context.recheckAdmission?.();
     return { result: jsonResult, externallyInfluenced: true };
   } catch (error) {
-    if (recorded) throw error;
+    if (finishing) throw error;
     const definitelyNotContacted =
       error instanceof WorkerMcpGatewayCallError && error.upstreamEffect === 'not-contacted';
     const terminalStatus = definitelyNotContacted ? 'failed' : 'unknown';
