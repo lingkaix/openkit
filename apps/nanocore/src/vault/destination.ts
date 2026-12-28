@@ -274,8 +274,7 @@ export function validateGrantFieldAndDestination(input: {
   readonly field?: string | null | undefined;
   readonly destination?: string | null | undefined;
   readonly actionMcpEndpoint?: string | undefined;
-  readonly connectorDigestVerified?: boolean | undefined;
-  readonly resolvedConnectorEndpoint?: string | null | undefined;
+  readonly connectorEndpoint?: string | undefined;
   readonly missingDestinationHintEndpoint?: string | undefined;
   readonly missingDestinationStatus?: 400 | 409 | undefined;
   readonly nowMs?: number | undefined;
@@ -315,7 +314,7 @@ export function validateGrantFieldAndDestination(input: {
   const effectiveField = input.field ?? null;
   const itemDestinations = reference.destinations ?? null;
 
-  if (input.connectorDigestVerified) {
+  if (input.connectorEndpoint !== undefined) {
     if (input.destination != null) {
       throw new VaultGrantLimitError(
         'invalid_request',
@@ -323,34 +322,28 @@ export function validateGrantFieldAndDestination(input: {
         400
       );
     }
-    if (itemDestinations !== null) {
-      if (!input.resolvedConnectorEndpoint) {
-        throw new VaultGrantLimitError(
-          'invalid_request',
-          'Connector destination could not be verified against this Vault item’s allowed destinations.',
-          400
-        );
-      }
-      let connectorOrigin: string;
-      try {
-        connectorOrigin = originOfEndpoint(input.resolvedConnectorEndpoint);
-      } catch (cause) {
-        throw new VaultGrantLimitError(
-          'invalid_request',
-          'Connector endpoint origin is invalid.',
-          400,
-          { cause }
-        );
-      }
-      if (!isDestinationAllowedByItem(itemDestinations, connectorOrigin)) {
-        throw new VaultGrantLimitError(
-          'invalid_request',
-          'Connector destination is not in this Vault item’s allowed destinations.',
-          400
-        );
-      }
+    let connectorOrigin: string;
+    try {
+      connectorOrigin = originOfEndpoint(input.connectorEndpoint);
+    } catch (cause) {
+      throw new VaultGrantLimitError(
+        'invalid_request',
+        'Connector endpoint origin is invalid.',
+        400,
+        { cause }
+      );
     }
-    return { field: effectiveField, destination: null };
+    if (
+      itemDestinations !== null &&
+      !isDestinationAllowedByItem(itemDestinations, connectorOrigin)
+    ) {
+      throw new VaultGrantLimitError(
+        'invalid_request',
+        'Connector destination is not in this Vault item’s allowed destinations.',
+        400
+      );
+    }
+    return { field: effectiveField, destination: connectorOrigin };
   }
 
   if (input.actionMcpEndpoint) {

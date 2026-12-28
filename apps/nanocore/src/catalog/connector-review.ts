@@ -1,11 +1,10 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { OperationInput } from '@openkit/app-api-schemas';
 import type { ResourceCatalogDocument } from '@openkit/config-schema';
-import {
-  type GeneralConnectorConnection,
-  type GeneralConnectorDeclaration,
-  isGeneralConnectorConnection,
-  isGeneralConnectorDeclaration,
+import type {
+  ConnectorConnection,
+  ConnectorDeclaration,
+  ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
@@ -20,11 +19,11 @@ import {
   requireAdministratorOperation,
 } from '../policy/operation-authorizer.js';
 import { selectActionRestrictions } from '../policy/policy-port.js';
-import { inspectGeneralConnectorGrant } from '../runtime/team-tool-credentials.js';
+import { inspectConnectorGrant } from '../runtime/team-tool-credentials.js';
 import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
 import {
   checkConnectorProposal,
-  compileGeneralConnector,
+  compileConnectorDeclaration,
   type UsableGrantStatus,
 } from './connector-compiler.js';
 import {
@@ -32,7 +31,7 @@ import {
   type ReviewSupplyPolicy,
   type SupplyPolicyRestrictionFact,
 } from './restriction-hold.js';
-import { readServerCatalogOffMain } from './supply-storage.js';
+import { readResourceCatalogOffMain, readServerCatalogOffMain } from './supply-storage.js';
 
 /** Confirmed supply reads used by the Gateway and Worker selection. */
 export {
@@ -76,8 +75,9 @@ function currentPolicy(dataRoot: string) {
 /** Selection uses the same inventory and same Policy facts as the review, not client-supplied restrictions. */
 function reviewSwitch(
   catalog: ResourceCatalogDocument,
+  scope: ResourceCatalogOwner,
   entryId: string,
-  declaration: GeneralConnectorDeclaration,
+  declaration: ConnectorDeclaration,
   workspaceIds: readonly string[],
   restrictions: readonly SupplyPolicyRestrictionFact[]
 ) {
@@ -88,7 +88,7 @@ function reviewSwitch(
   const hold = evaluateSupplyRestrictionHold({
     sourceKind: 'connector',
     sourceId: entryId,
-    sourceScope: server,
+    sourceScope: scope,
     affectedWorkspaceIds: workspaceIds,
     previousWorkspaceIds:
       entry?.binding?.enabled && !entry.removed ? entry.binding.connection.workspaceIds : [],
@@ -107,13 +107,13 @@ export async function connectorGrants(
   vault: VaultUnlockState | undefined,
   entryId: string,
   version: string,
-  declaration: GeneralConnectorDeclaration,
-  connection: GeneralConnectorConnection
+  declaration: ConnectorDeclaration,
+  connection: ConnectorConnection
 ) {
   const grants: UsableGrantStatus[] = [];
   for (const audience of ['people', 'workers'] as const) {
     if (!connection.audiences[audience]) continue;
-    const grant = await inspectGeneralConnectorGrant(
+    const grant = await inspectConnectorGrant(
       dataRoot,
       vault,
       {
@@ -143,8 +143,7 @@ export async function reviewConnectorProposal(
     confirmedTargetKinds: ['connector'],
   });
   const binding = catalog.connectors?.entries.find((e) => e.id === entryId)?.binding;
-  const selected =
-    binding && isGeneralConnectorConnection(binding.connection) ? binding.connection : null;
+  const selected = binding?.connection ?? null;
   const proposed = input.connection ?? (selected?.endpoint === endpoint ? selected : null);
   const grants = proposed
     ? await connectorGrants(
@@ -159,6 +158,7 @@ export async function reviewConnectorProposal(
   const policy = await readSupplyPolicy(dataRoot);
   const { current, entry, versions, hold } = reviewSwitch(
     catalog,
+    server,
     entryId,
     declaration,
     proposed?.workspaceIds ?? [input.workspaceId],
@@ -181,7 +181,7 @@ export async function reviewConnectorProposal(
     catalogRevision: catalog.revision,
     policyWrites: policy.writes,
     currentSelection:
-      current && binding?.enabled && selected && isGeneralConnectorDeclaration(current.declaration)
+      current && binding?.enabled && selected
         ? {
             versionDigest: current.digest,
             bindingRevision: binding.revision,
@@ -218,27 +218,19 @@ export async function requireConnectorReview(
     | OperationInput<'administration.connector-stage'>
     | OperationInput<'administration.connector-select'>
 ) {
-  if (
-    'declaration' in input
-      ? !isGeneralConnectorDeclaration(input.declaration)
-      : !isGeneralConnectorConnection(input.connection)
-  )
-    return;
-  if (
-    input.catalogScope.kind !== 'server' ||
-    !input.expectedProposalDigest ||
-    input.expectedPolicyWrites === undefined
-  )
-    throw conflict();
-  const catalog = await readServerCatalogOffMain(dataRoot, context.caller, context.signal, {
-    confirmedTargetKinds: ['connector'],
-  });
+  if (!input.expectedProposalDigest || input.expectedPolicyWrites === undefined) throw conflict();
+  const catalog = await readResourceCatalogOffMain(
+    dataRoot,
+    input.catalogScope,
+    context.caller,
+    context.signal,
+    { confirmedTargetKinds: ['connector'] }
+  );
   if (catalog.revision !== input.expectedRevision) throw conflict();
   const policy = await readSupplyPolicy(dataRoot);
   if (input.expectedPolicyWrites !== policy.writes) throw conflict();
   if ('declaration' in input) {
-    if (!input.proposedEndpoint || !isGeneralConnectorDeclaration(input.declaration))
-      throw conflict();
+    if (!input.proposedEndpoint) throw conflict();
     const checked = checkConnectorProposal({
       entryId: input.entryId,
       declaration: input.declaration,
@@ -250,14 +242,11 @@ export async function requireConnectorReview(
   const version = catalog.connectors?.versions.find(
     (v) => v.entryId === input.entryId && v.digest === input.versionDigest
   );
-  if (
-    !version ||
-    !isGeneralConnectorDeclaration(version.declaration) ||
-    compileGeneralConnector(version.declaration).digest !== input.versionDigest
-  )
+  if (!version || compileConnectorDeclaration(version.declaration).digest !== input.versionDigest)
     throw conflict();
   const { hold } = reviewSwitch(
     catalog,
+    input.catalogScope,
     input.entryId,
     version.declaration,
     input.connection.workspaceIds,

@@ -30,13 +30,13 @@ import {
   type ActivationStepStatus,
   activationBlocker,
   type ConnectorAudience,
+  type ConnectorDeclaration,
   type ConnectorInspectOutput,
   classifyActivationError,
   classifyReadActionError,
   createInitialActivationState,
   currentSelectionFromInspect,
   DEFAULT_AUDIENCES,
-  type GeneralConnectorDeclaration,
   hasUnknownActivationStep,
   isActivationComplete,
   type ProjectedConnectorPreview,
@@ -169,9 +169,7 @@ export function OutsideSystemsScreen() {
   const [checking, setChecking] = useState(false);
   const [checkError, setCheckError] = useState<string | null>(null);
   const [accessDenied, setAccessDenied] = useState(false);
-  const [checkedDeclaration, setCheckedDeclaration] = useState<GeneralConnectorDeclaration | null>(
-    null
-  );
+  const [checkedDeclaration, setCheckedDeclaration] = useState<ConnectorDeclaration | null>(null);
   const [requiredConnectionFields, setRequiredConnectionFields] = useState<
     readonly {
       readonly name: string;
@@ -2478,9 +2476,7 @@ export function OutsideSystemsScreen() {
                     <div className="min-w-0 flex-1">
                       <p className="font-mono text-sm font-bold text-fg-strong">{entry.id}</p>
                       <p className="text-xs text-fg-muted">
-                        {entry.binding &&
-                        'kind' in entry.binding.connection &&
-                        entry.binding.connection.kind === 'http-openapi'
+                        {entry.binding
                           ? `${entry.binding.connection.endpoint} · Account ${redactSecretShapedText(entry.binding.connection.accountId)}`
                           : 'Saved on Server'}
                       </p>
@@ -2558,10 +2554,7 @@ export function OutsideSystemsScreen() {
                 {inspected.entry.binding ? (
                   <p className="text-xs text-fg-muted">
                     Binding revision {inspected.entry.binding.revision}
-                    {'kind' in inspected.entry.binding.connection &&
-                    inspected.entry.binding.connection.kind === 'http-openapi'
-                      ? ` · ${inspected.entry.binding.connection.endpoint} · Account ${redactSecretShapedText(inspected.entry.binding.connection.accountId)} · Audiences: ${formatAudiences(inspected.entry.binding.connection.audiences)}`
-                      : ''}
+                    {` · ${inspected.entry.binding.connection.endpoint} · Account ${redactSecretShapedText(inspected.entry.binding.connection.accountId)} · Audiences: ${formatAudiences(inspected.entry.binding.connection.audiences)}`}
                   </p>
                 ) : null}
                 {inspected.entry.binding?.enabled && !inspected.entry.removed ? (

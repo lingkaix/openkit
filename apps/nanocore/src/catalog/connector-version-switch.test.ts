@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type {
@@ -9,43 +9,50 @@ import { describe, expect, it } from 'vitest';
 import { validateActionReceiptExtension } from '../capability/gateway-storage.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { actionRegistry } from './action-registry.js';
-import { connectorCatalog, loadResourceCatalog } from './resource-catalog.js';
+import {
+  connectorCatalog,
+  loadResourceCatalog,
+  resourceCatalogDocumentPath,
+} from './resource-catalog.js';
 
 function sampleDeclaration(purpose: string): ConnectorDeclaration {
   return {
-    kind: 'http',
-    authentication: 'restosuite-signature',
+    kind: 'http-openapi',
+    authentication: { kind: 'header', headerName: 'Authorization', scheme: 'bearer' },
+    connectionFields: [{ name: 'orgSlug', required: true, maxLength: 64 }],
     actions: [
       {
-        id: 'list_shops',
+        id: 'list_records',
         purpose,
         effect: 'read',
-        objectType: 'Shop',
-        targets: ['corporationId'],
-        input: { type: 'object', properties: {}, required: [] },
-        output: {
-          type: 'object',
-          properties: {
-            list: {
-              type: 'array',
-              maxItems: 10,
-              items: {
-                type: 'object',
-                properties: {
-                  shopId: { type: 'string', dataClass: 'workspace', maxLength: 64 },
+        objectType: 'Record',
+        targets: ['orgSlug'],
+        dataClass: 'workspace',
+        openapi: {
+          method: 'GET',
+          path: '/orgs/{org}/records',
+          parameters: [
+            { name: 'org', in: 'path', required: true, schema: { connectionField: 'orgSlug' } },
+          ],
+          response: {
+            successStatus: [200],
+            schema: {
+              type: 'object',
+              properties: {
+                items: {
+                  type: 'array',
+                  maxItems: 10,
+                  items: {
+                    type: 'object',
+                    properties: {
+                      recordId: { type: 'string', maxLength: 64 },
+                    },
+                    required: ['recordId'],
+                  },
                 },
-                required: ['shopId'],
               },
+              required: ['items'],
             },
-          },
-          required: ['list'],
-        },
-        http: {
-          method: 'POST',
-          path: '/api/v1/bo/shop/queryShopList',
-          response: 'biz-data',
-          body: {
-            corporationId: { from: 'connection', field: 'corporationId' },
           },
         },
       },
@@ -53,19 +60,21 @@ function sampleDeclaration(purpose: string): ConnectorDeclaration {
   };
 }
 
-describe('connector version switch and general Action write receipts', () => {
+describe('connector version switch and Action write receipts', () => {
   it('increments binding revision across A -> B -> A version switches and rejects stale pins', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-connector-switch-'));
     const owner = { kind: 'server' as const };
     const workspaceId = testEntityId('ws', 'switch');
     const connection: ConnectorConnection = {
-      connectionId: 'merchant-a',
-      region: 'SEA',
-      corporationId: 'corp-1',
+      kind: 'http-openapi',
+      connectionId: 'ledger-a',
+      endpoint: 'https://ledger.example.invalid/api',
+      accountId: 'acct-1',
+      connectionValues: { orgSlug: 'org-1' },
       workspaceIds: [workspaceId],
+      audiences: { people: true, workers: false },
       grants: {
-        appKey: testEntityId('grant', 'app-key'),
-        secretKey: testEntityId('grant', 'secret-key'),
+        people: { secret: testEntityId('grant', 'people-secret') },
       },
     };
     try {
@@ -73,17 +82,17 @@ describe('connector version switch and general Action write receipts', () => {
         dataRoot,
         owner,
         expectedRevision: 0,
-        entryId: 'pos-connector',
+        entryId: 'ledger-connector',
         kind: 'stage',
-        declaration: sampleDeclaration('List shops v1'),
+        declaration: sampleDeclaration('List records v1'),
       });
       const stagedB = connectorCatalog.publishConnector({
         dataRoot,
         owner,
         expectedRevision: stagedA.revision,
-        entryId: 'pos-connector',
+        entryId: 'ledger-connector',
         kind: 'stage',
-        declaration: sampleDeclaration('List shops v2'),
+        declaration: sampleDeclaration('List records v2'),
       });
       expect(stagedA.versionDigest).toBeDefined();
       expect(stagedB.versionDigest).toBeDefined();
@@ -93,7 +102,7 @@ describe('connector version switch and general Action write receipts', () => {
         dataRoot,
         owner,
         expectedRevision: stagedB.revision,
-        entryId: 'pos-connector',
+        entryId: 'ledger-connector',
         kind: 'select',
         versionDigest: stagedA.versionDigest!,
         connection,
@@ -118,7 +127,7 @@ describe('connector version switch and general Action write receipts', () => {
         dataRoot,
         owner,
         expectedRevision: selA1.revision,
-        entryId: 'pos-connector',
+        entryId: 'ledger-connector',
         kind: 'select',
         versionDigest: stagedA.versionDigest!,
         connection,
@@ -131,7 +140,7 @@ describe('connector version switch and general Action write receipts', () => {
         dataRoot,
         owner,
         expectedRevision: selA1Repeat.revision,
-        entryId: 'pos-connector',
+        entryId: 'ledger-connector',
         kind: 'select',
         versionDigest: stagedB.versionDigest!,
         connection,
@@ -147,7 +156,7 @@ describe('connector version switch and general Action write receipts', () => {
         dataRoot,
         owner,
         expectedRevision: selB.revision,
-        entryId: 'pos-connector',
+        entryId: 'ledger-connector',
         kind: 'select',
         versionDigest: stagedA.versionDigest!,
         connection,
@@ -157,6 +166,43 @@ describe('connector version switch and general Action write receipts', () => {
       expect(
         actionRegistry.connectorStillBound(() => loadResourceCatalog(dataRoot, owner), pinA1)
       ).toBe(false);
+    } finally {
+      rmSync(dataRoot, { force: true, recursive: true });
+    }
+  });
+
+  it('refuses a stored catalog containing the removed http connector kind, naming the entry without changing the file', () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-removed-connector-'));
+    const owner = { kind: 'server' as const };
+    const catalogPath = resourceCatalogDocumentPath(dataRoot, owner);
+    try {
+      const staged = connectorCatalog.publishConnector({
+        dataRoot,
+        owner,
+        expectedRevision: 0,
+        entryId: 'healthy-ledger',
+        kind: 'stage',
+        declaration: sampleDeclaration('Healthy entry'),
+      });
+      const stored = JSON.parse(readFileSync(catalogPath, 'utf8'));
+      stored.connectors.entries.push({
+        id: 'retired-entry',
+        removed: false,
+        currentDigest: staged.versionDigest,
+        binding: null,
+      });
+      stored.connectors.versions.push({
+        entryId: 'retired-entry',
+        digest: staged.versionDigest,
+        createdAt: '2026-12-28T00:00:00.000Z',
+        declaration: { kind: 'http', authentication: 'custom', actions: [] },
+      });
+      const serialized = `${JSON.stringify(stored, null, 2)}\n`;
+      writeFileSync(catalogPath, serialized, 'utf8');
+
+      expect(() => loadResourceCatalog(dataRoot, owner)).toThrow(/retired-entry/);
+      expect(() => loadResourceCatalog(dataRoot, owner)).toThrow(/removed "http"/);
+      expect(readFileSync(catalogPath, 'utf8')).toBe(serialized);
     } finally {
       rmSync(dataRoot, { force: true, recursive: true });
     }

@@ -1,9 +1,9 @@
 import { AuditEventIdSchema, ResourceCandidateIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import {
+  ConnectorCatalogReaderSchema,
   ConnectorCatalogSchema,
-  ConnectorEntrySchema,
-  ConnectorVersionSchema,
+  ConnectorCatalogViewSchema,
 } from './action-declaration.js';
 import { ResourceDigestSchema } from './config-identity.js';
 import {
@@ -420,12 +420,7 @@ const McpBindingRecordViewSchema = z
 
 /** Retained catalog reader preserving owned descriptive history while keeping effect declarations exact. */
 export const ResourceCatalogDocumentReaderSchema = ResourceCatalogDocumentSchema.extend({
-  connectors: ConnectorCatalogSchema.safeExtend({
-    entries: z.array(ConnectorEntrySchema.passthrough()),
-    versions: z.array(ConnectorVersionSchema.passthrough()),
-  })
-    .passthrough()
-    .optional(),
+  connectors: ConnectorCatalogReaderSchema.optional(),
   lightApps: LightAppDefinitionCatalogSchema.safeExtend({
     entries: z.array(LightAppDefinitionEntryRecordSchema.passthrough()).default([]),
     pins: z.array(LightAppDefinitionPinRecordSchema.passthrough()).default([]),
@@ -483,12 +478,7 @@ export const ResourceCatalogDocumentReaderSchema = ResourceCatalogDocumentSchema
 
 /** Known catalog projection for public and effect consumers; retained annotations stay at the owner. */
 export const ResourceCatalogDocumentViewSchema = ResourceCatalogDocumentSchema.extend({
-  connectors: ConnectorCatalogSchema.safeExtend({
-    entries: z.array(ConnectorEntrySchema.strip()),
-    versions: z.array(ConnectorVersionSchema.strip()),
-  })
-    .strip()
-    .optional(),
+  connectors: ConnectorCatalogViewSchema.optional(),
   lightApps: LightAppDefinitionCatalogSchema.safeExtend({
     entries: z.array(LightAppDefinitionEntryRecordSchema.strip()).default([]),
     pins: z.array(LightAppDefinitionPinRecordSchema.strip()).default([]),

@@ -1,5 +1,5 @@
 ---
-status: Accepted
+status: Superseded
 id: action_http
 date: "2026-12-20"
 level: L1
@@ -7,6 +7,7 @@ decider: Action registry and agent hub program owner
 ruling: ENG-PRO-SCOPE-1219
 discussion: "ACTION-REGISTRY-DESIGN-V2-1219, sections 4 and 9, ENG-DESIGN-ANSWERS-1219"
 supersedes: none
+superseded-by: single_http_openapi_connector
 ---
 
 # Bind the signed request to the admitted connector read
@@ -40,4 +41,6 @@ The compiler and Gateway share the endpoint classification. The Gateway prepares
 
 ## Reasoning
 
-The existing MCP Gateway bounds response bytes and refuses redirects and credential echoes. These same checks apply before disclosure of connector data. RestoSuite additionally requires a fixed signature, trace correlation and endpoint-specific projection.
+The existing MCP Gateway bounds response bytes and refuses redirects and credential echoes. These same checks apply before disclosure of connector data. That external service additionally requires a fixed signature, trace correlation and endpoint-specific projection.
+
+Superseded under SUP-NO-VENDOR-IN-CORE-1228 and ENG-CLEAN-MIGRATION-020-1228 by `single_http_openapi_connector`.

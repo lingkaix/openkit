@@ -5,12 +5,10 @@ import {
   type OperationInput,
   type OperationOutput,
 } from '@openkit/app-api-schemas';
-import { isGeneralConnectorAction } from '@openkit/config-schema/action-declaration';
 import { canonicalJsonText, responsibleUserIdForActor } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { findActionReceiptOffMain } from '../capability/usage-ledger.js';
-import { connectorOriginForRegion, prepareConnectorRead } from '../catalog/action-http.js';
-import { prepareGeneralConnectorCall } from '../catalog/connector-compiler.js';
+import { prepareConnectorCall } from '../catalog/connector-compiler.js';
 import {
   ACTION_APPROVAL_NAMESPACES,
   ActionIntentSchema,
@@ -399,12 +397,7 @@ async function proposal(
     policyWrites: decision.approvalRequirement.policyWrites,
     conditions: decision.approvalRequirement.conditions,
   };
-  const endpoint =
-    'pin' in resolved
-      ? isGeneralConnectorAction(resolved.pin)
-        ? resolved.pin.connection.endpoint
-        : connectorOriginForRegion(resolved.pin.connection.region)
-      : resolved.endpoint;
+  const endpoint = 'pin' in resolved ? resolved.pin.connection.endpoint : resolved.endpoint;
   const binding = {
     version,
     bindingRevision,
@@ -436,9 +429,7 @@ function validateArguments({ resolved }: Awaited<ReturnType<typeof proposal>>, i
   try {
     if ('tool' in resolved)
       requireMcpToolArguments(resolved.tool.definition.inputSchema, input.arguments);
-    else if (isGeneralConnectorAction(resolved.pin))
-      prepareGeneralConnectorCall(resolved.pin, input.arguments);
-    else prepareConnectorRead(resolved.pin, input.arguments);
+    else prepareConnectorCall(resolved.pin, input.arguments);
   } catch (error) {
     throw new OperationError('validation_failed', 'Invalid Action arguments.', 400, {
       cause: error,

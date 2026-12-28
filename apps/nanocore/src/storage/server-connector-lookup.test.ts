@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { SERVER_MCP_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
-import type { GeneralConnectorDeclaration } from '@openkit/config-schema/action-declaration';
+import type { ConnectorDeclaration } from '@openkit/config-schema/action-declaration';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -11,6 +11,7 @@ import {
   withWorkerWorkspaceMembership,
 } from '../auth/workspace-membership-worker-read.js';
 import { createServerMcpOperationImplementations } from '../capability/server-mcp-operations.js';
+import { computeConnectorProposalDigest } from '../catalog/connector-compiler.js';
 import * as reviews from '../catalog/connector-review.js';
 import { reviewConnectorProposal } from '../catalog/connector-review.js';
 import * as resourceCatalog from '../catalog/resource-catalog.js';
@@ -19,38 +20,48 @@ import { createGatewayModule } from '../composition/gateway.js';
 import { createVaultModule } from '../composition/vault.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { generalConnectorCapability } from '../vault/server-mcp-authority.js';
+import { connectorCapability } from '../vault/server-mcp-authority.js';
 import { claimVaultValue } from '../vault/vault-claim.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { coreDbPath } from './fs-layout.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
-function connectorDeclaration(summary: string) {
+const PLACEMENT_ENDPOINT = 'https://records.example.invalid/api';
+const PLACEMENT_AUTH = {
+  kind: 'header' as const,
+  headerName: 'Authorization',
+  scheme: 'bearer' as const,
+};
+
+function connectorDeclaration(summary: string): ConnectorDeclaration {
   return {
-    kind: 'http' as const,
-    authentication: 'restosuite-signature' as const,
+    kind: 'http-openapi',
+    authentication: PLACEMENT_AUTH,
+    connectionFields: [{ name: 'orgSlug', required: true, maxLength: 64 }],
     actions: [
       {
-        id: 'shops',
+        id: 'records',
         purpose: summary,
-        effect: 'read' as const,
-        objectType: 'Shop',
-        input: { type: 'object' as const, properties: {}, required: [] as string[] },
-        output: {
-          type: 'object' as const,
-          properties: {
-            ok: { type: 'boolean' as const, dataClass: 'workspace' as const },
-          },
-          required: ['ok'],
-        },
-        targets: ['corporationId'],
-        http: {
-          method: 'POST' as const,
-          path: '/api/v1/bo/shop/queryShopList' as const,
-          response: 'biz-data' as const,
-          body: {
-            corporationId: { from: 'connection' as const, field: 'corporationId' as const },
+        effect: 'read',
+        objectType: 'Record',
+        targets: ['orgSlug'],
+        dataClass: 'workspace',
+        openapi: {
+          method: 'GET',
+          path: '/orgs/{org}/records',
+          parameters: [
+            { name: 'org', in: 'path', required: true, schema: { connectionField: 'orgSlug' } },
+          ],
+          response: {
+            successStatus: [200],
+            schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+              },
+              required: ['ok'],
+            },
           },
         },
       },
@@ -155,7 +166,7 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
     } as const;
     const destination = 'https://issues.example.org';
     const endpoint = `${destination}/api`;
-    const declaration: GeneralConnectorDeclaration = {
+    const declaration: ConnectorDeclaration = {
       kind: 'http-openapi',
       authentication,
       connectionFields: [{ name: 'org', required: true, maxLength: 64 }],
@@ -426,7 +437,7 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
         ...authentication,
         audience: 'people' as const,
       };
-      const capabilityId = generalConnectorCapability(facts);
+      const capabilityId = connectorCapability(facts);
       expect(people).toMatchObject({
         targetCapabilityId: capabilityId,
         destination,
@@ -435,7 +446,7 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
         targetAgentId: null,
       });
       expect(worker.targetCapabilityId).toBe(
-        generalConnectorCapability({ ...facts, audience: 'workers' })
+        connectorCapability({ ...facts, audience: 'workers' })
       );
       expect(worker.targetCapabilityId).not.toBe(capabilityId);
       for (const extra of [
@@ -497,7 +508,7 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
         { versionDigest: `sha256:${'1'.repeat(64)}` },
       ]) {
         await expect(
-          claim(people.grantId, generalConnectorCapability({ ...facts, ...change }), 1)
+          claim(people.grantId, connectorCapability({ ...facts, ...change }), 1)
         ).rejects.toMatchObject({ refusalCode: 'grant-inactive' });
       }
       await runVaultServer((ctx) =>
@@ -551,23 +562,40 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
       fixture,
       adminA
     );
+    createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
+    const declA1 = connectorDeclaration('Version 1 of A');
     const stagedA1 = await serverOps['administration.connector-stage'](
       {
         catalogScope: { kind: 'server' },
         entryId: 'srv-conn-a',
         expectedRevision: 0,
+        expectedProposalDigest: computeConnectorProposalDigest({
+          entryId: 'srv-conn-a',
+          endpoint: PLACEMENT_ENDPOINT,
+          declaration: declA1,
+        }),
+        proposedEndpoint: PLACEMENT_ENDPOINT,
+        expectedPolicyWrites: 0,
         requestId: randomUUID(),
-        declaration: connectorDeclaration('Version 1 of A'),
+        declaration: declA1,
       },
       makeServerContext(adminA)
     );
+    const declB1 = connectorDeclaration('Version 1 of B');
     const stagedB1 = await serverOps['administration.connector-stage'](
       {
         catalogScope: { kind: 'server' },
         entryId: 'srv-conn-b',
         expectedRevision: stagedA1.revision,
+        expectedProposalDigest: computeConnectorProposalDigest({
+          entryId: 'srv-conn-b',
+          endpoint: PLACEMENT_ENDPOINT,
+          declaration: declB1,
+        }),
+        proposedEndpoint: PLACEMENT_ENDPOINT,
+        expectedPolicyWrites: 0,
         requestId: randomUUID(),
-        declaration: connectorDeclaration('Version 1 of B'),
+        declaration: declB1,
       },
       makeServerContext(adminA)
     );
@@ -589,11 +617,16 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
             connectorTarget: {
               entryId: 'srv-conn-a',
               versionDigest: stagedA1.versionDigest,
-              slot: 'appKey',
+              slot: 'secret',
+              audience: 'people',
+              authentication: PLACEMENT_AUTH,
+              expectedVersion: 1,
               connection: {
+                kind: 'http-openapi',
                 connectionId: 'conn-primary',
-                region: 'US',
-                corporationId: 'corp-1',
+                endpoint: PLACEMENT_ENDPOINT,
+                accountId: 'acct-1',
+                connectionValues: { orgSlug: 'org-1' },
                 workspaceIds: [fixture.workspaceId],
               },
             },
@@ -613,14 +646,22 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
           SELECT RAISE(ABORT, 'simulated commit 2 failure after server connector file publish');
         END;
       `);
+      const declA2 = connectorDeclaration('Version 2 unconfirmed');
       await expect(
         serverOps['administration.connector-stage'](
           {
             catalogScope: { kind: 'server' },
             entryId: 'srv-conn-a',
             expectedRevision: stagedB1.revision,
+            expectedProposalDigest: computeConnectorProposalDigest({
+              entryId: 'srv-conn-a',
+              endpoint: PLACEMENT_ENDPOINT,
+              declaration: declA2,
+            }),
+            proposedEndpoint: PLACEMENT_ENDPOINT,
+            expectedPolicyWrites: 0,
             requestId: randomUUID(),
-            declaration: connectorDeclaration('Version 2 unconfirmed'),
+            declaration: declA2,
           },
           makeServerContext(adminA)
         )
@@ -650,11 +691,16 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
               connectorTarget: {
                 entryId: 'srv-conn-a',
                 versionDigest: v2Version.digest,
-                slot: 'secretKey',
+                slot: 'secret',
+                audience: 'workers',
+                authentication: PLACEMENT_AUTH,
+                expectedVersion: 1,
                 connection: {
+                  kind: 'http-openapi',
                   connectionId: 'conn-primary',
-                  region: 'US',
-                  corporationId: 'corp-1',
+                  endpoint: PLACEMENT_ENDPOINT,
+                  accountId: 'acct-1',
+                  connectionValues: { orgSlug: 'org-1' },
                   workspaceIds: [fixture.workspaceId],
                 },
               },
@@ -672,11 +718,16 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
             connectorTarget: {
               entryId: 'srv-conn-b',
               versionDigest: stagedB1.versionDigest,
-              slot: 'appKey',
+              slot: 'secret',
+              audience: 'people',
+              authentication: PLACEMENT_AUTH,
+              expectedVersion: 1,
               connection: {
+                kind: 'http-openapi',
                 connectionId: 'conn-primary',
-                region: 'US',
-                corporationId: 'corp-1',
+                endpoint: PLACEMENT_ENDPOINT,
+                accountId: 'acct-1',
+                connectionValues: { orgSlug: 'org-1' },
                 workspaceIds: [fixture.workspaceId],
               },
             },

@@ -11,7 +11,7 @@ OpenKit supports three ways to connect an outside system. All three end in the s
 
 - **Remote MCP server**: register the vendor's HTTPS MCP endpoint through the MCP catalog when the system already provides an MCP server.
 - **Outside system definition (`http-openapi`)**: write a declarative JSON definition when the system has an ordinary HTTPS JSON or form HTTP interface with no secret or a single header secret. No custom code runs inside OpenKit.
-- **Hosted MCP server**: write and host a separate MCP server and register its HTTPS endpoint when the system needs custom request signing, multi-step handshakes, OAuth token exchange, binary streams, or non-JSON protocols (for example, a restaurant back-office system that requires per-request timestamps, trace numbers, and custom signatures).
+- **Hosted MCP server**: write and host a separate MCP server and register its HTTPS endpoint when the system needs custom request signing, multi-step handshakes, OAuth token exchange, binary streams, or non-JSON protocols (for example, an external service that requires per-request timestamps, trace numbers, and custom signatures).
 
 ## Author A Proposed Definition (Agents And Small Models)
 

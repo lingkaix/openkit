@@ -38,11 +38,9 @@ import {
   WorkspaceMcpServerSchema,
 } from '@openkit/config-schema';
 import {
-  type AnyConnectorConnection,
-  AnyConnectorConnectionSchema,
+  type ConnectorConnection,
+  ConnectorConnectionSchema,
   type ConnectorSelection,
-  isGeneralConnectorConnection,
-  isGeneralConnectorDeclaration,
   type ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
 import { allocateEntityId, canonicalJsonText, compareCodeUnits } from '@openkit/protocol';
@@ -68,10 +66,10 @@ import {
   validateCatalogTree,
 } from './catalog-tree.js';
 import {
-  compileGeneralConnector,
+  compileConnectorDeclaration,
   computeConnectorProposalDigest,
-  retainedGeneralConnectorDigest,
-  validateGeneralConnectorConnection,
+  retainedConnectorDigest,
+  validateConnectorConnection,
 } from './connector-compiler.js';
 import {
   type ActionClassEntry,
@@ -398,9 +396,7 @@ function validateConnectors(catalog: ResourceCatalogDocument, owner: ResourceCat
     if (
       !entries.has(version.entryId) ||
       history.has(key) ||
-      (isGeneralConnectorDeclaration(version.declaration)
-        ? retainedGeneralConnectorDigest(version.declaration)
-        : actionRegistry.compileConnector(version.declaration).digest) !== version.digest
+      retainedConnectorDigest(version.declaration) !== version.digest
     )
       throw new CatalogIntegrityError('Invalid retained connector version.');
     history.add(key);
@@ -438,7 +434,7 @@ type ConnectorPublishInput = {
       kind: 'select';
       versionDigest: string;
       expectedProposalDigest?: string | undefined;
-      connection: AnyConnectorConnection;
+      connection: ConnectorConnection;
       authorize: (selection: ConnectorSelection) => boolean;
       /** Optional Policy restriction facts for Answer §6.3 hold enforcement. */
       policyRestrictions?: readonly SupplyPolicyRestrictionFact[] | undefined;
@@ -469,13 +465,8 @@ function prepareConnectorPublication(input: ConnectorPublishInput): {
   if (input.kind === 'stage') {
     const version = actionRegistry.compileConnector(input.declaration);
     if (input.expectedProposalDigest !== undefined) {
-      if (
-        !isGeneralConnectorDeclaration(version.declaration) ||
-        input.proposedEndpoint === undefined
-      ) {
-        throw new CatalogConflictError(
-          'Proposal digest verification requires a general connector declaration and proposedEndpoint.'
-        );
+      if (input.proposedEndpoint === undefined) {
+        throw new CatalogConflictError('Proposal digest verification requires proposedEndpoint.');
       }
       const actualProposalDigest = computeConnectorProposalDigest({
         entryId,
@@ -504,61 +495,48 @@ function prepareConnectorPublication(input: ConnectorPublishInput): {
       if (!source) throw new CatalogNotFoundError('Missing connector version.');
       const version = actionRegistry.compileConnector(source.declaration);
       versionDigest = version.digest;
-      const connection = AnyConnectorConnectionSchema.parse(input.connection);
-      if (isGeneralConnectorDeclaration(version.declaration)) {
-        if (!isGeneralConnectorConnection(connection)) {
-          throw new CatalogInputError(
-            'General connector declaration requires a general http-openapi connection.'
-          );
-        }
-        validateGeneralConnectorConnection(version.declaration, connection, {
-          allowLoopbackForTest: input.allowLoopbackForTest,
-        });
-        if (
-          input.expectedProposalDigest !== undefined &&
-          input.expectedProposalDigest !==
-            computeConnectorProposalDigest({
-              entryId,
-              endpoint: connection.endpoint,
-              declaration: version.declaration,
-            })
-        ) {
-          throw new CatalogConflictError(
-            'Connector destination or declaration differs from the reviewed proposal.'
-          );
-        }
-        const compiled = compileGeneralConnector(version.declaration);
-        const requiredVersionHeaders = compiled.actions.flatMap((a) => a.versionHeaders);
-        if (
-          input.expectedProposalDigest !== undefined &&
-          requiredVersionHeaders.length &&
-          !input.confirmedVersionHeaders
-        ) {
-          throw new CatalogForbiddenError(
-            'Confirm the reviewed version headers before activation.'
-          );
-        }
-        if (input.confirmedVersionHeaders !== undefined) {
-          const confirmedSet = new Set(
-            input.confirmedVersionHeaders.map((h) => `${h.name.toLowerCase()}=${h.value}`)
-          );
-          const expected = new Set(
-            requiredVersionHeaders.map((h) => `${h.name.toLowerCase()}=${h.value}`)
-          );
-          if (confirmedSet.size !== expected.size)
-            throw new CatalogForbiddenError('Version headers differ from the reviewed proposal.');
-          for (const vh of requiredVersionHeaders) {
-            if (!confirmedSet.has(`${vh.name.toLowerCase()}=${vh.value}`)) {
-              throw new CatalogForbiddenError(
-                `Version header ${vh.name}=${vh.value} requires explicit administrator confirmation.`
-              );
-            }
+      const connection = ConnectorConnectionSchema.parse(input.connection);
+      validateConnectorConnection(version.declaration, connection, {
+        allowLoopbackForTest: input.allowLoopbackForTest,
+      });
+      if (
+        input.expectedProposalDigest !== undefined &&
+        input.expectedProposalDigest !==
+          computeConnectorProposalDigest({
+            entryId,
+            endpoint: connection.endpoint,
+            declaration: version.declaration,
+          })
+      ) {
+        throw new CatalogConflictError(
+          'Connector destination or declaration differs from the reviewed proposal.'
+        );
+      }
+      const compiled = compileConnectorDeclaration(version.declaration);
+      const requiredVersionHeaders = compiled.actions.flatMap((a) => a.versionHeaders);
+      if (
+        input.expectedProposalDigest !== undefined &&
+        requiredVersionHeaders.length &&
+        !input.confirmedVersionHeaders
+      ) {
+        throw new CatalogForbiddenError('Confirm the reviewed version headers before activation.');
+      }
+      if (input.confirmedVersionHeaders !== undefined) {
+        const confirmedSet = new Set(
+          input.confirmedVersionHeaders.map((h) => `${h.name.toLowerCase()}=${h.value}`)
+        );
+        const expected = new Set(
+          requiredVersionHeaders.map((h) => `${h.name.toLowerCase()}=${h.value}`)
+        );
+        if (confirmedSet.size !== expected.size)
+          throw new CatalogForbiddenError('Version headers differ from the reviewed proposal.');
+        for (const vh of requiredVersionHeaders) {
+          if (!confirmedSet.has(`${vh.name.toLowerCase()}=${vh.value}`)) {
+            throw new CatalogForbiddenError(
+              `Version header ${vh.name}=${vh.value} requires explicit administrator confirmation.`
+            );
           }
         }
-      } else if (isGeneralConnectorConnection(connection)) {
-        throw new CatalogInputError(
-          'Legacy connector declaration requires a legacy connector connection.'
-        );
       }
       if (input.policyRestrictions && input.policyRestrictions.length > 0) {
         const currentEntry = entry;

@@ -4,11 +4,10 @@ import type {
   OperationInput,
 } from '@openkit/app-api-schemas';
 import { TimelineEvidenceFilterSchema } from '@openkit/app-api-schemas';
-import { isGeneralConnectorDeclaration } from '@openkit/config-schema/action-declaration';
 import { AuditEventIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import { type AuditPage, projectPublicAuditEvent, readAuditPage } from '../audit-events.js';
-import { retainedGeneralConnectorDigest } from '../catalog/connector-compiler.js';
+import { retainedConnectorDigest } from '../catalog/connector-compiler.js';
 import { readServerCatalogOffMain } from '../catalog/connector-review.js';
 import { decodeContinuation, encodeContinuation, evidenceFilter } from '../evidence-paging.js';
 import { actionApprovalOperations } from '../history/action-approval-operations.js';
@@ -41,9 +40,9 @@ async function namedActions(dataRoot: string, links: readonly ActionLink[], sign
       (row) => row.entryId === key.entryId && row.digest === version
     );
     const declaration = matches?.length === 1 ? matches[0]?.declaration : undefined;
-    if (!declaration || !isGeneralConnectorDeclaration(declaration)) return link;
+    if (!declaration) return link;
     try {
-      if (retainedGeneralConnectorDigest(declaration) !== version) return link;
+      if (retainedConnectorDigest(declaration) !== version) return link;
     } catch {
       return link;
     }

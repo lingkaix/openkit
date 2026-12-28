@@ -8,6 +8,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, expect, it } from 'vitest';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createServerMcpOperationImplementations } from '../capability/server-mcp-operations.js';
+import { computeConnectorProposalDigest } from '../catalog/connector-compiler.js';
 import {
   readWorkspaceResourceCatalog,
   resourceCatalogDocumentPath,
@@ -43,31 +44,47 @@ afterEach(async () => {
   }
 });
 
+const endpoint = 'https://records.example.invalid/api';
 const declaration = {
-  kind: 'http' as const,
-  authentication: 'restosuite-signature' as const,
+  kind: 'http-openapi' as const,
+  authentication: { kind: 'none' as const },
+  connectionFields: [{ name: 'orgSlug', required: true, maxLength: 64 }],
   actions: [
     {
-      id: 'shops',
-      purpose: 'Read shops',
+      id: 'records',
+      purpose: 'Read records',
       effect: 'read' as const,
-      objectType: 'Shop',
-      input: { type: 'object' as const, properties: {}, required: [] as string[] },
-      output: {
-        type: 'object' as const,
-        properties: { ok: { type: 'boolean' as const, dataClass: 'workspace' as const } },
-        required: ['ok'],
-      },
-      targets: ['corporationId'],
-      http: {
-        method: 'POST' as const,
-        path: '/api/v1/bo/shop/queryShopList' as const,
-        response: 'biz-data' as const,
-        body: { corporationId: { from: 'connection' as const, field: 'corporationId' as const } },
+      objectType: 'Record',
+      targets: ['orgSlug'],
+      dataClass: 'workspace' as const,
+      openapi: {
+        method: 'GET' as const,
+        path: '/orgs/{org}/records',
+        parameters: [
+          {
+            name: 'org',
+            in: 'path' as const,
+            required: true,
+            schema: { connectionField: 'orgSlug' },
+          },
+        ],
+        response: {
+          successStatus: [200],
+          schema: {
+            type: 'object' as const,
+            properties: { ok: { type: 'boolean' as const } },
+            required: ['ok'],
+          },
+        },
       },
     },
   ],
 };
+const proposalDigest = computeConnectorProposalDigest({
+  entryId: 'records',
+  endpoint,
+  declaration,
+});
 
 /** One deployment with an administrator who owns one Workspace. */
 async function openWorkspace() {
@@ -89,7 +106,7 @@ async function openWorkspace() {
   const { id: workspaceId } = await createWorkspaceOffMain(dataRoot, {
     caller,
     requestId: randomUUID(),
-    name: 'Shops',
+    name: 'Records',
   });
   const operations = createServerMcpOperationImplementations({
     dataRoot,
@@ -124,7 +141,7 @@ async function openWorkspace() {
           ctx: AdmittedOperationContext
         ) => ReturnType<(typeof operations)[K]>;
         return handler(
-          { catalogScope: { kind: 'workspace', workspaceId }, entryId: 'shops', ...input },
+          { catalogScope: { kind: 'workspace', workspaceId }, entryId: 'records', ...input },
           context
         );
       }
@@ -137,23 +154,31 @@ it('a connector that a restore brings back is off until an administrator allows 
   const { dataRoot, workspaceId, caller, connector } = await openWorkspace();
   const read = () => {
     const { revision, connectors } = readWorkspaceResourceCatalog(dataRoot, workspaceId);
-    return { revision, binding: connectors!.entries.find(({ id }) => id === 'shops')!.binding };
+    return { revision, binding: connectors!.entries.find(({ id }) => id === 'records')!.binding };
   };
   const { revision, versionDigest } = await connector('administration.connector-stage', {
     requestId: randomUUID(),
     expectedRevision: 0,
     declaration,
+    proposedEndpoint: endpoint,
+    expectedProposalDigest: proposalDigest,
+    expectedPolicyWrites: 0,
   });
   const selection = {
     requestId: randomUUID(),
     expectedRevision: revision,
+    expectedProposalDigest: proposalDigest,
+    expectedPolicyWrites: 0,
     versionDigest,
     connection: {
+      kind: 'http-openapi' as const,
       connectionId: 'conn-primary',
-      region: 'US' as const,
-      corporationId: 'corp-1',
-      grants: { appKey: allocateEntityId('grant'), secretKey: allocateEntityId('grant') },
+      endpoint,
+      accountId: 'acct-1',
+      connectionValues: { orgSlug: 'org-1' },
       workspaceIds: [workspaceId],
+      audiences: { people: true, workers: false },
+      grants: {},
     },
   };
   const selected = await connector('administration.connector-select', selection);

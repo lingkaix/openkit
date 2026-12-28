@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ConnectorConnectionSchema } from './action-declaration.js';
+import { ConnectorCatalogSchema, ConnectorConnectionSchema } from './action-declaration.js';
 import {
   ActionMcpGrantTargetSchema,
   isKnownMcpPersonActionEffect,
@@ -267,25 +267,77 @@ describe('external Actions stored catalog formats', () => {
     );
   });
 
-  it('accepts optional unique shopIds on ConnectorConnectionSchema and rejects invalid or duplicate entries', () => {
-    const baseConnection = {
-      connectionId: 'pos-main',
-      region: 'US' as const,
-      corporationId: 'corp_1',
+  it('validates http-openapi ConnectorConnectionSchema and refuses stored catalogs with the removed http kind by entry ID', () => {
+    const validConnection = {
+      kind: 'http-openapi' as const,
+      connectionId: 'ledger-main',
+      endpoint: 'https://ledger.example.invalid/api',
+      accountId: 'acct-primary',
+      connectionValues: {},
       workspaceIds: [WORKSPACE_ID],
-      grants: { appKey: GRANT_A, secretKey: GRANT_B },
+      audiences: { people: true, workers: true },
+      grants: { people: { secret: GRANT_A }, workers: { secret: GRANT_B } },
     };
-    expect(ConnectorConnectionSchema.parse(baseConnection).shopIds).toBeUndefined();
+    expect(ConnectorConnectionSchema.parse(validConnection).endpoint).toBe(
+      'https://ledger.example.invalid/api'
+    );
     expect(
-      ConnectorConnectionSchema.parse({ ...baseConnection, shopIds: ['shop_b', 'shop_a'] }).shopIds
-    ).toEqual(['shop_b', 'shop_a']);
-    expect(
-      ConnectorConnectionSchema.safeParse({ ...baseConnection, shopIds: ['shop_a', 'shop_a'] })
-        .success
+      ConnectorConnectionSchema.safeParse({
+        ...validConnection,
+        grants: { people: { secret: GRANT_A }, workers: { secret: GRANT_A } },
+      }).success
     ).toBe(false);
-    expect(
-      ConnectorConnectionSchema.safeParse({ ...baseConnection, shopIds: ['bad shop!'] }).success
-    ).toBe(false);
+
+    const legacyCatalog = {
+      entries: [
+        {
+          id: 'old-billing',
+          removed: false,
+          currentDigest: `sha256:${'a'.repeat(64)}`,
+          binding: {
+            revision: 1,
+            enabled: true,
+            connection: {
+              connectionId: 'old-billing',
+              workspaceIds: [WORKSPACE_ID],
+            },
+          },
+        },
+      ],
+      versions: [
+        {
+          entryId: 'old-billing',
+          digest: `sha256:${'a'.repeat(64)}`,
+          createdAt: '2026-12-28T00:00:00.000Z',
+          declaration: {
+            kind: 'http',
+            authentication: 'custom',
+            actions: [],
+          },
+        },
+      ],
+    };
+    const directResult = ConnectorCatalogSchema.safeParse(legacyCatalog);
+    expect(directResult.success).toBe(false);
+    if (!directResult.success) {
+      expect(directResult.error.issues.some((issue) => issue.message.includes('old-billing'))).toBe(
+        true
+      );
+      expect(
+        directResult.error.issues.some((issue) => issue.message.includes('removed "http"'))
+      ).toBe(true);
+    }
+
+    const readerResult = ResourceCatalogDocumentReaderSchema.safeParse({
+      ...baseCatalog(),
+      connectors: legacyCatalog,
+    });
+    expect(readerResult.success).toBe(false);
+    if (!readerResult.success) {
+      expect(readerResult.error.issues.some((issue) => issue.message.includes('old-billing'))).toBe(
+        true
+      );
+    }
   });
 
   it('validates exact ActionMcpGrantTargetSchema destination fields', () => {

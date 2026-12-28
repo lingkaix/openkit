@@ -82,40 +82,6 @@ export const ActionObjectSchema = z.preprocess((value, ctx) => {
   return z.NEVER;
 }, object);
 
-const source = z.discriminatedUnion('from', [
-  z.strictObject({ from: z.literal('input'), field }),
-  z.strictObject({ from: z.literal('connection'), field: z.literal('corporationId') }),
-  z.strictObject({
-    from: z.literal('constant'),
-    value: z.union([z.literal('POS'), z.boolean(), z.int()]),
-  }),
-]);
-const action = z.strictObject({
-  id: ActionIdSchema,
-  purpose: z
-    .string()
-    .min(1)
-    .max(512)
-    .refine((text) => text === text.trim()),
-  effect: z.literal('read'),
-  objectType: field,
-  targets: z.array(field).min(1).max(8).refine(unique),
-  input: ActionObjectSchema,
-  output: ActionObjectSchema,
-  http: z.strictObject({
-    method: z.literal('POST'),
-    path: z.enum([
-      '/api/v1/bo/shop/queryShopList',
-      '/api/v1/report/sale/salesSummary',
-      '/api/v1/report/item/dishSummary',
-      '/api/v1/bo/menu/getShopMenuInfoV2',
-      '/api/v1/local/pos/queryStock',
-    ]),
-    body: z.record(field, source),
-    response: z.enum(['biz-data', 'report']),
-  }),
-});
-
 const HTTP_HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const RESERVED_AUTH_HEADERS = new Set([
   'host',
@@ -133,7 +99,7 @@ const RESERVED_AUTH_HEADERS = new Set([
   'forwarded',
 ]);
 
-export const GeneralConnectorAuthSchema = z.discriminatedUnion('kind', [
+export const ConnectorAuthSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('none') }),
   z
     .strictObject({
@@ -159,9 +125,9 @@ export const GeneralConnectorAuthSchema = z.discriminatedUnion('kind', [
       }
     }),
 ]);
-export type GeneralConnectorAuth = z.infer<typeof GeneralConnectorAuthSchema>;
+export type ConnectorAuth = z.infer<typeof ConnectorAuthSchema>;
 
-export const GeneralConnectorConnectionFieldSchema = z.strictObject({
+export const ConnectorConnectionFieldSchema = z.strictObject({
   name: field,
   required: z.boolean().default(true),
   maxLength: z.int().positive().max(4096).default(256),
@@ -271,22 +237,22 @@ export const StrictJsonSchemaObjectSchema = z.preprocess((value, ctx) => {
   return z.NEVER;
 }, strictJsonObjectInner);
 
-export const GeneralConnectorParameterSchema = z.strictObject({
+export const ConnectorParameterSchema = z.strictObject({
   name: z.string().min(1).max(128),
   in: z.enum(['path', 'query', 'header']),
   required: z.boolean().optional(),
   description: z.string().min(1).max(256).optional(),
   schema: strictJsonScalarSchema,
 });
-export type GeneralConnectorParameter = z.infer<typeof GeneralConnectorParameterSchema>;
+export type ConnectorParameter = z.infer<typeof ConnectorParameterSchema>;
 
-export const GeneralConnectorSuccessRuleSchema = z.strictObject({
+export const ConnectorSuccessRuleSchema = z.strictObject({
   kind: z.literal('absent-or-empty-array'),
   field: z.string().min(1).max(128),
 });
-export type GeneralConnectorSuccessRule = z.infer<typeof GeneralConnectorSuccessRuleSchema>;
+export type ConnectorSuccessRule = z.infer<typeof ConnectorSuccessRuleSchema>;
 
-export const GeneralConnectorConditionalWriteSchema = z.discriminatedUnion('kind', [
+export const ConnectorConditionalWriteSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('header'),
     name: z.enum(['If-Match', 'If-None-Match', 'If-Unmodified-Since']),
@@ -297,11 +263,9 @@ export const GeneralConnectorConditionalWriteSchema = z.discriminatedUnion('kind
     field: z.string().min(1).max(128),
   }),
 ]);
-export type GeneralConnectorConditionalWrite = z.infer<
-  typeof GeneralConnectorConditionalWriteSchema
->;
+export type ConnectorConditionalWrite = z.infer<typeof ConnectorConditionalWriteSchema>;
 
-export const GeneralConnectorActionSchema = z.strictObject({
+export const ConnectorActionSchema = z.strictObject({
   id: ActionIdSchema,
   purpose: z
     .string()
@@ -328,7 +292,7 @@ export const GeneralConnectorActionSchema = z.strictObject({
           !/[\s\p{C}]/u.test(path),
         'OpenAPI path must be a clean relative path starting with /.'
       ),
-    parameters: z.array(GeneralConnectorParameterSchema).max(64).optional(),
+    parameters: z.array(ConnectorParameterSchema).max(64).optional(),
     requestBody: z
       .strictObject({
         contentType: z.enum(['application/json', 'application/x-www-form-urlencoded']),
@@ -344,56 +308,22 @@ export const GeneralConnectorActionSchema = z.strictObject({
         .refine((values) => new Set(values).size === values.length),
       emptyBody: z.literal(true).optional(),
       schema: StrictJsonSchemaObjectSchema.optional(),
-      successRule: GeneralConnectorSuccessRuleSchema.optional(),
+      successRule: ConnectorSuccessRuleSchema.optional(),
     }),
-    conditionalWrite: GeneralConnectorConditionalWriteSchema.optional(),
+    conditionalWrite: ConnectorConditionalWriteSchema.optional(),
   }),
 });
-export type GeneralConnectorActionDeclaration = z.infer<typeof GeneralConnectorActionSchema>;
+export type ConnectorActionDeclaration = z.infer<typeof ConnectorActionSchema>;
 
-export const LegacyConnectorDeclarationSchema = z.strictObject({
-  kind: z.literal('http'),
-  authentication: z.literal('restosuite-signature'),
-  actions: z.array(action).min(1).max(64),
-});
-export type LegacyConnectorDeclaration = z.infer<typeof LegacyConnectorDeclarationSchema>;
-
-export const GeneralConnectorDeclarationSchema = z.strictObject({
+export const ConnectorDeclarationSchema = z.strictObject({
   kind: z.literal('http-openapi'),
-  authentication: GeneralConnectorAuthSchema,
-  connectionFields: z.array(GeneralConnectorConnectionFieldSchema).max(32).optional(),
-  actions: z.array(GeneralConnectorActionSchema).min(1).max(64),
+  authentication: ConnectorAuthSchema,
+  connectionFields: z.array(ConnectorConnectionFieldSchema).max(32).optional(),
+  actions: z.array(ConnectorActionSchema).min(1).max(64),
 });
-export type GeneralConnectorDeclaration = z.infer<typeof GeneralConnectorDeclarationSchema>;
-
-export const ConnectorDeclarationSchema = z.discriminatedUnion('kind', [
-  LegacyConnectorDeclarationSchema,
-  GeneralConnectorDeclarationSchema,
-]);
 export type ConnectorDeclaration = z.infer<typeof ConnectorDeclarationSchema>;
 
-export function isGeneralConnectorDeclaration(
-  declaration: ConnectorDeclaration
-): declaration is GeneralConnectorDeclaration {
-  return declaration.kind === 'http-openapi';
-}
-
-export const ConnectorShopIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
-
-export const ConnectorConnectionSchema = z.strictObject({
-  connectionId: ConnectorIdSchema,
-  region: z.enum(['CN', 'SEA', 'US', 'EU']),
-  corporationId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/),
-  workspaceIds: z.array(WorkspaceIdSchema).max(256).refine(unique),
-  /** Allowed shop IDs for connector reads. Omitting `shopIds` means no shop may be read (not every shop) and leaves the connector digest unchanged. */
-  shopIds: z.array(ConnectorShopIdSchema).max(512).refine(unique).optional(),
-  grants: z
-    .strictObject({ appKey: VaultGrantIdSchema, secretKey: VaultGrantIdSchema })
-    .refine((g) => g.appKey !== g.secretKey),
-});
-export type ConnectorConnection = z.infer<typeof ConnectorConnectionSchema>;
-
-export const GeneralConnectorEndpointSchema = z
+export const ConnectorEndpointSchema = z
   .string()
   .min(1)
   .max(512)
@@ -411,13 +341,13 @@ export const GeneralConnectorEndpointSchema = z
       parsed.search === '' &&
       parsed.hash === ''
     );
-  }, 'General connector endpoints must be credential-free HTTPS URLs without query or fragment.');
+  }, 'Connector endpoints must be credential-free HTTPS URLs without query or fragment.');
 
-export const GeneralConnectorConnectionSchema = z
+export const ConnectorConnectionSchema = z
   .strictObject({
     kind: z.literal('http-openapi'),
     connectionId: ConnectorIdSchema,
-    endpoint: GeneralConnectorEndpointSchema,
+    endpoint: ConnectorEndpointSchema,
     accountId: z
       .string()
       .min(1)
@@ -447,19 +377,7 @@ export const GeneralConnectorConnectionSchema = z
       });
     }
   });
-export type GeneralConnectorConnection = z.infer<typeof GeneralConnectorConnectionSchema>;
-
-export const AnyConnectorConnectionSchema = z.union([
-  ConnectorConnectionSchema,
-  GeneralConnectorConnectionSchema,
-]);
-export type AnyConnectorConnection = z.infer<typeof AnyConnectorConnectionSchema>;
-
-export function isGeneralConnectorConnection(
-  connection: AnyConnectorConnection
-): connection is GeneralConnectorConnection {
-  return 'kind' in connection && connection.kind === 'http-openapi';
-}
+export type ConnectorConnection = z.infer<typeof ConnectorConnectionSchema>;
 
 export const ConnectorEntrySchema = z.strictObject({
   id: ConnectorIdSchema,
@@ -469,7 +387,7 @@ export const ConnectorEntrySchema = z.strictObject({
     .strictObject({
       revision: z.int().positive(),
       enabled: z.boolean(),
-      connection: AnyConnectorConnectionSchema,
+      connection: ConnectorConnectionSchema,
     })
     .nullable(),
 });
@@ -479,10 +397,76 @@ export const ConnectorVersionSchema = z.strictObject({
   createdAt: z.iso.datetime(),
   declaration: ConnectorDeclarationSchema,
 });
-export const ConnectorCatalogSchema = z.strictObject({
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Fail closed with an entry-naming reason whenever a stored catalog holds the removed `http` connector kind. */
+export function checkRemovedConnectorCatalog(value: unknown, ctx: z.RefinementCtx): boolean {
+  if (!isRecord(value)) return false;
+  let foundRemoved = false;
+  if (Array.isArray(value.versions)) {
+    for (const [index, version] of value.versions.entries()) {
+      if (!isRecord(version) || !isRecord(version.declaration)) continue;
+      if (version.declaration.kind === 'http') {
+        const entryId =
+          typeof version.entryId === 'string' && version.entryId.length > 0
+            ? version.entryId
+            : 'unknown';
+        ctx.addIssue({
+          code: 'custom',
+          path: ['versions', index, 'declaration', 'kind'],
+          message: `Stored connector "${entryId}" uses the removed "http" connector kind; remove it or replace it with an "http-openapi" connector.`,
+        });
+        foundRemoved = true;
+      }
+    }
+  }
+  if (Array.isArray(value.entries)) {
+    for (const [index, entry] of value.entries.entries()) {
+      if (!isRecord(entry) || !isRecord(entry.binding) || !isRecord(entry.binding.connection)) {
+        continue;
+      }
+      const kind = entry.binding.connection.kind;
+      if (kind === undefined || kind === 'http') {
+        const entryId = typeof entry.id === 'string' && entry.id.length > 0 ? entry.id : 'unknown';
+        ctx.addIssue({
+          code: 'custom',
+          path: ['entries', index, 'binding', 'connection'],
+          message: `Stored connector "${entryId}" uses the removed "http" connector kind; remove it or replace it with an "http-openapi" connector.`,
+        });
+        foundRemoved = true;
+      }
+    }
+  }
+  return foundRemoved;
+}
+
+export function withRemovedConnectorRefusal<T extends z.ZodType>(schema: T) {
+  return z.preprocess((value, ctx) => {
+    if (checkRemovedConnectorCatalog(value, ctx)) return z.NEVER;
+    return value;
+  }, schema);
+}
+
+const ConnectorCatalogBaseSchema = z.strictObject({
   entries: z.array(ConnectorEntrySchema),
   versions: z.array(ConnectorVersionSchema),
 });
+export const ConnectorCatalogSchema = withRemovedConnectorRefusal(ConnectorCatalogBaseSchema);
+export const ConnectorCatalogReaderSchema = withRemovedConnectorRefusal(
+  ConnectorCatalogBaseSchema.safeExtend({
+    entries: z.array(ConnectorEntrySchema.passthrough()),
+    versions: z.array(ConnectorVersionSchema.passthrough()),
+  }).passthrough()
+);
+export const ConnectorCatalogViewSchema = withRemovedConnectorRefusal(
+  ConnectorCatalogBaseSchema.safeExtend({
+    entries: z.array(ConnectorEntrySchema.strip()),
+    versions: z.array(ConnectorVersionSchema.strip()),
+  }).strip()
+);
 
 /** The owner comes from the installation, independently of the consuming Workspace. */
 export type ResourceCatalogOwner = z.infer<typeof CatalogScopeSchema>;
@@ -490,29 +474,11 @@ export interface ConnectorSelection {
   readonly owner: ResourceCatalogOwner;
   readonly entryId: string;
   readonly version: { readonly digest: string; readonly declaration: ConnectorDeclaration };
-  readonly connection: AnyConnectorConnection;
-}
-
-/** Trusted selection facts for legacy signature HTTP connectors. */
-export interface LegacyConnectorAction {
-  readonly kind?: 'http';
-  readonly key: {
-    origin: 'connector';
-    scope: ResourceCatalogOwner;
-    entryId: string;
-    actionId: string;
-  };
-  readonly workspaceId: string;
-  readonly version: string;
-  readonly bindingRevision: number;
   readonly connection: ConnectorConnection;
-  readonly dataClass: 'workspace';
-  readonly authentication: LegacyConnectorDeclaration['authentication'];
-  readonly action: LegacyConnectorDeclaration['actions'][number];
 }
 
-/** Trusted selection facts for general OpenAPI-subset HTTP connectors. */
-export interface GeneralConnectorAction {
+/** Trusted selection facts for HTTP-OpenAPI connectors. The public description omits the Connection and HTTP mapping. */
+export interface ConnectorAction {
   readonly kind: 'http-openapi';
   readonly key: {
     origin: 'connector';
@@ -523,18 +489,9 @@ export interface GeneralConnectorAction {
   readonly workspaceId: string;
   readonly version: string;
   readonly bindingRevision: number;
-  readonly connection: GeneralConnectorConnection;
+  readonly connection: ConnectorConnection;
   readonly dataClass: 'public' | 'workspace';
-  readonly authentication: GeneralConnectorDeclaration['authentication'];
-  readonly connectionFields: readonly z.infer<typeof GeneralConnectorConnectionFieldSchema>[];
-  readonly action: GeneralConnectorActionDeclaration;
-}
-
-/** Trusted selection facts for native use. The public description omits the Connection and HTTP mapping. */
-export type ConnectorAction = LegacyConnectorAction | GeneralConnectorAction;
-
-export function isGeneralConnectorAction(
-  actionPin: ConnectorAction
-): actionPin is GeneralConnectorAction {
-  return actionPin.kind === 'http-openapi';
+  readonly authentication: ConnectorDeclaration['authentication'];
+  readonly connectionFields: readonly z.infer<typeof ConnectorConnectionFieldSchema>[];
+  readonly action: ConnectorActionDeclaration;
 }
