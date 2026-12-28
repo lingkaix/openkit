@@ -207,31 +207,6 @@ function makeRuntimeConfig(
   };
 }
 
-function admitServerPolicyInCore(
-  coreDb: Database.Database,
-  document: PolicyDocumentV1,
-  actorUserId: string
-): void {
-  const revision = policyDigest(document);
-  coreDb
-    .prepare(
-      `INSERT INTO permission_decisions (
-         decision_id, owner_scope, workspace_id, policy_engine_version, policy_snapshot_id,
-         subject_summary_json, action, resource_summary_json, context_summary_json,
-         result, reason_code, enforcement_point, required_approval_kind, approval_id,
-         audit_event_id, created_at, schema_version, mediation_json
-       ) VALUES (?, 'server', NULL, '1', ?, ?, 'workspace.configure', ?, ?, 'allow', 'allowed', 'policy', NULL, NULL, NULL, ?, 1, NULL)`
-    )
-    .run(
-      allocateEntityId('pd'),
-      revision,
-      JSON.stringify({ kind: 'user', id: actorUserId }),
-      JSON.stringify({ policyRevision: revision }),
-      JSON.stringify({ operation: 'policy.write' }),
-      BASE_TIME
-    );
-}
-
 function makeAep(input: {
   readonly workspaceId: string;
   readonly threadId: string;
