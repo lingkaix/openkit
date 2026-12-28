@@ -12,6 +12,7 @@ const DIGEST = `sha256:${'b'.repeat(64)}`;
 const REQUEST_ID = '11111111-1111-4111-8111-111111111111';
 const TIMESTAMP = '2026-09-10T00:00:00.000Z';
 const CONFIG_REVISION = `sha256:${'c'.repeat(64)}`;
+const TARGET_GENERATION = `sha256:${'f'.repeat(64)}`;
 const environment = {
   attachmentGeneration: 1,
   contributors: [],
@@ -48,7 +49,7 @@ describe('Worker environment App API client', () => {
     };
     const configuration = {
       expectedRevision: CONFIG_REVISION,
-      fileId: 'agents/codex.agent.jsonc',
+      targetGeneration: TARGET_GENERATION,
     };
     const replaceNow = {
       prompt: 'Continue the implementation with the prepared image.',

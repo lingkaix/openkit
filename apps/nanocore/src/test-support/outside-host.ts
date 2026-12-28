@@ -1987,26 +1987,50 @@ export async function dailyBackupIsMade(
 /** The request by which an administrator has the Worker image of a shipped agent prepared, in a new Thread. */
 export async function preparationOfTheImage(
   core: Core,
-  _administrator: Person,
+  administrator: Person,
   agentId = WORKER_AGENT,
-  _declarationOverride?: Json
+  declarationOverride?: Json
 ): Promise<{
   readonly administrationThreadId: string;
-  readonly configuration: { readonly expectedRevision: string; readonly fileId: string };
+  readonly configuration: {
+    readonly expectedRevision: string;
+    readonly targetGeneration: string;
+  };
   readonly declaration: Json;
   readonly replaceNow: null;
   readonly target: { readonly agentId: string; readonly kind: 'agent' };
 }> {
-  const { classifyDataRootConfigAuthority } = await import('../config/boot-config.js');
-  const authority = classifyDataRootConfigAuthority(core.dataRoot);
-  if (authority === 'unconverted-mixed') {
-    throw new Error(
-      'Refusing worker-environment.prepare setup on an unconverted mixed root carrying both config/server.jsonc and config/boot.jsonc.'
-    );
-  }
-  throw new Error(
-    `Missing S2 owner seam (9007) for worker-environment.prepare/activate on current SQLite roots (${agentId}): WorkerEnvironmentConfigurationSchema still requires retired disk fileId via RuntimeConfigFileService.`
+  const { session } = administrator;
+  const { receivingThreadId: administrationThreadId } = ok(
+    await core.call(
+      'administration.conversation-submit',
+      { input: 'Prepare the Workers.' },
+      session
+    )
   );
+  const current = await readStandingConfig(core, session, {
+    scopeKind: 'server',
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: agentId,
+  });
+  if (!current.currentRevisionId || !current.document) {
+    throw new Error(`Expected selected Server Agent configuration for ${agentId}.`);
+  }
+  const declaration = declarationOverride ?? current.document?.runtime?.image;
+  if (!declaration || typeof declaration !== 'object') {
+    throw new Error(`Expected Worker image declaration for Agent ${agentId}.`);
+  }
+  return {
+    administrationThreadId,
+    configuration: {
+      expectedRevision: current.currentRevisionId,
+      targetGeneration: current.targetGeneration,
+    },
+    declaration,
+    replaceNow: null,
+    target: { agentId, kind: 'agent' },
+  };
 }
 
 /** An administrator has the Worker image of a shipped agent prepared, and reads what became of it. */
