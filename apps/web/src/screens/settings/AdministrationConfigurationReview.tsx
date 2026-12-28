@@ -5,6 +5,7 @@ import type {
   ShippedContextPreset,
 } from '@openkit/app-api-schemas';
 import { ApiCallError } from '@openkit/core-client';
+import { PolicyConfigurationCandidateSchema } from '@openkit/protocol';
 import { useMutation, useMutationState, useQueryClient } from '@tanstack/react-query';
 import { useCoreClient } from '../../app/core-client';
 import {
@@ -20,6 +21,23 @@ import {
 import { chatKeys } from '../chat/data';
 import { timelineCopy } from '../chat/timeline/copy';
 
+/**
+ * Read-only shape for rc.8 Policy candidates prepared before reviewContextDigest and originalEdit
+ * existed. Derived directly from the strict current schema without loosening it or adding a second
+ * format definition.
+ */
+export const PreUpdatePolicyConfigurationCandidateSchema = PolicyConfigurationCandidateSchema.omit({
+  reviewContextDigest: true,
+  originalEdit: true,
+}).strict();
+export type PreUpdatePolicyConfigurationCandidate = ReturnType<
+  typeof PreUpdatePolicyConfigurationCandidateSchema.parse
+>;
+
+type ConfigurationCandidateDetails =
+  | ConfigurationCandidateArtifact
+  | PreUpdatePolicyConfigurationCandidate;
+
 /** Exact private catalog candidate bound to one Artifact version and digest. */
 export interface ConfigurationCandidate {
   candidate: {
@@ -27,8 +45,10 @@ export interface ConfigurationCandidate {
     artifactVersion: 1;
     contentDigest: string;
   };
-  details: ConfigurationCandidateArtifact;
+  details: ConfigurationCandidateDetails;
   outcome: ApplyAdministrationConfigurationResponse | null;
+  /** True only for a pre-update Policy candidate that remains readable but cannot be applied. */
+  preparedBeforeUpdate?: boolean;
 }
 
 const applyKey = (candidate: ConfigurationCandidate['candidate']) =>
@@ -83,9 +103,10 @@ export function AdministrationConfigurationReview({
   });
   const lastError = priorAttempts.at(-1);
   const recorded = candidate.outcome ?? apply.data ?? null;
+  const preparedBeforeUpdate = candidate.preparedBeforeUpdate === true;
   const attempted = priorAttempts.length > 0 || recorded !== null;
-  const blocked = hidden || confirmationBlocked || attempted;
-  const status = configurationStatus(recorded, attempted);
+  const blocked = hidden || confirmationBlocked || attempted || preparedBeforeUpdate;
+  const status = configurationStatus(recorded, attempted, preparedBeforeUpdate);
 
   function submitApply() {
     if (blocked) return;
@@ -114,34 +135,42 @@ export function AdministrationConfigurationReview({
             </>
           )}
         </div>
-        <Modal trigger={<Button isDisabled={blocked}>Review configuration</Button>}>
-          <Dialog title="Apply configuration?">
-            {hidden ? (
-              <p>{timelineCopy.hiddenCandidate}</p>
-            ) : (
-              <>
-                <CandidateFacts candidate={candidate} />
-                <p className="break-all text-xs text-fg-muted">
-                  Exact confirmation: administration.configuration.apply ·{' '}
-                  {candidate.candidate.contentDigest}
-                </p>
-                <p className="font-bold text-negative-fg">
-                  This writes the exact catalog metadata shown below. Persistence is not a live
-                  reload, and an unknown reload requires inspection of a fresh candidate.
-                </p>
-              </>
-            )}
-            <DialogFooter>
-              <Button slot="close" variant="secondary">
-                Cancel
-              </Button>
-              <Button slot="close" variant="negative" isDisabled={blocked} onPress={submitApply}>
-                Apply configuration
-              </Button>
-            </DialogFooter>
-          </Dialog>
-        </Modal>
+        {preparedBeforeUpdate ? null : (
+          <Modal trigger={<Button isDisabled={blocked}>Review configuration</Button>}>
+            <Dialog title="Apply configuration?">
+              {hidden ? (
+                <p>{timelineCopy.hiddenCandidate}</p>
+              ) : (
+                <>
+                  <CandidateFacts candidate={candidate} />
+                  <p className="break-all text-xs text-fg-muted">
+                    Exact confirmation: administration.configuration.apply ·{' '}
+                    {candidate.candidate.contentDigest}
+                  </p>
+                  <p className="font-bold text-negative-fg">
+                    This writes the exact catalog metadata shown below. Persistence is not a live
+                    reload, and an unknown reload requires inspection of a fresh candidate.
+                  </p>
+                </>
+              )}
+              <DialogFooter>
+                <Button slot="close" variant="secondary">
+                  Cancel
+                </Button>
+                <Button slot="close" variant="negative" isDisabled={blocked} onPress={submitApply}>
+                  Apply configuration
+                </Button>
+              </DialogFooter>
+            </Dialog>
+          </Modal>
+        )}
       </div>
+      {!hidden && preparedBeforeUpdate && !recorded?.persisted ? (
+        <p className="text-sm text-fg">
+          This Policy change was prepared before the update and can no longer be applied. Prepare
+          the change again.
+        </p>
+      ) : null}
       {hidden ? null : <CandidateFacts candidate={candidate} />}
       {lastError && !recorded ? (
         <InlineAlert message="Configuration application could not be confirmed. Inspect persistence and reload, then prepare a fresh candidate." />
@@ -319,7 +348,8 @@ function NotWritten({ error }: { error: unknown }) {
 /** Projects recorded application facts without marking an attempted command as ready. */
 function configurationStatus(
   recorded: ApplyAdministrationConfigurationResponse | null,
-  attempted: boolean
+  attempted: boolean,
+  preparedBeforeUpdate: boolean
 ): { label: string; tone: StatusTone } {
   if (recorded) {
     if (recorded.persisted && recorded.reload === 'applied') {
@@ -328,12 +358,13 @@ function configurationStatus(
     if (recorded.persisted) return { label: 'Persisted', tone: 'notice' };
     return { label: 'Not written', tone: 'negative' };
   }
+  if (preparedBeforeUpdate) return { label: 'Prepared before update', tone: 'notice' };
   if (attempted) return { label: 'Apply not confirmed', tone: 'negative' };
   return { label: 'Ready for review', tone: 'notice' };
 }
 
 /** Names the deployment catalog affected by the candidate. */
-function targetLabel(details: ConfigurationCandidateArtifact): string {
+function targetLabel(details: ConfigurationCandidateDetails): string {
   if (details.targetFamily === 'provider') return `Provider ${details.targetId}`;
   if (details.targetFamily === 'policy') return `Policy ${details.targetId}`;
   return `Gateway ${details.targetId}`;
