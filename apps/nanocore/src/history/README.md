@@ -4,7 +4,11 @@ This directory owns Threads, Turns, Items, their events, Artifacts, and requests
 
 ## Entry files
 
-- `work-history.ts` reads the history of a Workspace.
-- `gate.ts` admits work onto a Thread.
+- `work-history.ts` reads the history of a Workspace or Server off the main thread.
+- `work-history-writes.ts` writes Threads, Turns, Items, and Turn lifecycle changes off the main thread.
+- `history-tx.ts` is the public in-transaction entry for other modules running inside an existing Workspace or Core storage transaction (`A-STO-10`, `A-STO-42`).
+- `artifact-tx.ts` is the public in-transaction entry for Artifact and Review reads and writes.
+- `core-agent-ids.ts` is the single owner home for built-in Core agent identifiers (`QUICK_CHAT_AGENT_ID`, `GOAL_COORDINATOR_AGENT_ID`, `KNOWLEDGE_MANAGER_AGENT_ID`).
+- `gate.ts` admits pending requests and decisions onto a Thread.
 
 Read the [source guide](../README.md) first.

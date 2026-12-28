@@ -18,6 +18,10 @@ import type { SchedulerAdmissionStatus } from '../storage/schema/index.js';
 import { CORE_CALLER, parseStorageCaller, type StorageCaller } from '../storage/storage-caller.js';
 import { coreTarget } from '../storage/workspace-target.js';
 import {
+  decideSchedulerEnqueue,
+  decideSchedulerQueueTransition,
+} from './scheduler-queue-transitions.js';
+import {
   type CancelSchedulerAdmissionEntryInput,
   type CoreSchedulerQueueEntry,
   type CreateSchedulerAdmissionEntryInput,
@@ -59,6 +63,13 @@ const ENQUEUE_ENVELOPE_KEYS = new Set(['caller', 'input', 'othersWaiting', 'time
 /** How many Turns can wait for a Worker in the whole server. */
 export const WAITING_TURN_LIMIT = 20;
 
+function countQueuedAdmissionsInTx(tx: StorageReadTx): number {
+  const queued = tx.get<{ readonly count: number }>(
+    `SELECT count(*) AS count FROM scheduler_admission_entries WHERE status = 'queued'`
+  );
+  return queued?.count ?? 0;
+}
+
 /**
  * Whether no more Turn can wait. An occurrence of an Automation waits as a queued entry until Execution
  * takes it, and every other Turn waits in Execution, so both are counted together.
@@ -66,10 +77,7 @@ export const WAITING_TURN_LIMIT = 20;
  * @param othersWaiting How many Turns wait in Execution without the one that asks.
  */
 export function isWaitingFull(tx: StorageReadTx, othersWaiting: number): boolean {
-  const queued = tx.get<{ readonly count: number }>(
-    `SELECT count(*) AS count FROM scheduler_admission_entries WHERE status = 'queued'`
-  );
-  return (queued?.count ?? 0) + othersWaiting >= WAITING_TURN_LIMIT;
+  return countQueuedAdmissionsInTx(tx) + othersWaiting >= WAITING_TURN_LIMIT;
 }
 
 function assertObject(value: unknown, check: string): Record<string, unknown> {
@@ -431,20 +439,19 @@ export const schedulerStorageOperations = defineOwnerStorageOperations('Executio
         queueEntryId: input.queueEntryId,
         turnId: input.turnId,
       });
-      if (existing) {
-        if (existing.queueEntryId !== input.queueEntryId || existing.inputHash !== inputHash) {
-          throw new StorageOperationRefusalError('scheduler_admission_conflict', {
-            owner: 'Execution',
-            check: 'enqueue-conflict',
-            stage: 'execute',
-          });
-        }
-        return existing;
-      }
-      if (isWaitingFull(ctx.readTx, p.othersWaiting)) {
-        throw new StorageOperationRefusalError('scheduler_queue_full', {
+      const decision = decideSchedulerEnqueue({
+        existing,
+        queueEntryId: input.queueEntryId,
+        inputHash,
+        queuedCount: existing ? 0 : countQueuedAdmissionsInTx(ctx.readTx),
+        othersWaiting: p.othersWaiting,
+        waitingLimit: WAITING_TURN_LIMIT,
+      });
+      if (decision.kind === 'replay') return decision.entry;
+      if (decision.kind === 'refuse') {
+        throw new StorageOperationRefusalError(decision.code, {
           owner: 'Execution',
-          check: 'queue-bound',
+          check: decision.check,
           stage: 'execute',
         });
       }
@@ -518,27 +525,23 @@ export const schedulerStorageOperations = defineOwnerStorageOperations('Executio
     receipt: { mode: 'none' },
     handler: (ctx, p: CancelSchedulerAdmissionEntryInput): CoreSchedulerQueueEntry => {
       const entry = readEntryByIdInTx(ctx.readTx, p.queueEntryId, p.workspaceId);
-      if (!entry) {
-        throw new StorageOperationRefusalError('scheduler_admission_not_found', {
+      const transition = decideSchedulerQueueTransition(entry, { action: 'cancel' });
+      if (!transition.ok) {
+        throw new StorageOperationRefusalError(transition.code, {
           owner: 'Execution',
-          check: 'cancel-present',
-          stage: 'execute',
-        });
-      }
-      if (entry.status !== 'queued' && entry.status !== 'denied') {
-        throw new StorageOperationRefusalError('scheduler_admission_conflict', {
-          owner: 'Execution',
-          check: 'cancel-status',
+          check: transition.check,
           stage: 'execute',
         });
       }
       const updated = ctx.tx.run(
         `UPDATE scheduler_admission_entries
-         SET status = 'cancelled', denial_reason = NULL
+         SET status = ?, denial_reason = ?
          WHERE queue_entry_id = ? AND workspace_id = ? AND status = ?`,
+        transition.to,
+        transition.denialReason,
         p.queueEntryId,
         p.workspaceId,
-        entry.status
+        transition.from
       );
       if (updated.changes !== 1) {
         throw new StorageOperationRefusalError('scheduler_admission_conflict', {
@@ -578,27 +581,33 @@ export const schedulerStorageOperations = defineOwnerStorageOperations('Executio
     receipt: { mode: 'none' },
     handler: (ctx, p: DenySchedulerAdmissionEntryInput): CoreSchedulerQueueEntry => {
       const entry = readEntryByIdInTx(ctx.readTx, p.queueEntryId);
-      if (!entry) {
-        throw new StorageOperationRefusalError('scheduler_admission_not_found', {
+      const transition = decideSchedulerQueueTransition(entry, {
+        action: 'deny',
+        denialReason: p.denialReason,
+      });
+      if (!transition.ok) {
+        throw new StorageOperationRefusalError(transition.code, {
           owner: 'Execution',
-          check: 'deny-present',
+          check: transition.check,
           stage: 'execute',
         });
       }
-      if (entry.status !== 'queued') {
+      const updated = ctx.tx.run(
+        `UPDATE scheduler_admission_entries
+         SET status = ?, denial_reason = ?
+         WHERE queue_entry_id = ? AND status = ?`,
+        transition.to,
+        transition.denialReason,
+        p.queueEntryId,
+        transition.from
+      );
+      if (updated.changes !== 1) {
         throw new StorageOperationRefusalError('scheduler_admission_conflict', {
           owner: 'Execution',
-          check: 'deny-status',
+          check: 'deny-update',
           stage: 'execute',
         });
       }
-      ctx.tx.run(
-        `UPDATE scheduler_admission_entries
-         SET status = 'denied', denial_reason = ?
-         WHERE queue_entry_id = ? AND status = 'queued'`,
-        p.denialReason,
-        p.queueEntryId
-      );
       return readEntryByIdInTx(ctx.readTx, p.queueEntryId)!;
     },
   },

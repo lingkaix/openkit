@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { fileWorkerVault } from '../storage/file-worker-client.js';
@@ -25,7 +26,7 @@ import {
   sealMaterial,
   sealMaterialFields,
 } from './vault-material.js';
-import { vaultReferenceFieldsOf } from './vault-native-codecs.js';
+import { type VaultReferenceRecord, vaultReferenceFieldsOf } from './vault-native-codecs.js';
 import {
   readVaultItem,
   resolveVaultTarget,
@@ -307,6 +308,76 @@ class Vault implements VaultBackend {
     }
   }
 
+  matchesCreation(input: VaultStoreFieldsInput) {
+    return this.matchesVersion(input, 1);
+  }
+
+  withServerRotation<T>(
+    work: (
+      rotate: (
+        input: VaultRotateFieldsInput,
+        commit: CommitVaultVersion
+      ) => Promise<VaultReferenceRecord>,
+      compare: (input: VaultStoreFieldsInput, version: number) => Promise<boolean>
+    ) => Promise<T>
+  ): Promise<T> {
+    return this.change(() =>
+      work(
+        ({ reference, fields }, commit) =>
+          this.writeFieldsInTurn(
+            {
+              referenceId: reference.referenceId,
+              declarations: vaultReferenceFieldsOf(reference),
+              fields,
+              metadata: vaultOwnerOf(reference),
+            },
+            commit,
+            reference.currentVersion
+          ),
+        (input, version) => this.matchesVersion(input, version)
+      )
+    );
+  }
+
+  private async matchesVersion(
+    { metadata, referenceId, declarations, fields }: VaultStoreFieldsInput,
+    version: number
+  ) {
+    const item = await readVaultItem(this.dataRoot, metadata, referenceId);
+    if (
+      !this.key.isActive ||
+      !item?.sealed ||
+      item.reference.status !== 'active' ||
+      item.reference.currentVersion !== version ||
+      item.materialVersion !== version ||
+      item.pair ||
+      JSON.stringify(vaultReferenceFieldsOf(item.reference)) !== JSON.stringify(declarations)
+    )
+      throw new VaultBackendError('backend-unavailable', 'Original Vault content is unavailable.');
+    const original = openMaterialFields(
+      this.key.bytes,
+      { ...metadata, referenceId, version },
+      declarations,
+      item.sealed
+    );
+    try {
+      let match = original.size === fields.length;
+      for (const field of fields) {
+        const value = Buffer.from(field.value);
+        try {
+          const saved = original.get(field.id);
+          if (!saved || saved.length !== value.length || !timingSafeEqual(saved, value))
+            match = false;
+        } finally {
+          value.fill(0);
+        }
+      }
+      return match;
+    } finally {
+      for (const value of original.values()) value.fill(0);
+    }
+  }
+
   async check(input: VaultResolveInput) {
     (await this.resolve(input)).fill(0);
   }
@@ -350,38 +421,40 @@ class Vault implements VaultBackend {
     );
   }
 
-  private writeFields(
+  private writeFields(input: VaultStoreFieldsInput, commit: CommitVaultVersion, expected?: number) {
+    return this.change(() => this.writeFieldsInTurn(input, commit, expected));
+  }
+
+  private async writeFieldsInTurn(
     { declarations, fields, metadata, referenceId }: VaultStoreFieldsInput,
     commit: CommitVaultVersion,
     expected?: number
   ) {
-    return this.change(async () => {
-      if (!this.key.isActive) throw new VaultBackendError('vault-locked', LOCKED);
-      const existing = await readVaultItem(this.dataRoot, metadata, referenceId);
-      if (expected === undefined) {
-        if (existing && existing.reference.status !== 'unbound')
-          throw new VaultBackendError('backend-unavailable', 'Vault reference already exists.');
-      } else {
-        if (existing?.reference.status !== 'active')
-          throw new VaultBackendError('reference-revoked', 'Vault reference is inactive.');
-        if (existing.reference.currentVersion !== expected)
-          throw new VaultBackendError('version-expired', 'Vault value has changed.');
-      }
-      const pair = existing?.pair ?? metadata.providerSubscriptionAccount;
-      const version = (expected ?? 0) + 1;
-      const identity = {
-        ...metadata,
-        referenceId,
-        version,
-        ...(pair ? { providerSubscriptionAccount: pair } : {}),
-      };
-      const sealed = sealMaterialFields(this.key.bytes, identity, declarations, fields);
-      try {
-        return await commit(version, { ...sealed, providerSubscriptionAccount: pair });
-      } finally {
-        if (metadata.ownerScope === 'server') await this.checkKnownSecrets();
-      }
-    });
+    if (!this.key.isActive) throw new VaultBackendError('vault-locked', LOCKED);
+    const existing = await readVaultItem(this.dataRoot, metadata, referenceId);
+    if (expected === undefined) {
+      if (existing && existing.reference.status !== 'unbound')
+        throw new VaultBackendError('backend-unavailable', 'Vault reference already exists.');
+    } else {
+      if (existing?.reference.status !== 'active')
+        throw new VaultBackendError('reference-revoked', 'Vault reference is inactive.');
+      if (existing.reference.currentVersion !== expected)
+        throw new VaultBackendError('version-expired', 'Vault value has changed.');
+    }
+    const pair = existing?.pair ?? metadata.providerSubscriptionAccount;
+    const version = (expected ?? 0) + 1;
+    const identity = {
+      ...metadata,
+      referenceId,
+      version,
+      ...(pair ? { providerSubscriptionAccount: pair } : {}),
+    };
+    const sealed = sealMaterialFields(this.key.bytes, identity, declarations, fields);
+    try {
+      return await commit(version, { ...sealed, providerSubscriptionAccount: pair });
+    } finally {
+      if (metadata.ownerScope === 'server') await this.checkKnownSecrets();
+    }
   }
 
   private write(

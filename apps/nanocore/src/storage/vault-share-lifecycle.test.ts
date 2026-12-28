@@ -15,6 +15,7 @@ import { openWorkerSecrets, readWorkerSecretSupply } from '../runtime/worker-sec
 import { findCredentialHolders } from '../vault/credential-holders.js';
 import { actionMcpCapability } from '../vault/server-mcp-authority.js';
 import { claimVaultValue, showVaultValue } from '../vault/vault-claim.js';
+import { vaultCopy } from '../vault/vault-copy.js';
 import {
   advanceVaultReferenceOffMain,
   createVaultGrantOffMain,
@@ -93,6 +94,9 @@ async function setup(expiresAt?: string) {
   const referenceId = await add(owner);
   const share = () =>
     createVaultShareOffMain(dataRoot, {
+      requestId: randomUUID(),
+      caller: { kind: 'user', userId, isDeploymentAdministrator: false },
+      actor: { kind: 'user', id: userId },
       userId,
       workspaceId,
       referenceId,
@@ -224,6 +228,71 @@ it('requires new consent after restoring a Workspace to a capture where the memb
   await expect(grant(a.shareId)).rejects.toThrow();
   const b = await share();
   await claim((await grant(b.shareId)).grantId);
+});
+
+it('ends the old grant without treating unreadable later membership as a departure (A-VLT-30/34)', async () => {
+  const { workspaceId, dataRoot, workspace, share, grant, claim } = await setup();
+  const ownerUserId = allocateEntityId('usr');
+  const now = new Date().toISOString();
+  fixture.core
+    .prepare('INSERT INTO users (id,display_name,email,status) VALUES (?,?,?,?)')
+    .run(ownerUserId, 'Owner', randomUUID(), 'active');
+  fixture.core
+    .prepare('UPDATE workspace_registry SET owner_user_id=? WHERE workspace_id=?')
+    .run(ownerUserId, workspaceId);
+  fixture.workspace
+    .prepare(
+      `INSERT INTO workspace_members (workspace_id, user_id, membership_id, status, joined_at, removed_at, revision, created_at, updated_at)
+     VALUES (?, ?, ?, 'active', ?, NULL, 1, ?, ?)`
+    )
+    .run(workspaceId, ownerUserId, randomUUID(), now, now, now);
+  const membership = (id: string) =>
+    fixture.workspace
+      .prepare(
+        'SELECT membership_id, status, revision FROM workspace_members WHERE workspace_id=? AND user_id=?'
+      )
+      .get(workspaceId, id);
+  const captured = membership(userId);
+  const ownerAtCapture = membership(ownerUserId);
+  expect(ownerAtCapture).toMatchObject({ status: 'active' });
+  expect(captured).toMatchObject({ status: 'active' });
+  const consent = await share();
+  const old = await grant(consent.shareId);
+  await claim(old.grantId);
+  const store = controlStoreFor(fixture.workspace);
+  restoreWorkspaceRecords([...membershipCopy, ...vaultCopy], (change) => store.write(change), {
+    workspaceId,
+    root: fixture.dataRoot,
+    files: new Set(),
+    replaced: null,
+    liveRoot: fixture.dataRoot,
+    channelsBlocked: false,
+    ownerUserId,
+    now,
+    restoredBy: { userId: ownerUserId, requestId: randomUUID() },
+    interruptedTurnIds: [],
+  });
+  expect(membership(userId)).toEqual(captured);
+  expect(membership(ownerUserId)).toEqual(ownerAtCapture);
+  expect(await getVaultGrantOffMain(dataRoot, workspace, old.grantId)).toMatchObject({
+    status: 'revoked',
+    endedReason: 'restore',
+  });
+  await expect(claim(old.grantId)).rejects.toMatchObject({ refusalCode: 'grant-inactive' });
+  const current = await grant(consent.shareId);
+  await claim(current.grantId);
+  fixture.workspace
+    .prepare('UPDATE workspace_members SET membership_id=?, revision=revision+1 WHERE user_id=?')
+    .run(randomUUID(), userId);
+  await expect(claim(current.grantId)).rejects.toMatchObject({
+    refusalCode: 'membership-inactive',
+  });
+  await expect(grant(consent.shareId)).rejects.toMatchObject({
+    code: 'vault_grant_not_active',
+    storageCheck: 'share-inactive',
+  });
+  const fresh = await share();
+  await claim((await grant(fresh.shareId)).grantId);
 });
 
 it('orders a User share ending against Worker claims and preserves the evidence of each accepted claim', async () => {
@@ -485,6 +554,9 @@ it.each(['worker', 'person'] as const)(
     // A-VLT-9, A-VLT-33, A-VLT-34
     const { owner, workspace, workspaceId, referenceId, dataRoot, vault } = await setup();
     const { shareId } = await createVaultShareOffMain(dataRoot, {
+      requestId: randomUUID(),
+      caller: { kind: 'user', userId, isDeploymentAdministrator: false },
+      actor: { kind: 'user', id: userId },
       userId,
       workspaceId,
       referenceId,
@@ -576,6 +648,9 @@ it.each(['Login', 'helper'] as const)(
     const login = kind === 'Login';
     const referenceId = await add(owner, login);
     const { shareId } = await createVaultShareOffMain(dataRoot, {
+      requestId: randomUUID(),
+      caller: { kind: 'user', userId, isDeploymentAdministrator: false },
+      actor: { kind: 'user', id: userId },
       userId,
       workspaceId,
       referenceId,

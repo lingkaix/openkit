@@ -282,7 +282,22 @@ it('returns 503 (never 409) and logs ControlStoreBusyError when readiness hits l
         throw new Error('unexpected harness');
       },
       transitionRuntimeTarget: async () => {
-        throw new ControlStoreBusyError();
+        throw new ControlStoreBusyError({
+          diagnostic: {
+            mode: 'write',
+            limitingCondition: 'wal_pressure_bytes',
+            actualValue: 8192,
+            configuredBound: 4096,
+            checkpointProgress: {
+              available: true,
+              walBytes: 8192,
+              walAgeMs: 100,
+              busy: true,
+              loggedFrames: 2,
+              copiedFrames: 0,
+            },
+          },
+        });
       },
     },
     kernel: {},
@@ -365,7 +380,7 @@ it('returns 503 (never 409) and logs ControlStoreBusyError when readiness hits l
         'nanohost_transport_readiness_storage_unavailable',
         expect.objectContaining({
           causes: expect.arrayContaining([
-            expect.objectContaining({ class: 'ControlStoreBusyError', code: 'busy' }),
+            expect.objectContaining({ class: 'ControlStoreBusyError', code: 'wal_pressure_bytes' }),
           ]),
         })
       );
@@ -392,7 +407,15 @@ it('returns 503 (never 409) and logs ControlStoreBusyError on object exchange un
     sessionAuthority,
     objectExchange: {
       exchange: async () => {
-        throw new ControlStoreBusyError();
+        throw new ControlStoreBusyError({
+          diagnostic: {
+            mode: 'write',
+            limitingCondition: 'sqlite_lock_busy',
+            actualValue: null,
+            configuredBound: 5000,
+            checkpointProgress: { available: false },
+          },
+        });
       },
     } as unknown as Parameters<typeof registerNanoHostTransportObjectRoutes>[0]['objectExchange'],
   });
@@ -452,7 +475,7 @@ it('returns 503 (never 409) and logs ControlStoreBusyError on object exchange un
         'nanohost_object_exchange_storage_unavailable',
         expect.objectContaining({
           causes: expect.arrayContaining([
-            expect.objectContaining({ class: 'ControlStoreBusyError', code: 'busy' }),
+            expect.objectContaining({ class: 'ControlStoreBusyError', code: 'sqlite_lock_busy' }),
           ]),
         })
       );

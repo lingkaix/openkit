@@ -13,11 +13,11 @@ import {
   listConversationMessages,
   UNREAD_PROOF_BYTES,
 } from '../history/conversation-activity.js';
+import { QUICK_CHAT_AGENT_ID } from '../history/core-agent-ids.js';
 import { DECIDING_ACTIONS } from '../history/thread-operations.js';
 import { readSeenAcross } from '../history/thread-read-receipts.js';
 import type { WorkspaceHistoryScope } from '../history/work-history.js';
 import { OperationError } from '../operation-error.js';
-import { QUICK_CHAT_AGENT_ID } from './quick-chat-agent.js';
 
 type NavigationItem = ConversationNavigationResponse['items'][number];
 

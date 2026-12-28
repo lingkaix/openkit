@@ -60,6 +60,7 @@ describe('storage layout report', () => {
         'workspace_0007_vault_use_open_stop_wish_idx',
         'workspace_0008_drop_old_vault_forms',
         'workspace_0009_channel_message_sources',
+        'workspace_0010_vault_creation_request',
       ]);
       expect(report.serverDb.appliedMigrations).toEqual([
         'core_0000_baseline',
@@ -73,6 +74,8 @@ describe('storage layout report', () => {
         'core_0008_drop_old_vault_forms',
         'core_0009_drop_discord_and_notifications',
         'core_0010_rename_last_used_entry',
+        'core_0011_vault_creation_request',
+        'core_0012_vault_server_rotations',
       ]);
       expect(report.serverDb.appliedMigrations).not.toContain('workspace_0000_baseline');
       expect(report.serverDb.appliedMigrations).not.toContain(
@@ -114,6 +117,8 @@ describe('storage layout report', () => {
         'core_0008_drop_old_vault_forms',
         'core_0009_drop_discord_and_notifications',
         'core_0010_rename_last_used_entry',
+        'core_0011_vault_creation_request',
+        'core_0012_vault_server_rotations',
       ]);
       expect(report.users).toEqual(
         expect.arrayContaining([
@@ -130,6 +135,7 @@ describe('storage layout report', () => {
                 'user_0005_drop_unused_fields',
                 'user_0006_vault_use_open_stop_wish_idx',
                 'user_0007_drop_old_vault_forms',
+                'user_0008_vault_creation_request',
               ],
             }),
           },
@@ -152,6 +158,7 @@ describe('storage layout report', () => {
               'workspace_0007_vault_use_open_stop_wish_idx',
               'workspace_0008_drop_old_vault_forms',
               'workspace_0009_channel_message_sources',
+              'workspace_0010_vault_creation_request',
             ],
           }),
           indexesDir: expect.objectContaining({ exists: true, entryCount: 0 }),

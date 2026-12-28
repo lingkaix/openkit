@@ -47,7 +47,7 @@ export async function inspectWorkerStorageForReuse(
   const attachments = attachmentsOnHost(binding);
   for (const attachment of attachments) {
     const found = await inspect({
-      binding: { storageRef, scopeDigest, ...attachment },
+      binding: { storageRef, scopeDigest, ...attachment, runtimeTargetId: binding.runtimeTargetId },
       commandRequestId: `${request.requestId}:${attachment.attachmentGeneration}`,
       authorize: request.authorize,
       signal: request.signal,

@@ -4371,6 +4371,14 @@ export const OPERATION_METADATA = deepFreeze({
       group: 'administration',
     },
   },
+  'administration.connector-list': {
+    binding: 'json',
+    scope: { kind: 'server' },
+    mutating: false,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: { kind: 'switchable', owner: 'administration', group: 'administration' },
+  },
   'administration.connector-inspect': {
     binding: 'json',
     scope: {
@@ -5789,6 +5797,19 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'workspace.backup-verify': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: false,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'independent',
+      owner: 'workspace',
+    },
+  },
+  'workspace.backup-restore-preview': {
     binding: 'json',
     scope: {
       kind: 'server',

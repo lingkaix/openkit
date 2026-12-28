@@ -137,19 +137,68 @@ export const PolicyPermissionScopeSubjectV1Schema = z.discriminatedUnion('kind',
   PolicyProcessSelectorV1Schema,
   PolicyGroupSelectorV1Schema,
 ]);
-/** Exact external Action selector: one Workspace, Action origin, Connection, Action and version. */
-export const PolicyExternalActionResourceV1Schema = z
-  .object({
-    kind: z.literal('external-action'),
-    workspaceId: WorkspaceIdSchema,
-    actionOrigin: z.enum(['mcp', 'connector']),
-    connectionId: z.string().min(1),
-    actionId: z.string().min(1),
-    actionVersion: z.string().min(1),
-  })
-  .strict();
+/** Shared Action identity domains for Policy, authored catalogs and the App API. */
+export const WorkspaceMcpServerIdSchema = z.string().regex(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/);
+export const WorkspaceMcpToolNameSchema = z
+  .string()
+  .min(1)
+  .max(256)
+  .refine((value) => value === value.trim(), 'MCP tool names must not have outer whitespace.');
+export const ConnectorIdSchema = WorkspaceMcpServerIdSchema.max(128);
+export const ConnectorDigestSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
+export const ActionIdSchema = z.string().regex(/^[a-z][a-z0-9_]{0,63}$/);
+
+/** Stable use restriction. Only explicit null includes all current and future members. */
+const actionSource = {
+  kind: z.literal('action'),
+  workspaceId: WorkspaceIdSchema,
+};
+const sourceScope = z.enum(['server', 'workspace']);
+export const PolicyActionResourceV1Schema = z.discriminatedUnion('sourceKind', [
+  z.strictObject({
+    ...actionSource,
+    sourceKind: z.literal('connector'),
+    sourceScope,
+    sourceId: ConnectorIdSchema,
+    memberName: ActionIdSchema.nullable(),
+  }),
+  z.strictObject({
+    ...actionSource,
+    sourceKind: z.literal('mcp'),
+    sourceScope,
+    sourceId: WorkspaceMcpServerIdSchema,
+    memberName: WorkspaceMcpToolNameSchema.nullable(),
+  }),
+  z.strictObject({
+    ...actionSource,
+    sourceKind: z.literal('app'),
+    sourceId: z.string().min(1).max(128),
+    memberName: ActionIdSchema.nullable(),
+  }),
+]);
+export type PolicyActionResourceV1 = z.infer<typeof PolicyActionResourceV1Schema>;
+
+/** The exact exception binds a canonical Connection digest, never a local Connection label. */
+const exactBinding = {
+  kind: z.literal('external-action'),
+  workspaceId: WorkspaceIdSchema,
+  connectionId: ConnectorDigestSchema,
+  actionVersion: ConnectorDigestSchema,
+};
+export const PolicyExternalActionResourceV1Schema = z.discriminatedUnion('actionOrigin', [
+  z.strictObject({
+    ...exactBinding,
+    actionOrigin: z.literal('connector'),
+    actionId: ActionIdSchema,
+  }),
+  z.strictObject({
+    ...exactBinding,
+    actionOrigin: z.literal('mcp'),
+    actionId: WorkspaceMcpToolNameSchema,
+  }),
+]);
 /** Native resource selectors are explicit, rather than inferred from a path or operation. */
-export const PolicyResourceV1Schema = z.discriminatedUnion('kind', [
+const scopedResource = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('container'), container: PolicyContainerV1Schema }).strict(),
   z
     .object({
@@ -161,6 +210,10 @@ export const PolicyResourceV1Schema = z.discriminatedUnion('kind', [
     .strict(),
   PolicyExternalActionResourceV1Schema,
 ]);
+export const PolicyResourceV1Schema = z.discriminatedUnion('kind', [
+  ...scopedResource.options,
+  PolicyActionResourceV1Schema,
+]);
 /** Exact external Action resource selector type. */
 export type PolicyExternalActionResourceV1 = z.infer<typeof PolicyExternalActionResourceV1Schema>;
 /** An empty selector set matches nothing; omission never means every subject or resource. */
@@ -168,7 +221,7 @@ export const PolicyScopeV1Schema = z
   .object({
     subjects: z.array(PolicyScopeSubjectV1Schema).min(1),
     actions: z.array(z.string().min(1)).min(1),
-    resources: z.array(PolicyResourceV1Schema).min(1),
+    resources: z.array(scopedResource).min(1),
   })
   .strict();
 /** Permission scope accepts restrict-only group subjects alongside human, agent, and process selectors. */
@@ -396,7 +449,7 @@ export const PolicyManagedBoundaryV1Schema = z
       .object({
         subjects: z.array(PolicyPrincipalV1Schema).length(0),
         actions: z.array(z.string().min(1)).length(0),
-        resources: z.array(PolicyResourceV1Schema).min(1),
+        resources: z.array(scopedResource).min(1),
       })
       .strict(),
   })

@@ -29,6 +29,21 @@ import {
 } from './policy-storage.js';
 
 export {
+  admitPolicyWriteOffMain,
+  computePolicyReviewedGenerationInTx,
+  evaluatePolicyHistoryGuardInTx,
+  type PolicyDecisionBinding,
+  type PolicyHistoryGuard,
+  PolicyHistoryGuardSchema,
+  PolicyPublicationRefusalError,
+  type PolicyWorkspaceRequirement,
+  PreparedControlPermissionDecisionSchema,
+  policyWritesInTx,
+  readPolicyReviewedGenerationOffMain,
+  toStoragePolicyActor,
+} from './policy-storage.js';
+
+export {
   listServerPermissionDecisionsOffMain,
   listWorkspacePermissionDecisionsOffMain,
   type PermissionDecisionPage,

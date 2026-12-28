@@ -12,8 +12,13 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import type {
+  WorkspaceRestoreAttemptSelection,
+  WorkspaceRestoreResult,
+} from '@openkit/app-api-schemas';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   type Caller,
   type Core,
@@ -56,36 +61,49 @@ const start = (dataRoot: string) => startCore({ dataRoot, mode: 'server', identi
 
 const slots = (dataRoot: string) => join(dataRoot, 'workspaces', '.restore', team.workspaceId);
 
-const restoreInput = () => ({
-  workspaceId: team.workspaceId,
-  backupId: BACKUP,
-  acknowledgeLostSafety: true,
-});
+async function restoreInput(core: Core) {
+  const choice = await reviewedRestore(core, team.workspaceId, BACKUP, team.administrator.session);
+  return { ...choice, requestId: randomUUID() };
+}
+
+function selectAttempt({
+  restoreOriginalKey,
+  w7Revision,
+}: WorkspaceRestoreResult['attempt']): WorkspaceRestoreAttemptSelection {
+  return { kind: 'attempt', restoreOriginalKey, w7Revision };
+}
+
+/** Resolve the interrupted admission once. All later actions address this exact attempt. */
+async function stoppedAttempt(core: Core, requestId: string) {
+  const { attempt } = ok(
+    await call(core, 'workspace.recovery-inspect', {
+      workspaceId: team.workspaceId,
+      selection: { kind: 'admission', requestId },
+    })
+  );
+  expect(attempt).toMatchObject({
+    requestId,
+    requestedBy: team.administrator.userId,
+    restoreOriginalKey: expect.any(String),
+    w7Revision: expect.any(Number),
+  });
+  return selectAttempt(attempt);
+}
 
 function recover(
   core: Core,
   step: 'inspect' | 'finish' | 'abandon',
-  requestId: string,
-  caller?: Caller
+  selection: WorkspaceRestoreAttemptSelection,
+  caller?: Caller,
+  requestId?: string
 ): Promise<Reply> {
-  const selection = { kind: 'admission', requestId };
   return call(
     core,
     `workspace.recovery-${step}`,
     { workspaceId: team.workspaceId, selection },
-    caller
+    caller,
+    requestId
   );
-}
-
-/** Asks for the last restore of the backup, under a request that the case can send again. */
-function recoverByBackup(
-  core: Core,
-  step: 'finish' | 'abandon',
-  requestId: string,
-  selection: object = { kind: 'capture', backupId: BACKUP }
-): Promise<Reply> {
-  const input = { workspaceId: team.workspaceId, selection };
-  return call(core, `workspace.recovery-${step}`, input, undefined, requestId);
 }
 
 /** Lets eight days pass for the receipts of a stopped Core. (A-PRT-109) */
@@ -160,15 +178,10 @@ async function keptCopy(dataRoot: string): Promise<string> {
 async function interruptRestore(moment: Moment, source = archived) {
   for (let attempt = 0; attempt < 20; attempt += 1) {
     const core = await start(await copyRoot(source));
-    const requestId = randomUUID();
+    const input = await restoreInput(core);
     let answered = false;
     const reply = core
-      .call(
-        'workspace.backup-restore',
-        { ...restoreInput(), requestId },
-        team.administrator.session,
-        requestId
-      )
+      .call('workspace.backup-restore', input, team.administrator.session, input.requestId)
       .catch(() => undefined)
       .finally(() => {
         answered = true;
@@ -182,7 +195,7 @@ async function interruptRestore(moment: Moment, source = archived) {
     await core.kill();
     await reply;
     const slot = await find();
-    if (slot) return { dataRoot: core.dataRoot, requestId, slot };
+    if (slot) return { dataRoot: core.dataRoot, input, slot };
   }
   throw new Error('No attempt ended Core during a restore.');
 }
@@ -193,12 +206,13 @@ async function stopRestore(
   source?: string,
   copyPlace?: (typeof COPY_PLACES)[number]
 ) {
-  const { dataRoot, requestId, slot } = await interruptRestore(moment, source);
+  const { dataRoot, input, slot } = await interruptRestore(moment, source);
   if (copyPlace) await placeCopy(dataRoot, slot, copyPlace);
   closedPaths.push(slot);
   await chmod(slot, 0o000);
   const core = await start(dataRoot);
-  return { core, requestId, slot, repair: () => chmod(slot, 0o700) };
+  const selection = await stoppedAttempt(core, input.requestId);
+  return { core, input, selection, slot, repair: () => chmod(slot, 0o700) };
 }
 
 beforeAll(async () => {
@@ -235,25 +249,39 @@ describe('a restore that stopped', () => {
   it('is shown with its reason, and gives the backup when a person finishes it', async () => {
     // A-FLT-57, A-FLT-64
     const stopped = await stopRestore('predecessor');
-    const { requestId, repair } = stopped;
+    const { input, selection, repair } = stopped;
     let { core } = stopped;
-    expect(ok(await recover(core, 'inspect', requestId))).toMatchObject({
+    expect(ok(await recover(core, 'inspect', selection))).toMatchObject({
       command: 'inspect',
       disposition: 'quarantined',
       nextAction: 'inspect',
       reason: expect.stringContaining('Everything is kept'),
+      outcome: { hasCandidateStage: null, hasPredecessorStage: null },
+      currentState: {
+        leftoverRestoreSlots: [
+          { w7Revision: selection.w7Revision, hasCandidate: null, hasPredecessor: null },
+        ],
+        unreadableState: expect.arrayContaining(['Restore slot contents']),
+      },
+      presentation: { state: expect.stringMatching(/Not known:[^.]*files kept for this restore/) },
     });
-    expect((await recover(core, 'finish', requestId)).status).toBe(409);
-    expect((await recover(core, 'abandon', requestId)).status).toBe(409);
+    expect((await recover(core, 'finish', selection)).status).toBe(409);
+    expect((await recover(core, 'abandon', selection)).status).toBe(409);
 
     await repair();
-    expect(ok(await recover(core, 'inspect', requestId))).toMatchObject({
+    expect(ok(await recover(core, 'inspect', selection))).toMatchObject({
       disposition: 'pending',
       nextAction: 'finish',
       reason: expect.stringContaining('abandon it'),
     });
-    const done = { disposition: 'restored', nextAction: 'none' };
-    expect(ok(await recover(core, 'finish', requestId))).toMatchObject({
+    const done = {
+      disposition: 'restored',
+      outcome: { kind: 'completed' },
+      attempt: { requestId: input.requestId },
+      nextAction: 'check-and-reopen',
+      nextStep: { actor: 'administrator' },
+    };
+    expect(ok(await recover(core, 'finish', selection))).toMatchObject({
       ...done,
       command: 'finish',
       capture: { backupId: BACKUP },
@@ -264,14 +292,11 @@ describe('a restore that stopped', () => {
 
     // Every later question gets the same truth, also after a crash and from the first requester.
     for (let round = 0; round < 2; round += 1) {
-      expect(ok(await recover(core, 'inspect', requestId))).toMatchObject(done);
-      expect(ok(await recover(core, 'finish', requestId))).toMatchObject(done);
-      expect((await recover(core, 'abandon', requestId)).status).toBe(409);
-      const repeated = await call(core, 'workspace.backup-restore', {
-        ...restoreInput(),
-        requestId,
-      });
-      expect(ok(repeated).disposition).toBe('restored');
+      expect(ok(await recover(core, 'inspect', selection))).toMatchObject(done);
+      expect(ok(await recover(core, 'finish', selection))).toMatchObject(done);
+      expect((await recover(core, 'abandon', selection)).status).toBe(409);
+      const repeated = await call(core, 'workspace.backup-restore', input);
+      expect(ok(repeated)).toMatchObject(done);
       if (round === 0) {
         await core.kill();
         core = await start(core.dataRoot);
@@ -301,13 +326,18 @@ describe('a restore that stopped', () => {
     'leaves the Workspace as it was when a person abandons it, also when its copy is %s',
     async (copyPlace) => {
       // A-FLT-57
-      const { core, requestId, repair } = await stopRestore('predecessor', archived, copyPlace);
+      const { core, selection, repair } = await stopRestore('predecessor', archived, copyPlace);
       await repair();
-      const done = { disposition: 'abandoned', nextAction: 'none' };
+      const done = {
+        disposition: 'abandoned',
+        outcome: { kind: 'abandoned' },
+        nextAction: 'inspect',
+        nextStep: { actor: 'administrator' },
+      };
       for (let round = 0; round < 2; round += 1)
-        expect(ok(await recover(core, 'abandon', requestId))).toMatchObject(done);
-      expect(ok(await recover(core, 'inspect', requestId))).toMatchObject(done);
-      expect((await recover(core, 'finish', requestId)).status).toBe(409);
+        expect(ok(await recover(core, 'abandon', selection))).toMatchObject(done);
+      expect(ok(await recover(core, 'inspect', selection))).toMatchObject(done);
+      expect((await recover(core, 'finish', selection)).status).toBe(409);
       expect(await auditOf(core, 'workspace.recovery-abandon')).toHaveLength(1);
       expect(await readdir(slots(core.dataRoot)).catch(() => [])).toEqual([]);
 
@@ -315,10 +345,7 @@ describe('a restore that stopped', () => {
       ok(await call(core, 'workspace.unarchive', { workspaceId }, owner.session));
       await expectAsBefore(core);
       ok(await call(core, 'workspace.archive', { workspaceId }, owner.session));
-      const again = await call(core, 'workspace.backup-restore', {
-        ...restoreInput(),
-        requestId: randomUUID(),
-      });
+      const again = await call(core, 'workspace.backup-restore', await restoreInput(core));
       expect(ok(again).disposition).toBe('restored');
     }
   );
@@ -347,7 +374,7 @@ describe('a restore that stopped', () => {
             body: { code: 'recovery_required' },
           });
       };
-      const { dataRoot, requestId, slot } = await interruptRestore('predecessor');
+      const { dataRoot, input, slot } = await interruptRestore('predecessor');
       await placeCopy(dataRoot, slot, COPY_PLACES[1]);
       const damaged = join(slot, 'predecessor', ...path);
       await mkdir(dirname(damaged), { recursive: true });
@@ -359,8 +386,9 @@ describe('a restore that stopped', () => {
       let core = await start(dataRoot);
       if (by === 'a person') {
         await chmod(slot, 0o700);
+        const selection = await stoppedAttempt(core, input.requestId);
         for (let round = 0; round < 2; round += 1)
-          expect(ok(await recover(core, 'abandon', requestId)).disposition).toBe('abandoned');
+          expect(ok(await recover(core, 'abandon', selection)).disposition).toBe('abandoned');
       }
       await expectClosed(core);
       await core.kill();
@@ -371,7 +399,7 @@ describe('a restore that stopped', () => {
 
   it('stays the restore of its requester when another administrator finishes it', async () => {
     // A-PRT-103, A-FLT-57
-    const { core, requestId, repair } = await stopRestore();
+    const { core, selection, input, repair } = await stopRestore();
     await repair();
     const { userId } = team.member;
     const { token } = ok(
@@ -383,23 +411,33 @@ describe('a restore that stopped', () => {
       })
     );
     const second = { authorization: `Bearer ${token}` };
-    expect(ok(await recover(core, 'finish', requestId, second)).disposition).toBe('restored');
+    const finishId = randomUUID();
+    const completed = ok(await recover(core, 'finish', selection, second, finishId));
+    expect(completed).toMatchObject({
+      disposition: 'restored',
+      attempt: {
+        requestId: input.requestId,
+        requestedBy: team.administrator.userId,
+        finishedBy: { id: userId, requestId: finishId },
+      },
+    });
     const [finished] = await auditOf(core, 'workspace.recovery-finish');
     expect(finished.actor).toMatchObject({ kind: 'user', id: userId });
-    const again = await call(core, 'workspace.backup-restore', { ...restoreInput(), requestId });
-    expect(ok(again).disposition).toBe('restored');
+    const again = ok(await call(core, 'workspace.backup-restore', input));
+    expect(again.disposition).toBe('restored');
+    expect(again.attempt).toEqual(completed.attempt);
   });
 
   it('can be finished or undone after a crash interrupts the finish as well', async () => {
     // A-FLT-57, A-FLT-58
-    const { core: first, requestId, repair } = await stopRestore();
+    const { core: first, selection, repair } = await stopRestore();
     await repair();
-    const reply = recover(first, 'finish', requestId).catch(() => undefined);
+    const reply = recover(first, 'finish', selection).catch(() => undefined);
     await new Promise((resolve) => setTimeout(resolve, 60));
     await first.kill();
     await reply;
     const core = await start(first.dataRoot);
-    const { disposition } = ok(await recover(core, 'inspect', requestId));
+    const { disposition } = ok(await recover(core, 'inspect', selection));
     expect(['abandoned', 'restored']).toContain(disposition);
     const { workspaceId, owner } = team;
     if (disposition === 'abandoned')
@@ -412,29 +450,27 @@ describe('a restore that stopped', () => {
   it('keeps the Workspace closed after the restore while files stay that Core cannot explain', async () => {
     // A-FLT-64
     let core = await start(await copyRoot(archived));
-    const requestId = randomUUID();
-    const { currentRevision } = ok(
-      await call(core, 'workspace.backup-restore', { ...restoreInput(), requestId })
-    );
+    const { attempt } = ok(await call(core, 'workspace.backup-restore', await restoreInput(core)));
+    const selection = selectAttempt(attempt);
     await core.stop();
-    const unexplained = join(slots(core.dataRoot), String(currentRevision - 1), 'candidate');
+    const unexplained = join(slots(core.dataRoot), String(selection.w7Revision), 'candidate');
     await mkdir(unexplained, { recursive: true, mode: 0o700 });
     core = await start(core.dataRoot);
     const { workspaceId, owner } = team;
     const read = () => call(core, 'thread.list', { workspaceId }, owner.session);
     expect((await read()).status).toBe(409);
-    expect(ok(await recover(core, 'inspect', requestId))).toMatchObject({
+    expect(ok(await recover(core, 'inspect', selection))).toMatchObject({
       disposition: 'pending',
       nextAction: 'finish',
       reason: expect.any(String),
     });
-    expect((await recover(core, 'finish', requestId)).status).toBe(409);
+    expect((await recover(core, 'finish', selection)).status).toBe(409);
     expect((await stat(unexplained)).isDirectory()).toBe(true);
     expect((await read()).status).toBe(409);
 
     await rm(join(unexplained, '..'), { recursive: true });
     await rm(slots(core.dataRoot), { recursive: true });
-    expect(ok(await recover(core, 'finish', requestId)).disposition).toBe('restored');
+    expect(ok(await recover(core, 'finish', selection)).disposition).toBe('restored');
     expect((await read()).status).toBe(200);
   });
 
@@ -451,29 +487,33 @@ describe('a restore that stopped', () => {
       const first = await stopRestore();
       await first.repair();
       const request = randomUUID();
-      expect(ok(await recoverByBackup(first.core, step, request)).disposition).toBe(disposition);
+      expect(
+        ok(await recover(first.core, step, first.selection, undefined, request)).disposition
+      ).toBe(disposition);
       const [audited] = await auditOf(first.core, `workspace.recovery-${step}`);
       expect(audited.requestId).toBe(request);
       // This one finds the restore already done, so it changes nothing. It still means that restore.
       const noChange = randomUUID();
-      expect(ok(await recoverByBackup(first.core, step, noChange)).disposition).toBe(disposition);
+      expect(
+        ok(await recover(first.core, step, first.selection, undefined, noChange)).disposition
+      ).toBe(disposition);
       if (step === 'finish')
         ok(await call(first.core, 'workspace.archive', { workspaceId }, owner.session));
       await first.core.stop();
       if (receipt === 'expired') expireReceipts(first.core.dataRoot, [request, noChange]);
 
-      const { core, requestId, repair } = await stopRestore('candidate', first.core.dataRoot);
+      const { core, selection, repair } = await stopRestore('candidate', first.core.dataRoot);
       await repair();
-      const selections = [
-        undefined,
-        { kind: 'admission', requestId },
-        { kind: 'admission', requestId: randomUUID() },
-      ];
-      for (const repeated of [request, noChange])
-        for (const selection of selections) {
-          const reply = await recoverByBackup(core, step, repeated, selection);
-          if (receipt === 'live' && !selection) {
-            expect(ok(reply).disposition).toBe(disposition);
+      expect(selection.restoreOriginalKey).not.toBe(first.selection.restoreOriginalKey);
+      expect(selection.w7Revision).not.toBe(first.selection.w7Revision);
+      const mismatched = { ...selection, w7Revision: first.selection.w7Revision };
+      for (const repeated of [request, noChange]) {
+        for (const target of [first.selection, selection, mismatched]) {
+          const reply = await recover(core, step, target, undefined, repeated);
+          if (receipt === 'live' && target === first.selection) {
+            const replay = ok(reply);
+            expect(replay.disposition).toBe(disposition);
+            expect(selectAttempt(replay.attempt)).toEqual(first.selection);
             continue;
           }
           // After seven days only the record of the change tells that its request was used.
@@ -483,75 +523,85 @@ describe('a restore that stopped', () => {
               : 'recovery_required';
           expect([reply.status, reply.body.code]).toEqual([409, code]);
         }
-      expect(ok(await recover(core, 'inspect', requestId)).disposition).toBe('pending');
+      }
+      const ambiguous = await call(core, 'workspace.recovery-inspect', {
+        workspaceId,
+        selection: { kind: 'capture', backupId: BACKUP },
+      });
+      expect([ambiguous.status, ambiguous.body.code]).toEqual([409, 'conflict']);
+      expect(ok(await recover(core, 'inspect', selection)).disposition).toBe('pending');
       expect(await auditOf(core, `workspace.recovery-${step}`)).toHaveLength(1);
-      expect(ok(await recoverByBackup(core, step, randomUUID())).disposition).toBe(disposition);
-      expect(ok(await recover(core, 'inspect', requestId)).disposition).toBe(disposition);
+      expect(ok(await recover(core, step, selection)).disposition).toBe(disposition);
+      expect(ok(await recover(core, 'inspect', selection)).disposition).toBe(disposition);
     }
   );
 
   it('keeps the replaced Workspace while its kept copy is not complete', async () => {
     // A-FLT-64, A-STO-37
-    const { core, requestId, slot, repair } = await stopRestore('predecessor');
+    const { core, selection, slot, repair } = await stopRestore('predecessor');
     await repair();
     const database = join(await keptCopy(core.dataRoot), 'db', 'workspace.sqlite');
     const aside = join(core.dataRoot, 'aside.sqlite');
     await rename(database, aside);
-    expect(ok(await recover(core, 'inspect', requestId))).toMatchObject({
+    expect(ok(await recover(core, 'inspect', selection))).toMatchObject({
       disposition: 'pending',
       nextAction: 'abandon',
     });
-    expect((await recover(core, 'finish', requestId)).status).toBe(409);
+    expect((await recover(core, 'finish', selection)).status).toBe(409);
     expect((await stat(join(slot, 'predecessor'))).isDirectory()).toBe(true);
     await rename(aside, database);
-    expect(ok(await recover(core, 'finish', requestId)).disposition).toBe('restored');
+    expect(ok(await recover(core, 'finish', selection)).disposition).toBe('restored');
     expect(await readdir(slots(core.dataRoot)).catch(() => [])).toEqual([]);
   });
 
   it('keeps the replaced Workspace also after the restore, until its kept copy is complete', async () => {
     // A-FLT-64, A-STO-37
     let core = await start(await copyRoot(archived));
-    const requestId = randomUUID();
-    const { currentRevision } = ok(
-      await call(core, 'workspace.backup-restore', { ...restoreInput(), requestId })
-    );
+    const { attempt } = ok(await call(core, 'workspace.backup-restore', await restoreInput(core)));
+    const selection = selectAttempt(attempt);
     await core.stop();
-    const left = join(slots(core.dataRoot), String(currentRevision - 1), 'predecessor');
+    const left = join(slots(core.dataRoot), String(selection.w7Revision), 'predecessor');
     await mkdir(left, { recursive: true, mode: 0o700 });
     const database = join(await keptCopy(core.dataRoot), 'db', 'workspace.sqlite');
     const aside = join(core.dataRoot, 'aside.sqlite');
     await rename(database, aside);
     core = await start(core.dataRoot);
-    expect(ok(await recover(core, 'inspect', requestId))).toMatchObject({
+    expect(ok(await recover(core, 'inspect', selection))).toMatchObject({
       disposition: 'quarantined',
       nextAction: 'inspect',
     });
-    expect((await recover(core, 'finish', requestId)).status).toBe(409);
+    expect((await recover(core, 'finish', selection)).status).toBe(409);
     expect((await stat(left)).isDirectory()).toBe(true);
     await rename(aside, database);
-    expect(ok(await recover(core, 'inspect', requestId)).nextAction).toBe('finish');
-    expect(ok(await recover(core, 'finish', requestId)).disposition).toBe('restored');
+    expect(ok(await recover(core, 'inspect', selection)).nextAction).toBe('finish');
+    expect(ok(await recover(core, 'finish', selection)).disposition).toBe('restored');
     expect(await readdir(slots(core.dataRoot)).catch(() => [])).toEqual([]);
     expect(await threadNames(core)).toContain('First');
   });
 
   it('names the request of the stopped restore, and answers only an administrator', async () => {
     // A-POL-76
-    const { core, requestId } = await stopRestore();
+    const { core, selection, input } = await stopRestore();
+    const otherAttempt = { ...selection, w7Revision: selection.w7Revision + 1 };
     for (const step of ['inspect', 'finish', 'abandon'] as const) {
-      const other = await recover(core, step, randomUUID());
+      const other = await recover(core, step, otherAttempt);
       expect(other.status, step).toBe(404);
-      expect(other.body.message).toContain(requestId);
-      for (const { session } of [team.owner, team.member])
-        expect((await recover(core, step, requestId, session)).status, step).toBe(403);
+      expect(other.body.message).toContain(input.requestId);
+      for (const { session } of [team.owner, team.member]) {
+        const refused = await recover(core, step, selection, session);
+        expect(refused.status, step).toBe(403);
+        expect(refused.raw).not.toContain(input.requestId);
+      }
     }
-    const byBackup = {
-      workspaceId: team.workspaceId,
-      selection: { kind: 'capture', backupId: BACKUP },
-    };
-    expect(ok(await call(core, 'workspace.recovery-inspect', byBackup)).currentRevision).toBe(
-      ok(await recover(core, 'inspect', requestId)).currentRevision
+    const byBackup = ok(
+      await call(core, 'workspace.recovery-inspect', {
+        workspaceId: team.workspaceId,
+        selection: { kind: 'capture', backupId: BACKUP },
+      })
     );
+    const exact = ok(await recover(core, 'inspect', selection));
+    expect(byBackup.currentRevision).toBe(exact.currentRevision);
+    expect(byBackup.attempt).toEqual(exact.attempt);
   });
 });
 

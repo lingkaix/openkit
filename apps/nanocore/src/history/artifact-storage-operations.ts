@@ -17,6 +17,11 @@ import {
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
+import {
+  evaluatePolicyHistoryGuardInTx,
+  type PolicyHistoryGuard,
+  PolicyHistoryGuardSchema,
+} from '../policy/permission-decisions.js';
 import { containsQueryInFields, parseSearchQuery } from '../search-text.js';
 import type {
   ApprovedStorageRefusalCode,
@@ -122,6 +127,7 @@ const CommitInput = z.strictObject({
   content: NewArtifactContentSchema,
   contentDigest: z.string().optional(),
   payloadPath: directory.optional(),
+  policyGuard: PolicyHistoryGuardSchema.optional(),
 });
 const IntroduceInput = z.strictObject({
   ...commandShape,
@@ -149,11 +155,16 @@ const OutputInput = z.strictObject({
   kind: z.enum(['report', 'summary']),
   title: z.string().min(1),
   content: z.strictObject({ format: z.literal('json'), body: z.string() }),
+  policyGuard: PolicyHistoryGuardSchema.optional(),
 });
-export type OutputArtifactInput = z.input<typeof OutputInput>;
+export type OutputArtifactInput = Omit<z.input<typeof OutputInput>, 'policyGuard'> & {
+  readonly policyGuard?: PolicyHistoryGuard | undefined;
+};
 type Output = z.output<typeof OutputInput>;
 export type ImportArtifactInput = z.input<typeof ImportInput>;
-export type CommitArtifactVersionInput = z.input<typeof CommitInput>;
+export type CommitArtifactVersionInput = Omit<z.input<typeof CommitInput>, 'policyGuard'> & {
+  readonly policyGuard?: PolicyHistoryGuard | undefined;
+};
 export type IntroduceArtifactInput = z.input<typeof IntroduceInput>;
 type Import = z.output<typeof ImportInput>;
 type Commit = z.output<typeof CommitInput>;
@@ -675,12 +686,19 @@ export const artifactStorageOperations = defineOwnerStorageOperations('History',
     ...shared,
     kind: 'write',
     op: 'history.artifact.output',
+    readsCore: true,
+    readsWorkspacesOf: (input: Output) => input.policyGuard?.affectedWorkspaces ?? [],
     lifecycleObjects: ['Item'],
     // Only Core records what an Assistant produced while its Turn runs.
-    authorize: (_ctx: StorageReadContext, { caller }: Output) =>
-      caller.kind === 'core'
-        ? { allowed: true as const, grant: caller }
-        : { allowed: false as const, refusal: 'forbidden' as const },
+    authorize: (ctx: StorageReadContext, input: Output) => {
+      if (input.caller.kind !== 'core') {
+        return { allowed: false as const, refusal: 'forbidden' as const };
+      }
+      if (input.policyGuard) {
+        evaluatePolicyHistoryGuardInTx(ctx, input.workspaceId, input.policyGuard);
+      }
+      return { allowed: true as const, grant: input.caller };
+    },
     effects: (_ctx: StorageReadContext, input: Output): LifecycleEffect[] => [
       {
         object: 'Item',
@@ -727,12 +745,28 @@ export const artifactStorageOperations = defineOwnerStorageOperations('History',
         },
       ]);
     },
+    beforeCommit: (ctx: StorageReadContext, input: Output) => {
+      if (input.policyGuard) {
+        // Final Policy check after placement, Item, Audit, and projection, immediately before COMMIT.
+        evaluatePolicyHistoryGuardInTx(ctx, input.workspaceId, input.policyGuard);
+      }
+    },
   },
   commit: {
     ...shared,
     kind: 'write',
     op: 'history.artifact.commit',
+    readsCore: true,
+    readsWorkspacesOf: (input: Commit) => input.policyGuard?.affectedWorkspaces ?? [],
     lifecycleObjects: ['Turn', 'Item'],
+    authorize: (ctx: StorageReadContext, input: Commit) => {
+      const base = authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller);
+      if (!base.allowed) return base;
+      if (input.policyGuard) {
+        evaluatePolicyHistoryGuardInTx(ctx, input.workspaceId, input.policyGuard);
+      }
+      return base;
+    },
     effects: (_ctx: StorageReadContext, input: Commit) =>
       presentingEffects(commandTurnId('artifact.version-commit', input), input.artifactId),
     validateInput: (payload: unknown) => parseArtifactCommand(CommitInput, payload),
@@ -822,6 +856,11 @@ export const artifactStorageOperations = defineOwnerStorageOperations('History',
         authentication: input.authentication,
       });
       presentInThread(ctx, input, turnId, artifact);
+    },
+    beforeCommit: (ctx: StorageReadContext, input: Commit) => {
+      if (input.policyGuard) {
+        evaluatePolicyHistoryGuardInTx(ctx, input.workspaceId, input.policyGuard);
+      }
     },
   },
   introduce: {

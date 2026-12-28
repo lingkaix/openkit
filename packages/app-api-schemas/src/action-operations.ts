@@ -5,6 +5,7 @@ import {
   ConnectorDigestSchema,
   ConnectorIdSchema,
   GeneralConnectorAuthSchema,
+  GeneralConnectorConnectionSchema,
   GeneralConnectorDeclarationSchema,
   GeneralConnectorEndpointSchema,
 } from '@openkit/config-schema/action-declaration';
@@ -45,6 +46,44 @@ const summary = pin.extend({
   inputSummary: z.array(z.string().max(128)).max(128),
   externallyInfluenced: z.literal(true).optional(),
 });
+const authority = z
+  .strictObject({
+    operation: z.enum(['discover', 'describe', 'read', 'write']),
+    decision: z.enum(['allow', 'ask', 'deny', 'unknown']),
+    reasons: z.array(
+      z.strictObject({ code: z.string(), message: z.string(), statementId: z.string().optional() })
+    ),
+    requiredApprover: z
+      .strictObject({
+        kind: z.literal('responsible-person-or-admin'),
+        responsibleUserId: z.string(),
+      })
+      .nullable(),
+    policyRevision: z.string().nullable(),
+    policyWrites: z.int().nonnegative().nullable(),
+    matchedExceptionStatementId: z.string().nullable(),
+    matchedConditionIds: z.array(z.string()),
+    exceptionApplied: z.boolean(),
+    defaultOutsideWrite: z.boolean(),
+    unknownReason: z.string().nullable(),
+    invalidatingFacts: z.strictObject({
+      workspaceId: WorkspaceIdSchema,
+      actionOrigin: z.enum(['light-app', 'mcp', 'connector']),
+      connectionId: z.string(),
+      connectionRevision: z.int().nonnegative(),
+      actionId: z.string(),
+      actionVersion: z.string(),
+      effect: z.enum(['read', 'write']),
+      operation: z.enum(['action.discover', 'action.describe', 'action.read', 'action.execute']),
+      policyRevision: z.string().nullable(),
+      policyWrites: z.int().nonnegative().nullable(),
+      responsibleUserId: z.string().nullable(),
+      actualActorId: z.string(),
+      accountId: z.string().nullable(),
+      credentialVersion: z.int().nonnegative().nullable(),
+    }),
+  })
+  .optional();
 const mcpDescribeInputSchema = z.record(z.string(), z.json());
 const mcpDescribeOutputSchema = z.strictObject({ kind: z.literal('mcp-content') });
 const generalConnectorOutputSchema = z.union([
@@ -82,6 +121,7 @@ export const ACTION_OPERATION_DEFINITIONS = {
       entryId: ConnectorIdSchema,
       endpoint: GeneralConnectorEndpointSchema,
       declaration: GeneralConnectorDeclarationSchema,
+      connection: GeneralConnectorConnectionSchema.optional(),
     }),
     outputSchema: z.strictObject({
       proposalDigest: ConnectorDigestSchema,
@@ -129,11 +169,14 @@ export const ACTION_OPERATION_DEFINITIONS = {
     inputSchema: target,
     outputSchema: z.union([
       summary.extend({
+        authority,
+        requiresApproval: z.boolean().optional(),
         key: z.discriminatedUnion('origin', [connectorKey, appKey]),
         input: ActionObjectSchema,
         output: ActionObjectSchema,
       }),
       summary.extend({
+        authority,
         key: connectorKey,
         input: mcpDescribeInputSchema,
         output: generalConnectorOutputSchema,
@@ -141,6 +184,8 @@ export const ACTION_OPERATION_DEFINITIONS = {
         requiresApproval: z.boolean().optional(),
       }),
       summary.extend({
+        authority,
+        requiresApproval: z.boolean().optional(),
         key: mcpKey,
         effect: z.literal('read'),
         input: mcpDescribeInputSchema,
@@ -148,16 +193,13 @@ export const ACTION_OPERATION_DEFINITIONS = {
         externallyInfluenced: z.literal(true),
       }),
       summary.extend({
+        authority,
         key: mcpKey,
         effect: z.literal('write'),
         input: mcpDescribeInputSchema,
         output: mcpDescribeOutputSchema,
         externallyInfluenced: z.literal(true),
-        requiresApproval: z
-          .literal(true)
-          .describe(
-            'True for external MCP write Actions, which require a separate human confirmation in OpenKit by default under the shipped Policy. Its absence on an App or Connector Action does not promise that no approval is needed.'
-          ),
+        requiresApproval: z.boolean(),
       }),
     ]),
   },
@@ -165,7 +207,7 @@ export const ACTION_OPERATION_DEFINITIONS = {
     ...read,
     policyOperation: 'action.read',
     description: 'Run one pinned read-only Action.',
-    inputSchema: invocation,
+    inputSchema: invocation.extend({ requestId: RequestIdSchema.optional() }),
     outputSchema: z.strictObject({
       result: z.json(),
       externallyInfluenced: z.literal(true).optional(),

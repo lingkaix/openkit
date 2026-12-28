@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { HumanAttentionRow } from '@openkit/app-api-schemas';
 import { allocateEntityId, type Item } from '@openkit/protocol';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { QUICK_CHAT_AGENT_ID } from '../history/core-agent-ids.js';
 import { conversationHandoffItemId } from '../history/core-run-turns.js';
 import { createGate } from '../history/gate.js';
 import { pendingRequestAttention } from '../history/history-attention.js';
@@ -15,7 +16,6 @@ import { workspaceTarget } from '../storage/workspace-target.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { readConversationNavigation } from './navigation.js';
-import { QUICK_CHAT_AGENT_ID } from './quick-chat-agent.js';
 
 let core: Core;
 let team: Awaited<ReturnType<typeof seedTeam>>;

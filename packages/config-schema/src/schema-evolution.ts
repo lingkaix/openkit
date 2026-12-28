@@ -30,6 +30,8 @@ export interface RequiredFeatureDefinition {
   description: string;
 }
 
+export const AGENT_CONNECTORS_FEATURE = 'openkit.agent-connectors.v1';
+
 /**
  * Known required features used by fail-closed readers.
  */
@@ -39,6 +41,11 @@ export const REQUIRED_FEATURE_REGISTRY = {
     status: 'active',
     description:
       'Runtime evidence retains execution outcomes, backend summaries, and evidence bundle linkage.',
+  },
+  'openkit.agent-connectors.v1': {
+    id: 'openkit.agent-connectors.v1',
+    status: 'active',
+    description: 'The base Agent configuration selects Server connectors by distinct entry IDs.',
   },
   'worker.harness-login.v1': {
     id: 'worker.harness-login.v1',

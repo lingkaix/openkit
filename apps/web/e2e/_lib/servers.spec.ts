@@ -271,7 +271,7 @@ test('accepts a recorded build in a Git-free copy nested inside an unrelated rep
   }
 });
 
-test('uses an explicit retrieval kernel executable without starting a build', async () => {
+test('uses an explicit retrieval kernel executable without starting a build or symlinking target/debug', async () => {
   const root = mkdtempSync(join(tmpdir(), 'openkit-web-retrieval-explicit-'));
   const previousExecutable = process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE;
   const previousNoBuild = process.env.OPENKIT_RETRIEVAL_KERNEL_NO_BUILD;
@@ -282,7 +282,7 @@ test('uses an explicit retrieval kernel executable without starting a build', as
     process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE = explicit;
     process.env.OPENKIT_RETRIEVAL_KERNEL_NO_BUILD = '1';
     await expect(assertRetrievalKernel({ root })).resolves.toBeUndefined();
-    expect(existsSync(join(root, 'target', 'debug', 'retrieval-kernel'))).toBe(true);
+    expect(existsSync(join(root, 'target', 'debug', 'retrieval-kernel'))).toBe(false);
   } finally {
     if (previousExecutable === undefined) delete process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE;
     else process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE = previousExecutable;
@@ -292,7 +292,33 @@ test('uses an explicit retrieval kernel executable without starting a build', as
   }
 });
 
-test('accepts a pre-existing retrieval kernel link', async () => {
+test('refuses a non-executable explicit retrieval kernel executable', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-web-retrieval-nonexec-'));
+  const previousExecutable = process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE;
+  const previousNoBuild = process.env.OPENKIT_RETRIEVAL_KERNEL_NO_BUILD;
+  try {
+    const nonExec = join(root, 'not-executable-kernel');
+    writeFileSync(nonExec, '#!/bin/sh\nexit 0\n');
+    chmodSync(nonExec, 0o644);
+    process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE = nonExec;
+    process.env.OPENKIT_RETRIEVAL_KERNEL_NO_BUILD = '1';
+    const failure = await assertRetrievalKernel({ root }).then(
+      () => undefined,
+      (error: unknown) => error
+    );
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toContain('OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE');
+    expect((failure as Error).message).toContain('not an executable retrieval kernel');
+  } finally {
+    if (previousExecutable === undefined) delete process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE;
+    else process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE = previousExecutable;
+    if (previousNoBuild === undefined) delete process.env.OPENKIT_RETRIEVAL_KERNEL_NO_BUILD;
+    else process.env.OPENKIT_RETRIEVAL_KERNEL_NO_BUILD = previousNoBuild;
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
+test('accepts a pre-existing retrieval kernel link when no explicit override is set', async () => {
   const root = mkdtempSync(join(tmpdir(), 'openkit-web-retrieval-link-'));
   const previousExecutable = process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE;
   const previousNoBuild = process.env.OPENKIT_RETRIEVAL_KERNEL_NO_BUILD;
@@ -303,7 +329,7 @@ test('accepts a pre-existing retrieval kernel link', async () => {
     chmodSync(explicit, 0o755);
     mkdirSync(join(root, 'target', 'debug'), { recursive: true });
     symlinkSync(explicit, linked);
-    process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE = explicit;
+    delete process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE;
     process.env.OPENKIT_RETRIEVAL_KERNEL_NO_BUILD = '1';
     await expect(assertRetrievalKernel({ root })).resolves.toBeUndefined();
     expect(existsSync(linked)).toBe(true);

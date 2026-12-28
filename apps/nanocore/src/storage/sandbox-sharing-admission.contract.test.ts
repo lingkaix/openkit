@@ -32,6 +32,7 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AuthoredAgentConfigSchema } from '../agents/manifest.js';
 import { type ResolvedAgentSetup, resolveAgentSandboxNetwork } from '../agents/setup-resolver.js';
+import { readSupplyPolicy } from '../catalog/connector-review.js';
 import {
   createMcpOffMain,
   createServerMcpOffMain,
@@ -777,6 +778,114 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'person-or-credential-mismatch' });
   });
 
+  it('checks stable MCP restrictions on the supplied catalog and literal Tool at join and call time (A-POL-104)', async () => {
+    const f = await setupSharingFixture();
+    const { workspaceId, dataRoot, core } = f.fixture;
+    const mcpServers: AgentEnvironmentPackage['supply']['mcpServers'] = [
+      {
+        id: 'tickets',
+        catalogDigest: `sha256:${'a'.repeat(64)}`,
+        componentVersionDigest: `sha256:${'b'.repeat(64)}`,
+        bindingRevision: 1,
+        bindingScope: 'workspace',
+        lineage: { pluginMemberKey: null, pluginVersionDigest: null },
+        allowedTools: ['issues.search'],
+        schemaPolicy: 'tracking',
+        pinnedSchemaSnapshotId: null,
+      },
+    ];
+    const a = f.makeWorker({
+      threadId: f.threadA,
+      agentId: 'agent-a',
+      runtimeKind: 'codex',
+      mcpServers,
+    });
+    const b = f.makeWorker({
+      threadId: f.threadB,
+      agentId: 'agent-b',
+      runtimeKind: 'pi',
+      mcpServers,
+    });
+    const sandbox = f.makeOpenSandbox(a);
+    const inspect = async (sourceScope: 'server' | 'workspace', memberName: string | null) => {
+      const serverPolicy: PolicyDocumentV1 = {
+        schemaVersion: 1,
+        statements: [
+          {
+            id: 'stable-tool',
+            kind: 'permission',
+            state: 'active',
+            grant: { kind: 'ordinary' },
+            effect: 'prohibit',
+            author: { kind: 'human', id: f.userId },
+            authority: { kind: 'human', userId: f.userId },
+            authoredAt: BASE_TIME,
+            lifetime: {
+              anchor: {
+                owner: { kind: 'workspace', workspaceId },
+                kind: 'workspace',
+                id: workspaceId,
+              },
+            },
+            scope: {
+              subjects: [{ kind: 'agent', id: 'agent-a' }],
+              actions: ['action.read', 'action.execute'],
+              resources: [
+                {
+                  kind: 'action',
+                  workspaceId,
+                  sourceKind: 'mcp',
+                  sourceId: 'tickets',
+                  sourceScope,
+                  memberName,
+                },
+              ],
+            },
+          },
+        ],
+      };
+      admitServerPolicyInCore(core, serverPolicy, f.userId);
+      const owner = { dataRoot, runtimeConfig: makeRuntimeConfig(workspaceId, { serverPolicy }) };
+      const join = await evaluateSandboxSharingAdmission({
+        owner,
+        candidate: b,
+        candidateManifest: f.manifest,
+        sandbox,
+        sandboxManifest: f.manifest,
+        openResidents: [a],
+      });
+      const call = await evaluateSharedSandboxCallParity({
+        owner,
+        sandboxRuntimeId: 'sbx_stable_mcp',
+        storedState: { fenced: false, openParticipants: [storedRefOf(a), storedRefOf(b)] },
+        openWorkers: [a, b],
+      });
+      return { join, call };
+    };
+    for (const result of [
+      await inspect('server', 'issues.search'),
+      await inspect('workspace', 'issues.*'),
+    ]) {
+      expect(result.join.decision).toBe('admit');
+      expect(result.call.allowed).toBe(true);
+    }
+    for (const result of [
+      await inspect('workspace', 'issues.search'),
+      await inspect('workspace', null),
+    ]) {
+      expect(result.join).toMatchObject({
+        decision: 'separate-sandbox',
+        reason: 'live-reach-mismatch',
+      });
+      expect(result.call).toMatchObject({
+        allowed: false,
+        fastPath: false,
+        action: 'refuse-and-stop',
+        reason: 'live-reach-mismatch',
+      });
+    }
+  });
+
   it('enforces Server Policy tool prohibitions and required gates naming one Agent at both join and call time', async () => {
     const f = await setupSharingFixture();
     const workerA = f.makeWorker({
@@ -1254,6 +1363,9 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
       sealed: fixtureMaterial(owner, referenceId, 1),
     });
     const { shareId } = await createVaultShareOffMain(dataRoot, {
+      requestId: randomUUID(),
+      caller: { kind: 'user', userId, isDeploymentAdministrator: false },
+      actor: { kind: 'user', id: userId },
       userId,
       workspaceId,
       referenceId,
@@ -1329,6 +1441,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
       },
     });
     await updateMcpBindingOffMain(f.fixture.dataRoot, {
+      reviewPolicy: readSupplyPolicy,
       caller: adminCaller,
       sender,
       command: {
@@ -1425,6 +1538,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
       },
     });
     await updateServerMcpBindingOffMain(f.fixture.dataRoot, {
+      reviewPolicy: readSupplyPolicy,
       caller: adminCaller,
       sender,
       command: {
@@ -1820,9 +1934,17 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
 
     // Disposed participant's Thread audience (`disposedAudiences`) still applies: when the ended
     // Worker's Thread is visible to the joiner it admits; when that Thread is unreadable it refuses.
+    const { sharingGroup, exposureDigest, exposureVersion } = (await evaluateCreatorSharingEnvelope(
+      {
+        owner,
+        creator: residentA,
+      }
+    ))!;
+    const envelope = { sharingGroup, exposureDigest, exposureVersion };
+    const openA = { ...f.makeOpenSandbox(residentA).participants[0]!, ...envelope };
     const withDisposed = f.makeOpenSandbox(residentA, {
       participants: [
-        ...f.makeOpenSandbox(residentA).participants,
+        openA,
         {
           participantId: 'sp_disposed_1',
           state: 'disposed',
@@ -1834,9 +1956,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
           launchId: allocateEntityId('launch'),
           agentId: 'agent-a',
           principalId: f.userId,
-          sharingGroup: SHARING_GROUP_TOKEN,
-          exposureDigest: EXPOSURE_DIGEST,
-          exposureVersion: SHARED_SANDBOX_EXPOSURE_VERSION,
+          ...envelope,
           workSlotRef: 'slot_disposed',
           harnessInstanceId: 'h_disposed',
           harnessHandleId: 'hnd_disposed',
@@ -1857,7 +1977,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
 
     const withMissingDisposedThread = f.makeOpenSandbox(residentA, {
       participants: [
-        ...f.makeOpenSandbox(residentA).participants,
+        openA,
         {
           participantId: 'sp_disposed_missing_thread',
           state: 'disposed',
@@ -1869,9 +1989,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
           launchId: allocateEntityId('launch'),
           agentId: 'agent-a',
           principalId: f.userId,
-          sharingGroup: SHARING_GROUP_TOKEN,
-          exposureDigest: EXPOSURE_DIGEST,
-          exposureVersion: SHARED_SANDBOX_EXPOSURE_VERSION,
+          ...envelope,
           workSlotRef: 'slot_disposed_missing',
           harnessInstanceId: 'h_disposed_missing',
           harnessHandleId: 'hnd_disposed_missing',

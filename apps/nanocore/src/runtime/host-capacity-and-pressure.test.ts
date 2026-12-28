@@ -155,6 +155,8 @@ interface StartedTurn {
 async function setupCapacityAndPressureRunner(options: {
   readonly slotCount: number;
   readonly useRealInspectImage?: boolean;
+  readonly disconnected?: () => boolean;
+  readonly observeImageDeadline?: (deadline: AbortSignal | undefined) => void;
   readonly onBeforeRunImage?: (input: {
     readonly operation: string;
     readonly seedRemovingObjects: (count: number) => Promise<string[]>;
@@ -168,6 +170,11 @@ async function setupCapacityAndPressureRunner(options: {
     readonly callIndex: number;
     readonly physicalEpoch: string;
     readonly replaceHostEpoch: () => Promise<string>;
+  }) => Promise<void>;
+  readonly onAfterInspectStorage?: (input: {
+    readonly requestId: string;
+    readonly generation: number;
+    readonly reconnect: () => Promise<string>;
   }) => Promise<void>;
   readonly inspectStorage?: WorkerEnvironmentRuntimeEffects['inspectStorage'];
   readonly onReferenceImport?: (input: {
@@ -275,7 +282,7 @@ async function setupCapacityAndPressureRunner(options: {
   const exchange = createNanoHostObjectExchange({
     now: () => new Date().toISOString(),
     requireExchangeReadiness: () => readiness,
-    readCurrentReadiness: () => readiness,
+    readCurrentReadiness: () => (options.disconnected?.() ? null : readiness),
     readHostLease: () => ({ physicalEpoch: readiness.physicalEpoch, loss: leaseLoss.signal }),
     readFallbackTargetId: () => target.targetId,
     readNativeStorage: () => undefined,
@@ -339,12 +346,12 @@ async function setupCapacityAndPressureRunner(options: {
       hostStatuses.set(status.id, status);
     });
 
-  const replaceHostEpoch = async (): Promise<string> => {
+  const replaceHostEpoch = async (sameEpoch = false): Promise<string> => {
     const prevLoss = leaseLoss;
     leaseLoss = new AbortController();
     prevLoss.abort();
     connectionGeneration += 1;
-    physicalEpoch = allocateEntityId('hepoch');
+    if (!sameEpoch) physicalEpoch = allocateEntityId('hepoch');
     const replacedAt = new Date().toISOString();
     await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
       kind: 'allocate',
@@ -364,7 +371,7 @@ async function setupCapacityAndPressureRunner(options: {
       freshEmpty: true,
       physicalEpoch,
       receiptStoreId,
-      hostSequence: 1,
+      hostSequence: sameEpoch ? 2 : 1,
       observedAt: replacedAt,
       slotCount: options.slotCount,
     });
@@ -558,6 +565,7 @@ async function setupCapacityAndPressureRunner(options: {
     readFinalStatus: () => null,
   };
 
+  const imageSteps: string[] = [];
   const wrappedExchange: NanoHostObjectExchange = {
     ...exchange,
     runImageObject: async (req) => {
@@ -570,6 +578,31 @@ async function setupCapacityAndPressureRunner(options: {
           const rec = await exchange.readImageObjectStatus(req.objectId, pinnedReady.targetId);
           if (rec) {
             await syncAll();
+            imageSteps.push(req.operation);
+            if (req.operation === 'image.presence') {
+              await syncObject({
+                id: req.objectId,
+                kind: 'image',
+                phase: 'succeeded',
+                attempt: 1,
+                result: { digest: imageEnv.defaults!.imageDigest, presence: 'present' },
+              });
+              if (!forgetReceivedIds.has(req.objectId)) throw new Error('Missing presence Forget');
+              const live = await readNanoHostDesiredSetOffMain(dataRoot, target.targetId);
+              if (
+                !live.records.some(
+                  (r) =>
+                    r.objectId === req.objectId && r.want === 'forget' && r.forgottenAt === null
+                )
+              )
+                throw new Error('Presence missing before Forget acknowledgement');
+              await runSyncStep(() => {
+                hostStatuses.delete(req.objectId);
+                forgetReceivedIds.delete(req.objectId);
+              });
+              imageSteps.push('presence forgotten');
+              return;
+            }
             const result =
               req.operation === 'image.acquire'
                 ? { digest: imageEnv.defaults!.imageDigest }
@@ -796,7 +829,7 @@ async function setupCapacityAndPressureRunner(options: {
     dataRoot,
     releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     hosts: {
-      readCurrentReadiness: () => readiness,
+      readCurrentReadiness: () => (options.disconnected?.() ? null : readiness),
       watchEpochEnd: () => () => {},
       renewHostLease: () => {},
       objectExchange: wrappedExchange,
@@ -805,6 +838,7 @@ async function setupCapacityAndPressureRunner(options: {
     runtimeConfig,
     runtimeEffects: {
       inspectImage: async (input) => {
+        options.observeImageDeadline?.(input.placement?.deadline);
         const callIndex = inspectImageCalls;
         inspectImageCalls += 1;
         const currentEpoch = readiness.physicalEpoch;
@@ -827,7 +861,13 @@ async function setupCapacityAndPressureRunner(options: {
       },
       inspectStorage: async (input) => {
         inspectStorageCalls += 1;
-        return (options.inspectStorage ?? defaultInspectStorage)(input);
+        const result = await (options.inspectStorage ?? defaultInspectStorage)(input);
+        await options.onAfterInspectStorage?.({
+          requestId: input.commandRequestId,
+          generation: connectionGeneration,
+          reconnect: () => replaceHostEpoch(true),
+        });
+        return result;
       },
     },
     broker,
@@ -1136,6 +1176,7 @@ async function setupCapacityAndPressureRunner(options: {
     exchange,
     stopCalls,
     createCalls,
+    imageSteps,
     getInspectImageCalls: () => inspectImageCalls,
     getInspectStorageCalls: () => inspectStorageCalls,
     enqueueTurn,
@@ -1479,6 +1520,12 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
         expect(startError).toBeUndefined();
         expect(ctx.createCalls).toHaveLength(1);
         expect(ctx.stopCalls).toHaveLength(0);
+        expect(ctx.imageSteps).toEqual([
+          'image.presence',
+          'presence forgotten',
+          'image.acquire',
+          'image.inspect',
+        ]);
         expect(proj.activeObjects).toBe(253);
         expect(proj.committedUsage).toBe(256);
         started.finish('completed');
@@ -1529,6 +1576,12 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
           ctx.dataRoot,
           ctx.targetId
         );
+        expect(ctx.imageSteps).toEqual([
+          'image.presence',
+          'presence forgotten',
+          'image.acquire',
+          'image.inspect',
+        ]);
         expect(projDuringWait.activeObjects).toBe(254);
         expect(projDuringWait.committedUsage).toBe(254);
         expect((await getTurnMetadata(ctx.scope, turn.turnId))?.status).not.toBe('failed');
@@ -1596,8 +1649,8 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
       const ctx = await setupCapacityAndPressureRunner({
         slotCount: 4,
         useRealInspectImage: true,
-        onBeforeRunImage: async ({ seedRemovingObjects }) => {
-          if (injected) return;
+        onBeforeRunImage: async ({ operation, seedRemovingObjects }) => {
+          if (operation !== 'image.acquire' || injected) return;
           injected = true;
           removing = await seedRemovingObjects(NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS);
         },
@@ -1612,6 +1665,8 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
           .toBe('host_places_in_use');
         expect((await getTurnMetadata(ctx.scope, turn.turnId))?.status).not.toBe('failed');
 
+        expect(injected).toBe(true);
+        expect(ctx.imageSteps).toEqual(['image.presence', 'presence forgotten']);
         await ctx.forgetObjects(removing.slice(0, 12));
         const started = await ctx.waitForStart(turn.turnId);
         started.finish('completed');
@@ -2634,3 +2689,104 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
     }
   }, 120_000);
 });
+
+// A-FLT-95/96. Expire the original image timer while the selected storage's Host is offline.
+it('ends the pinned Turn on its preparation deadline after inspection and never starts it on reconnect', async () => {
+  let offline = false;
+  let observed: AbortSignal | undefined;
+  const deadline = new AbortController();
+  const ctx = await setupCapacityAndPressureRunner({
+    slotCount: 1,
+    disconnected: () => offline,
+    observeImageDeadline: (signal) => {
+      observed = signal;
+    },
+    onAfterInspectImage: async ({ callIndex }) => {
+      if (callIndex === 1) offline = true;
+    },
+  });
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  const clock = vi.spyOn(AbortSignal, 'timeout');
+  try {
+    const seedTurn = await ctx.enqueueTurn('Seed pinned storage');
+    (await ctx.waitForStart(seedTurn.turnId)).finish('completed');
+    const volumes = () => listWorkerStorageBindingsOffMain(ctx.dataRoot, seed.team.workspaceId);
+    const poll = { timeout: 15_000, interval: 50 };
+    await expect.poll(async () => (await volumes())[0]?.state, poll).toBe('idle');
+    const [volume] = await volumes();
+    const creates = ctx.createCalls.length;
+    clock.mockImplementation((ms) => (ms === 300_000 ? deadline.signal : timeout(ms)));
+    const { turnId } = await ctx.enqueueTurn('Lose Host after inspecting the pinned image', {
+      storageChoice: {
+        kind: 'selected',
+        storageRef: volume!.storageRef,
+        expectedRevision: volume!.revision,
+        purpose: 'work',
+      },
+    });
+    await expect
+      .poll(() => ctx.runner.turnExecution.startWait(turnId)?.reason, poll)
+      .toBe('no_host_connected');
+    expect(observed).toBe(deadline.signal);
+    expect(ctx.getInspectImageCalls()).toBe(2);
+    deadline.abort(new DOMException('Preparation expired', 'TimeoutError'));
+    const read = () => getTurnMetadata(ctx.scope, turnId);
+    await expect.poll(async () => (await read())?.status, poll).toBe('failed');
+    expect((await read())?.error?.code).toBe('worker_image_unavailable');
+    offline = false;
+    await ctx.syncAll();
+    expect(await listOpenExecutionSandboxesOffMain(ctx.dataRoot)).toHaveLength(0);
+    expect((await volumes())[0]).toMatchObject({ revision: volume!.revision, state: 'idle' });
+    expect(ctx.createCalls).toHaveLength(creates);
+    expect(ctx.getInspectImageCalls()).toBe(2);
+  } finally {
+    clock.mockRestore();
+    await ctx.close();
+  }
+}, 60_000);
+
+// A-FLT-95/96. A successor session of the same Epoch cannot reuse the former observation.
+it('repeats storage inspection under a fresh identity on the same Host after reconnect', async () => {
+  const inspections: { generation: number; requestId: string }[] = [];
+  const deadlines: (AbortSignal | undefined)[] = [];
+  let reconnectedEpoch: string | undefined;
+  const ctx = await setupCapacityAndPressureRunner({
+    slotCount: 1,
+    observeImageDeadline: (deadline) => deadlines.push(deadline),
+    onAfterInspectStorage: async ({ requestId, generation, reconnect }) => {
+      inspections.push({ requestId, generation });
+      if (inspections.length === 1) reconnectedEpoch = await reconnect();
+    },
+  });
+  try {
+    const seedTurn = await ctx.enqueueTurn('Create pinned storage before reconnect');
+    (await ctx.waitForStart(seedTurn.turnId)).finish('completed');
+    const volumes = () => listWorkerStorageBindingsOffMain(ctx.dataRoot, seed.team.workspaceId);
+    const poll = { timeout: 15_000, interval: 50 };
+    await expect.poll(async () => (await volumes())[0]?.state, poll).toBe('idle');
+    const [volume] = await volumes();
+    const next = await ctx.enqueueTurn('Recheck storage before publish', {
+      storageChoice: {
+        kind: 'selected',
+        storageRef: volume!.storageRef,
+        expectedRevision: volume!.revision,
+        purpose: 'work',
+      },
+    });
+    const started = await ctx.waitForStart(next.turnId);
+    started.finish('completed');
+    await expect
+      .poll(async () => (await getTurnMetadata(ctx.scope, next.turnId))?.status, poll)
+      .toBe('completed');
+    expect(reconnectedEpoch).toBe(ctx.physicalEpoch);
+    expect(inspections).toHaveLength(2);
+    expect(inspections[1]!.generation).toBe(inspections[0]!.generation + 1);
+    expect(inspections[1]!.requestId).not.toBe(inspections[0]!.requestId);
+    expect(deadlines).toHaveLength(3);
+    expect(deadlines[1]).toBeInstanceOf(AbortSignal);
+    expect(deadlines[2]).toBe(deadlines[1]);
+    expect(ctx.createCalls).toHaveLength(2);
+  } finally {
+    await ctx.close();
+  }
+}, 60_000);

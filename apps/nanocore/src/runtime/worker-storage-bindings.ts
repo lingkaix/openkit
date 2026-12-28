@@ -2,6 +2,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import type { NanoHostRuntimeTargetRecord } from '../hosts/nanohost-lifecycle.js';
 import type { AdmittedNanoHostTransportStorage } from '../hosts/nanohost-transport-owner.js';
 import { OperationError } from '../operation-error.js';
+import type { AbsoluteMonotonicDeadline } from '../storage/core-write-time.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   nextWorkerStorageTargets,
@@ -192,11 +193,12 @@ async function admittedSelection<
 /** Uses the admitted attachment publisher or falls back to the shared off-Main storage operation. */
 function prepareAttachmentPublisher(
   coreDb: Pick<CoreDb, 'dataRoot'>,
-  admitted: AdmittedWorkerStorageAttachment | undefined
+  admitted: AdmittedWorkerStorageAttachment | undefined,
+  deadline?: AbsoluteMonotonicDeadline
 ) {
   if (!admitted) {
     return (input: WorkerStorageAttachmentCommand) =>
-      mutateWorkerStorageBindingOffMain(coreDb.dataRoot, input);
+      mutateWorkerStorageBindingOffMain(coreDb.dataRoot, input, deadline);
   }
   const { target, attemptId, expectedAttempt } = admitted;
   return async (
@@ -291,9 +293,10 @@ export async function createAndReserveWorkerStorageAttachment(
   > & { readonly deploymentId: string; readonly storageRef?: string },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
-  const { authorizeContributors, sandboxAllocation, beforePublish, ...facts } = input;
+  const { authorizeContributors, sandboxAllocation, beforePublish, preparationDeadline, ...facts } =
+    input;
   const snapshot = { ...structuredClone(facts), authorizeContributors };
-  const publish = prepareAttachmentPublisher(coreDb, owner);
+  const publish = prepareAttachmentPublisher(coreDb, owner, preparationDeadline);
   const storageRef = snapshot.storageRef ?? allocateEntityId('wst');
   const now = snapshot.now ?? new Date().toISOString();
   const { workspaceId, layout } = snapshot;
@@ -328,14 +331,22 @@ export async function reserveWorkerStorageAttachment(
     readonly sandboxAllocation: SandboxVolumeAllocationInput;
     /** Asks the current Host for a storage that it had before. */
     readonly inspect: (binding: WorkerStorageBinding) => Promise<WorkerStorageOnHost>;
+    readonly preparationDeadline?: AbsoluteMonotonicDeadline;
     /** Optional critical-section wrapper around ONLY the final SQLite publication after inspect completes. */
     readonly beforePublish?: <T>(commit: () => Promise<T>) => Promise<T>;
   },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
-  const { authorizeContributors, sandboxAllocation, inspect, beforePublish, ...facts } = input;
+  const {
+    authorizeContributors,
+    sandboxAllocation,
+    inspect,
+    beforePublish,
+    preparationDeadline,
+    ...facts
+  } = input;
   const snapshot = { ...structuredClone(facts), authorizeContributors };
-  const publish = prepareAttachmentPublisher(coreDb, owner);
+  const publish = prepareAttachmentPublisher(coreDb, owner, preparationDeadline);
   const binding = await readAttachmentBinding(coreDb, snapshot.storageRef, owner);
   const now = snapshot.now ?? new Date().toISOString();
   const admitted = await admittedSelection(

@@ -118,6 +118,7 @@ export async function executeTurnSandboxObject(
     readonly identity: Pick<ControlBackendSessionResult, 'backendSessionId' | 'packageSnapshotId'>;
     readonly attemptId: string;
     readonly originPhysicalEpoch: string;
+    readonly targetId?: string | undefined;
     readonly requestId: string;
     readonly idleDeleteReceiptRequired?: true | undefined;
     readonly alreadyWithdrawn?: true | undefined;
@@ -135,6 +136,7 @@ export async function executeTurnSandboxObject(
   if (operation === 'bridge.open') {
     return objectExchange.awaitSandboxBridgeOpen({
       incarnationId,
+      ...(input.targetId !== undefined ? { targetId: input.targetId } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
     });
   }
@@ -142,6 +144,7 @@ export async function executeTurnSandboxObject(
     const result = await objectExchange.closeSandboxBridge({
       incarnationId,
       sandboxId: incarnationId,
+      ...(input.targetId !== undefined ? { targetId: input.targetId } : {}),
       originPhysicalEpoch: input.originPhysicalEpoch,
       ...(input.alreadyWithdrawn ? { alreadyWithdrawn: true as const } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
@@ -152,6 +155,7 @@ export async function executeTurnSandboxObject(
   const result = await objectExchange.stopSandboxObject({
     incarnationId,
     sandboxId: incarnationId,
+    ...(input.targetId !== undefined ? { targetId: input.targetId } : {}),
     deleteRequestId: input.requestId,
     originPhysicalEpoch: input.originPhysicalEpoch,
     operationLabel: operation,

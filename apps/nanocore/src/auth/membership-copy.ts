@@ -2,15 +2,59 @@ import { parseWorkspacePolicyDocument } from '@openkit/config-schema';
 import type { PolicyDocumentV1 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { WorkspaceInvitationSchema, WorkspaceMemberSchema } from '@openkit/protocol/retained';
-import { selectThreadBoundaries } from '../policy/policy-port.js';
+import {
+  evaluatePolicyKernel,
+  indexAdmittedServerPolicy,
+  selectThreadBoundaries,
+} from '../policy/policy-port.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/control-store.js';
+import type { UserStorageCaller } from '../storage/storage-caller.js';
 import type { WorkspaceRecords, WorkspaceRestore } from '../storage/workspace-copy.js';
+import type { Actor } from './identity.js';
+import {
+  isCredentialUsableInTx,
+  isCurrentDeploymentAdministratorInTx,
+  resolveSessionDeploymentAdminTokenIdInTx,
+} from './identity-tx.js';
 import {
   projectWorkspaceInvitationRow,
   projectWorkspaceMemberRow,
   type WorkspaceInvitationRowData,
   type WorkspaceMemberRowData,
 } from './workspace-membership-context.js';
+
+/** Recheck the admitted credential in current Core before each restore effect. The caller's closed sets still apply to disclosure. */
+export function isCurrentWorkspaceRestoreAdministratorInTx(
+  tx: StorageReadTx,
+  caller: UserStorageCaller,
+  actor: Actor,
+  now = new Date()
+): boolean {
+  if (
+    !caller.isDeploymentAdministrator ||
+    caller.userId !== actor.userId ||
+    !Number.isFinite(now.getTime())
+  )
+    return false;
+  if (!isCredentialUsableInTx(tx, actor, now)) return false;
+  switch (actor.kind) {
+    case 'local':
+      return (
+        tx.get<{ kind: string }>(
+          "SELECT kind FROM users WHERE id=? AND status='active'",
+          actor.userId
+        )?.kind === 'local'
+      );
+    case 'token':
+      return isCurrentDeploymentAdministratorInTx(tx, actor, now);
+    case 'session':
+      return (
+        !!actor.sessionId &&
+        !!actor.adminTokenId &&
+        resolveSessionDeploymentAdminTokenIdInTx(tx, actor.userId, now) === actor.adminTokenId
+      );
+  }
+}
 
 /** Safe typed blocking issue preventing publication of an invalid or unknown restore authority state. */
 export interface RestoreAuthorityBlockingIssue {
@@ -73,7 +117,7 @@ export interface WorkspaceRestoreAuthorityProjectionInput {
   readonly workspaceId: string;
   readonly captured: RestoreWorkspaceMembershipSnapshot;
   readonly capturedWorkspacePolicy: unknown;
-  /** Set false when the backup's Workspace Policy is unreadable, distinct from confirmed absence (`undefined` with `true`). */
+  /** A confirmed absence is an empty document. Never substitute it for a failed read. */
   readonly capturedWorkspacePolicyReadable?: boolean | undefined;
   /** Optional current live memberships for reporting gains/losses to P; never overwrites captured access. */
   readonly currentMembers?: readonly WorkspaceMemberRowData[] | null | undefined;
@@ -81,12 +125,9 @@ export interface WorkspaceRestoreAuthorityProjectionInput {
   readonly currentServerUsers: ReadonlyMap<string, 'active' | 'disabled'> | null;
   /** Current registry owner User ID, or null when unreadable/unknown. */
   readonly currentRegistryOwnerUserId: string | null;
-  /** Current Server Policy document, or `{ unreadable: true }` when unknown. */
-  readonly currentServerPolicy?:
-    | PolicyDocumentV1
-    | { readonly unreadable: true }
-    | null
-    | undefined;
+  /** The admitted Server Policy, including a confirmed empty document. No proof blocks publication. */
+  readonly currentServerPolicy: PolicyDocumentV1 | { readonly unreadable: true } | null;
+  readonly nowIso?: string | undefined;
   /** Optional set of captured Thread IDs to validate managed-boundary references. */
   readonly capturedThreadIds?: ReadonlySet<string> | undefined;
 }
@@ -281,18 +322,25 @@ export function projectWorkspaceRestoreAuthority(
       workspaceId: input.workspaceId,
     });
   }
-  if (
-    input.currentServerPolicy &&
-    typeof input.currentServerPolicy === 'object' &&
-    'unreadable' in input.currentServerPolicy &&
-    input.currentServerPolicy.unreadable === true
-  ) {
+  const serverPolicy = input.currentServerPolicy;
+  const now = input.nowIso === undefined ? Date.now() : Date.parse(input.nowIso);
+  let admitted: PolicyDocumentV1 | null = null;
+  if (!serverPolicy || 'unreadable' in serverPolicy || !Number.isFinite(now)) {
     hasUnknown = true;
     issues.push({
       code: 'server_policy_unreadable',
       message: 'Current Server Policy is unreadable; restore authority cannot be verified.',
       workspaceId: input.workspaceId,
     });
+  } else {
+    admitted = indexAdmittedServerPolicy(serverPolicy);
+    if (!admitted) {
+      issues.push({
+        code: 'server_policy_invalid',
+        message: 'Current Server Policy is invalid.',
+        workspaceId: input.workspaceId,
+      });
+    }
   }
 
   let parsedPolicy: PolicyDocumentV1 | null = null;
@@ -346,6 +394,39 @@ export function projectWorkspaceRestoreAuthority(
     }
   }
 
+  // Evaluate a member's baseline access, not a particular session or an administrator override.
+  const canRead = (row: WorkspaceMemberRowData): boolean => {
+    if (
+      row.status !== 'active' ||
+      input.currentServerUsers?.get(row.user_id) !== 'active' ||
+      !admitted
+    )
+      return false;
+    return (
+      evaluatePolicyKernel({
+        facts: {
+          userId: row.user_id,
+          activeUser: true,
+          administrator: false,
+          credential: {
+            kind: 'retained-author',
+            current: true,
+            workspaceBound: true,
+            readOnly: false,
+          },
+        },
+        target: {
+          kind: 'workspace',
+          workspaceId: input.workspaceId,
+          active: true,
+          membership: row.user_id === normalizedOwnerId ? 'owner' : 'member',
+        },
+        operation: 'workspace.read',
+        mutating: false,
+        serverPolicy: { document: admitted, now },
+      }).effect === 'allow'
+    );
+  };
   const resultingMembers: ProjectedRestoredMember[] = [];
   const capturedActiveUserIds = new Set<string>();
   for (const row of capturedMembers) {
@@ -360,7 +441,7 @@ export function projectWorkspaceRestoreAuthority(
         subjectId: row.user_id,
       });
     }
-    const effectiveAccess = row.status === 'active' && userStatus === 'active';
+    const effectiveAccess = canRead(row);
     if (effectiveAccess) capturedActiveUserIds.add(row.user_id);
     resultingMembers.push({
       userId: row.user_id,
@@ -411,10 +492,8 @@ export function projectWorkspaceRestoreAuthority(
       : [];
 
   let accessDiff: WorkspaceRestoreAuthorityProjection['accessDiff'] = null;
-  if (input.currentMembers) {
-    const currentActive = new Set(
-      input.currentMembers.filter((row) => row.status === 'active').map((row) => row.user_id)
-    );
+  if (input.currentMembers && admitted && input.currentServerUsers) {
+    const currentActive = new Set(input.currentMembers.filter(canRead).map((row) => row.user_id));
     const gainedUserIds = [...capturedActiveUserIds].filter((id) => !currentActive.has(id)).sort();
     const lostUserIds = [...currentActive].filter((id) => !capturedActiveUserIds.has(id)).sort();
     const retainedUserIds = [...capturedActiveUserIds].filter((id) => currentActive.has(id)).sort();
@@ -627,7 +706,7 @@ export function projectWholeDeploymentRestoreAuthority(
         input.capturedServerPolicy === null
           ? { unreadable: true }
           : 'invalid' in input.capturedServerPolicy
-            ? null
+            ? { unreadable: true }
             : input.capturedServerPolicy,
       capturedThreadIds: ws.capturedThreadIds,
     });
@@ -834,21 +913,6 @@ export function reconcileWorkspaceMembershipOnRestoreInTx(
     ]);
   }
 
-  // Captured memberships return to the capture point without intersecting with `replaced`.
-  // Any captured active member whose User is not active in the restored Users table stays inactive.
-  for (const member of stagedMembers) {
-    if (input.activeUserIds.has(member.user_id)) continue;
-    stagedTx.run(
-      `UPDATE workspace_members
-       SET status = 'removed', removed_at = ?, revision = revision + 1, updated_at = ?
-       WHERE workspace_id = ? AND user_id = ? AND status = 'active'`,
-      nowIso,
-      nowIso,
-      input.workspaceId,
-      member.user_id
-    );
-    removedWorkspaceMembers += 1;
-  }
-
+  // A disabled Server account has no access. It does not change the captured membership.
   return { removedWorkspaceMembers, revokedWorkspaceInvitations };
 }

@@ -1,6 +1,8 @@
 // openkit-test-platform: posix
+
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   type Caller,
   type Core,
@@ -1032,7 +1034,7 @@ describe('shared schedules', () => {
       ok(
         await core.call(
           'workspace.backup-restore',
-          { workspaceId, backupId, acknowledgeLostSafety: true },
+          await reviewedRestore(core, workspaceId, backupId, administrator.session),
           administrator.session
         )
       ).disposition

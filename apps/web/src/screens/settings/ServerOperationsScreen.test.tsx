@@ -47,6 +47,7 @@ describe('Server operations destination', () => {
       ['App update', '/settings/app-update'],
       ['Administration', '/settings/administration'],
       ['Workspace access recovery', '/settings/workspace-access-recovery'],
+      ['Restore a Workspace', '/settings/workspace-restore'],
       ['Deployment data-root backup', '/settings/data-root-backup'],
       ['Portability', '/settings/portability'],
     ]) {

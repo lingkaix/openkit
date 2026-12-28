@@ -8,6 +8,7 @@ import { createdGoalIds, goalOperations } from '../goals/goal-commands.js';
 import { handoffIds } from '../history/assistant-handoff.js';
 import type { ConfirmedHandoff, HandoffOutcome } from '../history/assistant-handoff-operations.js';
 import {
+  confirmedTaskProof,
   nextConfirmedHandoff,
   recordHandoffOutcome,
   startHandoffTask,
@@ -93,7 +94,7 @@ export function createAssistantHandoffs(
     }
     await whenAdmitted(actor, handoff, async (caller, facts) => {
       if (!facts) throw new Error('A Task has the facts of its Worker Turn.');
-      const written = await startHandoffTask(
+      const created = await startHandoffTask(
         workspaceHistory(dataRoot, targetWorkspaceId, caller),
         {
           requestId,
@@ -104,7 +105,7 @@ export function createAssistantHandoffs(
         }
       );
       // The create that won names the Thread once. A replayed write opened nothing.
-      if (!written.replayed)
+      if (created)
         nameNewThread({
           workspaceId: targetWorkspaceId,
           threadId: handoffIds(requestId).taskThreadId,
@@ -124,9 +125,11 @@ export function createAssistantHandoffs(
    * work can exist there.
    */
   async function proofOf(
-    { handoff, requestId }: ConfirmedHandoff,
+    source: SettledThread,
+    work: ConfirmedHandoff,
     actor: Actor
   ): Promise<'ours' | 'absent' | 'other' | 'gone'> {
+    const { handoff, requestId } = work;
     const receiving = workspaceHistory(dataRoot, handoff.targetWorkspaceId, CORE_CALLER);
     const ids = handoffIds(requestId);
     const known = <T>(read: () => Promise<T>) =>
@@ -154,14 +157,16 @@ export function createAssistantHandoffs(
     }
     const turn = await known(() => getTurn(receiving, ids.taskTurnId));
     if (!turn) return 'absent';
-    const words = turn.items.find((item) => item.type === 'user-message');
-    return turn.triggerActor.kind === 'user' &&
-      turn.triggerActor.id === actor.userId &&
-      turn.triggerSource?.kind === 'handoff' &&
-      words?.type === 'user-message' &&
-      words.text === handoff.input
-      ? 'ours'
-      : 'other';
+    const thread = await known(() => getThread(receiving, ids.taskThreadId));
+    const proof = confirmedTaskProof(
+      work,
+      source.workspaceId === handoff.targetWorkspaceId ? source.threadId : null,
+      thread,
+      turn
+    );
+    if (proof === 'unknown')
+      throw new OperationError('recovery_required', 'The original Task cannot be verified.', 409);
+    return proof;
   }
 
   /** Reads a Goal as Core, to compare it with the work that a person confirmed. */
@@ -185,17 +190,18 @@ export function createAssistantHandoffs(
     const { handoff, requestId } = work;
     const { targetWorkspaceId } = handoff;
     const actor = deciderOf(work);
-    let found = await proofOf(work, actor);
+    let found = await proofOf(thread, work, actor);
     let refusal: ReturnType<typeof projectOperationError>;
     if (found === 'absent') {
       try {
         await create(thread, work, actor);
       } catch (error) {
         refusal = projectOperationError(error);
+        if (refusal?.code === 'recovery_required') throw error;
         if (!refusal || (refusal.status >= 500 && !NOT_NOW.includes(refusal.code))) throw error;
       }
       // Another start of the same request can have won, so what exists decides and not the reply.
-      found = await proofOf(work, actor);
+      found = await proofOf(thread, work, actor);
     }
     if (found !== 'ours') {
       if (found === 'absent' && !refusal)

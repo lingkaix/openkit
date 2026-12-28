@@ -2,6 +2,7 @@ import type { PolicyDecision } from '@openkit/policy-kernel';
 import {
   type ActorRef,
   type PolicyDocumentV1,
+  PolicyDocumentV1Schema,
   type PolicyEvaluatedRulesV1,
   type PolicyExternalActionResourceV1,
   type PolicyPermissionV1Schema,
@@ -10,6 +11,7 @@ import {
 } from '@openkit/protocol';
 import { effectivePolicyStatementDigest } from '@openkit/protocol/digest';
 import type { z } from 'zod';
+import { getValidatedPolicyDocument, registerCompiledPolicyDocument } from './compiled-policy.js';
 import { readThreadPolicyAncestors } from './thread-policy-ancestors.js';
 import {
   buildEvaluatedRulesOrUndefined,
@@ -19,6 +21,13 @@ import {
 } from './workspace-access.js';
 
 export { evaluatePolicyKernel, selectThreadBoundaries };
+
+/** Admission belongs to the Server reader. A worker copy needs its own immutable index, not a new admission. */
+export function indexAdmittedServerPolicy(document: PolicyDocumentV1): PolicyDocumentV1 | null {
+  if (getValidatedPolicyDocument(document)) return document;
+  const parsed = PolicyDocumentV1Schema.safeParse(document);
+  return parsed.success ? registerCompiledPolicyDocument(parsed.data) : null;
+}
 
 type Thread = import('zod').infer<typeof ThreadSchema>;
 type ThreadPolicyActor = Extract<
@@ -31,6 +40,8 @@ type ActionPermissionStatement = z.infer<typeof PolicyPermissionV1Schema>;
 export interface ActionAuthorityTarget {
   readonly workspaceId: string;
   readonly origin: 'light-app' | PolicyExternalActionResourceV1['actionOrigin'];
+  readonly sourceId: string;
+  readonly sourceScope?: 'server' | 'workspace' | undefined;
   readonly connectionId: string;
   readonly connectionRevision: number;
   readonly actionId: string;
@@ -38,6 +49,94 @@ export interface ActionAuthorityTarget {
   readonly effect: 'read' | 'write';
   readonly accountId?: string | null | undefined;
   readonly credentialVersion?: number | null | undefined;
+}
+
+/** Non-secret inputs to the catalog switch check. Never infer a rule from a live catalog. */
+interface ActionRestrictionFact {
+  readonly statementId: string;
+  readonly workspaceId: string;
+  readonly effect: 'prohibit' | 'require_approval';
+  readonly resourceKind: 'workspace' | 'source' | 'action';
+  readonly workspaceOperation?: 'action.discover' | 'action.read' | 'action.execute';
+  readonly sourceKind?: 'connector' | 'mcp' | 'app';
+  readonly sourceId?: string;
+  readonly sourceScope?: { kind: 'server' } | { kind: 'workspace'; workspaceId: string };
+  readonly memberName?: string | null;
+}
+
+/** Project an admitted Server Policy, including restrictions whose author or source is gone. */
+export function selectActionRestrictions(
+  document: PolicyDocumentV1,
+  nowMs: number
+): ActionRestrictionFact[] {
+  const facts: ActionRestrictionFact[] = [];
+  for (const statement of document.statements) {
+    if (
+      statement.state !== 'active' ||
+      statement.kind !== 'permission' ||
+      statement.grant.kind !== 'ordinary' ||
+      statement.authority.kind !== 'human' ||
+      (statement.effect !== 'prohibit' && statement.effect !== 'require_approval') ||
+      (statement.lifetime.notAfter && Date.parse(statement.lifetime.notAfter) <= nowMs)
+    )
+      continue;
+    for (const resource of statement.scope.resources) {
+      const common = { statementId: statement.id, effect: statement.effect } as const;
+      if (resource.kind === 'container') {
+        const { owner, kind } = resource.container;
+        if (owner.kind !== 'workspace' || kind !== 'workspace') continue;
+        for (const right of statement.scope.actions) {
+          if (
+            right === 'action.read' ||
+            right === 'action.execute' ||
+            right === 'action.discover'
+          ) {
+            facts.push({
+              ...common,
+              resourceKind: 'workspace',
+              workspaceId: owner.workspaceId,
+              workspaceOperation: right,
+            });
+          }
+        }
+      } else if (resource.kind === 'mcp-tool') {
+        const { workspaceId, serverId, toolName } = resource;
+        for (const sourceScope of [
+          { kind: 'server' },
+          { kind: 'workspace', workspaceId },
+        ] as const) {
+          facts.push({
+            ...common,
+            resourceKind: 'action',
+            workspaceId,
+            sourceKind: 'mcp',
+            sourceScope,
+            sourceId: serverId,
+            memberName: toolName,
+          });
+        }
+      } else if (resource.kind === 'action') {
+        const { workspaceId, sourceKind, sourceId, memberName } = resource;
+        facts.push({
+          ...common,
+          workspaceId,
+          sourceKind,
+          sourceId,
+          memberName,
+          resourceKind: memberName === null ? 'source' : 'action',
+          ...(resource.sourceKind === 'app'
+            ? {}
+            : {
+                sourceScope:
+                  resource.sourceScope === 'server'
+                    ? { kind: 'server' }
+                    : { kind: 'workspace', workspaceId },
+              }),
+        });
+      }
+    }
+  }
+  return facts;
 }
 
 /** Typed safe reason returned by `evaluateActionAuthority` (contains no secrets or payloads). */
@@ -76,6 +175,8 @@ export interface ActionAuthoritySubjectEvidence {
 export interface ActionAuthorityInvalidatingFacts {
   readonly workspaceId: string;
   readonly actionOrigin: ActionAuthorityTarget['origin'];
+  readonly sourceId: string;
+  readonly sourceScope: 'server' | 'workspace' | null;
   readonly connectionId: string;
   readonly connectionRevision: number;
   readonly actionId: string;

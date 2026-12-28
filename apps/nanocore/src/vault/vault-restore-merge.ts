@@ -208,10 +208,67 @@ export function hasReadableEndingActors(tx: StorageReadTx): boolean {
   return true;
 }
 
-function ended(row: Ending) {
+function savedEndingWins(
+  saved: Pick<Ending, 'ended_at'> | undefined,
+  live: Pick<Ending, 'ended_at'>
+) {
+  return saved?.ended_at && (!live.ended_at || saved.ended_at < live.ended_at);
+}
+
+type GrantState = Pick<Ending, 'status' | 'ended_at'> & { grant_id: string };
+function grantStates(tx: StorageReadTx) {
+  const grants = tx.all<GrantState>(
+    'SELECT grant_id,status,ended_at FROM vault_grants ORDER BY grant_id'
+  );
+  for (const grant of grants) {
+    if (
+      !grant.grant_id ||
+      !(
+        ((grant.status === 'active' || grant.status === 'expired') && grant.ended_at === null) ||
+        ((grant.status === 'revoked' || grant.status === 'expired') &&
+          grant.ended_at !== null &&
+          Number.isFinite(Date.parse(grant.ended_at)))
+      )
+    )
+      throw new Error('Vault grant ending is inconsistent.');
+  }
+  return grants;
+}
+function grantsToEnd(copy: GrantState[], current: GrantState[]) {
+  const merged = new Map(copy.map((row) => [row.grant_id, row]));
+  for (const live of current) {
+    if (!savedEndingWins(merged.get(live.grant_id), live)) merged.set(live.grant_id, live);
+  }
+  return [...merged.values()]
+    .filter((row) => row.status === 'active' && row.ended_at === null)
+    .map((row) => row.grant_id);
+}
+
+/** Bind both verified grant histories, not just the number still active when the merge ends grants. */
+export function projectWorkspaceGrantEndCount(input: {
+  readonly copy: StorageReadTx;
+  readonly current: StorageReadTx | null | undefined;
+}): { readonly activeGrantCountToEnd: number; readonly grantDigest: string } | null {
+  if (!input.current) return null;
+  try {
+    if (!hasReadableEndingActors(input.copy) || !hasReadableEndingActors(input.current))
+      return null;
+    const copy = grantStates(input.copy);
+    const current = grantStates(input.current);
+    return {
+      activeGrantCountToEnd: grantsToEnd(copy, current).length,
+      grantDigest: sha256CanonicalJson({ copy, current }),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function ended(row: Pick<Ending, 'status' | 'ended_at'>) {
   return row.status === 'revoked' || row.ended_at !== null;
 }
-function version(item: Item) {
+type ItemState = Pick<Item, 'status' | 'ended_at' | 'current_version'>;
+function version(item: ItemState) {
   return item.status === 'unbound' ? 0 : item.current_version;
 }
 function destinations(left: string | null, right: string | null) {
@@ -227,14 +284,20 @@ function destinations(left: string | null, right: string | null) {
   return JSON.stringify(list(left).filter((value) => allowed.has(value)));
 }
 
-function choose(saved: Item | undefined, live: Item) {
+/** Both preview and merge select a withdrawal first, then the latest version, live on a tie. */
+function selectedItem<T extends ItemState>(saved: T | undefined, live: T): T {
   if (!saved) return live;
   if (ended(saved) || ended(live)) {
     if (!ended(live)) return saved;
     if (!ended(saved)) return live;
     return saved.ended_at && (!live.ended_at || saved.ended_at < live.ended_at) ? saved : live;
   }
-  const winner = version(live) >= version(saved) ? live : saved;
+  return version(live) >= version(saved) ? live : saved;
+}
+
+function choose(saved: Item | undefined, live: Item) {
+  const winner = selectedItem(saved, live);
+  if (!saved || ended(winner)) return winner;
   if (version(saved) >= version(live)) {
     winner.workers_may_hold = live.workers_may_hold === 1 && saved.workers_may_hold === 1 ? 1 : 0;
     winner.people_may_see = live.people_may_see === 1 && saved.people_may_see === 1 ? 1 : 0;
@@ -245,6 +308,98 @@ function choose(saved: Item | undefined, live: Item) {
   }
   if (live.login_quarantined === 1 || saved.login_quarantined === 1) winner.login_quarantined = 1;
   return winner;
+}
+
+type ContentState = ItemState & { reference_id: string; material_version: number | null };
+
+/** The Vault family verifier owns integrity checks. The projection never loads an encrypted value or key. */
+function contentStates(tx: StorageReadTx) {
+  const result = new Map<string, ContentState>();
+  for (const row of tx.all<ContentState>(`SELECT r.reference_id, r.status, r.ended_at, r.current_version, m.material_version
+    FROM vault_references r LEFT JOIN vault_material m ON m.reference_id = r.reference_id`)) {
+    if (row.material_version !== null && row.material_version !== row.current_version)
+      throw new Error('Vault value version does not match its item.');
+    result.set(row.reference_id, row);
+  }
+  return result;
+}
+
+export interface WorkspaceSavedSecrets {
+  readonly savedSecrets: 'current' | 'copy' | 'unknown';
+  /** Only the selected copy can answer this. Bound content proves neither a key nor access. */
+  readonly hasCopiedSecretContent: boolean | null;
+  readonly usableCopyOnlySecretCount: number | null;
+  readonly missingCopySecretContentCount: number | null;
+  readonly regainedSecretContentCount: number | null;
+  readonly withdrawnByCopySecretCount: number | null;
+  readonly replacedByCopySecretCount: number | null;
+  readonly missingCurrentSecretContentCount: number | null;
+}
+
+/** Pass verified private transactions. Null means confirmed unreadable under the existing damage review; undefined means no proof. */
+export function projectWorkspaceSavedSecrets(input: {
+  readonly copy: StorageReadTx;
+  readonly current: StorageReadTx | null | undefined;
+}): WorkspaceSavedSecrets {
+  const unknown = {
+    savedSecrets: 'unknown',
+    hasCopiedSecretContent: null,
+    usableCopyOnlySecretCount: null,
+    missingCopySecretContentCount: null,
+    regainedSecretContentCount: null,
+    withdrawnByCopySecretCount: null,
+    replacedByCopySecretCount: null,
+    missingCurrentSecretContentCount: null,
+  } as const;
+  if (input.current === undefined) return unknown;
+  try {
+    if (
+      !hasReadableEndingActors(input.copy) ||
+      (input.current && !hasReadableEndingActors(input.current))
+    )
+      return unknown;
+    const copy = contentStates(input.copy);
+    const current = input.current && contentStates(input.current);
+    let hasCopiedSecretContent = false;
+    const counts = {
+      usableCopyOnlySecretCount: 0,
+      missingCopySecretContentCount: 0,
+      regainedSecretContentCount: 0,
+      withdrawnByCopySecretCount: 0,
+      replacedByCopySecretCount: 0,
+      missingCurrentSecretContentCount: 0,
+    };
+    for (const id of new Set([...copy.keys(), ...(current?.keys() ?? [])])) {
+      const saved = copy.get(id);
+      const live = current?.get(id);
+      const winner = live ? selectedItem(saved, live) : saved!;
+      if (ended(winner)) {
+        if (live && !ended(live)) counts.withdrawnByCopySecretCount++;
+      } else if (winner === live) {
+        // A tie keeps the live row even if its material is missing. No fallback to the copy.
+        if (live.status === 'active' && live.material_version === null)
+          counts.missingCurrentSecretContentCount++;
+      } else if (winner.status === 'unbound' || winner.material_version === null) {
+        if (live?.status !== 'unbound') counts.missingCopySecretContentCount++;
+      } else if (!live) {
+        if (winner.status === 'active') hasCopiedSecretContent = true;
+        counts.usableCopyOnlySecretCount++;
+      } else if (live.status === 'unbound' || live.material_version === null)
+        counts.regainedSecretContentCount++;
+      else counts.replacedByCopySecretCount++;
+    }
+    return current
+      ? { savedSecrets: 'current', hasCopiedSecretContent: null, ...counts }
+      : {
+          ...unknown,
+          savedSecrets: 'copy',
+          hasCopiedSecretContent,
+          missingCopySecretContentCount: counts.missingCopySecretContentCount,
+        };
+  } catch {
+    // A query failure is not proof that the owner accepted restoring from the copy.
+    return unknown;
+  }
 }
 
 function value(tx: StorageReadTx, id: string) {
@@ -306,52 +461,31 @@ export function projectWorkspaceVaultRestoreReset(input: {
     });
   }
 
-  const endedGrantIds = new Set<string>();
+  const endedGrantIds = grantsToEnd(
+    grantStates(copy),
+    readableReplaced ? grantStates(readableReplaced) : []
+  );
   const unboundReferenceIds = new Set<string>();
   const preservedWithdrawalReferenceIds = new Set<string>();
   const openHolderUseIds = new Set<string>();
   const epochMap = new Map<string, { hostId: string; physicalEpoch: string }>();
 
-  const savedItems = new Map<string, Item>();
-  for (const item of rows<Item>(copy, 'vault_references', 'reference_id')) {
-    savedItems.set(item.reference_id, item);
-  }
-  const liveItems = new Map<string, Item>();
-  if (readableReplaced) {
-    for (const live of rows<Item>(readableReplaced, 'vault_references', 'reference_id')) {
-      liveItems.set(live.reference_id, live);
-    }
-  }
+  const savedItems = contentStates(copy);
+  const liveItems = readableReplaced
+    ? contentStates(readableReplaced)
+    : new Map<string, ContentState>();
 
   const allRefIds = new Set<string>([...savedItems.keys(), ...liveItems.keys()]);
   for (const id of allRefIds) {
     const saved = savedItems.get(id);
     const live = liveItems.get(id);
-    const winner = live ? choose(saved, { ...live }) : saved!;
+    const winner = live ? selectedItem(saved, live) : saved!;
     if (live && ended(live) && (!saved || !ended(saved))) {
       preservedWithdrawalReferenceIds.add(id);
     }
     if (ended(winner)) continue;
-    if (winner.status === 'unbound') {
+    if (winner.status === 'unbound' || winner.material_version === null)
       unboundReferenceIds.add(id);
-      continue;
-    }
-    const sourceTx = live && winner === live ? readableReplaced! : copy;
-    const mat = value(sourceTx, id);
-    if (!mat) unboundReferenceIds.add(id);
-  }
-
-  for (const grant of rows<Ending & { grant_id: string }>(copy, 'vault_grants', 'grant_id')) {
-    if (!ended(grant)) endedGrantIds.add(grant.grant_id);
-  }
-  if (readableReplaced) {
-    for (const grant of rows<Ending & { grant_id: string }>(
-      readableReplaced,
-      'vault_grants',
-      'grant_id'
-    )) {
-      if (!ended(grant)) endedGrantIds.add(grant.grant_id);
-    }
   }
 
   const collectHolders = (tx: StorageReadTx) => {
@@ -490,7 +624,7 @@ export function keepCurrentVault(
     }
     for (const live of rows<Ending>(replaced, 'vault_grants', 'grant_id')) {
       const saved = copy.get<Ending>('SELECT * FROM vault_grants WHERE grant_id=?', live.grant_id);
-      if (saved?.ended_at && (!live.ended_at || saved.ended_at < live.ended_at)) {
+      if (saved && savedEndingWins(saved, live)) {
         live.ended_at = saved.ended_at;
         live.ended_reason = saved.ended_reason;
         live.ended_by_json = saved.ended_by_json;

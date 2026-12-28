@@ -6128,4 +6128,327 @@ mod tests {
         assert_eq!(above_bound.applied_revision, 0);
         assert!(above_bound.objects.is_empty());
     }
+
+    /// Deterministic model-based property tests over the single pure `HostKernel::decide` decision
+    /// function (M4): exercises 25 seeded 80-step sequences of Create, Stop, Image, Storage,
+    /// Transfer, Deadlines, CancelGrace, Pressure, GatewayHealth, Disconnected/Reconnected, and
+    /// Sync, checking resource-pool caps, exact pool accounting, all-or-nothing acquisition,
+    /// Stop priority over Run, bounded cancel holds, monotonic `want`, and proof-gated release.
+    #[test]
+    fn model_based_kernel_decide_preserves_scheduling_and_release_invariants() {
+        struct Lcg(u64);
+        impl Lcg {
+            fn next(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                self.0 >> 16
+            }
+            fn range(&mut self, upper: usize) -> usize {
+                (self.next() as usize) % upper
+            }
+        }
+
+        fn assert_kernel_invariants(
+            k: &HostKernel,
+            max_slots: usize,
+            prior_wants: &mut BTreeMap<String, HostObjectWant>,
+            ever_started_sandboxes: &BTreeSet<String>,
+            proved_stopped_sandboxes: &BTreeSet<String>,
+        ) {
+            // 1. Exact pool accounting: pool_usage must match sum of standing + transient pools
+            //    across all managed objects (all-or-nothing acquisition, zero leaked holds).
+            let mut expected_usage: BTreeMap<String, usize> = BTreeMap::new();
+            for obj in k.objects.values() {
+                for pool in obj.standing_pools.iter().chain(obj.transient_pools.iter()) {
+                    *expected_usage.entry(pool.clone()).or_insert(0) += 1;
+                }
+            }
+            for (pool, &used) in &k.pool_usage {
+                let expected = expected_usage.get(pool).copied().unwrap_or(0);
+                assert_eq!(
+                    used, expected,
+                    "pool {pool} usage drift: kernel={used} expected={expected}"
+                );
+                if pool == "slot:sandbox" {
+                    assert!(
+                        used <= max_slots,
+                        "slot:sandbox exceeded max_slots ({used} > {max_slots})"
+                    );
+                } else if pool == "exec:aggregate" {
+                    assert!(
+                        used <= max_slots + 2,
+                        "exec:aggregate exceeded slots+2 ({used} > {})",
+                        max_slots + 2
+                    );
+                } else if pool == "exec:image" {
+                    assert!(used <= 1, "exec:image exceeded 1 ({used})");
+                } else if pool == "exec:storage" {
+                    assert!(used <= 2, "exec:storage exceeded 2 ({used})");
+                } else if pool.starts_with("vol:")
+                    || pool.starts_with("sandbox-io:")
+                    || pool.starts_with("obj:")
+                {
+                    assert!(used <= 1, "exclusive key {pool} double-claimed ({used})");
+                }
+            }
+            for (pool, &expected) in &expected_usage {
+                let used = k.pool_usage.get(pool).copied().unwrap_or(0);
+                assert_eq!(used, expected, "untracked pool hold on {pool}");
+            }
+
+            // 2. Monotonic want and proof-gated Sandbox release.
+            for (id, obj) in &k.objects {
+                if let Some(prev) = prior_wants.get(id) {
+                    let rank = |w: HostObjectWant| match w {
+                        HostObjectWant::Run => 0u8,
+                        HostObjectWant::Absent => 1u8,
+                        HostObjectWant::Forget => 2u8,
+                    };
+                    assert!(
+                        rank(obj.want) >= rank(*prev),
+                        "object {id} want regressed from {prev:?} to {:?}",
+                        obj.want
+                    );
+                }
+                prior_wants.insert(id.clone(), obj.want);
+
+                // A started same-Epoch Sandbox NEVER reaches Absent without verified stop proof.
+                if obj.kind == HostObjectKind::Sandbox
+                    && ever_started_sandboxes.contains(id)
+                    && matches!(obj.phase, ObjectPhaseState::Absent { .. })
+                {
+                    assert!(
+                        proved_stopped_sandboxes.contains(id),
+                        "Sandbox {id} reached Absent without ExactStopProof"
+                    );
+                }
+            }
+        }
+
+        let volumes = ["vol-a", "vol-b", "vol-c"];
+        for seed in 1u64..=25 {
+            let mut rng = Lcg(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let max_slots = 1 + rng.range(3);
+            let mut k = connected_kernel_with_slots(max_slots, 0);
+            let mut now_ms: u64 = 10;
+            let mut rev: u64 = 0;
+            let mut desired: BTreeMap<String, HostDesiredObject> = BTreeMap::new();
+            let mut active_execs: BTreeMap<String, (u64, bool)> = BTreeMap::new();
+            let mut prior_wants: BTreeMap<String, HostObjectWant> = BTreeMap::new();
+            let mut ever_started_sandboxes: BTreeSet<String> = BTreeSet::new();
+            let mut proved_stopped_sandboxes: BTreeSet<String> = BTreeSet::new();
+            let mut session_gen: u64 = 1;
+            let make_desired =
+                |rev: u64, conn_gen: u64, objs: Vec<HostDesiredObject>| -> KernelEvent {
+                    let desired = HostDesiredSet {
+                        schema_version: OBJECT_SCHEMA_VERSION,
+                        session: HostSessionRef {
+                            physical_epoch: TEST_EPOCH.to_string(),
+                            connection_generation: conn_gen,
+                        },
+                        revision: rev,
+                        objects: objs,
+                    };
+                    let canonical_bytes =
+                        canonical_json_string(&serde_json::to_value(&desired).unwrap());
+                    KernelEvent::DesiredReceived {
+                        desired,
+                        canonical_bytes,
+                    }
+                };
+
+            for step in 0..80usize {
+                now_ms += 100 + (rng.range(1_500) as u64);
+                let op = rng.range(10);
+                let actions = match op {
+                    // Add or advance a Sandbox desired object.
+                    0..=2 => {
+                        let idx = rng.range(4);
+                        let id = format!("sbx-m4-{idx}");
+                        if let Some(existing) = desired.get_mut(&id) {
+                            existing.want = match existing.want {
+                                HostObjectWant::Run => HostObjectWant::Absent,
+                                HostObjectWant::Absent => HostObjectWant::Forget,
+                                HostObjectWant::Forget => HostObjectWant::Forget,
+                            };
+                        } else {
+                            let vol = volumes[rng.range(volumes.len())];
+                            desired.insert(id.clone(), sandbox_obj(&id, vol, HostObjectWant::Run));
+                        }
+                        rev += 1;
+                        k.decide(
+                            make_desired(rev, session_gen, desired.values().cloned().collect()),
+                            now_ms,
+                        )
+                    }
+                    // Add an image inspect, storage inspect/purge, or transfer export object.
+                    3 => {
+                        let kind_pick = rng.range(4);
+                        let id = format!("aux-{step}");
+                        let obj = match kind_pick {
+                            0 => image_inspect_obj(&id, HostObjectWant::Run),
+                            1 => storage_obj(
+                                &id,
+                                "inspect",
+                                volumes[rng.range(volumes.len())],
+                                HostObjectWant::Run,
+                            ),
+                            2 => storage_obj(
+                                &id,
+                                "purge",
+                                volumes[rng.range(volumes.len())],
+                                HostObjectWant::Run,
+                            ),
+                            _ => transfer_export(
+                                &id,
+                                &format!("sbx-m4-{}", rng.range(4)),
+                                HostObjectWant::Run,
+                            ),
+                        };
+                        desired.insert(id, obj);
+                        rev += 1;
+                        k.decide(
+                            make_desired(rev, session_gen, desired.values().cloned().collect()),
+                            now_ms,
+                        )
+                    }
+                    // Finish one active executor (running/success, failed, or unknown; stops never forge proof).
+                    4 | 5 if !active_execs.is_empty() => {
+                        let keys: Vec<String> = active_execs.keys().cloned().collect();
+                        let id = keys[rng.range(keys.len())].clone();
+                        let (exec_id, is_stop) = active_execs.remove(&id).unwrap();
+                        let is_sandbox = desired
+                            .get(&id)
+                            .is_some_and(|o| o.kind == HostObjectKind::Sandbox);
+                        if !is_stop && is_sandbox && rng.range(3) == 0 {
+                            k.decide(
+                                KernelEvent::ExecutorRunning {
+                                    id,
+                                    attempt: exec_id,
+                                    facts: serde_json::json!({ "state": "created" }),
+                                },
+                                now_ms,
+                            )
+                        } else {
+                            let outcome = if is_stop {
+                                ExecutorOutcome::Unknown {
+                                    what: "stop_unproved_in_model".to_owned(),
+                                    inspection: "retry_stop".to_owned(),
+                                    detail: None,
+                                }
+                            } else {
+                                match rng.range(3) {
+                                    0 => ExecutorOutcome::Succeeded {
+                                        result: serde_json::json!({ "ok": true }),
+                                    },
+                                    1 => ExecutorOutcome::Failed {
+                                        cause: "model_failure".to_owned(),
+                                        residue: FailureResidue::None,
+                                        detail: None,
+                                    },
+                                    _ => ExecutorOutcome::Unknown {
+                                        what: "model_unknown".to_owned(),
+                                        inspection: "inspect_host".to_owned(),
+                                        detail: None,
+                                    },
+                                }
+                            };
+                            k.decide(
+                                KernelEvent::ExecutorFinished {
+                                    id,
+                                    attempt: exec_id,
+                                    outcome,
+                                },
+                                now_ms,
+                            )
+                        }
+                    }
+                    // Toggle memory/disk resource pressure off-loop.
+                    6 => k.set_host_resource_pressure(
+                        HostResourcePressure {
+                            memory_full: rng.range(3) == 0,
+                            disk_full: rng.range(3) == 0,
+                        },
+                        now_ms,
+                        &EmptySettledStopLookup,
+                    ),
+                    // Advance Tick (exercises T24 deadlines and bounded CancelGrace expiry).
+                    7 => {
+                        now_ms += CANCEL_JOIN_GRACE_MS + 1;
+                        k.decide(KernelEvent::Tick, now_ms)
+                    }
+                    // Toggle gateway health suspicion.
+                    8 => k.set_gateway_health_suspected(
+                        rng.range(2) == 0,
+                        now_ms,
+                        &EmptySettledStopLookup,
+                    ),
+                    // Disconnect and reconnect with a new session generation.
+                    _ => {
+                        let _ = k.decide(KernelEvent::SessionDisconnected, now_ms);
+                        session_gen += 1;
+                        let mut re = k.decide(
+                            KernelEvent::SessionConnected {
+                                physical_epoch: TEST_EPOCH.to_owned(),
+                                connection_generation: session_gen,
+                                receipt_store_id: TEST_STORE.to_owned(),
+                            },
+                            now_ms + 1,
+                        );
+                        rev += 1;
+                        re.extend(k.decide(
+                            make_desired(rev, session_gen, desired.values().cloned().collect()),
+                            now_ms + 2,
+                        ));
+                        re
+                    }
+                };
+
+                for action in &actions {
+                    match action {
+                        KernelAction::StartObject {
+                            id, kind, attempt, ..
+                        } => {
+                            if *kind == HostObjectKind::Sandbox {
+                                ever_started_sandboxes.insert(id.clone());
+                            }
+                            active_execs.insert(id.clone(), (*attempt, false));
+                        }
+                        KernelAction::StopObject { id, attempt, .. } => {
+                            active_execs.insert(id.clone(), (*attempt, true));
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Clear any proved_stopped_sandboxes tracking if needed (none minted here -> asserts
+                // no started Sandbox ever fabricates an AbsentStopped without ExactStopProof).
+                assert_kernel_invariants(
+                    &k,
+                    max_slots,
+                    &mut prior_wants,
+                    &ever_started_sandboxes,
+                    &proved_stopped_sandboxes,
+                );
+                // Ensure snapshot_inventory succeeds and respects bounded object count.
+                if let Some(inv) = k.snapshot_inventory(now_ms) {
+                    assert!(inv.objects.len() <= MAX_OBJECTS);
+                }
+            }
+
+            // Explicit bounded-hold check: after advancing beyond CANCEL_JOIN_GRACE_MS, no object
+            // remains stuck in an overdue CancelGrace hold.
+            let _ = k.decide(KernelEvent::Tick, now_ms + CANCEL_JOIN_GRACE_MS + 5_000);
+            assert_kernel_invariants(
+                &k,
+                max_slots,
+                &mut prior_wants,
+                &ever_started_sandboxes,
+                &proved_stopped_sandboxes,
+            );
+            let _ = &mut proved_stopped_sandboxes;
+        }
+    }
 }

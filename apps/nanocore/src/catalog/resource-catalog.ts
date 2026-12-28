@@ -70,11 +70,13 @@ import {
 import {
   compileGeneralConnector,
   computeConnectorProposalDigest,
+  retainedGeneralConnectorDigest,
   validateGeneralConnectorConnection,
 } from './connector-compiler.js';
 import {
   type ActionClassEntry,
   evaluateSupplyRestrictionHold,
+  mcpRestrictionHold,
   type SupplyPolicyRestrictionFact,
 } from './restriction-hold.js';
 
@@ -396,7 +398,9 @@ function validateConnectors(catalog: ResourceCatalogDocument, owner: ResourceCat
     if (
       !entries.has(version.entryId) ||
       history.has(key) ||
-      actionRegistry.compileConnector(version.declaration).digest !== version.digest
+      (isGeneralConnectorDeclaration(version.declaration)
+        ? retainedGeneralConnectorDigest(version.declaration)
+        : actionRegistry.compileConnector(version.declaration).digest) !== version.digest
     )
       throw new CatalogIntegrityError('Invalid retained connector version.');
     history.add(key);
@@ -431,6 +435,7 @@ type ConnectorPublishInput = {
   | {
       kind: 'select';
       versionDigest: string;
+      expectedProposalDigest?: string | undefined;
       connection: AnyConnectorConnection;
       authorize: (selection: ConnectorSelection) => boolean;
       /** Optional Policy restriction facts for Answer §6.3 hold enforcement. */
@@ -507,12 +512,39 @@ function prepareConnectorPublication(input: ConnectorPublishInput): {
         validateGeneralConnectorConnection(version.declaration, connection, {
           allowLoopbackForTest: input.allowLoopbackForTest,
         });
+        if (
+          input.expectedProposalDigest !== undefined &&
+          input.expectedProposalDigest !==
+            computeConnectorProposalDigest({
+              entryId,
+              endpoint: connection.endpoint,
+              declaration: version.declaration,
+            })
+        ) {
+          throw new CatalogConflictError(
+            'Connector destination or declaration differs from the reviewed proposal.'
+          );
+        }
         const compiled = compileGeneralConnector(version.declaration);
         const requiredVersionHeaders = compiled.actions.flatMap((a) => a.versionHeaders);
-        if (requiredVersionHeaders.length > 0 && input.confirmedVersionHeaders !== undefined) {
+        if (
+          input.expectedProposalDigest !== undefined &&
+          requiredVersionHeaders.length &&
+          !input.confirmedVersionHeaders
+        ) {
+          throw new CatalogForbiddenError(
+            'Confirm the reviewed version headers before activation.'
+          );
+        }
+        if (input.confirmedVersionHeaders !== undefined) {
           const confirmedSet = new Set(
             input.confirmedVersionHeaders.map((h) => `${h.name.toLowerCase()}=${h.value}`)
           );
+          const expected = new Set(
+            requiredVersionHeaders.map((h) => `${h.name.toLowerCase()}=${h.value}`)
+          );
+          if (confirmedSet.size !== expected.size)
+            throw new CatalogForbiddenError('Version headers differ from the reviewed proposal.');
           for (const vh of requiredVersionHeaders) {
             if (!confirmedSet.has(`${vh.name.toLowerCase()}=${vh.value}`)) {
               throw new CatalogForbiddenError(
@@ -538,17 +570,14 @@ function prepareConnectorPublication(input: ConnectorPublishInput): {
         const keptHistoricalActions = connectors.versions
           .filter((v) => v.entryId === entryId)
           .flatMap((v) => toClassEntries(v.declaration));
-        const affectedWorkspaceIds = [
-          ...new Set([
-            ...connection.workspaceIds,
-            ...(entry.binding?.connection.workspaceIds ?? []),
-          ]),
-        ];
+        const previousWorkspaceIds =
+          entry.binding?.enabled && !entry.removed ? entry.binding.connection.workspaceIds : [];
         const hold = evaluateSupplyRestrictionHold({
           sourceKind: 'connector',
           sourceScope: owner,
           sourceId: entryId,
-          affectedWorkspaceIds,
+          affectedWorkspaceIds: connection.workspaceIds,
+          previousWorkspaceIds,
           previousActions: previousVersion ? toClassEntries(previousVersion.declaration) : [],
           keptHistoricalActions,
           nextActions: toClassEntries(version.declaration),
@@ -1930,8 +1959,32 @@ export function inspectMcpVersionSelect(input: {
   return current;
 }
 
+export function requireMcpRestrictions(
+  dataRoot: string,
+  owner: ResourceCatalogOwner,
+  entryId: string,
+  previous: McpBindingRecord | undefined,
+  next: McpBindingRecord | undefined,
+  restrictions: readonly SupplyPolicyRestrictionFact[]
+) {
+  if (!next?.enabled) return;
+  const visible = new Map<string, boolean>();
+  const applicable = restrictions.filter((rule) => {
+    if (owner.kind === 'workspace') return rule.workspaceId === owner.workspaceId;
+    if (!visible.has(rule.workspaceId))
+      visible.set(
+        rule.workspaceId,
+        !hiddenServerMcpIds(loadWorkspaceResourceCatalog(dataRoot, rule.workspaceId)).has(entryId)
+      );
+    return visible.get(rule.workspaceId);
+  });
+  if (mcpRestrictionHold(owner, entryId, previous, next, applicable).held)
+    throw new CatalogForbiddenError('MCP selection would lift an Action restriction.');
+}
+
 /** Selects one existing MCP configuration version as current. */
 export function selectMcpVersion(input: {
+  readonly policyRestrictions?: readonly SupplyPolicyRestrictionFact[];
   readonly dataRoot: string;
   readonly digest: string;
   readonly entryId: string;
@@ -1952,15 +2005,30 @@ export function selectMcpVersion(input: {
     previousVersion?.declaration.kind === 'http' &&
     nextVersion?.declaration.kind === 'http' &&
     previousVersion.declaration.endpoint !== nextVersion.declaration.endpoint;
-  const bindings = endpointChanged
-    ? current.mcp.bindings.map((binding) => {
-        if (binding.entryId !== input.entryId || binding.personActions === undefined) {
-          return binding;
-        }
-        const { personActions: _cleared, ...rest } = binding;
-        return { ...rest, revision: binding.revision + 1 };
-      })
-    : current.mcp.bindings;
+  // A return to the same digest must not revive approval for an earlier selection.
+  const bindings = current.mcp.bindings.map((binding) => {
+    if (
+      binding.entryId !== input.entryId ||
+      !binding.personActions ||
+      entry?.currentVersionDigest === input.digest
+    )
+      return binding;
+    const selected = { ...binding, revision: binding.revision + 1 };
+    if (endpointChanged) delete selected.personActions;
+    return selected;
+  });
+  if (input.policyRestrictions) {
+    const previous = current.mcp.bindings.find((binding) => binding.entryId === input.entryId);
+    const next = bindings.find((binding) => binding.entryId === input.entryId);
+    requireMcpRestrictions(
+      input.dataRoot,
+      input.owner,
+      input.entryId,
+      previous,
+      next,
+      input.policyRestrictions
+    );
+  }
   return publishResourceCatalog({
     catalog: {
       ...current,
@@ -2360,6 +2428,19 @@ export function composeWorkspaceMcpCatalog(input: {
   );
 }
 
+/** Local identity hides the shared binding even after removal. Disabling is a separate veto. */
+export function hiddenServerMcpIds(
+  local: ResourceCatalogDocument,
+  admitted?: WorkspaceMcpServerCatalog
+): ReadonlySet<string> {
+  return new Set([
+    ...local.mcp.entries.map((entry) => entry.id),
+    ...local.mcp.disabledServerIds,
+    ...(admitted?.servers.filter((entry) => entry.scope !== 'server').map((entry) => entry.id) ??
+      []),
+  ]);
+}
+
 /**
  * The tool servers that a Workspace can use: its own, and those of the Server that no entry of the
  * Workspace hides or turns off.
@@ -2371,12 +2452,7 @@ export function joinMcpServers(
   server: ResourceCatalogDocument,
   admitted?: WorkspaceMcpServerCatalog
 ): WorkspaceMcpServerCatalog {
-  const shadowed = new Set([
-    ...local.mcp.entries.map((entry) => entry.id),
-    ...local.mcp.disabledServerIds,
-    ...(admitted?.servers.filter((entry) => entry.scope !== 'server').map((entry) => entry.id) ??
-      []),
-  ]);
+  const shadowed = hiddenServerMcpIds(local, admitted);
   return {
     schemaVersion: 1,
     servers: [

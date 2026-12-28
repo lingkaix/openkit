@@ -1,12 +1,13 @@
-import { VaultGrantIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import {
+  ActionIdSchema,
+  ConnectorDigestSchema,
+  ConnectorIdSchema,
+  VaultGrantIdSchema,
+  WorkspaceIdSchema,
+} from '@openkit/protocol';
 import { z } from 'zod';
 
-export const ConnectorIdSchema = z
-  .string()
-  .max(128)
-  .regex(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/);
-export const ConnectorDigestSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
-export const ActionIdSchema = z.string().regex(/^[a-z][a-z0-9_]{0,63}$/);
+export { ActionIdSchema, ConnectorDigestSchema, ConnectorIdSchema };
 export const CatalogScopeSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('server') }),
   z.strictObject({ kind: z.literal('workspace'), workspaceId: WorkspaceIdSchema }),

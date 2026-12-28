@@ -7,6 +7,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterAll, expect, it } from 'vitest';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   type Core,
   disposeCores,
@@ -174,7 +175,8 @@ it('compares current memberships before publishing an earlier deployment or Work
   ok(await call(core, 'workspace.backup-verify', one));
   await change();
   ok(await call(core, 'workspace.archive', { workspaceId }));
-  ok(await call(core, 'workspace.backup-restore', { ...one, acknowledgeLostSafety: true }));
+  const input = await reviewedRestore(core, workspaceId, capturedId, {});
+  ok(await core.call('workspace.backup-restore', input));
   await core.stop();
   expect(await digests(workspaceCopy(dataRoot, capturedId))).toEqual(originalWorkspace);
   core = await start();
@@ -215,7 +217,7 @@ it('compares current memberships before publishing an earlier deployment or Work
   const reason = /newer version/i;
   for (const reply of [
     await call(core, 'workspace.backup-verify', future),
-    await call(core, 'workspace.backup-restore', { ...future, acknowledgeLostSafety: true }),
+    await call(core, 'workspace.backup-restore-preview', future),
   ]) {
     expect(reply.status).toBeGreaterThanOrEqual(400);
     expect(reply.body.message).toMatch(reason);

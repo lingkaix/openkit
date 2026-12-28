@@ -3,7 +3,7 @@ import type {
   OperationInput,
   OperationOutput,
 } from '@openkit/app-api-schemas';
-import { checkConnectorProposal } from '../catalog/connector-compiler.js';
+import { reviewConnectorProposal } from '../catalog/connector-review.js';
 import type { AdmittedOperationContext, FamilyImplementations } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import {
@@ -12,16 +12,24 @@ import {
   asUnknownAction,
   describeNamedAction,
 } from './action-calls.js';
+import { decideAction, projectActionDecisionForSurface } from './action-decision.js';
 import { describeAction } from './action-descriptions.js';
 import { currentLightAppActions, lightAppAccess } from './commands.js';
 import {
+  externalTarget,
   findPinnedConnectorAction,
   findPinnedMcpAction,
   listExternalActionSummaries,
+  type ResolvedExternalAction,
 } from './external-actions.js';
 
 function effectAllowed(context: AdmittedOperationContext, effect: 'read' | 'write'): boolean {
   return effect === 'read' ? context.mayReadActions === true : context.mayCallActions === true;
+}
+
+function visibleApp(context: AdmittedOperationContext, key: OperationInput<'action.call'>['key']) {
+  if (!context.mayCallActions || key.origin !== 'app') return 'deny';
+  return context.appActionDecision?.(key) ?? 'deny';
 }
 
 function summaryMatchesTerm(
@@ -62,7 +70,7 @@ export function createActionOperations(
       )) {
         for (const action of actions) {
           const description = describeAction(action);
-          if (!description) continue;
+          if (!description || visibleApp(context, description.key) === 'deny') continue;
           const { input: _input, output: _output, ...summary } = description;
           if (!summaryMatchesTerm(summary, term)) continue;
           collected.push(summary);
@@ -85,8 +93,34 @@ export function createActionOperations(
       }
     }
 
-    await context.recheckAdmission?.();
-    return collected.filter((summary) => effectAllowed(context, summary.effect)).slice(0, limit);
+    if (!context.recheckActionDiscovery) return [];
+    return context.recheckActionDiscovery((current) =>
+      collected
+        .filter((summary) =>
+          summary.key.origin === 'app'
+            ? visibleApp(current, summary.key) !== 'deny'
+            : effectAllowed(current, summary.effect)
+        )
+        .slice(0, limit)
+    );
+  }
+
+  async function describeExternal(
+    workspaceId: string,
+    resolved: ResolvedExternalAction,
+    context: AdmittedOperationContext
+  ): Promise<OperationOutput<'action.describe'>> {
+    const target = externalTarget(workspaceId, resolved, context);
+    await decideAction(context, target, 'action.describe');
+    const operation = target.effect === 'write' ? 'action.execute' : 'action.read';
+    const decision = await decideAction(context, target, operation);
+    return {
+      ...resolved.description,
+      ...(target.effect === 'write' || decision.decision === 'ask'
+        ? { requiresApproval: decision.decision === 'ask' }
+        : {}),
+      authority: projectActionDecisionForSurface(operation, decision),
+    };
   }
 
   async function describe(
@@ -94,11 +128,13 @@ export function createActionOperations(
     context: AdmittedOperationContext
   ): Promise<OperationOutput<'action.describe'>> {
     if (input.key.origin === 'app') {
-      if (!context.mayCallActions) throw actionNotFound();
+      if (visibleApp(context, input.key) === 'deny') throw actionNotFound();
       const found = await describeNamedAction(dataRoot, input, context).catch(asUnknownAction);
-      await context.recheckAdmission?.();
-      if (!context.mayCallActions) throw actionNotFound();
-      return found;
+      const decision =
+        (await context.recheckActionDiscovery?.((current) => visibleApp(current, input.key))) ??
+        'deny';
+      if (decision === 'deny') throw actionNotFound();
+      return decision === 'ask' ? { ...found, requiresApproval: true } : found;
     }
     if (input.key.origin === 'mcp') {
       if (!context.mayReadActions && !context.mayCallActions) throw actionNotFound();
@@ -115,7 +151,7 @@ export function createActionOperations(
       if (!resolved || !effectAllowed(context, resolved.tool.effect)) throw actionNotFound();
       await context.recheckAdmission?.();
       if (!effectAllowed(context, resolved.tool.effect)) throw actionNotFound();
-      return resolved.description;
+      return describeExternal(input.workspaceId, resolved, context);
     }
     if (!context.mayReadActions && !context.mayCallActions) throw actionNotFound();
     const resolved = await findPinnedConnectorAction(
@@ -131,7 +167,7 @@ export function createActionOperations(
     if (!resolved || !effectAllowed(context, resolved.description.effect)) throw actionNotFound();
     await context.recheckAdmission?.();
     if (!effectAllowed(context, resolved.description.effect)) throw actionNotFound();
-    return resolved.description;
+    return describeExternal(input.workspaceId, resolved, context);
   }
 
   return {
@@ -144,12 +180,12 @@ export function createActionOperations(
         );
       }
       try {
-        const preview = checkConnectorProposal({
-          entryId: input.entryId,
-          endpoint: input.endpoint,
-          declaration: input.declaration,
-          allowLoopbackForTest: calls.externalRuntime.allowLoopbackForTest,
-        });
+        const preview = await reviewConnectorProposal(
+          dataRoot,
+          context,
+          input,
+          calls.externalRuntime.vault
+        );
         await context.recheckAdmission?.();
         return JSON.parse(JSON.stringify(preview)) as OperationOutput<'action.connector-check'>;
       } catch (error) {

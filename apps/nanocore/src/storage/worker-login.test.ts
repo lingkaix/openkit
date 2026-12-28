@@ -129,6 +129,9 @@ async function runningWorker(
       ).reference
   );
   const { shareId } = await vaultStorage.createVaultShareOffMain(dataRoot, {
+    requestId: randomUUID(),
+    caller: { kind: 'user', userId: ownerId, isDeploymentAdministrator: false },
+    actor: { kind: 'user', id: ownerId },
     userId: ownerId,
     workspaceId,
     referenceId,

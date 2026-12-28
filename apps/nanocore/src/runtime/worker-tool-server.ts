@@ -21,6 +21,10 @@ export type ToolOperation = 'tool.use' | 'vault.use' | 'artifact.write';
 
 /** Who uses a server now, and until when. */
 export interface ToolUse {
+  readonly reviewAction?: Extract<
+    import('../operation-contract.js').OperationInvocationContext,
+    { kind: 'worker' }
+  >['reviewAction'];
   readonly signal: AbortSignal;
   /** Proves the current authority of the Worker, for its Tools or for the credentials of a server. */
   readonly authorize: (operation?: ToolOperation) => Promise<CallingWorker>;

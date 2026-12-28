@@ -197,7 +197,7 @@ describe('cross-Workspace fairness and non-blocking placement', () => {
 
     // A queued Turn can also report host_places_in_use. First see the Host inspect its image:
     // only then can preparation discover the different person and yield the placement slot.
-    const inspections = () => host.reported.filter((event) => event === 'image succeeded').length;
+    const inspections = () => host.inspectedImages.length;
     const waitForSeparatePlace = async () => {
       const before = inspections();
       const task = await startTask(core, workspaceId, member);

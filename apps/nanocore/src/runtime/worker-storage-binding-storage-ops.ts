@@ -2,7 +2,10 @@ import { desiredObjectBudgetError } from '../hosts/desired-object-decide.js';
 import { readActiveDesiredObjectsForBudget } from '../hosts/nanohost-desired-objects-native.js';
 import { workerEnvironmentEffectRequestId } from '../hosts/nanohost-effect-identity.js';
 import { OperationError } from '../operation-error.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import {
+  DEFAULT_STORAGE_CALL_TIMEOUT_MS,
+  getCoreStorageClient,
+} from '../storage/core-write-entry.js';
 import {
   defineOwnerStorageOperations,
   type StorageAuthorityDecision,
@@ -10,6 +13,7 @@ import {
   type StorageReadTx,
   type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
+import { type AbsoluteMonotonicDeadline, remainingTimeMs } from '../storage/core-write-time.js';
 import {
   countNonStoppedSandboxesOnHost,
   type OnlineHostSubject,
@@ -2619,13 +2623,20 @@ export async function findWorkerStoragePurgeCommitOffMain(
 /** Executes one Volume lifecycle or fact mutation off-Main through the exclusive runner. */
 export async function mutateWorkerStorageBindingOffMain(
   dataRoot: string,
-  input: WorkerStorageBindingCommand
+  input: WorkerStorageBindingCommand,
+  deadline?: AbsoluteMonotonicDeadline
 ): Promise<WorkerStorageBinding> {
   try {
-    const { value } = await getCoreStorageClient(dataRoot).write(
+    const client = getCoreStorageClient(dataRoot);
+    // Sample after authorization, inspection and the reservation lock. The client refuses
+    // zero before posting and preserves uncertainty if a posted write times out.
+    const { value } = await client.write(
       nanohostTarget(dataRoot),
       workerStorageBindingStorageOps.mutate,
-      input
+      input,
+      deadline
+        ? { timeoutMs: Math.min(DEFAULT_STORAGE_CALL_TIMEOUT_MS, remainingTimeMs(deadline)) }
+        : undefined
     );
     return value;
   } catch (error) {

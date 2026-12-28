@@ -238,8 +238,19 @@ export function prepareConnectorRead(pin: LegacyConnectorAction, args: unknown) 
   if (report) delete mapped.corporationId;
   const bytes = Buffer.from(JSON.stringify(mapped), 'utf8');
   if (bytes.length > wireLimit) invalid();
+  const url = origins[connection.region] + path;
+  const headers = Object.freeze({
+    'Content-Type': 'application/json',
+    'Corporation-Id': connection.corporationId,
+    ...(endpoint.target === 'shopId' && { 'Shop-Id': shops[0]! }),
+    'RS-OpenAPI-GrantType': 'signature',
+  });
   let consumed = false;
   return {
+    url,
+    method,
+    headers,
+    body: bytes.toString('utf8'),
     targets: Object.freeze(targets),
     async dispatch(sink: GatewaySink) {
       if (consumed) throw new Error('Connector read already attempted.');
@@ -268,19 +279,16 @@ export function prepareConnectorRead(pin: LegacyConnectorAction, args: unknown) 
           .update(timestamp)
           .update(bytes)
           .digest('hex');
-        const request = new Request(origins[connection.region] + path, {
+        const request = new Request(url, {
           method,
           redirect: 'error',
           signal,
           body: bytes,
           headers: {
-            'Content-Type': 'application/json',
-            'Corporation-Id': connection.corporationId,
-            ...(endpoint.target === 'shopId' && { 'Shop-Id': shops[0]! }),
+            ...headers,
             'RS-OpenAPI-TraceId': traceId,
             'RS-OpenAPI-Timestamp': timestamp,
             'RS-OpenAPI-AppKey': sink.appKey,
-            'RS-OpenAPI-GrantType': 'signature',
             'RS-OpenAPI-Signature': signature,
           },
         });
