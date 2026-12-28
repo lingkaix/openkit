@@ -199,7 +199,7 @@ describe('stored retired discord and notification route-group switches', () => {
   // joins `channel.*`.
   it('accepts every v0.2.0-rc.7 switch group when reading a stored Policy and allows editing elsewhere', async () => {
     const failures: { readonly group: string; readonly error: string }[] = [];
-    for (const group of V0_2_0_RC7_ROUTE_SWITCH_GROUPS) {
+    const check = async (group: (typeof V0_2_0_RC7_ROUTE_SWITCH_GROUPS)[number]) => {
       const stored = policyWith(group);
       const unrelatedGroup = group === 'thread' ? 'usage' : 'thread';
       const proposed: PolicyDocumentV1 = {
@@ -228,6 +228,10 @@ describe('stored retired discord and notification route-group switches', () => {
           error: error instanceof Error ? error.message : String(error),
         });
       }
+    };
+    // Each imported document owns a fresh installation and closes its own Storage Worker.
+    for (let start = 0; start < V0_2_0_RC7_ROUTE_SWITCH_GROUPS.length; start += 3) {
+      await Promise.all(V0_2_0_RC7_ROUTE_SWITCH_GROUPS.slice(start, start + 3).map(check));
     }
 
     expect(failures).toEqual([]);
