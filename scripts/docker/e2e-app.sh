@@ -9,12 +9,26 @@ PROVIDER_ID="${OPENKIT_APP_E2E_PROVIDER_ID:-provider_app_redaction}"
 SECRET="${OPENKIT_APP_E2E_SECRET:-sk-FAKE_5dc3}"
 DATA_ROOT_CREATED="0"
 
+path_present() {
+  local target="$1"
+  [[ -e "${target}" || -L "${target}" ]]
+}
+
 if [[ -n "${OPENKIT_APP_UI_E2E_DATA_ROOT:-}" ]]; then
   DATA_ROOT="${OPENKIT_APP_UI_E2E_DATA_ROOT}"
+  if path_present "${DATA_ROOT}"; then
+    echo "Refusing OPENKIT_APP_UI_E2E_DATA_ROOT ${DATA_ROOT}: packaged UI e2e requires a new disposable fixture and will not overwrite an existing path or link." >&2
+    exit 1
+  fi
   mkdir -p "${DATA_ROOT}"
 else
   DATA_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/openkit-app-e2e-data.XXXXXX")"
   DATA_ROOT_CREATED="1"
+fi
+
+if [[ -n "$(find "${DATA_ROOT}" -mindepth 1 -print -quit)" ]]; then
+  echo "Refusing ${DATA_ROOT}: packaged UI e2e requires an empty disposable fixture and will not mutate a non-empty root." >&2
+  exit 1
 fi
 
 require_command() {
@@ -35,77 +49,45 @@ cleanup() {
 }
 
 seed_data_root() {
-  DATA_ROOT="${DATA_ROOT}" PROVIDER_ID="${PROVIDER_ID}" SECRET="${SECRET}" node <<'NODE'
+  DATA_ROOT="${DATA_ROOT}" node <<'NODE'
 const fs = require('node:fs');
 const path = require('node:path');
 
 const dataRoot = process.env.DATA_ROOT;
-const providerId = process.env.PROVIDER_ID;
-const secret = process.env.SECRET;
 
-if (!dataRoot || !providerId || !secret) {
+if (!dataRoot) {
   throw new Error('Missing app UI e2e seed inputs.');
 }
 
 const configRoot = path.join(dataRoot, 'config');
-const providersRoot = path.join(configRoot, 'providers');
+const bootConfigPath = path.join(configRoot, 'boot.jsonc');
 
-fs.mkdirSync(providersRoot, { recursive: true });
+function present(target) {
+  try {
+    fs.lstatSync(target);
+    return true;
+  } catch (error) {
+    if (error && error.code === 'ENOENT') {
+      return false;
+    }
+    throw error;
+  }
+}
+
+if (present(bootConfigPath) || present(path.join(configRoot, 'server.jsonc'))) {
+  throw new Error(
+    `Refusing to seed ${dataRoot}: Boot or earlier-release configuration is already present. Packaged UI e2e requires a new disposable fixture.`
+  );
+}
+
+fs.mkdirSync(configRoot, { recursive: true });
 fs.writeFileSync(
-  path.join(configRoot, 'server.jsonc'),
+  bootConfigPath,
   `${JSON.stringify(
     {
       schemaVersion: 1,
       mode: 'server',
       server: { bind: { host: '127.0.0.1' } },
-    },
-    null,
-    2
-  )}\n`
-);
-fs.writeFileSync(
-  path.join(providersRoot, 'app-redaction.provider.jsonc'),
-  `${JSON.stringify(
-    {
-      schemaVersion: 1,
-      id: providerId,
-      displayName: 'App Redaction Provider',
-      kind: 'custom',
-      baseUrl: 'https://provider.example.com/v1',
-      models: ['app-redaction-model'],
-      defaultModel: 'app-redaction-model',
-      modelMetadata: {
-        'app-redaction-model': { limit: { context: 64000, output: 8000 }, tool_call: true },
-      },
-      secretRef: 'env:OPENKIT_APP_E2E_SECRET',
-      readiness: { status: 'ready' },
-    },
-    null,
-    2
-  )}\n`
-);
-fs.writeFileSync(
-  path.join(configRoot, 'gateway.jsonc'),
-  `${JSON.stringify(
-    {
-      schemaVersion: 1,
-      enabled: true,
-      requiredFeatures: ['gateway.routing.v1'],
-      defaultLogicalModelId: 'app-redaction-model',
-      logicalModels: [
-        {
-          id: 'app-redaction-model',
-          displayName: 'App Redaction Model',
-          contextManagement: [{ type: 'compaction', compactThreshold: 8000 }],
-          routes: [
-            {
-              id: 'app-redaction-primary',
-              providerProfileId: providerId,
-              providerModel: 'app-redaction-model',
-            },
-          ],
-        },
-      ],
     },
     null,
     2

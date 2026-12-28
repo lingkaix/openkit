@@ -1,4 +1,5 @@
-import { execFileSync } from 'node:child_process';
+// openkit-test-platform: posix
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
@@ -6,6 +7,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
@@ -55,6 +57,20 @@ function freshDataRoot(releaseWorkerImage?: ReleaseWorkerImageResolution): strin
   roots.push(root);
   ensureConfigTemplateSurface(root, releaseWorkerImage ? { releaseWorkerImage } : undefined);
   return root;
+}
+
+/** Runs the Docker helper in seed-only mode against one disposable Data Root. */
+function runAppSeedOnly(repoRoot: string, root: string): void {
+  execFileSync('bash', [join(repoRoot, 'scripts', 'docker', 'run-app.sh')], {
+    cwd: repoRoot,
+    env: {
+      ...process.env,
+      OPENKIT_APP_DATA_ROOT: root,
+      OPENKIT_APP_SEED_ONLY: '1',
+      OPENKIT_APP_PORT: '7089',
+    },
+    stdio: 'pipe',
+  });
 }
 
 afterEach(() => {
@@ -730,59 +746,120 @@ describe('shipped tier templates', () => {
     }
   });
 
-  it('lets scripts/docker/run-app.sh seed only loopback server.jsonc so fresh installs get shipped defaults while preserving existing files', () => {
+  it('lets scripts/docker/run-app.sh seed only config/boot.jsonc and preserve existing Boot bytes', () => {
     const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
     const root = mkdtempSync(join(tmpdir(), 'openkit-run-app-seed-'));
     roots.push(root);
 
-    execFileSync('bash', [join(repoRoot, 'scripts', 'docker', 'run-app.sh')], {
-      cwd: repoRoot,
-      env: {
-        ...process.env,
-        OPENKIT_APP_DATA_ROOT: root,
-        OPENKIT_APP_SEED_ONLY: '1',
-        OPENKIT_APP_PORT: '7089',
-      },
-      stdio: 'pipe',
-    });
+    runAppSeedOnly(repoRoot, root);
 
-    // Only server.jsonc is prewritten; gateway, providers, roles, and agents come from Core's templates.
-    expect(existsSync(join(root, 'config', 'server.jsonc'))).toBe(true);
+    // First start writes only the fresh Boot seed. No server.jsonc and no legacy template.
+    // Deleted :750 server.jsonc exists: current owner
+    // storage/fresh-core-defaults.contract.test.ts (S2 join only; not on origin/dev).
+    // Deleted legacy template setup (ensureConfigTemplateSurface / loadRuntimeConfig defaults):
+    // current owner storage/fresh-core-defaults.contract.test.ts (S2 join only).
+    // Deleted :762 publicBaseUrl in a file: origin proof belongs to 9032 and is not asserted here.
+    // Current owner for published publicBaseUrl: storage/s2-server-runtime-projection.contract.test.ts
+    // (S2 join only; not on origin/dev).
+    expect(readdirSync(join(root, 'config')).sort()).toEqual(['boot.jsonc']);
+    expect(existsSync(join(root, 'config', 'server.jsonc'))).toBe(false);
     expect(existsSync(join(root, 'config', 'gateway.jsonc'))).toBe(false);
     expect(existsSync(join(root, 'config', 'internal-role-profiles.jsonc'))).toBe(false);
-    expect(existsSync(join(root, 'config', 'providers', 'openrouter.provider.jsonc'))).toBe(false);
-
-    ensureConfigTemplateSurface(root);
-    const snapshot = loadRuntimeConfig(root, {
-      providerCredentialConfigured: createProviderCredentialConfigured({ fallback: () => null }),
-    });
-    expect(snapshot.diagnostics).toEqual([]);
-    expect(snapshot.openKitConfig.mode).toBe('server');
-    expect(snapshot.openKitConfig.defaults?.defaultAgentId).toBe('agent_pi');
-    expect(snapshot.openKitConfig.server?.publicBaseUrl).toBe('http://127.0.0.1:7089');
-    expect(snapshot.gatewayConfig.defaultLogicalModelId).toBe('core');
-    expect(snapshot.gatewayConfig.logicalModels.every((model) => model.routes === 'preset')).toBe(
-      true
-    );
-    expect(snapshot.modelPresets).not.toBeNull();
-
-    // Re-running run-app.sh preserves existing operator server.jsonc and provider files untouched.
-    const serverPath = join(root, 'config', 'server.jsonc');
-    const existingServer = readFileSync(serverPath, 'utf8').replace('7089', '7099');
-    writeFileSync(serverPath, existingServer);
-    const customProviderPath = join(root, 'config', 'providers', 'custom.provider.jsonc');
-    mkdirSync(join(root, 'config', 'providers'), { recursive: true });
-    const existingProvider = JSON.stringify({
+    expect(existsSync(join(root, 'config', 'providers'))).toBe(false);
+    expect(existsSync(join(root, 'config', 'agents'))).toBe(false);
+    expect(parse(readFileSync(join(root, 'config', 'boot.jsonc'), 'utf8'))).toEqual({
       schemaVersion: 1,
-      id: 'custom',
-      displayName: 'Custom',
-      kind: 'custom',
-      baseUrl: 'https://example.test/v1',
-      models: ['m1'],
-      secretRef: 'env:CUSTOM_KEY',
+      mode: 'server',
     });
-    writeFileSync(customProviderPath, existingProvider);
-    execFileSync('bash', [join(repoRoot, 'scripts', 'docker', 'run-app.sh')], {
+
+    const bootPath = join(root, 'config', 'boot.jsonc');
+    const operatorBoot = `${JSON.stringify(
+      {
+        schemaVersion: 1,
+        mode: 'server',
+        server: { bind: { host: '127.0.0.1', port: 7099 } },
+        vault: { encryptedFile: { keyFilePath: join(root, 'vault', 'master.key') } },
+        nanohost: {
+          bind: { host: '127.0.0.1', port: 7443 },
+          credentialRef: 'nanohost-operator',
+          credentialSlots: {
+            A: {
+              secretPath: join(root, 'nanohost', 'a.secret'),
+              companionPath: join(root, 'nanohost', 'a.companion'),
+            },
+            B: {
+              secretPath: join(root, 'nanohost', 'b.secret'),
+              companionPath: join(root, 'nanohost', 'b.companion'),
+            },
+          },
+          identityId: 'nanohost-operator',
+          rendezvousUrl: 'https://nanohost.example.test',
+        },
+      },
+      null,
+      2
+    )}\n`;
+    writeFileSync(bootPath, operatorBoot);
+    runAppSeedOnly(repoRoot, root);
+    expect(readFileSync(bootPath, 'utf8')).toBe(operatorBoot);
+    expect(existsSync(join(root, 'config', 'server.jsonc'))).toBe(false);
+  });
+
+  it('refuses an earlier-release root with server.jsonc alone or with a marker before any write', () => {
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
+
+    for (const withMarker of [false, true]) {
+      const root = mkdtempSync(join(tmpdir(), 'openkit-run-app-earlier-'));
+      roots.push(root);
+      mkdirSync(join(root, 'config'), { recursive: true });
+      const serverPath = join(root, 'config', 'server.jsonc');
+      const serverBytes = `${JSON.stringify({ schemaVersion: 1, mode: 'server' }, null, 2)}\n`;
+      writeFileSync(serverPath, serverBytes);
+      let markerBytes: string | undefined;
+      if (withMarker) {
+        mkdirSync(join(root, 'server'), { recursive: true });
+        markerBytes = `${JSON.stringify(
+          {
+            schemaVersion: 1,
+            layoutVersion: 1,
+            deploymentId: 'dep_00000000-0000-7000-8000-000000000071',
+          },
+          null,
+          2
+        )}\n`;
+        writeFileSync(join(root, 'server', 'layout.json'), markerBytes);
+      }
+
+      const refused = spawnSync('bash', [join(repoRoot, 'scripts', 'docker', 'run-app.sh')], {
+        cwd: repoRoot,
+        env: {
+          ...process.env,
+          OPENKIT_APP_DATA_ROOT: root,
+          OPENKIT_APP_SEED_ONLY: '1',
+          OPENKIT_APP_PORT: '7089',
+        },
+        encoding: 'utf8',
+      });
+      expect(refused.status).not.toBe(0);
+      expect(`${refused.stderr}${refused.stdout}`).toMatch(/earlier-release/);
+      expect(readFileSync(serverPath, 'utf8')).toBe(serverBytes);
+      expect(existsSync(join(root, 'config', 'boot.jsonc'))).toBe(false);
+      if (markerBytes !== undefined) {
+        expect(readFileSync(join(root, 'server', 'layout.json'), 'utf8')).toBe(markerBytes);
+      }
+    }
+  });
+
+  it('refuses a linked config directory before seeding Boot outside the Data Root', () => {
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
+    const root = mkdtempSync(join(tmpdir(), 'openkit-run-app-linked-config-'));
+    const outside = mkdtempSync(join(tmpdir(), 'openkit-run-app-outside-config-'));
+    roots.push(root, outside);
+    const sentinelPath = join(outside, 'sentinel.txt');
+    writeFileSync(sentinelPath, 'outside-sentinel\n');
+    symlinkSync(outside, join(root, 'config'));
+
+    const refused = spawnSync('bash', [join(repoRoot, 'scripts', 'docker', 'run-app.sh')], {
       cwd: repoRoot,
       env: {
         ...process.env,
@@ -790,10 +867,13 @@ describe('shipped tier templates', () => {
         OPENKIT_APP_SEED_ONLY: '1',
         OPENKIT_APP_PORT: '7089',
       },
-      stdio: 'pipe',
+      encoding: 'utf8',
     });
-    expect(readFileSync(serverPath, 'utf8')).toBe(existingServer);
-    expect(readFileSync(customProviderPath, 'utf8')).toBe(existingProvider);
+    expect(refused.status).not.toBe(0);
+    expect(`${refused.stderr}${refused.stdout}`).toMatch(/ambiguous configuration directory/);
+    expect(readFileSync(sentinelPath, 'utf8')).toBe('outside-sentinel\n');
+    expect(existsSync(join(outside, 'boot.jsonc'))).toBe(false);
+    expect(existsSync(join(root, 'config', 'boot.jsonc'))).toBe(false);
   });
 
   it('preserves operator gateway.jsonc and server.jsonc bytes when seeding into an empty agents folder and names missing core once without does-not-allow', () => {

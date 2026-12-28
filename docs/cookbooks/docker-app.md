@@ -36,7 +36,7 @@ The v0.2.0 image requires the frozen Core baseline identity. Install on a fresh 
 
 Before starting server mode, supply a stable deployment-specific `BETTER_AUTH_SECRET` with at least 32 characters after trimming. The helper loads it from its existing private environment file or the calling shell and forwards its name to Docker, without putting its value in arguments. Keep the same secret across restarts. Bootstrap also requires this signing secret.
 
-On first run the helper writes `server.publicBaseUrl` in `config/server.jsonc` using the published loopback port (`OPENKIT_APP_PORT`, default `7080`). Open the exact address printed by the helper. For an existing Data Root or a changed port, set `server.publicBaseUrl` to the browser origin before starting the App. The helper preserves existing configuration.
+On first run the helper writes `config/boot.jsonc` with `"mode": "server"` and does not write `config/server.jsonc`. Open the exact address printed by the helper (`OPENKIT_APP_PORT`, default `7080`). Boot cannot hold `server.publicBaseUrl`. The helper preserves an existing `config/boot.jsonc`. A Data Root that still has `config/server.jsonc` is an earlier-release root: the helper refuses it before database admission or container replacement, leaves every byte unchanged, and does not restore that file. A linked or non-directory `config` path is refused before any write.
 
 For the standard local dogfooding setup, use the repo-level helper:
 
@@ -44,7 +44,9 @@ For the standard local dogfooding setup, use the repo-level helper:
 pnpm run app:run
 ```
 
-The helper starts server mode and creates `~/nano-data` when it does not exist, loads `~/nano-data/secrets/openkit.env` when that file exists, writes `config/server.jsonc` only when that file is absent, mounts that data root into the app container, and serves the web UI at `http://127.0.0.1:7080`. On a fresh Data Root, Core then seeds the shipped Provider profiles, Gateway routes, role profiles and Agent manifests. The helper does not write those files.
+The helper starts server mode and creates `~/nano-data` when it does not exist, loads `~/nano-data/secrets/openkit.env` when that file exists, writes `config/boot.jsonc` only on a fresh Data Root, mounts that data root into the app container, and serves the web UI at `http://127.0.0.1:7080`. An established Data Root that is missing Boot is refused. An earlier-release root is refused unchanged. On a fresh Data Root, Core then seeds the shipped Provider profiles, Gateway routes, role profiles and Agent manifests into SQLite standing configuration. The helper does not write those files. Leftover Provider files on a current Boot root do not block seed and do not select forwarded environment variables.
+
+Web first login needs the exact public origin. After the first start, stop the App before any administrator exists. If the selected release ships `openkit-operator bootstrap set-browser-origin`, publish `http://127.0.0.1:7080` or the selected `OPENKIT_APP_PORT` origin with that stopped command, then start the App again. If that command is not in the selected release, create the first owner through the CLI `bootstrap.consume` path. Do not put the origin into Boot, and do not weaken the browser origin check.
 
 Rebuild the app image before starting it with:
 
@@ -54,11 +56,7 @@ pnpm run app:run --rebuild
 
 A fresh local App starts with official Provider profiles and no connected API keys. Putting a key in `~/nano-data/secrets/openkit.env` or exporting it in the host shell does not connect the default OpenRouter profile, because that profile names a Vault reference. As the administrator, connect the Provider in **Settings → Models and providers** and store the API key through Vault, following [Connect Your First Working Model](../../skills/openkit-ops/references/getting-started.en.md#connect-your-first-working-model).
 
-The helper forwards a nonempty Provider environment variable into the container only when an existing Provider file already names that variable as `secretRef: "env:NAME"`. If you use several Provider accounts, give each Provider file its own `secretRef`, add the desired private Provider routes to `gateway.jsonc`, and put referenced `env:NAME` assignments in `~/nano-data/secrets/openkit.env` or export them before starting the app.
-
-Existing app provider entries that still contain inline credential fields such as `apiKey` fail clearly and must be changed to `secretRef`.
-
-For a direct Docker run, create two private directories on the host, `$HOME/openkit-data` and `$HOME/openkit-data.backups`. Set `server.publicBaseUrl` to `http://127.0.0.1:8080` in `$HOME/openkit-data/config/server.jsonc` first. The second mount keeps deployment backups on the host when Docker removes the container.
+For a direct Docker run, create two private directories on the host, `$HOME/openkit-data` and `$HOME/openkit-data.backups`. Write `$HOME/openkit-data/config/boot.jsonc` with `"schemaVersion": 1` and `"mode": "server"` first. Do not write `config/server.jsonc` on that fresh root. The second mount keeps deployment backups on the host when Docker removes the container.
 
 ```bash
 docker run --rm -it --env BETTER_AUTH_SECRET -p 127.0.0.1:8080:8080 \
@@ -97,17 +95,11 @@ Run the host-side persistence smoke after building the app image:
 scripts/docker/app-persistence-smoke.sh
 ```
 
-The script starts explicit local mode and sends HTTP requests from inside the disposable container, through its loopback Caddy listener. It starts the `openkit/app:dev` image as container `openkit-app-persistence-smoke-<pid>` with a temporary host directory mounted at `/data/openkit`, seeds a minimal `config/server.jsonc` when no server config exists, verifies `/api/health` and the SPA root through the public Caddy route, creates a Workspace through `POST /api/app/operations/workspace.create`, writes smoke-owned runtime and log markers, restarts the container with the same mount, and reads the definition-derived `workspace.list` JSON binding to verify the SQLite-owned Workspace record survived. The remaining checks verify the canonical data-root directories, configuration, and markers; they do not require a `workspace-record.json` projection.
+The script starts explicit local mode and sends HTTP requests from inside the disposable container, through its loopback Caddy listener. It starts the `openkit/app:dev` image as container `openkit-app-persistence-smoke-<pid>` with a temporary host directory mounted at `/data/openkit`, seeds a minimal `config/boot.jsonc` only on that smoke-created temporary root, verifies `/api/health` and the SPA root through the public Caddy route, creates a Workspace through `POST /api/app/operations/workspace.create`, writes smoke-owned runtime and log markers, restarts the container with the same mount, and reads the definition-derived `workspace.list` JSON binding to verify the SQLite-owned Workspace record survived. The remaining checks verify the canonical data-root directories, configuration, and markers; they do not require a `workspace-record.json` projection.
 
-The PASS summary covers `server/db/core.sqlite`, `config/server.jsonc`, `server/files`, `server/runtime`, `server/vendor`, the personal `users/<recordedUserId>` subtree, the canonical `workspaces/<workspaceId>` subtree, an agent resolved-snapshot marker, and server and Workspace log markers.
+The PASS summary covers `server/db/core.sqlite`, `config/boot.jsonc`, `server/files`, `server/runtime`, `server/vendor`, the personal `users/<recordedUserId>` subtree, the canonical `workspaces/<workspaceId>` subtree, an agent resolved-snapshot marker, and server and Workspace log markers.
 
-Override the image or data root when needed:
-
-```bash
-OPENKIT_APP_IMAGE=openkit/app:dev \
-OPENKIT_APP_SMOKE_DATA_ROOT=/tmp/openkit-data \
-scripts/docker/app-persistence-smoke.sh
-```
+Override the image when needed. Mutating persistence smoke requires a new disposable `OPENKIT_APP_SMOKE_DATA_ROOT` or the default temporary root. An existing path or link is refused before mount, seed, Workspace creation, or marker writes. `OPENKIT_APP_SMOKE_ASSERT_ONLY=1` keeps the read-only layout assertions on an existing real directory and does not start a container.
 
 ## Packaged UI E2E
 
@@ -117,14 +109,13 @@ Run the host-side packaged UI e2e after building the app image:
 scripts/docker/e2e-app.sh
 ```
 
-The script starts `openkit/app:dev` in server mode with a temporary data root, seeds a redaction-safe provider profile that uses `secretRef: "env:OPENKIT_APP_E2E_SECRET"`, enables the simulator executor, publishes only the public Caddy route, and runs `pnpm --filter @openkit/web e2e:staging` against that route. The staging browser test completes first-owner bootstrap and sign-in, checks packaged health and UI routes, and verifies that the seeded provider secret does not reach browser markup, storage, console output, or container logs.
+The script starts `openkit/app:dev` in server mode with a new temporary data root, seeds Boot on that disposable fixture, enables the simulator executor, publishes only the public Caddy route, and runs `pnpm --filter @openkit/web e2e:staging` against that route. The staging browser test completes first-owner bootstrap and sign-in, checks packaged health and UI routes, and verifies that the fixture secret does not reach browser markup, storage, console output, or container logs. Packaged UI Provider setup remains with the current test owner.
 
-Override the image, host port, data root, provider id, or fixture secret when needed:
+Override the image, host port, provider id, or fixture secret when needed. `OPENKIT_APP_UI_E2E_DATA_ROOT` is accepted only when that path does not already exist, including as a link. An existing path is refused before any Boot write.
 
 ```bash
 OPENKIT_APP_IMAGE=openkit/app:dev \
 OPENKIT_APP_UI_E2E_PORT=18081 \
-OPENKIT_APP_UI_E2E_DATA_ROOT=/tmp/openkit-app-data \
 OPENKIT_APP_E2E_PROVIDER_ID=provider_app_redaction \
 OPENKIT_APP_E2E_SECRET=sk-FAKE_5dc3 \
 scripts/docker/e2e-app.sh

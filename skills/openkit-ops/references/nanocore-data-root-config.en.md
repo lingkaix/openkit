@@ -6,15 +6,32 @@ status: Accepted
 
 This manual describes the authored JSONC configuration loaded by NanoCore from `OPENKIT_DATA_ROOT`. JSONC comments and trailing commas are accepted. An unknown key is ignored: it never takes effect, and the configuration diagnostics report the warning `authored_config.unknown_key` with the key and its location. An unknown key inside a section that carries authority, an unknown value of a fixed choice, and an unsupported feature that the file declares as required refuse the file. Removed file or field names have no compatibility reader.
 
+## `config/boot.jsonc`
+
+A fresh Data Root uses read-only `config/boot.jsonc` for process bootstrap. Core reads this file once at startup and never writes it. Boot holds `schemaVersion`, optional `mode`, `server.bind`, `vault`, and `nanohost`. It cannot hold `server.publicBaseUrl`, CORS origins, sign-up, Policy, Provider profiles, Gateway routes, or Agent manifests. Those standing values live in SQLite configuration after start. Publish the exact public origin after the first start and before Web first login. Do not place `config/server.jsonc` beside `config/boot.jsonc`. A Data Root that still has `config/server.jsonc` is an earlier-release root: refuse it unchanged, and do not restore that file.
+
+```jsonc
+{
+  "schemaVersion": 1,
+  "mode": "server",
+  "server": {
+    "bind": { "host": "0.0.0.0", "port": 4317 }
+  },
+  "vault": {
+    "encryptedFile": { "keyFilePath": "/run/secrets/openkit-vault.key" }
+  }
+}
+```
+
 ## Scope Model
 
-Core supplies initial files under `config/` (`server.jsonc`, `gateway.jsonc`, `internal-role-profiles.jsonc`, `model-catalog.jsonc`, `model-presets.jsonc`, `providers/*.provider.jsonc`, examples, and `agents/*.agent.jsonc`) only when it initializes a new Data Root before `DATA_ROOT/server/layout.json` exists. To start with only your own Agents, give at least one `.agent.jsonc` file a name outside the supplied set. If you use only supplied names, Core preserves your files and adds the missing Agents. Restarts, updates, and restores preserve deletions and never overwrite authored files: once `DATA_ROOT/server/layout.json` exists, deleting `config/server.jsonc` stops startup until it is restored, while deleting `config/gateway.jsonc`, `config/internal-role-profiles.jsonc`, `config/model-catalog.jsonc`, or `config/model-presets.jsonc` leaves that file absent and reports an explicit diagnostic.
+A fresh Data Root does not receive `config/server.jsonc`. Core seeds shipped Provider profiles, Gateway routes, role profiles and Agent manifests into SQLite standing configuration. Restarts, updates, and restores preserve deletions and never overwrite Boot. An earlier-release root that still has `config/server.jsonc` is refused unchanged before use or replacement. Do not restore `config/server.jsonc`.
 
 OpenKit configuration has three composition scopes.
 
 | Scope | Role | Canonical files |
 | --- | --- | --- |
-| Server | Supplies deployment resources, catalogs, and defaults available to Workspaces | `config/server.jsonc`, `config/model-catalog.jsonc`, `config/model-presets.jsonc`, `config/gateway.jsonc`, `config/internal-role-profiles.jsonc`, `config/providers/*.provider.jsonc`, `config/agents/*.agent.jsonc` |
+| Server | Supplies deployment resources, catalogs, and defaults available to Workspaces | SQLite standing configuration after start. Fresh roots do not author `config/server.jsonc`. |
 | Workspace | Composes shared resources and defaults for one collaborative Workspace | `workspaces/<workspaceId>/config/workspace.jsonc`, `workspaces/<workspaceId>/config/data-sources.jsonc` |
 | User | Stores lightweight personal preferences inside Workspaces | `users/<userId>/config/user.jsonc` |
 
@@ -25,15 +42,7 @@ Server supply is not a blanket restriction on Workspace composition. A Workspace
 ```text
 DATA_ROOT/
   config/
-    server.jsonc
-    gateway.jsonc
-    model-catalog.jsonc
-    model-presets.jsonc
-    internal-role-profiles.jsonc
-    providers/
-      *.provider.jsonc
-    agents/
-      *.agent.jsonc
+    boot.jsonc
   users/
     <userId>/
       config/
@@ -56,7 +65,9 @@ Each owner validates its file and journal. An unavailable service or extension b
 
 ## `config/server.jsonc`
 
-`server.jsonc` owns deployment settings and the last-resort default Agent. It does not contain Provider definitions, Gateway model routes, internal-role model defaults, or Workspace and User preferences.
+On this release, `config/server.jsonc` marks an earlier-release Data Root. Fresh installs do not write it, and a root that still has it is refused unchanged. The field list below is the earlier-release file shape, not a current Boot or SQLite publication path. Do not restore this file onto a current root.
+
+`server.jsonc` owned deployment settings and the last-resort default Agent. It does not contain Provider definitions, Gateway model routes, internal-role model defaults, or Workspace and User preferences.
 
 ```jsonc
 {

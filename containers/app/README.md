@@ -6,7 +6,7 @@ This image has NanoCore, the Web app, Caddy, the database migrations, the config
 
 `entrypoint.sh` starts NanoCore on the loopback address, waits until it is healthy, and then starts Caddy. When one of them ends, the container ends, so its restart policy starts both again. The health check asks for the Web page and for `/api/health`, both through Caddy.
 
-The image starts in server mode and needs a `BETTER_AUTH_SECRET`. In local mode Caddy listens only inside the container, because everybody who reaches it would be the local person. The port speaks plain HTTP: put a proxy with TLS before it. A forwarded header is no proof of TLS.
+The image starts in server mode and needs a `BETTER_AUTH_SECRET`. A fresh Data Root uses `config/boot.jsonc` for that mode and does not need `config/server.jsonc`. An earlier-release root that still has `config/server.jsonc` is refused unchanged. In local mode Caddy listens only inside the container, because everybody who reaches it would be the local person. The port speaks plain HTTP: put a proxy with TLS before it. A forwarded header is no proof of TLS.
 
 ## What Caddy lets through
 

@@ -61,14 +61,94 @@ require_command() {
   fi
 }
 
+inspect_data_root() {
+  APP_DATA_ROOT="${DATA_ROOT}" node <<'NODE'
+const fs = require('fs');
+const path = require('path');
+
+const dataRoot = process.env.APP_DATA_ROOT;
+
+function present(target) {
+  try {
+    fs.lstatSync(target);
+    return true;
+  } catch (error) {
+    if (error && error.code === 'ENOENT') {
+      return false;
+    }
+    throw error;
+  }
+}
+
+function refuse(message) {
+  console.error(message);
+  process.exit(1);
+}
+
+if (!dataRoot) {
+  refuse('APP_DATA_ROOT is required.');
+}
+
+if (!present(dataRoot)) {
+  process.stdout.write('fresh\n');
+  process.exit(0);
+}
+
+const rootStat = fs.lstatSync(dataRoot);
+if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+  refuse(
+    `Refusing ambiguous Data Root ${dataRoot}. Nothing was changed. Use a real directory, restore a same-release backup, or install again on an empty Data Root.`
+  );
+}
+
+const configDirPath = path.join(dataRoot, 'config');
+const serverConfigPath = path.join(configDirPath, 'server.jsonc');
+const bootConfigPath = path.join(configDirPath, 'boot.jsonc');
+const layoutMarkerPath = path.join(dataRoot, 'server', 'layout.json');
+
+if (present(configDirPath)) {
+  const configStat = fs.lstatSync(configDirPath);
+  if (configStat.isSymbolicLink() || !configStat.isDirectory()) {
+    refuse(
+      `Refusing ambiguous configuration directory ${configDirPath}. Nothing was changed. Use a real directory, restore a same-release backup, or install again on an empty Data Root.`
+    );
+  }
+}
+
+if (present(serverConfigPath)) {
+  refuse(
+    `Refusing earlier-release Data Root: ${serverConfigPath} is present. This release installs only on a fresh Data Root. Nothing was changed. Restore a same-release backup, or install again on an empty Data Root. Do not restore config/server.jsonc.`
+  );
+}
+
+if (present(layoutMarkerPath) && !present(bootConfigPath)) {
+  process.stdout.write('established-missing\n');
+  process.exit(0);
+}
+
+if (present(bootConfigPath)) {
+  const bootStat = fs.lstatSync(bootConfigPath);
+  if (!bootStat.isFile()) {
+    refuse(
+      `Refusing ambiguous Boot path ${bootConfigPath}. Nothing was changed. Restore a same-release backup, or install again on an empty Data Root.`
+    );
+  }
+  process.stdout.write('current\n');
+  process.exit(0);
+}
+
+process.stdout.write('fresh\n');
+NODE
+}
+
 seed_data_root() {
-  APP_PUBLIC_PORT="${PORT}" APP_DATA_ROOT="${DATA_ROOT}" APP_REPO_ROOT="${REPO_ROOT}" node <<'NODE'
+  APP_DATA_ROOT="${DATA_ROOT}" APP_REPO_ROOT="${REPO_ROOT}" APP_ROOT_CLASS="${ROOT_CLASS}" node <<'NODE'
 const fs = require('fs');
 const path = require('path');
 
 const dataRoot = process.env.APP_DATA_ROOT;
 const repoRoot = process.env.APP_REPO_ROOT;
-const { loopbackAppServer } = require(path.join(repoRoot, 'scripts/docker/loopback-app-server.mjs'));
+const rootClass = process.env.APP_ROOT_CLASS;
 const { parse, printParseErrorCode } = require(path.join(
   repoRoot,
   'apps',
@@ -76,15 +156,19 @@ const { parse, printParseErrorCode } = require(path.join(
   'node_modules',
   'jsonc-parser'
 ));
-const inlineSecretFields = ['apiKey', 'clientSecret', 'secret', 'token'];
 
 function mkdirp(target) {
   fs.mkdirSync(target, { recursive: true, mode: 0o700 });
 }
 
 function writeFileIfMissing(target, content) {
-  if (fs.existsSync(target)) {
+  try {
+    fs.lstatSync(target);
     return false;
+  } catch (error) {
+    if (!error || error.code !== 'ENOENT') {
+      throw error;
+    }
   }
 
   fs.writeFileSync(target, content, { mode: 0o600 });
@@ -109,26 +193,11 @@ function readJsoncObject(configPath) {
   return parsed;
 }
 
-function validateNoInlineProviderSecrets(provider) {
-  for (const field of inlineSecretFields) {
-    if (Object.hasOwn(provider, field)) {
-      const providerId = typeof provider.id === 'string' ? provider.id : 'unknown-provider';
-      throw new Error(
-        `${field} is not supported in app provider config for ${providerId}; use secretRef instead.`
-      );
-    }
-  }
-}
-
-function serverConfig() {
+function bootConfig() {
   return `${JSON.stringify(
     {
       schemaVersion: 1,
       mode: 'server',
-      server: loopbackAppServer(process.env.APP_PUBLIC_PORT),
-      defaults: {
-        defaultAgentId: 'agent_pi',
-      },
     },
     null,
     2
@@ -139,68 +208,46 @@ if (!dataRoot) {
   throw new Error('APP_DATA_ROOT is required.');
 }
 
-mkdirp(dataRoot);
-mkdirp(path.join(dataRoot, 'config', 'providers'));
-mkdirp(path.join(dataRoot, 'workspaces'));
+const bootConfigPath = path.join(dataRoot, 'config', 'boot.jsonc');
 
-const serverConfigPath = path.join(dataRoot, 'config', 'server.jsonc');
-const layoutMarkerPath = path.join(dataRoot, 'server', 'layout.json');
-if (fs.existsSync(layoutMarkerPath) && !fs.existsSync(serverConfigPath)) {
-  throw new Error(
-    `Missing required configuration file ${serverConfigPath}. Restore ${serverConfigPath} before starting NanoCore.`
-  );
-}
-const wroteServerConfig = writeFileIfMissing(serverConfigPath, serverConfig());
-readJsoncObject(serverConfigPath);
-
-// Existing operator provider files stay untouched and keep the inline-secret guard;
-// fresh installations receive their shipped Gateway, provider, role, and Agent templates from Core.
-const providersRoot = path.join(dataRoot, 'config', 'providers');
-for (const fileName of fs.readdirSync(providersRoot).filter((name) => name.endsWith('.provider.jsonc'))) {
-  validateNoInlineProviderSecrets(readJsoncObject(path.join(providersRoot, fileName)));
-}
-
-if (wroteServerConfig) {
-  console.log(`Created ${serverConfigPath} for loopback server mode.`);
-} else {
-  console.log(`Using existing ${serverConfigPath}.`);
-}
-NODE
-}
-
-resolve_provider_secret_env_names() {
-  APP_DATA_ROOT="${DATA_ROOT}" APP_REPO_ROOT="${REPO_ROOT}" node <<'NODE'
-const fs = require('fs');
-const path = require('path');
-
-const dataRoot = process.env.APP_DATA_ROOT;
-const repoRoot = process.env.APP_REPO_ROOT;
-const { parse } = require(path.join(
-  repoRoot,
-  'apps',
-  'nanocore',
-  'node_modules',
-  'jsonc-parser'
-));
-const providersRoot = path.join(dataRoot, 'config', 'providers');
-
-if (!fs.existsSync(providersRoot)) {
+if (rootClass === 'fresh') {
+  mkdirp(dataRoot);
+  const configDirPath = path.join(dataRoot, 'config');
+  try {
+    const configStat = fs.lstatSync(configDirPath);
+    if (configStat.isSymbolicLink() || !configStat.isDirectory()) {
+      throw new Error(
+        `Refusing ambiguous configuration directory ${configDirPath}. Nothing was changed.`
+      );
+    }
+  } catch (error) {
+    if (!error || error.code !== 'ENOENT') {
+      throw error;
+    }
+    mkdirp(configDirPath);
+  }
+  const wroteBootConfig = writeFileIfMissing(bootConfigPath, bootConfig());
+  readJsoncObject(bootConfigPath);
+  if (wroteBootConfig) {
+    console.log(`Created ${bootConfigPath} for loopback server mode.`);
+  } else {
+    console.log(`Using existing ${bootConfigPath}.`);
+  }
   process.exit(0);
 }
-const envNames = new Set();
-for (const fileName of fs.readdirSync(providersRoot).filter((name) => name.endsWith('.provider.jsonc'))) {
-  const provider = parse(fs.readFileSync(path.join(providersRoot, fileName), 'utf8'), [], {
-    allowTrailingComma: true,
-  });
-  if (typeof provider?.secretRef === 'string' && provider.secretRef.startsWith('env:')) {
-    const envName = provider.secretRef.slice('env:'.length);
-    if (envName) {
-      envNames.add(envName);
-    }
-  }
+
+if (rootClass === 'established-missing') {
+  throw new Error(
+    `Missing required configuration file ${bootConfigPath} on an established Data Root. Nothing was changed. Restore a same-release backup. Do not restore config/server.jsonc.`
+  );
 }
 
-process.stdout.write([...envNames].join('\n'));
+if (rootClass !== 'current') {
+  throw new Error(`Refusing unclassified Data Root ${dataRoot}. Nothing was changed.`);
+}
+
+readJsoncObject(bootConfigPath);
+console.log(`Using existing ${bootConfigPath}.`);
 NODE
 }
 
@@ -239,6 +286,8 @@ if [[ "${SEED_ONLY}" != "1" ]]; then
   fi
 fi
 
+ROOT_CLASS="$(inspect_data_root)"
+
 if [[ -e "${DATA_ROOT}" || -L "${DATA_ROOT}" ]]; then
   admission='
 import { pathToFileURL } from "node:url";
@@ -269,7 +318,6 @@ try {
 fi
 
 seed_data_root
-PROVIDER_SECRET_ENV_NAMES="$(resolve_provider_secret_env_names)"
 
 if [[ "${SEED_ONLY}" == "1" ]]; then
   echo "Seed-only mode complete."
@@ -284,12 +332,6 @@ docker_env_args=(
   --env BETTER_AUTH_SECRET
   --env OPENKIT_DATA_ROOT=/data/openkit
 )
-
-while IFS= read -r env_name; do
-  if [[ -n "${env_name}" && -n "${!env_name:-}" ]]; then
-    docker_env_args+=(--env "${env_name}")
-  fi
-done <<<"${PROVIDER_SECRET_ENV_NAMES}"
 
 docker run \
   -d \

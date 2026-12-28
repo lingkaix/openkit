@@ -6,14 +6,32 @@ CONTAINER_NAME="${OPENKIT_APP_SMOKE_CONTAINER:-openkit-app-persistence-smoke-$$}
 WORKSPACE_NAME="${OPENKIT_APP_SMOKE_WORKSPACE:-OpenKit app persistence smoke $$}"
 BASE_URL="http://127.0.0.1:8080"
 DATA_ROOT_CREATED="0"
+DATA_ROOT_SEED="0"
 CHECK_FAILURES=0
+
+path_present() {
+  local target="$1"
+  [[ -e "${target}" || -L "${target}" ]]
+}
 
 if [[ -n "${OPENKIT_APP_SMOKE_DATA_ROOT:-}" ]]; then
   DATA_ROOT="${OPENKIT_APP_SMOKE_DATA_ROOT}"
-  mkdir -p "${DATA_ROOT}"
+  if [[ "${OPENKIT_APP_SMOKE_ASSERT_ONLY:-0}" == "1" ]]; then
+    if ! path_present "${DATA_ROOT}" || [[ -L "${DATA_ROOT}" || ! -d "${DATA_ROOT}" ]]; then
+      echo "Refusing OPENKIT_APP_SMOKE_DATA_ROOT ${DATA_ROOT}: assertion-only smoke requires an existing real directory and will not write through a link or a non-directory." >&2
+      exit 1
+    fi
+  elif path_present "${DATA_ROOT}"; then
+    echo "Refusing OPENKIT_APP_SMOKE_DATA_ROOT ${DATA_ROOT}: mutating persistence smoke requires a new disposable fixture and will not mount or write an existing path or link." >&2
+    exit 1
+  else
+    mkdir -p "${DATA_ROOT}"
+    DATA_ROOT_SEED="1"
+  fi
 else
   DATA_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/openkit-app-data.XXXXXX")"
   DATA_ROOT_CREATED="1"
+  DATA_ROOT_SEED="1"
 fi
 
 require_command() {
@@ -125,16 +143,21 @@ write_persistence_markers() {
     "${workspace_root}/logs/app-persistence-smoke.log"
 }
 
-# Seeds the server config for temporary smoke data roots.
-seed_server_config() {
+# Seeds Boot only for a smoke-created temporary data root.
+seed_boot_config() {
   local data_root="$1"
-  local config_path="${data_root}/config/server.jsonc"
+  local config_path="${data_root}/config/boot.jsonc"
 
-  mkdir -p "${data_root}/config"
-
-  if [[ -f "${config_path}" ]]; then
+  if [[ "${DATA_ROOT_SEED}" != "1" ]]; then
     return
   fi
+
+  if [[ -e "${config_path}" || -L "${config_path}" || -e "${data_root}/config/server.jsonc" || -L "${data_root}/config/server.jsonc" ]]; then
+    echo "Refusing to seed ${data_root}: configuration is already present on the smoke fixture." >&2
+    exit 1
+  fi
+
+  mkdir -p "${data_root}/config"
 
   cat >"${config_path}" <<'JSON'
 {
@@ -174,7 +197,7 @@ assert_data_root_layout() {
   fi
 
   assert_file_exists "${data_root}/server/db/core.sqlite" "data-root server/db/core.sqlite"
-  assert_file_exists "${data_root}/config/server.jsonc" "data-root config/server.jsonc"
+  assert_file_exists "${data_root}/config/boot.jsonc" "data-root config/boot.jsonc"
   assert_directory_exists "${data_root}/config/providers" "data-root config/providers"
   assert_directory_exists "${data_root}/config/agents" "data-root config/agents"
   assert_directory_exists "${data_root}/server/files" "data-root server/files"
@@ -291,7 +314,7 @@ require_command node
 
 docker image inspect "${IMAGE}" >/dev/null
 
-seed_server_config "${DATA_ROOT}"
+seed_boot_config "${DATA_ROOT}"
 start_container
 wait_for_url "${BASE_URL}/api/health"
 
