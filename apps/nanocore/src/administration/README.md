@@ -9,6 +9,7 @@ This directory has three parts: the private conversation in which an administrat
 - Core checks that the person is an administrator when the message comes and again before each Tool call. The model never sees a Token.
 - `administration-tools.ts` fixes the nine Tools and their order: read the configuration and its schema, propose and dispatch a change, list, show, prepare and recover Worker environments, and read the state of the Host. There is no shell and no other Tool.
 - A proposed change is an Artifact. A person applies it with `administration.configuration-apply` after they read it. The dispatch Tool applies a candidate only when a loaded Policy statement already allows exactly that; `../config/worker-git-read-delegation.ts` decides it.
+- `configuration-tools.ts` sends Policy proposals to [History](../history/README.md) on the authenticated person's private Thread. Only a newly acknowledged Tool admission can start preparation. Inspection cannot resume a Tool or authorize publication.
 - Activating or purging a Worker environment stays with a person.
 - `administration.conversation-submit` waits up to 50 seconds for the answer and otherwise returns `202` with `outcome: 'accepted'` and the running Turn while the work continues.
 - `nanohost.runtime-target` gives the last stored state of the Host with its time. It does not ask the Host.
