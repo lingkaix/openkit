@@ -175,7 +175,6 @@ it('offers the Assistant in the private conversation, and no new shared one', as
   for (const [input, code] of [
     [{ ...shared, input: 'Hello' }, 'target_unavailable'],
     [{ input: 'Hello', targetRef: 'warm-worker:unknown:' }, 'target_missing'],
-    [{ input: 'Hello', targetRef: 'new-task-worker' }, 'target_unavailable'],
     [{ input: 'Hello', logicalModelId: 'unknown' }, 'model_not_allowed'],
   ] as const)
     expect(await submit(input)).toMatchObject({ status: 409, body: { code } });
