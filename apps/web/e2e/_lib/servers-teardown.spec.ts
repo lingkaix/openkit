@@ -1,5 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { expect, test } from '@playwright/test';
+import type { Core, Reply } from '../../../nanocore/src/test-support/core-process.js';
+import type { ModelProvider } from '../../../nanocore/src/test-support/model-provider-stub.js';
 import {
   type StopProcessOps,
   type StoppableChildProcess,
@@ -7,6 +9,13 @@ import {
   teardownAfterFailure,
   teardownIsolatedWebStack,
 } from './servers.js';
+import {
+  configureStandInHost,
+  type StandInHostHandle,
+  type StandInOwner,
+  startStandInWorkers,
+  stopStandInWorkersHandles,
+} from './stand-in-workers.js';
 
 interface InertChildOptions {
   readonly exitOn?: NodeJS.Signals | 'never';
@@ -516,5 +525,458 @@ test.describe('isolated Web stack teardown safety (inert spies)', () => {
     expect(events.indexOf('root-removed')).toBeGreaterThan(bothStoppedAt);
     expect(events).not.toContain('workers-disconnect-only');
     expect(events).not.toContain('workers-provider-only');
+  });
+
+  test('post-handoff: Host disconnect rejection blocks root removal and Host port release while closing provider and preserving startup failure', async () => {
+    const clock = makeClock();
+    const core = new InertChild({ exitOn: 'SIGTERM' });
+    const web = new InertChild({ exitOn: 'never' });
+    let providerCloseCalls = 0;
+    let hostPortsReleased = 0;
+    let rootsRemoved = 0;
+    const startupError = new Error('Web dev server launch timed out.');
+    const disconnectError = new Error('Host disconnect timed out.');
+
+    let caught: unknown;
+    try {
+      await teardownAfterFailure(startupError, () =>
+        teardownIsolatedWebStack({
+          processStops: [
+            () => stopProcess(core, undefined, clock.ops),
+            () =>
+              stopProcess(web, 5155, {
+                ...clock.ops,
+                kill: (_pid, signal) => {
+                  if (signal === 0) throw makeErrno('ESRCH', 'No such process');
+                },
+              }),
+          ],
+          workers: {
+            stop: () =>
+              stopStandInWorkersHandles({
+                disconnect: async () => {
+                  throw disconnectError;
+                },
+                closeProvider: async () => {
+                  providerCloseCalls += 1;
+                },
+                releasePorts: () => {
+                  hostPortsReleased += 1;
+                },
+              }),
+            disconnect: async () => {
+              throw disconnectError;
+            },
+            closeProvider: async () => {
+              providerCloseCalls += 1;
+            },
+          },
+          removeRoots: [
+            async () => {
+              rootsRemoved += 1;
+            },
+          ],
+        })
+      );
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(AggregateError);
+    const aggregate = caught as AggregateError;
+    expect(aggregate.errors[0]).toBe(startupError);
+    expect(aggregate.errors).toContain(disconnectError);
+    expect(providerCloseCalls).toBe(1);
+    expect(hostPortsReleased).toBe(0);
+    expect(rootsRemoved).toBe(0);
+  });
+
+  test('stand-in Worker stop closes model provider and retains Host ports when Host disconnect rejects', async () => {
+    let providerCloseCalls = 0;
+    let hostPortsReleased = 0;
+    const disconnectError = new Error('Host disconnect failed.');
+    const providerError = new Error('Model provider close failed.');
+
+    let caught: unknown;
+    try {
+      await stopStandInWorkersHandles({
+        disconnect: async () => {
+          throw disconnectError;
+        },
+        closeProvider: async () => {
+          providerCloseCalls += 1;
+          throw providerError;
+        },
+        releasePorts: () => {
+          hostPortsReleased += 1;
+        },
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(AggregateError);
+    const aggregate = caught as AggregateError;
+    expect(aggregate.errors).toEqual([disconnectError, providerError]);
+    expect(providerCloseCalls).toBe(1);
+    expect(hostPortsReleased).toBe(0);
+  });
+
+  test('stand-in Worker stop releases Host ports only after Host disconnect confirms stopped', async () => {
+    const events: string[] = [];
+
+    await stopStandInWorkersHandles({
+      disconnect: async () => {
+        events.push('host-disconnected');
+      },
+      closeProvider: async () => {
+        events.push('provider-closed');
+      },
+      releasePorts: () => {
+        events.push('host-ports-released');
+      },
+    });
+
+    expect(events).toEqual(['host-disconnected', 'provider-closed', 'host-ports-released']);
+  });
+
+  test('pre-handoff: Host registered before connect is disconnected on prepareImage rejection, blocking root removal and port release if disconnect rejects', async () => {
+    const clock = makeClock();
+    const core = new InertChild({ exitOn: 'SIGTERM' });
+    let pendingHost: Pick<StandInHostHandle, 'disconnect'> | undefined;
+    let hostConnected = 0;
+    let hostDisconnected = 0;
+    let workerProviderClosed = 0;
+    let rootsRemoved = 0;
+    let hostPortsReleased = 0;
+    const prepareError = new Error('Worker preparation failed.');
+    const disconnectError = new Error('Pending Host disconnect failed.');
+
+    const fakeOwner: StandInOwner = {
+      email: 'owner@example.test',
+      password: 'unused',
+      session: { cookie: 'sid=1', authorization: 'Bearer tok' },
+      token: 'tok',
+      tokenId: 'tok_1',
+    };
+    const fakeCore = {
+      baseUrl: 'http://127.0.0.1:1',
+      dataRoot: '/inert',
+      call: async (operation: string): Promise<Reply> => ({
+        status: operation === 'nanohost.enroll' ? 201 : 200,
+        body: {},
+        raw: '{}',
+      }),
+    } as unknown as Core;
+    const fakeProvider = {
+      close: async () => {
+        workerProviderClosed += 1;
+      },
+    } as unknown as ModelProvider;
+
+    let caught: unknown;
+    try {
+      await startStandInWorkers(
+        'http://127.0.0.1:1',
+        '/inert',
+        { port: 24_001, slots: '/inert/slots' },
+        fakeProvider,
+        'http://127.0.0.1:2',
+        {
+          onHost: (host) => {
+            pendingHost = host;
+          },
+          bootstrapOwner: async () => fakeOwner,
+          createCore: () => fakeCore,
+          readServerConfig: async () => JSON.stringify({ nanohost: { identityId: 'stand-in' } }),
+          createHost: () => ({
+            connect: async () => {
+              hostConnected += 1;
+            },
+            disconnect: async () => {
+              hostDisconnected += 1;
+              throw disconnectError;
+            },
+          }),
+          prepare: async () => {
+            throw prepareError;
+          },
+        }
+      );
+    } catch (error) {
+      try {
+        await teardownAfterFailure(error, () =>
+          teardownIsolatedWebStack({
+            processStops: [() => stopProcess(core, undefined, clock.ops)],
+            ...(pendingHost ? { hostStops: [() => pendingHost!.disconnect()] } : {}),
+            alwaysCloseHandles: [() => fakeProvider.close()],
+            removeRoots: [
+              async () => {
+                rootsRemoved += 1;
+              },
+            ],
+            releasePreHandoffHostPorts: () => {
+              hostPortsReleased += 1;
+            },
+          })
+        );
+      } catch (combined) {
+        caught = combined;
+      }
+    }
+
+    expect(hostConnected).toBe(1);
+    expect(pendingHost).toBeDefined();
+    expect(hostDisconnected).toBe(1);
+    expect(workerProviderClosed).toBe(1);
+    expect(rootsRemoved).toBe(0);
+    expect(hostPortsReleased).toBe(0);
+    expect(caught).toBeInstanceOf(AggregateError);
+    const aggregate = caught as AggregateError;
+    expect(aggregate.errors[0]).toBe(prepareError);
+    expect(aggregate.errors).toContain(disconnectError);
+  });
+
+  test('pre-handoff: confirmed disconnect of Host registered before connect allows root removal and Host port release while preserving activateImage failure', async () => {
+    const clock = makeClock();
+    const core = new InertChild({ exitOn: 'SIGTERM' });
+    const events: string[] = [];
+    core.once('exit', () => events.push('core-exited'));
+    let pendingHost: Pick<StandInHostHandle, 'disconnect'> | undefined;
+    const activateError = new Error('Worker activation failed.');
+
+    const fakeOwner: StandInOwner = {
+      email: 'owner@example.test',
+      password: 'unused',
+      session: { cookie: 'sid=1', authorization: 'Bearer tok' },
+      token: 'tok',
+      tokenId: 'tok_1',
+    };
+    const fakeCore = {
+      baseUrl: 'http://127.0.0.1:1',
+      dataRoot: '/inert',
+      call: async (operation: string): Promise<Reply> => ({
+        status: operation === 'nanohost.enroll' ? 201 : 200,
+        body: {},
+        raw: '{}',
+      }),
+    } as unknown as Core;
+    const fakeProvider = {
+      close: async () => {
+        events.push('provider-closed');
+      },
+    } as unknown as ModelProvider;
+
+    let caught: unknown;
+    try {
+      await startStandInWorkers(
+        'http://127.0.0.1:1',
+        '/inert',
+        { port: 24_002, slots: '/inert/slots' },
+        fakeProvider,
+        'http://127.0.0.1:2',
+        {
+          onHost: (host) => {
+            pendingHost = host;
+          },
+          bootstrapOwner: async () => fakeOwner,
+          createCore: () => fakeCore,
+          readServerConfig: async () => JSON.stringify({ nanohost: { identityId: 'stand-in' } }),
+          createHost: () => ({
+            connect: async () => {
+              events.push('host-connected');
+            },
+            disconnect: async () => {
+              events.push('host-disconnected');
+            },
+          }),
+          prepare: async () => ({ state: 'resolved', result: { id: 'img_1' } }),
+          activate: async () => {
+            throw activateError;
+          },
+        }
+      );
+    } catch (error) {
+      try {
+        await teardownAfterFailure(error, () =>
+          teardownIsolatedWebStack({
+            processStops: [() => stopProcess(core, undefined, clock.ops)],
+            ...(pendingHost ? { hostStops: [() => pendingHost!.disconnect()] } : {}),
+            alwaysCloseHandles: [() => fakeProvider.close()],
+            removeRoots: [
+              async () => {
+                events.push('root-removed');
+              },
+            ],
+            releasePreHandoffHostPorts: () => {
+              events.push('host-ports-released');
+            },
+          })
+        );
+      } catch (combined) {
+        caught = combined;
+      }
+    }
+
+    expect(caught).toBe(activateError);
+    expect(pendingHost).toBeDefined();
+    expect(events).toContain('core-exited');
+    expect(events).toContain('host-disconnected');
+    const ownersStoppedAt = Math.max(
+      events.indexOf('core-exited'),
+      events.indexOf('host-disconnected')
+    );
+    expect(events.indexOf('root-removed')).toBeGreaterThan(ownersStoppedAt);
+    expect(events.indexOf('host-ports-released')).toBeGreaterThan(events.indexOf('root-removed'));
+  });
+
+  test('standalone startStandInWorkers disconnects Host on prepareImage failure and preserves both errors when disconnect also rejects', async () => {
+    let hostDisconnected = 0;
+    const prepareError = new Error('Standalone preparation failed.');
+    const disconnectError = new Error('Standalone disconnect failed.');
+    const fakeOwner: StandInOwner = {
+      email: 'owner@example.test',
+      password: 'unused',
+      session: { cookie: 'sid=1', authorization: 'Bearer tok' },
+      token: 'tok',
+      tokenId: 'tok_1',
+    };
+    const fakeCore = {
+      baseUrl: 'http://127.0.0.1:1',
+      dataRoot: '/inert',
+      call: async (operation: string): Promise<Reply> => ({
+        status: operation === 'nanohost.enroll' ? 201 : 200,
+        body: {},
+        raw: '{}',
+      }),
+    } as unknown as Core;
+
+    let caught: unknown;
+    try {
+      await startStandInWorkers(
+        'http://127.0.0.1:1',
+        '/inert',
+        { port: 24_003, slots: '/inert/slots' },
+        { close: async () => {} } as unknown as ModelProvider,
+        'http://127.0.0.1:2',
+        {
+          bootstrapOwner: async () => fakeOwner,
+          createCore: () => fakeCore,
+          readServerConfig: async () => JSON.stringify({ nanohost: { identityId: 'stand-in' } }),
+          createHost: () => ({
+            connect: async () => {},
+            disconnect: async () => {
+              hostDisconnected += 1;
+              throw disconnectError;
+            },
+          }),
+          prepare: async () => {
+            throw prepareError;
+          },
+        }
+      );
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(hostDisconnected).toBe(1);
+    expect(caught).toBeInstanceOf(AggregateError);
+    const aggregate = caught as AggregateError;
+    expect(aggregate.errors).toEqual([prepareError, disconnectError]);
+  });
+
+  test('configureStandInHost releases reserved Host port when mkdir fails and preserves cleanup error', async () => {
+    let released = 0;
+    let removedSlots = 0;
+    const mkdirError = new Error('mkdir EACCES');
+    const releaseError = new Error('releaseHostPorts failed');
+
+    let caught: unknown;
+    try {
+      await configureStandInHost('/inert/data-root', {
+        readConfiguredPorts: async () => new Set(),
+        reservePort: async () => 25_001,
+        releasePorts: () => {
+          released += 1;
+          throw releaseError;
+        },
+        mkdir: async () => {
+          throw mkdirError;
+        },
+        rm: async () => {
+          removedSlots += 1;
+        },
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(released).toBe(1);
+    expect(removedSlots).toBe(0);
+    expect(caught).toBeInstanceOf(AggregateError);
+    const aggregate = caught as AggregateError;
+    expect(aggregate.errors).toEqual([mkdirError, releaseError]);
+  });
+
+  test('configureStandInHost releases reserved Host port and removes created slots when writeFile fails', async () => {
+    let released = 0;
+    const removedPaths: string[] = [];
+    const writeError = new Error('writeFile ENOSPC');
+
+    await expect(
+      configureStandInHost('/inert/data-root', {
+        readConfiguredPorts: async () => new Set(),
+        reservePort: async () => 25_002,
+        releasePorts: () => {
+          released += 1;
+        },
+        mkdir: async () => undefined,
+        rm: async (path) => {
+          removedPaths.push(path);
+        },
+        readFile: async (path) =>
+          path.endsWith('layout.json')
+            ? JSON.stringify({ deploymentId: 'dep_1' })
+            : JSON.stringify({ schemaVersion: 1 }),
+        writeFile: async () => {
+          throw writeError;
+        },
+      })
+    ).rejects.toBe(writeError);
+
+    expect(released).toBe(1);
+    expect(removedPaths).toHaveLength(1);
+    expect(removedPaths[0]).toContain('host-credentials-');
+  });
+
+  test('configureStandInHost keeps reserved Host port and slots on success', async () => {
+    let released = 0;
+    let removedSlots = 0;
+    let writtenPath = '';
+
+    const place = await configureStandInHost('/inert/data-root', {
+      readConfiguredPorts: async () => new Set([4000]),
+      reservePort: async () => 25_003,
+      releasePorts: () => {
+        released += 1;
+      },
+      mkdir: async () => undefined,
+      rm: async () => {
+        removedSlots += 1;
+      },
+      readFile: async (path) =>
+        path.endsWith('layout.json')
+          ? JSON.stringify({ deploymentId: 'dep_1' })
+          : JSON.stringify({ schemaVersion: 1 }),
+      writeFile: async (path) => {
+        writtenPath = path;
+      },
+    });
+
+    expect(place.port).toBe(25_003);
+    expect(place.slots).toContain('host-credentials-');
+    expect(writtenPath).toBe('/inert/data-root/config/server.jsonc');
+    expect(released).toBe(0);
+    expect(removedSlots).toBe(0);
   });
 });

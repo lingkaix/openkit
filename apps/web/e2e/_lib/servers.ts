@@ -188,6 +188,7 @@ export async function startIsolatedWebStack(
   let webUrl = webUrls[0]!;
   let demo: LocalDemoSetup | null = null;
   let workers: StandInWorkers | null = null;
+  let pendingWorkerHost: Pick<OutsideHost, 'disconnect'> | undefined;
   let workerProvider: ModelProvider | undefined;
   let hostPortReserved = false;
   let assistantProvider: Awaited<ReturnType<typeof startFixtureAssistantProvider>> | undefined;
@@ -364,6 +365,7 @@ export async function startIsolatedWebStack(
   const stop = async (): Promise<void> => {
     const activeWorkers = workers;
     const activeWebChild = web.child;
+    const activePendingWorkerHost = pendingWorkerHost;
     const activeWorkerProvider = workerProvider;
     const activeAssistantProvider = assistantProvider;
     const activeAdministrationProvider = administrationProvider;
@@ -374,6 +376,9 @@ export async function startIsolatedWebStack(
           ? [() => stopProcess(activeWebChild, useWebProcessGroup ? activeWebChild.pid : undefined)]
           : []),
       ],
+      ...(activePendingWorkerHost
+        ? { hostStops: [() => activePendingWorkerHost.disconnect()] }
+        : {}),
       alwaysCloseHandles: [
         ...(activeWorkerProvider ? [() => activeWorkerProvider.close()] : []),
         ...(activeAssistantProvider ? [() => activeAssistantProvider.stop()] : []),
@@ -431,7 +436,12 @@ export async function startIsolatedWebStack(
       hostPortReserved = true;
       core = spawnCore();
       await waitForHttp(`${coreUrl}/api/health`, core, coreInstanceOwnsPort, () => coreFailureCode);
-      workers = await startStandInWorkers(coreUrl, dataRoot, place, workerProvider, webUrls[0]!);
+      workers = await startStandInWorkers(coreUrl, dataRoot, place, workerProvider, webUrls[0]!, {
+        onHost: (host) => {
+          pendingWorkerHost = host;
+        },
+      });
+      pendingWorkerHost = undefined;
       workerProvider = undefined;
       hostPortReserved = false;
       demo = await setupLocalDemo(coreUrl, workers.owner.session);
@@ -1028,6 +1038,7 @@ export interface StopProcessOps {
  */
 export interface IsolatedWebStackTeardownOwners {
   readonly processStops: readonly (() => Promise<void>)[];
+  readonly hostStops?: readonly (() => Promise<void>)[];
   readonly alwaysCloseHandles?: readonly (() => Promise<void>)[];
   readonly workers?: {
     readonly stop: () => Promise<void>;
@@ -1059,9 +1070,9 @@ export function combineFailureWithTeardownError(
 }
 
 /**
- * Runs isolated Web stack teardown: settles every process stop before touching handles, closes
- * independent handles even when a process stop is uncertain, and removes roots or releases Host
- * ports only when every process owner is positively confirmed stopped.
+ * Runs isolated Web stack teardown: settles every process and Host stop before touching handles,
+ * closes independent handles even when an owner stop is uncertain, and removes roots or releases
+ * Host ports only when every process and Host owner is positively confirmed stopped.
  */
 export async function teardownIsolatedWebStack(
   owners: IsolatedWebStackTeardownOwners
@@ -1070,26 +1081,52 @@ export async function teardownIsolatedWebStack(
   const processErrors = processResults
     .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
     .map((result) => result.reason);
-  const allProcessesStopped = processErrors.length === 0;
+  const hostResults = await Promise.allSettled(
+    (owners.hostStops ?? []).map((stopHost) => stopHost())
+  );
+  const hostErrors = hostResults
+    .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+    .map((result) => result.reason);
+  const allProcessesAndPendingHostsStopped = processErrors.length === 0 && hostErrors.length === 0;
 
-  const handleClosers: (() => Promise<void>)[] = [...(owners.alwaysCloseHandles ?? [])];
+  let workersStoppedCleanly = true;
+  const workerErrors: unknown[] = [];
   if (owners.workers) {
-    if (allProcessesStopped) {
-      handleClosers.push(() => owners.workers!.stop());
+    if (allProcessesAndPendingHostsStopped) {
+      try {
+        await owners.workers.stop();
+      } catch (error) {
+        workersStoppedCleanly = false;
+        if (error instanceof AggregateError) {
+          workerErrors.push(...error.errors);
+        } else {
+          workerErrors.push(error);
+        }
+      }
     } else {
-      handleClosers.push(
-        () => owners.workers!.disconnect(),
-        () => owners.workers!.closeProvider()
-      );
+      const partialWorkerResults = await Promise.allSettled([
+        owners.workers.disconnect(),
+        owners.workers.closeProvider(),
+      ]);
+      for (const result of partialWorkerResults) {
+        if (result.status === 'rejected') {
+          workersStoppedCleanly = false;
+          workerErrors.push(result.reason);
+        }
+      }
     }
   }
-  const handleResults = await Promise.allSettled(handleClosers.map((closeOne) => closeOne()));
+
+  const handleResults = await Promise.allSettled(
+    (owners.alwaysCloseHandles ?? []).map((closeOne) => closeOne())
+  );
   const handleErrors = handleResults
     .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
     .map((result) => result.reason);
 
+  const allOwnersStopped = allProcessesAndPendingHostsStopped && workersStoppedCleanly;
   const cleanupErrors: unknown[] = [];
-  if (allProcessesStopped) {
+  if (allOwnersStopped) {
     const rootResults = await Promise.allSettled(
       (owners.removeRoots ?? []).map((removeOne) => removeOne())
     );
@@ -1105,7 +1142,13 @@ export async function teardownIsolatedWebStack(
     }
   }
 
-  const allErrors = [...processErrors, ...handleErrors, ...cleanupErrors];
+  const allErrors = [
+    ...processErrors,
+    ...hostErrors,
+    ...workerErrors,
+    ...handleErrors,
+    ...cleanupErrors,
+  ];
   if (allErrors.length === 1) {
     throw allErrors[0];
   }

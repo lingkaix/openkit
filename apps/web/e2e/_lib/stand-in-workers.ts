@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
@@ -82,36 +82,161 @@ export async function seedStandInModel(dataRoot: string, provider: ModelProvider
   await applyModelProvider(dataRoot, provider);
 }
 
+/** Injectable hooks for deterministic, inert testing of Host setup cleanup. */
+export interface ConfigureStandInHostOps {
+  readonly readConfiguredPorts?: (dataRoot: string) => Promise<ReadonlySet<number>>;
+  readonly reservePort?: (exclude: ReadonlySet<number>) => Promise<number>;
+  readonly releasePorts?: () => void;
+  readonly mkdir?: (path: string, options: { recursive: true }) => Promise<string | undefined>;
+  readonly rm?: (path: string, options: { force: true; recursive: true }) => Promise<void>;
+  readonly readFile?: (path: string, encoding: 'utf8') => Promise<string>;
+  readonly writeFile?: (path: string, content: string) => Promise<void>;
+}
+
+/** Minimal Host lifecycle handle required by Worker setup and teardown. */
+export interface StandInHostHandle {
+  connect(): Promise<void>;
+  disconnect(): Promise<void>;
+}
+
+/** Injectable hooks for deterministic, inert testing of Worker startup and teardown. */
+export interface StartStandInWorkersOps {
+  readonly onHost?: (host: Pick<OutsideHost, 'disconnect'>) => void;
+  readonly bootstrapOwner?: (
+    coreUrl: string,
+    dataRoot: string,
+    origin: string
+  ) => Promise<StandInOwner>;
+  readonly createCore?: (coreUrl: string, dataRoot: string) => Core;
+  readonly readServerConfig?: (path: string, encoding: 'utf8') => Promise<string>;
+  readonly createHost?: (place: {
+    readonly port: number;
+    readonly slots: string;
+  }) => StandInHostHandle;
+  readonly prepare?: (
+    core: Core,
+    host: OutsideHost,
+    administrator: Person
+  ) => Promise<{ readonly state: string; readonly result: unknown }>;
+  readonly activate?: (core: Core, administrator: Person, result: unknown) => Promise<Reply>;
+  readonly releasePorts?: () => void;
+}
+
+function formatWorkerError(value: unknown): string {
+  return value instanceof Error ? value.message : String(value);
+}
+
+function combineWithCleanupError(primary: unknown, cleanup: unknown): AggregateError {
+  const cleanupErrors = cleanup instanceof AggregateError ? cleanup.errors : [cleanup];
+  return new AggregateError(
+    [primary, ...cleanupErrors],
+    `${formatWorkerError(primary)}; teardown failed: ${cleanupErrors.map(formatWorkerError).join('; ')}`
+  );
+}
+
+/**
+ * Stops the stand-in Host, settles the model provider close even if disconnect fails,
+ * and releases reserved Host ports only when Host disconnect positively succeeded.
+ */
+export async function stopStandInWorkersHandles(handles: {
+  readonly disconnect: () => Promise<void>;
+  readonly closeProvider: () => Promise<void>;
+  readonly releasePorts: () => void;
+}): Promise<void> {
+  const errors: unknown[] = [];
+  let hostDisconnected = false;
+  try {
+    await handles.disconnect();
+    hostDisconnected = true;
+  } catch (error) {
+    errors.push(error);
+  }
+  try {
+    await handles.closeProvider();
+  } catch (error) {
+    errors.push(error);
+  }
+  if (hostDisconnected) {
+    try {
+      handles.releasePorts();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) {
+    throw new AggregateError(
+      errors,
+      `Stand-in Worker stop failed (${errors.length} errors): ${errors.map(formatWorkerError).join('; ')}`
+    );
+  }
+}
+
 /** Names one Host in the authored configuration of a stopped Core. */
 export async function configureStandInHost(
-  dataRoot: string
+  dataRoot: string,
+  ops?: ConfigureStandInHostOps
 ): Promise<{ readonly port: number; readonly slots: string }> {
-  const port = await reserveHostPort(await configuredCorePorts(dataRoot));
+  const readPorts = ops?.readConfiguredPorts ?? configuredCorePorts;
+  const reserve = ops?.reservePort ?? reserveHostPort;
+  const releasePorts = ops?.releasePorts ?? releaseHostPorts;
+  const mkdirFn = ops?.mkdir ?? mkdir;
+  const rmFn = ops?.rm ?? rm;
+  const readFileFn = ops?.readFile ?? readFile;
+  const writeFileFn = ops?.writeFile ?? writeFile;
+  const port = await reserve(await readPorts(dataRoot));
   const slots = join(dirname(dataRoot), `host-credentials-${randomUUID()}`);
-  await mkdir(slots, { recursive: true });
-  const { deploymentId } = JSON.parse(
-    await readFile(join(dataRoot, 'server', 'layout.json'), 'utf8')
-  ) as { deploymentId: string };
-  const path = join(dataRoot, 'config', 'server.jsonc');
-  const authored = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
-  await writeFile(
-    path,
-    JSON.stringify({
-      ...authored,
-      nanohost: {
-        bind: { host: '127.0.0.1', port },
-        credentialRef: 'nanohost-transport:stand-in',
-        credentialSlots: {
-          A: { secretPath: join(slots, 'A.token'), companionPath: join(slots, 'A.meta') },
-          B: { secretPath: join(slots, 'B.token'), companionPath: join(slots, 'B.meta') },
+  let slotsCreated = false;
+  try {
+    await mkdirFn(slots, { recursive: true });
+    slotsCreated = true;
+    const { deploymentId } = JSON.parse(
+      await readFileFn(join(dataRoot, 'server', 'layout.json'), 'utf8')
+    ) as { deploymentId: string };
+    const path = join(dataRoot, 'config', 'server.jsonc');
+    const authored = JSON.parse(await readFileFn(path, 'utf8')) as Record<string, unknown>;
+    await writeFileFn(
+      path,
+      JSON.stringify({
+        ...authored,
+        nanohost: {
+          bind: { host: '127.0.0.1', port },
+          credentialRef: 'nanohost-transport:stand-in',
+          credentialSlots: {
+            A: { secretPath: join(slots, 'A.token'), companionPath: join(slots, 'A.meta') },
+            B: { secretPath: join(slots, 'B.token'), companionPath: join(slots, 'B.meta') },
+          },
+          deploymentId,
+          identityId: 'stand-in-host',
+          rendezvousUrl: `http://127.0.0.1:${port}`,
         },
-        deploymentId,
-        identityId: 'stand-in-host',
-        rendezvousUrl: `http://127.0.0.1:${port}`,
-      },
-    })
-  );
-  return { port, slots };
+      })
+    );
+    return { port, slots };
+  } catch (error) {
+    const cleanupErrors: unknown[] = [];
+    try {
+      releasePorts();
+    } catch (cleanupError) {
+      cleanupErrors.push(cleanupError);
+    }
+    if (slotsCreated) {
+      try {
+        await rmFn(slots, { force: true, recursive: true });
+      } catch (cleanupError) {
+        cleanupErrors.push(cleanupError);
+      }
+    }
+    if (cleanupErrors.length > 0) {
+      throw combineWithCleanupError(
+        error,
+        cleanupErrors.length === 1
+          ? cleanupErrors[0]
+          : new AggregateError(cleanupErrors, cleanupErrors.map(formatWorkerError).join('; '))
+      );
+    }
+    throw error;
+  }
 }
 
 /** Public JSON caller for one running Core. */
@@ -213,10 +338,18 @@ export async function startStandInWorkers(
   dataRoot: string,
   place: { readonly port: number; readonly slots: string },
   provider: ModelProvider,
-  origin: string
+  origin: string,
+  ops?: StartStandInWorkersOps
 ): Promise<StandInWorkers> {
-  const owner = await bootstrapStandInOwner(coreUrl, dataRoot, origin);
-  const core = publicCore(coreUrl, dataRoot);
+  const bootstrapOwner = ops?.bootstrapOwner ?? bootstrapStandInOwner;
+  const createCore = ops?.createCore ?? publicCore;
+  const readServerConfig = ops?.readServerConfig ?? readFile;
+  const createHost = ops?.createHost ?? ((p) => new OutsideHost(p));
+  const prepare = ops?.prepare ?? prepareImage;
+  const activate = ops?.activate ?? activateImage;
+  const releasePorts = ops?.releasePorts ?? releaseHostPorts;
+  const owner = await bootstrapOwner(coreUrl, dataRoot, origin);
+  const core = createCore(coreUrl, dataRoot);
   const session = { cookie: owner.session.cookie ?? '' };
   ok(await core.call('token.set-delegation', { tokenId: owner.tokenId, enabled: true }, session));
   const administrator: Person = {
@@ -224,10 +357,10 @@ export async function startStandInWorkers(
     email: owner.email,
     session,
   };
-  const host = new OutsideHost(place);
+  const host = createHost(place) as OutsideHost;
   const configuredHostId =
     (
-      JSON.parse(await readFile(join(dataRoot, 'config', 'server.jsonc'), 'utf8')) as {
+      JSON.parse(await readServerConfig(join(dataRoot, 'config', 'server.jsonc'), 'utf8')) as {
         nanohost?: { identityId?: string };
       }
     ).nanohost?.identityId ?? 'stand-in-host';
@@ -243,22 +376,42 @@ export async function startStandInWorkers(
   if (enrolled.status !== 201) {
     throw new Error(`nanohost.enroll returned HTTP ${enrolled.status}: ${enrolled.raw}`);
   }
-  await host.connect();
-  const preparation = await prepareImage(core, host, administrator);
-  if (preparation.state !== 'resolved') {
-    throw new Error(`Worker preparation ended as ${preparation.state}.`);
+  ops?.onHost?.(host);
+  try {
+    await host.connect();
+    const preparation = await prepare(core, host, administrator);
+    if (preparation.state !== 'resolved') {
+      throw new Error(`Worker preparation ended as ${preparation.state}.`);
+    }
+    ok(await activate(core, administrator, preparation.result as never));
+  } catch (error) {
+    if (ops?.onHost) {
+      throw error;
+    }
+    let disconnectError: unknown;
+    let disconnectFailed = false;
+    try {
+      await host.disconnect();
+    } catch (cleanupError) {
+      disconnectError = cleanupError;
+      disconnectFailed = true;
+    }
+    if (disconnectFailed) {
+      throw combineWithCleanupError(error, disconnectError);
+    }
+    throw error;
   }
-  ok(await activateImage(core, administrator, preparation.result));
   return {
     host,
     owner,
     place,
     provider,
-    async stop() {
-      await host.disconnect();
-      await provider.close();
-      releaseHostPorts();
-    },
+    stop: () =>
+      stopStandInWorkersHandles({
+        disconnect: () => host.disconnect(),
+        closeProvider: () => provider.close(),
+        releasePorts,
+      }),
   };
 }
 
