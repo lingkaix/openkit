@@ -2501,12 +2501,14 @@ export const workerStorageBindingStorageOps = workerStorageBindingStorageOperati
 /** Reads one exact Volume binding off-Main. */
 export async function readWorkerStorageBindingOffMain(
   dataRoot: string,
-  storageRef: string
+  storageRef: string,
+  signal?: AbortSignal
 ): Promise<WorkerStorageBinding | null> {
   return getCoreStorageClient(dataRoot).read(
     nanohostTarget(dataRoot),
     workerStorageBindingStorageOps.get,
-    { storageRef }
+    { storageRef },
+    { signal }
   );
 }
 
@@ -2537,12 +2539,14 @@ export async function listWorkerStorageBindingsOffMain(
 /** Reads multiple Volume bindings by storageRef in order off-Main. */
 export async function readWorkerStorageBindingsByRefsOffMain(
   dataRoot: string,
-  storageRefs: readonly string[]
+  storageRefs: readonly string[],
+  signal?: AbortSignal
 ): Promise<(WorkerStorageBinding | null)[]> {
   return getCoreStorageClient(dataRoot).read(
     nanohostTarget(dataRoot),
     workerStorageBindingStorageOps.getMany,
-    { storageRefs }
+    { storageRefs },
+    { signal }
   );
 }
 
@@ -2624,7 +2628,8 @@ export async function findWorkerStoragePurgeCommitOffMain(
 export async function mutateWorkerStorageBindingOffMain(
   dataRoot: string,
   input: WorkerStorageBindingCommand,
-  deadline?: AbsoluteMonotonicDeadline
+  deadline?: AbsoluteMonotonicDeadline,
+  signal?: AbortSignal
 ): Promise<WorkerStorageBinding> {
   try {
     const client = getCoreStorageClient(dataRoot);
@@ -2635,7 +2640,10 @@ export async function mutateWorkerStorageBindingOffMain(
       workerStorageBindingStorageOps.mutate,
       input,
       deadline
-        ? { timeoutMs: Math.min(DEFAULT_STORAGE_CALL_TIMEOUT_MS, remainingTimeMs(deadline)) }
+        ? {
+            signal,
+            timeoutMs: Math.min(DEFAULT_STORAGE_CALL_TIMEOUT_MS, remainingTimeMs(deadline)),
+          }
         : undefined
     );
     return value;

@@ -2,7 +2,8 @@ import { allocateEntityId } from '@openkit/protocol';
 import type { NanoHostRuntimeTargetRecord } from '../hosts/nanohost-lifecycle.js';
 import type { AdmittedNanoHostTransportStorage } from '../hosts/nanohost-transport-owner.js';
 import { OperationError } from '../operation-error.js';
-import type { AbsoluteMonotonicDeadline } from '../storage/core-write-time.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import { type AbsoluteMonotonicDeadline, remainingTimeMs } from '../storage/core-write-time.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   nextWorkerStorageTargets,
@@ -176,6 +177,7 @@ async function admittedSelection<
   const { authorizedContributorRefs, proof } = await input.authorizeContributors(contributors);
   const { authorizeContributors: _callback, ...facts } = input;
   return {
+    proposed,
     contributors,
     proof,
     input: {
@@ -190,15 +192,25 @@ async function admittedSelection<
   };
 }
 
+interface Preparation {
+  readonly deadline: AbsoluteMonotonicDeadline;
+  readonly signal: AbortSignal;
+}
+
 /** Uses the admitted attachment publisher or falls back to the shared off-Main storage operation. */
 function prepareAttachmentPublisher(
   coreDb: Pick<CoreDb, 'dataRoot'>,
   admitted: AdmittedWorkerStorageAttachment | undefined,
-  deadline?: AbsoluteMonotonicDeadline
+  preparation?: Preparation
 ) {
   if (!admitted) {
     return (input: WorkerStorageAttachmentCommand) =>
-      mutateWorkerStorageBindingOffMain(coreDb.dataRoot, input, deadline);
+      mutateWorkerStorageBindingOffMain(
+        coreDb.dataRoot,
+        input,
+        preparation?.deadline,
+        preparation?.signal
+      );
   }
   const { target, attemptId, expectedAttempt } = admitted;
   return async (
@@ -249,7 +261,8 @@ function prepareAttachmentPublisher(
 async function readAttachmentBinding(
   coreDb: Pick<CoreDb, 'dataRoot'>,
   storageRef: string,
-  admitted?: AdmittedWorkerStorageAttachment
+  admitted?: AdmittedWorkerStorageAttachment,
+  signal?: AbortSignal
 ): Promise<WorkerStorageBinding> {
   if (admitted) {
     const result = await admitted.readSnapshot('nanohost.attachment-evidence', [storageRef]);
@@ -277,7 +290,7 @@ async function readAttachmentBinding(
     }
     return evidence.binding;
   }
-  const binding = await readWorkerStorageBindingOffMain(coreDb.dataRoot, storageRef);
+  const binding = await readWorkerStorageBindingOffMain(coreDb.dataRoot, storageRef, signal);
   if (!binding) {
     throw new WorkerStorageBindingError('not_found', 'Worker storage association was not found.');
   }
@@ -293,10 +306,9 @@ export async function createAndReserveWorkerStorageAttachment(
   > & { readonly deploymentId: string; readonly storageRef?: string },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
-  const { authorizeContributors, sandboxAllocation, beforePublish, preparationDeadline, ...facts } =
-    input;
+  const { authorizeContributors, sandboxAllocation, beforePublish, preparation, ...facts } = input;
   const snapshot = { ...structuredClone(facts), authorizeContributors };
-  const publish = prepareAttachmentPublisher(coreDb, owner, preparationDeadline);
+  const publish = prepareAttachmentPublisher(coreDb, owner, preparation);
   const storageRef = snapshot.storageRef ?? allocateEntityId('wst');
   const now = snapshot.now ?? new Date().toISOString();
   const { workspaceId, layout } = snapshot;
@@ -331,7 +343,7 @@ export async function reserveWorkerStorageAttachment(
     readonly sandboxAllocation: SandboxVolumeAllocationInput;
     /** Asks the current Host for a storage that it had before. */
     readonly inspect: (binding: WorkerStorageBinding) => Promise<WorkerStorageOnHost>;
-    readonly preparationDeadline?: AbsoluteMonotonicDeadline;
+    readonly preparation?: Preparation;
     /** Optional critical-section wrapper around ONLY the final SQLite publication after inspect completes. */
     readonly beforePublish?: <T>(commit: () => Promise<T>) => Promise<T>;
   },
@@ -342,12 +354,17 @@ export async function reserveWorkerStorageAttachment(
     sandboxAllocation,
     inspect,
     beforePublish,
-    preparationDeadline,
+    preparation,
     ...facts
   } = input;
   const snapshot = { ...structuredClone(facts), authorizeContributors };
-  const publish = prepareAttachmentPublisher(coreDb, owner, preparationDeadline);
-  const binding = await readAttachmentBinding(coreDb, snapshot.storageRef, owner);
+  const publish = prepareAttachmentPublisher(coreDb, owner, preparation);
+  const binding = await readAttachmentBinding(
+    coreDb,
+    snapshot.storageRef,
+    owner,
+    preparation?.signal
+  );
   const now = snapshot.now ?? new Date().toISOString();
   const admitted = await admittedSelection(
     binding,
@@ -372,32 +389,70 @@ export async function admitWorkerStorageContributor(
   coreDb: Pick<CoreDb, 'dataRoot'>,
   input: Omit<WorkerStorageAudienceSelection, 'expectedRevision'> & {
     readonly expectedRevision?: number | undefined;
+    readonly preparation?: Preparation;
     readonly now?: string;
     readonly reuseWorkSlotRef?: string;
   },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
-  const { authorizeContributors, expectedRevision, ...facts } = input;
+  const { authorizeContributors, expectedRevision, preparation, ...facts } = input;
   const snapshot = { ...structuredClone(facts), authorizeContributors };
-  const publish = prepareAttachmentPublisher(coreDb, owner);
-  const binding = await readAttachmentBinding(coreDb, snapshot.storageRef, owner);
+  const publish = prepareAttachmentPublisher(coreDb, owner, preparation);
+  const binding = await readAttachmentBinding(
+    coreDb,
+    snapshot.storageRef,
+    owner,
+    preparation?.signal
+  );
   const effectiveExpectedRevision = expectedRevision ?? binding.revision;
   if (binding.revision !== effectiveExpectedRevision) {
     throw workerStorageRevisionConflict();
   }
   const now = snapshot.now ?? new Date().toISOString();
   const admitted = await admittedSelection(binding, snapshot, now, binding.attachmentGeneration);
-  return publish(
-    {
-      ...admitted.input,
-      storageRef: binding.storageRef,
-      expectedRevision: effectiveExpectedRevision,
-      kind: 'admit-contributor',
-    },
-    binding,
-    admitted.contributors,
-    admitted.proof
-  );
+  try {
+    return await publish(
+      {
+        ...admitted.input,
+        storageRef: binding.storageRef,
+        expectedRevision: effectiveExpectedRevision,
+        kind: 'admit-contributor',
+      },
+      binding,
+      admitted.contributors,
+      admitted.proof
+    );
+  } catch (error) {
+    if (
+      !(error instanceof ControlStoreWorkerError && error.commit === 'unknown') ||
+      !preparation ||
+      preparation.signal.aborted ||
+      remainingTimeMs(preparation.deadline) <= 0
+    )
+      throw error;
+    // The same storage worker orders this read after the posted write. Only the original
+    // attachment and contributor (including its work slot) can authorize this attempt.
+    const current = await readAttachmentBinding(
+      coreDb,
+      binding.storageRef,
+      owner,
+      preparation.signal
+    ).catch(() => null);
+    if (
+      current?.state === 'attached' &&
+      current.storageRef === binding.storageRef &&
+      current.workspaceId === snapshot.workspaceId &&
+      current.attachmentGeneration === binding.attachmentGeneration &&
+      current.currentSandboxBindingRef === binding.currentSandboxBindingRef &&
+      current.contributors.some(
+        (one) =>
+          one.contributorRef === admitted.proposed.contributorRef &&
+          one.workSlotRef === admitted.proposed.workSlotRef
+      )
+    )
+      return current;
+    throw error;
+  }
 }
 
 /** Publishes the exact activateWorkerStorageAttachment fact write off-Main. */
