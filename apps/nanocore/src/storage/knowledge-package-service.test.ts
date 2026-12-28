@@ -36,7 +36,11 @@ import * as fileWorkerClient from './file-worker-client.js';
 import { installPackageFilesSync } from './file-worker-entry.js';
 import { workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
 import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
 
 // A check of a whole notebook parses every page. It belongs to the file worker, which this mock does not reach.
 vi.mock('../knowledge/notebook-validation.js', async (original) => ({
@@ -773,6 +777,7 @@ describe('knowledge package off-Main export and import', () => {
         `INSERT INTO users (id, display_name, email, status) VALUES (?, 'Owner', 'owner@example.test', 'active')`
       )
       .run(ownerId);
+    initializeFixturePolicy(fixture);
     const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
     const app = new Hono<{ Variables: { actor: Actor } }>();
     app.use('*', async (c, next) => {
@@ -839,8 +844,10 @@ describe('knowledge package off-Main export and import', () => {
         body: Buffer.concat(validTarChunks),
       })
     );
+    expect(reserveSpy).toHaveBeenCalledTimes(1);
     reserveSpy.mockRestore();
     expect(storageFailRes.status).toBe(503);
+    expect(await storageFailRes.json()).toMatchObject({ code: 'recovery_required' });
 
     // Real zero-capacity FileStorageAdmission with a real exported tar MUST return HTTP 507
     // storage_capacity_unavailable (never wrapped into HTTP 400 invalid_request).
@@ -937,6 +944,7 @@ describe('knowledge package off-Main export and import', () => {
         `INSERT INTO users (id, display_name, email, status) VALUES (?, 'Owner', 'owner@example.test', 'active')`
       )
       .run(ownerId);
+    initializeFixturePolicy(fixture);
     const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
     const app = new Hono<{ Variables: { actor: Actor } }>();
     app.use('*', async (c, next) => {

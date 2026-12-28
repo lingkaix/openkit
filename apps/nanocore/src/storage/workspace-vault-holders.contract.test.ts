@@ -20,7 +20,7 @@ import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { shutdownFileWorker } from './file-worker-client.js';
 import { ensureConfigTemplateSurface } from './fs-layout.js';
 import { createStagingReadTx } from './migrate.js';
-import { createStorageFixture } from './test-support/storage-fixture.js';
+import { createStorageFixture, initializeFixturePolicy } from './test-support/storage-fixture.js';
 
 it('keeps Workspace use history after a move without waiting for holders at the source', async () => {
   // A-VLT-5, A-VLT-13, A-VLT-30
@@ -34,6 +34,7 @@ it('keeps Workspace use history after a move without waiting for holders at the 
   const actor = { kind: 'local', userId } as const;
   try {
     ensureConfigTemplateSurface(dataRoot);
+    initializeFixturePolicy(fixture);
     await createVaultReferenceOffMain(dataRoot, {
       ...owner,
       referenceId,
