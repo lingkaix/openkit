@@ -1,7 +1,7 @@
 import { addAbortListener } from 'node:events';
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalJsonText, HOST_OBJECT_BLOB_MAX_BYTES, isEntityId } from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
+import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import {
   type HostDesiredObject,
   type HostDesiredSet,
@@ -200,6 +200,11 @@ export class NanoHostObjectExchangeError extends Error {
   }
 }
 
+// Internal placement outcome. A committed request withdrawn before emission has no Host answer.
+export class ImagePresenceCancelledBeforeContact extends Error {
+  readonly code = 'image_presence_cancelled_before_contact';
+}
+
 /** Active authenticated NanoHost session facts verified on every exchange request. */
 export interface NanoHostExchangeReadiness {
   readonly targetId: string;
@@ -273,7 +278,7 @@ export interface HostImageExecutionContext {
 export interface HostImageAdmitRequest {
   readonly objectId: string;
   readonly targetId?: string | undefined;
-  readonly operation: 'image.acquire' | 'image.build' | 'image.inspect';
+  readonly operation: 'image.acquire' | 'image.build' | 'image.inspect' | 'image.presence';
   readonly spec: HostImageObjectSpec;
   /** Raw UTF-8 Dockerfile bytes for image.build (persisted in `host_object_blobs`, FORMAT-03). */
   readonly dockerfileBody?: Buffer | undefined;
@@ -1563,6 +1568,7 @@ export function createNanoHostObjectExchange(
             operation === 'acquire' ||
             operation === 'build' ||
             operation === 'inspect' ||
+            operation === 'presence' ||
             operation === 'import' ||
             operation === 'export' ||
             operation === 'collect' ||
@@ -2631,6 +2637,24 @@ export function createNanoHostObjectExchange(
     };
     const entry = freezeExchangeEntry({ explicitTargetId: request.targetId, signal });
 
+    if (request.spec.operation === 'presence' || request.operation === 'image.presence') {
+      if (
+        request.spec.operation !== 'presence' ||
+        request.operation !== 'image.presence' ||
+        request.settlementMeta ||
+        request.imageExecution ||
+        request.dockerfileBody ||
+        !request.targetId ||
+        !entry.tenure ||
+        !isTargetSessionSyncReady(request.targetId)
+      ) {
+        throw new NanoHostEffectNotEnqueuedError(
+          request.operation,
+          request.objectId,
+          'Archive presence requires one synchronized Host and no prepared image metadata.'
+        );
+      }
+    }
     // S4: Validate before any DB lookup/write so invalid request IDs or settlement metadata are refused at admission.
     validateDesiredObjectAdmission({
       object: {
@@ -2938,8 +2962,136 @@ export function createNanoHostObjectExchange(
     );
   }
 
+  // The kernel can repeat its previous answer in a new connection's inventory.
+  // Accept only a fresh ID under the exact connection that received the original query.
+  async function runArchivePresence(
+    request: HostImageObjectRequest
+  ): Promise<Record<string, unknown>> {
+    const { targetId, objectId, signal, spec } = request;
+    const entry = freezeExchangeEntry({ explicitTargetId: targetId, signal });
+    const tenure = entry.tenure;
+    if (
+      !targetId ||
+      !tenure ||
+      spec.operation !== 'presence' ||
+      !isTargetSessionSyncReady(targetId)
+    ) {
+      throw new NanoHostEffectNotEnqueuedError(
+        request.operation,
+        objectId,
+        'Archive presence requires a synchronized Host.'
+      );
+    }
+    const current = () =>
+      isTargetSessionSyncReady(targetId) &&
+      isDeepStrictEqual(buildHostTenureBinding(resolveReadinessForTarget(targetId)), tenure) &&
+      (entry.readiness?.nativeStorage?.publicationBarrier?.isOriginalConnectionCurrent(tenure) ??
+        true);
+    const stale = () =>
+      new NanoHostObjectExchangeError(
+        409,
+        'recovery_required',
+        'Archive presence is unproved for this Host connection.'
+      );
+    if ((await readDesiredObject(targetId, objectId, signal)) || !current()) throw stale();
+    signal?.throwIfAborted();
+    const sessionLost = stale();
+    const lease = deps.readHostLease?.(targetId);
+    let admitted: HostImageAdmitResult | undefined;
+    try {
+      admitted = await admitImageObject(request);
+      if (!current()) throw sessionLost;
+      const answer = await waitForObjectStatus(
+        targetId,
+        objectId,
+        (status, record) =>
+          status.phase === 'succeeded' &&
+          record.forgottenAt !== null &&
+          record.originEpochId === tenure.physicalEpoch &&
+          record.lastObservedEpoch === tenure.physicalEpoch &&
+          isDeepStrictEqual(record.spec, spec) &&
+          current(),
+        signal,
+        (record) => {
+          if (!current()) return sessionLost;
+          const phase = record.lastStatus?.phase;
+          if (
+            record.originEpochId !== tenure.physicalEpoch ||
+            !isDeepStrictEqual(record.spec, spec) ||
+            phase === 'failed' ||
+            phase === 'absent' ||
+            phase === 'unknown' ||
+            (record.want !== 'run' && phase !== 'succeeded')
+          )
+            return stale();
+          return null;
+        },
+        lease
+      );
+      signal?.throwIfAborted();
+      if (answer.phase !== 'succeeded' || !current()) throw stale();
+      return answer.result;
+    } catch (error) {
+      if (!(error instanceof NanoHostEffectNotEnqueuedError)) {
+        // A cancelled caller has no authority to release a possibly delivered read.
+        // Withdraw only a still-live Run, leaving proof and Forget to reconciliation.
+        const record = await readDesiredObject(targetId, objectId);
+        if (
+          record?.want === 'run' &&
+          record.kind === 'image' &&
+          isDeepStrictEqual(record.spec, spec)
+        ) {
+          const revision = await withdrawImageObject(objectId, targetId);
+          signal?.throwIfAborted();
+          if (
+            error === sessionLost &&
+            admitted?.targetId === targetId &&
+            admitted.objectId === objectId &&
+            admitted.status === null &&
+            record.targetId === targetId &&
+            record.objectId === objectId &&
+            record.originEpochId === tenure.physicalEpoch &&
+            record.desiredRevision === admitted.revision &&
+            record.specDigest === sha256CanonicalJson(spec) &&
+            record.contactLevel === 0 &&
+            record.lastStatus === null &&
+            record.settledAt === null &&
+            revision > admitted.revision
+          ) {
+            // A Sync can race the withdrawal. Only the committed local cancellation
+            // at this revision proves no Run was ever sent. Forget is still owed.
+            const cancelled = await readDesiredObject(targetId, objectId, signal);
+            signal?.throwIfAborted();
+            if (
+              cancelled?.targetId === targetId &&
+              cancelled.objectId === objectId &&
+              cancelled.kind === 'image' &&
+              cancelled.originEpochId === tenure.physicalEpoch &&
+              cancelled.specDigest === record.specDigest &&
+              isDeepStrictEqual(cancelled.spec, spec) &&
+              cancelled.desiredRevision === revision &&
+              cancelled.contactLevel === 0 &&
+              cancelled.lastStatus === null &&
+              cancelled.want === 'forget' &&
+              cancelled.settledAt !== null &&
+              cancelled.forgottenAt === null &&
+              !current()
+            ) {
+              throw new ImagePresenceCancelledBeforeContact(
+                'The archive read ended locally before the Host received it.',
+                { cause: error }
+              );
+            }
+          }
+        }
+      }
+      throw error;
+    }
+  }
+
   async function runImageObject(request: HostImageObjectRequest): Promise<Record<string, unknown>> {
     request = freezeEntry(request);
+    if (request.operation === 'image.presence') return runArchivePresence(request);
     const admitted = await admitImageObject(request);
     if (admitted.alreadySettled) {
       return { digest: admitted.alreadySettled.digest };

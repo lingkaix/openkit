@@ -10,6 +10,7 @@ import {
   configureNewHost,
   endOfTask,
   enrollHost,
+  type OutsideHost,
   oneWorkerPerSandbox,
   openBeforeTheHost,
   readTask,
@@ -75,6 +76,11 @@ it('admits only configured Hosts and preserves ownership while a sibling is disc
   const incompatible = a.secondConnection();
   incompatible.transportRevision = '0';
   await expect(incompatible.connect()).rejects.toThrow('nanohost_protocol_mismatch');
+  const previous = a.secondConnection();
+  previous.transportRevision = '6';
+  await expect(previous.connect()).rejects.toThrow('nanohost_protocol_mismatch');
+  expect(previous.reportedAt).toBe(0);
+  expect(previous.imageRequests).toEqual([]);
   await a.connect();
   const first = await startTask(core, workspaceId, owner);
   const replies = { a: 0, b: 0, aAbsent: 0, bAbsent: 0 };
@@ -330,3 +336,338 @@ it('fills the other Host when the default is busy and recovers its answer after 
   expect(wrongReplies).toBe(0);
   expect(b.collections.length).toBe(collections);
 }, 180_000);
+
+const additional = 'stand-in-host';
+const primary = 'z-default-host';
+const observation = { timeout: 30_000 };
+
+async function openPair() {
+  seed.needHost();
+  const { administrator } = seed.team;
+  const { core: initial, host } = await openBeforeTheHost(seed, oneWorkerPerSandbox);
+  const { core: single, host: b } = await configureNewHost(initial, primary);
+  await enrollHost(single, administrator);
+  const a = host.another();
+  a.moveTo(b);
+  const { dataRoot } = single;
+  await single.stop();
+  const path = join(dataRoot, 'config', 'server.jsonc');
+  const config = JSON.parse(await readFile(path, 'utf8'));
+  config.nanohost.additionalIdentityIds = [additional];
+  expect(config.nanohost.maxActiveTurnsPerSandbox).toBe(1);
+  await writeFile(path, JSON.stringify(config));
+  const agent = JSON.parse(
+    await readFile(join(dataRoot, 'config/agents/codex.agent.jsonc'), 'utf8')
+  );
+  const digest: string = agent.runtime.image.ref;
+  expect(digest).toMatch(/^sha256:[0-9a-f]{64}$/);
+  expect(digest).toBe(seed.host.image.digest);
+  const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  const cleanup = async () =>
+    ok(await core.call('administration.cleanup-read', {}, administrator.session));
+  const capacity = async () => (await cleanup()).hostCapacity;
+  return { a, b, core, cleanup, capacity, digest };
+}
+
+// Readiness is a different exchange. Count only inventory requests that Core acknowledged.
+async function synchronized(host: OutsideHost) {
+  const send = host.reportAgain.bind(host);
+  let accepted = 0;
+  host.reportAgain = async () => {
+    const reply = await send();
+    if (reply.status === 200) accepted++;
+    return reply;
+  };
+  await host.connect();
+  await expect.poll(() => accepted, observation).toBeGreaterThan(0);
+  return () => accepted;
+}
+
+function slot(runtimeTargetId: string, connected: boolean, occupiedSlots: number) {
+  return {
+    runtimeTargetId,
+    connected,
+    slotCount: 1,
+    occupiedSlots,
+    closingSlots: 0,
+    heldUnprovedSlots: 0,
+  };
+}
+
+// A-FLT-18, A-FLT-22, A-FLT-54. A ready connection with no Sync cannot own a fresh Turn.
+it.each(['before', 'after'] as const)(
+  'starts once on the synchronized Host when its sibling leaves %s submission',
+  async (loss) => {
+    const { owner, workspaceId } = seed.team;
+    const { a, b, core, cleanup, capacity } = await openPair();
+    const release = Promise.withResolvers<void>();
+    b.worker = async (turn) => {
+      await turn.start();
+      await release.promise;
+      turn.say('The place is free.');
+      await turn.finish(COMPLETED);
+    };
+    const exchanges = await synchronized(b);
+    const prior = await startTask(core, workspaceId, owner);
+    const busy = slot(primary, true, 1);
+    const disconnected = slot(additional, false, 0);
+    const drop = async () => {
+      await a.disconnect();
+      await expect.poll(capacity, observation).toEqual([disconnected, busy]);
+      expect(a.reportedAt).toBe(0);
+    };
+    const waiting = await (async () => {
+      try {
+        await workerTurn(b, prior);
+        b.worker = completeTurn;
+        a.reports = false;
+        await a.connect();
+        const ready = slot(additional, true, 0);
+        await expect.poll(capacity, observation).toEqual([ready, busy]);
+        if (loss === 'before') await drop();
+        const fresh = await startTask(core, workspaceId, owner);
+        expect(fresh.threadId).not.toBe(prior.threadId);
+        const rounds = exchanges();
+        await expect.poll(exchanges, observation).toBeGreaterThan(rounds + 10);
+        const view = await cleanup();
+        expect(view.hostCapacity).toEqual([loss === 'before' ? disconnected : ready, busy]);
+        expect(view.items).toContainEqual(
+          expect.objectContaining({
+            source: 'execution-attempt',
+            target: expect.objectContaining({ turnId: fresh.turnId }),
+            state: expect.objectContaining({ phase: 'open', disposition: 'not_accepted' }),
+          })
+        );
+        expect(a.reportedAt).toBe(0);
+        expect(a.turns).toHaveLength(0);
+        expect(b.turns).toHaveLength(1);
+        if (loss === 'after') await drop();
+        return fresh;
+      } finally {
+        release.resolve();
+      }
+    })();
+    expect((await endOfTask(core, b, prior, owner)).status).toBe('completed');
+    await workerTurn(b, waiting).catch(async (cause: unknown) => {
+      const turn = await readTask(core, waiting, owner);
+      throw new Error(
+        JSON.stringify({
+          status: turn.status,
+          wait: turn.startWait?.reason,
+          code: turn.error?.code,
+          capacity: await capacity(),
+          aReports: a.reportedAt,
+          bStarts: b.turns.length,
+        }),
+        { cause }
+      );
+    });
+    expect((await endOfTask(core, b, waiting, owner)).status).toBe('completed');
+    expect(b.turns.map(({ lineage }) => lineage.turnId)).toEqual([prior.turnId, waiting.turnId]);
+    expect(a.turns).toHaveLength(0);
+    expect(a.reportedAt).toBe(0);
+  },
+  180_000
+);
+
+// A-FLT-18, A-FLT-22. The activated digest is a local archive, not a registry reference.
+it.each([
+  ['A then B', 'B'],
+  ['B then A', 'B'],
+  ['A then B', 'A'],
+  ['B then A', 'A'],
+  ['A then B', 'both'],
+] as const)(
+  'connects %s and starts once where the activated archive exists (%s)',
+  async (order, inventory) => {
+    const { owner, workspaceId } = seed.team;
+    const { a, b, core, capacity, digest } = await openPair();
+    a.localArchives = new Map(inventory === 'B' ? [] : [[digest, 'present']]);
+    b.localArchives = new Map(inventory === 'A' ? [] : [[digest, 'present']]);
+    for (const peer of order === 'A then B' ? [a, b] : [b, a]) await synchronized(peer);
+    expect(await capacity()).toEqual([slot(additional, true, 0), slot(primary, true, 0)]);
+    expect([a.localArchives.has(digest), b.localArchives.has(digest)]).toEqual([
+      inventory !== 'B',
+      inventory !== 'A',
+    ]);
+    const reads: string[] = [];
+    for (const peer of [a, b]) {
+      peer.beforeReport = async (status) => {
+        if (status.kind !== 'image' || status.phase !== 'succeeded') return;
+        const request = peer.imageRequests.find((r) => r.id === status.id);
+        if (request?.operation !== 'presence') return;
+        expect(request).toMatchObject({ digest, session: peer.imageSession });
+        const presence = peer.localArchives?.has(digest) ? 'present' : 'absent';
+        expect(status.result).toEqual({ digest, presence });
+        reads.push((peer === a ? 'A ' : 'B ') + presence);
+      };
+    }
+    const fresh = await startTask(core, workspaceId, owner);
+    const result = await endOfTask(core, a, fresh, owner);
+    for (const peer of [a, b]) {
+      expect(peer.failure).toBeUndefined();
+      for (const lookup of peer.archiveLookups) {
+        expect(lookup.digest).toBe(digest);
+        expect(lookup.outcome).toBe(peer.localArchives?.has(digest) ? 'present' : 'missing');
+      }
+      if (!peer.localArchives?.has(digest)) {
+        expect(peer.turns).toHaveLength(0);
+        expect(peer.fetchedImages).toBe(0);
+      }
+    }
+    expect(
+      result.status,
+      JSON.stringify({
+        code: result.error?.code,
+        a: a.archiveLookups,
+        b: b.archiveLookups,
+        launches: [a.turns.length, b.turns.length],
+      })
+    ).toBe('completed');
+    const [worker] = [...a.turns, ...b.turns];
+    expect([...a.turns, ...b.turns].map(({ lineage }) => lineage.turnId)).toEqual([fresh.turnId]);
+    const chosen = a.turns.length ? a : b;
+    expect(chosen).toBe(inventory === 'B' ? b : a);
+    expect(reads).toEqual(inventory === 'B' ? ['A absent', 'B present'] : ['A present']);
+    expect((chosen === a ? b : a).imageRequests.map((r) => r.operation)).toEqual(
+      inventory === 'B' ? ['presence'] : []
+    );
+    expect(chosen.imageRequests.map((r) => r.operation)).toEqual([
+      'presence',
+      'acquire',
+      'inspect',
+    ]);
+    expect(new Set(chosen.imageRequests.map((r) => r.id)).size).toBe(3);
+    for (const request of chosen.imageRequests)
+      expect(request).toMatchObject({ digest, session: chosen.imageSession });
+    expect(chosen.inspectedImages).toEqual([chosen.imageRequests[2]?.id]);
+    expect(chosen.archiveLookups).toContainEqual({ digest, outcome: 'present' });
+    expect(worker?.place.spec.imageDigest).toBe(digest);
+  },
+  120_000
+);
+
+// A-FLT-95, A-FLT-96. A sibling becomes available before the original Host reports the result.
+// None of these outcomes proves the absence of the requested archive.
+it.each(['unreadable', 'deadline', 'unknown', 'mismatch'] as const)(
+  'does not move a Turn after a local image result of %s',
+  async (outcome) => {
+    const { owner, workspaceId } = seed.team;
+    const { a, b, core, capacity, digest } = await openPair();
+    const different = `sha256:${'e'.repeat(64)}`;
+    const entry = outcome === 'mismatch' ? 'present' : outcome;
+    a.localArchives = new Map([[digest, 'present']]);
+    b.localArchives = new Map([[digest, 'present']]);
+    if (outcome === 'mismatch') {
+      expect(different).not.toBe(digest);
+      a.imagesByReference.set(digest, { digest: different });
+    }
+    let observed = false;
+    let lookupId: string | undefined;
+    a.beforeReport = async (status) => {
+      if (status.kind !== 'image' || observed) return;
+      const request = a.imageRequests.find((r) => r.id === status.id);
+      expect(request).toMatchObject({ digest, session: a.imageSession });
+      if (request?.operation === 'presence') {
+        expect(status).toMatchObject({
+          phase: 'succeeded',
+          result: { digest, presence: 'present' },
+        });
+        expect(b.reportedAt).toBe(0);
+        expect(a.archiveLookups).toEqual([]);
+        lookupId = status.id;
+        a.localArchives = new Map([[digest, entry]]);
+        return;
+      }
+      expect(lookupId).toBeDefined();
+      expect(status.id).not.toBe(lookupId);
+      expect(request?.operation).toBe('acquire');
+      expect(b.reportedAt).toBe(0);
+      expect(a.archiveLookups).toEqual([{ digest, outcome: entry }]);
+      if (outcome === 'unknown') {
+        expect(status).toMatchObject({
+          phase: 'unknown',
+          what: 'image.acquire import failed after backend contact',
+          inspection: 'inspect_local_image_store',
+        });
+      } else if (outcome === 'mismatch') {
+        expect(status).toMatchObject({ phase: 'succeeded', result: { digest: different } });
+      } else {
+        expect(status).toMatchObject({
+          phase: 'failed',
+          residue: 'none',
+          cause:
+            outcome === 'deadline'
+              ? 'image.acquire deadline exceeded'
+              : 'image.acquire import failed',
+        });
+      }
+      await synchronized(b);
+      expect(await capacity()).toEqual([slot(additional, true, 0), slot(primary, true, 0)]);
+      observed = true;
+    };
+    await synchronized(a);
+    const fresh = await startTask(core, workspaceId, owner);
+    const result = await endOfTask(core, a, fresh, owner);
+    expect(observed).toBe(true);
+    expect(a.imageRequests.map((r) => r.operation)).toEqual(['presence', 'acquire']);
+    expect(b.imageRequests).toEqual([]);
+    expect(a.archiveLookups).toEqual([{ digest, outcome: entry }]);
+    if (outcome !== 'mismatch') expect(a.fetchedImages).toBe(0);
+    expect(result).toMatchObject({ status: 'failed', error: { code: 'worker_image_unavailable' } });
+    expect(b.archiveLookups).toEqual([]);
+    expect([a.turns.length, b.turns.length]).toEqual([0, 0]);
+  },
+  120_000
+);
+
+// A-FLT-95/96. A read cannot authorize acquire on a different Host on an inconclusive answer.
+it.each(['unreadable', 'deadline', 'unknown', 'mismatch', 'unsupported'] as const)(
+  'does not attempt acquisition after a presence result of %s',
+  async (outcome) => {
+    const { owner, workspaceId } = seed.team;
+    const { a, b, core, capacity, digest } = await openPair();
+    if (outcome === 'unsupported' || outcome === 'mismatch') a.presenceFault = outcome;
+    else a.localArchives = new Map([[digest, outcome]]);
+    b.localArchives = new Map([[digest, 'present']]);
+    let observed = false;
+    a.beforeReport = async (status) => {
+      if (status.kind !== 'image' || observed) return;
+      expect(a.imageRequests).toEqual([
+        { id: status.id, operation: 'presence', digest, session: a.imageSession },
+      ]);
+      if (outcome === 'unreadable')
+        expect(status).toMatchObject({ phase: 'succeeded', result: { digest, presence: outcome } });
+      if (outcome === 'mismatch') {
+        expect(status).toMatchObject({
+          phase: 'succeeded',
+          result: { digest: `sha256:${'e'.repeat(64)}`, presence: 'present' },
+        });
+        expect(digest).not.toBe(`sha256:${'e'.repeat(64)}`);
+      }
+      if (outcome === 'unknown') expect(status.phase).toBe('unknown');
+      if (outcome === 'deadline' || outcome === 'unsupported')
+        expect(status).toMatchObject({
+          phase: 'failed',
+          cause:
+            outcome === 'deadline' ? 'deadline_exceeded_before_start' : 'unsupported operation',
+        });
+      await synchronized(b);
+      expect(await capacity()).toEqual([slot(additional, true, 0), slot(primary, true, 0)]);
+      observed = true;
+    };
+    await synchronized(a);
+    const fresh = await startTask(core, workspaceId, owner);
+    const result = await endOfTask(core, a, fresh, owner);
+    expect(observed).toBe(true);
+    expect(result).toMatchObject({ status: 'failed', error: { code: 'worker_image_unavailable' } });
+    expect(a.imageRequests).toHaveLength(1);
+    expect(b.imageRequests).toEqual([]);
+    for (const peer of [a, b]) {
+      expect(peer.archiveLookups).toEqual([]);
+      expect(peer.fetchedImages).toBe(0);
+      expect(peer.turns).toHaveLength(0);
+    }
+  },
+  120_000
+);

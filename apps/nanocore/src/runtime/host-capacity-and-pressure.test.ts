@@ -558,6 +558,7 @@ async function setupCapacityAndPressureRunner(options: {
     readFinalStatus: () => null,
   };
 
+  const imageSteps: string[] = [];
   const wrappedExchange: NanoHostObjectExchange = {
     ...exchange,
     runImageObject: async (req) => {
@@ -570,6 +571,31 @@ async function setupCapacityAndPressureRunner(options: {
           const rec = await exchange.readImageObjectStatus(req.objectId, pinnedReady.targetId);
           if (rec) {
             await syncAll();
+            imageSteps.push(req.operation);
+            if (req.operation === 'image.presence') {
+              await syncObject({
+                id: req.objectId,
+                kind: 'image',
+                phase: 'succeeded',
+                attempt: 1,
+                result: { digest: imageEnv.defaults!.imageDigest, presence: 'present' },
+              });
+              if (!forgetReceivedIds.has(req.objectId)) throw new Error('Missing presence Forget');
+              const live = await readNanoHostDesiredSetOffMain(dataRoot, target.targetId);
+              if (
+                !live.records.some(
+                  (r) =>
+                    r.objectId === req.objectId && r.want === 'forget' && r.forgottenAt === null
+                )
+              )
+                throw new Error('Presence missing before Forget acknowledgement');
+              await runSyncStep(() => {
+                hostStatuses.delete(req.objectId);
+                forgetReceivedIds.delete(req.objectId);
+              });
+              imageSteps.push('presence forgotten');
+              return;
+            }
             const result =
               req.operation === 'image.acquire'
                 ? { digest: imageEnv.defaults!.imageDigest }
@@ -1136,6 +1162,7 @@ async function setupCapacityAndPressureRunner(options: {
     exchange,
     stopCalls,
     createCalls,
+    imageSteps,
     getInspectImageCalls: () => inspectImageCalls,
     getInspectStorageCalls: () => inspectStorageCalls,
     enqueueTurn,
@@ -1479,6 +1506,12 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
         expect(startError).toBeUndefined();
         expect(ctx.createCalls).toHaveLength(1);
         expect(ctx.stopCalls).toHaveLength(0);
+        expect(ctx.imageSteps).toEqual([
+          'image.presence',
+          'presence forgotten',
+          'image.acquire',
+          'image.inspect',
+        ]);
         expect(proj.activeObjects).toBe(253);
         expect(proj.committedUsage).toBe(256);
         started.finish('completed');
@@ -1529,6 +1562,12 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
           ctx.dataRoot,
           ctx.targetId
         );
+        expect(ctx.imageSteps).toEqual([
+          'image.presence',
+          'presence forgotten',
+          'image.acquire',
+          'image.inspect',
+        ]);
         expect(projDuringWait.activeObjects).toBe(254);
         expect(projDuringWait.committedUsage).toBe(254);
         expect((await getTurnMetadata(ctx.scope, turn.turnId))?.status).not.toBe('failed');
@@ -1596,8 +1635,8 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
       const ctx = await setupCapacityAndPressureRunner({
         slotCount: 4,
         useRealInspectImage: true,
-        onBeforeRunImage: async ({ seedRemovingObjects }) => {
-          if (injected) return;
+        onBeforeRunImage: async ({ operation, seedRemovingObjects }) => {
+          if (operation !== 'image.acquire' || injected) return;
           injected = true;
           removing = await seedRemovingObjects(NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS);
         },
@@ -1612,6 +1651,8 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
           .toBe('host_places_in_use');
         expect((await getTurnMetadata(ctx.scope, turn.turnId))?.status).not.toBe('failed');
 
+        expect(injected).toBe(true);
+        expect(ctx.imageSteps).toEqual(['image.presence', 'presence forgotten']);
         await ctx.forgetObjects(removing.slice(0, 12));
         const started = await ctx.waitForStart(turn.turnId);
         started.finish('completed');

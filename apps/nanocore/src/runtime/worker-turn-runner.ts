@@ -53,6 +53,7 @@ import {
   NanoHostEffectNotEnqueuedError,
 } from '../hosts/nanohost-effect-identity.js';
 import {
+  ImagePresenceCancelledBeforeContact,
   NanoHostObjectExchangeError,
   waitableCapacityRefusalKind,
 } from '../hosts/nanohost-object-exchange.js';
@@ -193,7 +194,11 @@ import {
 } from './worker-context.js';
 import { WorkerReleaseIncompatibleError } from './worker-contract-check.js';
 import type { WorkerHelperRun } from './worker-credential-helper.js';
-import type { WorkerEnvironmentRuntimeEffects } from './worker-environment-runtime-effects.js';
+import {
+  IMAGE_ANSWER_MS,
+  type WorkerEnvironmentRuntimeEffects,
+  WorkerImageArchiveAbsent,
+} from './worker-environment-runtime-effects.js';
 import { acceptFirstFiles } from './worker-first-files.js';
 import {
   type ArrivedHarnessResult,
@@ -3378,7 +3383,6 @@ export function createWorkerTurnRunner(deps: {
     signal: AbortSignal,
     options?: {
       readonly pinnedTargetId?: string | null | undefined;
-      readonly preferredTargetId?: string | null | undefined;
       readonly excludeTargetIds?: ReadonlySet<string> | undefined;
       readonly workspaceId?: string | undefined;
       readonly threadId?: string | undefined;
@@ -3390,17 +3394,6 @@ export function createWorkerTurnRunner(deps: {
     if (readyHosts.length === 0) return null;
     if (options?.pinnedTargetId) {
       return readyHosts.find((entry) => entry.targetId === options.pinnedTargetId) ?? null;
-    }
-    if (readyHosts.length === 1) {
-      const only = readyHosts[0]!;
-      if (options?.excludeTargetIds?.has(only.targetId)) return null;
-      return only;
-    }
-    if (options?.preferredTargetId && !options.excludeTargetIds?.has(options.preferredTargetId)) {
-      const preferred = readyHosts.find((entry) => entry.targetId === options.preferredTargetId);
-      if (preferred && isTargetSyncReady(preferred.targetId)) {
-        return preferred;
-      }
     }
     const candidates: PlacementTargetCandidate[] = [];
     for (const readiness of readyHosts) {
@@ -3439,9 +3432,7 @@ export function createWorkerTurnRunner(deps: {
     if (decision.kind === 'selected') {
       return readyHosts.find((entry) => entry.targetId === decision.targetId) ?? null;
     }
-    // If every ready target is temporarily full/syncing, fall back to any non-excluded ready target
-    // so the normal pre-commit wait path can proceed without losing single-host compatibility.
-    return readyHosts.find((entry) => !options?.excludeTargetIds?.has(entry.targetId)) ?? null;
+    return null;
   }
 
   /** Waits until agent work is unpaused and a live Host has finished its initial Sync. */
@@ -3450,55 +3441,56 @@ export function createWorkerTurnRunner(deps: {
     signal: AbortSignal,
     options?: {
       readonly pinnedTargetId?: string | null | undefined;
-      readonly preferredTargetId?: string | null | undefined;
       readonly excludeTargetIds?: ReadonlySet<string> | undefined;
       readonly workspaceId?: string | undefined;
       readonly threadId?: string | undefined;
       readonly imageDigest?: string | null | undefined;
       readonly preferWarmSharedSandbox?: boolean | undefined;
     }
-  ): Promise<{
-    readonly targetId: string;
-    readonly deploymentId: string;
-    readonly physicalEpoch: string;
-    readonly receiptStoreId: string;
-  }> {
+  ): Promise<NanoHostLiveReadiness> {
+    const targetIdForWait = options?.pinnedTargetId ?? undefined;
+    let excludeTargetIds = options?.excludeTargetIds;
     try {
       for (;;) {
         await whileAgentWorkIsPaused(turnId, signal);
-        const targetIdForWait = options?.pinnedTargetId ?? undefined;
-        const currentReady = targetIdForWait
-          ? readHostReadinessFor(targetIdForWait)
-          : (listReadyHosts()[0] ?? null);
-        if (!currentReady) {
+        signal.throwIfAborted();
+        if (!readHostReadinessFor(targetIdForWait)) {
           noteStartWait(turnId, 'no_host_connected');
         }
         await hosts.objectExchange.waitForSessionReady(signal, targetIdForWait);
         signal.throwIfAborted();
         if (isAgentWorkPaused()) continue;
-        const readiness = await selectReadyTargetForTurn(turnId, signal, options);
-        if (!readiness) {
-          noteStartWait(turnId, 'no_host_connected');
-          await waitForCapacitySignal(SLOT_POLL_INTERVAL_MS, signal);
-          continue;
-        }
-        await hosts.objectExchange.waitForSessionReady(signal, readiness.targetId);
+        const readiness = await selectReadyTargetForTurn(turnId, signal, {
+          ...options,
+          excludeTargetIds,
+        });
         signal.throwIfAborted();
-        const confirmed = readHostReadinessFor(readiness.targetId);
-        if (!confirmed || confirmed.physicalEpoch !== readiness.physicalEpoch) {
+        // Only a storage pin can require a particular Host. A session can disappear while
+        // capacity is being read, so confirm its Sync without waiting on a stale choice.
+        const confirmed = readiness && readHostReadinessFor(readiness.targetId);
+        if (
+          !readiness ||
+          !confirmed ||
+          confirmed.physicalEpoch !== readiness.physicalEpoch ||
+          confirmed.connectionGeneration !== readiness.connectionGeneration ||
+          !isTargetSyncReady(confirmed.targetId)
+        ) {
+          if (!targetIdForWait) preparingTargetByTurnId.delete(turnId);
+          noteStartWait(
+            turnId,
+            readHostReadinessFor(targetIdForWait) ? 'host_places_in_use' : 'no_host_connected'
+          );
+          await waitForCapacitySignal(SLOT_POLL_INTERVAL_MS, signal);
+          // A contention exclusion applies only to the current pass.
+          excludeTargetIds = undefined;
           continue;
         }
         preparingTargetByTurnId.set(turnId, confirmed.targetId);
-        clearActiveWaitReason(turnId, 'no_host_connected');
-        return {
-          targetId: confirmed.targetId,
-          deploymentId: confirmed.deploymentId,
-          physicalEpoch: confirmed.physicalEpoch,
-          receiptStoreId: confirmed.receiptStoreId,
-        };
+        return { ...confirmed };
       }
     } finally {
       clearActiveWaitReason(turnId, 'no_host_connected');
+      clearActiveWaitReason(turnId, 'host_places_in_use');
     }
   }
 
@@ -3529,8 +3521,7 @@ export function createWorkerTurnRunner(deps: {
    */
   async function executeJob(
     job: QueuedWorkerJob,
-    offline: boolean,
-    preferredTargetId?: string
+    offline: boolean
   ): Promise<'waiting' | undefined> {
     const { turn, start, workerInput, claim, storedTurn } = job;
     const { workspaceId, threadId, turnId } = turn;
@@ -3966,7 +3957,6 @@ export function createWorkerTurnRunner(deps: {
       slot = await whileYieldingPlacement(() =>
         awaitLiveReadyHost(turnId, untilStopped, {
           pinnedTargetId,
-          preferredTargetId: preferredTargetId ?? null,
           workspaceId,
           threadId,
           imageDigest,
@@ -4011,28 +4001,44 @@ export function createWorkerTurnRunner(deps: {
     if (await closeIfRefused()) return;
     job.queueWait.finish('success');
 
-    // 4. Inspect image on the live Host to verify digest/defaults and obtain exact storageLayout.
-    // Wait in place only on classified waitable capacity refusals and cache per (targetId, Epoch)
-    // so retries on the same Epoch never re-create settled image objects.
+    // One answer budget covers the entire image preparation, including candidate changes.
+    const imageDeadline = AbortSignal.timeout(IMAGE_ANSWER_MS);
+    const imageSignal = AbortSignal.any([untilStopped, imageDeadline]);
+    const sameSession = (a: NanoHostLiveReadiness, b: NanoHostLiveReadiness | null) =>
+      b !== null &&
+      a.targetId === b.targetId &&
+      a.identityId === b.identityId &&
+      a.deploymentId === b.deploymentId &&
+      a.physicalEpoch === b.physicalEpoch &&
+      a.receiptStoreId === b.receiptStoreId &&
+      a.connectionGeneration === b.connectionGeneration &&
+      a.connectionId === b.connectionId &&
+      a.physicalConnection === b.physicalConnection;
+    const currentSession = (chosen: NanoHostLiveReadiness) =>
+      sameSession(chosen, readHostReadinessFor(chosen.targetId)) &&
+      isTargetSyncReady(chosen.targetId);
     let cachedInspection: {
-      readonly targetId: string;
-      readonly physicalEpoch: string;
+      readonly session: NanoHostLiveReadiness;
       readonly result: Awaited<ReturnType<WorkerEnvironmentRuntimeEffects['inspectImage']>>;
     } | null = null;
     const ensureImageInspected = async (): Promise<
       Awaited<ReturnType<WorkerEnvironmentRuntimeEffects['inspectImage']>>
     > => {
+      const absent = new Map<string, NanoHostLiveReadiness>();
       for (;;) {
+        imageSignal.throwIfAborted();
         if (
           cachedInspection !== null &&
-          cachedInspection.targetId === slot.targetId &&
-          cachedInspection.physicalEpoch === slot.physicalEpoch
+          sameSession(cachedInspection.session, slot) &&
+          currentSession(slot)
         ) {
           return cachedInspection.result;
         }
         try {
+          const chosen = slot;
           const result = await runtimeEffects.inspectImage({
             authorize: async () => !shutdown.aborted,
+            placement: { isCurrent: () => currentSession(chosen), deadline: imageDeadline },
             imageDigest,
             targetId: slot.targetId,
             requestId: createNanoHostEffectRequest(
@@ -4044,30 +4050,70 @@ export function createWorkerTurnRunner(deps: {
             signal: untilStopped,
           });
           clearActiveWaitReason(turnId, 'host_places_in_use');
-          cachedInspection = {
-            targetId: slot.targetId,
-            physicalEpoch: slot.physicalEpoch,
-            result,
-          };
+          cachedInspection = { session: chosen, result };
           return result;
         } catch (error) {
           if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) {
             throw new TurnEndedBeforePlacementError({ cause: error });
           }
-          if (waitableCapacityRefusalKind(error) !== null) {
-            noteStartWait(turnId, 'host_places_in_use');
-            await waitForCapacitySignal(SLOT_POLL_INTERVAL_MS, untilStopped);
+          if (
+            error instanceof WorkerImageArchiveAbsent &&
+            !pinnedTargetId &&
+            currentSession(slot)
+          ) {
+            absent.set(slot.targetId, slot);
+            for (;;) {
+              imageSignal.throwIfAborted();
+              if (![...absent.values()].every(currentSession)) throw error;
+              if (
+                !listReadyHosts().some(
+                  (host) => !absent.has(host.targetId) && isTargetSyncReady(host.targetId)
+                )
+              )
+                throw error;
+              const next = await selectReadyTargetForTurn(turnId, imageSignal, {
+                excludeTargetIds: new Set(absent.keys()),
+                workspaceId,
+                threadId,
+                imageDigest,
+                preferWarmSharedSandbox: allowSharingCandidate,
+              });
+              if (next && currentSession(next)) {
+                if (![...absent.values()].every(currentSession)) throw error;
+                slot = { ...next };
+                preparingTargetByTurnId.set(turnId, slot.targetId);
+                break;
+              }
+              noteStartWait(turnId, 'host_places_in_use');
+              await waitForCapacitySignal(SLOT_POLL_INTERVAL_MS, imageSignal);
+            }
+            continue;
+          }
+          const lostBeforeContact =
+            error instanceof ImagePresenceCancelledBeforeContact && !currentSession(slot);
+          if (lostBeforeContact || waitableCapacityRefusalKind(error) !== null) {
+            if (lostBeforeContact) {
+              imageSignal.throwIfAborted();
+              absent.clear();
+              preparingTargetByTurnId.delete(turnId);
+            } else {
+              noteStartWait(turnId, 'host_places_in_use');
+              await waitForCapacitySignal(SLOT_POLL_INTERVAL_MS, imageSignal);
+            }
             if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) {
               throw new TurnEndedBeforePlacementError({ cause: error });
             }
-            slot = await awaitLiveReadyHost(turnId, untilStopped, {
+            slot = await awaitLiveReadyHost(turnId, imageSignal, {
               pinnedTargetId,
               workspaceId,
               threadId,
               imageDigest,
               preferWarmSharedSandbox: allowSharingCandidate,
             });
-            if (await closeIfRefused()) {
+            if (
+              (lostBeforeContact && (await closeIfTurnAlreadyEnded())) ||
+              (await closeIfRefused())
+            ) {
               throw new TurnEndedBeforePlacementError({ cause: error });
             }
             continue;
@@ -4113,13 +4159,7 @@ export function createWorkerTurnRunner(deps: {
       readonly forceReadyCheck?: boolean;
       readonly excludeTargetIds?: ReadonlySet<string>;
     }): Promise<WorkerStorageLayout | null> => {
-      const liveReadiness = readHostReadinessFor(pinnedTargetId ?? slot.targetId);
-      const needsReady =
-        options?.forceReadyCheck === true ||
-        !liveReadiness ||
-        liveReadiness.targetId !== slot.targetId ||
-        liveReadiness.physicalEpoch !== slot.physicalEpoch ||
-        liveReadiness.receiptStoreId !== slot.receiptStoreId;
+      const needsReady = options?.forceReadyCheck === true || !currentSession(slot);
       if (needsReady) {
         try {
           slot = await awaitLiveReadyHost(turnId, untilStopped, {
@@ -4749,14 +4789,7 @@ export function createWorkerTurnRunner(deps: {
       }
       if (await closeIfTurnAlreadyEnded()) return;
 
-      const readinessAfterWait = readHostReadinessFor(slot.targetId);
-      const slotStillCurrent =
-        readinessAfterWait !== null &&
-        readinessAfterWait.targetId === slot.targetId &&
-        readinessAfterWait.physicalEpoch === slot.physicalEpoch &&
-        readinessAfterWait.receiptStoreId === slot.receiptStoreId;
-
-      if (slotStillCurrent) {
+      if (currentSession(slot) && !imageSignal.aborted) {
         const selectedStorageRevision =
           start.storageChoice?.kind === 'selected' ? place.storage?.expectedRevision : undefined;
         let storageRevisionStale = false;
@@ -4824,6 +4857,7 @@ export function createWorkerTurnRunner(deps: {
               openResidents: [...candidate.storedOpenParticipants.values()],
             });
             if (admission.decision !== 'admit') continue;
+            if (!currentSession(slot) || imageSignal.aborted) break;
 
             // Commit atomic join-participant FIRST (without writing worker_backend_sessions or
             // worker_storage_contributors yet) so any refusal falls back cleanly with zero residue.
@@ -5243,13 +5277,8 @@ export function createWorkerTurnRunner(deps: {
                 throw new RetryableSandboxSlotUnavailableError();
               }
             }
-            const currentReadiness = observeHostReadiness(slot.targetId);
-            if (
-              !currentReadiness ||
-              currentReadiness.targetId !== slot.targetId ||
-              currentReadiness.physicalEpoch !== slot.physicalEpoch ||
-              currentReadiness.receiptStoreId !== slot.receiptStoreId
-            ) {
+            imageSignal.throwIfAborted();
+            if (!currentSession(slot)) {
               throw new RetryableSandboxSlotUnavailableError();
             }
             return commit();
@@ -7358,7 +7387,7 @@ export function createWorkerTurnRunner(deps: {
         continue;
       }
 
-      let preferredTargetId: string | undefined;
+      // Count the pump's preference as preparation load. Placement rechecks it after setup.
       if (targetProjections.length > 1) {
         const preferWarmShared = canJobJoinOpenSharedSandbox(next);
         const decision = selectPlacementTarget(
@@ -7388,18 +7417,16 @@ export function createWorkerTurnRunner(deps: {
           }))
         );
         if (decision.kind === 'selected') {
-          preferredTargetId = decision.targetId;
-          preparingTargetByTurnId.set(next.turn.turnId, preferredTargetId);
+          preparingTargetByTurnId.set(next.turn.turnId, decision.targetId);
         }
       } else {
-        preferredTargetId = targetProjections[0]!.readiness.targetId;
-        preparingTargetByTurnId.set(next.turn.turnId, preferredTargetId);
+        preparingTargetByTurnId.set(next.turn.turnId, targetProjections[0]!.readiness.targetId);
       }
 
       pumpBlockedByCapacity = false;
       preparingTurnIds.add(next.turn.turnId);
       lastPrepLaunchedAt = Date.now();
-      startJob(next, () => executeJob(next, false, preferredTargetId));
+      startJob(next, () => executeJob(next, false));
     }
   }
 

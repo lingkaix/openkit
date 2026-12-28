@@ -103,6 +103,7 @@ const images = [
     ...{ dockerfile, dockerfileDigest: build.input.digest },
   }),
   buildTurnImageObjectInput('image.inspect', { imageDigest }),
+  { spec: { operation: 'presence' as const, imageDigest } },
 ].map(({ spec }) => ({ kind: 'image' as const, spec }));
 
 const sandboxes = [{ credentialBindings }, {}].map((secretFiles) => ({

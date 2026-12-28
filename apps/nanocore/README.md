@@ -45,6 +45,8 @@ Execution sends Worker image changes that need judgment to the [administration e
 
 For a Worker, `turn.read` includes [child activity](src/history/turn-child-activity.ts) from the stored observations. The storage worker counts each helper once and sends only states and observation times to the reader. The list puts running and failed helpers first. A helper whose last known state was running becomes unknown when the Worker Turn ends.
 
+Before claiming a Worker place, Core asks that Host to check the admitted archive digest. Only a definite miss can move an unpinned Turn to another Host. Acquisition and installed inspection still run on the selected Host.
+
 For [image preparation](src/worker-environments/README.md), `turn.read` explains a Host interruption or refusal in both the error message and the displayed summary. An interruption keeps the original candidate available for recovery.
 
 People and tools use one HTTP/1.1 listener. Configured NanoHosts share a separate HTTP/2 listener at `nanohost.bind`, and only that listener serves `/api/nanohost/transport/*` and the private routes of Workers. A reverse proxy must expose only the first one. At startup, NanoCore accepts the default `nanohost.identityId` and any `nanohost.additionalIdentityIds`, each with its own valid enrollment in this Data Root. Changing this list on reload fences all previous sessions until restart. Removing an identity cannot prove its machine has stopped.

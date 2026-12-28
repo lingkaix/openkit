@@ -7461,6 +7461,7 @@ mod tests {
             "typed-conflict",
             "old-core",
             "wrong-echo",
+            "revision-6",
             "ordinary-conflict",
             "match",
         ] {
@@ -7491,11 +7492,13 @@ mod tests {
                 assert_eq!(bytes, b"{}");
                 let conflict = matches!(case, "typed-conflict" | "ordinary-conflict");
                 let mut response = Response::builder().status(if conflict { 409 } else { 200 });
-                if case == "match" || case == "wrong-echo" {
+                if matches!(case, "match" | "wrong-echo" | "revision-6") {
                     response = response.header(
                         "x-openkit-nanohost-transport-revision",
                         if case == "match" {
                             revision
+                        } else if case == "revision-6" {
+                            "6"
                         } else {
                             "unsupported"
                         },
