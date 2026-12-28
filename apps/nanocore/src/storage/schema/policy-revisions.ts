@@ -362,29 +362,6 @@ export const policyRevisionPermissionValues = sqliteTable(
   ]
 );
 
-export const policyRevisionDelegations = sqliteTable(
-  'policy_revision_delegations',
-  {
-    scopeKind: text('scope_kind').notNull(),
-    scopeId: text('scope_id').notNull(),
-    revisionId: text('revision_id').notNull(),
-    statementOrdinal: integer('statement_ordinal').notNull(),
-    delegateKind: text('delegate_kind').notNull(),
-    delegateId: text('delegate_id').notNull(),
-    purpose: text('purpose').notNull(),
-    sourceWorkspaceId: text('source_workspace_id').notNull(),
-    sourceGoalId: text('source_goal_id').notNull(),
-    sourcePlanVersionId: text('source_plan_version_id').notNull(),
-    sourcePlanDigest: text('source_plan_digest').notNull(),
-    sourceApprovalRequestId: text('source_approval_request_id').notNull(),
-  },
-  (table) => [
-    primaryKey({
-      columns: [table.scopeKind, table.scopeId, table.revisionId, table.statementOrdinal],
-    }),
-  ]
-);
-
 export const policyRevisionAgentPrincipals = sqliteTable(
   'policy_revision_agent_principals',
   {

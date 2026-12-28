@@ -39,7 +39,6 @@ export {
   policyHeads,
   policyRevisionAgentPrincipals,
   policyRevisionBindings,
-  policyRevisionDelegations,
   policyRevisionGroupMembers,
   policyRevisionGroups,
   policyRevisionPermissions,

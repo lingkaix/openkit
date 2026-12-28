@@ -27,7 +27,6 @@ export const WORKSPACE_POLICY_REVISION_TABLES = [
   'policy_revision_bindings',
   'policy_revision_permissions',
   'policy_revision_permission_values',
-  'policy_revision_delegations',
   'policy_revision_agent_principals',
 ] as const;
 
@@ -416,17 +415,6 @@ function reconstructRevisionRowInTx(
     arr.push({ ordinal: v.item_ordinal, text: v.value_text });
   }
 
-  const delByOrd = new Map<number, Record<string, unknown>>();
-  for (const d of tx.all<Record<string, unknown>>(
-    `SELECT * FROM policy_revision_delegations
-     WHERE scope_kind = ? AND scope_id = ? AND revision_id = ?`,
-    scopeKind,
-    scopeId,
-    row.revision_id
-  )) {
-    delByOrd.set(Number(d.statement_ordinal), d);
-  }
-
   const agentByOrd = new Map<number, Record<string, unknown>>();
   for (const a of tx.all<Record<string, unknown>>(
     `SELECT * FROM policy_revision_agent_principals
@@ -591,7 +579,7 @@ function reconstructRevisionRowInTx(
 
   // Verify no orphaned variant rows exist beyond statement count.
   const validOrds = new Set(stmtRows.map((s) => s.statement_ordinal));
-  for (const map of [bindingByOrd, permByOrd, delByOrd, agentByOrd]) {
+  for (const map of [bindingByOrd, permByOrd, agentByOrd]) {
     for (const ord of map.keys()) {
       if (!validOrds.has(ord)) throw corruptPolicyError('policy-revision-orphan-variant');
     }
@@ -601,9 +589,8 @@ function reconstructRevisionRowInTx(
     const ord = s.statement_ordinal;
     const hasBinding = bindingByOrd.has(ord);
     const hasPerm = permByOrd.has(ord);
-    const hasDel = delByOrd.has(ord);
     const hasAgent = agentByOrd.has(ord);
-    const branchCount = Number(hasBinding) + Number(hasPerm) + Number(hasDel) + Number(hasAgent);
+    const branchCount = Number(hasBinding) + Number(hasPerm) + Number(hasAgent);
 
     const common = {
       id: s.statement_id,
@@ -747,24 +734,6 @@ function reconstructRevisionRowInTx(
         state: s.state,
         effect: p.effect,
         grant,
-      };
-    }
-
-    if (s.kind === 'delegation' && hasDel) {
-      const d = delByOrd.get(ord)!;
-      return {
-        ...common,
-        kind: 'delegation' as const,
-        state: s.state,
-        delegate: { kind: d.delegate_kind, id: d.delegate_id },
-        purpose: d.purpose,
-        source: {
-          workspaceId: d.source_workspace_id,
-          goalId: d.source_goal_id,
-          planVersionId: d.source_plan_version_id,
-          planDigest: d.source_plan_digest,
-          approvalRequestId: d.source_approval_request_id,
-        },
       };
     }
 
@@ -1314,27 +1283,6 @@ function insertRevisionAndMembersInTx(
           );
         }
       }
-    } else if (statement.kind === 'delegation') {
-      tx.run(
-        `INSERT INTO policy_revision_delegations (
-           scope_kind, scope_id, revision_id, statement_ordinal,
-           delegate_kind, delegate_id, purpose,
-           source_workspace_id, source_goal_id, source_plan_version_id,
-           source_plan_digest, source_approval_request_id
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        scopeKind,
-        scopeId,
-        record.revisionId,
-        statementOrdinal,
-        statement.delegate.kind,
-        statement.delegate.id,
-        statement.purpose,
-        statement.source.workspaceId,
-        statement.source.goalId,
-        statement.source.planVersionId,
-        statement.source.planDigest,
-        statement.source.approvalRequestId
-      );
     } else if (statement.kind === 'agent-principal') {
       tx.run(
         `INSERT INTO policy_revision_agent_principals (

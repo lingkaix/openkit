@@ -197,7 +197,7 @@ CREATE TABLE `policy_revision_statements` (
   `revision_id` text NOT NULL,
   `statement_ordinal` integer NOT NULL CHECK (typeof(`statement_ordinal`) = 'integer' AND `statement_ordinal` >= 0),
   `statement_id` text NOT NULL CHECK (length(`statement_id`) > 0),
-  `kind` text NOT NULL CHECK (`kind` IN ('binding', 'permission', 'delegation', 'managed-boundary', 'agent-principal')),
+  `kind` text NOT NULL CHECK (`kind` IN ('binding', 'permission', 'managed-boundary', 'agent-principal')),
   `state` text NOT NULL CHECK (`state` IN ('inactive', 'shadow', 'active')),
   `author_kind` text NOT NULL CHECK (`author_kind` IN ('human', 'agent')),
   `author_id` text NOT NULL CHECK (length(`author_id`) > 0),
@@ -392,30 +392,6 @@ BEGIN SELECT RAISE(ABORT, 'policy_revision_permission_values rows are immutable.
 --> statement-breakpoint
 CREATE TRIGGER `policy_revision_permission_values_no_delete` BEFORE DELETE ON `policy_revision_permission_values`
 BEGIN SELECT RAISE(ABORT, 'policy_revision_permission_values rows are immutable.'); END;
---> statement-breakpoint
-CREATE TABLE `policy_revision_delegations` (
-  `scope_kind` text NOT NULL CHECK (`scope_kind` = 'server'),
-  `scope_id` text NOT NULL CHECK (`scope_id` = 'server'),
-  `revision_id` text NOT NULL,
-  `statement_ordinal` integer NOT NULL,
-  `delegate_kind` text NOT NULL CHECK (`delegate_kind` IN ('human', 'agent')),
-  `delegate_id` text NOT NULL CHECK (length(`delegate_id`) > 0),
-  `purpose` text NOT NULL CHECK (`purpose` = 'goal-domain'),
-  `source_workspace_id` text NOT NULL,
-  `source_goal_id` text NOT NULL,
-  `source_plan_version_id` text NOT NULL,
-  `source_plan_digest` text NOT NULL,
-  `source_approval_request_id` text NOT NULL,
-  PRIMARY KEY (`scope_kind`, `scope_id`, `revision_id`, `statement_ordinal`),
-  FOREIGN KEY (`scope_kind`, `scope_id`, `revision_id`, `statement_ordinal`)
-    REFERENCES `policy_revision_statements`(`scope_kind`, `scope_id`, `revision_id`, `statement_ordinal`)
-);
---> statement-breakpoint
-CREATE TRIGGER `policy_revision_delegations_no_update` BEFORE UPDATE ON `policy_revision_delegations`
-BEGIN SELECT RAISE(ABORT, 'policy_revision_delegations rows are immutable.'); END;
---> statement-breakpoint
-CREATE TRIGGER `policy_revision_delegations_no_delete` BEFORE DELETE ON `policy_revision_delegations`
-BEGIN SELECT RAISE(ABORT, 'policy_revision_delegations rows are immutable.'); END;
 --> statement-breakpoint
 CREATE TABLE `policy_revision_agent_principals` (
   `scope_kind` text NOT NULL CHECK (`scope_kind` = 'server'),
