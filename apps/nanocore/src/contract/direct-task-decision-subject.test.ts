@@ -349,6 +349,9 @@ describe('Worker direct-Task and Goal-Task decision subjects (gh-908)', () => {
       expect.objectContaining({
         action: 'capability.admit',
         actor: { kind: 'agent', id: WORKER_AGENT, responsibleUserId: owner.userId },
+        threadId: task1.threadId,
+        turnId: task1.turnId,
+        resource: `capability:mcp.${SERVER}.echo`,
       })
     );
 

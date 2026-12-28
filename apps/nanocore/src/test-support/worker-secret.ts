@@ -7,6 +7,7 @@ import {
   type Person,
   type Reply,
   readStandingConfig,
+  runningCore,
   startCore,
 } from './core-process.js';
 import {
@@ -232,21 +233,11 @@ export async function takeSecretFromAgent(
   core: Core,
   { team: { workspaceId, administrator } }: WorkerSeed
 ): Promise<void> {
-  const alive = await fetch(`${core.baseUrl}/api/health`, {
-    signal: AbortSignal.timeout(1_000),
-  }).then(
-    (response) => response.ok,
-    () => false
-  );
-  if (alive) {
-    await publishAgentSecrets(core, workspaceId, administrator, [], []);
-    return;
-  }
-  const started = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+  const active = await runningCore(core);
   try {
-    await publishAgentSecrets(started, workspaceId, administrator, [], []);
+    await publishAgentSecrets(active, workspaceId, administrator, [], []);
   } finally {
-    await started.stop();
+    if (active !== core) await active.stop();
   }
 }
 

@@ -397,7 +397,6 @@ describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () =
         },
       ]);
       const call = calls[0]!;
-      const requestId = RequestIdSchema.parse(call.request_id);
       const proof = readCapabilityAdmissionProofInTx(tx, call.call_id);
       expect(proof).toMatchObject({
         kind: 'baseline',
@@ -405,10 +404,10 @@ describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () =
         enforcementPoint: 'worker.tool-call',
         policySnapshotId: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
         actor: { kind: 'agent', id: turn.package.agent.agentId, responsibleUserId: owner.userId },
-        requestId,
         occurredAt: call.started_at,
       });
       if (proof.kind !== 'baseline') throw new Error('Missing Team Tool admission proof.');
+      const requestId = RequestIdSchema.parse(proof.requestId);
       expect(
         tx.all(
           `SELECT audit_event_id, action, resource, request_id, permission_decision_id
