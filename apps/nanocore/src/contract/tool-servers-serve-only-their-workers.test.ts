@@ -4,6 +4,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { copyRoot, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import { mcpToolDef } from '../test-support/mcp-action-fixture.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
 import {
   type ModelProvider,
@@ -53,6 +54,23 @@ beforeAll(async () => {
       operator
     )
   );
+  const { referenceId: personRef } = ok(
+    await core.call(
+      'vault.server-mcp-secret-create',
+      { material: `fixture-person-${randomUUID()}` },
+      operator
+    )
+  );
+  const { grantId: personGrantId } = ok(
+    await core.call(
+      'vault.server-mcp-grant-create',
+      {
+        referenceId: personRef,
+        actionMcpTarget: { serverId: mcpId, endpoint: upstream.url, slot: 'token' },
+      },
+      operator
+    )
+  );
   const { entry, revision } = ok(
     await core.call('administration.server-mcp-read', { mcpId }, operator)
   );
@@ -64,6 +82,17 @@ beforeAll(async () => {
     enabled: true,
     schemaPolicy: 'tracking',
     timeoutMs: 10_000,
+    personActions: {
+      tools: [{ name: 'echo', effect: 'read', definition: mcpToolDef('echo') }],
+      credentialBindings: [
+        {
+          slot: 'token',
+          vaultGrantId: personGrantId,
+          sink: { kind: 'header', name: 'Authorization' },
+          presentation: 'bearer',
+        },
+      ],
+    },
     credentialBindings: [
       {
         slot: 'token',
