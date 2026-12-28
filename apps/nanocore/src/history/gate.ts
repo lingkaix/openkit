@@ -605,6 +605,14 @@ function isThreadVisibleToCaller(
   if (!thread) return false;
   try {
     const parsed = JSON.parse(thread.record_json) as Record<string, unknown>;
+    if (parsed.visibility === 'private') {
+      if (
+        typeof parsed.privateOwnerUserId !== 'string' ||
+        parsed.privateOwnerUserId !== caller.actorId
+      ) {
+        return false;
+      }
+    }
     if (caller.reader !== undefined) {
       if (caller.reader.kind !== 'user' || caller.reader.userId !== caller.actorId) {
         return false;
@@ -622,12 +630,6 @@ function isThreadVisibleToCaller(
           isDeploymentAdministrator:
             caller.reader.isDeploymentAdministrator && caller.isDeploymentAdministrator === true,
         }
-      );
-    }
-    if (parsed.visibility === 'private') {
-      return (
-        typeof parsed.privateOwnerUserId === 'string' &&
-        parsed.privateOwnerUserId === caller.actorId
       );
     }
     return true;
