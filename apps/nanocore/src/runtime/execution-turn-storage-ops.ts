@@ -820,13 +820,13 @@ function readParticipantCloseDeadlineInTx(
   return decoded?.kind === 'v1' ? decoded.intent.closeDeadlineAt : null;
 }
 
-function validateParticipantDisposeIntentInTx(
-  nanohostTx: StorageReadTx,
-  sandboxRuntimeId: string,
-  participantId: string
-): void {
-  const row = nanohostTx.get<{ readonly intentJson: string }>(
-    `SELECT intent_json AS intentJson
+/** A J2 no-launch proof excludes exposure only before the backend could receive files. */
+function isUnusedReservationInTx(nanohostTx: StorageReadTx, participant: ParticipantRow): boolean {
+  if (participant.state !== 'disposed') return false;
+  const { sandboxIncarnation, participantId } = participant;
+  const key = `sp-j2:${sandboxIncarnation}:${participantId}`;
+  const row = nanohostTx.get<{ readonly intentJson: string; readonly originalKey: string }>(
+    `SELECT intent_json AS intentJson, original_key AS originalKey
      FROM lifecycle_original_commits
      WHERE owner_module = 'Execution'
        AND object_name = 'SandboxParticipant'
@@ -834,11 +834,26 @@ function validateParticipantDisposeIntentInTx(
        AND (original_key LIKE ? OR original_key = ?)
      ORDER BY committed_at DESC
      LIMIT 1`,
-    `sp-j2:${sandboxRuntimeId}:${participantId}:%`,
-    `sp-j2:${sandboxRuntimeId}:${participantId}`
+    `${key}:%`,
+    key
   );
-  if (!row) return;
-  parseParticipantDisposeIntent(row.intentJson);
+  if (!row) return false;
+  const proof = parseParticipantDisposeIntent(row.intentJson);
+  if (proof.kind !== 'v1') return false;
+  const { intent } = proof;
+  return (
+    intent.proofKind === 'never-sent-pre-t1' &&
+    intent.sandboxIncarnation === sandboxIncarnation &&
+    intent.participantId === participantId &&
+    intent.workspaceId === participant.workspaceId &&
+    intent.dbGeneration === participant.dbGeneration &&
+    row.originalKey === `${key}:${intent.closeRef}` &&
+    !nanohostTx.get(
+      'SELECT 1 FROM worker_backend_sessions WHERE attempt_id = ? OR launch_id = ? LIMIT 1',
+      participant.attemptId,
+      participant.originalLaunchRef
+    )
+  );
 }
 
 function readSandboxDrainIntentInTx(
@@ -1304,6 +1319,8 @@ export interface SandboxParticipantSummary {
   readonly workSlotRef: string | null;
   readonly harnessInstanceId: string;
   readonly harnessHandleId: string;
+  /** Derived from J2, never inferred from disposal alone. */
+  readonly unusedReservation?: true;
   /** Recorded member-close deadline from `sp-j1:` (`null` if not closing or pre-v1 legacy row). */
   readonly closeDeadlineAt: string | null;
 }
@@ -4294,11 +4311,12 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
             );
           }
           // Pre-v2 rows with placeholder sharing/exposure values never admit a neighbour (DM-1).
-          if (allParticipants.some((p) => p.exposureVersion !== '2')) {
+          const exposed = allParticipants.filter((p) => !isUnusedReservationInTx(ctx.readTx, p));
+          if (exposed.some((p) => p.exposureVersion !== '2')) {
             refuseExecution('worker_storage_fenced', 'sandbox-join-legacy-incompatible', 'execute');
           }
           if (
-            openParticipants.some(
+            exposed.some(
               (p) =>
                 p.sharingGroup !== sharing.sharingGroup ||
                 p.exposureDigest !== sharing.exposureDigest
@@ -5706,6 +5724,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         ];
         const participants: SandboxParticipantSummary[] = allParticipants.map((p) => {
           let closeDeadlineAt: string | null = null;
+          let unusedReservation = false;
           try {
             if (p.state === 'closing' || p.state === 'disposed') {
               closeDeadlineAt = readParticipantCloseDeadlineInTx(
@@ -5714,9 +5733,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
                 p.participantId
               );
             }
-            if (p.state === 'disposed') {
-              validateParticipantDisposeIntentInTx(ownerTx, row.sandboxRuntimeId, p.participantId);
-            }
+            unusedReservation = isUnusedReservationInTx(ownerTx, p);
           } catch (error) {
             if (!isExecutionRecoveryRequiredError(error)) {
               throw error;
@@ -5741,6 +5758,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
             workSlotRef: p.workSlotRef,
             harnessInstanceId: p.harnessInstanceId,
             harnessHandleId: p.harnessHandleId,
+            ...(unusedReservation ? { unusedReservation: true as const } : {}),
             closeDeadlineAt,
           };
         });
@@ -5866,6 +5884,14 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           readonly turnId: string;
           readonly attemptId: string;
         }[];
+        readonly disposedParticipants: readonly {
+          readonly participantId: string;
+          readonly workspaceId: string;
+          readonly threadId: string;
+          readonly sharingGroup: string;
+          readonly exposureDigest: string;
+          readonly exposureVersion: string;
+        }[];
       },
     handler: (ctx, input: { readonly sandboxRuntimeId: string }) => {
       const sandbox = readSandboxRow(ctx.tx, input.sandboxRuntimeId);
@@ -5877,6 +5903,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           tokenFence: null,
           drainIntent: null,
           openParticipants: [],
+          disposedParticipants: [],
         };
       }
       if (sandbox.lifecycleState === 'stopped') {
@@ -5887,17 +5914,29 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           tokenFence: null,
           drainIntent: null,
           openParticipants: [],
+          disposedParticipants: [],
         };
       }
-      const openParticipants = readOpenParticipantsForSandbox(ctx.tx, input.sandboxRuntimeId).map(
-        (row) => ({
+      const allParticipants = readAllParticipantsForSandbox(ctx.tx, input.sandboxRuntimeId);
+      const openParticipants = allParticipants
+        .filter((row) => row.state !== 'disposed')
+        .map((row) => ({
           participantId: row.participantId,
           workspaceId: row.workspaceId,
           threadId: row.threadId,
           turnId: row.turnId,
           attemptId: row.attemptId,
-        })
-      );
+        }));
+      const disposedParticipants = allParticipants
+        .filter((row) => row.state === 'disposed' && !isUnusedReservationInTx(ctx.tx, row))
+        .map((row) => ({
+          participantId: row.participantId,
+          workspaceId: row.workspaceId,
+          threadId: row.threadId,
+          sharingGroup: row.sharingGroup,
+          exposureDigest: row.exposureDigest,
+          exposureVersion: row.exposureVersion,
+        }));
       try {
         const drainIntent = readSandboxDrainIntentInTx(
           ctx.tx,
@@ -5912,6 +5951,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           tokenFence,
           drainIntent,
           openParticipants,
+          disposedParticipants,
         };
       } catch (error) {
         if (!isExecutionRecoveryRequiredError(error)) {
@@ -5924,6 +5964,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           tokenFence: null,
           drainIntent: null,
           openParticipants,
+          disposedParticipants,
         };
       }
     },
@@ -6907,6 +6948,14 @@ export async function readSandboxTokenFenceOffMain(
     readonly threadId: string;
     readonly turnId: string;
     readonly attemptId: string;
+  }[];
+  readonly disposedParticipants: readonly {
+    readonly participantId: string;
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly sharingGroup: string;
+    readonly exposureDigest: string;
+    readonly exposureVersion: string;
   }[];
 }> {
   return withNanoHostStore(() =>

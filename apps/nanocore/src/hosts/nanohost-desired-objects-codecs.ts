@@ -9,6 +9,7 @@ import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import {
   type HostDesiredObject,
   HostDesiredObjectSchema,
+  HostImagePresenceResultSchema,
   HostObjectInventorySchema,
   type HostObjectStatus,
   HostObjectStatusSchema,
@@ -1428,10 +1429,10 @@ function parseSettlementMetaForObject(
     const specOp = object.spec.operation;
     const hasAnyPreparedKey = PREPARED_IMAGE_DETECTION_KEYS.some((k) => Object.hasOwn(obj, k));
     if (specOp === 'build' || hasAnyPreparedKey) {
-      if (specOp === 'inspect') {
+      if (specOp === 'inspect' || specOp === 'presence') {
         throw metaRefusal(
           source,
-          `Image ${objectId} with spec operation inspect cannot carry prepared-image metadata.`
+          `Image ${objectId} with spec operation ${specOp} cannot carry prepared-image metadata.`
         );
       }
       const expectedOp = specOp === 'build' ? 'image.build' : 'image.acquire';
@@ -2057,6 +2058,16 @@ export function parseStoredDesiredObjectRow(
       throw fault('last_status_json failed schema validation.');
     }
     lastStatus = parsedStatus.data;
+    if (
+      object.kind === 'image' &&
+      object.spec.operation === 'presence' &&
+      lastStatus.phase === 'succeeded'
+    ) {
+      const answer = HostImagePresenceResultSchema.safeParse(lastStatus.result);
+      if (!answer.success || answer.data.digest !== object.spec.imageDigest) {
+        throw fault('Retained archive presence result does not match its request.');
+      }
+    }
   }
   const meta = decodeSettlementMetaJson(object, row.settlementMetaJson);
   const contactLevel: 0 | 1 | 2 = row.everContacted;

@@ -69,7 +69,6 @@ interface SeedFixture {
   readonly keptTokenSecret: string;
   readonly hostIdentityId: string;
   readonly hostTokenId: string;
-  readonly discordBindingRevision: string;
   readonly pendingInvitationId: string;
   readonly vaultKeyPath: string;
   readonly unchangedVaultReferenceId: string;
@@ -404,31 +403,11 @@ beforeAll(async () => {
 
   await core.stop();
 
-  // Seed one active Discord binding, one open pairing challenge, one disclosure, and one verification code before backup.
-  const discordBindingRevision = randomUUID();
+  // Seed one open verification code before backup.
   {
     const db = new Database(coreDbPath(team.dataRoot), { fileMustExist: true });
     try {
       const nowMs = Date.now();
-      db.prepare(
-        `INSERT INTO channel_account_bindings (revision, channel_kind, external_account_id, user_id, paired_at, revoked_at)
-         VALUES (?, 'discord', '123456789012345678', ?, ?, NULL)`
-      ).run(discordBindingRevision, team.member.userId, nowMs);
-      db.prepare(
-        `INSERT INTO channel_pairing_challenges (digest, channel_kind, user_id, expires_at, consumed_at)
-         VALUES (?, 'discord', ?, ?, NULL)`
-      ).run('a'.repeat(64), team.member.userId, nowMs + 600_000);
-      db.prepare(
-        `INSERT INTO channel_disclosures (token_digest, channel_kind, external_account_id, binding_revision, workspace_id, thread_id, pending_request_id, kind, content_digest, expires_at)
-         VALUES (?, 'discord', '123456789012345678', ?, ?, ?, 'apr_00000000-0000-7000-8000-000000000001', 'approval', ?, ?)`
-      ).run(
-        'b'.repeat(64),
-        discordBindingRevision,
-        team.workspaceId,
-        deletedThreadId,
-        'c'.repeat(64),
-        nowMs + 600_000
-      );
       db.prepare(
         `INSERT INTO verification (id, identifier, value, expires_at, created_at, updated_at)
          VALUES ('ver_open_1', 'email:owner', 'secret-code', ?, ?, ?)`
@@ -517,15 +496,10 @@ beforeAll(async () => {
   );
   await core.stop();
 
-  // 8. Unbind Discord binding & remove vanished user from replaced Core (simulating absent user)
-  //    & add an admitted Server Policy prohibiting owner from workspace.write.
+  // 8. Remove the vanished user from Core and add an admitted Server Policy that prohibits workspace.write.
   {
     const db = new Database(coreDbPath(team.dataRoot), { fileMustExist: true });
     try {
-      db.prepare('UPDATE channel_account_bindings SET revoked_at = ? WHERE revision = ?').run(
-        Date.now(),
-        discordBindingRevision
-      );
       db.prepare('DELETE FROM workspace_registry WHERE owner_user_id = ?').run(vanished.userId);
       db.prepare('DELETE FROM session WHERE user_id = ?').run(vanished.userId);
       db.prepare('DELETE FROM account WHERE user_id = ?').run(vanished.userId);
@@ -557,7 +531,6 @@ beforeAll(async () => {
     keptTokenSecret: keptToken.token,
     hostIdentityId,
     hostTokenId: enrolledHost.record.tokenId,
-    discordBindingRevision,
     pendingInvitationId,
     vaultKeyPath,
     unchangedVaultReferenceId,
@@ -575,11 +548,8 @@ describe('whole-deployment restore preserves access endings', () => {
       verification: 'auth/better-auth-native.ts (ended)',
       users: 'auth/better-auth-native.ts (reconciled)',
       account: 'auth/better-auth-native.ts (reconciled)',
-      openkit_access_tokens: 'auth/identity-tx.ts (reconciled / ended on unreadable Core)',
+      openkit_access_tokens: 'auth/identity-tx.ts and auth/channel-token-tx.ts',
       server_settings: 'auth/identity-tx.ts (default server admin token reconciled)',
-      channel_account_bindings: 'channels/discord-storage.ts (reconciled)',
-      channel_pairing_challenges: 'channels/discord-storage.ts (ended)',
-      channel_disclosures: 'channels/discord-storage.ts (ended)',
       workspace_registry: 'workspace/data-root-restore-endings.ts (present owner carried)',
       workspace_members: 'auth/membership-copy.ts (reconciled)',
       workspace_invitations: 'auth/membership-copy.ts (reconciled)',
@@ -597,7 +567,7 @@ describe('whole-deployment restore preserves access endings', () => {
       'policy/authority-evaluator.ts',
       'policy/admitted-document.ts',
       'policy/policy-storage.ts',
-      'channels/discord-storage.ts',
+      'auth/channel-token-tx.ts',
       'hosts/nanohost-transport-storage-ops.ts',
     ];
     // Tables read by those files that are NOT access-granting state (or explicitly deferred to vault-2b).
@@ -649,6 +619,11 @@ describe('whole-deployment restore preserves access endings', () => {
         | { readonly status: 'documented-exception'; readonly reason: string }
       >
     > = {
+      settings: {
+        status: 'documented-exception',
+        reason:
+          'A-STO-123 resets Channel connections. A-STO-124 keeps later refusals only on a single Workspace restore.',
+      },
       'members and invitations': {
         status: 'invoked',
         ownerSymbol: 'reconcileWorkspaceMembershipOnRestoreInTx',
@@ -674,6 +649,10 @@ describe('whole-deployment restore preserves access endings', () => {
         status: 'documented-exception',
         reason:
           'Vault restore reconciliation and open emergency stop carry-over land separately because older launches require proof from the Host; restore output warns that backup credentials and post-backup emergency stops have to be checked on the Host.',
+      },
+      'temporary Channel message text': {
+        status: 'invoked',
+        ownerSymbol: 'deleteAllChannelMessageSourcesInTx',
       },
     };
     const endingsSource = await readFile(
@@ -742,9 +721,6 @@ describe('whole-deployment restore preserves access endings', () => {
     expect(summary.reconciliation.counts.narrowedAccessTokens).toBeGreaterThanOrEqual(1);
     expect(summary.reconciliation.counts.endedHostEnrolments).toBe(1);
     expect(summary.reconciliation.counts.endedHostTokens).toBeGreaterThanOrEqual(1);
-    expect(summary.reconciliation.counts.endedChannelBindings).toBe(1);
-    expect(summary.reconciliation.counts.endedChannelChallenges).toBe(1);
-    expect(summary.reconciliation.counts.endedChannelDisclosures).toBe(1);
     expect(summary.reconciliation.counts.removedWorkspaceMembers).toBeGreaterThanOrEqual(2);
     expect(summary.reconciliation.counts.revokedWorkspaceInvitations).toBeGreaterThanOrEqual(1);
     expect(summary.reconciliation.counts.serverPolicyApplied).toBe(true);
@@ -758,27 +734,12 @@ describe('whole-deployment restore preserves access endings', () => {
       (await readdir(dataRoot)).filter((name) => name.startsWith('.openkit-restore-ro'))
     ).toEqual([]);
 
-    // Inspect stored rows directly for tables without read endpoints (verification, channel bindings/challenges/disclosures, nanohost, restore audit).
+    // Inspect persisted sessions, verification codes, Host state and the restore Audit.
     {
       const coreDb = new Database(coreDbPath(dataRoot), { fileMustExist: true, readonly: true });
       try {
         expect(coreDb.prepare('SELECT COUNT(*) AS n FROM session').get()).toEqual({ n: 0 });
         expect(coreDb.prepare('SELECT COUNT(*) AS n FROM verification').get()).toEqual({ n: 0 });
-        expect(
-          coreDb
-            .prepare('SELECT revoked_at FROM channel_account_bindings WHERE revision = ?')
-            .get(seeded.discordBindingRevision)
-        ).toEqual({ revoked_at: expect.any(Number) });
-        expect(
-          coreDb
-            .prepare(
-              'SELECT COUNT(*) AS n FROM channel_pairing_challenges WHERE consumed_at IS NULL'
-            )
-            .get()
-        ).toEqual({ n: 0 });
-        expect(coreDb.prepare('SELECT COUNT(*) AS n FROM channel_disclosures').get()).toEqual({
-          n: 0,
-        });
         expect(
           coreDb
             .prepare('SELECT principal_ref_json FROM openkit_access_tokens WHERE token_id = ?')
@@ -2155,6 +2116,9 @@ describe('restore inspection at the command boundary', () => {
     'directory',
     'sidecar',
     'record',
+    'channel-expiry',
+    'channel-lifecycle',
+    'channel-scope',
     'version',
     'table',
     'decision',
@@ -2211,7 +2175,25 @@ describe('restore inspection at the command boundary', () => {
           db.prepare(
             "UPDATE permission_decisions SET resource_summary_json='{' WHERE action='workspace.configure' AND json_extract(context_summary_json,'$.operation')='policy.write'"
           ).run();
-        else db.prepare("UPDATE openkit_access_tokens SET workspace_ids_json = '{'").run();
+        else if (kind.startsWith('channel-')) {
+          const owner = seeded.team.administrator.userId;
+          const id = 'channel-fixture';
+          const channel = { id: 'fixture', ends: `sha256:${'0'.repeat(64)}` };
+          db.prepare(
+            `INSERT INTO openkit_access_tokens
+             (token_id, token_hash, owner_user_id, scope, workspace_ids_json, status, issued_at,
+              expires_at, revoked_at, issuer_ref_json, principal_ref_json)
+             VALUES (?, 'fixture', ?, ?, '[]', 'active', '2026-12-26T00:00:00Z', ?, ?, ?, ?)`
+          ).run(
+            id,
+            owner,
+            kind === 'channel-scope' ? 'workspace-readonly' : 'user',
+            kind === 'channel-expiry' ? 'invalid' : '2027-12-26T00:00:00Z',
+            kind === 'channel-lifecycle' ? '2026-12-27T00:00:00Z' : null,
+            JSON.stringify({ kind: 'user', id: owner }),
+            JSON.stringify({ kind: 'integration', id, channel })
+          );
+        } else db.prepare("UPDATE openkit_access_tokens SET workspace_ids_json = '{'").run();
       } finally {
         db.close();
       }
@@ -2230,6 +2212,9 @@ describe('restore inspection at the command boundary', () => {
     );
     const coreDamage = [
       'record',
+      'channel-expiry',
+      'channel-lifecycle',
+      'channel-scope',
       'version',
       'decision',
       'table',

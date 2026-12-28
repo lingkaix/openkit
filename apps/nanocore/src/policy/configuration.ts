@@ -8,6 +8,7 @@ import {
 import { OpenKitConfigSchema } from '@openkit/config-schema';
 import {
   allocateEntityId,
+  PolicyDigestV1Schema,
   type PolicyDocumentV1,
   PolicyDocumentV1Schema,
   type PolicyGroupV1,
@@ -55,9 +56,14 @@ import {
 } from './operation-authorizer.js';
 import { describeWorkerEnvironmentMaintenanceGrant } from './operations-agent-policy.js';
 import {
+  admitPolicyWriteOffMain,
   listWorkspacePermissionDecisionsOffMain,
+  type PolicyDecisionBinding,
+  PolicyPublicationRefusalError,
+  type PolicyWorkspaceRequirement,
   recordProductPermissionDecision,
   type StoredPermissionDecisionRecord,
+  toStoragePolicyActor,
 } from './permission-decisions.js';
 import { readPolicyWriteEffectOffMain } from './policy-storage.js';
 import {
@@ -66,6 +72,7 @@ import {
   policyResourceUser,
   policyResourceWorkspace,
   preparePolicyDocument,
+  retiredSwitchGroup,
   validatePolicyDocument,
 } from './statements.js';
 import {
@@ -355,6 +362,13 @@ export async function preparePolicyConfiguration(input: {
       throw new RuntimeConfigFileServiceError(
         'policy_switch_not_offered',
         `The group "${group}" has no switch, because Core ends and recovers the work of agents through it. Leave the statement "${statement.id}" out.`,
+        409
+      );
+    const retired = changedIds.has(statement.id) ? retiredSwitchGroup(statement) : null;
+    if (retired)
+      throw new RuntimeConfigFileServiceError(
+        'policy_switch_not_offered',
+        `The group "${retired.group}" is retired; use "${retired.closes}" instead. Remove the statement "${statement.id}" to clear the old switch.`,
         409
       );
   }
@@ -776,6 +790,64 @@ export async function preparePolicyConfiguration(input: {
     policyProposal: proposal,
     restartRequired: runtimeConfigCandidateRequiresRestart(validation.plan),
   };
+}
+
+export async function admitGovernedPolicyWrite(input: {
+  readonly coreDb: AuthorityDataRoot;
+  readonly actor: Actor;
+  readonly candidate: { readonly artifactId: string; readonly contentDigest: string };
+  readonly proposal: z.infer<typeof PolicyWriteProposalV1Schema>;
+  readonly requestId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly expectedReviewedGeneration: string;
+  readonly serverMode?: boolean | undefined;
+  readonly loadedPolicyDocument: PolicyDocumentV1;
+  readonly affectedWorkspaces?: readonly PolicyWorkspaceRequirement[] | undefined;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<{
+  readonly decisionId: string;
+  readonly approval: {
+    readonly proposalDigest: string;
+    readonly policyRevision: string;
+    readonly authorizationRevision: string;
+  };
+  readonly binding: PolicyDecisionBinding;
+  readonly reviewedGeneration: string;
+  readonly expiresAtMs: number | null;
+}> {
+  const parsedGeneration = PolicyDigestV1Schema.safeParse(input.expectedReviewedGeneration);
+  if (!parsedGeneration.success) {
+    throw new PolicyPublicationRefusalError(
+      'policy_generation_conflict',
+      'Governed Policy admission requires the original confirmed reviewedGeneration.',
+      409,
+      { cause: parsedGeneration.error }
+    );
+  }
+  const decisionId = allocateEntityId('pd');
+  return admitPolicyWriteOffMain(
+    input.coreDb.dataRoot,
+    {
+      actor: toStoragePolicyActor(input.actor),
+      serverMode: input.serverMode ?? input.actor.kind !== 'local',
+      loadedPolicyDocument: input.loadedPolicyDocument,
+      proposedDocument: input.proposal.proposed,
+      baseRevision: input.proposal.baseRevision,
+      proposedRevision: policyDigest(input.proposal.proposed),
+      decisionId,
+      candidateArtifactId: input.candidate.artifactId,
+      proposalDigest: input.candidate.contentDigest,
+      requestId: input.requestId,
+      threadId: input.threadId,
+      turnId: input.turnId,
+      expectedReviewedGeneration: parsedGeneration.data,
+      ...(input.affectedWorkspaces && input.affectedWorkspaces.length > 0
+        ? { affectedWorkspaces: [...input.affectedWorkspaces] }
+        : {}),
+    },
+    { signal: input.signal }
+  );
 }
 
 /** Records the current human admission before the existing file writer can persist Policy. */

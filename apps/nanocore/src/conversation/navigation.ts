@@ -13,11 +13,11 @@ import {
   listConversationMessages,
   UNREAD_PROOF_BYTES,
 } from '../history/conversation-activity.js';
+import { QUICK_CHAT_AGENT_ID } from '../history/core-agent-ids.js';
 import { DECIDING_ACTIONS } from '../history/thread-operations.js';
 import { readSeenAcross } from '../history/thread-read-receipts.js';
 import type { WorkspaceHistoryScope } from '../history/work-history.js';
 import { OperationError } from '../operation-error.js';
-import { QUICK_CHAT_AGENT_ID } from './quick-chat-agent.js';
 
 type NavigationItem = ConversationNavigationResponse['items'][number];
 
@@ -69,17 +69,23 @@ export async function readConversationNavigation(
   const needsPerson = ({ decisionThreadIds, goalOpen }: ConversationActivity): boolean =>
     decisionThreadIds.some((id) => waiting.has(id) || (goalOpen && inReview.has(id)));
 
-  // No record of an Agent is no evidence of a chat.
-  const activityOf = ({ goal, agentId }: ConversationActivity): NavigationItem['activity'] =>
+  // No record of an Agent is no evidence of a chat, unless Core recorded a conversation handoff.
+  const activityOf = ({
+    goal,
+    agentId,
+    handoff,
+  }: ConversationActivity): NavigationItem['activity'] =>
     goal
       ? 'goal'
-      : agentId === null
-        ? 'unknown'
-        : INTERNAL_AGENTS.has(agentId)
+      : agentId !== null
+        ? INTERNAL_AGENTS.has(agentId)
           ? 'chat'
           : current.isWorker(agentId)
             ? 'task'
-            : 'unknown';
+            : 'unknown'
+        : handoff
+          ? 'chat'
+          : 'unknown';
   const rows = activities
     .map((activity) => ({
       thread: activity.thread,

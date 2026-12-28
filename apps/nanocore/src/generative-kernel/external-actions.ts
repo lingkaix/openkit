@@ -325,6 +325,8 @@ export async function previewExternalAction(
       return {
         endpoint: pin.connection.endpoint,
         accountId: pin.connection.accountId,
+        constants: compiledConnectorAction(pin).constants,
+        conditionalWrite: pin.action.openapi.conditionalWrite ?? null,
         url,
         method,
         headers,
@@ -408,17 +410,20 @@ export async function previewExternalAction(
   return { endpoint, headers, toolName, accountId: null };
 }
 
+function compiledConnectorAction(pin: GeneralConnectorAction) {
+  return compileGeneralConnector({
+    kind: 'http-openapi',
+    authentication: pin.authentication,
+    ...(pin.connectionFields.length > 0 ? { connectionFields: [...pin.connectionFields] } : {}),
+    actions: [pin.action],
+  }).actions[0]!;
+}
+
 function describeConnectorAction(
   pin: ConnectorAction
 ): ResolvedConnectorPersonAction['description'] {
   if (isGeneralConnectorAction(pin)) {
-    const compiled = compileGeneralConnector({
-      kind: 'http-openapi',
-      authentication: pin.authentication,
-      ...(pin.connectionFields.length > 0 ? { connectionFields: [...pin.connectionFields] } : {}),
-      actions: [pin.action],
-    });
-    const compiledAction = compiled.actions[0]!;
+    const compiledAction = compiledConnectorAction(pin);
     const input = toJsonValue(compiledAction.callerInputSchema) as Record<string, JsonValue>;
     const output = compiledAction.emptyBody
       ? ({ kind: 'empty' as const } as const)

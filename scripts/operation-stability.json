@@ -59,6 +59,10 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "administration.connector-worker-check": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "administration.conversation-submit": {
       "stability": "release-coupled",
       "state": "active"
@@ -241,7 +245,7 @@
     "audit.workspace-list": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:93106df8b231523834694146bd1cc161463482c6fe22b3d4c6b2e6f8e66bad3f"
+      "digest": "sha256:b0357e1ad1ec26cf889142902913ff1aded6e65565170261506b66dc3c546f62"
     },
     "automation.create": {
       "stability": "release-coupled",
@@ -281,7 +285,7 @@
     "bootstrap.consume": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:3be1e109b8efb44cfbf82a358b23693166c539809bc1c182cfb4f27372505685"
+      "digest": "sha256:8515946bcb21b7cb9d12aa17241ec570c640d4d1bdfeba82c41ff430e27cc781"
     },
     "caller.read": {
       "stability": "settled",
@@ -432,15 +436,83 @@
       "stability": "release-coupled",
       "state": "active"
     },
-    "channel.discord.pair": {
+    "channel.close": {
       "stability": "release-coupled",
       "state": "active"
+    },
+    "channel.confirm": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.connection-add": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.connection-remove": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.connection-retry": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.connection-update": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.discord.pair": {
+      "stability": "release-coupled",
+      "state": "retired"
     },
     "channel.discord.revoke": {
       "stability": "release-coupled",
       "state": "retired"
     },
     "channel.discord.status": {
+      "stability": "release-coupled",
+      "state": "retired"
+    },
+    "channel.list": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.open": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.pair-accept": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.pair-close": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.pair-confirm": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.pair-list": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.pair-propose": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.pair-update": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.receive": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.send": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.update": {
       "stability": "release-coupled",
       "state": "active"
     },
@@ -976,7 +1048,7 @@
     "nanohost.enroll": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:1f2d8c038baab0601b85f98d2f6b614c8eee4cdc46d22f8e9028c07dc1da1ba8"
+      "digest": "sha256:27d36033c5638d4bc05b15975874cf5418a3806092dc30cc3fb0dd3f58a00fd6"
     },
     "nanohost.fence": {
       "stability": "release-coupled",
@@ -1013,11 +1085,11 @@
     },
     "notification.list": {
       "stability": "release-coupled",
-      "state": "active"
+      "state": "retired"
     },
     "notification.send": {
       "stability": "release-coupled",
-      "state": "active"
+      "state": "retired"
     },
     "pending-request.withdraw": {
       "stability": "release-coupled",
@@ -1260,7 +1332,7 @@
     "thread.dashboard": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:069be9373153af22909370d28cebdd653928bedb0d18784cbeec277826541528"
+      "digest": "sha256:e553c3a18f8459444dfc98e89a9e4d41ae94feb4bbeb34427dff53626b7a2d31"
     },
     "thread.item-body": {
       "stability": "release-coupled",
@@ -1311,7 +1383,7 @@
     "token.create": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:b537cea7b78a63579241f3ff5844a142eec489754aabfe0f1161598c2f81ede8"
+      "digest": "sha256:f962beca53b53ca981172ab31acf43c731254c10804a01a747bcfdf65cf9838f"
     },
     "token.list": {
       "stability": "release-coupled",
@@ -1332,7 +1404,7 @@
     "token.rotate": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:6910f39303e01324b8a27f8ba3950c0700d8732a623e4a304b862f2a45dbfd46"
+      "digest": "sha256:b2dce1f1fd4dd8a133817326bfd3300977d3277edde2a6ed4ee09533ec752e15"
     },
     "token.set-delegation": {
       "stability": "release-coupled",
@@ -1401,7 +1473,7 @@
     "vault.grant-issue": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:4fdca98278e0bbb7681c36439854af8d6cf1a33ae04258cc6cade48cb6500f3a"
+      "digest": "sha256:87985a8e1e3d2719b4606a9ae94e57cd7d5a6384ef241ea91015b52f64130424"
     },
     "vault.grant-list": {
       "stability": "settled",
@@ -1416,12 +1488,12 @@
     "vault.grant-request": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:e37c71499043dd0a5ea4d56354404183fd5af3095192bd3f8c8b66cdb3cd68fc"
+      "digest": "sha256:8724585255526ce8c2339ed7aaa85c3d72d5230e72c45f949824b586c8c95dc8"
     },
     "vault.grant-request-list": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:5389d8cde679f37297bf0a6827ac9049cc786777bbbea2a8cc90d740be869597"
+      "digest": "sha256:61bf5d5d69dda5972c6c62b5f713674a73b6b79538f204863782a8c3ecd50ef7"
     },
     "vault.grant-revoke": {
       "stability": "settled",
@@ -1691,6 +1763,10 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "workspace.backup-restore-preview": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "workspace.backup-verify": {
       "stability": "release-coupled",
       "state": "active"
@@ -1702,7 +1778,7 @@
     "workspace.dashboard": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:e2f1fddd5a9c51675d7f516bce9a0b25e4583830f16bfb68f26c667865c22b3b"
+      "digest": "sha256:ea33881d6b9031c49b6b81f4838226132450e3520890fdc6c7fad64bd3c10b2e"
     },
     "workspace.delete": {
       "stability": "settled",
@@ -1746,7 +1822,7 @@
     "workspace.list": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:c197eca113f3de1bc4210a3941be329524ccb25ec860fe011f05ce8f1c77a876"
+      "digest": "sha256:b2c0058bf1938cdaa57cd87413ebf71a77a1db04d529b18e4120d77ca1ed33a5"
     },
     "workspace.member-list": {
       "stability": "release-coupled",

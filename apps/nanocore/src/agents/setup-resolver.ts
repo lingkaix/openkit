@@ -19,6 +19,7 @@ import {
   resolveHarnessLogicalModelCatalog,
   resolveLogicalModelCatalog,
   workerModelInputRefusal,
+  workerModelInputRefusalDetail,
 } from '../llm/logical-models.js';
 import type { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import type { ProviderCredentialConfigured, ProviderRegistry } from '../providers/registry.js';
@@ -71,6 +72,11 @@ export type ResolvedAgentManifest = Omit<AgentManifest, 'sandbox'> & {
 /** Setup resolution result. */
 export interface AgentSetupResolveResult {
   diagnostics: AgentSetupDiagnostic[];
+  /**
+   * Member-facing refusal summary omitting provider profile and native model identifiers
+   * (docs/core/mediation.md), or null when setup succeeded without blocking diagnostics.
+   */
+  productRefusal: string | null;
   setup: ResolvedAgentSetup | null;
   preferredLogicalModelId: string;
 }
@@ -147,6 +153,11 @@ export function resolveAgentSetup(
   dependencies: AgentSetupResolverDependencies
 ): AgentSetupResolveResult {
   const diagnostics: AgentSetupDiagnostic[] = [];
+  const productMessages = new WeakMap<AgentSetupDiagnostic, string>();
+  const productRefusalOf = (): string | null =>
+    diagnostics.length > 0
+      ? diagnostics.map((entry) => productMessages.get(entry) ?? entry.message).join(' ')
+      : null;
   rejectUnsupportedRequiredFeatures(
     config.id,
     config.requiredFeatures ?? [],
@@ -280,7 +291,7 @@ export function resolveAgentSetup(
     catalogFailed = true;
   }
 
-  const allowed =
+  const allowedCandidates =
     allowedDeclaration === 'all'
       ? catalog
       : allowedDeclaration.flatMap((id) => {
@@ -303,7 +314,7 @@ export function resolveAgentSetup(
     gatewayConfig,
     preferredLogicalModelId,
     allowedDeclaration,
-    allowed.some((model) => model.id === preferredLogicalModelId)
+    allowedCandidates.some((model) => model.id === preferredLogicalModelId)
   );
   if (refusal) {
     diagnostics.push({
@@ -318,23 +329,32 @@ export function resolveAgentSetup(
       severity: 'error',
     });
   } else {
-    const preferredModel = allowed.find((model) => model.id === preferredLogicalModelId);
+    const preferredModel = allowedCandidates.find((model) => model.id === preferredLogicalModelId);
     if (preferredModel) {
-      const inputRefusal = workerModelInputRefusal(
+      const inputRefusal = workerModelInputRefusalDetail(
         preferredModel,
         dependencies.providerRegistry,
         isAllowed
       );
       if (inputRefusal !== null) {
-        diagnostics.push({
+        const diagnostic: AgentSetupDiagnostic = {
           agentId: config.id,
           code: 'agent_setup.model_incompatible_inputs',
-          message: inputRefusal,
+          message: inputRefusal.adminMessage,
           severity: 'error',
-        });
+        };
+        diagnostics.push(diagnostic);
+        productMessages.set(diagnostic, inputRefusal.memberMessage);
       }
     }
   }
+  // Keep only Worker-compatible models in the admitted route set so Assistant-only or disjoint-input
+  // models never appear in Worker pickers or fail Worker adapter route checks on a valid model.
+  const allowed = allowedCandidates.filter(
+    (model) =>
+      model.modelParameters !== undefined &&
+      workerModelInputRefusal(model, dependencies.providerRegistry, isAllowed) === null
+  );
 
   const skillReferences = [
     ...(config.skills ?? []),
@@ -366,7 +386,14 @@ export function resolveAgentSetup(
     diagnostics
   );
 
-  if (diagnostics.length > 0) return { diagnostics, setup: null, preferredLogicalModelId };
+  if (diagnostics.length > 0) {
+    return {
+      diagnostics,
+      productRefusal: productRefusalOf(),
+      setup: null,
+      preferredLogicalModelId,
+    };
+  }
 
   const manifest = composeManifest(
     config,
@@ -384,13 +411,21 @@ export function resolveAgentSetup(
     dependencies,
     diagnostics
   );
-  if (diagnostics.length > 0) return { diagnostics, setup: null, preferredLogicalModelId };
+  if (diagnostics.length > 0) {
+    return {
+      diagnostics,
+      productRefusal: productRefusalOf(),
+      setup: null,
+      preferredLogicalModelId,
+    };
+  }
   manifest.skills = (manifest.skills ?? []).map((skill) => {
     const digest = exactSkillVersions.get(skill.id);
     return digest === undefined ? skill : { ...skill, digest };
   });
   return {
     diagnostics: [],
+    productRefusal: null,
     setup: { manifest, profileId, logicalModels: { preferredLogicalModelId, allowed } },
     preferredLogicalModelId,
   };

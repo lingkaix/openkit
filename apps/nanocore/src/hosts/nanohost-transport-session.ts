@@ -101,6 +101,18 @@ export interface NanoHostTransportSessionAuthority {
   connectionId?(physicalConnection: object): string | null;
 
   /**
+   * Reads the authenticated identity, target, and deployment bound to one physical connection.
+   *
+   * @param physicalConnection Physical connection identity to inspect.
+   * @returns Bound session identity tuple, or null when the connection is unknown.
+   */
+  sessionIdentity?(physicalConnection: object): {
+    readonly identityId: string;
+    readonly targetId: string;
+    readonly deploymentId: string;
+  } | null;
+
+  /**
    * Binds the shared per-target publication barrier so close and fence events synchronously
    * revoke the connection's `connectionId` before any async close publication (W4, W7, D1-W5).
    */

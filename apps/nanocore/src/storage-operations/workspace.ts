@@ -164,6 +164,11 @@ import {
 import { sealWorkspaceVaultInTx } from '../vault/vault-derived-native.js';
 import { workspaceVaultRestoreId } from '../vault/vault-restore-merge.js';
 import {
+  channelsRequested,
+  channelsSettled,
+  hasOpenChannelRefusal,
+} from '../workspace/channel-refusal.js';
+import {
   DATABASE_CHECK,
   ServerWorkspaceBackupPurposeSchema,
   verifyServerWorkspaceBackupSealSync,
@@ -290,6 +295,7 @@ export type CoreWorkspaceRegistryQuery =
   | { readonly kind: 'registry'; readonly workspaceId: string }
   | { readonly kind: 'personal-workspace'; readonly userId: string }
   | { readonly kind: 'active-list' }
+  | { readonly kind: 'kept-list' }
   | { readonly kind: 'restoring-list' }
   | { readonly kind: 'archiving-list' }
   | { readonly kind: 'delete-after-list' }
@@ -303,6 +309,7 @@ export type CoreWorkspaceRegistryReadResult =
   | { readonly kind: 'registry'; readonly record: CoreWorkspaceRegistryRecord | null }
   | { readonly kind: 'personal-workspace'; readonly workspaceId: string; readonly bound: boolean }
   | { readonly kind: 'active-list'; readonly records: readonly CoreWorkspaceRegistryRecord[] }
+  | { readonly kind: 'kept-list'; readonly records: readonly CoreWorkspaceRegistryRecord[] }
   | { readonly kind: 'restoring-list'; readonly records: readonly CoreWorkspaceRegistryRecord[] }
   | { readonly kind: 'archiving-list'; readonly records: readonly CoreWorkspaceRegistryRecord[] }
   | { readonly kind: 'delete-after-list'; readonly records: readonly CoreWorkspaceRegistryRecord[] }
@@ -758,6 +765,7 @@ function projectWorkspaceInTx(
           : ('active' as const)
         : workspaceProductStatus(workspaceRoot, workspaceId),
     name: config.workspace.name,
+    ...(config.workspace.channels ? { channels: config.workspace.channels } : {}),
   };
   if (mode === 'metadata') {
     return { kind: 'ready', metadata };
@@ -1338,11 +1346,20 @@ const WorkspaceRecordUpdatePayloadSchema = z.strictObject({
   updatedAt: z.string().datetime(),
   name: z.string().min(1).optional(),
   kind: WorkspaceKindSchema.optional(),
+  channels: z.enum(['on', 'off']).optional(),
 });
+
+/** The name and the choice about Channels are stored in the settings file, after the commit. */
+const changesSettings = ({
+  name,
+  channels,
+}: z.infer<typeof WorkspaceRecordUpdatePayloadSchema>): boolean =>
+  name !== undefined || channels !== undefined;
 
 const WorkspaceRecordUpdateConfirmPayloadSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,
   requestId: RequestIdSchema,
+  channels: z.enum(['on', 'off']).optional(),
 });
 
 /**
@@ -1375,6 +1392,7 @@ const CoreRegistryQuerySchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('registry'), workspaceId: WorkspaceIdSchema }),
   z.strictObject({ kind: z.literal('personal-workspace'), userId: UserIdSchema }),
   z.strictObject({ kind: z.literal('active-list') }),
+  z.strictObject({ kind: z.literal('kept-list') }),
   z.strictObject({ kind: z.literal('restoring-list') }),
   z.strictObject({ kind: z.literal('archiving-list') }),
   z.strictObject({ kind: z.literal('delete-after-list') }),
@@ -3632,6 +3650,19 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     },
   },
 
+  openChannelRefusal: {
+    kind: 'read',
+    op: 'workspace.open-channel-refusal',
+    families: ['workspace'],
+    validateInput: (payload: unknown) =>
+      z.strictObject({ workspaceId: WorkspaceIdSchema }).parse(payload),
+    bindSubject: ({ workspaceId }: { readonly workspaceId: string }) => `workspace:${workspaceId}`,
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) => z.boolean().parse(value),
+    handler: (ctx, { workspaceId }: { readonly workspaceId: string }): boolean =>
+      hasOpenChannelRefusal(ctx.tx, workspaceId),
+  },
+
   coreRegistryRead: {
     kind: 'read',
     op: 'workspace.core.registry-read',
@@ -3700,6 +3731,16 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             kind: 'active-list',
             records: rows.map(projectRegistryRow),
           };
+        }
+        case 'kept-list': {
+          const rows = ctx.tx.all<RawWorkspaceRegistryRow>(
+            `SELECT workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, delete_after, revision
+             FROM workspace_registry
+             WHERE lifecycle_state <> 'deleted'
+               AND active_db_generation IS NOT NULL
+             ORDER BY workspace_id`
+          );
+          return { kind: 'kept-list', records: rows.map(projectRegistryRow) };
         }
         case 'restoring-list': {
           const rows = ctx.tx.all<RawWorkspaceRegistryRow>(
@@ -5018,7 +5059,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         const configSyncCompleted =
           earlierWorkspaceUpdate(tx, row.id, input.update.requestId) === 'completed';
         let baseConfigDigest: string | null = null;
-        if (input.update.name !== undefined && !configSyncCompleted && input.update.dataRoot) {
+        if (changesSettings(input.update) && !configSyncCompleted && input.update.dataRoot) {
           const configPath = resolveDataRootPath(
             input.update.dataRoot,
             'workspaces',
@@ -5055,6 +5096,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         semanticInput: {
           ...(input.update.name !== undefined ? { name: input.update.name } : {}),
           ...(input.update.kind !== undefined ? { kind: input.update.kind } : {}),
+          ...(input.update.channels !== undefined ? { channels: input.update.channels } : {}),
         },
         responseKind: 'workspace',
         responseId: input.update.workspaceId,
@@ -5129,7 +5171,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       }
       // Never replace workspace.jsonc inside SQLite, and never persist editable names in SQLite
       // (workspace.jsonc is the single owner per review2-n1-4f0842d45 A1, retained-work-metadata-v1.ts).
-      if (input.update.name !== undefined) {
+      if (changesSettings(input.update)) {
         const dataRoot = ctx.dataRoot ?? input.update.dataRoot;
         if (!dataRoot) {
           throw refusal('invalid_request', 'workspace-update-root', 'execute');
@@ -5174,11 +5216,13 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           resource: `workspace:${input.update.workspaceId}`,
           resourceRevision: row.revision + 1,
           severity: 'info',
-          summary: 'Workspace metadata updated.',
+          summary: input.update.channels
+            ? channelsRequested(input.update.channels)
+            : 'Workspace metadata updated.',
         })
       );
-      // Without a name there is no file work, so this commit completes the update.
-      if (input.update.name === undefined) {
+      // Without a change of the settings there is no file work, so this commit completes the update.
+      if (!changesSettings(input.update)) {
         appendAuditEvent(
           ctx.tx,
           prepareAuditEvent({
@@ -5281,7 +5325,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           resource,
           ...(prior.resourceRevision !== null ? { resourceRevision: prior.resourceRevision } : {}),
           severity: 'info',
-          summary: 'Workspace configuration name synchronized.',
+          summary: input.confirm.channels
+            ? channelsSettled(input.confirm.channels)
+            : 'Workspace settings synchronized.',
         })
       );
       return { recorded: true };

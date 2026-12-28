@@ -270,7 +270,16 @@ export const SUPPLY_OPERATION_IDS = [
 const SUPPLY_OPERATIONS: ReadonlySet<ApiOperationId> = new Set(SUPPLY_OPERATION_IDS);
 
 const IDENTITY_ENTRY_OPERATION_IDS = [
-  'channel.discord.pair',
+  'channel.open',
+  'channel.confirm',
+  'channel.update',
+  'channel.connection-add',
+  'channel.connection-update',
+  'channel.pair-propose',
+  'channel.pair-accept',
+  'channel.pair-confirm',
+  'channel.pair-update',
+  'channel.pair-close',
   'user.disable',
   'credential.revoke',
   'token.rotate',
@@ -366,6 +375,7 @@ const ENTRY_CLASS_RULES = [
     ],
     ['human']
   ),
+  entryClassRule('connection-removal', ['channel.connection-remove'], ['non-model']),
   entryClassRule(
     'workspace-lifecycle-model',
     ['workspace.archive', 'workspace.delete', 'workspace.backup-remove'],
@@ -457,6 +467,9 @@ const UNRESTRICTED_MUTATING_OPERATION_IDS = [
   'bootstrap.consume',
   'catalog.skill-candidate-submit',
   'catalog.skill-candidate-withdraw',
+  'channel.close',
+  'channel.connection-retry',
+  'channel.send',
   'composer.transcribe',
   'conversation.submit',
   'evaluation.candidate-set-create',
@@ -501,7 +514,6 @@ const UNRESTRICTED_MUTATING_OPERATION_IDS = [
   'memory.source.register',
   'memory.tell',
   'memory.update',
-  'notification.send',
   'recovery.checkpoint-retry',
   'runtime.agent-environment-update',
   'runtime.reload',

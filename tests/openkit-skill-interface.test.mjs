@@ -622,6 +622,7 @@ test('the operations Skill includes the standalone administrator CLI and the pub
   assert.deepEqual(listFiles(skillRoot), [
     'SKILL.md',
     'THIRD-PARTY-NOTICES.md',
+    'references/channel-program.en.md',
     'references/getting-started.en.md',
     'references/nanocore-data-root-config.en.md',
     'references/nanocore-deployment-modes.en.md',
@@ -684,7 +685,17 @@ test('one catalog covers the checked App API and public Core projection', async 
       'artifact.import',
       'artifact.version-file-commit',
       'bootstrap.consume',
-      'channel.discord.pair',
+      'channel.confirm',
+      'channel.connection-add',
+      'channel.connection-update',
+      'channel.open',
+      'channel.pair-accept',
+      'channel.pair-close',
+      'channel.pair-confirm',
+      'channel.pair-list',
+      'channel.pair-propose',
+      'channel.pair-update',
+      'channel.update',
       'knowledge.package.export',
       'knowledge.package.import',
       'mcp.oauth-approve',
@@ -734,7 +745,6 @@ test('one catalog covers the checked App API and public Core projection', async 
   assert.deepEqual(new Set([...coreMappings, ...coreExclusions]), new Set(coreMethods));
 
   assert.deepEqual(operationExclusions.map(({ source, name }) => `${source}:${name}`).sort(), [
-    'app-api:channel.discord.pair',
     'app-api:knowledge.package.export',
     'app-api:knowledge.package.import',
     'app-api:mcp.oauth-approve',
@@ -1318,7 +1328,7 @@ test('bundled my admin-token calls preserve typed transport and canonical auth d
         predecessorTokenId: null,
         rotatedGraceExpiresAt: null,
         lastUsedAt: null,
-        lastUsedChannel: null,
+        lastUsedEntry: null,
         lastUsedSource: null,
       },
     ],
@@ -3145,7 +3155,7 @@ for (const platform of ['darwin', 'linux']) {
       predecessorTokenId: null,
       rotatedGraceExpiresAt: null,
       lastUsedAt: null,
-      lastUsedChannel: null,
+      lastUsedEntry: null,
       lastUsedSource: null,
     };
     const store = createDefaultOpenKitCredentialStore({
@@ -3272,7 +3282,7 @@ for (const platform of ['darwin', 'linux']) {
       predecessorTokenId: null,
       rotatedGraceExpiresAt: null,
       lastUsedAt: null,
-      lastUsedChannel: null,
+      lastUsedEntry: null,
       lastUsedSource: null,
     };
     const response = { record, token: ['okt', 'bootstrap', 'return', 'canary'].join('_') };
@@ -3356,7 +3366,7 @@ test('bundled token delivery reports preflight and post-issuance storage failure
     predecessorTokenId: null,
     rotatedGraceExpiresAt: null,
     lastUsedAt: null,
-    lastUsedChannel: null,
+    lastUsedEntry: null,
     lastUsedSource: null,
   };
   const response = { token: 'okt_fake_one_time', record };

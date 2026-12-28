@@ -34,10 +34,10 @@ export const storageOperationRegistry = createStorageOperationRegistry([
   ...workspaceStorageBundles,
   ...vaultStorageBundles,
   ...gatewayStorageBundles,
-  ...channelsStorageBundles,
   ...supplyStorageBundles,
   ...knowledgeStorageBundles,
   ...lightAppsStorageBundles,
+  ...channelsStorageBundles,
   ...entryStorageBundles,
 ]);
 

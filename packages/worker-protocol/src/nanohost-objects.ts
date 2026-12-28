@@ -74,7 +74,7 @@ export const HostObjectPhaseSchema = z.enum([
 ]);
 export type HostObjectPhase = z.infer<typeof HostObjectPhaseSchema>;
 
-/** Image operation object spec (acquire, build, inspect). Build Dockerfile bytes stream separately. */
+/** Image operation object spec (acquire, build, inspect, presence). Build Dockerfile bytes stream separately. */
 export const HostImageAcquireSpecSchema = z
   .object({
     operation: z.literal('acquire'),
@@ -112,10 +112,26 @@ export const HostImageInspectSpecSchema = z
   })
   .strict();
 
+export const HostImagePresenceSpecSchema = z
+  .object({
+    operation: z.literal('presence'),
+    imageDigest: Sha256DigestSchema,
+  })
+  .strict();
+
+/** A successful read of the local archive state. The digest identifies the query even on a miss. */
+export const HostImagePresenceResultSchema = z
+  .object({
+    digest: Sha256DigestSchema,
+    presence: z.enum(['present', 'absent', 'unreadable']),
+  })
+  .strict();
+
 export const HostImageObjectSpecSchema = z.discriminatedUnion('operation', [
   HostImageAcquireSpecSchema,
   HostImageBuildSpecSchema,
   HostImageInspectSpecSchema,
+  HostImagePresenceSpecSchema,
 ]);
 export type HostImageObjectSpec = z.infer<typeof HostImageObjectSpecSchema>;
 

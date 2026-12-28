@@ -391,6 +391,7 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
       },
       ...createServerMcpOperationImplementations({
         dataRoot,
+        runtimeConfig,
         coreDb: { dataRoot },
         vaultUnlockState: vault,
         closeServerMcpSessions,

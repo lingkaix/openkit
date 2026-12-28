@@ -180,11 +180,14 @@ export async function runRestoreContinueDeleteStage(
   setPhase('restore-archive-and-restore');
   await waitNoLiveWorkers('W1 workers idle before restore', w1.workspaceId);
   await archiveWorkspace('W1 archive before restore', w1.workspaceId);
+  const target = { workspaceId: w1.workspaceId, backupId };
+  const { selected } = await asOwner('workspace.backup-restore-preview', target);
+  assert.equal(selected.canRestore, true, 'The selected backup must be restorable');
+  assert.partialDeepStrictEqual(selected.canonicalChoice, target);
   const restored = await asOwner('workspace.backup-restore', {
-    workspaceId: w1.workspaceId,
-    backupId,
+    ...target,
     requestId: randomUUID(),
-    acknowledgeLostSafety: true,
+    confirmedChoice: selected.canonicalChoice,
   });
   assert.equal(restored.disposition, 'restored', 'Backup restore must succeed');
 
@@ -394,6 +397,8 @@ export async function checkRestoreContinueDeleteStage({
       let turnCount = 0;
       let currentTurnId = null;
       let currentReply = '';
+      let capturedId;
+      let reviewedChoice;
       let restored = false;
       let continued = false;
       let deletePolls = 0;
@@ -435,6 +440,7 @@ export async function checkRestoreContinueDeleteStage({
           return Response.json({ ok: true });
         }
         if (id === 'workspace.backup-capture') {
+          capturedId = input.backupId;
           assert.equal('requestId' in input, false, 'backup-capture body must omit requestId');
           assert.ok(
             headers.get('x-openkit-request-id'),
@@ -483,8 +489,22 @@ export async function checkRestoreContinueDeleteStage({
           assert.ok(headers.get('x-openkit-request-id'), 'workspace.archive must send header');
           return Response.json({ workspaceId: input.workspaceId, state: 'archived' });
         }
+        if (id === 'workspace.backup-restore-preview') {
+          assert.deepEqual(input, { workspaceId: w1.workspaceId, backupId: capturedId });
+          reviewedChoice = { ...input, targetGeneration: 3, targetRegistryRevision: 4 };
+          return Response.json({ selected: { canRestore: true, canonicalChoice: reviewedChoice } });
+        }
         if (id === 'workspace.backup-restore') {
-          assert.equal(input.acknowledgeLostSafety, true);
+          assert.ok(reviewedChoice);
+          assert.equal(restored, false);
+          assert.ok(input.requestId);
+          assert.equal(headers.get('x-openkit-request-id'), input.requestId);
+          assert.deepEqual(input, {
+            workspaceId: w1.workspaceId,
+            backupId: capturedId,
+            requestId: input.requestId,
+            confirmedChoice: reviewedChoice,
+          });
           if (overrides.failRestore) return Response.json({ disposition: 'failed' });
           restored = true;
           return Response.json({ disposition: 'restored' });

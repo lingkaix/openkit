@@ -85,6 +85,8 @@ function restore(
           isReadable: (familyName) => !unreadable.has(familyName),
         }
       : null,
+    liveRoot: '/nowhere-live',
+    channelsBlocked: false,
     ownerUserId,
     now: '2026-12-22T00:00:00.000Z',
     restoredBy: { userId: 'administrator', requestId: 'request' },
@@ -115,10 +117,20 @@ it('restores captured memberships to the capture point and revokes pending invit
       ['used-long-ago', 'accepted', 2],
     ]
   );
-  const backupOwnerMembershipId = backup.sqlite
-    .prepare("SELECT membership_id FROM workspace_members WHERE user_id = 'owner'")
-    .pluck()
-    .get();
+  const stay = (db: People, userId: string) =>
+    db.sqlite
+      .prepare('SELECT membership_id FROM workspace_members WHERE user_id = ?')
+      .pluck()
+      .get(userId) as string;
+  const backupOwnerMembershipId = stay(backup, 'owner');
+  const earlierMemberId = stay(backup, 'member-at-capture');
+  const setStay = now.sqlite.prepare(
+    'UPDATE workspace_members SET membership_id = ? WHERE user_id = ?'
+  );
+  setStay.run(backupOwnerMembershipId, 'owner');
+  setStay.run(earlierMemberId, 'member-at-capture');
+  expect(stay(now, 'owner')).toBe(backupOwnerMembershipId);
+  expect(stay(now, 'member-at-capture')).toBe(earlierMemberId);
 
   restore(backup, now);
 
@@ -127,12 +139,9 @@ it('restores captured memberships to the capture point and revokes pending invit
     { id: 'owner', status: 'active', revision: 1 },
     { id: 'removed-at-capture', status: 'removed', revision: 4 },
   ]);
-  expect(
-    backup.sqlite
-      .prepare("SELECT membership_id FROM workspace_members WHERE user_id = 'owner'")
-      .pluck()
-      .get()
-  ).toBe(backupOwnerMembershipId);
+  expect(stay(backup, 'owner')).toBe(backupOwnerMembershipId);
+  expect(stay(backup, 'member-at-capture')).toMatch(/\S/);
+  expect(stay(backup, 'member-at-capture')).not.toBe(earlierMemberId);
   expect(backup.invitations()).toEqual([
     { id: 'open-at-capture', status: 'revoked', revision: 2 },
     { id: 'used-long-ago', status: 'accepted', revision: 2 },
@@ -148,14 +157,20 @@ it('restores captured memberships to the capture point and revokes pending invit
 });
 
 it.each(['workspace', 'deployment'] as const)(
-  'keeps both captured membership identities and revisions on %s restore, even without readable later rows (A-IDN-22, A-POL-35, A-FLT-98)',
+  'restores captured rights and revisions with the required membership identities on %s restore (A-IDN-22, A-POL-35, A-FLT-98)',
   (scope) => {
     const identities = (db: People) =>
       db.sqlite
         .prepare(
-          'SELECT user_id, membership_id, revision, status FROM workspace_members ORDER BY user_id'
+          'SELECT user_id, membership_id, revision, status, joined_at FROM workspace_members ORDER BY user_id'
         )
-        .all() as { user_id: string; membership_id: string; revision: number; status: string }[];
+        .all() as {
+        user_id: string;
+        membership_id: string;
+        revision: number;
+        status: string;
+        joined_at: string;
+      }[];
     for (const readable of [true, false]) {
       const captured = people(
         [
@@ -196,7 +211,17 @@ it.each(['workspace', 'deployment'] as const)(
           );
         });
       }
-      expect(identities(captured)).toEqual(before);
+      const restored = identities(captured);
+      if (scope === 'deployment') {
+        expect(restored).toEqual(before);
+      } else {
+        expect(restored).toEqual(
+          before.map((row) => ({ ...row, membership_id: expect.stringMatching(/\S/) }))
+        );
+        expect(
+          new Set([...before, ...current, ...restored].map((row) => row.membership_id)).size
+        ).toBe(6);
+      }
       expect(identities(later)).toEqual(current);
     }
   }
@@ -237,7 +262,20 @@ it('succeeds when live memberships are unreadable as long as the current registr
     ],
     [['open', 'pending', 1]]
   );
+  // The rows happen to match, but an unreadable family cannot prove continuity.
+  const stays = (db: People) =>
+    db.tx.all<{ user_id: string; membership_id: string }>(
+      'SELECT user_id, membership_id FROM workspace_members ORDER BY user_id'
+    );
+  const captured = stays(backup);
+  for (const row of captured)
+    now.sqlite
+      .prepare('UPDATE workspace_members SET membership_id = ? WHERE user_id = ?')
+      .run(row.membership_id, row.user_id);
+  expect(stays(now)).toEqual(captured);
   restore(backup, now, 'owner', ['members and invitations']);
+  expect(new Set([...captured, ...stays(backup)].map((row) => row.membership_id)).size).toBe(4);
+  expect(stays(now)).toEqual(captured);
 
   expect(backup.members()).toEqual([
     { id: 'member', status: 'active', revision: 1 },

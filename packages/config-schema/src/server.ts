@@ -179,7 +179,7 @@ export const NANO_HOST_DEFAULT_MAX_ACTIVE_TURNS = HARNESS_DEFAULT_MAX_ACTIVE_TUR
 /**
  * Secret-free NanoHost deployment projection loaded from server config.
  *
- * Carries exactly one configured NanoHost identity, NanoCore rendezvous endpoint,
+ * Carries a default NanoHost identity, optional additional identities, a NanoCore rendezvous endpoint,
  * and non-secret credential reference. Raw `okt_` material, Cell topology keys,
  * and unknown fields are rejected.
  */
@@ -196,6 +196,8 @@ export const OpenKitNanoHostConfigSchema = z
     /** Optional assertion of the Data Root deployment ID used at enrollment. */
     deploymentId: DeploymentIdSchema.optional(),
     identityId: z.string().min(1),
+    /** Other enrolled Hosts eligible for dispatch on this deployment after restart. */
+    additionalIdentityIds: z.array(z.string().min(1).max(256)).optional(),
     /** Positive backend-private Sandbox bound; omission uses the current default. */
     maxActiveTurnsPerSandbox: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
     /** Positive concurrent Sandbox bound on the configured NanoHost; omission uses the Host machine default. */
@@ -205,6 +207,18 @@ export const OpenKitNanoHostConfigSchema = z
   .strict()
   .superRefine((value, ctx) => {
     addRawSecretIssues(value, ctx, []);
+    const identities = new Set([value.identityId]);
+    for (const [index, id] of (value.additionalIdentityIds ?? []).entries()) {
+      if (id !== id.trim() || identities.has(id)) {
+        ctx.addIssue({
+          code: 'custom',
+          message:
+            'Additional NanoHost identities must be distinct and have no surrounding whitespace.',
+          path: ['additionalIdentityIds', index],
+        });
+      }
+      identities.add(id);
+    }
     const paths = [
       value.credentialSlots.A.secretPath,
       value.credentialSlots.A.companionPath,
@@ -249,23 +263,6 @@ export const OpenKitAppUpdateConfigSchema = z
     addRawSecretIssues(value, ctx, []);
   });
 
-/** Public Discord identity and an operator-held environment reference, consumed only at startup. */
-export const OpenKitChannelsConfigSchema = z
-  .object({
-    discord: z
-      .object({
-        applicationId: z.string().regex(/^[0-9]{1,20}$/),
-        publicKey: z.string().regex(/^[a-fA-F0-9]{64}$/),
-        botTokenRef: z
-          .string()
-          .regex(/^env:[A-Z][A-Z0-9_]*$/)
-          .optional(),
-      })
-      .strict()
-      .optional(),
-  })
-  .strict();
-
 /** File-backed NanoCore configuration schema. */
 export const OpenKitConfigSchema = z
   .object({
@@ -274,7 +271,6 @@ export const OpenKitConfigSchema = z
     knowledgeMounts: KnowledgeMountsSchema.optional(),
     knowledgeMaintenance: KnowledgeMaintenanceSchema.optional(),
     appUpdate: OpenKitAppUpdateConfigSchema.optional(),
-    channels: OpenKitChannelsConfigSchema.optional(),
     auth: OpenKitAuthConfigSchema.optional(),
     defaults: OpenKitConfigDefaultsSchema.optional(),
     mode: CoreModeSchema.optional(),
@@ -301,12 +297,6 @@ export const OpenKitConfigSchema = z
   .strip()
   .superRefine((config, context) => {
     validateKnowledgeMountBinding(config, context);
-    if (config.channels?.discord && !config.server?.publicBaseUrl?.startsWith('https://'))
-      context.addIssue({
-        code: 'custom',
-        path: ['server', 'publicBaseUrl'],
-        message: 'Discord requires a public HTTPS App origin for authenticated request links.',
-      });
   });
 
 /**

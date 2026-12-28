@@ -749,6 +749,8 @@ export function withLifecycleStageTelemetry<T>(
  */
 export function createHttpTelemetryMiddleware(): MiddlewareHandler {
   return async (c, next) => {
+    // The connection program address has no request log, including when tracing is on.
+    if (c.req.method === 'POST' && c.req.path === '/api/channels/program') return next();
     const span = activeProvider
       ? activeProvider.getTracer(SERVICE_NAME).startSpan(
           'http.server.request',

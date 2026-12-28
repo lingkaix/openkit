@@ -1,5 +1,5 @@
 import type { OpenKitNanoHostConfig } from '@openkit/config-schema';
-import { isEntityId } from '@openkit/protocol';
+import { compareCodeUnits, isEntityId } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { NANOHOST_MAX_SANDBOX_SLOTS } from '@openkit/worker-protocol';
 import type { Hono } from 'hono';
@@ -58,7 +58,7 @@ export interface NanoHostLiveReadiness {
   readonly physicalConnection: object;
 }
 
-/** Live controller managing Host readiness state and the H1 lease timer. */
+/** Live controller managing per-target Host readiness state and H1 lease timers. */
 export interface NanoHostTransportReadinessController {
   armBootLease(target: {
     readonly targetId: string;
@@ -66,12 +66,14 @@ export interface NanoHostTransportReadinessController {
     readonly identityId: string;
     readonly physicalEpoch: string;
   }): void;
-  readCurrentReadiness(): NanoHostLiveReadiness | null;
+  readCurrentReadiness(targetId?: string): NanoHostLiveReadiness | null;
+  readTargetReadiness(targetId: string): NanoHostLiveReadiness | null;
+  listReadyTargets(): readonly NanoHostLiveReadiness[];
   /**
    * Monotonic timestamp (`performance.now()`) when a previously ready Host last became unavailable
    * (socket close, session fence, or lease expiry), or `null` when currently ready or never ready.
    */
-  readLastDisconnectedAtMs(): number | null;
+  readLastDisconnectedAtMs(targetId?: string): number | null;
   readConnectionReadiness(physicalConnection: object): NanoHostLiveReadiness | null;
   readHostLease(
     targetId: string
@@ -128,30 +130,33 @@ export function registerNanoHostTransportReadinessRoute(input: {
   const readyByConnection = new WeakMap<object, NanoHostLiveReadiness>();
   const latestReportSeq = new WeakMap<object, number>();
   const hostLeaseTtlMs = input.hostLeaseTtlMs ?? DEFAULT_HOST_LEASE_TTL_MS;
-  let currentReadiness: NanoHostLiveReadiness | null = null;
-  let hadReadySession = false;
-  let lastReadinessClearedAtMs: number | null = null;
-  let hostLease: HostLease | null = null;
-  let hostLeaseTimer: ReturnType<typeof setTimeout> | null = null;
+  const readinessByTarget = new Map<string, NanoHostLiveReadiness>();
+  const hadReadyTarget = new Set<string>();
+  const lastClearedAtByTarget = new Map<string, number>();
+  const leaseByTarget = new Map<string, HostLease>();
+  const leaseTimerByTarget = new Map<string, ReturnType<typeof setTimeout>>();
   let stopped = false;
 
-  /** Whether the time of this Epoch is over, also while its loss is not stored yet. */
-  const wasSilentTooLong = (physicalEpoch: string): boolean =>
-    hostLease?.physicalEpoch === physicalEpoch && performance.now() >= hostLease.deadline;
+  /** Whether the time of this target's Epoch is over, also while its loss is not stored yet. */
+  const wasSilentTooLong = (targetId: string, physicalEpoch: string): boolean => {
+    const lease = leaseByTarget.get(targetId);
+    return lease?.physicalEpoch === physicalEpoch && performance.now() >= lease.deadline;
+  };
 
   const scheduleHostLeaseTimer = (lease: HostLease, delayMs: number): void => {
     if (stopped) return;
-    if (hostLeaseTimer) clearTimeout(hostLeaseTimer);
-    hostLeaseTimer = setTimeout(() => {
-      if (stopped || hostLease !== lease) return;
-      hostLeaseTimer = null;
+    const existingTimer = leaseTimerByTarget.get(lease.targetId);
+    if (existingTimer) clearTimeout(existingTimer);
+    const timer = setTimeout(() => {
+      if (stopped || leaseByTarget.get(lease.targetId) !== lease) return;
+      leaseTimerByTarget.delete(lease.targetId);
       const remaining = lease.deadline - performance.now();
       if (remaining > 0) {
         scheduleHostLeaseTimer(lease, remaining);
         return;
       }
       const retryAfterFailure = () => {
-        if (!stopped && hostLease === lease) {
+        if (!stopped && leaseByTarget.get(lease.targetId) === lease) {
           scheduleHostLeaseTimer(lease, HOST_LEASE_FAILURE_RETRY_MS);
         }
       };
@@ -161,7 +166,7 @@ export function registerNanoHostTransportReadinessRoute(input: {
         expectedPhysicalEpoch: lease.physicalEpoch,
         observedAt: new Date().toISOString(),
       }).then((result) => {
-        if (stopped || hostLease !== lease) return;
+        if (stopped || leaseByTarget.get(lease.targetId) !== lease) return;
         if (result.state !== 'ready') {
           retryAfterFailure();
           return;
@@ -171,14 +176,16 @@ export function registerNanoHostTransportReadinessRoute(input: {
           retryAfterFailure();
           return;
         }
-        if (currentReadiness?.physicalEpoch === lease.physicalEpoch) {
-          currentReadiness = null;
-          lastReadinessClearedAtMs = performance.now();
+        const live = readinessByTarget.get(lease.targetId);
+        if (live?.physicalEpoch === lease.physicalEpoch) {
+          readinessByTarget.delete(lease.targetId);
+          lastClearedAtByTarget.set(lease.targetId, performance.now());
         }
         lease.loss.abort();
       }, retryAfterFailure);
     }, delayMs);
-    hostLeaseTimer.unref?.();
+    timer.unref?.();
+    leaseTimerByTarget.set(lease.targetId, timer);
   };
 
   const armHostLease = (
@@ -190,13 +197,14 @@ export function registerNanoHostTransportReadinessRoute(input: {
     physicalEpoch: string,
     loss = new AbortController()
   ): void => {
-    hostLease = {
+    const lease: HostLease = {
       ...target,
       physicalEpoch,
       loss,
       deadline: performance.now() + hostLeaseTtlMs,
     };
-    scheduleHostLeaseTimer(hostLease, hostLeaseTtlMs);
+    leaseByTarget.set(target.targetId, lease);
+    scheduleHostLeaseTimer(lease, hostLeaseTtlMs);
   };
 
   const verifyDurableReadiness = async (
@@ -419,16 +427,20 @@ export function registerNanoHostTransportReadinessRoute(input: {
       }
       claimedReadyConnections.add(physicalConnection);
 
-      const targetId = input.nanoHostConfig.identityId;
-      const deploymentId = input.nanoHostConfig.deploymentId;
-      const identityId = input.nanoHostConfig.identityId;
-      if (!deploymentId) {
+      const sessionIdentity = input.sessionAuthority.sessionIdentity?.(physicalConnection) ?? null;
+      if (
+        !sessionIdentity?.identityId ||
+        !sessionIdentity.targetId ||
+        !sessionIdentity.deploymentId ||
+        sessionIdentity.deploymentId !== input.nanoHostConfig.deploymentId
+      ) {
         throw new ReadinessRouteError(
-          503,
-          'nanohost_transport_storage_unavailable',
-          'NanoHost deployment identity is not configured.'
+          409,
+          'nanohost_readiness_rejected',
+          'NanoHost physical connection has no matching admitted deployment.'
         );
       }
+      const { identityId, targetId, deploymentId } = sessionIdentity;
       const applied = await transitionAdmittedNanoHostRuntimeTarget(
         input.nativeStorage,
         {
@@ -525,18 +537,18 @@ export function registerNanoHostTransportReadinessRoute(input: {
         });
       }
       readyByConnection.set(physicalConnection, accepted);
-      currentReadiness = accepted;
-      hadReadySession = true;
+      readinessByTarget.set(targetId, accepted);
+      hadReadyTarget.add(targetId);
       const conn = physicalConnection as { once?(event: 'close', listener: () => void): unknown };
       conn.once?.('close', () => {
         readyByConnection.delete(physicalConnection);
-        if (currentReadiness?.physicalConnection === physicalConnection) {
-          currentReadiness = null;
-          lastReadinessClearedAtMs = performance.now();
+        if (readinessByTarget.get(targetId)?.physicalConnection === physicalConnection) {
+          readinessByTarget.delete(targetId);
+          lastClearedAtByTarget.set(targetId, performance.now());
         }
       });
 
-      const previous = hostLease;
+      const previous = leaseByTarget.get(targetId);
       if (previous?.physicalEpoch !== physicalEpoch || previous.loss.signal.aborted) {
         armHostLease({ targetId, deploymentId, identityId }, physicalEpoch);
         previous?.loss.abort();
@@ -593,71 +605,96 @@ export function registerNanoHostTransportReadinessRoute(input: {
     }
   });
 
+  const readTargetReadiness = (targetId: string): NanoHostLiveReadiness | null => {
+    const live = readinessByTarget.get(targetId);
+    if (!live) return null;
+    if (!input.sessionAuthority.mayCarryWork(live.physicalConnection)) {
+      readinessByTarget.delete(targetId);
+      lastClearedAtByTarget.set(
+        targetId,
+        input.sessionAuthority.lastDisconnectedAtMs?.() ?? performance.now()
+      );
+      return null;
+    }
+    if (wasSilentTooLong(targetId, live.physicalEpoch)) return null;
+    return live;
+  };
+
+  const listReadyTargets = (): readonly NanoHostLiveReadiness[] => {
+    const ready: NanoHostLiveReadiness[] = [];
+    for (const targetId of [...readinessByTarget.keys()]) {
+      const live = readTargetReadiness(targetId);
+      if (live) ready.push(live);
+    }
+    ready.sort((a, b) => compareCodeUnits(a.targetId, b.targetId));
+    return ready;
+  };
+
+  const readCurrentReadiness = (targetId?: string): NanoHostLiveReadiness | null => {
+    if (targetId !== undefined) return readTargetReadiness(targetId);
+    const configured = input.nanoHostConfig?.identityId;
+    return configured ? readTargetReadiness(configured) : null;
+  };
+
   return {
     armBootLease: (target) => {
-      if (stopped || hostLease) return;
+      if (stopped || leaseByTarget.has(target.targetId)) return;
       armHostLease(target, target.physicalEpoch);
     },
-    readCurrentReadiness: () => {
-      if (!currentReadiness) return null;
-      if (!input.sessionAuthority.mayCarryWork(currentReadiness.physicalConnection)) {
-        currentReadiness = null;
-        lastReadinessClearedAtMs =
-          input.sessionAuthority.lastDisconnectedAtMs?.() ?? performance.now();
-        return null;
+    readCurrentReadiness,
+    readTargetReadiness,
+    listReadyTargets,
+    readLastDisconnectedAtMs: (targetId?: string) => {
+      if (targetId !== undefined) {
+        if (readTargetReadiness(targetId)) return null;
+        if (!hadReadyTarget.has(targetId)) return null;
+        return lastClearedAtByTarget.get(targetId) ?? null;
       }
-      if (wasSilentTooLong(currentReadiness.physicalEpoch)) return null;
-      return currentReadiness;
-    },
-    readLastDisconnectedAtMs: () => {
-      if (currentReadiness) {
-        if (input.sessionAuthority.mayCarryWork(currentReadiness.physicalConnection)) {
-          return null;
-        }
-        currentReadiness = null;
-        lastReadinessClearedAtMs =
-          input.sessionAuthority.lastDisconnectedAtMs?.() ?? performance.now();
+      if (listReadyTargets().length > 0) return null;
+      if (hadReadyTarget.size === 0) return null;
+      let latest = input.sessionAuthority.lastDisconnectedAtMs?.() ?? null;
+      for (const clearedAt of lastClearedAtByTarget.values()) {
+        latest = latest === null ? clearedAt : Math.max(latest, clearedAt);
       }
-      if (!hadReadySession) return null;
-      const authorityClosedAt = input.sessionAuthority.lastDisconnectedAtMs?.() ?? null;
-      if (authorityClosedAt === null) return lastReadinessClearedAtMs;
-      if (lastReadinessClearedAtMs === null) return authorityClosedAt;
-      return Math.max(authorityClosedAt, lastReadinessClearedAtMs);
+      return latest;
     },
     readConnectionReadiness: (physicalConnection) => {
       const readiness = readyByConnection.get(physicalConnection);
       if (!readiness) return null;
       if (!input.sessionAuthority.mayCarryWork(physicalConnection)) return null;
-      if (wasSilentTooLong(readiness.physicalEpoch)) return null;
+      if (wasSilentTooLong(readiness.targetId, readiness.physicalEpoch)) return null;
       return readiness;
     },
     readHostLease: (targetId) => {
-      if (!hostLease || hostLease.targetId !== targetId) return undefined;
-      return { physicalEpoch: hostLease.physicalEpoch, loss: hostLease.loss.signal };
+      const lease = leaseByTarget.get(targetId);
+      if (!lease) return undefined;
+      return { physicalEpoch: lease.physicalEpoch, loss: lease.loss.signal };
     },
     reportArrived: (physicalConnection, { seq, healthy }) => {
       if (seq <= (latestReportSeq.get(physicalConnection) ?? 0)) return;
       latestReportSeq.set(physicalConnection, seq);
-      const { physicalEpoch } = readyByConnection.get(physicalConnection) ?? {};
+      const ready = readyByConnection.get(physicalConnection);
+      if (!ready) return;
+      const lease = leaseByTarget.get(ready.targetId);
       if (
         !healthy ||
         stopped ||
-        !hostLease ||
-        hostLease.physicalEpoch !== physicalEpoch ||
-        wasSilentTooLong(hostLease.physicalEpoch)
+        !lease ||
+        lease.physicalEpoch !== ready.physicalEpoch ||
+        wasSilentTooLong(ready.targetId, lease.physicalEpoch)
       ) {
         return;
       }
-      armHostLease(hostLease, hostLease.physicalEpoch, hostLease.loss);
+      armHostLease(lease, lease.physicalEpoch, lease.loss);
     },
     stop: () => {
       stopped = true;
-      currentReadiness = null;
-      if (hostLeaseTimer) {
-        clearTimeout(hostLeaseTimer);
-        hostLeaseTimer = null;
+      readinessByTarget.clear();
+      for (const timer of leaseTimerByTarget.values()) {
+        clearTimeout(timer);
       }
-      hostLease = null;
+      leaseTimerByTarget.clear();
+      leaseByTarget.clear();
     },
   };
 }

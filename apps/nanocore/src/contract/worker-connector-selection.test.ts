@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { GeneralConnectorDeclaration } from '@openkit/config-schema/action-declaration';
+import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { readSupplyPolicy } from '../catalog/connector-review.js';
 import { selectConnectorOffMain, stageConnectorOffMain } from '../catalog/supply-storage.js';
@@ -61,7 +62,7 @@ beforeAll(async () => {
   const unregisterPolicy = registerLoadedServerPolicy(dataRoot, () => compiledServerPolicy);
   let revision = 0;
   try {
-    for (const entryId of ['orders', 'neighbour']) {
+    for (const entryId of ['orders', 'neighbour', 'people-only']) {
       const staged = await stageConnectorOffMain(dataRoot, {
         caller: CORE_CALLER,
         sender,
@@ -92,7 +93,7 @@ beforeAll(async () => {
             accountId: 'shop',
             connectionValues: {},
             workspaceIds: [workspaceId],
-            audiences: { people: false, workers: true },
+            audiences: { people: entryId === 'people-only', workers: entryId !== 'people-only' },
             grants: {},
           },
         },
@@ -131,8 +132,7 @@ const target = (entryId: string, actionId: string) => ({
   version,
   bindingRevision: 1,
 });
-async function worker(selection: string[] | null) {
-  const { workspaceId, owner } = seed.team;
+async function configuredWorker(selection: string[] | null) {
   let agentId: string | undefined;
   const { core, host } = await openWorkers(seed, async (root) => {
     const path = join(root, 'config', 'agents', 'codex.agent.jsonc');
@@ -143,6 +143,73 @@ async function worker(selection: string[] | null) {
       base.requiredFeatures = [...(base.requiredFeatures ?? []), 'openkit.agent-connectors.v1'];
     await writeFile(path, JSON.stringify(base));
   });
+  return { core, host, agentId };
+}
+
+it('A-POL-65/104: only the administrator sees which active selection has no Worker pin', async () => {
+  const { workspaceId, administrator, owner } = seed.team;
+  for (const selection of [null, ['orders', 'unavailable']]) {
+    const { core, agentId } = await configuredWorker(selection);
+    const input = { workspaceId, agentId };
+    const operation = 'administration.connector-worker-check';
+    expect(ok(await core.call(operation, input, administrator.session))).toEqual({
+      ...input,
+      selections: selection
+        ? [
+            { entryId: 'orders', usable: true },
+            { entryId: 'unavailable', usable: false },
+          ]
+        : [],
+    });
+    for (const reply of [
+      await core.call(operation, input, owner.session),
+      await core.call(
+        operation,
+        { ...input, workspaceId: allocateEntityId('ws') },
+        administrator.session
+      ),
+      await core.call(operation, { ...input, agentId: 'missing' }, administrator.session),
+    ]) {
+      expect([403, 404]).toContain(reply.status);
+      expect(JSON.stringify(reply.body)).not.toContain('orders');
+    }
+  }
+});
+
+it('A-POL-65/104: current setup excludes people-only and disabled bindings without revealing either reason', async () => {
+  const { workspaceId, administrator } = seed.team;
+  const { core, agentId } = await configuredWorker(['people-only', 'orders']);
+  const check = async (usable: boolean) => {
+    const input = { workspaceId, agentId };
+    expect(
+      ok(await core.call('administration.connector-worker-check', input, administrator.session))
+    ).toEqual({
+      ...input,
+      selections: [
+        { entryId: 'people-only', usable: false },
+        { entryId: 'orders', usable },
+      ],
+    });
+  };
+  await check(true);
+  const { revision } = ok(
+    await core.call('administration.connector-list', {}, administrator.session)
+  );
+  const requestId = randomUUID();
+  ok(
+    await core.call(
+      'administration.connector-disable',
+      { catalogScope: scope, entryId: 'orders', expectedRevision: revision, requestId },
+      administrator.session,
+      requestId
+    )
+  );
+  await check(false);
+});
+
+async function worker(selection: string[] | null) {
+  const { workspaceId, owner } = seed.team;
+  const { core, host, agentId } = await configuredWorker(selection);
   const diagnostics = ok(await core.call('diagnostics.setup', {}, seed.team.administrator.session));
   expect(diagnostics.agents.find((entry: { id: string }) => entry.id === agentId)).toMatchObject({
     setup: { status: 'ready' },

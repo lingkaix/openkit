@@ -166,7 +166,7 @@ function makeToken(overrides: Partial<OpenKitAccessTokenRecord>): OpenKitAccessT
     predecessorTokenId: null,
     rotatedGraceExpiresAt: null,
     lastUsedAt: null,
-    lastUsedChannel: null,
+    lastUsedEntry: null,
     lastUsedSource: null,
     ...overrides,
   };

@@ -513,7 +513,7 @@ function comparisonFacts(
   }
   if (!hasChannelEvidence) {
     unknowns.push(
-      'Channel refusal state was not supplied to this read-only comparison; Channels stay blocked until the Channels owner confirms.'
+      'This preview could not check Channel refusals. Channels can remain allowed if both the backup and the current Workspace allow them. A refusal, an unfinished request to refuse Channels, or missing or unreadable current settings or history makes the restored Workspace refuse Channels.'
     );
   }
 
@@ -1555,6 +1555,7 @@ export async function restoreWorkspaceWithChoice(
         } | null>)
       | undefined;
     readonly fileAdmission?: FileStorageAdmission | undefined;
+    readonly channelsBlocked?: (() => boolean) | undefined;
     readonly reloadRecoveredWorkspace?: ReloadRestoredWorkspace | undefined;
     readonly restoreBudgetMs?: number | undefined;
     readonly signal?: AbortSignal | undefined;
@@ -1629,6 +1630,7 @@ export async function restoreWorkspaceWithChoice(
       return { choice: fresh.canonicalChoice, liveWorkerLossDigest };
     },
     fileAdmission: input.fileAdmission,
+    channelsBlocked: input.channelsBlocked,
     reloadRecoveredWorkspace: input.reloadRecoveredWorkspace,
     restoreBudgetMs: input.restoreBudgetMs,
     signal: input.signal,
@@ -1685,6 +1687,7 @@ export async function finishWorkspaceRestoreAttempt(
         } | null>)
       | undefined;
     readonly fileAdmission?: FileStorageAdmission | undefined;
+    readonly channelsBlocked?: (() => boolean) | undefined;
     readonly reloadRecoveredWorkspace?: ReloadRestoredWorkspace | undefined;
     readonly signal?: AbortSignal | undefined;
   }
@@ -1708,6 +1711,7 @@ export async function finishWorkspaceRestoreAttempt(
     w7Revision: input.w7Revision,
     requestId: input.requestId,
     fileAdmission: input.fileAdmission,
+    channelsBlocked: input.channelsBlocked,
     reloadRecoveredWorkspace: input.reloadRecoveredWorkspace,
     signal: input.signal,
     reconstructFreshChoice: async ({

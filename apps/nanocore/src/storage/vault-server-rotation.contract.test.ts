@@ -528,8 +528,10 @@ it('admits a stopped predecessor with original version boundaries and refuses th
     cpSync(shipped, folder, { recursive: true });
     const journalPath = join(folder, 'meta', '_journal.json');
     const journal = JSON.parse(readFileSync(journalPath, 'utf8'));
-    const entry = journal.entries.pop();
-    expect(entry.tag).toBe('0010_vault_server_rotations');
+    // Keep the exact predecessor even when later migrations follow the rotation step.
+    const [rotation] = journal.entries.splice(12);
+    expect(journal.entries.at(-1).tag).toBe('0011_vault_creation_request');
+    expect(rotation.tag).toBe('0012_vault_server_rotations');
     writeFileSync(journalPath, JSON.stringify(journal));
     const old = new Database(':memory:');
     try {
@@ -978,14 +980,14 @@ it('admits a reviewed successor after the predecessor migration with no rotation
       { referenceId, requestId: randomUUID(), expectedVersion: 1, material: value() },
       context
     );
-    // Reconstruct the pre-0010 fixture and run the real cutover SQL over its version-two item.
+    // Reconstruct the pre-0012 fixture and run the real cutover SQL over its version-two item.
     expect(
       core.prepare('DELETE FROM idempotency_requests WHERE command_name=?').run(command).changes
     ).toBe(1);
     core.exec('DROP TABLE vault_server_rotations');
     core.exec(
       readFileSync(
-        new URL('../../drizzle/core/0010_vault_server_rotations.sql', import.meta.url),
+        new URL('../../drizzle/core/0012_vault_server_rotations.sql', import.meta.url),
         'utf8'
       )
     );
@@ -1180,9 +1182,11 @@ it('accepts a pre-creation migration withdrawal and ignores unrelated receipt co
     });
     const journalPath = join(folder, 'meta', '_journal.json');
     const journal = JSON.parse(readFileSync(journalPath, 'utf8'));
-    expect(journal.entries.splice(-2).map((e: { tag: string }) => e.tag)).toEqual([
-      '0009_vault_creation_request',
-      '0010_vault_server_rotations',
+    const [creation, rotation] = journal.entries.splice(11);
+    expect(journal.entries.at(-1).tag).toBe('0010_rename_last_used_entry');
+    expect([creation.tag, rotation.tag]).toEqual([
+      '0011_vault_creation_request',
+      '0012_vault_server_rotations',
     ]);
     writeFileSync(journalPath, JSON.stringify(journal));
     const old = new Database(':memory:');

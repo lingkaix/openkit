@@ -4214,7 +4214,7 @@ describe('app api schemas', () => {
           predecessorTokenId: null,
           rotatedGraceExpiresAt: null,
           lastUsedAt: null,
-          lastUsedChannel: null,
+          lastUsedEntry: null,
           lastUsedSource: null,
         },
       }).record.ownerUserId
@@ -4249,7 +4249,7 @@ describe('app api schemas', () => {
           predecessorTokenId: null,
           rotatedGraceExpiresAt: null,
           lastUsedAt: null,
-          lastUsedChannel: null,
+          lastUsedEntry: null,
           lastUsedSource: null,
         },
       }).token
@@ -4274,7 +4274,7 @@ describe('app api schemas', () => {
               predecessorTokenId: null,
               rotatedGraceExpiresAt: null,
               lastUsedAt: null,
-              lastUsedChannel: null,
+              lastUsedEntry: null,
               lastUsedSource: null,
             },
           },
@@ -4300,7 +4300,7 @@ describe('app api schemas', () => {
           predecessorTokenId: 'tok_00000000-0000-71d2-a336-a862021357ff',
           rotatedGraceExpiresAt: null,
           lastUsedAt: null,
-          lastUsedChannel: null,
+          lastUsedEntry: null,
           lastUsedSource: null,
         },
         rotatedRecord: {
@@ -4315,7 +4315,7 @@ describe('app api schemas', () => {
           predecessorTokenId: null,
           rotatedGraceExpiresAt: timestamp,
           lastUsedAt: null,
-          lastUsedChannel: null,
+          lastUsedEntry: null,
           lastUsedSource: null,
         },
       }).rotatedRecord.status
@@ -4340,7 +4340,7 @@ describe('app api schemas', () => {
               predecessorTokenId: null,
               rotatedGraceExpiresAt: null,
               lastUsedAt: null,
-              lastUsedChannel: null,
+              lastUsedEntry: null,
               lastUsedSource: rawSecretShapes[3],
             },
           },
@@ -4362,7 +4362,7 @@ describe('app api schemas', () => {
             predecessorTokenId: null,
             rotatedGraceExpiresAt: null,
             lastUsedAt: null,
-            lastUsedChannel: null,
+            lastUsedEntry: null,
             lastUsedSource: null,
           },
         ],
@@ -4389,7 +4389,7 @@ describe('app api schemas', () => {
             predecessorTokenId: null,
             rotatedGraceExpiresAt: null,
             lastUsedAt: null,
-            lastUsedChannel: null,
+            lastUsedEntry: null,
             lastUsedSource: rawSecretShapes[3],
           },
         ],
@@ -4614,6 +4614,7 @@ describe('app api schemas', () => {
     expect(
       ListWorkspaceAuditEventsResponseSchema.parse({
         nextCursor: null,
+        actionLinks: [],
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         auditEvents: [
           {
@@ -5694,27 +5695,6 @@ describe('conversation.navigation pagination contract', () => {
     expect(
       appApiSchemas.ConversationNavigationResponseSchema.parse({ items: [], nextCursor: 'next' })
     ).toEqual({ items: [], nextCursor: 'next' });
-  });
-});
-
-describe('notification.list pagination contract', () => {
-  it('accepts optional 1..100 limit and non-empty cursor and parses nullable nextCursor', () => {
-    const definition = appApiSchemas.CHANNEL_OPERATION_DEFINITIONS['notification.list'];
-    expect(definition.inputSchema.parse({ limit: 50, cursor: 'opaque' })).toEqual({
-      limit: 50,
-      cursor: 'opaque',
-    });
-    expect(definition.inputSchema.safeParse({ limit: 0 }).success).toBe(false);
-    expect(definition.inputSchema.safeParse({ limit: 101 }).success).toBe(false);
-    expect(definition.inputSchema.safeParse({ cursor: '' }).success).toBe(false);
-    expect(definition.outputSchema.parse({ items: [], nextCursor: null })).toEqual({
-      items: [],
-      nextCursor: null,
-    });
-    expect(definition.outputSchema.parse({ items: [], nextCursor: 'next' })).toEqual({
-      items: [],
-      nextCursor: 'next',
-    });
   });
 });
 

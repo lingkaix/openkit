@@ -509,6 +509,7 @@ async function executeFinishRecovery(
     readonly reconstructFreshChoice: ReconstructFreshRestoreChoice;
     readonly fileAdmission?: FileStorageAdmission | undefined;
     readonly reloadRecoveredWorkspace?: ReloadRestoredWorkspace | undefined;
+    readonly channelsBlocked?: (() => boolean) | undefined;
   }
 ): Promise<{ readonly report: WorkspaceRecoveryReport; readonly restore: Restore }> {
   requireAdministratorCaller(input.caller);
@@ -575,6 +576,7 @@ async function executeFinishRecovery(
                 finish: { requestId, requestedBy: known.requestedBy },
                 replaced: restore.record,
                 failedChecks: damage?.failedChecks ?? [],
+                channelsBlocked: input.channelsBlocked,
                 fileAdmission: input.fileAdmission,
                 budget,
               }));
@@ -634,6 +636,7 @@ export async function finishWorkspaceRestoreAttemptCore(
     readonly reconstructFreshChoice: ReconstructFreshRestoreChoice;
     readonly fileAdmission?: FileStorageAdmission | undefined;
     readonly reloadRecoveredWorkspace?: ReloadRestoredWorkspace | undefined;
+    readonly channelsBlocked?: (() => boolean) | undefined;
   }
 ): Promise<{
   readonly report: WorkspaceRecoveryReport;

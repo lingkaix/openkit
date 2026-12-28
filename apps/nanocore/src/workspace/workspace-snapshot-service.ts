@@ -729,6 +729,7 @@ export async function restoreWorkspaceBackupOffMain(
     readonly replayWithoutSourceBackup?: boolean | undefined;
     readonly fileAdmission?: FileStorageAdmission | undefined;
     readonly reloadRecoveredWorkspace?: ReloadRestoredWorkspace | undefined;
+    readonly channelsBlocked?: (() => boolean) | undefined;
     readonly restoreBudgetMs?: number | undefined;
     readonly signal?: AbortSignal | undefined;
   }
@@ -997,6 +998,7 @@ export async function restoreWorkspaceBackupOffMain(
               preservationBackupId,
               preservationManifestDigest,
               failedChecks,
+              channelsBlocked: input.channelsBlocked,
               fileAdmission: input.fileAdmission,
               budget,
             });

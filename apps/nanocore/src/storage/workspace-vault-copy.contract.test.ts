@@ -109,6 +109,8 @@ function restore(target: string, readable = true) {
           root: fixture.dataRoot,
           isReadable: (name) => readable && name === 'Vault history',
         },
+        liveRoot: fixture.dataRoot,
+        channelsBlocked: false,
         ownerUserId: actor.id,
         now,
         restoredBy: { userId: actor.id, requestId },

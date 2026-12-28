@@ -1,16 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type { OperationInput, OperationOutput } from '@openkit/app-api-schemas';
+import {
+  ConnectorApprovalSchema,
+  type OperationInput,
+  type OperationOutput,
+} from '@openkit/app-api-schemas';
 import { isGeneralConnectorAction } from '@openkit/config-schema/action-declaration';
-import { ActorRefSchema, canonicalJsonText } from '@openkit/protocol';
+import { canonicalJsonText, responsibleUserIdForActor } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
-import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
-import { z } from 'zod';
 import { findActionReceiptOffMain } from '../capability/usage-ledger.js';
 import { connectorOriginForRegion, prepareConnectorRead } from '../catalog/action-http.js';
 import { prepareGeneralConnectorCall } from '../catalog/connector-compiler.js';
 import {
   ACTION_APPROVAL_NAMESPACES,
+  ActionIntentSchema,
   type ActionKey,
   actionApprovalIds,
   actionApprovalOperations,
@@ -58,42 +61,9 @@ type ReadOutput = OperationOutput<'action.read'>;
 type Operation = 'action.call' | 'action.read';
 const ACTION_SERVER = 'openkit-actions';
 
-const IntentSchema = z.strictObject({
-  operation: z.enum(['action.call', 'action.read']),
-  requester: z.strictObject({
-    actorRef: ActorRefSchema,
-    credential: z.strictObject({
-      userId: z.string(),
-      kind: z.enum(['local', 'session', 'token']),
-      tokenId: z.string().exactOptional(),
-      tokenScope: OpenKitAccessTokenScopeSchema.exactOptional(),
-      tokenWorkspaceIds: z.array(z.string()).exactOptional(),
-      adminTokenId: z.string().exactOptional(),
-    }),
-  }),
-  requirement: z.strictObject({
-    policyWrites: z.int().nonnegative(),
-    conditions: z.array(z.strictObject({ id: z.string(), digest: z.string() })),
-  }),
-  binding: z
-    .strictObject({
-      version: z.string(),
-      bindingRevision: z.int().nonnegative(),
-      endpoint: z.string().min(1),
-      accountId: z.string().nullable(),
-      credentialVersions: z.array(
-        z.strictObject({
-          grantId: z.string().min(1),
-          field: z.string().min(1),
-          secretVersion: z.int().nonnegative(),
-        })
-      ),
-    })
-    .optional(),
-});
-type Intent = z.infer<typeof IntentSchema>;
+type Intent = ReturnType<typeof ActionIntentSchema.parse>;
 function readGovernedIntent(value: unknown, origin: CallInput['key']['origin']) {
-  const parsed = IntentSchema.parse(value);
+  const parsed = ActionIntentSchema.parse(value);
   if (
     (parsed.operation === 'action.read' || origin === 'app') &&
     !parsed.requirement.conditions.length
@@ -209,7 +179,7 @@ export async function previewActionApproval(dataRoot: string, gate: GateRecord) 
   )
     return null;
   const plain = { serverId, toolName, argumentsDigest, arguments: captured };
-  if (captured.key.origin === 'app') return plain;
+  if (captured.key.origin === 'app') return { detail: plain };
   if (!gate.catalogRevision) return null;
   const worker = serverId === 'openkit-generative';
   const operation = worker
@@ -224,6 +194,7 @@ export async function previewActionApproval(dataRoot: string, gate: GateRecord) 
     | Intent['requester']['actorRef']
     | { agentId: string; turnId: string; launchId: string };
   let binding: Intent['binding'];
+  let requestId = input.requestId;
   if (worker) {
     if (
       !gate.agentId ||
@@ -233,6 +204,18 @@ export async function previewActionApproval(dataRoot: string, gate: GateRecord) 
       captured.key.origin !== 'connector'
     )
       return null;
+    const original = await getCoreStorageClient(dataRoot).read(
+      await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
+      actionApprovalOperations.ops.find,
+      { owner: { kind: 'workspace', workspaceId }, caller: CORE_CALLER, approvalId: gate.requestId }
+    );
+    if (
+      !original?.workerRequestId ||
+      original.argumentsDigest !== argumentsDigest ||
+      original.catalogRevision !== gate.catalogRevision
+    )
+      return null;
+    requestId = original.workerRequestId;
     actor = { agentId: gate.agentId, turnId: gate.raisingTurnId, launchId: gate.launchId };
   } else {
     const intent = readGovernedIntent(gate.governedIntent, input.key.origin);
@@ -246,6 +229,7 @@ export async function previewActionApproval(dataRoot: string, gate: GateRecord) 
       ids.threadId !== gate.threadId ||
       ids.turnId !== gate.raisingTurnId ||
       intent.requester.credential.userId !== gate.responsibleUserId ||
+      responsibleUserIdForActor(intent.requester.actorRef) !== gate.responsibleUserId ||
       binding.version !== input.version ||
       binding.bindingRevision !== input.bindingRevision
     )
@@ -277,16 +261,40 @@ export async function previewActionApproval(dataRoot: string, gate: GateRecord) 
         (binding.accountId !== null && binding.accountId !== destination.accountId)))
   )
     return null;
+  const representedPerson = gate.responsibleUserId;
+  const consequence =
+    effect === 'write'
+      ? 'OpenKit cannot undo this change.'
+      : 'The destination receives the supplied values.';
+  const detail = { ...plain, actor, representedPerson, effect, destination, consequence };
+  if (!('constants' in destination)) return { detail };
   return {
-    ...plain,
-    actor,
-    representedPerson: gate.responsibleUserId,
-    effect,
-    destination,
-    consequence:
-      effect === 'write'
-        ? 'OpenKit cannot undo this change.'
-        : 'The destination receives the supplied values.',
+    detail,
+    action: ConnectorApprovalSchema.parse({
+      requestId,
+      turnId: gate.raisingTurnId,
+      actor: worker
+        ? { kind: 'agent', id: gate.agentId, responsibleUserId: representedPerson }
+        : actor,
+      representedPerson,
+      requiredApprover: {
+        kind: 'responsible-person-or-admin',
+        responsibleUserId: representedPerson,
+      },
+      key: input.key,
+      version: input.version,
+      bindingRevision: input.bindingRevision,
+      effect,
+      accountId: destination.accountId,
+      endpoint: destination.endpoint,
+      url: destination.url,
+      method: destination.method,
+      targets: destination.targets,
+      constants: destination.constants,
+      arguments: input.arguments,
+      conditionalWrite: destination.conditionalWrite,
+      consequence,
+    }),
   };
 }
 
@@ -338,12 +346,16 @@ function withoutResult(approval: GateRecord): OperationError {
   if (approval.state === 'pending')
     return because(
       'approval_required',
-      'A person has to approve this call in OpenKit, which then runs it once. Tell the person. Send the same call again to read what became of it.'
+      approval.governedIntent?.binding
+        ? 'A person must approve this call. Inspect the original request in the Workspace. Do not send it again.'
+        : 'A person has to approve this call in OpenKit, which then runs it once. Tell the person. Send the same call again to read what became of it.'
     );
   if (approval.resolution === 'granted' && approval.disposition === null)
     return because(
       'approval_running',
-      'OpenKit started the approved call and has no end of it yet. Send the same call again to read it. If this does not change, inspect the target before sending a new call.'
+      approval.governedIntent?.binding
+        ? 'The approved call has no confirmed outcome. Inspect the original request in the Workspace. Do not send it again.'
+        : 'OpenKit started the approved call and has no end of it yet. Send the same call again to read it. If this does not change, inspect the target before sending a new call.'
     );
   const reason = approval.dispositionReason ?? approval.invalidatingEvent;
   return approval.disposition === 'outcome-unknown' || approval.disposition === 'approved-executed'
@@ -643,7 +655,7 @@ export function createActionCalls(
     if (running)
       throw new OperationError(
         'approval_running',
-        'OpenKit started the call and has no end of it yet. Send the same call again to read it. If this does not change, inspect the external system before sending a new call.',
+        'The call has no confirmed outcome. Inspect the original request in the Workspace. Do not send it again.',
         409,
         { details }
       );

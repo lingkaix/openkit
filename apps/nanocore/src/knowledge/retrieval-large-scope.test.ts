@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
@@ -273,9 +273,7 @@ async function createService(): Promise<RetrievalService> {
   const root = mkdtempSync(join(tmpdir(), 'openkit-retrieval-large-scope-'));
   roots.push(root);
   const service = new RetrievalService({
-    executable: resolve(
-      process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE ?? (await retrievalExecutable())
-    ),
+    executable: await retrievalExecutable(),
     sourcesRoot: root,
     storeRoot: join(root, 'indexes', 'retrieval'),
   });

@@ -9,7 +9,7 @@ import {
   type MessagePage,
   redactedItemText,
 } from '../history/history-message-search.js';
-import type { FileBackedEntry } from '../history/history-records.js';
+import type { FileBackedEntry } from '../history/history-tx.js';
 import { readOpenSources } from '../history/source-lineage-read.js';
 import {
   connectHistory,

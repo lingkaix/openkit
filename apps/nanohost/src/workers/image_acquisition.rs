@@ -3503,7 +3503,63 @@ pub async fn run_image_inspect_attempt(
     }
 }
 
-/// Unified dispatcher for image objects (`image.acquire` / `image.build` / `image.inspect`).
+async fn run_image_presence(
+    deps: ImageWorkerDeps,
+    grant: AttemptGrant,
+    loans: AttemptLoans,
+    handle: AttemptHandle,
+    digest: String,
+) -> AttemptWorkResult {
+    use crate::contract::{HostImagePresence, HostImagePresenceResult};
+    use crate::durable_store::StoreError;
+
+    let returns = image_returns_from_loans(loans);
+    if let Err(reason) = grant.ctx.check() {
+        return image_abort_result("image.presence", false, reason, returns);
+    }
+    let ctx = grant.ctx.clone();
+    let read = handle
+        .run_blocking("image.presence", move || {
+            let presence = match deps
+                .image_store
+                .archive_presence(&digest, ctx.as_deadline())
+            {
+                Ok(answer) => answer,
+                Err(StoreError::Busy) => return Err("image store busy"),
+                Err(_) => HostImagePresence::Unreadable,
+            };
+            Ok(HostImagePresenceResult { digest, presence })
+        })
+        .await;
+    if let Err(reason) = grant.ctx.check() {
+        return image_abort_result("image.presence", false, reason, returns);
+    }
+    let outcome = match read {
+        Ok(Ok(result)) => ExecutorOutcome::Succeeded {
+            result: serde_json::json!(result),
+        },
+        Err(BlockingError::Aborted(reason)) => {
+            return image_abort_result("image.presence", false, reason, returns);
+        }
+        other => ExecutorOutcome::Failed {
+            cause: match other {
+                Ok(Err(reason)) => reason,
+                _ => "image presence worker failed",
+            }
+            .to_string(),
+            residue: FailureResidue::None,
+            detail: None,
+        },
+    };
+    AttemptWorkResult {
+        outcome,
+        returns,
+        residue: AttemptResidue::None,
+        proof: None,
+    }
+}
+
+/// Unified dispatcher for image objects.
 pub async fn run_image_attempt(
     deps: ImageWorkerDeps,
     grant: AttemptGrant,
@@ -3511,6 +3567,9 @@ pub async fn run_image_attempt(
     handle: AttemptHandle,
 ) -> AttemptWorkResult {
     match crate::contract::Contract::parse_image_spec(&grant.spec) {
+        Ok(HostImageObjectSpec::Presence { image_digest }) => {
+            run_image_presence(deps, grant, loans, handle, image_digest).await
+        }
         Ok(HostImageObjectSpec::Acquire { .. }) => {
             run_image_acquire_attempt(deps, grant, loans, handle).await
         }
@@ -6799,6 +6858,115 @@ mod tests {
             None,
         );
         (grant, cancel)
+    }
+
+    #[tokio::test]
+    async fn archive_presence_is_a_bounded_read_without_backend_contact() {
+        use crate::contract::{Contract, HostObjectKind};
+        use crate::durable_store::PersistentVolumeStore;
+        use crate::exec_core::{
+            AttemptResidue, AttemptRuntime, Clock, EpochCancelToken, ExecCtx, ExecutorOutcome,
+            LaneConfig, ManualClock, OwnerBudget, SpawnOutcome,
+        };
+        use std::sync::Arc;
+        let root = test_root("image-presence");
+        let _cleanup = remove_test_root(root.clone());
+        let store = open_store(&root);
+        let deps = super::ImageWorkerDeps {
+            image_store: store.clone(),
+            image_backend: Arc::new(FakeImageBackend::new(root.join("docker.sock"), |_, _| {
+                panic!("unexpected import")
+            })),
+            persistent_volumes: PersistentVolumeStore::open_for_test(
+                root.join("volumes"),
+                root.join("docker.sock"),
+            ),
+            epoch_root: root.join("epoch"),
+            run_root: root.join("run"),
+            build_input_fetcher: None,
+        };
+        let (runtime, mut exits, _reaper) = AttemptRuntime::new(LaneConfig::new(2, 1));
+        let archive = super::test_oci_archive(b"presence");
+        let digest = super::oci_manifest_digest(&archive).unwrap();
+        let spec = serde_json::json!({"operation":"presence","imageDigest":digest});
+        assert_eq!(
+            Contract::class_deadline_ms(HostObjectKind::Image, &spec),
+            crate::contract::DEADLINE_IMAGE_INSPECT_MS
+        );
+        assert_eq!(
+            Contract::required_pools_for_object("p", HostObjectKind::Image, &spec),
+            ["obj:p"]
+        );
+        assert!(
+            Contract::parse_image_spec(
+                &serde_json::json!({"operation":"presence","imageDigest":"bad"})
+            )
+            .is_err()
+        );
+        assert!(
+            Contract::parse_image_spec(
+                &serde_json::json!({"operation":"presence","imageDigest":digest,"extra":true})
+            )
+            .is_err()
+        );
+        for (i, expected) in [
+            "absent",
+            "present",
+            "cancelled",
+            "deadline_exceeded",
+            "unreadable",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if expected == "present" {
+                assert_eq!(admit_archive(&store, &root, &archive, "read"), digest);
+            }
+            let content = root
+                .join("store/content")
+                .join(digest.strip_prefix("sha256:").unwrap());
+            if expected == "unreadable" {
+                fs::write(&content, b"damaged").unwrap();
+            }
+            let before = fs::read(&content).ok();
+            let (mut grant, cancel) =
+                test_image_grant(&format!("query-{i}"), i as u64 + 1, spec.clone());
+            if expected == "cancelled" {
+                cancel.cancel();
+            }
+            if expected == "deadline_exceeded" {
+                let clock = Arc::new(ManualClock::new(10_000));
+                grant.ctx = ExecCtx::bind(
+                    crate::exec_core::AttemptId::for_test(i as u64 + 1),
+                    OwnerBudget::new(100, None, None),
+                    clock.now(),
+                    clock.clone(),
+                    cancel,
+                    EpochCancelToken::new(),
+                );
+                clock.advance_ms(100);
+            }
+            let input = deps.clone();
+            assert!(matches!(
+                runtime.spawn(
+                    grant,
+                    crate::exec_core::test_points::empty_loans_for_test(),
+                    move |g, l, h| super::run_image_attempt(input, g, l, h)
+                ),
+                SpawnOutcome::Registered { .. }
+            ));
+            let exit = exits.recv().await.unwrap();
+            match expected {
+                "cancelled" | "deadline_exceeded" => assert!(
+                    matches!(exit.outcome(),ExecutorOutcome::Failed{cause,..} if cause == expected)
+                ),
+                _ => assert!(
+                    matches!(exit.outcome(),ExecutorOutcome::Succeeded{result} if *result == serde_json::json!({"digest":digest,"presence":expected}))
+                ),
+            }
+            assert_eq!(exit.residue(), AttemptResidue::None);
+            assert_eq!(fs::read(&content).ok(), before);
+        }
     }
 
     #[tokio::test]

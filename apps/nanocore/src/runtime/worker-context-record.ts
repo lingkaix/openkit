@@ -1,10 +1,12 @@
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { canonicalJsonText } from '@openkit/protocol';
+import { canonicalJsonText, LaunchIdSchema } from '@openkit/protocol';
 import type {
   ArtifactMaterialProposal,
   WorkspaceMaterializationRecord,
 } from '@openkit/protocol/retained';
+import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { workspaceFilesRoot } from '../files/artifacts.js';
 import type { WorkspaceHandoff } from '../files/workspace-handoff-read.js';
 import type { WorkspaceHistoryScope } from '../history/work-history.js';
@@ -14,6 +16,11 @@ import { fileWorkerMeasureFiles, fileWorkerReadText } from '../storage/file-work
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
+import {
+  AgentEnvironmentSnapshotReadError,
+  findAgentEnvironmentPackageSnapshotOffMain,
+} from './aep-snapshot-store.js';
+import { getWorkerBackendSessionByPackageOffMain } from './worker-backend-session-storage-ops.js';
 import {
   findTakenContextOffMain,
   listTakenContextsOffMain,
@@ -143,6 +150,116 @@ export async function readTakenContext(
   const context = await readPlaced(scope, taken);
   // An imported record tells what another deployment did.
   return context && !isImported(context) ? context.digest : null;
+}
+
+/** The exact initiating Item of a verified Worker start. Missing evidence leaves the Item unabridged. */
+export async function readVerifiedWorkerRequest(
+  scope: WorkspaceHistoryScope,
+  turn: { readonly threadId: string; readonly turnId: string }
+): Promise<KeptContext['request']> {
+  const { dataRoot, signal, owner } = scope;
+  const { workspaceId } = owner;
+  const { threadId, turnId } = turn;
+  try {
+    const context = await readPlaced(scope, turn);
+    if (!context?.request || isImported(context)) return null;
+    const { record } = context;
+    const { packageSnapshotId, launchId } = record;
+    if (
+      record.workspaceId !== workspaceId ||
+      record.threadId !== threadId ||
+      record.turnId !== turnId ||
+      typeof packageSnapshotId !== 'string' ||
+      !packageSnapshotId ||
+      typeof launchId !== 'string' ||
+      !LaunchIdSchema.safeParse(launchId).success
+    )
+      return null;
+
+    const ids = handoffIds(packageSnapshotId, turnId);
+    if (
+      record.workspaceInputSnapshotId !== ids.workspaceInputSnapshotId ||
+      record.workspaceMaterializationRecordId !== ids.workspaceMaterializationRecordId
+    )
+      return null;
+    const taken = await findTakenContextOffMain(
+      dataRoot,
+      { workspaceId, turnId, delivery: { threadId, launchId, packageSnapshotId, ...ids } },
+      signal
+    );
+    if (
+      !taken?.delivery ||
+      (taken.digest !== null && taken.digest !== context.digest) ||
+      (taken.delivery.checkpointRequestId !== null &&
+        taken.delivery.checkpointRequestId !== record.requestId)
+    )
+      return null;
+
+    signal?.throwIfAborted();
+    const backend = await getWorkerBackendSessionByPackageOffMain(dataRoot, packageSnapshotId);
+    signal?.throwIfAborted();
+    if (
+      !backend ||
+      backend.workspaceId !== workspaceId ||
+      backend.threadId !== threadId ||
+      backend.turnId !== turnId ||
+      backend.launchId !== launchId ||
+      backend.backendKind !== taken.delivery.handoff.materialization.backendKind ||
+      backend.workspaceHandoffState !== 'complete'
+    )
+      return null;
+    const { dbPath: databasePath } = await workspaceTarget(dataRoot, workspaceId, {
+      access: 'read',
+      signal,
+    });
+    const launch = await findAgentEnvironmentPackageSnapshotOffMain(
+      { workspaceId, databasePath },
+      { launchId, snapshotId: packageSnapshotId },
+      signal
+    );
+    if (
+      !launch ||
+      launch.threadId !== threadId ||
+      launch.turnId !== turnId ||
+      launch.backendKind !== backend.backendKind
+    )
+      return null;
+
+    const inputId = `context_${turnId}`;
+    const inputs = launch.snapshot.workspace.inputs.filter(({ id }) => id === inputId);
+    const [input] = inputs;
+    if (
+      inputs.length !== 1 ||
+      !input ||
+      input.kind !== 'generated' ||
+      input.source.kind !== 'generated' ||
+      input.source.pathRef !== contextPathRef(threadId, turnId) ||
+      input.target !== workerSessionInputPaths(launchId).contextRoot ||
+      input.access !== 'read-only' ||
+      input.materialization?.strategy !== 'filesystem' ||
+      input.materialization.slotId !== 'context' ||
+      input.materialization.contentDigest !== context.placedDigest
+    )
+      return null;
+
+    // Use the writer's exact projection, including the frozen capabilities and the original start time.
+    const expected = handoffsOf(launch.snapshot, {
+      backendKind: taken.delivery.handoff.materialization.backendKind,
+      backendSessionId: backend.backendSessionId,
+      startedAt: taken.delivery.startedAt,
+    }).find(({ input }) => input.id === ids.workspaceInputSnapshotId);
+    if (!isDeepStrictEqual(expected, taken.delivery.handoff)) return null;
+    await requireFiles(scope, turn, context);
+    return context.request;
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (
+      error instanceof AgentEnvironmentSnapshotReadError ||
+      (error instanceof OperationError && error.code === 'recovery_required')
+    )
+      return null;
+    throw error;
+  }
 }
 
 /**

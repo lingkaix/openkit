@@ -120,6 +120,7 @@ export type StorageWorkerReply =
       readonly replayed?: boolean | undefined;
       /** Turns whose event stream grew in the committed write. */
       readonly grownTurnStreams?: readonly string[] | undefined;
+      readonly pendingRequest?: boolean | undefined;
     }
   | {
       readonly id: number;
@@ -882,16 +883,21 @@ export function wireStorageWorker(
 
   type OtherView = Pick<
     StorageReadContext,
-    'workspaceTx' | 'coreTx' | 'nanohostTx' | 'nanohostUnavailable' | 'ownerTx'
-  >;
+    'workspaceTx' | 'coreTx' | 'nanohostTx' | 'nanohostUnavailable' | 'ownerTx' | 'workspaceViews'
+  > & {
+    readonly includeSelfWorkspaceView?: string | undefined;
+  };
 
   /**
    * Runs an operation inside one view of the other database that it reads, if it reads one.
    *
    * An app operation sees the Workspace that owns the app. That Workspace must admit the same kind of
    * access, so nothing reaches the app of a deleted one, and nothing writes to the app of an archived
-   * one. A Workspace or NanoHost operation that declares `readsCore` sees the Core database, and a
-   * Core operation that declares `readsOwnerOf` sees the database that its input names.
+   * one. A Workspace or NanoHost operation that declares `readsCore` sees the Core database, a
+   * Core operation that declares `readsOwnerOf` sees the database that its input names, and a Core
+   * or Workspace operation declaring `readsWorkspacesOf` sees every named active Workspace in
+   * `workspaceViews` (deduplicated and ordered by Workspace ID, reusing the target's own read view
+   * when coincident).
    */
   const withOtherView = <T>(
     target: {
@@ -904,9 +910,63 @@ export function wireStorageWorker(
     heldWorkspaceId?: string
   ): T => {
     const owner = entry.readsOwnerOf?.(payload) ?? null;
+    const requestedWorkspaces =
+      entry.kind === 'write' ? (entry.readsWorkspacesOf?.(payload) ?? []) : [];
     const needsCoreView = Boolean(entry.readsCore && target.scope !== 'core');
-    if (target.scope !== 'app' && !needsCoreView && !entry.readsNanoHost && !owner) return run({});
+    if (
+      target.scope !== 'app' &&
+      !needsCoreView &&
+      !entry.readsNanoHost &&
+      !owner &&
+      requestedWorkspaces.length === 0
+    )
+      return run({});
     if (!configuredRoot) throw new ControlStoreWorkerError('not-open', 'not-committed');
+
+    const requestedById = new Map<string, number | undefined>();
+    for (const req of requestedWorkspaces) {
+      if (!SAFE_SCOPE_ID.test(req.workspaceId)) {
+        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+      }
+      if (
+        req.expectedGeneration !== undefined &&
+        (!Number.isSafeInteger(req.expectedGeneration) || req.expectedGeneration < 1)
+      ) {
+        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+      }
+      if (requestedById.has(req.workspaceId)) {
+        const existing = requestedById.get(req.workspaceId);
+        if (
+          existing !== undefined &&
+          req.expectedGeneration !== undefined &&
+          existing !== req.expectedGeneration
+        ) {
+          throw new ControlStoreWorkerError('precondition', 'not-committed');
+        }
+        if (existing === undefined && req.expectedGeneration !== undefined) {
+          requestedById.set(req.workspaceId, req.expectedGeneration);
+        }
+      } else {
+        requestedById.set(req.workspaceId, req.expectedGeneration);
+      }
+    }
+
+    const targetWorkspaceId =
+      target.scope === 'workspace' ? target.dbKey.slice('workspace:'.length) : null;
+    let includeSelfWorkspaceView: string | undefined;
+    if (targetWorkspaceId !== null && requestedById.has(targetWorkspaceId)) {
+      const expected = requestedById.get(targetWorkspaceId);
+      if (expected !== undefined && expected !== target.generation) {
+        throw new ControlStoreWorkerError('precondition', 'not-committed');
+      }
+      includeSelfWorkspaceView = targetWorkspaceId;
+      requestedById.delete(targetWorkspaceId);
+    }
+
+    const distinctWorkspaceIds = [...requestedById.keys()].sort((a, b) =>
+      a < b ? -1 : a > b ? 1 : 0
+    );
+
     let nanohostSqlite: Database.Database | null = null;
     let nanohostUnavailable = false;
     if (entry.readsNanoHost) {
@@ -920,16 +980,81 @@ export function wireStorageWorker(
         nanohostSqlite = openNanoHost()?.sqlite ?? null;
       }
     }
+    const openedWorkspaces: { readonly workspaceId: string; readonly sqlite: Database.Database }[] =
+      [];
+    for (const wsId of distinctWorkspaceIds) {
+      if (frozen.has(wsId)) {
+        throw new ControlStoreWorkerError('frozen', 'not-committed');
+      }
+      const selection = readWorkspaceSelection(wsId);
+      if (
+        !selection ||
+        selection.generation === null ||
+        !admittedStates.read.has(selection.state)
+      ) {
+        throw new ControlStoreWorkerError('precondition', 'not-committed');
+      }
+      const expected = requestedById.get(wsId);
+      if (expected !== undefined && selection.generation !== expected) {
+        throw new ControlStoreWorkerError('precondition', 'not-committed');
+      }
+      const wsEntry = openActiveWorkspace(wsId, 'read');
+      if (!wsEntry || (expected !== undefined && wsEntry.generation !== expected)) {
+        throw new ControlStoreWorkerError('precondition', 'not-committed');
+      }
+      openedWorkspaces.push({ workspaceId: wsId, sqlite: wsEntry.sqlite });
+    }
+    const runWithWorkspaceViews = (baseView: OtherView): T => {
+      if (openedWorkspaces.length === 0) {
+        return run(
+          includeSelfWorkspaceView !== undefined
+            ? { ...baseView, includeSelfWorkspaceView }
+            : baseView
+        );
+      }
+      const views = new Map<string, StorageReadContext['tx']>();
+      const nest = (index: number): T => {
+        if (index >= openedWorkspaces.length) {
+          return run({
+            ...baseView,
+            workspaceViews: views,
+            ...(includeSelfWorkspaceView !== undefined ? { includeSelfWorkspaceView } : {}),
+          });
+        }
+        const current = openedWorkspaces[index]!;
+        let nested: { readonly value: T } | undefined;
+        let innerError: { readonly error: unknown } | undefined;
+        try {
+          controlStoreFor(current.sqlite).read((wsTx) => {
+            views.set(current.workspaceId, wsTx);
+            try {
+              nested = { value: nest(index + 1) };
+            } catch (error) {
+              innerError = { error };
+            }
+            return null;
+          });
+        } catch (error) {
+          // After the operation finished, a failure to end the view changes nothing about it.
+          if (!innerError && !nested) throw error;
+        }
+        if (innerError) throw innerError.error;
+        return nested!.value;
+      };
+      return nest(0);
+    };
     const runWithOptionalNanoHost = (baseView: OtherView): T => {
       if (!nanohostSqlite) {
-        return run(nanohostUnavailable ? { ...baseView, nanohostUnavailable: true } : baseView);
+        return runWithWorkspaceViews(
+          nanohostUnavailable ? { ...baseView, nanohostUnavailable: true } : baseView
+        );
       }
       let nested: { readonly value: T } | undefined;
       let innerError: { readonly error: unknown } | undefined;
       try {
         controlStoreFor(nanohostSqlite).read((nanohostTx) => {
           try {
-            nested = { value: run({ ...baseView, nanohostTx }) };
+            nested = { value: runWithWorkspaceViews({ ...baseView, nanohostTx }) };
           } catch (error) {
             innerError = { error };
           }
@@ -939,7 +1064,7 @@ export function wireStorageWorker(
         // After the operation finished, a failure to end the view changes nothing about it.
         if (!innerError && !nested) {
           if (entry.readsNanoHost === 'optional') {
-            return run({ ...baseView, nanohostUnavailable: true });
+            return runWithWorkspaceViews({ ...baseView, nanohostUnavailable: true });
           }
           throw error;
         }
@@ -1290,6 +1415,7 @@ export function wireStorageWorker(
             value: result.value,
             replayed: result.replayed,
             grownTurnStreams: result.grownTurnStreams,
+            pendingRequest: result.pendingRequest,
           });
           return;
         }

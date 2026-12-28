@@ -1,10 +1,16 @@
 import type { PolicyDecision } from '@openkit/policy-kernel';
-import { type PolicyDocumentV1, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
+import {
+  type PolicyDocumentV1,
+  readRetainedV1,
+  WorkspaceIdSchema,
+  writeRetainedV1,
+} from '@openkit/protocol';
 import {
   type ApiOperationId,
   OPERATION_METADATA,
   type OperationMetadata,
 } from '@openkit/protocol/operations';
+import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
@@ -23,6 +29,7 @@ import {
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 import { restoreRecord, storedRecord } from '../workspace/data-root-restore-record.js';
 import {
+  AccessTokenScopeError,
   type ControlAccessTokenIssuerRef,
   ControlAccessTokenIssuerRefSchema,
   type ControlAccessTokenPrincipalRef,
@@ -68,7 +75,7 @@ const BOOTSTRAP_AUTHORITY_SQL = `SELECT t.token_id AS tokenId, t.owner_user_id A
   WHERE a.action = 'auth.bootstrap.consume' AND a.outcome = 'succeeded' AND t.scope = 'server-admin'
   LIMIT 2`;
 
-interface OpenKitAccessTokenRow {
+export interface OpenKitAccessTokenRow {
   schemaVersion: unknown;
   token_id: string;
   token_hash: string;
@@ -85,7 +92,7 @@ interface OpenKitAccessTokenRow {
   predecessor_token_id: string | null;
   rotated_grace_expires_at: string | null;
   last_used_at: string | null;
-  last_used_channel: string | null;
+  last_used_entry: string | null;
   last_used_source: string | null;
 }
 
@@ -122,7 +129,46 @@ function parseWorkspaceIdsV1(parsed: unknown): string[] {
     : [];
 }
 
-function readOpenKitAccessTokenRow(row: OpenKitAccessTokenRow): OpenKitAccessTokenRecord {
+const channelWorkspaceIds = z.array(WorkspaceIdSchema);
+const channelTime = z.iso.datetime();
+
+/** A-IDN-32: only the owner can establish a fresh, non-administrative Channel principal. */
+function checkChannelPrincipal(
+  record: InsertOpenKitAccessTokenRecordInput | OpenKitAccessTokenRecord,
+  fields = storedRecord
+) {
+  if (!record.principalRef?.channel) return;
+  const scope = fields.parse(OpenKitAccessTokenScopeSchema, record.scope);
+  try {
+    normalizeOpenKitAccessTokenScope(scope, record.workspaceIds);
+  } catch (cause) {
+    if (!(cause instanceof AccessTokenScopeError)) throw cause;
+    fields.invalid(cause);
+  }
+  fields.parse(channelTime, record.issuedAt);
+  fields.parse(channelTime, record.expiresAt);
+  if ('status' in record) {
+    if (record.status === 'revoked') fields.parse(channelTime, record.revokedAt);
+    else if (
+      (record.status !== 'active' && record.status !== 'expired') ||
+      record.revokedAt !== null
+    )
+      fields.invalid(new Error('Inconsistent Channel Token lifecycle.'));
+    if (record.rotatedGraceExpiresAt !== null)
+      fields.invalid(new Error('Unexpected Channel Token rotation.'));
+  }
+  if (
+    record.principalRef.id !== record.tokenId ||
+    record.issuerRef?.kind !== 'user' ||
+    record.issuerRef.id !== record.ownerUserId ||
+    record.scope === 'server-admin' ||
+    ('runSubject' in record && record.runSubject) ||
+    record.predecessorTokenId != null
+  )
+    fields.invalid(new Error('Invalid Channel Token principal.'));
+}
+
+export function readOpenKitAccessTokenRow(row: OpenKitAccessTokenRow): OpenKitAccessTokenRecord {
   return decodeAccessTokenRow(row, storedRecord);
 }
 
@@ -130,30 +176,38 @@ function decodeAccessTokenRow(
   row: OpenKitAccessTokenRow,
   fields: typeof storedRecord
 ): OpenKitAccessTokenRecord {
-  return readRetainedV1(row, () => ({
-    expiresAt: row.expires_at,
-    issuedAt: row.issued_at,
-    lastUsedAt: row.last_used_at,
-    lastUsedChannel: row.last_used_channel,
-    lastUsedSource: row.last_used_source,
-    ownerUserId: row.owner_user_id,
-    issuerRef: parseIssuerRef(row.issuer_ref_json),
-    runSubject:
-      row.run_subject_json == null
-        ? null
-        : fields.parse(ControlAccessTokenRunSubjectSchema, fields.json(row.run_subject_json)),
-    principalRef:
+  const record = readRetainedV1(row, () => {
+    const principalRef =
       row.principal_ref_json === null
         ? null
-        : fields.parse(ControlAccessTokenPrincipalRefSchema, fields.json(row.principal_ref_json)),
-    predecessorTokenId: row.predecessor_token_id,
-    revokedAt: row.revoked_at,
-    rotatedGraceExpiresAt: row.rotated_grace_expires_at,
-    scope: row.scope,
-    status: row.status,
-    tokenId: row.token_id,
-    workspaceIds: parseWorkspaceIdsV1(fields.json(row.workspace_ids_json)),
-  }));
+        : fields.parse(ControlAccessTokenPrincipalRefSchema, fields.json(row.principal_ref_json));
+    return {
+      expiresAt: row.expires_at,
+      issuedAt: row.issued_at,
+      lastUsedAt: row.last_used_at,
+      lastUsedEntry: row.last_used_entry,
+      lastUsedSource: row.last_used_source,
+      ownerUserId: row.owner_user_id,
+      issuerRef: parseIssuerRef(row.issuer_ref_json),
+      runSubject:
+        row.run_subject_json == null
+          ? null
+          : fields.parse(ControlAccessTokenRunSubjectSchema, fields.json(row.run_subject_json)),
+      principalRef,
+      predecessorTokenId: row.predecessor_token_id,
+      revokedAt: row.revoked_at,
+      rotatedGraceExpiresAt: row.rotated_grace_expires_at,
+      scope: row.scope,
+      status: row.status,
+      tokenId: row.token_id,
+      // The legacy reader drops invalid entries. A Channel must prove its entire original scope.
+      workspaceIds: principalRef?.channel
+        ? fields.parse(channelWorkspaceIds, fields.json(row.workspace_ids_json))
+        : parseWorkspaceIdsV1(fields.json(row.workspace_ids_json)),
+    };
+  });
+  checkChannelPrincipal(record, fields);
+  return record;
 }
 
 /** Reads one redacted OpenKit access-token record inside an off-Main storage transaction. */
@@ -290,6 +344,10 @@ export function insertOpenKitAccessTokenRecordInTx(
     input.principalRef == null
       ? null
       : ControlAccessTokenPrincipalRefSchema.parse(input.principalRef);
+  if (principalRef?.channel) {
+    channelWorkspaceIds.parse(input.workspaceIds);
+    checkChannelPrincipal(input);
+  }
   if (principalRef && binding.scope === 'server-admin') {
     throw new Error('MCP clients cannot administer the Server.');
   }
@@ -325,6 +383,16 @@ export function insertOpenKitAccessTokenRecordInTx(
     throw new Error(`OpenKit access token record was not created: ${input.tokenId}`);
   }
   return record;
+}
+
+/** Ends one active Token by its ID alone, so that a damaged row ends too. */
+export function endAccessTokenRowInTx(tx: StorageWriteTx, tokenId: string, now: Date): void {
+  tx.run(
+    `UPDATE openkit_access_tokens SET status = 'revoked', revoked_at = ?
+     WHERE token_id = ? AND status = 'active'`,
+    now.toISOString(),
+    tokenId
+  );
 }
 
 /** Revokes one OpenKit access-token rotation family immediately inside an off-Main write tx. */
@@ -378,6 +446,7 @@ export function rotateOpenKitAccessTokenRecordInTx(
   input: PreparedOpenKitAccessTokenRotationInput
 ): PreparedOpenKitAccessTokenRotationResult | null {
   const predecessor = getOpenKitAccessTokenRecordInTx(tx, tokenId);
+  if (predecessor?.principalRef?.channel) return null;
   const current = predecessor?.principalRef?.delegation
     ? { ...predecessor, principalRef: null }
     : predecessor;
@@ -515,7 +584,9 @@ export function verifyAndRecordOpenKitAccessTokenUseInTx(
       );
       return null;
     }
-    if (!isCanonicalUserActiveInTx(tx, row.owner_user_id)) return null;
+    // A-IDN-13: only the Channel port authenticates this principal, never the bearer route.
+    if (record.principalRef?.channel || !isCanonicalUserActiveInTx(tx, row.owner_user_id))
+      return null;
     if (record.runSubject) {
       revokeOpenKitAccessTokenRecordInTx(tx, record.tokenId, now);
       return null;
@@ -523,7 +594,7 @@ export function verifyAndRecordOpenKitAccessTokenUseInTx(
     if (!readTokenLineage(txAuthorityReader(tx), record, now)) return null;
     tx.run(
       `UPDATE openkit_access_tokens
-       SET last_used_at = ?, last_used_channel = ?, last_used_source = ?
+       SET last_used_at = ?, last_used_entry = ?, last_used_source = ?
        WHERE token_id = ?`,
       now.toISOString(),
       input.channel ?? null,
@@ -652,12 +723,22 @@ function accessTokenLifecycleActorSuffix(actor: Actor | undefined): string {
   return ` Requested by ${actor.userId}.`;
 }
 
-function recordTokenLifecycleAuditInTx(
+/** Records who issued, ended or rotated a Token, in the transaction that does it. */
+export function recordTokenLifecycleAuditInTx(
   tx: StorageWriteTx,
-  action: 'auth.token.issue' | 'auth.token.revoke' | 'auth.token.rotate',
-  record: OpenKitAccessTokenRecord,
-  actor: Actor,
-  now: Date
+  ...[action, record, actor, now]:
+    | [
+        action: 'auth.token.issue' | 'auth.token.rotate',
+        record: OpenKitAccessTokenRecord,
+        actor: Actor,
+        now: Date,
+      ]
+    | [
+        action: 'auth.token.revoke',
+        record: Pick<OpenKitAccessTokenRecord, 'tokenId'>,
+        actor: Actor,
+        now: Date,
+      ]
 ): void {
   const actorSuffix = accessTokenLifecycleActorSuffix(actor);
   let summary: string;
@@ -969,7 +1050,7 @@ export function reconcileAccessTokensOnRestoreInTx(
              principal_ref_json = ?,
              run_subject_json = ?,
              last_used_at = ?,
-             last_used_channel = ?,
+             last_used_entry = ?,
              last_used_source = ?
          WHERE token_id = ?`,
         presentRow.scope,
@@ -982,7 +1063,7 @@ export function reconcileAccessTokensOnRestoreInTx(
         presentRow.principal_ref_json,
         presentRow.run_subject_json,
         presentRow.last_used_at,
-        presentRow.last_used_channel,
+        presentRow.last_used_entry,
         presentRow.last_used_source,
         stagedRow.token_id
       );

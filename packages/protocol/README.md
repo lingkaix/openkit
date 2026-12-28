@@ -18,8 +18,9 @@ Vault operation metadata distinguishes item writes, showing a value, grant admin
 ## Entry points
 
 - `.`: records, commands, events, errors, entity ids, references, canonical JSON and the lifecycle contract.
+- `./channel`: the versioned request, response and error schemas for an external [Channel](../../docs/core/communication.md#common-channel-contract) program. The examples in `conformance/channel-v1.json` cover all four methods. `ChannelSendSchema.shape.place` also supplies the App's destination limit. String limits count Unicode code points. A message that exceeds the work limit can still be a valid request. The receiver checks the frame size in bytes before parsing and checks the negotiated capabilities and session before any effect.
 - `./digest`: SHA-256 over canonical JSON, exact text or bytes.
-- `./operations`: static metadata of every operation, without schemas. Policy and Vault code uses it so that it does not load the App API package.
+- `./operations`: static metadata of every operation, without schemas. Policy and Vault code uses it so that it does not load the App API package. The `channel` switch covers Channel and connection management and `POST /api/channels/program`. The App operations are release-coupled, unlike the four methods of the program protocol. Only the program address accepts a connection key in the `Authorization: Bearer` header.
 - The `mcp` group in `./operations` covers discovery, client registration, browser decisions, code exchange and the remote MCP entry.
 - `./retained`: the codecs of retained records that storage reads and writes. A Goal Task link names its card revision and the intent revision under which work was assigned.
 - `./operator-cause-log`: the redacted cause log for operators.
@@ -29,6 +30,7 @@ Vault operation metadata distinguishes item writes, showing a value, grant admin
 - `src/models/`, `src/requests/`, `src/events/`, `src/errors/`: the schemas. In `src/models/policy-v1.ts`, the `worker-environment-maintenance` grant belongs only to Server Policy. Its optional `agentOperations` lists the actions available to the autonomous administration entry. Omitting the list keeps selection mechanical. NanoCore checks the author, Agent and lifetime before use.
 - `src/common/`: entity ids, canonical JSON, object references and `openkit:` URIs, the retained format marker, reasoning effort levels and the protocol version. Use these instead of a local copy.
 - `src/lifecycle-contract.ts` and `src/lifecycle-commit.ts`: the lifecycle transitions of Core objects and the checks around a transition. The authority is [`docs/core/lifecycle-contract.json`](../../docs/core/lifecycle-contract.json).
+- `src/operations.ts` identifies `administration.connector-worker-check` as a read. The [App API schemas](../app-api-schemas/README.md#server-connector-and-external-action-grants) define its result and the Action links on Workspace Audit events.
 - `src/contracts-port.ts`: one frozen object that groups the canonical encoder, the retained format check and the lifecycle contract.
 - `conformance/`: example records that a consumer in another language can test against.
 
@@ -39,7 +41,8 @@ Vault operation metadata distinguishes item writes, showing a value, grant admin
 - Use a discriminated union with a stable field such as `type`, `kind`, `status` or `event`. Give a record, its command and its event separate named schemas. Write timestamps as strings.
 - Import enums, id checks and reference codecs from `src/common/`.
 - Run `pnpm --filter @openkit/protocol generate:schema` after a schema change and commit the result. `node scripts/check-generated-files.mjs` in the repository root fails when a committed file differs from what the schemas give.
-- When the wire contract changes, `PROTOCOL_VERSION` in `src/common/version.ts` changes with it. Clients refuse a server with another version.
+- The Channel protocol has its own `CHANNEL_PROTOCOL_VERSION`. A breaking change to that contract needs a new version and new examples. It does not change the Core wire version.
+- When the Core wire contract changes, `PROTOCOL_VERSION` in `src/common/version.ts` changes with it. Clients refuse a server with another version.
 
 ## Commands
 

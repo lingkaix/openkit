@@ -1418,7 +1418,7 @@ export function useUsageAndAudit(workspaceId: string | null, selectors: Evidence
               ...governancePageInput(pageParam.usage),
             }),
         pageParam.audit === null
-          ? { workspaceId: selectedWorkspaceId, auditEvents: [], nextCursor: null }
+          ? { workspaceId: selectedWorkspaceId, auditEvents: [], actionLinks: [], nextCursor: null }
           : client.operations['audit.workspace-list']({
               workspaceId: selectedWorkspaceId,
               ...filter,

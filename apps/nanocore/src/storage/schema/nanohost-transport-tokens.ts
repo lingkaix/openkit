@@ -64,7 +64,7 @@ export const nanohostTransportTokens = sqliteTable(
     /** Redacted last-use timestamp. */
     lastUsedAt: text('last_used_at'),
     /** Redacted last-use channel. */
-    lastUsedChannel: text('last_used_channel'),
+    lastUsedEntry: text('last_used_entry'),
     /** Redacted last-use source summary. */
     lastUsedSource: text('last_used_source'),
   },

@@ -67,6 +67,7 @@ Decision records are not indexed. Owners link them; list `docs/decisions/` to se
 
 ## User Manuals
 
+- `skills/openkit-ops/references/channel-program.en.md` — Accepted — OpenKit exchanges messages with people through channels.
 - `skills/openkit-ops/references/getting-started.en.md` — Accepted — This procedure requires an authorized, supported host, persistent storage and a selected release or source revision.
 - `skills/openkit-ops/references/nanocore-data-root-config.en.md` — Accepted — This manual describes the authored JSONC configuration loaded by NanoCore from `OPENKITDATAROOT`.
 - `skills/openkit-ops/references/nanocore-deployment-modes.en.md` — Accepted — This manual explains the two supported NanoCore product modes and their shared NanoHost worker-runtime boundary.

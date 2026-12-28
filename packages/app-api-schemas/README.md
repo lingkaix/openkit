@@ -22,6 +22,7 @@ The provider API-key request requires `expectedSecretRef` alongside `providerId`
 - `src/*-operations.ts`: one table for each family of operations.
 - `src/operation-definitions.ts`: combines the tables into `OPERATION_DEFINITIONS`, and names the HTTP path and the MCP tool of each operation. It fails at load time when an id is duplicated or does not match its metadata in `@openkit/protocol/operations`.
 - The other files in `src/` hold the payload schemas of each family. `src/memory.ts` holds the operations on a user's own Memory.
+- `src/channel-management.ts` defines Channel and connection settings. These are App calls, not the methods a program uses to deliver messages. The desktop pair view reports `pausedBy` relative to the viewer. A member can clear only their own pause. An authority problem is not a member's pause. A send-only destination on open or move must be nonempty and fit the [program protocol](../protocol/README.md) place limit before a confirmation starts. Only responses that start confirmation or configure a connection can include a one-time code or key. The shared Channel result describes `expiresAt` for waiting, open and paused Channels. Connection writes take standard input in the CLI. The public settings object is empty; it cannot carry credentials. `channel.list.connectionOwners` names the owners for which the caller can add a connection. On each connection, `canManage` expresses current management rights, `ready` says whether a session can serve it now, and `input` is the last agreed input capability or null before the first agreement.
 - `src/mcp-oauth-operations.ts` defines the browser's preview and decision for a desktop connection. Only a local person or a signed-in session can call them.
 - `src/index.ts` is the only entry point.
 
@@ -48,6 +49,10 @@ In `diagnostics.app`, `gateway.modelNotice` carries the message for Models and p
 An operation whose result contains a one-time secret declares `returnsOneTimeSecret`, which keeps it out of MCP.
 
 ## Server connector and external Action grants
+
+`administration.connector-worker-check` takes `workspaceId` and `agentId`. An administrator with Workspace read access gets the loaded Agent's `selections`, each with `entryId` and `usable`. An empty list means no selection. A failed check does not mean an empty list.
+
+After a lost connector reply, read `audit.workspace-list`. Match `actionLinks` by original `requestId` and `operation` across pages. `eventId` identifies the page event, not another invocation. A missing link does not prove that nothing happened. Do not reissue the Action to inspect it. The links omit argument values and results. Core success does not prove completion at the destination.
 
 `action.connector-check` compiles a declaration and endpoint without contact. An administrator can include the proposed `connection` to check audience grants and affected Workspaces. `administration.connector-list` returns the Server catalog revision and current entries to an administrator. For a general HTTP OpenAPI connector, pass `expectedProposalDigest`, `expectedPolicyWrites` and the current `expectedRevision` to both stage and select. Stage also takes `proposedEndpoint`. Select takes `confirmedVersionHeaders` from the review and the exact staged version and Connection. Use the original request ID and input to recover a lost response. A new review is necessary after a conflicting edit.
 

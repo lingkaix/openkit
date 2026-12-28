@@ -507,6 +507,51 @@ describe('general HTTP-OpenAPI connector compiler and preview', () => {
     expect(exchange).not.toHaveBeenCalled();
   });
 
+  it('does not mistake a cancelled pending body read for an empty acknowledgment', async () => {
+    const action = baseDeclaration().actions[1]!;
+    const pin = makePin(
+      baseDeclaration({
+        actions: [
+          {
+            ...action,
+            openapi: {
+              ...action.openapi,
+              response: { successStatus: [202, 204], emptyBody: true },
+            },
+          },
+        ],
+      }),
+      0
+    );
+    const controller = new AbortController();
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull() {
+          controller.abort();
+        },
+      },
+      { highWaterMark: 0 }
+    );
+    await expect(
+      notice(pin).dispatch({
+        secret: 'synthetic-token',
+        signal: controller.signal,
+        recheckAdmission: () => {},
+        exchange: async () => new Response(body, { status: 202 }),
+      })
+    ).rejects.toMatchObject({ outcome: 'unknown' });
+    for (const status of [202, 204]) {
+      const result = await notice(pin).dispatch({
+        secret: 'synthetic-token',
+        signal: new AbortController().signal,
+        recheckAdmission: () => {},
+        exchange: async () => new Response(null, { status }),
+      });
+      expect(result.result).toBeNull();
+      expect(result).not.toHaveProperty('destinationObservation');
+    }
+  });
+
   it('returns an observed empty success to the receipt owner before deferred disclosure', async () => {
     const action = baseDeclaration().actions[1]!;
     const pin = makePin(

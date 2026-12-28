@@ -11,6 +11,8 @@ import type { OpenKitAccessTokenRecord } from './access-token-store.js';
 export interface WorkspaceMemberRowData {
   readonly workspace_id: string;
   readonly user_id: string;
+  /** One stay of the person in the Workspace. A return after a removal gets another one. */
+  readonly membership_id?: string;
   readonly status: 'active' | 'removed';
   readonly invitation_id: string | null;
   readonly joined_at: string;

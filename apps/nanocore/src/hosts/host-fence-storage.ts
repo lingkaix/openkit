@@ -93,6 +93,194 @@ export interface HostFenceFacts {
   readonly hostRevision: string;
 }
 
+/** Local writer records for one deployment read inside one NanoHost transaction (`A-FLT-74`). */
+export interface HostDeploymentWriterSnapshot {
+  readonly deploymentId: string;
+  readonly identities: readonly {
+    readonly identityId: string;
+    readonly deploymentId: string;
+    readonly status: string;
+    readonly createdAt: string;
+    readonly decommissionedAt: string | null;
+  }[];
+  readonly targets: readonly {
+    readonly targetId: string;
+    readonly identityId: string;
+    readonly deploymentId: string;
+    readonly lifecycleState: HostLifecycleState;
+    readonly connectionGeneration: number;
+    readonly ready: boolean;
+    readonly physicalEpoch: string | null;
+    readonly receiptStoreId: string | null;
+    readonly observedAt: string;
+  }[];
+  readonly tokens: readonly {
+    readonly tokenId: string;
+    readonly ownerNanoHostIdentityId: string;
+    readonly deploymentId: string;
+    readonly status: 'active' | 'expired' | 'rotated' | 'revoked';
+    readonly expiresAt: string;
+    readonly revokedAt: string | null;
+    readonly lastUsedAt: string | null;
+  }[];
+  readonly epochs: readonly {
+    readonly deploymentId: string;
+    readonly runtimeTargetId: string;
+    readonly physicalEpoch: string;
+    readonly closedUpToGeneration: number;
+    readonly fencedByEpoch: string | null;
+    readonly fenceProofRef: string | null;
+  }[];
+  readonly openSandboxes: readonly {
+    readonly sandboxRuntimeId: string;
+    readonly runtimeTargetId: string;
+    readonly originPhysicalEpoch: string;
+    readonly lifecycleState: string;
+    readonly cleanupState: string;
+    readonly membershipRevision: number;
+    readonly stopRequestId: string | null;
+  }[];
+  readonly activeParticipants: readonly {
+    readonly participantId: string;
+    readonly sandboxIncarnation: string;
+    readonly runtimeTargetId: string;
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly attemptId: string;
+    readonly storageRef: string | null;
+    readonly attachmentGeneration: number | null;
+    readonly state: string;
+  }[];
+  readonly retainedVolumes: readonly {
+    readonly storageRef: string;
+    readonly workspaceId: string;
+    readonly runtimeTargetId: string;
+    readonly state: string;
+    readonly attachmentGeneration: number;
+    readonly currentSandboxBindingRef: string | null;
+    readonly hostStoreId: string | null;
+    readonly writerHold: boolean;
+  }[];
+}
+
+const DeploymentWritersInputSchema = z.strictObject({
+  caller: storageCaller,
+  deploymentId: z.string().min(1),
+});
+type DeploymentWritersInput = z.output<typeof DeploymentWritersInputSchema>;
+
+function readDeploymentWriterSnapshot(
+  tx: StorageReadTx,
+  deploymentId: string
+): HostDeploymentWriterSnapshot {
+  const identities = tx.all<HostDeploymentWriterSnapshot['identities'][number]>(
+    `SELECT identity_id AS identityId, deployment_id AS deploymentId, status,
+            created_at AS createdAt, decommissioned_at AS decommissionedAt
+     FROM nanohost_integration_identities
+     WHERE deployment_id = ?
+     ORDER BY identity_id`,
+    deploymentId
+  );
+  const targets = tx
+    .all<{
+      readonly targetId: string;
+      readonly identityId: string;
+      readonly deploymentId: string;
+      readonly lifecycleState: HostLifecycleState;
+      readonly connectionGeneration: number;
+      readonly ready: 0 | 1;
+      readonly physicalEpoch: string | null;
+      readonly receiptStoreId: string | null;
+      readonly observedAt: string;
+    }>(
+      `SELECT target_id AS targetId, identity_id AS identityId, deployment_id AS deploymentId,
+              lifecycle_state AS lifecycleState, connection_generation AS connectionGeneration,
+              ready, physical_epoch AS physicalEpoch, receipt_store_id AS receiptStoreId,
+              observed_at AS observedAt
+       FROM nanohost_runtime_targets
+       WHERE deployment_id = ?
+       ORDER BY target_id`,
+      deploymentId
+    )
+    .map((row) => ({ ...row, ready: row.ready === 1 }));
+  const tokens = tx.all<HostDeploymentWriterSnapshot['tokens'][number]>(
+    `SELECT token_id AS tokenId, owner_nanohost_identity_id AS ownerNanoHostIdentityId,
+            deployment_id AS deploymentId, status, expires_at AS expiresAt,
+            revoked_at AS revokedAt, last_used_at AS lastUsedAt
+     FROM nanohost_transport_tokens
+     WHERE deployment_id = ?
+     ORDER BY token_id`,
+    deploymentId
+  );
+  const epochs = tx.all<HostDeploymentWriterSnapshot['epochs'][number]>(
+    `SELECT deployment_id AS deploymentId, runtime_target_id AS runtimeTargetId,
+            physical_epoch AS physicalEpoch, closed_up_to_generation AS closedUpToGeneration,
+            fenced_by_epoch AS fencedByEpoch, fence_proof_ref AS fenceProofRef
+     FROM nanohost_physical_epochs
+     WHERE deployment_id = ? AND physical_epoch <> '__pre_epoch_closure__'
+     ORDER BY runtime_target_id, physical_epoch`,
+    deploymentId
+  );
+  const openSandboxes = tx.all<HostDeploymentWriterSnapshot['openSandboxes'][number]>(
+    `SELECT s.sandbox_runtime_id AS sandboxRuntimeId, s.runtime_target_id AS runtimeTargetId,
+            s.origin_physical_epoch AS originPhysicalEpoch, s.lifecycle_state AS lifecycleState,
+            s.cleanup_state AS cleanupState, s.membership_revision AS membershipRevision,
+            s.stop_request_id AS stopRequestId
+     FROM sandbox_runtime_records s
+     JOIN nanohost_runtime_targets t ON t.target_id = s.runtime_target_id
+     WHERE t.deployment_id = ? AND s.lifecycle_state <> 'stopped'
+     ORDER BY s.runtime_target_id, s.sandbox_runtime_id`,
+    deploymentId
+  );
+  const activeParticipants = tx.all<HostDeploymentWriterSnapshot['activeParticipants'][number]>(
+    `SELECT p.participant_id AS participantId, p.sandbox_incarnation AS sandboxIncarnation,
+            s.runtime_target_id AS runtimeTargetId, p.workspace_id AS workspaceId,
+            p.thread_id AS threadId, p.turn_id AS turnId, p.attempt_id AS attemptId,
+            p.storage_ref AS storageRef, p.attachment_generation AS attachmentGeneration,
+            p.state
+     FROM sandbox_participants p
+     JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = p.sandbox_incarnation
+     JOIN nanohost_runtime_targets t ON t.target_id = s.runtime_target_id
+     WHERE t.deployment_id = ? AND p.state <> 'disposed'
+     ORDER BY s.runtime_target_id, p.sandbox_incarnation, p.participant_id`,
+    deploymentId
+  );
+  const retainedVolumes = tx
+    .all<{
+      readonly storageRef: string;
+      readonly workspaceId: string;
+      readonly runtimeTargetId: string;
+      readonly state: string;
+      readonly attachmentGeneration: number;
+      readonly currentSandboxBindingRef: string | null;
+      readonly hostStoreId: string | null;
+      readonly writerHold: 0 | 1;
+    }>(
+      `SELECT storage_ref AS storageRef, workspace_id AS workspaceId,
+              runtime_target_id AS runtimeTargetId, state,
+              attachment_generation AS attachmentGeneration,
+              current_sandbox_binding_ref AS currentSandboxBindingRef,
+              host_store_id AS hostStoreId,
+              writer_hold AS writerHold
+       FROM worker_storage_bindings
+       WHERE deployment_id = ? AND state <> 'purged'
+       ORDER BY runtime_target_id, storage_ref`,
+      deploymentId
+    )
+    .map((row) => ({ ...row, writerHold: row.writerHold === 1 }));
+  return {
+    deploymentId,
+    identities,
+    targets,
+    tokens,
+    epochs,
+    openSandboxes,
+    activeParticipants,
+    retainedVolumes,
+  };
+}
+
 function readHostFacts(tx: StorageReadTx, hostId: string): HostFenceFacts | null {
   const host = tx.get<
     Pick<HostFenceFacts, 'state' | 'identityId' | 'deploymentId' | 'connectionGeneration'>
@@ -519,6 +707,20 @@ export const hostFenceStorageOperations = defineOwnerStorageOperations('Hosts', 
       endHostCredentialsInTx(ctx.tx, host, ctx.now);
       fenceHostInTx(ctx, hostId);
     },
+  },
+
+  /** Reads every NanoHost identity, target, epoch, open Sandbox, participant, and retained Volume for a deployment. */
+  deploymentWriters: {
+    kind: 'read',
+    op: 'hosts.fence.deployment-writers',
+    families: ['nanohost'],
+    validateInput: (payload: unknown): DeploymentWritersInput =>
+      parse(DeploymentWritersInputSchema, payload, 'host-fence.deployment-writers'),
+    bindSubject: () => 'nanohost',
+    authorize: authorizeCore,
+    validateOutput: (value: unknown) => value as HostDeploymentWriterSnapshot,
+    handler: (ctx, { deploymentId }: DeploymentWritersInput): HostDeploymentWriterSnapshot =>
+      readDeploymentWriterSnapshot(ctx.tx, deploymentId),
   },
 
   /** Writes the outcome of the open requests, as far as the state of the Host tells it. */

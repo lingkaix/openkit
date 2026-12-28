@@ -336,28 +336,23 @@ function hostMutationEffects(
     }>(
       `SELECT target_id, lifecycle_state, connection_generation
        FROM nanohost_runtime_targets
-       LIMIT 2`
+       ORDER BY target_id`
     );
-    if (rows.length !== 1) return [];
-    const row = rows[0]!;
-    if (row.lifecycle_state === 'Fenced') {
-      return [
-        {
-          object: 'Host',
-          subjectKey: { targetId: row.target_id },
-          endsIn: ['Fenced'],
-          optional: true,
-        },
-      ];
-    }
-    return [
-      {
-        object: 'Host',
-        subjectKey: { targetId: row.target_id },
-        endsIn: [row.lifecycle_state],
-        expectedVersion: hostVersionToken(row.lifecycle_state, row.connection_generation),
-      },
-    ];
+    return rows.map((row) =>
+      row.lifecycle_state === 'Fenced'
+        ? {
+            object: 'Host' as const,
+            subjectKey: { targetId: row.target_id },
+            endsIn: ['Fenced' as const],
+            optional: true,
+          }
+        : {
+            object: 'Host' as const,
+            subjectKey: { targetId: row.target_id },
+            endsIn: [row.lifecycle_state],
+            expectedVersion: hostVersionToken(row.lifecycle_state, row.connection_generation),
+          }
+    );
   }
 
   const existing = selectTargetFullInTx(ctx.tx, input.targetId);
@@ -544,33 +539,32 @@ function mutateHostRuntimeTargetInTx(
     const rows = readTx.all<StoredHostRow>(
       `SELECT ${SELECT_TARGET_COLUMNS}, last_fresh_ready_at, vault_epoch_fence_json
        FROM nanohost_runtime_targets
-       LIMIT 2`
+       ORDER BY target_id`
     );
-    if (rows.length === 0) return;
-    if (rows.length > 1) refuseRuntimeTarget('restart-multiple-targets');
-    const existing = rows[0]!;
-    if (existing.lifecycle_state === 'Fenced') return;
-    const wasOnline = existing.lifecycle_state === 'Online';
-    runObjectFactWrite(tx, {
-      kind: 'fact',
-      object: 'Host',
-      ownerModule: 'Hosts',
-      subjectKey: { targetId: existing.target_id },
-      expectedVersion: hostVersionToken(existing.lifecycle_state, existing.connection_generation),
-      originalKey: `host-restart:${existing.target_id}:${input.observedAt}`,
-      recordOriginalCommit: false,
-      decide: () => ({
-        authorized: true,
-        patch: {
-          predecessorFenced: true,
-          ready: false,
-          freshEmpty: false,
-          physicalEpoch: wasOnline ? existing.physical_epoch : null,
-          observedAt: input.observedAt,
-          reattachPending: wasOnline,
-        },
-      }),
-    });
+    for (const existing of rows) {
+      if (existing.lifecycle_state === 'Fenced') continue;
+      const wasOnline = existing.lifecycle_state === 'Online';
+      runObjectFactWrite(tx, {
+        kind: 'fact',
+        object: 'Host',
+        ownerModule: 'Hosts',
+        subjectKey: { targetId: existing.target_id },
+        expectedVersion: hostVersionToken(existing.lifecycle_state, existing.connection_generation),
+        originalKey: `host-restart:${existing.target_id}:${input.observedAt}`,
+        recordOriginalCommit: false,
+        decide: () => ({
+          authorized: true,
+          patch: {
+            predecessorFenced: true,
+            ready: false,
+            freshEmpty: false,
+            physicalEpoch: wasOnline ? existing.physical_epoch : null,
+            observedAt: input.observedAt,
+            reattachPending: wasOnline,
+          },
+        }),
+      });
+    }
     return;
   }
 
@@ -1011,6 +1005,26 @@ export const hostsRuntimeTargetStorageOperations = defineOwnerStorageOperations(
     },
   },
 
+  list: {
+    kind: 'read',
+    op: 'hosts.runtime-target.list',
+    families: ['nanohost'],
+    validateInput: (payload: unknown): Readonly<Record<string, never>> => {
+      assertObjectRecord(payload, 'hosts.runtime-target.list');
+      return {};
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (): StorageAuthorityDecision<true> => ({ allowed: true, grant: true }),
+    validateOutput: (value: unknown): readonly NanoHostRuntimeTargetRecord[] =>
+      z.array(ControlRuntimeTargetResultSchema.unwrap()).parse(value),
+    handler: (ctx): readonly NanoHostRuntimeTargetRecord[] =>
+      ctx.tx
+        .all<NanoHostRuntimeTargetRow>(
+          `SELECT ${SELECT_TARGET_COLUMNS} FROM nanohost_runtime_targets ORDER BY target_id`
+        )
+        .map(mapNanoHostRuntimeTargetRow),
+  },
+
   fencingTarget: {
     kind: 'read',
     op: 'hosts.fencing-target.get',
@@ -1151,6 +1165,19 @@ export async function readNanoHostRuntimeTargetOffMain(
     nanohostTarget(dataRoot),
     hostsRuntimeTargetStorageOps.get,
     targetId === undefined ? {} : { targetId },
+    options
+  );
+}
+
+/** Reads all configured NanoHost RuntimeTargets ordered by targetId off-Main. */
+export async function listNanoHostRuntimeTargetsOffMain(
+  dataRoot: string,
+  options?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }
+): Promise<readonly NanoHostRuntimeTargetRecord[]> {
+  return getCoreStorageClient(dataRoot).read(
+    nanohostTarget(dataRoot),
+    hostsRuntimeTargetStorageOps.list,
+    {},
     options
   );
 }

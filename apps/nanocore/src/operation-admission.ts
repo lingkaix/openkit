@@ -735,12 +735,14 @@ async function admit(
 ): Promise<AdmittedOperationContext> {
   const { id, definition, input } = call;
   const caller = identify(owner, id, call.entry);
-  const { entry, actorRef, memory } = caller;
+  const { entry, actorRef, token } = caller;
+  if (token?.principalRef?.channel && id !== 'workspace.list' && id !== 'attention.list')
+    throw denied();
 
   // A refused conversation is recorded for its Workspace, so that operation is checked after its scope.
   const conversation = id === 'conversation.submit';
   if (!conversation) await requireExposure(owner, { ...call, entry });
-  const admission = await admitScope(owner, { ...call, entry }, memory);
+  const admission = await admitScope(owner, { ...call, entry }, caller);
   if (
     entry.kind === 'public' &&
     entry.actor.kind === 'token' &&
@@ -973,7 +975,7 @@ async function threadReader(
 async function admitScope(
   owner: OperationAdmissionOwner,
   call: AdmissionCall,
-  memory: 'read' | 'create' | undefined
+  { memory, token }: Caller
 ): Promise<ScopeAdmission> {
   const { definition, entry } = call;
   switch (definition.scope.kind) {
@@ -1034,10 +1036,15 @@ async function admitScope(
         entry.kind === 'coordinator'
           ? [await admitCoordinatorWorkspace(owner, definition, entry)]
           : authorizedWorkspaceSet(owner, entry.actor, definition);
-      return {
-        scope: { kind: 'authorized-workspace-set', workspaceIds },
-        caller: await threadReader(owner, entry, workspaceIds),
-      };
+      // The inbox projects only IDs. Close all Threads here instead of waiting for every
+      // Workspace's audiences. Each attention.list obtains its own Thread restrictions.
+      const caller = token?.principalRef?.channel
+        ? {
+            ...personCaller(owner, entry.actor),
+            closed: { workspaceIds, threadIds: [], restrictedThreadIds: [] },
+          }
+        : await threadReader(owner, entry, workspaceIds);
+      return { scope: { kind: 'authorized-workspace-set', workspaceIds }, caller };
     }
     default:
       return admitWorkspace(owner, call);
@@ -1242,8 +1249,13 @@ async function permitWorkspace(
 ): Promise<WorkspacePermission | null> {
   const registered = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces[workspaceId];
   const id = operationIdOf(definition);
+  const channels = id === 'workspace.update' ? input?.channels : undefined;
+  // Any active member may refuse Channels, whatever else a Server restriction takes from them (A-COM-40).
+  const onlyRefusesChannels =
+    channels === 'off' && input?.name === undefined && input?.kind === undefined;
   const unconditionallySelfProtective =
-    id !== null && id !== 'turn.interrupt' && SELF_PROTECTIVE_OPERATIONS.has(id);
+    onlyRefusesChannels ||
+    (id !== null && id !== 'turn.interrupt' && SELF_PROTECTIVE_OPERATIONS.has(id));
   const permits = async (
     policyOperation: OperationDefinition['policyOperation'],
     ignoreServerRestrictions = unconditionallySelfProtective
@@ -1300,6 +1312,7 @@ async function permitWorkspace(
     }
   }
   if (!permission) return null;
+  if (channels === 'on' && !(await permits('workspace.configure'))) return null;
   if (id === 'administration.conversation-submit' && !(await permits('llm.gateway.use')))
     return null;
   if (
