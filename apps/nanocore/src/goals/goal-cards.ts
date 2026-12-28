@@ -197,11 +197,18 @@ export function readTaskLink(tx: StorageReadTx, threadId: string): GoalTaskLink 
 /** Records on what the newest message to a Task Thread rests. The Goal and the card never change. */
 export function writeTaskLink(tx: StorageWriteTx, link: GoalTaskLink): void {
   const { threadId, goalId, cardId, attempts } = link;
+  const existing = tx.get<{ readonly payload: string }>(
+    'SELECT payload_json AS payload FROM goal_card_tasks WHERE thread_id=?',
+    threadId
+  );
+  const prior = existing
+    ? StoredGoalCardTaskV1Schema.parse(JSON.parse(existing.payload))
+    : undefined;
   writeTaskLinkRecord(tx, {
     threadId,
     goalId,
     cardId,
-    payload: StoredGoalCardTaskV1Schema.parse({ threadId, goalId, cardId, attempts }),
+    payload: StoredGoalCardTaskV1Schema.parse({ ...prior, threadId, goalId, cardId, attempts }),
   });
 }
 
