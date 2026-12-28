@@ -6,10 +6,7 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { readCard } from '../goals/goal-cards.js';
 import { goalOperations } from '../goals/goal-commands.js';
-import {
-  assertValidUpstreamInputChangeInTx,
-  type GoalUpstreamInput,
-} from '../goals/goal-evidence.js';
+import { assertValidUpstreamInputsInTx, type GoalUpstreamInput } from '../goals/goal-evidence.js';
 import { getGate, respondGate } from '../history/gate.js';
 import { readTurnRow } from '../history/history-records.js';
 import { workspaceHistory } from '../history/work-history.js';
@@ -343,21 +340,21 @@ describe('Finding 10: explicit removal of a missing card input', () => {
 
     // Replacing a gone input with a valid new input succeeds.
     expect(() =>
-      assertValidUpstreamInputChangeInTx(readTx, workspaceId, [gonePin], [validPin], caller, {
+      assertValidUpstreamInputsInTx(readTx, workspaceId, [validPin], caller, {
         contentRoot,
       })
     ).not.toThrow();
 
     // Keeping a gone input in next is still refused.
     expectUnavailable(() =>
-      assertValidUpstreamInputChangeInTx(readTx, workspaceId, [gonePin], [gonePin], caller, {
+      assertValidUpstreamInputsInTx(readTx, workspaceId, [gonePin], caller, {
         contentRoot,
       })
     );
 
     // Removing a gone input while introducing a bad new input is still refused.
     expectUnavailable(() =>
-      assertValidUpstreamInputChangeInTx(readTx, workspaceId, [gonePin], [badNewPin], caller, {
+      assertValidUpstreamInputsInTx(readTx, workspaceId, [badNewPin], caller, {
         contentRoot,
       })
     );
@@ -365,26 +362,19 @@ describe('Finding 10: explicit removal of a missing card input', () => {
     // Under Point 34, a private Thread input cannot be kept or added (even by its owner),
     // while explicitly removing an older unavailable/narrower input is allowed so cards can unblock.
     expect(() =>
-      assertValidUpstreamInputChangeInTx(
-        readTx,
-        workspaceId,
-        [privateGonePin],
-        [privateGonePin],
-        caller,
-        {
-          contentRoot,
-        }
-      )
+      assertValidUpstreamInputsInTx(readTx, workspaceId, [privateGonePin], caller, {
+        contentRoot,
+      })
     ).toThrow(/Goal work is visible to the whole Workspace/);
 
     expect(() =>
-      assertValidUpstreamInputChangeInTx(readTx, workspaceId, [privateGonePin], [], otherCaller, {
+      assertValidUpstreamInputsInTx(readTx, workspaceId, [], otherCaller, {
         contentRoot,
       })
     ).not.toThrow();
 
     expect(() =>
-      assertValidUpstreamInputChangeInTx(readTx, workspaceId, [privateGonePin], [], caller, {
+      assertValidUpstreamInputsInTx(readTx, workspaceId, [], caller, {
         contentRoot,
       })
     ).not.toThrow();

@@ -42,18 +42,22 @@ export function createGoalOperationImplementations(
   coordinator: GoalCoordinator,
   nameNewThread: NameNewThread
 ) {
-  const readContextOf = (context: AdmittedOperationContext, goalThreadId: string) => {
-    const toModel = context.kind === 'coordinator' || context.delivery === 'model';
-    const outputThreadId = toModel
-      ? (context.queryContext?.threadId ??
-        (context.kind === 'coordinator' ? context.threadId : goalThreadId))
-      : null;
-    return {
-      caller: context.caller,
-      outputThreadId,
-      toModel,
-      signal: context.signal,
-    };
+  const readContextOf = (context: AdmittedOperationContext) => ({
+    caller: context.caller,
+    toModel: context.kind === 'coordinator' || context.delivery === 'model',
+    signal: context.signal,
+  });
+
+  const linkedKnowledgePagesOf = (input: OmitAuthority<Change>): readonly string[] => {
+    if (input.operation === 'goal.card.create' || input.operation === 'goal.card.edit') {
+      return input.designatedKnowledgePages ?? [];
+    }
+    if (input.operation === BOARD_CHANGE_APPROVAL) {
+      return input.operations.flatMap((op) =>
+        op.op === 'card.create' || op.op === 'card.edit' ? (op.designatedKnowledgePages ?? []) : []
+      );
+    }
+    return [];
   };
 
   async function commandWithReplay(
@@ -73,21 +77,7 @@ export function createGoalOperationImplementations(
           ? input.targetThreadId
           : undefined;
     await context.recheckAdmission?.();
-    const linkedKnowledgePages: string[] = [];
-    if (input.operation === 'goal.card.create' || input.operation === 'goal.card.edit') {
-      if (input.designatedKnowledgePages?.length) {
-        linkedKnowledgePages.push(...input.designatedKnowledgePages);
-      }
-    } else if (input.operation === BOARD_CHANGE_APPROVAL) {
-      for (const op of input.operations) {
-        if (
-          (op.op === 'card.create' || op.op === 'card.edit') &&
-          op.designatedKnowledgePages?.length
-        ) {
-          linkedKnowledgePages.push(...op.designatedKnowledgePages);
-        }
-      }
-    }
+    const linkedKnowledgePages = linkedKnowledgePagesOf(input);
     if (linkedKnowledgePages.length > 0 && input.operation !== 'goal.create') {
       await assertWorkspaceWideKnowledgePages(
         dataRoot,
@@ -143,7 +133,7 @@ export function createGoalOperationImplementations(
               threadId: writtenGoal.threadId,
               goalId: writtenGoal.goalId,
             },
-            readContextOf(context, writtenGoal.threadId)
+            readContextOf(context)
           )),
           ...(result.value.affected !== undefined ? { affected: result.value.affected } : {}),
         }
@@ -234,7 +224,7 @@ export function createGoalOperationImplementations(
     return readProjectedGoal(
       dataRoot,
       { workspaceId, threadId, goalId, inputAt },
-      readContextOf(context, threadId)
+      readContextOf(context)
     );
   }
   /** The same decision as `approval.respond`, answered with the Goal that it changed. */
@@ -343,7 +333,7 @@ export function createGoalOperationImplementations(
           goalId: input.goalId,
           cardId: input.cardId,
         },
-        readContextOf(context, input.threadId)
+        readContextOf(context)
       );
     },
   } satisfies FamilyImplementations<typeof GOAL_OPERATION_DEFINITIONS>;

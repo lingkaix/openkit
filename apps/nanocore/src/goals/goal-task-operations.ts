@@ -73,8 +73,7 @@ import {
 import { approvedDomain } from './goal-decisions.js';
 import {
   assertThreadOpenToWholeWorkspaceInTx,
-  verifyUpstreamInputInTx,
-  workspaceVisibilityRefusal,
+  assertValidUpstreamInputsInTx,
 } from './goal-evidence.js';
 import { goalResults, listGoalEntryItemsInTx } from './goal-results.js';
 import { requireTaskGrant } from './goal-task-admission.js';
@@ -599,19 +598,11 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
       if (!thread) throw historyIntegrityError('goal-task-thread');
       // Point 25 + Point 34: every pinned upstream input must exist, match its recorded digest,
       // and be open to the whole Workspace before starting work.
-      for (const pin of pinnedInputs) {
-        const verified = verifyUpstreamInputInTx(tx, workspaceId, pin, input.caller, {
-          contentRoot,
-          cardsById: allCardsById,
-          destination: { output: thread.thread, isForEveryMember: false },
-        });
-        if (verified.exists && !verified.workspaceWide) {
-          throw workspaceVisibilityRefusal('goal-task-upstream-input-workspace-wide');
-        }
-        if (!verified.readable || !verified.exists || !verified.digestMatches) {
-          refuse('goal_evidence_unavailable', 'goal-task-upstream-input');
-        }
-      }
+      assertValidUpstreamInputsInTx(tx, workspaceId, pinnedInputs, input.caller, {
+        contentRoot,
+        cardsById: allCardsById,
+        reviewThreadId: thread.thread.id,
+      });
       const coordinatorActor = triggerActorOf(input);
       const coordinatorDelegatedBy = resolveDelegatedBy({
         kind: 'direct',

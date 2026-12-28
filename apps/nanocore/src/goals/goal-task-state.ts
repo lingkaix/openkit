@@ -6,6 +6,7 @@ import {
 } from '../storage/core-write-operation-table.js';
 import {
   type GoalFact,
+  type GoalRow,
   goalState,
   isOpenGoal,
   readGoal,
@@ -143,6 +144,27 @@ export function readGoalThreadSummaryInTx(
   };
 }
 
+/** Loads a Goal row only when the caller may read its Thread (keeps RC8 restricted Goals closed). */
+export function visibleGoalInTx(
+  tx: StorageReadTx,
+  address: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly goalId?: string | undefined;
+  },
+  caller: StorageCaller
+): GoalRow | null {
+  const { threadId, workspaceId } = address;
+  const thread = readThreadRow(tx, { kind: 'workspace', workspaceId }, threadId)?.thread;
+  if (!thread || !mayReadThreadRecord(thread, caller))
+    throw new StorageOperationRefusalError('not_found');
+  const goalId = address.goalId ?? goalIdOfThreadInTx(tx, threadId);
+  if (!goalId) return null;
+  const row = readGoal(tx, { workspaceId, goalId });
+  if (!row || row.goal.threadId !== threadId) throw new StorageOperationRefusalError('not_found');
+  return row;
+}
+
 /** Caller-checked link from a conversation Thread to its open Goal inside a tx. */
 export function readConversationGoalLinkInTx(
   tx: StorageReadTx,
@@ -155,22 +177,12 @@ export function readConversationGoalLinkInTx(
   readonly goalThreadId: string;
   readonly isLinkedConversation: boolean;
 } | null {
-  const readVisible = (tid: string) => {
-    const rowThread = readThreadRow(tx, { kind: 'workspace', workspaceId }, tid)?.thread;
-    if (!rowThread || !mayReadThreadRecord(rowThread, caller))
-      throw new StorageOperationRefusalError('not_found');
-    const goalId = goalIdOfThreadInTx(tx, tid);
-    if (!goalId) return null;
-    const row = readGoal(tx, { workspaceId, goalId });
-    if (!row || row.goal.threadId !== tid) throw new StorageOperationRefusalError('not_found');
-    return row;
-  };
-  const directGoal = readVisible(thread.id);
+  const directGoal = visibleGoalInTx(tx, { workspaceId, threadId: thread.id }, caller);
   const linkedGoal =
     !directGoal && thread.threadSource === 'conversation' && thread.parentThreadId
       ? (() => {
           try {
-            return readVisible(thread.parentThreadId);
+            return visibleGoalInTx(tx, { workspaceId, threadId: thread.parentThreadId }, caller);
           } catch {
             return null;
           }

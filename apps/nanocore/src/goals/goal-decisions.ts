@@ -40,7 +40,6 @@ import {
 import { resolveCurrentGoalDelegation } from './goal-delegation.js';
 import {
   assertKnowledgePagesAdmissibleInTx,
-  assertValidUpstreamInputChangeInTx,
   assertValidUpstreamInputsInTx,
   goalContentRoot,
   goalEvidenceDigest,
@@ -307,18 +306,11 @@ export function applyBoardChangeOperations(
     if (op.op === 'card.edit') {
       const card = readCard(tx, goalId, op.cardId);
       if (op.upstreamInputs !== undefined) {
-        assertValidUpstreamInputChangeInTx(
-          tx,
-          workspaceId,
-          card.record.upstreamInputs,
-          op.upstreamInputs,
-          caller,
-          {
-            cardsById: existingCardsById,
-            contentRoot: goalContentRoot(ctx.dataRoot, workspaceId),
-            goalThreadId: goal.threadId,
-          }
-        );
+        assertValidUpstreamInputsInTx(tx, workspaceId, op.upstreamInputs, caller, {
+          cardsById: existingCardsById,
+          contentRoot: goalContentRoot(ctx.dataRoot, workspaceId),
+          goalThreadId: goal.threadId,
+        });
       }
       if (op.designatedKnowledgePages && op.designatedKnowledgePages.length > 0) {
         assertKnowledgePagesAdmissibleInTx(

@@ -92,6 +92,7 @@ import {
   readCards,
   readTaskLink,
   readTaskLinks,
+  tryReadCard,
 } from './goal-cards.js';
 import {
   completionProposal,
@@ -117,12 +118,9 @@ import {
   artifactVersionInfo,
   assertKnowledgePagesAdmissibleInTx,
   assertThreadOpenToWholeWorkspaceInTx,
-  assertValidUpstreamInputChangeInTx,
   assertValidUpstreamInputsInTx,
   goalContentRoot,
-  isThreadOpenToWholeWorkspaceInTx,
   sanitizeAuditOperationsForGoalThread,
-  workspaceVisibilityRefusal,
 } from './goal-evidence.js';
 import { projectGoalInTx, visibleGoalInTx } from './goal-reader.js';
 import { goalResults } from './goal-results.js';
@@ -162,7 +160,6 @@ const GoalViewWithAffectedSchema = GoalViewSchema.extend({
 type GoalCommandResult = GoalView & { readonly affected?: CascadeAffectedSummary | undefined };
 const scope = { workspaceId: WorkspaceIdSchema, caller: z.unknown().transform(parseStorageCaller) };
 const lookup = z.strictObject({ ...scope, threadId: ThreadIdSchema, goalId: id.optional() });
-type Lookup = z.output<typeof lookup>;
 const goalRead = lookup.extend({
   outputThreadId: ThreadIdSchema.optional(),
   coordinatorTurnId: TurnIdSchema.optional(),
@@ -175,7 +172,6 @@ const requestLookup = z.strictObject({
   pendingRequestId: id,
   operation: z.enum([BOARD_CHANGE_APPROVAL, COMPLETION_ACCEPTANCE]),
 });
-type RequestLookup = z.output<typeof requestLookup>;
 const coordinatorCheck = z.strictObject({
   ...scope,
   threadId: ThreadIdSchema,
@@ -812,9 +808,6 @@ function reviewTarget(
   const source = readThreadRow(tx, owner, delivery.threadId)?.thread;
   const output = readThreadRow(tx, owner, input.targetThreadId ?? goal.threadId)?.thread;
   if (!source || !output) throw new StorageOperationRefusalError('not_found');
-  if (!isThreadOpenToWholeWorkspaceInTx(tx, goal.workspaceId, delivery.threadId, input.caller)) {
-    throw workspaceVisibilityRefusal('goal-entry-delivery-workspace-wide');
-  }
   if (!mayUseThreadForDestination(source, input.caller, { output }))
     throw new StorageOperationRefusalError('not_found');
   if (input.workerTurnId) {
@@ -904,6 +897,37 @@ function assertInlineBoardChangeSize(payload: unknown): void {
   }
 }
 
+function startSimpleTurn(
+  writer: {
+    tx: StorageWriteTx;
+    now: string;
+    owner: { kind: 'workspace'; workspaceId: string };
+    contentRoot: null;
+    requestId: string;
+  },
+  thread: NonNullable<ReturnType<typeof readThreadRow>>,
+  turnId: string,
+  actorId: string,
+  preview: string
+): void {
+  createTurn(writer, thread, {
+    turn: {
+      id: turnId,
+      threadId: thread.thread.id,
+      owner: writer.owner,
+      triggerActor: { kind: 'user', id: actorId },
+      error: null,
+      configVersion: null,
+      startedAt: writer.now,
+      completedAt: null,
+      durationMs: null,
+    },
+    preview,
+    start: true,
+    captureCoverage: null,
+  });
+}
+
 function recordDirectBoardChangeAudit(
   tx: StorageWriteTx,
   now: string,
@@ -956,24 +980,8 @@ function recordDirectBoardChangeAudit(
   };
   assertInlineBoardChangeSize(changeItem);
   const writer = { tx, now, owner, contentRoot: null, requestId: params.requestId };
-  if (params.createNewTurn) {
-    createTurn(writer, thread, {
-      turn: {
-        id: params.turnId,
-        threadId: goal.threadId,
-        owner,
-        triggerActor: { kind: 'user', id: params.actorId },
-        error: null,
-        configVersion: null,
-        startedAt: now,
-        completedAt: null,
-        durationMs: null,
-      },
-      preview: params.summary.slice(0, 100),
-      start: true,
-      captureCoverage: null,
-    });
-  }
+  if (params.createNewTurn)
+    startSimpleTurn(writer, thread, params.turnId, params.actorId, params.summary.slice(0, 100));
   if (!params.createNewTurn) putItems(writer, params.turnId, [changeItem]);
   else endTurn(writer, params.turnId, { outcome: 'completed', items: [changeItem] });
 }
@@ -1145,22 +1153,7 @@ function create(ctx: StorageWriteContext, input: Creation) {
       input.caller,
       'goal-origin-workspace-wide'
     );
-    createTurn(writer, origin, {
-      turn: {
-        id: turnId,
-        threadId: originThreadId,
-        owner,
-        triggerActor: { kind: 'user', id: actor.userId },
-        error: null,
-        configVersion: null,
-        startedAt: now,
-        completedAt: null,
-        durationMs: null,
-      },
-      preview: 'Goal handoff',
-      start: true,
-      captureCoverage: null,
-    });
+    startSimpleTurn(writer, origin, turnId, actor.userId, 'Goal handoff');
     endTurn(writer, turnId, {
       outcome: 'completed',
       items: [
@@ -1391,6 +1384,90 @@ function collectAffectedCardRevisions(
   return [...affected.entries()].map(([cardId, rev]) => ({ cardId, revision: rev }));
 }
 
+/**
+ * Single pre-write Workspace visibility boundary check for everything a Goal command links
+ * (Point 34): upstream inputs, Knowledge pages, linked conversations, target Threads, and
+ * reviewed deliveries/artifacts. Runs once before any mutation in `apply()`.
+ */
+function assertCommandLinksWorkspaceWideInTx(
+  tx: StorageReadTx,
+  row: GoalRow,
+  input: Exclude<Change, { operation: 'goal.create' | 'goal.cancel' }>
+): void {
+  const { workspaceId, threadId, goalId } = row.goal;
+  const { caller } = input;
+  const checkThread = (tid: string, check: string) =>
+    assertThreadOpenToWholeWorkspaceInTx(tx, workspaceId, tid, caller, check);
+
+  if (
+    input.operation === 'goal.card.create' ||
+    input.operation === 'goal.card.edit' ||
+    input.operation === BOARD_CHANGE_APPROVAL
+  ) {
+    const ops =
+      input.operation === BOARD_CHANGE_APPROVAL
+        ? input.operations.filter(
+            (op): op is Extract<typeof op, { op: 'card.create' | 'card.edit' }> =>
+              op.op === 'card.create' || op.op === 'card.edit'
+          )
+        : [input];
+    const inputs = ops.flatMap((op) => op.upstreamInputs ?? []);
+    const pages = ops.flatMap((op) => op.designatedKnowledgePages ?? []);
+    if (inputs.length > 0) {
+      const cardsById = new Map(readCards(tx, goalId).map((c) => [c.cardId, c]));
+      assertValidUpstreamInputsInTx(tx, workspaceId, inputs, caller, {
+        cardsById,
+        contentRoot: input.contentRoot,
+        goalThreadId: threadId,
+      });
+    }
+    if (pages.length > 0) {
+      assertKnowledgePagesAdmissibleInTx(tx, workspaceId, threadId, pages, caller);
+    }
+    return;
+  }
+
+  if (input.operation === 'goal.conversation.link') {
+    checkThread(threadId, 'goal-conversation-link-workspace-wide');
+    if (
+      input.conversationThreadId &&
+      readThreadRow(tx, { kind: 'workspace', workspaceId }, input.conversationThreadId)
+    ) {
+      checkThread(input.conversationThreadId, 'goal-conversation-link-workspace-wide');
+    }
+    return;
+  }
+
+  if (input.operation === 'goal.entry.add') {
+    const targetThreadId = input.targetThreadId ?? threadId;
+    if (targetThreadId !== threadId) {
+      checkThread(threadId, 'goal-entry-goal-workspace-wide');
+      checkThread(targetThreadId, 'goal-entry-target-workspace-wide');
+    }
+    if (input.entry.kind === 'review') {
+      if (input.entry.deliveryItemId) {
+        const cited = readItemDigest(tx, input.entry.deliveryItemId);
+        if (cited) checkThread(cited.threadId, 'goal-entry-delivery-workspace-wide');
+      }
+      const reviewCard = input.entry.cardId
+        ? tryReadCard(tx, goalId, input.entry.cardId)?.record
+        : null;
+      const deliveryRefs =
+        reviewCard && input.entry.outcome !== 'finding' && input.entry.deliveryItemId
+          ? (goalResults(tx, row.goal, undefined, undefined, undefined, input.contentRoot).current(
+              reviewCard
+            )?.resultRefs ?? [])
+          : [];
+      for (const ref of deliveryRefs) {
+        const version = artifactVersionInfo(tx, ref.artifactId, ref.artifactVersion);
+        if (version?.threadId) checkThread(version.threadId, 'goal-entry-artifact-workspace-wide');
+        const origin = artifactOriginThread(tx, ref.artifactId);
+        if (typeof origin === 'string') checkThread(origin, 'goal-entry-artifact-workspace-wide');
+      }
+    }
+  }
+}
+
 function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary | undefined {
   if (input.operation === 'goal.create') {
     create(ctx, input);
@@ -1408,6 +1485,7 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
     });
   }
   if (input.operation === 'goal.cancel') return cancel(ctx, input, row);
+  assertCommandLinksWorkspaceWideInTx(tx, row, input);
   const { goalId, workspaceId, threadId, requestId } = input;
   const coordinatorTurnId = coordinatorTurnOf(input);
   const { coordinatorOutput } = auth;
@@ -1429,33 +1507,17 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
       : {}),
   };
 
-  if (input.operation === 'goal.pause') {
+  if (input.operation === 'goal.pause' || input.operation === 'goal.resume') {
     expectRevision(goal.changeRevision, input.expectedRevision);
-    if (goal.paused !== null) throw new StorageOperationRefusalError('revision_conflict');
-    patch.paused = { reason: input.reason, actorId: input.actor.userId, at: now };
+    const pausing = input.operation === 'goal.pause';
+    if (pausing ? goal.paused !== null : goal.paused === null) {
+      throw new StorageOperationRefusalError('revision_conflict');
+    }
+    patch.paused = pausing ? { reason: input.reason, actorId: input.actor.userId, at: now } : null;
     runLifecycleTransition(tx, {
       object: 'Goal',
       ownerModule: 'History',
-      edgeId: 'G2_',
-      subjectKey: { workspaceId, goalId },
-      expectedVersion: goal.changeRevision,
-      originalKey: original(input),
-      requestId,
-      committedAt: now,
-      evidence: { generation: generation ?? 1, policyAllows: true },
-      decide: () => ({ authorized: true, patch }),
-    });
-    return undefined;
-  }
-
-  if (input.operation === 'goal.resume') {
-    expectRevision(goal.changeRevision, input.expectedRevision);
-    if (goal.paused === null) throw new StorageOperationRefusalError('revision_conflict');
-    patch.paused = null;
-    runLifecycleTransition(tx, {
-      object: 'Goal',
-      ownerModule: 'History',
-      edgeId: 'G1_',
+      edgeId: pausing ? 'G2_' : 'G1_',
       subjectKey: { workspaceId, goalId },
       expectedVersion: goal.changeRevision,
       originalKey: original(input),
@@ -1534,41 +1596,6 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
       ];
     patch.settings = settings;
   } else if (input.operation === BOARD_CHANGE_APPROVAL) {
-    const existingCardsById = new Map(readCards(tx, goalId).map((c) => [c.cardId, c]));
-    for (const op of input.operations) {
-      if ((op.op === 'card.create' || op.op === 'card.edit') && op.upstreamInputs !== undefined) {
-        const options = {
-          cardsById: existingCardsById,
-          contentRoot: input.contentRoot,
-          goalThreadId: threadId,
-        };
-        if (op.op === 'card.create') {
-          assertValidUpstreamInputsInTx(tx, workspaceId, op.upstreamInputs, input.caller, options);
-        } else {
-          assertValidUpstreamInputChangeInTx(
-            tx,
-            workspaceId,
-            readCard(tx, goalId, op.cardId).record.upstreamInputs,
-            op.upstreamInputs,
-            input.caller,
-            options
-          );
-        }
-      }
-      if (
-        (op.op === 'card.create' || op.op === 'card.edit') &&
-        op.designatedKnowledgePages !== undefined &&
-        op.designatedKnowledgePages.length > 0
-      ) {
-        assertKnowledgePagesAdmissibleInTx(
-          tx,
-          workspaceId,
-          threadId,
-          op.designatedKnowledgePages,
-          input.caller
-        );
-      }
-    }
     const affectedCardRevisions = collectAffectedCardRevisions(tx, goalId, input.operations);
     const owner = { kind: 'workspace' as const, workspaceId };
     const thread = readThreadRow(tx, owner, threadId);
@@ -1595,52 +1622,19 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
         requestId,
         input.caller
       );
-      if (createNewTurn) {
-        createTurn(writer, thread, {
-          turn: {
-            id: turnId,
-            threadId,
-            owner,
-            triggerActor: { kind: 'user', id: input.actor.userId },
-            error: null,
-            configVersion: null,
-            startedAt: now,
-            completedAt: null,
-            durationMs: null,
-          },
-          preview: 'Board change applied',
-          start: true,
-          captureCoverage: null,
-        });
-      }
-      const sanitizedOperations = sanitizeAuditOperationsForGoalThread(input.operations);
-      const changeItem: Item = {
-        id: itemId,
-        owner,
-        threadId,
+      recordDirectBoardChangeAudit(tx, now, row, {
+        requestId,
+        actorId: input.actor.userId,
+        caller: input.caller,
+        createNewTurn,
         turnId,
-        type: 'status',
-        ingress: 'core',
-        status: 'completed',
-        level: 'info',
-        title: 'Goal board change',
+        itemId,
+        changeRevision,
         summary: input.summary,
-        goalBoardChange: {
-          goalId,
-          intentRevision: goal.intentRevision,
-          changeRevision,
-          summary: input.summary,
-          actorId: input.actor.userId,
-          operations: sanitizedOperations,
-          affectedCardRevisions,
-          assignedCardIds,
-        },
-        createdAt: now,
-        completedAt: now,
-      };
-      assertInlineBoardChangeSize(changeItem);
-      if (!createNewTurn) putItems(writer, turnId, [changeItem]);
-      else endTurn(writer, turnId, { outcome: 'completed', items: [changeItem] });
+        operations: input.operations,
+        affectedCardRevisions,
+        assignedCardIds,
+      });
     } else {
       if (!generation) throw new StorageOperationRefusalError('recovery_required');
       const proposalDigest = boardChangeProposalDigest({
@@ -1649,24 +1643,8 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
         operations: input.operations,
         affectedCardRevisions,
       });
-      if (createNewTurn) {
-        createTurn(writer, thread, {
-          turn: {
-            id: turnId,
-            threadId,
-            owner,
-            triggerActor: { kind: 'user', id: input.actor.userId },
-            error: null,
-            configVersion: null,
-            startedAt: now,
-            completedAt: null,
-            durationMs: null,
-          },
-          preview: 'Board change proposed',
-          start: true,
-          captureCoverage: null,
-        });
-      }
+      if (createNewTurn)
+        startSimpleTurn(writer, thread, turnId, input.actor.userId, 'Board change proposed');
       createGateInTx(ctx, {
         requestId: pendingRequestId,
         workspaceId,
@@ -1700,13 +1678,6 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
       if (createNewTurn) endTurn(writer, turnId, { outcome: 'completed' });
     }
   } else if (input.operation === 'goal.conversation.link') {
-    assertThreadOpenToWholeWorkspaceInTx(
-      tx,
-      workspaceId,
-      threadId,
-      input.caller,
-      'goal-conversation-link-workspace-wide'
-    );
     const owner = { kind: 'workspace' as const, workspaceId };
     const convThreadId =
       input.conversationThreadId ?? deriveEntityId('th', ['goal-conv', goalId, requestId]);
@@ -1727,17 +1698,12 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
         createdAt: now,
         updatedAt: now,
       });
-    } else {
-      if (!isThreadOpenToWholeWorkspaceInTx(tx, workspaceId, convThreadId, input.caller)) {
-        throw workspaceVisibilityRefusal('goal-conversation-link-workspace-wide');
-      }
-      if (
-        !mayReadThreadRecord(existing.thread, input.caller) ||
-        existing.thread.parentThreadId !== threadId ||
-        existing.thread.threadSource !== 'conversation'
-      ) {
-        throw new StorageOperationRefusalError('not_found');
-      }
+    } else if (
+      !mayReadThreadRecord(existing.thread, input.caller) ||
+      existing.thread.parentThreadId !== threadId ||
+      existing.thread.threadSource !== 'conversation'
+    ) {
+      throw new StorageOperationRefusalError('not_found');
     }
   } else if (input.operation === 'goal.entry.add') {
     const owner = { kind: 'workspace' as const, workspaceId };
@@ -1770,52 +1736,8 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
       throw new StorageOperationRefusalError('invalid_request');
     const targetThreadId = input.targetThreadId ?? threadId;
     const thread = readThreadRow(tx, owner, targetThreadId);
-    if (!thread) throw new StorageOperationRefusalError('not_found');
-    if (targetThreadId !== threadId) {
-      assertThreadOpenToWholeWorkspaceInTx(
-        tx,
-        workspaceId,
-        threadId,
-        input.caller,
-        'goal-entry-goal-workspace-wide'
-      );
-      assertThreadOpenToWholeWorkspaceInTx(
-        tx,
-        workspaceId,
-        targetThreadId,
-        input.caller,
-        'goal-entry-target-workspace-wide'
-      );
-    }
-    if (!mayReadThreadRecord(thread.thread, input.caller))
+    if (!thread || !mayReadThreadRecord(thread.thread, input.caller))
       throw new StorageOperationRefusalError('not_found');
-    if (entry.kind === 'review') {
-      if (entry.deliveryItemId) {
-        const cited = readItemDigest(tx, entry.deliveryItemId);
-        if (
-          cited &&
-          !isThreadOpenToWholeWorkspaceInTx(tx, workspaceId, cited.threadId, input.caller)
-        ) {
-          throw workspaceVisibilityRefusal('goal-entry-delivery-workspace-wide');
-        }
-      }
-      for (const ref of entry.artifactRefs ?? []) {
-        const version = artifactVersionInfo(tx, ref.artifactId, ref.artifactVersion);
-        if (
-          version?.threadId &&
-          !isThreadOpenToWholeWorkspaceInTx(tx, workspaceId, version.threadId, input.caller)
-        ) {
-          throw workspaceVisibilityRefusal('goal-entry-artifact-workspace-wide');
-        }
-        const origin = artifactOriginThread(tx, ref.artifactId);
-        if (
-          typeof origin === 'string' &&
-          !isThreadOpenToWholeWorkspaceInTx(tx, workspaceId, origin, input.caller)
-        ) {
-          throw workspaceVisibilityRefusal('goal-entry-artifact-workspace-wide');
-        }
-      }
-    }
     const targetTaskLink = readTaskLink(tx, targetThreadId);
     if (targetThreadId !== threadId && targetTaskLink?.goalId !== goalId)
       throw new StorageOperationRefusalError('forbidden');
@@ -1878,24 +1800,8 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
     const stagnationTrigger = wouldTriggerStagnationGate(tx, row, input);
     const { turnId, createNewTurn, itemId } = entryIds(tx, input);
     const writer = { tx, now, owner, contentRoot: null, requestId };
-    if (createNewTurn) {
-      createTurn(writer, thread, {
-        turn: {
-          id: turnId,
-          threadId: targetThreadId,
-          owner,
-          triggerActor: { kind: 'user', id: input.actor.userId },
-          error: null,
-          configVersion: null,
-          startedAt: now,
-          completedAt: null,
-          durationMs: null,
-        },
-        preview: `Goal ${entry.kind}`,
-        start: true,
-        captureCoverage: null,
-      });
-    }
+    if (createNewTurn)
+      startSimpleTurn(writer, thread, turnId, input.actor.userId, `Goal ${entry.kind}`);
     const statusItem: Item = {
       id: itemId,
       owner,
@@ -2064,38 +1970,14 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
     const dispositionReason = input.dispositionReason ?? null;
     if (disposition === 'parked' && !dispositionReason)
       throw new StorageOperationRefusalError('invalid_request');
-    const existingCardsBeforeCreate = readCards(tx, goalId);
-    const existingCardsByIdBeforeCreate = new Map(
-      existingCardsBeforeCreate.map((c) => [c.cardId, c])
-    );
-    if (input.upstreamInputs?.length) {
-      assertValidUpstreamInputsInTx(tx, workspaceId, input.upstreamInputs, input.caller, {
-        cardsById: existingCardsByIdBeforeCreate,
-        contentRoot: input.contentRoot,
-        goalThreadId: threadId,
-      });
-    }
-    if (input.designatedKnowledgePages?.length) {
-      assertKnowledgePagesAdmissibleInTx(
-        tx,
-        workspaceId,
-        threadId,
-        input.designatedKnowledgePages,
-        input.caller
-      );
-    }
-    const createAffected = new Map<string, number>();
-    if (input.parentCardId) {
-      const path = verifiedCardPath(existingCardsByIdBeforeCreate, input.parentCardId);
-      for (const cid of path ?? [input.parentCardId]) {
-        const found = existingCardsByIdBeforeCreate.get(cid);
-        if (found) createAffected.set(found.cardId, found.revision);
-      }
-    }
-    for (const dep of input.dependsOn ?? []) {
-      const found = existingCardsByIdBeforeCreate.get(dep);
-      if (found) createAffected.set(found.cardId, found.revision);
-    }
+    const affectedCardRevisions = collectAffectedCardRevisions(tx, goalId, [
+      {
+        op: 'card.create',
+        description: input.description,
+        parentCardId: input.parentCardId,
+        dependsOn: input.dependsOn,
+      },
+    ]);
     const value = StoredGoalCardV1Schema.parse({
       cardId,
       goalId,
@@ -2126,6 +2008,25 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
     if (hasCardRelationViolation(validateCardRelations(readCards(tx, goalId))))
       throw new StorageOperationRefusalError('invalid_request');
     const { turnId, createNewTurn, itemId } = singleCardChangeIds(tx, input);
+    const createdFields = {
+      cardId,
+      description: value.description,
+      boardOrder: value.boardOrder,
+      acceptanceCriteria: value.acceptanceCriteria,
+      line: value.line,
+      wave: value.wave,
+      labels: value.labels,
+      disposition: value.disposition,
+      dispositionReason: value.dispositionReason,
+      parentCardId: value.parentCardId,
+      dependsOn: value.dependsOn,
+      claimedScopes: value.claimedScopes,
+      startAt: value.startAt,
+      dueAt: value.dueAt,
+      dueAtRequired: value.dueAtRequired,
+      upstreamInputs: value.upstreamInputs,
+      designatedKnowledgePages: value.designatedKnowledgePages,
+    };
     recordDirectBoardChangeAudit(tx, now, row, {
       requestId,
       actorId: input.actor.userId,
@@ -2135,32 +2036,8 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
       itemId,
       changeRevision,
       summary: `Create card: ${input.description}`,
-      operations: [
-        {
-          op: 'card.create',
-          cardId,
-          description: value.description,
-          boardOrder: value.boardOrder,
-          acceptanceCriteria: value.acceptanceCriteria,
-          line: value.line,
-          wave: value.wave,
-          labels: value.labels,
-          disposition: value.disposition,
-          dispositionReason: value.dispositionReason,
-          parentCardId: value.parentCardId,
-          dependsOn: value.dependsOn,
-          claimedScopes: value.claimedScopes,
-          startAt: value.startAt,
-          dueAt: value.dueAt,
-          dueAtRequired: value.dueAtRequired,
-          upstreamInputs: value.upstreamInputs,
-          designatedKnowledgePages: value.designatedKnowledgePages,
-        },
-      ],
-      affectedCardRevisions: [...createAffected.entries()].map(([cid, rev]) => ({
-        cardId: cid,
-        revision: rev,
-      })),
+      operations: [{ op: 'card.create', ...createdFields }],
+      affectedCardRevisions,
       assignedCardIds: { [cardId]: cardId },
     });
   } else {
@@ -2204,50 +2081,7 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
           : card.record.dispositionReason;
       if (nextDisposition === 'parked' && !nextReason)
         throw new StorageOperationRefusalError('invalid_request');
-      const existingCardsBeforeEdit = readCards(tx, goalId);
-      const existingCardsByIdBeforeEdit = new Map(
-        existingCardsBeforeEdit.map((c) => [c.cardId, c])
-      );
-      if (input.upstreamInputs !== undefined) {
-        assertValidUpstreamInputChangeInTx(
-          tx,
-          workspaceId,
-          card.record.upstreamInputs,
-          input.upstreamInputs,
-          input.caller,
-          {
-            cardsById: existingCardsByIdBeforeEdit,
-            contentRoot: input.contentRoot,
-            goalThreadId: threadId,
-          }
-        );
-      }
-      if (
-        input.designatedKnowledgePages !== undefined &&
-        input.designatedKnowledgePages.length > 0
-      ) {
-        assertKnowledgePagesAdmissibleInTx(
-          tx,
-          workspaceId,
-          threadId,
-          input.designatedKnowledgePages,
-          input.caller
-        );
-      }
-      const editAffected = new Map<string, number>();
-      for (const anchorId of [card.record.cardId, input.parentCardId]) {
-        if (!anchorId) continue;
-        const path = verifiedCardPath(existingCardsByIdBeforeEdit, anchorId);
-        for (const cid of path ?? [anchorId]) {
-          const found = existingCardsByIdBeforeEdit.get(cid);
-          if (found) editAffected.set(found.cardId, found.revision);
-        }
-      }
-      for (const dep of input.dependsOn ?? []) {
-        const found = existingCardsByIdBeforeEdit.get(dep);
-        if (found) editAffected.set(found.cardId, found.revision);
-      }
-      changeCard(tx, card, now, {
+      const cardPatch = {
         description: input.description,
         ...(input.boardOrder !== undefined ? { boardOrder: input.boardOrder } : {}),
         ...(input.acceptanceCriteria !== undefined
@@ -2270,7 +2104,16 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
         ...(input.designatedKnowledgePages !== undefined
           ? { designatedKnowledgePages: input.designatedKnowledgePages }
           : {}),
-      });
+      };
+      const affectedCardRevisions = collectAffectedCardRevisions(tx, goalId, [
+        {
+          op: 'card.edit',
+          cardId: card.record.cardId,
+          expectedRevision: card.record.revision,
+          ...cardPatch,
+        },
+      ]);
+      changeCard(tx, card, now, cardPatch);
       if (hasCardRelationViolation(validateCardRelations(readCards(tx, goalId))))
         throw new StorageOperationRefusalError('invalid_request');
       const { turnId, createNewTurn, itemId } = singleCardChangeIds(tx, input);
@@ -2288,34 +2131,10 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
             op: 'card.edit',
             cardId: card.record.cardId,
             expectedRevision: card.record.revision,
-            description: input.description,
-            ...(input.boardOrder !== undefined ? { boardOrder: input.boardOrder } : {}),
-            ...(input.acceptanceCriteria !== undefined
-              ? { acceptanceCriteria: input.acceptanceCriteria }
-              : {}),
-            ...(input.line !== undefined ? { line: input.line } : {}),
-            ...(input.wave !== undefined ? { wave: input.wave } : {}),
-            ...(input.labels !== undefined ? { labels: input.labels } : {}),
-            ...(input.disposition !== undefined ? { disposition: input.disposition } : {}),
-            ...(input.dispositionReason !== undefined
-              ? { dispositionReason: input.dispositionReason }
-              : {}),
-            ...(input.parentCardId !== undefined ? { parentCardId: input.parentCardId } : {}),
-            ...(input.dependsOn !== undefined ? { dependsOn: input.dependsOn } : {}),
-            ...(input.claimedScopes !== undefined ? { claimedScopes: input.claimedScopes } : {}),
-            ...(input.startAt !== undefined ? { startAt: input.startAt } : {}),
-            ...(input.dueAt !== undefined ? { dueAt: input.dueAt } : {}),
-            ...(input.dueAtRequired !== undefined ? { dueAtRequired: input.dueAtRequired } : {}),
-            ...(input.upstreamInputs !== undefined ? { upstreamInputs: input.upstreamInputs } : {}),
-            ...(input.designatedKnowledgePages !== undefined
-              ? { designatedKnowledgePages: input.designatedKnowledgePages }
-              : {}),
+            ...cardPatch,
           },
         ],
-        affectedCardRevisions: [...editAffected.entries()].map(([cid, rev]) => ({
-          cardId: cid,
-          revision: rev,
-        })),
+        affectedCardRevisions,
       });
     }
   }
@@ -2356,21 +2175,18 @@ function write<K extends GoalCommand>(operation: K) {
       key: (view: GoalCommandResult) => view.goal?.goalId ?? '',
       ...(isCascading ? { freshWriteField: 'affected' as const } : {}),
       project: (tx: StorageReadTx, input: Change): GoalCommandResult => {
-        const outputThreadId = coordinatorTurnOf(input)
-          ? requireRunningCoordinator(
-              tx,
-              current(tx, input),
-              coordinatorTurnOf(input)!,
-              input.caller,
-              true
-            )
-          : 'workerTurnId' in input && input.workerTurnId
-            ? (input.targetThreadId ?? null)
-            : null;
+        if (coordinatorTurnOf(input)) {
+          requireRunningCoordinator(
+            tx,
+            current(tx, input),
+            coordinatorTurnOf(input)!,
+            input.caller,
+            true
+          );
+        }
         return projectGoalInTx(tx, current(tx, input), {
           caller: input.caller,
           contentRoot: input.contentRoot,
-          outputThreadId,
           toModel: Boolean(
             coordinatorTurnOf(input) || ('workerTurnId' in input && input.workerTurnId)
           ),
@@ -2441,34 +2257,44 @@ function write<K extends GoalCommand>(operation: K) {
   };
 }
 
-type CoordinatorCheck = z.output<typeof coordinatorCheck>;
+function goalReadOp<I extends z.ZodType<{ workspaceId: string; caller: StorageCaller }>, O>(
+  op: `history.goal.${string}`,
+  inputSchema: I,
+  validateOutput: (value: unknown) => O,
+  handler: (ctx: StorageReadContext, input: z.output<I>) => O
+) {
+  return {
+    kind: 'read' as const,
+    op,
+    families: ['workspace'] as const,
+    bindSubject: (input: z.output<I>) => `workspace:${input.workspaceId}`,
+    validateInput: (payload: unknown) => inputSchema.parse(payload),
+    validateOutput,
+    authorize: (ctx: StorageReadContext, input: z.output<I>) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    handler,
+  };
+}
 
 export const goalOperations = defineOwnerStorageOperations('History', {
-  read: {
-    kind: 'read',
-    op: 'history.goal.read',
-    families: ['workspace'],
-    bindSubject: (input: Lookup) => `workspace:${input.workspaceId}`,
-    validateInput: (payload: unknown) => goalRead.parse(payload),
-    validateOutput: (value: unknown) => GoalViewSchema.parse(value),
-    authorize: (ctx: StorageReadContext, input: Lookup) =>
-      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    handler: (ctx: StorageReadContext, input: z.output<typeof goalRead>) => {
+  read: goalReadOp(
+    'history.goal.read',
+    goalRead,
+    (v) => GoalViewSchema.parse(v),
+    (ctx, input) => {
       const row = visibleGoalInTx(ctx.tx, input, input.caller);
-      const output =
-        row && input.coordinatorTurnId
-          ? requireRunningCoordinator(ctx.tx, row, input.coordinatorTurnId, input.caller)
-          : (input.outputThreadId ?? null);
+      if (row && input.coordinatorTurnId) {
+        requireRunningCoordinator(ctx.tx, row, input.coordinatorTurnId, input.caller);
+      }
       return projectGoalInTx(ctx.tx, row, {
         caller: input.caller,
         contentRoot: goalContentRoot(ctx.dataRoot, input.workspaceId),
         inputAt: input.inputAt,
-        outputThreadId: output,
         toModel: Boolean(input.coordinatorTurnId),
         readableKnowledgePages: null,
       });
-    },
-  },
+    }
+  ),
   'goal.create': write('goal.create'),
   'goal.intent.revise': write('goal.intent.revise'),
   'goal.settings.update': write('goal.settings.update'),
@@ -2482,17 +2308,11 @@ export const goalOperations = defineOwnerStorageOperations('History', {
   'goal.conversation.link': write('goal.conversation.link'),
   'goal.completion.accept': write('goal.completion.accept'),
   'goal.cancel': write('goal.cancel'),
-  request: {
-    kind: 'read',
-    op: 'history.goal.request',
-    families: ['workspace'],
-    bindSubject: (input: RequestLookup) => `workspace:${input.workspaceId}`,
-    validateInput: (payload: unknown) => requestLookup.parse(payload),
-    validateOutput: (value: unknown) => z.strictObject({ turnId: z.string() }).parse(value),
-    authorize: (ctx: StorageReadContext, input: RequestLookup) =>
-      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    /** Finds one request of a Goal and the Turn that raised it. */
-    handler: (ctx: StorageReadContext, input: RequestLookup) => {
+  request: goalReadOp(
+    'history.goal.request',
+    requestLookup,
+    (v) => z.strictObject({ turnId: z.string() }).parse(v),
+    (ctx, input) => {
       const row = visibleGoalInTx(ctx.tx, input, input.caller);
       const gate = selectGateRow(ctx.tx, input.pendingRequestId);
       const intent = gate && goalIntentOf(gate);
@@ -2506,42 +2326,30 @@ export const goalOperations = defineOwnerStorageOperations('History', {
       )
         throw new StorageOperationRefusalError('not_found');
       return { turnId: gate.raising_turn_id };
-    },
-  },
-  /** Answers nothing while one Turn is the running Coordinator of an open Goal, and refuses otherwise. */
-  coordinating: {
-    kind: 'read',
-    op: 'history.goal.coordinating',
-    families: ['workspace'],
-    bindSubject: (input: CoordinatorCheck) => `workspace:${input.workspaceId}`,
-    validateInput: (payload: unknown) => coordinatorCheck.parse(payload),
-    validateOutput: (value: unknown) => z.null().parse(value),
-    authorize: (ctx: StorageReadContext, input: CoordinatorCheck) =>
-      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    handler: (ctx: StorageReadContext, input: CoordinatorCheck) => {
+    }
+  ),
+  coordinating: goalReadOp(
+    'history.goal.coordinating',
+    coordinatorCheck,
+    (v) => z.null().parse(v),
+    (ctx, input) => {
       const row = visibleGoalInTx(ctx.tx, input, input.caller);
       if (!row) throw new StorageOperationRefusalError('not_found');
       if (!isOpenGoal(row)) throw new StorageOperationRefusalError('goal_closed');
       requireRunningCoordinator(ctx.tx, row, input.turnId, input.caller);
       return null;
-    },
-  },
-  /** Whether this Goal currently holds a live delegation granted by the calling person. */
-  delegationActive: {
-    kind: 'read',
-    op: 'history.goal.delegation-active',
-    families: ['workspace'],
-    bindSubject: (input: Lookup) => `workspace:${input.workspaceId}`,
-    validateInput: (payload: unknown) => lookup.parse(payload),
-    validateOutput: (value: unknown) => z.boolean().parse(value),
-    authorize: (ctx: StorageReadContext, input: Lookup) =>
-      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    handler: (ctx: StorageReadContext, input: Lookup) => {
+    }
+  ),
+  delegationActive: goalReadOp(
+    'history.goal.delegation-active',
+    lookup,
+    (v) => z.boolean().parse(v),
+    (ctx, input) => {
       if (input.caller.kind !== 'user') return false;
       const row = visibleGoalInTx(ctx.tx, input, input.caller);
       if (!row) return false;
       const grant = resolveCurrentGoalDelegation(row, Date.now());
       return grant !== null && grant.grantorUserId === input.caller.userId;
-    },
-  },
+    }
+  ),
 });

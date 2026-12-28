@@ -42,15 +42,12 @@ export function workspaceVisibilityRefusal(check: string): StorageOperationRefus
   });
 }
 
-/**
- * Checks on the full Workspace facts (independent of caller membership in any restriction) whether
- * `threadId` and every ancestor Thread are Workspace-visible and unrestricted for every member.
- */
-export function isThreadOpenToWholeWorkspaceInTx(
+function walkThreadChain(
   tx: StorageReadTx,
   workspaceId: string,
   threadId: string,
-  caller: StorageCaller
+  allow: (thread: Thread) => boolean,
+  stopAt?: string
 ): boolean {
   const owner = { kind: 'workspace' as const, workspaceId };
   let cursor: string | null = threadId;
@@ -59,18 +56,26 @@ export function isThreadOpenToWholeWorkspaceInTx(
     if (visited.has(cursor)) return false;
     visited.add(cursor);
     const thread: Thread | undefined = readThreadRow(tx, owner, cursor)?.thread;
-    if (!thread) return false;
-    if (thread.visibility !== 'workspace') return false;
-    if (!isOpenToEveryMember(thread, caller)) return false;
+    if (!thread || thread.visibility !== 'workspace' || !allow(thread)) return false;
+    if (cursor === stopAt) return true;
     cursor = thread.parentThreadId ?? null;
   }
   return true;
 }
 
-/**
- * Refuses with `goal_workspace_visibility_required` unless `threadId` is readable by the whole
- * Workspace on the full facts.
- */
+/** Checks on full Workspace facts whether `threadId` and every ancestor are open to every member. */
+export function isThreadOpenToWholeWorkspaceInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  threadId: string,
+  caller: StorageCaller
+): boolean {
+  return walkThreadChain(tx, workspaceId, threadId, (thread) =>
+    isOpenToEveryMember(thread, caller)
+  );
+}
+
+/** Refuses with `goal_workspace_visibility_required` unless `threadId` is open to the whole Workspace. */
 export function assertThreadOpenToWholeWorkspaceInTx(
   tx: StorageReadTx,
   workspaceId: string,
@@ -84,33 +89,27 @@ export function assertThreadOpenToWholeWorkspaceInTx(
 }
 
 /**
- * Checks whether a Thread is available on a Goal uniformly for every reader of that Goal:
- * for an open Goal, the Thread must be open to the whole Workspace; for an existing RC8 restricted
- * Goal, the Thread must be Workspace-visible and open to every reader of that Goal (`mayPassOn`).
+ * Checks whether `threadId` is available on a Goal uniformly for every reader of that Goal:
+ * open Goals require whole-Workspace visibility; existing RC8 restricted Goals require `mayPassOn`
+ * to every reader of `goalThread`.
  */
 export function isThreadAvailableOnGoalInTx(
   tx: StorageReadTx,
   workspaceId: string,
-  goalThread: Thread,
+  goalThread: Thread | null | undefined,
   threadId: string,
   caller: StorageCaller
 ): boolean {
-  if (isThreadOpenToWholeWorkspaceInTx(tx, workspaceId, goalThread.id, caller)) {
+  if (!goalThread || isThreadOpenToWholeWorkspaceInTx(tx, workspaceId, goalThread.id, caller)) {
     return isThreadOpenToWholeWorkspaceInTx(tx, workspaceId, threadId, caller);
   }
-  const owner = { kind: 'workspace' as const, workspaceId };
-  let cursor: string | null = threadId;
-  const visited = new Set<string>();
-  while (cursor !== null) {
-    if (visited.has(cursor)) return false;
-    visited.add(cursor);
-    const thread: Thread | undefined = readThreadRow(tx, owner, cursor)?.thread;
-    if (!thread || thread.visibility !== 'workspace') return false;
-    if (!mayPassOn(thread, goalThread, caller)) return false;
-    if (cursor === goalThread.id) return true;
-    cursor = thread.parentThreadId ?? null;
-  }
-  return true;
+  return walkThreadChain(
+    tx,
+    workspaceId,
+    threadId,
+    (thread) => mayPassOn(thread, goalThread, caller),
+    goalThread.id
+  );
 }
 
 /** Full-facts status of one Goal completion evidence record. */
@@ -119,40 +118,27 @@ export type GoalEvidenceStatus =
   | { readonly status: 'narrower' }
   | { readonly status: 'missing' };
 
-/**
- * Checks one Goal evidence record on the full Workspace facts. Every member of the Workspace must
- * be able to read it; narrower records report `{ status: 'narrower' }` without disclosing details.
- */
+/** Checks one Goal evidence record on full Workspace (or RC8 restricted-Goal) facts. */
 export function goalEvidenceStatusInTx(
   tx: StorageReadTx,
   { workspaceId }: Pick<GoalFact, 'workspaceId'>,
   evidence: EvidenceName,
-  caller: StorageCaller
+  caller: StorageCaller,
+  goalThread?: Thread | null
 ): GoalEvidenceStatus {
   const found = find(tx, evidence);
   if (!found) return { status: 'missing' };
-  if (
-    found.threadId !== null &&
-    !isThreadOpenToWholeWorkspaceInTx(tx, workspaceId, found.threadId, caller)
-  ) {
-    return { status: 'narrower' };
-  }
+  const threadAllowed = (tid: string) =>
+    isThreadAvailableOnGoalInTx(tx, workspaceId, goalThread, tid, caller);
+  if (found.threadId !== null && !threadAllowed(found.threadId)) return { status: 'narrower' };
   if (evidence.kind === 'artifact') {
     const origin = artifactOriginThread(tx, evidence.id);
-    if (
-      typeof origin === 'string' &&
-      !isThreadOpenToWholeWorkspaceInTx(tx, workspaceId, origin, caller)
-    ) {
-      return { status: 'narrower' };
-    }
+    if (typeof origin === 'string' && !threadAllowed(origin)) return { status: 'narrower' };
   }
   return { status: 'available', digest: found.digest };
 }
 
-/**
- * The digest that identifies one record as it is now, or null when it is missing or not open to
- * the whole Workspace.
- */
+/** The current digest of one Workspace-wide evidence record, or null when missing or narrower. */
 export function goalEvidenceDigest(
   tx: StorageReadTx,
   goal: GoalFact,
@@ -258,7 +244,6 @@ export function readGoalItemFile(
   try {
     return decodeStoredItem({ tx, owner: { kind: 'workspace', workspaceId }, contentRoot }, row);
   } catch {
-    // A broken descriptor, missing file or wrong digest is not evidence for this delivery.
     return null;
   }
 }
@@ -266,10 +251,11 @@ export function readGoalItemFile(
 export interface UpstreamInputVerificationOptions {
   readonly contentRoot?: string | null | undefined;
   readonly cardsById?: ReadonlyMap<string, GoalCard>;
-  readonly destination?: { readonly output: Thread; readonly isForEveryMember: boolean };
-  /** Goal Thread for write-time Workspace-wide boundary checks or RC8 restricted-Goal reads. */
+  /** Reviewer Task Thread ID when verifying a card's own review target before acceptance. */
+  readonly reviewThreadId?: string | undefined;
+  /** Goal Thread ID for write-time Workspace-wide checks. */
   readonly goalThreadId?: string | undefined;
-  /** When reading an existing RC8 restricted Goal, allows Threads matching the Goal's own readers. */
+  /** Existing RC8 restricted Goal Thread on read. */
   readonly goalThread?: Thread | undefined;
 }
 
@@ -284,18 +270,15 @@ export interface VerifiedUpstreamInput {
   readonly turn: Pick<Turn, 'id' | 'threadId' | 'fileInputs'> | null;
 }
 
-function isInputThreadAdmitted(
-  tx: StorageReadTx,
-  workspaceId: string,
-  threadId: string,
-  caller: StorageCaller,
-  goalThread?: Thread
-): boolean {
-  if (goalThread) {
-    return isThreadAvailableOnGoalInTx(tx, workspaceId, goalThread, threadId, caller);
-  }
-  return isThreadOpenToWholeWorkspaceInTx(tx, workspaceId, threadId, caller);
-}
+const unverified = (flags: Partial<VerifiedUpstreamInput> = {}): VerifiedUpstreamInput => ({
+  readable: false,
+  workspaceWide: true,
+  exists: false,
+  digestMatches: false,
+  text: null,
+  turn: null,
+  ...flags,
+});
 
 interface VerifiedWorkerDelivery {
   readonly itemId: string;
@@ -326,24 +309,20 @@ function resolveWorkerDeliveryInTx(
     readonly artifactVersion: number;
     readonly digest: string;
   }[] = [];
-  let after = 0;
-  for (;;) {
+  for (let after = 0; ; ) {
     const page = listTurnItems(tx, owner, turn.id, after);
     for (const entry of page.items) {
       let item: Item | null;
       if ('value' in entry) {
-        if (entry.value.type !== 'assistant-message' && entry.value.type !== 'artifact-reference') {
+        if (entry.value.type !== 'assistant-message' && entry.value.type !== 'artifact-reference')
           continue;
-        }
         item = entry.value;
       } else {
         const row = tx.get<{ type: string }>(
           `SELECT json_extract(identity_json, '$.type') AS type FROM control_product_entries WHERE kind='item' AND id=? AND is_current=1`,
           entry.file.id
         );
-        if (row && row.type !== 'assistant-message' && row.type !== 'artifact-reference') {
-          continue;
-        }
+        if (row && row.type !== 'assistant-message' && row.type !== 'artifact-reference') continue;
         item = readGoalItemFile(tx, workspaceId, entry.file.id, contentRoot);
         if (!item || item.type !== row?.type) return null;
       }
@@ -364,15 +343,12 @@ function resolveWorkerDeliveryInTx(
     after = page.next;
   }
   const final = answer ?? artifact;
-  if (!final) return null;
-  return {
-    itemId: final.id,
-    digest: `sha256:${sha256CanonicalJson(final)}`,
-    resultRefs,
-  };
+  return final
+    ? { itemId: final.id, digest: `sha256:${sha256CanonicalJson(final)}`, resultRefs }
+    : null;
 }
 
-/** Verifies that one exact historical Worker delivery has a unique workspace-wide acceptance verdict. */
+/** Verifies that one exact historical Worker delivery has a unique available acceptance verdict. */
 function hasAcceptedDeliveryVerdictInTx(
   tx: StorageReadTx,
   workspaceId: string,
@@ -389,28 +365,26 @@ function hasAcceptedDeliveryVerdictInTx(
   const threadIds = [goal.threadId, ...readTaskLinks(tx, goalId).map((link) => link.threadId)];
   const outcomes: string[] = [];
   for (const threadId of new Set(threadIds)) {
-    if (!isInputThreadAdmitted(tx, workspaceId, threadId, caller, goalThread)) continue;
+    if (!isThreadAvailableOnGoalInTx(tx, workspaceId, goalThread, threadId, caller)) continue;
     for (const { turn } of listThreadTurnRows(tx, owner, threadId)) {
-      let after = 0;
-      for (;;) {
+      for (let after = 0; ; ) {
         const page = listTurnItems(tx, owner, turn.id, after);
         for (const entry of page.items) {
           if (!('value' in entry) || entry.value.type !== 'status') continue;
           const review = entry.value.goalEntry;
           if (
-            review?.kind !== 'review' ||
-            review.outcome === 'finding' ||
-            review.goalId !== goalId ||
-            review.cardId !== cardId ||
-            review.deliveryItemId !== delivery.itemId ||
-            review.cardRevision !== attempt.cardRevision ||
-            review.requirementRevision !== attempt.requirementRevision ||
-            review.deliveryDigest !== delivery.digest ||
-            !isDeepStrictEqual(review.artifactRefs ?? [], delivery.resultRefs)
+            review?.kind === 'review' &&
+            review.outcome !== 'finding' &&
+            review.goalId === goalId &&
+            review.cardId === cardId &&
+            review.deliveryItemId === delivery.itemId &&
+            review.cardRevision === attempt.cardRevision &&
+            review.requirementRevision === attempt.requirementRevision &&
+            review.deliveryDigest === delivery.digest &&
+            isDeepStrictEqual(review.artifactRefs ?? [], delivery.resultRefs)
           ) {
-            continue;
+            outcomes.push(review.outcome);
           }
-          outcomes.push(review.outcome);
         }
         if (page.next === null) break;
         after = page.next;
@@ -422,8 +396,7 @@ function hasAcceptedDeliveryVerdictInTx(
 
 /**
  * Verifies one Point 25 pinned upstream input (exact Artifact version or conversation/card Item)
- * on the full Workspace facts (Point 34): existence, digest integrity, and Workspace-wide
- * readability. Narrower Threads fail closed regardless of whether the caller can read them.
+ * on full Workspace (or RC8 restricted-Goal) facts: existence, digest integrity, and audience.
  */
 export function verifyUpstreamInputInTx(
   tx: StorageReadTx,
@@ -434,50 +407,23 @@ export function verifyUpstreamInputInTx(
 ): VerifiedUpstreamInput {
   const owner = { kind: 'workspace' as const, workspaceId };
   const goalThread = options?.goalThread;
-  const narrower = {
-    readable: false,
-    workspaceWide: false,
-    exists: true,
-    digestMatches: false,
-    text: null,
-    turn: null,
-  };
-  const missing = {
-    readable: false,
-    workspaceWide: false,
-    exists: false,
-    digestMatches: false,
-    text: null,
-    turn: null,
-  };
+  const admitted = (tid: string) =>
+    isThreadAvailableOnGoalInTx(tx, workspaceId, goalThread, tid, caller);
+  const narrower = unverified({ workspaceWide: false, exists: true });
+  const missing = unverified({ workspaceWide: false });
+
   if (pin.kind === 'artifact') {
     const versionRow = artifactVersionInfo(tx, pin.artifactId, pin.artifactVersion);
-    const originThreadId = artifactOriginThread(tx, pin.artifactId);
     if (!versionRow) return missing;
+    const originThreadId = artifactOriginThread(tx, pin.artifactId);
     if (
-      versionRow.threadId !== null &&
-      !isInputThreadAdmitted(tx, workspaceId, versionRow.threadId, caller, goalThread)
-    ) {
-      return narrower;
-    }
-    if (
-      typeof originThreadId === 'string' &&
-      !isInputThreadAdmitted(tx, workspaceId, originThreadId, caller, goalThread)
+      (versionRow.threadId !== null && !admitted(versionRow.threadId)) ||
+      (typeof originThreadId === 'string' && !admitted(originThreadId))
     ) {
       return narrower;
     }
     if (pin.sourceCardId !== null || pin.sourceDeliveryItemId !== null) {
-      const invalidCitation = {
-        readable: false,
-        workspaceWide: true,
-        exists: false,
-        digestMatches: false,
-        text: null,
-        turn: null,
-      };
-      if (pin.sourceCardId === null || pin.sourceDeliveryItemId === null) {
-        return invalidCitation;
-      }
+      if (pin.sourceCardId === null || pin.sourceDeliveryItemId === null) return unverified();
       const sourceCard = options?.cardsById?.get(pin.sourceCardId);
       const deliveryEntry = readItemEntry(tx, owner, pin.sourceDeliveryItemId);
       const link = deliveryEntry && readTaskLink(tx, deliveryEntry.threadId);
@@ -492,11 +438,9 @@ export function verifyUpstreamInputInTx(
         link.cardId !== pin.sourceCardId ||
         (sourceCard && link.goalId !== sourceCard.goalId)
       ) {
-        return invalidCitation;
+        return unverified();
       }
-      if (!isInputThreadAdmitted(tx, workspaceId, deliveryEntry.threadId, caller, goalThread)) {
-        return narrower;
-      }
+      if (!admitted(deliveryEntry.threadId)) return narrower;
       const delivery = resolveWorkerDeliveryInTx(
         tx,
         workspaceId,
@@ -514,11 +458,9 @@ export function verifyUpstreamInputInTx(
             ref.digest === versionRow.contentDigest
         )
       ) {
-        return invalidCitation;
+        return unverified();
       }
-      const destLink = options?.destination
-        ? readTaskLink(tx, options.destination.output.id)
-        : null;
+      const destLink = options?.reviewThreadId ? readTaskLink(tx, options.reviewThreadId) : null;
       const isReviewTarget =
         destLink !== null &&
         destLink.goalId === link.goalId &&
@@ -538,7 +480,7 @@ export function verifyUpstreamInputInTx(
           goalThread
         )
       ) {
-        return invalidCitation;
+        return unverified();
       }
     }
     return {
@@ -551,34 +493,14 @@ export function verifyUpstreamInputInTx(
     };
   }
 
-  const threadRow = readThreadRow(tx, owner, pin.threadId)?.thread;
-  if (!threadRow) return missing;
-  if (!isInputThreadAdmitted(tx, workspaceId, pin.threadId, caller, goalThread)) {
-    return narrower;
-  }
+  if (!readThreadRow(tx, owner, pin.threadId)?.thread) return missing;
+  if (!admitted(pin.threadId)) return narrower;
   const entry = readItemEntry(tx, owner, pin.itemId)?.entry;
   const rawTurn = readTurnRow(tx, owner, pin.turnId);
   const turnRow = rawTurn?.turn ?? null;
-  if (!entry || !turnRow || turnRow.threadId !== pin.threadId) {
-    return {
-      readable: true,
-      workspaceWide: true,
-      exists: false,
-      digestMatches: false,
-      text: null,
-      turn: null,
-    };
-  }
-  const entryTurnId = 'value' in entry ? entry.value.turnId : entry.file.turnId;
-  if (entryTurnId !== pin.turnId) {
-    return {
-      readable: true,
-      workspaceWide: true,
-      exists: false,
-      digestMatches: false,
-      text: null,
-      turn: null,
-    };
+  const entryTurnId = entry ? ('value' in entry ? entry.value.turnId : entry.file.turnId) : null;
+  if (!entry || !turnRow || turnRow.threadId !== pin.threadId || entryTurnId !== pin.turnId) {
+    return unverified({ readable: true });
   }
   const value =
     'value' in entry
@@ -589,14 +511,7 @@ export function verifyUpstreamInputInTx(
     itemDigest === pin.digest ||
     (value !== null && `sha256:${sha256CanonicalJson(value)}` === pin.digest);
   if (!value || !digestMatches || !rawTurn) {
-    return {
-      readable: true,
-      workspaceWide: true,
-      exists: true,
-      digestMatches: false,
-      text: null,
-      turn: null,
-    };
+    return unverified({ readable: true, exists: true });
   }
   // Only the original message owns attachments. A later steer in that Turn does not.
   const message =
@@ -611,18 +526,14 @@ export function verifyUpstreamInputInTx(
         )?.id === pin.itemId));
   let receiving = rawTurn;
   if (message) {
-    // Task Mode records the original words in the conversation and the files in the receiving Task.
     const handoff = readItemEntry(tx, owner, handoffItemId(pin.turnId));
     if (handoff) {
       const item = 'value' in handoff.entry ? handoff.entry.value : null;
-      if (handoff.turnId !== pin.turnId || item?.type !== 'status' || !item.causationId)
-        return narrower;
-      const receiver = readTurnRow(tx, owner, item.causationId);
-      if (
-        !receiver ||
-        !isInputThreadAdmitted(tx, workspaceId, receiver.turn.threadId, caller, goalThread)
-      )
-        return narrower;
+      const receiver =
+        handoff.turnId === pin.turnId && item?.type === 'status' && item.causationId
+          ? readTurnRow(tx, owner, item.causationId)
+          : null;
+      if (!receiver || !admitted(receiver.turn.threadId)) return narrower;
       receiving = receiver;
     }
   }
@@ -633,10 +544,11 @@ export function verifyUpstreamInputInTx(
     (named &&
       (keeper.turn.threadId !== named.threadId ||
         keeper.stored.fileInputsTurn ||
-        !isInputThreadAdmitted(tx, workspaceId, named.threadId, caller, goalThread) ||
+        !admitted(named.threadId) ||
         !isDeepStrictEqual(keeper.turn.fileInputs, receiving.turn.fileInputs)))
-  )
+  ) {
     return narrower;
+  }
   return {
     readable: true,
     workspaceWide: true,
@@ -649,14 +561,6 @@ export function verifyUpstreamInputInTx(
       fileInputs: message ? (keeper.turn.fileInputs ?? []) : [],
     },
   };
-}
-
-function unavailableUpstreamInput(): StorageOperationRefusalError {
-  return new StorageOperationRefusalError('goal_evidence_unavailable', {
-    owner: 'History',
-    check: 'goal-upstream-input',
-    stage: 'execute',
-  });
 }
 
 /**
@@ -689,25 +593,13 @@ export function assertValidUpstreamInputsInTx(
       throw workspaceVisibilityRefusal('goal-upstream-input-workspace-wide');
     }
     if (!result.readable || !result.exists || !result.digestMatches) {
-      throw unavailableUpstreamInput();
+      throw new StorageOperationRefusalError('goal_evidence_unavailable', {
+        owner: 'History',
+        check: 'goal-upstream-input',
+        stage: 'execute',
+      });
     }
   }
-}
-
-/**
- * Validates one card upstream-input replacement: every kept or newly added pin in `next` must pass
- * full Workspace-wide verification, while pins explicitly removed from `prior` are always allowed
- * so a gone or later-narrowed attachment can be removed from the card.
- */
-export function assertValidUpstreamInputChangeInTx(
-  tx: StorageReadTx,
-  workspaceId: string,
-  _prior: readonly GoalUpstreamInput[],
-  next: readonly GoalUpstreamInput[],
-  caller: StorageCaller,
-  options?: UpstreamInputVerificationOptions
-): void {
-  assertValidUpstreamInputsInTx(tx, workspaceId, next, caller, options);
 }
 
 /**
@@ -737,9 +629,7 @@ export function assertKnowledgePagesAdmissibleInTx(
   );
   for (const pageRef of pages) {
     const id = pageRef.endsWith('.md') ? pageRef.slice(0, -3) : pageRef;
-    if (suppressed.has(id)) {
-      throw workspaceVisibilityRefusal('goal-knowledge-suppressed');
-    }
+    if (suppressed.has(id)) throw workspaceVisibilityRefusal('goal-knowledge-suppressed');
   }
 }
 

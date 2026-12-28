@@ -37,9 +37,41 @@ const invalidDomain = (): never => {
 };
 
 /**
+ * Resolves one Goal delegation resource against `workspaceId`/`goalId`: returns `null` if invalid,
+ * `{ threadId: null }` when valid at Goal/Workspace/MCP-tool scope, or `{ threadId }` for a
+ * Thread/Turn resource. External Action resources are refused (R2).
+ */
+export function resolveDelegationResourceInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  goalId: string,
+  resource: unknown
+): { readonly threadId: string | null } | null {
+  const parsed = PolicyResourceV1Schema.safeParse(resource);
+  if (!parsed.success) return null;
+  const res = parsed.data;
+  if (res.kind === 'mcp-tool') return res.workspaceId === workspaceId ? { threadId: null } : null;
+  if (res.kind !== 'container') return null;
+  const { container } = res;
+  if (container.owner.kind !== 'workspace' || container.owner.workspaceId !== workspaceId)
+    return null;
+  const { kind, id } = container;
+  if ((kind === 'goal' && id === goalId) || (kind === 'workspace' && id === workspaceId)) {
+    return { threadId: null };
+  }
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const threadId =
+    kind === 'thread'
+      ? id
+      : kind === 'turn'
+        ? readTurnRow(tx, owner, id)?.turn.threadId
+        : undefined;
+  return threadId && readThreadRow(tx, owner, threadId)?.thread ? { threadId } : null;
+}
+
+/**
  * Validates that every resource in a Goal delegation belongs to this Workspace and targets only
- * this Goal, this Workspace, a currently readable Thread or Turn in this Workspace, or a
- * same-Workspace MCP Tool. External Action resources are refused (R2).
+ * this Goal, this Workspace, a Workspace-wide Thread or Turn, or a same-Workspace MCP Tool.
  */
 export function requireOwnGoalDelegation(
   tx: StorageReadTx,
@@ -50,47 +82,24 @@ export function requireOwnGoalDelegation(
 ): void {
   if (input.notAfter !== undefined && Date.parse(input.notAfter) <= Date.parse(now))
     invalidDomain();
-  if (input.rootCardId !== null) {
-    const exists = tx.get(
-      'SELECT 1 FROM goal_cards WHERE goal_id = ? AND card_id = ?',
-      goalId,
-      input.rootCardId
-    );
-    if (!exists) invalidDomain();
+  if (
+    input.rootCardId !== null &&
+    !tx.get('SELECT 1 FROM goal_cards WHERE goal_id = ? AND card_id = ?', goalId, input.rootCardId)
+  ) {
+    invalidDomain();
   }
-  const owner = { kind: 'workspace' as const, workspaceId };
-  const requireWorkspaceWideThread = (threadId: string | undefined) => {
-    const thread = threadId ? readThreadRow(tx, owner, threadId)?.thread : undefined;
-    if (!thread) invalidDomain();
-    if (!isThreadOpenToWholeWorkspaceInTx(tx, workspaceId, thread!.id, caller)) {
-      throw workspaceVisibilityRefusal('goal-delegation-resource-workspace-wide');
-    }
-    return true;
-  };
   for (const subject of input.scope.subjects) {
     if (subject.kind !== 'agent') invalidDomain();
   }
   for (const resource of input.scope.resources) {
-    const parsed = PolicyResourceV1Schema.safeParse(resource);
-    if (!parsed.success) throw new StorageOperationRefusalError('goal_domain_invalid');
-    const res = parsed.data;
-    // R2 refuses both external-action and action selectors on Goal delegations.
-    if (res.kind === 'mcp-tool') {
-      if (res.workspaceId !== workspaceId)
-        throw new StorageOperationRefusalError('goal_domain_invalid');
-      continue;
+    const resolved = resolveDelegationResourceInTx(tx, workspaceId, goalId, resource);
+    if (!resolved) invalidDomain();
+    if (
+      resolved!.threadId &&
+      !isThreadOpenToWholeWorkspaceInTx(tx, workspaceId, resolved!.threadId, caller)
+    ) {
+      throw workspaceVisibilityRefusal('goal-delegation-resource-workspace-wide');
     }
-    if (res.kind !== 'container') throw new StorageOperationRefusalError('goal_domain_invalid');
-    const { container } = res;
-    if (container.owner.kind !== 'workspace' || container.owner.workspaceId !== workspaceId)
-      throw new StorageOperationRefusalError('goal_domain_invalid');
-    const { kind, id } = container;
-    const own =
-      (kind === 'goal' && id === goalId) ||
-      (kind === 'workspace' && id === workspaceId) ||
-      (kind === 'thread' && requireWorkspaceWideThread(id)) ||
-      (kind === 'turn' && requireWorkspaceWideThread(readTurnRow(tx, owner, id)?.turn.threadId));
-    if (!own) throw new StorageOperationRefusalError('goal_domain_invalid');
   }
 }
 
