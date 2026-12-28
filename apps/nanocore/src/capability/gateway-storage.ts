@@ -1042,6 +1042,16 @@ export function readCapabilityAdmissionAttributionInTx(
   };
 }
 
+/** A descriptive observation is not part of replay proof. Unverified roots cannot attest its origin. */
+export function storedActionReceipt(row: CapabilityCallRow) {
+  const extensions = CanonicalCapabilityCallExtensionsSchema.parse(
+    JSON.parse(row.extensions_json ?? '{}')
+  );
+  const raw = extensions[ACTION_RECEIPT_EXTENSION_KEY];
+  const receipt = validateActionReceiptExtension(raw, 'read');
+  return { receipt, unverifiedObservation: Object.hasOwn(raw as object, 'destinationObservation') };
+}
+
 /** Removes any external MCP Action write result from an extensions object without failing on a damaged receipt. */
 export function stripActionReceiptResultFromExtensions(
   extensions: z.infer<typeof CanonicalCapabilityCallExtensionsSchema> | undefined
@@ -1053,8 +1063,9 @@ export function stripActionReceiptResultFromExtensions(
     return withoutDamagedReceipt;
   }
   const record = receipt as Record<string, unknown>;
-  if (!Object.hasOwn(record, 'result')) return extensions;
-  const { result: _omitted, ...sanitizedReceipt } = record;
+  if (!Object.hasOwn(record, 'result') && !Object.hasOwn(record, 'destinationObservation'))
+    return extensions;
+  const { result: _omitted, destinationObservation: _unverified, ...sanitizedReceipt } = record;
   return { ...extensions, [ACTION_RECEIPT_EXTENSION_KEY]: sanitizedReceipt };
 }
 
@@ -1165,7 +1176,7 @@ function capabilityAuditSeverity(
   return status === 'failed' || status === 'timed-out' ? 'error' : 'warning';
 }
 
-function capabilityAuditOutcome(
+export function capabilityAuditOutcome(
   status: z.infer<typeof TerminalStatusSchema>
 ): 'succeeded' | 'denied' | 'unknown' | 'failed' | 'cancelled' {
   if (status === 'succeeded' || status === 'denied' || status === 'unknown') return status;
@@ -3116,13 +3127,7 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
       readRetainedV1({ schemaVersion: row.schema_version }, () => undefined);
       let receipt: ActionReceiptExtension;
       try {
-        if (row.extensions_json === null) throw new Error('Missing action receipt extensions.');
-        const extensions = CanonicalCapabilityCallExtensionsSchema.parse(
-          JSON.parse(row.extensions_json)
-        );
-        const parsedReceipt = extensions[ACTION_RECEIPT_EXTENSION_KEY];
-        if (!parsedReceipt) throw new Error('Missing openkit.action/receipt.');
-        receipt = validateActionReceiptExtension(parsedReceipt, 'read');
+        receipt = storedActionReceipt(row).receipt;
       } catch (cause) {
         refuse('recovery_required', 'damaged-action-receipt', 'execute', cause);
       }

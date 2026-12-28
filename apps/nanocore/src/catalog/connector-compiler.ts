@@ -1125,6 +1125,7 @@ async function readBoundedBody(
     void response.body?.cancel().catch(() => {});
     invalid('Redirected or oversized upstream response.');
   }
+  signal.throwIfAborted();
   if (!response.body) return '';
   const reader = response.body.getReader();
   const cancel = () => {
@@ -1137,6 +1138,8 @@ async function readBoundedBody(
     for (;;) {
       signal.throwIfAborted();
       const { value, done } = await reader.read();
+      // cancel() also resolves a pending read with done, not proof of a complete response.
+      signal.throwIfAborted();
       if (done) break;
       total += value.length;
       if (total > WIRE_LIMIT_BYTES) invalid('Upstream response exceeded 512 KiB limit.');
