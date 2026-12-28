@@ -29,7 +29,7 @@ import {
 import { controlStoreFor } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const fixtures: StorageFixture[] = [];
@@ -70,6 +70,7 @@ async function setup() {
   const history = workspaceHistory(dataRoot, workspaceId, {
     kind: 'user',
     userId,
+    closed: EMPTY_CLOSED_THREADS,
     isDeploymentAdministrator: true,
   });
   const { turn } = await submitConversationTurn(history, {

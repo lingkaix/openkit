@@ -28,7 +28,9 @@ it.each(['readsCore', 'readsOwnerOf'] as const)(
   (view) => {
     const op = 'vault.grant.create-command';
     const requested =
-      view === 'readsCore' ? { readsCore: true as const } : { readsOwnerOf: () => null };
+      view === 'readsCore'
+        ? { families: ['core', 'workspace', 'user'] as const, readsCore: true as const }
+        : { readsOwnerOf: () => null };
     const write = {
       ...subject,
       op,
@@ -60,3 +62,11 @@ it.each(['readsCore', 'readsOwnerOf'] as const)(
     }
   }
 );
+
+it('allows an ordinary User operation to read Core for its receipt check', () => {
+  expect(() =>
+    defineOwnerStorageOperations('History', {
+      read: { ...subject, op: 'probe.user', kind: 'read', readsCore: true },
+    })
+  ).not.toThrow();
+});

@@ -28,7 +28,11 @@ it('reads local AI status without starting a program or holding up a configurati
   const deadline = Date.now() + 10_000;
   while (!answered && !started() && Date.now() < deadline) await delay(10);
   const begin = performance.now();
-  ok(await core.call('runtime.file-read', { id: 'gateway.jsonc' }));
+  ok(
+    await core.call('config.read', {
+      key: { scopeKind: 'server', ownerId: 'server', kind: 'gateway', instanceId: 'default' },
+    })
+  );
   const elapsed = Math.round(performance.now() - begin);
   const waited = existsSync(join(root, 'finished'));
   ok(await status);
