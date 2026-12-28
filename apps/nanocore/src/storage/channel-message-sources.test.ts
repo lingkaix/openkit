@@ -86,7 +86,7 @@ async function seededWorkspace() {
         `INSERT INTO workspace_members (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
          VALUES (?, ?, 'active', ?, 1, ?, ?)`
       )
-      .run(workspaceId, ownerId, now, now);
+      .run(workspaceId, ownerId, now, now, now);
   } finally {
     ws.sqlite.close();
   }
