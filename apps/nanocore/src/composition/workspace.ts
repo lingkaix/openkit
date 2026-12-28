@@ -36,8 +36,8 @@ export function createWorkspaceModule(services: CoreServices): CoreModule {
     recover: async () => {
       await recoverRestoringWorkspaces(dataRoot, {
         publishWorkspaceConfiguration,
-        reloadRecoveredWorkspace: (workspaceId, files) => {
-          runtimeConfig.reloadRecoveredWorkspaceFromFiles(workspaceId, files, () => undefined);
+        reloadRecoveredWorkspace: (workspaceId, loaded) => {
+          runtimeConfig.reloadRecoveredWorkspaceFromSql(workspaceId, loaded, () => undefined);
         },
       });
       await recoverWorkspaceLifecyclesOffMain(dataRoot, services.shutdown, { fileAdmission });

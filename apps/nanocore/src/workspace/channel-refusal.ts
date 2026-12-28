@@ -1,10 +1,14 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { WorkspaceSettingsConfigV2 } from '@openkit/config-schema';
 import type { AuditEvent } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { workspaceSettingsKindDescriptor } from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
-import { publishConfigRevisionInTx, readConfigHeadInTx } from '../config/config-spine-sql.js';
+import {
+  publishAutomaticRestoreNarrowingInTx,
+  readConfigHeadInTx,
+} from '../config/config-spine-sql.js';
 import { OperationError } from '../operation-error-core.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 import {
@@ -272,13 +276,23 @@ export function readReplacedWorkspaceChannelsStateInSql(
   }
 }
 
+/** System actor owning mandatory restore-time Channel refusal preservation (`SUP-RESTORE-NO-DECISION-1228`). */
+export const WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR = {
+  kind: 'system',
+  id: 'workspace-restore',
+  responsibleUserId: null,
+} as const;
+
 /**
- * S2 SQLite single-Workspace restore Channel refusal preservation (A-STO-124, R1 #1).
+ * S2 SQLite single-Workspace restore Channel refusal preservation (`A-STO-124`, R1 #1,
+ * `SUP-RESTORE-NO-DECISION-1228`).
  *
  * Keeps a refusal from either side (open refusal in either history, live block, missing or
  * unreadable current settings or refusal evidence). When the backup allowed Channels, publishes
- * `channels: 'off'` into staged W SQLite as a new revision with `workspace.channels.keep-refusal`
- * Audit without mutating the backup or its historical revisions.
+ * `channels: 'off'` into staged W SQLite through `publishAutomaticRestoreNarrowingInTx` with a
+ * same-transaction system `workspace.channels.keep-refusal` Audit event and `decision_id = NULL`
+ * (or the real initiating Policy decision when provided) without mutating the backup or its
+ * historical revisions.
  */
 export function keepChannelRefusalInSql(args: {
   readonly stagedTx: ConfigSqlHandle;
@@ -286,7 +300,7 @@ export function keepChannelRefusalInSql(args: {
   readonly targetGeneration: string;
   readonly actor: NonNullable<AuditEvent['actor']>;
   readonly requestId: string;
-  readonly decisionId: string;
+  readonly decisionId?: string | null | undefined;
   readonly auditEventId: string;
   readonly publishedAt: string;
   readonly replacedState: {
@@ -334,28 +348,51 @@ export function keepChannelRefusalInSql(args: {
     channels: 'off',
   };
   args.onRecordKeepRefusalAudit?.();
-  const published = publishConfigRevisionInTx(args.stagedTx, workspaceSettingsKindDescriptor, {
-    key: {
-      scopeKind: 'workspace',
-      ownerId: args.workspaceId,
-      kind: 'workspace.settings',
-      instanceId: 'default',
-    },
-    expectedRevisionId: stagedHead.revisionId,
-    document: nextDoc,
-    proposer: args.actor,
-    reason: 'Keep Workspace Channel refusal across single-Workspace restore (A-STO-124).',
-    decisionId: args.decisionId,
-    auditEventId: args.auditEventId,
-    publishedAt: args.publishedAt,
-    targetGeneration: args.targetGeneration,
-    requestKey: `${args.requestId}:keep-channel-refusal`,
-    inputHash: policyDigest([
-      'openkit.workspace.keep-channel-refusal.v1',
-      args.workspaceId,
-      stagedHead.revisionId,
-    ]),
-  });
+  const published = publishAutomaticRestoreNarrowingInTx(
+    args.stagedTx,
+    workspaceSettingsKindDescriptor,
+    {
+      key: {
+        scopeKind: 'workspace',
+        ownerId: args.workspaceId,
+        kind: 'workspace.settings',
+        instanceId: 'default',
+      },
+      restoreEffect: 'workspace-channel-refusal',
+      expectedRevisionId: stagedHead.revisionId,
+      document: nextDoc,
+      systemActor: WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
+      restoreCause: `Automatic single-Workspace restore preserved Channel refusal (A-STO-124, requested by ${args.actor.kind}:${args.actor.id}, request ${args.requestId}).`,
+      restoreRequestId: args.requestId,
+      initiatingDecisionId: args.decisionId ?? null,
+      auditEventId: args.auditEventId,
+      publishedAt: args.publishedAt,
+      targetGeneration: args.targetGeneration,
+      requestKey: `${args.requestId}:keep-channel-refusal`,
+      inputHash: policyDigest([
+        'openkit.workspace.keep-channel-refusal.v1',
+        args.workspaceId,
+        args.targetGeneration,
+        stagedHead.revisionId,
+      ]),
+      verifyNarrowing: (previous, next) => {
+        if (previous.channels === 'off' || next.channels !== 'off') {
+          throw new OperationError(
+            'forbidden',
+            'Channel refusal preservation must narrow channels to "off".',
+            403
+          );
+        }
+        if (!isDeepStrictEqual({ ...previous, channels: 'off' }, next)) {
+          throw new OperationError(
+            'forbidden',
+            'Channel refusal preservation may not alter unrelated Workspace settings.',
+            403
+          );
+        }
+      },
+    }
+  );
 
   return { addedRefusal: true, revisionId: published.revision.revisionId };
 }

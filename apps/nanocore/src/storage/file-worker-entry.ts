@@ -54,6 +54,13 @@ import {
 import { applyEdits, modify } from 'jsonc-parser';
 import { ZodError } from 'zod';
 import { parseLoadedResourceCatalogText } from '../catalog/resource-catalog.js';
+import { projectSupplyToolResetInTx } from '../catalog/supply-copy.js';
+import {
+  workspaceDataSourcesKindDescriptor,
+  workspaceSettingsKindDescriptor,
+} from '../config/config-kind-descriptors.js';
+import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
+import { readConfigHeadInTx } from '../config/config-spine-sql.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import { creationManagedKnowledgeMount, readKnowledgeMounts } from '../config/knowledge-base.js';
 import {
@@ -180,6 +187,7 @@ import type {
   FileWorkerNotebookValidation,
   FileWorkerReply,
   FileWorkerRequest,
+  FileWorkerRestoredWorkspaceSqlConfigResult,
   FileWorkerStoredNotebook,
   FileWorkerStoredNotebookPage,
   FileWorkerSyncWorkspaceConfigResult,
@@ -188,9 +196,11 @@ import type {
 import {
   findUnsupportedWorkspaceRecord,
   readDataRootLayoutMarker,
+  workspaceGenerationPath,
   workspaceLiveDir,
 } from './fs-layout.js';
 import { readImmutableContentBytes } from './immutable-content-read.js';
+import { withPrivateReadOnlyDatabase } from './migrate.js';
 import { atomicWrite, syncInstalledFile } from './stored-trees.js';
 import {
   editWorkspaceSettings,
@@ -626,6 +636,105 @@ function readWorkspaceConfigFilesSync(input: {
     dataSources,
     resourceCatalog,
   };
+}
+
+/**
+ * Reads the restored Workspace's active SQLite `workspace.settings/default`,
+ * `workspace.data-sources/default`, and validates `supply.catalog/default` off-Main from the exact
+ * placed generation database while the Storage Worker holds `withWorkspaceFreeze` (`537b87c3`).
+ * Never accepts arbitrary paths and returns only the typed configuration documents needed to
+ * install the live `RuntimeConfigSnapshot`.
+ */
+async function readRestoredWorkspaceSqlConfigAsync(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly generation: number;
+}): Promise<FileWorkerRestoredWorkspaceSqlConfigResult> {
+  const workspaceId = WorkspaceIdSchema.parse(input.workspaceId);
+  if (!Number.isSafeInteger(input.generation) || input.generation < 1) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Restored Workspace SQLite configuration read requires a valid positive generation.'
+    );
+  }
+  const liveRoot = workspaceLiveDir(input.dataRoot, workspaceId);
+  assertCanonicalDirectory(liveRoot);
+  const dbPath = workspaceGenerationPath(liveRoot, workspaceId, input.generation);
+  try {
+    return await withPrivateReadOnlyDatabase(dbPath, (tx) => {
+      const readSql: ConfigSqlHandle = {
+        get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+          tx.get<T>(sql, ...params),
+        all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+          tx.all<T>(sql, ...params),
+        run: () => {
+          throw new WorkerTaskError(
+            'recovery_required',
+            'Restored Workspace SQLite configuration read is read-only.'
+          );
+        },
+      };
+      const settingsHead = readConfigHeadInTx(readSql, workspaceSettingsKindDescriptor, {
+        scopeKind: 'workspace',
+        ownerId: workspaceId,
+        kind: 'workspace.settings',
+        instanceId: 'default',
+      });
+      if (!settingsHead || settingsHead.removed || !settingsHead.document) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Restored Workspace ${workspaceId} is missing an active SQLite workspace.settings/default head.`
+        );
+      }
+      const dataSourcesHead = readConfigHeadInTx(readSql, workspaceDataSourcesKindDescriptor, {
+        scopeKind: 'workspace',
+        ownerId: workspaceId,
+        kind: 'workspace.data-sources',
+        instanceId: 'default',
+      });
+      if (dataSourcesHead && (dataSourcesHead.removed || !dataSourcesHead.document)) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Restored Workspace ${workspaceId} has an invalid SQLite workspace.data-sources/default head.`
+        );
+      }
+      const supplyProjection = projectSupplyToolResetInTx(tx, {
+        kind: 'workspace',
+        workspaceId,
+      });
+      if (!supplyProjection.available) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Restored Workspace ${workspaceId} has an unreadable SQLite supply.catalog/default head.`
+        );
+      }
+      return {
+        workspaceId,
+        generation: input.generation,
+        workspaceSettings: {
+          revisionId: settingsHead.revisionId,
+          documentDigest: settingsHead.documentDigest,
+          document: settingsHead.document,
+        },
+        workspaceDataSources: dataSourcesHead?.document
+          ? {
+              revisionId: dataSourcesHead.revisionId,
+              documentDigest: dataSourcesHead.documentDigest,
+              document: dataSourcesHead.document,
+            }
+          : null,
+      };
+    });
+  } catch (error) {
+    if (error instanceof WorkerTaskError) throw error;
+    throw new WorkerTaskError(
+      'recovery_required',
+      error instanceof Error
+        ? error.message
+        : `Restored Workspace ${workspaceId} SQLite configuration could not be read.`,
+      { cause: error }
+    );
+  }
 }
 
 /**
@@ -1954,6 +2063,10 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
 
     case 'read-workspace-config-files': {
       return readWorkspaceConfigFilesSync(request);
+    }
+
+    case 'read-restored-workspace-sql-config': {
+      return await readRestoredWorkspaceSqlConfigAsync(request);
     }
 
     case 'prepare-backup-download-stream': {

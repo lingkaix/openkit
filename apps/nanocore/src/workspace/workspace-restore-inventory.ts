@@ -1,6 +1,5 @@
 import { existsSync, lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { parseWorkspaceDataSourceCatalog, WorkspaceConfigSchema } from '@openkit/config-schema';
 import {
   compareCodeUnits,
   type Thread,
@@ -22,8 +21,14 @@ import {
   readWorkspaceMembershipForRestoreInTx,
   type WorkspaceRestoreAuthorityProjectionInput,
 } from '../auth/membership-copy.js';
-import { projectCatalogToolResetInTx } from '../catalog/supply-copy.js';
-import { parseJsoncObject } from '../config/jsonc.js';
+import { supplyCatalogKindDescriptor } from '../catalog/supply-catalog-sql.js';
+import { projectSupplyToolResetInTx } from '../catalog/supply-copy.js';
+import {
+  workspaceDataSourcesKindDescriptor,
+  workspaceSettingsKindDescriptor,
+} from '../config/config-kind-descriptors.js';
+import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
+import { readConfigHeadInTx } from '../config/config-spine-sql.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { parseScopeKnowledgeSchema } from '../knowledge/okf.js';
 import { evaluateThreadVisibility } from '../policy/policy-port.js';
@@ -557,7 +562,16 @@ function extractWorkspaceInventoryFromTx(
     unreadableFamilies.push('light apps');
   }
 
-  // 5. Settings, Policy statements digest, external links, and Catalog enabled targets
+  // 5. Settings, Policy statements digest, external links, and Catalog enabled targets (all SQLite)
+  const configReadSql: ConfigSqlHandle = {
+    get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      tx.get<T>(sql, ...params),
+    all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      tx.all<T>(sql, ...params),
+    run: () => {
+      throw new Error('Workspace restore inventory configuration read is read-only.');
+    },
+  };
   let workspaceConfigDigest: string | null = null;
   let dataSourcesDigest: string | null = null;
   let policyStatementsDigest: string | null = null;
@@ -568,11 +582,14 @@ function extractWorkspaceInventoryFromTx(
   const externalLinks: WorkspaceInventorySnapshot['externalLinks'] = [];
   const enabledSupplyTargets: WorkspaceInventorySnapshot['settings']['enabledSupplyTargets'] = [];
   try {
-    const wsConfigPath = join(rootDir, 'config', 'workspace.jsonc');
-    if (existsSync(wsConfigPath)) {
-      const text = readCanonicalTextFile(wsConfigPath);
-      WorkspaceConfigSchema.parse(parseJsoncObject(text, 'config/workspace.jsonc'));
-      workspaceConfigDigest = `sha256:${sha256Hex(text)}`;
+    const settingsHead = readConfigHeadInTx(configReadSql, workspaceSettingsKindDescriptor, {
+      scopeKind: 'workspace',
+      ownerId: workspaceId,
+      kind: 'workspace.settings',
+      instanceId: 'default',
+    });
+    if (settingsHead && !settingsHead.removed && settingsHead.document) {
+      workspaceConfigDigest = settingsHead.documentDigest;
     } else {
       unreadableFamilies.push('settings');
     }
@@ -588,14 +605,15 @@ function extractWorkspaceInventoryFromTx(
     unreadableFamilies.push('policy');
   }
   try {
-    const dsPath = join(rootDir, 'config', 'data-sources.jsonc');
-    if (existsSync(dsPath)) {
-      const dsText = readCanonicalTextFile(dsPath);
-      dataSourcesDigest = `sha256:${sha256Hex(dsText)}`;
-      const catalog = parseWorkspaceDataSourceCatalog(
-        parseJsoncObject(dsText, 'config/data-sources.jsonc')
-      );
-      for (const source of catalog.sources) {
+    const dsHead = readConfigHeadInTx(configReadSql, workspaceDataSourcesKindDescriptor, {
+      scopeKind: 'workspace',
+      ownerId: workspaceId,
+      kind: 'workspace.data-sources',
+      instanceId: 'default',
+    });
+    if (dsHead && !dsHead.removed && dsHead.document) {
+      dataSourcesDigest = dsHead.documentDigest;
+      for (const source of dsHead.document.sources) {
         externalLinks.push({
           id: source.id,
           kind: source.kind,
@@ -643,15 +661,20 @@ function extractWorkspaceInventoryFromTx(
     permittedThreadIds = allowed.sort(compareCodeUnits);
   }
   try {
-    const catalogPath = join(rootDir, 'catalog', 'catalog.json');
-    if (existsSync(catalogPath)) {
-      const text = readCanonicalTextFile(catalogPath);
-      catalogDigest = `sha256:${sha256Hex(text)}`;
-      const projection = projectCatalogToolResetInTx(tx, catalogPath, {
-        kind: 'workspace',
-        workspaceId,
+    const projection = projectSupplyToolResetInTx(tx, {
+      kind: 'workspace',
+      workspaceId,
+    });
+    if (!projection.available) {
+      unreadableFamilies.push('catalog');
+    } else {
+      const supplyHead = readConfigHeadInTx(configReadSql, supplyCatalogKindDescriptor, {
+        scopeKind: 'workspace',
+        ownerId: workspaceId,
+        kind: 'supply.catalog',
+        instanceId: 'default',
       });
-      if (!projection.available) unreadableFamilies.push('catalog');
+      catalogDigest = supplyHead && !supplyHead.removed ? supplyHead.documentDigest : null;
       catalogRevision = projection.catalogRevision;
       for (const target of projection.disabledTargets) {
         enabledSupplyTargets.push({

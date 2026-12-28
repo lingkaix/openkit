@@ -1,17 +1,19 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
   type ConfigEntityKey,
   ConfigEntityKeySchema,
   type ConfigKindId,
   type ConfigScopeKind,
 } from '@openkit/config-schema';
-import type { ActorRef } from '@openkit/protocol';
-import { canonicalJsonText } from '@openkit/protocol';
+import { type ActorRef, canonicalJsonText, RequestIdSchema } from '@openkit/protocol';
 import { OperationError } from '../operation-error-core.js';
 import type { ConfigRevisionOrigin } from '../storage/schema/config-spine.js';
 import {
+  type AutomaticRestoreConfigEffect,
   type ConfigKindDescriptor,
   type ConfigSqlHandle,
   type ConfigStoredRevision,
+  deriveConfigAutomaticRestoreRevisionId,
   deriveConfigInitialRevisionId,
   deriveConfigPublicationRevisionId,
   deriveRemovedDocumentDigest,
@@ -849,6 +851,409 @@ export function publishConfigRevisionInTx<TDoc>(
       document: remove ? null : (args.document as TDoc),
       extensions: args.extensions ?? null,
     },
+    replayed: false,
+  };
+}
+
+const AUTOMATIC_RESTORE_ALLOWED_ACTIONS: Readonly<
+  Record<AutomaticRestoreConfigEffect, readonly string[]>
+> = {
+  'workspace-channel-refusal': ['workspace.channels.keep-refusal'],
+  'supply-deactivation': [
+    'workspace.restore.supply-deactivate',
+    'backup.restore.supply-deactivate',
+  ],
+};
+
+/** System actor shape permitted on automatic restore narrowing publications (`SUP-RESTORE-NO-DECISION-1228`). */
+export type AutomaticRestoreSystemActor = {
+  readonly kind: 'system';
+  readonly id: string;
+  readonly responsibleUserId: Extract<ActorRef, { readonly kind: 'user' }>['id'] | null;
+};
+
+function assertAutomaticRestoreTargetAllowed(
+  restoreEffect: AutomaticRestoreConfigEffect,
+  key: ConfigEntityKey
+): void {
+  if (restoreEffect === 'workspace-channel-refusal') {
+    if (
+      key.scopeKind !== 'workspace' ||
+      key.kind !== 'workspace.settings' ||
+      key.instanceId !== 'default'
+    ) {
+      throw new OperationError(
+        'invalid_request',
+        'Automatic restore Channel refusal may only publish workspace.settings/default in Workspace scope.',
+        400
+      );
+    }
+    return;
+  }
+  if (restoreEffect === 'supply-deactivation') {
+    if (
+      (key.scopeKind !== 'server' && key.scopeKind !== 'workspace') ||
+      key.kind !== 'supply.catalog' ||
+      key.instanceId !== 'default'
+    ) {
+      throw new OperationError(
+        'invalid_request',
+        'Automatic restore Supply deactivation may only publish supply.catalog/default in Server or Workspace scope.',
+        400
+      );
+    }
+    return;
+  }
+  throw new OperationError(
+    'invalid_request',
+    `Unsupported automatic restore configuration effect: ${String(restoreEffect)}.`,
+    400
+  );
+}
+
+function assertAutomaticRestoreTargetGeneration(
+  key: ConfigEntityKey,
+  targetGeneration: string
+): string {
+  const trimmed = targetGeneration.trim();
+  if (!trimmed || trimmed === '0') {
+    throw new OperationError(
+      'recovery_required',
+      `Automatic restore publication for ${key.kind}/${key.instanceId} requires a verified non-zero owner targetGeneration.`,
+      409
+    );
+  }
+  if (key.scopeKind === 'workspace' && !/^[1-9]\d*$/.test(trimmed)) {
+    throw new OperationError(
+      'recovery_required',
+      `Automatic restore publication for Workspace ${key.ownerId} requires a positive integer targetGeneration (received "${trimmed}").`,
+      409
+    );
+  }
+  return trimmed;
+}
+
+function assertSameTxSystemRestoreAuditInTx(
+  tx: ConfigSqlHandle,
+  args: {
+    readonly key: ConfigEntityKey;
+    readonly restoreEffect: AutomaticRestoreConfigEffect;
+    readonly systemActor: AutomaticRestoreSystemActor;
+    readonly restoreRequestId: string;
+    readonly initiatingDecisionId: string | null;
+    readonly auditEventId: string;
+  }
+): void {
+  const row = tx.get<{
+    readonly audit_event_id: string;
+    readonly workspace_id: string | null;
+    readonly request_id: string | null;
+    readonly actor_json: string | null;
+    readonly action: string;
+    readonly outcome: string;
+    readonly permission_decision_id: string | null;
+  }>(
+    `SELECT audit_event_id, workspace_id, request_id, actor_json, action, outcome, permission_decision_id
+     FROM audit_events WHERE audit_event_id = ?`,
+    args.auditEventId
+  );
+  if (!row) {
+    throw new OperationError(
+      'recovery_required',
+      `Automatic restore publication requires a same-transaction system Audit row (${args.auditEventId}).`,
+      409
+    );
+  }
+  const expectedWorkspaceId = args.key.scopeKind === 'workspace' ? args.key.ownerId : null;
+  if (row.workspace_id !== expectedWorkspaceId) {
+    throw new OperationError(
+      'recovery_required',
+      `Automatic restore Audit row ${args.auditEventId} workspace_id does not match target owner.`,
+      409
+    );
+  }
+  const expectedAuditRequestId = RequestIdSchema.safeParse(args.restoreRequestId).data ?? null;
+  if (row.request_id !== expectedAuditRequestId) {
+    throw new OperationError(
+      'recovery_required',
+      `Automatic restore Audit row ${args.auditEventId} request_id does not match restoreRequestId.`,
+      409
+    );
+  }
+  if (row.outcome !== 'succeeded') {
+    throw new OperationError(
+      'recovery_required',
+      `Automatic restore Audit row ${args.auditEventId} must record outcome="succeeded".`,
+      409
+    );
+  }
+  const allowedActions = AUTOMATIC_RESTORE_ALLOWED_ACTIONS[args.restoreEffect];
+  if (!allowedActions.includes(row.action)) {
+    throw new OperationError(
+      'recovery_required',
+      `Automatic restore Audit row ${args.auditEventId} action "${row.action}" is not permitted for ${args.restoreEffect}.`,
+      409
+    );
+  }
+  let parsedActor: unknown = null;
+  try {
+    parsedActor = row.actor_json ? JSON.parse(row.actor_json) : null;
+  } catch {
+    parsedActor = null;
+  }
+  if (
+    !parsedActor ||
+    typeof parsedActor !== 'object' ||
+    (parsedActor as { kind?: unknown }).kind !== 'system' ||
+    (parsedActor as { id?: unknown }).id !== args.systemActor.id
+  ) {
+    throw new OperationError(
+      'recovery_required',
+      `Automatic restore Audit row ${args.auditEventId} must name the system actor (${args.systemActor.id}).`,
+      409
+    );
+  }
+  if (
+    args.initiatingDecisionId !== null &&
+    row.permission_decision_id !== null &&
+    row.permission_decision_id !== args.initiatingDecisionId
+  ) {
+    throw new OperationError(
+      'recovery_required',
+      `Automatic restore Audit row ${args.auditEventId} permission_decision_id conflicts with initiatingDecisionId.`,
+      409
+    );
+  }
+}
+
+/**
+ * Publishes one mandatory restore-forced narrowing configuration revision (`SUP-RESTORE-NO-DECISION-1228`,
+ * decision log 8999).
+ *
+ * Strictly limited to the closed allowlist (`workspace-channel-refusal` on `workspace.settings/default`
+ * and `supply-deactivation` on `supply.catalog/default`). Allows `decision_id = NULL` ONLY when no
+ * real initiating Policy decision exists, binds a verified same-transaction system Audit row and
+ * restore cause, requires a non-null predecessor and real owner generation, and refuses any
+ * widening, re-enablement, grant, no-op, or unrelated field edit. Ordinary discretionary
+ * publications MUST continue using `publishConfigRevisionInTx`.
+ */
+export function publishAutomaticRestoreNarrowingInTx<TDoc>(
+  tx: ConfigSqlHandle,
+  descriptor: ConfigKindDescriptor<ConfigKindId, TDoc>,
+  args: {
+    readonly key: ConfigEntityKey;
+    readonly restoreEffect: AutomaticRestoreConfigEffect;
+    readonly expectedRevisionId: string;
+    readonly document: TDoc;
+    readonly systemActor: AutomaticRestoreSystemActor;
+    readonly restoreCause: string;
+    readonly restoreRequestId: string;
+    readonly initiatingDecisionId: string | null;
+    readonly auditEventId: string;
+    readonly publishedAt: string;
+    readonly targetGeneration: string;
+    readonly requestKey: string;
+    readonly inputHash: string;
+    readonly verifyNarrowing: (previous: TDoc, next: TDoc) => void;
+  }
+): { readonly revision: ConfigStoredRevision<TDoc>; readonly replayed: boolean } {
+  const key = ConfigEntityKeySchema.parse(args.key);
+  requireConfigKindMeta(key.kind);
+  assertAutomaticRestoreTargetAllowed(args.restoreEffect, key);
+
+  if (args.systemActor.kind !== 'system' || args.systemActor.id.trim().length === 0) {
+    throw new OperationError(
+      'invalid_request',
+      'Automatic restore publication requires a non-empty system actor.',
+      400
+    );
+  }
+  if (args.restoreCause.trim().length === 0 || args.restoreRequestId.trim().length === 0) {
+    throw new OperationError(
+      'invalid_request',
+      'Automatic restore publication requires non-empty restoreCause and restoreRequestId.',
+      400
+    );
+  }
+  if (args.expectedRevisionId.trim().length === 0) {
+    throw new OperationError(
+      'config_revision_conflict',
+      'Automatic restore narrowing publication requires a non-null predecessor expectedRevisionId.',
+      409
+    );
+  }
+  if (args.initiatingDecisionId !== null) {
+    const trimmedDecision = args.initiatingDecisionId.trim();
+    if (trimmedDecision.length === 0 || trimmedDecision.startsWith('aud_')) {
+      throw new OperationError(
+        'invalid_request',
+        'Automatic restore initiatingDecisionId must be null or a real Policy decision ID (never an Audit ID).',
+        400
+      );
+    }
+  }
+  const targetGeneration = assertAutomaticRestoreTargetGeneration(key, args.targetGeneration);
+
+  // Per-key request idempotency replay check BEFORE head comparison.
+  const prior = findConfigRevisionByRequestKeyInTx(tx, descriptor, key, args.requestKey);
+  if (prior) {
+    if (prior.inputHash !== args.inputHash) {
+      throw new OperationError(
+        'idempotency_key_conflict',
+        `Request key "${args.requestKey}" was already committed with different input.`,
+        409
+      );
+    }
+    return { revision: prior, replayed: true };
+  }
+
+  // Verify the same-transaction system Audit row BEFORE writing the configuration revision.
+  assertSameTxSystemRestoreAuditInTx(tx, {
+    key,
+    restoreEffect: args.restoreEffect,
+    systemActor: args.systemActor,
+    restoreRequestId: args.restoreRequestId,
+    initiatingDecisionId: args.initiatingDecisionId,
+    auditEventId: args.auditEventId,
+  });
+
+  const currentHead = readConfigHeadInTx(tx, descriptor, key);
+  if (!currentHead || currentHead.removed || currentHead.document === null) {
+    throw new OperationError(
+      'config_revision_conflict',
+      `Automatic restore narrowing requires an active predecessor revision for ${key.kind}/${key.instanceId}.`,
+      409
+    );
+  }
+  if (currentHead.revisionId !== args.expectedRevisionId) {
+    throw new OperationError(
+      'config_revision_conflict',
+      `Expected revision ${args.expectedRevisionId} for ${key.kind}/${key.instanceId}, but current head is ${currentHead.revisionId}.`,
+      409
+    );
+  }
+
+  const documentDigest = descriptor.computeDocumentDigest(args.document);
+  if (documentDigest === currentHead.documentDigest) {
+    throw new OperationError(
+      'invalid_request',
+      `Automatic restore ${args.restoreEffect} must narrow ${key.kind}/${key.instanceId}; no-op revision refused.`,
+      400
+    );
+  }
+
+  const diff = descriptor.diff({
+    key,
+    base: currentHead.document,
+    next: args.document,
+    remove: false,
+  });
+  if (diff.widening) {
+    throw new OperationError(
+      'forbidden',
+      `Automatic restore ${args.restoreEffect} refused: widening or re-enabling requires a discretionary Policy decision.`,
+      403
+    );
+  }
+  if (args.restoreEffect === 'workspace-channel-refusal') {
+    const prev = currentHead.document as { readonly channels?: unknown } & Record<string, unknown>;
+    const next = args.document as { readonly channels?: unknown } & Record<string, unknown>;
+    if (prev.channels === 'off' || next.channels !== 'off') {
+      throw new OperationError(
+        'forbidden',
+        'Automatic restore Channel refusal must transition channels to "off" from a non-refused state.',
+        403
+      );
+    }
+    if (!isDeepStrictEqual({ ...prev, channels: 'off' }, next)) {
+      throw new OperationError(
+        'forbidden',
+        'Automatic restore Channel refusal may not modify any setting other than channels="off".',
+        403
+      );
+    }
+  }
+  args.verifyNarrowing(currentHead.document, args.document);
+
+  const revisionId = deriveConfigAutomaticRestoreRevisionId({
+    key,
+    restoreEffect: args.restoreEffect,
+    targetGeneration,
+    predecessorId: currentHead.revisionId,
+    initiatingDecisionId: args.initiatingDecisionId,
+    auditEventId: args.auditEventId,
+    restoreRequestId: args.restoreRequestId,
+    documentDigest,
+  });
+
+  const proposerCols = encodeProposer(args.systemActor);
+  tx.run(
+    `INSERT INTO config_revisions (
+       scope_kind, owner_id, kind, instance_id, revision_id, predecessor_id,
+       document_digest, document_version, schema_version, origin,
+       proposer_kind, proposer_id, proposer_responsible_user_id, reason,
+       decision_id, audit_event_id, published_at, target_generation,
+       request_key, input_hash, approved_candidate_id, rollback_source_revision_id,
+       removed, extensions_json
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'publication', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL)`,
+    key.scopeKind,
+    key.ownerId,
+    key.kind,
+    key.instanceId,
+    revisionId,
+    currentHead.revisionId,
+    documentDigest,
+    descriptor.documentVersion,
+    proposerCols.kind,
+    proposerCols.id,
+    proposerCols.responsibleUserId,
+    args.restoreCause,
+    args.initiatingDecisionId,
+    args.auditEventId,
+    args.publishedAt,
+    targetGeneration,
+    args.requestKey,
+    args.inputHash
+  );
+
+  descriptor.writeBodyInTx(tx, key, revisionId, args.document);
+
+  const updated = tx.run(
+    `UPDATE config_heads SET revision_id = ?
+     WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ? AND revision_id = ?`,
+    revisionId,
+    key.scopeKind,
+    key.ownerId,
+    key.kind,
+    key.instanceId,
+    currentHead.revisionId
+  );
+  if (updated.changes !== 1) {
+    throw new OperationError(
+      'config_revision_conflict',
+      `Concurrent head update detected for ${key.kind}/${key.instanceId}.`,
+      409
+    );
+  }
+
+  const persisted = readConfigHeadInTx(tx, descriptor, key);
+  if (
+    !persisted ||
+    persisted.revisionId !== revisionId ||
+    persisted.documentDigest !== documentDigest ||
+    persisted.targetGeneration !== targetGeneration ||
+    persisted.decisionId !== args.initiatingDecisionId ||
+    persisted.auditEventId !== args.auditEventId
+  ) {
+    throw new OperationError(
+      'recovery_required',
+      `Automatic restore ${args.restoreEffect} failed post-publish readback verification.`,
+      409
+    );
+  }
+
+  return {
+    revision: persisted,
     replayed: false,
   };
 }
