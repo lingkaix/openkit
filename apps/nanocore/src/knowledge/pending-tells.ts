@@ -60,6 +60,10 @@ type Waiting = {
   threadId: string | null;
   turnId: string | null;
 };
+export interface DamagedWaitingTell {
+  readonly id: string;
+  readonly reason: 'pointer_unreadable' | 'missing_teller_audit';
+}
 interface FollowUp {
   requestId: string;
   denied?: boolean;
@@ -157,6 +161,7 @@ export async function waitingTells(
   const added = await notebook.addedSources(prior?.settledThroughRevision, revision);
   const ids = added && [...new Set([...(prior?.pendingTellSourceIds ?? []), ...added])];
   const waiting: Waiting[] = [];
+  const damaged: DamagedWaitingTell[] = [];
   if (!ids || ids.length) {
     const pointers = await notebook.readSourcePointersAsync(revision, ids ?? undefined);
     const parsedSchema = parseScopeKnowledgeSchema(scopeSchemaText);
@@ -164,14 +169,25 @@ export async function waitingTells(
     let read = 0;
     for (const [id, content] of Object.entries(pointers)) {
       if (++read % 8 === 0) await setImmediate(undefined, { signal: history.signal });
-      const pointer = decodeSourcePointer({
-        id,
-        content,
-        ownerScope: owner,
-        knowledgeBaseId,
-        scopeSchemaText,
-        parsedSchema,
-      });
+      let pointer: SourcePointer;
+      try {
+        pointer = decodeSourcePointer({
+          id,
+          content,
+          ownerScope: owner,
+          knowledgeBaseId,
+          scopeSchemaText,
+          parsedSchema,
+        });
+      } catch (error) {
+        if (history.signal?.aborted) throw error;
+        damaged.push({ id, reason: 'pointer_unreadable' });
+        logRedactedErrorCause('knowledge_damaged_tell_isolated', error, {
+          sourceId: id,
+          reason: 'pointer_unreadable',
+        });
+        continue;
+      }
       // Workspace imports retain the capture channel but have no local conversation.
       // Even a direct tell here always names at least the maintenance Thread.
       if (owner.kind === 'workspace' && !pointer.source.originatingThreadId) continue;
@@ -194,12 +210,19 @@ export async function waitingTells(
         const event = events.find(
           (e) => e.resource === resource && e.action === 'knowledge.source.register'
         );
-        if (!event?.actor)
-          throw new OperationError(
-            'recovery_required',
-            'A kept Source has no record of its teller.',
-            409
+        if (!event?.actor) {
+          damaged.push({ id, reason: 'missing_teller_audit' });
+          logRedactedErrorCause(
+            'knowledge_damaged_tell_isolated',
+            new OperationError(
+              'recovery_required',
+              'A kept Source has no record of its teller.',
+              409
+            ),
+            { sourceId: id, reason: 'missing_teller_audit' }
           );
+          continue;
+        }
         if (events.some((e) => e.resource === resource && e.outcome === 'denied')) continue;
         if (
           !ids &&
@@ -211,7 +234,7 @@ export async function waitingTells(
       }
     }
   }
-  return { waiting, revision, state };
+  return { waiting, damaged, revision, state };
 }
 
 /** Reconstruct only the credential presented at capture. Ordinary operation admission decides the rights. */
@@ -441,6 +464,16 @@ export async function followTells(
           error.code === 'thread_busy'
         )
           return;
+        if (
+          !follow.closed &&
+          !permissionDenied(error) &&
+          error instanceof OperationError &&
+          error.code === 'recovery_required'
+        ) {
+          for (const source of same) tried.add(source.id);
+          reportFollowUpError(error);
+          continue;
+        }
         if (!follow.closed && !permissionDenied(error)) throw error;
       }
       if (follow.closed) {
