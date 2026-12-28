@@ -48,6 +48,7 @@ import {
   shutdownAllCoreStorageClients,
   shutdownCoreStorageClient,
 } from './core-write-entry.js';
+import { bindCoreSqlite } from './db.js';
 import { coreDbPath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { wireStorageWorker } from './storage-worker.js';
@@ -55,6 +56,7 @@ import {
   declareShutdownRejection,
   finishDeclaredShutdown,
 } from './test-support/declared-shutdown-rejection.js';
+import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from './test-support/local-user.js';
 import {
   addUserDatabase,
   createStorageFixture,
@@ -112,7 +114,7 @@ vi.mock('./file-worker-client.js', async (importOriginal) => {
   };
 });
 
-const MEMBER = 'usr_00000000-0000-7000-8000-000000000001';
+const MEMBER = FIXTURE_LOCAL_USER_ID;
 const UNPROVED = { code: 'unavailable', commit: 'unknown' };
 const ADMISSION_REFUSED = { code: 'unavailable', commit: 'not-committed' };
 
@@ -283,13 +285,11 @@ function writeCore() {
 }
 
 function arrangePolicyActor(): void {
-  const core = new Database(coreDbPath(fixture.dataRoot));
+  const sqlite = new Database(coreDbPath(fixture.dataRoot));
   try {
-    core
-      .prepare('INSERT OR IGNORE INTO users (id,display_name,email,status) VALUES (?,?,?,?)')
-      .run(MEMBER, 'Member', `${MEMBER}@example.test`, 'active');
+    expect(ensureLocalUser(bindCoreSqlite(sqlite, fixture.dataRoot))).toBe(FIXTURE_LOCAL_USER_ID);
   } finally {
-    core.close();
+    sqlite.close();
   }
   initializeFixturePolicy(fixture);
 }
