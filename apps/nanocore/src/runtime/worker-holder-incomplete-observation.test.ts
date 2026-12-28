@@ -95,7 +95,9 @@ describe('credential holder release fails closed on incomplete observation', () 
         return result;
       });
       await vi.advanceTimersByTimeAsync(1_000);
-      const expected = knownPlaces.length ? knownPlaces : [{ key: launchId, launchId }];
+      const expected: executionStorage.WorkerHolderEndProofQuery[] = knownPlaces.length
+        ? knownPlaces
+        : [{ key: launchId, launchId }];
       expect(readEnds.mock.calls.map(([, queries]) => queries)).toContainEqual(
         expect.arrayContaining(expected)
       );
