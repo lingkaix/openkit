@@ -2,33 +2,31 @@ import {
   GoalBoardChangeOpSchema,
   GoalBoardChangeProposalSchema,
   type GoalCard,
-  type GoalProjectedCompletionCandidate,
-  GoalProjectedCompletionCandidateSchema,
-  type GoalProjectedUpstreamInput,
-  GoalProjectedUpstreamInputSchema,
+  GoalCardSchema,
+  GoalDispositionSchema,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { cardTitle, formatGoalTimestamp } from './goal-authority';
 
-const ProjectedBoardChangeOpSchema = z.discriminatedUnion('op', [
+const ReadableCompletionCandidateSchema = GoalDispositionSchema.options[2].shape.candidate;
+const ReadableBoardChangeOpSchema = z.discriminatedUnion('op', [
   GoalBoardChangeOpSchema.options[0].extend({
-    upstreamInputs: z.array(GoalProjectedUpstreamInputSchema).max(50).optional(),
+    upstreamInputs: GoalCardSchema.shape.upstreamInputs.optional(),
   }),
   GoalBoardChangeOpSchema.options[1].extend({
-    upstreamInputs: z.array(GoalProjectedUpstreamInputSchema).max(50).optional(),
+    upstreamInputs: GoalCardSchema.shape.upstreamInputs.optional(),
   }),
   GoalBoardChangeOpSchema.options[2],
   GoalBoardChangeOpSchema.options[3],
   GoalBoardChangeOpSchema.options[4],
   GoalBoardChangeOpSchema.options[5],
 ]);
-
-const ProjectedBoardChangeProposalSchema = GoalBoardChangeProposalSchema.extend({
-  operations: z.array(ProjectedBoardChangeOpSchema).min(1).max(100),
+const ReadableBoardChangeProposalSchema = GoalBoardChangeProposalSchema.extend({
+  operations: z.array(ReadableBoardChangeOpSchema).min(1).max(100),
 });
-
-type ProjectedBoardChangeOp = z.infer<typeof ProjectedBoardChangeOpSchema>;
-type ProjectedBoardChangeProposal = z.infer<typeof ProjectedBoardChangeProposalSchema>;
+type ReadableBoardChangeOp = z.infer<typeof ReadableBoardChangeOpSchema>;
+type ReadableBoardChangeProposal = z.infer<typeof ReadableBoardChangeProposalSchema>;
+type ReadableCompletionCandidate = z.infer<typeof ReadableCompletionCandidateSchema>;
 
 export interface NamedCardRef {
   readonly id: string;
@@ -51,7 +49,7 @@ export interface DescribedBoardChangeOp {
 
 export interface ParsedBoardChangeProposal {
   readonly complete: true;
-  readonly proposal: ProjectedBoardChangeProposal;
+  readonly proposal: ReadableBoardChangeProposal;
   readonly summary: string;
   readonly operations: readonly DescribedBoardChangeOp[];
 }
@@ -79,7 +77,7 @@ function dispositionWord(disposition: string): string {
 }
 
 function describeUpstreamInput(
-  input: GoalProjectedUpstreamInput,
+  input: GoalCard['upstreamInputs'][number],
   titleById: ReadonlyMap<string, string>
 ): string {
   if (input.kind === 'unavailable') {
@@ -111,7 +109,7 @@ export function parseBoardChangeProposal(
     typeof exactIntent.summary === 'string' && exactIntent.summary.trim()
       ? exactIntent.summary.trim()
       : null;
-  const parsed = ProjectedBoardChangeProposalSchema.safeParse(exactIntent);
+  const parsed = ReadableBoardChangeProposalSchema.safeParse(exactIntent);
   if (!parsed.success) {
     return { complete: false, summary: fallbackSummary };
   }
@@ -137,7 +135,7 @@ export function parseBoardChangeProposal(
   };
 
   const describeOptionalFields = (
-    op: Extract<ProjectedBoardChangeOp, { op: 'card.create' | 'card.edit' }>
+    op: Extract<ReadableBoardChangeOp, { op: 'card.create' | 'card.edit' }>
   ): DescribedBoardChangeOp['fields'] => {
     const fields: Array<{
       readonly label: string;
@@ -324,7 +322,7 @@ export type DescribedAcceptedCard =
 
 export interface ParsedCompletionProposal {
   readonly complete: true;
-  readonly candidate: GoalProjectedCompletionCandidate;
+  readonly candidate: ReadableCompletionCandidate;
   readonly acceptedCards: readonly DescribedAcceptedCard[];
 }
 
@@ -349,7 +347,7 @@ export function parseCompletionProposal(
     (candidate as { summary: string }).summary.trim()
       ? (candidate as { summary: string }).summary.trim()
       : null;
-  const parsed = GoalProjectedCompletionCandidateSchema.safeParse(candidate);
+  const parsed = ReadableCompletionCandidateSchema.safeParse(candidate);
   if (!parsed.success) {
     return { complete: false, summary: fallbackSummary };
   }

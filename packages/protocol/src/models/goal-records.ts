@@ -130,8 +130,7 @@ export const GoalUnavailableAttachmentSchema = z
   })
   .strict();
 
-/** Read-side card input projection: exact Artifact/Item pin or uniform unavailable state. */
-export const GoalProjectedUpstreamInputSchema = z.discriminatedUnion('kind', [
+const GoalReadableUpstreamInputSchema = z.discriminatedUnion('kind', [
   GoalUpstreamInputSchema.options[0],
   GoalUpstreamInputSchema.options[1],
   GoalUnavailableAttachmentSchema,
@@ -178,16 +177,6 @@ export const GoalCompletionCandidateSchema = z.object({
   summary: goalText,
 });
 
-/** Read-side completion candidate projection allowing uniform unavailable attachment placeholders. */
-export const GoalProjectedCompletionCandidateSchema = z.object({
-  intentRevision: goalRevision,
-  intent: goalText,
-  evidence: z.array(z.union([GoalEvidenceSchema, GoalUnavailableAttachmentSchema])).max(200),
-  acceptedCards: z.array(z.union([GoalAcceptedCardRefSchema, GoalUnavailableAttachmentSchema])),
-  unresolvedWork: z.array(goalText),
-  summary: goalText,
-});
-
 /** Terminal Goal disposition records the actual human decider. */
 export const GoalDispositionSchema = z.discriminatedUnion('kind', [
   z.object({
@@ -204,7 +193,10 @@ export const GoalDispositionSchema = z.discriminatedUnion('kind', [
   }),
   z.object({
     kind: z.literal('accepted'),
-    candidate: GoalProjectedCompletionCandidateSchema,
+    candidate: GoalCompletionCandidateSchema.extend({
+      evidence: z.array(z.union([GoalEvidenceSchema, GoalUnavailableAttachmentSchema])).max(200),
+      acceptedCards: z.array(z.union([GoalAcceptedCardRefSchema, GoalUnavailableAttachmentSchema])),
+    }),
     pendingRequestId: goalId,
     actorId: UserIdSchema,
     at: goalTimestamp,
@@ -363,7 +355,7 @@ export const GoalCardSchema = z
     dueAt: goalTimestamp.nullable(),
     dueAtRequired: z.boolean(),
     /** Pinned upstream delivery inputs (linked by sourceCardId+sourceDeliveryItemId) and standalone baseline inputs. */
-    upstreamInputs: z.array(GoalProjectedUpstreamInputSchema).max(50),
+    upstreamInputs: z.array(GoalReadableUpstreamInputSchema).max(50),
     acceptedDelivery: GoalAcceptedDeliverySchema.nullable(),
     designatedKnowledgePages: z.array(z.string().trim().min(1).max(512)).max(50),
     stopping: z
@@ -584,7 +576,7 @@ export const GoalViewSchema = z.object({
     .strictObject({
       cardId: goalId,
       revision: goalRevision,
-      upstreamInputs: z.array(GoalProjectedUpstreamInputSchema).max(50),
+      upstreamInputs: z.array(GoalReadableUpstreamInputSchema).max(50),
     })
     .optional(),
   cards: z.array(GoalCardSchema),
@@ -653,8 +645,6 @@ export type GoalCard = z.infer<typeof GoalCardSchema>;
 export type GoalCardDisposition = z.infer<typeof GoalCardDispositionSchema>;
 /** Pinned upstream input type (write/storage). */
 export type GoalUpstreamInput = z.infer<typeof GoalUpstreamInputSchema>;
-/** Projected upstream input type (read-side, may be unavailable). */
-export type GoalProjectedUpstreamInput = z.infer<typeof GoalProjectedUpstreamInputSchema>;
 /** Projected unavailable attachment placeholder type. */
 export type GoalUnavailableAttachment = z.infer<typeof GoalUnavailableAttachmentSchema>;
 /** Accepted card completion ref type. */
@@ -671,10 +661,6 @@ export type GoalBoardChangeOp = z.infer<typeof GoalBoardChangeOpSchema>;
 export type GoalBoardChangeProposal = z.infer<typeof GoalBoardChangeProposalSchema>;
 /** Captured Goal completion candidate type (write/storage). */
 export type GoalCompletionCandidate = z.infer<typeof GoalCompletionCandidateSchema>;
-/** Projected Goal completion candidate type (read-side). */
-export type GoalProjectedCompletionCandidate = z.infer<
-  typeof GoalProjectedCompletionCandidateSchema
->;
 /** Derived board issue type. */
 export type GoalBoardIssue = z.infer<typeof GoalBoardIssueSchema>;
 /** Joined Goal read projection type. */
