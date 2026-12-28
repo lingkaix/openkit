@@ -221,7 +221,7 @@
       "versionMarkerOrIdentity": "J(core), Host and physical Epoch identify the exclusion, with restore ID and creation time.",
       "readerBoundary": "C/storage/schema/vault-material.ts defines exclusions for a restored deployment.",
       "fixtureSources": "C/storage/vault-owner-upgrade.contract.test.ts",
-      "gapOrLimit": "Reserved. Whole deployment history stays outside Workspace copies and exports."
+      "gapOrLimit": "C/hosts/nanohost-lifecycle.ts refuses an excluded Host Epoch at readiness. Whole deployment history stays outside Workspace copies and exports."
     },
     {
       "family": "Vault Login quota observations",

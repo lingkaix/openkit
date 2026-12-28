@@ -535,6 +535,22 @@
       "traces": "D-P5, D-P8"
     },
     {
+      "id": "BU-10",
+      "kind": "rule",
+      "source": "docs/roles/builder.md:31",
+      "projection": true,
+      "enforcedBy": "judgment",
+      "traces": "D-P4, D-P8, D-P13, D-P15"
+    },
+    {
+      "id": "BU-11",
+      "kind": "rule",
+      "source": "docs/roles/builder.md:32",
+      "projection": true,
+      "enforcedBy": "judgment",
+      "traces": "D-P4, D-P6"
+    },
+    {
       "id": "BU-2",
       "kind": "rule",
       "source": "docs/roles/builder.md:23",
@@ -589,6 +605,14 @@
       "projection": true,
       "enforcedBy": "judgment (FLAG: keep only if ablation shows value)",
       "traces": "D-P8, WCW"
+    },
+    {
+      "id": "BU-9",
+      "kind": "rule",
+      "source": "docs/roles/builder.md:30",
+      "projection": true,
+      "enforcedBy": "judgment",
+      "traces": "D-P4, D-P15"
     },
     {
       "id": "C-A1",
@@ -3131,6 +3155,42 @@
     },
     {
       "kind": "rule-trace",
+      "from": "BU-10",
+      "to": "D-P13",
+      "source": "docs/roles/builder.md:31"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "BU-10",
+      "to": "D-P15",
+      "source": "docs/roles/builder.md:31"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "BU-10",
+      "to": "D-P4",
+      "source": "docs/roles/builder.md:31"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "BU-10",
+      "to": "D-P8",
+      "source": "docs/roles/builder.md:31"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "BU-11",
+      "to": "D-P4",
+      "source": "docs/roles/builder.md:32"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "BU-11",
+      "to": "D-P6",
+      "source": "docs/roles/builder.md:32"
+    },
+    {
+      "kind": "rule-trace",
       "from": "BU-2",
       "to": "D-P14",
       "source": "docs/roles/builder.md:23"
@@ -3206,6 +3266,18 @@
       "from": "BU-8",
       "to": "WCW",
       "source": "docs/roles/builder.md:29"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "BU-9",
+      "to": "D-P15",
+      "source": "docs/roles/builder.md:30"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "BU-9",
+      "to": "D-P4",
+      "source": "docs/roles/builder.md:30"
     },
     {
       "kind": "rule-trace",

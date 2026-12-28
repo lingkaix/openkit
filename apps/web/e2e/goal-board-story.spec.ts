@@ -509,13 +509,15 @@ test('A-FLT-57/A-WRK-16: the board supports a parallel question, an exact edit a
   expect(secondDraft).toBeTruthy();
   await operation('goal.entry.add', {
     ...address,
-    cardId,
     entry: {
+      goalId,
+      cardId,
+      cardRevision,
       kind: 'review',
       outcome: 'accept',
+      category: 'quality',
       deliveryItemId: secondDraft!.id,
       deliveryDigest: `sha256:${sha256CanonicalJson(secondDraft)}`,
-      requirementRevision: cardRevision,
       body: 'Scale bar verified.',
     },
   });
@@ -525,6 +527,7 @@ test('A-FLT-57/A-WRK-16: the board supports a parallel question, an exact edit a
   });
 
   // Have the Coordinator propose completion acceptance, then accept completion from the board UI.
+  const completionIntentRevision = (await read()).goal!.intentRevision;
   let completionProposed = false;
   coordinatorBehavior = (request) => {
     const last = lastToolResult(request);
@@ -538,7 +541,7 @@ test('A-FLT-57/A-WRK-16: the board supports a parallel question, an exact edit a
             arguments: {
               candidate: {
                 intent: 'Publish the trail field guide',
-                intentRevision: dispatchIntentRevision,
+                intentRevision: completionIntentRevision,
                 evidence: [{ kind: 'item', id: secondDraft!.id }],
                 unresolvedWork: [],
                 summary: 'Trail map sheet with scale bar accepted.',
@@ -551,11 +554,25 @@ test('A-FLT-57/A-WRK-16: the board supports a parallel question, an exact edit a
     return { text: 'Completion proposed for acceptance.' };
   };
   await waitCoordinatorIdle(goalThreadId);
-  await operation('turn.start', {
-    workspaceId,
-    threadId: goalThreadId,
-    input: 'Propose Goal completion now that the trail map sheet is accepted.',
+  await operation('goal.entry.add', {
+    ...address,
+    entry: {
+      goalId,
+      cardId: null,
+      cardRevision: null,
+      kind: 'note',
+      body: 'Propose Goal completion now that the trail map sheet is accepted.',
+    },
   });
+  await expect
+    .poll(
+      async () => {
+        if (toolErrors.length > 0) throw new Error(`Tool error: ${JSON.stringify(toolErrors)}`);
+        return (await read()).requests.some((r) => r.state === 'pending');
+      },
+      { timeout: 30_000 }
+    )
+    .toBe(true);
   await waitCoordinatorIdle(goalThreadId);
   await page.reload();
   await expect(page.getByRole('heading', { level: 3, name: 'Completion acceptance' })).toBeVisible({

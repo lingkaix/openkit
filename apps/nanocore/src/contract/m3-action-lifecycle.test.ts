@@ -52,7 +52,7 @@ import { OPENKIT_GENERATIVE_MCP_ID } from '../runtime/built-in-tool-servers.js';
 import { workerEntry } from '../runtime/worker-operation-entry.js';
 import { readWorkerConnectorSupply } from '../runtime/worker-supply.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { seedActionRequesters } from '../test-support/action-requester.js';
 import { copyRoot, disposeCores } from '../test-support/core-process.js';
@@ -1280,6 +1280,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       kind: 'user',
       userId: team.member.userId,
       isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
     });
     const wsTarget = await workspaceTarget(dataRoot, team.workspaceId, { access: 'write' });
     const gateReader = {
