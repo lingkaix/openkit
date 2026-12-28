@@ -20,7 +20,11 @@ import { compileServerPolicy } from '../policy/admitted-document.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { workspaceGenerationPath } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
 
 const OWNER = 'usr_00000000-0000-7000-8000-000000000001';
 const PEER = 'usr_00000000-0000-7000-8000-000000000002';
@@ -36,6 +40,7 @@ beforeEach(() => {
   );
   insertUser.run(OWNER, 'Owner', 'owner@example.test');
   insertUser.run(PEER, 'Peer', 'peer@example.test');
+  initializeFixturePolicy(fixture);
 });
 
 afterEach(async () => {
