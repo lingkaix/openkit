@@ -1611,7 +1611,7 @@ export class RuntimeConfigFileService {
   "runtime": {
     "kind": "codex",
     "adapter": "codex",
-    "version": "0.169.0",
+    "version": "0.180.0",
     "image": {
       "kind": "reference",
       "ref": ${JSON.stringify(workerImage.reference ?? DEV_WORKER_IMAGE_REF)},

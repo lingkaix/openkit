@@ -6,7 +6,7 @@ What the records mean is defined in [Protocol](../../docs/core/protocol.md) and 
 
 The Vault administration evidence of an older Audit event can include its file backend. New events retain the evidence kind alone. A Workspace restore report names items left without a value and identifies a restore that needs confirmation.
 
-Vault operation metadata distinguishes item writes, showing a value, grant administration and withdrawal for Workspace and personal items.
+Vault operation metadata distinguishes item writes, showing a value, grant administration and withdrawal for Workspace and personal items. The Server operations for reviewing a restored deployment, confirming it and declaring an earlier place stopped use the [Vault operation schemas](../app-api-schemas/src/vault-operations.ts).
 
 ## Boundaries
 

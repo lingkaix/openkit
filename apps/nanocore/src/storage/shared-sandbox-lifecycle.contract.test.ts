@@ -11,14 +11,17 @@
  * - docs/core/retained-format-register.json (0003_multi_harness_sandbox, sbx-drain:, sbx-fence:, sp-j1:, sp-j2:)
  */
 
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
+import { hashPassword } from 'better-auth/crypto';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { readBetterAuthOffMain, writeBetterAuthOffMain } from '../auth/identity-storage.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import {
   recordUnavailableWorkerFiles,
@@ -58,14 +61,14 @@ import {
   copyRoot,
   disposeCores,
   ok,
-  openSession,
   runRestoreCommand,
   startCore,
+  WEB_ORIGIN,
 } from '../test-support/core-process.js';
 import { startModelProvider } from '../test-support/model-provider-stub.js';
 import { seedWorkers } from '../test-support/outside-host.js';
 import { prepareDatabases } from './boot-preparation.js';
-import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { shutdownAllCoreStorageClients, shutdownCoreStorageClient } from './core-write-entry.js';
 import type { StorageWriteTx } from './core-write-operation-table.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { applyServerOwnerJournal } from './migrate.js';
@@ -504,7 +507,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
          protocol_version, capabilities_json, max_open_sessions, max_active_turns,
          open_session_count, active_turn_count, lifecycle_state, drain_state,
          next_sequence, operation_state, created_at, updated_at
-       ) VALUES (1, ?, ?, 'hbind_upg', 'compat_same', 'codex', 'codex', '0.169.0',
+       ) VALUES (1, ?, ?, 'hbind_upg', 'compat_same', 'codex', 'codex', '0.180.0',
                  1, '{}', 2, 1, 1, 1, 'ready', 'accepting', 1, 'idle', ?, ?)`
     ).run(harnessId, sandboxId, BASE_TIME, BASE_TIME);
     nh.prepare(
@@ -675,7 +678,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       agentId: 'codex-a',
       principalId: userId,
       adapterId: 'codex',
-      adapterVersion: '0.169.0',
+      adapterVersion: '0.180.0',
       runtimeFamily: 'codex',
       imageDigest: IMAGE_DIGEST,
       storageRef: sbx.storageRef,
@@ -768,7 +771,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
         agentId: 'codex-b',
         principalId: userId,
         adapterId: 'pi',
-        adapterVersion: '1.5.2',
+        adapterVersion: '1.11.0',
         runtimeFamily: 'pi',
         imageDigest: IMAGE_DIGEST,
         storageRef: sbx.storageRef,
@@ -788,7 +791,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       })
     ).rejects.toMatchObject({ code: 'recovery_required' });
 
-    // Worker B joins with a second Harness instance of the EXACT SAME compatibility kind ('codex' 0.169.0)!
+    // Worker B joins with a second Harness instance of the EXACT SAME compatibility kind ('codex' 0.180.0)!
     await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
       kind: 'join-participant',
       sandboxRuntimeId: sbx.sandboxRuntimeId,
@@ -801,7 +804,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       agentId: 'codex-b',
       principalId: userId,
       adapterId: 'codex',
-      adapterVersion: '0.169.0',
+      adapterVersion: '0.180.0',
       runtimeFamily: 'codex',
       imageDigest: IMAGE_DIGEST,
       storageRef: sbx.storageRef,
@@ -1203,7 +1206,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       agentId: 'pi-neighbour',
       principalId: userId,
       adapterId: 'pi',
-      adapterVersion: '1.5.2',
+      adapterVersion: '1.11.0',
       runtimeFamily: 'pi',
       imageDigest: IMAGE_DIGEST,
       storageRef: sbx.storageRef,
@@ -2029,7 +2032,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       agentId: 'codex-a',
       principalId: userId,
       adapterId: 'codex',
-      adapterVersion: '0.169.0',
+      adapterVersion: '0.180.0',
       runtimeFamily: 'codex',
       imageDigest: IMAGE_DIGEST,
       storageRef: sbx.storageRef,
@@ -2062,7 +2065,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       agentId: 'codex-b',
       principalId: userId,
       adapterId: 'codex',
-      adapterVersion: '0.169.0',
+      adapterVersion: '0.180.0',
       runtimeFamily: 'codex',
       imageDigest: IMAGE_DIGEST,
       storageRef: sbx.storageRef,
@@ -2169,7 +2172,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       agentId: 'codex-c',
       principalId: userId,
       adapterId: 'codex',
-      adapterVersion: '0.169.0',
+      adapterVersion: '0.180.0',
       runtimeFamily: 'codex',
       imageDigest: IMAGE_DIGEST,
       storageRef: sbx2.storageRef,
@@ -2203,7 +2206,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
         agentId: 'codex-d',
         principalId: userId,
         adapterId: 'codex',
-        adapterVersion: '0.169.0',
+        adapterVersion: '0.180.0',
         runtimeFamily: 'codex',
         imageDigest: IMAGE_DIGEST,
         storageRef: sbx2.storageRef,
@@ -2235,7 +2238,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       agentId: 'codex-d',
       principalId: userId,
       adapterId: 'codex',
-      adapterVersion: '0.169.0',
+      adapterVersion: '0.180.0',
       runtimeFamily: 'codex',
       imageDigest: IMAGE_DIGEST,
       storageRef: sbx2.storageRef,
@@ -2313,7 +2316,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       agentId: 'codex-slot-a',
       principalId: userId,
       adapterId: 'codex',
-      adapterVersion: '0.169.0',
+      adapterVersion: '0.180.0',
       runtimeFamily: 'codex',
       imageDigest: IMAGE_DIGEST,
       storageRef: sbx.storageRef,
@@ -2374,7 +2377,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       agentId: 'pi-slot-b',
       principalId: userId,
       adapterId: 'pi',
-      adapterVersion: '1.5.2',
+      adapterVersion: '1.11.0',
       runtimeFamily: 'pi',
       imageDigest: IMAGE_DIGEST,
       storageRef: sbx.storageRef,
@@ -2417,7 +2420,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
         agentId: 'codex-slot-a2',
         principalId: userId,
         adapterId: 'codex',
-        adapterVersion: '0.169.0',
+        adapterVersion: '0.180.0',
         runtimeFamily: 'codex',
         imageDigest: IMAGE_DIGEST,
         storageRef: sbx.storageRef,
@@ -2452,7 +2455,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
         agentId: 'codex-slot-c',
         principalId: userId,
         adapterId: 'codex',
-        adapterVersion: '0.169.0',
+        adapterVersion: '0.180.0',
         runtimeFamily: 'codex',
         imageDigest: IMAGE_DIGEST,
         storageRef: sbx.storageRef,
@@ -2507,7 +2510,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
         agentId: 'codex-slot-c',
         principalId: userId,
         adapterId: 'codex',
-        adapterVersion: '0.169.0',
+        adapterVersion: '0.180.0',
         runtimeFamily: 'codex',
         imageDigest: IMAGE_DIGEST,
         storageRef: sbx.storageRef,
@@ -2607,7 +2610,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       agentId: 'codex-slot-c',
       principalId: userId,
       adapterId: 'codex',
-      adapterVersion: '0.169.0',
+      adapterVersion: '0.180.0',
       runtimeFamily: 'codex',
       imageDigest: IMAGE_DIGEST,
       storageRef: sbx.storageRef,
@@ -2687,7 +2690,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       agentId: 'codex-rev-a',
       principalId: userId,
       adapterId: 'codex',
-      adapterVersion: '0.169.0',
+      adapterVersion: '0.180.0',
       runtimeFamily: 'codex',
       imageDigest: IMAGE_DIGEST,
       storageRef: sbx.storageRef,
@@ -2769,7 +2772,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
         agentId: 'pi-rev-c',
         principalId: userId,
         adapterId: 'pi',
-        adapterVersion: '1.5.2',
+        adapterVersion: '1.11.0',
         runtimeFamily: 'pi',
         imageDigest: IMAGE_DIGEST,
         storageRef: sbx.storageRef,
@@ -2825,7 +2828,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       agentId: 'pi-rev-c',
       principalId: userId,
       adapterId: 'pi',
-      adapterVersion: '1.5.2',
+      adapterVersion: '1.11.0',
       runtimeFamily: 'pi',
       imageDigest: IMAGE_DIGEST,
       storageRef: sbx.storageRef,
@@ -2908,7 +2911,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
           agentId: 'codex-drain-a',
           principalId: userId,
           adapterId: 'codex',
-          adapterVersion: '0.169.0',
+          adapterVersion: '0.180.0',
           runtimeFamily: 'codex',
           imageDigest: IMAGE_DIGEST,
           storageRef: sbx.storageRef,
@@ -2941,7 +2944,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
           agentId: 'pi-drain-b',
           principalId: userId,
           adapterId: 'pi',
-          adapterVersion: '1.5.2',
+          adapterVersion: '1.11.0',
           runtimeFamily: 'pi',
           imageDigest: IMAGE_DIGEST,
           storageRef: sbx.storageRef,
@@ -3174,7 +3177,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
         agentId: pid === 'sp_a' ? 'codex' : 'pi',
         principalId: userId,
         adapterId: pid === 'sp_a' ? 'codex' : 'pi',
-        adapterVersion: pid === 'sp_a' ? '0.169.0' : '1.5.2',
+        adapterVersion: pid === 'sp_a' ? '0.180.0' : '1.11.0',
         runtimeFamily: pid === 'sp_a' ? 'codex' : 'pi',
         imageDigest: IMAGE_DIGEST,
         storageRef: sbx.storageRef,
@@ -3266,7 +3269,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
         agentId: 'codex',
         principalId: userId,
         adapterId: 'codex',
-        adapterVersion: '0.169.0',
+        adapterVersion: '0.180.0',
         runtimeFamily: 'codex',
         imageDigest: IMAGE_DIGEST,
         storageRef: sbx.storageRef,
@@ -3560,7 +3563,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       agentId: 'codex-ok',
       principalId: userId,
       adapterId: 'codex',
-      adapterVersion: '0.169.0',
+      adapterVersion: '0.180.0',
       runtimeFamily: 'codex',
       imageDigest: IMAGE_DIGEST,
       storageRef: sbxHealthy.storageRef,
@@ -3635,7 +3638,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       agentId: 'pi-ok',
       principalId: userId,
       adapterId: 'pi',
-      adapterVersion: '1.5.2',
+      adapterVersion: '1.11.0',
       runtimeFamily: 'pi',
       imageDigest: IMAGE_DIGEST,
       storageRef: sbxHealthy.storageRef,
@@ -3772,7 +3775,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       agentId: 'codex',
       principalId: userId,
       adapterId: 'codex',
-      adapterVersion: '0.169.0',
+      adapterVersion: '0.180.0',
       runtimeFamily: 'codex',
       imageDigest: IMAGE_DIGEST,
       storageRef: legacySbx.storageRef,
@@ -3799,7 +3802,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
         agentId: 'pi',
         principalId: userId,
         adapterId: 'pi',
-        adapterVersion: '1.5.2',
+        adapterVersion: '1.11.0',
         runtimeFamily: 'pi',
         imageDigest: IMAGE_DIGEST,
         storageRef: legacySbx.storageRef,
@@ -3870,7 +3873,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
         agentId: 'pi',
         principalId: userId,
         adapterId: 'pi',
-        adapterVersion: '1.5.2',
+        adapterVersion: '1.11.0',
         runtimeFamily: 'pi',
         imageDigest: IMAGE_DIGEST,
         storageRef: s8Sbx.storageRef,
@@ -4052,7 +4055,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
          protocol_version, capabilities_json, max_open_sessions, max_active_turns,
          open_session_count, active_turn_count, lifecycle_state, drain_state,
          next_sequence, operation_state, created_at, updated_at
-       ) VALUES (1, ?, ?, 'hbind_bkp', 'compat_bkp', 'codex', 'codex', '0.169.0',
+       ) VALUES (1, ?, ?, 'hbind_bkp', 'compat_bkp', 'codex', 'codex', '0.180.0',
                  1, '{}', 2, 1, 1, 1, 'ready', 'accepting', 1, 'idle', ?, ?)`
     ).run(bkpHarnessId, drainedSbxId, pastDrainedAt, pastDrainedAt);
     nh.prepare(
@@ -4151,6 +4154,33 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     );
     expect(restoreRes.code, restoreRes.output).toBe(0);
 
+    // With no replaced deployment, issue a fresh sign-in for the original owner before boot.
+    const password = randomUUID();
+    try {
+      expect(
+        await readBetterAuthOffMain(restoredRoot, { action: 'count', model: 'account' })
+      ).toEqual({
+        kind: 'count',
+        count: 0,
+      });
+      const now = new Date();
+      const issued = await writeBetterAuthOffMain(restoredRoot, {
+        kind: 'credential-account-create',
+        record: {
+          id: allocateEntityId('acct'),
+          accountId: owner.userId,
+          userId: owner.userId,
+          providerId: 'credential',
+          password: await hashPassword(password),
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
+      expect(issued.ok).toBe(true);
+    } finally {
+      await shutdownCoreStorageClient(restoredRoot);
+    }
+
     // Restored Core starts cleanly where the old Sandbox no longer exists, keeps Draining Sandbox un-reusable,
     // serves both Threads, and Workspace archive still fences subsequent writes cleanly!
     const restoredCore = await startCore({
@@ -4158,7 +4188,18 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       mode: 'server',
       identified: true,
     });
-    const restoredOwner = await openSession(restoredCore, 'owner');
+    const signIn = await restoredCore.send('/api/auth/sign-in/email', {
+      headers: { 'content-type': 'application/json', origin: WEB_ORIGIN },
+      body: JSON.stringify({ email: owner.email, password }),
+    });
+    expect(signIn.ok).toBe(true);
+    const { user } = (await signIn.json()) as { user: { id: string } };
+    expect(user.id).toBe(owner.userId);
+    const cookie = signIn.headers
+      .getSetCookie()
+      .map((value) => value.split(';')[0])
+      .join('; ');
+    const restoredOwner = { session: { cookie } };
     const freshThread = ok(
       await restoredCore.call(
         'thread.create',

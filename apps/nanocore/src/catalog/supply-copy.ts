@@ -78,7 +78,7 @@ export interface CatalogToolResetTargetProjection {
 
 /**
  * Pure read-only tool reset projection for restore inspection and activation (`M3 -> M1`).
- * Uses the exact same `enabledTargets` and `keepTarget` decision as `disableCatalogToolsOnRestore`.
+ * Uses the same enabled targets as `disableCatalogToolsOnRestore`: local equality cannot prove an outside destination is unchanged.
  */
 export interface CatalogToolResetProjection {
   readonly available: boolean;
@@ -116,12 +116,7 @@ function audiencesOfTarget(
 export function projectCatalogToolResetInTx(
   tx: StorageReadTx,
   catalogPath: string,
-  owner: ResourceCatalogOwner,
-  options?: {
-    readonly keepTarget?:
-      | ((target: CatalogTargetRef, currentCatalog: ResourceCatalogDocument) => boolean)
-      | undefined;
-  }
+  owner: ResourceCatalogOwner
 ): CatalogToolResetProjection {
   if (!existsSync(catalogPath)) {
     return {
@@ -170,14 +165,13 @@ export function projectCatalogToolResetInTx(
   const view = prepareCatalogDigestView(catalog);
   const projected: CatalogToolResetTargetProjection[] = allEnabled.map((target) => {
     const key = catalogTargetKey(target);
-    const keep = options?.keepTarget ? options.keepTarget(target, catalog) : false;
     return {
       targetKind: target.targetKind as 'mcp' | 'connector',
       targetId: target.targetId,
       targetKey: key,
       digest: computeCatalogTargetDigest(catalog, owner, target, view),
       audiences: audiencesOfTarget(catalog, target),
-      action: keep ? 'keep' : 'disable',
+      action: 'disable',
     };
   });
   return {
@@ -185,28 +179,9 @@ export function projectCatalogToolResetInTx(
     reason: 'confirmed',
     catalogRevision: catalog.revision,
     enabledTargets: projected,
-    disabledTargets: projected.filter((item) => item.action === 'disable'),
-    keptTargets: projected.filter((item) => item.action === 'keep'),
+    disabledTargets: projected,
+    keptTargets: [],
   };
-}
-
-/**
- * Reads a replaced catalog together with its DB confirmation proof and returns the canonical
- * `computeCatalogTargetDigest` of every currently enabled tool or connector target, or `null` when
- * the catalog or its proof cannot be read or verified.
- */
-export function inspectConfirmedEnabledSupplyDigestsInTx(
-  tx: StorageReadTx,
-  catalogPath: string,
-  owner: ResourceCatalogOwner
-): ReadonlyMap<CatalogTargetKey, string> | null {
-  const projection = projectCatalogToolResetInTx(tx, catalogPath, owner);
-  if (!projection.available) return null;
-  const digests = new Map<CatalogTargetKey, string>();
-  for (const target of projection.enabledTargets) {
-    digests.set(target.targetKey, target.digest);
-  }
-  return digests;
 }
 
 /**
@@ -221,9 +196,6 @@ export function disableCatalogToolsOnRestore(input: {
   readonly now: string;
   readonly actor: ActorRef;
   readonly requestId: string;
-  readonly keepTarget?:
-    | ((target: CatalogTargetRef, currentCatalog: ResourceCatalogDocument) => boolean)
-    | undefined;
   readonly actionPrefix?:
     | 'workspace.restore.supply-deactivate'
     | 'backup.restore.supply-deactivate'
@@ -232,11 +204,7 @@ export function disableCatalogToolsOnRestore(input: {
   const { tx, catalogPath, owner, now, actor, requestId } = input;
   if (!existsSync(catalogPath)) return [];
   const current = readResourceCatalogAt(catalogPath, owner);
-  const allEnabled = enabledTargets(current);
-  if (allEnabled.length === 0) return [];
-  const targets = input.keepTarget
-    ? allEnabled.filter((target) => !input.keepTarget!(target, current))
-    : allEnabled;
+  const targets = enabledTargets(current);
   if (targets.length === 0) return [];
 
   const disableKeys = new Set(targets.map((target) => catalogTargetKey(target)));

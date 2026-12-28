@@ -1,9 +1,9 @@
 const TEST_WORKER_LIVE_REPORT = {
   contract: 'openkit-worker-v2',
   adapters: [
-    { kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] },
-    { kind: 'opencode', nativeVersion: '2.3.0', features: [] },
-    { kind: 'pi', nativeVersion: '1.5.2', features: ['turn.steer'] },
+    { kind: 'codex', nativeVersion: '0.180.0', features: ['turn.steer'] },
+    { kind: 'opencode', nativeVersion: '2.4.3', features: [] },
+    { kind: 'pi', nativeVersion: '1.11.0', features: ['turn.steer'] },
   ],
 };
 
@@ -10044,7 +10044,7 @@ function nativeLoginHolderFixture(mode: 'harness' | 'gateway' = 'harness') {
         profileId: null,
         displayName: 'Codex holder',
         runtimeKind: 'codex',
-        runtimeVersion: '0.166.0',
+        runtimeVersion: '0.180.0',
         instructions: [],
         capabilityRequests: [],
       },

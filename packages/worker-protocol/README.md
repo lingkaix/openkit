@@ -7,7 +7,7 @@
 - `nanohost-objects.ts`: what Core wants to exist on a Host, and what the Host reports.
 - `HostImagePresenceResultSchema` describes one archive read. Its digest identifies the query even when the archive is absent. The object phase `absent` concerns the lifetime of the object.
 - `worker-contract.ts`: what a Worker image must report about itself, and the table of agent versions that Core accepts.
-- `adapter-supply.ts` and `release-adapter-kinds.ts`: which kinds of Skills each agent can get, and the names of the agents. Core refuses what is not in the table; a report of a Worker adds nothing.
+- `adapter-supply.ts` and `release-adapter-kinds.ts`: which kinds of Skills each agent can get, and the names of the agents. Change the table with the [Worker runtime pins](../../containers/worker-runtimes/versions.json). Core refuses what is not in the table; a report of a Worker adds nothing.
 - `credential-helper.ts`: how a credential program in the Sandbox asks for a secret.
 - `native-environment.ts`: the public environment values of an agent. It lists the names that nobody can set, because the shim or the agent adapter needs them. It is an entry of its own (`@openkit/worker-protocol/native-environment`) that also works in a browser.
 

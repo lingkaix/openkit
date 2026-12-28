@@ -192,24 +192,22 @@ it.each(['workspace', 'deployment'] as const)(
       if (scope === 'workspace') {
         restore(captured, later, 'owner', readable ? [] : ['members and invitations']);
       } else {
-        const facts = {
-          workspaceId: 'ws',
-          activeUserIds: new Set(['owner', 'member']),
-          now: new Date(AT),
-        };
+        const snapshot = readable ? readWorkspaceMembershipForRestoreInTx(later.tx, 'ws') : null;
         controlStoreFor(captured.sqlite).write((tx) => {
-          reconcileWorkspaceMembershipOnRestoreInTx(
-            tx,
-            readable
-              ? {
-                  ...facts,
-                  mode: 'compare',
-                  presentOwnerUserId: 'owner',
-                  replaced: readWorkspaceMembershipForRestoreInTx(later.tx, 'ws'),
-                }
-              : { ...facts, mode: 'capture', ownerUserId: 'owner' }
-          );
+          reconcileWorkspaceMembershipOnRestoreInTx(tx, {
+            workspaceId: 'ws',
+            ownerUserId: 'owner',
+            capturedUsers: new Map([
+              ['owner', 'active'],
+              ['member', 'active'],
+            ]),
+            capturedServerPolicy: { schemaVersion: 1, statements: [] },
+            capturedWorkspacePolicy: { schemaVersion: 1, statements: [] },
+            now: new Date(AT),
+          });
         });
+        if (snapshot)
+          expect(readWorkspaceMembershipForRestoreInTx(later.tx, 'ws')).toEqual(snapshot);
       }
       const restored = identities(captured);
       if (scope === 'deployment') {
@@ -310,15 +308,19 @@ it('whole-deployment restore returns captured memberships without intersecting r
   const store = controlStoreFor(backup.sqlite);
   store.write((tx) => {
     reconcileWorkspaceMembershipOnRestoreInTx(tx, {
-      mode: 'compare',
       workspaceId: 'ws',
-      replaced: snapshot,
-      presentOwnerUserId: 'owner',
-      activeUserIds: new Set(['owner', 'member-at-capture']),
+      ownerUserId: 'owner',
+      capturedUsers: new Map([
+        ['owner', 'active'],
+        ['member-at-capture', 'active'],
+        ['for-pending-inv', 'active'],
+      ]),
+      capturedServerPolicy: { schemaVersion: 1, statements: [] },
+      capturedWorkspacePolicy: { schemaVersion: 1, statements: [] },
       now: new Date('2026-12-26T18:00:00.000Z'),
     });
   });
-
+  expect(readWorkspaceMembershipForRestoreInTx(live.tx, 'ws')).toEqual(snapshot);
   // Captured active member survives without later-state intersection and keeps its captured membership_id.
   expect(memberIdOf(backup, 'member-at-capture')).toBe(capturedMemberId);
   expect(backup.members()).toEqual([
@@ -331,16 +333,17 @@ it('whole-deployment restore returns captured memberships without intersecting r
   expect(() =>
     controlStoreFor(backupRemovedOwner.sqlite).write((tx) => {
       reconcileWorkspaceMembershipOnRestoreInTx(tx, {
-        mode: 'capture',
         workspaceId: 'ws',
         ownerUserId: 'owner',
-        activeUserIds: new Set(['owner']),
+        capturedUsers: new Map([['owner', 'active']]),
+        capturedServerPolicy: { schemaVersion: 1, statements: [] },
+        capturedWorkspacePolicy: { schemaVersion: 1, statements: [] },
         now: new Date('2026-12-26T18:00:00.000Z'),
       });
     })
   ).toThrow(RestoreAuthorityBlockedError);
 
-  // Deleted Workspace mode keeps non-owner members removed without fabricating an absent owner.
+  // Later deletion cannot strip captured memberships or revive invitation proofs.
   const deletedWs = people(
     [
       ['owner', 'active', 1],
@@ -348,18 +351,34 @@ it('whole-deployment restore returns captured memberships without intersecting r
     ],
     [['inv-del', 'pending', 1]]
   );
-  controlStoreFor(deletedWs.sqlite).write((tx) => {
-    reconcileWorkspaceMembershipOnRestoreInTx(tx, {
-      mode: 'deleted',
+  const otherId = memberIdOf(deletedWs, 'other');
+  const ownerId = memberIdOf(deletedWs, 'owner');
+  const restored = controlStoreFor(deletedWs.sqlite).write((tx) => {
+    return reconcileWorkspaceMembershipOnRestoreInTx(tx, {
       workspaceId: 'ws',
-      presentOwnerUserId: 'owner',
-      activeUserIds: new Set(['owner']),
+      ownerUserId: 'owner',
+      capturedUsers: new Map([
+        ['owner', 'active'],
+        ['other', 'active'],
+        ['for-inv-del', 'active'],
+      ]),
+      capturedServerPolicy: { schemaVersion: 1, statements: [] },
+      capturedWorkspacePolicy: { schemaVersion: 1, statements: [] },
       now: new Date('2026-12-26T18:00:00.000Z'),
     });
   });
+  expect(restored).toEqual({ removedWorkspaceMembers: 0, revokedWorkspaceInvitations: 1 });
+  expect(memberIdOf(deletedWs, 'other')).toBe(otherId);
+  expect(memberIdOf(deletedWs, 'owner')).toBe(ownerId);
   expect(deletedWs.members()).toEqual([
-    { id: 'other', status: 'removed', revision: 2 },
+    { id: 'other', status: 'active', revision: 1 },
     { id: 'owner', status: 'active', revision: 1 },
   ]);
   expect(deletedWs.invitations()).toEqual([{ id: 'inv-del', status: 'revoked', revision: 2 }]);
+  expect(
+    deletedWs.sqlite
+      .prepare("SELECT code_digest FROM workspace_invitations WHERE invitation_id = 'inv-del'")
+      .pluck()
+      .get()
+  ).toBeNull();
 });

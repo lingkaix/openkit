@@ -1643,11 +1643,12 @@ export async function withPrivateReadOnlyDatabase<T>(
  */
 export function withStagedDatabaseWrite<T>(
   stagedDbPath: string,
-  scope: 'core' | 'workspace' | 'nanohost',
+  scope: 'core' | 'workspace' | 'user' | 'nanohost',
   write: (tx: StorageWriteTx) => SyncValue<T>
 ): SyncValue<T> {
   const sqlite = new Database(stagedDbPath, { fileMustExist: true });
   try {
+    sqlite.pragma('secure_delete = ON');
     const store = controlStoreFor(sqlite);
     const binding =
       scope === 'core'

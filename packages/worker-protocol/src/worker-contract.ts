@@ -38,22 +38,22 @@ export interface SupportedWorkerAdapterPair {
 /**
  * Core's single admission table for supported Worker adapter pairs and qualified optional features.
  * Matches the tested pairs in `containers/worker-runtimes/versions.json`:
- * Codex 0.169.0 (live steer), OpenCode 2.3.0, Pi 1.5.2 (live steer).
+ * Codex 0.180.0 (live steer), OpenCode 2.4.3, Pi 1.11.0 (live steer).
  */
 export const WORKER_SUPPORTED_ADAPTER_PAIRS: readonly SupportedWorkerAdapterPair[] = Object.freeze([
   Object.freeze({
     kind: 'codex',
-    nativeVersion: '0.169.0',
+    nativeVersion: '0.180.0',
     features: Object.freeze([WORKER_LIVE_STEER_FEATURE]),
   }),
   Object.freeze({
     kind: 'opencode',
-    nativeVersion: '2.3.0',
+    nativeVersion: '2.4.3',
     features: Object.freeze([]),
   }),
   Object.freeze({
     kind: 'pi',
-    nativeVersion: '1.5.2',
+    nativeVersion: '1.11.0',
     features: Object.freeze([WORKER_LIVE_STEER_FEATURE]),
   }),
 ]);

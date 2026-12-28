@@ -2582,12 +2582,10 @@ export async function finishConfigApplyOffMain(
   );
 }
 
-/** Read-only snapshot of admitted Server Policy writes and their linked Audit rows for restore. */
+/** Evidence for inspection only. The captured decisions and Audit rows stay together. */
 export interface RestoreServerPolicyAdmissionsSnapshot {
-  readonly decisionRows: readonly PermissionDecisionRow[];
   readonly admittedRevisions: ReadonlySet<string>;
   readonly policyWriteEffect: PolicyWriteEffect;
-  readonly auditEvents: readonly ReturnType<typeof readAuditEventRowV1>[];
 }
 
 /** Reads admitted Server `policy.write` decisions, write effect, and linked Audits from one Core DB. */
@@ -2610,7 +2608,6 @@ export function inspectServerPolicyAdmissionsInTx(
      ORDER BY created_at ASC, decision_id ASC`
   );
   const admittedRevisions = new Set<string>();
-  const auditRowsById = new Map<string, ReturnType<typeof readAuditEventRowV1>>();
 
   for (const row of decisionRows) {
     const decision = decodePermissionDecisionRowV1(
@@ -2631,11 +2628,7 @@ export function inspectServerPolicyAdmissionsInTx(
         row.audit_event_id
       );
       if (linked) {
-        const event = readAuditEventRowV1(
-          linked,
-          restoreRecord('Server Policy audit', linked.schema_version)
-        );
-        auditRowsById.set(event.id, event);
+        readAuditEventRowV1(linked, restoreRecord('Server Policy audit', linked.schema_version));
       }
     }
     const finishRows = tx.all<Record<string, unknown>>(
@@ -2644,11 +2637,7 @@ export function inspectServerPolicyAdmissionsInTx(
       row.decision_id
     );
     for (const auditRow of finishRows) {
-      const event = readAuditEventRowV1(
-        auditRow,
-        restoreRecord('Server Policy audit', auditRow.schema_version)
-      );
-      auditRowsById.set(event.id, event);
+      readAuditEventRowV1(auditRow, restoreRecord('Server Policy audit', auditRow.schema_version));
     }
     const { requestId } = decision.contextSummary as { readonly requestId?: unknown };
     if (typeof requestId === 'string') {
@@ -2659,60 +2648,16 @@ export function inspectServerPolicyAdmissionsInTx(
         requestId
       );
       for (const auditRow of startRows) {
-        const event = readAuditEventRowV1(
+        readAuditEventRowV1(
           auditRow,
           restoreRecord('Server Policy audit', auditRow.schema_version)
         );
-        auditRowsById.set(event.id, event);
       }
     }
   }
 
   return {
-    decisionRows,
     admittedRevisions,
     policyWriteEffect: readPolicyWriteEffectInTx(tx, []),
-    auditEvents: [...auditRowsById.values()],
   };
-}
-
-/** Copies admitted Server `policy.write` decisions and linked Audit records into a staged Core DB. */
-export function reconcileServerPolicyAdmissionsOnRestoreInTx(
-  stagedTx: StorageWriteTx,
-  admissions: RestoreServerPolicyAdmissionsSnapshot
-): void {
-  for (const row of admissions.decisionRows) {
-    stagedTx.run(
-      `INSERT OR IGNORE INTO permission_decisions (
-         decision_id, schema_version, owner_scope, workspace_id,
-         policy_engine_version, policy_snapshot_id, subject_summary_json,
-         action, resource_summary_json, context_summary_json, result,
-         reason_code, enforcement_point, mediation_json, evaluated_rules_json,
-         required_approval_kind, approval_id, audit_event_id, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      row.decision_id,
-      row.schema_version,
-      row.owner_scope,
-      row.workspace_id,
-      row.policy_engine_version,
-      row.policy_snapshot_id,
-      row.subject_summary_json,
-      row.action,
-      row.resource_summary_json,
-      row.context_summary_json,
-      row.result,
-      row.reason_code,
-      row.enforcement_point,
-      row.mediation_json,
-      row.evaluated_rules_json,
-      row.required_approval_kind,
-      row.approval_id,
-      row.audit_event_id,
-      row.created_at
-    );
-  }
-  for (const event of admissions.auditEvents) {
-    if (stagedTx.get('SELECT 1 FROM audit_events WHERE audit_event_id = ?', event.id)) continue;
-    appendAuditEvent(stagedTx, event);
-  }
 }

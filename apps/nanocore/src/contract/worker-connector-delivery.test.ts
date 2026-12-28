@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { arrangePolicy } from '../test-support/conversation-policy.js';
-import { disposeCores, ok } from '../test-support/core-process.js';
+import { disposeCores, ok, removeMember } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -136,7 +136,10 @@ afterAll(async () => {
   }
 });
 
-async function launch(mode: 'ordinary' | 'protected' | 'scheduled' | 'direct' = 'ordinary') {
+async function launch(
+  mode: 'ordinary' | 'protected' | 'scheduled' | 'direct' = 'ordinary',
+  starter = seed.team.owner
+) {
   const secure = mode === 'protected';
   const authentication = secure
     ? { kind: 'header', headerName: 'Authorization', scheme: 'bearer' }
@@ -305,10 +308,10 @@ async function launch(mode: 'ordinary' | 'protected' | 'scheduled' | 'direct' = 
       ? await firstRun(
           core,
           workspaceId,
-          owner,
-          await scheduleWork(core, workspaceId, owner, new Date(Date.now() + 1000).toISOString())
+          starter,
+          await scheduleWork(core, workspaceId, starter, new Date(Date.now() + 1000).toISOString())
         )
-      : await startTask(core, workspaceId, owner);
+      : await startTask(core, workspaceId, starter);
   const turn = await workerTurn(host, task);
   const server = 'openkit-generative';
   accepted(await turn.tools(server));
@@ -399,6 +402,9 @@ async function launch(mode: 'ordinary' | 'protected' | 'scheduled' | 'direct' = 
     credential,
     freshDescription,
     checkCurrent,
+    turn,
+    task,
+    host,
   };
 }
 
@@ -623,6 +629,31 @@ it('A-PRT-58, A-EVD-7: a direct Worker read has one original Tool and no consent
     expect(link).not.toHaveProperty('pin');
   }
   expect(calls.slice(from)).toEqual([{ method: 'GET', route: true, body: true }]);
+}, 120_000);
+
+it('A-POL-65/104: a scheduled Worker reads for a non-owner member only while membership is current', async () => {
+  const { workspaceId, member, owner } = seed.team;
+  const { core, invoke, target, turn, task, host } = await launch('scheduled', member);
+  const from = calls.length;
+  const input = { ...target('lookup'), arguments: { orderId: '42' } };
+  const result = await invoke('action_read', input, 'member-read');
+  expect(result.isError, JSON.stringify(result.structuredContent)).toBeUndefined();
+  expect(result.structuredContent.result).toEqual({ ok: true });
+  expect(calls.slice(from)).toEqual([{ method: 'GET', route: true, body: true }]);
+  const description = await invoke('action_describe', target('lookup'), 'member-lookup');
+  expect(description.structuredContent.authority.invalidatingFacts.responsibleUserId).toBe(
+    member.userId
+  );
+  await removeMember(core, workspaceId, owner, member);
+  const denied = await turn.tool('openkit-generative', 'action_read', input, 'removed-member-read');
+  expect(denied.status).toBe(403);
+  expect(JSON.parse(denied.text)).toEqual({
+    code: 'workspace_access_denied',
+    message: 'Workspace access denied.',
+  });
+  await turn.finish();
+  expect((await endOfTask(core, host, task, owner)).completedAt).not.toBeNull();
+  expect(calls).toHaveLength(from + 1);
 }, 120_000);
 
 it('A-POL-39/104: scheduled work uses its fixed starter for all four Action operations', async () => {

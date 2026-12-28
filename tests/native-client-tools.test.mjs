@@ -14,25 +14,25 @@ import { prepareNativeCredentialHelper } from './support/native-credential-helpe
 
 const pins = {
   aws: {
-    version: '2.40.0',
-    url: 'https://awscli.amazonaws.com/awscli-exe-linux-x86_64-2.40.0.zip',
-    sha256: '4a6d34150060a6bc30160ef1f66e536db64674797bbb582044f93bb9c6e299e7',
+    version: '2.44.7',
+    url: 'https://awscli.amazonaws.com/awscli-exe-linux-x86_64-2.44.7.zip',
+    sha256: '814ff4b326b77832924082ce5b23a562795d56972db977a6fe0a64ff683c7129',
     filename: 'aws.zip',
-    publishedAt: '2026-11-10T19:04:44Z',
+    publishedAt: '2026-12-22T19:40:11Z',
   },
   docker: {
-    version: '5:29.7.2-1~debian.13~trixie',
-    url: 'https://download.docker.com/linux/debian/dists/trixie/pool/stable/amd64/docker-ce-cli_29.7.2-1~debian.13~trixie_amd64.deb',
-    sha256: '3d1a00d1549f7539606252b1e2b88ae2a0c855e02e5fa92ad962c8a118d7f6ad',
+    version: '5:29.10.2-1~debian.13~trixie',
+    url: 'https://download.docker.com/linux/debian/dists/trixie/pool/stable/amd64/docker-ce-cli_29.10.2-1~debian.13~trixie_amd64.deb',
+    sha256: '30db99b3dd3b948e9c18749307fdcaf55724c26f5b7a6a7a029dc0eb1ec95f67',
     filename: 'docker-cli.deb',
-    publishedAt: '2026-08-12T12:42:30Z',
+    publishedAt: '2026-12-11T11:32:33Z',
   },
   kubectl: {
-    version: 'v1.37.2',
-    url: 'https://dl.k8s.io/release/v1.37.2/bin/linux/amd64/kubectl',
-    sha256: 'c04487523e7aa7d1493f7808174c899db93d7a9cf57531420cd76b9bd415f8f4',
+    version: 'v1.38.0',
+    url: 'https://dl.k8s.io/release/v1.38.0/bin/linux/amd64/kubectl',
+    sha256: '1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd',
     filename: 'kubectl',
-    publishedAt: '2026-10-28T04:37:53Z',
+    publishedAt: '2026-12-16T16:25:21Z',
   },
   openssh: {
     version: '1:10.0p1-7+deb13u4',
@@ -51,7 +51,7 @@ test('four official suppliers are literal, version-bound and linux/amd64-only', 
   assert.equal(manifest.architecture, 'amd64');
   assert.deepEqual(Object.keys(manifest.tools).sort(), Object.keys(pins).sort());
   // Selection-time cutoff, not a fake installer mode or a newly eligible version mid-batch.
-  const selectedAt = Date.parse('2026-11-14T16:05:00Z');
+  const selectedAt = Date.parse('2026-12-26T19:08:00Z');
   for (const [name, pin] of Object.entries(manifest.tools)) {
     assert.deepEqual(pin, pins[name]);
     const { publishedAt } = pin;

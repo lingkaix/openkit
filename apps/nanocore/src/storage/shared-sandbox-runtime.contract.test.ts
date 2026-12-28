@@ -74,8 +74,8 @@ const PI_AGENT = 'agent_pi';
 const MULTI_HARNESS_REPORT = {
   contract: 'openkit-worker-v2',
   adapters: [
-    { kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] },
-    { kind: 'pi', nativeVersion: '1.5.2', features: ['turn.steer'] },
+    { kind: 'codex', nativeVersion: '0.180.0', features: ['turn.steer'] },
+    { kind: 'pi', nativeVersion: '1.11.0', features: ['turn.steer'] },
   ],
 };
 const PATIENCE = { timeout: 60_000, interval: 100 };

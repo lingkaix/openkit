@@ -46,7 +46,7 @@ const RELEASE = { sourceCommit: '0'.repeat(40), releaseTag: null };
 /** What the Worker software in the image can do. */
 const LIVE_REPORT = {
   contract: 'openkit-worker-v2',
-  adapters: [{ kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] }],
+  adapters: [{ kind: 'codex', nativeVersion: '0.180.0', features: ['turn.steer'] }],
 };
 
 /** The path under which the Host names the changed files of a Worker. */

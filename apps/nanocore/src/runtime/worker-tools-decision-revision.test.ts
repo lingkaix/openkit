@@ -189,7 +189,7 @@ async function setupWorkerToolHarness(
       profileId: null,
       displayName: 'Worker Agent',
       runtimeKind: 'codex',
-      runtimeVersion: '0.169.0',
+      runtimeVersion: '0.180.0',
       instructions: [],
       capabilityRequests: [],
     },

@@ -185,7 +185,7 @@ async function installRealPiWorker(host: OutsideHost): Promise<void> {
 
   host.report = {
     contract: 'openkit-worker-v2',
-    adapters: [{ kind: 'pi', nativeVersion: '1.5.2', features: ['turn.steer'] }],
+    adapters: [{ kind: 'pi', nativeVersion: '1.11.0', features: ['turn.steer'] }],
   };
   host.worker = async () => {};
   host.answer = async (command, standIn) => {

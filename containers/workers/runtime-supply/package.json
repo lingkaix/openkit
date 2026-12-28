@@ -4,8 +4,8 @@
   "private": true,
   "dependencies": {
     "@deepseek-ai/dsh": "0.2.1-rc.5",
-    "@opencode/cli": "2.3.0",
-    "@opencode/client": "2.3.0"
+    "@opencode/cli": "2.4.3",
+    "@opencode/client": "2.4.3"
   },
   "overrides": {
     "@modelcontextprotocol/client": "^2.6.0",

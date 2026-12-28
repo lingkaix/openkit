@@ -1002,14 +1002,12 @@ export interface RestoreBetterAuthSnapshot {
   readonly accounts: readonly RawAccountRow[];
 }
 
-/** Result counts and named missing users from reconciling Better Auth tables during whole-deployment restore. */
+/** Sign-in changes only. The captured User rows are not credential evidence. */
 export interface ReconcileBetterAuthOnRestoreResult {
   readonly endedSessions: number;
   readonly endedVerificationCodes: number;
-  readonly disabledUsers: readonly string[];
-  readonly disabledUsersMissingInReplaced: readonly string[];
+  readonly unprovedUserIds: readonly string[];
   readonly reconciledUserAccounts: number;
-  readonly importedWorkspaceOwners: readonly string[];
 }
 
 /** Reads canonical users and sign-in accounts from one read-only Core database for restore comparison. */
@@ -1048,72 +1046,33 @@ function accountRowsEqual(
   return true;
 }
 
-/**
- * Reconciles sessions, verification codes, canonical users, and sign-in accounts in a staged Core
- * restore database against the replaced Core snapshot (or null when Core could not be read / none).
- */
+/** End sessions and codes. Only an active User on both sides can keep present sign-in credentials. */
 export function reconcileBetterAuthOnRestoreInTx(
   stagedTx: StorageWriteTx,
-  replaced: RestoreBetterAuthSnapshot | null,
-  requiredOwnerUserIds: readonly string[],
-  now: Date
+  replaced: RestoreBetterAuthSnapshot | null
 ): ReconcileBetterAuthOnRestoreResult {
-  const nowIso = now.toISOString();
-  const nowMs = now.getTime();
   const endedSessions = stagedTx.run('DELETE FROM session').changes;
   const endedVerificationCodes = stagedTx.run('DELETE FROM verification').changes;
 
-  if (!replaced) {
-    return {
-      endedSessions,
-      endedVerificationCodes,
-      disabledUsers: [],
-      disabledUsersMissingInReplaced: [],
-      reconciledUserAccounts: 0,
-      importedWorkspaceOwners: [],
-    };
-  }
-
-  const replacedUsersById = new Map(replaced.users.map((row) => [row.id, row]));
+  const replacedUsersById = new Map(replaced?.users.map((row) => [row.id, row]));
   const replacedAccountsByUser = new Map<string, RawAccountRow[]>();
-  for (const row of replaced.accounts) {
+  for (const row of replaced?.accounts ?? []) {
     const existing = replacedAccountsByUser.get(row.user_id);
     if (existing) existing.push(row);
     else replacedAccountsByUser.set(row.user_id, [row]);
   }
 
   const stagedUsers = stagedTx.all<RawUserRow>('SELECT * FROM users ORDER BY id');
-  const stagedUsersById = new Map(stagedUsers.map((row) => [row.id, row]));
-  const disabledUsers: string[] = [];
-  const disabledUsersMissingInReplaced: string[] = [];
+  const unprovedUserIds: string[] = [];
   let reconciledUserAccounts = 0;
 
   for (const stagedUser of stagedUsers) {
-    if (stagedUser.status !== 'active') continue;
     const presentUser = replacedUsersById.get(stagedUser.id);
-    if (!presentUser) {
-      stagedTx.run(
-        `UPDATE users
-         SET status = 'disabled', disabled_at = ?, updated_at = ?
-         WHERE id = ? AND status = 'active'`,
-        nowIso,
-        nowMs,
-        stagedUser.id
-      );
-      disabledUsers.push(stagedUser.id);
-      disabledUsersMissingInReplaced.push(stagedUser.id);
-      continue;
-    }
-    if (presentUser.status !== 'active') {
-      stagedTx.run(
-        `UPDATE users
-         SET status = 'disabled', disabled_at = ?, updated_at = ?
-         WHERE id = ? AND status = 'active'`,
-        presentUser.disabled_at ?? nowIso,
-        Math.max(stagedUser.updated_at, presentUser.updated_at),
-        stagedUser.id
-      );
-      disabledUsers.push(stagedUser.id);
+    if (stagedUser.status !== 'active' || presentUser?.status !== 'active') {
+      if (replaced && stagedUser.status === 'active') unprovedUserIds.push(stagedUser.id);
+      if (stagedTx.run('DELETE FROM account WHERE user_id = ?', stagedUser.id).changes > 0) {
+        reconciledUserAccounts += 1;
+      }
       continue;
     }
     const stagedAccounts = stagedTx.all<RawAccountRow>(
@@ -1150,64 +1109,5 @@ export function reconcileBetterAuthOnRestoreInTx(
     }
   }
 
-  // Ensure any post-backup Workspace owner referenced by replaced workspace_registry exists in staged users.
-  const importedWorkspaceOwners: string[] = [];
-  for (const ownerUserId of requiredOwnerUserIds) {
-    if (stagedUsersById.has(ownerUserId)) continue;
-    const presentOwner = replacedUsersById.get(ownerUserId);
-    if (!presentOwner) continue;
-    stagedTx.run(
-      `INSERT INTO users (
-         id, display_name, email, email_verified, image,
-         created_at, updated_at, kind, last_seen_at, status, disabled_at, personal_workspace_id
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
-      presentOwner.id,
-      presentOwner.display_name,
-      presentOwner.email,
-      presentOwner.email_verified,
-      presentOwner.image,
-      presentOwner.created_at,
-      presentOwner.updated_at,
-      presentOwner.kind,
-      presentOwner.last_seen_at,
-      presentOwner.status,
-      presentOwner.disabled_at
-    );
-    stagedUsersById.set(ownerUserId, presentOwner);
-    importedWorkspaceOwners.push(ownerUserId);
-    if (presentOwner.status === 'active') {
-      for (const acc of replacedAccountsByUser.get(ownerUserId) ?? []) {
-        stagedTx.run(
-          `INSERT INTO account (
-             id, account_id, provider_id, user_id,
-             access_token, refresh_token, id_token,
-             access_token_expires_at, refresh_token_expires_at,
-             scope, password, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          acc.id,
-          acc.account_id,
-          acc.provider_id,
-          acc.user_id,
-          acc.access_token,
-          acc.refresh_token,
-          acc.id_token,
-          acc.access_token_expires_at,
-          acc.refresh_token_expires_at,
-          acc.scope,
-          acc.password,
-          acc.created_at,
-          acc.updated_at
-        );
-      }
-    }
-  }
-
-  return {
-    endedSessions,
-    endedVerificationCodes,
-    disabledUsers,
-    disabledUsersMissingInReplaced,
-    reconciledUserAccounts,
-    importedWorkspaceOwners,
-  };
+  return { endedSessions, endedVerificationCodes, unprovedUserIds, reconciledUserAccounts };
 }

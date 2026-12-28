@@ -73,8 +73,8 @@ export const OPENCODE_LISTS_TOOLS_AT_TURN_START = false;
 /** Native permission reply used when an ask still arrives. The shortest-lived grant is `once`. */
 export const OPENCODE_PERMISSION_REPLY = 'once';
 
-const CLIENT_PACKAGE = '@opencode/client@2.3.0';
-const CLI_PACKAGE = '@opencode/cli@2.3.0';
+const CLIENT_PACKAGE = '@opencode/client@2.4.3';
+const CLI_PACKAGE = '@opencode/cli@2.4.3';
 const CLI_NAME = '@opencode/cli';
 const RESULT_BYTE_LIMIT = 16 * 1024 * 1024;
 const DIAGNOSTIC_BYTE_LIMIT = 16 * 1024;
@@ -804,7 +804,7 @@ async function supervise(
               const epochBefore = configEpoch(epochPath);
               writeSecret(configPath, JSON.stringify(config));
               await rpc('location.reload catalog', client.location.reload());
-              // 2.3.0 loads the inline document before plugin setup copies this file into
+              // 2.4.3 loads the inline document before plugin setup copies this file into
               // OPENKIT_OPENCODE_CONFIG. When a native provider is present, wait until that
               // setup publishes the new epoch, then reload so the inline document is last.
               if (nativeModels.length > 0) {

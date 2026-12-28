@@ -27,7 +27,7 @@
     "format": "biome check --write ."
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "2.7.0",
+    "@agentclientprotocol/sdk": "2.16.0",
     "@openkit/codex-app-server-schema": "workspace:*",
     "@openkit/config-schema": "workspace:*",
     "@openkit/protocol": "workspace:*",
@@ -36,9 +36,9 @@
   },
   "devDependencies": {
     "@deepseek-ai/dsh": "0.2.1-rc.5",
-    "@openai/codex": "0.169.0",
-    "@opencode/cli": "2.3.0",
-    "@opencode/client": "2.3.0",
+    "@openai/codex": "0.180.0",
+    "@opencode/cli": "2.4.3",
+    "@opencode/client": "2.4.3",
     "@types/node": "^26.6.12",
     "@vitest/coverage-v8": "5.1.0",
     "vitest": "5.1.0"
