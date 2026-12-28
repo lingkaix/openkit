@@ -26,7 +26,13 @@ const ZERO = '00000000-0000-7000-8000-000000000000';
 const DIGEST = `sha256:${'0'.repeat(64)}`;
 
 /** Well-formed members of the inputs whose rules a JSON schema cannot state. */
+const gateway = { scopeKind: 'server', ownerId: 'server', kind: 'gateway', instanceId: 'default' };
 const WELL_FORMED: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
+  'config.read': { key: gateway },
+  'config.list-revisions': { key: gateway },
+  'config.export': { key: gateway },
+  'config.validate': { key: gateway },
+  'config.apply': { key: gateway },
   'action.connector-check': {
     entryId: 'orders',
     endpoint: 'https://orders.example.test',

@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +16,7 @@ import {
   stageChannelMessageSource,
 } from '../composition/channel-message-sources.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
+import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { makeVaultHistoryInert } from '../vault/vault-portable.js';
 import {
   DATA_ROOT_BACKUP_MANIFEST_FILE,
@@ -24,6 +26,7 @@ import {
 import { captureDataRoot } from '../workspace/data-root-capture.js';
 import { restoreDataRootBackup } from '../workspace/data-root-restore.js';
 import { prepareDatabases } from './boot-preparation.js';
+import { controlStoreFor } from './control-store.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
 import { WorkerTaskError } from './file-worker-error.js';
@@ -69,6 +72,9 @@ async function seededWorkspace() {
          ) VALUES (?, ?, 'active', 'active', 1, 0, 1, ?, ?)`
       )
       .run(workspaceId, ownerId, now, now);
+    controlStoreFor(core.sqlite).write((tx) =>
+      ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
+    );
   } finally {
     core.sqlite.close();
   }
@@ -87,6 +93,9 @@ async function seededWorkspace() {
          VALUES (?, ?, 'active', ?, 1, ?, ?)`
       )
       .run(workspaceId, ownerId, now, now, now);
+    controlStoreFor(ws.sqlite).write((tx) =>
+      ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId })
+    );
   } finally {
     ws.sqlite.close();
   }

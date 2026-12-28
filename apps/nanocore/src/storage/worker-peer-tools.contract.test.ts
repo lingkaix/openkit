@@ -32,6 +32,10 @@ import { createThread, createTurn, endTurn, recordTurn } from '../history/work-h
 import { mutateNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
 import { OperationError } from '../operation-error.js';
 import {
+  ensureInitialPolicyRevisionInTx,
+  readActiveCompiledPolicyInTx,
+} from '../policy/policy-revision-kind.js';
+import {
   listOpenExecutionSandboxesOffMain,
   mutateExecutionSandboxLifecycleOffMain,
 } from '../runtime/execution-turn-storage-ops.js';
@@ -43,11 +47,14 @@ import {
 } from '../runtime/worker-storage-binding-records.js';
 import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import type { CallingWorker, ToolUse } from '../runtime/worker-tool-server.js';
+import { controlStoreFor } from './control-store.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { serverStoragePath } from './fs-layout.js';
 import { applyServerOwnerJournal } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { openWorkspaceDbBesideCore } from './test-support/databases-beside-core.js';
 import { createStorageFixture } from './test-support/storage-fixture.js';
+import { publishFixtureWorkspacePolicy } from './test-support/workspace-restore-policy.js';
 import { recordNanoHostDatabase } from './user-database.js';
 
 const BASE_TIME = '2026-12-25T12:00:00.000Z';
@@ -239,6 +246,14 @@ describe('work.peer.list and work.peer.read contract (per-call Agent-scoped thre
     applyServerOwnerJournal(nh, 'nanohost', () => new Database(':memory:'));
     nh.close();
     recordNanoHostDatabase(fixture.core);
+    const scope = { kind: 'workspace', workspaceId: fixture.workspaceId } as const;
+    controlStoreFor(fixture.core).write((tx) =>
+      ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
+    );
+    const initial = controlStoreFor(fixture.workspace).write((tx) =>
+      ensureInitialPolicyRevisionInTx(tx, scope)
+    );
+    expect(initial.document.statements).toEqual([]);
 
     const history = workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
     const threadA = allocateEntityId('th');
@@ -727,8 +742,6 @@ describe('work.peer.list and work.peer.read contract (per-call Agent-scoped thre
       nhSeedPriv.close();
     }
 
-    // Dynamic Workspace Policy that starts open and then closes threadB to agent_codex_host mid-Turn!
-    let currentWorkspacePolicy: PolicyDocumentV1 = { schemaVersion: 1, statements: [] };
     const services = {
       dataRoot: fixture.dataRoot,
       runtimeConfig: {
@@ -743,7 +756,6 @@ describe('work.peer.list and work.peer.read contract (per-call Agent-scoped thre
                 workspace: {
                   id: fixture.workspaceId,
                   name: 'Peer WS',
-                  policy: { mediation: currentWorkspacePolicy },
                 },
               },
             },
@@ -824,7 +836,7 @@ describe('work.peer.list and work.peer.read contract (per-call Agent-scoped thre
 
     // 4. Mid-Turn Workspace Policy closes Thread B to agent_codex_host ONLY (person userA still owns Workspace!).
     // On the very next call, work.peer.list omits Thread B completely and work.peer.read returns 404 peer_not_found!
-    currentWorkspacePolicy = {
+    const currentWorkspacePolicy: PolicyDocumentV1 = {
       schemaVersion: 1,
       statements: [
         {
@@ -890,6 +902,22 @@ describe('work.peer.list and work.peer.read contract (per-call Agent-scoped thre
       ],
     };
 
+    const current = openWorkspaceDbBesideCore(fixture.dataRoot, fixture.workspaceId);
+    try {
+      publishFixtureWorkspacePolicy(
+        current.sqlite,
+        fixture.workspaceId,
+        userA,
+        currentWorkspacePolicy
+      );
+      const active = controlStoreFor(current.sqlite).read((tx) =>
+        readActiveCompiledPolicyInTx(tx, scope)
+      );
+      expect(active.headRevisionId).not.toBe(initial.revisionId);
+      expect(active.revision.document).toEqual(currentWorkspacePolicy);
+    } finally {
+      current.sqlite.close();
+    }
     const listAfterRevoke = await peerTools.list(callingA, {}, useA).run('call_list_2');
     expect(listAfterRevoke).toEqual({ peers: [] });
     await expect(
