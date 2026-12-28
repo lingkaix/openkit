@@ -389,11 +389,15 @@ async function callOperation(operationId, env, state, destination) {
   }
   const rawInput = await readStdinObject();
   const { input, headerRequestId } = validateInput(operation, rawInput);
-  const materialSecrets = operation.inputSensitivity.startsWith('secret')
-    ? collectSecretMaterialStrings(operationId, input)
-    : [];
   if (operation.inputSensitivity.startsWith('secret')) {
-    state.secrets.push(...collectSecretInputStrings(operationId, input));
+    // The validated User ID, invitation delivery path, and replay requestId are public receipts. Keep contact selectors private.
+    let sensitive = { ...input, requestId: undefined };
+    if (operationId === 'user.registration-invite')
+      sensitive = { ...sensitive, destination: undefined };
+    if (operationId === 'user.lookup') {
+      sensitive = { ...sensitive, selector: { ...input.selector, targetUserId: undefined } };
+    }
+    state.secrets.push(...collectSensitiveStrings(sensitive));
   }
 
   const endpoint = resolveEndpoint(env);
@@ -424,18 +428,6 @@ async function callOperation(operationId, env, state, destination) {
     definition?.mutating === true ||
     (operationId === 'action.read' && Boolean(state.inputRequestId));
   state.sentRequestId = sendsRequestId ? state.requestId : undefined;
-  if (
-    state.sentRequestId &&
-    operation.inputSensitivity.startsWith('secret') &&
-    requestIdCollidesWithMaterial(state.sentRequestId, [
-      ...materialSecrets,
-      ...(credential ? [credential.token] : []),
-    ])
-  ) {
-    state.requestId = undefined;
-    state.sentRequestId = undefined;
-    throw new CliFailure('invalid_input', 'Operation input failed schema validation.', 2);
-  }
   if (!LONG_WAIT_OPERATIONS.test(operationId)) {
     const client = createClient(endpoint, credential);
     return operation.handler(
@@ -932,118 +924,6 @@ function writeEnvelope(envelope, secrets, preservedRequestId) {
     redacted.requestId = preservedRequestId;
   }
   process.stdout.write(`${JSON.stringify(redacted)}\n`);
-}
-
-const VAULT_SECRET_WRITE_OPERATIONS = new Set([
-  'vault.secret-create',
-  'vault.secret-rotate',
-  'vault.user-secret-create',
-  'vault.user-secret-rotate',
-  'vault.server-mcp-secret-create',
-  'vault.server-mcp-secret-rotate',
-]);
-
-/**
- * Extracts actual secret material strings from a Vault secret create/rotate input without
- * collecting public metadata like secretKind, displayName, or field ids.
- *
- * @param {Record<string, unknown>} input Validated operation input.
- * @returns {string[]} Secret material strings.
- */
-function collectVaultMaterialStrings(input) {
-  const values = [];
-  if (typeof input.material === 'string' && input.material) values.push(input.material);
-  if (Array.isArray(input.fields)) {
-    for (const field of input.fields) {
-      if (!field || typeof field !== 'object') continue;
-      if (typeof field.value === 'string' && field.value) values.push(field.value);
-      if (typeof field.base64 === 'string' && field.base64) values.push(field.base64);
-    }
-  }
-  return values;
-}
-
-/**
- * Collects strings to mask in CLI output for a secret-input operation.
- * Vault secret writes mask only secret material (leaving public metadata like secretKind intact);
- * other secret-input operations keep full input leaf masking except public receipts.
- *
- * @param {string} operationId Canonical operation id.
- * @param {Record<string, unknown>} input Validated operation input.
- * @returns {string[]} Strings to redact from output.
- */
-function collectSecretInputStrings(operationId, input) {
-  if (VAULT_SECRET_WRITE_OPERATIONS.has(operationId)) {
-    return collectVaultMaterialStrings(input);
-  }
-  if (operationId === 'vault.provider-api-key-set') {
-    return collectSensitiveStrings(input.apiKey);
-  }
-  if (operationId === 'vault.reference-rebind') {
-    return collectSensitiveStrings(input.materialBase64);
-  }
-  if (operationId === 'vault.bootstrap-codex-auth') {
-    return collectSensitiveStrings(input.authJsonBase64);
-  }
-  let sensitive = { ...input, requestId: undefined };
-  if (operationId === 'user.registration-invite')
-    sensitive = { ...sensitive, destination: undefined };
-  if (operationId === 'user.lookup') {
-    sensitive = { ...sensitive, selector: { ...input.selector, targetUserId: undefined } };
-  }
-  return collectSensitiveStrings(sensitive);
-}
-
-/**
- * Collects actual secret material values for pre-transport requestId collision refusal.
- *
- * @param {string} operationId Canonical operation id.
- * @param {Record<string, unknown>} input Validated operation input.
- * @returns {string[]} Secret material strings that must not overlap the sent requestId.
- */
-function collectSecretMaterialStrings(operationId, input) {
-  if (VAULT_SECRET_WRITE_OPERATIONS.has(operationId)) {
-    return collectVaultMaterialStrings(input);
-  }
-  if (operationId === 'vault.provider-api-key-set') return collectSensitiveStrings(input.apiKey);
-  if (operationId === 'vault.reference-rebind')
-    return collectSensitiveStrings(input.materialBase64);
-  if (operationId === 'vault.bootstrap-codex-auth')
-    return collectSensitiveStrings(input.authJsonBase64);
-  if (operationId === 'provider-subscription.login-import')
-    return collectSensitiveStrings(input.credential);
-  if (operationId === 'bootstrap.consume')
-    return collectSensitiveStrings([input.token, input.password, input.email]);
-  if (operationId === 'workspace.invitation-create')
-    return collectSensitiveStrings(input.inviteeEmail);
-  if (
-    operationId === 'workspace.invitation-redeem' ||
-    operationId === 'workspace.invitation-preview'
-  )
-    return collectSensitiveStrings([input.code, input.link]);
-  if (operationId === 'user.registration-invite') return collectSensitiveStrings(input.email);
-  if (operationId === 'channel.confirm') return collectSensitiveStrings(input.answer);
-  if (operationId === 'channel.connection-add') return collectSensitiveStrings(input.settings);
-  if (operationId === 'channel.connection-update') return collectSensitiveStrings(input.change);
-  return collectSecretInputStrings(operationId, input);
-}
-
-/**
- * True when a locally sent requestId overlaps an actual secret value (exact, contained, or containing).
- *
- * @param {string} requestId Locally sent validated UUID.
- * @param {readonly string[]} secrets Secret material values.
- * @returns {boolean} True when emitting requestId unredacted would disclose or collide with secret material.
- */
-function requestIdCollidesWithMaterial(requestId, secrets) {
-  const lowerId = requestId.toLowerCase();
-  return secrets.some((secret) => {
-    if (!secret) return false;
-    const lowerSecret = secret.toLowerCase();
-    return (
-      lowerSecret === lowerId || lowerSecret.includes(lowerId) || lowerId.includes(lowerSecret)
-    );
-  });
 }
 
 /**
