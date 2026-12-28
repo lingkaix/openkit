@@ -43,7 +43,7 @@ import { commandInputHash } from '../storage/control-store-input.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import type { CoreDb } from '../storage/db.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { copyRoot, disposeCores } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import { seedWorkers, WORKER_AGENT, type WorkerSeed } from '../test-support/outside-host.js';
@@ -984,7 +984,12 @@ async function setupCapacityAndPressureRunner(options: {
       updatedAt: ts,
     } as never);
     const ownerAuth = {
-      caller: { kind: 'user' as const, userId: owner.userId, isDeploymentAdministrator: false },
+      caller: {
+        kind: 'user' as const,
+        userId: owner.userId,
+        isDeploymentAdministrator: false,
+        closed: EMPTY_CLOSED_THREADS,
+      },
     };
     const created = await automationStore.createAutomation(ownerAuth, {
       workspaceId,
