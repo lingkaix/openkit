@@ -3,6 +3,7 @@ import {
   ConfigurationCandidateArtifactSchema,
   type ProposeAdministrationConfigurationRequest,
   ProposeAdministrationConfigurationRequestSchema,
+  ValidatedPolicyEditSchema,
 } from '@openkit/app-api-schemas';
 import {
   AuthoredAgentConfigSchema,
@@ -12,7 +13,6 @@ import {
   isGatewayConcreteRouteMember,
   ModelPresetsConfigSchema,
   ModelPresetTiersSchema,
-  OpenKitConfigSchema,
   ProviderModelMetadataSchema,
   ProviderProfileSchema,
 } from '@openkit/config-schema';
@@ -21,9 +21,14 @@ import { applyEdits, modify } from 'jsonc-parser';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import { describeShippedDefaults, preparePolicyConfiguration } from '../policy/configuration.js';
+import type { ProposalOrigin } from '../policy/policy-proposal.js';
+import { policyRevisionKind } from '../policy/policy-revision-kind.js';
 import { readActiveServerPolicyOffMain } from '../policy/policy-storage.js';
-import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import {
+  createConfigurationRevisionRegistry,
+  createConfigurationRevisionService,
+} from './configuration-revisions.js';
 import { parseJsoncObject } from './jsonc.js';
 import type { CoreMode } from './mode.js';
 import { parseModelPresetsJsonc } from './model-presets.js';
@@ -85,7 +90,7 @@ const changeSchemas = {
     logicalModels: z.array(GatewayLogicalModelSchema).optional(),
     defaultLogicalModelId: z.string().min(1).optional(),
   }),
-  policy: z.strictObject({ proposed: PolicyDocumentV1Schema, rationale: z.string().min(1) }),
+  policy: ValidatedPolicyEditSchema,
 };
 
 /** The failure never shows a value: a validation message could disclose private configuration. */
@@ -167,35 +172,11 @@ async function catalogFilesAsync(
 /** Resolves an existing target off Main by its registered identity, never by a caller-chosen path. */
 async function sourceAsync(
   owner: {
-    readonly dataRoot?: string | undefined;
     readonly files: Pick<CandidateFileService, 'listFiles' | 'readFile'>;
   },
-  family: CatalogFamily,
+  family: Exclude<CatalogFamily, 'policy'>,
   targetId: string
 ) {
-  if (family === 'policy') {
-    if (targetId !== 'server') fail('configuration_target_not_found');
-    const read = await owner.files.readFile('server.jsonc');
-    if (owner.dataRoot) {
-      const active = await readActiveServerPolicyOffMain(owner.dataRoot, CORE_CALLER);
-      if (active.initialized && active.headRevisionId && active.document) {
-        return {
-          read: {
-            ...read,
-            file: { ...read.file, revision: active.headRevisionId },
-          },
-          value: PolicyDocumentV1Schema.parse(active.document),
-        };
-      }
-    }
-    const config = readRetainedV1(parseJsoncObject(read.content, 'server.jsonc'), (record) =>
-      OpenKitConfigSchema.parse(record)
-    );
-    return {
-      read,
-      value: PolicyDocumentV1Schema.parse(config.policy?.mediation ?? EMPTY_POLICY_DOCUMENT),
-    };
-  }
   const matches = (await catalogFilesAsync(owner, family)).filter(
     (file) => file.targetId === targetId
   );
@@ -214,29 +195,36 @@ export async function readCatalogConfiguration(
   targetFamily: CatalogFamily,
   targetId?: string
 ) {
+  if (targetFamily === 'policy') {
+    if (targetId && targetId !== 'server') fail('configuration_target_not_found');
+    const active = await readActiveServerPolicyOffMain(owner.dataRoot, CORE_CALLER);
+    if (!active.initialized || !active.headRevisionId || !active.document)
+      fail('policy_admission_unavailable');
+    const target = { targetId: 'server', expectedRevision: active.headRevisionId };
+    if (!targetId) return { targetFamily, targets: [target] };
+    const shippedDefaults = await describeShippedDefaults(
+      owner.dataRoot,
+      active.document,
+      owner.actor.userId
+    );
+    return {
+      targetFamily,
+      ...target,
+      configuration: project(targetFamily, active.document),
+      ...(shippedDefaults ? { shippedDefaults } : {}),
+    };
+  }
   if (targetId) {
     const { read, value } = await sourceAsync(owner, targetFamily, targetId);
-    const shippedDefaults =
-      targetFamily === 'policy'
-        ? await describeShippedDefaults(
-            owner.dataRoot,
-            PolicyDocumentV1Schema.parse(value),
-            owner.actor.userId
-          )
-        : null;
     return {
       targetFamily,
       targetId,
       fileId: read.file.id,
       expectedRevision: read.file.revision,
       configuration: project(targetFamily, value, targetId),
-      ...(shippedDefaults ? { shippedDefaults } : {}),
     };
   }
-  const targets =
-    targetFamily === 'policy'
-      ? [{ targetId: 'server', read: (await sourceAsync(owner, 'policy', 'server')).read }]
-      : await catalogFilesAsync(owner, targetFamily);
+  const targets = await catalogFilesAsync(owner, targetFamily);
   return {
     targetFamily,
     targets: targets.map((target) => ({
@@ -313,8 +301,6 @@ export async function prepareConfigurationCandidate(
       actor: owner.actor,
       mode: owner.mode,
       coreDb: { dataRoot: owner.dataRoot },
-      files,
-      loadedPolicy: owner.runtimeConfig().openKitConfig.policy?.mediation,
       ...('policyProposal' in request ? { candidate: request.policyProposal } : {}),
     });
   if (request.targetFamily === 'agent') {
@@ -395,6 +381,60 @@ async function validated(
   return runtimeConfigCandidateRequiresRestart(validation.plan);
 }
 
+/** History supplies the authenticated proposer and home, and accepts the exact returned candidate. */
+export async function preparePolicyCandidate(
+  owner: ConfigurationCandidateOwner,
+  request: Extract<ProposeAdministrationConfigurationRequest, { targetFamily: 'policy' }>,
+  origin: Pick<ProposalOrigin, 'historyWorkspaceId' | 'proposer'>
+) {
+  if (request.scope && request.scope.kind !== 'server') fail('configuration_target_not_found');
+  const prepared = await preparePolicyConfiguration({
+    request,
+    actor: owner.actor,
+    mode: owner.mode,
+    coreDb: { dataRoot: owner.dataRoot },
+    proposer: origin.proposer,
+  });
+  const revisions = createConfigurationRevisionService(
+    createConfigurationRevisionRegistry([policyRevisionKind])
+  );
+  const { reviewContextDigest } = await revisions.preview(
+    owner.dataRoot,
+    'policy',
+    { kind: 'server' },
+    {
+      expectedHeadRevisionId: request.expectedRevision,
+      ...prepared.changes,
+      historyWorkspaceId: origin.historyWorkspaceId,
+      proposer: origin.proposer,
+      serverMode: owner.mode === 'server',
+    },
+    CORE_CALLER
+  );
+  if (
+    request.reviewContextDigest !== undefined &&
+    request.reviewContextDigest !== reviewContextDigest
+  )
+    fail('configuration_candidate_conflict');
+  const preview = ConfigurationCandidateArtifactSchema.parse({
+    ...request,
+    kind: 'administration-configuration-candidate',
+    command: APPLY_COMMAND,
+    operation: 'update',
+    before: prepared.before,
+    after: prepared.after,
+    changes: prepared.changes,
+    originalEdit: request.changes,
+    policyProposal: prepared.policyProposal,
+    reviewContextDigest,
+    restartRequired: false,
+    ...(prepared.warnings.length ? { warnings: prepared.warnings } : {}),
+    ...(prepared.shippedDefaults ? { shippedDefaults: prepared.shippedDefaults } : {}),
+  });
+  if (preview.targetFamily !== 'policy') fail('configuration_candidate_conflict');
+  return { preview, plan: prepared.plan };
+}
+
 /**
  * Prepares a change and stores it as an immutable candidate, which a person then reviews.
  *
@@ -406,6 +446,8 @@ export async function proposeConfiguration(
   publish: (text: string) => Promise<PublishedCandidate>
 ) {
   const request = ProposeAdministrationConfigurationRequestSchema.parse(value);
+  // Generic artifact publication cannot establish an original Policy proposal.
+  if (request.targetFamily === 'policy') fail('configuration_candidate_conflict');
   const prepared = await prepareConfigurationCandidate(owner, request);
   const preview = ConfigurationCandidateArtifactSchema.parse({
     ...request,
@@ -419,12 +461,7 @@ export async function proposeConfiguration(
     restartRequired: prepared.restartRequired,
     command: APPLY_COMMAND,
     operation: 'update',
-    ...('policyProposal' in prepared ? { policyProposal: prepared.policyProposal } : {}),
     ...('failureEvidence' in prepared ? { failureEvidence: prepared.failureEvidence } : {}),
-    ...('warnings' in prepared && prepared.warnings.length > 0
-      ? { warnings: prepared.warnings }
-      : {}),
-    ...('shippedDefaults' in prepared ? { shippedDefaults: prepared.shippedDefaults } : {}),
   });
   const candidate = await publish(JSON.stringify(preview));
   return {

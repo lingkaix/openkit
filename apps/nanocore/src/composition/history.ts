@@ -1,7 +1,6 @@
 import type { TurnSandboxDrain, TurnStartWait } from '@openkit/app-api-schemas';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { resolveWorkspaceAuthoritySnapshot } from '../auth/identity-port.js';
-import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import type { AttentionSource } from '../entry/attention.js';
 import { type CapturedCall, settleInterruptedCommands } from '../history/approved-commands.js';
 import { registerArtifactFileRoutes } from '../history/artifact-file-routes.js';
@@ -26,6 +25,7 @@ import { createTurnOperations, type ReadTurnExecutionFacts } from '../history/tu
 import { registerTurnOutcomeRoutes } from '../history/turn-outcome-routes.js';
 import { getThreadAudience, mayReadItem, workspaceHistory } from '../history/work-history.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
+import { requireScopedPolicy } from '../policy/admitted-document.js';
 import {
   authorizeWorkspace,
   isCurrentDeploymentAdministrator,
@@ -37,16 +37,13 @@ import type { TurnAdmission } from '../turns/turn-admission.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
 /** Reads the current Gate authority inside a request admitted by Core. */
-export function authorityOf({
-  admission,
-  runtimeConfig,
-}: CoreServices): EvaluateGateActorAuthority {
+export function authorityOf({ admission, dataRoot }: CoreServices): EvaluateGateActorAuthority {
   return ({ actor, workspaceId, policyOperation }) => ({
     isDeploymentAdministrator: isCurrentDeploymentAdministrator(admission, actor),
     policyPermits:
       authorizeWorkspace(admission, actor, workspaceId, { mutating: true, policyOperation }) !==
       null,
-    policyVersionId: policyVersion(runtimeConfig.current(), workspaceId),
+    policyVersionId: policyVersion(dataRoot, workspaceId),
   });
 }
 
@@ -86,7 +83,7 @@ export function createHistoryModule(
           actorAuthority: {
             isDeploymentAdministrator: false,
             policyPermits: true,
-            policyVersionId: policyVersion(services.runtimeConfig.current(), workspaceId),
+            policyVersionId: policyVersion(dataRoot, workspaceId),
           },
         },
         async () => false
@@ -226,12 +223,7 @@ export function createHistoryModule(
 }
 
 /** Identifies the Policy that is in force for one Workspace. */
-export function policyVersion(
-  config: ReturnType<CoreServices['runtimeConfig']['current']>,
-  workspaceId: string
-): string {
-  return sha256CanonicalJson({
-    server: config.openKitConfig.policy?.mediation ?? null,
-    workspace: findWorkspaceConfig(config, workspaceId)?.config.workspace.policy?.mediation ?? null,
-  });
+export function policyVersion(dataRoot: string, workspaceId: string): string {
+  const { serverHead, workspaceHead } = requireScopedPolicy(dataRoot, workspaceId);
+  return sha256CanonicalJson({ server: serverHead, workspace: workspaceHead });
 }

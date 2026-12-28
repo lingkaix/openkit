@@ -4,6 +4,7 @@ import type { ProgramChannel as Channel, Connection, InboxItem, Manage } from '@
 import { readChannelTokens } from '../auth/channel-token-storage.js';
 import { isLoopbackHost } from '../auth/loopback-host.js';
 import { runWithWorkspaceMembershipContext } from '../auth/workspace-membership-context.js';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { readInboxWitness } from '../history/gate.js';
 import { mayUseThread, policyAuthorFacts } from '../history/thread-access.js';
 import { prepareOperation } from '../operation-admission.js';
@@ -13,7 +14,6 @@ import {
   projectOperationError,
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
-import { withAdmittedPolicySnapshot } from '../policy/admitted-document.js';
 import { authorizeWorkspace, currentMembershipId } from '../policy/operation-authorizer.js';
 import { requireRouteStillOn } from '../route-exposure.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
@@ -149,7 +149,10 @@ export function createInboxReader(
     if (!tokenId) return null;
     const target = await workspaceTarget(dataRoot, workspaceId, { signal });
     if (target.generation !== generation) return null;
-    const policy = policyVersion(runtimeConfig.current(), workspaceId);
+    const selector = { mode: 'workspace', workspaceId } as const;
+    const policy = await withWorkerWorkspaceMembership(admission, selector, () =>
+      policyVersion(dataRoot, workspaceId)
+    );
     const { items } = await invoke('attention.list', { workspaceId }, caller);
     const row = items.find((candidate) => candidate.id === id);
     if (
@@ -163,10 +166,10 @@ export function createInboxReader(
       return null;
     const { kind, threadId, itemId } = row;
     const requestId = id.slice(kind.length + 1);
-    const authors = policyAuthorFacts(admission, workspaceId);
     const shared = source.owner.kind === 'workspace' ? source.owner : null;
     if (shared && (shared.id !== workspaceId || !source.membership)) return null;
-    return withAdmittedPolicySnapshot(admission, () => {
+    return withWorkerWorkspaceMembership(admission, selector, () => {
+      const authors = policyAuthorFacts(admission, workspaceId);
       let facts: Awaited<ReturnType<typeof readInboxWitness>>;
       return runWithWorkspaceMembershipContext(
         dataRoot,
@@ -198,7 +201,7 @@ export function createInboxReader(
           const config = runtimeConfig.current();
           if (
             runtimeConfig.refusesChannels(workspaceId) ||
-            policyVersion(config, workspaceId) !== policy
+            policyVersion(dataRoot, workspaceId) !== policy
           )
             return null;
           requireRouteStillOn(admission, 'POST /api/channels/program');

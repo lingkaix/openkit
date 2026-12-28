@@ -1,10 +1,10 @@
 import type { PolicyDocumentV1 } from '@openkit/protocol';
+import { OperationError } from '../operation-error-core.js';
 import {
   buildPolicySnapshotFromActiveServerPolicy,
-  compiledServerPolicyFromRuntimeConfig,
   type PolicyAdmissionSnapshot,
   type PolicySnapshotOwner,
-  readAdmittedPolicyRevisionsOffMain,
+  policyAdmissionFailure,
   runWithAdmittedPolicySnapshot,
 } from '../policy/admitted-document.js';
 import type { Actor } from './identity.js';
@@ -62,6 +62,7 @@ async function fetchWorkerWorkspaceAuthority(
   readonly authority: WorkspaceAuthorityCoreSnapshot;
   readonly serverPolicy?: ActiveServerPolicyAuthorityFact | undefined;
   readonly workspacePolicies: ReadonlyMap<string, PolicyDocumentV1>;
+  readonly workspaceHeadRevisionIds: ReadonlyMap<string, string>;
 }> {
   const { mode, actor, extraUserIds, extraTokenIds, includeAdminTokensForUserIds, ...scope } =
     selector;
@@ -80,6 +81,7 @@ async function fetchWorkerWorkspaceAuthority(
 
   const snapshots: WorkspaceMembershipSnapshot[] = [];
   const workspacePolicies = new Map<string, PolicyDocumentV1>();
+  const workspaceHeadRevisionIds = new Map<string, string>();
   const wsPolicyAuthors = new Set<string>();
   let rowCount = 0;
 
@@ -107,8 +109,9 @@ async function fetchWorkerWorkspaceAuthority(
       }
       continue;
     }
-    if (snapshot.workspacePolicy) {
+    if (snapshot.workspacePolicy && snapshot.workspacePolicyHeadId) {
       workspacePolicies.set(entry.workspaceId, snapshot.workspacePolicy);
+      workspaceHeadRevisionIds.set(entry.workspaceId, snapshot.workspacePolicyHeadId);
       for (const statement of snapshot.workspacePolicy.statements) {
         if (statement.state !== 'inactive' && statement.author.kind === 'human') {
           wsPolicyAuthors.add(statement.author.id);
@@ -151,6 +154,7 @@ async function fetchWorkerWorkspaceAuthority(
     snapshots,
     authority,
     workspacePolicies,
+    workspaceHeadRevisionIds,
     ...(coreResult.serverPolicy !== undefined ? { serverPolicy: coreResult.serverPolicy } : {}),
   };
 }
@@ -177,36 +181,23 @@ export async function withWorkerWorkspaceMembership<T>(
     coreDb.dataRoot,
     workspaceId,
     async () => {
-      const result = await fetchWorkerWorkspaceAuthority(coreDb, selector);
+      const result = await fetchWorkerWorkspaceAuthority(coreDb, selector).catch(
+        policyAdmissionFailure
+      );
       generation = result.snapshots[0]?.generation ?? null;
-      if (result.serverPolicy) {
-        policySnapshot = buildPolicySnapshotFromActiveServerPolicy(
-          coreDb.dataRoot,
-          result.serverPolicy,
-          result.workspacePolicies
+      if (!result.serverPolicy) {
+        throw new OperationError(
+          'policy_admission_unavailable',
+          'The active Server Policy is missing.',
+          503
         );
-      } else {
-        const compiledPolicy = compiledServerPolicyFromRuntimeConfig(coreDb.runtimeConfig);
-        const fallbackSnapshot = await readAdmittedPolicyRevisionsOffMain(
-          coreDb.dataRoot,
-          compiledPolicy
-        ).catch(() => undefined);
-        policySnapshot = fallbackSnapshot
-          ? {
-              ...fallbackSnapshot,
-              ...(result.workspacePolicies.size > 0
-                ? { workspacePolicies: result.workspacePolicies }
-                : {}),
-            }
-          : result.workspacePolicies.size > 0
-            ? {
-                dataRoot: coreDb.dataRoot,
-                admittedRevisions: new Set(),
-                writes: 0,
-                workspacePolicies: result.workspacePolicies,
-              }
-            : undefined;
       }
+      policySnapshot = buildPolicySnapshotFromActiveServerPolicy(
+        coreDb.dataRoot,
+        result.serverPolicy,
+        result.workspacePolicies,
+        result.workspaceHeadRevisionIds
+      );
       return result;
     },
     () => {

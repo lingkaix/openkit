@@ -240,6 +240,7 @@ export interface ConfigurationRevisionKind<
       readonly proposed: TDoc;
       readonly canonicalInput: Record<string, unknown>;
       readonly originalInputHash: string;
+      readonly semanticInput: Record<string, unknown>;
       readonly rollbackSourceRevisionId?: string | undefined;
       readonly reviewContextDigest?: string | undefined;
       readonly candidate?:
@@ -281,11 +282,13 @@ export interface ConfigurationRevisionKind<
     ) => readonly WorkspaceViewRequest[];
     readonly relevantWorkspaceIdsForPreview: (
       scope: RevisionScope,
-      input: TPreviewInput
+      input: TPreviewInput,
+      base: TDoc
     ) => readonly string[];
     readonly relevantWorkspaceIdsForPublish: (
       scope: RevisionScope,
-      input: TPublishInput
+      input: TPublishInput,
+      base: TDoc
     ) => readonly string[];
     readonly authorizeReadInTx: (
       ctx: StorageReadContext,
@@ -352,10 +355,11 @@ export interface ConfigurationRevisionKind<
       readonly record?: StoredRevisionRecord<TDoc> | undefined;
     };
     readonly verifyOfflineConfirmation?: (
+      dataRoot: string,
       scope: RevisionScope,
       input: TPublishInput,
       confirmation: OfflineApplyConfirmation
-    ) => void;
+    ) => TPublishInput;
   };
 }
 
@@ -870,7 +874,7 @@ export function createKindRevisionStorageOperations<
       }
       const generation = readRevisionGenerationContextInTx(
         coreTxOf(ctx, payload.scope),
-        kind.authority.relevantWorkspaceIdsForPreview(payload.scope, payload.input)
+        kind.authority.relevantWorkspaceIdsForPreview(payload.scope, payload.input, head.document)
       );
       const diff = kind.compare.diff(ctx, payload.scope, head, canonical.proposed, {
         rollbackSourceRevisionId: canonical.rollbackSourceRevisionId,
@@ -928,13 +932,27 @@ export function createKindRevisionStorageOperations<
             payload.scope.kind === 'server'
               ? { kind: kind.kind, scope: 'server' }
               : { kind: kind.kind, scope: 'workspace', workspaceId: payload.scope.workspaceId },
-          semanticInput: canonical.canonicalInput,
+          semanticInput: canonical.semanticInput,
           responseKind: `${kind.kind}-revision`,
           responseId: canonical.requestKey,
         };
       },
       authorizeReplay: (ctx: StorageReadContext, payload: PublishWritePayload) => {
         kind.authority.authorizeReadInTx(ctx, payload.scope, payload.caller, 'inspect');
+        const canonical = kind.compare.canonicalPublishInput(payload.scope, payload.input);
+        const prior = kind.authority.inspectPriorRequestOnMissInTx(
+          ctx.tx,
+          payload.scope,
+          canonical.requestKey,
+          canonical.originalInputHash
+        );
+        if (prior === 'unknown' || prior === 'never-happened') {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: kind.ownerModule,
+            check: 'revision-replay-evidence',
+            stage: 'validate',
+          });
+        }
         return { allowed: true as const, grant: undefined };
       },
       checkPriorEffectOnMiss: (
@@ -991,7 +1009,7 @@ export function createKindRevisionStorageOperations<
       }
       const generation = readRevisionGenerationContextInTx(
         coreTxOf(ctx, payload.scope),
-        kind.authority.relevantWorkspaceIdsForPublish(payload.scope, payload.input)
+        kind.authority.relevantWorkspaceIdsForPublish(payload.scope, payload.input, head.document)
       );
       const reviewContextDigest = computeReviewContextDigest({
         kind: kind.kind,
@@ -1000,10 +1018,7 @@ export function createKindRevisionStorageOperations<
         canonicalInput: canonical.canonicalInput,
         generationDigest: generation.generationDigest,
       });
-      if (
-        canonical.reviewContextDigest !== undefined &&
-        canonical.reviewContextDigest !== reviewContextDigest
-      ) {
+      if (canonical.reviewContextDigest !== reviewContextDigest) {
         throw new StorageOperationRefusalError('conflict', {
           owner: kind.ownerModule,
           check: 'revision-review-context-stale',
@@ -1778,7 +1793,6 @@ export function createConfigurationRevisionService(
           400
         );
       }
-      kind.authority.verifyOfflineConfirmation?.(scope, parsedInput, confirmation);
 
       let lock: ReturnType<typeof acquireDataRootLock>;
       try {
@@ -1796,6 +1810,9 @@ export function createConfigurationRevisionService(
       }
 
       try {
+        const verified =
+          kind.authority.verifyOfflineConfirmation?.(dataRoot, scope, parsedInput, confirmation) ??
+          parsedInput;
         const target = await resolveScopeTarget(dataRoot, scope, 'write');
         const op =
           scope.kind === 'server'
@@ -1804,7 +1821,7 @@ export function createConfigurationRevisionService(
         const written = await getCoreStorageClient(dataRoot).write(
           target,
           op,
-          { scope, input: parsedInput, caller: CORE_CALLER },
+          { scope, input: verified, caller: CORE_CALLER },
           { failOnFrozen: true }
         );
         return {

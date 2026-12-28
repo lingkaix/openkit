@@ -38,6 +38,8 @@ When Core can identify a restore slot but cannot read its contents, `workspace.r
 
 In `diagnostics.app`, `gateway.modelNotice` carries the message for Models and providers. Core returns `null` when the default is usable.
 
+`src/administration.ts` separates the submitted `ValidatedPolicyEdit` from the prepared edit and its review digest in a private candidate. Only [Policy](../../apps/nanocore/src/policy/README.md) verifies that History accepted this exact proposal. A candidate schema is not authorization.
+
 ## Add or change an operation
 
 1. Define the operation in the table of its family, with schemas that reuse `@openkit/protocol`.

@@ -225,8 +225,7 @@ export function createResourcePolicyOperationImplementations(
         const requestDeps = resourcePolicyDependencies(dependencies, actor, input.workspaceId);
         const head = await readWorkspacePolicyHeadForResourceRequest(
           requestDeps,
-          input.workspaceId,
-          { initializeIfEmpty: true }
+          input.workspaceId
         );
         const change = ResourcePolicyChangeSchema.parse({
           ...input.change,
@@ -303,7 +302,7 @@ export function createResourcePolicyOperationImplementations(
 
         try {
           const record = await raiseResourcePolicyRequest(
-            { dataRoot, gateCaller },
+            { dataRoot, gateCaller, revisions: requestDeps.revisions, current: head.document },
             raised,
             change,
             origin

@@ -329,12 +329,9 @@ export function convertScopePolicyInTx(
   input: {
     readonly scope: RevisionScope;
     readonly initInput: PolicyInitInput;
-    readonly retireLegacyFile?:
-      | { readonly path: string; readonly jsonPath: readonly string[] }
-      | undefined;
   }
 ): PolicyUpgradeScopeResult {
-  const { scope, initInput, retireLegacyFile } = input;
+  const { scope, initInput } = input;
   const expectedDoc: PolicyDocumentV1 =
     initInput.origin === 'shipped-defaults'
       ? (initInput.document ?? EMPTY_POLICY_DOCUMENT)
@@ -367,9 +364,6 @@ export function convertScopePolicyInTx(
         409
       );
     }
-    const legacySectionRetired = retireLegacyFile
-      ? retireLegacyJsoncMediation(retireLegacyFile.path, retireLegacyFile.jsonPath)
-      : false;
     return {
       scope,
       origin: initial.origin as 'shipped-defaults' | 'admitted-import',
@@ -377,14 +371,11 @@ export function convertScopePolicyInTx(
       contentDigest: initial.contentDigest,
       auditEventId: initial.auditEventId,
       alreadyCommitted: true,
-      legacySectionRetired,
+      legacySectionRetired: false,
     };
   }
 
   const committed = ensureInitialPolicyRevisionInTx(tx, scope, initInput);
-  const legacySectionRetired = retireLegacyFile
-    ? retireLegacyJsoncMediation(retireLegacyFile.path, retireLegacyFile.jsonPath)
-    : false;
 
   return {
     scope,
@@ -393,7 +384,7 @@ export function convertScopePolicyInTx(
     contentDigest: committed.contentDigest,
     auditEventId: committed.auditEventId,
     alreadyCommitted: false,
-    legacySectionRetired,
+    legacySectionRetired: false,
   };
 }
 
@@ -443,6 +434,7 @@ export async function runStoppedPolicyUpgrade(
     const coreOutcome = withStagedDatabaseWrite(corePath, 'core', (tx) => {
       const serverAlreadyConverted = readInitialPolicyRevisionInTx(tx, { kind: 'server' });
       let serverResult: PolicyUpgradeScopeResult;
+      let hasLegacyMediationKey = false;
       if (serverAlreadyConverted) {
         const evidence = inspectLegacyServerPolicyEvidenceInTx(tx);
         const rawText = readFileSync(serverConfigPath, 'utf8');
@@ -469,25 +461,19 @@ export async function runStoppedPolicyUpgrade(
           };
         } else {
           const classified = classifyLegacyServerPolicy(serverConfigPath, evidence);
+          hasLegacyMediationKey = classified.hasLegacyMediationKey;
           serverResult = convertScopePolicyInTx(tx, {
             scope: { kind: 'server' },
             initInput: classified.initInput,
-            retireLegacyFile:
-              retireLegacy && classified.hasLegacyMediationKey
-                ? { path: serverConfigPath, jsonPath: ['policy', 'mediation'] }
-                : undefined,
           });
         }
       } else {
         const evidence = inspectLegacyServerPolicyEvidenceInTx(tx);
         const classified = classifyLegacyServerPolicy(serverConfigPath, evidence);
+        hasLegacyMediationKey = classified.hasLegacyMediationKey;
         serverResult = convertScopePolicyInTx(tx, {
           scope: { kind: 'server' },
           initInput: classified.initInput,
-          retireLegacyFile:
-            retireLegacy && classified.hasLegacyMediationKey
-              ? { path: serverConfigPath, jsonPath: ['policy', 'mediation'] }
-              : undefined,
         });
       }
 
@@ -508,9 +494,17 @@ export async function runStoppedPolicyUpgrade(
            AND active_db_generation IS NOT NULL
          ORDER BY workspace_id ASC`
       );
-      return { serverResult, installationAuditId, wsRows };
+      return { serverResult, hasLegacyMediationKey, installationAuditId, wsRows };
     });
 
+    // A failed or interrupted COMMIT must leave the authored source available for conversion.
+    const server = {
+      ...coreOutcome.serverResult,
+      legacySectionRetired:
+        retireLegacy &&
+        coreOutcome.hasLegacyMediationKey &&
+        retireLegacyJsoncMediation(serverConfigPath, ['policy', 'mediation']),
+    };
     const workspaceResults: PolicyUpgradeScopeResult[] = [];
     for (const ws of coreOutcome.wsRows) {
       const wsDir = workspaceLiveDir(dataRoot, ws.workspaceId);
@@ -519,6 +513,7 @@ export async function runStoppedPolicyUpgrade(
       upgradeRestoreCopy(wsDbPath, 'workspace');
 
       const wsScope: RevisionScope = { kind: 'workspace', workspaceId: ws.workspaceId };
+      let hasLegacyMediationKey = false;
       const wsResult = withStagedDatabaseWrite(wsDbPath, 'workspace', (tx) => {
         const wsAlreadyConverted = readInitialPolicyRevisionInTx(tx, wsScope);
         if (wsAlreadyConverted) {
@@ -552,20 +547,23 @@ export async function runStoppedPolicyUpgrade(
           }
         }
         const classified = classifyLegacyWorkspacePolicy(ws.workspaceId, wsConfigPath);
+        hasLegacyMediationKey = classified.hasLegacyMediationKey;
         return convertScopePolicyInTx(tx, {
           scope: wsScope,
           initInput: classified.initInput,
-          retireLegacyFile:
-            retireLegacy && classified.hasLegacyMediationKey
-              ? { path: wsConfigPath, jsonPath: ['workspace', 'policy', 'mediation'] }
-              : undefined,
         });
       });
-      workspaceResults.push(wsResult);
+      workspaceResults.push({
+        ...wsResult,
+        legacySectionRetired:
+          retireLegacy &&
+          hasLegacyMediationKey &&
+          retireLegacyJsoncMediation(wsConfigPath, ['workspace', 'policy', 'mediation']),
+      });
     }
 
     return {
-      server: coreOutcome.serverResult,
+      server,
       workspaces: workspaceResults,
       installationAuditId: coreOutcome.installationAuditId,
     };

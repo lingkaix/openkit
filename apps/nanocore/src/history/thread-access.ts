@@ -8,12 +8,15 @@ import {
   withWorkerWorkspaceMembership,
 } from '../auth/workspace-membership-worker-read.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
-import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import type {
   AssistantOperationInvocationContext,
   OperationInvocationContext,
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import {
+  readAdmittedWorkspacePolicy,
+  resolveAdmittedPolicySnapshot,
+} from '../policy/admitted-document.js';
 import { compiledPolicyDocument } from '../policy/compiled-policy.js';
 import {
   isAuthoritySnapshotUnavailable,
@@ -50,29 +53,30 @@ export interface WorkerAgent {
   readonly agentId: string;
 }
 
-/** Reads the loaded resource Policy of one Workspace: every restriction, and the permissions of authors who are still current. */
+/** Restrictions survive author loss. Missing authority is not an empty Workspace Policy. */
 export function workspaceResourcePolicy(
-  owner: ThreadAccessOwner,
+  owner: Pick<ThreadAccessOwner, 'dataRoot'>,
   workspaceId: string
 ): PolicyDocumentV1 | null {
-  const loaded = findWorkspaceConfig(owner.runtimeConfig.current(), workspaceId);
-  if (!loaded) return null;
-  const policy = loaded.config.workspace.policy?.mediation;
-  if (!policy?.statements.length) return { schemaVersion: 1, statements: [] };
-  return readCurrentWorkspacePolicy({ coreDb: owner, workspaceId, policy });
+  const policy = readAdmittedWorkspacePolicy(owner, workspaceId);
+  if (!policy) return null;
+  return policy.statements.length
+    ? readCurrentWorkspacePolicy({ coreDb: owner, workspaceId, policy })
+    : policy;
 }
 
-/** Selects the people that the loaded Policy names: a permission counts only while its author is current, a restriction always. */
+/** A nested authority read may need the people named by the outer snapshot. Identity loads authors on first admission. */
 export function policyAuthorFacts(
-  { runtimeConfig }: Pick<ThreadAccessOwner, 'runtimeConfig'>,
+  { dataRoot }: Partial<ThreadAccessOwner>,
   workspaceId?: string
 ): Pick<WorkspaceMembershipQuerySelector, 'extraUserIds' | 'includeAdminTokensForUserIds'> {
-  const loaded = runtimeConfig.current();
-  const documents: (PolicyDocumentV1 | undefined)[] = [
-    loaded.openKitConfig.policy?.mediation,
-    ...loaded.workspaceConfigs
-      .filter((entry) => !workspaceId || entry.workspaceId === workspaceId)
-      .map((entry) => entry.config.workspace.policy?.mediation),
+  const snapshot = dataRoot ? resolveAdmittedPolicySnapshot(dataRoot) : undefined;
+  if (!snapshot) return {};
+  const documents = [
+    snapshot.serverPolicy?.document,
+    ...(workspaceId
+      ? [snapshot.workspacePolicies?.get(workspaceId)]
+      : (snapshot.workspacePolicies?.values() ?? [])),
   ];
   const authors = new Set<string>();
   const referencedUsers = new Set<string>();

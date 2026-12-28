@@ -366,12 +366,42 @@ function workspaceThreadAllow(
   };
 }
 
+async function review(
+  h: PolicyRevisionHarness,
+  expectedHeadRevisionId: string,
+  proposed: PolicyDocumentV1,
+  rationale: string,
+  options: { workspace?: boolean; userId?: string; rollbackSourceRevisionId?: string } = {}
+) {
+  const preview = await createRevisionService().preview(
+    h.dataRoot,
+    'policy',
+    options.workspace
+      ? { kind: 'workspace', workspaceId: h.sharedWorkspaceId }
+      : { kind: 'server' },
+    {
+      expectedHeadRevisionId,
+      proposed,
+      rationale,
+      proposer: { kind: 'human', id: options.userId ?? h.adminUserId },
+      ...(options.rollbackSourceRevisionId
+        ? { rollbackSourceRevisionId: options.rollbackSourceRevisionId }
+        : {}),
+    },
+    h.adminCaller
+  );
+  return preview.reviewContextDigest;
+}
+
 function insertApprovedWorkspaceGate(
   dbPath: string,
   workspaceId: string,
   threadId: string,
   responsibleUserId: string,
-  decidingUserId: string
+  decidingActor: Actor,
+  expectedRevision: string,
+  replacement: PolicyDocumentV1,
+  reviewContextDigest: string
 ): string {
   const requestId = allocateEntityId('ar');
   const db = new Database(dbPath);
@@ -381,8 +411,8 @@ function insertApprovedWorkspaceGate(
          request_id, workspace_id, thread_id, raising_turn_id, request_item_id,
          kind, requester_kind, responsible_user_id, state, resolution,
          deciding_actor_kind, deciding_actor_id, decided_at, claim, delivery,
-         created_at, updated_at, schema_version
-       ) VALUES (?, ?, ?, ?, ?, 'approval', 'person', ?, 'resolved', 'granted', 'user', ?, ?, 'claimed', 'undelivered', ?, ?, 1)`
+         created_at, updated_at, schema_version, governed_intent_json, deciding_actor_context_json
+       ) VALUES (?, ?, ?, ?, ?, 'approval', 'person', ?, 'resolved', 'granted', 'user', ?, ?, 'claimed', 'undelivered', ?, ?, 1, ?, ?)`
     ).run(
       requestId,
       workspaceId,
@@ -390,10 +420,17 @@ function insertApprovedWorkspaceGate(
       allocateEntityId('tu'),
       allocateEntityId('it'),
       responsibleUserId,
-      decidingUserId,
+      decidingActor.userId,
       PAST,
       PAST,
-      PAST
+      PAST,
+      JSON.stringify({
+        operation: 'workspace.resource-access-change',
+        origin: { kind: 'public', actor: { kind: 'local', userId: responsibleUserId } },
+        change: { resource: { family: 'thread', id: threadId }, expectedRevision, replacement },
+        reviewContextDigest,
+      }),
+      JSON.stringify(toStoragePolicyActor(decidingActor))
     );
   } finally {
     db.close();
@@ -506,6 +543,12 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
         expectedHeadRevisionId: pubA1.revisionId,
         proposed: docB,
         rationale: 'Also restrict thread creation',
+        reviewContextDigest: await review(
+          h,
+          pubA1.revisionId,
+          docB,
+          'Also restrict thread creation'
+        ),
         proposer: { kind: 'human', id: h.adminUserId },
         actor: toStoragePolicyActor(h.adminActor),
         serverMode: true,
@@ -525,6 +568,9 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
         expectedHeadRevisionId: pubB.revisionId,
         proposed: docA,
         rationale: 'Rollback to revision A',
+        reviewContextDigest: await review(h, pubB.revisionId, docA, 'Rollback to revision A', {
+          rollbackSourceRevisionId: pubA1.revisionId,
+        }),
         proposer: { kind: 'human', id: h.adminUserId },
         actor: toStoragePolicyActor(h.adminActor),
         serverMode: true,
@@ -626,6 +672,13 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
           expectedHeadRevisionId: wsHead0.headRevisionId,
           proposed: wsDoc,
           rationale: 'Restrict thread without approval',
+          reviewContextDigest: await review(
+            h,
+            wsHead0.headRevisionId,
+            wsDoc,
+            'Restrict thread without approval',
+            { workspace: true }
+          ),
           proposer: { kind: 'human', id: h.adminUserId },
           actor: toStoragePolicyActor(h.adminActor),
           serverMode: true,
@@ -635,14 +688,88 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
     ).rejects.toMatchObject({ code: 'forbidden' });
 
     // With approvalRequestId + humanConfirmation + valid decidingActor, publishes atomically in Workspace SQLite!
+    const workspaceReview = await review(
+      h,
+      wsHead0.headRevisionId,
+      wsDoc,
+      'Restrict thread to named member',
+      { workspace: true }
+    );
     await shutdownAllCoreStorageClients();
     const approvedGateId = insertApprovedWorkspaceGate(
       h.sharedWorkspaceDbPath,
       h.sharedWorkspaceId,
       threadId,
       h.adminUserId,
-      h.secondAdminUserId
+      h.secondAdminActor,
+      wsHead0.headRevisionId,
+      wsDoc,
+      workspaceReview
     );
+    const refusedGrant = {
+      requestId: randomUUID(),
+      expectedHeadRevisionId: wsHead0.headRevisionId,
+      proposed: wsDoc,
+      rationale: 'Restrict thread to named member',
+      proposer: { kind: 'human', id: h.adminUserId },
+      actor: toStoragePolicyActor(h.adminActor),
+      serverMode: true,
+      approvalRequestId: approvedGateId,
+      reviewContextDigest: workspaceReview,
+      humanConfirmation: 'APPLY WORKSPACE RESOURCE POLICY',
+    };
+    const wsScope = { kind: 'workspace' as const, workspaceId: h.sharedWorkspaceId };
+    await expect(
+      service.publish(
+        h.dataRoot,
+        'policy',
+        wsScope,
+        {
+          ...refusedGrant,
+          decidingActor: toStoragePolicyActor(h.adminActor),
+        },
+        h.adminCaller
+      )
+    ).rejects.toMatchObject({ code: 'forbidden' });
+    // Even a current administrator token of the same person is not the recorded session.
+    await expect(
+      service.publish(
+        h.dataRoot,
+        'policy',
+        wsScope,
+        {
+          ...refusedGrant,
+          decidingActor: {
+            kind: 'token',
+            userId: h.secondAdminUserId,
+            tokenId: h.secondAdminTokenId,
+            tokenScope: 'server-admin',
+          },
+        },
+        h.adminCaller
+      )
+    ).rejects.toMatchObject({ code: 'forbidden' });
+    const otherEdit = { ...wsDoc, statements: wsDoc.statements.slice(0, 1) };
+    await expect(
+      service.publish(
+        h.dataRoot,
+        'policy',
+        wsScope,
+        {
+          ...refusedGrant,
+          proposed: otherEdit,
+          decidingActor: toStoragePolicyActor(h.secondAdminActor),
+          reviewContextDigest: await review(
+            h,
+            wsHead0.headRevisionId,
+            otherEdit,
+            refusedGrant.rationale,
+            { workspace: true }
+          ),
+        },
+        h.adminCaller
+      )
+    ).rejects.toMatchObject({ code: 'forbidden' });
     const wsPub = await service.publish(
       h.dataRoot,
       'policy',
@@ -657,6 +784,7 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
         decidingActor: toStoragePolicyActor(h.secondAdminActor),
         serverMode: true,
         approvalRequestId: approvedGateId,
+        reviewContextDigest: workspaceReview,
         humanConfirmation: 'APPLY WORKSPACE RESOURCE POLICY',
       },
       h.adminCaller
@@ -693,6 +821,27 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
       statements: [serverProhibition('ban-2', h.adminUserId, h.memberUserId)],
     };
 
+    await expect(
+      service.publish(
+        h.dataRoot,
+        'policy',
+        { kind: 'server' },
+        {
+          requestId: randomUUID(),
+          expectedHeadRevisionId: head0.headRevisionId,
+          proposed: doc1,
+          rationale: 'Publisher 1',
+          proposer: { kind: 'human', id: h.adminUserId },
+          actor: toStoragePolicyActor(h.adminActor),
+          serverMode: true,
+        },
+        h.adminCaller
+      )
+    ).rejects.toMatchObject({ code: 'conflict' });
+    const [review1, review2] = await Promise.all([
+      review(h, head0.headRevisionId, doc1, 'Publisher 1'),
+      review(h, head0.headRevisionId, doc2, 'Publisher 2'),
+    ]);
     // Competing publishers against the same base head: exactly one wins, second fails with conflict/stale!
     const [r1, r2] = await Promise.allSettled([
       service.publish(
@@ -704,6 +853,7 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
           expectedHeadRevisionId: head0.headRevisionId,
           proposed: doc1,
           rationale: 'Publisher 1',
+          reviewContextDigest: review1,
           proposer: { kind: 'human', id: h.adminUserId },
           actor: toStoragePolicyActor(h.adminActor),
           serverMode: true,
@@ -719,6 +869,7 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
           expectedHeadRevisionId: head0.headRevisionId,
           proposed: doc2,
           rationale: 'Publisher 2',
+          reviewContextDigest: review2,
           proposer: { kind: 'human', id: h.adminUserId },
           actor: toStoragePolicyActor(h.adminActor),
           serverMode: true,
@@ -778,6 +929,12 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
           expectedHeadRevisionId: currentHead.headRevisionId,
           proposed: lockoutDoc,
           rationale: 'Attempt to lock out all admins',
+          reviewContextDigest: await review(
+            h,
+            currentHead.headRevisionId,
+            lockoutDoc,
+            'Attempt to lock out all admins'
+          ),
           proposer: { kind: 'human', id: h.adminUserId },
           actor: toStoragePolicyActor(h.adminActor),
           serverMode: true,
@@ -802,6 +959,13 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
         expectedHeadRevisionId: currentHead.headRevisionId,
         proposed: restrictAdminDoc,
         rationale: 'Restrict admin1 thread.create',
+        reviewContextDigest: await review(
+          h,
+          currentHead.headRevisionId,
+          restrictAdminDoc,
+          'Restrict admin1 thread.create',
+          { userId: h.secondAdminUserId }
+        ),
         proposer: { kind: 'human', id: h.secondAdminUserId },
         actor: toStoragePolicyActor(h.secondAdminActor),
         serverMode: true,
@@ -818,6 +982,12 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
           expectedHeadRevisionId: restricted.revisionId,
           proposed: EMPTY_POLICY_DOCUMENT,
           rationale: 'Self-widen by removing own restriction',
+          reviewContextDigest: await review(
+            h,
+            restricted.revisionId,
+            EMPTY_POLICY_DOCUMENT,
+            'Self-widen by removing own restriction'
+          ),
           proposer: { kind: 'human', id: h.adminUserId },
           actor: toStoragePolicyActor(h.adminActor),
           serverMode: true,
@@ -826,6 +996,19 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
       )
     ).rejects.toMatchObject({ code: 'forbidden' });
 
+    const afterExpiry: PolicyDocumentV1 = {
+      schemaVersion: 1,
+      statements: [
+        ...restrictAdminDoc.statements,
+        serverProhibition('after-expiry', h.adminUserId, h.memberUserId),
+      ],
+    };
+    const expiryReview = await review(
+      h,
+      restricted.revisionId,
+      afterExpiry,
+      'Publish with expired session'
+    );
     // Expired session credential refuses before commit.
     await shutdownAllCoreStorageClients();
     const expiredDb = new Database(coreDbPath(h.dataRoot));
@@ -841,13 +1024,8 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
         {
           requestId: randomUUID(),
           expectedHeadRevisionId: restricted.revisionId,
-          proposed: {
-            schemaVersion: 1,
-            statements: [
-              ...restrictAdminDoc.statements,
-              serverProhibition('after-expiry', h.adminUserId, h.memberUserId),
-            ],
-          },
+          proposed: afterExpiry,
+          reviewContextDigest: expiryReview,
           rationale: 'Publish with expired session',
           proposer: { kind: 'human', id: h.adminUserId },
           actor: toStoragePolicyActor(h.adminActor),
@@ -856,6 +1034,67 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
         h.adminCaller
       )
     ).rejects.toMatchObject({ code: 'session_invalid' });
+  });
+
+  it('A-POL-34: an expired unrelated allowance cannot prevent removal of an ended restriction', async () => {
+    const h = createHarness();
+    cleanups.push(h.close);
+    const service = createRevisionService();
+    const scope = { kind: 'server' } as const;
+    const { headRevisionId } = await service.readHead(h.dataRoot, 'policy', scope, h.adminCaller);
+    const restriction = serverProhibition('ended', h.secondAdminUserId, h.adminUserId, [
+      'thread.create',
+    ]);
+    const grant = serverProhibition('unrelated', h.secondAdminUserId, h.memberUserId);
+    if (grant.kind !== 'permission') throw new Error('Expected a permission fixture.');
+    const allowance = {
+      ...grant,
+      effect: 'allow' as const,
+      lifetime: { ...grant.lifetime, notAfter: PAST },
+    };
+    const before: PolicyDocumentV1 = {
+      schemaVersion: 1,
+      statements: [
+        { ...restriction, lifetime: { ...restriction.lifetime, notAfter: PAST } },
+        allowance,
+      ],
+    };
+    const initial = await service.publish(
+      h.dataRoot,
+      'policy',
+      scope,
+      {
+        requestId: randomUUID(),
+        expectedHeadRevisionId: headRevisionId,
+        proposed: before,
+        rationale: 'Record ended rules',
+        actor: toStoragePolicyActor(h.secondAdminActor),
+        proposer: { kind: 'human', id: h.secondAdminUserId },
+        serverMode: true,
+        reviewContextDigest: await review(h, headRevisionId, before, 'Record ended rules', {
+          userId: h.secondAdminUserId,
+        }),
+      },
+      h.adminCaller
+    );
+    const after: PolicyDocumentV1 = { schemaVersion: 1, statements: [allowance] };
+    const removal = await service.publish(
+      h.dataRoot,
+      'policy',
+      scope,
+      {
+        requestId: randomUUID(),
+        expectedHeadRevisionId: initial.revisionId,
+        proposed: after,
+        rationale: 'Remove ended restriction',
+        actor: toStoragePolicyActor(h.adminActor),
+        proposer: { kind: 'human', id: h.adminUserId },
+        serverMode: true,
+        reviewContextDigest: await review(h, initial.revisionId, after, 'Remove ended restriction'),
+      },
+      h.adminCaller
+    );
+    expect(removal).toMatchObject({ outcome: 'active', contentDigest: policyDigest(after) });
   });
 
   it('invalidates pending reviews across repeated whole restores (I -> J -> K) and isolated Workspace generation advances', async () => {
@@ -1058,7 +1297,10 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
       h.sharedWorkspaceId,
       threadId,
       h.adminUserId,
-      h.secondAdminUserId
+      h.secondAdminActor,
+      wsHead.headRevisionId,
+      wsProposed,
+      wsPreviewGen1.reviewContextDigest
     );
 
     await expect(
@@ -1105,12 +1347,14 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
       statements: [serverProhibition('different-ban', h.adminUserId, h.memberUserId)],
     };
 
+    const originalReview = await review(h, head0.headRevisionId, docA, 'Original request');
     const first = await service.publish(
       h.dataRoot,
       'policy',
       { kind: 'server' },
       {
         requestId,
+        reviewContextDigest: originalReview,
         expectedHeadRevisionId: head0.headRevisionId,
         proposed: docA,
         rationale: 'Original request',
@@ -1122,6 +1366,43 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
     );
     expect(first.outcome).toBe('active');
     expect(first.replayed).toBe(false);
+
+    const live = await service.publish(
+      h.dataRoot,
+      'policy',
+      { kind: 'server' },
+      {
+        requestId,
+        expectedHeadRevisionId: head0.headRevisionId,
+        proposed: docA,
+        rationale: 'Original request',
+        proposer: { kind: 'human', id: h.adminUserId },
+        actor: toStoragePolicyActor(h.adminActor),
+        serverMode: true,
+        reviewContextDigest: originalReview,
+      },
+      h.adminCaller
+    );
+    expect(live).toEqual({ ...first, replayed: true });
+    const substitutedApproval = () =>
+      service.publish(
+        h.dataRoot,
+        'policy',
+        { kind: 'server' },
+        {
+          requestId,
+          expectedHeadRevisionId: head0.headRevisionId,
+          proposed: docA,
+          rationale: 'Original request',
+          proposer: { kind: 'human', id: h.adminUserId },
+          actor: toStoragePolicyActor(h.adminActor),
+          serverMode: true,
+          reviewContextDigest: originalReview,
+          approvalRequestId: allocateEntityId('ar'),
+        },
+        h.adminCaller
+      );
+    await expect(substitutedApproval()).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
 
     // Prune idempotency_requests to simulate normal receipt expiry!
     await shutdownAllCoreStorageClients();
@@ -1136,6 +1417,7 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
       { kind: 'server' },
       {
         requestId,
+        reviewContextDigest: originalReview,
         expectedHeadRevisionId: head0.headRevisionId,
         proposed: docA,
         rationale: 'Original request',
@@ -1148,6 +1430,7 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
     expect(replayed.outcome).toBe('active');
     expect(replayed.replayed).toBe(true);
     expect(replayed.revisionId).toBe(first.revisionId);
+    await expect(substitutedApproval()).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
 
     // 2. Same requestId with changed semantic input returns idempotency_key_conflict!
     await expect(
@@ -1160,6 +1443,7 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
           expectedHeadRevisionId: head0.headRevisionId,
           proposed: docDifferent,
           rationale: 'Changed request',
+          reviewContextDigest: originalReview,
           proposer: { kind: 'human', id: h.adminUserId },
           actor: toStoragePolicyActor(h.adminActor),
           serverMode: true,
@@ -1185,6 +1469,7 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
           expectedHeadRevisionId: head0.headRevisionId,
           proposed: docDifferent,
           rationale: 'Changed request over damaged evidence',
+          reviewContextDigest: originalReview,
           proposer: { kind: 'human', id: h.adminUserId },
           actor: toStoragePolicyActor(h.adminActor),
           serverMode: true,
@@ -1212,6 +1497,25 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
       statements: [serverProhibition('offline-ban', h.adminUserId, h.memberUserId)],
     };
     const proposedDigest = policyDigest(docRecovery);
+    mkdirSync(join(h.dataRoot, 'config'), { recursive: true });
+    writeFileSync(
+      join(h.dataRoot, 'config', 'server.jsonc'),
+      JSON.stringify({ schemaVersion: 1, mode: 'server' })
+    );
+    const recoveryReview = await review(
+      h,
+      head0.headRevisionId,
+      docRecovery,
+      'Audited offline break-glass recovery'
+    );
+    const memberReview = await review(
+      h,
+      head0.headRevisionId,
+      docRecovery,
+      'Non-admin offline attempt',
+      { userId: h.memberUserId }
+    );
+    await shutdownAllCoreStorageClients();
 
     // 1. Refuses when Core / Data Root lock is already held!
     const lock = acquireDataRootLock(h.dataRoot, { bootId: `test-lock-${randomUUID()}` });
@@ -1225,7 +1529,7 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
           proposed: docRecovery,
           rationale: 'Offline recovery',
           actor: toStoragePolicyActor(h.adminActor),
-          serverMode: true,
+          reviewContextDigest: recoveryReview,
           confirmation: {
             scope: { kind: 'server' },
             baseRevisionId: head0.headRevisionId,
@@ -1248,7 +1552,7 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
         proposed: docRecovery,
         rationale: 'Offline recovery',
         actor: toStoragePolicyActor(h.adminActor),
-        serverMode: true,
+        reviewContextDigest: recoveryReview,
         confirmation: {
           scope: { kind: 'server' },
           baseRevisionId: head0.headRevisionId,
@@ -1257,6 +1561,25 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
         },
       })
     ).rejects.toMatchObject({ code: 'invalid_request' });
+
+    await expect(
+      applyPolicyOffline({
+        dataRoot: h.dataRoot,
+        scope: { kind: 'server' },
+        requestId: randomUUID(),
+        expectedHeadRevisionId: head0.headRevisionId,
+        proposed: docRecovery,
+        rationale: 'Non-admin offline attempt',
+        actor: { kind: 'local', userId: h.memberUserId },
+        reviewContextDigest: memberReview,
+        confirmation: {
+          scope: { kind: 'server' },
+          baseRevisionId: head0.headRevisionId,
+          proposedContentDigest: proposedDigest,
+          reason: 'Non-admin offline attempt',
+        },
+      })
+    ).rejects.toMatchObject({ code: 'deployment_admin_required' });
 
     // 3. Refuses non-admin actor even with Data Root lock!
     await expect(
@@ -1268,7 +1591,7 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
         proposed: docRecovery,
         rationale: 'Non-admin offline attempt',
         actor: toStoragePolicyActor(h.memberActor),
-        serverMode: true,
+        reviewContextDigest: memberReview,
         confirmation: {
           scope: { kind: 'server' },
           baseRevisionId: head0.headRevisionId,
@@ -1287,7 +1610,7 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
       proposed: docRecovery,
       rationale: 'Audited offline break-glass recovery',
       actor: toStoragePolicyActor(h.adminActor),
-      serverMode: true,
+      reviewContextDigest: recoveryReview,
       confirmation: {
         scope: { kind: 'server' },
         baseRevisionId: head0.headRevisionId,
@@ -1443,6 +1766,29 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
       }
     }
 
+    // A deferred constraint fails at COMMIT, after all revision and Audit inserts have run.
+    const serverSource = join(hExplicitEmpty.dataRoot, 'config', 'server.jsonc');
+    const original = readFileSync(serverSource, 'utf8');
+    const interrupted = new Database(coreDbPath(hExplicitEmpty.dataRoot));
+    try {
+      interrupted.exec(`CREATE TABLE fail_commit (id TEXT REFERENCES users(id) DEFERRABLE INITIALLY DEFERRED);
+        CREATE TRIGGER interrupt_conversion AFTER INSERT ON policy_heads BEGIN
+          INSERT INTO fail_commit VALUES ('missing');
+        END;`);
+    } finally {
+      interrupted.close();
+    }
+    await expect(
+      runStoppedPolicyUpgrade(hExplicitEmpty.dataRoot, { verifiedBackupId: 'drb_test_explicit' })
+    ).rejects.toThrow(/FOREIGN KEY constraint failed/i);
+    expect(readFileSync(serverSource, 'utf8')).toBe(original);
+    const resumed = new Database(coreDbPath(hExplicitEmpty.dataRoot));
+    try {
+      expect(resumed.prepare('SELECT count(*) FROM policy_heads').pluck().get()).toBe(0);
+      resumed.exec('DROP TRIGGER interrupt_conversion; DROP TABLE fail_commit;');
+    } finally {
+      resumed.close();
+    }
     const explicitReport = await runStoppedPolicyUpgrade(hExplicitEmpty.dataRoot, {
       verifiedBackupId: 'drb_test_explicit',
       retireLegacySections: true,
