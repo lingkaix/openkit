@@ -1,6 +1,5 @@
 import { TimelineEvidenceFilterSchema } from '@openkit/app-api-schemas';
 import { resolveProviderSubscriptionFamily } from '@openkit/config-schema';
-import { isGeneralConnectorDeclaration } from '@openkit/config-schema/action-declaration';
 import type {
   ProviderSubscriptionAccountSlotId,
   SubscriptionProviderId,
@@ -21,7 +20,7 @@ import {
   createDefaultWorkerMcpGateway,
   type WorkerMcpGateway,
 } from '../capability/worker-mcp-gateway.js';
-import { validateGeneralConnectorConnection } from '../catalog/connector-compiler.js';
+import { validateConnectorConnection } from '../catalog/connector-compiler.js';
 import { catalogTargetKey } from '../catalog/resource-catalog.js';
 import { readServerCatalogOffMain } from '../catalog/supply-storage.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
@@ -162,17 +161,15 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
       (version) => version.entryId === entryId && version.digest === versionDigest
     );
     if (!staged) return false;
-    if (!isGeneralConnectorDeclaration(staged.declaration)) return target.slot !== 'secret';
     const auth = staged.declaration.authentication;
     if (
-      target.slot !== 'secret' ||
       auth.kind !== 'header' ||
       auth.headerName.toLowerCase() !== target.authentication.headerName.toLowerCase() ||
       auth.scheme !== target.authentication.scheme
     )
       return false;
     // The binding enables audiences only after each grant has been issued.
-    validateGeneralConnectorConnection(staged.declaration, {
+    validateConnectorConnection(staged.declaration, {
       ...target.connection,
       audiences: { people: false, workers: false },
       grants: {},

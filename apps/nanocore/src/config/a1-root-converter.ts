@@ -11,6 +11,7 @@ import {
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
+  AGENT_CONNECTORS_FEATURE,
   AgentConfigV2Schema,
   type BootV1,
   digestOpenKitTree,
@@ -1230,6 +1231,20 @@ export function convertLegacyAgentToV2(rawAgent: Record<string, unknown>): Recor
       409
     );
   }
+  const hasConnectorFeature =
+    Array.isArray(rawAgent.requiredFeatures) &&
+    rawAgent.requiredFeatures.includes(AGENT_CONNECTORS_FEATURE);
+  if (hasConnectorFeature && Array.isArray(rawAgent.profiles)) {
+    for (const profile of rawAgent.profiles) {
+      if (profile && typeof profile === 'object' && Object.hasOwn(profile, 'connectors')) {
+        throw new OperationError(
+          'invalid_request',
+          `Refusing conversion of Agent "${String(rawAgent.id ?? 'unknown')}": only the base Agent can select connectors.`,
+          400
+        );
+      }
+    }
+  }
   return AgentConfigV2Schema.parse({
     schemaVersion: 2,
     ...(rawAgent.requiredFeatures !== undefined
@@ -1253,6 +1268,9 @@ export function convertLegacyAgentToV2(rawAgent: Record<string, unknown>): Recor
     ...(rawAgent.sandbox !== undefined ? { sandbox: rawAgent.sandbox } : {}),
     ...(rawAgent.skills !== undefined ? { skills: rawAgent.skills } : {}),
     ...(rawAgent.mcp !== undefined ? { mcp: rawAgent.mcp } : {}),
+    ...(hasConnectorFeature && Object.hasOwn(rawAgent, 'connectors')
+      ? { connectors: rawAgent.connectors }
+      : {}),
     ...(rawAgent.workspace !== undefined ? { workspace: rawAgent.workspace } : {}),
   });
 }

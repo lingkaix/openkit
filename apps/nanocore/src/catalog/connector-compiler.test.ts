@@ -2,27 +2,25 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type {
-  GeneralConnectorAction,
-  GeneralConnectorConnection,
-  GeneralConnectorDeclaration,
+  ConnectorAction,
+  ConnectorConnection,
+  ConnectorDeclaration,
 } from '@openkit/config-schema/action-declaration';
 import { describe, expect, it, vi } from 'vitest';
 import { testEntityId } from '../test-support/entity-ids.js';
 import {
+  ConnectorCallError,
   checkConnectorProposal,
-  compileGeneralConnector,
-  GeneralConnectorCallError,
-  prepareGeneralConnectorCall,
-  retainedGeneralConnectorDigest,
-  validateGeneralConnectorConnection,
+  compileConnectorDeclaration,
+  prepareConnectorCall,
+  retainedConnectorDigest,
+  validateConnectorConnection,
 } from './connector-compiler.js';
 import { connectorCatalog } from './resource-catalog.js';
 import { evaluateSupplyRestrictionHold } from './restriction-hold.js';
 import { projectCatalogToolResetInTx } from './supply-copy.js';
 
-function baseDeclaration(
-  overrides: Partial<GeneralConnectorDeclaration> = {}
-): GeneralConnectorDeclaration {
+function baseDeclaration(overrides: Partial<ConnectorDeclaration> = {}): ConnectorDeclaration {
   return {
     kind: 'http-openapi',
     authentication: { kind: 'header', headerName: 'Authorization', scheme: 'bearer' },
@@ -133,11 +131,11 @@ function baseDeclaration(
 }
 
 function makePin(
-  declaration: GeneralConnectorDeclaration,
+  declaration: ConnectorDeclaration,
   actionIndex: number,
-  connectionOverrides: Partial<GeneralConnectorConnection> = {}
-): GeneralConnectorAction {
-  const compiled = compileGeneralConnector(declaration);
+  connectionOverrides: Partial<ConnectorConnection> = {}
+): ConnectorAction {
+  const compiled = compileConnectorDeclaration(declaration);
   const wsId = testEntityId('ws', 'general');
   return {
     kind: 'http-openapi',
@@ -211,7 +209,7 @@ describe('general HTTP-OpenAPI connector compiler and preview', () => {
       endpoint: 'https://api.example.com/v1',
       declaration: v1,
       currentSelection: {
-        versionDigest: compileGeneralConnector(vPreviewMode).digest,
+        versionDigest: compileConnectorDeclaration(vPreviewMode).digest,
         bindingRevision: 1,
         endpoint: 'https://api.example.com/v1',
         accountId: 'acct-1',
@@ -236,14 +234,14 @@ describe('general HTTP-OpenAPI connector compiler and preview', () => {
       required: true,
       schema: { const: 'fixed-key' },
     });
-    expect(() => compileGeneralConnector(badHeader)).toThrow(/version/i);
+    expect(() => compileConnectorDeclaration(badHeader)).toThrow(/version/i);
 
     // Recognizable secret in constant refused (Design §6).
     const leakedSecret = baseDeclaration();
     (
       leakedSecret.actions[1]!.openapi.requestBody!.schema.properties as Record<string, unknown>
     ).mode = { const: ['sk', 'FAKE_canary12345678'].join('-') };
-    expect(() => compileGeneralConnector(leakedSecret)).toThrow(/secret/i);
+    expect(() => compileConnectorDeclaration(leakedSecret)).toThrow(/secret/i);
 
     // Non-public endpoint refused (Design §4.3).
     expect(() =>
@@ -266,10 +264,10 @@ describe('general HTTP-OpenAPI connector compiler and preview', () => {
     (
       (withRef.actions as Array<Record<string, unknown>>)[0]!.openapi as Record<string, unknown>
     ).callbacks = {};
-    expect(() => compileGeneralConnector(withRef)).toThrow();
+    expect(() => compileConnectorDeclaration(withRef)).toThrow();
 
     // Form body rejects nested objects (Answer §9).
-    const nestedForm: GeneralConnectorDeclaration = {
+    const nestedForm: ConnectorDeclaration = {
       kind: 'http-openapi',
       authentication: { kind: 'none' },
       actions: [
@@ -302,7 +300,7 @@ describe('general HTTP-OpenAPI connector compiler and preview', () => {
         },
       ],
     };
-    expect(() => compileGeneralConnector(nestedForm)).toThrow(/flat/i);
+    expect(() => compileConnectorDeclaration(nestedForm)).toThrow(/flat/i);
   });
 
   it('enforces single-segment path encoding, optional query omission, caller override refusal, and strict output projection', async () => {
@@ -310,16 +308,16 @@ describe('general HTTP-OpenAPI connector compiler and preview', () => {
 
     // Path traversal / slash / encoded slash refused before send (Case 5).
     for (const badId of ['../admin', 'a/b', 'a%2fb', '.', '..']) {
-      expect(() => prepareGeneralConnectorCall(readPin, { projectId: badId })).toThrow();
+      expect(() => prepareConnectorCall(readPin, { projectId: badId })).toThrow();
     }
 
     // Caller cannot override connectionField ("org").
-    expect(() =>
-      prepareGeneralConnectorCall(readPin, { projectId: 'proj-1', org: 'other-org' })
-    ).toThrow(/override|Unexpected/i);
+    expect(() => prepareConnectorCall(readPin, { projectId: 'proj-1', org: 'other-org' })).toThrow(
+      /override|Unexpected/i
+    );
 
     // Missing optional query parameter ("cursor") is omitted completely (Answer §9).
-    const prepared = prepareGeneralConnectorCall(readPin, { projectId: 'proj 1' });
+    const prepared = prepareConnectorCall(readPin, { projectId: 'proj 1' });
     expect(prepared.url).toBe('https://api.example.com/v1/orgs/acme-team/projects/proj%201/issues');
 
     const exchange = vi.fn(async (req: Request) => {
@@ -347,7 +345,7 @@ describe('general HTTP-OpenAPI connector compiler and preview', () => {
 
     // Base64-encoded secret echo in response is refused with zero secret leak (Case 6).
     const encoded = Buffer.from(secret, 'utf8').toString('base64').replace(/=+$/, '');
-    const pEcho = prepareGeneralConnectorCall(writePin, {
+    const pEcho = prepareConnectorCall(writePin, {
       channelId: 'ch-1',
       body: 'hello',
       expectedEtag: '"v1"',
@@ -361,14 +359,14 @@ describe('general HTTP-OpenAPI connector compiler and preview', () => {
       })
     ).rejects.toSatisfy((err: unknown) => {
       return (
-        err instanceof GeneralConnectorCallError &&
+        err instanceof ConnectorCallError &&
         !err.message.includes(secret) &&
         !err.message.includes(encoded)
       );
     });
 
     // GraphQL write with data AND non-empty errors -> outcome: 'unknown' (Case 16!).
-    const pPartialWrite = prepareGeneralConnectorCall(writePin, {
+    const pPartialWrite = prepareConnectorCall(writePin, {
       channelId: 'ch-1',
       body: 'hello',
       expectedEtag: '"v1"',
@@ -387,7 +385,7 @@ describe('general HTTP-OpenAPI connector compiler and preview', () => {
     ).rejects.toMatchObject({ outcome: 'unknown' });
 
     // Conditional write 412 Precondition Failed -> outcome: 'precondition_failed' (Open rule 3).
-    const pPrecond = prepareGeneralConnectorCall(writePin, {
+    const pPrecond = prepareConnectorCall(writePin, {
       channelId: 'ch-1',
       body: 'hello',
       expectedEtag: '"stale"',
@@ -447,7 +445,7 @@ describe('general HTTP-OpenAPI connector compiler and preview', () => {
       ],
     });
     const gqlPin = makePin(graphqlReadDecl, 0);
-    const gqlPrepared = prepareGeneralConnectorCall(gqlPin, {});
+    const gqlPrepared = prepareConnectorCall(gqlPin, {});
     const gqlResult = await gqlPrepared.dispatch({
       secret,
       signal: new AbortController().signal,
@@ -463,7 +461,7 @@ describe('general HTTP-OpenAPI connector compiler and preview', () => {
   });
 
   const notice = (pin = makePin(baseDeclaration(), 1)) =>
-    prepareGeneralConnectorCall(pin, { channelId: 'ch-1', body: 'hello', expectedEtag: '"v1"' });
+    prepareConnectorCall(pin, { channelId: 'ch-1', body: 'hello', expectedEtag: '"v1"' });
 
   it.each(['Z', 'ZX', 'ZXQ'])(
     'withholds a short credential echoed in a declared field (%#)',
@@ -475,7 +473,7 @@ describe('general HTTP-OpenAPI connector compiler and preview', () => {
           recheckAdmission: async () => {},
           exchange: async () => Response.json({ data: { noticeId: secret } }),
         })
-      ).rejects.toBeInstanceOf(GeneralConnectorCallError);
+      ).rejects.toBeInstanceOf(ConnectorCallError);
     }
   );
 
@@ -621,8 +619,8 @@ describe('general HTTP-OpenAPI connector compiler and preview', () => {
           },
         ],
       });
-      expect(retainedGeneralConnectorDigest(declaration)).toMatch(/^sha256:/);
-      expect(() => compileGeneralConnector(declaration)).toThrow(/body-field/);
+      expect(retainedConnectorDigest(declaration)).toMatch(/^sha256:/);
+      expect(() => compileConnectorDeclaration(declaration)).toThrow(/body-field/);
     }
   );
 
@@ -819,7 +817,7 @@ describe('general HTTP-OpenAPI connector compiler and preview', () => {
 
       // Connection validation refuses missing grant for enabled workers audience.
       expect(() =>
-        validateGeneralConnectorConnection(decl, {
+        validateConnectorConnection(decl, {
           kind: 'http-openapi',
           connectionId: 'conn-1',
           endpoint: 'https://api.example.com/v1',
@@ -848,5 +846,229 @@ describe('general HTTP-OpenAPI connector compiler and preview', () => {
     } finally {
       rmSync(dataRoot, { force: true, recursive: true });
     }
+  });
+
+  it('enforces single-attempt dispatch, redirect refusal, 512 KiB limit, malformed/broken responses, and undeclared value shapes', async () => {
+    const readPin = makePin(baseDeclaration(), 0);
+    const exchange = vi.fn(async (req: Request) => {
+      expect(req.redirect).toBe('error');
+      return Response.json({ items: [{ id: 'i1', title: 'One' }] });
+    });
+    const plan = prepareConnectorCall(readPin, { projectId: 'proj-1' });
+    const first = await plan.dispatch({
+      secret: 'synthetic-token',
+      signal: new AbortController().signal,
+      recheckAdmission: async () => {},
+      exchange,
+    });
+    expect(first.result).toEqual({ items: [{ id: 'i1', title: 'One' }] });
+    await expect(
+      plan.dispatch({
+        secret: 'synthetic-token',
+        signal: new AbortController().signal,
+        recheckAdmission: async () => {},
+        exchange,
+      })
+    ).rejects.toThrow('already attempted');
+    expect(exchange).toHaveBeenCalledTimes(1);
+
+    for (const [outcome, response] of [
+      ['unknown', () => Response.redirect('https://invalid.example/')],
+      [
+        'unknown',
+        () =>
+          Response.json({
+            items: [],
+            extra: 'x'.repeat(512 * 1024),
+          }),
+      ],
+      [
+        'unknown',
+        () =>
+          new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.error(new Error('Body lost'));
+              },
+            })
+          ),
+      ],
+      ['failed', () => new Response('not JSON')],
+      ['failed', () => new Response(JSON.stringify({ message: 'rejected' }), { status: 422 })],
+      ['denied', () => Response.json({ items: [{ id: 123, title: 'bad type' }] })],
+      ['denied', () => Response.json({ items: [{}] })],
+    ] as const) {
+      await expect(
+        prepareConnectorCall(readPin, { projectId: 'proj-1' }).dispatch({
+          secret: 'synthetic-token',
+          signal: new AbortController().signal,
+          recheckAdmission: async () => {},
+          exchange: async () => response(),
+        })
+      ).rejects.toMatchObject({ outcome });
+    }
+  });
+
+  it('refuses raw, URL-encoded, and thrown-exception secret echoes and correlates redacted operator diagnostics', async () => {
+    const readPin = makePin(baseDeclaration(), 0);
+    const secret = 'tok_secret_value/private+999';
+    for (const echoed of [secret, encodeURIComponent(secret), 'exception'] as const) {
+      await expect(
+        prepareConnectorCall(readPin, { projectId: 'proj-1' }).dispatch({
+          secret,
+          signal: new AbortController().signal,
+          recheckAdmission: async () => {},
+          exchange: async () => {
+            if (echoed === 'exception') throw new Error(secret);
+            return Response.json({ items: [{ id: 'i1', title: 'ok' }], leaked: echoed });
+          },
+        })
+      ).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof ConnectorCallError &&
+          err.outcome === 'unknown' &&
+          !err.message.includes(secret) &&
+          !err.message.includes(encodeURIComponent(secret))
+      );
+    }
+
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const plan = prepareConnectorCall(readPin, { projectId: 'proj-1' });
+      const attempt = plan.dispatch({
+        secret,
+        signal: new AbortController().signal,
+        recheckAdmission: async () => {},
+        exchange: async () => {
+          throw new Error(secret, { cause: new Error(secret) });
+        },
+      });
+      await expect(attempt).rejects.toMatchObject({
+        outcome: 'unknown',
+        stage: 'exchange',
+      });
+      await expect(
+        plan.dispatch({
+          secret,
+          signal: new AbortController().signal,
+          recheckAdmission: async () => {},
+          exchange: async () => Response.json({ items: [] }),
+        })
+      ).rejects.toThrow('already attempted');
+      await attempt.catch((failure) => {
+        expect(failure.cause === undefined).toBe(true);
+        expect(log).toHaveBeenCalledWith(
+          'gateway.connector.unknown',
+          expect.objectContaining({
+            traceId: failure.traceId,
+            outcome: 'unknown',
+            stage: 'exchange',
+          })
+        );
+        const recorded = JSON.stringify([log.mock.calls, failure]);
+        expect(recorded.includes(secret)).toBe(false);
+      });
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('distinguishes pre-send admission refusal from upstream failure, withholds on mid-flight withdrawal, and keeps aborts/timeouts unknown', async () => {
+    const readPin = makePin(baseDeclaration(), 0);
+
+    // Foreign workspace rejected before send.
+    expect(() =>
+      prepareConnectorCall(
+        { ...readPin, workspaceId: testEntityId('ws', 'foreign') },
+        { projectId: 'proj-1' }
+      )
+    ).toThrow(/Workspace/i);
+
+    // Pre-send admission refusal sends nothing and consumes the plan.
+    const exchangeRefused = vi.fn(async () => Response.json({ items: [] }));
+    const refusedPlan = prepareConnectorCall(readPin, { projectId: 'proj-1' });
+    await expect(
+      refusedPlan.dispatch({
+        secret: 'synthetic-token',
+        signal: new AbortController().signal,
+        recheckAdmission: async () => {
+          throw new Error('withdrawn before send');
+        },
+        exchange: exchangeRefused,
+      })
+    ).rejects.toMatchObject({ outcome: 'denied', stage: 'admission' });
+    await expect(
+      refusedPlan.dispatch({
+        secret: 'synthetic-token',
+        signal: new AbortController().signal,
+        recheckAdmission: async () => {},
+        exchange: exchangeRefused,
+      })
+    ).rejects.toThrow('already attempted');
+    expect(exchangeRefused).not.toHaveBeenCalled();
+
+    // Mid-flight withdrawal after response is withheld at release.
+    let active = true;
+    const exchangeMidFlight = vi.fn(async () => {
+      active = false;
+      return Response.json({ items: [{ id: 'i1', title: 'hidden' }] });
+    });
+    await expect(
+      prepareConnectorCall(readPin, { projectId: 'proj-1' }).dispatch({
+        secret: 'synthetic-token',
+        signal: new AbortController().signal,
+        recheckAdmission: async () => {
+          if (!active) throw new Error('withdrawn mid-flight');
+        },
+        exchange: exchangeMidFlight,
+      })
+    ).rejects.toMatchObject({ outcome: 'denied', stage: 'release' });
+    expect(exchangeMidFlight).toHaveBeenCalledTimes(1);
+
+    // Hanging exchange aborted by caller ends unknown without waiting or resending.
+    const controller = new AbortController();
+    const exchangeAbort = vi.fn(() => {
+      controller.abort();
+      return new Promise<Response>(() => {});
+    });
+    const abortPlan = prepareConnectorCall(readPin, { projectId: 'proj-1' });
+    await expect(
+      abortPlan.dispatch({
+        secret: 'synthetic-token',
+        signal: controller.signal,
+        recheckAdmission: async () => {},
+        exchange: exchangeAbort,
+      })
+    ).rejects.toMatchObject({ outcome: 'unknown', stage: 'exchange' });
+    await expect(
+      abortPlan.dispatch({
+        secret: 'synthetic-token',
+        signal: new AbortController().signal,
+        recheckAdmission: async () => {},
+        exchange: exchangeAbort,
+      })
+    ).rejects.toThrow('already attempted');
+    expect(exchangeAbort).toHaveBeenCalledTimes(1);
+
+    // Timeout after handoff stays unknown and consumes the plan.
+    const exchangeTimeout = vi.fn(() => new Promise<Response>(() => {}));
+    const timeoutPlan = prepareConnectorCall(readPin, { projectId: 'proj-1' });
+    await expect(
+      timeoutPlan.dispatch({
+        secret: 'synthetic-token',
+        signal: AbortSignal.timeout(0),
+        recheckAdmission: async () => {},
+        exchange: exchangeTimeout,
+      })
+    ).rejects.toMatchObject({ outcome: 'unknown', stage: 'exchange' });
+    await expect(
+      timeoutPlan.dispatch({
+        secret: 'synthetic-token',
+        signal: new AbortController().signal,
+        recheckAdmission: async () => {},
+        exchange: exchangeTimeout,
+      })
+    ).rejects.toThrow('already attempted');
+    expect(exchangeTimeout).toHaveBeenCalledTimes(1);
   });
 });

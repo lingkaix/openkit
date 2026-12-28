@@ -1,17 +1,50 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { type Core, ok, WEB_ORIGIN } from './core-process.js';
+import {
+  applyStandingConfig,
+  type Core,
+  ok,
+  type Person,
+  readStandingConfig,
+  SERVER_RUNTIME_KEY,
+  WEB_ORIGIN,
+} from './core-process.js';
+import { openOperator } from './stored-credentials.js';
 
 export const callback = 'http://127.0.0.1:49152/callback';
 export const clientState = 'pending + /?&=';
 
-/** Set the public address before starting a copy of the deployment. */
-export async function configureSignIn(root: string, publicBaseUrl?: string) {
-  const file = join(root, 'config', 'server.jsonc');
-  const config = JSON.parse(await readFile(file, 'utf8'));
-  config.server = { ...config.server, publicBaseUrl };
-  await writeFile(file, JSON.stringify(config));
+/** An administrator sets or clears the public address of a running Core; later requests use it. */
+export async function configureSignIn(
+  core: Core,
+  administrator: Person,
+  publicBaseUrl?: string
+): Promise<void> {
+  const operator = await openOperator(core, administrator);
+  const current = await readStandingConfig(core, operator, SERVER_RUNTIME_KEY);
+  const { publicBaseUrl: _previous, ...server } = current.document?.server ?? {};
+  await applyStandingConfig(
+    core,
+    operator,
+    SERVER_RUNTIME_KEY,
+    {
+      ...current.document,
+      server: publicBaseUrl === undefined ? server : { ...server, publicBaseUrl },
+    },
+    current,
+    publicBaseUrl === undefined
+      ? 'Clear the public address.'
+      : 'Set the public address for browser sign-in.'
+  );
+}
+
+/**
+ * The host operator sets the public address of a stopped Data Root that has no administrator yet.
+ * Decision 9032 owns this path and it has not landed, so the setup refuses instead of writing the retired `config/server.jsonc`.
+ */
+export async function setStoppedPublicAddress(_dataRoot: string, _publicBaseUrl: string) {
+  throw new Error(
+    'Missing owner path (9032): the host operator cannot yet set the public address of a stopped Data Root.'
+  );
 }
 
 export const registerClient = (at: Core, uri = callback) =>

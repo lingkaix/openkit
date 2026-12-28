@@ -5675,3 +5675,221 @@ for (const [label, executable] of [
     }
   });
 }
+
+test('source CLI config.apply keeps public entity and revision fields while redacting initial provider keys and credentials', async () => {
+  const environmentToken = `okt_${randomBytes(24).toString('hex')}`;
+  const env = {
+    OPENKIT_NANOCORE_URL: 'http://nanocore.example',
+    OPENKIT_NANOCORE_TOKEN: environmentToken,
+  };
+  const providerKey = {
+    scopeKind: 'server',
+    ownerId: 'server',
+    kind: 'provider',
+    instanceId: 'prov_cli_visible',
+  };
+  const targetGeneration = `sha256:${'1'.repeat(64)}`;
+  const prevRevisionId = `sha256:${'2'.repeat(64)}`;
+  const nextRevisionId = `sha256:${'3'.repeat(64)}`;
+  const nextDocumentDigest = `sha256:${'4'.repeat(64)}`;
+
+  // 1. Normal config.apply without initialProviderApiKey preserves public entity, revision, and requestId fields while redacting credentials.
+  const normalRequestId = randomUUID();
+  const normalApply = await runCli(
+    ['ops', 'call', 'config.apply', '--input', '-'],
+    env,
+    JSON.stringify({
+      requestId: normalRequestId,
+      key: providerKey,
+      targetGeneration,
+      expectedRevisionId: prevRevisionId,
+      text: '{"kind":"provider","id":"prov_cli_visible"}',
+      remove: false,
+      reason: 'Update standing provider without secret key',
+    }),
+    [
+      commandModule(`
+        globalThis.fetch = async (url, init) => {
+          const headerId = new Headers(init?.headers).get('x-openkit-request-id');
+          if (headerId !== ${JSON.stringify(normalRequestId)}) {
+            throw new Error('unexpected config.apply x-openkit-request-id: ' + String(headerId));
+          }
+          return new Response(
+            JSON.stringify({
+              outcome: 'active',
+              key: ${JSON.stringify(providerKey)},
+              revisionId: ${JSON.stringify(nextRevisionId)},
+              predecessorId: ${JSON.stringify(prevRevisionId)},
+              documentDigest: ${JSON.stringify(nextDocumentDigest)},
+              removed: false,
+              decisionId: 'pdec_019a0000-0000-7000-8000-000000000001',
+              auditEventId: 'aud_019a0000-0000-7000-8000-000000000001',
+              publishedAt: '2026-12-28T18:00:00.000Z',
+              horizons: [],
+              warnings: [
+                {
+                  path: 'extensions.note',
+                  key: 'note',
+                  message: ${JSON.stringify(`token-echo:${environmentToken}`)},
+                },
+              ],
+              replayed: false,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        };
+      `),
+    ],
+    undefined,
+    sourceCliPath
+  );
+  assert.equal(normalApply.code, 0, `${normalApply.stdout}\n${normalApply.stderr}`);
+  const normalEnvelope = JSON.parse(normalApply.stdout);
+  assert.equal(normalEnvelope.ok, true);
+  assert.equal(normalEnvelope.requestId, normalRequestId);
+  assert.deepEqual(normalEnvelope.data.key, providerKey);
+  assert.equal(normalEnvelope.data.revisionId, nextRevisionId);
+  assert.equal(normalEnvelope.data.predecessorId, prevRevisionId);
+  assert.equal(normalEnvelope.data.documentDigest, nextDocumentDigest);
+  assert.equal(normalEnvelope.data.warnings[0].message, 'token-echo:[redacted]');
+  assert.doesNotMatch(`${normalApply.stdout}${normalApply.stderr}`, new RegExp(environmentToken));
+
+  // 2. Initial key-backed config.apply preserves public fields while redacting initialProviderApiKey and credentials.
+  const initialRequestId = randomUUID();
+  const initialApiKey = `prov-cli-secret-${randomBytes(12).toString('hex')}`;
+  const initialApply = await runCli(
+    ['ops', 'call', 'config.apply', '--input', '-'],
+    env,
+    JSON.stringify({
+      requestId: initialRequestId,
+      key: providerKey,
+      targetGeneration,
+      expectedRevisionId: null,
+      text: '{"kind":"provider","id":"prov_cli_visible"}',
+      remove: false,
+      reason: 'Create initial key-backed provider',
+      initialProviderApiKey: initialApiKey,
+    }),
+    [
+      commandModule(`
+        globalThis.fetch = async (url, init) => {
+          const body = JSON.parse(String(init?.body ?? '{}'));
+          if (body.initialProviderApiKey !== ${JSON.stringify(initialApiKey)}) {
+            throw new Error('initialProviderApiKey was not forwarded');
+          }
+          return new Response(
+            JSON.stringify({
+              outcome: 'active',
+              key: ${JSON.stringify(providerKey)},
+              revisionId: ${JSON.stringify(nextRevisionId)},
+              predecessorId: null,
+              documentDigest: ${JSON.stringify(nextDocumentDigest)},
+              removed: false,
+              decisionId: 'pdec_019a0000-0000-7000-8000-000000000002',
+              auditEventId: 'aud_019a0000-0000-7000-8000-000000000002',
+              publishedAt: '2026-12-28T18:01:00.000Z',
+              horizons: [],
+              warnings: [
+                {
+                  path: 'extensions.echo',
+                  key: 'echo',
+                  message: ${JSON.stringify(`leaked:${initialApiKey}:${environmentToken}`)},
+                },
+              ],
+              replayed: false,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        };
+      `),
+    ],
+    undefined,
+    sourceCliPath
+  );
+  assert.equal(initialApply.code, 0, `${initialApply.stdout}\n${initialApply.stderr}`);
+  const initialEnvelope = JSON.parse(initialApply.stdout);
+  assert.equal(initialEnvelope.ok, true);
+  assert.equal(initialEnvelope.requestId, initialRequestId);
+  assert.deepEqual(initialEnvelope.data.key, providerKey);
+  assert.equal(initialEnvelope.data.revisionId, nextRevisionId);
+  assert.equal(initialEnvelope.data.predecessorId, null);
+  assert.equal(initialEnvelope.data.documentDigest, nextDocumentDigest);
+  assert.equal(initialEnvelope.data.warnings[0].message, 'leaked:[redacted]:[redacted]');
+  assert.doesNotMatch(`${initialApply.stdout}${initialApply.stderr}`, new RegExp(initialApiKey));
+  assert.doesNotMatch(`${initialApply.stdout}${initialApply.stderr}`, new RegExp(environmentToken));
+
+  // 3. Rejected initial key-backed config.apply preserves public fields and requestId while redacting key and credentials.
+  const rejectedRequestId = randomUUID();
+  const rejectedApply = await runCli(
+    ['ops', 'call', 'config.apply', '--input', '-'],
+    env,
+    JSON.stringify({
+      requestId: rejectedRequestId,
+      key: providerKey,
+      targetGeneration,
+      expectedRevisionId: null,
+      text: '{"kind":"provider","id":"prov_cli_visible"}',
+      remove: false,
+      reason: 'Rejected initial key-backed provider',
+      initialProviderApiKey: initialApiKey,
+    }),
+    [
+      commandResponseModule(409, {
+        code: 'conflict',
+        details: {
+          key: providerKey,
+          echoedKey: initialApiKey,
+          echoedToken: environmentToken,
+        },
+        message: `Conflict for ${providerKey.instanceId}: ${initialApiKey} (${environmentToken})`,
+        protocolVersion: protocol.PROTOCOL_VERSION,
+      }),
+    ],
+    undefined,
+    sourceCliPath
+  );
+  assert.equal(rejectedApply.code, 4, `${rejectedApply.stdout}\n${rejectedApply.stderr}`);
+  const rejectedEnvelope = JSON.parse(rejectedApply.stdout);
+  assert.equal(rejectedEnvelope.ok, false);
+  assert.equal(rejectedEnvelope.requestId, rejectedRequestId);
+  assert.equal(rejectedEnvelope.error.code, 'conflict');
+  assert.deepEqual(rejectedEnvelope.error.details.key, providerKey);
+  assert.equal(rejectedEnvelope.error.details.echoedKey, '[redacted]');
+  assert.equal(rejectedEnvelope.error.details.echoedToken, '[redacted]');
+  assert.equal(
+    rejectedEnvelope.error.message,
+    `Conflict for ${providerKey.instanceId}: [redacted] ([redacted])`
+  );
+  assert.doesNotMatch(`${rejectedApply.stdout}${rejectedApply.stderr}`, new RegExp(initialApiKey));
+  assert.doesNotMatch(
+    `${rejectedApply.stdout}${rejectedApply.stderr}`,
+    new RegExp(environmentToken)
+  );
+
+  // 4. Schema-invalid input carrying initialProviderApiKey fails closed without echoing issues or secret material.
+  const invalidApply = await runCli(
+    ['ops', 'call', 'config.apply', '--input', '-'],
+    env,
+    JSON.stringify({
+      requestId: randomUUID(),
+      key: providerKey,
+      targetGeneration,
+      expectedRevisionId: null,
+      text: '{}',
+      remove: false,
+      reason: 'Invalid extra field with secret',
+      initialProviderApiKey: initialApiKey,
+      unexpectedField: 'must-fail-strict-schema',
+    }),
+    [],
+    undefined,
+    sourceCliPath
+  );
+  assert.equal(invalidApply.code, 2, `${invalidApply.stdout}\n${invalidApply.stderr}`);
+  const invalidEnvelope = JSON.parse(invalidApply.stdout);
+  assert.equal(invalidEnvelope.ok, false);
+  assert.equal(invalidEnvelope.error.code, 'invalid_input');
+  assert.equal(Object.hasOwn(invalidEnvelope.error, 'details'), false);
+  assert.doesNotMatch(`${invalidApply.stdout}${invalidApply.stderr}`, new RegExp(initialApiKey));
+  assert.doesNotMatch(`${invalidApply.stdout}${invalidApply.stderr}`, new RegExp(environmentToken));
+});

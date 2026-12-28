@@ -1,7 +1,9 @@
-import type {
-  AgentNativeEnvironmentResponse,
-  RUNTIME_CONFIG_OPERATION_DEFINITIONS,
+import {
+  type AgentNativeEnvironmentResponse,
+  type RUNTIME_CONFIG_OPERATION_DEFINITIONS,
+  RuntimeConfigSchemaCatalogResponseSchema,
 } from '@openkit/app-api-schemas';
+import { getStandingConfigSchemaCatalog } from '@openkit/config-schema';
 import type { ActorRef } from '@openkit/protocol';
 import type { Actor } from '../auth/identity.js';
 import { INVALID_NATIVE_TLS_PAIR, LISTENER_TLS_PLAN_PATH } from '../native-listener-tls.js';
@@ -94,9 +96,13 @@ export function createRuntimeConfigOperationImplementations(
         return null;
       }),
     'runtime.schemas': (_input, context) =>
-      runConfigOperation(() =>
-        owner().filesForActor(publicOperationActor(context)).schemaCatalog()
-      ),
+      runConfigOperation(() => {
+        owner();
+        publicOperationActor(context);
+        return RuntimeConfigSchemaCatalogResponseSchema.parse({
+          schemas: getStandingConfigSchemaCatalog(),
+        });
+      }),
     'runtime.validate': (input, context) =>
       runConfigOperation(async () => {
         const service = owner();

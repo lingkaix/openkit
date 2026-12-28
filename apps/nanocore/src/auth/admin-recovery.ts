@@ -14,10 +14,14 @@ import { dirname, isAbsolute } from 'node:path';
 import { deriveEntityId, isEntityId, isRecord } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { acquireDataRootLock, DataRootLockError } from '../bootstrap/lock.js';
-import { OperationError } from '../operation-error.js';
+import { classifyDataRootConfigAuthority } from '../config/boot-config.js';
+import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
+import { parseInitialBrowserOrigin } from '../policy/config-publication-authority.js';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
-import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
+import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { type CoreDb, openExistingCoreDbWithIntegrityCheck } from '../storage/db.js';
+import { coreTarget } from '../storage/workspace-target.js';
+import { configStorageOperations } from '../storage-operations/config.js';
 import {
   createOpenKitAccessTokenSecret,
   hashOpenKitAccessTokenSecret,
@@ -101,6 +105,28 @@ export interface AdminRecoverySummary {
   status: 'completed';
 }
 
+/** Operator-safe summary for setting or correcting the pre-bootstrap Server browser origin. */
+export interface InitialBrowserOriginSummary {
+  /** Exact configured `server.publicBaseUrl` origin. */
+  origin: string;
+  /** Previously configured `server.publicBaseUrl` origin, or null when unset. */
+  previousOrigin: string | null;
+  /** Committed `server.runtime/default` revision id. */
+  revisionId: string;
+  /** Previous `server.runtime/default` head revision id. */
+  predecessorId: string | null;
+  /** Canonical digest of the committed `server.runtime/default` document. */
+  documentDigest: string;
+  /** Linked durable `permission_decisions` id. */
+  decisionId: string;
+  /** Linked reciprocal system `audit_events` id. */
+  auditEventId: string;
+  /** Whether the answer replayed an earlier completed operator request id. */
+  replayed: boolean;
+  /** Terminal command result. */
+  status: 'completed';
+}
+
 /** Observable stopped-server recovery phases used only by process-local tests. */
 export type OpenKitOperatorPhase =
   | 'locked'
@@ -169,7 +195,32 @@ interface RecoveryAuditRow {
 export async function runOpenKitOperatorCli(
   argv: readonly string[],
   options: OpenKitOperatorOptions = {}
-): Promise<readonly AdminRecoveryUser[] | AdminRecoverySummary> {
+): Promise<readonly AdminRecoveryUser[] | AdminRecoverySummary | InitialBrowserOriginSummary> {
+  if (argv[0] === 'bootstrap' && argv[1] === 'set-browser-origin') {
+    const flags = parseFlagsWithOptional(
+      argv.slice(2),
+      ['--data-root', '--origin'],
+      ['--request-id']
+    );
+    const dataRoot = requireAbsolutePath(flags['--data-root']!, 'data-root');
+    const origin = parseInitialBrowserOrigin(flags['--origin']);
+    if (!origin) {
+      throw invalidRequest(
+        'Initial browser origin must be an exact http:// or https:// origin with no wildcard, path, query, fragment, or credentials.'
+      );
+    }
+    const requestId = flags['--request-id'] ?? randomUUID();
+    if (!UUID_PATTERN.test(requestId)) {
+      throw invalidRequest('Initial browser origin request id must be a canonical UUID.');
+    }
+    return runLocked(
+      dataRoot,
+      options,
+      () => setInitialBrowserOriginOffMain(dataRoot, { origin, requestId }),
+      true
+    );
+  }
+
   if (argv[0] === 'admin' && argv[1] === 'recovery-users') {
     const flags = parseFlags(argv.slice(2), ['--data-root']);
     const dataRoot = requireAbsolutePath(flags['--data-root']!, 'data-root');
@@ -583,19 +634,106 @@ function requireRecoveryConfirmation(input: RecoveryInput): void {
   }
 }
 
+/** Sets or corrects `server.publicBaseUrl` through the standing Server apply path before bootstrap. */
+async function setInitialBrowserOriginOffMain(
+  dataRoot: string,
+  input: { readonly origin: string; readonly requestId: string }
+): Promise<InitialBrowserOriginSummary> {
+  const authority = classifyDataRootConfigAuthority(dataRoot, { hasActiveS2Config: true });
+  if (authority !== 's2-sqlite') {
+    throw new AdminRecoveryError(
+      'unconverted_mixed_root',
+      'Initial browser origin requires a current S2 Server Data Root without legacy config/server.jsonc.'
+    );
+  }
+  const client = getCoreStorageClient(dataRoot);
+  const target = coreTarget(dataRoot);
+  try {
+    const result = await client.write(
+      target,
+      configStorageOperations.ops.applyInitialBrowserOriginCore,
+      {
+        requestId: input.requestId,
+        origin: input.origin,
+      }
+    );
+    const revision = result.value.revision;
+    if (!revision.decisionId) {
+      throw new AdminRecoveryError(
+        'recovery_required',
+        'Initial browser origin revision is missing its linked permission decision.'
+      );
+    }
+    return {
+      origin: input.origin,
+      previousOrigin: result.value.previousOrigin,
+      revisionId: revision.revisionId,
+      predecessorId: revision.predecessorId,
+      documentDigest: revision.documentDigest,
+      decisionId: revision.decisionId,
+      auditEventId: revision.auditEventId,
+      replayed: result.replayed,
+      status: 'completed',
+    };
+  } catch (error) {
+    if (error instanceof AdminRecoveryError) throw error;
+    if (error instanceof IdempotencyKeyConflictError) {
+      throw new AdminRecoveryError('idempotency_key_conflict', error.message, { cause: error });
+    }
+    if (error instanceof OperationError) {
+      if (error.code === 'forbidden') {
+        throw new AdminRecoveryError(
+          'bootstrap_unavailable',
+          'Initial browser origin can only be set by the locked host operator on a Server Data Root before administrator bootstrap completes.',
+          { cause: error }
+        );
+      }
+      if (error.code === 'idempotency_key_conflict') {
+        throw new AdminRecoveryError('idempotency_key_conflict', error.message, { cause: error });
+      }
+      if (error.code === 'recovery_required') {
+        throw new AdminRecoveryError('recovery_required', error.message, { cause: error });
+      }
+      if (error.code === 'conflict') {
+        throw new AdminRecoveryError('conflict', error.message, { cause: error });
+      }
+      if (error.code === 'invalid_request') {
+        throw new AdminRecoveryError('invalid_request', error.message, { cause: error });
+      }
+      throw new AdminRecoveryError(error.code, error.message, { cause: error });
+    }
+    throw error;
+  }
+}
+
 /** Parses an exact set of required CLI flags in any order. */
 function parseFlags(argv: readonly string[], expected: readonly string[]): Record<string, string> {
-  if (argv.length !== expected.length * 2) {
-    throw invalidRequest('Administrator recovery arguments are incomplete.');
+  return parseFlagsWithOptional(argv, expected, []);
+}
+
+/** Parses required and optional CLI flags in any order, refusing unknown or repeated flags. */
+function parseFlagsWithOptional(
+  argv: readonly string[],
+  required: readonly string[],
+  optional: readonly string[]
+): Record<string, string> {
+  if (argv.length % 2 !== 0) {
+    throw invalidRequest('Operator command arguments are incomplete.');
   }
+  const allowed = new Set([...required, ...optional]);
   const values: Record<string, string> = {};
   for (let index = 0; index < argv.length; index += 2) {
     const flag = argv[index];
     const value = argv[index + 1];
-    if (!flag || !expected.includes(flag) || !value || flag in values) {
-      throw invalidRequest('Administrator recovery arguments are invalid.');
+    if (!flag || !allowed.has(flag) || !value || flag in values) {
+      throw invalidRequest('Operator command arguments are invalid.');
     }
     values[flag] = value;
+  }
+  for (const flag of required) {
+    if (!(flag in values)) {
+      throw invalidRequest('Operator command arguments are incomplete.');
+    }
   }
   return values;
 }

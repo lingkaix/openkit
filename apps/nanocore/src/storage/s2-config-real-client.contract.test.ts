@@ -12,7 +12,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import type { ConfigScopeKind } from '@openkit/config-schema';
+import { CONFIG_KIND_IDS, type ConfigScopeKind } from '@openkit/config-schema';
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId, deriveEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
@@ -25,7 +25,10 @@ import { composeCore } from '../composition/compose.js';
 import { convertA1DataRootInStaging } from '../config/a1-root-converter.js';
 import { bootConfigPath, legacyMixedServerConfigPath } from '../config/boot-config.js';
 import { workspaceSettingsKindDescriptor } from '../config/config-kind-descriptors.js';
-import { refreshRestoredWorkspaceConfigFromS2Storage } from '../config/config-operation-implementations.js';
+import {
+  hydrateRuntimeConfigFromS2Storage,
+  refreshRestoredWorkspaceConfigFromS2Storage,
+} from '../config/config-operation-implementations.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import {
   ensureConfigSpineSchema,
@@ -44,6 +47,7 @@ import { createAutomationTurn } from '../history/work-history-writes.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { AutomationStore } from '../runtime/automation-store.js';
 import { enqueueSchedulerAdmissionOffMain } from '../runtime/scheduler-storage-ops.js';
+import { readWorkerConnectorSupply } from '../runtime/worker-supply.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { configStorageOperations } from '../storage-operations/config.js';
 import { createTurnAdmission, pinTurnConfigRefs } from '../turns/turn-admission.js';
@@ -2221,6 +2225,347 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       }
     } finally {
       vault.lock();
+    }
+  });
+
+  it('serves standing S2 schemas via runtime.schemas with real auth and zero file readers, and round-trips Agent connector selection through config.* live projection, Turn supply, and restart', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-conn-schemas-'));
+    tempRoots.push(dataRoot);
+    const freshInit = await admitDataRootForBoot(dataRoot);
+    ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
+    await prepareDatabases(dataRoot, {
+      freshInitialization: freshInit,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
+    const localUserId = await ensureLocalUserOffMain(dataRoot, { freshInitialization: freshInit });
+    ensureUserLayout(dataRoot, localUserId);
+    await shutdownCoreStorageClient(dataRoot, { drain: true });
+    applyPendingS2ScopedDdl(userDbPath(dataRoot, localUserId), 'user');
+
+    const bootLocal = () => {
+      const bootId = createBootId();
+      const vault = createVaultUnlockState({ dataRoot });
+      const startup = loadStartupBootAndConfig({
+        dataRoot,
+        env: { OPENKIT_CORE_MODE: 'local' },
+      });
+      const runtimeConfig = createRuntimeConfigManager({
+        dataRoot,
+        initialSnapshot: startup.initialSnapshot,
+        s2ConfigActive: startup.s2ConfigActive,
+      });
+      const composition = composeCore(
+        {
+          dataRoot,
+          deploymentId: 'dep_0195f000-0000-7000-8000-000000000171',
+          mode: 'local',
+          bootId,
+          releaseIdentity: readBootReleaseIdentity().build,
+          releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+          runtimeConfig,
+          vault,
+          fileAdmission: new FileStorageAdmission(dataRoot, () =>
+            BigInt(DEFAULT_FILE_RESERVE_BYTES)
+          ),
+          readiness: () => computeBootReadinessSnapshot({ bootId }),
+          listenerPosture: () => ({
+            app: {
+              bindHost: '127.0.0.1',
+              port: 0,
+              loopback: true,
+              tlsEnabled: false,
+              certificateNotAfter: null,
+            },
+            nanoHost: null,
+          }),
+          shutdown: new AbortController().signal,
+        },
+        {}
+      );
+      const app = createApp({ composition, localUserId });
+      const client = createCoreClient({
+        baseUrl: 'http://localhost',
+        fetch: (input, init) => Promise.resolve(app.fetch(new Request(input, init))),
+      });
+      return { composition, runtimeConfig, vault, app, client };
+    };
+
+    const marker = 'openkit.agent-connectors.v1';
+    const agentKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'agent' as const,
+      instanceId: 'codex-conn',
+    };
+    const baseAgent = {
+      schemaVersion: 2,
+      id: 'codex-conn',
+      displayName: 'Codex Connector Agent',
+      models: { preferredLogicalModelId: 'core', allowedLogicalModelIds: ['core'] },
+      runtime: {
+        adapter: 'codex',
+        kind: 'container',
+        binaries: [{ id: 'codex', path: '/usr/local/bin/codex' }],
+        image: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'img:1' },
+      },
+      mcp: [{ id: 'orders' }],
+    };
+
+    let workspaceId = '';
+    let finalRevisionId = '';
+    const inst1 = bootLocal();
+    try {
+      await hydrateRuntimeConfigFromS2Storage(dataRoot, inst1.runtimeConfig);
+
+      // 1. Standing schema discovery via runtime.schemas({}) works on a fileless current root with zero file readers and zero publication effect.
+      expect(existsSync(legacyMixedServerConfigPath(dataRoot))).toBe(false);
+      const countCoreRows = () => {
+        const db = new Database(coreDbPath(dataRoot), { readonly: true });
+        try {
+          return {
+            revisions: (
+              db.prepare(`SELECT COUNT(*) AS c FROM config_revisions`).get() as { c: number }
+            ).c,
+            decisions: (
+              db.prepare(`SELECT COUNT(*) AS c FROM permission_decisions`).get() as { c: number }
+            ).c,
+            audits: (db.prepare(`SELECT COUNT(*) AS c FROM audit_events`).get() as { c: number }).c,
+          };
+        } finally {
+          db.close();
+        }
+      };
+      const countsBeforeSchemas = countCoreRows();
+      const discovered = await inst1.client.operations['runtime.schemas']({});
+      expect(discovered.schemas.map((entry) => entry.kind)).toEqual([...CONFIG_KIND_IDS]);
+      const agentSchema = discovered.schemas.find((entry) => entry.kind === 'agent');
+      expect(agentSchema?.title).toBeTruthy();
+      expect(JSON.stringify(agentSchema?.schema)).toContain('"connectors"');
+      expect(JSON.stringify(agentSchema?.schema)).toContain('"requiredFeatures"');
+      expect(JSON.stringify(discovered)).not.toContain('server.jsonc');
+      expect(countCoreRows()).toEqual(countsBeforeSchemas);
+
+      // Legacy file read/write operations stay strictly guarded once S2 authority is active (checked below after rev1).
+
+      // 2. Live Agent connector round-trip through config.validate / config.apply / config.read + live projection + Turn supply check.
+      const ws = await inst1.client.operations['workspace.create']({
+        name: 'Connector Check WS',
+        requestId: randomUUID(),
+      });
+      workspaceId = ws.id;
+
+      const initialRead = await inst1.client.operations['config.read']({ key: agentKey });
+      expect(initialRead.currentRevisionId).toBeNull();
+      const targetGeneration = initialRead.targetGeneration;
+
+      // Reject unmarked connectors and malformed marked connectors on config.validate.
+      for (const badDoc of [
+        { ...baseAgent, connectors: ['orders'] },
+        { ...baseAgent, requiredFeatures: [marker] },
+        { ...baseAgent, requiredFeatures: [marker], connectors: ['orders', 'orders'] },
+        {
+          ...baseAgent,
+          requiredFeatures: [marker],
+          connectors: ['orders'],
+          profiles: [{ id: 'p1', connectors: ['issues'] }],
+        },
+      ]) {
+        const check = await inst1.client.operations['config.validate']({
+          key: agentKey,
+          expectedRevisionId: null,
+          text: JSON.stringify(badDoc),
+        });
+        expect(check.valid).toBe(false);
+      }
+
+      // Apply without opt-in -> connectors undefined in read & live runtimeConfig.
+      const rev1 = await inst1.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: agentKey,
+        targetGeneration,
+        expectedRevisionId: null,
+        text: JSON.stringify(baseAgent),
+        remove: false,
+        reason: 'Create base agent without connector opt-in',
+      });
+      expect(rev1.outcome).toBe('active');
+      expect(
+        inst1.runtimeConfig.current().agentManifests.find((a) => a.id === 'codex-conn')?.connectors
+      ).toBeUndefined();
+
+      // With active S2 authority, runtime.schemas({}) continues serving standing S2 schemas while legacy file mutations & reload fail closed.
+      const discoveredOnActiveS2 = await inst1.client.operations['runtime.schemas']({});
+      expect(discoveredOnActiveS2.schemas.map((entry) => entry.kind)).toEqual([...CONFIG_KIND_IDS]);
+      await expect(inst1.client.operations['runtime.reload']({})).rejects.toMatchObject({
+        status: 409,
+        code: 'legacy_config_retired_on_s2_root',
+      });
+      await expect(
+        inst1.client.operations['runtime.file-update']({
+          id: 'server.jsonc',
+          kind: 'server',
+          content: '{"schemaVersion":1,"mode":"local"}\n',
+          expectedRevision: 'rev-1',
+        })
+      ).rejects.toMatchObject({
+        status: 409,
+        code: 'legacy_config_retired_on_s2_root',
+      });
+
+      // Apply explicitly empty opt-in -> connectors === [] and Turn supply returns [].
+      const emptyText = JSON.stringify({
+        ...baseAgent,
+        requiredFeatures: [marker],
+        connectors: [],
+      });
+      const validateEmpty = await inst1.client.operations['config.validate']({
+        key: agentKey,
+        expectedRevisionId: rev1.revisionId,
+        text: emptyText,
+      });
+      expect(validateEmpty.valid).toBe(true);
+      expect(validateEmpty.widening).toBe(true);
+      expect(validateEmpty.horizons).toContainEqual({
+        fieldPath: 'connectors',
+        horizon: 'turn-admission',
+      });
+
+      const rev2 = await inst1.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: agentKey,
+        targetGeneration,
+        expectedRevisionId: rev1.revisionId,
+        text: emptyText,
+        remove: false,
+        reason: 'Enable explicit empty Server connector selection',
+      });
+      const liveEmpty = inst1.runtimeConfig
+        .current()
+        .agentManifests.find((a) => a.id === 'codex-conn');
+      expect(liveEmpty?.requiredFeatures).toEqual([marker]);
+      expect(liveEmpty?.connectors).toEqual([]);
+      await expect(
+        readWorkerConnectorSupply(dataRoot, workspaceId, liveEmpty?.connectors ?? [], inst1.vault)
+      ).resolves.toEqual([]);
+
+      // Apply ordered distinct Server connector IDs -> preserved in config.read, live runtimeConfig, and Turn supply refusal on absent catalog entries.
+      const orderedText = JSON.stringify({
+        ...baseAgent,
+        requiredFeatures: [marker],
+        connectors: ['issues', 'orders'],
+      });
+      const rev3 = await inst1.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: agentKey,
+        targetGeneration,
+        expectedRevisionId: rev2.revisionId,
+        text: orderedText,
+        remove: false,
+        reason: 'Select ordered Server connectors',
+      });
+      finalRevisionId = rev3.revisionId;
+
+      const readAfter = await inst1.client.operations['config.read']({ key: agentKey });
+      expect(readAfter.currentRevisionId).toBe(finalRevisionId);
+      const readParsed = readAfter.document as Record<string, unknown>;
+      expect(readParsed.requiredFeatures).toEqual([marker]);
+      expect(readParsed.connectors).toEqual(['issues', 'orders']);
+      expect(readParsed.mcp).toEqual([{ id: 'orders' }]);
+
+      const liveOrdered = inst1.runtimeConfig
+        .current()
+        .agentManifests.find((a) => a.id === 'codex-conn');
+      expect(liveOrdered?.requiredFeatures).toEqual([marker]);
+      expect(liveOrdered?.connectors).toEqual(['issues', 'orders']);
+      expect(liveOrdered?.mcp).toEqual([{ id: 'orders' }]);
+      await expect(
+        readWorkerConnectorSupply(dataRoot, workspaceId, liveOrdered?.connectors ?? [], inst1.vault)
+      ).rejects.toMatchObject({ code: 'worker_connector_unavailable' });
+    } finally {
+      inst1.vault.lock();
+    }
+
+    // 3. Full restart: persisted Agent connector selection hydrates cleanly from SQLite with zero disk files.
+    await shutdownCoreStorageClient(dataRoot, { drain: true });
+    expect(existsSync(join(dataRoot, 'config', 'agents', 'codex-conn.agent.jsonc'))).toBe(false);
+    const inst2 = bootLocal();
+    try {
+      await hydrateRuntimeConfigFromS2Storage(dataRoot, inst2.runtimeConfig);
+      const hydratedAgent = inst2.runtimeConfig
+        .current()
+        .agentManifests.find((a) => a.id === 'codex-conn');
+      expect(hydratedAgent?.requiredFeatures).toEqual([marker]);
+      expect(hydratedAgent?.connectors).toEqual(['issues', 'orders']);
+      expect(hydratedAgent?.mcp).toEqual([{ id: 'orders' }]);
+      const restartedRead = await inst2.client.operations['config.read']({ key: agentKey });
+      expect(restartedRead.currentRevisionId).toBe(finalRevisionId);
+    } finally {
+      inst2.vault.lock();
+    }
+
+    // 4. Server-mode unauthorized caller refusal on runtime.schemas({}) (unauthenticated HTTP call).
+    const serverRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-schemas-auth-'));
+    tempRoots.push(serverRoot);
+    const srvInit = await admitDataRootForBoot(serverRoot);
+    ensureLayout(serverRoot, { seedLegacyConfigTemplates: false });
+    await prepareDatabases(serverRoot, {
+      freshInitialization: srvInit,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
+    const srvBootId = createBootId();
+    const srvVault = createVaultUnlockState({ dataRoot: serverRoot });
+    const srvStartup = loadStartupBootAndConfig({
+      dataRoot: serverRoot,
+      env: { OPENKIT_CORE_MODE: 'server', BETTER_AUTH_SECRET: 's'.repeat(40) },
+    });
+    const srvRuntime = createRuntimeConfigManager({
+      dataRoot: serverRoot,
+      initialSnapshot: srvStartup.initialSnapshot,
+      s2ConfigActive: srvStartup.s2ConfigActive,
+    });
+    try {
+      const srvComp = composeCore(
+        {
+          dataRoot: serverRoot,
+          deploymentId: 'dep_0195f000-0000-7000-8000-000000000172',
+          mode: 'server',
+          bootId: srvBootId,
+          releaseIdentity: readBootReleaseIdentity().build,
+          releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+          runtimeConfig: srvRuntime,
+          vault: srvVault,
+          fileAdmission: new FileStorageAdmission(serverRoot, () =>
+            BigInt(DEFAULT_FILE_RESERVE_BYTES)
+          ),
+          readiness: () => computeBootReadinessSnapshot({ bootId: srvBootId }),
+          listenerPosture: () => ({
+            app: {
+              bindHost: '127.0.0.1',
+              port: 0,
+              loopback: true,
+              tlsEnabled: false,
+              certificateNotAfter: null,
+            },
+            nanoHost: null,
+          }),
+          shutdown: new AbortController().signal,
+        },
+        {}
+      );
+      const srvApp = createApp({ composition: srvComp });
+      const unauthResponse = await srvApp.fetch(
+        new Request('http://localhost/api/app/operations/runtime.schemas', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: '{}',
+        })
+      );
+      expect(unauthResponse.status).toBe(401);
+      const bodyText = await unauthResponse.text();
+      expect(bodyText).not.toContain('server.runtime');
+      expect(bodyText).not.toContain('connectors');
+    } finally {
+      srvVault.lock();
     }
   });
 });

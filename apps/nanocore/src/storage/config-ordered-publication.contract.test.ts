@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -33,6 +33,8 @@ import {
   type ConfigApplyTextResult,
   configStorageOperations,
 } from '../storage-operations/config.js';
+import { createVaultReferenceOffMain } from '../vault/vault-storage.js';
+import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { controlStoreFor } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
@@ -61,10 +63,14 @@ import {
 import { coreTarget } from './workspace-target.js';
 
 const fixtures: StorageFixture[] = [];
+const vaults: ReturnType<typeof createVaultUnlockState>[] = [];
 
 afterEach(async () => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  for (const vault of vaults.splice(0)) {
+    vault.lock();
+  }
   for (const fixture of fixtures.splice(0)) {
     await fixture.close();
   }
@@ -78,6 +84,7 @@ interface OrderedPubHarness {
   readonly userId: string;
   readonly adminTokenId: string;
   readonly actor: Actor;
+  readonly vault: ReturnType<typeof createVaultUnlockState>;
   readonly runtimeConfig: ReturnType<typeof createRuntimeConfigManager>;
   readonly ops: ReturnType<typeof createConfigOperationImplementations>;
   readonly makeContext: (
@@ -182,6 +189,8 @@ function createOrderedPubHarness(
           userId,
         };
 
+  const vault = createVaultUnlockState({ dataRoot });
+  vaults.push(vault);
   const runtimeConfig = createRuntimeConfigManager({ dataRoot, s2ConfigActive: true });
   const admission = {
     dataRoot,
@@ -189,6 +198,7 @@ function createOrderedPubHarness(
   const services = {
     dataRoot,
     mode,
+    vault,
     runtimeConfig,
     admission,
   } as unknown as CoreServices;
@@ -218,6 +228,7 @@ function createOrderedPubHarness(
     userId,
     adminTokenId,
     actor,
+    vault,
     runtimeConfig,
     ops,
     makeContext,
@@ -1627,15 +1638,25 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     };
     const activeVaultRefId = allocateEntityId('vault');
     const activeVaultRef = `vault://${activeVaultRefId}`;
-    const nowIso = new Date().toISOString();
-    h.fixture.core
-      .prepare(
-        `INSERT INTO vault_references (
-           reference_id, owner_scope, display_name, secret_kind,
-           status, current_version, created_at, updated_at
-         ) VALUES (?, 'server', 'Provider API Key', 'api-key', 'active', 1, ?, ?)`
-      )
-      .run(activeVaultRefId, nowIso, nowIso);
+    await h.vault.unlock({ masterKey: randomBytes(32) });
+    await h.vault.backend().store(
+      {
+        referenceId: activeVaultRefId,
+        metadata: { ownerScope: 'server' },
+        material: randomBytes(48),
+      },
+      async (_version, sealed) => {
+        const created = await createVaultReferenceOffMain(h.dataRoot, {
+          referenceId: activeVaultRefId,
+          actor: { kind: 'user', id: h.userId },
+          ownerScope: 'server',
+          displayName: 'Provider API Key',
+          secretKind: 'provider-api-key',
+          sealed,
+        });
+        return created.reference;
+      }
+    );
 
     const gwDocTo = (
       providerId: string,
@@ -1801,20 +1822,36 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       )
     ).rejects.toMatchObject({ code: 'conflict' });
 
-    // 5. Removing Provider IS permitted per S2 §4.8, leaving Gateway's route as a retained unavailable reference.
+    // 5. Removing Provider IS permitted per S2 §4.8 via reviewed config.read providerKeyBinding,
+    // leaving Gateway's route as a retained unavailable reference.
+    const readProvBeforeRemove = await h.ops['config.read'](
+      { key: provKey },
+      h.makeContext({ kind: 'server' })
+    );
+    expect(readProvBeforeRemove.currentRevisionId).toBe(provRevId);
+    expect(readProvBeforeRemove.providerKeyBinding).toEqual({
+      secretRef: activeVaultRef,
+      state: 'active',
+      materialVersion: 1,
+    });
     const removedProv = await h.ops['config.apply'](
       {
         key: provKey,
-        expectedRevisionId: provRevId,
+        expectedRevisionId: readProvBeforeRemove.currentRevisionId,
         text: null,
         remove: true,
         reason: 'Remove bound provider',
         requestId: randomUUID(),
-        targetGeneration: serverGen,
+        targetGeneration: readProvBeforeRemove.targetGeneration,
+        expectedProviderKey: readProvBeforeRemove.providerKeyBinding,
       },
       h.makeContext({ kind: 'server' })
     );
     expect(removedProv.removed).toBe(true);
+    expect(removedProv.externalErasure).toEqual({
+      status: 'confirmed',
+      referenceId: activeVaultRefId,
+    });
 
     // 6. Editing Gateway while keeping the retained unavailable reference unchanged STILL succeeds,
     // whereas introducing a NEW unresolved route refuses before any write!

@@ -5,14 +5,17 @@ import type { AddressInfo } from 'node:net';
 import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import type {
-  GeneralConnectorConnection,
-  GeneralConnectorDeclaration,
+  ConnectorConnection,
+  ConnectorDeclaration,
 } from '@openkit/config-schema/action-declaration';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
 import { findActionReceiptOffMain } from '../capability/gateway-storage.js';
-import { checkConnectorProposal, compileGeneralConnector } from '../catalog/connector-compiler.js';
+import {
+  checkConnectorProposal,
+  compileConnectorDeclaration,
+} from '../catalog/connector-compiler.js';
 import { readSupplyPolicy } from '../catalog/connector-review.js';
 import {
   connectorCatalog,
@@ -81,13 +84,13 @@ function makeDeclaration(options: {
   readonly authKind: 'none' | 'header';
   readonly versionHeader?: string;
   readonly extraActionId?: string;
-}): GeneralConnectorDeclaration {
+}): ConnectorDeclaration {
   const versionHeader = options.versionHeader ?? '2026-01';
   const auth =
     options.authKind === 'none'
       ? ({ kind: 'none' } as const)
       : ({ kind: 'header', headerName: 'Authorization', scheme: 'bearer' } as const);
-  const actions: GeneralConnectorDeclaration['actions'] = [
+  const actions: ConnectorDeclaration['actions'] = [
     {
       id: 'list_tickets',
       purpose: 'List tickets page by cursor.',
@@ -284,8 +287,8 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     expect(previewA.actions.map((a) => a.id)).toEqual(['create_ticket', 'list_tickets']);
     expect(previewA.versionHeadersToConfirm[0]?.value).toBe('2026-01');
 
-    const digestA = compileGeneralConnector(declA).digest;
-    const digestB = compileGeneralConnector(declB).digest;
+    const digestA = compileConnectorDeclaration(declA).digest;
+    const digestB = compileConnectorDeclaration(declB).digest;
 
     // Constant-only diff between version A and B is explicitly surfaced.
     const previewB = checkConnectorProposal({
@@ -308,7 +311,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     ]);
 
     // Restriction hold catches class change (write -> read) across historical versions.
-    const downgradedDecl: GeneralConnectorDeclaration = {
+    const downgradedDecl: ConnectorDeclaration = {
       ...declA,
       actions: declA.actions.map((a) => {
         if (a.id !== 'create_ticket') return a;
@@ -321,9 +324,9 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       sourceScope: { kind: 'server' },
       sourceId: 'issue-tracker',
       affectedWorkspaceIds: [team.workspaceId],
-      previousActions: compileGeneralConnector(declA).actions,
-      keptHistoricalActions: compileGeneralConnector(declA).actions,
-      nextActions: compileGeneralConnector(downgradedDecl).actions,
+      previousActions: compileConnectorDeclaration(declA).actions,
+      keptHistoricalActions: compileConnectorDeclaration(declA).actions,
+      nextActions: compileConnectorDeclaration(downgradedDecl).actions,
       restrictions: [
         {
           statementId: 'pol_deny_ticket_write',
@@ -353,7 +356,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     });
     expect(loadResourceCatalog(dataRoot, owner).connectors?.entries[0]?.binding).toBeNull();
 
-    const conn: GeneralConnectorConnection = {
+    const conn: ConnectorConnection = {
       kind: 'http-openapi',
       connectionId: 'conn-public-demo',
       endpoint: 'https://api.example.test',
@@ -422,7 +425,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     const { compiledServerPolicy } = loadRuntimeConfig(dataRoot);
     onTestFinished(registerLoadedServerPolicy(dataRoot, () => compiledServerPolicy));
     const decl = makeDeclaration({ authKind: 'none', versionHeader: '2026-01' });
-    const digest = compileGeneralConnector(decl).digest;
+    const digest = compileConnectorDeclaration(decl).digest;
 
     // Stage and select connector via real SQLite publication proof (workers=false first).
     const adminSender = {
@@ -471,7 +474,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       })
     ).rejects.toThrow();
 
-    const peopleOnlyConn: GeneralConnectorConnection = {
+    const peopleOnlyConn: ConnectorConnection = {
       kind: 'http-openapi',
       connectionId: 'conn-public-acct',
       endpoint: 'https://api.example.test',
@@ -578,7 +581,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
 
     // 2) Enable workers=true (bindingRevision becomes 2). Verify page 1 succeeds, then mid-pagination
     //    revocation of starter rights stops page 2 with ZERO page-2 server calls!
-    const bothAudiencesConn: GeneralConnectorConnection = {
+    const bothAudiencesConn: ConnectorConnection = {
       ...peopleOnlyConn,
       audiences: { people: true, workers: true },
     };
@@ -836,10 +839,10 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     onTestFinished(registerLoadedServerPolicy(dataRoot, () => compiledServerPolicy));
     const declA = makeDeclaration({ authKind: 'none', versionHeader: '2026-01' });
     const declB = makeDeclaration({ authKind: 'none', versionHeader: '2026-02' });
-    const digestA = compileGeneralConnector(declA).digest;
-    const digestB = compileGeneralConnector(declB).digest;
+    const digestA = compileConnectorDeclaration(declA).digest;
+    const digestB = compileConnectorDeclaration(declB).digest;
     const adminSender = { actor: { kind: 'user' as const, id: team.administrator.userId } };
-    const conn: GeneralConnectorConnection = {
+    const conn: ConnectorConnection = {
       kind: 'http-openapi',
       connectionId: 'conn-consent',
       endpoint: 'https://api.example.test',
@@ -1024,7 +1027,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     const { compiledServerPolicy } = loadRuntimeConfig(dataRoot);
     onTestFinished(registerLoadedServerPolicy(dataRoot, () => compiledServerPolicy));
     const decl = makeDeclaration({ authKind: 'none', versionHeader: '2026-01' });
-    const digest = compileGeneralConnector(decl).digest;
+    const digest = compileConnectorDeclaration(decl).digest;
     const adminSender = { actor: { kind: 'user' as const, id: team.administrator.userId } };
 
     // Install one Worker-enabled connector and one people-only connector in the Server catalog.

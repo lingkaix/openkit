@@ -12,7 +12,12 @@ import {
   isProtectedNativeEnvironmentName,
 } from '@openkit/worker-protocol';
 import { z } from 'zod';
-import { ConnectorEntrySchema, ConnectorVersionSchema } from './action-declaration.js';
+import {
+  ConnectorEntrySchema,
+  ConnectorIdSchema,
+  ConnectorVersionSchema,
+  withRemovedConnectorRefusal,
+} from './action-declaration.js';
 import { AuthoredAgentMcpEntrySchema, AuthoredAgentSkillEntrySchema } from './agent.js';
 import {
   AgentEnvironmentBinarySchema,
@@ -85,8 +90,10 @@ import {
   ResourceInventoryEntrySchema,
   SkillEntryRecordSchema,
   SkillPinRecordSchema,
+  withRetiredStdioMcpRefusal,
 } from './resource-catalog.js';
 import {
+  AGENT_CONNECTORS_FEATURE,
   AuthoredConfigRequiredFeaturesSchema,
   authoredConfigRequiredFeaturesSchema,
   isRegisteredRequiredFeature,
@@ -1055,6 +1062,11 @@ const StrictAgentSandboxSchema = z
   })
   .strict();
 
+/** Base Agent v2 accepts only the registered Server connector selection feature. */
+const AgentV2RequiredFeaturesSchema = authoredConfigRequiredFeaturesSchema([
+  AGENT_CONNECTORS_FEATURE,
+]);
+
 /**
  * Standing Agent manifest document (`agent/<id>`, schemaVersion 2).
  * Rejects `runtime.command` (fixed `openkit-worker-shim`), arbitrary control maps (`permissions`,
@@ -1063,7 +1075,7 @@ const StrictAgentSandboxSchema = z
 export const AgentConfigV2Schema = z
   .object({
     schemaVersion: z.literal(2),
-    requiredFeatures: AuthoredConfigRequiredFeaturesSchema.optional(),
+    requiredFeatures: AgentV2RequiredFeaturesSchema.optional(),
     extensions: ClosedAuthorityExtensionEnvelopeSchema.optional(),
     id: z.string().min(1),
     displayName: z.string().min(1),
@@ -1074,6 +1086,10 @@ export const AgentConfigV2Schema = z
     sandbox: StrictAgentSandboxSchema.optional(),
     skills: z.array(AuthoredAgentSkillEntrySchema).optional(),
     mcp: z.array(AuthoredAgentMcpEntrySchema).optional(),
+    connectors: z
+      .array(ConnectorIdSchema)
+      .refine((ids) => new Set(ids).size === ids.length, 'Duplicate Server connector ID.')
+      .optional(),
     workspace: StrictAgentWorkspaceSchema.optional(),
     // Rejected arbitrary control maps (§4.7)
     permissions: z.never().optional(),
@@ -1084,6 +1100,21 @@ export const AgentConfigV2Schema = z
   })
   .strict()
   .superRefine((value, ctx) => {
+    const hasConnectorFeature = value.requiredFeatures?.includes(AGENT_CONNECTORS_FEATURE) ?? false;
+    if (hasConnectorFeature && value.connectors === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['connectors'],
+        message: 'An explicit Server connector selection is required.',
+      });
+    }
+    if (!hasConnectorFeature && value.connectors !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['connectors'],
+        message: `Agent connector selection requires requiredFeatures to include "${AGENT_CONNECTORS_FEATURE}".`,
+      });
+    }
     const profileIds = new Set<string>();
     for (const [idx, profile] of (value.profiles ?? []).entries()) {
       if (profileIds.has(profile.id)) {
@@ -1652,15 +1683,16 @@ export const SupplyCatalogConfigV2Schema = z
       })
       .strict()
       .default({ entries: [], versions: [], pins: [] }),
-    mcp: z
-      .object({
-        entries: z.array(McpEntryRecordSchema).default([]),
-        versions: z.array(McpConfigVersionRecordSchema).default([]),
-        bindings: z.array(McpBindingRecordSchema).default([]),
-        disabledServerIds: z.array(ResourceCatalogIdSchema).default([]),
-      })
-      .strict()
-      .default({ entries: [], versions: [], bindings: [], disabledServerIds: [] }),
+    mcp: withRetiredStdioMcpRefusal(
+      z
+        .object({
+          entries: z.array(McpEntryRecordSchema).default([]),
+          versions: z.array(McpConfigVersionRecordSchema).default([]),
+          bindings: z.array(McpBindingRecordSchema).default([]),
+          disabledServerIds: z.array(ResourceCatalogIdSchema).default([]),
+        })
+        .strict()
+    ).default({ entries: [], versions: [], bindings: [], disabledServerIds: [] }),
     plugins: z
       .object({
         entries: z.array(PluginEntryRecordSchema).default([]),
@@ -1669,13 +1701,14 @@ export const SupplyCatalogConfigV2Schema = z
       })
       .strict()
       .default({ entries: [], versions: [], installations: [] }),
-    connectors: z
-      .object({
-        entries: z.array(ConnectorEntrySchema).default([]),
-        versions: z.array(ConnectorVersionSchema).default([]),
-      })
-      .strict()
-      .default({ entries: [], versions: [] }),
+    connectors: withRemovedConnectorRefusal(
+      z
+        .object({
+          entries: z.array(ConnectorEntrySchema).default([]),
+          versions: z.array(ConnectorVersionSchema).default([]),
+        })
+        .strict()
+    ).default({ entries: [], versions: [] }),
     lightApps: z
       .object({
         entries: z.array(LightAppDefinitionEntryRecordSchema).default([]),

@@ -27,6 +27,7 @@ import {
 import { previewCascadeImpact } from '../history/work-lineage.js';
 import { mutateNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,
@@ -99,6 +100,9 @@ beforeEach(async () => {
         `INSERT INTO users (id,display_name,email,email_verified,kind,status,created_at,updated_at) VALUES (?, 'Owner','owner@example.invalid',1,'human','active',1734825600000,1734825600000)`
       )
       .run(caller.userId);
+    controlStoreFor(db.sqlite).write((tx) =>
+      ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
+    );
   } finally {
     db.sqlite.close();
   }

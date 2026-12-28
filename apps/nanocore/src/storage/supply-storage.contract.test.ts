@@ -6,9 +6,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import { createServerMcpOperationImplementations } from '../capability/server-mcp-operations.js';
 import { createCatalogOperationImplementations } from '../catalog/catalog-operations.js';
+import { computeConnectorProposalDigest } from '../catalog/connector-compiler.js';
 import { readSupplyPolicy } from '../catalog/connector-review.js';
 import * as resourceCatalog from '../catalog/resource-catalog.js';
+import {
+  supplyCatalogConfigKey,
+  supplyCatalogKindDescriptor,
+} from '../catalog/supply-catalog-sql.js';
 import {
   createServerMcpOffMain,
   disableOrRemoveConnectorOffMain,
@@ -21,13 +27,19 @@ import {
   supplyStorageOperations,
   updateServerMcpBindingOffMain,
 } from '../catalog/supply-storage.js';
+import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
+import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
 import { importArtifact } from '../files/artifacts.js';
 import { workspaceHistory } from '../history/work-history.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import { getCoreStorageClient } from './core-write-entry.js';
+import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
 import { CORE_CALLER } from './storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
 import { coreTarget, workspaceTarget } from './workspace-target.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
@@ -1744,40 +1756,49 @@ describe('Supply storage and composition contract', () => {
     // 2. A2 interrupted Workspace connector publication: Commit 1 without Commit 2 refuses recovery_required
     //    and leaves the Workspace catalog untouched at revision 0.
     const interruptedConnectorReqId = randomUUID();
+    const interruptedDeclaration = {
+      kind: 'http-openapi' as const,
+      authentication: { kind: 'none' as const },
+      connectionFields: [{ name: 'orgSlug', required: true, maxLength: 64 }],
+      actions: [
+        {
+          id: 'records',
+          purpose: 'Read records',
+          effect: 'read' as const,
+          objectType: 'Record',
+          targets: ['orgSlug'],
+          dataClass: 'workspace' as const,
+          openapi: {
+            method: 'GET' as const,
+            path: '/orgs/{org}/records',
+            parameters: [
+              {
+                name: 'org',
+                in: 'path' as const,
+                required: true,
+                schema: { connectionField: 'orgSlug' },
+              },
+            ],
+            response: {
+              successStatus: [200],
+              schema: {
+                type: 'object' as const,
+                properties: {
+                  ok: { type: 'boolean' as const },
+                },
+                required: ['ok'],
+              },
+            },
+          },
+        },
+      ],
+    };
     const connectorStageInput = {
       requestId: interruptedConnectorReqId,
       catalogScope: { kind: 'workspace' as const, workspaceId: fixture.workspaceId },
       entryId: 'interrupted-conn',
       expectedRevision: 0,
-      declaration: {
-        kind: 'http' as const,
-        authentication: 'restosuite-signature' as const,
-        actions: [
-          {
-            id: 'shops',
-            purpose: 'Read shops',
-            effect: 'read' as const,
-            objectType: 'Shop',
-            input: { type: 'object' as const, properties: {}, required: [] },
-            output: {
-              type: 'object' as const,
-              properties: {
-                ok: { type: 'boolean' as const, dataClass: 'workspace' as const },
-              },
-              required: ['ok'],
-            },
-            targets: ['corporationId'],
-            http: {
-              method: 'POST' as const,
-              path: '/api/v1/bo/shop/queryShopList' as const,
-              response: 'biz-data' as const,
-              body: {
-                corporationId: { from: 'connection' as const, field: 'corporationId' as const },
-              },
-            },
-          },
-        ],
-      },
+      declaration: interruptedDeclaration,
     };
     const wsTarget = await workspaceTarget(fixture.dataRoot, fixture.workspaceId, {
       access: 'write',
@@ -2227,42 +2248,53 @@ describe('Supply storage and composition contract', () => {
     const senderA = { actor: { kind: 'user' as const, id: adminA } };
     const senderB = { actor: { kind: 'user' as const, id: adminB } };
     const makeDeclaration = (purpose: string) => ({
-      kind: 'http' as const,
-      authentication: 'restosuite-signature' as const,
+      kind: 'http-openapi' as const,
+      authentication: { kind: 'none' as const },
+      connectionFields: [{ name: 'orgSlug', required: true, maxLength: 64 }],
       actions: [
         {
-          id: 'shops',
+          id: 'records',
           purpose,
           effect: 'read' as const,
-          objectType: 'Shop',
-          input: { type: 'object' as const, properties: {}, required: [] },
-          output: {
-            type: 'object' as const,
-            properties: {
-              ok: { type: 'boolean' as const, dataClass: 'workspace' as const },
-            },
-            required: ['ok'],
-          },
-          targets: ['corporationId'],
-          http: {
-            method: 'POST' as const,
-            path: '/api/v1/bo/shop/queryShopList' as const,
-            response: 'biz-data' as const,
-            body: {
-              corporationId: { from: 'connection' as const, field: 'corporationId' as const },
+          objectType: 'Record',
+          targets: ['orgSlug'],
+          dataClass: 'workspace' as const,
+          openapi: {
+            method: 'GET' as const,
+            path: '/orgs/{org}/records',
+            parameters: [
+              {
+                name: 'org',
+                in: 'path' as const,
+                required: true,
+                schema: { connectionField: 'orgSlug' },
+              },
+            ],
+            response: {
+              successStatus: [200],
+              schema: {
+                type: 'object' as const,
+                properties: {
+                  ok: { type: 'boolean' as const },
+                },
+                required: ['ok'],
+              },
             },
           },
         },
       ],
     });
-    const appKey = allocateEntityId('grant');
-    const secretKey = allocateEntityId('grant');
+    const endpointFor = (region: 'US' | 'EU' | 'SEA') =>
+      `https://${region.toLowerCase()}-records.example.invalid/api`;
     const makeConnection = (region: 'US' | 'EU' | 'SEA') => ({
+      kind: 'http-openapi' as const,
       connectionId: 'conn-primary',
-      region,
-      corporationId: 'corp-1',
+      endpoint: endpointFor(region),
+      accountId: 'acct-primary',
+      connectionValues: { orgSlug: 'org-primary' },
       workspaceIds: [fixture.workspaceId],
-      grants: { appKey, secretKey },
+      audiences: { people: true, workers: false },
+      grants: {},
     });
 
     const scopes: ReadonlyArray<{
@@ -2287,8 +2319,38 @@ describe('Supply storage and composition contract', () => {
         catalogScope
       );
       const entryId = `${label}-conn-main`;
+      const serverStageReview = (
+        id: string,
+        region: 'US' | 'EU' | 'SEA',
+        declaration: ReturnType<typeof makeDeclaration>
+      ) =>
+        catalogScope.kind === 'server'
+          ? {
+              proposedEndpoint: endpointFor(region),
+              expectedProposalDigest: computeConnectorProposalDigest({
+                entryId: id,
+                endpoint: endpointFor(region),
+                declaration,
+              }),
+            }
+          : {};
+      const serverSelectReview = (
+        id: string,
+        region: 'US' | 'EU' | 'SEA',
+        declaration: ReturnType<typeof makeDeclaration>
+      ) =>
+        catalogScope.kind === 'server'
+          ? {
+              expectedProposalDigest: computeConnectorProposalDigest({
+                entryId: id,
+                endpoint: endpointFor(region),
+                declaration,
+              }),
+            }
+          : {};
 
       // Rev 1: stage connector v1.
+      const declV1 = makeDeclaration(`${label} v1`);
       const stagedV1 = await stageConnectorOffMain(fixture.dataRoot, {
         caller: callerA,
         sender: senderA,
@@ -2297,7 +2359,8 @@ describe('Supply storage and composition contract', () => {
           catalogScope,
           entryId,
           expectedRevision: 0,
-          declaration: makeDeclaration(`${label} v1`),
+          declaration: declV1,
+          ...serverStageReview(entryId, 'US', declV1),
         },
       });
       expect(stagedV1.value.revision).toBe(1);
@@ -2310,6 +2373,7 @@ describe('Supply storage and composition contract', () => {
         expectedRevision: 1,
         versionDigest: stagedV1.value.versionDigest,
         connection: makeConnection('US'),
+        ...serverSelectReview(entryId, 'US', declV1),
       };
       const selectedUs = await selectConnectorOffMain(fixture.dataRoot, {
         reviewPolicy: readSupplyPolicy,
@@ -2329,6 +2393,7 @@ describe('Supply storage and composition contract', () => {
         expectedRevision: 2,
         versionDigest: stagedV1.value.versionDigest,
         connection: makeConnection('EU'),
+        ...serverSelectReview(entryId, 'EU', declV1),
       };
       const selectedEu = await selectConnectorOffMain(fixture.dataRoot, {
         reviewPolicy: readSupplyPolicy,
@@ -2361,15 +2426,18 @@ describe('Supply storage and composition contract', () => {
 
       // Another administrator stages an unrelated connector from base 2 (catalog back at rev 3)
       // and another from base 3 (catalog at rev 4 > 3). Both MUST refuse replay without republishing.
+      const declOther1 = makeDeclaration(`${label} other 1`);
+      const other1Id = `${label}-conn-other-1`;
       const unrelated1 = await stageConnectorOffMain(fixture.dataRoot, {
         caller: callerB,
         sender: senderB,
         command: {
           requestId: randomUUID(),
           catalogScope,
-          entryId: `${label}-conn-other-1`,
+          entryId: other1Id,
           expectedRevision: 2,
-          declaration: makeDeclaration(`${label} other 1`),
+          declaration: declOther1,
+          ...serverStageReview(other1Id, 'US', declOther1),
         },
       });
       expect(unrelated1.value.revision).toBe(3);
@@ -2392,15 +2460,18 @@ describe('Supply storage and composition contract', () => {
       ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
       expect(readFileSync(catalogPath, 'utf8')).toBe(bytesAtStaleRev3);
 
+      const declOther2 = makeDeclaration(`${label} other 2`);
+      const other2Id = `${label}-conn-other-2`;
       const unrelated2 = await stageConnectorOffMain(fixture.dataRoot, {
         caller: callerB,
         sender: senderB,
         command: {
           requestId: randomUUID(),
           catalogScope,
-          entryId: `${label}-conn-other-2`,
+          entryId: other2Id,
           expectedRevision: 3,
-          declaration: makeDeclaration(`${label} other 2`),
+          declaration: declOther2,
+          ...serverStageReview(other2Id, 'US', declOther2),
         },
       });
       expect(unrelated2.value.revision).toBe(4);
@@ -2425,6 +2496,7 @@ describe('Supply storage and composition contract', () => {
       ).toEqual({ value: { revision: 3 } });
 
       // Rev 4: stage v2 of the same connector, then Rev 5: source-only switch (same region EU, binding rev stays 2).
+      const declV2 = makeDeclaration(`${label} v2`);
       const stagedV2 = await stageConnectorOffMain(fixture.dataRoot, {
         caller: callerA,
         sender: senderA,
@@ -2433,7 +2505,8 @@ describe('Supply storage and composition contract', () => {
           catalogScope,
           entryId,
           expectedRevision: 3,
-          declaration: makeDeclaration(`${label} v2`),
+          declaration: declV2,
+          ...serverStageReview(entryId, 'EU', declV2),
         },
       });
       expect(stagedV2.value.revision).toBe(4);
@@ -2446,6 +2519,7 @@ describe('Supply storage and composition contract', () => {
         expectedRevision: 4,
         versionDigest: stagedV2.value.versionDigest,
         connection: makeConnection('EU'),
+        ...serverSelectReview(entryId, 'EU', declV2),
       };
       const selectedV2 = await selectConnectorOffMain(fixture.dataRoot, {
         reviewPolicy: readSupplyPolicy,
@@ -2459,15 +2533,18 @@ describe('Supply storage and composition contract', () => {
 
       // Stale rev 4 + unrelated edit back to rev 5 must refuse replay of source-only v2 switch.
       writeFileSync(catalogPath, catalogRev4);
+      const declOther3 = makeDeclaration(`${label} other 3`);
+      const other3Id = `${label}-conn-other-3`;
       const unrelated3 = await stageConnectorOffMain(fixture.dataRoot, {
         caller: callerB,
         sender: senderB,
         command: {
           requestId: randomUUID(),
           catalogScope,
-          entryId: `${label}-conn-other-3`,
+          entryId: other3Id,
           expectedRevision: 4,
-          declaration: makeDeclaration(`${label} other 3`),
+          declaration: declOther3,
+          ...serverStageReview(other3Id, 'US', declOther3),
         },
       });
       expect(unrelated3.value.revision).toBe(5);
@@ -2501,6 +2578,7 @@ describe('Supply storage and composition contract', () => {
           expectedRevision: 5,
           versionDigest: stagedV2.value.versionDigest,
           connection: makeConnection('SEA'),
+          ...serverSelectReview(entryId, 'SEA', declV2),
         },
         authorized: true,
       });
@@ -2538,15 +2616,18 @@ describe('Supply storage and composition contract', () => {
 
       // Stale rev 6 (still enabled) + unrelated edit to rev 7 must refuse replay of disableCmd.
       writeFileSync(catalogPath, catalogRev6);
+      const declOther4 = makeDeclaration(`${label} other 4`);
+      const other4Id = `${label}-conn-other-4`;
       const unrelated4 = await stageConnectorOffMain(fixture.dataRoot, {
         caller: callerB,
         sender: senderB,
         command: {
           requestId: randomUUID(),
           catalogScope,
-          entryId: `${label}-conn-other-4`,
+          entryId: other4Id,
           expectedRevision: 6,
-          declaration: makeDeclaration(`${label} other 4`),
+          declaration: declOther4,
+          ...serverStageReview(other4Id, 'US', declOther4),
         },
       });
       expect(unrelated4.value.revision).toBe(7);
@@ -2606,5 +2687,428 @@ describe('Supply storage and composition contract', () => {
         })
       ).toMatchObject({ replayed: true, value: { revision: 7 } });
     }
+  });
+
+  it('refuses retired stdio across Server MCP and Workspace catalog public operations on live SQLite without disclosing commands while HTTP siblings work (A-SUP-22)', async () => {
+    const seedPredecessorStdioInSqlite = (
+      db: StorageFixture['core'],
+      owner:
+        | { readonly kind: 'server' }
+        | { readonly kind: 'workspace'; readonly workspaceId: string },
+      entryId: string,
+      digest: string
+    ) => {
+      const tx: ConfigSqlHandle = {
+        get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+          db.prepare(sql).get(...params) as T | undefined,
+        all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+          db.prepare(sql).all(...params) as T[],
+        run: (sql: string, ...params: unknown[]) => ({
+          changes: db.prepare(sql).run(...params).changes,
+        }),
+      };
+      const seeded = initializeConfigRevisionInTx(tx, supplyCatalogKindDescriptor, {
+        key: supplyCatalogConfigKey(owner),
+        origin: 'admitted-import',
+        document: {
+          schemaVersion: 2,
+          scope: owner.kind,
+          skills: { entries: [], versions: [], pins: [] },
+          mcp: { entries: [], versions: [], bindings: [], disabledServerIds: [] },
+          plugins: { entries: [], versions: [], installations: [] },
+          connectors: { entries: [], versions: [] },
+          lightApps: { entries: [], versions: [], pins: [] },
+        },
+        auditEventId: allocateEntityId('aud'),
+        publishedAt: TIME,
+        targetGeneration: 'gen_1',
+        reason: 'Seed predecessor supply.catalog before simulating pre-9010 stdio row',
+      });
+      // Insert a simulated pre-9010 stdio row while keeping the exact current table schema intact.
+      db.pragma('ignore_check_constraints = ON');
+      try {
+        db.prepare(
+          `INSERT INTO supply_versions (family, entry_id, digest, format, created_at, mcp_transport_kind, schema_version)
+           VALUES ('mcp', ?, ?, 'openkit-mcp-config-v1', ?, 'stdio', 1)`
+        ).run(entryId, digest, TIME);
+      } finally {
+        db.pragma('ignore_check_constraints = OFF');
+      }
+      db.prepare(
+        `INSERT INTO supply_revision_versions (revision_id, family, entry_id, digest, ordinal)
+         VALUES (?, 'mcp', ?, ?, 0)`
+      ).run(seeded.revisionId, entryId, digest);
+      db.prepare(
+        `INSERT INTO supply_entries (revision_id, family, entry_id, ordinal, availability, display_name, selected_digest)
+         VALUES (?, 'mcp', ?, 0, 'available', 'Retired Stdio Entry', ?)`
+      ).run(seeded.revisionId, entryId, digest);
+    };
+
+    const { fixture, members, ops } = setup(1);
+    initializeFixturePolicy(fixture);
+    const [ownerId] = members as [string];
+    const retiredCommand = 'custom-local-stdio-runner';
+    const retiredArg = 'old server.js';
+    const serverOps = createServerMcpOperationImplementations({
+      dataRoot: fixture.dataRoot,
+      vaultUnlockState: { backend: () => null } as never,
+      authorizeConnectorSelection: () => true,
+      closeServerMcpSessions: async () => {},
+    });
+    const serverAdminCtx: AdmittedOperationContext = {
+      ...makeContext(fixture.workspaceId, ownerId, true),
+      scope: { kind: 'server' },
+    };
+
+    // 1. Write refusals on both catalog.mcp-create (Workspace) and administration.server-mcp-create (Server)
+    //    must return exact owner-supported invalid_request (400), save nothing, and omit command/arguments.
+    let wsWriteErr: unknown;
+    try {
+      await runAs(fixture, ownerId, (ctx) =>
+        ops['catalog.mcp-create'](
+          {
+            workspaceId: fixture.workspaceId,
+            requestId: randomUUID(),
+            expectedRevision: 0,
+            displayName: 'Retired Stdio',
+            allowedTools: ['echo'],
+            declaration: {
+              kind: 'stdio',
+              command: retiredCommand,
+              args: [retiredArg, '--offline'],
+            } as never,
+          },
+          ctx
+        )
+      );
+    } catch (error) {
+      wsWriteErr = error;
+    }
+    expect(wsWriteErr).toMatchObject({ code: 'invalid_request', status: 400 });
+    const wsWriteText = wsWriteErr instanceof Error ? wsWriteErr.message : String(wsWriteErr);
+    expect(wsWriteText).not.toContain(retiredCommand);
+    expect(wsWriteText).not.toContain(retiredArg);
+    expect(wsWriteText).not.toContain('--offline');
+    const wsAfterRefusedWrite = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.read']({ workspaceId: fixture.workspaceId }, ctx)
+    );
+    expect(wsAfterRefusedWrite.revision).toBe(0);
+    expect(wsAfterRefusedWrite.mcp).toEqual([]);
+
+    let srvWriteErr: unknown;
+    try {
+      await serverOps['administration.server-mcp-create'](
+        {
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          displayName: 'Retired Server Stdio',
+          allowedTools: ['echo'],
+          declaration: {
+            kind: 'stdio',
+            command: retiredCommand,
+            args: [retiredArg, '--offline'],
+          } as never,
+        },
+        serverAdminCtx
+      );
+    } catch (error) {
+      srvWriteErr = error;
+    }
+    expect(srvWriteErr).toMatchObject({ code: 'invalid_request', status: 400 });
+    const srvWriteText = srvWriteErr instanceof Error ? srvWriteErr.message : String(srvWriteErr);
+    expect(srvWriteText).not.toContain(retiredCommand);
+    expect(srvWriteText).not.toContain(retiredArg);
+    expect(srvWriteText).not.toContain('--offline');
+    const srvAfterRefusedWrite = await serverOps['administration.server-mcp-list'](
+      {},
+      serverAdminCtx
+    );
+    expect(srvAfterRefusedWrite.revision).toBe(0);
+    expect(srvAfterRefusedWrite.entries).toEqual([]);
+
+    // 2. Plugin import with retired stdio + valid HTTP sibling keeps stdio unavailable with zero
+    //    command/argument disclosure on diagnostics and catalog.read while the HTTP sibling works.
+    const mixedPlugin = [
+      ...pluginTree('mixed-stdio-http-plugin', 'Mixed plugin skill.'),
+      {
+        kind: 'file' as const,
+        path: 'mcp.json',
+        contentBase64: Buffer.from(
+          JSON.stringify({
+            $schema: 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json',
+            mcpServers: {
+              'retired-stdio': {
+                type: 'stdio',
+                command: retiredCommand,
+                args: [retiredArg, '--offline'],
+              },
+              'healthy-http': { type: 'streamable-http', url: 'https://mcp.example.test/mcp' },
+            },
+          }),
+          'utf8'
+        ).toString('base64'),
+      },
+    ];
+    const imported = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.plugin-import'](
+        {
+          workspaceId: fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          install: true,
+          tree: mixedPlugin,
+        },
+        ctx
+      )
+    );
+    expect(JSON.stringify(imported.diagnostics)).not.toContain(retiredCommand);
+    expect(JSON.stringify(imported.diagnostics)).not.toContain(retiredArg);
+    expect(JSON.stringify(imported.diagnostics)).not.toContain('--offline');
+
+    const summary = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.read']({ workspaceId: fixture.workspaceId }, ctx)
+    );
+    expect(JSON.stringify(summary)).not.toContain(retiredCommand);
+    expect(JSON.stringify(summary)).not.toContain(retiredArg);
+    expect(JSON.stringify(summary)).not.toContain('--offline');
+    expect(summary.mcp).toHaveLength(1);
+    expect(summary.mcp[0]?.id).toBe('healthy-http');
+    expect(summary.mcp[0]?.versions[0]?.transportKind).toBe('http');
+
+    // 3. Predecessor Workspace SQLite revision holding mcp_transport_kind='stdio' fails closed on
+    //    public catalog.read with zero command/arg disclosure while an unrelated HTTP Workspace works.
+    const damagedWs = setup(1);
+    initializeFixturePolicy(damagedWs.fixture);
+    const [damagedWsOwnerId] = damagedWs.members as [string];
+    seedPredecessorStdioInSqlite(
+      damagedWs.fixture.workspace,
+      { kind: 'workspace', workspaceId: damagedWs.fixture.workspaceId },
+      'retired-echo',
+      `sha256:${'e'.repeat(64)}`
+    );
+    await shutdownCoreStorageClient(damagedWs.fixture.dataRoot, { drain: true });
+
+    let wsReadErr: unknown;
+    try {
+      await runAs(damagedWs.fixture, damagedWsOwnerId, (ctx) =>
+        damagedWs.ops['catalog.read']({ workspaceId: damagedWs.fixture.workspaceId }, ctx)
+      );
+    } catch (error) {
+      wsReadErr = error;
+    }
+    expect(wsReadErr).toBeDefined();
+    expect(wsReadErr).toMatchObject({ status: 409, code: 'recovery_required' });
+    const wsReadErrText = wsReadErr instanceof Error ? wsReadErr.message : String(wsReadErr);
+    expect(wsReadErrText).not.toContain(retiredArg);
+    expect(wsReadErrText).not.toContain('--offline');
+
+    // 4. Predecessor Server SQLite revision holding mcp_transport_kind='stdio' fails closed on BOTH
+    //    public administration.server-mcp-list and administration.server-mcp-read with zero disclosure,
+    //    while an unrelated HTTP Workspace continues to work on catalog.read.
+    const damagedSrv = setup(1);
+    initializeFixturePolicy(damagedSrv.fixture);
+    const [damagedSrvAdminId] = damagedSrv.members as [string];
+    seedPredecessorStdioInSqlite(
+      damagedSrv.fixture.core,
+      { kind: 'server' },
+      'legacy-stdio',
+      `sha256:${'f'.repeat(64)}`
+    );
+    await shutdownCoreStorageClient(damagedSrv.fixture.dataRoot, { drain: true });
+
+    const damagedSrvOps = createServerMcpOperationImplementations({
+      dataRoot: damagedSrv.fixture.dataRoot,
+      vaultUnlockState: { backend: () => null } as never,
+      authorizeConnectorSelection: () => true,
+      closeServerMcpSessions: async () => {},
+    });
+    const damagedSrvCtx: AdmittedOperationContext = {
+      ...makeContext(damagedSrv.fixture.workspaceId, damagedSrvAdminId, true),
+      scope: { kind: 'server' },
+    };
+
+    let srvListErr: unknown;
+    try {
+      await damagedSrvOps['administration.server-mcp-list']({}, damagedSrvCtx);
+    } catch (error) {
+      srvListErr = error;
+    }
+    expect(srvListErr).toBeDefined();
+    expect(srvListErr).toMatchObject({ status: 409, code: 'recovery_required' });
+    const srvListErrText = srvListErr instanceof Error ? srvListErr.message : String(srvListErr);
+    expect(srvListErrText).not.toContain(retiredArg);
+    expect(srvListErrText).not.toContain('--offline');
+
+    let srvReadErr: unknown;
+    try {
+      await damagedSrvOps['administration.server-mcp-read'](
+        { mcpId: 'legacy-stdio' },
+        damagedSrvCtx
+      );
+    } catch (error) {
+      srvReadErr = error;
+    }
+    expect(srvReadErr).toBeDefined();
+    expect(srvReadErr).toMatchObject({ status: 409, code: 'recovery_required' });
+    const srvReadErrText = srvReadErr instanceof Error ? srvReadErr.message : String(srvReadErr);
+    expect(srvReadErrText).not.toContain(retiredArg);
+    expect(srvReadErrText).not.toContain('--offline');
+
+    // An unrelated Workspace on the same deployment with an HTTP MCP entry continues to work on catalog.read.
+    await runAs(damagedSrv.fixture, damagedSrvAdminId, (ctx) =>
+      damagedSrv.ops['catalog.mcp-create'](
+        {
+          workspaceId: damagedSrv.fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          displayName: 'Sibling HTTP',
+          allowedTools: ['echo'],
+          declaration: { kind: 'http', endpoint: 'https://sibling.example.test/mcp' },
+        },
+        ctx
+      )
+    );
+    const healthyCatalog = await runAs(damagedSrv.fixture, damagedSrvAdminId, (ctx) =>
+      damagedSrv.ops['catalog.read']({ workspaceId: damagedSrv.fixture.workspaceId }, ctx)
+    );
+    expect(healthyCatalog.mcp).toHaveLength(1);
+    expect(healthyCatalog.mcp[0]?.transportKind).toBe('http');
+  });
+
+  it('refuses Workspace-scoped http-openapi connector staging without mutating Workspace revision while allowing reviewed Server-scoped staging', async () => {
+    const { fixture, members, ops } = setup(1);
+    initializeFixturePolicy(fixture);
+    const [adminId] = members as [string];
+    const serverOps = createServerMcpOperationImplementations({
+      dataRoot: fixture.dataRoot,
+      vaultUnlockState: { backend: () => null } as never,
+      authorizeConnectorSelection: () => true,
+      closeServerMcpSessions: async () => {},
+    });
+    const endpoint = 'https://records.example.invalid/api';
+    const declaration = {
+      kind: 'http-openapi' as const,
+      authentication: { kind: 'none' as const },
+      connectionFields: [{ name: 'orgSlug', required: true, maxLength: 64 }],
+      actions: [
+        {
+          id: 'records',
+          purpose: 'Read records',
+          effect: 'read' as const,
+          objectType: 'Record',
+          targets: ['orgSlug'],
+          dataClass: 'workspace' as const,
+          openapi: {
+            method: 'GET' as const,
+            path: '/orgs/{org}/records',
+            parameters: [
+              {
+                name: 'org',
+                in: 'path' as const,
+                required: true,
+                schema: { connectionField: 'orgSlug' },
+              },
+            ],
+            response: {
+              successStatus: [200],
+              schema: {
+                type: 'object' as const,
+                properties: { ok: { type: 'boolean' as const } },
+                required: ['ok'],
+              },
+            },
+          },
+        },
+      ],
+    };
+    const policy = await readSupplyPolicy(fixture.dataRoot);
+    const wsStageDigest = computeConnectorProposalDigest({
+      entryId: 'records-ws',
+      endpoint,
+      declaration,
+    });
+
+    // Workspace-scoped http-openapi staging MUST be refused both with Server review fields
+    // (rejected by Workspace strict schema before write) and without them (rejected by
+    // requireConnectorReview Server-only guard), leaving Workspace revision and records unchanged.
+    await expect(
+      runAs(fixture, adminId, (ctx) =>
+        serverOps['administration.connector-stage'](
+          {
+            catalogScope: { kind: 'workspace', workspaceId: fixture.workspaceId },
+            entryId: 'records-ws',
+            expectedRevision: 0,
+            requestId: randomUUID(),
+            declaration,
+            proposedEndpoint: endpoint,
+            expectedProposalDigest: wsStageDigest,
+            expectedPolicyWrites: policy.writes,
+          },
+          { ...ctx, caller: { kind: 'user', userId: adminId, isDeploymentAdministrator: true } }
+        )
+      )
+    ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
+
+    await expect(
+      runAs(fixture, adminId, (ctx) =>
+        serverOps['administration.connector-stage'](
+          {
+            catalogScope: { kind: 'workspace', workspaceId: fixture.workspaceId },
+            entryId: 'records-ws',
+            expectedRevision: 0,
+            requestId: randomUUID(),
+            declaration,
+          },
+          { ...ctx, caller: { kind: 'user', userId: adminId, isDeploymentAdministrator: true } }
+        )
+      )
+    ).rejects.toMatchObject({ status: 409, code: 'conflict' });
+
+    const wsAfterRefusal = await runAs(fixture, adminId, (ctx) =>
+      ops['catalog.read']({ workspaceId: fixture.workspaceId }, ctx)
+    );
+    expect(wsAfterRefusal.revision).toBe(0);
+    await expect(
+      runAs(fixture, adminId, (ctx) =>
+        serverOps['administration.connector-inspect'](
+          {
+            catalogScope: { kind: 'workspace', workspaceId: fixture.workspaceId },
+            entryId: 'records-ws',
+          },
+          { ...ctx, caller: { kind: 'user', userId: adminId, isDeploymentAdministrator: true } }
+        )
+      )
+    ).rejects.toMatchObject({ status: 404 });
+
+    // Server-scoped http-openapi staging with exact reviewed digest succeeds cleanly.
+    const srvStageDigest = computeConnectorProposalDigest({
+      entryId: 'records-srv',
+      endpoint,
+      declaration,
+    });
+    const srvCtx: AdmittedOperationContext = {
+      ...makeContext(fixture.workspaceId, adminId, true),
+      scope: { kind: 'server' },
+    };
+    const stagedServer = await serverOps['administration.connector-stage'](
+      {
+        catalogScope: { kind: 'server' },
+        entryId: 'records-srv',
+        expectedRevision: 0,
+        requestId: randomUUID(),
+        declaration,
+        proposedEndpoint: endpoint,
+        expectedProposalDigest: srvStageDigest,
+        expectedPolicyWrites: policy.writes,
+      },
+      srvCtx
+    );
+    expect(stagedServer.revision).toBe(1);
+    const inspectedServer = await serverOps['administration.connector-inspect'](
+      { catalogScope: { kind: 'server' }, entryId: 'records-srv' },
+      srvCtx
+    );
+    expect(inspectedServer.entry.id).toBe('records-srv');
+    expect(inspectedServer.revision).toBe(1);
   });
 });

@@ -21,7 +21,11 @@ import {
 import { serverStoragePath } from '../fs-layout.js';
 import { applyServerOwnerJournal } from '../migrate.js';
 import { EMPTY_CLOSED_THREADS, type StorageCaller } from '../storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  type StorageFixture,
+} from './storage-fixture.js';
 
 const fixtures: StorageFixture[] = [];
 
@@ -58,6 +62,7 @@ export function setupNanoHostDb(dataRoot: string): void {
 
 export async function setupAdminFixture(options?: {
   readonly userKind?: 'server' | 'human' | undefined;
+  readonly initializePolicy?: true | undefined;
 }) {
   const adminUserId = allocateEntityId('usr');
   const sessionId = allocateEntityId('auth');
@@ -95,6 +100,8 @@ export async function setupAdminFixture(options?: {
        ) VALUES (?, ?, ?, 'server-admin', 'active', ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, 1, NULL, NULL, NULL)`
     )
     .run(tokenId, 'a'.repeat(64), adminUserId, nowIso, futureIso);
+
+  if (options?.initializePolicy) initializeFixturePolicy(fixture);
 
   const actor: Actor = {
     kind: 'session',

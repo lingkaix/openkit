@@ -24,6 +24,10 @@ import {
 } from './action-conditions.js';
 import { compileServerPolicy, runWithAdmittedPolicySnapshot } from './admitted-document.js';
 import { evaluateThreadVisibility, selectActionRestrictions } from './policy-port.js';
+import {
+  buildPolicyInitialSourceIdentity,
+  derivePolicyInitialRevisionId,
+} from './policy-revision-kind.js';
 import { checkPolicyDocument, validatePolicyDocument } from './statements.js';
 
 const dataRoot = '/tmp/m2-action-authority-test';
@@ -332,12 +336,30 @@ async function runInAuthority<T>(
 
   const runWithPolicy = () => {
     if (options.bindPolicySnapshot === false) return fn(owner);
+    const scope = { kind: 'server' } as const;
+    const contentDigest = policyDigest(policyDoc);
+    const headRevisionId =
+      options.admitPolicy === false
+        ? null
+        : derivePolicyInitialRevisionId({
+            scope,
+            origin: policyDoc.statements.length > 0 ? 'admitted-import' : 'shipped-defaults',
+            sourceIdentity: buildPolicyInitialSourceIdentity({
+              scope,
+              sourceFormat: 'action-authority-fixture',
+              sourceDigest: contentDigest,
+            }),
+            documentSchemaVersion: 1,
+            contentDigest,
+            auditEventId: allocateEntityId('aud'),
+          });
     const admittedRevisions = new Set<string>(
-      options.admitPolicy === false ? [] : [policyDigest(policyDoc)]
+      headRevisionId === null ? [] : [contentDigest, compiled.revision]
     );
     return runWithAdmittedPolicySnapshot(
       {
         dataRoot,
+        headRevisionId,
         admittedRevisions,
         writes: options.policyWrites ?? (policyDoc.statements.length > 0 ? 1 : 0),
         serverPolicy: compiled,

@@ -6,7 +6,7 @@ import { createApp } from './app.js';
 import { createBetterAuth, resolveBetterAuthSecret } from './auth/better-auth.js';
 import { ensureServerBootstrapTokenForStartup } from './auth/bootstrap-ensure.js';
 import { writeServerBootstrapTokenEmission } from './auth/bootstrap-token.js';
-import { ensureLocalUserOffMain } from './auth/identity-storage.js';
+import { ensureLocalUserOffMain, readAuthSecurityPostureOffMain } from './auth/identity-storage.js';
 import {
   recordBootAuditEvent,
   recordBootStartAuditEvent,
@@ -385,6 +385,21 @@ async function serve(core: CoreComposition, server: CoreListeners): Promise<void
   if (serverMode) {
     const issued = await ensureServerBootstrapTokenForStartup({ dataRoot });
     if (issued) writeServerBootstrapTokenEmission(dataRoot, issued);
+    if (!config().server?.publicBaseUrl && !config().server?.cors?.origins?.length) {
+      const posture = issued
+        ? null
+        : await readAuthSecurityPostureOffMain(dataRoot, { serverMode: true });
+      if (
+        issued ||
+        (posture &&
+          posture.activeUserCount === 0 &&
+          (posture.bootstrapState === 'pending' || posture.bootstrapState === 'expired'))
+      ) {
+        console.warn(
+          'No initial browser origin is configured for server mode before administrator bootstrap. Stop NanoCore and run: openkit-operator bootstrap set-browser-origin --data-root <DATA_ROOT> --origin <exact-origin>'
+        );
+      }
+    }
   }
   const betterAuth = serverMode
     ? createBetterAuth(

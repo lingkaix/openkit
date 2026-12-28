@@ -1,8 +1,4 @@
 import type { AgentEnvironmentPackage, WorkerCredentialFileBinding } from '@openkit/config-schema';
-import {
-  isGeneralConnectorConnection,
-  isGeneralConnectorDeclaration,
-} from '@openkit/config-schema/action-declaration';
 import type { PolicyDecision } from '@openkit/policy-kernel';
 import { responsibleUserIdForActor, type Turn } from '@openkit/protocol';
 import type { ResolvedAgentSetup } from '../agents/setup-resolver.js';
@@ -35,7 +31,7 @@ import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
 import { type ImageEnvironment, resolveNativeEnvironment } from './native-environment.js';
-import { inspectGeneralConnectorGrant } from './team-tool-credentials.js';
+import { inspectConnectorGrant } from './team-tool-credentials.js';
 import { readTeamToolSupply } from './team-tools.js';
 import { type WorkerSandboxPolicy, workerSandboxPolicy } from './worker-sandbox-policy.js';
 import {
@@ -102,19 +98,13 @@ export async function checkWorkerConnectors(
     const entry = matching[0];
     if (matching.length !== 1 || !entry || entry.removed || !entry.currentDigest) return null;
     const binding = entry.binding;
-    if (
-      !binding?.enabled ||
-      !isGeneralConnectorConnection(binding.connection) ||
-      !binding.connection.workspaceIds.includes(workspaceId)
-    )
-      return null;
+    if (!binding?.enabled || !binding.connection.workspaceIds.includes(workspaceId)) return null;
     const records = versions.filter(
       (version) => version.entryId === id && version.digest === entry.currentDigest
     );
     const record = records[0];
-    if (records.length !== 1 || !record || !isGeneralConnectorDeclaration(record.declaration))
-      return null;
-    const grant = await inspectGeneralConnectorGrant(
+    if (records.length !== 1 || !record) return null;
+    const grant = await inspectConnectorGrant(
       dataRoot,
       vault,
       {

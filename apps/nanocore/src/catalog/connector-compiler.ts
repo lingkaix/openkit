@@ -4,16 +4,16 @@ import {
   mcpCatalogContainsRawSecret,
 } from '@openkit/config-schema';
 import {
+  type ConnectorAction,
+  type ConnectorActionDeclaration,
+  type ConnectorAuth,
+  type ConnectorConditionalWrite,
+  type ConnectorConnection,
+  type ConnectorDeclaration,
+  ConnectorDeclarationSchema,
+  ConnectorEndpointSchema,
   ConnectorIdSchema,
-  type GeneralConnectorAction,
-  type GeneralConnectorActionDeclaration,
-  type GeneralConnectorAuth,
-  type GeneralConnectorConditionalWrite,
-  type GeneralConnectorConnection,
-  type GeneralConnectorDeclaration,
-  GeneralConnectorDeclarationSchema,
-  GeneralConnectorEndpointSchema,
-  type GeneralConnectorSuccessRule,
+  type ConnectorSuccessRule,
   type StrictJsonSchema,
   type StrictJsonSchemaObject,
 } from '@openkit/config-schema/action-declaration';
@@ -137,7 +137,7 @@ export interface CompiledCallerInputField {
   readonly schema: Record<string, unknown>;
 }
 
-export interface CompiledGeneralAction {
+export interface CompiledConnectorAction {
   readonly id: string;
   readonly purpose: string;
   readonly purposeUntrusted: true;
@@ -145,7 +145,7 @@ export interface CompiledGeneralAction {
   readonly objectType: string;
   readonly objectTypeAuthorStated: true;
   readonly dataClass: 'public' | 'workspace';
-  readonly method: GeneralConnectorActionDeclaration['openapi']['method'];
+  readonly method: ConnectorActionDeclaration['openapi']['method'];
   readonly path: string;
   readonly targets: readonly string[];
   readonly constants: readonly CompiledConstantBinding[];
@@ -157,18 +157,18 @@ export interface CompiledGeneralAction {
   readonly outputSchema: Readonly<Record<string, unknown>> | null;
   readonly successStatuses: readonly number[];
   readonly emptyBody: boolean;
-  readonly successRule: GeneralConnectorSuccessRule | null;
-  readonly conditionalWrite: GeneralConnectorConditionalWrite | null;
+  readonly successRule: ConnectorSuccessRule | null;
+  readonly conditionalWrite: ConnectorConditionalWrite | null;
   readonly secretPlacement:
     | { readonly kind: 'none' }
     | { readonly kind: 'header'; readonly headerName: string; readonly scheme: 'bearer' | 'raw' };
   readonly summary: string;
 }
 
-export interface CompiledGeneralConnector {
+export interface CompiledConnector {
   readonly digest: string;
-  readonly declaration: GeneralConnectorDeclaration;
-  readonly actions: readonly CompiledGeneralAction[];
+  readonly declaration: ConnectorDeclaration;
+  readonly actions: readonly CompiledConnectorAction[];
 }
 
 function extractPathPlaceholders(path: string): string[] {
@@ -277,11 +277,11 @@ function collectBodyBindings(
 }
 
 function compileSingleAction(
-  action: GeneralConnectorActionDeclaration,
-  auth: GeneralConnectorAuth,
+  action: ConnectorActionDeclaration,
+  auth: ConnectorAuth,
   connectionFieldNames: ReadonlySet<string>,
   retained: boolean
-): CompiledGeneralAction {
+): CompiledConnectorAction {
   const { openapi } = action;
   const constants: CompiledConstantBinding[] = [];
   const connectionBindings: CompiledConnectionBinding[] = [];
@@ -552,18 +552,18 @@ function compileSingleAction(
   };
 }
 
-/** Compiles and strictly validates a general OpenAPI-subset HTTP connector declaration as data. */
-export function compileGeneralConnector(input: unknown): CompiledGeneralConnector {
+/** Compiles and strictly validates an OpenAPI-subset HTTP connector declaration as data. */
+export function compileConnectorDeclaration(input: unknown): CompiledConnector {
   return compileDeclaration(input, false);
 }
 
 /** Verify historical catalog bytes without making retired conditions executable. */
-export function retainedGeneralConnectorDigest(input: unknown): string {
+export function retainedConnectorDigest(input: unknown): string {
   return compileDeclaration(input, true).digest;
 }
 
-function compileDeclaration(input: unknown, retained: boolean): CompiledGeneralConnector {
-  const declaration = GeneralConnectorDeclarationSchema.parse(input);
+function compileDeclaration(input: unknown, retained: boolean): CompiledConnector {
+  const declaration = ConnectorDeclarationSchema.parse(input);
   const bytes = canonicalJsonText(declaration);
   if (Buffer.byteLength(bytes, 'utf8') > WIRE_LIMIT_BYTES) {
     invalid('Connector declaration exceeds the 512 KiB limit.');
@@ -579,7 +579,7 @@ function compileDeclaration(input: unknown, retained: boolean): CompiledGeneralC
     connectionFieldNames.add(cf.name);
   }
   const ids = new Set<string>();
-  const compiledActions: CompiledGeneralAction[] = [];
+  const compiledActions: CompiledConnectorAction[] = [];
   for (const action of declaration.actions) {
     if (ids.has(action.id)) invalid(`Duplicate Action identity: ${action.id}`);
     ids.add(action.id);
@@ -595,7 +595,7 @@ function compileDeclaration(input: unknown, retained: boolean): CompiledGeneralC
 export function computeConnectorProposalDigest(input: {
   readonly entryId: string;
   readonly endpoint: string;
-  readonly declaration: GeneralConnectorDeclaration;
+  readonly declaration: ConnectorDeclaration;
 }): string {
   return `sha256:${sha256CanonicalJson({
     entryId: input.entryId,
@@ -638,11 +638,11 @@ export interface ConnectorProposalPreview {
   readonly declarationDigest: string;
   readonly entryId: string;
   readonly endpoint: string;
-  readonly authentication: GeneralConnectorAuth;
+  readonly authentication: ConnectorAuth;
   readonly catalogRevision: number | null;
   readonly policyWrites: number | null;
   readonly summary: string;
-  readonly actions: readonly (CompiledGeneralAction & { readonly resolvedUrlTemplate: string })[];
+  readonly actions: readonly (CompiledConnectorAction & { readonly resolvedUrlTemplate: string })[];
   readonly versionHeadersToConfirm: readonly {
     readonly actionId: string;
     readonly name: string;
@@ -665,8 +665,8 @@ export interface ConnectorProposalPreview {
 }
 
 function diffCompiledActions(
-  beforeActions: readonly CompiledGeneralAction[],
-  afterActions: readonly CompiledGeneralAction[]
+  beforeActions: readonly CompiledConnectorAction[],
+  afterActions: readonly CompiledConnectorAction[]
 ): ActionPreviewDiff[] {
   const beforeMap = new Map(beforeActions.map((a) => [a.id, a]));
   const afterMap = new Map(afterActions.map((a) => [a.id, a]));
@@ -750,7 +750,7 @@ export function checkConnectorProposal(input: {
         readonly endpoint: string;
         readonly accountId: string;
         readonly audiences: { readonly people: boolean; readonly workers: boolean };
-        readonly declaration: GeneralConnectorDeclaration;
+        readonly declaration: ConnectorDeclaration;
       }
     | null
     | undefined;
@@ -759,12 +759,12 @@ export function checkConnectorProposal(input: {
   readonly activationSteps?: readonly ActivationStepStatus[] | undefined;
 }): ConnectorProposalPreview {
   const entryId = ConnectorIdSchema.parse(input.entryId);
-  const endpoint = GeneralConnectorEndpointSchema.parse(input.endpoint);
+  const endpoint = ConnectorEndpointSchema.parse(input.endpoint);
   const parsedUrl = new URL(endpoint);
   if (!input.allowLoopbackForTest && isNonPublicWorkerSandboxNetworkHost(parsedUrl.hostname)) {
     invalid('Connector endpoint must target a public HTTPS host.', ['endpoint']);
   }
-  const compiled = compileGeneralConnector(input.declaration);
+  const compiled = compileConnectorDeclaration(input.declaration);
   const proposalDigest = computeConnectorProposalDigest({
     entryId,
     endpoint,
@@ -793,7 +793,7 @@ export function checkConnectorProposal(input: {
   );
 
   const previousCompiled = input.currentSelection
-    ? compileGeneralConnector(input.currentSelection.declaration)
+    ? compileConnectorDeclaration(input.currentSelection.declaration)
     : null;
   const diff = previousCompiled
     ? diffCompiledActions(previousCompiled.actions, compiled.actions)
@@ -858,10 +858,10 @@ export function checkConnectorProposal(input: {
   };
 }
 
-/** Validates that a general connector connection satisfies its declaration's connectionFields and auth. */
-export function validateGeneralConnectorConnection(
-  declaration: GeneralConnectorDeclaration,
-  connection: GeneralConnectorConnection,
+/** Validates that a connector connection satisfies its declaration's connectionFields and auth. */
+export function validateConnectorConnection(
+  declaration: ConnectorDeclaration,
+  connection: ConnectorConnection,
   options?: { readonly allowLoopbackForTest?: boolean | undefined }
 ): void {
   const url = new URL(connection.endpoint);
@@ -909,26 +909,26 @@ export function validateGeneralConnectorConnection(
   }
 }
 
-export type GeneralConnectorCallOutcome = 'denied' | 'failed' | 'unknown' | 'precondition_failed';
+export type ConnectorCallOutcome = 'denied' | 'failed' | 'unknown' | 'precondition_failed';
 
-export class GeneralConnectorCallError extends Error {
-  public readonly outcome: GeneralConnectorCallOutcome;
+export class ConnectorCallError extends Error {
+  public readonly outcome: ConnectorCallOutcome;
   public readonly traceId: string;
   public readonly stage: 'admission' | 'exchange' | 'response' | 'release';
 
   public constructor(
     traceId: string,
     stage: 'admission' | 'exchange' | 'response' | 'release',
-    outcome: GeneralConnectorCallOutcome,
+    outcome: ConnectorCallOutcome,
     { cause }: ErrorOptions
   ) {
     super(`Connector call ${outcome === 'unknown' ? 'outcome unknown' : outcome} (${traceId}).`);
-    this.name = 'GeneralConnectorCallError';
+    this.name = 'ConnectorCallError';
     this.traceId = traceId;
     this.stage = stage;
     this.outcome = outcome;
     try {
-      logRedactedErrorCause(`gateway.general-connector.${outcome}`, cause, {
+      logRedactedErrorCause(`gateway.connector.${outcome}`, cause, {
         traceId,
         stage,
         outcome,
@@ -1119,6 +1119,7 @@ async function readBoundedBody(
 ): Promise<string> {
   if (
     response.redirected ||
+    (response.status >= 300 && response.status < 400) ||
     (response.url && response.url !== expectedUrl) ||
     Number(response.headers.get('content-length')) > WIRE_LIMIT_BYTES
   ) {
@@ -1153,7 +1154,7 @@ async function readBoundedBody(
   }
 }
 
-export interface GeneralConnectorSink {
+export interface ConnectorSink {
   readonly secret: string | null;
   readonly signal: AbortSignal;
   readonly recheckAdmission: () => Promise<void> | void;
@@ -1166,13 +1167,13 @@ export interface GeneralConnectorSink {
   readonly deferReleaseCheck?: boolean | undefined;
 }
 
-export interface PreparedGeneralConnectorCall {
+export interface PreparedConnectorCall {
   readonly url: string;
   readonly method: string;
   readonly targets: Readonly<Record<string, unknown>>;
   readonly headers: Readonly<Record<string, string>>;
   readonly body: string | null;
-  readonly dispatch: (sink: GeneralConnectorSink) => Promise<{
+  readonly dispatch: (sink: ConnectorSink) => Promise<{
     readonly traceId: string;
     readonly result: unknown;
     readonly incomplete?: true;
@@ -1180,20 +1181,20 @@ export interface PreparedGeneralConnectorCall {
 }
 
 /**
- * Binds and normalizes one general HTTP-OpenAPI Action call before any secret is released.
+ * Binds and normalizes one HTTP-OpenAPI Action call before any secret is released.
  * Enforces caller-input isolation, single-segment path encoding, optional query omission,
  * conditional write enforcement, redirect refusal, encoded secret-echo refusal, pre-projection
  * success rules, and strict recursive output projection.
  */
-export function prepareGeneralConnectorCall(
-  pin: GeneralConnectorAction,
-  args: unknown
-): PreparedGeneralConnectorCall {
+export function prepareConnectorCall(pin: ConnectorAction, args: unknown): PreparedConnectorCall {
   if (!args || typeof args !== 'object' || Array.isArray(args)) {
     invalid('Action arguments must be a JSON object.');
   }
   const callerArgs = args as Record<string, unknown>;
   const { action, connection, authentication } = pin;
+  if (!connection.workspaceIds.includes(pin.workspaceId)) {
+    invalid('Connector connection does not authorize this Workspace.');
+  }
   const { openapi } = action;
   const connValues = connection.connectionValues;
 
@@ -1340,8 +1341,8 @@ export function prepareGeneralConnectorCall(
     targets: Object.freeze(targets),
     headers: Object.freeze(headers),
     body: bodyBytes ? Buffer.from(bodyBytes).toString('utf8') : null,
-    async dispatch(sink: GeneralConnectorSink) {
-      if (consumed) throw new Error('General connector call already attempted.');
+    async dispatch(sink: ConnectorSink) {
+      if (consumed) throw new Error('Connector call already attempted.');
       consumed = true;
       const traceId = randomUUID();
       let stage: 'admission' | 'exchange' | 'response' | 'release' = 'admission';
@@ -1394,7 +1395,7 @@ export function prepareGeneralConnectorCall(
             );
           });
         } catch (cause) {
-          throw new GeneralConnectorCallError(traceId, 'exchange', 'unknown', { cause });
+          throw new ConnectorCallError(traceId, 'exchange', 'unknown', { cause });
         }
 
         const raw = await readBoundedBody(response, request.url, signal);
@@ -1402,14 +1403,14 @@ export function prepareGeneralConnectorCall(
         // Conditional write mismatch enforced by destination (Open rule 3).
         if (openapi.conditionalWrite && response.status === 412) {
           rejectSecretEchoes(raw, null, sink.secret);
-          throw new GeneralConnectorCallError(traceId, 'response', 'precondition_failed', {
+          throw new ConnectorCallError(traceId, 'response', 'precondition_failed', {
             cause: new Error(`Destination returned status ${response.status}`),
           });
         }
 
         if (!openapi.response.successStatus.includes(response.status)) {
           rejectSecretEchoes(raw, null, sink.secret);
-          throw new GeneralConnectorCallError(
+          throw new ConnectorCallError(
             traceId,
             'response',
             action.effect === 'write' ? 'unknown' : 'failed',
@@ -1422,7 +1423,7 @@ export function prepareGeneralConnectorCall(
         if (openapi.response.emptyBody) {
           if (raw.trim().length > 0) {
             rejectSecretEchoes(raw, null, sink.secret);
-            throw new GeneralConnectorCallError(traceId, 'response', 'failed', {
+            throw new ConnectorCallError(traceId, 'response', 'failed', {
               cause: new Error('Expected empty response body.'),
             });
           }
@@ -1438,7 +1439,7 @@ export function prepareGeneralConnectorCall(
           parsed = JSON.parse(raw);
         } catch (cause) {
           rejectSecretEchoes(raw, null, sink.secret);
-          throw new GeneralConnectorCallError(
+          throw new ConnectorCallError(
             traceId,
             'response',
             action.effect === 'write' ? 'unknown' : 'failed',
@@ -1448,7 +1449,7 @@ export function prepareGeneralConnectorCall(
         rejectSecretEchoes(raw, JSON.stringify(parsed), sink.secret);
 
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          throw new GeneralConnectorCallError(
+          throw new ConnectorCallError(
             traceId,
             'response',
             action.effect === 'write' ? 'unknown' : 'failed',
@@ -1465,7 +1466,7 @@ export function prepareGeneralConnectorCall(
             const val = record[ruleField];
             if (!Array.isArray(val)) {
               // Answer §9: a field of another type than a list is never a success.
-              throw new GeneralConnectorCallError(
+              throw new ConnectorCallError(
                 traceId,
                 'response',
                 action.effect === 'write' ? 'unknown' : 'failed',
@@ -1475,7 +1476,7 @@ export function prepareGeneralConnectorCall(
             if (val.length > 0) {
               // Answer §§5, 9, case 16: GraphQL write with data+errors -> unknown, never resend; read -> incomplete!
               if (action.effect === 'write') {
-                throw new GeneralConnectorCallError(traceId, 'response', 'unknown', {
+                throw new ConnectorCallError(traceId, 'response', 'unknown', {
                   cause: new Error(`Write response reported non-empty "${ruleField}".`),
                 });
               }
@@ -1493,14 +1494,14 @@ export function prepareGeneralConnectorCall(
           ? { traceId, result: projected, incomplete: true }
           : { traceId, result: projected };
       } catch (cause) {
-        if (cause instanceof GeneralConnectorCallError) throw cause;
-        const outcome: GeneralConnectorCallOutcome =
+        if (cause instanceof ConnectorCallError) throw cause;
+        const outcome: ConnectorCallOutcome =
           stage === 'admission' || stage === 'release'
             ? 'denied'
             : stage === 'exchange'
               ? 'unknown'
               : 'failed';
-        throw new GeneralConnectorCallError(traceId, stage, outcome, { cause });
+        throw new ConnectorCallError(traceId, stage, outcome, { cause });
       }
     },
   };

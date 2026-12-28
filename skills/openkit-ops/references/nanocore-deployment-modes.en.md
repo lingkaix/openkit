@@ -88,6 +88,20 @@ docker run --rm --entrypoint openkit-operator \
 
 Use the deployment's named volume instead of the first bind mount when it owns `/data/openkit`. The command refuses a held data-root lock and never stops NanoCore. Do not run it against a live mount, print or inspect the recovery envelope, or reuse an output path for a different owner or expiry. Pass the complete `0600` envelope directly through stdin to the bundled Skill's `credential.store`; only its Token enters endpoint credential storage. If the last unrestricted administrator loses their administrator credential through revocation or expiry while a Server Policy restriction is active, use this offline recovery command to issue a new administrator credential to an active unrestricted User. When the command cannot create, open, inspect or parse the envelope file, it refuses and writes the operator event `admin_recovery_replaced_error` with the failed stage and a redacted cause.
 
+To set or correct the initial browser origin (`server.publicBaseUrl`) on a stopped server-mode Data Root before the first administrator completes bootstrap, run `openkit-operator bootstrap set-browser-origin` with one exact `http://` or `https://` origin (no wildcards, paths, queries, fragments, or credentials):
+
+```bash
+docker run --rm --entrypoint openkit-operator \
+  -e OPENKIT_CORE_MODE=server \
+  --mount type=bind,src=/absolute/path/to/openkit-data,dst=/data/openkit \
+  "$OPENKIT_APP_REFERENCE" \
+  bootstrap set-browser-origin \
+  --data-root /data/openkit \
+  --origin https://openkit.example.com
+```
+
+This command requires the exclusive data-root lock and explicit Server mode (from `config/boot.jsonc` with `mode: "server"` or `OPENKIT_CORE_MODE=server` on a fileless Server root), writes a `server.runtime/default` revision with a linked permission decision and system initialization Audit through the standing Server apply path, permits corrections while no administrator exists, and refuses once an administrator exists (after which origin changes use the normal administrator configuration path).
+
 ## Vault Startup
 
 In both modes the Vault stores each encrypted value in the database of its owner. The raw 32-byte master key remains in an exact-`0600` file outside the Data Root and is configured through `vault.encryptedFile.keyFilePath`.

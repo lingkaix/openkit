@@ -98,6 +98,20 @@ Replace every path before execution. The App configuration's slot paths must res
 
 ### Establish Administrator Access And Enroll NanoHost
 
+On a fresh server-mode Data Root whose standing configuration is stored in SQLite without `server.publicBaseUrl`, stop the App container after first initialization (when `DATA_ROOT/server/files/auth/bootstrap-token.txt` exists and no administrator exists yet) and set the exact browser origin through `openkit-operator`, then start the App container again:
+
+```bash
+docker run --rm --entrypoint openkit-operator \
+  -e OPENKIT_CORE_MODE=server \
+  --mount type=bind,src=/absolute/fresh-data-root,dst=/data/openkit \
+  "$OPENKIT_APP_REFERENCE" \
+  bootstrap set-browser-origin \
+  --data-root /data/openkit \
+  --origin http://127.0.0.1:18080
+```
+
+Pass `-e OPENKIT_CORE_MODE=server` when the Data Root has no `config/boot.jsonc` (when `config/boot.jsonc` declares `mode: "server"`, no environment override is required; local-mode and unknown-mode roots refuse). Supply one exact `http://` or `https://` origin with no wildcard, path, query, fragment, or credentials (for remote access, use the exact HTTPS origin). You may run this command again to correct the origin while no administrator exists; each change records an initialization Audit and a `server.runtime/default` revision. Once the first administrator exists, this command refuses and origin changes use the normal administrator configuration flow.
+
 Set `OPENKIT_NANOCORE_URL` to the exact selected public origin before any networked CLI operation; this example uses `http://127.0.0.1:18080`. Establish the package's supported endpoint credential store, using a working OS secret-store writer or its explicitly permitted encrypted fallback. Credential-store preflight must pass before consuming bootstrap; unavailable storage stops this step.
 
 Create the first owner through Web or the released CLI's secret-safe `bootstrap.consume` operation. In Web, open Account access, choose **Use bootstrap token**, supply the owner identity, password, and one-time bootstrap credential, then copy the one-time administrator token before signing in. If that token value is lost before it is stored, it cannot be read again: sign in with the owner identity and password, open the Credentials page of the account, and use **Rotate** on that token — the replacement value is shown once for copying, and the lost value stops working immediately unless an overlap of up to one day is chosen for it. The first server start writes the one-time bootstrap credential to `DATA_ROOT/server/files/auth/bootstrap-token.txt`, readable only by the file owner (mode 0600), and logs that path once at startup, never the value. The credential is valid for 24 hours from its issuance, and a successful consume empties the file; the value cannot be recovered from NanoCore. While no person exists, the next server start after an expiry writes a new credential to the same file and logs the path again; a start before the expiry writes and logs nothing. Ordinary sign-up remains disabled. The CLI path supplies the same identity and password through protected user input, does not show the bootstrap credential to the Agent, and stores the resulting administrator credential for that exact endpoint. Verify administrator access through a public read; never replay bootstrap after the first owner exists. [Deployment modes](nanocore-deployment-modes.en.md#administrator-cli-and-remote-mcp-access) owns connection and credential use.

@@ -39,7 +39,17 @@ export function createBrowserOriginCheck(input: {
       config.server?.cors?.origins?.includes(origin) ||
       config.server?.publicBaseUrl === origin ||
       (mode === 'local' && isLoopbackOrigin(origin));
-    if (!allowed) return asApiError('Browser origin is not allowed.', 'cors_origin_forbidden', 403);
+    if (!allowed) {
+      const noConfiguredServerOrigin =
+        mode === 'server' && !config.server?.publicBaseUrl && !config.server?.cors?.origins?.length;
+      return asApiError(
+        noConfiguredServerOrigin
+          ? 'Browser origin is not allowed because no browser origin is configured on this server. Set server.publicBaseUrl: before first administrator setup, stop NanoCore and run "openkit-operator bootstrap set-browser-origin --data-root <DATA_ROOT> --origin <exact-origin>"; after setup, update server.runtime/default as an administrator.'
+          : 'Browser origin is not allowed.',
+        'cors_origin_forbidden',
+        403
+      );
+    }
     return allow(context, proceed);
   };
 }

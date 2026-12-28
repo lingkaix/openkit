@@ -251,10 +251,8 @@ CREATE TABLE IF NOT EXISTS supply_versions (
       uploaded_source_id TEXT,
       plugin_version_digest TEXT,
       plugin_member_key TEXT,
-      mcp_transport_kind TEXT CHECK (mcp_transport_kind IS NULL OR mcp_transport_kind IN ('http', 'stdio')),
+      mcp_transport_kind TEXT CHECK (mcp_transport_kind IS NULL OR mcp_transport_kind = 'http'),
       mcp_endpoint TEXT,
-      mcp_command TEXT,
-      mcp_cwd TEXT,
       mcp_package_root_digest TEXT,
       definition_json TEXT,
       schema_version INTEGER NOT NULL CHECK (schema_version = 1),
@@ -282,16 +280,6 @@ CREATE TABLE IF NOT EXISTS supply_mcp_headers (
       header_value TEXT NOT NULL,
       PRIMARY KEY (entry_id, digest, ordinal),
       UNIQUE (entry_id, digest, header_name)
-    );
---> statement-breakpoint
-CREATE TABLE IF NOT EXISTS supply_mcp_stdio_items (
-      entry_id TEXT NOT NULL,
-      digest TEXT NOT NULL,
-      item_kind TEXT NOT NULL CHECK (item_kind IN ('arg', 'env', 'env-slot')),
-      ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
-      name TEXT NOT NULL,
-      value TEXT NOT NULL,
-      PRIMARY KEY (entry_id, digest, item_kind, ordinal)
     );
 --> statement-breakpoint
 CREATE TABLE IF NOT EXISTS supply_plugin_members (

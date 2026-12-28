@@ -9,9 +9,14 @@ import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createServerMcpOperationImplementations } from '../capability/server-mcp-operations.js';
 import { createCatalogOperationImplementations } from '../catalog/catalog-operations.js';
+import { computeConnectorProposalDigest } from '../catalog/connector-compiler.js';
 import * as resourceCatalog from '../catalog/resource-catalog.js';
 import { readToolServersOffMain, supplyStorageOperations } from '../catalog/supply-storage.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import {
+  EMPTY_COMPILED_SERVER_POLICY,
+  registerLoadedServerPolicy,
+} from '../policy/admitted-document.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
@@ -56,31 +61,49 @@ function pluginTree(pluginName: string, skillBody: string) {
   ];
 }
 
+const CONNECTOR_AUTH = {
+  kind: 'header' as const,
+  headerName: 'Authorization',
+  scheme: 'bearer' as const,
+};
+
+function connectorEndpoint(region: 'US' | 'EU' | 'SEA' = 'US') {
+  return `https://${region.toLowerCase()}-records.example.invalid/api`;
+}
+
 function connectorDeclaration(_name: string, summary: string) {
   return {
-    kind: 'http' as const,
-    authentication: 'restosuite-signature' as const,
+    kind: 'http-openapi' as const,
+    authentication: CONNECTOR_AUTH,
+    connectionFields: [{ name: 'orgSlug', required: true, maxLength: 64 }],
     actions: [
       {
-        id: 'shops',
+        id: 'records',
         purpose: summary,
         effect: 'read' as const,
-        objectType: 'Shop',
-        input: { type: 'object' as const, properties: {}, required: [] as string[] },
-        output: {
-          type: 'object' as const,
-          properties: {
-            ok: { type: 'boolean' as const, dataClass: 'workspace' as const },
-          },
-          required: ['ok'],
-        },
-        targets: ['corporationId'],
-        http: {
-          method: 'POST' as const,
-          path: '/api/v1/bo/shop/queryShopList' as const,
-          response: 'biz-data' as const,
-          body: {
-            corporationId: { from: 'connection' as const, field: 'corporationId' as const },
+        objectType: 'Record',
+        targets: ['orgSlug'],
+        dataClass: 'workspace' as const,
+        openapi: {
+          method: 'GET' as const,
+          path: '/orgs/{org}/records',
+          parameters: [
+            {
+              name: 'org',
+              in: 'path' as const,
+              required: true,
+              schema: { connectionField: 'orgSlug' },
+            },
+          ],
+          response: {
+            successStatus: [200],
+            schema: {
+              type: 'object' as const,
+              properties: {
+                ok: { type: 'boolean' as const },
+              },
+              required: ['ok'],
+            },
           },
         },
       },
@@ -88,14 +111,41 @@ function connectorDeclaration(_name: string, summary: string) {
   };
 }
 
+function connectorStageReview(
+  entryId: string,
+  declaration: ReturnType<typeof connectorDeclaration>,
+  region: 'US' | 'EU' | 'SEA' = 'US'
+) {
+  const endpoint = connectorEndpoint(region);
+  return {
+    proposedEndpoint: endpoint,
+    expectedProposalDigest: computeConnectorProposalDigest({ entryId, endpoint, declaration }),
+    expectedPolicyWrites: 0,
+  };
+}
+
+function connectorSelectReview(
+  entryId: string,
+  declaration: ReturnType<typeof connectorDeclaration>,
+  region: 'US' | 'EU' | 'SEA' = 'US'
+) {
+  const endpoint = connectorEndpoint(region);
+  return {
+    expectedProposalDigest: computeConnectorProposalDigest({ entryId, endpoint, declaration }),
+    expectedPolicyWrites: 0,
+  };
+}
+
 function connectorConnection(workspaceId: string, region: 'US' | 'EU' | 'SEA') {
   return {
+    kind: 'http-openapi' as const,
     connectionId: 'conn-primary',
-    region,
-    corporationId: 'corp-1',
+    endpoint: connectorEndpoint(region),
+    accountId: 'acct-1',
+    connectionValues: { orgSlug: 'org-1' },
+    audiences: { people: true, workers: false },
     grants: {
-      appKey: allocateEntityId('grant'),
-      secretKey: allocateEntityId('grant'),
+      people: { secret: allocateEntityId('grant') },
     },
     workspaceIds: [workspaceId],
   };
@@ -152,6 +202,10 @@ function makeServerContext(
 function makeHarness(fixtures: StorageFixture[], memberCount = 2) {
   const members = Array.from({ length: memberCount }, () => allocateEntityId('usr'));
   const fixture = createStorageFixture(members);
+  const unregisterPolicy = registerLoadedServerPolicy(
+    fixture.dataRoot,
+    () => EMPTY_COMPILED_SERVER_POLICY
+  );
   fixtures.push(fixture);
   seedAdminUsers(fixture, members);
 
@@ -234,6 +288,7 @@ function makeHarness(fixtures: StorageFixture[], memberCount = 2) {
       return workspaceDb;
     },
     close: async () => {
+      unregisterPolicy();
       if (workspaceDb.open) workspaceDb.close();
       if (coreDb.open) coreDb.close();
       await originalClose();
@@ -614,14 +669,16 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
       workspaceId: hConn.fixture.workspaceId,
     });
     const wsScope = { kind: 'workspace' as const, workspaceId: hConn.fixture.workspaceId };
+    const mainDecl = connectorDeclaration('Conn Main', 'Read main connector');
     const staged = await hConn.runWs(cAdminA, (ctx) =>
       hConn.serverOps['administration.connector-stage'](
         {
           catalogScope: wsScope,
           requestId: randomUUID(),
           expectedRevision: 0,
-          entryId: 'ding-main',
-          declaration: connectorDeclaration('Ding Main', 'Read main connector'),
+          entryId: 'conn-main',
+          declaration: mainDecl,
+          ...connectorStageReview('conn-main', mainDecl, 'US'),
         },
         ctx
       )
@@ -632,9 +689,10 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
           catalogScope: wsScope,
           requestId: randomUUID(),
           expectedRevision: staged.revision,
-          entryId: 'ding-main',
+          entryId: 'conn-main',
           versionDigest: staged.versionDigest,
           connection: connectorConnection(hConn.fixture.workspaceId, 'US'),
+          ...connectorSelectReview('conn-main', mainDecl, 'US'),
         },
         ctx
       )
@@ -644,9 +702,10 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
       catalogScope: wsScope,
       requestId: randomUUID(),
       expectedRevision: selUs.revision,
-      entryId: 'ding-main',
+      entryId: 'conn-main',
       versionDigest: staged.versionDigest,
       connection: connectorConnection(hConn.fixture.workspaceId, 'EU'),
+      ...connectorSelectReview('conn-main', mainDecl, 'EU'),
     };
     const selEu = await hConn.runWs(cAdminA, (ctx) =>
       hConn.serverOps['administration.connector-select'](selEuInput, ctx)
@@ -654,14 +713,16 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     expect(selEu.revision).toBe(3);
 
     // Admin B stages an unrelated connector advancing revision to 4.
+    const otherDecl = connectorDeclaration('Conn Other', 'Unrelated connector');
     const stagedOther = await hConn.runWs(cAdminB, (ctx) =>
       hConn.serverOps['administration.connector-stage'](
         {
           catalogScope: wsScope,
           requestId: randomUUID(),
           expectedRevision: 3,
-          entryId: 'ding-other',
-          declaration: connectorDeclaration('Ding Other', 'Unrelated connector'),
+          entryId: 'conn-other',
+          declaration: otherDecl,
+          ...connectorStageReview('conn-other', otherDecl, 'US'),
         },
         ctx
       )
@@ -686,17 +747,17 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
       ).revision
     ).toBe(3);
 
-    // Roll back ONLY ding-main to us-east (same digest, same enabled=true, different region!) while
-    // keeping ding-other so catalog.revision stays 4 (>= publishedRevision 3): MUST refuse recovery_required!
+    // Roll back ONLY conn-main to US endpoint (same digest, same enabled=true, different endpoint!) while
+    // keeping conn-other so catalog.revision stays 4 (>= publishedRevision 3): MUST refuse recovery_required!
     const rolledConn = JSON.parse(wsConnCompleteBytes);
     const beforeEuDoc = JSON.parse(wsConnBeforeEuBytes);
     rolledConn.connectors.entries = rolledConn.connectors.entries.map((e: { id: string }) =>
-      e.id === 'ding-main'
-        ? beforeEuDoc.connectors.entries.find((o: { id: string }) => o.id === 'ding-main')
+      e.id === 'conn-main'
+        ? beforeEuDoc.connectors.entries.find((o: { id: string }) => o.id === 'conn-main')
         : e
     );
-    rolledConn.publicationAuditRefs['connector:ding-main'] =
-      beforeEuDoc.publicationAuditRefs['connector:ding-main'];
+    rolledConn.publicationAuditRefs['connector:conn-main'] =
+      beforeEuDoc.publicationAuditRefs['connector:conn-main'];
     writeFileSync(wsConnPath, `${JSON.stringify(rolledConn, null, 2)}\n`, 'utf8');
 
     await expect(
@@ -716,16 +777,19 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     });
 
     // --- 1. Connector source-only version switch (binding revision unchanged!) + disable -> re-enable + remove ---
+    const lifeV1Decl = connectorDeclaration('Conn Life', 'v1 action');
     const stageV1Input = {
       catalogScope: wsScope,
       requestId: randomUUID(),
       expectedRevision: 0,
       entryId: 'conn-life',
-      declaration: connectorDeclaration('Conn Life', 'v1 action'),
+      declaration: lifeV1Decl,
+      ...connectorStageReview('conn-life', lifeV1Decl, 'SEA'),
     };
     const cV1 = await h.runWs(adminA, (ctx) =>
       h.serverOps['administration.connector-stage'](stageV1Input, ctx)
     );
+    const lifeV2Decl = connectorDeclaration('Conn Life', 'v2 action');
     const cV2 = await h.runWs(adminA, (ctx) =>
       h.serverOps['administration.connector-stage'](
         {
@@ -733,7 +797,8 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
           requestId: randomUUID(),
           expectedRevision: cV1.revision,
           entryId: 'conn-life',
-          declaration: connectorDeclaration('Conn Life', 'v2 action'),
+          declaration: lifeV2Decl,
+          ...connectorStageReview('conn-life', lifeV2Decl, 'SEA'),
         },
         ctx
       )
@@ -746,6 +811,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
       entryId: 'conn-life',
       versionDigest: cV1.versionDigest,
       connection: conn,
+      ...connectorSelectReview('conn-life', lifeV1Decl, 'SEA'),
     };
     const selV1 = await h.runWs(adminA, (ctx) =>
       h.serverOps['administration.connector-select'](selectV1Input, ctx)
@@ -761,6 +827,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
           entryId: 'conn-life',
           versionDigest: cV2.versionDigest,
           connection: conn,
+          ...connectorSelectReview('conn-life', lifeV2Decl, 'SEA'),
         },
         ctx
       )
@@ -790,6 +857,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
           entryId: 'conn-life',
           versionDigest: cV2.versionDigest,
           connection: conn,
+          ...connectorSelectReview('conn-life', lifeV2Decl, 'SEA'),
         },
         ctx
       )
@@ -1569,6 +1637,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
         ctx
       )
     );
+    const healthyConnDecl = connectorDeclaration('Healthy Conn', 'Healthy connector');
     const conn1 = await h.runWs(adminA, (ctx) =>
       h.serverOps['administration.connector-stage'](
         {
@@ -1576,11 +1645,13 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
           requestId: randomUUID(),
           expectedRevision: skill2.revision,
           entryId: 'healthy-conn',
-          declaration: connectorDeclaration('Healthy Conn', 'Healthy connector'),
+          declaration: healthyConnDecl,
+          ...connectorStageReview('healthy-conn', healthyConnDecl),
         },
         ctx
       )
     );
+    const guardedConnDecl = connectorDeclaration('Guarded Conn', 'Guarded connector');
     const conn2 = await h.runWs(adminA, (ctx) =>
       h.serverOps['administration.connector-stage'](
         {
@@ -1588,7 +1659,8 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
           requestId: randomUUID(),
           expectedRevision: conn1.revision,
           entryId: 'guarded-conn',
-          declaration: connectorDeclaration('Guarded Conn', 'Guarded connector'),
+          declaration: guardedConnDecl,
+          ...connectorStageReview('guarded-conn', guardedConnDecl),
         },
         ctx
       )
@@ -1712,6 +1784,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
         ctx
       )
     );
+    const scC1Decl = connectorDeclaration('Conn Alpha', 'Alpha');
     const scC1 = await hSkillConn.runWs(scAdmin, (ctx) =>
       hSkillConn.serverOps['administration.connector-stage'](
         {
@@ -1719,11 +1792,13 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
           requestId: randomUUID(),
           expectedRevision: scS2.revision,
           entryId: 'conn-alpha',
-          declaration: connectorDeclaration('Conn Alpha', 'Alpha'),
+          declaration: scC1Decl,
+          ...connectorStageReview('conn-alpha', scC1Decl),
         },
         ctx
       )
     );
+    const scC2Decl = connectorDeclaration('Conn Beta', 'Beta');
     const scC2 = await hSkillConn.runWs(scAdmin, (ctx) =>
       hSkillConn.serverOps['administration.connector-stage'](
         {
@@ -1731,7 +1806,8 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
           requestId: randomUUID(),
           expectedRevision: scC1.revision,
           entryId: 'conn-beta',
-          declaration: connectorDeclaration('Conn Beta', 'Beta'),
+          declaration: scC2Decl,
+          ...connectorStageReview('conn-beta', scC2Decl),
         },
         ctx
       )
@@ -1774,6 +1850,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
             entryId: 'conn-beta',
             versionDigest: scC2.versionDigest,
             connection: connectorConnection(hSkillConn.fixture.workspaceId, 'US'),
+            ...connectorSelectReview('conn-beta', scC2Decl, 'US'),
           },
           ctx
         )
@@ -1886,6 +1963,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
         ctx
       )
     );
+    const srvConnDecl = connectorDeclaration('Server Healthy Conn', 'Healthy');
     const srvConn = await h.runServer(adminA, (ctx) =>
       h.serverOps['administration.connector-stage'](
         {
@@ -1893,7 +1971,8 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
           requestId: randomUUID(),
           expectedRevision: srvB.revision,
           entryId: 'srv-healthy-conn',
-          declaration: connectorDeclaration('Server Healthy Conn', 'Healthy'),
+          declaration: srvConnDecl,
+          ...connectorStageReview('srv-healthy-conn', srvConnDecl),
         },
         ctx
       )
@@ -2216,6 +2295,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     const operator = await openOperator(core, team.administrator);
 
     // Stage two Server connectors through the public operation boundary.
+    const declA1 = connectorDeclaration('srv-conn-a', 'Version 1 of A');
     const stagedA1 = ok(
       await core.call(
         'administration.connector-stage',
@@ -2223,11 +2303,13 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
           catalogScope: { kind: 'server' },
           entryId: 'srv-conn-a',
           expectedRevision: 0,
-          declaration: connectorDeclaration('srv-conn-a', 'Version 1 of A'),
+          declaration: declA1,
+          ...connectorStageReview('srv-conn-a', declA1),
         },
         operator
       )
     ) as { revision: number; versionDigest: string };
+    const declB1 = connectorDeclaration('srv-conn-b', 'Version 1 of B');
     const stagedB1 = ok(
       await core.call(
         'administration.connector-stage',
@@ -2235,7 +2317,8 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
           catalogScope: { kind: 'server' },
           entryId: 'srv-conn-b',
           expectedRevision: stagedA1.revision,
-          declaration: connectorDeclaration('srv-conn-b', 'Version 1 of B'),
+          declaration: declB1,
+          ...connectorStageReview('srv-conn-b', declB1),
         },
         operator
       )
@@ -2258,11 +2341,16 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
           connectorTarget: {
             entryId: 'srv-conn-a',
             versionDigest: stagedA1.versionDigest,
-            slot: 'appKey',
+            slot: 'secret',
+            audience: 'people',
+            authentication: CONNECTOR_AUTH,
+            expectedVersion: 1,
             connection: {
+              kind: 'http-openapi',
               connectionId: 'conn-primary',
-              region: 'US',
-              corporationId: 'corp-1',
+              endpoint: connectorEndpoint('US'),
+              accountId: 'acct-1',
+              connectionValues: { orgSlug: 'org-1' },
               workspaceIds: [team.workspaceId],
             },
           },
@@ -2275,6 +2363,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     // 2. Stage version 2 of srv-conn-a through the public operation, then roll back only its
     // Commit 2 completion Audit (leaving the published catalog.json and admission Audit intact).
     const stagedA2RequestId = randomUUID();
+    const declA2 = connectorDeclaration('srv-conn-a', 'Version 2 unconfirmed');
     const stagedA2 = ok(
       await core.call(
         'administration.connector-stage',
@@ -2282,7 +2371,8 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
           catalogScope: { kind: 'server' },
           entryId: 'srv-conn-a',
           expectedRevision: stagedB1.revision,
-          declaration: connectorDeclaration('srv-conn-a', 'Version 2 unconfirmed'),
+          declaration: declA2,
+          ...connectorStageReview('srv-conn-a', declA2),
         },
         operator,
         stagedA2RequestId
@@ -2329,11 +2419,16 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
           connectorTarget: {
             entryId: 'srv-conn-a',
             versionDigest: digest,
-            slot: 'secretKey',
+            slot: 'secret',
+            audience: 'workers',
+            authentication: CONNECTOR_AUTH,
+            expectedVersion: 1,
             connection: {
+              kind: 'http-openapi',
               connectionId: 'conn-primary',
-              region: 'US',
-              corporationId: 'corp-1',
+              endpoint: connectorEndpoint('US'),
+              accountId: 'acct-1',
+              connectionValues: { orgSlug: 'org-1' },
               workspaceIds: [team.workspaceId],
             },
           },
@@ -2358,11 +2453,16 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
           connectorTarget: {
             entryId: 'srv-conn-b',
             versionDigest: stagedB1.versionDigest,
-            slot: 'appKey',
+            slot: 'secret',
+            audience: 'people',
+            authentication: CONNECTOR_AUTH,
+            expectedVersion: 1,
             connection: {
+              kind: 'http-openapi',
               connectionId: 'conn-primary',
-              region: 'US',
-              corporationId: 'corp-1',
+              endpoint: connectorEndpoint('US'),
+              accountId: 'acct-1',
+              connectionValues: { orgSlug: 'org-1' },
               workspaceIds: [team.workspaceId],
             },
           },

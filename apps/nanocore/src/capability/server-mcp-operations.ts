@@ -3,11 +3,7 @@ import type {
   OperationInput,
   SERVER_MCP_OPERATION_DEFINITIONS,
 } from '@openkit/app-api-schemas';
-import {
-  type ConnectorSelection,
-  isGeneralConnectorConnection,
-  isGeneralConnectorDeclaration,
-} from '@openkit/config-schema/action-declaration';
+import type { ConnectorSelection } from '@openkit/config-schema/action-declaration';
 import { z } from 'zod';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import {
@@ -72,7 +68,6 @@ import {
   isActiveServerMcpReference,
   isServerMcpGrant,
   isServerMcpReference,
-  serverConnectorCapability,
 } from '../vault/server-mcp-authority.js';
 import { VaultGrantNarrowingError } from '../vault/vault-grants.js';
 import { getVaultGrantOffMain, getVaultReferenceOffMain } from '../vault/vault-storage.js';
@@ -126,69 +121,15 @@ export function createServerMcpOperationImplementations(
 
   async function canSelectServerConnector(selection: ConnectorSelection): Promise<boolean> {
     if (selection.owner.kind !== 'server') return false;
-    const dataRoot = root();
-    if (
-      isGeneralConnectorDeclaration(selection.version.declaration) &&
-      isGeneralConnectorConnection(selection.connection)
-    ) {
-      const grants = await connectorGrants(
-        dataRoot,
-        dependencies.vaultUnlockState,
-        selection.entryId,
-        selection.version.digest,
-        selection.version.declaration,
-        selection.connection
-      );
-      return grants.every((grant) => grant.usable);
-    }
-    if (
-      isGeneralConnectorDeclaration(selection.version.declaration) ||
-      isGeneralConnectorConnection(selection.connection)
-    ) {
-      return false;
-    }
-    const vault = dependencies.vaultUnlockState?.backend();
-    if (!vault) return false;
-    const { grants, ...connection } = selection.connection;
-    const references = new Set<string>();
-    for (const slot of ['appKey', 'secretKey'] as const) {
-      const grant = await getVaultGrantOffMain(dataRoot, { ownerScope: 'server' }, grants[slot]);
-      if (
-        !isServerMcpGrant(grant) ||
-        grant.issuance !== 'target' ||
-        grant.status !== 'active' ||
-        grant.approvalId !== null ||
-        grant.targetAgentId !== null ||
-        grant.targetLaunchId !== null ||
-        grant.targetCapabilityId !==
-          serverConnectorCapability({
-            entryId: selection.entryId,
-            versionDigest: selection.version.digest,
-            connection,
-            slot,
-          })
-      ) {
-        return false;
-      }
-      if (grant.expiresAt !== null) {
-        const expiry = Date.parse(grant.expiresAt);
-        if (
-          !Number.isFinite(expiry) ||
-          expiry <= Date.now() ||
-          new Date(expiry).toISOString() !== grant.expiresAt
-        ) {
-          return false;
-        }
-      }
-      const reference = await getVaultReferenceOffMain(
-        dataRoot,
-        { ownerScope: 'server' },
-        grant.vaultReferenceId
-      );
-      if (!reference || !isActiveServerMcpReference(vault, reference)) return false;
-      references.add(reference.referenceId);
-    }
-    return references.size === 2;
+    const grants = await connectorGrants(
+      root(),
+      dependencies.vaultUnlockState,
+      selection.entryId,
+      selection.version.digest,
+      selection.version.declaration,
+      selection.connection
+    );
+    return grants.every((grant) => grant.usable);
   }
 
   const readServerReference = async (id: string) => {
@@ -548,10 +489,7 @@ export function createServerMcpOperationImplementations(
           authorized,
           onAfterAdmit: async () => {
             await onAfterAdmit();
-            if (
-              isGeneralConnectorConnection(input.connection) &&
-              !(await evaluateConnectorSelectionAuthorization(dataRoot, input, context))
-            )
+            if (!(await evaluateConnectorSelectionAuthorization(dataRoot, input, context)))
               throw new OperationError('forbidden', 'Connector grant is no longer current.', 403);
             await requireConnectorReview(dataRoot, context, input);
             await checkConnector(input, context, true);
