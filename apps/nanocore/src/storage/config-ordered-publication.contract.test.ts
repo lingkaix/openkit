@@ -2,6 +2,13 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import {
+  ConfigApplyRequestSchema,
+  ConfigBundleApplyRequestSchema,
+  ConfigListResponseSchema,
+  ConfigReadResponseSchema,
+  ConfigValidateResponseSchema,
+} from '@openkit/app-api-schemas';
 import type { ConfigEntityKey, ConfigKindId, ConfigScopeKind } from '@openkit/config-schema';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { policyDigest, sha256Hex } from '@openkit/protocol/digest';
@@ -24,8 +31,12 @@ import type { AdmittedOperationContext } from '../operation-contract.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { configStorageOperations } from '../storage-operations/config.js';
 import { controlStoreFor } from './control-store.js';
-import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
-import { userDbPath, workspaceGenerationPath } from './fs-layout.js';
+import {
+  getCoreStorageClient,
+  shutdownAllCoreStorageClients,
+  shutdownCoreStorageClient,
+} from './core-write-entry.js';
+import { coreDbPath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { writeInstallationAuditIdInTx } from './installation-audit.js';
 import {
   addUserDatabase,
@@ -153,8 +164,7 @@ function createOrderedPubHarness(mode: 'server' | 'local' = 'server'): OrderedPu
 
   const runtimeConfig = createRuntimeConfigManager({ dataRoot, s2ConfigActive: true });
   const admission = {
-    getWorkspaceMembership: () => ({ role: 'owner', status: 'active' }),
-    isWorkspaceActive: () => true,
+    dataRoot,
   } as unknown as CoreServices['admission'];
   const services = {
     dataRoot,
@@ -936,5 +946,373 @@ describe('Ordered configuration publication with real authority, reciprocal evid
         )
         .all(applied.revisionId)
     ).toEqual([{ result: 'allow', request_id: reqId }]);
+  });
+
+  it('exposes targetGeneration on config.read/validate/list (incl. empty scopes), refuses unauthorized callers before disclosure, stays stable across edits, and goes stale on replacement incl. equal content while permitting exact replay (231f9361)', async () => {
+    const h = createOrderedPubHarness('server');
+
+    // Create a second non-admin non-member user to verify authorization before generation disclosure.
+    const outsiderId = allocateEntityId('usr');
+    const outsiderSessionId = allocateEntityId('auth');
+    const now = new Date();
+    h.fixture.core
+      .prepare(
+        `INSERT INTO users(id, display_name, email, status, kind, personal_workspace_id)
+         VALUES (?, 'Outsider', 'outsider@example.test', 'active', 'human', ?)`
+      )
+      .run(outsiderId, allocateEntityId('ws'));
+    h.fixture.core
+      .prepare(
+        `INSERT INTO session(id, user_id, expires_at, token, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        outsiderSessionId,
+        outsiderId,
+        now.getTime() + 60 * 60 * 1000,
+        randomUUID(),
+        now.getTime(),
+        now.getTime()
+      );
+    const outsiderActor: Actor = {
+      kind: 'session',
+      userId: outsiderId,
+      sessionId: outsiderSessionId,
+    };
+    const outsiderContext = (
+      scope: AdmittedOperationContext['scope']
+    ): AdmittedOperationContext => ({
+      kind: 'public',
+      actor: outsiderActor,
+      actorRef: { kind: 'user', id: outsiderId },
+      caller: { kind: 'user', userId: outsiderId, isDeploymentAdministrator: false },
+      modelRole: null,
+      scope,
+    });
+
+    const serverKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: 'agent_gen_surface',
+    };
+    const wsKey: ConfigEntityKey = {
+      scopeKind: 'workspace',
+      ownerId: h.workspaceId,
+      kind: 'workspace.settings',
+      instanceId: 'default',
+    };
+    const userKey: ConfigEntityKey = {
+      scopeKind: 'user',
+      ownerId: h.userId,
+      kind: 'user.preferences',
+      instanceId: 'default',
+    };
+
+    // 1. Unauthorized callers are refused BEFORE targetGeneration disclosure across all 3 scopes.
+    await expect(
+      h.ops['config.read']({ key: serverKey }, outsiderContext({ kind: 'server' }))
+    ).rejects.toMatchObject({ code: 'forbidden' });
+    await expect(
+      h.ops['config.list'](
+        { scopeKind: 'server', ownerId: 'server', includeRemoved: false },
+        outsiderContext({ kind: 'server' })
+      )
+    ).rejects.toMatchObject({ code: 'forbidden' });
+    await expect(
+      h.ops['config.validate'](
+        {
+          key: serverKey,
+          expectedRevisionId: null,
+          text: sampleAgentText('agent_gen_surface', 'Denied'),
+          remove: false,
+        },
+        outsiderContext({ kind: 'server' })
+      )
+    ).rejects.toMatchObject({ code: 'forbidden' });
+    await expect(
+      h.ops['config.read'](
+        { key: wsKey },
+        outsiderContext({ kind: 'workspace', workspaceId: h.workspaceId })
+      )
+    ).rejects.toMatchObject({ code: 'workspace_access_denied' });
+    await expect(
+      h.ops['config.read']({ key: userKey }, outsiderContext({ kind: 'user' }))
+    ).rejects.toMatchObject({ code: 'forbidden' });
+
+    // 2. Authorized empty scopes return matching ResourceDigestSchema targetGeneration on read, list, and validate.
+    const serverReadEmpty = ConfigReadResponseSchema.parse(
+      await h.ops['config.read']({ key: serverKey }, h.makeContext({ kind: 'server' }))
+    );
+    const serverListEmpty = ConfigListResponseSchema.parse(
+      await h.ops['config.list'](
+        { scopeKind: 'server', ownerId: 'server', includeRemoved: false },
+        h.makeContext({ kind: 'server' })
+      )
+    );
+    const serverValidateEmpty = ConfigValidateResponseSchema.parse(
+      await h.ops['config.validate'](
+        {
+          key: serverKey,
+          expectedRevisionId: null,
+          text: sampleAgentText('agent_gen_surface', 'Empty Check'),
+          remove: false,
+        },
+        h.makeContext({ kind: 'server' })
+      )
+    );
+    expect(serverReadEmpty.currentRevisionId).toBeNull();
+    expect(serverListEmpty.items).toEqual([]);
+    expect(serverReadEmpty.targetGeneration).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(serverListEmpty.targetGeneration).toBe(serverReadEmpty.targetGeneration);
+    expect(serverValidateEmpty.targetGeneration).toBe(serverReadEmpty.targetGeneration);
+
+    const wsReadEmpty = ConfigReadResponseSchema.parse(
+      await h.ops['config.read'](
+        { key: wsKey },
+        h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+      )
+    );
+    const wsListEmpty = ConfigListResponseSchema.parse(
+      await h.ops['config.list'](
+        { scopeKind: 'workspace', ownerId: h.workspaceId, includeRemoved: false },
+        h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+      )
+    );
+    const wsValidateEmpty = ConfigValidateResponseSchema.parse(
+      await h.ops['config.validate'](
+        {
+          key: wsKey,
+          expectedRevisionId: null,
+          text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-gen-1' }),
+          remove: false,
+        },
+        h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+      )
+    );
+    expect(wsReadEmpty.targetGeneration).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(wsListEmpty.targetGeneration).toBe(wsReadEmpty.targetGeneration);
+    expect(wsValidateEmpty.targetGeneration).toBe(wsReadEmpty.targetGeneration);
+    expect(wsReadEmpty.targetGeneration).not.toBe(serverReadEmpty.targetGeneration);
+
+    const userReadEmpty = ConfigReadResponseSchema.parse(
+      await h.ops['config.read']({ key: userKey }, h.makeContext({ kind: 'user' }))
+    );
+    expect(userReadEmpty.targetGeneration).toBe(serverReadEmpty.targetGeneration);
+
+    // 3. Apply request schemas enforce ResourceDigestSchema on targetGeneration (no arbitrary strings).
+    expect(
+      ConfigApplyRequestSchema.safeParse({
+        requestId: randomUUID(),
+        key: serverKey,
+        targetGeneration: 'gen_1',
+        expectedRevisionId: null,
+        text: sampleAgentText('agent_gen_surface', 'Bad Gen'),
+        remove: false,
+        reason: 'Bad gen format',
+      }).success
+    ).toBe(false);
+    expect(
+      ConfigBundleApplyRequestSchema.safeParse({
+        requestId: randomUUID(),
+        scopeKind: 'server',
+        ownerId: 'server',
+        targetGeneration: 'gen_1',
+        expectedRevisions: {},
+        manifest: {
+          schemaVersion: 1,
+          requiredFeatures: [],
+          scopeKind: 'server',
+          documents: [],
+        },
+        files: {},
+        reason: 'Bad bundle gen format',
+      }).success
+    ).toBe(false);
+
+    // 4. Generation stays STABLE across ordinary edits (R1 -> R2).
+    const wsGen1 = wsReadEmpty.targetGeneration;
+    const wsTextV1 = JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-gen-1' });
+    const wsReq1 = randomUUID();
+    const wsR1 = await h.ops['config.apply'](
+      {
+        key: wsKey,
+        expectedRevisionId: null,
+        text: wsTextV1,
+        remove: false,
+        reason: 'WS edit R1',
+        requestId: wsReq1,
+        targetGeneration: wsGen1,
+      },
+      h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+    );
+    const wsReadAfterR1 = await h.ops['config.read'](
+      { key: wsKey },
+      h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+    );
+    expect(wsReadAfterR1.targetGeneration).toBe(wsGen1);
+
+    // 5. Workspace replacement (generation 1 -> 2) makes wsGen1 STALE even for equal-content apply,
+    // while reading fresh targetGeneration on generation 2 succeeds.
+    const wsGen1Path = workspaceGenerationPath(
+      join(h.dataRoot, 'workspaces', h.workspaceId),
+      h.workspaceId,
+      1
+    );
+    const wsGen2Path = workspaceGenerationPath(
+      join(h.dataRoot, 'workspaces', h.workspaceId),
+      h.workspaceId,
+      2
+    );
+    h.fixture.workspace.close();
+    h.fixture.core.close();
+    await shutdownCoreStorageClient(h.dataRoot, { drain: true });
+    const wsBackupSrc = new Database(wsGen1Path, { fileMustExist: true });
+    try {
+      await wsBackupSrc.backup(wsGen2Path);
+    } finally {
+      wsBackupSrc.close();
+    }
+    const coreArrangeDb = new Database(coreDbPath(h.dataRoot), { fileMustExist: true });
+    try {
+      coreArrangeDb
+        .prepare(`UPDATE workspace_registry SET active_db_generation = 2 WHERE workspace_id = ?`)
+        .run(h.workspaceId);
+    } finally {
+      coreArrangeDb.close();
+    }
+
+    const wsReadGen2 = await h.ops['config.read'](
+      { key: wsKey },
+      h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+    );
+    expect(wsReadGen2.targetGeneration).not.toBe(wsGen1);
+
+    // Stale wsGen1 with EQUAL content refuses with conflict!
+    await expect(
+      h.ops['config.apply'](
+        {
+          key: wsKey,
+          expectedRevisionId: wsR1.revisionId,
+          text: wsTextV1,
+          remove: false,
+          reason: 'Equal content on stale generation 1',
+          requestId: randomUUID(),
+          targetGeneration: wsGen1,
+        },
+        h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+      )
+    ).rejects.toMatchObject({ code: 'conflict' });
+
+    // Exact historical replay of wsReq1 under current authority STILL succeeds before fresh generation check!
+    const wsR1ReplayAfterReplacement = await h.ops['config.apply'](
+      {
+        key: wsKey,
+        expectedRevisionId: null,
+        text: wsTextV1,
+        remove: false,
+        reason: 'WS edit R1',
+        requestId: wsReq1,
+        targetGeneration: wsGen1,
+      },
+      h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+    );
+    expect(wsR1ReplayAfterReplacement.replayed).toBe(true);
+    expect(wsR1ReplayAfterReplacement.revisionId).toBe(wsR1.revisionId);
+
+    // Fresh targetGeneration from generation 2 succeeds cleanly.
+    const wsR2OnGen2 = await h.ops['config.apply'](
+      {
+        key: wsKey,
+        expectedRevisionId: wsR1.revisionId,
+        text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-gen-2' }),
+        remove: false,
+        reason: 'WS edit on generation 2',
+        requestId: randomUUID(),
+        targetGeneration: wsReadGen2.targetGeneration,
+      },
+      h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+    );
+    expect(wsR2OnGen2.replayed).toBe(false);
+
+    // 6. Core installation replacement makes prior Server targetGeneration STALE even for equal content,
+    // while exact historical replay STILL succeeds under current authority.
+    const serverGen1 = serverReadEmpty.targetGeneration;
+    const serverTextV1 = sampleAgentText('agent_gen_surface', 'Server Gen 1');
+    const serverReq1 = randomUUID();
+    const serverR1 = await h.ops['config.apply'](
+      {
+        key: serverKey,
+        expectedRevisionId: null,
+        text: serverTextV1,
+        remove: false,
+        reason: 'Server R1',
+        requestId: serverReq1,
+        targetGeneration: serverGen1,
+      },
+      h.makeContext({ kind: 'server' })
+    );
+    const coreReplaceDb = new Database(coreDbPath(h.dataRoot), { fileMustExist: true });
+    try {
+      controlStoreFor(coreReplaceDb).write((tx) => {
+        const nextInitAuditId = allocateEntityId('aud');
+        appendAuditEvent(
+          tx,
+          prepareAuditEvent({
+            auditEventId: nextInitAuditId,
+            action: 'core.initialize',
+            actor: null,
+            summary: 'Replaced Core installation.',
+            now: new Date(),
+            outcome: 'succeeded',
+          })
+        );
+        writeInstallationAuditIdInTx(tx, {
+          auditEventId: nextInitAuditId,
+          now: new Date().toISOString(),
+          allowReplace: true,
+        });
+      });
+    } finally {
+      coreReplaceDb.close();
+    }
+
+    const serverReadGen2 = await h.ops['config.read'](
+      { key: serverKey },
+      h.makeContext({ kind: 'server' })
+    );
+    expect(serverReadGen2.targetGeneration).not.toBe(serverGen1);
+
+    // Stale serverGen1 with EQUAL content refuses with conflict.
+    await expect(
+      h.ops['config.apply'](
+        {
+          key: serverKey,
+          expectedRevisionId: serverR1.revisionId,
+          text: serverTextV1,
+          remove: false,
+          reason: 'Equal content on stale Core installation',
+          requestId: randomUUID(),
+          targetGeneration: serverGen1,
+        },
+        h.makeContext({ kind: 'server' })
+      )
+    ).rejects.toMatchObject({ code: 'conflict' });
+
+    // Exact replay of serverReq1 STILL succeeds under current authority!
+    const serverR1Replay = await h.ops['config.apply'](
+      {
+        key: serverKey,
+        expectedRevisionId: null,
+        text: serverTextV1,
+        remove: false,
+        reason: 'Server R1',
+        requestId: serverReq1,
+        targetGeneration: serverGen1,
+      },
+      h.makeContext({ kind: 'server' })
+    );
+    expect(serverR1Replay.replayed).toBe(true);
+    expect(serverR1Replay.revisionId).toBe(serverR1.revisionId);
   });
 });

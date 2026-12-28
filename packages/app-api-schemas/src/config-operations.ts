@@ -57,6 +57,7 @@ export const ConfigReadRequestSchema = z
 export const ConfigReadResponseSchema = z
   .object({
     key: ConfigEntityKeySchema,
+    targetGeneration: ResourceDigestSchema,
     currentRevisionId: ResourceDigestSchema.nullable(),
     selectedRevision: ConfigRevisionSummarySchema.nullable(),
     document: z.record(z.string(), z.unknown()).nullable(),
@@ -74,6 +75,7 @@ export const ConfigListRequestSchema = z
 
 export const ConfigListResponseSchema = z
   .object({
+    targetGeneration: ResourceDigestSchema,
     items: z.array(ConfigRevisionSummarySchema),
   })
   .strict();
@@ -127,6 +129,7 @@ export const ConfigValidateResponseSchema = z
   .object({
     valid: z.boolean(),
     key: ConfigEntityKeySchema,
+    targetGeneration: ResourceDigestSchema,
     documentDigest: ResourceDigestSchema.nullable(),
     warnings: z.array(ConfigExtensionWarningSchema),
     horizons: z.array(ConfigFieldHorizonSchema),
@@ -141,7 +144,7 @@ export const ConfigApplyRequestSchema = z
   .object({
     requestId: z.string().min(1),
     key: ConfigEntityKeySchema,
-    targetGeneration: z.string().min(1),
+    targetGeneration: ResourceDigestSchema,
     expectedRevisionId: ResourceDigestSchema.nullable(),
     text: z.string().nullable(),
     remove: z.boolean().default(false),
@@ -199,7 +202,7 @@ export const ConfigBundleApplyRequestSchema = z
     requestId: z.string().min(1),
     scopeKind: ConfigScopeKindSchema,
     ownerId: z.string().min(1),
-    targetGeneration: z.string().min(1),
+    targetGeneration: ResourceDigestSchema,
     expectedRevisions: z.record(z.string().min(1), ResourceDigestSchema.nullable()),
     manifest: ConfigBundleManifestV1Schema,
     files: z.record(z.string().min(1), z.string()),

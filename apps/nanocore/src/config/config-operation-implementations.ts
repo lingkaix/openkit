@@ -33,6 +33,9 @@ import {
 } from '../storage/workspace-target.js';
 import {
   type ConfigApplyTextResult,
+  type ConfigListHeadsWithGenerationResult,
+  type ConfigReadHeadWithGenerationResult,
+  type ConfigValidateTextResult,
   configStorageOperations,
 } from '../storage-operations/config.js';
 import { assertS2ConfigWriteAdmitted, classifyDataRootConfigAuthority } from './boot-config.js';
@@ -271,24 +274,41 @@ export function createConfigOperationImplementations(
     'config.read': async (input, context) => {
       const actor = publicOperationActor(context);
       await authorizeConfigScope(services, actor, input.key.scopeKind, input.key.ownerId, false);
-      const target = await resolveScopeTarget(
-        dataRoot,
-        input.key.scopeKind,
-        input.key.ownerId,
-        'read',
-        context.signal
-      );
-      const result = await getCoreStorageClient(dataRoot).read(
-        target,
-        configStorageOperations.ops.readHeadOrRevision,
-        {
-          key: input.key,
-          ...(input.revisionId ? { revisionId: input.revisionId } : {}),
-        },
-        { signal: context.signal }
-      );
+      const client = getCoreStorageClient(dataRoot);
+      const readPayload = {
+        key: input.key,
+        ...(input.revisionId ? { revisionId: input.revisionId } : {}),
+      };
+      let result: ConfigReadHeadWithGenerationResult;
+      if (input.key.scopeKind === 'server') {
+        result = await client.read(
+          coreTarget(dataRoot),
+          configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
+          readPayload,
+          { signal: context.signal }
+        );
+      } else if (input.key.scopeKind === 'user') {
+        result = await client.read(
+          userTarget(dataRoot, input.key.ownerId),
+          configStorageOperations.ops.readHeadOrRevisionWithGenerationUser,
+          readPayload,
+          { signal: context.signal }
+        );
+      } else {
+        const wsTarget = await workspaceTarget(dataRoot, input.key.ownerId, {
+          access: 'read',
+          signal: context.signal,
+        });
+        result = await client.read(
+          wsTarget,
+          configStorageOperations.ops.readHeadOrRevisionWithGenerationWorkspace,
+          readPayload,
+          { signal: context.signal }
+        );
+      }
       return {
         key: input.key,
+        targetGeneration: result.targetGeneration,
         currentRevisionId: result.currentRevisionId,
         selectedRevision: result.selected ? toRevisionSummary(result.selected) : null,
         document:
@@ -301,25 +321,44 @@ export function createConfigOperationImplementations(
     'config.list': async (input, context) => {
       const actor = publicOperationActor(context);
       await authorizeConfigScope(services, actor, input.scopeKind, input.ownerId, false);
-      const target = await resolveScopeTarget(
-        dataRoot,
-        input.scopeKind,
-        input.ownerId,
-        'read',
-        context.signal
-      );
-      const rows = await getCoreStorageClient(dataRoot).read(
-        target,
-        configStorageOperations.ops.listHeads,
-        {
-          scopeKind: input.scopeKind,
-          ownerId: input.ownerId,
-          ...(input.kind ? { kind: input.kind } : {}),
-          includeRemoved: input.includeRemoved,
-        },
-        { signal: context.signal }
-      );
-      return { items: rows.map(rowToRevisionSummary) };
+      const client = getCoreStorageClient(dataRoot);
+      const listPayload = {
+        scopeKind: input.scopeKind,
+        ownerId: input.ownerId,
+        ...(input.kind ? { kind: input.kind } : {}),
+        includeRemoved: input.includeRemoved,
+      };
+      let result: ConfigListHeadsWithGenerationResult;
+      if (input.scopeKind === 'server') {
+        result = await client.read(
+          coreTarget(dataRoot),
+          configStorageOperations.ops.listHeadsWithGenerationCore,
+          listPayload,
+          { signal: context.signal }
+        );
+      } else if (input.scopeKind === 'user') {
+        result = await client.read(
+          userTarget(dataRoot, input.ownerId),
+          configStorageOperations.ops.listHeadsWithGenerationUser,
+          listPayload,
+          { signal: context.signal }
+        );
+      } else {
+        const wsTarget = await workspaceTarget(dataRoot, input.ownerId, {
+          access: 'read',
+          signal: context.signal,
+        });
+        result = await client.read(
+          wsTarget,
+          configStorageOperations.ops.listHeadsWithGenerationWorkspace,
+          listPayload,
+          { signal: context.signal }
+        );
+      }
+      return {
+        targetGeneration: result.targetGeneration,
+        items: result.items.map(rowToRevisionSummary),
+      };
     },
 
     'config.list-revisions': async (input, context) => {
@@ -389,28 +428,45 @@ export function createConfigOperationImplementations(
         input.key.ownerId,
         false
       );
-      const target = await resolveScopeTarget(
-        dataRoot,
-        input.key.scopeKind,
-        input.key.ownerId,
-        'read',
-        context.signal
-      );
-      const validated = await getCoreStorageClient(dataRoot).read(
-        target,
-        configStorageOperations.ops.validateText,
-        {
-          key: input.key,
-          expectedRevisionId: input.expectedRevisionId,
-          text: input.text,
-          remove: input.remove,
-          allowChannelRefusalRemoval,
-        },
-        { signal: context.signal }
-      );
+      const client = getCoreStorageClient(dataRoot);
+      const validatePayload = {
+        key: input.key,
+        expectedRevisionId: input.expectedRevisionId,
+        text: input.text,
+        remove: input.remove,
+        allowChannelRefusalRemoval,
+      };
+      let validated: ConfigValidateTextResult;
+      if (input.key.scopeKind === 'server') {
+        validated = await client.read(
+          coreTarget(dataRoot),
+          configStorageOperations.ops.validateTextCore,
+          validatePayload,
+          { signal: context.signal }
+        );
+      } else if (input.key.scopeKind === 'user') {
+        validated = await client.read(
+          userTarget(dataRoot, input.key.ownerId),
+          configStorageOperations.ops.validateTextUser,
+          validatePayload,
+          { signal: context.signal }
+        );
+      } else {
+        const wsTarget = await workspaceTarget(dataRoot, input.key.ownerId, {
+          access: 'read',
+          signal: context.signal,
+        });
+        validated = await client.read(
+          wsTarget,
+          configStorageOperations.ops.validateTextWorkspace,
+          validatePayload,
+          { signal: context.signal }
+        );
+      }
       return {
         valid: validated.valid,
         key: validated.key,
+        targetGeneration: validated.targetGeneration,
         documentDigest: validated.documentDigest,
         warnings: [...validated.warnings],
         horizons: [...validated.horizons],

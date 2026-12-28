@@ -358,6 +358,15 @@ export interface ConfigReadHeadResult {
   readonly selected: ConfigStoredRevision<unknown> | null;
 }
 
+export interface ConfigReadHeadWithGenerationResult extends ConfigReadHeadResult {
+  readonly targetGeneration: string;
+}
+
+export interface ConfigListHeadsWithGenerationResult {
+  readonly targetGeneration: string;
+  readonly items: readonly RawRevisionRow[];
+}
+
 export interface ConfigListRevisionsResult {
   readonly currentRevisionId: string | null;
   readonly items: readonly ConfigStoredRevision<unknown>[];
@@ -375,6 +384,7 @@ export interface ConfigExportTextResult {
 export interface ConfigValidateTextResult {
   readonly valid: boolean;
   readonly key: ConfigEntityKey;
+  readonly targetGeneration: string;
   readonly documentDigest: string | null;
   readonly warnings: readonly ConfigExtensionWarning[];
   readonly horizons: readonly ConfigFieldHorizon[];
@@ -1333,6 +1343,231 @@ function makeOrderedBundleApplySpec<TFamily extends 'core' | 'workspace' | 'user
   };
 }
 
+function makeReadHeadWithGenerationSpec<TFamily extends 'core' | 'workspace' | 'user'>(
+  family: TFamily,
+  expectedScope: ConfigScopeKind
+) {
+  const readsCore = family !== 'core';
+  return {
+    kind: 'read' as const,
+    op: `config.spine.read-with-generation.${family}`,
+    families: [family] as readonly [TFamily],
+    ...(readsCore ? { readsCore: true as const } : {}),
+    validateInput: (payload: unknown): ReadPayload => {
+      const parsed = ReadPayloadSchema.parse(payload);
+      if (parsed.key.scopeKind !== expectedScope) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Entry',
+          check: 'config-read-scope-family-mismatch',
+          stage: 'validate',
+        });
+      }
+      return parsed;
+    },
+    bindSubject: (input: ReadPayload) => bindScopeDbKey(input.key.scopeKind, input.key.ownerId),
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) => value as ConfigReadHeadWithGenerationResult,
+    handler: (ctx: StorageReadContext, input: ReadPayload): ConfigReadHeadWithGenerationResult => {
+      const targetGeneration = readTrustedGenerationDigestInTx(
+        ctx,
+        input.key.scopeKind,
+        input.key.ownerId
+      );
+      if (!hasConfigTables(ctx.tx)) {
+        return { targetGeneration, currentRevisionId: null, selected: null };
+      }
+      const sql = wrapReadTx(ctx.tx);
+      const descriptor = requireDescriptor(input.key.kind);
+      const head = readConfigHeadInTx(sql, descriptor, input.key);
+      const selected = input.revisionId
+        ? readConfigRevisionInTx(sql, descriptor, input.key, input.revisionId)
+        : head;
+      return {
+        targetGeneration,
+        currentRevisionId: head?.revisionId ?? null,
+        selected,
+      };
+    },
+  };
+}
+
+function makeListHeadsWithGenerationSpec<TFamily extends 'core' | 'workspace' | 'user'>(
+  family: TFamily,
+  expectedScope: ConfigScopeKind
+) {
+  const readsCore = family !== 'core';
+  return {
+    kind: 'read' as const,
+    op: `config.spine.list-heads-with-generation.${family}`,
+    families: [family] as readonly [TFamily],
+    ...(readsCore ? { readsCore: true as const } : {}),
+    validateInput: (payload: unknown): ListHeadsPayload => {
+      const parsed = ListHeadsPayloadSchema.parse(payload);
+      if (parsed.scopeKind !== expectedScope) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Entry',
+          check: 'config-list-scope-family-mismatch',
+          stage: 'validate',
+        });
+      }
+      return parsed;
+    },
+    bindSubject: (input: ListHeadsPayload) => bindScopeDbKey(input.scopeKind, input.ownerId),
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) => value as ConfigListHeadsWithGenerationResult,
+    handler: (
+      ctx: StorageReadContext,
+      input: ListHeadsPayload
+    ): ConfigListHeadsWithGenerationResult => {
+      const targetGeneration = readTrustedGenerationDigestInTx(ctx, input.scopeKind, input.ownerId);
+      if (!hasConfigTables(ctx.tx)) {
+        return { targetGeneration, items: [] };
+      }
+      return {
+        targetGeneration,
+        items: listConfigHeadsInTx(wrapReadTx(ctx.tx), input),
+      };
+    },
+  };
+}
+
+function makeValidateTextSpec<TFamily extends 'core' | 'workspace' | 'user'>(
+  family: TFamily,
+  expectedScope: ConfigScopeKind
+) {
+  const readsCore = family !== 'core';
+  return {
+    kind: 'read' as const,
+    op: `config.spine.validate.${family}`,
+    families: [family] as readonly [TFamily],
+    ...(readsCore ? { readsCore: true as const } : {}),
+    validateInput: (payload: unknown): ValidatePayload => {
+      const parsed = ValidatePayloadSchema.parse(payload);
+      if (parsed.key.scopeKind !== expectedScope) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Entry',
+          check: 'config-validate-scope-family-mismatch',
+          stage: 'validate',
+        });
+      }
+      return parsed;
+    },
+    bindSubject: (input: ValidatePayload) => bindScopeDbKey(input.key.scopeKind, input.key.ownerId),
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) => value as ConfigValidateTextResult,
+    handler: (ctx: StorageReadContext, input: ValidatePayload): ConfigValidateTextResult => {
+      const targetGeneration = readTrustedGenerationDigestInTx(
+        ctx,
+        input.key.scopeKind,
+        input.key.ownerId
+      );
+      const descriptor = requireDescriptor(input.key.kind);
+      const meta = CONFIG_KIND_METADATA[input.key.kind];
+      const sql = wrapReadTx(ctx.tx);
+      const current = hasConfigTables(ctx.tx)
+        ? readConfigHeadInTx(sql, descriptor, input.key)
+        : null;
+      const errors: string[] = [];
+
+      const currentRevId = current?.revisionId ?? null;
+      if (input.expectedRevisionId !== currentRevId) {
+        errors.push(
+          `Expected revision ${input.expectedRevisionId ?? 'null'} does not match current head ${currentRevId ?? 'null'}.`
+        );
+      }
+
+      if (input.remove) {
+        if (!meta.removable) {
+          errors.push(`Mandatory singleton kind "${input.key.kind}" cannot be removed.`);
+        }
+        const diff = descriptor.diff({
+          key: input.key,
+          base: current?.document ?? null,
+          next: null,
+          remove: true,
+        });
+        return {
+          valid: errors.length === 0 && diff.nonLockoutOk,
+          key: input.key,
+          targetGeneration,
+          documentDigest: null,
+          warnings: [],
+          horizons: diff.horizons,
+          unavailableDependents: diff.unavailableDependents,
+          widening: diff.widening,
+          nonLockoutOk: diff.nonLockoutOk,
+          errors,
+        };
+      }
+
+      if (typeof input.text !== 'string') {
+        return {
+          valid: false,
+          key: input.key,
+          targetGeneration,
+          documentDigest: null,
+          warnings: [],
+          horizons: [],
+          unavailableDependents: [],
+          widening: false,
+          nonLockoutOk: true,
+          errors: [...errors, 'Candidate configuration text is required when remove is false.'],
+        };
+      }
+
+      try {
+        const raw = parseStrictConfigJsonc(
+          input.text,
+          undefined,
+          `${input.key.kind}/${input.key.instanceId}`
+        );
+        const parsed = descriptor.parseDocument(raw, input.key);
+        const diff = descriptor.diff({
+          key: input.key,
+          base: current?.document ?? null,
+          next: parsed.document,
+          remove: false,
+        });
+        if (
+          input.key.kind === 'workspace.settings' &&
+          !input.allowChannelRefusalRemoval &&
+          (current?.document as { channels?: string } | null)?.channels === 'off' &&
+          (parsed.document as { channels?: string } | null)?.channels !== 'off'
+        ) {
+          errors.push(
+            'Removing a Workspace Channel refusal requires explicit configure authority.'
+          );
+        }
+        return {
+          valid: errors.length === 0 && diff.nonLockoutOk,
+          key: input.key,
+          targetGeneration,
+          documentDigest: descriptor.computeDocumentDigest(parsed.document),
+          warnings: parsed.warnings,
+          horizons: diff.horizons,
+          unavailableDependents: diff.unavailableDependents,
+          widening: diff.widening,
+          nonLockoutOk: diff.nonLockoutOk,
+          errors,
+        };
+      } catch (error) {
+        return {
+          valid: false,
+          key: input.key,
+          targetGeneration,
+          documentDigest: null,
+          warnings: [],
+          horizons: [],
+          unavailableDependents: [],
+          widening: false,
+          nonLockoutOk: true,
+          errors: [...errors, error instanceof Error ? error.message : String(error)],
+        };
+      }
+    },
+  };
+}
+
 function makeReadGenerationSpec<TFamily extends 'core' | 'workspace' | 'user'>(
   family: TFamily,
   expectedScope: ConfigScopeKind
@@ -1400,6 +1635,17 @@ export const configStorageOperations = defineOwnerStorageOperations('Entry', {
   readGenerationCore: makeReadGenerationSpec('core', 'server'),
   readGenerationWorkspace: makeReadGenerationSpec('workspace', 'workspace'),
   readGenerationUser: makeReadGenerationSpec('user', 'user'),
+
+  readHeadOrRevisionWithGenerationCore: makeReadHeadWithGenerationSpec('core', 'server'),
+  readHeadOrRevisionWithGenerationWorkspace: makeReadHeadWithGenerationSpec(
+    'workspace',
+    'workspace'
+  ),
+  readHeadOrRevisionWithGenerationUser: makeReadHeadWithGenerationSpec('user', 'user'),
+
+  listHeadsWithGenerationCore: makeListHeadsWithGenerationSpec('core', 'server'),
+  listHeadsWithGenerationWorkspace: makeListHeadsWithGenerationSpec('workspace', 'workspace'),
+  listHeadsWithGenerationUser: makeListHeadsWithGenerationSpec('user', 'user'),
 
   readHeadOrRevision: {
     kind: 'read',
@@ -1509,116 +1755,9 @@ export const configStorageOperations = defineOwnerStorageOperations('Entry', {
     },
   },
 
-  validateText: {
-    kind: 'read',
-    op: 'config.spine.validate',
-    families: ['core', 'workspace', 'user'],
-    validateInput: (payload: unknown): ValidatePayload => ValidatePayloadSchema.parse(payload),
-    bindSubject: (input: ValidatePayload) => bindScopeDbKey(input.key.scopeKind, input.key.ownerId),
-    authorize: () => ({ allowed: true, grant: null }),
-    validateOutput: (value: unknown) => value as ConfigValidateTextResult,
-    handler: (ctx, input: ValidatePayload): ConfigValidateTextResult => {
-      const descriptor = requireDescriptor(input.key.kind);
-      const meta = CONFIG_KIND_METADATA[input.key.kind];
-      const sql = wrapReadTx(ctx.tx);
-      const current = hasConfigTables(ctx.tx)
-        ? readConfigHeadInTx(sql, descriptor, input.key)
-        : null;
-      const errors: string[] = [];
-
-      const currentRevId = current?.revisionId ?? null;
-      if (input.expectedRevisionId !== currentRevId) {
-        errors.push(
-          `Expected revision ${input.expectedRevisionId ?? 'null'} does not match current head ${currentRevId ?? 'null'}.`
-        );
-      }
-
-      if (input.remove) {
-        if (!meta.removable) {
-          errors.push(`Mandatory singleton kind "${input.key.kind}" cannot be removed.`);
-        }
-        const diff = descriptor.diff({
-          key: input.key,
-          base: current?.document ?? null,
-          next: null,
-          remove: true,
-        });
-        return {
-          valid: errors.length === 0 && diff.nonLockoutOk,
-          key: input.key,
-          documentDigest: null,
-          warnings: [],
-          horizons: diff.horizons,
-          unavailableDependents: diff.unavailableDependents,
-          widening: diff.widening,
-          nonLockoutOk: diff.nonLockoutOk,
-          errors,
-        };
-      }
-
-      if (typeof input.text !== 'string') {
-        return {
-          valid: false,
-          key: input.key,
-          documentDigest: null,
-          warnings: [],
-          horizons: [],
-          unavailableDependents: [],
-          widening: false,
-          nonLockoutOk: true,
-          errors: [...errors, 'Candidate configuration text is required when remove is false.'],
-        };
-      }
-
-      try {
-        const raw = parseStrictConfigJsonc(
-          input.text,
-          undefined,
-          `${input.key.kind}/${input.key.instanceId}`
-        );
-        const parsed = descriptor.parseDocument(raw, input.key);
-        const diff = descriptor.diff({
-          key: input.key,
-          base: current?.document ?? null,
-          next: parsed.document,
-          remove: false,
-        });
-        if (
-          input.key.kind === 'workspace.settings' &&
-          !input.allowChannelRefusalRemoval &&
-          (current?.document as { channels?: string } | null)?.channels === 'off' &&
-          (parsed.document as { channels?: string } | null)?.channels !== 'off'
-        ) {
-          errors.push(
-            'Removing a Workspace Channel refusal requires explicit configure authority.'
-          );
-        }
-        return {
-          valid: errors.length === 0 && diff.nonLockoutOk,
-          key: input.key,
-          documentDigest: descriptor.computeDocumentDigest(parsed.document),
-          warnings: parsed.warnings,
-          horizons: diff.horizons,
-          unavailableDependents: diff.unavailableDependents,
-          widening: diff.widening,
-          nonLockoutOk: diff.nonLockoutOk,
-          errors,
-        };
-      } catch (error) {
-        return {
-          valid: false,
-          key: input.key,
-          documentDigest: null,
-          warnings: [],
-          horizons: [],
-          unavailableDependents: [],
-          widening: false,
-          nonLockoutOk: true,
-          errors: [...errors, error instanceof Error ? error.message : String(error)],
-        };
-      }
-    },
-  },
+  validateTextCore: makeValidateTextSpec('core', 'server'),
+  validateTextWorkspace: makeValidateTextSpec('workspace', 'workspace'),
+  validateTextUser: makeValidateTextSpec('user', 'user'),
 
   applyTextCore: makeOrderedSingleApplySpec('core', 'server'),
   applyTextWorkspace: makeOrderedSingleApplySpec('workspace', 'workspace'),
