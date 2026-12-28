@@ -2081,7 +2081,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
   }, 180_000);
 
   it('automatically settles a Draining Sandbox restored from a real deployment backup past cutoff without any manual begin-stop', async () => {
-    // A-SBX-34, A-SBX-37, A-SBX-52
+    // A-SBX-34, A-SBX-37, A-SBX-52, A-VLT-10
     const { workspaceId, administrator, owner } = seed.team;
     const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
     makeControlledWorker(host);
@@ -2138,8 +2138,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
       // Backdate the durable sbx-drain intent in restored nanohost.sqlite before booting restored Core.
       backdateDrainCutoff(restoredRoot, sharedSandboxId);
 
-      // Wire restored Core to a Host continuing the same Epoch (holding the Draining Sandbox) so
-      // restored Core must drive real begin-stop -> sandbox.delete -> complete-stop automatically.
+      // The restored deployment excludes the previous Epoch, even on the same receipt store.
       const restoredPlace = await configureHost(restoredRoot, seed.place.slots);
       const restoredHost = new OutsideHost(restoredPlace, host);
       restoredHost.capacity = 2;
@@ -2151,7 +2150,11 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
         mode: 'server',
         identified: true,
       });
-      await restoredHost.connect();
+      await expect(restoredHost.connect()).rejects.toThrow(
+        /Core did not accept the Host: 409 .*nanohost_readiness_rejected.*RuntimeTarget readiness was refused/
+      );
+      // A process restart clears live inventory and changes the Epoch but retains the store.
+      await restoredHost.restart();
       const restoredOwner = await openSession(restoredCore, 'owner');
       const restoredAdministrator = await openSession(restoredCore, 'administrator');
       const restoredSeed = {
