@@ -145,10 +145,28 @@ const boot = await runBootPhases({
           // roots before legacy server.jsonc is parsed or affects templates, listeners, Vault, or mode.
           ensureCanonicalDirectory(dirname(dataRootLockPath(dataRoot)), 0o777, 'retry-creation');
           lock = acquireDataRootLock(dataRoot, { bootId });
-          hasActiveS2Config = await hasPersistedS2ConfigHeadsInExistingDbs(
-            dataRoot,
-            stopping.signal
-          );
+          let probeError: unknown;
+          try {
+            hasActiveS2Config = await hasPersistedS2ConfigHeadsInExistingDbs(
+              dataRoot,
+              stopping.signal
+            );
+          } catch (error) {
+            probeError = error;
+          }
+          // Drain and close the temporary Storage Worker BEFORE prepareDatabases opens SQLite on
+          // Main; a close failure blocks preparation and leaves the lock owned until process end.
+          let closeError: unknown;
+          try {
+            await shutdownCoreStorageClient(dataRoot, { drain: true });
+          } catch (error) {
+            closeError = error;
+          }
+          if (closeError !== undefined) {
+            logRedactedErrorCause('boot_config_storage_close_failed', closeError, {});
+          }
+          if (probeError !== undefined) throw probeError;
+          if (closeError !== undefined) throw closeError;
         }
         const startup = loadStartupBootAndConfig({
           dataRoot,
@@ -297,8 +315,7 @@ if (databasesReady)
     })
   );
 if (!readiness.acceptingProductWork) {
-  await shutdownCoreStorageClient(dataRoot, { drain: true }).catch(() => {});
-  lock?.release();
+  // The storage worker and the lock end with the process.
   console.error(formatBootFailureMessage(boot));
   process.exit(1);
 }
