@@ -449,6 +449,110 @@ afterEach(async () => {
 });
 
 describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
+  it('keeps the original finite Git-read assignment after an invalid edit, then allows disable and removal', async () => {
+    const h = createHarness();
+    cleanups.push(h.close);
+    const service = createRevisionService();
+    const scope = { kind: 'server' } as const;
+    const proposer = { kind: 'human', id: h.adminUserId } as const;
+    const read = () =>
+      service.readHead<PolicyDocumentV1>(h.dataRoot, 'policy', scope, h.adminCaller);
+    async function publish(
+      expectedHeadRevisionId: string,
+      statements: PolicyStatementV1[],
+      rationale: string
+    ) {
+      const proposed: PolicyDocumentV1 = { schemaVersion: 1, statements };
+      const result = await service.publish(
+        h.dataRoot,
+        'policy',
+        scope,
+        {
+          requestId: randomUUID(),
+          expectedHeadRevisionId,
+          proposed,
+          rationale,
+          proposer,
+          actor: toStoragePolicyActor(h.adminActor),
+          serverMode: true,
+          reviewContextDigest: await review(h, expectedHeadRevisionId, proposed, rationale),
+        },
+        h.adminCaller
+      );
+      expect(result.outcome).toBe('active');
+      expect(result.predecessorRevisionId).toBe(expectedHeadRevisionId);
+      const selected = await read();
+      expect(selected.headRevisionId).toBe(result.revisionId);
+      expect(selected.headRevisionId).not.toBe(expectedHeadRevisionId);
+      expect(selected.revision.document.statements).toEqual(statements);
+      return selected;
+    }
+
+    const container = { owner: { kind: 'server' }, kind: 'agent', id: 'agent_worker' } as const;
+    const now = Date.now();
+    const assignment = {
+      kind: 'permission',
+      id: 'finite-git-read',
+      state: 'active',
+      author: proposer,
+      authority: { kind: 'human', userId: h.adminUserId },
+      authoredAt: new Date(now).toISOString(),
+      scope: {
+        subjects: [proposer],
+        actions: ['administration.configuration.apply'],
+        resources: [{ kind: 'container', container }],
+      },
+      lifetime: { anchor: container, notAfter: new Date(now + 3_600_000).toISOString() },
+      effect: 'allow',
+      grant: {
+        kind: 'worker-git-read-maintenance',
+        networkGrantId: 'repository-read',
+        host: 'git.example.test',
+        port: 443,
+        protocol: 'rest',
+        repositoryPaths: ['/team/project.git'],
+        binaries: ['/usr/bin/git'],
+        validFrom: new Date(now - 3_600_000).toISOString(),
+      },
+    } satisfies PolicyStatementV1;
+    const initial = await read();
+    expect(initial.revision.document.statements).toEqual([]);
+    const active = await publish(initial.headRevisionId, [assignment], 'Allow one finite Git read');
+    const disabled = { ...assignment, state: 'inactive' as const };
+    // The invalid edit must neither disable the assignment nor extend its original window.
+    const invalid = {
+      ...disabled,
+      lifetime: { ...assignment.lifetime, notAfter: FAR_FUTURE },
+      grant: { ...assignment.grant, protocol: 'ftp' },
+    };
+    await expect(
+      service.preview(
+        h.dataRoot,
+        'policy',
+        scope,
+        {
+          expectedHeadRevisionId: active.headRevisionId,
+          proposed: JSON.stringify({ schemaVersion: 1, statements: [invalid] }),
+          rationale: 'Review a change to the finite Git read',
+          proposer,
+          serverMode: true,
+        },
+        h.adminCaller
+      )
+    ).rejects.toMatchObject({ code: 'invalid_request', status: 400 });
+    const unchanged = await read();
+    expect(unchanged.headRevisionId).toBe(active.headRevisionId);
+    expect(unchanged.revision.document).toEqual(active.revision.document);
+    expect(unchanged.revision.document.statements).toEqual([assignment]);
+
+    const inactive = await publish(
+      active.headRevisionId,
+      [disabled],
+      'Disable the finite Git read'
+    );
+    await publish(inactive.headRevisionId, [], 'Remove the disabled assignment');
+  });
+
   it('reads, previews without side effects, publishes in Server and Workspace scopes, compares any two revisions, exports JSONC, and preserves distinct revision IDs on A -> B -> A rollback', async () => {
     const h = createHarness();
     cleanups.push(h.close);
