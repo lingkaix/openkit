@@ -3,8 +3,11 @@ import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import type { ProgramChannel as Channel, Connection, InboxItem, Manage } from '@openkit/channels';
 import { readChannelTokens } from '../auth/channel-token-storage.js';
 import { isLoopbackHost } from '../auth/loopback-host.js';
-import { runWithWorkspaceMembershipContext } from '../auth/workspace-membership-context.js';
-import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import { resolveWorkspaceMembershipSnapshot } from '../auth/workspace-membership-context.js';
+import {
+  authorityActorFromActor,
+  withWorkerWorkspaceMembership,
+} from '../auth/workspace-membership-worker-read.js';
 import { readInboxWitness } from '../history/gate.js';
 import { mayUseThread, policyAuthorFacts } from '../history/thread-access.js';
 import { prepareOperation } from '../operation-admission.js';
@@ -141,7 +144,7 @@ export function createInboxReader(
     },
   };
 
-  /** A-COM-8: after the durable claim, reread the request, then all stored rights in one operation. */
+  /** A-COM-8: check the pending request once and refresh both Policy heads before release. */
   async function checkRelease(channel: Channel, item: InboxItem, signal: AbortSignal) {
     const { workspace: workspaceId, generation, id } = item;
     const { caller, source, at } = await entry(channel, workspaceId, signal);
@@ -150,9 +153,10 @@ export function createInboxReader(
     const target = await workspaceTarget(dataRoot, workspaceId, { signal });
     if (target.generation !== generation) return null;
     const selector = { mode: 'workspace', workspaceId } as const;
-    const policy = await withWorkerWorkspaceMembership(admission, selector, () =>
-      policyVersion(dataRoot, workspaceId)
-    );
+    const { policy, authors } = await withWorkerWorkspaceMembership(admission, selector, () => ({
+      policy: policyVersion(dataRoot, workspaceId),
+      authors: policyAuthorFacts(admission, workspaceId),
+    }));
     const { items } = await invoke('attention.list', { workspaceId }, caller);
     const row = items.find((candidate) => candidate.id === id);
     if (
@@ -168,69 +172,69 @@ export function createInboxReader(
     const requestId = id.slice(kind.length + 1);
     const shared = source.owner.kind === 'workspace' ? source.owner : null;
     if (shared && (shared.id !== workspaceId || !source.membership)) return null;
-    return withWorkerWorkspaceMembership(admission, selector, () => {
-      const authors = policyAuthorFacts(admission, workspaceId);
-      let facts: Awaited<ReturnType<typeof readInboxWitness>>;
-      return runWithWorkspaceMembershipContext(
-        dataRoot,
+    const people = {
+      ...authors,
+      extraUserIds: [...(authors.extraUserIds ?? []), ...(shared ? [source.by] : [])],
+    };
+    const facts = await readInboxWitness(
+      dataRoot,
+      target,
+      {
+        owner: channel.owner,
+        channel: channel.id,
+        tokenId,
         workspaceId,
-        async () => {
-          facts = await readInboxWitness(
-            dataRoot,
-            target,
-            {
-              owner: channel.owner,
-              channel: channel.id,
-              tokenId,
-              workspaceId,
-              threadId,
-              itemId,
-              requestId,
-              kind,
-              ...authors,
-              extraUserIds: [...(authors.extraUserIds ?? []), ...(shared ? [source.by] : [])],
-            },
-            signal
-          );
-          return facts ?? [];
-        },
-        () => {
-          if (!facts) return null;
-          signal.throwIfAborted();
-          shutdown.throwIfAborted();
-          const config = runtimeConfig.current();
-          if (
-            runtimeConfig.refusesChannels(workspaceId) ||
-            policyVersion(dataRoot, workspaceId) !== policy
-          )
-            return null;
-          requireRouteStillOn(admission, 'POST /api/channels/program');
-          const actor = channelActor(channel, source, at, facts.tokens, new Date());
-          if (
-            !actor ||
-            actor.tokenId !== tokenId ||
-            (shared &&
-              currentMembershipId(admission, workspaceId, source.by) !== source.membership) ||
-            !authorizeWorkspace(
-              admission,
-              actor,
-              workspaceId,
-              OPERATION_DEFINITIONS['attention.list']
-            ) ||
-            !mayUseThread(admission, { kind: 'public', actor }, workspaceId, facts.audience)
-          )
-            return null;
-          return {
-            link: requestLink(
-              config.openKitConfig.server?.publicBaseUrl,
-              workspaceId,
-              threadId,
-              kind,
-              requestId
-            ),
-          };
-        }
-      );
-    });
+        threadId,
+        itemId,
+        requestId,
+        kind,
+        ...people,
+      },
+      signal
+    );
+    if (!facts) return null;
+    signal.throwIfAborted();
+    shutdown.throwIfAborted();
+    // A publication can commit while the witness is returning. Do not reuse its admission snapshot.
+    return withWorkerWorkspaceMembership(
+      admission,
+      { ...selector, ...people, actor: authorityActorFromActor(caller.actor) },
+      () => {
+        signal.throwIfAborted();
+        shutdown.throwIfAborted();
+        const config = runtimeConfig.current();
+        if (
+          runtimeConfig.refusesChannels(workspaceId) ||
+          policyVersion(dataRoot, workspaceId) !== policy ||
+          !resolveWorkspaceMembershipSnapshot(dataRoot, workspaceId, generation)
+        )
+          return null;
+        requireRouteStillOn(admission, 'POST /api/channels/program');
+        const actor = channelActor(channel, source, at, facts.tokens, new Date());
+        if (
+          !actor ||
+          actor.tokenId !== tokenId ||
+          (shared &&
+            currentMembershipId(admission, workspaceId, source.by) !== source.membership) ||
+          !authorizeWorkspace(
+            admission,
+            actor,
+            workspaceId,
+            OPERATION_DEFINITIONS['attention.list']
+          ) ||
+          !mayUseThread(admission, { kind: 'public', actor }, workspaceId, facts.audience)
+        )
+          return null;
+        return {
+          link: requestLink(
+            config.openKitConfig.server?.publicBaseUrl,
+            workspaceId,
+            threadId,
+            kind,
+            requestId
+          ),
+        };
+      }
+    );
   }
 }
