@@ -64,6 +64,13 @@
       "when": 1798400002000,
       "tag": "0008_vault_creation_request",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1798500000000,
+      "tag": "0009_s3_storage_formats_and_lifetime",
+      "breakpoints": true
     }
   ]
 }

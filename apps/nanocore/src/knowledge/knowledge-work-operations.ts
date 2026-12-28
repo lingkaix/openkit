@@ -36,7 +36,6 @@ import { DEFAULT_THREAD_SEGMENTATION } from '../history/thread-segmentation.js';
 import type { ContentOwner } from '../storage/content-body.js';
 import {
   defineOwnerStorageOperations,
-  onlyReceiptTells,
   type ReceiptDescriptor,
   type StorageReadContext,
   type StorageReadTx,
@@ -446,10 +445,10 @@ export const knowledgeWorkOperations = defineOwnerStorageOperations('History', {
         input: StartKnowledgeMaintenanceInput,
         expired
       ) => {
-        // The Turn shows the request, not each page and Source that it named.
+        // The Turn commits atomically with the receipt and outlives receipt pruning.
         if (readTurnRow(tx, input.owner, maintenanceTurnId(input)))
           return expired ? 'key-used' : 'unknown';
-        return onlyReceiptTells(expired);
+        return expired ? 'unknown' : 'never-happened';
       },
     },
     handler: (ctx: StorageWriteContext, input: StartKnowledgeMaintenanceInput) => {

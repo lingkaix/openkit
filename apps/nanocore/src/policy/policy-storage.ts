@@ -71,6 +71,10 @@ import {
   readPermissionDecisionRowV1,
 } from './retained-records-v1.js';
 import {
+  commitPolicyConsumptionEdgesInTx,
+  readVerifiedStatementUseCountInTx,
+} from './work-policy-grants.js';
+import {
   buildEvaluatedRulesOrUndefined,
   canPersonChangePolicy,
   evaluatedRulesOfKernelDecision,
@@ -1218,12 +1222,53 @@ export function readPermissionDecisionResultInTx(
 }
 
 /** Counts exact statement consumption from immutable final allows inside a read or write tx. */
+function hasPolicyStatementUsesTableInTx(tx: StorageReadTx): boolean {
+  return (
+    tx.get(
+      `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'policy_statement_uses'`
+    ) !== undefined
+  );
+}
+
+function hasConsumptionCountColumnInTx(tx: StorageReadTx): boolean {
+  const row = tx.get<{ readonly sql: string | null }>(
+    `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'permission_decisions'`
+  );
+  return typeof row?.sql === 'string' && /\bconsumption_count\b/.test(row.sql);
+}
+
+/**
+ * Copies one validated `permission_decisions` row into a restore target via the single decision
+ * writer (S3 §4.5). Preserves `consumption_count` when present in both databases.
+ */
+export function copyPermissionDecisionRowInTx(
+  tx: StorageWriteTx,
+  row: Record<string, unknown>
+): void {
+  readPermissionDecisionRowV1(row);
+  const columns = hasConsumptionCountColumnInTx(tx)
+    ? Object.keys(row)
+    : Object.keys(row).filter((col) => col !== 'consumption_count');
+  const placeholders = columns.map(() => '?').join(', ');
+  tx.run(
+    `INSERT INTO permission_decisions (${columns.join(', ')}) VALUES (${placeholders})`,
+    ...columns.map((col) => row[col])
+  );
+}
+
 export function readPolicyStatementUseCountInTx(
   tx: StorageReadTx,
   scope: { readonly kind: 'user' } | { readonly kind: 'workspace'; readonly workspaceId: string },
   reference: PolicyDecisionV1['consumedStatements'][number]
 ): number {
   const statement = PolicyStatementReferenceV1Schema.parse(reference);
+  if (hasPolicyStatementUsesTableInTx(tx)) {
+    return readVerifiedStatementUseCountInTx(tx, {
+      kind: 'standing',
+      statementId: statement.id,
+      statementDigest: statement.digest,
+    });
+  }
   const rows =
     scope.kind === 'user'
       ? tx.all(
@@ -1357,63 +1402,129 @@ export function recordProductPermissionDecisionInTx(
     }
   }
 
-  for (const { statement, limit } of uses) {
-    const count = readPolicyStatementUseCountInTx(
-      tx,
-      ownerScope === 'user' ? { kind: 'user' } : { kind: 'workspace', workspaceId: workspaceId! },
-      statement
-    );
-    if (count >= limit) {
-      throw new StorageOperationRefusalError('conflict', {
-        owner: 'Policy',
-        check: 'statement-uses',
-        stage: 'apply',
-      });
+  const hasConsumptionCol = hasConsumptionCountColumnInTx(tx);
+  const hasUsesTable = hasPolicyStatementUsesTableInTx(tx);
+  const isWorkGrantDecision = decision.policyEngineVersion === 'openkit-goal-work-grant-v1';
+  if (!isWorkGrantDecision) {
+    for (const { statement, limit } of uses) {
+      const count = readPolicyStatementUseCountInTx(
+        tx,
+        ownerScope === 'user' ? { kind: 'user' } : { kind: 'workspace', workspaceId: workspaceId! },
+        statement
+      );
+      if (count >= limit) {
+        throw new StorageOperationRefusalError('conflict', {
+          owner: 'Policy',
+          check: 'statement-uses',
+          stage: 'apply',
+        });
+      }
     }
   }
 
-  tx.run(
-    `INSERT INTO permission_decisions (
-      decision_id,
-      schema_version,
-      owner_scope,
-      workspace_id,
-      policy_engine_version,
-      policy_snapshot_id,
-      subject_summary_json,
-      action,
-      resource_summary_json,
-      context_summary_json,
-      result,
-      reason_code,
-      enforcement_point,
-      mediation_json,
-      evaluated_rules_json,
-      required_approval_kind,
-      approval_id,
-      audit_event_id,
-      created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    decision.decisionId,
-    retained.schemaVersion,
-    ownerScope,
-    workspaceId,
-    decision.policyEngineVersion,
-    decision.policySnapshotId,
-    JSON.stringify(mediation ? null : decision.subjectSummary),
-    decision.action,
-    JSON.stringify(decision.resourceSummary),
-    JSON.stringify(decision.contextSummary),
-    decision.result,
-    decision.reasonCode,
-    mediation ? '' : decision.enforcementPoint,
-    mediation === undefined ? null : JSON.stringify(mediation),
-    evaluatedRules === undefined ? null : JSON.stringify(evaluatedRules),
-    decision.requiredApprovalKind ?? null,
-    decision.approvalId ?? null,
-    auditEventId,
-    createdAt
-  );
+  if (hasConsumptionCol) {
+    tx.run(
+      `INSERT INTO permission_decisions (
+        decision_id,
+        schema_version,
+        owner_scope,
+        workspace_id,
+        policy_engine_version,
+        policy_snapshot_id,
+        subject_summary_json,
+        action,
+        resource_summary_json,
+        context_summary_json,
+        result,
+        reason_code,
+        enforcement_point,
+        mediation_json,
+        evaluated_rules_json,
+        required_approval_kind,
+        approval_id,
+        audit_event_id,
+        consumption_count,
+        created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      decision.decisionId,
+      retained.schemaVersion,
+      ownerScope,
+      workspaceId,
+      decision.policyEngineVersion,
+      decision.policySnapshotId,
+      JSON.stringify(mediation ? null : decision.subjectSummary),
+      decision.action,
+      JSON.stringify(decision.resourceSummary),
+      JSON.stringify(decision.contextSummary),
+      decision.result,
+      decision.reasonCode,
+      mediation ? '' : decision.enforcementPoint,
+      mediation === undefined ? null : JSON.stringify(mediation),
+      evaluatedRules === undefined ? null : JSON.stringify(evaluatedRules),
+      decision.requiredApprovalKind ?? null,
+      decision.approvalId ?? null,
+      auditEventId,
+      uses.length,
+      createdAt
+    );
+  } else {
+    tx.run(
+      `INSERT INTO permission_decisions (
+        decision_id,
+        schema_version,
+        owner_scope,
+        workspace_id,
+        policy_engine_version,
+        policy_snapshot_id,
+        subject_summary_json,
+        action,
+        resource_summary_json,
+        context_summary_json,
+        result,
+        reason_code,
+        enforcement_point,
+        mediation_json,
+        evaluated_rules_json,
+        required_approval_kind,
+        approval_id,
+        audit_event_id,
+        created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      decision.decisionId,
+      retained.schemaVersion,
+      ownerScope,
+      workspaceId,
+      decision.policyEngineVersion,
+      decision.policySnapshotId,
+      JSON.stringify(mediation ? null : decision.subjectSummary),
+      decision.action,
+      JSON.stringify(decision.resourceSummary),
+      JSON.stringify(decision.contextSummary),
+      decision.result,
+      decision.reasonCode,
+      mediation ? '' : decision.enforcementPoint,
+      mediation === undefined ? null : JSON.stringify(mediation),
+      evaluatedRules === undefined ? null : JSON.stringify(evaluatedRules),
+      decision.requiredApprovalKind ?? null,
+      decision.approvalId ?? null,
+      auditEventId,
+      createdAt
+    );
+  }
+  if (uses.length > 0 && hasUsesTable && !isWorkGrantDecision) {
+    commitPolicyConsumptionEdgesInTx(tx, {
+      decisionId: decision.decisionId,
+      edges: uses.map(({ statement, limit }) => ({
+        statementId: statement.id,
+        statementDigest: statement.digest,
+        grantId: null,
+        limit,
+      })),
+      nowMs: now.getTime(),
+      auditEventId,
+      actor: decision.auditActor ?? null,
+    });
+  }
 
   const existingAudit = decision.auditEventId
     ? tx.get<{

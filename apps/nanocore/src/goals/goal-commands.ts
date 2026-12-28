@@ -47,6 +47,7 @@ import {
   planUnfilteredCascadeInTx,
   projectCascadeForCaller,
 } from '../history/work-lineage.js';
+import { syncGoalDelegationWorkGrantInTx } from '../policy/work-policy-grants.js';
 import {
   defineOwnerStorageOperations,
   StorageOperationRefusalError,
@@ -61,6 +62,7 @@ import {
   type GoalRow,
   goalState,
   isOpenGoal,
+  readGoal,
 } from '../storage/lifecycle-bindings-agents.js';
 import { readTask } from '../storage/lifecycle-bindings-tasks.js';
 import {
@@ -2259,23 +2261,52 @@ function write<K extends GoalCommand>(operation: K) {
         ? ({ kind: 'agent', id: agentId, responsibleUserId: userId } as const)
         : ({ kind: 'user', id: userId } as const);
       const delegatedBy = resolveDelegatedBy({ kind: 'direct', actor: auditActor });
-      appendAuditEvent(
-        ctx.tx,
-        prepareAuditEvent({
-          actor: auditActor,
-          ...(delegatedBy ? { delegatedBy } : {}),
-          ...(turnId ? { turnId } : {}),
+      const auditEvent = prepareAuditEvent({
+        actor: auditActor,
+        ...(delegatedBy ? { delegatedBy } : {}),
+        ...(turnId ? { turnId } : {}),
+        workspaceId,
+        threadId,
+        resource: goalId,
+        requestId: input.requestId,
+        category: 'command',
+        action: operation,
+        outcome: 'succeeded',
+        summary: 'Recorded a Goal command.',
+        now: new Date(ctx.now),
+      });
+      appendAuditEvent(ctx.tx, auditEvent);
+      if (input.operation === 'goal.create' || input.operation === 'goal.intent.revise') {
+        const committedGoal = readGoal(ctx.tx, { workspaceId, goalId });
+        if (!committedGoal) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'History',
+            check: 'goal-delegation-committed-goal',
+            stage: 'execute',
+          });
+        }
+        const committedEntry = committedGoal.goal.intentHistory.at(-1);
+        const committedDelegation =
+          input.operation === 'goal.create'
+            ? (committedEntry?.delegation ?? null)
+            : input.delegation === undefined
+              ? undefined
+              : input.delegation === null
+                ? null
+                : (committedEntry?.delegation ?? null);
+        syncGoalDelegationWorkGrantInTx(ctx.tx, {
           workspaceId,
-          threadId,
-          resource: goalId,
-          requestId: input.requestId,
-          category: 'command',
-          action: operation,
-          outcome: 'succeeded',
-          summary: 'Recorded a Goal command.',
-          now: new Date(ctx.now),
-        })
-      );
+          goalId,
+          responsibleUserId: committedGoal.goal.responsibleUserId,
+          actor: { kind: 'user', id: input.actor.userId },
+          commandAuditEventId: auditEvent.id,
+          commandRequestId: input.requestId,
+          now: ctx.now,
+          mode: input.operation === 'goal.create' ? 'create' : 'revise',
+          delegation: committedDelegation,
+          credentialId: input.actor.tokenId ?? input.actor.adminTokenId ?? null,
+        });
+      }
       return affected;
     },
   };

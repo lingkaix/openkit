@@ -8,6 +8,7 @@ import {
   StorageOperationRefusalError,
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
+import { encodePrincipalColumns } from '../storage/retained-format-codec.js';
 import { lightAppRoot, writeDurableFile } from './app-db.js';
 import { type AppMetadataRow, assertWritable, requireCurrentSchema } from './app-model.js';
 import { selectedSchema } from './definition.js';
@@ -61,16 +62,17 @@ export function updateSchema(
     if (sql.startsWith('INSERT INTO ')) tx.run(sql);
     else changeTables(tx, [sql]);
   }
+  const actorCols = encodePrincipalColumns(sender.actor);
   const result = tx.run(
-    `UPDATE app_metadata SET title=?,purpose=?,app_revision=app_revision+1,schema_revision=?,schema_digest=?,schema_json=?,definition_source_json=?,updated_at=?,last_mutator_json=?,last_request_id=? WHERE app_id=? AND lifecycle='active' AND app_revision=? AND schema_revision=?`,
-    next.title,
-    next.purpose,
+    `UPDATE app_metadata SET app_revision=app_revision+1,schema_revision=?,schema_digest=?,definition_source_entry_id=?,definition_source_digest=?,updated_at=?,last_mutator_kind=?,last_mutator_id=?,last_mutator_responsible_user_id=?,last_request_id=? WHERE app_id=? AND lifecycle='active' AND app_revision=? AND schema_revision=?`,
     next.schemaRevision,
     `sha256:${digest}`,
-    schemaJson,
-    source ? JSON.stringify(source) : null,
+    source?.entryId ?? null,
+    source?.digest ?? null,
     ctx.now,
-    JSON.stringify(sender.actor),
+    actorCols.kind,
+    actorCols.id,
+    actorCols.responsibleUserId,
     input.requestId,
     app.appId,
     app.appRevision,

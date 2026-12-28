@@ -21,8 +21,15 @@ import {
   type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
 import { applyAppMigrations } from '../storage/migrate.js';
+import { encodePrincipalColumns } from '../storage/retained-format-codec.js';
 import { lightAppRoot, openAppDbReadOnly, writeDurableFile } from './app-db.js';
-import { type AppMetadataRow, METADATA_SQL, parseSchema, verifyMetadata } from './app-model.js';
+import {
+  type AppMetadataRow,
+  METADATA_SQL,
+  parseSchema,
+  type RawAppMetadataRow,
+  verifyMetadata,
+} from './app-model.js';
 import { collectionTableName, createSchemaDdl, fieldColumnName, quoteIdent } from './native.js';
 import { findChangedExports } from './schema.js';
 import {
@@ -140,8 +147,12 @@ function copyCollections(
       'revision',
       'created',
       'updated',
-      'creator_json',
-      'last_mutator_json',
+      'creator_kind',
+      'creator_id',
+      'creator_responsible_user_id',
+      'last_mutator_kind',
+      'last_mutator_id',
+      'last_mutator_responsible_user_id',
       'create_request_id',
       'last_request_id',
       'write_schema_revision',
@@ -208,7 +219,7 @@ export function restoreSnapshot(
   const source = openAppDbReadOnly(path);
   try {
     const saved = verifyMetadata(
-      source.prepare<[], AppMetadataRow>(METADATA_SQL).all(),
+      source.prepare<[], RawAppMetadataRow>(METADATA_SQL).all(),
       lightAppRoot(dataRoot, workspaceId, appId),
       workspaceId,
       appId
@@ -233,17 +244,18 @@ export function restoreSnapshot(
     }
     publishSnapshot(dataRoot, tx, app, proof);
     copyCollections(tx, source, app, saved);
+    const actorCols = encodePrincipalColumns(sender.actor);
     const changed = tx.run(
-      `UPDATE app_metadata SET title=?,purpose=?,app_revision=app_revision+1,schema_revision=?,schema_json=?,schema_digest=?,kernel_format_version=?,definition_source_json=?,updated_at=?,last_mutator_json=?,last_request_id=? WHERE app_id=? AND app_revision=? AND lifecycle='active'`,
-      saved.title,
-      saved.purpose,
+      `UPDATE app_metadata SET app_revision=app_revision+1,schema_revision=?,schema_digest=?,kernel_format_version=?,definition_source_entry_id=?,definition_source_digest=?,updated_at=?,last_mutator_kind=?,last_mutator_id=?,last_mutator_responsible_user_id=?,last_request_id=? WHERE app_id=? AND app_revision=? AND lifecycle='active'`,
       saved.schemaRevision,
-      saved.schemaJson,
       saved.schemaDigest,
       saved.kernelFormatVersion,
-      saved.definitionSourceJson,
+      saved.definitionSourceEntryId,
+      saved.definitionSourceDigest,
       ctx.now,
-      JSON.stringify(sender.actor),
+      actorCols.kind,
+      actorCols.id,
+      actorCols.responsibleUserId,
       input.requestId,
       appId,
       input.expectedAppRevision
@@ -278,21 +290,28 @@ export function initializeApp(
   const hash = sha256Hex(schemaJson);
   writeDurableFile(join(ctx.appStage, 'definitions', `${hash}.json`), schemaJson);
   changeTables(ctx.tx, createSchemaDdl(schema));
-  const actorJson = JSON.stringify(actor);
+  const actorCols = encodePrincipalColumns(actor);
   const inserted = ctx.tx.run(
-    `INSERT INTO app_metadata (app_id,workspace_id,title,purpose,app_revision,schema_revision,schema_digest,schema_json,definition_source_json,lifecycle,created_at,updated_at,creator_json,last_mutator_json,create_request_id,last_request_id)
-        VALUES (?,?,?,?,1,1,?,?,?,'active',?,?,?,?,?,?)`,
+    `INSERT INTO app_metadata (
+       app_id,workspace_id,schema_version,app_revision,schema_revision,schema_digest,
+       definition_source_entry_id,definition_source_digest,lifecycle,created_at,updated_at,
+       creator_kind,creator_id,creator_responsible_user_id,
+       last_mutator_kind,last_mutator_id,last_mutator_responsible_user_id,
+       create_request_id,last_request_id
+     ) VALUES (?,?,1,1,1,?,?,?,'active',?,?,?,?,?,?,?,?,?,?)`,
     appId,
     workspaceId,
-    schema.title,
-    schema.purpose,
     `sha256:${hash}`,
-    schemaJson,
-    source ? JSON.stringify(source) : null,
+    source?.entryId ?? null,
+    source?.digest ?? null,
     ctx.now,
     ctx.now,
-    actorJson,
-    actorJson,
+    actorCols.kind,
+    actorCols.id,
+    actorCols.responsibleUserId,
+    actorCols.kind,
+    actorCols.id,
+    actorCols.responsibleUserId,
     requestId,
     requestId
   );

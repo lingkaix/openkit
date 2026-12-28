@@ -85,11 +85,13 @@ export function createTurnOperations(
         ...(resultStorage && !turn.completedAt ? { resultStorage } : {}),
       };
     },
-    'turn.feedback': async ({ turnId, ...submission }, context) => {
+    'turn.feedback': async ({ turnId, requestId, ...submission }, context) => {
       if (context.scope.kind !== 'workspace')
         throw new OperationError('not_found', `Turn not found: ${turnId}`, 404);
       const scope = historyOf(context.scope.workspaceId, context);
-      return foundRecord(submitTurnFeedback(scope, turnId, submission, context.actorRef));
+      return foundRecord(
+        submitTurnFeedback(scope, turnId, { ...submission, requestId }, context.actorRef)
+      );
     },
     'evidence.bundle-list': async ({ workspaceId }, context) => ({
       workspaceId,

@@ -7,6 +7,7 @@ import type { HistoryReader } from '../history/history-events.js';
 import { putItems } from '../history/history-items.js';
 import { readActiveTurnRow, readThreadRow } from '../history/history-records.js';
 import { createTurn, endTurn } from '../history/history-turns.js';
+import { verifyGoalDelegationWorkGrantInTx } from '../policy/work-policy-grants.js';
 import {
   StorageOperationRefusalError,
   type StorageReadTx,
@@ -120,14 +121,28 @@ export function goalIntentOf(
 
 /**
  * What the Goal's current human delegation gives to its Coordinator now, or null while none is
- * active, or while the Goal is paused, stopping, closed, or expired.
+ * active, or while the Goal is paused, stopping, closed, expired, or its committed S3 work grant
+ * is absent/closed/invalid.
  */
 export function approvedDomain(
-  _tx: StorageReadTx,
+  tx: StorageReadTx,
   row: GoalRow,
   now: number
 ): GoalDomainStatement | null {
-  return resolveCurrentGoalDelegation(row, now)?.delegation ?? null;
+  const resolved = resolveCurrentGoalDelegation(row, now);
+  if (!resolved) return null;
+  if (
+    !verifyGoalDelegationWorkGrantInTx(tx, {
+      workspaceId: row.goal.workspaceId,
+      goalId: row.goal.goalId,
+      responsibleUserId: row.goal.responsibleUserId,
+      delegation: resolved.delegation,
+      nowMs: now,
+    })
+  ) {
+    return null;
+  }
+  return resolved.delegation;
 }
 
 function requireGoal(
