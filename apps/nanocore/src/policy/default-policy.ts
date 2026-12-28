@@ -469,6 +469,7 @@ const UNRESTRICTED_MUTATING_OPERATION_IDS = [
   'catalog.skill-candidate-withdraw',
   'channel.close',
   'channel.connection-retry',
+  'channel.receive',
   'channel.send',
   'composer.transcribe',
   'conversation.submit',

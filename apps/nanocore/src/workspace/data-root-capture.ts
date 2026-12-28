@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { measureCanonicalFileAsync } from '@openkit/storage';
 import { WorkerTaskError } from '../storage/file-worker-error.js';
-import { isCapturedWorkspaceDatabasePath, scrubCapturedWorkspaceCopy } from '../storage/migrate.js';
 import { CHANNEL_STATE_DIRECTORY, DATA_ROOT_BACKUP_MANIFEST_FILE } from './data-root-backup.js';
 
 /*
@@ -151,18 +150,7 @@ export async function captureDataRoot(input: CaptureDataRootInput): Promise<Capt
       );
     await delay(25);
   }
-  const scrubbedFiles = new Map(captured.files);
-  for (const path of [...scrubbedFiles.keys()]) {
-    if (!isCapturedWorkspaceDatabasePath(path)) continue;
-    const copy = join(backupRoot, path);
-    if (scrubCapturedWorkspaceCopy(copy)) {
-      const { byteLength: bytes, contentDigest: digest } = await measureCanonicalFileAsync(copy);
-      scrubbedFiles.set(path, { mark: null, bytes, digest });
-      scrubbedFiles.delete(`${path}-wal`);
-      scrubbedFiles.delete(`${path}-shm`);
-    }
-  }
   for (const [path, mode] of [...captured.directories].sort(([a], [b]) => b.length - a.length))
     await chmod(join(backupRoot, path), mode);
-  return { directories: captured.directories, files: scrubbedFiles };
+  return captured;
 }

@@ -650,6 +650,10 @@ describe('whole-deployment restore preserves access endings', () => {
         reason:
           'Vault restore reconciliation and open emergency stop carry-over land separately because older launches require proof from the Host; restore output warns that backup credentials and post-backup emergency stops have to be checked on the Host.',
       },
+      'temporary Channel message text': {
+        status: 'invoked',
+        ownerSymbol: 'deleteAllChannelMessageSourcesInTx',
+      },
     };
     const endingsSource = await readFile(
       join(SRC_ROOT, 'workspace', 'data-root-restore-endings.ts'),

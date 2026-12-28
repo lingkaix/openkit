@@ -224,7 +224,7 @@ export const OPERATION_METADATA = deepFreeze({
   'channel.receive': {
     binding: 'json',
     scope: { kind: 'authorized-workspace-set' },
-    mutating: false,
+    mutating: true,
     policyOperation: 'workspace.read',
     usesBootstrapSecret: false,
     exposure: { kind: 'switchable', owner: 'channel', group: 'channel' },

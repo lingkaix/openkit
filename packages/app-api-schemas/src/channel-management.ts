@@ -350,7 +350,7 @@ export const CHANNEL_MANAGEMENT_OPERATIONS = {
     target: { kind: 'authorized-workspaces' },
     credentials: ['user-bearer'],
     policyOperation: 'workspace.read',
-    mutating: false,
+    mutating: true,
     successStatus: 200,
     returnsOneTimeSecret: false,
     description:

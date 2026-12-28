@@ -1,9 +1,10 @@
 // openkit-test-platform: posix
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import { measureCanonicalFileAsync } from '@openkit/storage';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -15,11 +16,17 @@ import {
 } from '../composition/channel-message-sources.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { makeVaultHistoryInert } from '../vault/vault-portable.js';
-import { sealDataRootBackup, verifyDataRootBackup } from '../workspace/data-root-backup.js';
+import {
+  DATA_ROOT_BACKUP_MANIFEST_FILE,
+  sealDataRootBackup,
+  verifyDataRootBackup,
+} from '../workspace/data-root-backup.js';
 import { captureDataRoot } from '../workspace/data-root-capture.js';
+import { restoreDataRootBackup } from '../workspace/data-root-restore.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
+import { WorkerTaskError } from './file-worker-error.js';
 import { workspaceGenerationPath } from './fs-layout.js';
 import { applyMigrations, applyScopedMigrations, snapshotSqliteToPortableCopy } from './migrate.js';
 
@@ -211,22 +218,10 @@ describe('channel_message_sources storage and backup exclusion (A-STO-30, A-STO-
     });
     expect((await readFile(copyWithVaultScrub)).includes(Buffer.from(pendingMarker))).toBe(false);
 
-    // 3. Whole-deployment Data Root backup excludes pending text and seals/verifies cleanly.
+    // 3. Whole-deployment Data Root backup leaves capture free of SQLite scrubbing and removes
+    //    pending text once during sealDataRootBackup, sealing and verifying cleanly.
     const backupId = allocateEntityId('drb');
     const backupRoot = join(`${dataRoot}.backups`, backupId);
-    const captured = await captureDataRoot({
-      dataRoot,
-      backupRoot,
-      earlier: null,
-      isHeld: true,
-    });
-    const { checkedFiles } = await sealDataRootBackup({
-      backupRoot,
-      backupId,
-      startedAt: new Date().toISOString(),
-      captured,
-    });
-    expect((await verifyDataRootBackup(backupRoot)).checkedFiles).toEqual(checkedFiles);
     const backedUpWsPath = join(
       backupRoot,
       'workspaces',
@@ -234,6 +229,27 @@ describe('channel_message_sources storage and backup exclusion (A-STO-30, A-STO-
       'db',
       `ws_${workspaceId}.gen_1.sqlite`
     );
+    const captured = await captureDataRoot({
+      dataRoot,
+      backupRoot,
+      earlier: null,
+      isHeld: true,
+    });
+    const dbCaptured = new Database(backedUpWsPath, { readonly: true });
+    try {
+      expect(
+        dbCaptured.prepare('SELECT COUNT(*) AS count FROM channel_message_sources').get()
+      ).toEqual({ count: 1 });
+    } finally {
+      dbCaptured.close();
+    }
+    const { checkedFiles } = await sealDataRootBackup({
+      backupRoot,
+      backupId,
+      startedAt: new Date().toISOString(),
+      captured,
+    });
+    expect((await verifyDataRootBackup(backupRoot)).checkedFiles).toEqual(checkedFiles);
     const db3 = new Database(backedUpWsPath, { readonly: true });
     try {
       expect(db3.prepare('SELECT COUNT(*) AS count FROM channel_message_sources').get()).toEqual({
@@ -243,5 +259,140 @@ describe('channel_message_sources storage and backup exclusion (A-STO-30, A-STO-
       db3.close();
     }
     expect((await readFile(backedUpWsPath)).includes(Buffer.from(pendingMarker))).toBe(false);
+  });
+
+  it('reports a damaged Workspace database as recovery_required during sealing without hiding it in capture', async () => {
+    const { dataRoot, workspaceId, wsDbPath } = await seededWorkspace();
+    const healthyWorkspaceId = allocateEntityId('ws');
+    const now = new Date().toISOString();
+    const core = openCoreDb(dataRoot);
+    try {
+      const ownerRow = core.sqlite.prepare('SELECT id FROM users LIMIT 1').get() as {
+        readonly id: string;
+      };
+      core.sqlite
+        .prepare(
+          `INSERT INTO workspace_registry (
+             workspace_id, owner_user_id, status, lifecycle_state, active_db_generation,
+             delete_after, revision, created_at, updated_at
+           ) VALUES (?, ?, 'active', 'active', 1, 0, 1, ?, ?)`
+        )
+        .run(healthyWorkspaceId, ownerRow.id, now, now);
+    } finally {
+      core.sqlite.close();
+    }
+    const healthyWs = openWorkspaceDb(dataRoot, healthyWorkspaceId);
+    try {
+      applyScopedMigrations(healthyWs);
+    } finally {
+      healthyWs.sqlite.close();
+    }
+    await stageChannelMessageSource(dataRoot, {
+      workspaceId: healthyWorkspaceId,
+      sourceId: sourceIdOf('healthy-sibling'),
+      channelId: 'ch-sibling',
+      bindingId: 'b-sibling',
+      generation: 1,
+      contentDigest: digestOf('sibling pending text'),
+      bodyText: 'sibling pending text',
+    });
+    await shutdownCoreStorageClient(dataRoot, { drain: true });
+
+    const original = await readFile(wsDbPath);
+    await writeFile(wsDbPath, Buffer.from(original).fill(0xa5, 0, 4096));
+
+    const backupId = allocateEntityId('drb');
+    const backupRoot = join(`${dataRoot}.backups`, backupId);
+    const captured = await captureDataRoot({
+      dataRoot,
+      backupRoot,
+      earlier: null,
+      isHeld: true,
+    });
+    const failure = await sealDataRootBackup({
+      backupRoot,
+      backupId,
+      startedAt: new Date().toISOString(),
+      captured,
+    }).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(WorkerTaskError);
+    expect((failure as WorkerTaskError).code).toBe('recovery_required');
+    expect((failure as WorkerTaskError).message).toContain(workspaceId);
+  });
+
+  it('clears pending Channel text from a cold or foreign Data Root copy during whole-deployment restore', async () => {
+    const { root, dataRoot, workspaceId, wsDbPath } = await seededWorkspace();
+    const pendingMarker = 'COLD_COPY_PENDING_CHANNEL_TEXT_MUST_CLEAR_ON_RESTORE';
+    await stageChannelMessageSource(dataRoot, {
+      workspaceId,
+      sourceId: sourceIdOf('cold-copy-pending'),
+      channelId: 'ch-cold',
+      bindingId: 'b-cold',
+      generation: 1,
+      contentDigest: digestOf(pendingMarker),
+      bodyText: pendingMarker,
+    });
+    await shutdownCoreStorageClient(dataRoot, { drain: true });
+
+    const backupId = allocateEntityId('drb');
+    const backupRoot = join(`${dataRoot}.backups`, backupId);
+    const captured = await captureDataRoot({
+      dataRoot,
+      backupRoot,
+      earlier: null,
+      isHeld: true,
+    });
+    await sealDataRootBackup({
+      backupRoot,
+      backupId,
+      startedAt: new Date().toISOString(),
+      captured,
+    });
+
+    // Replace the sealed Workspace DB in the backup with the live unscrubbed file and update its
+    // manifest entry to represent a cold or foreign copy made without hot-backup scrubbing.
+    const wsRelPath = `workspaces/${workspaceId}/db/ws_${workspaceId}.gen_1.sqlite`;
+    const backupWsPath = join(backupRoot, wsRelPath);
+    await copyFile(wsDbPath, backupWsPath);
+    const measured = await measureCanonicalFileAsync(backupWsPath);
+    const manifestPath = join(backupRoot, DATA_ROOT_BACKUP_MANIFEST_FILE);
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
+      contentDigest: string;
+      backupMode: string;
+      consistency: string;
+      contentInventory: Array<{ path: string; bytes: number; digest: string }>;
+    };
+    manifest.backupMode = 'cold';
+    manifest.consistency = 'clean';
+    manifest.contentInventory = manifest.contentInventory.map((entry) =>
+      entry.path === wsRelPath
+        ? { path: entry.path, bytes: measured.byteLength, digest: measured.contentDigest }
+        : entry
+    );
+    manifest.contentDigest = `sha256:${sha256Hex(JSON.stringify(manifest.contentInventory))}`;
+    await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+
+    const targetDir = join(root, 'target');
+    await mkdir(targetDir, { recursive: true });
+    const restoredRoot = join(targetDir, 'restored');
+    await restoreDataRootBackup({
+      backupRoot,
+      dataRoot: restoredRoot,
+      replaces: 'none',
+    });
+
+    const restoredWsPath = workspaceGenerationPath(
+      join(restoredRoot, 'workspaces', workspaceId),
+      workspaceId,
+      1
+    );
+    const restoredDb = new Database(restoredWsPath, { readonly: true });
+    try {
+      expect(
+        restoredDb.prepare('SELECT COUNT(*) AS count FROM channel_message_sources').get()
+      ).toEqual({ count: 0 });
+    } finally {
+      restoredDb.close();
+    }
   });
 });
