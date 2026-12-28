@@ -25,8 +25,10 @@ import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error.js';
 import { compileServerPolicy } from '../policy/admitted-document.js';
 import {
+  computePolicyRevisionDiffInTx,
   derivePolicyPublicationRevisionId,
   ensureInitialPolicyRevisionInTx,
+  policyRevisionKind,
   readActiveCompiledPolicyInTx,
 } from '../policy/policy-revision-kind.js';
 import {
@@ -3063,11 +3065,49 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       try {
         const store = controlStoreFor(db);
         store.write((tx) => {
-          const { headRevisionId: predecessorRevisionId } = readActiveCompiledPolicyInTx(
+          const { headRevisionId: predecessorRevisionId, revision: base } =
+            readActiveCompiledPolicyInTx(tx, workspace);
+          const nowMs = Date.now();
+          const ctx = {
             tx,
-            workspace
-          );
-          const decisionId = allocateEntityId('pd');
+            readTx: tx,
+            dbKey: `workspace:${workspaceId}`,
+            scope: 'workspace' as const,
+            generation: 1,
+            now: new Date(nowMs).toISOString(),
+          };
+          const originalInputHash = policyDigest([predecessorRevisionId, document]);
+          const requestKey = `policy.write:${originalInputHash}`;
+          const { decisionId, auditEventId, proposer, decidingActor, rationale } =
+            policyRevisionKind.kind.authority.recordPublicationEvidenceInTx(
+              ctx,
+              workspace,
+              {
+                actor: { kind: 'session', userId },
+                proposer: { kind: 'human', id: userId },
+                decidingActor: { kind: 'user', id: userId },
+                rationale: 'Change the readers of the scheduled Thread.',
+                authorizationRevision: predecessorRevisionId,
+                expiresAtMs: null,
+                kernelEffect: 'allow',
+                kernelReason: 'granted',
+                evaluatedRules: undefined,
+                approvalId: null,
+                diff: computePolicyRevisionDiffInTx(ctx, workspace, base, document),
+              },
+              {
+                predecessorRevisionId,
+                contentDigest,
+                targetGenerationDigest,
+                originalInputHash,
+                requestKey,
+                proposed: document,
+                rollbackSourceRevisionId: null,
+                candidate: null,
+                approvalRequestId: null,
+              },
+              nowMs
+            );
           const revisionId = derivePolicyPublicationRevisionId({
             scope: workspace,
             targetGenerationDigest,
@@ -3086,19 +3126,19 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
             document,
             initial: null,
             publication: {
-              proposer: { kind: 'human', id: userId },
-              decidingActor: { kind: 'user', id: userId },
+              proposer,
+              decidingActor,
               decisionId,
-              rationale: 'Change the readers of the scheduled Thread.',
-              requestKey: revisionId,
-              originalInputHash: policyDigest([predecessorRevisionId, document]),
+              rationale,
+              requestKey,
+              originalInputHash,
               targetGenerationDigest,
               candidate: null,
               approvalRequestId: null,
               rollbackSourceRevisionId: null,
             },
-            auditEventId: allocateEntityId('aud'),
-            publishedAt: new Date().toISOString(),
+            auditEventId,
+            publishedAt: ctx.now,
             extensions: null,
           });
         });
