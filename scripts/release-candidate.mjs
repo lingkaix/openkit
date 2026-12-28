@@ -330,6 +330,7 @@ function smokePlatform({ image, digest, platform, definition, workerImage }) {
   runSmoke(['scripts/docker/smoke-image.sh', definition.id, reference], {
     ...process.env,
     DOCKER_DEFAULT_PLATFORM: platform,
+    OPENKIT_CANDIDATE_SMOKE_STAGE: '1',
   });
   const observed = readInspect(
     run('docker', ['image', 'inspect', reference], { stage: 'inspect' })

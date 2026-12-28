@@ -961,7 +961,12 @@ else if (!['rm'].includes(args[0])) process.exit(46);
     ['scripts/docker/smoke-image.sh', 'worker-common', 'openkit/worker-common:stage-fd'],
     {
       cwd: process.cwd(),
-      env: { ...process.env, PATH: `${directory}:${process.env.PATH}`, CALLS: log },
+      env: {
+        ...process.env,
+        PATH: `${directory}:${process.env.PATH}`,
+        CALLS: log,
+        OPENKIT_CANDIDATE_SMOKE_STAGE: '1',
+      },
       stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
     }
   );
@@ -986,4 +991,66 @@ else if (!['rm'].includes(args[0])) process.exit(46);
   assert.match(stage, /(?:^|\n)worker-seed(?:\n|$)/);
   assert.match(stage, /(?:^|\n)installed-smoke(?:\n|$)/);
   child.kill('SIGKILL');
+});
+
+test('standalone smoke-image leaves an inherited fd 3 unchanged', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'openkit-smoke-standalone-fd-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const log = join(directory, 'calls.log');
+  const inherited = join(directory, 'inherited-fd3.txt');
+  writeFileSync(inherited, 'caller-owned-fd3\n');
+  const extractor = fakeCargo(directory, log);
+  writeFileSync(
+    extractor,
+    `#!${process.execPath}
+const fs = require('node:fs');
+const source = fs.readFileSync(process.env.OPENKIT_WORKER_SEED_ARCHIVE, 'utf8').trim();
+fs.appendFileSync(process.env.CALLS, JSON.stringify({args:['extract', source]})+'\\n');
+console.log('test result: ok. 1 passed;');
+`,
+    { mode: 0o755 }
+  );
+  writeFileSync(
+    join(directory, 'sudo'),
+    `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args.shift() !== '-n') process.exit(44);
+const result = require('node:child_process').spawnSync(args[0], args.slice(1), {stdio:'inherit'});
+process.exit(result.status ?? 45);
+`,
+    { mode: 0o755 }
+  );
+  writeFileSync(
+    join(directory, 'docker'),
+    `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.CALLS, JSON.stringify({args})+'\\n');
+if (args[0] === 'image') {
+  if (args.includes('--format')) console.log(JSON.stringify({'/workspace':{}, '/sandbox':{}, '/openkit/threads':{}}));
+} else if (args[0] === 'create') console.log('seed-container-fixture');
+else if (args[0] === 'cp') console.log(args[2]);
+else if (!['run','build','rm'].includes(args[0])) process.exit(46);
+`,
+    { mode: 0o755 }
+  );
+  const fd = spawnSync(
+    'bash',
+    [
+      '-c',
+      'exec 3>>"$1"; bash scripts/docker/smoke-image.sh worker-common openkit/worker-common:standalone-fd',
+      'smoke-standalone',
+      inherited,
+    ],
+    {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${directory}:${process.env.PATH}`,
+        CALLS: log,
+      },
+    }
+  );
+  assert.equal(fd.status, 0, fd.stdout + fd.stderr);
+  assert.equal(readFileSync(inherited, 'utf8'), 'caller-owned-fd3\n');
 });

@@ -54,15 +54,23 @@ if [[ "${IMAGE_ID}" == "test-env" ]]; then
   fi
 fi
 
-# Report the current substage on fd 3 before the command; children do not inherit that channel.
-stage_fd_open=0
-if { true >&3; } 2>/dev/null; then
-  stage_fd_open=1
+# Candidate-only: write the current substage on fd 3 before the command. Standalone callers keep inherited descriptors.
+candidate_stage=0
+if [[ "${OPENKIT_CANDIDATE_SMOKE_STAGE:-}" == "1" ]]; then
+  candidate_stage=1
 fi
 
 report_stage() {
-  if [[ "${stage_fd_open}" -eq 1 ]]; then
+  if [[ "${candidate_stage}" -eq 1 ]]; then
     printf '%s\n' "$1" >&3
+  fi
+}
+
+run_smoke_child() {
+  if [[ "${candidate_stage}" -eq 1 ]]; then
+    "$@" 3>&-
+  else
+    "$@"
   fi
 }
 
@@ -75,10 +83,10 @@ docker_run_args=(run --rm)
 if [[ "$(read_image_field kind)" == "worker" ]]; then
   docker_run_args+=(--network=none)
   report_stage worker-seed
-  bash scripts/docker/check-worker-seed.sh "${tag}" 3>&- || fail_stage worker-seed "$?"
+  run_smoke_child bash scripts/docker/check-worker-seed.sh "${tag}" || fail_stage worker-seed "$?"
 fi
 report_stage installed-smoke
-docker "${docker_run_args[@]}" "${tag}" "${smoke_command}" 3>&- || fail_stage installed-smoke "$?"
+run_smoke_child docker "${docker_run_args[@]}" "${tag}" "${smoke_command}" || fail_stage installed-smoke "$?"
 
 if [[ "${IMAGE_ID}" == "worker-common" ]]; then
   derived_tag="openkit/worker-common-derived-smoke:$$"
@@ -87,7 +95,11 @@ if [[ "${IMAGE_ID}" == "worker-common" ]]; then
 
   cleanup_derived() {
     if [[ "${derived_built}" -eq 1 ]]; then
-      docker image rm -f "${derived_tag}" >/dev/null 2>&1 || true
+      if [[ "${candidate_stage}" -eq 1 ]]; then
+        docker image rm -f "${derived_tag}" >/dev/null 2>&1 3>&- || true
+      else
+        docker image rm -f "${derived_tag}" >/dev/null 2>&1 || true
+      fi
     fi
     rm -rf "${derived_dir}"
   }
@@ -101,7 +113,7 @@ RUN printf '%s\\n' '#!/bin/sh' 'printf "%s\\n" "openkit-derived-probe"' > /usr/l
 USER sandbox
 EOF
 
-  docker build --network=none -t "${derived_tag}" "${derived_dir}" 3>&- || fail_stage installed-smoke "$?"
+  run_smoke_child docker build --network=none -t "${derived_tag}" "${derived_dir}" || fail_stage installed-smoke "$?"
   derived_built=1
-  docker run --rm --network=none "${derived_tag}" bash -c 'openkit-worker-common-smoke && command -v openkit-derived-probe >/dev/null && test "$(openkit-derived-probe)" = "openkit-derived-probe"' 3>&- || fail_stage installed-smoke "$?"
+  run_smoke_child docker run --rm --network=none "${derived_tag}" bash -c 'openkit-worker-common-smoke && command -v openkit-derived-probe >/dev/null && test "$(openkit-derived-probe)" = "openkit-derived-probe"' || fail_stage installed-smoke "$?"
 fi
