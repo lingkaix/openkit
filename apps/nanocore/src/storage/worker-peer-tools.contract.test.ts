@@ -84,17 +84,14 @@ function seedAccessToken(
   coreDb
     .prepare(
       `INSERT INTO openkit_access_tokens (
-         token_id, token_hash, owner_user_id, scope, workspace_ids_json,
+         token_id, token_hash, owner_user_id, scope,
          status, issued_at, expires_at, schema_version
-       ) VALUES (?, ?, ?, 'workspace', ?, 'active', ?, '2099-12-31T00:00:00.000Z', 1)`
+       ) VALUES (?, ?, ?, 'workspace', 'active', ?, '2099-12-31T00:00:00.000Z', 1)`
     )
-    .run(
-      input.tokenId,
-      sha256Hex(`tok-${input.tokenId}`),
-      input.ownerUserId,
-      JSON.stringify([input.workspaceId]),
-      BASE_TIME
-    );
+    .run(input.tokenId, sha256Hex(`tok-${input.tokenId}`), input.ownerUserId, BASE_TIME);
+  coreDb
+    .prepare('INSERT INTO token_workspaces (token_id, workspace_id) VALUES (?, ?)')
+    .run(input.tokenId, input.workspaceId);
 }
 
 function makeAep(input: {

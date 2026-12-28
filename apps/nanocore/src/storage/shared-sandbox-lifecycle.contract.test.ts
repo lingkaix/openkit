@@ -158,21 +158,27 @@ function seedAccessToken(
   core
     .prepare(
       `INSERT OR REPLACE INTO openkit_access_tokens (
-         token_id, token_hash, owner_user_id, scope, workspace_ids_json,
+         token_id, token_hash, owner_user_id, scope,
          status, issued_at, expires_at, revoked_at, schema_version
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`
     )
     .run(
       input.tokenId,
       sha256Hex(`token-secret-${input.tokenId}`),
       input.ownerUserId,
       input.scope ?? 'workspace',
-      JSON.stringify(input.workspaceIds ?? []),
       input.status ?? 'active',
       BASE_TIME,
       input.expiresAt ?? '2099-01-01T00:00:00.000Z',
       input.revokedAt ?? null
     );
+  core.prepare('DELETE FROM token_workspaces WHERE token_id = ?').run(input.tokenId);
+  const insertBinding = core.prepare(
+    'INSERT INTO token_workspaces (token_id, workspace_id) VALUES (?, ?)'
+  );
+  for (const workspaceId of new Set(input.workspaceIds ?? [])) {
+    insertBinding.run(input.tokenId, workspaceId);
+  }
 }
 
 function seedSession(

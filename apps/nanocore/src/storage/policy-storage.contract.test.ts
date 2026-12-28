@@ -894,18 +894,20 @@ describe('Policy Tier 1 storage contracts', () => {
     coreDb.sqlite
       .prepare(
         `INSERT INTO openkit_access_tokens (
-          token_id, token_hash, owner_user_id, scope, schema_version, workspace_ids_json,
+          token_id, token_hash, owner_user_id, scope, schema_version,
           status, issued_at, expires_at
-        ) VALUES (?, ?, ?, 'workspace', 1, ?, 'active', ?, ?)`
+        ) VALUES (?, ?, ?, 'workspace', 1, 'active', ?, ?)`
       )
       .run(
         tokenId,
         'hash-worker-token-test',
         memberUserId,
-        JSON.stringify([workspaceId]),
         nowIso,
         new Date(Date.now() + 3_600_000).toISOString()
       );
+    coreDb.sqlite
+      .prepare('INSERT INTO token_workspaces (token_id, workspace_id) VALUES (?, ?)')
+      .run(tokenId, workspaceId);
     const triggerActor = { kind: 'user' as const, id: memberUserId };
     const admission: SchedulerAdmissionAuthorityRecord = {
       workspaceId,

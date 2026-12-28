@@ -411,9 +411,12 @@ describe('Vault rows only the storage owner can arrange', () => {
     });
     const insert = coreDb.sqlite.prepare(
       `INSERT INTO openkit_access_tokens (
-           token_id, token_hash, owner_user_id, scope, workspace_ids_json, status,
+           token_id, token_hash, owner_user_id, scope, status,
            issued_at, expires_at, run_subject_json
-         ) VALUES (?, ?, ?, 'workspace', ?, 'active', ?, ?, ?)`
+         ) VALUES (?, ?, ?, 'workspace', 'active', ?, ?, ?)`
+    );
+    const insertBinding = coreDb.sqlite.prepare(
+      'INSERT INTO token_workspaces (token_id, workspace_id) VALUES (?, ?)'
     );
     const otherGrant = allocateEntityId('tok');
     const otherWorkspace = allocateEntityId('tok');
@@ -426,11 +429,11 @@ describe('Vault rows only the storage owner can arrange', () => {
         id,
         `sha256:${digit.repeat(64)}`,
         ownerUserId,
-        JSON.stringify([subject.lineage.workspaceId]),
         now,
         new Date(Date.now() + 3600_000).toISOString(),
         JSON.stringify(subject)
       );
+      insertBinding.run(id, subject.lineage.workspaceId);
     }
     const revokedAt = coreDb.sqlite
       .prepare('SELECT revoked_at FROM openkit_access_tokens WHERE token_id = ?')

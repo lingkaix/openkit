@@ -115,8 +115,8 @@ function administratorAuth(
   try {
     core
       .prepare(`INSERT INTO openkit_access_tokens
-      (token_id, token_hash, owner_user_id, scope, workspace_ids_json, status, issued_at, expires_at)
-      VALUES (?, ?, ?, 'server-admin', '[]', 'active', '2000-01-01T00:00:00.000Z', ?)`)
+      (token_id, token_hash, owner_user_id, scope, status, issued_at, expires_at)
+      VALUES (?, ?, ?, 'server-admin', 'active', '2000-01-01T00:00:00.000Z', ?)`)
       .run(tokenId, sha256Hex(tokenId), caller.userId, expiresAt);
   } finally {
     core.close();
@@ -3102,8 +3102,8 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     core
       .prepare(
         `INSERT INTO openkit_access_tokens
-           (token_id, token_hash, owner_user_id, scope, workspace_ids_json, status, issued_at, expires_at)
-         VALUES (?, 'hash', ?, 'server-admin', '[]', 'active', ?, '2099-01-01T00:00:00.000Z')`
+           (token_id, token_hash, owner_user_id, scope, status, issued_at, expires_at)
+         VALUES (?, 'hash', ?, 'server-admin', 'active', ?, '2099-01-01T00:00:00.000Z')`
       )
       .run(allocateEntityId('tok'), author, '2026-12-22T00:00:00.000Z');
     core.close();
@@ -3191,8 +3191,8 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     core
       .prepare(
         `INSERT INTO openkit_access_tokens
-           (token_id, token_hash, owner_user_id, scope, workspace_ids_json, status, issued_at, expires_at)
-         VALUES (?, 'hash-admin', ?, 'server-admin', '[]', 'active', '2026-12-22T00:00:00.000Z', '2099-01-01T00:00:00.000Z')`
+           (token_id, token_hash, owner_user_id, scope, status, issued_at, expires_at)
+         VALUES (?, 'hash-admin', ?, 'server-admin', 'active', '2026-12-22T00:00:00.000Z', '2099-01-01T00:00:00.000Z')`
       )
       .run(tokenId, secondMemberUserId);
     core.close();
