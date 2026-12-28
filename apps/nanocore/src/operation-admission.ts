@@ -66,7 +66,12 @@ import {
 } from './policy/operation-authorizer.js';
 import { isActionConditionRight } from './policy/statements.js';
 import { assertAgentWorkNotPaused } from './runtime/agent-work-pause.js';
-import { CORE_CALLER, mayReadLess, type StorageCaller } from './storage/storage-caller.js';
+import {
+  type ClosedThreads,
+  CORE_CALLER,
+  mayReadLess,
+  type StorageCaller,
+} from './storage/storage-caller.js';
 import { workspaceTarget } from './storage/workspace-target.js';
 import { formatToolInputError } from './tool-input.js';
 
@@ -970,6 +975,48 @@ function personCaller(owner: OperationAdmissionOwner, actor: Actor) {
   };
 }
 
+const USER_CALLING_WORKSPACE_THREAD_OPERATIONS: ReadonlySet<OperationId | null> = new Set([
+  'memory.ask',
+  'memory.search',
+  'memory.tell',
+  'memory.maintain',
+]);
+
+const USER_PERSONAL_WORKSPACE_THREAD_OPERATIONS: ReadonlySet<OperationId | null> = new Set([
+  'memory.tell',
+  'memory.maintain',
+  'memory.create',
+  'memory.update',
+  'memory.proposal.decide',
+  'memory.notebook.restore',
+]);
+
+function mergeClosedThreads(left: ClosedThreads, right: ClosedThreads): ClosedThreads {
+  return {
+    threadIds: [...new Set([...left.threadIds, ...right.threadIds])],
+    restrictedThreadIds: [...new Set([...left.restrictedThreadIds, ...right.restrictedThreadIds])],
+    workspaceIds: [...new Set([...left.workspaceIds, ...right.workspaceIds])],
+    restrictedBoundaries: {
+      ...(left.restrictedBoundaries ?? {}),
+      ...(right.restrictedBoundaries ?? {}),
+    },
+  };
+}
+
+function mergeThreadReaderCallers(left: StorageCaller, right: StorageCaller): StorageCaller {
+  if (left.kind !== 'user' || right.kind !== 'user') return left;
+  const closed =
+    left.closed && right.closed
+      ? mergeClosedThreads(left.closed, right.closed)
+      : (left.closed ?? right.closed);
+  return {
+    kind: 'user',
+    userId: left.userId,
+    isDeploymentAdministrator: left.isDeploymentAdministrator && right.isDeploymentAdministrator,
+    ...(closed ? { closed } : {}),
+  };
+}
+
 /** The caller of a call that may read Threads: whose authority, less what a resource Policy closes. */
 async function threadReader(
   owner: OperationAdmissionOwner,
@@ -1033,9 +1080,39 @@ async function admitScope(
       const personalWorkspaceId = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.users[
         actor.userId
       ]?.personalWorkspaceId;
+      const callingWorkspaceId = USER_CALLING_WORKSPACE_THREAD_OPERATIONS.has(call.id)
+        ? call.target.workspaceId
+        : undefined;
+      const needsPersonalThread =
+        Boolean(personalWorkspaceId) && USER_PERSONAL_WORKSPACE_THREAD_OPERATIONS.has(call.id);
+      const personalMatchesCalling =
+        Boolean(personalWorkspaceId) && personalWorkspaceId === callingWorkspaceId;
+      // Load only the exact calling and/or personal Workspace Policy needed for Memory Thread
+      // checks so user operations that need no Thread stay working if a Workspace cannot open.
+      const outerWorkspaceIds = [
+        ...(callingWorkspaceId ? [callingWorkspaceId] : []),
+        ...(personalWorkspaceId && !needsPersonalThread && !personalMatchesCalling
+          ? [personalWorkspaceId]
+          : []),
+      ];
+      let caller = await threadReader(owner, entry, outerWorkspaceIds);
+      const callingClosed =
+        callingWorkspaceId !== undefined &&
+        caller.kind === 'user' &&
+        (caller.closed?.workspaceIds.includes(callingWorkspaceId) ?? false);
+      if (personalWorkspaceId && needsPersonalThread && !personalMatchesCalling) {
+        const personalCaller = callingClosed
+          ? await threadReader(owner, entry, [personalWorkspaceId])
+          : await withWorkerWorkspaceMembership(
+              owner,
+              workspaceAuthority(owner, actor, personalWorkspaceId),
+              () => threadReader(owner, entry, [personalWorkspaceId])
+            );
+        caller = mergeThreadReaderCallers(caller, personalCaller);
+      }
       return {
         scope: { kind: 'user' },
-        caller: await threadReader(owner, entry, personalWorkspaceId ? [personalWorkspaceId] : []),
+        caller,
         isCurrentUserAuthorized,
       };
     }
