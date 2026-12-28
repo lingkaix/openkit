@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { ensureCanonicalDirectory } from '@openkit/storage';
@@ -27,7 +28,12 @@ import { closeWithDeadline, forceShutdownAtDeadline } from './bootstrap/shutdown
 import { checkBootVaultBackend } from './bootstrap/vault.js';
 import { type CoreComposition, composeCore } from './composition/compose.js';
 import type { LiveFacts } from './composition/core-module.js';
-import type { DataRootConfigAuthority } from './config/boot-config.js';
+import {
+  bootConfigPath,
+  type DataRootConfigAuthority,
+  legacyMixedServerConfigPath,
+} from './config/boot-config.js';
+import { hasPersistedS2ConfigHeadsInExistingDbs } from './config/config-operation-implementations.js';
 import { resolveDataRoot } from './config/data-root.js';
 import type { CoreMode } from './config/mode.js';
 import {
@@ -128,10 +134,27 @@ const boot = await runBootPhases({
         // S2 §§4.6/5.4: S2 & mixed roots route through loadBootConfig (refusing mixed roots and
         // never recreating legacy config/server.jsonc); unconverted legacy roots preserve stopped
         // conversion while config.apply / config.bundle-apply fail closed at runtime.
+        let hasActiveS2Config = false;
+        if (
+          !freshInitialization &&
+          existsSync(legacyMixedServerConfigPath(dataRoot)) &&
+          !existsSync(bootConfigPath(dataRoot))
+        ) {
+          // Acquire the instance lock before inspecting existing SQLite DBs off-Main so we never
+          // touch storage owned by another running Core process (S-1) and refuse mixed fileless S2
+          // roots before legacy server.jsonc is parsed or affects templates, listeners, Vault, or mode.
+          ensureCanonicalDirectory(dirname(dataRootLockPath(dataRoot)), 0o777, 'retry-creation');
+          lock = acquireDataRootLock(dataRoot, { bootId });
+          hasActiveS2Config = await hasPersistedS2ConfigHeadsInExistingDbs(
+            dataRoot,
+            stopping.signal
+          );
+        }
         const startup = loadStartupBootAndConfig({
           dataRoot,
           env: process.env,
           runtimeConfigOptions: options,
+          hasActiveS2Config,
         });
         configAuthority = startup.authority;
         mode = startup.mode;
@@ -188,7 +211,7 @@ const boot = await runBootPhases({
       subsystem: 'storage',
       critical: true,
       run: () => {
-        lock = acquireDataRootLock(dataRoot, { bootId });
+        if (!lock) lock = acquireDataRootLock(dataRoot, { bootId });
         return { status: 'ok' };
       },
     },
@@ -274,7 +297,8 @@ if (databasesReady)
     })
   );
 if (!readiness.acceptingProductWork) {
-  // The storage worker and the lock end with the process.
+  await shutdownCoreStorageClient(dataRoot, { drain: true }).catch(() => {});
+  lock?.release();
   console.error(formatBootFailureMessage(boot));
   process.exit(1);
 }

@@ -19,6 +19,7 @@ import {
   authorizeWorkspace,
   isCurrentDeploymentAdministrator,
 } from '../policy/operation-authorizer.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import { coreDbPath, userDbPath } from '../storage/fs-layout.js';
 import {
@@ -525,40 +526,53 @@ export function createConfigOperationImplementations(
  * Checks ALREADY-EXISTING scope databases (`core`, active `workspace`s, existing `user`s) off-Main
  * through the Storage Worker for any persisted S2 `config_heads` row. Never creates a database.
  */
-async function hasPersistedS2ConfigHeadsInExistingDbs(
+export async function hasPersistedS2ConfigHeadsInExistingDbs(
   dataRoot: string,
   signal?: AbortSignal
 ): Promise<boolean> {
   if (!existsSync(coreDbPath(dataRoot))) return false;
   const client = getCoreStorageClient(dataRoot);
 
-  const coreHeads = await client.read(
-    coreTarget(dataRoot),
-    configStorageOperations.ops.listHeads,
-    { scopeKind: 'server', ownerId: 'server', includeRemoved: true },
-    { signal }
-  );
-  if (coreHeads.length > 0) return true;
-
-  const activeWorkspaces = await client.read(
-    coreTarget(dataRoot),
-    workspaceTargetOperations.ops.activeSelections,
-    {},
-    { signal }
-  );
-  for (const ws of activeWorkspaces) {
-    const wsTarget = await workspaceTarget(dataRoot, ws.workspaceId, {
-      access: 'read',
-      signal,
-    });
-    if (!existsSync(wsTarget.dbPath)) continue;
-    const wsHeads = await client.read(
-      wsTarget,
+  let coreUpToDate = true;
+  try {
+    const coreHeads = await client.read(
+      coreTarget(dataRoot),
       configStorageOperations.ops.listHeads,
-      { scopeKind: 'workspace', ownerId: ws.workspaceId, includeRemoved: true },
+      { scopeKind: 'server', ownerId: 'server', includeRemoved: true },
       { signal }
     );
-    if (wsHeads.length > 0) return true;
+    if (coreHeads.length > 0) return true;
+  } catch (error) {
+    if (error instanceof ControlStoreWorkerError && error.code === 'owner-unsupported') {
+      // Pre-S2 Core schema awaiting boot migrations cannot hold Core config_heads yet; still
+      // inspect any already-migrated User DBs below before returning.
+      coreUpToDate = false;
+    } else {
+      throw error;
+    }
+  }
+
+  if (coreUpToDate) {
+    const activeWorkspaces = await client.read(
+      coreTarget(dataRoot),
+      workspaceTargetOperations.ops.activeSelections,
+      {},
+      { signal }
+    );
+    for (const ws of activeWorkspaces) {
+      const wsTarget = await workspaceTarget(dataRoot, ws.workspaceId, {
+        access: 'read',
+        signal,
+      });
+      if (!existsSync(wsTarget.dbPath)) continue;
+      const wsHeads = await client.read(
+        wsTarget,
+        configStorageOperations.ops.listHeads,
+        { scopeKind: 'workspace', ownerId: ws.workspaceId, includeRemoved: true },
+        { signal }
+      );
+      if (wsHeads.length > 0) return true;
+    }
   }
 
   const usersDir = join(dataRoot, 'users');
