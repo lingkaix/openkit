@@ -29,7 +29,7 @@ import {
   hasTransientChannelMessageSources,
 } from '../composition/channel-message-sources-sql.js';
 import { BootConfigError } from '../config/mode.js';
-import { readPolicyHeadIdInTx } from '../policy/policy-revision-sql.js';
+import { readPolicyHeadIdInTx } from '../policy/policy-head-read.js';
 import { RestoreSourceUnreadableError } from '../workspace/data-root-restore-record.js';
 import {
   controlStoreFor,

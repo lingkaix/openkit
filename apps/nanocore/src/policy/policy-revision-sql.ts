@@ -21,7 +21,10 @@ import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operat
 import { readRevisionGenerationContextInTx } from '../storage/installation-audit.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import { type CompiledPolicyDocument, compiledPolicyDocument } from './compiled-policy.js';
+import { corruptPolicyError, readPolicyHeadIdInTx, scopeKey } from './policy-head-read.js';
 import { readAuditEventRowV1, readPermissionDecisionRowV1 } from './retained-records-v1.js';
+
+export { readPolicyHeadIdInTx };
 
 /** All Workspace SQLite tables belonging to scoped Policy revisions (for WorkspaceRecords copy). */
 export const WORKSPACE_POLICY_REVISION_TABLES = [
@@ -89,20 +92,6 @@ export function countPublishedPolicyRevisionsInTx(tx: StorageReadTx, scope: Revi
   return row?.count ?? 0;
 }
 
-function scopeKey(scope: RevisionScope): { readonly scopeKind: string; readonly scopeId: string } {
-  return scope.kind === 'server'
-    ? { scopeKind: 'server', scopeId: 'server' }
-    : { scopeKind: 'workspace', scopeId: scope.workspaceId };
-}
-
-function corruptPolicyError(check: string, cause?: unknown): StorageOperationRefusalError {
-  return new StorageOperationRefusalError(
-    'recovery_required',
-    { owner: 'Policy', check, stage: 'validate' },
-    cause === undefined ? undefined : { cause }
-  );
-}
-
 /** Validates the bounded revision extensions envelope on write and read (v1 admits `{ schemaVersion: 1 }` only). */
 export function validatePolicyRevisionExtensions(
   rawJson: string | null
@@ -145,29 +134,6 @@ export function parsePolicyDocumentForScope(scope: RevisionScope, raw: unknown):
   return scope.kind === 'server'
     ? StandingServerPolicySchema.parse(raw)
     : parseWorkspacePolicyDocument(scope.workspaceId, raw);
-}
-
-/**
- * Reads the single active head revision ID for `scope` from `policy_heads`.
- * Fails closed when revisions exist in `policy_revisions` for this scope without a head row.
- */
-export function readPolicyHeadIdInTx(tx: StorageReadTx, scope: RevisionScope): string | null {
-  const { scopeKind, scopeId } = scopeKey(scope);
-  const row = tx.get<{ readonly revision_id: string }>(
-    `SELECT revision_id FROM policy_heads WHERE scope_kind = ? AND scope_id = ?`,
-    scopeKind,
-    scopeId
-  );
-  if (row) return row.revision_id;
-  const anyRev = tx.get<{ readonly revision_id: string }>(
-    `SELECT revision_id FROM policy_revisions WHERE scope_kind = ? AND scope_id = ? LIMIT 1`,
-    scopeKind,
-    scopeId
-  );
-  if (anyRev) {
-    throw corruptPolicyError('policy-head-missing-with-revisions');
-  }
-  return null;
 }
 
 interface PolicyRevisionRow {
