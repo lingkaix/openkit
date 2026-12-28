@@ -2,6 +2,10 @@ import { createHash } from 'node:crypto';
 import { operationToolName } from '@openkit/app-api-schemas';
 import type { Item, Thread, Turn } from '@openkit/protocol';
 import { compareCodeUnits, deriveEntityId } from '@openkit/protocol';
+import {
+  type EffectiveTurnSetup,
+  evaluateConsecutiveTurnContinuity,
+} from '../config/config-turn-continuity.js';
 import { contextIsExternallyInfluenced } from '../history/context-influence.js';
 import type { TurnMetadata } from '../history/history-records.js';
 import { threadSegmentHistory } from '../history/thread-segmentation.js';
@@ -70,6 +74,14 @@ export interface InternalAgentContextInput {
   readonly knowledge?: KnowledgeWork;
   /** When true, starts with zero earlier Turns or rolling summaries from the Thread. */
   readonly freshContext?: boolean;
+  /** Optional consecutive-Turn configuration continuity check (ENG-SWITCH-GRANULARITY-1228). */
+  readonly continuityInput?:
+    | {
+        readonly previous: EffectiveTurnSetup | null;
+        readonly next: EffectiveTurnSetup;
+        readonly safeSeparationProvable?: boolean | undefined;
+      }
+    | undefined;
 }
 
 /** What one earlier Turn was based on. */
@@ -278,10 +290,30 @@ export async function prepareInternalAgentContext(
   };
   assertFits([]);
 
-  const turns = input.freshContext ? [] : await readConversationTurns(history, turn.threadId);
+  let effectiveFreshContext = Boolean(input.freshContext);
+  let continuityTailMessage: AgentMessage | undefined;
+  if (input.continuityInput) {
+    const decision = evaluateConsecutiveTurnContinuity(input.continuityInput);
+    if (decision.outcome === 'refuse') {
+      throw new InternalAgentProviderError(
+        'internal_agent_context_exceeded',
+        `Consecutive Turn context refused: ${decision.reason}.`
+      );
+    }
+    if (decision.outcome === 'fresh-context') {
+      effectiveFreshContext = true;
+    } else if (decision.outcome === 'append-tail' && decision.tailUpdates.length > 0) {
+      continuityTailMessage = userMessage(
+        `<config_change_tail>${redactInternalAgentText(JSON.stringify(decision.tailUpdates))}</config_change_tail>`
+      );
+    }
+  }
+
+  const turns = effectiveFreshContext ? [] : await readConversationTurns(history, turn.threadId);
   const byId = new Map(turns.map((earlier) => [earlier.id, earlier]));
   // Work on a notebook or an isolated autonomous run starts fresh without earlier Turns from the Thread.
-  const items = input.knowledge || input.freshContext ? [] : internalContextItems(turns, turn.id);
+  const items =
+    input.knowledge || effectiveFreshContext ? [] : internalContextItems(turns, turn.id);
   const evidence = (await input.readEvidence?.(items.filter((item) => !isFromPerson(item)))) ?? [];
   /** The digest of the pages behind these Items. Turns that ended keep the pages that they got. */
   const evidenceDigest = (sources: readonly Item[]): string => {
@@ -362,7 +394,11 @@ export async function prepareInternalAgentContext(
   let boundary = 0;
   let usedModelTurns = 0;
   const prefix = input.prefixMessages ?? [];
-  const required = [...evidenceMessages(byId, evidence), ...input.requiredMessages];
+  const required = [
+    ...evidenceMessages(byId, evidence),
+    ...(continuityTailMessage ? [continuityTailMessage] : []),
+    ...input.requiredMessages,
+  ];
   const covered = (end?: number) => [
     ...(summary ? [internalContextSummaryMessage(summary, hasHistoryTool)] : []),
     ...contextMessages(byId, items.slice(boundary, end)),

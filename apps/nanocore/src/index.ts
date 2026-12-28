@@ -58,6 +58,7 @@ import {
 } from './storage/fs-layout.js';
 import { shutdownTelemetry, startTelemetry } from './telemetry.js';
 import { createVaultUnlockState } from './vault/vault-unlock-state.js';
+import { getChannelRefusalShutdownFence } from './workspace/channel-refusal.js';
 
 /** Below the 10 s after which a container runtime kills a process that does not stop. */
 const SHUTDOWN_DEADLINE_MS = 9_000;
@@ -403,6 +404,16 @@ function shutdown(signal: NodeJS.Signals): void {
           listener?.catch(() => undefined);
         };
         close(listeners?.closeApp());
+        // S2 R1 verdict: fence new workspace updates, drain admitted ones, and keep any unrecorded
+        // live-only Channel refusal observable across shutdown.
+        await step('channel-refusal.fence', async () => {
+          const drained = await getChannelRefusalShutdownFence(dataRoot).fenceAndDrainForShutdown();
+          if (drained.liveOnlyRefusals.length > 0) {
+            console.warn(
+              `Unrecorded live-only Channel refusals held on shutdown: ${drained.liveOnlyRefusals.join(', ')}`
+            );
+          }
+        });
         for (const module of [...(composition?.modules ?? [])].reverse()) {
           // Execution stopped before this. Until then a Host delivers what a finished Worker said.
           if (module.owner === 'Hosts') close(listeners?.closeNanoHost());
