@@ -3625,15 +3625,21 @@ export function createWorkerTurnRunner(deps: {
         classify
       );
 
+    let preparationReadLimit: AbortSignal | undefined;
     const isTurnClosed = async () => {
-      const current = await getTurnMetadata(history, turnId).catch(() => null);
+      if (preparationReadLimit?.aborted) return false;
+      const read = getTurnMetadata(history, turnId);
+      const current = await (preparationReadLimit
+        ? waitForRead(read, preparationReadLimit)
+        : read
+      ).catch(() => null);
       return current !== null && isTurnTerminalStatus(current.status);
     };
     const hasTurnEnded = async () => interruptRequested.has(turnId) || (await isTurnClosed());
 
     /** Ends a job that holds nothing yet, when its Turn has ended or was stopped. */
-    async function closeIfTurnAlreadyEnded(): Promise<boolean> {
-      if (await isTurnClosed()) {
+    async function closeIfTurnAlreadyEnded(closed?: boolean): Promise<boolean> {
+      if (closed ?? (await isTurnClosed())) {
         job.queueWait.finish('cancelled');
         interruptRequested.delete(turnId);
         await closeUnplacedAttempt(turn, {
@@ -4068,12 +4074,14 @@ export function createWorkerTurnRunner(deps: {
     // every candidate, refresh and inspection shares one monotonic deadline.
     const preparationDeadline = deadlineFromTimeoutMs(IMAGE_ANSWER_MS);
     const timer = AbortSignal.timeout(IMAGE_ANSWER_MS);
+    preparationReadLimit = timer;
     // The context retains its signal for later handoff. Detach the preparation timer
     // once reservation commits so launch keeps its own allowance.
     const expiry = new AbortController();
     const expire = () => expiry.abort(timer.reason);
     timer.addEventListener('abort', expire, { once: true });
     const preparationSignal = AbortSignal.any([untilStopped, expiry.signal]);
+    const preparation = { deadline: preparationDeadline, signal: preparationSignal };
     const remaining = () => remainingTimeMs(preparationDeadline);
     const expired = () => timer.aborted || remaining() <= 0;
     const requirePreparation = () => {
@@ -4081,6 +4089,7 @@ export function createWorkerTurnRunner(deps: {
       if (expired()) throw new DOMException('Worker preparation expired.', 'TimeoutError');
     };
     const failPreparation = async (error: unknown): Promise<undefined> => {
+      const timedOut = expired();
       if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
       logRedactedErrorCause('worker_image_inspect_failed', error, { workspaceId, turnId });
       await closeUnplacedAttempt(turn, {
@@ -4093,8 +4102,8 @@ export function createWorkerTurnRunner(deps: {
         completedAt: new Date().toISOString(),
         error: {
           code:
-            !expired() && error instanceof OperationError ? error.code : 'worker_image_unavailable',
-          message: expired()
+            !timedOut && error instanceof OperationError ? error.code : 'worker_image_unavailable',
+          message: timedOut
             ? 'Worker preparation timed out before reservation.'
             : errorMessageOf(error, 'Worker image inspection failed.'),
         },
@@ -4455,10 +4464,13 @@ export function createWorkerTurnRunner(deps: {
     let earlierSecrets: readonly string[] = [];
     try {
       if (place.storage)
-        earlierSecrets = await readEarlierSecrets(
-          { dataRoot, vault },
-          { workspaceId, storageRef: place.storage.storageRef, workSlot: place.workSlotRef },
-          storedTurn.triggerActor.kind === 'automation' ? 'Automation' : 'Task',
+        earlierSecrets = await waitForRead(
+          readEarlierSecrets(
+            { dataRoot, vault },
+            { workspaceId, storageRef: place.storage.storageRef, workSlot: place.workSlotRef },
+            storedTurn.triggerActor.kind === 'automation' ? 'Automation' : 'Task',
+            preparationSignal
+          ),
           preparationSignal
         );
     } catch (error) {
@@ -4569,17 +4581,20 @@ export function createWorkerTurnRunner(deps: {
     const authorizeContributors = async (contributors: readonly WorkerStorageContributor[]) => {
       const others = contributors.map((one) => one.threadId).filter((id) => id !== threadId);
       if (others.length > 0) {
-        const { caller } = await readerOf(
-          { dataRoot, runtimeConfig },
-          {
-            workspaceId,
-            turn: storedTurn,
-            agentId: agent.id,
-            launchId,
-            packageSnapshotId,
-            requestId: start.requestId,
-            authority: launchAuthority,
-          }
+        const { caller } = await waitForRead(
+          readerOf(
+            { dataRoot, runtimeConfig },
+            {
+              workspaceId,
+              turn: storedTurn,
+              agentId: agent.id,
+              launchId,
+              packageSnapshotId,
+              requestId: start.requestId,
+              authority: launchAuthority,
+            }
+          ),
+          preparationSignal
         );
         const { visibleThreadIds } = await readWorkerEnvironmentAudienceAndWorkOffMain(dataRoot, {
           workspaceId,
@@ -4635,10 +4650,10 @@ export function createWorkerTurnRunner(deps: {
     const releaseRefusedJoiner = async (
       target: LiveSharedSandbox,
       rejectedParticipantId: string,
-      wasInActiveTurnIds: boolean
+      membership: 'active' | 'inactive' | 'uncertain'
     ): Promise<void> => {
       refusedJoinerTurnIds.add(turnId);
-      if (wasInActiveTurnIds) {
+      if (membership === 'active') {
         target.activeTurnIds.delete(turnId);
       }
       const isLast = target.activeTurnIds.size === 0 && !target.wholeStopping;
@@ -4674,10 +4689,19 @@ export function createWorkerTurnRunner(deps: {
             },
             shutdown
           );
-          // Only remove from storedOpenParticipants / knownParticipants once DB disposal succeeded.
-          target.storedOpenParticipants.delete(rejectedParticipantId);
-          target.knownParticipants.delete(rejectedParticipantId);
         } catch (error) {
+          // This close is ordered after the uncertain join on the same storage worker.
+          // A missing Sandbox or any other failure is not proof of participant absence.
+          if (
+            membership === 'uncertain' &&
+            error instanceof OperationError &&
+            error.code === 'not_found' &&
+            error.storageCheck === 'participant-close-missing'
+          ) {
+            target.storedOpenParticipants.delete(rejectedParticipantId);
+            target.knownParticipants.delete(rejectedParticipantId);
+            return;
+          }
           // If the last sibling ended concurrently, escalate to whole-Sandbox stop AFTER removing
           // `closeWork` from `closingPromises` (avoids awaiting ourselves). Otherwise keep this
           // participant tracked and enter Draining so siblings never see a membership mismatch.
@@ -4703,7 +4727,10 @@ export function createWorkerTurnRunner(deps: {
               participantId: rejectedParticipantId,
             });
           }
+          return;
         }
+        target.storedOpenParticipants.delete(rejectedParticipantId);
+        target.knownParticipants.delete(rejectedParticipantId);
       })();
       target.closingPromises.add(closeWork);
       try {
@@ -4991,10 +5018,13 @@ export function createWorkerTurnRunner(deps: {
                 );
               } catch (error) {
                 candidate.joiningParticipantIds.delete(joinParticipantId);
+                if (error instanceof ControlStoreWorkerError && error.commit === 'unknown') {
+                  // A running Sandbox is not picked up by orphan reconciliation. Keep the
+                  // possible member visible to resident calls until its own close settles.
+                  candidate.storedOpenParticipants.set(joinParticipantId, joinCandidateContext);
+                  return error;
+                }
                 candidate.knownParticipants.delete(joinParticipantId);
-                // A posted join may already own the participant. Reconcile before any new work.
-                if (error instanceof ControlStoreWorkerError && error.commit === 'unknown')
-                  throw error;
                 if (error instanceof OperationError && error.code === 'revision_conflict') {
                   sawRevisionConflict = true;
                 } else if (
@@ -5028,15 +5058,18 @@ export function createWorkerTurnRunner(deps: {
               joinAcceptedInProcess = true;
             })();
             candidate.joiningPromises.add(joinAttemptWork);
-            try {
-              await joinAttemptWork;
-            } finally {
-              candidate.joiningPromises.delete(joinAttemptWork);
+            const uncertainJoin = await joinAttemptWork.finally(() =>
+              candidate.joiningPromises.delete(joinAttemptWork)
+            );
+            if (uncertainJoin) {
+              await releaseRefusedJoiner(candidate, joinParticipantId, 'uncertain');
+              if (expired() || untilStopped.aborted) return failPreparation(uncertainJoin);
+              throw uncertainJoin;
             }
             if (needsPostJoinRelease) {
               waitedInStep5a = true;
-              await releaseRefusedJoiner(candidate, joinParticipantId, false);
-              if (expired()) return failPreparation(timer.reason);
+              await releaseRefusedJoiner(candidate, joinParticipantId, 'inactive');
+              if (expired() || untilStopped.aborted) return failPreparation(timer.reason);
               if (!(await replacePreT1AttemptForFallback())) return;
               continue;
             }
@@ -5083,7 +5116,16 @@ export function createWorkerTurnRunner(deps: {
                 preT1Readable = false;
               }
             }
-            const preT1TurnEnded = await hasTurnEnded();
+            // A candidate mismatch may use another place. A settled Turn decision may not.
+            // Capture it before disposal can consume the last part of the allowance.
+            const turnRefused =
+              !expired() &&
+              (preT1Permission.kind === 'refused' ||
+                preT1Permission.kind === 'unavailable' ||
+                (!preT1Readable && !preparationSignal.aborted));
+            const closed =
+              !turnRefused && !interruptRequested.has(turnId) && (await isTurnClosed());
+            const preT1TurnEnded = closed || interruptRequested.has(turnId);
             if (
               expired() ||
               !currentSession(slot) ||
@@ -5093,34 +5135,12 @@ export function createWorkerTurnRunner(deps: {
               preT1TurnEnded
             ) {
               waitedInStep5a = true;
-              await releaseRefusedJoiner(candidate, joinParticipantId, true);
-              if (expired()) return failPreparation(timer.reason);
-              if (preT1Permission.kind === 'stopped' || preT1TurnEnded) {
-                if (await closeIfTurnAlreadyEnded()) return;
-                if (!shutdown.aborted) {
-                  await closeUnplacedAttempt(turn, {
-                    kind: 'close',
-                    attemptId,
-                    terminalCause: 'worker_deadline_exceeded',
-                  });
-                  await safeEndTurn(workspaceId, turnId, {
-                    outcome: 'failed',
-                    completedAt: new Date().toISOString(),
-                    error: {
-                      code: 'worker_deadline_exceeded',
-                      message: 'Worker startup did not complete within its placement budget.',
-                    },
-                    requestId: start.requestId,
-                  });
-                }
+              await releaseRefusedJoiner(candidate, joinParticipantId, 'active');
+              if (preT1TurnEnded) {
+                await closeIfTurnAlreadyEnded(closed);
                 return;
               }
-              if (
-                preT1Permission.kind === 'refused' ||
-                preT1Permission.kind === 'unavailable' ||
-                !preT1Readable
-              ) {
-                if (await closeIfTurnAlreadyEnded()) return;
+              if (turnRefused) {
                 const unavailable = preT1Permission.kind === 'unavailable';
                 await closeUnplacedAttempt(turn, {
                   kind: 'close',
@@ -5156,6 +5176,7 @@ export function createWorkerTurnRunner(deps: {
                 });
                 return;
               }
+              if (expired() || untilStopped.aborted) return failPreparation(timer.reason);
               // Parity drifted between join and start while candidate itself remains authorized:
               // obtain a fresh attempt/launch and fall through to another shared Sandbox or a
               // separate Sandbox of its own.
@@ -5171,6 +5192,7 @@ export function createWorkerTurnRunner(deps: {
                 { dataRoot },
                 {
                   storageRef: candidate.storageRef,
+                  preparation,
                   workspaceId,
                   layout: storageLayout,
                   responsibleUserId: contributorUserId,
@@ -5190,7 +5212,17 @@ export function createWorkerTurnRunner(deps: {
               );
             } catch (error) {
               waitedInStep5a = true;
-              await releaseRefusedJoiner(candidate, joinParticipantId, true);
+              await releaseRefusedJoiner(candidate, joinParticipantId, 'active');
+              if (error instanceof ControlStoreWorkerError && error.commit === 'unknown') {
+                if (interruptRequested.has(turnId) && (await closeIfTurnAlreadyEnded())) return;
+                throw new OperationError(
+                  'recovery_required',
+                  'Worker storage admission could not be confirmed.',
+                  409,
+                  { cause: error }
+                );
+              }
+              if (expired() || untilStopped.aborted) return failPreparation(error);
               if (
                 selectedStorageRevision !== undefined &&
                 error instanceof WorkerStorageBindingError &&
@@ -5271,12 +5303,21 @@ export function createWorkerTurnRunner(deps: {
           return;
         }
       }
-      creatorSharing = allowSharingForPackage
-        ? await evaluateCreatorSharingEnvelope({
-            owner: { dataRoot, runtimeConfig },
-            creator: candidateContext,
-          })
-        : null;
+      if (allowSharingForPackage) {
+        try {
+          requirePreparation();
+          creatorSharing = await waitForRead(
+            evaluateCreatorSharingEnvelope({
+              owner: { dataRoot, runtimeConfig },
+              creator: candidateContext,
+            }),
+            preparationSignal
+          );
+        } catch (error) {
+          if (preparationSignal.aborted || expired()) return failPreparation(error);
+          throw error;
+        }
+      }
       effectiveMaxActiveTurns = creatorSharing ? maxActiveTurnsPerSandbox : 1;
 
       const creatorLayout = await ensureReadyEpochAndImageLayout({
@@ -5351,7 +5392,7 @@ export function createWorkerTurnRunner(deps: {
 
         try {
           const reservation = {
-            preparationDeadline,
+            preparation,
             runtimeTargetId: slot.targetId,
             workspaceId,
             layout: storageLayout,
@@ -5526,6 +5567,7 @@ export function createWorkerTurnRunner(deps: {
     }
     // A successful late reply owns a reservation. Release it through normal cleanup.
     const expiredAtReservation = expired();
+    preparationReadLimit = undefined;
     timer.removeEventListener('abort', expire);
     // A provisional join can still fall back to waiting for a separate Sandbox.
     leavePlacementQueue(turnId);
