@@ -1,5 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import {
   closeSync,
+  copyFileSync,
+  existsSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
@@ -9,10 +12,16 @@ import {
   rmSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { ActorRef } from '@openkit/protocol';
+import { type ActorRef, ActorRefSchema } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
-import type { LightAppAdmittedSchema, LightAppDefinitionSource } from '@openkit/protocol/retained';
+import {
+  LIGHT_APP_KERNEL_FORMAT_VERSION,
+  type LightAppAdmittedSchema,
+  LightAppAdmittedSchemaSchema,
+  type LightAppDefinitionSource,
+} from '@openkit/protocol/retained';
 import Database from 'better-sqlite3';
+import { z } from 'zod';
 import { changeTables, configureOwnedSqlite } from '../storage/control-store.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import {
@@ -21,12 +30,18 @@ import {
   type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
 import { applyAppMigrations } from '../storage/migrate.js';
-import { encodePrincipalColumns } from '../storage/retained-format-codec.js';
-import { lightAppRoot, openAppDbReadOnly, writeDurableFile } from './app-db.js';
+import { encodePrincipalColumns, parseStrictJsonText } from '../storage/retained-format-codec.js';
+import {
+  lightAppRoot,
+  openAppDbReadOnly,
+  readVerifiedAppDefinition,
+  writeDurableFile,
+} from './app-db.js';
 import {
   type AppMetadataRow,
   METADATA_SQL,
   parseSchema,
+  projectRecord,
   type RawAppMetadataRow,
   verifyMetadata,
 } from './app-model.js';
@@ -316,4 +331,534 @@ export function initializeApp(
     requestId
   );
   if (inserted.changes !== 1) damaged();
+}
+
+const StrictDefinitionSourceSchema = z.strictObject({
+  entryId: z.string().min(1),
+  digest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+});
+
+interface LegacyAppMetadataRow {
+  readonly app_id: string;
+  readonly workspace_id: string;
+  readonly title: string;
+  readonly purpose: string;
+  readonly app_revision: number;
+  readonly schema_revision: number;
+  readonly schema_digest: string;
+  readonly schema_json: string;
+  readonly lifecycle: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly creator_json: string;
+  readonly last_mutator_json: string;
+  readonly create_request_id: string;
+  readonly last_request_id: string;
+  readonly kernel_format_version: number;
+  readonly definition_source_json: string | null;
+}
+
+/** Result of one lossless S3 Light App SQLite conversion (`S3 §4.2`, `DA-1`). */
+export interface ConvertedLightAppSummary {
+  readonly converted: boolean;
+  readonly alreadyS3: boolean;
+  readonly appId: string | null;
+  readonly workspaceId: string | null;
+  readonly schemaDigest: string | null;
+  readonly convertedCollectionTables: number;
+  readonly convertedRecordCount: number;
+}
+
+function conversionRefusal(check: string, cause?: unknown): never {
+  throw new StorageOperationRefusalError('recovery_required', {
+    owner: 'Light Apps',
+    check,
+    stage: 'validate',
+    ...(cause !== undefined ? { cause } : {}),
+  });
+}
+
+function parseStrictPrincipalJson(raw: unknown, check: string) {
+  if (typeof raw !== 'string') conversionRefusal(check);
+  let parsed: unknown;
+  try {
+    parsed = parseStrictJsonText(raw);
+  } catch (error) {
+    conversionRefusal(check, error);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    conversionRefusal(check);
+  }
+  const keys = Object.keys(parsed as Record<string, unknown>);
+  if (keys.some((k) => k !== 'kind' && k !== 'id' && k !== 'responsibleUserId')) {
+    conversionRefusal(check);
+  }
+  const actor = ActorRefSchema.safeParse(parsed);
+  if (!actor.success) conversionRefusal(check, actor.error);
+  return encodePrincipalColumns(actor.data);
+}
+
+function listCollectionTables(sqlite: Database.Database): string[] {
+  return sqlite
+    .prepare<[], { readonly name: string }>(
+      `SELECT name FROM sqlite_master
+         WHERE type = 'table' AND name LIKE 'c\\_%' ESCAPE '\\'
+         ORDER BY name`
+    )
+    .all()
+    .map((row) => row.name);
+}
+
+function tableColumnNames(sqlite: Database.Database, table: string): Set<string> {
+  const rows = sqlite.pragma(`table_info(${quoteIdent(table)})`) as Array<{ name: string }>;
+  return new Set(rows.map((row) => row.name));
+}
+
+function cleanupStagedDbFiles(path: string): void {
+  for (const suffix of ['', '-wal', '-shm']) {
+    rmSync(`${path}${suffix}`, { force: true });
+  }
+}
+
+/**
+ * Losslessly converts a populated or empty pre-0004 Light App SQLite database to S3 §4.2 format
+ * in place via an atomic staged copy, refusing before modifying any unsupported or damaged root.
+ *
+ * Preserves App identity, Workspace ownership, lifecycle, revisions, definition source, request IDs,
+ * typed principals on `app_metadata` and every `c_*` collection table, every typed business row,
+ * and verified `definitions/<sha256>.json` digests (`S3 §4.2`, `DA-1`).
+ */
+export function convertPreS3LightAppInPlace(input: {
+  readonly sqlitePath: string;
+  readonly appRoot: string;
+  readonly workspaceId?: string | undefined;
+  readonly appId?: string | undefined;
+  readonly expectedDefinitionJson?: string | undefined;
+}): ConvertedLightAppSummary {
+  const { sqlitePath, appRoot, expectedDefinitionJson } = input;
+  const stat = lstatSync(sqlitePath, { throwIfNoEntry: false });
+  if (!stat || stat.isSymbolicLink() || !stat.isFile()) {
+    conversionRefusal('s3-convert-source-path');
+  }
+
+  // Phase 1: Complete read-only validation BEFORE opening any write handle or modifying any file.
+  const inspect = openAppDbReadOnly(sqlitePath);
+  let alreadyS3 = false;
+  let populatedSchema: LightAppAdmittedSchema | null = null;
+  let legacyMeta: LegacyAppMetadataRow | null = null;
+  const legacyCollectionNames: string[] = [];
+  let expectedRecordCount = 0;
+
+  try {
+    const metaCols = tableColumnNames(inspect, 'app_metadata');
+    const hasS3Meta = metaCols.has('schema_version') && metaCols.has('creator_kind');
+    const actualCollections = listCollectionTables(inspect);
+
+    if (hasS3Meta) {
+      for (const table of actualCollections) {
+        const cols = tableColumnNames(inspect, table);
+        if (cols.has('creator_json') || cols.has('last_mutator_json')) {
+          conversionRefusal('s3-convert-mixed-collection-format');
+        }
+      }
+      const rows = inspect.prepare<[], RawAppMetadataRow>(METADATA_SQL).all();
+      if (rows.length > 1) conversionRefusal('s3-convert-multiple-owners');
+      if (rows.length === 0) {
+        if (actualCollections.length > 0) conversionRefusal('s3-convert-orphaned-collections');
+        alreadyS3 = true;
+        return {
+          converted: false,
+          alreadyS3: true,
+          appId: null,
+          workspaceId: null,
+          schemaDigest: null,
+          convertedCollectionTables: 0,
+          convertedRecordCount: 0,
+        };
+      }
+      const raw = rows[0]!;
+      const expectedWorkspaceId = input.workspaceId ?? raw.workspaceId;
+      const expectedAppId = input.appId ?? raw.appId;
+      if (expectedDefinitionJson !== undefined) {
+        const actualDigest = `sha256:${sha256Hex(expectedDefinitionJson)}`;
+        if (actualDigest !== raw.schemaDigest) conversionRefusal('s3-convert-definition-mismatch');
+      } else {
+        verifyMetadata(rows, appRoot, expectedWorkspaceId, expectedAppId);
+      }
+      alreadyS3 = true;
+      return {
+        converted: false,
+        alreadyS3: true,
+        appId: raw.appId,
+        workspaceId: raw.workspaceId,
+        schemaDigest: raw.schemaDigest,
+        convertedCollectionTables: 0,
+        convertedRecordCount: 0,
+      };
+    }
+
+    // Legacy pre-0004 layout checks.
+    for (const required of [
+      'app_id',
+      'workspace_id',
+      'title',
+      'purpose',
+      'app_revision',
+      'schema_revision',
+      'schema_digest',
+      'schema_json',
+      'lifecycle',
+      'created_at',
+      'updated_at',
+      'creator_json',
+      'last_mutator_json',
+      'create_request_id',
+      'last_request_id',
+      'kernel_format_version',
+      'definition_source_json',
+    ]) {
+      if (!metaCols.has(required)) conversionRefusal('s3-convert-unsupported-schema');
+    }
+
+    const rows = inspect
+      .prepare<[], LegacyAppMetadataRow>('SELECT * FROM app_metadata LIMIT 2')
+      .all();
+    if (rows.length > 1) conversionRefusal('s3-convert-multiple-owners');
+    if (rows.length === 0) {
+      if (actualCollections.length > 0) conversionRefusal('s3-convert-orphaned-collections');
+    } else {
+      legacyMeta = rows[0]!;
+      if (
+        legacyMeta.kernel_format_version !== LIGHT_APP_KERNEL_FORMAT_VERSION ||
+        (legacyMeta.lifecycle !== 'active' && legacyMeta.lifecycle !== 'retired') ||
+        !Number.isSafeInteger(legacyMeta.app_revision) ||
+        legacyMeta.app_revision <= 0 ||
+        !Number.isSafeInteger(legacyMeta.schema_revision) ||
+        legacyMeta.schema_revision <= 0 ||
+        !legacyMeta.create_request_id ||
+        !legacyMeta.last_request_id
+      ) {
+        conversionRefusal('s3-convert-metadata-invalid');
+      }
+      if (input.workspaceId && legacyMeta.workspace_id !== input.workspaceId) {
+        conversionRefusal('s3-convert-workspace-mismatch');
+      }
+      if (input.appId && legacyMeta.app_id !== input.appId) {
+        conversionRefusal('s3-convert-app-mismatch');
+      }
+      if (!/^sha256:[0-9a-f]{64}$/.test(legacyMeta.schema_digest)) {
+        conversionRefusal('s3-convert-schema-digest');
+      }
+      if (typeof legacyMeta.schema_json !== 'string') {
+        conversionRefusal('s3-convert-schema-json');
+      }
+      if (`sha256:${sha256Hex(legacyMeta.schema_json)}` !== legacyMeta.schema_digest) {
+        conversionRefusal('s3-convert-schema-digest-mismatch');
+      }
+
+      // Verify definition bytes on disk (or caller-verified snapshot definition) agree byte-for-byte.
+      const definitionText =
+        expectedDefinitionJson !== undefined
+          ? expectedDefinitionJson
+          : readVerifiedAppDefinition(appRoot, legacyMeta.schema_digest).toString('utf8');
+      if (
+        `sha256:${sha256Hex(definitionText)}` !== legacyMeta.schema_digest ||
+        definitionText !== legacyMeta.schema_json
+      ) {
+        conversionRefusal('s3-convert-definition-mismatch');
+      }
+
+      let parsedSchema: LightAppAdmittedSchema;
+      try {
+        parsedSchema = LightAppAdmittedSchemaSchema.parse(parseStrictJsonText(definitionText));
+      } catch (error) {
+        conversionRefusal('s3-convert-schema-invalid', error);
+      }
+      if (
+        parsedSchema.appId !== legacyMeta.app_id ||
+        parsedSchema.schemaRevision !== legacyMeta.schema_revision ||
+        parsedSchema.title !== legacyMeta.title ||
+        parsedSchema.purpose !== legacyMeta.purpose
+      ) {
+        conversionRefusal('s3-convert-schema-identity-mismatch');
+      }
+      populatedSchema = parsedSchema;
+
+      // Validate principals and optional definition_source_json strictly before writing anything.
+      parseStrictPrincipalJson(legacyMeta.creator_json, 's3-convert-creator-json');
+      parseStrictPrincipalJson(legacyMeta.last_mutator_json, 's3-convert-last-mutator-json');
+      if (legacyMeta.definition_source_json !== null) {
+        let parsedSource: unknown;
+        try {
+          parsedSource = parseStrictJsonText(legacyMeta.definition_source_json);
+        } catch (error) {
+          conversionRefusal('s3-convert-definition-source-json', error);
+        }
+        const checkedSource = StrictDefinitionSourceSchema.safeParse(parsedSource);
+        if (!checkedSource.success) {
+          conversionRefusal('s3-convert-definition-source-json', checkedSource.error);
+        }
+      }
+
+      // Verify every collection table matches the admitted schema and every business row is valid.
+      const expectedCollectionNames = new Set(
+        parsedSchema.collections.map((c) => collectionTableName(c.id))
+      );
+      if (
+        actualCollections.length !== expectedCollectionNames.size ||
+        actualCollections.some((name) => !expectedCollectionNames.has(name))
+      ) {
+        conversionRefusal('s3-convert-collection-mismatch');
+      }
+      for (const collection of parsedSchema.collections) {
+        const table = collectionTableName(collection.id);
+        const cols = tableColumnNames(inspect, table);
+        const isLegacy = cols.has('creator_json') && cols.has('last_mutator_json');
+        const isTyped = cols.has('creator_kind') && cols.has('last_mutator_kind');
+        if (isLegacy === isTyped) conversionRefusal('s3-convert-collection-columns');
+        for (const field of collection.fields) {
+          if (!cols.has(fieldColumnName(field.id))) {
+            conversionRefusal('s3-convert-collection-field-missing');
+          }
+        }
+        if (isLegacy) {
+          legacyCollectionNames.push(table);
+          for (const row of inspect
+            .prepare<[], Record<string, unknown>>(`SELECT * FROM ${quoteIdent(table)}`)
+            .iterate()) {
+            if (
+              typeof row.id !== 'string' ||
+              row.id.length === 0 ||
+              typeof row.revision !== 'number' ||
+              !Number.isSafeInteger(row.revision) ||
+              row.revision <= 0 ||
+              typeof row.write_schema_revision !== 'number' ||
+              !Number.isSafeInteger(row.write_schema_revision) ||
+              row.write_schema_revision <= 0 ||
+              typeof row.created !== 'string' ||
+              row.created.length === 0 ||
+              typeof row.updated !== 'string' ||
+              row.updated.length === 0 ||
+              typeof row.create_request_id !== 'string' ||
+              row.create_request_id.length === 0 ||
+              typeof row.last_request_id !== 'string' ||
+              row.last_request_id.length === 0
+            ) {
+              conversionRefusal('s3-convert-record-invalid');
+            }
+            parseStrictPrincipalJson(row.creator_json, 's3-convert-record-creator');
+            parseStrictPrincipalJson(row.last_mutator_json, 's3-convert-record-mutator');
+            expectedRecordCount += 1;
+          }
+        }
+      }
+    }
+  } finally {
+    inspect.close();
+  }
+
+  if (alreadyS3) {
+    return {
+      converted: false,
+      alreadyS3: true,
+      appId: null,
+      workspaceId: null,
+      schemaDigest: null,
+      convertedCollectionTables: 0,
+      convertedRecordCount: 0,
+    };
+  }
+
+  // Phase 2: Atomic staged conversion on a private sibling copy (original stays byte-identical on any error).
+  const stagePath = join(
+    dirname(sqlitePath),
+    `.s3-app-convert-${process.pid}-${randomUUID()}.sqlite`
+  );
+  try {
+    copyFileSync(sqlitePath, stagePath);
+    for (const suffix of ['-wal', '-shm']) {
+      if (existsSync(`${sqlitePath}${suffix}`)) {
+        copyFileSync(`${sqlitePath}${suffix}`, `${stagePath}${suffix}`);
+      }
+    }
+
+    const staged = new Database(stagePath);
+    let convertedRecordCount = 0;
+    try {
+      configureOwnedSqlite(staged);
+
+      // 2a. Convert legacy `c_*` collection tables on the private staged copy with FK verification.
+      if (populatedSchema && legacyCollectionNames.length > 0) {
+        const legacySet = new Set(legacyCollectionNames);
+        const fullDdl = createSchemaDdl(populatedSchema);
+        staged.pragma('foreign_keys = OFF');
+        try {
+          for (const collection of populatedSchema.collections) {
+            const table = collectionTableName(collection.id);
+            if (!legacySet.has(table)) continue;
+            const quotedTable = quoteIdent(table);
+            const tempTable = `${table}_s3_conv`;
+            const quotedTemp = quoteIdent(tempTable);
+            const tableDdl = fullDdl.filter(
+              (stmt) =>
+                stmt.startsWith(`CREATE TABLE ${quotedTable} `) ||
+                stmt.includes(` ON ${quotedTable} `)
+            );
+            if (tableDdl.length === 0) conversionRefusal('s3-convert-ddl-missing');
+            staged.exec(
+              tableDdl[0]!.replace(`CREATE TABLE ${quotedTable} `, `CREATE TABLE ${quotedTemp} `)
+            );
+            const fieldCols = collection.fields.map((field) => fieldColumnName(field.id));
+            const targetCols = [
+              'id',
+              'revision',
+              'created',
+              'updated',
+              'creator_kind',
+              'creator_id',
+              'creator_responsible_user_id',
+              'last_mutator_kind',
+              'last_mutator_id',
+              'last_mutator_responsible_user_id',
+              'create_request_id',
+              'last_request_id',
+              'write_schema_revision',
+              ...fieldCols,
+            ];
+            const insertStmt = staged.prepare(
+              `INSERT INTO ${quotedTemp} (${targetCols.map(quoteIdent).join(', ')}) VALUES (${targetCols.map(() => '?').join(', ')})`
+            );
+            for (const row of staged
+              .prepare<[], Record<string, unknown>>(`SELECT * FROM ${quotedTable} ORDER BY id`)
+              .all()) {
+              const creator = parseStrictPrincipalJson(
+                row.creator_json,
+                's3-convert-record-creator'
+              );
+              const mutator = parseStrictPrincipalJson(
+                row.last_mutator_json,
+                's3-convert-record-mutator'
+              );
+              insertStmt.run(
+                row.id,
+                row.revision,
+                row.created,
+                row.updated,
+                creator.kind,
+                creator.id,
+                creator.responsibleUserId,
+                mutator.kind,
+                mutator.id,
+                mutator.responsibleUserId,
+                row.create_request_id,
+                row.last_request_id,
+                row.write_schema_revision,
+                ...fieldCols.map((col) => row[col] ?? null)
+              );
+              convertedRecordCount += 1;
+            }
+            staged.exec(`DROP TABLE ${quotedTable}`);
+            staged.exec(`ALTER TABLE ${quotedTemp} RENAME TO ${quotedTable}`);
+            for (const indexSql of tableDdl.slice(1)) {
+              staged.exec(indexSql);
+            }
+          }
+        } finally {
+          staged.pragma('foreign_keys = ON');
+        }
+        const fkViolations = staged.pragma('foreign_key_check') as unknown[];
+        if (fkViolations.length > 0) conversionRefusal('s3-convert-fk-violation');
+      }
+
+      // 2b. Apply 0004 lossless `app_metadata` migration via the single Drizzle journal owner.
+      applyAppMigrations(staged);
+
+      // 2c. Full post-conversion verification before atomic swap.
+      const integrity = staged.pragma('integrity_check', { simple: true });
+      if (integrity !== 'ok') conversionRefusal('s3-convert-integrity-check');
+      const fkCheck = staged.pragma('foreign_key_check') as unknown[];
+      if (fkCheck.length > 0) conversionRefusal('s3-convert-fk-violation');
+
+      if (legacyMeta && populatedSchema) {
+        const rawRows = staged.prepare<[], RawAppMetadataRow>(METADATA_SQL).all();
+        if (rawRows.length !== 1) conversionRefusal('s3-convert-post-metadata-missing');
+        if (expectedDefinitionJson === undefined) {
+          verifyMetadata(rawRows, appRoot, legacyMeta.workspace_id, legacyMeta.app_id);
+        }
+        let verifiedCount = 0;
+        for (const collection of populatedSchema.collections) {
+          for (const row of staged
+            .prepare<[], Record<string, unknown>>(
+              `SELECT * FROM ${quoteIdent(collectionTableName(collection.id))} ORDER BY id`
+            )
+            .iterate()) {
+            projectRecord(collection, populatedSchema.schemaRevision, row);
+            verifiedCount += 1;
+          }
+        }
+        if (verifiedCount !== expectedRecordCount) {
+          conversionRefusal('s3-convert-record-count-mismatch');
+        }
+      }
+
+      if (staged.pragma('wal_checkpoint(TRUNCATE)', { simple: true }) !== 0) {
+        conversionRefusal('s3-convert-checkpoint');
+      }
+    } finally {
+      if (staged.open) staged.close();
+    }
+
+    sync(stagePath);
+    renameSync(stagePath, sqlitePath);
+    rmSync(`${sqlitePath}-wal`, { force: true });
+    rmSync(`${sqlitePath}-shm`, { force: true });
+    cleanupStagedDbFiles(stagePath);
+    sync(dirname(sqlitePath));
+
+    return {
+      converted: true,
+      alreadyS3: false,
+      appId: legacyMeta?.app_id ?? null,
+      workspaceId: legacyMeta?.workspace_id ?? null,
+      schemaDigest: legacyMeta?.schema_digest ?? null,
+      convertedCollectionTables: legacyCollectionNames.length,
+      convertedRecordCount,
+    };
+  } catch (error) {
+    cleanupStagedDbFiles(stagePath);
+    throw error;
+  }
+}
+
+/**
+ * S2 `ConvertA1DataRootOptions['convertLightAppSqlite']` adapter backed by the single S3 Light App
+ * converter (`convertPreS3LightAppInPlace`), refusing unsupported kernel format versions or
+ * mismatched definitions before modifying the staged SQLite file.
+ */
+export function convertLightAppSqliteForA1(args: {
+  readonly sqlitePath: string;
+  readonly metadata: {
+    readonly workspaceId: string;
+    readonly appId: string;
+    readonly definitionDigest: string;
+    readonly schemaRevision: number;
+    readonly appRevision: number;
+  };
+  readonly definitionJson: string;
+  readonly targetKernelFormatVersion: number;
+}): ConvertedLightAppSummary {
+  if (args.targetKernelFormatVersion !== LIGHT_APP_KERNEL_FORMAT_VERSION) {
+    conversionRefusal('s3-convert-unsupported-kernel-version');
+  }
+  const actualDigest = `sha256:${sha256Hex(args.definitionJson)}`;
+  if (actualDigest !== args.metadata.definitionDigest) {
+    conversionRefusal('s3-convert-definition-mismatch');
+  }
+  return convertPreS3LightAppInPlace({
+    sqlitePath: args.sqlitePath,
+    appRoot: dirname(dirname(args.sqlitePath)),
+    workspaceId: args.metadata.workspaceId,
+    appId: args.metadata.appId,
+    expectedDefinitionJson: args.definitionJson,
+  });
 }
