@@ -142,38 +142,44 @@ export function CompletionAcceptanceDetails({
           <p>None recorded.</p>
         ) : (
           <ul className="list-disc space-y-1 pl-5">
-            {acceptedCards.map((entry) => (
-              <li key={`${entry.cardId}:${entry.deliveryItemId}`} className="space-y-0.5">
-                <div>
-                  <CardRefText
-                    item={{
-                      id: entry.cardId,
-                      title: entry.title,
-                      revision: entry.cardRevision,
-                    }}
-                  />{' '}
-                  <span className="font-mono text-[11px] text-fg-muted">
-                    (requirement rev {entry.requirementRevision})
-                  </span>
-                </div>
-                <div className="break-all pl-2">
-                  <span className="font-bold text-fg-strong">Accepted delivery: </span>
-                  <span className="font-mono">{entry.deliveryItemId}</span>
-                </div>
-                {entry.resultRefs.length > 0 ? (
-                  <ul className="list-disc pl-6">
-                    {entry.resultRefs.map((ref) => (
-                      <li
-                        key={`${ref.artifactId}:${ref.artifactVersion}:${ref.digest}`}
-                        className="break-all font-mono text-[11px]"
-                      >
-                        Artifact {ref.artifactId} v{ref.artifactVersion} ({ref.digest})
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
-              </li>
-            ))}
+            {acceptedCards.map((entry) =>
+              entry.unavailable ? (
+                <li key={entry.key} className="text-fg-muted">
+                  {entry.message}
+                </li>
+              ) : (
+                <li key={`${entry.cardId}:${entry.deliveryItemId}`} className="space-y-0.5">
+                  <div>
+                    <CardRefText
+                      item={{
+                        id: entry.cardId,
+                        title: entry.title,
+                        revision: entry.cardRevision,
+                      }}
+                    />{' '}
+                    <span className="font-mono text-[11px] text-fg-muted">
+                      (requirement rev {entry.requirementRevision})
+                    </span>
+                  </div>
+                  <div className="break-all pl-2">
+                    <span className="font-bold text-fg-strong">Accepted delivery: </span>
+                    <span className="font-mono">{entry.deliveryItemId}</span>
+                  </div>
+                  {entry.resultRefs.length > 0 ? (
+                    <ul className="list-disc pl-6">
+                      {entry.resultRefs.map((ref) => (
+                        <li
+                          key={`${ref.artifactId}:${ref.artifactVersion}:${ref.digest}`}
+                          className="break-all font-mono text-[11px]"
+                        >
+                          Artifact {ref.artifactId} v{ref.artifactVersion} ({ref.digest})
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </li>
+              )
+            )}
           </ul>
         )}
       </div>
@@ -191,11 +197,22 @@ export function CompletionAcceptanceDetails({
         <div className="space-y-1">
           <p className="font-bold text-fg-strong">Evidence:</p>
           <ul className="list-disc pl-5">
-            {candidate.evidence.map((entry) => (
-              <li key={`${entry.kind}:${entry.id}:${entry.digest}`} className="break-all font-mono">
-                {entry.kind} {entry.id} {entry.digest}
-              </li>
-            ))}
+            {candidate.evidence
+              .map((entry, position) => ({ entry, key: `ev:${position + 1}` }))
+              .map(({ entry, key }) =>
+                entry.kind === 'unavailable' ? (
+                  <li key={key} className="text-fg-muted">
+                    {entry.message}
+                  </li>
+                ) : (
+                  <li
+                    key={`${entry.kind}:${entry.id}:${entry.digest}`}
+                    className="break-all font-mono"
+                  >
+                    {entry.kind} {entry.id} {entry.digest}
+                  </li>
+                )
+              )}
           </ul>
         </div>
       ) : null}

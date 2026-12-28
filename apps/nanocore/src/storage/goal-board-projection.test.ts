@@ -1,17 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import { allocateEntityId, type Item, PROTOCOL_VERSION, writeRetainedV1 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE } from '@openkit/protocol/retained';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { assertDispatchAllowedByBoard } from '../goals/goal-board-check.js';
 import { goalOperations } from '../goals/goal-commands.js';
-import { completionSelection } from '../goals/goal-results.js';
-import { goalSettleOperations } from '../goals/goal-settle-operations.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import { goalWakeOperations } from '../goals/goal-wake-operations.js';
-import { readProjectedGoal, readProjectedGoalGraph } from '../goals/index.js';
-import { createGate, getGate, respondGate } from '../history/gate.js';
+import {
+  isGoalGateApprovable,
+  projectGoalGateForReader,
+  readProjectedGoal,
+  readProjectedGoalGraph,
+} from '../goals/index.js';
 import { decodeStoredItem, readStoredItem } from '../history/history-events.js';
-import { readTurnRow } from '../history/history-records.js';
 import { readThreadTimeline } from '../history/thread-timeline.js';
 import {
   getItem,
@@ -23,7 +24,6 @@ import { endTurn, recordTurn } from '../history/work-history-writes.js';
 import { contentMount, storeContentBody } from './content-body.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import type { StorageReadTx } from './core-write-operation-table.js';
-import { readGoal } from './lifecycle-bindings-agents.js';
 import { CORE_CALLER, type UserStorageCaller } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
@@ -42,7 +42,7 @@ const MEMBER_ID = 'usr_00000000-0000-7000-8000-000000000302';
 const ADMIN_ID = 'usr_00000000-0000-7000-8000-000000000303';
 const WORKER_AGENT_ID = 'agent_codex_host';
 
-describe('Point 32 Item 3: Goal board projection withholds hidden Task details, completion refs, and upstreamChanged', () => {
+describe('Point 34: Uniform Goal board, Workspace-wide write boundary, and unavailable attachments', () => {
   let fixture: StorageFixture;
 
   beforeEach(() => {
@@ -53,20 +53,26 @@ describe('Point 32 Item 3: Goal board projection withholds hidden Task details, 
     fixture.close();
   });
 
+  /** Builds a caller carrying Workspace Policy boundary facts for both open and restricted Threads. */
   function userCaller(
     userId: string,
     isDeploymentAdministrator: boolean,
-    hiddenThreadIds: readonly string[] = []
+    options: {
+      readonly hiddenThreadIds?: readonly string[];
+      readonly restrictedThreadIds?: readonly string[];
+    } = {}
   ): UserStorageCaller {
+    const hidden = options.hiddenThreadIds ?? [];
+    const restricted = [...new Set([...hidden, ...(options.restrictedThreadIds ?? [])])];
     return {
       kind: 'user',
       userId,
       isDeploymentAdministrator,
       closed: {
         workspaceIds: [],
-        threadIds: [...hiddenThreadIds],
-        restrictedThreadIds: [...hiddenThreadIds],
-        restrictedBoundaries: Object.fromEntries(hiddenThreadIds.map((id) => [id, [id]])),
+        threadIds: [...hidden],
+        restrictedThreadIds: restricted,
+        restrictedBoundaries: Object.fromEntries(restricted.map((id) => [id, [id]])),
       },
     };
   }
@@ -92,7 +98,7 @@ describe('Point 32 Item 3: Goal board projection withholds hidden Task details, 
       actor: ownerActor,
       operation: 'goal.create',
       requestId,
-      intent: 'Coordinate restricted tasks safely',
+      intent: 'Coordinate shared Workspace work',
       delegation: {
         rootCardId: null,
         scope: {
@@ -131,7 +137,8 @@ describe('Point 32 Item 3: Goal board projection withholds hidden Task details, 
 
     const dispatch = async (
       card: { cardId: string; revision: number },
-      taskThreadId: string | null = null
+      taskThreadId: string | null = null,
+      caller: UserStorageCaller = ownerCaller
     ) => {
       const { value: coordTurnId } = await client.write(target, goalWakeOperations.ops.wake, {
         owner,
@@ -156,7 +163,7 @@ describe('Point 32 Item 3: Goal board projection withholds hidden Task details, 
       });
       const { value: task } = await client.write(target, goalTaskOperations.ops.dispatch, {
         ...address,
-        caller: ownerCaller,
+        caller,
         coordinatorTurnId: coordTurnId,
         taskThreadId,
         agentId: WORKER_AGENT_ID,
@@ -247,578 +254,391 @@ describe('Point 32 Item 3: Goal board projection withholds hidden Task details, 
     };
   }
 
-  it('hides upstreamChanged and emits waiting_restricted for hidden running, pending-question, and accepted Task work while keeping write checks whole', async () => {
-    const env = await setupGoalWithCards();
-    const { client, target, address, cardA, cardB, ownerCaller } = env;
+  it('produces one uniform board for every member and derives nothing when a Task is later narrowed', async () => {
+    const { dataRoot } = fixture;
+    const { address, cardA, cardB, dispatch, completeAndAccept } = await setupGoalWithCards();
 
-    // 1. Complete and accept Card A on an open Task Thread.
-    const taskA1 = await env.dispatch(cardA);
-    await env.completeAndAccept(cardA, taskA1, 'Card A v1 delivery');
+    const taskA1 = await dispatch(cardA);
+    await completeAndAccept(cardA, taskA1, 'Result A1');
 
-    // 2. Dispatch Card B on Task Thread T_B (while running, T_B is restricted for MEMBER_ID).
-    const taskB = await env.dispatch(cardB);
-    const memberRestrictedToB = userCaller(MEMBER_ID, false, [taskB.threadId]);
-
-    const memberWhileRunning = await client.read(target, goalOperations.ops.read, {
-      ...address,
-      caller: memberRestrictedToB,
+    // Before restriction: owner, member, and admin all receive the exact same GoalView.
+    const openOwner = userCaller(OWNER_ID, false);
+    const openMember = userCaller(MEMBER_ID, false);
+    const openAdmin = userCaller(ADMIN_ID, true);
+    const ownerView = await readProjectedGoal(dataRoot, address, {
+      caller: openOwner,
+      outputThreadId: null,
+      toModel: false,
     });
-    expect(memberWhileRunning.tasks.map((t) => t.threadId)).not.toContain(taskB.threadId);
-    expect(memberWhileRunning.detailsWithheld).toBe(true);
-    expect(memberWhileRunning.cards.find((c) => c.cardId === cardB.cardId)?.detailsWithheld).toBe(
-      true
+    const memberView = await readProjectedGoal(dataRoot, address, {
+      caller: openMember,
+      outputThreadId: null,
+      toModel: false,
+    });
+    const adminView = await readProjectedGoal(dataRoot, address, {
+      caller: openAdmin,
+      outputThreadId: null,
+      toModel: false,
+    });
+    expect(memberView).toEqual(ownerView);
+    expect(adminView).toEqual(ownerView);
+    expect(ownerView).not.toHaveProperty('detailsWithheld');
+    expect(ownerView.cards[0]).not.toHaveProperty('detailsWithheld');
+    expect(ownerView.board?.cardStates[cardA.cardId]?.status).toBe('done');
+
+    // A later Policy narrows taskA1 (owner still named in the restriction, member excluded).
+    const ownerAfterRestriction = userCaller(OWNER_ID, false, {
+      restrictedThreadIds: [taskA1.threadId],
+    });
+    const memberAfterRestriction = userCaller(MEMBER_ID, false, {
+      hiddenThreadIds: [taskA1.threadId],
+    });
+    const adminAfterRestriction = userCaller(ADMIN_ID, true, {
+      hiddenThreadIds: [taskA1.threadId],
+    });
+
+    const restrictedOwnerView = await readProjectedGoal(dataRoot, address, {
+      caller: ownerAfterRestriction,
+      outputThreadId: null,
+      toModel: false,
+    });
+    const restrictedMemberView = await readProjectedGoal(dataRoot, address, {
+      caller: memberAfterRestriction,
+      outputThreadId: null,
+      toModel: false,
+    });
+    const restrictedAdminView = await readProjectedGoal(dataRoot, address, {
+      caller: adminAfterRestriction,
+      outputThreadId: null,
+      toModel: false,
+    });
+
+    // Uniform board for ALL readers — even the owner who is named in the restriction.
+    expect(restrictedMemberView).toEqual(restrictedOwnerView);
+    expect(restrictedAdminView).toEqual(restrictedOwnerView);
+    expect(restrictedOwnerView.tasks).toEqual([]);
+    expect(
+      restrictedOwnerView.cards.find((c) => c.cardId === cardA.cardId)?.acceptedDelivery
+    ).toBeNull();
+    expect(restrictedOwnerView.board?.cardStates[cardA.cardId]?.status).not.toBe('done');
+    expect(restrictedOwnerView.board?.cardStates[cardB.cardId]?.blockedReasons).toContain(
+      `waiting_dependency:${cardA.cardId}`
     );
-    expect(memberWhileRunning.board?.cardStates[cardB.cardId]).toMatchObject({
-      status: 'blocked',
-      upstreamChanged: false,
-    });
-    expect(memberWhileRunning.board?.cardStates[cardB.cardId]?.blockedReasons).toContain(
+    expect(restrictedOwnerView.board?.cardStates[cardB.cardId]?.blockedReasons).not.toContain(
       'waiting_restricted'
     );
+    expect(JSON.stringify(restrictedOwnerView)).not.toContain(taskA1.threadId);
 
-    // 3. Start T_B, raise a pending user-input question on T_B, finish T_B's delivery without accepting it,
-    //    then revise Card A and accept a new delivery for Card A so Card B's hidden attempt is outdated.
-    const coreHistory = workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
-    await recordTurn(coreHistory, taskB.turnId, { start: true, items: [] });
-    const taskBTurnRev = readTurnRow(
-      readTxOf(fixture.workspace),
-      env.owner,
-      taskB.turnId
-    )!.revision;
-    await createGate(fixture.dataRoot, target, {
-      workspaceId: fixture.workspaceId,
-      threadId: taskB.threadId,
-      raisingTurnId: taskB.turnId,
-      requestItemId: allocateEntityId('it'),
-      kind: 'user-input',
-      requesterKind: 'worker',
-      responsibleUserId: OWNER_ID,
-      expectedGeneration: target.generation,
-      expectedTurnRevision: taskBTurnRev,
-      agentId: WORKER_AGENT_ID,
-      requestId: allocateEntityId('ar'),
-      prompt: 'Need confidential clarification',
-      questions: [
-        {
-          id: 'q1',
-          header: 'Clarification',
-          question: 'Confidential prompt?',
-          options: [{ label: 'Yes', description: 'Confirm' }],
-          isOther: false,
-          isSecret: false,
-        },
-      ],
-      blocking: false,
+    // Continuing the now-restricted Task is refused at write with the Point 34 reason.
+    await expect(dispatch(cardA, taskA1.threadId, ownerAfterRestriction)).rejects.toMatchObject({
+      code: 'goal_workspace_visibility_required',
     });
-    await endTurn(coreHistory, taskB.turnId, { outcome: 'completed' });
+  });
 
-    const memberWithHiddenQuestion = await client.read(target, goalOperations.ops.read, {
-      ...address,
-      caller: memberRestrictedToB,
-    });
-    expect(memberWithHiddenQuestion.board?.cardStates[cardB.cardId]).toMatchObject({
-      status: 'blocked',
-      upstreamChanged: false,
-    });
-    expect(memberWithHiddenQuestion.board?.cardStates[cardB.cardId]?.blockedReasons).toEqual([
-      'waiting_restricted',
-    ]);
-    expect(JSON.stringify(memberWithHiddenQuestion)).not.toContain(taskB.threadId);
+  it('refuses linking narrower material at write and projects later-narrowed attachments and requests uniformly', async () => {
+    const { dataRoot, workspaceId } = fixture;
+    const { client, target, owner, contentRoot, ownerCaller, ownerActor, address, goalId, cardA } =
+      await setupGoalWithCards();
 
-    // Revise Card A requirement and accept a newer Card A delivery so T_B is outdated.
-    const { value: editedA } = await client.write(target, goalOperations.ops['goal.card.edit'], {
+    // Create an ordinary Workspace note on a second open Goal, then restrict that Thread.
+    const { value: secondGoal } = await client.write(target, goalOperations.ops['goal.create'], {
+      workspaceId,
+      caller: ownerCaller,
+      actor: ownerActor,
+      operation: 'goal.create',
+      requestId: randomUUID(),
+      intent: 'Second Goal for source link',
+    });
+    const sourceThreadId = secondGoal.goal!.threadId;
+    await client.write(target, goalOperations.ops['goal.entry.add'], {
+      workspaceId,
+      threadId: sourceThreadId,
+      goalId: secondGoal.goal!.goalId,
+      caller: ownerCaller,
+      actor: ownerActor,
+      operation: 'goal.entry.add',
+      requestId: randomUUID(),
+      contentRoot,
+      entry: {
+        goalId: secondGoal.goal!.goalId,
+        kind: 'note',
+        cardId: null,
+        cardRevision: null,
+        body: 'Shared source note',
+      },
+    });
+    const sourceItems = await listThreadItems(
+      workspaceHistory(dataRoot, workspaceId, CORE_CALLER),
+      sourceThreadId
+    );
+    const sourceItem = sourceItems.find(
+      (item) => item.type === 'status' && item.goalEntry?.kind === 'note'
+    )!;
+    const pin = {
+      kind: 'item' as const,
+      threadId: sourceThreadId,
+      turnId: sourceItem.turnId,
+      itemId: sourceItem.id,
+      digest: `sha256:${sha256CanonicalJson(sourceItem)}`,
+    };
+
+    // 1. Linking while sourceThreadId is restricted is refused EVEN when caller can read it.
+    const ownerCanReadRestricted = userCaller(OWNER_ID, false, {
+      restrictedThreadIds: [sourceThreadId],
+    });
+    await expect(
+      client.write(target, goalOperations.ops['goal.card.create'], {
+        ...address,
+        caller: ownerCanReadRestricted,
+        actor: ownerActor,
+        operation: 'goal.card.create',
+        requestId: randomUUID(),
+        description: 'Attempt to link restricted note',
+        disposition: 'selected',
+        upstreamInputs: [pin],
+      })
+    ).rejects.toMatchObject({
+      code: 'goal_workspace_visibility_required',
+      message:
+        'Goal work is visible to the whole Workspace. Share the selected material, or work in private and share the result.',
+    });
+
+    // Linking a restricted originThreadId on goal.create is also refused.
+    await expect(
+      client.write(target, goalOperations.ops['goal.create'], {
+        workspaceId,
+        caller: ownerCanReadRestricted,
+        actor: ownerActor,
+        operation: 'goal.create',
+        requestId: randomUUID(),
+        intent: 'Cannot link restricted origin',
+        originThreadId: sourceThreadId,
+      })
+    ).rejects.toMatchObject({
+      code: 'goal_workspace_visibility_required',
+    });
+
+    // An existing restricted Goal refuses new links (conversation link, card input link).
+    const ownerOfRestrictedGoal = userCaller(OWNER_ID, false, {
+      restrictedThreadIds: [sourceThreadId],
+    });
+    await expect(
+      client.write(target, goalOperations.ops['goal.conversation.link'], {
+        workspaceId,
+        threadId: sourceThreadId,
+        goalId: secondGoal.goal!.goalId,
+        caller: ownerOfRestrictedGoal,
+        actor: ownerActor,
+        operation: 'goal.conversation.link',
+        requestId: randomUUID(),
+      })
+    ).rejects.toMatchObject({
+      code: 'goal_workspace_visibility_required',
+    });
+
+    // 2. Link while workspace-wide open, then propose a board change citing it, then narrow it later.
+    await client.write(target, goalOperations.ops['goal.card.edit'], {
       ...address,
       caller: ownerCaller,
-      actor: env.ownerActor,
+      actor: ownerActor,
       operation: 'goal.card.edit',
       requestId: randomUUID(),
       cardId: cardA.cardId,
       expectedRevision: cardA.revision,
-      description: 'Card A revised',
+      description: 'Card A with pinned input',
+      upstreamInputs: [pin],
     });
-    const cardAv2 = editedA.cards.find((c) => c.cardId === cardA.cardId)!;
-    const taskA2 = await env.dispatch(cardAv2);
-    await env.completeAndAccept(cardAv2, taskA2, 'Card A v2 delivery');
-
-    // Owner sees upstreamChanged: true on Card B; Member who cannot read T_B must NOT see upstreamChanged!
-    const ownerView = await client.read(target, goalOperations.ops.read, {
-      ...address,
-      caller: ownerCaller,
-    });
-    expect(ownerView.board?.cardStates[cardB.cardId]?.upstreamChanged).toBe(true);
-    expect(
-      ownerView.board?.issues.some(
-        (issue) => issue.code === 'upstream_changed' && issue.cardIds.includes(cardB.cardId)
-      )
-    ).toBe(true);
-
-    const memberView = await client.read(target, goalOperations.ops.read, {
-      ...address,
-      caller: memberRestrictedToB,
-    });
-    expect(memberView.board?.cardStates[cardB.cardId]?.upstreamChanged).toBe(false);
-    expect(
-      memberView.board?.issues.some(
-        (issue) => issue.code === 'upstream_changed' && issue.cardIds.includes(cardB.cardId)
-      )
-    ).toBe(false);
-  });
-
-  it('withholds protected accepted delivery IDs from completion exactIntent and accepted disposition while keeping full completionSelection', async () => {
-    const env = await setupGoalWithCards();
-    const { client, target, address, cardA, cardB, ownerCaller, ownerActor, goalId, threadId } =
-      env;
-
-    // Complete and accept Card A on Task Thread T_A, and cut Card B so Card A is the sole selected card.
-    const taskA = await env.dispatch(cardA);
-    const { deliveryItemId } = await env.completeAndAccept(cardA, taskA, 'Secret Card A delivery');
-    await client.write(target, goalOperations.ops['goal.card.cancel'], {
+    const proposed = await client.write(target, goalOperations.ops['goal.change.propose'], {
       ...address,
       caller: ownerCaller,
       actor: ownerActor,
-      operation: 'goal.card.cancel',
+      operation: 'goal.change.propose',
       requestId: randomUUID(),
-      cardId: cardB.cardId,
-      expectedRevision: cardB.revision,
-      reason: 'Not needed',
-      modelRole: null,
+      summary: 'Create card citing shared note',
+      operations: [
+        {
+          op: 'card.create',
+          description: 'Proposed card with pin',
+          disposition: 'selected',
+          upstreamInputs: [pin],
+        },
+      ],
+      applyDirectly: false,
     });
+    const pendingReq = proposed.value.requests[0]!;
 
-    // Propose completion acceptance referencing Card A's delivery (submitted by a running Coordinator Turn).
+    // Later Policy restricts sourceThreadId: both owner and member see uniform unavailable state.
+    const memberRestricted = userCaller(MEMBER_ID, false, {
+      hiddenThreadIds: [sourceThreadId],
+    });
+    const ownerViewAfter = await readProjectedGoal(dataRoot, address, {
+      caller: ownerCanReadRestricted,
+      outputThreadId: null,
+      toModel: false,
+    });
+    const memberViewAfter = await readProjectedGoal(dataRoot, address, {
+      caller: memberRestricted,
+      outputThreadId: null,
+      toModel: false,
+    });
+    expect(memberViewAfter).toEqual(ownerViewAfter);
+    const projectedCardA = ownerViewAfter.cards.find((c) => c.cardId === cardA.cardId)!;
+    expect(projectedCardA.upstreamInputs).toEqual([
+      { kind: 'unavailable', message: GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE },
+    ]);
+    expect(ownerViewAfter.board?.cardStates[cardA.cardId]).toMatchObject({
+      status: 'blocked',
+      blockedReasons: ['attachment_unavailable'],
+    });
+    // The pending request is shown to every member with its attachment in unavailable state.
+    expect(ownerViewAfter.requests).toHaveLength(1);
+    expect(ownerViewAfter.requests[0]!.exactIntent).toMatchObject({
+      operations: [
+        {
+          op: 'card.create',
+          upstreamInputs: [{ kind: 'unavailable', message: GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE }],
+        },
+      ],
+    });
+    expect(JSON.stringify(ownerViewAfter)).not.toContain(sourceThreadId);
+    expect(JSON.stringify(ownerViewAfter)).not.toContain(sourceItem.id);
+
+    // Gate projection returns visible: true + hasUnavailableAttachments: true, and approval is refused.
+    const gateProjection = await projectGoalGateForReader(
+      dataRoot,
+      {
+        requestId: pendingReq.requestId,
+        workspaceId,
+        threadId: address.threadId,
+        kind: 'approval',
+        serverId: null,
+        governedIntent: { operation: 'goal.change.propose', goalId },
+      },
+      { caller: memberRestricted, outputThreadId: null, toModel: false }
+    );
+    expect(gateProjection.isGoalGate).toBe(true);
+    expect(gateProjection.visible).toBe(true);
+    expect(gateProjection.hasUnavailableAttachments).toBe(true);
+    expect(JSON.stringify(gateProjection.projectedIntent)).toContain(
+      GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE
+    );
+    expect(JSON.stringify(gateProjection.projectedIntent)).not.toContain(sourceItem.id);
+
+    await expect(
+      isGoalGateApprovable(
+        dataRoot,
+        {
+          workspaceId,
+          threadId: address.threadId,
+          goalId,
+          pendingRequestId: pendingReq.requestId,
+        },
+        ownerCanReadRestricted
+      )
+    ).rejects.toMatchObject({ code: 'goal_attachment_unavailable' });
+
+    // Removing the unavailable pin from cardA still works and unblocks the card.
+    await client.write(target, goalOperations.ops['goal.card.edit'], {
+      ...address,
+      caller: ownerCanReadRestricted,
+      actor: ownerActor,
+      operation: 'goal.card.edit',
+      requestId: randomUUID(),
+      cardId: cardA.cardId,
+      expectedRevision: 1,
+      description: 'Card A cleared',
+      upstreamInputs: [],
+    });
+    const afterClear = await readProjectedGoal(dataRoot, address, {
+      caller: ownerCanReadRestricted,
+      outputThreadId: null,
+      toModel: false,
+    });
+    expect(afterClear.cards.find((c) => c.cardId === cardA.cardId)?.upstreamInputs).toEqual([]);
+    expect(afterClear.board?.cardStates[cardA.cardId]?.status).toBe('ready');
+
+    // Graph agrees with the same single reader under Worker Task scope.
+    const workerGraph = await readProjectedGoalGraph(
+      dataRoot,
+      { ...address, cardId: cardA.cardId },
+      {
+        caller: ownerCanReadRestricted,
+        outputThreadId: address.threadId,
+        toModel: true,
+        workerTaskScope: { cardId: cardA.cardId, threadId: address.threadId },
+      }
+    );
+    expect(workerGraph.blockers).toEqual([]);
+
+    // Propose a completion citing the open source item, then project it after sourceThreadId is restricted.
     const { value: coordTurnId } = await client.write(target, goalWakeOperations.ops.wake, {
-      owner: env.owner,
+      owner,
       caller: CORE_CALLER,
       goalId,
-      contentRoot: env.contentRoot,
+      contentRoot,
       captureCoverage: { scope: 'server', value: 'off' },
     });
-    if (!coordTurnId) throw new Error('Expected Coordinator wake for completion proposal.');
-    const { value: proposedView } = await client.write(
+    expect(coordTurnId).toBeTruthy();
+    const completionProposed = await client.write(
       target,
       goalOperations.ops['goal.completion.accept'],
       {
         ...address,
         caller: ownerCaller,
         actor: ownerActor,
-        coordinatorTurnId: coordTurnId,
+        coordinatorTurnId: coordTurnId!,
         operation: 'goal.completion.accept',
         requestId: randomUUID(),
-        contentRoot: env.contentRoot,
+        contentRoot,
         candidate: {
           intentRevision: 0,
-          intent: 'Coordinate restricted tasks safely',
-          evidence: [{ kind: 'item', id: deliveryItemId }],
+          intent: 'Coordinate shared Workspace work',
+          evidence: [{ kind: 'item', id: sourceItem.id }],
           unresolvedWork: [],
-          summary: 'Secret Card A delivery completed the goal.',
+          summary: 'Done',
         },
       }
     );
-    await endTurn(
-      workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER),
-      coordTurnId,
+    await endTurn(workspaceHistory(dataRoot, workspaceId, CORE_CALLER), coordTurnId!, {
+      outcome: 'completed',
+    });
+    const completionReq = completionProposed.value.requests.find(
+      (req) => req.operation === 'goal.completion.accept'
+    )!;
+    const completionProjection = await projectGoalGateForReader(
+      dataRoot,
       {
-        outcome: 'completed',
-      }
+        requestId: completionReq.requestId,
+        workspaceId,
+        threadId: address.threadId,
+        kind: 'approval',
+        serverId: null,
+        governedIntent: { operation: 'goal.completion.accept', goalId },
+      },
+      { caller: memberRestricted, outputThreadId: null, toModel: false }
     );
-    const pendingReq = proposedView.requests.find((r) => r.operation === 'goal.completion.accept');
-    expect(pendingReq).toBeDefined();
-
-    // An unnamed Admin who cannot read restricted Task Thread T_A must NOT see the incomplete completion request at all (Point 33)!
-    const adminWithoutTA = userCaller(ADMIN_ID, true, [taskA.threadId]);
-    const adminPendingView = await readProjectedGoal(fixture.dataRoot, address, {
-      caller: adminWithoutTA,
-      outputThreadId: null,
-      toModel: false,
-    });
-    const adminReq = adminPendingView.requests.find((r) => r.requestId === pendingReq!.requestId);
-    expect(adminReq).toBeUndefined();
-    expect(adminPendingView.detailsWithheld).toBe(true);
-    expect(JSON.stringify(adminPendingView)).not.toContain(deliveryItemId);
-    expect(JSON.stringify(adminPendingView)).not.toContain(taskA.threadId);
-
-    // Owner approves the completion request.
-    const authority = {
-      isDeploymentAdministrator: false,
-      policyPermits: true,
-      policyVersionId: 'pol_v1',
-    };
-    const gate = await getGate(fixture.dataRoot, target, pendingReq!.requestId, {
-      actorId: OWNER_ID,
-      actorAuthority: authority,
-    });
-    expect(gate).not.toBeNull();
-    const expectedTurnRevision = readTurnRow(
-      readTxOf(fixture.workspace),
-      env.owner,
-      pendingReq!.turnId
-    )!.revision;
-    await respondGate(fixture.dataRoot, target, {
-      reader: ownerCaller,
-      approvalRequestId: pendingReq!.requestId,
-      workspaceId: fixture.workspaceId,
-      threadId,
-      turnId: pendingReq!.turnId,
-      decision: 'granted',
-      actorId: OWNER_ID,
-      actorAuthority: authority,
-      requestId: randomUUID(),
-      expectedUpdatedAt: gate!.updatedAt,
-      expectedGeneration: target.generation,
-      expectedTurnRevision,
-    });
-    await client.write(target, goalSettleOperations.ops.settle, {
-      owner: env.owner,
-      caller: CORE_CALLER,
-      goalId,
-      contentRoot: env.contentRoot,
-    });
-
-    // Owner still sees the exact accepted disposition with deliveryItemId.
-    const ownerAccepted = await client.read(target, goalOperations.ops.read, {
-      ...address,
-      caller: ownerCaller,
-    });
-    expect(ownerAccepted.goal?.disposition?.kind).toBe('accepted');
-    if (ownerAccepted.goal?.disposition?.kind === 'accepted') {
-      expect(ownerAccepted.goal.disposition.candidate.acceptedCards[0]?.deliveryItemId).toBe(
-        deliveryItemId
-      );
-    }
-
-    // Member and unnamed Admin who cannot read T_A see kind === 'accepted' with the protected detail withheld and detailsWithheld === true.
-    const memberWithoutTA = userCaller(MEMBER_ID, false, [taskA.threadId]);
-    for (const reader of [memberWithoutTA, adminWithoutTA]) {
-      const view = await client.read(target, goalOperations.ops.read, {
-        ...address,
-        caller: reader,
-      });
-      const serialized = JSON.stringify(view);
-      expect(serialized).not.toContain(deliveryItemId);
-      expect(serialized).not.toContain(taskA.threadId);
-      expect(view.detailsWithheld).toBe(true);
-      expect(view.goal?.disposition?.kind).toBe('accepted');
-      if (view.goal?.disposition?.kind === 'accepted') {
-        expect(view.goal.disposition.candidate.acceptedCards).toEqual([]);
-        expect(view.goal.disposition.candidate.evidence).toEqual([]);
-        expect(view.goal.disposition.candidate.unresolvedWork).toEqual([]);
-      }
-      const cardView = view.cards.find((c) => c.cardId === cardA.cardId);
-      expect(cardView?.acceptedDelivery).toBeNull();
-      expect(cardView?.detailsWithheld).toBe(true);
-    }
-
-    // Write-side completionSelection still sees the full board (including T_A).
-    const readTx = readTxOf(fixture.workspace);
-    const goalRow = readGoal(readTx, { workspaceId: fixture.workspaceId, goalId })!;
-    const fullSelection = completionSelection(readTx, goalRow.goal, env.contentRoot);
-    expect(fullSelection.acceptedCards).toHaveLength(1);
-    expect(fullSelection.acceptedCards[0]?.deliveryItemId).toBe(deliveryItemId);
-    expect(typeof assertDispatchAllowedByBoard).toBe('function');
-  });
-
-  it('Blocker D: restricting upstream Task T_A never emits false upstreamChanged on unchanged B and never revives an older visible acceptance', async () => {
-    const env = await setupGoalWithCards();
-    const { client, target, address, cardA, cardB, ownerCaller } = env;
-
-    // 1. Accept Card A on Task Thread T_A1.
-    const taskA1 = await env.dispatch(cardA);
-    const { deliveryItemId: deliveryA1 } = await env.completeAndAccept(
-      cardA,
-      taskA1,
-      'Card A v1 delivery'
-    );
-
-    // 2. Start Card B on open Task Thread T_B against that exact A delivery.
-    const taskB = await env.dispatch(cardB);
-
-    // 3. Member cannot read T_A1, but still reads Goal and T_B.
-    const memberRestrictedToA1 = userCaller(MEMBER_ID, false, [taskA1.threadId]);
-    const readWhileRunning = await client.read(target, goalOperations.ops.read, {
-      ...address,
-      caller: memberRestrictedToA1,
-    });
-    expect(JSON.stringify(readWhileRunning)).not.toContain(taskA1.threadId);
-    expect(JSON.stringify(readWhileRunning)).not.toContain(deliveryA1);
-    expect(readWhileRunning.detailsWithheld).toBe(true);
-    expect(
-      readWhileRunning.cards.find((c) => c.cardId === cardA.cardId)?.acceptedDelivery
-    ).toBeNull();
-    expect(readWhileRunning.cards.find((c) => c.cardId === cardA.cardId)?.detailsWithheld).toBe(
-      true
-    );
-    expect(readWhileRunning.cards.find((c) => c.cardId === cardB.cardId)?.detailsWithheld).toBe(
-      true
-    );
-    expect(readWhileRunning.board?.cardStates[cardA.cardId]).toMatchObject({
-      status: 'blocked',
-      blockedReasons: ['waiting_restricted'],
-      upstreamChanged: false,
-    });
-    expect(readWhileRunning.board?.cardStates[cardB.cardId]).toMatchObject({
-      status: 'running',
-      upstreamChanged: false,
-    });
-    expect(
-      readWhileRunning.board?.issues.some(
-        (issue) => issue.code === 'upstream_changed' && issue.cardIds.includes(cardB.cardId)
-      )
-    ).toBe(false);
-
-    // Single reader projection agrees on cardStates and issues: no false upstreamChanged warning.
-    const projectedWhileRunning = await readProjectedGoal(fixture.dataRoot, address, {
-      caller: memberRestrictedToA1,
-      outputThreadId: null,
-      toModel: false,
-    });
-    expect(projectedWhileRunning.board?.cardStates[cardB.cardId]?.upstreamChanged).toBe(false);
-    expect(
-      projectedWhileRunning.board?.issues.some(
-        (issue) => issue.code === 'upstream_changed' && issue.cardIds.includes(cardB.cardId)
-      )
-    ).toBe(false);
-
-    // 4. Complete and accept Card B on visible T_B against exact A1: B is done, still no false upstreamChanged.
-    const { deliveryItemId: deliveryB } = await env.completeAndAccept(
-      cardB,
-      taskB,
-      'Card B delivery'
-    );
-    const readAfterBAccepted = await client.read(target, goalOperations.ops.read, {
-      ...address,
-      caller: memberRestrictedToA1,
-    });
-    expect(readAfterBAccepted.board?.cardStates[cardB.cardId]).toMatchObject({
-      status: 'done',
-      blockedReasons: [],
-      upstreamChanged: false,
-    });
-    expect(
-      readAfterBAccepted.board?.issues.some(
-        (issue) => issue.code === 'upstream_changed' && issue.cardIds.includes(cardB.cardId)
-      )
-    ).toBe(false);
-    expect(
-      readAfterBAccepted.cards.find((c) => c.cardId === cardB.cardId)?.acceptedDelivery?.itemId
-    ).toBe(deliveryB);
-    expect(readAfterBAccepted.cards.find((c) => c.cardId === cardB.cardId)?.detailsWithheld).toBe(
-      true
-    );
-
-    // 5. Revival & hidden-upstream-change checks:
-    //    Dispatch a SECOND attempt T_A2 on Card A (same requirementRevision!) and restrict ONLY T_A2.
-    //    Member can still read T_A1 (older visible acceptance) and T_B, but NOT T_A2.
-    const taskA2 = await env.dispatch(cardA);
-    const memberRestrictedToA2 = userCaller(MEMBER_ID, false, [taskA2.threadId]);
-
-    const readDuringA2 = await client.read(target, goalOperations.ops.read, {
-      ...address,
-      caller: memberRestrictedToA2,
-    });
-    expect(JSON.stringify(readDuringA2)).not.toContain(taskA2.threadId);
-    // Older visible acceptance T_A1 MUST NOT be revived!
-    expect(readDuringA2.cards.find((c) => c.cardId === cardA.cardId)?.acceptedDelivery).toBeNull();
-    expect(readDuringA2.cards.find((c) => c.cardId === cardA.cardId)?.detailsWithheld).toBe(true);
-    expect(readDuringA2.board?.cardStates[cardA.cardId]).toMatchObject({
-      status: 'blocked',
-      blockedReasons: ['waiting_restricted'],
-      upstreamChanged: false,
-    });
-    // Derived upstreamChanged signal on B caused by hidden T_A2 MUST be withheld!
-    expect(readDuringA2.board?.cardStates[cardB.cardId]?.upstreamChanged).toBe(false);
-    expect(
-      readDuringA2.board?.issues.some(
-        (issue) => issue.code === 'upstream_changed' && issue.cardIds.includes(cardB.cardId)
-      )
-    ).toBe(false);
-    // Graph must also withhold the superseded visible acceptance of A (A is a blocker for B).
-    const graphDuringA2 = await readProjectedGoalGraph(
-      fixture.dataRoot,
-      { ...address, cardId: cardB.cardId },
-      { caller: memberRestrictedToA2, outputThreadId: null, toModel: false }
-    );
-    expect(graphDuringA2.blockers).toContain(cardA.cardId);
-
-    // Complete and accept T_A2: Owner sees B upstreamChanged: true; Member restricted from T_A2
-    // must still see neither revived T_A1 nor hidden T_A2 nor derived upstreamChanged on B!
-    await env.completeAndAccept(cardA, taskA2, 'Card A v2 secret delivery');
-
-    const ownerAfterA2 = await client.read(target, goalOperations.ops.read, {
-      ...address,
-      caller: ownerCaller,
-    });
-    expect(ownerAfterA2.board?.cardStates[cardB.cardId]?.upstreamChanged).toBe(true);
-    expect(
-      ownerAfterA2.board?.issues.some(
-        (issue) => issue.code === 'upstream_changed' && issue.cardIds.includes(cardB.cardId)
-      )
-    ).toBe(true);
-
-    const memberAfterA2 = await client.read(target, goalOperations.ops.read, {
-      ...address,
-      caller: memberRestrictedToA2,
-    });
-    expect(JSON.stringify(memberAfterA2)).not.toContain(taskA2.threadId);
-    expect(memberAfterA2.cards.find((c) => c.cardId === cardA.cardId)?.acceptedDelivery).toBeNull();
-    expect(memberAfterA2.board?.cardStates[cardA.cardId]).toMatchObject({
-      status: 'blocked',
-      blockedReasons: ['waiting_restricted'],
-      upstreamChanged: false,
-    });
-    expect(memberAfterA2.board?.cardStates[cardB.cardId]?.upstreamChanged).toBe(false);
-    expect(
-      memberAfterA2.board?.issues.some(
-        (issue) => issue.code === 'upstream_changed' && issue.cardIds.includes(cardB.cardId)
-      )
-    ).toBe(false);
-    // Point 33: detailsWithheld is card-local (never propagated from upstream cardA to cardB).
-    expect(memberAfterA2.detailsWithheld).toBe(true);
-    expect(memberAfterA2.cards.find((c) => c.cardId === cardA.cardId)?.detailsWithheld).toBe(true);
-    expect(
-      memberAfterA2.cards.find((c) => c.cardId === cardB.cardId)?.detailsWithheld
-    ).toBeUndefined();
-    expect(memberAfterA2.board?.cardStates[cardB.cardId]?.blockedReasons).toEqual([
-      `waiting_dependency:${cardA.cardId}`,
-    ]);
-  });
-
-  it('Point 33 (D.1 + D.2 + E-1): redacts hidden reviewer deliveryItemId on link and attempt, and suppresses transitive upstreamChanged across A -> B -> C', async () => {
-    const env = await setupGoalWithCards();
-    const { client, target, address, cardA, cardB, ownerCaller, ownerActor, goalId } = env;
-
-    // Create card C depending on card B so chain is A -> B -> C.
-    const { value: withC } = await client.write(target, goalOperations.ops['goal.card.create'], {
-      ...address,
-      caller: ownerCaller,
-      actor: ownerActor,
-      operation: 'goal.card.create',
-      requestId: randomUUID(),
-      description: 'Card C downstream of B',
-      disposition: 'selected',
-      dependsOn: [cardB.cardId],
-    });
-    const cardC = withC.cards.find((c) => c.description === 'Card C downstream of B')!;
-
-    // Accept A1 -> B1 -> C1 visibly.
-    const taskA1 = await env.dispatch(cardA);
-    const { deliveryItemId: deliveryA1 } = await env.completeAndAccept(cardA, taskA1, 'A1');
-
-    // D.1: Dispatch an open reviewer Task R for deliveryA1, then hide ONLY taskA1 from Member.
-    const { value: coordTurnForReview } = await client.write(target, goalWakeOperations.ops.wake, {
-      owner: env.owner,
-      caller: CORE_CALLER,
-      goalId,
-      contentRoot: env.contentRoot,
-      captureCoverage: { scope: 'server', value: 'off' },
-    });
-    const reviewerR = (
-      await client.write(target, goalTaskOperations.ops.dispatch, {
-        ...address,
-        caller: ownerCaller,
-        coordinatorTurnId: coordTurnForReview!,
-        cardId: cardA.cardId,
-        cardRevision: cardA.revision,
-        intentRevision: 0,
-        agentId: WORKER_AGENT_ID,
-        role: 'reviewer',
-        deliveryItemId: deliveryA1,
-        taskThreadId: null,
-        cadenceTickAt: null,
-        requestId: randomUUID(),
-        contentRoot: env.contentRoot,
-        name: 'Reviewer for A1',
-        text: 'Review A1 delivery.',
-        facts: {
-          text: 'Review A1 delivery.',
-          agentId: WORKER_AGENT_ID,
-          agentProfileId: null,
-          configVersion: null,
-          captureCoverage: { scope: 'server', value: 'off' },
-        },
-        hasRoom: true,
-      })
-    ).value;
-    await endTurn(
-      workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER),
-      coordTurnForReview!,
-      { outcome: 'completed' }
-    );
-
-    const memberHidingA1 = userCaller(MEMBER_ID, false, [taskA1.threadId]);
-    const viewWithVisibleReviewer = await readProjectedGoal(fixture.dataRoot, address, {
-      caller: memberHidingA1,
-      outputThreadId: null,
-      toModel: false,
-    });
-    expect(JSON.stringify(viewWithVisibleReviewer)).not.toContain(deliveryA1);
-    const projectedReviewerTask = viewWithVisibleReviewer.tasks.find(
-      (t) => t.threadId === reviewerR.threadId
-    );
-    expect(projectedReviewerTask).toBeDefined();
-    expect(projectedReviewerTask?.deliveryItemId).toBeNull();
-    expect(projectedReviewerTask?.turns[0]?.attempt?.deliveryItemId).toBeNull();
-    expect(
-      viewWithVisibleReviewer.cards.find((c) => c.cardId === cardA.cardId)?.detailsWithheld
-    ).toBe(true);
-    // E-1: cardB waits on cardA via waiting_dependency (not waiting_restricted) with no upstream detailsWithheld.
-    expect(viewWithVisibleReviewer.board?.cardStates[cardB.cardId]?.blockedReasons).toEqual([
-      `waiting_dependency:${cardA.cardId}`,
-    ]);
-    expect(
-      viewWithVisibleReviewer.cards.find((c) => c.cardId === cardB.cardId)?.detailsWithheld
-    ).toBeUndefined();
-
-    // Complete B1 and C1 cleanly against A1 (post a note first so the Goal is due to wake after reviewerR).
-    await client.write(target, goalOperations.ops['goal.entry.add'], {
-      ...address,
-      caller: ownerCaller,
-      actor: ownerActor,
-      operation: 'goal.entry.add',
-      requestId: randomUUID(),
-      contentRoot: env.contentRoot,
-      entry: {
-        kind: 'note',
-        goalId,
-        cardId: cardB.cardId,
-        cardRevision: cardB.revision,
-        body: 'Ready to start Card B.',
+    expect(completionProjection.visible).toBe(true);
+    expect(completionProjection.hasUnavailableAttachments).toBe(true);
+    expect(completionProjection.projectedIntent).toMatchObject({
+      candidate: {
+        evidence: [{ kind: 'unavailable', message: GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE }],
       },
     });
-    const taskB1 = await env.dispatch(cardB);
-    await env.completeAndAccept(cardB, taskB1, 'B1');
-    const taskC1 = await env.dispatch(cardC);
-    await env.completeAndAccept(cardC, taskC1, 'C1');
-
-    // D.2: Start hidden A2 on card A; Member can read A1, B1, C1, but NOT A2.
-    const taskA2 = await env.dispatch(cardA);
-    const memberHidingA2 = userCaller(MEMBER_ID, false, [taskA2.threadId]);
-    const viewChain = await readProjectedGoal(fixture.dataRoot, address, {
-      caller: memberHidingA2,
-      outputThreadId: null,
-      toModel: false,
-    });
-    expect(JSON.stringify(viewChain)).not.toContain(taskA2.threadId);
-    expect(viewChain.board?.cardStates[cardB.cardId]?.upstreamChanged).toBe(false);
-    expect(viewChain.board?.cardStates[cardC.cardId]?.upstreamChanged).toBe(false);
-    expect(viewChain.board?.issues.some((issue) => issue.code === 'upstream_changed')).toBe(false);
-    expect(viewChain.cards.find((c) => c.cardId === cardA.cardId)?.detailsWithheld).toBe(true);
-    expect(viewChain.cards.find((c) => c.cardId === cardB.cardId)?.detailsWithheld).toBeUndefined();
-    expect(viewChain.cards.find((c) => c.cardId === cardC.cardId)?.detailsWithheld).toBeUndefined();
   });
 
-  it('Blocker B: strips designatedKnowledgePages from new and existing stored goalBoardChange history on every read path', async () => {
+  it('strips designatedKnowledgePages from new and existing stored goalBoardChange history on every read path', async () => {
     const env = await setupGoalWithCards();
     const { client, target, address, ownerCaller, ownerActor, owner, threadId, goalId } = env;
 
-    // 1. New board write with designatedKnowledgePages must not persist them in goalBoardChange.
     await client.write(target, goalOperations.ops['goal.card.create'], {
       ...address,
       caller: ownerCaller,
       actor: ownerActor,
       operation: 'goal.card.create',
       requestId: randomUUID(),
-      description: 'Card with sensitive page',
+      description: 'Card with workspace page',
       disposition: 'selected',
-      designatedKnowledgePages: ['sensitive-new-page'],
+      designatedKnowledgePages: ['workspace-guide'],
     });
 
     const memberCaller = userCaller(MEMBER_ID, false);
@@ -828,15 +648,13 @@ describe('Point 32 Item 3: Goal board projection withholds hidden Task details, 
       (item) =>
         item.type === 'status' &&
         item.goalBoardChange?.operations.some(
-          (op) => op.op === 'card.create' && op.description === 'Card with sensitive page'
+          (op) => op.op === 'card.create' && op.description === 'Card with workspace page'
         )
     );
     expect(changeItem).toBeDefined();
     expect(JSON.stringify(changeItem)).not.toContain('designatedKnowledgePages');
-    expect(JSON.stringify(changeItem)).not.toContain('sensitive-new-page');
+    expect(JSON.stringify(changeItem)).not.toContain('workspace-guide');
 
-    // 2. Simulate pre-fix existing stored history: rewrite stored item + event JSON directly in SQLite
-    //    to contain designatedKnowledgePages on goalBoardChange.operations.
     const itemId = changeItem!.id;
     const turnId = changeItem!.turnId;
     const legacyItem: Item = {
@@ -846,9 +664,7 @@ describe('Point 32 Item 3: Goal board projection withholds hidden Task details, 
         operations: (
           changeItem as Extract<Item, { type: 'status' }>
         ).goalBoardChange!.operations.map((op) =>
-          op.op === 'card.create'
-            ? { ...op, designatedKnowledgePages: ['sensitive-legacy-page'] }
-            : op
+          op.op === 'card.create' ? { ...op, designatedKnowledgePages: ['legacy-page-ref'] } : op
         ),
       },
     };
@@ -888,17 +704,16 @@ describe('Point 32 Item 3: Goal board projection withholds hidden Task details, 
       )
       .run(JSON.stringify(legacyEventContent), legacyEventRow!.id);
 
-    // Every read path over existing stored history must strip designatedKnowledgePages!
     const rereadItems = await listThreadItems(memberHistory, threadId);
-    expect(JSON.stringify(rereadItems)).not.toContain('sensitive-legacy-page');
+    expect(JSON.stringify(rereadItems)).not.toContain('legacy-page-ref');
     expect(JSON.stringify(rereadItems)).not.toContain('designatedKnowledgePages');
 
     const rereadSingle = await getItem(memberHistory, itemId);
-    expect(JSON.stringify(rereadSingle)).not.toContain('sensitive-legacy-page');
+    expect(JSON.stringify(rereadSingle)).not.toContain('legacy-page-ref');
     expect(JSON.stringify(rereadSingle)).not.toContain('designatedKnowledgePages');
 
     const rereadEvents = await getTurnEvents(memberHistory, turnId);
-    expect(JSON.stringify(rereadEvents)).not.toContain('sensitive-legacy-page');
+    expect(JSON.stringify(rereadEvents)).not.toContain('legacy-page-ref');
     expect(JSON.stringify(rereadEvents)).not.toContain('designatedKnowledgePages');
 
     const rereadTimeline = await readThreadTimeline(
@@ -912,7 +727,7 @@ describe('Point 32 Item 3: Goal board projection withholds hidden Task details, 
         itemsOnTheirWay: { asOf: new Date().toISOString(), itemIds: [] },
       }
     );
-    expect(JSON.stringify(rereadTimeline)).not.toContain('sensitive-legacy-page');
+    expect(JSON.stringify(rereadTimeline)).not.toContain('legacy-page-ref');
     expect(JSON.stringify(rereadTimeline)).not.toContain('designatedKnowledgePages');
 
     const readTx = readTxOf(fixture.workspace);
@@ -921,7 +736,7 @@ describe('Point 32 Item 3: Goal board projection withholds hidden Task details, 
       { tx: readTx, owner, contentRoot: env.contentRoot },
       storedRow
     );
-    expect(JSON.stringify(decodedDirect)).not.toContain('sensitive-legacy-page');
+    expect(JSON.stringify(decodedDirect)).not.toContain('legacy-page-ref');
     expect(JSON.stringify(decodedDirect)).not.toContain('designatedKnowledgePages');
     expect(goalId).toBeTruthy();
   });

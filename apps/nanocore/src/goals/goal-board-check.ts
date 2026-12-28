@@ -11,10 +11,8 @@ import { SELECT_GATE_COLUMNS } from '../history/gate-records.js';
 import {
   listThreadTurnRows,
   readActiveTurnRow,
-  readItemDigest,
   readThreadRow,
 } from '../history/history-records.js';
-import { mayUseThreadForDestination } from '../history/source-lineage-read.js';
 import {
   StorageOperationRefusalError,
   type StorageReadTx,
@@ -31,7 +29,11 @@ import {
   readTaskLinks,
 } from './goal-cards.js';
 import { resolveCurrentGoalDelegation } from './goal-delegation.js';
-import { artifactHeadInfo, verifyUpstreamInputInTx } from './goal-evidence.js';
+import {
+  artifactHeadInfo,
+  isThreadAvailableOnGoalInTx,
+  verifyUpstreamInputInTx,
+} from './goal-evidence.js';
 import { goalResults, listGoalEntryItemsInTx } from './goal-results.js';
 import { returnAllowance } from './goal-retained-v1.js';
 
@@ -428,12 +430,10 @@ export interface CanonicalGoalBoard {
   readonly canonicalHasNoNextStep: boolean;
 }
 
-/** Reader-projected board state plus withheld-detail markers derived from one canonical board. */
+/** Uniform board projection derived once from the canonical Goal board (Point 34). */
 export interface ProjectedGoalBoard extends GoalBoardCheckResult {
   readonly visibleLinks: readonly GoalTaskLink[];
   readonly visibleThreadSet: ReadonlySet<string>;
-  readonly withheldCardIds: ReadonlySet<string>;
-  readonly goalDetailsWithheld: boolean;
 }
 
 /**
@@ -532,21 +532,21 @@ export function computeCanonicalGoalBoard(
 }
 
 /**
- * Projects one canonical Goal board for `(caller, destination)` in a single place.
- * Establishes attempts and pin validity from `canonical` first, withholds inaccessible evidence
- * and derived change signals, marks `withheldCardIds` / `goalDetailsWithheld`, and never falls
- * back to an older visible acceptance.
+ * Projects one canonical Goal board uniformly for every reader of the Goal (Point 34).
+ * Uses full Workspace availability on attachments, Tasks, and deliveries so every member sees
+ * the same board; `visibleCardIds` narrows only leaf Worker Task context (`A-POL-91`).
  */
 export function projectGoalBoard(
   tx: StorageReadTx,
   canonical: CanonicalGoalBoard,
   options: {
-    readonly caller?: StorageCaller | undefined;
-    readonly destination?: { output: Thread; isForEveryMember: boolean } | undefined;
+    readonly goalThread: Thread;
+    readonly caller: StorageCaller;
     readonly visibleCardIds?: ReadonlySet<string> | undefined;
-  } = {}
+    readonly isKnowledgePageAvailable?: ((pageRef: string) => boolean) | undefined;
+  }
 ): ProjectedGoalBoard {
-  const { caller, destination, visibleCardIds } = options;
+  const { goalThread, caller, visibleCardIds, isKnowledgePageAvailable } = options;
   const {
     row,
     nowMs,
@@ -567,128 +567,31 @@ export function projectGoalBoard(
   const isCardVisible = (cardId: string): boolean => !visibleCardIds || visibleCardIds.has(cardId);
 
   const threadAccessCache = new Map<string, boolean>();
-  const canReadThread = (threadId: string): boolean => {
-    if (!caller) return true;
+  const isThreadAvailable = (threadId: string): boolean => {
     const cached = threadAccessCache.get(threadId);
     if (cached !== undefined) return cached;
-    const thread = readThreadRow(tx, owner, threadId)?.thread;
-    const allowed = !!thread && mayUseThreadForDestination(thread, caller, destination ?? {});
+    const allowed = isThreadAvailableOnGoalInTx(tx, workspaceId, goalThread, threadId, caller);
     threadAccessCache.set(threadId, allowed);
     return allowed;
   };
 
-  const withheldCardIds = new Set<string>();
-  let goalDetailsWithheld = Boolean(visibleCardIds && visibleCardIds.size < cards.length);
-  const markCardWithheld = (cardId: string) => {
-    if (isCardVisible(cardId)) withheldCardIds.add(cardId);
-    goalDetailsWithheld = true;
-  };
-
   const visibleLinks = allLinks.filter(
-    (link) => isCardVisible(link.cardId) && (!caller || canReadThread(link.threadId))
+    (link) => isCardVisible(link.cardId) && isThreadAvailable(link.threadId)
   );
   const visibleThreadSet = new Set(visibleLinks.map((link) => link.threadId));
-  const hiddenLinks = allLinks.filter((link) => !visibleThreadSet.has(link.threadId));
-  for (const link of hiddenLinks) {
-    if (isCardVisible(link.cardId)) markCardWithheld(link.cardId);
-    else goalDetailsWithheld = true;
-  }
 
-  const visibleActiveCount = visibleLinks.filter((link) =>
-    activeLinkThreads.has(link.threadId)
-  ).length;
-  const hiddenActiveLinks = hiddenLinks.filter((link) => activeLinkThreads.has(link.threadId));
-  const hiddenActiveCards = hiddenActiveLinks
-    .map((link) => cardsById.get(link.cardId))
-    .filter((item): item is GoalCard => item !== undefined);
-  const totalActiveTaskCount = visibleActiveCount + hiddenActiveLinks.length;
-
-  const isAcceptedVisible = (cardId: string): boolean => {
+  const isAcceptedAvailable = (cardId: string): boolean => {
     if (!isCardVisible(cardId)) return false;
     const accepted = results.acceptedResult(cardId);
     if (!accepted) return false;
-    if (!caller) return true;
     const verdict = results.verdicts.get(accepted.itemId);
-    return canReadThread(accepted.threadId) && (!verdict || canReadThread(verdict.threadId));
-  };
-
-  // Recursive root-cause check: determines whether an unaccepted card's current state is
-  // explainable solely from visible attempts/verdicts/board edits, without inferring hidden
-  // upstream attempts across transitive `dependsOn` chains (e.g. A -> B -> C).
-  const unacceptedObservableCache = new Map<string, boolean>();
-  const canObserveDepChange = (
-    card: GoalCard,
-    attempt: NonNullable<ReturnType<typeof results.latest.get>>,
-    visiting: ReadonlySet<string>
-  ): boolean => {
-    if (!caller) return true;
-    const latestLink = results.latestLink(card.cardId);
-    if (latestLink && !canReadThread(latestLink.threadId)) return false;
-    // Public structural change to `dependsOn` (added or removed visible edge) is observable.
-    for (const dep of attempt.dependencies) {
-      if (isCardVisible(dep.cardId) && !card.dependsOn.includes(dep.cardId)) return true;
+    if (!isThreadAvailable(accepted.threadId)) return false;
+    if (verdict && !isThreadAvailable(verdict.threadId)) return false;
+    for (const ref of accepted.resultRefs) {
+      const origin = artifactOriginThread(tx, ref.artifactId);
+      if (typeof origin === 'string' && !isThreadAvailable(origin)) return false;
     }
-    for (const depId of card.dependsOn) {
-      if (!isCardVisible(depId)) continue;
-      const pin = attempt.dependencies.find((dep) => dep.cardId === depId);
-      if (!pin) return true;
-      const pinItem = readItemDigest(tx, pin.deliveryItemId);
-      if (!pinItem || !canReadThread(pinItem.threadId)) continue;
-      const depAccepted = results.acceptedResult(depId);
-      if (depAccepted) {
-        if (
-          (pin.deliveryItemId !== depAccepted.itemId || pin.digest !== depAccepted.digest) &&
-          isAcceptedVisible(depId)
-        ) {
-          return true;
-        }
-      } else if (canObserveUnaccepted(depId, visiting)) {
-        return true;
-      }
-    }
-    return false;
-  };
-  const canObserveUnaccepted = (cardId: string, visiting: ReadonlySet<string>): boolean => {
-    if (!caller) return true;
-    if (!isCardVisible(cardId)) return false;
-    const cached = unacceptedObservableCache.get(cardId);
-    if (cached !== undefined) return cached;
-    if (visiting.has(cardId)) return true;
-    const card = cardsById.get(cardId);
-    if (!card || isCardClosed(card) || isCardArchived(card)) {
-      unacceptedObservableCache.set(cardId, true);
-      return true;
-    }
-    const latestAttempt = results.latest.get(cardId);
-    if (!latestAttempt) {
-      unacceptedObservableCache.set(cardId, true);
-      return true;
-    }
-    const latestLink = results.latestLink(cardId);
-    if (latestLink && !canReadThread(latestLink.threadId)) {
-      unacceptedObservableCache.set(cardId, false);
-      return false;
-    }
-    if (latestAttempt.requirementRevision !== card.requirementRevision) {
-      unacceptedObservableCache.set(cardId, true);
-      return true;
-    }
-    const nextVisiting = new Set(visiting);
-    nextVisiting.add(cardId);
-    if (results.upstreamChanged(card, latestAttempt)) {
-      const observable = canObserveDepChange(card, latestAttempt, nextVisiting);
-      unacceptedObservableCache.set(cardId, observable);
-      return observable;
-    }
-    const delivery = results.delivery(latestAttempt.turnId);
-    if (!delivery) {
-      unacceptedObservableCache.set(cardId, true);
-      return true;
-    }
-    const verdict = results.verdicts.get(delivery.itemId);
-    const observable = !verdict || canReadThread(verdict.threadId);
-    unacceptedObservableCache.set(cardId, observable);
-    return observable;
+    return true;
   };
 
   const issues: GoalBoardIssue[] = [];
@@ -782,57 +685,34 @@ export function projectGoalBoard(
       (link) => pendingUserInputsByThread.get(link.threadId) ?? []
     );
 
-    const canonicalReturnCount = results.returnCount(card.cardId);
-    const returnCount = caller
-      ? results
-          .returnRecords(card.cardId)
-          .filter(
-            (record) =>
-              canReadThread(record.deliveryThreadId) && canReadThread(record.verdictThreadId)
-          ).length
-      : canonicalReturnCount;
+    const returnCount = results
+      .returnRecords(card.cardId)
+      .filter(
+        (record) =>
+          isThreadAvailable(record.deliveryThreadId) && isThreadAvailable(record.verdictThreadId)
+      ).length;
 
-    const latestAttempt = results.latest.get(card.cardId);
     const latestLink = results.latestLink(card.cardId);
-    const latestAttemptVisible = !latestLink || canReadThread(latestLink.threadId);
-
-    // Establish dependency change against the canonical board first, then withhold derived change
-    // signals whenever every invalidation root is outside reader audience. Never mark a downstream
-    // card's own `detailsWithheld` for an upstream card's hidden attempt (Point 33).
-    const canonicalDepChanged = results.upstreamChanged(card);
-    let visibleDepChanged = false;
-    if (canonicalDepChanged) {
-      if (!caller) {
-        visibleDepChanged = true;
-      } else if (!latestAttempt || !latestAttemptVisible) {
-        markCardWithheld(card.cardId);
-      } else {
-        visibleDepChanged = canObserveDepChange(card, latestAttempt, new Set([card.cardId]));
-        if (!visibleDepChanged) goalDetailsWithheld = true;
-      }
-    }
+    const latestAttemptAvailable = !latestLink || isThreadAvailable(latestLink.threadId);
+    const depChanged = latestAttemptAvailable && results.upstreamChanged(card);
 
     const hasNewerPinnedArtifact = card.upstreamInputs.some((pin) => {
       if (pin.kind !== 'artifact') return false;
-      if (caller) {
-        const verified = verifyUpstreamInputInTx(tx, workspaceId, pin, caller, {
-          cardsById,
-          contentRoot,
-          ...(destination ? { destination } : {}),
-        });
-        if (!verified.readable || !verified.exists) return false;
-      }
+      const verified = verifyUpstreamInputInTx(tx, workspaceId, pin, caller, {
+        cardsById,
+        contentRoot,
+        goalThread,
+      });
+      if (!verified.readable || !verified.exists) return false;
       const head = artifactHeadInfo(tx, pin.artifactId);
       if (!head) return false;
-      if (caller) {
-        if (head.threadId !== null && !canReadThread(head.threadId)) return false;
-        const origin = artifactOriginThread(tx, pin.artifactId);
-        if (origin !== null && !(typeof origin === 'string' && canReadThread(origin))) return false;
-      }
+      if (head.threadId !== null && !isThreadAvailable(head.threadId)) return false;
+      const origin = artifactOriginThread(tx, pin.artifactId);
+      if (typeof origin === 'string' && !isThreadAvailable(origin)) return false;
       return head.latestVersion > pin.artifactVersion;
     });
 
-    const upstreamChanged = visibleDepChanged || hasNewerPinnedArtifact;
+    const upstreamChanged = depChanged || hasNewerPinnedArtifact;
     if (upstreamChanged && !isCardClosed(card) && !isCardArchived(card)) {
       issues.push({
         code: 'upstream_changed',
@@ -844,7 +724,7 @@ export function projectGoalBoard(
 
     const blockedReasons: string[] = [];
     const canonicalCannotRead = results.cannotReadResult(card);
-    if (canonicalCannotRead && latestAttemptVisible) {
+    if (canonicalCannotRead && latestAttemptAvailable) {
       blockedReasons.push('delivery_unreadable');
       issues.push({
         code: 'delivery_unreadable',
@@ -854,12 +734,9 @@ export function projectGoalBoard(
       });
     }
 
-    if (isAcceptedVisible(card.cardId)) {
+    if (isAcceptedAvailable(card.cardId)) {
       cardStates[card.cardId] = { status: 'done', blockedReasons, returnCount, upstreamChanged };
       continue;
-    }
-    if (results.acceptedResult(card.cardId) !== null) {
-      markCardWithheld(card.cardId);
     }
     if (isCardArchived(card)) {
       blockedReasons.push('card_archived');
@@ -897,23 +774,12 @@ export function projectGoalBoard(
       }
     }
 
-    // Point 33 (Escape E-1): a card waiting on another visible card says so (`waiting_dependency`)
-    // and never looks behind it for hidden Tasks or marks its own `detailsWithheld` from upstream.
-    // Only when the dependency card itself is outside a narrowed reader's scope (DC-3) does the
-    // card withhold the dependency's ID behind `waiting_restricted`.
     for (const depId of card.dependsOn) {
+      if (!isCardVisible(depId)) continue;
       const dep = cardsById.get(depId);
-      if (!isCardVisible(depId)) {
-        if (!dep || isCardClosed(dep) || !results.acceptedResult(depId)) {
-          markCardWithheld(card.cardId);
-          if (!blockedReasons.includes('waiting_restricted'))
-            blockedReasons.push('waiting_restricted');
-        }
-        continue;
-      }
       if (!dep) blockedReasons.push(`missing_dependency:${depId}`);
       else if (isCardClosed(dep)) blockedReasons.push(`closed_dependency:${depId}`);
-      else if (!isAcceptedVisible(depId)) {
+      else if (!isAcceptedAvailable(depId)) {
         blockedReasons.push(`waiting_dependency:${depId}`);
       }
     }
@@ -928,6 +794,20 @@ export function projectGoalBoard(
     if (pendingUserInputs.length > 0) {
       blockedReasons.push(`pending_question:${pendingUserInputs[0]!.request_id}`);
     }
+    const hasUnavailableAttachment =
+      card.upstreamInputs.some((pin) => {
+        const verified = verifyUpstreamInputInTx(tx, workspaceId, pin, caller, {
+          cardsById,
+          contentRoot,
+          goalThread,
+        });
+        return !verified.readable || !verified.exists || !verified.digestMatches;
+      }) ||
+      (isKnowledgePageAvailable !== undefined &&
+        card.designatedKnowledgePages.some((pageRef) => !isKnowledgePageAvailable(pageRef)));
+    if (hasUnavailableAttachment) {
+      blockedReasons.push('attachment_unavailable');
+    }
     const maxReturns = returnAllowance(goal, card.cardId).maxReturnsBeforeStop;
     if (maxReturns !== null && returnCount >= maxReturns) {
       blockedReasons.push(`stagnation_limit:${returnCount}/${maxReturns}`);
@@ -939,52 +819,6 @@ export function projectGoalBoard(
       });
     }
     if (goal.paused !== null) blockedReasons.push('goal_paused');
-
-    if (caller) {
-      const cardHiddenLinks = hiddenLinks.filter((link) => link.cardId === card.cardId);
-      const hasHiddenActiveTask = hiddenActiveLinks.some((link) => link.cardId === card.cardId);
-      const hasHiddenPendingQuestion = cardHiddenLinks.some(
-        (link) => (pendingUserInputsByThread.get(link.threadId)?.length ?? 0) > 0
-      );
-      const hasHiddenLatestAttempt = latestLink !== undefined && !latestAttemptVisible;
-      const hasHiddenDeliveryState =
-        results.acceptedResult(card.cardId) !== null ||
-        (canonicalCannotRead && !latestAttemptVisible) ||
-        (maxReturns !== null && returnCount < maxReturns && canonicalReturnCount >= maxReturns);
-      const hasUnreadableInput = card.upstreamInputs.some((pin) => {
-        const verified = verifyUpstreamInputInTx(tx, workspaceId, pin, caller, {
-          cardsById,
-          contentRoot,
-          ...(destination ? { destination } : {}),
-        });
-        return !verified.readable;
-      });
-      const blockedByHiddenScope = hiddenActiveCards.some(
-        (activeCard) =>
-          activeCard.cardId !== card.cardId &&
-          card.claimedScopes.some((ls) =>
-            activeCard.claimedScopes.some((rs) => scopesOverlap(ls, rs))
-          )
-      );
-      const blockedByHiddenConcurrency =
-        goal.settings.maxConcurrentTasks !== null &&
-        totalActiveTaskCount >= goal.settings.maxConcurrentTasks &&
-        visibleActiveCount < goal.settings.maxConcurrentTasks;
-      if (
-        hasHiddenActiveTask ||
-        hasHiddenPendingQuestion ||
-        hasHiddenLatestAttempt ||
-        hasHiddenDeliveryState ||
-        hasUnreadableInput ||
-        blockedByHiddenScope ||
-        blockedByHiddenConcurrency
-      ) {
-        markCardWithheld(card.cardId);
-        if (!blockedReasons.includes('waiting_restricted')) {
-          blockedReasons.push('waiting_restricted');
-        }
-      }
-    }
 
     const hasActiveReviewer = activeLinks.some((link) => link.role === 'reviewer');
     const hasActiveWorker = activeLinks.some((link) => link.role !== 'reviewer');
@@ -1048,17 +882,12 @@ export function projectGoalBoard(
     }
   }
 
-  // Emit `no_next_step` only when the canonical board itself has no ready/active open selected
-  // card and every such card is visible and has a visible blocking reason (never derived from hidden work).
   if (
     canonical.canonicalHasNoNextStep &&
     canonical.canonicalOpenSelectedIds.every((cardId) => {
       if (!isCardVisible(cardId)) return false;
       const state = cardStates[cardId];
-      return (
-        state?.status === 'blocked' &&
-        state.blockedReasons.some((reason) => reason !== 'waiting_restricted')
-      );
+      return state?.status === 'blocked' && state.blockedReasons.length > 0;
     })
   ) {
     issues.push({
@@ -1074,8 +903,6 @@ export function projectGoalBoard(
     issues,
     visibleLinks,
     visibleThreadSet,
-    withheldCardIds,
-    goalDetailsWithheld,
   };
 }
 

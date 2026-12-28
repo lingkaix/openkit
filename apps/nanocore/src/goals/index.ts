@@ -2,8 +2,8 @@ import type { GoalEntryCommandSchema } from '@openkit/protocol';
 import type { GoalView } from '@openkit/protocol/retained';
 import type { z } from 'zod';
 import { workspaceHistory } from '../history/work-history.js';
-import { readNotebookPages } from '../knowledge/notebook-pages.js';
-import { readHeadOffMain } from '../knowledge/workspace-knowledge-service.js';
+import { readWorkspaceWideNotebookPageIds } from '../knowledge/notebook-pages.js';
+import { OperationError } from '../operation-error.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
@@ -14,6 +14,7 @@ import type { GoalCoordinator } from './goal-coordinator.js';
 import { BOARD_CHANGE_APPROVAL, COMPLETION_ACCEPTANCE } from './goal-decisions.js';
 import {
   type GoalAddress,
+  type GoalGateProjection,
   type GoalReadContext,
   type GoalTaskContextPin,
   type GoalTaskContextView,
@@ -25,12 +26,17 @@ import { type GoalTaskScope, goalTaskOperations } from './goal-task-operations.j
 export type {
   GoalAddress,
   GoalCoordinator,
+  GoalGateProjection,
   GoalReadContext,
   GoalTaskContextPin,
   GoalTaskContextView,
   GoalTaskScope,
   WorkerTaskReadScope,
 };
+
+/** Exact Point 34 refusal message when material linked to a Goal is narrower than the Workspace. */
+export const GOAL_WORKSPACE_VISIBILITY_MESSAGE =
+  'Goal work is visible to the whole Workspace. Share the selected material, or work in private and share the result.';
 
 /** Public receipt returned by Worker Goal write tools (never a full board view). */
 export interface WorkerGoalWriteReceipt {
@@ -44,44 +50,106 @@ export interface WorkerGoalWriteReceipt {
 
 const GOAL_GATE_OPERATIONS = new Set<string>([BOARD_CHANGE_APPROVAL, COMPLETION_ACCEPTANCE]);
 
+const normalizeKnowledgePageId = (pageRef: string): string =>
+  pageRef.endsWith('.md') ? pageRef.slice(0, -3) : pageRef;
+
 /**
- * Loads the pinned Knowledge visibility set once for `(caller, outputThreadId, goalId, toModel)`.
- * When the Workspace has no initialized notebook yet, returns an empty list without creating one.
+ * Loads the sorted IDs of Knowledge pages readable by every member of the Workspace and its
+ * agents (uniform on the full facts, independent of caller membership in narrower boundaries).
  */
-async function loadReadableKnowledgePages(
+async function loadWorkspaceWideKnowledgePages(
   dataRoot: string,
   workspaceId: string,
-  goalId: string | null,
-  ctx: Pick<GoalReadContext, 'caller' | 'outputThreadId' | 'toModel' | 'signal'>
+  allowedOpenGoalId: string | null,
+  ctx: Pick<GoalReadContext, 'caller' | 'signal'>
 ): Promise<readonly string[]> {
-  if (ctx.caller.kind === 'core') return [];
-  const current = await readHeadOffMain(dataRoot, workspaceId, ctx.caller, {
-    ...(ctx.signal ? { signal: ctx.signal } : {}),
-  });
-  if (!current.head) return [];
-  const notebook = await readNotebookPages(
+  return readWorkspaceWideNotebookPageIds(
     {
       ...workspaceHistory(dataRoot, workspaceId, ctx.caller),
       ...(ctx.signal ? { signal: ctx.signal } : {}),
     },
-    ctx.outputThreadId,
-    goalId
+    allowedOpenGoalId
   );
-  const withheld = notebook.withheldPages(ctx.toModel);
-  const readable: string[] = [];
-  const admit = (page: {
-    readonly id: string;
-    readonly isOpen: boolean;
-    readonly isSensitive: boolean;
-  }) => {
-    if (notebook.suppressions.hidesPage(page.id)) return;
-    if (!page.isOpen || withheld.has(page.id)) return;
-    if (ctx.toModel && page.isSensitive) return;
-    readable.push(page.id);
-  };
-  if (notebook.overview) admit(notebook.overview);
-  for (const page of notebook.pages.values()) admit(page);
-  return readable.sort();
+}
+
+/**
+ * Single write-time boundary check for Knowledge pages linked to a Goal (Point 34).
+ * Refuses on the full Workspace facts when the Goal itself is restricted or any named page is not
+ * readable by the whole Workspace and its agents.
+ */
+export async function assertWorkspaceWideKnowledgePages(
+  dataRoot: string,
+  input: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly goalId?: string | undefined;
+    readonly pages: readonly string[];
+  },
+  caller: StorageCaller,
+  signal?: AbortSignal
+): Promise<void> {
+  if (input.pages.length === 0) return;
+  const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'read', signal });
+  const resolved = await getCoreStorageClient(dataRoot).read(
+    target,
+    goalReaderOperations.ops.resolveId,
+    { workspaceId: input.workspaceId, threadId: input.threadId, caller },
+    { signal }
+  );
+  if (!resolved) return;
+  if (!resolved.isOpenToWorkspace) {
+    throw new OperationError(
+      'goal_workspace_visibility_required',
+      GOAL_WORKSPACE_VISIBILITY_MESSAGE,
+      409
+    );
+  }
+  const available = new Set(
+    await loadWorkspaceWideKnowledgePages(dataRoot, input.workspaceId, resolved.goalId, {
+      caller,
+      signal,
+    })
+  );
+  for (const pageRef of input.pages) {
+    if (!available.has(normalizeKnowledgePageId(pageRef))) {
+      throw new OperationError(
+        'goal_workspace_visibility_required',
+        GOAL_WORKSPACE_VISIBILITY_MESSAGE,
+        409
+      );
+    }
+  }
+}
+
+/**
+ * Checks that every designated Knowledge page currently stored on `cardId` is still available to
+ * the whole Workspace before dispatching a Task on that card.
+ */
+export async function assertCardKnowledgePagesAvailable(
+  dataRoot: string,
+  input: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly goalId: string;
+    readonly cardId: string;
+  },
+  caller: StorageCaller,
+  signal?: AbortSignal
+): Promise<void> {
+  const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'read', signal });
+  const pages = await getCoreStorageClient(dataRoot).read(
+    target,
+    goalReaderOperations.ops.resolveCardPages,
+    { workspaceId: input.workspaceId, goalId: input.goalId, cardId: input.cardId, caller },
+    { signal }
+  );
+  if (pages.length === 0) return;
+  await assertWorkspaceWideKnowledgePages(
+    dataRoot,
+    { workspaceId: input.workspaceId, threadId: input.threadId, goalId: input.goalId, pages },
+    caller,
+    signal
+  );
 }
 
 /** Tells whether a Gate record carries a Goal approval intent (`goal.change.propose` / `goal.completion.accept`). */
@@ -99,8 +167,8 @@ export function isGoalApprovalGate(gate: {
 }
 
 /**
- * Reads one projected Goal view through the single asynchronous Goal reader.
- * Loads the pinned Knowledge visibility snapshot once before entering the Workspace read transaction.
+ * Reads one uniform projected Goal view through the single asynchronous Goal reader.
+ * Loads the Workspace-wide Knowledge snapshot once before entering the Workspace read transaction.
  */
 export async function readProjectedGoal(
   dataRoot: string,
@@ -114,26 +182,19 @@ export async function readProjectedGoal(
     access: 'read',
     signal: ctx.signal,
   });
-  const goalId =
-    address.goalId ??
-    (await getCoreStorageClient(dataRoot).read(
-      target,
-      goalReaderOperations.ops.resolveId,
-      { workspaceId, threadId, caller: ctx.caller },
-      { signal: ctx.signal }
-    )) ??
-    undefined;
-  const effectiveOutputThreadId = ctx.outputThreadId ?? (ctx.toModel ? threadId : null);
-  const readableKnowledgePages = await loadReadableKnowledgePages(
+  const resolved = await getCoreStorageClient(dataRoot).read(
+    target,
+    goalReaderOperations.ops.resolveId,
+    { workspaceId, threadId, caller: ctx.caller },
+    { signal: ctx.signal }
+  );
+  const goalId = address.goalId ?? resolved?.goalId;
+  const allowedOpenGoalId = resolved?.isOpenToWorkspace ? (goalId ?? null) : null;
+  const workspaceWideKnowledgePages = await loadWorkspaceWideKnowledgePages(
     dataRoot,
     workspaceId,
-    goalId ?? null,
-    {
-      caller: ctx.caller,
-      outputThreadId: effectiveOutputThreadId ?? threadId,
-      toModel: ctx.toModel,
-      signal: ctx.signal,
-    }
+    allowedOpenGoalId,
+    { caller: ctx.caller, signal: ctx.signal }
   );
   return getCoreStorageClient(dataRoot).read(
     target,
@@ -145,7 +206,7 @@ export async function readProjectedGoal(
       ...(inputAt !== undefined ? { inputAt } : {}),
       outputThreadId: ctx.outputThreadId,
       toModel: ctx.toModel,
-      readableKnowledgePages: [...readableKnowledgePages],
+      readableKnowledgePages: [...workspaceWideKnowledgePages],
       workerTaskScope: ctx.workerTaskScope ?? null,
       caller: ctx.caller,
     },
@@ -179,7 +240,7 @@ export async function readProjectedGoalGraph(
 
 /**
  * Reads the layered Goal Task context for a Worker Thread through the single Goal reader,
- * filtering Knowledge pages with `toModel: true` and withholding unreadable upstream inputs.
+ * using Workspace-wide Knowledge availability and uniform unavailable pin markers.
  */
 export async function readProjectedGoalTaskContext(
   dataRoot: string,
@@ -198,19 +259,19 @@ export async function readProjectedGoalTaskContext(
     access: 'read',
     signal: ctx.signal,
   });
-  const goalId = await getCoreStorageClient(dataRoot).read(
+  const resolved = await getCoreStorageClient(dataRoot).read(
     target,
     goalReaderOperations.ops.resolveTaskGoalId,
     { workspaceId, threadId, caller: ctx.caller },
     { signal: ctx.signal }
   );
-  if (!goalId) return null;
-  const readableKnowledgePages = await loadReadableKnowledgePages(dataRoot, workspaceId, goalId, {
-    caller: ctx.caller,
-    outputThreadId: threadId,
-    toModel: true,
-    signal: ctx.signal,
-  });
+  if (!resolved) return null;
+  const workspaceWideKnowledgePages = await loadWorkspaceWideKnowledgePages(
+    dataRoot,
+    workspaceId,
+    resolved.isOpenToWorkspace ? resolved.goalId : null,
+    { caller: ctx.caller, signal: ctx.signal }
+  );
   return getCoreStorageClient(dataRoot).read(
     target,
     goalReaderOperations.ops.taskContext,
@@ -218,14 +279,14 @@ export async function readProjectedGoalTaskContext(
       workspaceId,
       threadId,
       turnId,
-      readableKnowledgePages: [...readableKnowledgePages],
+      readableKnowledgePages: [...workspaceWideKnowledgePages],
       caller: ctx.caller,
     },
     { signal: ctx.signal }
   );
 }
 
-/** Reads active non-superseded Goal decisions visible to `(caller, outputThreadId)`. */
+/** Reads active non-superseded Goal decisions available on the Goal. */
 export async function readProjectedGoalDecisions(
   dataRoot: string,
   address: {
@@ -258,8 +319,9 @@ export async function readProjectedGoalDecisions(
 }
 
 /**
- * Evaluates whether a pending OR settled Goal approval Gate is completely visible to `caller`.
- * Non-Goal gates return `{ isGoalGate: false, visible: true }`.
+ * Projects a pending or settled Goal approval Gate uniformly for every member, replacing any
+ * unavailable attachments with `"This attachment is no longer available"`.
+ * Non-Goal gates return `{ isGoalGate: false, visible: true, hasUnavailableAttachments: false, projectedIntent: null }`.
  */
 export async function projectGoalGateForReader(
   dataRoot: string,
@@ -272,19 +334,41 @@ export async function projectGoalGateForReader(
     readonly governedIntent: Readonly<Record<string, unknown>> | null;
   },
   ctx: Pick<GoalReadContext, 'caller' | 'outputThreadId' | 'toModel' | 'signal'>
-): Promise<{ readonly isGoalGate: boolean; readonly visible: boolean }> {
-  if (!isGoalApprovalGate(gate)) return { isGoalGate: false, visible: true };
-  const goalId =
-    typeof gate.governedIntent?.goalId === 'string' ? gate.governedIntent.goalId : null;
-  const [target, readableKnowledgePages] = await Promise.all([
-    workspaceTarget(dataRoot, gate.workspaceId, { access: 'read', signal: ctx.signal }),
-    loadReadableKnowledgePages(dataRoot, gate.workspaceId, goalId, {
-      caller: ctx.caller,
-      outputThreadId: ctx.outputThreadId ?? gate.threadId,
-      toModel: ctx.toModel,
-      signal: ctx.signal,
-    }),
-  ]);
+): Promise<GoalGateProjection> {
+  if (!isGoalApprovalGate(gate)) {
+    return {
+      isGoalGate: false,
+      visible: true,
+      hasUnavailableAttachments: false,
+      projectedIntent: null,
+    };
+  }
+  const target = await workspaceTarget(dataRoot, gate.workspaceId, {
+    access: 'read',
+    signal: ctx.signal,
+  });
+  let resolved: { goalId: string; threadId: string; isOpenToWorkspace: boolean } | null = null;
+  try {
+    resolved = await getCoreStorageClient(dataRoot).read(
+      target,
+      goalReaderOperations.ops.resolveId,
+      { workspaceId: gate.workspaceId, threadId: gate.threadId, caller: ctx.caller },
+      { signal: ctx.signal }
+    );
+  } catch {
+    return {
+      isGoalGate: true,
+      visible: false,
+      hasUnavailableAttachments: false,
+      projectedIntent: null,
+    };
+  }
+  const workspaceWideKnowledgePages = await loadWorkspaceWideKnowledgePages(
+    dataRoot,
+    gate.workspaceId,
+    resolved?.isOpenToWorkspace ? resolved.goalId : null,
+    { caller: ctx.caller, signal: ctx.signal }
+  );
   return getCoreStorageClient(dataRoot).read(
     target,
     goalReaderOperations.ops.projectGate,
@@ -293,7 +377,7 @@ export async function projectGoalGateForReader(
       requestId: gate.requestId,
       outputThreadId: ctx.outputThreadId,
       toModel: ctx.toModel,
-      readableKnowledgePages: [...readableKnowledgePages],
+      readableKnowledgePages: [...workspaceWideKnowledgePages],
       caller: ctx.caller,
     },
     { signal: ctx.signal }
@@ -301,8 +385,8 @@ export async function projectGoalGateForReader(
 }
 
 /**
- * Verifies both Goal freshness and complete reader visibility (including pinned Knowledge pages)
- * before a person may approve a Goal request.
+ * Verifies both Goal freshness and Workspace-wide attachment availability before a person may
+ * approve a Goal request. Declining never calls this and always works.
  */
 export async function isGoalGateApprovable(
   dataRoot: string,
@@ -315,22 +399,26 @@ export async function isGoalGateApprovable(
   caller: StorageCaller,
   signal?: AbortSignal
 ): Promise<void> {
-  const [target, readableKnowledgePages] = await Promise.all([
-    workspaceTarget(dataRoot, input.workspaceId, { access: 'read', signal }),
-    loadReadableKnowledgePages(dataRoot, input.workspaceId, input.goalId, {
-      caller,
-      outputThreadId: input.threadId,
-      toModel: false,
-      signal,
-    }),
-  ]);
+  const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'read', signal });
+  const resolved = await getCoreStorageClient(dataRoot).read(
+    target,
+    goalReaderOperations.ops.resolveId,
+    { workspaceId: input.workspaceId, threadId: input.threadId, caller },
+    { signal }
+  );
+  const workspaceWideKnowledgePages = await loadWorkspaceWideKnowledgePages(
+    dataRoot,
+    input.workspaceId,
+    resolved?.isOpenToWorkspace ? (input.goalId ?? resolved.goalId) : null,
+    { caller, signal }
+  );
   await getCoreStorageClient(dataRoot).read(
     target,
     goalReaderOperations.ops.approvable,
     {
       workspaceId: input.workspaceId,
       pendingRequestId: input.pendingRequestId,
-      readableKnowledgePages: [...readableKnowledgePages],
+      readableKnowledgePages: [...workspaceWideKnowledgePages],
       caller,
     },
     { signal }

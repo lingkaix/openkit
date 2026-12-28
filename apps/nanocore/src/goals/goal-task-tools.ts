@@ -27,6 +27,7 @@ import { workspaceTarget } from '../storage/workspace-target.js';
 import type { TurnAdmission } from '../turns/turn-admission.js';
 import { goalTaskOperations } from './goal-task-operations.js';
 import { whyPlanRefuses } from './goal-task-plan.js';
+import { assertCardKnowledgePagesAvailable } from './index.js';
 
 /** One running Turn of the Coordinator of a Goal. */
 export interface GoalTurn {
@@ -188,6 +189,12 @@ export function createGoalTaskTools(
     if (refusal) throw new OperationError(refusal.code, refusal.message, refusal.status);
     let task = before;
     if (!task) {
+      await assertCardKnowledgePagesAvailable(
+        dataRoot,
+        { workspaceId, threadId, goalId, cardId },
+        caller,
+        signal
+      );
       const { value, replayed } = await client.write(
         target,
         goalTaskOperations.ops.dispatch,

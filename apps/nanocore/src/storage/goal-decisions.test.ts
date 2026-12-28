@@ -362,14 +362,27 @@ describe('Finding 10: explicit removal of a missing card input', () => {
       })
     );
 
-    // An unauthorized caller cannot remove a gone input from a private Thread they cannot read.
-    expectUnavailable(() =>
+    // Under Point 34, a private Thread input cannot be kept or added (even by its owner),
+    // while explicitly removing an older unavailable/narrower input is allowed so cards can unblock.
+    expect(() =>
+      assertValidUpstreamInputChangeInTx(
+        readTx,
+        workspaceId,
+        [privateGonePin],
+        [privateGonePin],
+        caller,
+        {
+          contentRoot,
+        }
+      )
+    ).toThrow(/Goal work is visible to the whole Workspace/);
+
+    expect(() =>
       assertValidUpstreamInputChangeInTx(readTx, workspaceId, [privateGonePin], [], otherCaller, {
         contentRoot,
       })
-    );
+    ).not.toThrow();
 
-    // The private Thread owner can explicitly remove their own gone input.
     expect(() =>
       assertValidUpstreamInputChangeInTx(readTx, workspaceId, [privateGonePin], [], caller, {
         contentRoot,

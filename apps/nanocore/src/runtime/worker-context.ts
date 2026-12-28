@@ -10,6 +10,7 @@ import {
   type TurnFileInput,
 } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import { GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE } from '@openkit/protocol/retained';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
@@ -213,9 +214,14 @@ export async function prepareWorkerContext(
     includedArtifactKeys.add(`${artifactId}/${artifactVersion}`);
   }
 
-  // Goal Task pinned inputs (Point 25): exact Artifact versions and exact conversation/card Items
-  // with their message files. Unreadable, missing, or changed inputs refuse start explicitly.
+  // Goal Task pinned inputs (Point 25 + Point 34): exact Artifact versions, conversation/card
+  // Items, and designated Knowledge pages must remain available to the whole Workspace before start.
   if (goalCtx) {
+    if (goalCtx.card.designatedKnowledgePages.includes(GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE)) {
+      throw unavailable(
+        'This attachment is no longer available. Replace it, share it, or remove it from the card.'
+      );
+    }
     for (const pin of goalCtx.upstreamInputs) {
       if (pin.kind === 'unavailable') {
         throw unavailable(

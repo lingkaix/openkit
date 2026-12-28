@@ -1,13 +1,34 @@
 import {
-  type GoalBoardChangeOp,
-  type GoalBoardChangeProposal,
+  GoalBoardChangeOpSchema,
   GoalBoardChangeProposalSchema,
   type GoalCard,
-  type GoalCompletionCandidate,
-  GoalCompletionCandidateSchema,
-  type GoalUpstreamInput,
+  type GoalProjectedCompletionCandidate,
+  GoalProjectedCompletionCandidateSchema,
+  type GoalProjectedUpstreamInput,
+  GoalProjectedUpstreamInputSchema,
 } from '@openkit/protocol/retained';
+import { z } from 'zod';
 import { cardTitle, formatGoalTimestamp } from './goal-authority';
+
+const ProjectedBoardChangeOpSchema = z.discriminatedUnion('op', [
+  GoalBoardChangeOpSchema.options[0].extend({
+    upstreamInputs: z.array(GoalProjectedUpstreamInputSchema).max(50).optional(),
+  }),
+  GoalBoardChangeOpSchema.options[1].extend({
+    upstreamInputs: z.array(GoalProjectedUpstreamInputSchema).max(50).optional(),
+  }),
+  GoalBoardChangeOpSchema.options[2],
+  GoalBoardChangeOpSchema.options[3],
+  GoalBoardChangeOpSchema.options[4],
+  GoalBoardChangeOpSchema.options[5],
+]);
+
+const ProjectedBoardChangeProposalSchema = GoalBoardChangeProposalSchema.extend({
+  operations: z.array(ProjectedBoardChangeOpSchema).min(1).max(100),
+});
+
+type ProjectedBoardChangeOp = z.infer<typeof ProjectedBoardChangeOpSchema>;
+type ProjectedBoardChangeProposal = z.infer<typeof ProjectedBoardChangeProposalSchema>;
 
 export interface NamedCardRef {
   readonly id: string;
@@ -30,7 +51,7 @@ export interface DescribedBoardChangeOp {
 
 export interface ParsedBoardChangeProposal {
   readonly complete: true;
-  readonly proposal: GoalBoardChangeProposal;
+  readonly proposal: ProjectedBoardChangeProposal;
   readonly summary: string;
   readonly operations: readonly DescribedBoardChangeOp[];
 }
@@ -58,9 +79,12 @@ function dispositionWord(disposition: string): string {
 }
 
 function describeUpstreamInput(
-  input: GoalUpstreamInput,
+  input: GoalProjectedUpstreamInput,
   titleById: ReadonlyMap<string, string>
 ): string {
+  if (input.kind === 'unavailable') {
+    return input.message;
+  }
   if (input.kind === 'artifact') {
     const base = `Artifact ${input.artifactId} v${input.artifactVersion} (${input.digest})`;
     if (input.sourceCardId && input.sourceDeliveryItemId) {
@@ -87,7 +111,7 @@ export function parseBoardChangeProposal(
     typeof exactIntent.summary === 'string' && exactIntent.summary.trim()
       ? exactIntent.summary.trim()
       : null;
-  const parsed = GoalBoardChangeProposalSchema.safeParse(exactIntent);
+  const parsed = ProjectedBoardChangeProposalSchema.safeParse(exactIntent);
   if (!parsed.success) {
     return { complete: false, summary: fallbackSummary };
   }
@@ -113,7 +137,7 @@ export function parseBoardChangeProposal(
   };
 
   const describeOptionalFields = (
-    op: Extract<GoalBoardChangeOp, { op: 'card.create' | 'card.edit' }>
+    op: Extract<ProjectedBoardChangeOp, { op: 'card.create' | 'card.edit' }>
   ): DescribedBoardChangeOp['fields'] => {
     const fields: Array<{
       readonly label: string;
@@ -278,22 +302,29 @@ export function parseBoardChangeProposal(
   };
 }
 
-export interface DescribedAcceptedCard {
-  readonly cardId: string;
-  readonly title: string | null;
-  readonly cardRevision: number;
-  readonly requirementRevision: number;
-  readonly deliveryItemId: string;
-  readonly resultRefs: readonly {
-    readonly artifactId: string;
-    readonly artifactVersion: number;
-    readonly digest: string;
-  }[];
-}
+export type DescribedAcceptedCard =
+  | {
+      readonly unavailable: true;
+      readonly key: string;
+      readonly message: string;
+    }
+  | {
+      readonly unavailable?: false;
+      readonly cardId: string;
+      readonly title: string | null;
+      readonly cardRevision: number;
+      readonly requirementRevision: number;
+      readonly deliveryItemId: string;
+      readonly resultRefs: readonly {
+        readonly artifactId: string;
+        readonly artifactVersion: number;
+        readonly digest: string;
+      }[];
+    };
 
 export interface ParsedCompletionProposal {
   readonly complete: true;
-  readonly candidate: GoalCompletionCandidate;
+  readonly candidate: GoalProjectedCompletionCandidate;
   readonly acceptedCards: readonly DescribedAcceptedCard[];
 }
 
@@ -318,25 +349,34 @@ export function parseCompletionProposal(
     (candidate as { summary: string }).summary.trim()
       ? (candidate as { summary: string }).summary.trim()
       : null;
-  const parsed = GoalCompletionCandidateSchema.safeParse(candidate);
+  const parsed = GoalProjectedCompletionCandidateSchema.safeParse(candidate);
   if (!parsed.success) {
     return { complete: false, summary: fallbackSummary };
   }
   const cardById = new Map(cards.map((card) => [card.cardId, card]));
-  const acceptedCards: DescribedAcceptedCard[] = parsed.data.acceptedCards.map((entry) => {
-    const card = cardById.get(entry.cardId);
-    const title = card ? cardTitle(card) : null;
-    const matchingDelivery =
-      card?.acceptedDelivery?.itemId === entry.deliveryItemId ? card.acceptedDelivery : null;
-    return {
-      cardId: entry.cardId,
-      title: title && title !== entry.cardId ? title : null,
-      cardRevision: entry.cardRevision,
-      requirementRevision: entry.requirementRevision,
-      deliveryItemId: entry.deliveryItemId,
-      resultRefs: matchingDelivery?.resultRefs ?? [],
-    };
-  });
+  const acceptedCards: DescribedAcceptedCard[] = parsed.data.acceptedCards.map(
+    (entry, position) => {
+      if ('kind' in entry) {
+        return {
+          unavailable: true as const,
+          key: `unavailable-card:${position + 1}`,
+          message: entry.message,
+        };
+      }
+      const card = cardById.get(entry.cardId);
+      const title = card ? cardTitle(card) : null;
+      const matchingDelivery =
+        card?.acceptedDelivery?.itemId === entry.deliveryItemId ? card.acceptedDelivery : null;
+      return {
+        cardId: entry.cardId,
+        title: title && title !== entry.cardId ? title : null,
+        cardRevision: entry.cardRevision,
+        requirementRevision: entry.requirementRevision,
+        deliveryItemId: entry.deliveryItemId,
+        resultRefs: matchingDelivery?.resultRefs ?? [],
+      };
+    }
+  );
   return {
     complete: true,
     candidate: parsed.data,

@@ -16,7 +16,11 @@ import {
   endGoalRequestsEffects,
   matchesGoal,
 } from './goal-decisions.js';
-import { goalContentRoot, goalEvidenceDigest } from './goal-evidence.js';
+import {
+  goalContentRoot,
+  goalEvidenceStatusInTx,
+  workspaceVisibilityRefusal,
+} from './goal-evidence.js';
 import { completionSelection } from './goal-results.js';
 import { StoredGoalCompletionCandidateV1Schema } from './goal-retained-v1.js';
 
@@ -96,10 +100,13 @@ export function proposeCompletion(ctx: StorageWriteContext, row: GoalRow, input:
     acceptedCards: selection.acceptedCards,
     unresolvedWork: [...selection.unresolvedWork, ...input.candidate.unresolvedWork],
     evidence: input.candidate.evidence.map((evidence) => {
-      const digest = goalEvidenceDigest(tx, goal, evidence, input.caller);
-      if (!digest || (evidence.digest && evidence.digest !== digest))
+      const found = goalEvidenceStatusInTx(tx, goal, evidence, input.caller);
+      if (found.status === 'narrower') {
+        throw workspaceVisibilityRefusal('goal-completion-evidence-workspace-wide');
+      }
+      if (found.status !== 'available' || (evidence.digest && evidence.digest !== found.digest))
         throw new StorageOperationRefusalError('goal_evidence_unavailable');
-      return { ...evidence, digest };
+      return { ...evidence, digest: found.digest };
     }),
   });
   const { pendingRequestId, itemId } = idsOf(input.requestId);

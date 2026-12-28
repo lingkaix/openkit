@@ -19,6 +19,7 @@ import {
 } from '../storage/lifecycle-bindings-tasks.js';
 import { mayReadThreadRecord, type StorageCaller } from '../storage/storage-caller.js';
 import { readTaskLink, readTaskLinks } from './goal-cards.js';
+import { isThreadAvailableOnGoalInTx } from './goal-evidence.js';
 
 /*
  * What the Tasks of a Goal allow now. `goal-tasks.ts` changes them.
@@ -130,10 +131,11 @@ export function readGoalThreadSummaryInTx(
   const work = readGoalOfThread(tx, { workspaceId, threadId });
   if (!work) return null;
   const owner = { kind: 'workspace' as const, workspaceId };
-  const taskThreadIds = work.taskThreadIds.filter((tid) => {
-    const taskThread = readThreadRow(tx, owner, tid)?.thread;
-    return !!taskThread && mayReadThreadRecord(taskThread, caller);
-  });
+  const goalThread = readThreadRow(tx, owner, work.goal.threadId)?.thread;
+  if (!goalThread || !mayReadThreadRecord(goalThread, caller)) return null;
+  const taskThreadIds = work.taskThreadIds.filter((tid) =>
+    isThreadAvailableOnGoalInTx(tx, workspaceId, goalThread, tid, caller)
+  );
   return {
     open: work.goal.disposition === null,
     updatedAt: work.goal.updatedAt,
