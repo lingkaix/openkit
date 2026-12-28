@@ -634,5 +634,33 @@ describe('Light App 0004 lossless upgrade & S3 converter (S3 §4.2, DA-1)', () =
       definitionVersion: seeded.schemaDigest,
       kernelFormatVersion: 1,
     });
+
+    // Already-S3 branch with exact same definitionJson MUST refuse a wrong Workspace or wrong App owner!
+    expect(() =>
+      convertLightAppSqliteForA1({
+        workspaceId: allocateEntityId('ws'),
+        appId: seeded.appId,
+        sqlitePath: seeded.sqlitePath,
+        appRoot: seeded.appRoot,
+        role: 'live',
+        snapshotId: null,
+        definitionJson: seeded.schemaJson,
+        expectedDefinitionVersion: seeded.schemaDigest,
+        targetKernelFormatVersion: 1,
+      })
+    ).toThrow();
+    expect(() =>
+      convertLightAppSqliteForA1({
+        workspaceId: seeded.workspaceId,
+        appId: randomUUID(),
+        sqlitePath: snapPath,
+        appRoot: seeded.appRoot,
+        role: 'snapshot',
+        snapshotId: 'snap_01',
+        definitionJson: seeded.schemaJson,
+        expectedDefinitionVersion: seeded.schemaDigest,
+        targetKernelFormatVersion: 1,
+      })
+    ).toThrow();
   });
 });

@@ -511,9 +511,32 @@ export function convertPreS3LightAppInPlace(input: {
       const raw = rows[0]!;
       const expectedWorkspaceId = input.workspaceId ?? raw.workspaceId;
       const expectedAppId = input.appId ?? raw.appId;
+      if (raw.workspaceId !== expectedWorkspaceId) {
+        conversionRefusal('s3-convert-workspace-mismatch');
+      }
+      if (raw.appId !== expectedAppId) {
+        conversionRefusal('s3-convert-app-mismatch');
+      }
+      if (raw.kernelFormatVersion !== LIGHT_APP_KERNEL_FORMAT_VERSION) {
+        conversionRefusal('s3-convert-unsupported-kernel-version');
+      }
       if (expectedDefinitionJson !== undefined) {
         const actualDigest = `sha256:${sha256Hex(expectedDefinitionJson)}`;
         if (actualDigest !== raw.schemaDigest) conversionRefusal('s3-convert-definition-mismatch');
+        let parsedSchema: LightAppAdmittedSchema;
+        try {
+          parsedSchema = LightAppAdmittedSchemaSchema.parse(
+            parseStrictJsonText(expectedDefinitionJson)
+          );
+        } catch (error) {
+          conversionRefusal('s3-convert-schema-invalid', error);
+        }
+        if (
+          parsedSchema.appId !== raw.appId ||
+          parsedSchema.schemaRevision !== raw.schemaRevision
+        ) {
+          conversionRefusal('s3-convert-schema-identity-mismatch');
+        }
       } else {
         verifyMetadata(rows, appRoot, expectedWorkspaceId, expectedAppId);
       }
