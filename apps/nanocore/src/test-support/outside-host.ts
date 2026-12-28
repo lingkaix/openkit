@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, readFile } from 'node:fs/promises';
 import { type ClientHttp2Session, connect } from 'node:http2';
 import { createConnection, createServer } from 'node:net';
 import { dirname, join } from 'node:path';
@@ -21,24 +22,26 @@ import {
 import { z } from 'zod';
 import transportRevision from '../hosts/nanohost-transport-revision.json' with { type: 'json' };
 import {
+  applyStandingConfig,
   type Core,
   type CoreStart,
   copyRoot,
   endsWhenItsCaseEnds,
+  mergeBootConfig,
   neverInReplies,
   ok,
   type Person,
   partOfSetup,
+  readStandingConfig,
   seedTeam,
   startCore,
 } from './core-process.js';
 import { reserveHostPort } from './host-port.js';
-import { type ModelProvider, useModelProvider } from './model-provider-stub.js';
+import { configureModelProvider, type ModelProvider } from './model-provider-stub.js';
 import { placeVaultKey } from './stored-credentials.js';
 
 /** The shipped agent whose Workers the stand-in Host runs. */
 export const WORKER_AGENT = 'agent_codex_host';
-const AGENT_FILE = 'agents/codex.agent.jsonc';
 const TRANSPORT_REVISION = String(transportRevision);
 const IMAGE_DIGEST = `sha256:${'d'.repeat(64)}`;
 /** The identity of the build that Core names when it starts as an identified build. */
@@ -361,7 +364,7 @@ interface HostPlace {
 }
 
 /**
- * Names one Host in the authored configuration of a stopped Core, as an operator does.
+ * Names one Host in `config/boot.jsonc` of a stopped current-shape Core, as an operator does.
  *
  * @param slots Where the credential is; a copied Data Root keeps the place of its original.
  */
@@ -376,40 +379,40 @@ export async function configureHost(
     secretPath: join(slots, `${name}.token`),
     companionPath: join(slots, `${name}.meta`),
   });
-  const path = join(dataRoot, 'config', 'server.jsonc');
-  const authored = JSON.parse(await readFile(path, 'utf8'));
-  await writeFile(
-    path,
-    JSON.stringify({
-      ...authored,
-      nanohost: {
-        ...(authored.nanohost ?? {}),
-        bind: { host: '127.0.0.1', port },
-        credentialRef: 'nanohost-transport:stand-in',
-        credentialSlots: { A: slot('A'), B: slot('B') },
-        identityId,
-        rendezvousUrl: `http://127.0.0.1:${port}`,
-      },
-    })
-  );
+  await mergeBootConfig(dataRoot, {
+    nanohost: {
+      bind: { host: '127.0.0.1', port },
+      credentialRef: 'nanohost-transport:stand-in',
+      credentialSlots: { A: slot('A'), B: slot('B') },
+      identityId,
+      rendezvousUrl: `http://127.0.0.1:${port}`,
+    },
+  });
   return { port, slots };
 }
 
-/** Enrolls the configured Host; Core writes its credential to the place that the configuration names. */
+/** Enrolls the configured Host; Core writes its credential to the place that `config/boot.jsonc` names. */
 export async function enrollHost(
   core: Core,
   administrator: Person,
   lifetimeMs = 86_400_000,
   hostId?: string
 ): Promise<void> {
-  const configuredHostId =
-    hostId ??
-    (
-      JSON.parse(await readFile(join(core.dataRoot, 'config', 'server.jsonc'), 'utf8')) as {
-        nanohost?: { identityId?: string };
-      }
-    ).nanohost?.identityId ??
-    'stand-in-host';
+  let configuredHostId = hostId;
+  if (!configuredHostId) {
+    const [
+      { BootV1Schema },
+      { bootConfigPath, legacyMixedServerConfigPath, parseStrictBootJsonc },
+    ] = await Promise.all([import('@openkit/config-schema'), import('../config/boot-config.js')]);
+    if (existsSync(legacyMixedServerConfigPath(core.dataRoot))) {
+      throw new Error(
+        'Refusing to read nanohost.identityId from a root carrying retired config/server.jsonc.'
+      );
+    }
+    const raw = await readFile(bootConfigPath(core.dataRoot), 'utf8');
+    const parsed = BootV1Schema.parse(parseStrictBootJsonc(raw, 'config/boot.jsonc'));
+    configuredHostId = parsed.nanohost?.identityId ?? 'stand-in-host';
+  }
   const expiresAt = new Date(Date.now() + lifetimeMs).toISOString();
   ok(
     await core.call(
@@ -1984,26 +1987,26 @@ export async function dailyBackupIsMade(
 /** The request by which an administrator has the Worker image of a shipped agent prepared, in a new Thread. */
 export async function preparationOfTheImage(
   core: Core,
-  { session }: Person,
-  agentFile = AGENT_FILE,
-  declarationOverride?: Json
-) {
-  const { receivingThreadId: administrationThreadId } = ok(
-    await core.call(
-      'administration.conversation-submit',
-      { input: 'Prepare the Workers.' },
-      session
-    )
+  _administrator: Person,
+  agentId = WORKER_AGENT,
+  _declarationOverride?: Json
+): Promise<{
+  readonly administrationThreadId: string;
+  readonly configuration: { readonly expectedRevision: string; readonly fileId: string };
+  readonly declaration: Json;
+  readonly replaceNow: null;
+  readonly target: { readonly agentId: string; readonly kind: 'agent' };
+}> {
+  const { classifyDataRootConfigAuthority } = await import('../config/boot-config.js');
+  const authority = classifyDataRootConfigAuthority(core.dataRoot);
+  if (authority === 'unconverted-mixed') {
+    throw new Error(
+      'Refusing worker-environment.prepare setup on an unconverted mixed root carrying both config/server.jsonc and config/boot.jsonc.'
+    );
+  }
+  throw new Error(
+    `Missing S2 owner seam (9007) for worker-environment.prepare/activate on current SQLite roots (${agentId}): WorkerEnvironmentConfigurationSchema still requires retired disk fileId via RuntimeConfigFileService.`
   );
-  const content = await readFile(join(core.dataRoot, 'config', agentFile), 'utf8');
-  const agent = JSON.parse(content);
-  return {
-    administrationThreadId,
-    configuration: { expectedRevision: sha256(content), fileId: agentFile },
-    declaration: declarationOverride ?? agent.runtime.image,
-    replaceNow: null,
-    target: { agentId: agent.id, kind: 'agent' },
-  };
 }
 
 /** An administrator has the Worker image of a shipped agent prepared, and reads what became of it. */
@@ -2011,11 +2014,11 @@ export async function prepareImage(
   core: Core,
   host: OutsideHost,
   administrator: Person,
-  agentFile = AGENT_FILE,
+  agentId = WORKER_AGENT,
   declarationOverride?: Json
 ) {
   const { session } = administrator;
-  const input = await preparationOfTheImage(core, administrator, agentFile, declarationOverride);
+  const input = await preparationOfTheImage(core, administrator, agentId, declarationOverride);
   const { workspaceId, turnId } = ok(await core.call('worker-environment.prepare', input, session));
   const turn = { workspaceId, threadId: input.administrationThreadId, turnId };
   return eventually(
@@ -2043,16 +2046,17 @@ export function activateImage(core: Core, { session }: Person, prepared: any) {
 }
 
 /**
- * Seeds a team whose Host has the Worker environment ready, and stops Core and the Host.
- * When the Host does not become ready, `needHost` throws the reason where a case needs the Host.
+ * Seeds a current-shape team whose Host has the Worker environment ready, and stops Core and the
+ * Host. When the Host does not become ready (for example while 9007 Worker-environment SQLite
+ * preparation is pending), `needHost` throws the reason where a case needs the Host.
  */
 export async function seedWorkers(provider: ModelProvider) {
   const team = await seedTeam();
   const { administrator, dataRoot } = team;
-  await useModelProvider(dataRoot, provider);
   await placeVaultKey(dataRoot);
   const place = await configureHost(dataRoot);
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  await configureModelProvider(core, administrator.session, provider);
   const host = new OutsideHost(place);
   const needHost = await partOfSetup(async () => {
     await enrollHost(core, administrator);
@@ -2072,16 +2076,38 @@ export type WorkerSeed = Awaited<ReturnType<typeof seedWorkers>>;
 /** Changes the authored configuration in a Data Root whose Core does not run yet. */
 export type Author = (dataRoot: string) => Promise<void>;
 
-/** Authors `nanohost.maxActiveTurnsPerSandbox = 1` for cases that test Sandbox-slot limits at 1 Worker per Sandbox. */
-export const oneWorkerPerSandbox: Author = async (dataRoot) => {
-  const path = join(dataRoot, 'config', 'server.jsonc');
-  const authored = JSON.parse(await readFile(path, 'utf8'));
-  await writeFile(
-    path,
-    JSON.stringify({
-      ...authored,
-      nanohost: { ...(authored.nanohost ?? {}), maxActiveTurnsPerSandbox: 1 },
-    })
+/** Publishes `nanohost.maxActiveTurnsPerSandbox = 1` via public `config.apply` on `server.runtime/default`. */
+export async function applyOneWorkerPerSandbox(core: Core, administrator: Person): Promise<void> {
+  const key = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'server.runtime',
+    instanceId: 'default',
+  };
+  const current = await readStandingConfig(core, administrator.session, key);
+  if (!current.currentRevisionId || !current.document) {
+    throw new Error('Expected selected Server runtime configuration before Sandbox-slot limit.');
+  }
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    key,
+    {
+      ...current.document,
+      nanohost: { ...(current.document.nanohost ?? {}), maxActiveTurnsPerSandbox: 1 },
+    },
+    current,
+    'Set nanohost.maxActiveTurnsPerSandbox = 1 for test fixture.'
+  );
+}
+
+/**
+ * Retired stopped-root `config/server.jsonc` writer removed under Decision 9030.
+ * Call `applyOneWorkerPerSandbox(core, administrator)` against a running current-shape Core instead.
+ */
+export const oneWorkerPerSandbox: Author = async () => {
+  throw new Error(
+    'Retired legacy oneWorkerPerSandbox file setup is removed (9030): call applyOneWorkerPerSandbox(core, administrator) against a running current-shape Core instead.'
   );
 };
 

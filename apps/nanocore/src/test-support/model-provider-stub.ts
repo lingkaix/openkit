@@ -1,8 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
 import { createServer, type ServerResponse } from 'node:http';
-import { join } from 'node:path';
-import { type Core, endsWhenItsCaseEnds, ok, type Person } from './core-process.js';
+import {
+  applyStandingConfig,
+  type Caller,
+  type Core,
+  endsWhenItsCaseEnds,
+  ok,
+  type Person,
+  readStandingConfig,
+} from './core-process.js';
 
 /** What the stand-in model answers to one inference request. */
 export type ModelReply =
@@ -185,27 +191,69 @@ export function withStandInRoutes(gateway: {
 }
 
 /**
- * Makes the shipped default logical model use this provider, through the authored configuration of a stopped Core.
+ * Publishes the stand-in model provider and routes the shipped default logical models to it
+ * through public `config.read` and `config.apply` on a running current-shape Core.
  *
- * @param credential Authored provider fields that name a credential, when the case needs one.
+ * @param credential Provider fields that name a typed credential source, when the case needs one.
  */
-export async function useModelProvider(
-  dataRoot: string,
+export async function configureModelProvider(
+  core: Core,
+  caller: Caller,
   provider: ModelProvider,
   credential: Readonly<Record<string, unknown>> = {}
 ): Promise<void> {
-  await writeFile(
-    join(dataRoot, 'config', 'providers', 'stand-in.provider.jsonc'),
-    JSON.stringify({
-      schemaVersion: 1,
+  const providerKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'provider',
+    instanceId: 'provider_stand_in',
+  };
+  const providerPrior = await readStandingConfig(core, caller, providerKey);
+  await applyStandingConfig(
+    core,
+    caller,
+    providerKey,
+    {
+      schemaVersion: 2,
       ...standInProviderFields(provider),
-      readiness: { status: 'ready' },
+      credentialSource: { kind: 'none' },
       ...credential,
-    })
+    },
+    providerPrior,
+    'Publish stand-in model provider for test fixture.'
   );
-  const path = join(dataRoot, 'config', 'gateway.jsonc');
-  const gateway = withStandInRoutes(JSON.parse(await readFile(path, 'utf8')));
-  await writeFile(path, JSON.stringify(gateway));
+  const gatewayKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'gateway',
+    instanceId: 'default',
+  };
+  const gatewayPrior = await readStandingConfig(core, caller, gatewayKey);
+  if (!gatewayPrior.currentRevisionId || !gatewayPrior.document) {
+    throw new Error('Expected selected Server gateway configuration before stand-in routing.');
+  }
+  await applyStandingConfig(
+    core,
+    caller,
+    gatewayKey,
+    withStandInRoutes(gatewayPrior.document),
+    gatewayPrior,
+    'Route default logical models to stand-in provider for test fixture.'
+  );
+}
+
+/**
+ * Retired stopped-root file writer removed under Decision 9030.
+ * Call `configureModelProvider(core, caller, provider, credential)` against a running Core instead.
+ */
+export async function useModelProvider(
+  _dataRoot: string,
+  _provider: ModelProvider,
+  _credential: Readonly<Record<string, unknown>> = {}
+): Promise<void> {
+  throw new Error(
+    'Retired legacy model-provider file setup is removed (9030): call configureModelProvider(core, caller, provider, credential) against a running current-shape Core instead.'
+  );
 }
 
 /** Reads the result that Core returned to the model for its last tool call. */
