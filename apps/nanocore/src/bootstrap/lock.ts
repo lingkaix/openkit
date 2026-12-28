@@ -17,6 +17,14 @@ import { resolveDataRootPath } from '../storage/fs-layout.js';
 
 const LOCK_FILE_NAME = 'nanocore.lock';
 const LOCK_CONFLICT_EXIT_CODE = 75;
+const HOST_OPERATOR_LOCK_BOOT_ID_PATTERN =
+  /^operator-[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+
+/** Verified active kernel-locked host-operator lock identity for one Data Root. */
+export interface VerifiedHostOperatorDataRootLock {
+  readonly bootId: string;
+  readonly pid: number;
+}
 
 /** Input for acquiring the data-root instance lock. */
 export interface DataRootLockInput {
@@ -267,6 +275,68 @@ export function releaseReplacedDataRootLock(lock: DataRootLock): void {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
+}
+
+function parseHostOperatorLockRecord(candidate: unknown): DataRootLockRecord | null {
+  if (typeof candidate !== 'object' || candidate === null) return null;
+  const record = candidate as Partial<DataRootLockRecord>;
+  if (
+    record.schemaVersion !== 1 ||
+    typeof record.bootId !== 'string' ||
+    !HOST_OPERATOR_LOCK_BOOT_ID_PATTERN.test(record.bootId) ||
+    record.pid !== process.pid ||
+    record.hostname !== hostname() ||
+    typeof record.createdAt !== 'string' ||
+    record.createdAt.length === 0 ||
+    typeof record.updatedAt !== 'string' ||
+    record.updatedAt.length === 0
+  ) {
+    return null;
+  }
+  return record as DataRootLockRecord;
+}
+
+/**
+ * Proves that this exact process currently holds an active kernel `flock` lock on `dataRoot`
+ * under a host-operator `operator-<uuid>` identity, refusing missing, symlinked, forged,
+ * foreign-PID, or live-server locks.
+ */
+export function verifyLockedHostOperatorDataRootLock(
+  dataRoot: string
+): VerifiedHostOperatorDataRootLock | null {
+  const lockPath = dataRootLockPath(dataRoot);
+  const runtimeDir = dirname(lockPath);
+  const entry = lstatSync(lockPath, { throwIfNoEntry: false });
+  if (!entry || !entry.isFile() || entry.isSymbolicLink()) return null;
+  const initialRecord = parseHostOperatorLockRecord(readLockRecord(lockPath));
+  if (!initialRecord) return null;
+
+  let probeFd: number;
+  try {
+    probeFd = openSync(runtimeDir, 'r');
+  } catch {
+    return null;
+  }
+  try {
+    if (!sameDirectoryInode(probeFd, runtimeDir)) return null;
+    const probe = spawnSync(
+      'flock',
+      ['--exclusive', '--nonblock', '--conflict-exit-code', String(LOCK_CONFLICT_EXIT_CODE), '3'],
+      { stdio: ['ignore', 'ignore', 'pipe', probeFd], env: { PATH: process.env.PATH } }
+    );
+    if (probe.error || probe.status !== LOCK_CONFLICT_EXIT_CODE) {
+      return null;
+    }
+    if (!sameDirectoryInode(probeFd, runtimeDir)) return null;
+  } finally {
+    closeSync(probeFd);
+  }
+
+  const postEntry = lstatSync(lockPath, { throwIfNoEntry: false });
+  if (!postEntry || !postEntry.isFile() || postEntry.isSymbolicLink()) return null;
+  const postRecord = parseHostOperatorLockRecord(readLockRecord(lockPath));
+  if (!postRecord || !isSameLockRecord(postRecord, initialRecord)) return null;
+  return { bootId: postRecord.bootId, pid: postRecord.pid };
 }
 
 /** Returns metadata for an existing directory path, treating a missing or non-directory parent as absent. */

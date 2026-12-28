@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  BootV1Schema,
   type ConfigEntityKey,
   ConfigEntityKeySchema,
   type ConfigScopeKind,
@@ -9,7 +10,6 @@ import {
 import {
   type ActorRef,
   allocateEntityId,
-  isRecord,
   PolicyDigestV1Schema,
   RequestIdSchema,
 } from '@openkit/protocol';
@@ -18,11 +18,11 @@ import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { auditAuthenticationFromActor, resolveDelegatedBy } from '../auth/audit-attribution.js';
 import { countUsersInTx, readBootstrapSettingInTx } from '../auth/bootstrap-ensure-native.js';
 import { permitsNativeEntryInTx, txAuthorityReader } from '../auth/identity-tx.js';
-import { dataRootLockPath } from '../bootstrap/lock.js';
+import { verifyLockedHostOperatorDataRootLock } from '../bootstrap/lock.js';
 import {
   bootConfigPath,
   classifyDataRootConfigAuthority,
-  loadBootConfig,
+  parseStrictBootJsonc,
 } from '../config/boot-config.js';
 import { serverRuntimeKindDescriptor } from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
@@ -358,8 +358,11 @@ export const INITIAL_BROWSER_ORIGIN_KEY: ConfigEntityKey = {
   instanceId: 'default',
 };
 
-const OPERATOR_LOCK_BOOT_ID_PATTERN =
-  /^operator-[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+/** Specialized permission decision action recorded for pre-bootstrap host-operator origin writes. */
+export const INITIAL_BROWSER_ORIGIN_DECISION_ACTION = 'config.initial-browser-origin.set';
+
+/** Specialized permission decision reason recorded for pre-bootstrap host-operator origin writes. */
+export const INITIAL_BROWSER_ORIGIN_DECISION_REASON = 'host_operator_pre_bootstrap_initial_origin';
 
 /**
  * Validates one exact HTTP or HTTPS browser origin for the host-local pre-bootstrap operator flow.
@@ -383,31 +386,44 @@ export interface InitialBrowserOriginAuthorityInput {
   readonly origin: string;
 }
 
-function readLockedHostOperatorLock(dataRoot: string): {
-  readonly bootId: string;
-  readonly pid: number;
-} {
-  const lockPath = dataRootLockPath(dataRoot);
-  let parsed: unknown;
-  try {
-    if (!existsSync(lockPath) || !lstatSync(lockPath).isFile()) {
-      refuse('initial-browser-origin-operator-lock');
+function verifyServerModeForInitialBrowserOrigin(dataRoot: string): void {
+  const bootPath = bootConfigPath(dataRoot);
+  let bootMode: 'local' | 'server' | null = null;
+  if (existsSync(bootPath)) {
+    let rawText: string;
+    try {
+      const stat = lstatSync(bootPath);
+      if (!stat.isFile() || stat.isSymbolicLink()) {
+        refuse('initial-browser-origin-server-mode');
+      }
+      rawText = readFileSync(bootPath, 'utf8');
+    } catch (error) {
+      if (error instanceof StorageOperationRefusalError) throw error;
+      refuse('initial-browser-origin-server-mode', error);
     }
-    parsed = JSON.parse(readFileSync(lockPath, 'utf8'));
-  } catch (error) {
-    if (error instanceof StorageOperationRefusalError) throw error;
-    refuse('initial-browser-origin-operator-lock', error);
+    let parsedBoot: ReturnType<typeof BootV1Schema.safeParse>;
+    try {
+      parsedBoot = BootV1Schema.safeParse(parseStrictBootJsonc(rawText, 'config/boot.jsonc'));
+    } catch (error) {
+      refuse('initial-browser-origin-server-mode', error);
+    }
+    if (!parsedBoot.success) {
+      refuse('initial-browser-origin-server-mode');
+    }
+    bootMode = parsedBoot.data.mode ?? null;
+    if (bootMode === 'local') {
+      refuse('initial-browser-origin-server-mode');
+    }
   }
-  if (
-    !isRecord(parsed) ||
-    parsed.schemaVersion !== 1 ||
-    parsed.pid !== process.pid ||
-    typeof parsed.bootId !== 'string' ||
-    !OPERATOR_LOCK_BOOT_ID_PATTERN.test(parsed.bootId)
-  ) {
-    refuse('initial-browser-origin-operator-lock');
+
+  const rawEnvMode = process.env.OPENKIT_CORE_MODE?.trim();
+  if (rawEnvMode !== undefined && rawEnvMode.length > 0 && rawEnvMode !== 'server') {
+    refuse('initial-browser-origin-server-mode');
   }
-  return { bootId: parsed.bootId, pid: parsed.pid };
+  const envIsServer = rawEnvMode === 'server';
+  if (bootMode !== 'server' && !envIsServer) {
+    refuse('initial-browser-origin-server-mode');
+  }
 }
 
 function currentPreBootstrapOperatorAuthority(ctx: StorageReadContext) {
@@ -415,21 +431,14 @@ function currentPreBootstrapOperatorAuthority(ctx: StorageReadContext) {
     refuse('initial-browser-origin-target');
   }
   const dataRoot = ctx.dataRoot;
-  const lock = readLockedHostOperatorLock(dataRoot);
+  const lock = verifyLockedHostOperatorDataRootLock(dataRoot);
+  if (!lock) {
+    refuse('initial-browser-origin-operator-lock');
+  }
   if (classifyDataRootConfigAuthority(dataRoot, { hasActiveS2Config: true }) !== 's2-sqlite') {
     refuse('initial-browser-origin-s2-authority');
   }
-  if (existsSync(bootConfigPath(dataRoot))) {
-    let bootMode: string;
-    try {
-      bootMode = loadBootConfig({ dataRoot, env: {} }).launchView.mode;
-    } catch (error) {
-      refuse('initial-browser-origin-server-mode', error);
-    }
-    if (bootMode !== 'server') {
-      refuse('initial-browser-origin-server-mode');
-    }
-  }
+  verifyServerModeForInitialBrowserOrigin(dataRoot);
   const core = ctx.tx;
   const bootstrap = readBootstrapSettingInTx(core);
   if (countUsersInTx(core) > 0 || !bootstrap || bootstrap.consumedAt !== null) {
@@ -572,9 +581,9 @@ export function authorizeInitialBrowserOriginOperatorInTx(
           now: now.toISOString(),
           policyEngineVersion: 'nanocore-policy:v1',
           policySnapshotId: authority.head,
-          action: 'config.initial-browser-origin.set',
+          action: INITIAL_BROWSER_ORIGIN_DECISION_ACTION,
           result: 'allow',
-          reasonCode: 'host_operator_pre_bootstrap_initial_origin',
+          reasonCode: INITIAL_BROWSER_ORIGIN_DECISION_REASON,
           enforcementPoint: 'config.apply@decide',
           subjectSummary: {
             actor: INITIAL_BROWSER_ORIGIN_OPERATOR_ACTOR,

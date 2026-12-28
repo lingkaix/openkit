@@ -92,6 +92,7 @@ To set or correct the initial browser origin (`server.publicBaseUrl`) on a stopp
 
 ```bash
 docker run --rm --entrypoint openkit-operator \
+  -e OPENKIT_CORE_MODE=server \
   --mount type=bind,src=/absolute/path/to/openkit-data,dst=/data/openkit \
   "$OPENKIT_APP_REFERENCE" \
   bootstrap set-browser-origin \
@@ -99,7 +100,7 @@ docker run --rm --entrypoint openkit-operator \
   --origin https://openkit.example.com
 ```
 
-This command requires the exclusive data-root lock, writes a `server.runtime/default` revision with a linked permission decision and system initialization Audit through the standing Server apply path, permits corrections while no administrator exists, and refuses once an administrator exists (after which origin changes use the normal administrator configuration path).
+This command requires the exclusive data-root lock and explicit Server mode (from `config/boot.jsonc` with `mode: "server"` or `OPENKIT_CORE_MODE=server` on a fileless Server root), writes a `server.runtime/default` revision with a linked permission decision and system initialization Audit through the standing Server apply path, permits corrections while no administrator exists, and refuses once an administrator exists (after which origin changes use the normal administrator configuration path).
 
 ## Vault Startup
 

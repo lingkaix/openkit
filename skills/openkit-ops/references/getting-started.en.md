@@ -102,6 +102,7 @@ On a fresh server-mode Data Root whose standing configuration is stored in SQLit
 
 ```bash
 docker run --rm --entrypoint openkit-operator \
+  -e OPENKIT_CORE_MODE=server \
   --mount type=bind,src=/absolute/fresh-data-root,dst=/data/openkit \
   "$OPENKIT_APP_REFERENCE" \
   bootstrap set-browser-origin \
@@ -109,7 +110,7 @@ docker run --rm --entrypoint openkit-operator \
   --origin http://127.0.0.1:18080
 ```
 
-Supply one exact `http://` or `https://` origin with no wildcard, path, query, fragment, or credentials (for remote access, use the exact HTTPS origin). You may run this command again to correct the origin while no administrator exists; each change records an initialization Audit and a `server.runtime/default` revision. Once the first administrator exists, this command refuses and origin changes use the normal administrator configuration flow.
+Pass `-e OPENKIT_CORE_MODE=server` when the Data Root has no `config/boot.jsonc` (when `config/boot.jsonc` declares `mode: "server"`, no environment override is required; local-mode and unknown-mode roots refuse). Supply one exact `http://` or `https://` origin with no wildcard, path, query, fragment, or credentials (for remote access, use the exact HTTPS origin). You may run this command again to correct the origin while no administrator exists; each change records an initialization Audit and a `server.runtime/default` revision. Once the first administrator exists, this command refuses and origin changes use the normal administrator configuration flow.
 
 Set `OPENKIT_NANOCORE_URL` to the exact selected public origin before any networked CLI operation; this example uses `http://127.0.0.1:18080`. Establish the package's supported endpoint credential store, using a working OS secret-store writer or its explicitly permitted encrypted fallback. Credential-store preflight must pass before consuming bootstrap; unavailable storage stops this step.
 

@@ -11,17 +11,12 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, isAbsolute } from 'node:path';
-import type { ServerRuntimeConfigV1 } from '@openkit/config-schema';
 import { deriveEntityId, isEntityId, isRecord } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { acquireDataRootLock, DataRootLockError } from '../bootstrap/lock.js';
 import { classifyDataRootConfigAuthority } from '../config/boot-config.js';
-import { serverRuntimeKindDescriptor } from '../config/config-kind-descriptors.js';
-import { OperationError } from '../operation-error.js';
-import {
-  INITIAL_BROWSER_ORIGIN_KEY,
-  parseInitialBrowserOrigin,
-} from '../policy/config-publication-authority.js';
+import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
+import { parseInitialBrowserOrigin } from '../policy/config-publication-authority.js';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { type CoreDb, openExistingCoreDbWithIntegrityCheck } from '../storage/db.js';
@@ -653,34 +648,6 @@ async function setInitialBrowserOriginOffMain(
   }
   const client = getCoreStorageClient(dataRoot);
   const target = coreTarget(dataRoot);
-  const current = await client.read(
-    target,
-    configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
-    { key: INITIAL_BROWSER_ORIGIN_KEY }
-  );
-  if (!current.selected || current.selected.removed || !current.selected.document) {
-    throw new AdminRecoveryError(
-      'recovery_required',
-      'Server runtime configuration head is absent or unreadable.'
-    );
-  }
-  const currentDoc = current.selected.document as ServerRuntimeConfigV1;
-  const previousOrigin = currentDoc.server?.publicBaseUrl ?? null;
-  const nextDoc = serverRuntimeKindDescriptor.parseDocument(
-    {
-      ...currentDoc,
-      server: {
-        ...(currentDoc.server ?? {}),
-        publicBaseUrl: input.origin,
-      },
-    },
-    INITIAL_BROWSER_ORIGIN_KEY
-  ).document;
-  const text = serverRuntimeKindDescriptor.formatExportText(nextDoc);
-  const reason =
-    previousOrigin === null
-      ? 'Host operator set initial server.publicBaseUrl before administrator bootstrap.'
-      : 'Host operator updated initial server.publicBaseUrl before administrator bootstrap.';
   try {
     const result = await client.write(
       target,
@@ -688,10 +655,6 @@ async function setInitialBrowserOriginOffMain(
       {
         requestId: input.requestId,
         origin: input.origin,
-        expectedRevisionId: current.selected.revisionId,
-        targetGeneration: current.targetGeneration,
-        text,
-        reason,
       }
     );
     const revision = result.value.revision;
@@ -703,7 +666,7 @@ async function setInitialBrowserOriginOffMain(
     }
     return {
       origin: input.origin,
-      previousOrigin,
+      previousOrigin: result.value.previousOrigin,
       revisionId: revision.revisionId,
       predecessorId: revision.predecessorId,
       documentDigest: revision.documentDigest,
@@ -714,18 +677,27 @@ async function setInitialBrowserOriginOffMain(
     };
   } catch (error) {
     if (error instanceof AdminRecoveryError) throw error;
+    if (error instanceof IdempotencyKeyConflictError) {
+      throw new AdminRecoveryError('idempotency_key_conflict', error.message, { cause: error });
+    }
     if (error instanceof OperationError) {
-      if (error.code === 'forbidden' || error.status === 403) {
+      if (error.code === 'forbidden') {
         throw new AdminRecoveryError(
           'bootstrap_unavailable',
           'Initial browser origin can only be set by the locked host operator on a Server Data Root before administrator bootstrap completes.',
           { cause: error }
         );
       }
-      if (error.code === 'conflict' || error.status === 409) {
+      if (error.code === 'idempotency_key_conflict') {
+        throw new AdminRecoveryError('idempotency_key_conflict', error.message, { cause: error });
+      }
+      if (error.code === 'recovery_required') {
+        throw new AdminRecoveryError('recovery_required', error.message, { cause: error });
+      }
+      if (error.code === 'conflict') {
         throw new AdminRecoveryError('conflict', error.message, { cause: error });
       }
-      if (error.code === 'invalid_request' || error.status === 400) {
+      if (error.code === 'invalid_request') {
         throw new AdminRecoveryError('invalid_request', error.message, { cause: error });
       }
       throw new AdminRecoveryError(error.code, error.message, { cause: error });
