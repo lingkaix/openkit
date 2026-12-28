@@ -674,3 +674,207 @@ for (const [name, mutate] of [
     mutate(record, context);
     assert.throws(() => validateCandidate(record, context), /Candidate refused:/);
   });
+
+const secretStdout = 'SECRET_STDOUT_STAGE_FIXTURE';
+const secretStderr = 'SECRET_STDERR_STAGE_FIXTURE';
+const secretEnv = 'SECRET_ENV_STAGE_FIXTURE';
+const secretArg = 'SECRET_ARG_STAGE_FIXTURE';
+
+/** Drive one candidate platform smoke with synthetic docker, cargo and sudo children. */
+function candidateStageFixture(t, { platform, fail }) {
+  const directory = mkdtempSync(join(tmpdir(), 'openkit-candidate-stage-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const sha = spawnSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
+  const digest = `sha256:${'d'.repeat(64)}`;
+  const log = join(directory, 'calls.log');
+  const output = join(directory, 'observations');
+  const extractor = fakeCargo(directory, log);
+  writeFileSync(
+    extractor,
+    `#!${process.execPath}
+const fs = require('node:fs');
+const source = fs.readFileSync(process.env.OPENKIT_WORKER_SEED_ARCHIVE, 'utf8').trim();
+fs.appendFileSync(process.env.CALLS, JSON.stringify({args:['extract', source]})+'\\n');
+if (process.env.FAIL_SMOKE === 'seed' && source.endsWith(':/sandbox/.')) {
+  console.log(${JSON.stringify(secretStdout)});
+  console.error(${JSON.stringify(secretStderr)}+' extract '+source);
+  process.exit(43);
+}
+console.log('test result: ok. 1 passed;');
+`,
+    { mode: 0o755 }
+  );
+  writeFileSync(
+    join(directory, 'sudo'),
+    `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.CALLS, JSON.stringify({args:['sudo', ...args]})+'\\n');
+if (args.shift() !== '-n') process.exit(44);
+const result = require('node:child_process').spawnSync(args[0], args.slice(1), {stdio:'inherit'});
+process.exit(result.status ?? 45);
+`,
+    { mode: 0o755 }
+  );
+  writeFileSync(
+    join(directory, 'docker'),
+    `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.CALLS, JSON.stringify({args, platform:process.env.DOCKER_DEFAULT_PLATFORM, env:process.env.OPENKIT_STAGE_SECRET, from:args[0]==='build'?fs.readFileSync(require('node:path').join(args.at(-1),'Dockerfile'),'utf8').split('\\n')[0]:undefined})+'\\n');
+const leak = () => {
+  console.log(${JSON.stringify(secretStdout)}+' '+args.join(' ')+' '+${JSON.stringify(secretArg)});
+  console.error(${JSON.stringify(secretStderr)}+' '+args.join(' ')+' '+process.env.OPENKIT_STAGE_SECRET);
+};
+if (args[0] === 'pull' && process.env.FAIL_SMOKE === 'pull') {
+  leak();
+  process.exit(41);
+} else if (args[0] === 'run') {
+  if (process.env.FAIL_SMOKE === 'base' || (process.env.FAIL_SMOKE === 'derivation' && args.some(a=>a.startsWith('openkit/worker-common-derived-smoke:')))) {
+    leak();
+    process.exit(42);
+  }
+} else if (args[0] === 'image') {
+  if (process.env.FAIL_SMOKE === 'inspect' && !args.includes('--format')) {
+    leak();
+    process.exit(44);
+  }
+  if (args.includes('--format')) console.log(JSON.stringify({'/workspace':{}, '/sandbox':{}, '/openkit/threads':{}}));
+  else console.log(JSON.stringify([{Config:{Labels:{
+    'org.opencontainers.image.source':'https://github.com/example/openkit',
+    'org.opencontainers.image.revision':process.env.GITHUB_SHA,
+    'org.opencontainers.image.version':'0.1.0-rc.99'}}}]));
+} else if (args[0] === 'create') console.log('seed-container-fixture');
+else if (args[0] === 'cp') console.log(args[2]);
+else if (!['pull','build','rm'].includes(args[0])) process.exit(46);
+`,
+    { mode: 0o755 }
+  );
+  const result = spawnSync(
+    process.execPath,
+    [
+      'scripts/release-candidate.mjs',
+      'platform',
+      '--id',
+      'worker-common',
+      '--tag',
+      'v0.1.0-rc.99',
+      '--platform',
+      platform,
+      '--digest',
+      digest,
+      '--directory',
+      output,
+    ],
+    {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${directory}:${process.env.PATH}`,
+        GITHUB_REPOSITORY: 'example/openkit',
+        GITHUB_SHA: sha,
+        GITHUB_RUN_ID: '41',
+        GITHUB_RUN_ATTEMPT: '2',
+        CALLS: log,
+        FAIL_SMOKE: fail,
+        OPENKIT_STAGE_SECRET: secretEnv,
+      },
+    }
+  );
+  const calls = existsSync(log)
+    ? readFileSync(log, 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line))
+    : [];
+  return { result, calls, output, digest, platform };
+}
+
+function assertSafeDiagnostic(result, stage, status) {
+  const text = `${result.stdout}${result.stderr}`;
+  assert.equal(result.status, 1, text);
+  assert.match(result.stderr, new RegExp(`Candidate operation failed: ${stage} status ${status}`));
+  for (const leak of [
+    secretStdout,
+    secretStderr,
+    secretEnv,
+    secretArg,
+    'ghcr.io/example/openkit-worker-common',
+    'scripts/docker/smoke-image.sh',
+    '--platform',
+    'DOCKER_DEFAULT_PLATFORM',
+    'GITHUB_SHA',
+  ])
+    assert.equal(text.includes(leak), false, leak);
+}
+
+for (const platform of ['linux/amd64', 'linux/arm64']) {
+  test(`candidate names a failed pull on ${platform} and stops later effects`, (t) => {
+    const { result, calls, output } = candidateStageFixture(t, { platform, fail: 'pull' });
+    assertSafeDiagnostic(result, 'pull', 41);
+    assert.deepEqual(
+      calls.filter((c) => c.args[0] === 'pull').map((c) => c.args),
+      [
+        [
+          'pull',
+          '--platform',
+          platform,
+          `ghcr.io/example/openkit-worker-common@sha256:${'d'.repeat(64)}`,
+        ],
+      ]
+    );
+    assert.equal(
+      calls.filter((c) => ['create', 'run', 'image', 'build'].includes(c.args[0])).length,
+      0
+    );
+    assert.equal(existsSync(join(output, `worker-common-${platform.split('/')[1]}.json`)), false);
+  });
+
+  test(`candidate names a failed Worker seed on ${platform} and stops later effects`, (t) => {
+    const { result, calls, output, digest } = candidateStageFixture(t, { platform, fail: 'seed' });
+    assertSafeDiagnostic(result, 'worker-seed', 43);
+    assert.ok(calls.some((c) => c.args[0] === 'pull'));
+    assert.equal(calls.filter((c) => c.args[0] === 'run' || c.args[0] === 'build').length, 0);
+    assert.equal(
+      calls.filter((c) => c.args[0] === 'image' && !c.args.includes('--format')).length,
+      0
+    );
+    const seedCreate = calls.find((c) => c.args[0] === 'create');
+    assert.deepEqual(seedCreate.args, [
+      'create',
+      '--pull=never',
+      '--network=none',
+      '--read-only',
+      `ghcr.io/example/openkit-worker-common@${digest}`,
+    ]);
+    assert.equal(existsSync(join(output, `worker-common-${platform.split('/')[1]}.json`)), false);
+  });
+
+  test(`candidate names a failed installed smoke on ${platform} and stops later effects`, (t) => {
+    const { result, calls, output, digest } = candidateStageFixture(t, { platform, fail: 'base' });
+    assertSafeDiagnostic(result, 'installed-smoke', 42);
+    assert.deepEqual(calls.filter((c) => c.args[0] === 'run')[0].args, [
+      'run',
+      '--rm',
+      '--network=none',
+      `ghcr.io/example/openkit-worker-common@${digest}`,
+      'openkit-worker-common-base-smoke',
+    ]);
+    assert.equal(calls.filter((c) => c.args[0] === 'run').length, 1);
+    assert.equal(calls.filter((c) => c.args[0] === 'build').length, 0);
+    assert.equal(
+      calls.filter((c) => c.args[0] === 'image' && !c.args.includes('--format')).length,
+      0
+    );
+    assert.equal(existsSync(join(output, `worker-common-${platform.split('/')[1]}.json`)), false);
+  });
+
+  test(`candidate names a failed inspect on ${platform} after smoke and writes no record`, (t) => {
+    const { result, calls, output } = candidateStageFixture(t, { platform, fail: 'inspect' });
+    assertSafeDiagnostic(result, 'inspect', 44);
+    assert.ok(calls.some((c) => c.args[0] === 'run'));
+    assert.ok(calls.some((c) => c.args[0] === 'image' && !c.args.includes('--format')));
+    assert.equal(existsSync(join(output, `worker-common-${platform.split('/')[1]}.json`)), false);
+  });
+}

@@ -128,8 +128,26 @@ function validatePlatform(entry, { repository, sha, tag, image }) {
     );
 }
 
+/** Map a child failure to a closed status token; never copy command output. */
+function safeStatus(error) {
+  if (error?.code === 'ETIMEDOUT' || error?.killed) return 'timeout';
+  if (typeof error?.signal === 'string' && error.signal) return `signal ${error.signal}`;
+  if (Number.isInteger(error?.status)) return `status ${error.status}`;
+  return 'status unknown';
+}
+
+/** Read only a fixed smoke-stage line from captured stderr; ignore every other byte. */
+function smokeStage(error) {
+  const text = typeof error?.stderr === 'string' ? error.stderr : '';
+  for (const line of text.split('\n')) {
+    if (line === 'candidate-stage: worker-seed') return 'worker-seed';
+    if (line === 'candidate-stage: installed-smoke') return 'installed-smoke';
+  }
+  return 'smoke';
+}
+
 /** Capture only non-secret program output; transport errors never print command environments. */
-function run(executable, args, { env = process.env } = {}) {
+function run(executable, args, { env = process.env, stage } = {}) {
   try {
     return execFileSync(executable, args, {
       encoding: 'utf8',
@@ -138,7 +156,10 @@ function run(executable, args, { env = process.env } = {}) {
       stdio: ['ignore', 'pipe', 'pipe'],
       env,
     }).trim();
-  } catch {
+  } catch (error) {
+    if (stage === 'smoke')
+      throw Error(`Candidate operation failed: ${smokeStage(error)} ${safeStatus(error)}`);
+    if (stage) throw Error(`Candidate operation failed: ${stage} ${safeStatus(error)}`);
     throw Error(`Candidate operation failed: ${executable}`);
   }
 }
@@ -269,12 +290,15 @@ export function candidateReference({ image, sha, runId, attempt }) {
 function smokePlatform({ image, digest, platform, definition, workerImage }) {
   requireFact(digestPattern.test(digest), 'built platform digest');
   const reference = `${image}@${digest}`;
-  run('docker', ['pull', '--platform', platform, reference]);
+  run('docker', ['pull', '--platform', platform, reference], { stage: 'pull' });
   // The catalog smoke owner also proves network-free Worker-base derivation; do not replace it with only the installed smoke command.
   run('bash', ['scripts/docker/smoke-image.sh', definition.id, reference], {
     env: { ...process.env, DOCKER_DEFAULT_PLATFORM: platform },
+    stage: 'smoke',
   });
-  const observed = JSON.parse(run('docker', ['image', 'inspect', reference]))[0];
+  const observed = JSON.parse(
+    run('docker', ['image', 'inspect', reference], { stage: 'inspect' })
+  )[0];
   const result = {
     platform,
     digest,

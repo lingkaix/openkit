@@ -54,13 +54,21 @@ if [[ "${IMAGE_ID}" == "test-env" ]]; then
   fi
 fi
 
+# Name only the failed smoke substage; keep command output off the candidate diagnostic.
+fail_stage() {
+  local stage="$1"
+  local status="$2"
+  printf 'candidate-stage: %s\n' "${stage}" >&2
+  exit "${status}"
+}
+
 # Worker packaging checks exercise only local tools and synthetic loopback services.
 docker_run_args=(run --rm)
 if [[ "$(read_image_field kind)" == "worker" ]]; then
   docker_run_args+=(--network=none)
-  bash scripts/docker/check-worker-seed.sh "${tag}"
+  bash scripts/docker/check-worker-seed.sh "${tag}" || fail_stage worker-seed "$?"
 fi
-docker "${docker_run_args[@]}" "${tag}" "${smoke_command}"
+docker "${docker_run_args[@]}" "${tag}" "${smoke_command}" || fail_stage installed-smoke "$?"
 
 if [[ "${IMAGE_ID}" == "worker-common" ]]; then
   derived_tag="openkit/worker-common-derived-smoke:$$"
@@ -83,7 +91,7 @@ RUN printf '%s\\n' '#!/bin/sh' 'printf "%s\\n" "openkit-derived-probe"' > /usr/l
 USER sandbox
 EOF
 
-  docker build --network=none -t "${derived_tag}" "${derived_dir}"
+  docker build --network=none -t "${derived_tag}" "${derived_dir}" || fail_stage installed-smoke "$?"
   derived_built=1
-  docker run --rm --network=none "${derived_tag}" bash -c 'openkit-worker-common-smoke && command -v openkit-derived-probe >/dev/null && test "$(openkit-derived-probe)" = "openkit-derived-probe"'
+  docker run --rm --network=none "${derived_tag}" bash -c 'openkit-worker-common-smoke && command -v openkit-derived-probe >/dev/null && test "$(openkit-derived-probe)" = "openkit-derived-probe"' || fail_stage installed-smoke "$?"
 fi
