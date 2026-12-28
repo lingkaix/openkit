@@ -1,13 +1,31 @@
 // openkit-test-platform: posix
 
 import { randomUUID } from 'node:crypto';
+import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as identity from '../auth/identity-storage.js';
+import type { GatewayModule } from '../composition/gateway.js';
+import type { HostsCoreModule } from '../composition/hosts.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import { GOAL_COORDINATOR_AGENT_ID } from '../history/core-run-turns.js';
+import { getTurnMetadata, workspaceHistory } from '../history/work-history.js';
+import { readWorkerImageEnvironmentOffMain } from '../hosts/nanohost-desired-objects-storage-ops.js';
+import {
+  mutateNanoHostRuntimeTargetOffMain,
+  readNanoHostRuntimeTargetOffMain,
+} from '../hosts/nanohost-lifecycle.js';
 import { OperationError } from '../operation-error-core.js';
+import * as launchPermissionModule from '../runtime/launch-permission.js';
 import { checkLaunchPermission, type WaitingLaunch } from '../runtime/launch-permission.js';
+import * as workerContextModule from '../runtime/worker-context.js';
+import { createWorkerHarnessBroker } from '../runtime/worker-harness-broker.js';
+import {
+  type WorkerStorageLayout,
+  workerStorageLayoutDigest,
+} from '../runtime/worker-storage-binding-records.js';
+import { createWorkerTurnRunner } from '../runtime/worker-turn-runner.js';
 import { copyRoot, disposeCores, joinWorkspace, ok } from '../test-support/core-process.js';
 import { dispatchFor, workerDelegation } from '../test-support/goal-work.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -19,8 +37,22 @@ import {
   WORKER_AGENT,
   type WorkerSeed,
 } from '../test-support/outside-host.js';
+import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
+import { commandInputHash } from './control-store-input.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { CORE_CALLER } from './storage-caller.js';
 import { openWorkspaceDbBesideCore } from './test-support/databases-beside-core.js';
+
+const STORE_ID = '0'.repeat(64);
+const LAYOUT: WorkerStorageLayout = {
+  family: 'openkit-worker',
+  version: '1',
+  uid: 1000,
+  gid: 1000,
+  workingDirectory: '/workspace',
+  platform: { architecture: 'amd64', os: 'linux' },
+  targets: [{ target: '/workspace' }],
+};
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -321,5 +353,218 @@ describe('Launch permission authority ordering across Goal task scope reads (A-P
     }
     // Initial evaluateTurnStartAuthority + workspaceUserCaller read membership; no lost-delegation recheck.
     expect(membershipSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('refuses with workspace_access_denied and starts zero Host turns when Token revocation lands after checkLaunchPermission returns allowed and before readerOf reads live authority (A-POL-74, 710f17d5)', async () => {
+    const dataRoot = await copyRoot(queuedDataRoot);
+    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+
+    const target = await readNanoHostRuntimeTargetOffMain(dataRoot);
+    if (!target) throw new Error('Seeded NanoHost target missing.');
+    const agent = runtimeConfig.current().agentManifests.find((item) => item.id === WORKER_AGENT);
+    if (!agent || agent.runtime.kind === 'assistant') {
+      throw new Error('Seeded Worker agent manifest missing.');
+    }
+    const pinnedDigest =
+      agent.runtime.image.kind === 'reference' &&
+      /^sha256:[0-9a-f]{64}$/.test(agent.runtime.image.ref)
+        ? agent.runtime.image.ref
+        : null;
+    const imageEnv = await readWorkerImageEnvironmentOffMain(dataRoot, {
+      imageDigest: pinnedDigest,
+      inputDigest: commandInputHash(materializeRuntimeImage(agent.runtime.image)),
+      mode: 'defaults',
+    });
+    if (!imageEnv.defaults) throw new Error('Seeded Worker image environment defaults missing.');
+
+    const now = new Date().toISOString();
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId: target.targetId,
+      identityId: target.identityId,
+      deploymentId: target.deploymentId,
+      observedAt: now,
+    });
+    const physicalEpoch = allocateEntityId('hepoch');
+    const connectionGeneration = target.connectionGeneration + 1;
+    const receiptStoreId = target.receiptStoreId ?? STORE_ID;
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'ready',
+      targetId: target.targetId,
+      identityId: target.identityId,
+      deploymentId: target.deploymentId,
+      connectionGeneration,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch,
+      receiptStoreId,
+      hostSequence: 1,
+      observedAt: now,
+      slotCount: 2,
+    });
+
+    const readiness = {
+      targetId: target.targetId,
+      deploymentId: target.deploymentId,
+      physicalEpoch,
+      receiptStoreId,
+      connectionGeneration,
+      transportRevision: 5,
+      readySince: now,
+      maxSlots: 2,
+      supportedFeatures: [],
+    };
+    const gateway = {
+      dispatcher: {} as never,
+      providerCredentialConfigured: () => true,
+      observeSupply: async () => ({
+        providerCredentialConfigured: () => true,
+        subscriptionAccounts: undefined,
+      }),
+      workerMcpGateway: {
+        listServersForWorkspace: async () => [],
+      },
+    } as unknown as GatewayModule;
+    const broker = createWorkerHarnessBroker({
+      dataRoot,
+      gateway,
+      runtimeConfig,
+      readWorkerAdmission: async () => null,
+      onRawOutputStop: async () => {},
+    });
+    const inspectImageSpy = vi.fn(async () => ({
+      imageDigest: imageEnv.defaults!.imageDigest,
+      layout: LAYOUT,
+      layoutDigest: workerStorageLayoutDigest(LAYOUT),
+      environmentDefaults: {
+        defaultsDigest: imageEnv.defaults!.defaultsDigest,
+        values: imageEnv.defaults!.values,
+      },
+    }));
+    const startSandboxSpy = vi.fn(async () => {
+      throw new Error('No Host Turn should start after Token revocation.');
+    });
+
+    let launchPermissionAllowed = false;
+    let revokedBeforeReaderOf = false;
+    const origCheck = launchPermissionModule.checkLaunchPermission;
+    vi.spyOn(launchPermissionModule, 'checkLaunchPermission').mockImplementation(
+      async (...args) => {
+        const result = await origCheck(...args);
+        if (result.kind === 'allowed') launchPermissionAllowed = true;
+        return result;
+      }
+    );
+
+    const origReaderOf = workerContextModule.readerOf;
+    vi.spyOn(workerContextModule, 'readerOf').mockImplementation(async (owner, run) => {
+      if (launchPermissionAllowed && !revokedBeforeReaderOf) {
+        revokedBeforeReaderOf = true;
+        await revokeAdminToken(dataRoot);
+      }
+      return origReaderOf(owner, run);
+    });
+
+    const shutdown = new AbortController();
+    const runner = createWorkerTurnRunner({
+      dataRoot,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+      hosts: {
+        readCurrentReadiness: () => readiness,
+        watchEpochEnd: () => () => {},
+        objectExchange: {
+          waitForSessionReady: async () => {},
+          startSandboxObject: startSandboxSpy,
+          stopSandboxObject: vi.fn(async () => {}),
+        },
+      } as unknown as HostsCoreModule,
+      gateway,
+      runtimeConfig,
+      runtimeEffects: {
+        inspectImage: inspectImageSpy,
+        inspectStorage: vi.fn(),
+      },
+      broker,
+      vault: {} as never,
+      shutdown: shutdown.signal,
+    });
+
+    try {
+      await runner.recover();
+      runner.start();
+
+      const scope = workspaceHistory(dataRoot, queuedWorkspaceId, CORE_CALLER);
+      const ended = await eventually(
+        'recovered Goal Turn fails after revocation before readerOf',
+        async () => {
+          const meta = await getTurnMetadata(scope, queuedTurnId);
+          return meta?.status === 'failed' ? meta : undefined;
+        }
+      );
+
+      expect(launchPermissionAllowed).toBe(true);
+      expect(revokedBeforeReaderOf).toBe(true);
+      // Observe attempted Host starts BEFORE comparing the denial code so zero-Host proof stands even if code mismatches.
+      expect(startSandboxSpy).not.toHaveBeenCalled();
+      expect(ended.error?.code).toBe('workspace_access_denied');
+    } finally {
+      shutdown.abort();
+      await runner.stop();
+    }
+  });
+
+  it('preserves authorized intact readerOf and keeps still-authorized missing Thread as source_unavailable (710f17d5)', async () => {
+    const dataRoot = await copyRoot(queuedDataRoot);
+    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+
+    const runFor = (threadId: string) => ({
+      workspaceId: queuedWorkspaceId,
+      turn: {
+        id: queuedTurnId,
+        threadId,
+        triggerActor: {
+          kind: 'agent' as const,
+          id: GOAL_COORDINATOR_AGENT_ID,
+          responsibleUserId: adminUserId,
+        },
+      },
+      agentId: WORKER_AGENT,
+      launchId: `wl_${randomUUID()}`,
+      packageSnapshotId: `wps_${randomUUID()}`,
+      requestId: randomUUID(),
+      authority: {
+        workspaceId: queuedWorkspaceId,
+        triggerActor: {
+          kind: 'agent' as const,
+          id: GOAL_COORDINATOR_AGENT_ID,
+          responsibleUserId: adminUserId,
+        },
+        credentialRef: { kind: 'token' as const, id: revocableAdminTokenId },
+        serverAdminTokenId: revocableAdminTokenId,
+      },
+    });
+
+    // Intact authorized control: live Token + real Thread succeeds.
+    const liveReader = await workerContextModule.readerOf(
+      { dataRoot, runtimeConfig },
+      runFor(queuedTaskThreadId)
+    );
+    expect(liveReader.caller.kind).toBe('user');
+    expect(liveReader.caller.isDeploymentAdministrator).toBe(true);
+
+    // Still-authorized missing Thread control: live Token + missing Thread stays source_unavailable (409).
+    let missingErr: unknown;
+    try {
+      await workerContextModule.readerOf(
+        { dataRoot, runtimeConfig },
+        runFor(allocateEntityId('th'))
+      );
+    } catch (error) {
+      missingErr = error;
+    }
+    expect(missingErr).toBeInstanceOf(OperationError);
+    expect((missingErr as OperationError).code).toBe('source_unavailable');
+    expect((missingErr as OperationError).status).toBe(409);
   });
 });
