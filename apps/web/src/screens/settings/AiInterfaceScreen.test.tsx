@@ -1764,9 +1764,41 @@ describe('Gateway deployment-admin workflow', () => {
     const staleSwitch = await screen.findByRole('switch', {
       name: 'Replace preset routes for core with this single provider',
     });
+    // Reverse ordering: guided setup on the same page starts an overlapping save for the same
+    // provider whose reply drops while the preset replacement confirmation is still open.
+    // Confirming and clicking Create must be refused before SEND_START with zero competing writes,
+    // preserving the reviewed confirmation until the unfinished guided setup is resolved.
+    vi.mocked(client.operations['config.apply']).mockRejectedValueOnce(
+      new TypeError('Failed to fetch')
+    );
+    await user.type(screen.getByLabelText('Setup Provider id'), 'stale-preset-local');
+    await user.click(screen.getByRole('switch', { name: 'Use a retained account slot' }));
+    await user.click(screen.getByRole('button', { name: /Setup retained slot/ }));
+    await user.click(
+      within(await screen.findByRole('listbox')).getByRole('option', { name: 'Codex primary' })
+    );
+    await user.type(screen.getByLabelText('Setup models'), 'gpt-5');
+    await user.click(screen.getByRole('button', { name: 'Add subscription Provider' }));
+    expect(
+      await screen.findByText(
+        /Outcome unknown: Create subscription provider stale-preset-local\. Try the same change again/i
+      )
+    ).toBeVisible();
+
     // Another administrator removes `core` before this admin confirms and submits.
     gatewayReadMode = 'core-removed';
     await user.click(staleSwitch);
+    await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
+    expect(
+      await screen.findByText(
+        /An unfinished change already exists \(Create subscription provider stale-preset-local\)/i
+      )
+    ).toBeVisible();
+    expect(staleBundleApply).toHaveBeenCalledTimes(3);
+    expect(staleSwitch).toBeChecked();
+
+    // Leaving the overlapping guided setup unresolved lets the preserved reviewed bundle proceed.
+    await user.click(screen.getByRole('button', { name: 'Leave unresolved' }));
     await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
 
     await waitFor(() => expect(staleBundleApply).toHaveBeenCalledTimes(4));
@@ -2932,7 +2964,7 @@ describe('Unified Gateway acceptance', () => {
     expect(client.operations['config.apply']).not.toHaveBeenCalled();
   });
 
-  it('reports completed setup steps after profile failure, requires review on refusal, ends guided setup on unknown without resuming later, and blocks overlapping remounted setups', async () => {
+  it('reports completed setup steps after profile failure, ends guided setup on refusal and unknown without launching login, and blocks overlapping remounted setups', async () => {
     const user = userEvent.setup();
     const providerKey: ConfigEntityKey = {
       scopeKind: 'server',
@@ -2940,18 +2972,30 @@ describe('Unified Gateway acceptance', () => {
       kind: 'provider',
       instanceId: 'codex-new',
     };
+    const pendingProviderKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'codex-pending',
+    };
     const removedRev = `sha256:${'9'.repeat(64)}`;
     let providerHeadMode: 'absent' | 'removed' | 'active' = 'absent';
+    let pendingHeadMode: 'absent' | 'active' = 'absent';
+    let directHeadMode: 'absent' | 'active' = 'absent';
     const apply = vi
       .fn()
       .mockRejectedValueOnce(new ApiCallError(403, 'private-canary'))
+      .mockImplementationOnce(async () => {
+        providerHeadMode = 'active';
+        return configApplyResult(providerKey, REV_2);
+      })
       .mockRejectedValueOnce(new TypeError('Failed to fetch'))
       .mockImplementationOnce(async () => {
-        providerHeadMode = 'active';
-        return configApplyResult(providerKey, REV_2, { replayed: true });
+        pendingHeadMode = 'active';
+        return configApplyResult(pendingProviderKey, REV_2, { replayed: true });
       })
       .mockImplementationOnce(async () => {
-        providerHeadMode = 'active';
+        directHeadMode = 'active';
         return configApplyResult(
           { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'codex-direct' },
           REV_2
@@ -2998,8 +3042,26 @@ describe('Unified Gateway acceptance', () => {
               document: null,
             };
           }
+          if (key.kind === 'provider' && key.instanceId === 'codex-pending') {
+            return pendingHeadMode === 'active'
+              ? configRead(key, REV_2, {
+                  schemaVersion: 2,
+                  id: 'codex-pending',
+                  displayName: 'codex-pending',
+                  kind: 'oauth',
+                  vendor: 'openai_codex',
+                  models: ['gpt-5'],
+                  defaultModel: 'gpt-5',
+                  credentialSource: {
+                    kind: 'subscription',
+                    subscriptionProviderId: 'openai-codex',
+                    accountSlotId: 'tertiary',
+                  },
+                })
+              : configRead(key, null, null);
+          }
           if (key.kind === 'provider' && key.instanceId === 'codex-direct') {
-            return providerHeadMode === 'active'
+            return directHeadMode === 'active'
               ? configRead(key, REV_2, {
                   schemaVersion: 2,
                   id: 'codex-direct',
@@ -3032,7 +3094,8 @@ describe('Unified Gateway acceptance', () => {
     expect(await screen.findByText(/Profile creation: Access denied/)).toBeInTheDocument();
     expect(client.operations['provider-subscription.login-start']).not.toHaveBeenCalled();
 
-    // Every refusal (including 403) requires reviewing the current state before retrying.
+    // Every refusal (including 403) requires reviewing the current state before retrying, and a
+    // successful reviewed retry saves only the profile without launching device login.
     expect(
       screen.queryByRole('button', { name: 'Retry profile creation' })
     ).not.toBeInTheDocument();
@@ -3046,28 +3109,51 @@ describe('Unified Gateway acceptance', () => {
     await user.click(
       screen.getByRole('button', { name: 'Retry profile creation on reviewed revision' })
     );
-    // Unknown profile save ends guided setup there and points to the pending notice above and the
-    // account card Sign in; it never waits for or picks up a later repeat answer.
+    expect(await screen.findByText('Profile creation: completed')).toBeInTheDocument();
+    expect(screen.getByText(`Profile saved revision: ${REV_2}`)).toBeInTheDocument();
+    expect(screen.getByText('Device login: not started')).toBeInTheDocument();
     expect(
-      await screen.findByText(
-        /guided setup stopped here\. Use the pending change notice above.*Sign in on the account card/i
-      )
-    ).toBeVisible();
-    expect(
-      await screen.findByText(
-        /Outcome unknown: Create subscription provider codex-new\. Try the same change again/i
+      screen.getByText(
+        /Guided setup ended after the earlier profile refusal\. Use Start login on the account card to sign in\./i
       )
     ).toBeVisible();
     expect(apply.mock.calls[1]?.[0]?.expectedRevisionId).toBe(removedRev);
+    expect(client.operations['provider-subscription.login-start']).not.toHaveBeenCalled();
+    expect(client.operations['provider-subscription.account-status']).not.toHaveBeenCalledWith(
+      expect.objectContaining({ accountSlotId: 'secondary' })
+    );
     expect(idField).toHaveValue('codex-new');
     expect(slotField).toHaveValue('secondary');
     expect(modelsField).toHaveValue('gpt-5');
 
+    // Start a second setup whose profile save loses its reply: guided setup ends there and points
+    // to the pending notice above and Start login on the account card; it never waits for or picks
+    // up a later repeat answer.
+    await user.click(screen.getByRole('button', { name: 'Start another setup' }));
+    await user.clear(await screen.findByLabelText('Setup Provider id'));
+    await user.type(screen.getByLabelText('Setup Provider id'), 'codex-pending');
+    await user.clear(screen.getByLabelText('Setup account slot'));
+    await user.type(screen.getByLabelText('Setup account slot'), 'tertiary');
+    await user.clear(screen.getByLabelText('Setup models'));
+    await user.type(screen.getByLabelText('Setup models'), 'gpt-5');
+    await user.click(screen.getByRole('button', { name: 'Add subscription Provider' }));
+    expect(
+      await screen.findByText(
+        /guided setup stopped here\. Use the pending change notice above.*Start login on the account card/i
+      )
+    ).toBeVisible();
+    expect(
+      await screen.findByText(
+        /Outcome unknown: Create subscription provider codex-pending\. Try the same change again/i
+      )
+    ).toBeVisible();
+    expect(apply).toHaveBeenCalledTimes(3);
+
     // Navigate away and back in the same tab (same CoreClientProvider session store) while
-    // codex-new is still unknown (and absent on Core): starting another setup for codex-new on
-    // retained slot primary is refused BEFORE slot creation, and repeating codex-new from the
-    // notice above commits it without launching login for primary.
-    providerHeadMode = 'absent';
+    // codex-pending is still unknown (and absent on Core): starting another setup for
+    // codex-pending on retained slot primary is refused BEFORE slot creation, and repeating
+    // codex-pending from the notice above commits it without launching login for primary.
+    pendingHeadMode = 'absent';
     const remountInSameSession = () => {
       firstRender.rerender(
         <QueryClientProvider client={firstRender.queryClient}>
@@ -3089,7 +3175,7 @@ describe('Unified Gateway acceptance', () => {
       );
     };
     remountInSameSession();
-    await user.type(await screen.findByLabelText('Setup Provider id'), 'codex-new');
+    await user.type(await screen.findByLabelText('Setup Provider id'), 'codex-pending');
     await user.click(screen.getByRole('switch', { name: 'Use a retained account slot' }));
     await user.click(screen.getByRole('button', { name: /Setup retained slot/ }));
     await user.click(
@@ -3099,25 +3185,27 @@ describe('Unified Gateway acceptance', () => {
     await user.click(screen.getByRole('button', { name: 'Add subscription Provider' }));
     expect(
       await screen.findByText(
-        /An unfinished change already exists \(Create subscription provider codex-new\)/i
+        /An unfinished change already exists \(Create subscription provider codex-pending\)/i
       )
     ).toBeVisible();
-    expect(client.operations['provider-subscription.account-create']).toHaveBeenCalledTimes(1);
-    expect(apply).toHaveBeenCalledTimes(2);
+    expect(client.operations['provider-subscription.account-create']).toHaveBeenCalledTimes(2);
+    expect(apply).toHaveBeenCalledTimes(3);
 
     await user.click(screen.getByRole('button', { name: 'Try the same change again' }));
     expect(
-      await screen.findByText(new RegExp(`Create subscription provider codex-new saved.*${REV_2}`))
+      await screen.findByText(
+        new RegExp(`Create subscription provider codex-pending saved.*${REV_2}`)
+      )
     ).toBeVisible();
-    expect(apply).toHaveBeenCalledTimes(3);
-    expect(apply.mock.calls[2]?.[0]?.requestId).toBe(apply.mock.calls[1]?.[0]?.requestId);
-    expect(apply.mock.calls[2]?.[0]?.text).toBe(apply.mock.calls[1]?.[0]?.text);
+    expect(apply).toHaveBeenCalledTimes(4);
+    expect(apply.mock.calls[3]?.[0]?.requestId).toBe(apply.mock.calls[2]?.[0]?.requestId);
+    expect(apply.mock.calls[3]?.[0]?.text).toBe(apply.mock.calls[2]?.[0]?.text);
     expect(client.operations['provider-subscription.login-start']).not.toHaveBeenCalled();
 
     // Direct in-run commit advances immediately to login; navigating away and back afterward and
     // trying the same provider with a different retained slot fails without launching another login.
     await user.click(screen.getByRole('button', { name: 'Start another setup' }));
-    providerHeadMode = 'absent';
+    directHeadMode = 'absent';
     await user.clear(await screen.findByLabelText('Setup Provider id'));
     await user.type(screen.getByLabelText('Setup Provider id'), 'codex-direct');
     await user.click(screen.getByRole('switch', { name: 'Use a retained account slot' }));
@@ -3146,7 +3234,7 @@ describe('Unified Gateway acceptance', () => {
     await user.click(screen.getByRole('button', { name: 'Add subscription Provider' }));
     expect(await screen.findByText(/Profile creation: source revision changed/i)).toBeVisible();
     expect(client.operations['provider-subscription.login-start']).toHaveBeenCalledTimes(1);
-    expect(apply).toHaveBeenCalledTimes(4);
+    expect(apply).toHaveBeenCalledTimes(5);
     expect(document.body.textContent).not.toContain('private-canary');
   });
 

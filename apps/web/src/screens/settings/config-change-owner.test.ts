@@ -641,6 +641,83 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
     ).toThrow(UnfinishedSettingsChangeError);
     expect(store.getState('other:runtime').phase).toBe('editing');
 
+    // Reverse ordering: a bundle reviewed BEFORE an overlapping target enters unknown MUST still
+    // be refused immediately before SEND_START, preserving its reviewed state with zero competing
+    // bundle writes.
+    const providerKey = serverConfigKey('provider', 'p-local');
+    const gatewayKey = serverConfigKey('gateway');
+    const providerSource = configSourceFromRead(makeRead(providerKey, null, null));
+    const gatewaySource = configSourceFromRead(
+      makeRead(gatewayKey, REV_1, { schemaVersion: 1, enabled: true, logicalModels: [] })
+    );
+    const bundleApply = vi.fn();
+    const overlappingApply = vi.fn().mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    const overlapClient = makeMockClient({
+      'config.apply': overlappingApply,
+      'config.bundle-apply': bundleApply,
+    });
+    const reviewedBundle = store.review(
+      'provider:create',
+      {
+        kind: 'config-write',
+        scopeKind: 'server',
+        ownerId: 'server',
+        targetGeneration: GEN_1,
+        entries: [
+          {
+            key: providerKey,
+            expectedRevisionId: null,
+            remove: false,
+            text: '{"id":"p-local"}\n',
+            source: providerSource,
+          },
+          {
+            key: gatewayKey,
+            expectedRevisionId: REV_1,
+            remove: false,
+            text: '{"schemaVersion":1,"enabled":true,"logicalModels":[]}\n',
+            source: gatewaySource,
+          },
+        ],
+        reason: 'Create provider p-local with preset replacement',
+        requiresInitialKey: false,
+        label: 'Create provider p-local',
+        noticeScope: 'gateway',
+      },
+      'bundle-v1'
+    );
+    expect(reviewedBundle.phase).toBe('reviewed');
+    const overlapUnknown = await store.reviewAndSend(
+      'guided-setup:profile:p-local',
+      overlapClient,
+      {
+        kind: 'config-write',
+        scopeKind: 'server',
+        ownerId: 'server',
+        targetGeneration: GEN_1,
+        entries: [
+          {
+            key: providerKey,
+            expectedRevisionId: null,
+            remove: false,
+            text: '{"id":"p-local","kind":"oauth"}\n',
+            source: providerSource,
+          },
+        ],
+        reason: 'Create subscription provider p-local',
+        requiresInitialKey: false,
+        label: 'Create subscription provider p-local',
+        noticeScope: 'gateway',
+      },
+      'guided-v1'
+    );
+    expect(overlapUnknown.phase).toBe('unknown');
+    await expect(store.send('provider:create', overlapClient)).rejects.toThrow(
+      UnfinishedSettingsChangeError
+    );
+    expect(store.getState('provider:create').phase).toBe('reviewed');
+    expect(bundleApply).not.toHaveBeenCalled();
+
     // Sequence 3: repeating sends the exact same requestId and content and returns replayed commit.
     const committed = await store.repeatUnknown('edit:runtime', client);
     expect(committed.phase).toBe('committed');

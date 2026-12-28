@@ -805,9 +805,11 @@ export function GuidedSubscriptionSetup({
   const [completed, setCompleted] = useState(0);
   const [failedStep, setFailedStep] = useState<number | null>(null);
   const [endedAtUnknown, setEndedAtUnknown] = useState(false);
+  const [savedProfileOnly, setSavedProfileOnly] = useState(false);
   const [profile, setProfile] = useState<ConfigApplyResult | null>(null);
   const [reviewingConflict, setReviewingConflict] = useState(false);
   const reviewedProfileBaseRef = useRef<ConfigSource | null>(null);
+  const profileOnlyAfterRefusalRef = useRef(false);
   const queryClient = useQueryClient();
   const [loginSubject, setLoginSubject] = useState<{
     provider: keyof typeof VENDORS;
@@ -876,9 +878,20 @@ export function GuidedSubscriptionSetup({
             },
             `guided:${input.id}:${base.currentRevisionId ?? 'null'}`
           );
-          if (result.phase === 'committed' && result.applied) {
-            setProfile(result.applied);
+          if (result.phase === 'committed') {
+            if (result.applied) setProfile(result.applied);
+            if (profileOnlyAfterRefusalRef.current) {
+              // Guided setup continues to device login only when the profile save answers directly
+              // in the original run; a reviewed retry after refusal saves only the profile.
+              nextStep.current = 2;
+              setCompleted(2);
+              setFailedStep(null);
+              setSavedProfileOnly(true);
+              onChanged();
+              return;
+            }
           } else if (result.phase === 'refused') {
+            profileOnlyAfterRefusalRef.current = true;
             throw result.error;
           } else if (result.phase === 'unknown') {
             // Guided setup continues to device login only when the save answers directly in this run.
@@ -1018,7 +1031,7 @@ export function GuidedSubscriptionSetup({
                     ? 'retained slot selected'
                     : 'completed'
                   : failedStep === index && index === 1 && endedAtUnknown
-                    ? 'outcome unknown — guided setup stopped here. Use the pending change notice above to try the same change again or leave it unresolved; once the provider is saved, use Sign in on the account card.'
+                    ? 'outcome unknown — guided setup stopped here. Use the pending change notice above to try the same change again or leave it unresolved; once the provider is saved, use Start login on the account card.'
                     : failedStep === index && setup.isError
                       ? failureMessage(setup.error, name.toLowerCase())
                       : failedStep === index
@@ -1035,8 +1048,8 @@ export function GuidedSubscriptionSetup({
               reviewedRefusalSource.exists
                 ? `Provider "${request?.id}" already exists at revision ${reviewedRefusalSource.currentRevisionId}. Start another setup with a different id.`
                 : reviewedRefusalSource.currentRevisionId
-                  ? `Provider "${request?.id}" was previously removed at revision ${reviewedRefusalSource.currentRevisionId}. Review before recreating it.`
-                  : `Provider "${request?.id}" is not created yet. You may retry profile creation.`
+                  ? `Provider "${request?.id}" was previously removed at revision ${reviewedRefusalSource.currentRevisionId}. Retrying saves only the provider profile; use Start login on the account card afterward.`
+                  : `Provider "${request?.id}" is not created yet. Retrying saves only the provider profile; use Start login on the account card afterward.`
             }
           />
         ) : null}
@@ -1045,8 +1058,9 @@ export function GuidedSubscriptionSetup({
             <p className="text-xs text-fg">Profile saved revision: {profile.revisionId}</p>
             <ActivationNotices horizons={profile.horizons} warnings={profile.warnings} />
             <p className="text-xs text-fg-muted">
-              Complete device login to connect the account slot. The provider profile activates as
-              reported above once saved and signed in.
+              {savedProfileOnly
+                ? 'Guided setup ended after the earlier profile refusal. Use Start login on the account card to sign in.'
+                : 'Complete device login to connect the account slot. The provider profile activates as reported above once saved and signed in.'}
             </p>
           </>
         ) : null}
@@ -1079,6 +1093,7 @@ export function GuidedSubscriptionSetup({
             variant="secondary"
             isDisabled={disconnected || setup.isPending}
             onPress={() => {
+              profileOnlyAfterRefusalRef.current = true;
               reviewedProfileBaseRef.current = reviewedRefusalSource;
               if (profileChangeId) profileStore.acceptReviewedState(profileChangeId);
               setup.mutate(request);
@@ -1116,6 +1131,9 @@ export function GuidedSubscriptionSetup({
                   .filter(Boolean),
                 existing,
               };
+              profileOnlyAfterRefusalRef.current = false;
+              setEndedAtUnknown(false);
+              setSavedProfileOnly(false);
               setRequest(input);
               setLoginSubject({ provider: input.provider, slot: input.slot });
               setup.mutate(input);
@@ -1133,7 +1151,9 @@ export function GuidedSubscriptionSetup({
               setCompleted(0);
               setFailedStep(null);
               setEndedAtUnknown(false);
+              setSavedProfileOnly(false);
               setProfile(null);
+              profileOnlyAfterRefusalRef.current = false;
               reviewedProfileBaseRef.current = null;
               nextStep.current = 0;
               setup.reset();

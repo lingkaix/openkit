@@ -1008,6 +1008,16 @@ export class SettingsChangeStore {
       readonly onRefused?: (state: Extract<SettingsChangeState, { phase: 'refused' }>) => void;
     }
   ): Promise<SettingsChangeState> {
+    const current = this.getState(changeId);
+    if (current.phase === 'reviewed') {
+      const unfinished = this.findUnfinishedChangeForKeys(
+        targetKeysForChange(current.change),
+        changeId
+      );
+      if (unfinished) {
+        throw new UnfinishedSettingsChangeError(unfinished.changeId, unfinished.label);
+      }
+    }
     const started = this.dispatch(changeId, { type: 'SEND_START' });
     if (started.phase !== 'sending') return started;
     return this.executeChange(changeId, client, started.change, started.attemptCount, options);

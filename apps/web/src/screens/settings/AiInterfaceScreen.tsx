@@ -2226,13 +2226,18 @@ function ProviderProfileForm({
       if (presetPrompt !== null && !replacePresetConfirmed) return;
       submittedDraftRef.current = fingerprintFor({});
       if (needsInitialKey) setInitialApiKey('');
-      const result = await store.send(PROVIDER_CREATE_CHANGE_ID, client, {
-        ...(needsInitialKey ? { initialProviderApiKey: trimmedKey } : {}),
-        onCommitted: handleCommitted,
-      });
-      if (result.phase !== 'reviewed') {
-        setPresetPrompt(null);
-        setReplacePresetConfirmed(false);
+      try {
+        const result = await store.send(PROVIDER_CREATE_CHANGE_ID, client, {
+          ...(needsInitialKey ? { initialProviderApiKey: trimmedKey } : {}),
+          onCommitted: handleCommitted,
+        });
+        if (result.phase !== 'reviewed') {
+          setPresetPrompt(null);
+          setReplacePresetConfirmed(false);
+        }
+      } catch (error) {
+        submittedDraftRef.current = null;
+        setLocalError(error instanceof Error ? error : new Error(String(error)));
       }
       return;
     }
