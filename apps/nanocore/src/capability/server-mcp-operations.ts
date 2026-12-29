@@ -374,6 +374,7 @@ export function createServerMcpOperationImplementations(
       const catalog = await readServerCatalog(context, { confirmedTargetKinds: ['connector'] });
       return {
         revision: catalog.revision,
+        readSet: catalog.readSet,
         entries: (catalog.connectors?.entries ?? []).filter((entry) => !entry.removed),
       };
     },
@@ -504,6 +505,7 @@ export function createServerMcpOperationImplementations(
       const catalog = await readServerCatalog(context, { confirmedTargetKinds: ['mcp'] });
       return {
         entries: mcpEntries(catalog),
+        readSet: catalog.readSet,
         revision: catalog.revision,
       };
     },
@@ -716,6 +718,7 @@ export function createServerMcpOperationImplementations(
       ]);
       return {
         revision: local.revision,
+        readSet: local.readSet,
         items: mcpEntries(serverCatalog).map((item) => ({
           ...item,
           disabled: local.mcp.disabledServerIds.includes(item.id),
