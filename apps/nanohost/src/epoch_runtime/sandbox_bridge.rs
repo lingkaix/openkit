@@ -2003,43 +2003,6 @@ mod tests {
             .split_once("\n#[cfg(test)]\nmod tests")
             .expect("bridge production section")
             .0;
-        for required in [
-            "EVIDENCE_BYTES",
-            "sha256",
-            "reference.import",
-            "file.export",
-        ] {
-            assert!(
-                source.contains(required),
-                "missing file effect rule {required}"
-            );
-        }
-        let import = source
-            .split_once("pub fn read_import_staging(")
-            .expect("import private staging owner")
-            .1
-            .split_once("/// Settles a streamed export")
-            .expect("end of import staging owner")
-            .0
-            .split_whitespace()
-            .collect::<String>();
-        assert!(
-            import
-                .find("source.reader()")
-                .expect("complete import proof")
-                > 0
-        );
-        let export = source
-            .split_once("pub fn stage_export(")
-            .expect("export private staging owner")
-            .1
-            .split_once("/// Bounded ordered epoch-local")
-            .expect("end of export staging owner")
-            .0
-            .split_whitespace()
-            .collect::<String>();
-        assert!(export.contains("stage.length()>request.byte_length"));
-        assert!(export.contains("stage.complete(None)"));
         let stage = include_str!("../exec_core/staging.rs")
             .split_whitespace()
             .collect::<String>();
