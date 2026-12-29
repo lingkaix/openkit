@@ -120,7 +120,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-real-client-'));
     tempRoots.push(dataRoot);
     const freshInitialization = await admitDataRootForBoot(dataRoot);
-    ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
+    ensureLayout(dataRoot);
     await prepareDatabases(dataRoot, {
       freshInitialization,
       releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
@@ -477,7 +477,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
     expect(existsSync(bootConfigPath(freshRoot))).toBe(false);
 
     const freshInit = await admitDataRootForBoot(freshRoot);
-    ensureLayout(freshRoot, { seedLegacyConfigTemplates: false });
+    ensureLayout(freshRoot);
     await prepareDatabases(freshRoot, {
       freshInitialization: freshInit,
       releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
@@ -587,7 +587,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-live-stray-server-'));
     tempRoots.push(dataRoot);
     const freshInit = await admitDataRootForBoot(dataRoot);
-    ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
+    ensureLayout(dataRoot);
     await prepareDatabases(dataRoot, {
       freshInitialization: freshInit,
       releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
@@ -816,7 +816,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-turn-refs-'));
     tempRoots.push(dataRoot);
     const freshInit = await admitDataRootForBoot(dataRoot);
-    ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
+    ensureLayout(dataRoot);
     await prepareDatabases(dataRoot, {
       freshInitialization: freshInit,
       releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
@@ -1450,7 +1450,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-auto-refs-'));
     tempRoots.push(dataRoot);
     const freshInit = await admitDataRootForBoot(dataRoot);
-    ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
+    ensureLayout(dataRoot);
     await prepareDatabases(dataRoot, {
       freshInitialization: freshInit,
       releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
@@ -1720,7 +1720,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-ws-refresh-'));
     tempRoots.push(dataRoot);
     const freshInit = await admitDataRootForBoot(dataRoot);
-    ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
+    ensureLayout(dataRoot);
     await prepareDatabases(dataRoot, {
       freshInitialization: freshInit,
       releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
@@ -1907,7 +1907,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-conn-schemas-'));
     tempRoots.push(dataRoot);
     const freshInit = await admitDataRootForBoot(dataRoot);
-    ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
+    ensureLayout(dataRoot);
     await prepareDatabases(dataRoot, {
       freshInitialization: freshInit,
       releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
@@ -2182,7 +2182,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
     const serverRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-schemas-auth-'));
     tempRoots.push(serverRoot);
     const srvInit = await admitDataRootForBoot(serverRoot);
-    ensureLayout(serverRoot, { seedLegacyConfigTemplates: false });
+    ensureLayout(serverRoot);
     await prepareDatabases(serverRoot, {
       freshInitialization: srvInit,
       releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,

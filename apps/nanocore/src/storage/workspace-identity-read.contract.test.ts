@@ -14,7 +14,7 @@ import { WorkspaceSettingsConfigV2Schema } from '@openkit/config-schema';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
-import { bootConfigPath } from '../config/boot-config.js';
+import { bootConfigPath, legacyMixedServerConfigPath } from '../config/boot-config.js';
 import { workspaceSettingsKindDescriptor } from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
@@ -41,7 +41,7 @@ function toSql(db: Database.Database): ConfigSqlHandle {
 }
 
 function createWorkspaceDb(options: {
-  readonly seedLegacyTemplates: boolean;
+  readonly writeLegacyServerJsonc?: boolean | undefined;
   readonly rowName?: string | undefined;
   readonly seedSettingsHead?: { readonly channels?: 'off' | undefined } | null | undefined;
   readonly writeLegacyWorkspaceJsonc?: {
@@ -52,7 +52,12 @@ function createWorkspaceDb(options: {
 }) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-ws-identity-read-'));
   roots.push(dataRoot);
-  ensureLayout(dataRoot, { seedLegacyConfigTemplates: options.seedLegacyTemplates });
+  ensureLayout(dataRoot);
+  if (options.writeLegacyServerJsonc) {
+    const legacyServerPath = legacyMixedServerConfigPath(dataRoot);
+    mkdirSync(join(legacyServerPath, '..'), { recursive: true });
+    writeFileSync(legacyServerPath, JSON.stringify({ schemaVersion: 1, mode: 'local' }), 'utf8');
+  }
   if (options.writeBootJson) {
     const bootPath = bootConfigPath(dataRoot);
     mkdirSync(join(bootPath, '..'), { recursive: true });
@@ -148,7 +153,6 @@ describe('One Workspace name Step 1: StoredWorkspaceV1Schema and readWorkspaceId
 
   it('reads name from control_workspaces and channels from SQLite head on a fileless S2 root', () => {
     const fx = createWorkspaceDb({
-      seedLegacyTemplates: false,
       rowName: 'Converted S2 Workspace',
       seedSettingsHead: { channels: 'off' },
     });
@@ -170,7 +174,6 @@ describe('One Workspace name Step 1: StoredWorkspaceV1Schema and readWorkspaceId
 
   it('never falls back to workspace.jsonc when both config_heads and config_revisions are absent on a current S2 root', () => {
     const fx = createWorkspaceDb({
-      seedLegacyTemplates: false,
       rowName: 'Row Name Present',
       seedSettingsHead: null,
       writeLegacyWorkspaceJsonc: { name: 'Retired File Decoy', channels: 'off' },
@@ -189,7 +192,6 @@ describe('One Workspace name Step 1: StoredWorkspaceV1Schema and readWorkspaceId
 
   it('fails closed when a converted S2 Workspace row is missing name, even if a decoy workspace.jsonc exists, and never substitutes workspaceId', () => {
     const fx = createWorkspaceDb({
-      seedLegacyTemplates: false,
       rowName: undefined,
       seedSettingsHead: {},
       writeLegacyWorkspaceJsonc: { name: 'Retired File Decoy' },
@@ -208,7 +210,7 @@ describe('One Workspace name Step 1: StoredWorkspaceV1Schema and readWorkspaceId
 
   it('keeps retired config/workspace.jsonc inert even if legacy server.jsonc is present, failing closed without a settings head and reading SQLite when a head exists', () => {
     const missingHead = createWorkspaceDb({
-      seedLegacyTemplates: true,
+      writeLegacyServerJsonc: true,
       rowName: 'Missing Head',
       seedSettingsHead: null,
       writeBootJson: true,
@@ -226,7 +228,7 @@ describe('One Workspace name Step 1: StoredWorkspaceV1Schema and readWorkspaceId
     }
 
     const activeHead = createWorkspaceDb({
-      seedLegacyTemplates: true,
+      writeLegacyServerJsonc: true,
       rowName: 'Active Head',
       seedSettingsHead: {},
       writeLegacyWorkspaceJsonc: { name: 'Legacy File Name' },
@@ -248,7 +250,6 @@ describe('One Workspace name Step 1: StoredWorkspaceV1Schema and readWorkspaceId
 
   it('returns null when control_workspaces is empty and refuses row or owner mismatches', () => {
     const fx = createWorkspaceDb({
-      seedLegacyTemplates: false,
       rowName: 'Existing',
       seedSettingsHead: {},
     });
@@ -339,7 +340,6 @@ describe('One Workspace name Step 1: StoredWorkspaceV1Schema and readWorkspaceId
   it('never selects a legacy file when config_heads is missing or config_revisions history survives on a current or mixed root', () => {
     // 1. Current S2 root with dropped config_heads and config_revisions tables + decoy workspace.jsonc.
     const currentMissingTables = createWorkspaceDb({
-      seedLegacyTemplates: false,
       rowName: 'Current Missing Spine',
       seedSettingsHead: null,
       writeLegacyWorkspaceJsonc: { name: 'Decoy File' },
@@ -359,7 +359,7 @@ describe('One Workspace name Step 1: StoredWorkspaceV1Schema and readWorkspaceId
 
     // 2. Root with dropped config_heads table + surviving config_revisions history + decoy workspace.jsonc.
     const survivingHistory = createWorkspaceDb({
-      seedLegacyTemplates: true,
+      writeLegacyServerJsonc: true,
       rowName: 'Surviving History',
       seedSettingsHead: {},
       writeLegacyWorkspaceJsonc: { name: 'Decoy Legacy File' },
