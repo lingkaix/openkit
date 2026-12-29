@@ -134,6 +134,7 @@ export const REPO_CHECKS = Object.freeze([
   {
     name: 'validate-operation-stability',
     command: ['node', 'scripts/validate-operation-stability.mjs'],
+    deps: ['build-nanocore-deps'],
   },
   {
     name: 'operation-definitions-test',
@@ -147,6 +148,7 @@ export const REPO_CHECKS = Object.freeze([
       'src/operation-definitions.test.ts',
       '--reporter=tap-flat',
     ],
+    deps: ['build-nanocore-deps'],
   },
 ]);
 

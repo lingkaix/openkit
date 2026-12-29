@@ -18,6 +18,7 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from '
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript6';
+import { checkLifecycleRepository } from './check-lifecycle-contract.mjs';
 
 /** Production roots. */
 export const SCOPE_ROOTS = ['apps', 'packages'];
@@ -228,6 +229,7 @@ function main() {
   }
   if (args.checkNamedPaths || resolve(args.root) === resolve(REPO_ROOT)) {
     try {
+      if (args.root === REPO_ROOT && !args.report) checkLifecycleRepository();
       assertNamedPathsExist(args.root);
     } catch (error) {
       console.error(error.message);

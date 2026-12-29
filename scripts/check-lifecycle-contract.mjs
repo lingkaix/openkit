@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { deepStrictEqual } from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import {
   CORE_OBJECT_CONTRACTS,
@@ -244,11 +245,15 @@ export function checkLifecycleTable(contract) {
   return counts;
 }
 
+export function checkLifecycleRepository(
+  path = new URL('../docs/core/lifecycle-contract.json', import.meta.url)
+) {
+  return checkLifecycleTable(JSON.parse(readFileSync(path, 'utf8')));
+}
+
 if (import.meta.main) {
   try {
-    const path = process.argv[2];
-    if (path)
-      console.log(JSON.stringify(checkLifecycleTable(JSON.parse(readFileSync(path, 'utf8')))));
+    console.log(JSON.stringify(checkLifecycleRepository(process.argv[2])));
   } catch (error) {
     console.error(`Lifecycle contract: ${error.message}`);
     process.exitCode = 1;

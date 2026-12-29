@@ -93,19 +93,20 @@ export function testOwners(root) {
       })
   );
 }
+function normalizedCases(list) {
+  if (
+    !Array.isArray(list) ||
+    !list.length ||
+    list.some((v) => typeof v.name !== 'string' || typeof v.file !== 'string')
+  )
+    throw Error('Test Strategy: missing collected inventory');
+  return list.map(({ name, file }) => JSON.stringify([file, name])).sort();
+}
+
 /** Compare complete collected case names and file identities, preserving duplicate cardinality. */
 export function compareInventory(unit, covered) {
-  const normalize = (list) => {
-    if (
-      !Array.isArray(list) ||
-      !list.length ||
-      list.some((v) => typeof v.name !== 'string' || typeof v.file !== 'string')
-    )
-      throw Error('Test Strategy: missing collected inventory');
-    return list.map(({ name, file }) => JSON.stringify([file, name])).sort();
-  };
-  const a = normalize(unit),
-    b = normalize(covered);
+  const a = normalizedCases(unit),
+    b = normalizedCases(covered);
   if (JSON.stringify(a) !== JSON.stringify(b))
     throw Error('Test Strategy: coverage collected a different test inventory');
   return a.length;
@@ -197,7 +198,7 @@ export function coveredSuite(
         // Partition collection only builds a case inventory. Let those files share one module graph;
         // isolated coverage execution still decides the actual inventory and any mismatch fails closed.
         ...(nanoCore && partition ? ['--no-isolate'] : []),
-        ...(coverage && measuresCoverage ? ['--coverage'] : []),
+        ...(coverage ? ['--coverage'] : []),
         ...(filesOnly ? ['--filesOnly'] : []),
         ...partitionArgs,
       ],
@@ -210,8 +211,19 @@ export function coveredSuite(
     return JSON.parse(r.stdout);
   };
   // The file-only list ignores --shard. Collect cases for each partition instead.
+  const ordinary = partition || inventoryOnly ? collect(false) : undefined;
+  const count =
+    inventoryOnly || (partition && measuresCoverage)
+      ? compareInventory(ordinary, collect(true))
+      : partition
+        ? normalizedCases(ordinary).length
+        : undefined;
   if (!inventoryOnly) {
-    const expected = partition ? coveredPartition : reportFile ? collect(true, true) : undefined;
+    const expected = partition
+      ? ordinary
+      : reportFile
+        ? collect(measuresCoverage, true)
+        : undefined;
     if (partition) {
       mkdirSync(resolve(blobFile, '..'), { recursive: true });
       writeFileSync(`${reportFile}.inventory`, JSON.stringify({ partition, expected }));
@@ -283,6 +295,7 @@ export function verifyCoveragePartitions(partitions, expectedFiles, count) {
     );
     if (matches.length !== 1) throw Error('Test Strategy: missing or duplicate coverage partition');
     const entry = matches[0];
+    normalizedCases(entry.expected);
     verifyExecutionInventory(entry.expected, entry.report);
     for (const file of entry.report.testResults) {
       if (

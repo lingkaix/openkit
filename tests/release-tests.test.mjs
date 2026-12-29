@@ -447,6 +447,47 @@ test('NanoCore partition admission caps collection and execution at two workers 
     /invalid coverage partition/
   );
 });
+test('a partition cannot lose an ordinary case in both instrumentation and execution', (t) => {
+  const cwd = mkdtempSync(path.join(tmpdir(), 'partition-inventory-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const reportFile = path.join(cwd, 'report.json');
+  const ordinary = [...inventory, { ...inventory[0], name: 'missing' }];
+  for (const measuresCoverage of [true, false]) {
+    const collections = [];
+    const run = () =>
+      coveredSuite(
+        { name: 'fixture', cwd },
+        {
+          partition: { index: 1, count: 2 },
+          reportFile,
+          blobFile: path.join(cwd, 'blob.json'),
+          measuresCoverage,
+          spawn: (_exe, args) => {
+            const instrumented = args.includes('--coverage');
+            collections.push(instrumented);
+            return { status: 0, stdout: JSON.stringify(instrumented ? inventory : ordinary) };
+          },
+          run: () => {
+            writeFileSync(
+              reportFile,
+              JSON.stringify({
+                success: true,
+                testResults: [
+                  {
+                    name: inventory[0].file,
+                    assertionResults: [{ ancestorTitles: [], title: 'case' }],
+                  },
+                ],
+              })
+            );
+            return [];
+          },
+        }
+      );
+    assert.throws(run, /different test inventory/u);
+    assert.deepEqual(collections, measuresCoverage ? [false, true] : [false]);
+  }
+});
 test('explicit three/four-worker probes agree in collection flags, execution flags and real child environment', (t) => {
   for (const workers of [3, 4]) {
     const owner = { name: '@openkit/nanocore', cwd: '/example' };
