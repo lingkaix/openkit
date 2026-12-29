@@ -2,7 +2,6 @@ import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node
 import { lstat, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { isMainThread } from 'node:worker_threads';
 import {
   assertCanonicalDirectory,
   copyFileForCut,
@@ -46,6 +45,7 @@ import {
   type SplitStorageOwner,
   type StorageMigrationScope,
   withPrivateReadOnlyDatabase,
+  withStoppedSqliteInspection,
 } from './migrate.js';
 import * as schema from './schema/index.js';
 import { readWorkspaceIdentityInTx } from './workspace-identity-read.js';
@@ -181,15 +181,15 @@ function openOwnedSqlite(
   busyTimeoutMs = 5
 ): Database.Database {
   // Even closing a writable connection can checkpoint a retained WAL. Admit existing
-  // history through a read-only handle before any mutable connection can be constructed.
+  // history through the stopped-inspection owner before any mutable connection can be constructed.
   if (!options.readonly && sqlitePathExists(path)) {
-    const inspection = openOwnedSqlite(
+    withStoppedSqliteInspection(
       path,
-      scope,
-      { fileMustExist: true, readonly: true },
-      busyTimeoutMs
+      (inspection) => {
+        assertSupportedNativeLedger(inspection, scope);
+      },
+      { timeoutMs: busyTimeoutMs }
     );
-    inspection.close();
   }
   const sqlite = openSqliteConnection(path, options);
   try {
@@ -239,14 +239,14 @@ export function verifyServerOwnerRestoreCopy(
   owner: SplitStorageOwner,
   options?: { readonly requireCurrent?: boolean }
 ): void {
-  const sqlite = openSqliteConnection(path, { fileMustExist: true, readonly: true });
-  try {
-    sqlite.pragma('query_only = ON');
-    if (options?.requireCurrent) assertCurrentServerOwnerConnection(sqlite, owner);
-    else readServerOwnerJournal(sqlite, owner, () => openSqliteConnection(':memory:', {}));
-  } finally {
-    sqlite.close();
-  }
+  withStoppedSqliteInspection(
+    path,
+    (sqlite) => {
+      if (options?.requireCurrent) assertCurrentServerOwnerConnection(sqlite, owner);
+      else readServerOwnerJournal(sqlite, owner, () => openSqliteConnection(':memory:', {}));
+    },
+    { allowReadOnlyRollbackFile: true }
+  );
 }
 
 /**
@@ -258,17 +258,17 @@ export function verifyCoreRestoreCopy(
   path: string,
   options?: { readonly requireCurrent?: boolean }
 ): void {
-  const sqlite = openSqliteConnection(path, { fileMustExist: true, readonly: true });
-  try {
-    sqlite.pragma('query_only = ON');
-    if (options?.requireCurrent) {
-      assertCurrentCoreSchema(sqlite, () => openSqliteConnection(':memory:', {}));
-    } else {
-      readCoreJournal(sqlite, () => openSqliteConnection(':memory:', {}));
-    }
-  } finally {
-    sqlite.close();
-  }
+  withStoppedSqliteInspection(
+    path,
+    (sqlite) => {
+      if (options?.requireCurrent) {
+        assertCurrentCoreSchema(sqlite, () => openSqliteConnection(':memory:', {}));
+      } else {
+        readCoreJournal(sqlite, () => openSqliteConnection(':memory:', {}));
+      }
+    },
+    { allowReadOnlyRollbackFile: true }
+  );
 }
 
 /** A new installation would give up the data, so a deployment that lost its database restores a backup first. */
@@ -489,22 +489,22 @@ export function assertCoreJournalSupportsThisRelease(
   path: string,
   kind: 'root' | 'backup' = 'root'
 ): void {
-  const sqlite = openSqliteConnection(path, { fileMustExist: true, readonly: true });
-  try {
-    sqlite.pragma('query_only = ON');
-    const journal = readCoreJournal(sqlite, () => openSqliteConnection(':memory:', {}));
-    if (journal.rows.length < S2_CORE_SPINE_APPLIED_COUNT) {
-      throw new OperationError(
-        'unconverted_root_requires_stopped_conversion',
-        kind === 'backup'
-          ? 'This whole-Server backup comes from an earlier release. This release supports a fresh install only. Nothing was changed. Install a fresh Data Root, or restore only a whole-Server backup made by this release.'
-          : 'This Data Root comes from an earlier release. This release supports a fresh install only. Nothing was changed. Install a fresh Data Root, or restore only a whole-Server backup made by this release.',
-        409
-      );
-    }
-  } finally {
-    sqlite.close();
-  }
+  withStoppedSqliteInspection(
+    path,
+    (sqlite) => {
+      const journal = readCoreJournal(sqlite, () => openSqliteConnection(':memory:', {}));
+      if (journal.rows.length < S2_CORE_SPINE_APPLIED_COUNT) {
+        throw new OperationError(
+          'unconverted_root_requires_stopped_conversion',
+          kind === 'backup'
+            ? 'This whole-Server backup comes from an earlier release. This release supports a fresh install only. Nothing was changed. Install a fresh Data Root, or restore only a whole-Server backup made by this release.'
+            : 'This Data Root comes from an earlier release. This release supports a fresh install only. Nothing was changed. Install a fresh Data Root, or restore only a whole-Server backup made by this release.',
+          409
+        );
+      }
+    },
+    { allowReadOnlyRollbackFile: true }
+  );
 }
 
 /** Checks whether this root can be seeded or booted before either caller may write. */
@@ -555,11 +555,39 @@ export function readWorkspaceRegistryStatus(core: CoreDb, workspaceId: string) {
     .get()?.status;
 }
 
-const workspaceLifecycleProjection = new Map<string, Map<string, WorkspaceLifecycleRow>>();
-const activeWorkspaceLifecycleTransitions = new Map<string, number>();
+export interface WorkspaceLifecycleProjectionEntry extends WorkspaceLifecycleRow {
+  readonly workspaceId: string;
+}
 
-function lifecycleTransitionKey(corePath: string, workspaceId: string): string {
-  return `${corePath}\0${workspaceId}`;
+const workspaceLifecycleProjection = new Map<string, Map<string, WorkspaceLifecycleRow>>();
+
+/** Replaces the owner-fed lifecycle projection for one Data Root (Consensus Point 2 / D4). */
+export function replaceWorkspaceLifecycleProjection(
+  dataRoot: string,
+  entries: readonly WorkspaceLifecycleProjectionEntry[]
+): void {
+  const corePath = resolve(coreDbPath(dataRoot));
+  const next = new Map<string, WorkspaceLifecycleRow>();
+  for (const { workspaceId, ...row } of entries) {
+    next.set(workspaceId, row);
+  }
+  workspaceLifecycleProjection.set(corePath, next);
+}
+
+/** Hydrates the lifecycle projection from an already-open Core handle during boot preparation. */
+export function hydrateWorkspaceLifecycleProjection(
+  dataRoot: string,
+  sqlite: Database.Database
+): void {
+  const rows = sqlite
+    .prepare(
+      `SELECT workspace_id AS workspaceId, lifecycle_state AS state,
+              active_db_generation AS generation, delete_after AS deleteAfter,
+              revision, owner_user_id AS ownerId
+       FROM workspace_registry`
+    )
+    .all() as WorkspaceLifecycleProjectionEntry[];
+  replaceWorkspaceLifecycleProjection(dataRoot, rows);
 }
 
 /** Evicts one Workspace or an entire Data Root from the Main-thread lifecycle projection. */
@@ -576,45 +604,13 @@ export function invalidateWorkspaceLifecycleProjection(
   workspaceLifecycleProjection.get(corePath)?.delete(workspaceId);
 }
 
-/** Selects the Workspace row from M2's transition-maintained Main projection, hydrating once on cold miss. */
+/**
+ * Selects the Workspace row from the owner-fed lifecycle projection without ever opening
+ * `core.sqlite` on a cache miss (Consensus Point 2 / D4: a live miss is `undefined` / unknown).
+ */
 export function readWorkspaceLifecycleAtRoot(dataRoot: string, workspaceId: string) {
-  const path = coreDbPath(dataRoot);
-  if (!sqlitePathExists(path)) {
-    if (isMainThread) workspaceLifecycleProjection.delete(resolve(path));
-    return undefined;
-  }
-  if (!isMainThread) {
-    const core = openOwnedSqlite(path, 'core', { fileMustExist: true, readonly: true });
-    try {
-      return readWorkspaceLifecycle(core, workspaceId);
-    } finally {
-      core.close();
-    }
-  }
-  const corePath = resolve(path);
-  const transitioning =
-    (activeWorkspaceLifecycleTransitions.get(lifecycleTransitionKey(corePath, workspaceId)) ?? 0) >
-    0;
-  if (!transitioning) {
-    const projected = workspaceLifecycleProjection.get(corePath)?.get(workspaceId);
-    if (projected !== undefined) return projected;
-  }
-  // Generation selection uses raw SQL on cold miss; steady-state reads hit the transition projection.
-  const core = openOwnedSqlite(path, 'core', { fileMustExist: true, readonly: true });
-  try {
-    const row = readWorkspaceLifecycle(core, workspaceId);
-    if (row !== undefined && !transitioning) {
-      let byWorkspace = workspaceLifecycleProjection.get(corePath);
-      if (!byWorkspace) {
-        byWorkspace = new Map();
-        workspaceLifecycleProjection.set(corePath, byWorkspace);
-      }
-      byWorkspace.set(workspaceId, row);
-    }
-    return row;
-  } finally {
-    core.close();
-  }
+  const corePath = resolve(coreDbPath(dataRoot));
+  return workspaceLifecycleProjection.get(corePath)?.get(workspaceId);
 }
 
 bindWorkspaceGenerationReader(readWorkspaceLifecycleAtRoot);
@@ -800,19 +796,16 @@ export function listChildDirectories(path: string): string[] {
  * @returns Integrity check result.
  */
 function checkSqliteIntegrity(path: string): { ok: true } | { ok: false; detail: string } {
-  let sqlite: Database.Database | undefined;
-
   try {
-    sqlite = openSqliteConnection(path, { fileMustExist: true, readonly: true });
-    // Preserve the integrity reader's original driver-default wait without granting write access.
-    sqlite.pragma('busy_timeout = 5000');
-    const result = sqlite.prepare('PRAGMA quick_check').pluck().get();
+    const result = withStoppedSqliteInspection(
+      path,
+      (sqlite) => sqlite.prepare('PRAGMA quick_check').pluck().get(),
+      { timeoutMs: 5000 }
+    );
 
     return result === 'ok' ? { ok: true } : { ok: false, detail: String(result) };
   } catch (error) {
     return { ok: false, detail: error instanceof Error ? error.message : String(error) };
-  } finally {
-    sqlite?.close();
   }
 }
 

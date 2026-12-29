@@ -1,4 +1,4 @@
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import type { MessagePort } from 'node:worker_threads';
 import { allocateEntityId } from '@openkit/protocol';
@@ -37,6 +37,7 @@ import {
   type MonotonicMs,
 } from './core-write-time.js';
 import type { ControlWorkerFailureCode } from './core-write-types.js';
+import type { WorkspaceLifecycleProjectionEntry } from './db.js';
 import {
   coreDbPath,
   lightAppDbPath,
@@ -48,6 +49,8 @@ import {
   assertCurrentCoreSchema,
   assertCurrentServerOwnerSchema,
   assertSupportedNativeLedger,
+  StoppedSqliteInspectionUnavailableError,
+  withStoppedSqliteInspection,
 } from './migrate.js';
 import { pruneExpiredReceiptsInTx, pruneExpiredWorkGrantsInTx } from './receipt-pruning.js';
 import {
@@ -134,6 +137,8 @@ export type StorageWorkerReply =
       /** Turns whose event stream grew in the committed write. */
       readonly grownTurnStreams?: readonly string[] | undefined;
       readonly pendingRequest?: boolean | undefined;
+      /** Authoritative Core `workspace_registry` snapshot to feed Main's lifecycle projection (D4). */
+      readonly lifecycleProjections?: readonly WorkspaceLifecycleProjectionEntry[] | undefined;
     }
   | {
       readonly id: number;
@@ -164,12 +169,28 @@ function readPhysicalIdentity(canonicalPath: string): string {
   return `${stats.dev}:${stats.ino}`;
 }
 
-function canonicalizeExistingPath(resolvedPath: string): {
+function canonicalizeExistingPath(
+  resolvedPath: string,
+  canonicalRoot: string,
+  configuredRoot: string
+): {
   readonly canonicalPath: string;
   readonly fileIdentity: string;
 } {
+  // D1: refuse nonregular database files, including in-root symlinks, at admission.
+  const metadata = lstatSync(resolvedPath);
+  if (!metadata.isFile()) {
+    throw new ControlStoreWorkerError('precondition', 'not-committed');
+  }
   const canonicalPath = realpathSync(resolvedPath);
-  return { canonicalPath, fileIdentity: readPhysicalIdentity(canonicalPath) };
+  const expectedCanonical = join(
+    canonicalRoot,
+    relative(resolve(configuredRoot), resolve(resolvedPath))
+  );
+  if (canonicalPath !== expectedCanonical) {
+    throw new ControlStoreWorkerError('precondition', 'not-committed');
+  }
+  return { canonicalPath, fileIdentity: `${metadata.dev}:${metadata.ino}` };
 }
 
 function isPathInsideRoot(canonicalRoot: string, candidatePath: string): boolean {
@@ -389,82 +410,91 @@ function admitExistingFileReadOnly(
       scopedCheck ? { diagnostic: { check: scopedCheck, stage: 'open' } } : undefined
     );
   }
-  let inspect: Database.Database | undefined;
   try {
-    inspect = new Database(canonicalPath, {
-      fileMustExist: true,
-      readonly: true,
-      timeout: 5,
-    });
-    inspect.pragma('query_only = ON');
-    // Force SQLite header + schema page verification before touching journal metadata.
-    inspect.prepare(`SELECT name FROM sqlite_master LIMIT 1`).get();
-    if (scope === 'core') {
-      try {
-        assertCurrentCoreSchema(inspect, () => new Database(':memory:'));
-      } catch (error) {
-        throw new ControlStoreWorkerError(
-          'owner-unsupported',
-          'not-committed',
-          undefined,
-          undefined,
-          null,
-          { cause: error }
-        );
-      }
-    } else if (scope === 'nanohost' || scope === 'server-knowledge') {
-      const integrity = inspect.pragma('integrity_check', { simple: true });
-      if (String(integrity).toLowerCase() !== 'ok') {
-        throw new ControlStoreWorkerError('integrity', 'not-committed');
-      }
-      try {
-        assertCurrentServerOwnerSchema(inspect, scope, () => new Database(':memory:'));
-      } catch (error) {
-        throw new ControlStoreWorkerError(
-          'owner-unsupported',
-          'not-committed',
-          undefined,
-          undefined,
-          null,
-          { cause: error }
-        );
-      }
-    } else {
-      assertSupportedNativeLedger(inspect, migrationScopeFor(scope));
-    }
-
-    if (scope === 'workspace') {
-      const hasWorkspacesTable =
-        inspect
-          .prepare(
-            `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'control_workspaces'`
-          )
-          .get() !== undefined;
-      if (hasWorkspacesTable) {
-        const anyRow = inspect.prepare(`SELECT id FROM control_workspaces LIMIT 1`).get() as
-          | { readonly id: string }
-          | undefined;
-        if (anyRow) {
-          const matchingRow = inspect
-            .prepare(`SELECT 1 FROM control_workspaces WHERE id = ? LIMIT 1`)
-            .get(subjectId);
-          if (!matchingRow) {
+    withStoppedSqliteInspection(
+      canonicalPath,
+      (inspect) => {
+        // Force SQLite header + schema page verification before touching journal metadata.
+        inspect.prepare(`SELECT name FROM sqlite_master LIMIT 1`).get();
+        if (scope === 'core') {
+          try {
+            assertCurrentCoreSchema(inspect, () => new Database(':memory:'));
+          } catch (error) {
             throw new ControlStoreWorkerError(
               'owner-unsupported',
               'not-committed',
               undefined,
               undefined,
               null,
-              scopedCheck ? { diagnostic: { check: scopedCheck, stage: 'open' } } : undefined
+              { cause: error }
             );
           }
+        } else if (scope === 'nanohost' || scope === 'server-knowledge') {
+          const integrity = inspect.pragma('integrity_check', { simple: true });
+          if (String(integrity).toLowerCase() !== 'ok') {
+            throw new ControlStoreWorkerError('integrity', 'not-committed');
+          }
+          try {
+            assertCurrentServerOwnerSchema(inspect, scope, () => new Database(':memory:'));
+          } catch (error) {
+            throw new ControlStoreWorkerError(
+              'owner-unsupported',
+              'not-committed',
+              undefined,
+              undefined,
+              null,
+              { cause: error }
+            );
+          }
+        } else {
+          assertSupportedNativeLedger(inspect, migrationScopeFor(scope));
         }
-      }
-    }
+
+        if (scope === 'workspace') {
+          const hasWorkspacesTable =
+            inspect
+              .prepare(
+                `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'control_workspaces'`
+              )
+              .get() !== undefined;
+          if (hasWorkspacesTable) {
+            const anyRow = inspect.prepare(`SELECT id FROM control_workspaces LIMIT 1`).get() as
+              | { readonly id: string }
+              | undefined;
+            if (anyRow) {
+              const matchingRow = inspect
+                .prepare(`SELECT 1 FROM control_workspaces WHERE id = ? LIMIT 1`)
+                .get(subjectId);
+              if (!matchingRow) {
+                throw new ControlStoreWorkerError(
+                  'owner-unsupported',
+                  'not-committed',
+                  undefined,
+                  undefined,
+                  null,
+                  scopedCheck ? { diagnostic: { check: scopedCheck, stage: 'open' } } : undefined
+                );
+              }
+            }
+          }
+        }
+      },
+      { timeoutMs: 5 }
+    );
   } catch (error) {
+    if (error instanceof StoppedSqliteInspectionUnavailableError && error.reason === 'nonregular') {
+      throw new ControlStoreWorkerError(
+        'precondition',
+        'not-committed',
+        undefined,
+        undefined,
+        null,
+        {
+          cause: error,
+        }
+      );
+    }
     rethrowWithLocalTargetDbAttribution(error, scope, 'open');
-  } finally {
-    if (inspect?.open) inspect.close();
   }
 }
 
@@ -795,7 +825,7 @@ export function wireStorageWorker(
             resolve(lightAppDbPath(configuredRoot!, workspaceId, cold.appId)),
             'app',
           ] as const);
-    const { canonicalPath, fileIdentity } = canonicalizeExistingPath(path);
+    const { canonicalPath, fileIdentity } = canonicalizeExistingPath(path, root, root);
     if (!isPathInsideRoot(root, canonicalPath))
       throw new ControlStoreWorkerError('precondition', 'not-committed');
     assertNoPhysicalAlias(dbKey, canonicalPath);
@@ -900,7 +930,7 @@ export function wireStorageWorker(
       }
       let current: { readonly canonicalPath: string; readonly fileIdentity: string };
       try {
-        current = canonicalizeExistingPath(expectedPath);
+        current = canonicalizeExistingPath(expectedPath, canonicalRoot, configuredRoot!);
       } catch (error) {
         throw new ControlStoreWorkerError(
           'precondition',
@@ -949,8 +979,9 @@ export function wireStorageWorker(
     const scopedCheck = scopedTargetDbFaultCheck(scope);
     let existingPhysical: { readonly canonicalPath: string; readonly fileIdentity: string };
     try {
-      existingPhysical = canonicalizeExistingPath(expectedPath);
+      existingPhysical = canonicalizeExistingPath(expectedPath, canonicalRoot, configuredRoot!);
     } catch (error) {
+      if (error instanceof ControlStoreWorkerError) throw error;
       const fsCode =
         typeof error === 'object' && error !== null && 'code' in error
           ? (error as { readonly code?: unknown }).code
@@ -979,7 +1010,11 @@ export function wireStorageWorker(
     try {
       sqlite = new Database(existingPhysical.canonicalPath, { fileMustExist: true });
       // Re-verify physical file identity after writable open to close symlink/rename TOCTOU.
-      const reopenedPhysical = canonicalizeExistingPath(expectedPath);
+      const reopenedPhysical = canonicalizeExistingPath(
+        expectedPath,
+        canonicalRoot,
+        configuredRoot!
+      );
       if (
         reopenedPhysical.canonicalPath !== existingPhysical.canonicalPath ||
         reopenedPhysical.fileIdentity !== existingPhysical.fileIdentity
@@ -1062,8 +1097,9 @@ export function wireStorageWorker(
     );
     let existingPhysical: { readonly canonicalPath: string; readonly fileIdentity: string };
     try {
-      existingPhysical = canonicalizeExistingPath(expectedPath);
+      existingPhysical = canonicalizeExistingPath(expectedPath, canonicalRoot, configuredRoot!);
     } catch (error) {
+      if (error instanceof ControlStoreWorkerError) throw error;
       throw new ControlStoreWorkerError('not-open', 'not-committed', undefined, undefined, null, {
         cause: error,
       });
@@ -1080,7 +1116,11 @@ export function wireStorageWorker(
 
     const sqlite = new Database(existingPhysical.canonicalPath, { fileMustExist: true });
     try {
-      const reopenedPhysical = canonicalizeExistingPath(expectedPath);
+      const reopenedPhysical = canonicalizeExistingPath(
+        expectedPath,
+        canonicalRoot,
+        configuredRoot!
+      );
       if (
         reopenedPhysical.canonicalPath !== existingPhysical.canonicalPath ||
         reopenedPhysical.fileIdentity !== existingPhysical.fileIdentity
@@ -1458,6 +1498,23 @@ export function wireStorageWorker(
     }
   };
 
+  const readCoreLifecycleProjections = (): WorkspaceLifecycleProjectionEntry[] | undefined => {
+    const core = openDbs.get('core');
+    if (!core || !core.sqlite.open) return undefined;
+    try {
+      return core.sqlite
+        .prepare(
+          `SELECT workspace_id AS workspaceId, lifecycle_state AS state,
+                  active_db_generation AS generation, delete_after AS deleteAfter,
+                  revision, owner_user_id AS ownerId
+           FROM workspace_registry`
+        )
+        .all() as WorkspaceLifecycleProjectionEntry[];
+    } catch {
+      return undefined;
+    }
+  };
+
   port.on('message', (message: StorageWorkerRequest) => {
     const { id } = message;
     const operation =
@@ -1484,7 +1541,14 @@ export function wireStorageWorker(
               result.checkpointed === 0 &&
               result.walBytes === 0;
           }
-          postReadReply({ id, ok: true, value: complete });
+          const lifecycleProjections =
+            entry.scope === 'core' ? readCoreLifecycleProjections() : undefined;
+          postReadReply({
+            id,
+            ok: true,
+            value: complete,
+            ...(lifecycleProjections ? { lifecycleProjections } : {}),
+          });
           return;
         }
         case 'close': {
@@ -1644,6 +1708,10 @@ export function wireStorageWorker(
                 needed
               );
           // Execution has durably committed: separate post-commit reply delivery from execution catch.
+          const lifecycleProjections =
+            message.scope === 'core' && prepared.entry.lifecycleObjects?.includes('Workspace')
+              ? readCoreLifecycleProjections()
+              : undefined;
           postCommittedReply({
             id,
             ok: true,
@@ -1651,6 +1719,7 @@ export function wireStorageWorker(
             replayed: result.replayed,
             grownTurnStreams: result.grownTurnStreams,
             pendingRequest: result.pendingRequest,
+            ...(lifecycleProjections ? { lifecycleProjections } : {}),
           });
           return;
         }
@@ -1712,7 +1781,18 @@ export function wireStorageWorker(
               openDbs.delete(entry.dbKey);
             }
           }
-          postReadReply({ id, ok: true, value });
+          const lifecycleProjections =
+            entry.scope === 'core' &&
+            (message.op === 'workspace.database-selection' ||
+              message.op === 'workspace.active-database-selections')
+              ? readCoreLifecycleProjections()
+              : undefined;
+          postReadReply({
+            id,
+            ok: true,
+            value,
+            ...(lifecycleProjections ? { lifecycleProjections } : {}),
+          });
           return;
         }
       }

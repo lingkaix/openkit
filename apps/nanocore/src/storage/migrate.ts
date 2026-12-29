@@ -1,4 +1,5 @@
 import {
+  accessSync,
   chmodSync,
   closeSync,
   existsSync,
@@ -954,20 +955,21 @@ export function stageNewWorkspaceGeneration(
   }
 
   if (existsSync(targetPath)) {
-    if (statSync(targetPath).size === 0) {
+    if (lstatSync(targetPath).size === 0) {
       throw new Error('Existing staged Workspace database generation is empty.');
     }
-    const existing = new Database(targetPath, { fileMustExist: true, readonly: true });
-    try {
-      const check = existing.pragma('quick_check', { simple: true });
-      if (check !== 'ok') {
-        throw new Error('Existing staged Workspace database generation failed integrity check.');
-      }
-      assertSupportedNativeLedger(existing, 'workspace');
-      verifyExisting(createStagingReadTx(existing));
-    } finally {
-      existing.close();
-    }
+    withStoppedSqliteInspection(
+      targetPath,
+      (existing) => {
+        const check = existing.pragma('quick_check', { simple: true });
+        if (check !== 'ok') {
+          throw new Error('Existing staged Workspace database generation failed integrity check.');
+        }
+        assertSupportedNativeLedger(existing, 'workspace');
+        verifyExisting(createStagingReadTx(existing));
+      },
+      { exclusive: true }
+    );
     return { dbPath: targetPath, reused: true };
   }
 
@@ -1155,12 +1157,13 @@ export function inspectWorkspacePolicyHeadReadOnly(
  */
 export function inspectExistingWorkspaceGeneration(
   targetPath: string,
-  verifyExisting: (tx: StorageReadTx, context: WorkspaceGenerationVerifyContext) => void
+  verifyExisting: (tx: StorageReadTx, context: WorkspaceGenerationVerifyContext) => void,
+  options?: { readonly exclusive?: boolean | undefined }
 ): WorkspaceGenerationInspection {
   if (!targetPath) return { status: 'incomplete' };
-  let stats: ReturnType<typeof statSync>;
+  let stats: ReturnType<typeof lstatSync>;
   try {
-    stats = statSync(targetPath);
+    stats = lstatSync(targetPath);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
     if (code === 'ENOENT' || code === 'ENOTDIR') return { status: 'incomplete' };
@@ -1175,36 +1178,39 @@ export function inspectExistingWorkspaceGeneration(
   }
   if (stats.size === 0) return { status: 'incomplete' };
   try {
-    const existing = new Database(targetPath, { fileMustExist: true, readonly: true });
-    try {
-      const check = existing.pragma('quick_check', { simple: true });
-      if (check !== 'ok') return { status: 'incomplete' };
-      assertSupportedNativeLedger(existing, 'workspace');
-      const appliedIds = new Set(listAppliedNativeMigrationIds(existing, 'workspace'));
-      const hasBaseline = appliedIds.has(WORKSPACE_BASELINE_MIGRATION_ID);
-      const hasPolicyMigration = appliedIds.has(WORKSPACE_POLICY_MIGRATION_ID);
-      if (hasPolicyMigration && !hasSqliteTable(existing, 'policy_heads')) {
-        return { status: 'incomplete' };
-      }
-      const prePolicyLedger = hasBaseline && !hasPolicyMigration;
-      verifyExisting(createStagingReadTx(existing), { prePolicyLedger });
-      // A-STO-58: an intact pending creation staged on a supported release predating Policy
-      // revisions (`0012_policy_revisions`) whose reservation checks pass is NOT proven incomplete
-      // and must never be discarded; keep its files as unsupported until stopped conversion runs.
-      if (prePolicyLedger) {
-        return {
-          status: 'unverifiable',
-          reasonCategory: 'unsupported',
-          cause: new BootConfigError(
-            'policy_upgrade_required',
-            'Staged Workspace candidate predates Policy revisions and requires stopped conversion before publication.'
-          ),
-        };
-      }
-      return { status: 'verified' };
-    } finally {
-      existing.close();
-    }
+    // Consensus B.4 / D3: refuse if a rollback journal is present and read inside BEGIN EXCLUSIVE
+    // so a stranger's small uncommitted write cannot slip past a plain read.
+    return withStoppedSqliteInspection(
+      targetPath,
+      (existing) => {
+        const check = existing.pragma('quick_check', { simple: true });
+        if (check !== 'ok') return { status: 'incomplete' } as const;
+        assertSupportedNativeLedger(existing, 'workspace');
+        const appliedIds = new Set(listAppliedNativeMigrationIds(existing, 'workspace'));
+        const hasBaseline = appliedIds.has(WORKSPACE_BASELINE_MIGRATION_ID);
+        const hasPolicyMigration = appliedIds.has(WORKSPACE_POLICY_MIGRATION_ID);
+        if (hasPolicyMigration && !hasSqliteTable(existing, 'policy_heads')) {
+          return { status: 'incomplete' } as const;
+        }
+        const prePolicyLedger = hasBaseline && !hasPolicyMigration;
+        verifyExisting(createStagingReadTx(existing), { prePolicyLedger });
+        // A-STO-58: an intact pending creation staged on a supported release predating Policy
+        // revisions (`0012_policy_revisions`) whose reservation checks pass is NOT proven incomplete
+        // and must never be discarded; keep its files as unsupported until stopped conversion runs.
+        if (prePolicyLedger) {
+          return {
+            status: 'unverifiable',
+            reasonCategory: 'unsupported',
+            cause: new BootConfigError(
+              'policy_upgrade_required',
+              'Staged Workspace candidate predates Policy revisions and requires stopped conversion before publication.'
+            ),
+          } as const;
+        }
+        return { status: 'verified' } as const;
+      },
+      { exclusive: options?.exclusive ?? true }
+    );
   } catch (error) {
     if (isProvenIncompleteWorkspaceDbError(error)) return { status: 'incomplete' };
     if (
@@ -1216,14 +1222,6 @@ export function inspectExistingWorkspaceGeneration(
     }
     return { status: 'unverifiable', reasonCategory: 'unreadable', cause: error };
   }
-}
-
-/** Verifies an unpublished staged Workspace generation read-only without creating any file. */
-export function verifyExistingWorkspaceGeneration(
-  targetPath: string,
-  verifyExisting: (tx: StorageReadTx, context: WorkspaceGenerationVerifyContext) => void
-): boolean {
-  return inspectExistingWorkspaceGeneration(targetPath, verifyExisting).status === 'verified';
 }
 
 /**
@@ -1247,37 +1245,36 @@ export function migrateWorkspaceGenerationFile(
   if (typeof options?.workspaceId !== 'string' || options.workspaceId.trim().length === 0) {
     throw new Error('Expected Workspace ID is required to migrate a Workspace generation.');
   }
-  let pending = false;
-  const inspect = new Database(targetPath, { fileMustExist: true, readonly: true, timeout: 5 });
-  try {
-    inspect.pragma('query_only = ON');
-    if (inspect.pragma('quick_check', { simple: true }) !== 'ok') {
-      throw new Error('Workspace generation database failed integrity check.');
-    }
-    assertSupportedNativeLedger(inspect, 'workspace');
-    assertNativeBaseline(inspect, 'workspace');
-    // Refuse returned or activated Workspace generations lacking an active Policy head for the
-    // expected Workspace ID read-only before mutating any database bytes so recovery holds only
-    // this Workspace instead of admitting another Workspace's file or serving an empty Thread
-    // list (`A-FLT-64`, `A-FLT-65`, `A-FLT-68`).
-    const policyState = inspectWorkspacePolicyHeadReadOnly(inspect, options.workspaceId);
-    if (policyState !== 'present') {
-      throw new BootConfigError(
-        policyState === 'pre-policy-ledger' ? 'policy_upgrade_required' : 'policy_head_missing',
-        policyState === 'pre-policy-ledger'
-          ? 'Workspace Policy has no active revision. Verify the stopped Policy conversion before startup.'
-          : `Workspace Policy head is missing or does not belong to Workspace ${options.workspaceId}.`
-      );
-    }
-    pending = hasPendingScopedMigrations(inspect, 'workspace');
-  } finally {
-    inspect.close();
-  }
+  const { pending, hasWalBytes } = withStoppedSqliteInspection(
+    targetPath,
+    (inspect, info) => {
+      if (inspect.pragma('quick_check', { simple: true }) !== 'ok') {
+        throw new Error('Workspace generation database failed integrity check.');
+      }
+      assertSupportedNativeLedger(inspect, 'workspace');
+      assertNativeBaseline(inspect, 'workspace');
+      // Refuse returned or activated Workspace generations lacking an active Policy head for the
+      // expected Workspace ID read-only before mutating any database bytes so recovery holds only
+      // this Workspace instead of admitting another Workspace's file or serving an empty Thread
+      // list (`A-FLT-64`, `A-FLT-65`, `A-FLT-68`).
+      const policyState = inspectWorkspacePolicyHeadReadOnly(inspect, options.workspaceId);
+      if (policyState !== 'present') {
+        throw new BootConfigError(
+          policyState === 'pre-policy-ledger' ? 'policy_upgrade_required' : 'policy_head_missing',
+          policyState === 'pre-policy-ledger'
+            ? 'Workspace Policy has no active revision. Verify the stopped Policy conversion before startup.'
+            : `Workspace Policy head is missing or does not belong to Workspace ${options.workspaceId}.`
+        );
+      }
+      return {
+        pending: hasPendingScopedMigrations(inspect, 'workspace'),
+        hasWalBytes: info.hasWalBytes,
+      };
+    },
+    { timeoutMs: 5 }
+  );
   const requireCleanAtRest = options.requireCleanAtRest === true;
-  if (
-    !pending &&
-    (!requireCleanAtRest || (!existsSync(`${targetPath}-wal`) && !existsSync(`${targetPath}-shm`)))
-  ) {
+  if (!pending && (!requireCleanAtRest || !hasWalBytes)) {
     return;
   }
   const sqlite = new Database(targetPath, { fileMustExist: true, timeout: 5 });
@@ -1383,6 +1380,183 @@ export function scrubCapturedWorkspaceCopy(copyPath: string): boolean {
   return scrubbed;
 }
 
+/** Typed `unknown` refusal for stopped SQLite inspection (never coerced to absent or incomplete). */
+export class StoppedSqliteInspectionUnavailableError extends Error {
+  constructor(
+    readonly reason: 'nonregular' | 'journal-present' | 'wal-present' | 'busy' | 'unreadable',
+    message: string,
+    options?: ErrorOptions
+  ) {
+    super(message, options);
+    this.name = 'StoppedSqliteInspectionUnavailableError';
+  }
+}
+
+/** Facts observed by `lstat` before opening a stopped SQLite database. */
+export interface StoppedSqliteInspectionInfo {
+  readonly hasWalBytes: boolean;
+}
+
+/** Options for the single owner-internal stopped SQLite inspection procedure. */
+export interface StoppedSqliteInspectionOptions {
+  /** Single wait budget in milliseconds for SQLite lock acquisition (`busy_timeout`). Defaults to 5. */
+  readonly timeoutMs?: number | undefined;
+  /** Runs the read inside `BEGIN EXCLUSIVE` (staged candidate exclusion, Consensus B.4). */
+  readonly exclusive?: boolean | undefined;
+  /** Defaults to `true`. Set `false` only for `VACUUM INTO` on a portable snapshot. */
+  readonly queryOnly?: boolean | undefined;
+  /**
+   * Defaults to `true` when `queryOnly !== false`. Set `false` for operations that cannot run
+   * inside a SQLite transaction (such as `VACUUM INTO`).
+   */
+  readonly inTransaction?: boolean | undefined;
+  /**
+   * Allows opening a read-only portable backup copy (`0o444` / read-only media) with `{ readonly: true }`
+   * when it has no WAL bytes and no journal.
+   */
+  readonly allowReadOnlyRollbackFile?: boolean | undefined;
+}
+
+function openStoppedSqliteForInspection(
+  sqlitePath: string,
+  options?: StoppedSqliteInspectionOptions
+): {
+  readonly sqlite: Database.Database;
+  readonly info: StoppedSqliteInspectionInfo;
+  readonly beganTransaction: boolean;
+} {
+  const mainStat = lstatSync(sqlitePath);
+  if (!mainStat.isFile()) {
+    throw new StoppedSqliteInspectionUnavailableError(
+      'nonregular',
+      `SQLite path is not a regular file: ${sqlitePath}`
+    );
+  }
+  const walStat = lstatSync(`${sqlitePath}-wal`, { throwIfNoEntry: false });
+  if (walStat !== undefined && !walStat.isFile()) {
+    throw new StoppedSqliteInspectionUnavailableError(
+      'nonregular',
+      `SQLite WAL sidecar is not a regular file: ${sqlitePath}-wal`
+    );
+  }
+  const shmStat = lstatSync(`${sqlitePath}-shm`, { throwIfNoEntry: false });
+  if (shmStat !== undefined && !shmStat.isFile()) {
+    throw new StoppedSqliteInspectionUnavailableError(
+      'nonregular',
+      `SQLite SHM sidecar is not a regular file: ${sqlitePath}-shm`
+    );
+  }
+  const journalStat = lstatSync(`${sqlitePath}-journal`, { throwIfNoEntry: false });
+  if (journalStat !== undefined) {
+    if (!journalStat.isFile()) {
+      throw new StoppedSqliteInspectionUnavailableError(
+        'nonregular',
+        `SQLite journal sidecar is not a regular file: ${sqlitePath}-journal`
+      );
+    }
+    throw new StoppedSqliteInspectionUnavailableError(
+      'journal-present',
+      `SQLite rollback journal is present; keeping files unchanged: ${sqlitePath}-journal`
+    );
+  }
+
+  const hasWalBytes = walStat !== undefined && walStat.size > 0;
+  if (hasWalBytes && options?.exclusive === true) {
+    throw new StoppedSqliteInspectionUnavailableError(
+      'wal-present',
+      `SQLite WAL has uncommitted or uncheckpointed bytes; exclusive staged inspection refuses while keeping files unchanged: ${sqlitePath}-wal`
+    );
+  }
+  const timeout = options?.timeoutMs ?? 5;
+  let openReadOnly = hasWalBytes;
+  if (!openReadOnly && options?.allowReadOnlyRollbackFile === true) {
+    try {
+      accessSync(sqlitePath, fsConstants.W_OK);
+      accessSync(dirname(sqlitePath), fsConstants.W_OK);
+    } catch {
+      openReadOnly = true;
+    }
+  }
+
+  const sqlite = new Database(sqlitePath, {
+    fileMustExist: true,
+    readonly: openReadOnly,
+    timeout,
+  });
+  let beganTransaction = false;
+  try {
+    const useQueryOnly = options?.queryOnly !== false;
+    const useExclusive = options?.exclusive === true && !openReadOnly;
+    const useTransaction = useExclusive || (options?.inTransaction !== false && useQueryOnly);
+    if (useExclusive) {
+      sqlite.exec('BEGIN EXCLUSIVE');
+      beganTransaction = true;
+      if (useQueryOnly) sqlite.pragma('query_only = ON');
+    } else {
+      if (useQueryOnly) sqlite.pragma('query_only = ON');
+      if (useTransaction) {
+        sqlite.exec('BEGIN');
+        beganTransaction = true;
+      }
+    }
+    return { sqlite, info: { hasWalBytes }, beganTransaction };
+  } catch (error) {
+    try {
+      if (beganTransaction && sqlite.open && sqlite.inTransaction) sqlite.exec('ROLLBACK');
+    } finally {
+      if (sqlite.open) sqlite.close();
+    }
+    throw error;
+  }
+}
+
+function closeStoppedSqliteInspection(sqlite: Database.Database, beganTransaction: boolean): void {
+  try {
+    if (beganTransaction && sqlite.open && sqlite.inTransaction) {
+      sqlite.exec('ROLLBACK');
+    }
+  } finally {
+    if (sqlite.open) sqlite.close();
+  }
+}
+
+/**
+ * Single owner-internal stopped SQLite inspection procedure under exclusion (Consensus Point 5):
+ * - Nonregular main file or sidecar refuses (D1).
+ * - Rollback journal present refuses as `unknown` and leaves all files unchanged (D3).
+ * - Real WAL bytes (`-wal` size > 0): opens read-only (not immutable) so SQLite rebuilds SHM and
+ *   shows the committed view without altering main or WAL bytes.
+ * - No WAL bytes and no journal: opens writable (`fileMustExist: true`, no writing pragmas), reads
+ *   in one transaction under `query_only = ON`, and closes normally so SQLite removes empty
+ *   WAL/SHM sidecars without altering a single main-file byte.
+ */
+export function withStoppedSqliteInspection<T>(
+  sqlitePath: string,
+  read: (sqlite: Database.Database, info: StoppedSqliteInspectionInfo) => T,
+  options?: StoppedSqliteInspectionOptions
+): T {
+  const { sqlite, info, beganTransaction } = openStoppedSqliteForInspection(sqlitePath, options);
+  try {
+    return read(sqlite, info);
+  } finally {
+    closeStoppedSqliteInspection(sqlite, beganTransaction);
+  }
+}
+
+/** Asynchronous counterpart of `withStoppedSqliteInspection`. */
+export async function withStoppedSqliteInspectionAsync<T>(
+  sqlitePath: string,
+  read: (sqlite: Database.Database, info: StoppedSqliteInspectionInfo) => Promise<T>,
+  options?: StoppedSqliteInspectionOptions
+): Promise<T> {
+  const { sqlite, info, beganTransaction } = openStoppedSqliteForInspection(sqlitePath, options);
+  try {
+    return await read(sqlite, info);
+  } finally {
+    closeStoppedSqliteInspection(sqlite, beganTransaction);
+  }
+}
+
 /**
  * Captures one SQLite database into a standalone DELETE-journal portable file using `VACUUM INTO`.
  * Runs off-Main inside the storage worker while the source database handle is held/checkpointed.
@@ -1394,12 +1568,13 @@ export function snapshotSqliteToPortableCopy(
 ): void {
   mkdirSync(dirname(destinationPath), { recursive: true });
   rmSync(destinationPath, { force: true });
-  const source = new Database(sourcePath, { fileMustExist: true, readonly: true });
-  try {
-    source.prepare('VACUUM INTO ?').run(destinationPath);
-  } finally {
-    source.close();
-  }
+  withStoppedSqliteInspection(
+    sourcePath,
+    (source) => {
+      source.prepare('VACUUM INTO ?').run(destinationPath);
+    },
+    { queryOnly: false, inTransaction: false }
+  );
   chmodSync(destinationPath, 0o600);
   const scrubVault = options?.scrubVault;
   const dest = new Database(destinationPath, { fileMustExist: true });
@@ -1436,43 +1611,38 @@ export function verifyPortableSqliteIntegrity(
   sqlitePath: string,
   expectedScope?: 'workspace' | 'app'
 ): void {
-  if (!existsSync(sqlitePath) || statSync(sqlitePath).size === 0) {
+  if (!existsSync(sqlitePath) || lstatSync(sqlitePath).size === 0) {
     throw new Error('Portable SQLite file is missing or empty.');
   }
-  const db = new Database(sqlitePath, { fileMustExist: true, readonly: true });
-  try {
-    if (db.pragma('integrity_check', { simple: true }) !== 'ok') {
-      throw new Error('Portable SQLite file failed integrity check.');
-    }
-    if (expectedScope) restoreNeedsMigration(db, expectedScope);
-  } finally {
-    db.close();
-  }
+  withStoppedSqliteInspection(
+    sqlitePath,
+    (db) => {
+      if (db.pragma('integrity_check', { simple: true }) !== 'ok') {
+        throw new Error('Portable SQLite file failed integrity check.');
+      }
+      if (expectedScope) restoreNeedsMigration(db, expectedScope);
+    },
+    { allowReadOnlyRollbackFile: true }
+  );
 }
 
 /**
- * Runs one strictly read-only (`query_only = ON`) inspection against a closed SQLite file inside
- * the single-threaded storage worker and closes the handle immediately in `finally`.
+ * Runs one strictly read-only (`query_only = ON`) inspection against a stopped SQLite file through
+ * the single stopped-inspection owner and closes the handle cleanly in `finally`.
  */
 export function withReadOnlySqliteInWorker<T>(
   sqlitePath: string,
   fn: (sqlite: Database.Database) => T
 ): T {
-  if (!existsSync(sqlitePath) || statSync(sqlitePath).size === 0) {
+  if (!existsSync(sqlitePath) || lstatSync(sqlitePath).size === 0) {
     throw new Error('SQLite file is missing or empty.');
   }
-  const sqlite = new Database(sqlitePath, { fileMustExist: true, readonly: true, timeout: 5 });
-  try {
-    sqlite.pragma('query_only = ON');
-    return fn(sqlite);
-  } finally {
-    sqlite.close();
-  }
+  return withStoppedSqliteInspection(sqlitePath, (sqlite) => fn(sqlite), { timeoutMs: 5 });
 }
 
 /**
- * Runs one strictly read-only (`StorageReadTx`) query callback against a closed SQLite file inside
- * the single-threaded storage worker and closes the handle immediately in `finally`.
+ * Runs one strictly read-only (`StorageReadTx`) query callback against a stopped SQLite file
+ * through the single stopped-inspection owner and closes the handle cleanly in `finally`.
  */
 export function withReadOnlyTxInWorker<T>(sqlitePath: string, fn: (tx: StorageReadTx) => T): T {
   return withReadOnlySqliteInWorker(sqlitePath, (sqlite) => fn(createStagingReadTx(sqlite)));
@@ -1488,18 +1658,24 @@ export async function readWorkspaceCopyDatabase<T>(
   path: string,
   read: (tx: StorageReadTx) => Promise<T>
 ): Promise<T> {
-  let sqlite = new Database(path, { fileMustExist: true, readonly: true });
-  try {
-    if (restoreNeedsMigration(sqlite, 'workspace')) {
-      const older = sqlite;
-      sqlite = new Database(older.serialize());
-      older.close();
-      applyNativeScopeMigrations(sqlite, 'workspace');
-    }
-    return await read(createStagingReadTx(sqlite));
-  } finally {
-    sqlite.close();
-  }
+  return withStoppedSqliteInspectionAsync(
+    path,
+    async (initial) => {
+      let sqlite = initial;
+      let migrated: Database.Database | undefined;
+      try {
+        if (restoreNeedsMigration(sqlite, 'workspace')) {
+          migrated = new Database(sqlite.serialize());
+          applyNativeScopeMigrations(migrated, 'workspace');
+          sqlite = migrated;
+        }
+        return await read(createStagingReadTx(sqlite));
+      } finally {
+        migrated?.close();
+      }
+    },
+    { allowReadOnlyRollbackFile: true }
+  );
 }
 
 /**
@@ -1546,39 +1722,6 @@ export function readWorkspaceLegalHoldIdsInGenerationReadOnly(
     }
     return [...new Set([...evidenceIds, ...quarantineIds])].sort();
   });
-}
-
-/**
- * Reads one User's authoritative membership status from a specific selected Workspace generation
- * strictly read-only (`query_only = ON`). Used inside single-threaded storage-worker Core
- * ownership-transfer operations so A-IDN-22 cannot be bypassed by direct registered calls.
- */
-export function readWorkspaceMemberStatusInGenerationReadOnly(
-  generationDbPath: string,
-  workspaceId: string,
-  userId: string
-): { readonly status: 'active' | 'removed'; readonly revision: number } | null {
-  if (!existsSync(generationDbPath) || statSync(generationDbPath).size === 0) return null;
-  const sqlite = new Database(generationDbPath, {
-    fileMustExist: true,
-    readonly: true,
-    timeout: 5,
-  });
-  try {
-    sqlite.pragma('query_only = ON');
-    const row = sqlite
-      .prepare(
-        `SELECT status, revision
-         FROM workspace_members
-         WHERE workspace_id = ? AND user_id = ?`
-      )
-      .get(workspaceId, userId) as
-      | { readonly status: 'active' | 'removed'; readonly revision: number }
-      | undefined;
-    return row ?? null;
-  } finally {
-    sqlite.close();
-  }
 }
 
 // A missing entry is a fact about the directory. A failed lookup alone proves nothing.

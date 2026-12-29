@@ -59,6 +59,53 @@ export async function canonicalDatabasesAreAtRest(dataRoot: string): Promise<boo
   }
 }
 
+/**
+ * Returns the sorted canonical scope labels (`core`, `nanohost`, `server-knowledge`, `user:<id>`,
+ * `workspace:<id>`) whose databases are not at rest (remaining sidecar or nonregular file), or
+ * `null` when directory inspection fails (verify-only `lstat`, D2).
+ */
+export async function findUncleanDatabaseScopes(
+  dataRoot: string
+): Promise<readonly string[] | null> {
+  try {
+    const scopes = new Set<string>();
+    const checkPaths = async (scope: string, paths: Iterable<string>) => {
+      for (const path of paths) {
+        if (!(await databaseIsAtRest(path))) {
+          scopes.add(scope);
+          return;
+        }
+      }
+    };
+    const corePaths = new Set<string>([coreDbPath(dataRoot)]);
+    await addSqlitePaths(dirname(coreDbPath(dataRoot)), corePaths);
+    await checkPaths('core', corePaths);
+
+    const nhPaths = new Set<string>([serverStoragePath(dataRoot, 'nanohost')]);
+    await addSqlitePaths(dirname(serverStoragePath(dataRoot, 'nanohost')), nhPaths);
+    await checkPaths('nanohost', nhPaths);
+
+    const skPaths = new Set<string>([serverStoragePath(dataRoot, 'server-knowledge')]);
+    await addSqlitePaths(dirname(serverStoragePath(dataRoot, 'server-knowledge')), skPaths);
+    await checkPaths('server-knowledge', skPaths);
+
+    for (const userId of await listScopeIds(join(dataRoot, 'users'))) {
+      const userPaths = new Set<string>([userDbPath(dataRoot, userId)]);
+      await addSqlitePaths(dirname(userDbPath(dataRoot, userId)), userPaths);
+      await checkPaths(`user:${userId}`, userPaths);
+    }
+    for (const workspaceId of await listScopeIds(join(dataRoot, 'workspaces'))) {
+      await checkPaths(
+        `workspace:${workspaceId}`,
+        await listWorkspaceDatabasePaths(dataRoot, workspaceId)
+      );
+    }
+    return [...scopes].sort();
+  } catch {
+    return null;
+  }
+}
+
 /** True when one database path has no sidecar. Inspection errors are unproved. */
 export async function databasePathIsAtRest(path: string): Promise<boolean> {
   try {

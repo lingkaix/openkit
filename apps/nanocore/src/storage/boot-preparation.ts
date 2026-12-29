@@ -20,6 +20,7 @@ import { controlStoreFor } from './control-store.js';
 import {
   assertSqliteIntegrity,
   type CoreDb,
+  hydrateWorkspaceLifecycleProjection,
   openBootVerifiedWorkspaceDb,
   openCoreDbWithIntegrityCheck,
   openUserDb,
@@ -48,6 +49,7 @@ import {
   readServerOwnerJournal,
   readWorkspaceCopyDatabase,
   ServerOwnerAdmissionError,
+  withStoppedSqliteInspection,
 } from './migrate.js';
 import { removeTree } from './stored-trees.js';
 import {
@@ -133,6 +135,7 @@ export async function prepareDatabases(
         ),
       verifyKeptWorkspace
     );
+    hydrateWorkspaceLifecycleProjection(dataRoot, core.sqlite);
     holdUnusableWorkspaces(core);
     for (const userId of knownUsers(core)) {
       const state = userDatabaseState(core.sqlite, dataRoot, userId);
@@ -237,18 +240,11 @@ function prepareServerOwnerDatabase(
   const path = serverStoragePath(dataRoot, owner);
   try {
     assertSqliteIntegrity(path);
-    let journalCurrent = false;
-    const inspect = new Database(path, { fileMustExist: true, readonly: true, timeout: 5 });
-    try {
-      inspect.pragma('query_only = ON');
-      journalCurrent = readServerOwnerJournal(
-        inspect,
-        owner,
-        () => new Database(':memory:')
-      ).current;
-    } finally {
-      inspect.close();
-    }
+    const journalCurrent = withStoppedSqliteInspection(
+      path,
+      (inspect) => readServerOwnerJournal(inspect, owner, () => new Database(':memory:')).current,
+      { timeoutMs: 5 }
+    );
     if (!journalCurrent) {
       const sqlite = new Database(path, { fileMustExist: true, timeout: 5 });
       try {
@@ -328,20 +324,21 @@ function prepareScope(
     const dbPath = scope === 'user' ? userDbPath(dataRoot, id) : workspaceDbPath(dataRoot, id);
     assertSqliteIntegrity(dbPath);
     if (scope === 'workspace' || options.requireCleanAtRest) {
-      let pending = false;
-      let workspacePolicyState: ReturnType<typeof inspectWorkspacePolicyHeadReadOnly> = 'present';
-      const inspect = new Database(dbPath, { fileMustExist: true, readonly: true, timeout: 5 });
-      try {
-        inspect.pragma('query_only = ON');
-        assertSupportedNativeLedger(inspect, scope);
-        assertNativeBaseline(inspect, scope);
-        if (scope === 'workspace') {
-          workspacePolicyState = inspectWorkspacePolicyHeadReadOnly(inspect, id);
-        }
-        pending = hasPendingScopedMigrations(inspect, scope);
-      } finally {
-        inspect.close();
-      }
+      const { pending, workspacePolicyState, hasWalBytes } = withStoppedSqliteInspection(
+        dbPath,
+        (inspect, info) => {
+          assertSupportedNativeLedger(inspect, scope);
+          assertNativeBaseline(inspect, scope);
+          const policyState: ReturnType<typeof inspectWorkspacePolicyHeadReadOnly> =
+            scope === 'workspace' ? inspectWorkspacePolicyHeadReadOnly(inspect, id) : 'present';
+          return {
+            pending: hasPendingScopedMigrations(inspect, scope),
+            workspacePolicyState: policyState,
+            hasWalBytes: info.hasWalBytes,
+          };
+        },
+        { timeoutMs: 5 }
+      );
       // A-FLT-64 / A-FLT-65 / A-FLT-68: an isolated Workspace missing an active Policy head on a
       // converted root holds ONLY that Workspace with zero byte changes (never mutating pre-Policy
       // bytes via migrations and never bypassing the check on the clean-at-rest archived fast
@@ -363,12 +360,7 @@ function prepareScope(
         });
         return;
       }
-      if (
-        options.requireCleanAtRest &&
-        !pending &&
-        !existsSync(`${dbPath}-wal`) &&
-        !existsSync(`${dbPath}-shm`)
-      ) {
+      if (options.requireCleanAtRest && !pending && !hasWalBytes) {
         return;
       }
     }

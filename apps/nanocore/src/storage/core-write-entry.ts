@@ -14,6 +14,7 @@ import {
   canonicalPathForDbKey,
   databasePathIsAtRest,
   findColdDatabases,
+  findUncleanDatabaseScopes,
   workspaceDatabasesAreAtRest,
 } from './cold-databases.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
@@ -35,6 +36,7 @@ import {
   remainingTimeMs,
   scheduleMonotonicTimer,
 } from './core-write-time.js';
+import { replaceWorkspaceLifecycleProjection } from './db.js';
 import type { StorageWorkerReply, StorageWorkerRequest } from './storage-worker.js';
 
 /**
@@ -418,7 +420,7 @@ export class CoreStorageClient {
         }
         await take('hold');
         if (!(await workspaceDatabasesAreAtRest(this.dataRoot, workspaceId))) {
-          throw atRestUnproved();
+          throw atRestUnproved([`workspace:${workspaceId}`]);
         }
         const freeze: WorkspaceFreeze = Object.freeze({ workspaceId });
         this.freezes.set(workspaceId, freeze);
@@ -631,7 +633,10 @@ export class CoreStorageClient {
   private async proveRootAtRest(): Promise<void> {
     this.atRestProofPending = true;
     try {
-      if (!(await canonicalDatabasesAreAtRest(this.dataRoot))) throw atRestUnproved();
+      if (!(await canonicalDatabasesAreAtRest(this.dataRoot))) {
+        const unsettled = await findUncleanDatabaseScopes(this.dataRoot);
+        throw atRestUnproved(unsettled);
+      }
     } finally {
       this.atRestProofPending = false;
     }
@@ -640,7 +645,7 @@ export class CoreStorageClient {
   private async proveDatabaseAtRest(dbKey: string): Promise<void> {
     const path = canonicalPathForDbKey(this.dataRoot, dbKey);
     if (path === undefined) return;
-    if (!(await databasePathIsAtRest(path))) throw atRestUnproved();
+    if (!(await databasePathIsAtRest(path))) throw atRestUnproved([dbKey]);
   }
 
   /** Bound terminate so a hung stop reports unknown occupancy instead of waiting without end. */
@@ -910,6 +915,9 @@ export class CoreStorageClient {
 
     worker.on('message', (reply: StorageWorkerReply) => {
       // The write is committed even when its caller stopped waiting for the answer.
+      if (reply.ok && reply.lifecycleProjections) {
+        replaceWorkspaceLifecycleProjection(this.dataRoot, reply.lifecycleProjections);
+      }
       if (reply.ok && reply.grownTurnStreams) this.wakeTurnStreamReaders(reply.grownTurnStreams);
       if (reply.ok && reply.pendingRequest) {
         for (const wake of this.pendingRequestReaders) {
@@ -1151,10 +1159,14 @@ function spawnStorageWorker(dataRoot: string): Worker {
 
 const AT_REST_UNPROVED = 'databases not proved closed at rest; the next start recovers them';
 
-function atRestUnproved(): ControlStoreWorkerError {
-  return new ControlStoreWorkerError('unavailable', 'unknown', undefined, undefined, null, {
+function atRestUnproved(unsettledScopes?: readonly string[] | null): ControlStoreWorkerError {
+  const error = new ControlStoreWorkerError('unavailable', 'unknown', undefined, undefined, null, {
     cause: new Error(AT_REST_UNPROVED),
   });
+  if (unsettledScopes && unsettledScopes.length > 0) {
+    error.message = `${AT_REST_UNPROVED} (${unsettledScopes.join(', ')})`;
+  }
+  return error;
 }
 
 const clientsByRoot = new Map<string, CoreStorageClient>();

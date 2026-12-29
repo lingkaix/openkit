@@ -172,9 +172,7 @@ import {
   inspectExistingWorkspaceGeneration,
   migrateWorkspaceGenerationFile,
   readWorkspaceLegalHoldIdsInGenerationReadOnly,
-  readWorkspaceMemberStatusInGenerationReadOnly,
   stageNewWorkspaceGeneration,
-  verifyExistingWorkspaceGeneration,
   type WorkspaceGenerationVerifyContext,
   withReadOnlyTxInWorker,
 } from '../storage/migrate.js';
@@ -538,6 +536,55 @@ function archiveDrain(ctx: StorageReadContext, input: DrainInput) {
     },
     requestId: start.requestId,
   };
+}
+
+function readWorkspaceLegalHoldIdsInTx(tx: StorageReadTx, workspaceId: string): string[] {
+  const evidenceIds = tx
+    .all<{ readonly evidence_bundle_id: string }>(
+      `SELECT evidence_bundle_id
+       FROM evidence_bundles
+       WHERE workspace_id = ? AND retention_class = 'legal-hold'
+       ORDER BY evidence_bundle_id`,
+      workspaceId
+    )
+    .map((row) => row.evidence_bundle_id);
+  const hasQuarantine =
+    tx.get(
+      `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspace_quarantine_records'`
+    ) !== undefined;
+  const quarantineIds: string[] = [];
+  if (hasQuarantine) {
+    const qRows = tx.all<{ readonly id: string; readonly payloadJson: string }>(
+      `SELECT quarantine_record_id AS id, payload_json AS payloadJson
+       FROM workspace_quarantine_records
+       WHERE workspace_id = ?
+       ORDER BY quarantine_record_id`,
+      workspaceId
+    );
+    for (const row of qRows) {
+      const parsed = JSON.parse(row.payloadJson) as { readonly retentionClass?: unknown };
+      if (parsed.retentionClass === 'legal-hold') {
+        quarantineIds.push(row.id);
+      }
+    }
+  }
+  return [...new Set([...evidenceIds, ...quarantineIds])].sort();
+}
+
+function readWorkspaceMemberStatusInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  userId: string
+): { readonly status: string } | null {
+  return (
+    tx.get<{ readonly status: string }>(
+      `SELECT status
+       FROM workspace_members
+       WHERE workspace_id = ? AND user_id = ?`,
+      workspaceId,
+      userId
+    ) ?? null
+  );
 }
 
 function liveHostingCount(
@@ -2391,13 +2438,17 @@ function examineReplacedDatabase(
 } {
   const generation = row.active_db_generation!;
   let unfinishedCount = 0;
-  const readable = verifyExistingWorkspaceGeneration(databasePath, (tx) => {
-    if (!tx.get('SELECT 1 FROM control_workspaces WHERE id = ?', row.workspace_id))
-      throw new Error('The database holds no record of its Workspace.');
-    if (preservation.manifestDigest)
-      unfinishedCount = countUnfinishedWorkInTx(tx, row.workspace_id);
-  });
-  if (readable)
+  const inspection = inspectExistingWorkspaceGeneration(
+    databasePath,
+    (tx) => {
+      if (!tx.get('SELECT 1 FROM control_workspaces WHERE id = ?', row.workspace_id))
+        throw new Error('The database holds no record of its Workspace.');
+      if (preservation.manifestDigest)
+        unfinishedCount = countUnfinishedWorkInTx(tx, row.workspace_id);
+    },
+    { exclusive: false }
+  );
+  if (inspection.status === 'verified')
     return {
       kind: 'readable',
       unfinishedCount,
@@ -2685,6 +2736,12 @@ function createOwnershipTransferSpec<TOp extends string>(
     op,
     families: ['core'] as const,
     lifecycleObjects: ['Workspace'] as const,
+    readsOwnerOf: (input: {
+      readonly transfer: z.infer<typeof WorkspaceOwnershipTransferPayloadSchema>;
+    }) => ({
+      scope: 'workspace' as const,
+      workspaceId: input.transfer.workspaceId,
+    }),
     validateInput: (payload: unknown) => {
       const caller = requireUserCaller(
         parseStorageCaller((payload as { caller?: unknown } | null)?.caller),
@@ -2856,15 +2913,12 @@ function createOwnershipTransferSpec<TOp extends string>(
       if (row.revision !== transfer.expectedRegistryRevision) {
         throw refusal('revision_conflict', `${op}-revision`, 'execute');
       }
-      // A-IDN-22: unavoidable cross-DB membership verification inside the single-threaded worker.
-      const dataRoot = requireWorkerDataRoot(ctx.dataRoot, `${op}-data-root`);
-      const targetGenPath = workspaceGenerationPath(
-        resolveDataRootPath(dataRoot, 'workspaces', transfer.workspaceId),
-        transfer.workspaceId,
-        row.active_db_generation
-      );
-      const targetMember = readWorkspaceMemberStatusInGenerationReadOnly(
-        targetGenPath,
+      // A-IDN-22 / Consensus Point 6: verify active membership through the Storage Worker's single live connection.
+      if (!ctx.ownerTx) {
+        throw refusal('recovery_required', `${op}-target-member-unreadable`, 'execute');
+      }
+      const targetMember = readWorkspaceMemberStatusInTx(
+        ctx.ownerTx,
         transfer.workspaceId,
         transfer.targetUserId
       );
@@ -3142,7 +3196,8 @@ function authorizeArchiveStep(ctx: StorageReadContext, input: ArchiveInput) {
 function authorizeArchiveCaller(
   ctx: StorageReadContext,
   caller: UserStorageCaller,
-  workspaceId: string
+  workspaceId: string,
+  options?: { readonly skipWorkspaceMemberCheck?: boolean | undefined }
 ) {
   if (!isCanonicalUserActiveInTx(ctx.tx, caller.userId)) {
     return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
@@ -3152,22 +3207,23 @@ function authorizeArchiveCaller(
     return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
   }
   if (!caller.isDeploymentAdministrator) {
-    const root = requireWorkerDataRoot(ctx.dataRoot, 'archive-owner');
-    if (
-      row.owner_user_id !== caller.userId ||
-      (row.lifecycle_state !== 'deleted' &&
-        (row.active_db_generation === null ||
-          readWorkspaceMemberStatusInGenerationReadOnly(
-            workspaceGenerationPath(
-              resolveDataRootPath(root, 'workspaces', row.workspace_id),
-              row.workspace_id,
-              row.active_db_generation
-            ),
-            row.workspace_id,
-            caller.userId
-          )?.status !== 'active'))
-    )
+    if (row.owner_user_id !== caller.userId) {
       return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+    }
+    if (row.lifecycle_state !== 'deleted' && !options?.skipWorkspaceMemberCheck) {
+      if (row.active_db_generation === null) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      if (!ctx.ownerTx) {
+        throw refusal('recovery_required', 'archive-owner-unreadable', 'authorize');
+      }
+      if (
+        readWorkspaceMemberStatusInTx(ctx.ownerTx, row.workspace_id, caller.userId)?.status !==
+        'active'
+      ) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+    }
   }
   return { allowed: true as const, grant: { caller } };
 }
@@ -3186,14 +3242,10 @@ function archiveStep<const Op extends string>(
     kind: 'write',
     op,
     whileFrozen: (input: { commit: { workspaceId: string } }) => input.commit.workspaceId,
-    ...(stage === 'begin'
-      ? {
-          readsOwnerOf: (input: ArchiveInput) => ({
-            scope: 'workspace' as const,
-            workspaceId: input.commit.workspaceId,
-          }),
-        }
-      : {}),
+    readsOwnerOf: (input: ArchiveInput) => ({
+      scope: 'workspace' as const,
+      workspaceId: input.commit.workspaceId,
+    }),
     families: ['core'],
     lifecycleObjects: ['Workspace'],
     validateInput: (payload: unknown): ArchiveInput => {
@@ -3376,23 +3428,18 @@ function archiveStep<const Op extends string>(
         commit.evidence.generation === row.active_db_generation &&
         commit.evidence.databaseClosed
       ) {
-        // Verify live drain facts directly against the closed Workspace DB and NanoHost DB so
+        // Verify live drain facts directly through the held Workspace read view and NanoHost DB so
         // forged caller counts cannot commit W5 while work or Sandboxes remain unfinished.
         const dataRoot = requireWorkerDataRoot(
           ctx.dataRoot ?? commit.dataRoot,
           'workspace-archive-w5-root'
         );
-        const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', commit.workspaceId);
-        const genPath = workspaceGenerationPath(
-          workspaceRoot,
-          commit.workspaceId,
-          row.active_db_generation
-        );
+        if (!ctx.ownerTx) {
+          throw refusal('recovery_required', 'workspace-archive-w5-work-read', 'execute');
+        }
         let liveWork: number;
         try {
-          liveWork = withReadOnlyTxInWorker(genPath, (tx) =>
-            countUnfinishedWorkInTx(tx, commit.workspaceId)
-          );
+          liveWork = countUnfinishedWorkInTx(ctx.ownerTx, commit.workspaceId);
         } catch (error) {
           logRedactedErrorCause('workspace-archive-w5-work-read', error);
           throw new StorageOperationRefusalError(
@@ -3429,22 +3476,11 @@ function archiveStep<const Op extends string>(
             ctx.dataRoot ?? commit.dataRoot,
             'workspace-unarchive-root'
           );
-          const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', commit.workspaceId);
-          const genPath = workspaceGenerationPath(
-            workspaceRoot,
-            commit.workspaceId,
-            row.active_db_generation
+          const wsRow = ctx.ownerTx?.get<{ readonly id: string }>(
+            'SELECT id FROM control_workspaces WHERE id = ?',
+            commit.workspaceId
           );
-          const readable = verifyExistingWorkspaceGeneration(genPath, (wsReadTx) => {
-            const wsRow = wsReadTx.get<{ readonly id: string }>(
-              'SELECT id FROM control_workspaces WHERE id = ?',
-              commit.workspaceId
-            );
-            if (!wsRow) {
-              throw new Error('Selected Workspace generation is missing control_workspaces row.');
-            }
-          });
-          if (!readable) {
+          if (!wsRow) {
             throw refusal('recovery_required', 'workspace-unarchive-unreadable', 'execute');
           }
           const examined = examinedDatabaseOf(row, row.active_db_generation);
@@ -3711,6 +3747,10 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
     kind: 'write',
     op,
     whileFrozen: (input: DeleteInput) => input.del.workspaceId,
+    readsOwnerOf: (input: DeleteInput) => ({
+      scope: 'workspace' as const,
+      workspaceId: input.del.workspaceId,
+    }),
     families: ['core'],
     lifecycleObjects: ['Workspace'],
     validateInput: (payload: unknown) => {
@@ -3871,15 +3911,12 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
       // Bind W8 inside the frozen worker to: (1) zero active legal holds, (2) verified fresh final
       // backup matching exact purpose='final', generation, revision, and request binding, and
       // (3) verified immutable retention closure matching deployment, revision, and final backup.
-      const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', del.workspaceId);
-      const genPath = workspaceGenerationPath(
-        workspaceRoot,
-        del.workspaceId,
-        row.active_db_generation
-      );
+      if (!ctx.ownerTx) {
+        throw refusal('recovery_required', 'workspace-delete-hold-read', 'execute');
+      }
       let holdIds: readonly string[];
       try {
-        holdIds = readWorkspaceLegalHoldIdsInGenerationReadOnly(genPath, del.workspaceId);
+        holdIds = readWorkspaceLegalHoldIdsInTx(ctx.ownerTx, del.workspaceId);
       } catch (error) {
         logRedactedErrorCause('workspace-delete-hold-read', error);
         throw new StorageOperationRefusalError(
@@ -6156,23 +6193,30 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             existing.active_db_generation
           );
           let activeKind: z.infer<typeof WorkspaceKindSchema> | undefined;
-          const verifiedPersonal = verifyExistingWorkspaceGeneration(activeGenPath, (wsReadTx) => {
-            const wsRow = wsReadTx.get<{
-              readonly schemaVersion: unknown;
-              readonly record_json: string;
-            }>(
-              'SELECT schema_version AS schemaVersion, record_json FROM control_workspaces WHERE id = ?',
-              workspaceId
-            );
-            if (!wsRow) {
-              throw new Error('Active personal Workspace is missing control_workspaces row.');
-            }
-            const parsedWs = StoredWorkspaceV1Schema.parse(
-              readRetainedV1(wsRow, () => JSON.parse(wsRow.record_json))
-            );
-            activeKind = parsedWs.kind;
-          });
-          if (!verifiedPersonal || activeKind !== 'personal') {
+          const inspectedPersonal = inspectExistingWorkspaceGeneration(
+            activeGenPath,
+            (wsReadTx) => {
+              const wsRow = wsReadTx.get<{
+                readonly schemaVersion: unknown;
+                readonly record_json: string;
+              }>(
+                'SELECT schema_version AS schemaVersion, record_json FROM control_workspaces WHERE id = ?',
+                workspaceId
+              );
+              if (!wsRow) {
+                throw new Error('Active personal Workspace is missing control_workspaces row.');
+              }
+              const parsedWs = StoredWorkspaceV1Schema.parse(
+                readRetainedV1(wsRow, () => JSON.parse(wsRow.record_json))
+              );
+              activeKind = parsedWs.kind;
+            },
+            { exclusive: false }
+          );
+          if (inspectedPersonal.status === 'unverifiable') {
+            throw refusal('recovery_required', 'personal-workspace-unverifiable', 'execute');
+          }
+          if (inspectedPersonal.status !== 'verified' || activeKind !== 'personal') {
             throw refusal('conflict', 'personal-workspace-kind-mismatch', 'execute');
           }
           const boundResult = ctx.tx.run(
@@ -6945,7 +6989,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       }
       // Verify staged generation integrity, control_workspaces kind, and active owner membership (A3).
       let stagedKind: z.infer<typeof WorkspaceKindSchema> | undefined;
-      const verifiedStaged = verifyExistingWorkspaceGeneration(genPath, (wsReadTx) => {
+      const inspectedStaged = inspectExistingWorkspaceGeneration(genPath, (wsReadTx) => {
         const wsRow = wsReadTx.get<{
           readonly schemaVersion: unknown;
           readonly record_json: string;
@@ -6978,7 +7022,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         }
         stagedKind = parsedWs.kind;
       });
-      if (!verifiedStaged || !stagedKind) {
+      if (inspectedStaged.status !== 'verified' || !stagedKind) {
         throw refusal('recovery_required', 'workspace-activate-staged-invalid', 'execute');
       }
       // review2-n1-3b9ed6e8e A2: check staged kind against the original reservation and enforce personal binding.
@@ -8545,6 +8589,14 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     kind: 'read',
     op: 'workspace.lifecycle.archive-attempt',
     families: ['core'],
+    readsOwnerOf: (input: {
+      readonly caller: UserStorageCaller;
+      readonly workspaceId: string;
+      readonly cut?: z.output<typeof DeleteCut> | undefined;
+    }) =>
+      input.caller.isDeploymentAdministrator || input.cut !== undefined
+        ? null
+        : { scope: 'workspace' as const, workspaceId: input.workspaceId },
     validateInput: (payload: unknown) => {
       const input = z
         .strictObject({
@@ -8559,8 +8611,17 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       return { ...input, caller: requireUserCaller(input.caller, 'archive-attempt') };
     },
     bindSubject: () => 'core',
-    authorize: (ctx, input: { caller: UserStorageCaller; workspaceId: string }) =>
-      authorizeArchiveCaller(ctx, input.caller, input.workspaceId),
+    authorize: (
+      ctx,
+      input: {
+        caller: UserStorageCaller;
+        workspaceId: string;
+        cut?: z.output<typeof DeleteCut> | undefined;
+      }
+    ) =>
+      authorizeArchiveCaller(ctx, input.caller, input.workspaceId, {
+        skipWorkspaceMemberCheck: input.cut !== undefined,
+      }),
     validateOutput: (value: unknown) =>
       z
         .strictObject({ replayed: z.boolean(), record: CoreWorkspaceRegistryRecordSchema })
@@ -8804,6 +8865,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     kind: 'read',
     op: 'workspace.lifecycle.delete-origin',
     families: ['core'],
+    readsOwnerOf: (input: { readonly workspaceId: string }) => ({
+      scope: 'workspace' as const,
+      workspaceId: input.workspaceId,
+    }),
     validateInput: (payload: unknown) =>
       z
         .strictObject({
@@ -9538,7 +9603,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         }
       }
       let restoredKind: z.infer<typeof WorkspaceKindSchema> | undefined;
-      const verified = verifyExistingWorkspaceGeneration(targetPath, (wsReadTx) => {
+      const inspectedRestore = inspectExistingWorkspaceGeneration(targetPath, (wsReadTx) => {
         const wsRow = wsReadTx.get<{
           readonly schemaVersion: unknown;
           readonly record_json: string;
@@ -9559,7 +9624,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         }
         restoredKind = parsedWs.kind;
       });
-      if (!verified || !restoredKind) {
+      if (inspectedRestore.status !== 'verified' || !restoredKind) {
         throw refusal('recovery_required', 'workspace-restore-unverified-gen', 'execute');
       }
       const reservedPersonal = isReservedPersonalWorkspaceInTx(ctx.tx, row);

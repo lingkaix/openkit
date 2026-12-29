@@ -16,6 +16,7 @@ import {
   applyScopedMigrations,
   applyServerOwnerJournal,
   type SplitStorageOwner,
+  withStoppedSqliteInspection,
 } from './migrate.js';
 
 /**
@@ -137,22 +138,20 @@ export function serverKnowledgeDatabaseState(
 }
 
 function isEmptySqliteShell(path: string): boolean {
-  let inspect: Database.Database | undefined;
   try {
-    inspect = new Database(path, { fileMustExist: true, readonly: true, timeout: 5 });
-    inspect.pragma('query_only = ON');
-    return (
-      inspect
-        .prepare(
-          `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*' LIMIT 1`
-        )
-        .get() === undefined
+    return withStoppedSqliteInspection(
+      path,
+      (inspect) =>
+        inspect
+          .prepare(
+            `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*' LIMIT 1`
+          )
+          .get() === undefined,
+      { timeoutMs: 5 }
     );
   } catch {
     // Damaged files are not empty shells; let integrity inspection diagnose and hold them with cause.
     return false;
-  } finally {
-    if (inspect?.open) inspect.close();
   }
 }
 
