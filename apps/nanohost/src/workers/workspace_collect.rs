@@ -6366,6 +6366,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(std::str::from_utf8(&format).unwrap().trim(), "sha1");
+        let bare = collector
+            .git
+            .run(
+                &["config", "--local", "--get", "core.bare"],
+                StdinSource::None,
+                false,
+                64,
+                false,
+                std::time::Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap();
+        assert_eq!(std::str::from_utf8(&bare).unwrap().trim(), "true");
         let hooks = fixture.store().join("git/hooks");
         let hook_files = if hooks.exists() {
             fs::read_dir(&hooks).unwrap().count()
@@ -7451,6 +7463,7 @@ mod tests {
                 "gitdir-alternates" => {
                     command
                         .env("GIT_DIR", fixture.worktree().join(".git"))
+                        .env("GIT_WORK_TREE", fixture.worktree())
                         .env("GIT_COMMON_DIR", fixture.worktree().join(".git"))
                         .env(
                             "GIT_OBJECT_DIRECTORY",
