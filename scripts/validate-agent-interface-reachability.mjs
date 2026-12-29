@@ -88,6 +88,9 @@ const trackedPaths = execFileSync('git', ['ls-files', '-z', '--', ...scannedPath
   .split('\0')
   .filter(Boolean);
 const administratorCli = 'skills/openkit-ops/scripts/openkit';
+// Allowed tracked copies of the administrator CLI: [].
+if (trackedPaths.includes(administratorCli))
+  errors.push(`Build the administrator CLI from source, then untrack ${administratorCli}.`);
 for (const path of [...trackedPaths, administratorCli]) {
   scanFile(path);
 }
