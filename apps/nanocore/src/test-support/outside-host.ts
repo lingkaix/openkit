@@ -886,7 +886,7 @@ export class OutsideHost {
 
   /** Sends the latest report once more, with the same bytes. */
   reportAgain(): Promise<HostReply> {
-    return this.forward('/api/nanohost/transport/objects/exchange', this.#latestReport, {});
+    return this.forward(this.#latestReport, {});
   }
 
   /** Sends the complete inventory of the Host and returns what Core wants from it. */
