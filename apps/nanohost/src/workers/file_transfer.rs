@@ -2563,7 +2563,6 @@ mod tests {
         let epoch = EpochCancelToken::new();
         let now = clock.now();
         let budget = OwnerBudget::new(5_000, None, None);
-        let deadline_at = budget.deadline_from(now);
         let cancel = crate::exec_core::AttemptCancelHandle::new();
         let attempt_id = AttemptId::for_test(attempt);
         let ctx = ExecCtx::bind(attempt_id, budget, now, clock, cancel.clone(), epoch);

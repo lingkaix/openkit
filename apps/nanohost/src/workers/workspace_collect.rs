@@ -4347,7 +4347,6 @@ mod tests {
         let epoch = EpochCancelToken::new();
         let now = clock.now();
         let budget = OwnerBudget::new(5_000, None, None);
-        let deadline_at = budget.deadline_from(now);
         let cancel = crate::exec_core::AttemptCancelHandle::new();
         let attempt_id = AttemptId::for_test(1);
         let ctx = ExecCtx::bind(attempt_id, budget, now, clock, cancel, epoch);
@@ -4392,7 +4391,6 @@ mod tests {
         let epoch2 = EpochCancelToken::new();
         let now2 = clock2.now();
         let budget2 = OwnerBudget::new(5_000, None, None);
-        let deadline2 = budget2.deadline_from(now2);
         let cancel2 = crate::exec_core::AttemptCancelHandle::new();
         let attempt_id2 = AttemptId::for_test(2);
         let ctx2 = ExecCtx::bind(attempt_id2, budget2, now2, clock2, cancel2.clone(), epoch2);

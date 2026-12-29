@@ -2933,7 +2933,6 @@ pub async fn run_image_build_attempt(
         egress_grants,
         layer_limit,
         output_limit_bytes,
-        time_limit_seconds,
     ) = match crate::contract::Contract::parse_image_spec(&grant.spec) {
         Ok(HostImageObjectSpec::Build {
             context_ref,
@@ -2945,7 +2944,6 @@ pub async fn run_image_build_attempt(
             egress: egress_grants,
             layer_limit,
             output_limit_bytes,
-            time_limit_seconds,
         }) => (
             context_ref,
             context_digest,
@@ -2956,7 +2954,6 @@ pub async fn run_image_build_attempt(
             egress_grants,
             layer_limit,
             output_limit_bytes,
-            time_limit_seconds,
         ),
         Ok(_) => {
             return AttemptWorkResult {
@@ -3028,7 +3025,6 @@ pub async fn run_image_build_attempt(
     if let Err(reason) = grant.ctx.check() {
         return image_abort_result("image.build", false, reason, returns);
     }
-    let time_limit = Duration::from_secs(time_limit_seconds).min(grant.ctx.remaining());
     let definition = BuildDefinition {
         context_ref,
         context_digest,
@@ -6842,7 +6838,6 @@ mod tests {
         let epoch = EpochCancelToken::new();
         let now = clock.now();
         let budget = OwnerBudget::new(5_000, None, None);
-        let deadline_at = budget.deadline_from(now);
         let cancel = crate::exec_core::AttemptCancelHandle::new();
         let attempt_id = AttemptId::for_test(attempt);
         let ctx = ExecCtx::bind(attempt_id, budget, now, clock, cancel.clone(), epoch);
