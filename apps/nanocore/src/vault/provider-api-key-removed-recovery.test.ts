@@ -14,7 +14,6 @@ import { FileStorageAdmission } from '../files/file-admission.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { PolicyInterception } from '../policy/interception.js';
 import {
-  createProviderCredentialConfigured,
   createVaultProviderCredentialResolver,
   revokeVaultProviderCredential,
 } from '../providers/vault-credential-resolver.js';
@@ -96,15 +95,9 @@ describe('removed provider API-key reference refusal and hot-swap recovery', () 
   async function setup(afterRevocation?: () => Promise<void>) {
     const { dataRoot } = fixture;
     const userId = fixture.memberIds[0]!;
-    const providerCredentialConfigured = createProviderCredentialConfigured({
-      coreDb: { dataRoot },
-      vaultBackend: () => vault.backend(),
-      fallback: () => null,
-    });
     const runtimeConfigManager = await openRuntimeConfig({
       dataRoot,
       mode: 'local',
-      providerCredentialConfigured,
     });
     const bootId = createBootId();
     const stopping = new AbortController();

@@ -11,7 +11,6 @@ type ManagerOptions = Omit<
   Parameters<typeof createRuntimeConfigManager>[0],
   'dataRoot' | 'initialSnapshot'
 >;
-type StartupOptions = Parameters<typeof loadStartupBootAndConfig>[0];
 type StartupMode = ReturnType<typeof loadStartupBootAndConfig>['mode'];
 
 /** Test-only secret matching `test-support/core-process.ts` for server-mode roots without explicit `env`. */
@@ -21,7 +20,6 @@ export interface OpenRuntimeConfigOptions extends ManagerOptions {
   readonly dataRoot: string;
   readonly env?: BootProcessEnv | undefined;
   readonly mode?: StartupMode | undefined;
-  readonly runtimeConfigOptions?: StartupOptions['runtimeConfigOptions'];
   /** Hydrate committed S2 SQLite standing configuration revisions after opening (default: true). */
   readonly hydrate?: boolean | undefined;
   readonly signal?: AbortSignal | undefined;
@@ -39,7 +37,6 @@ export async function openRuntimeConfig(
     dataRoot,
     env,
     mode,
-    runtimeConfigOptions,
     hydrate = true,
     signal,
     ...managerOptions
@@ -57,10 +54,6 @@ export async function openRuntimeConfig(
   const startup = loadStartupBootAndConfig({
     dataRoot,
     env: resolvedEnv,
-    runtimeConfigOptions: runtimeConfigOptions ?? {
-      quarantineMalformedWorkspaceConfig: true,
-      version: 1,
-    },
   });
   const runtimeConfig = createRuntimeConfigManager({
     ...managerOptions,

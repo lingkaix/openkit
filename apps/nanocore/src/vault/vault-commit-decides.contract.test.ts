@@ -142,14 +142,10 @@ afterEach(async () => {
 });
 
 async function currentRuntimeConfig(
-  providerCredentialConfigured?: Parameters<
-    typeof createRuntimeConfigManager
-  >[0]['providerCredentialConfigured']
 ) {
   return openRuntimeConfig({
     dataRoot: fixture.dataRoot,
     mode: 'local',
-    ...(providerCredentialConfigured ? { providerCredentialConfigured } : {}),
   });
 }
 
@@ -1061,7 +1057,6 @@ describe('the key of a provider', () => {
   const runningCore = async () => {
     const { dataRoot } = fixture;
     const runtimeConfig = await currentRuntimeConfig((...asked) =>
-      gateway.providerCredentialConfigured(...asked)
     );
     const services = {
       dataRoot,

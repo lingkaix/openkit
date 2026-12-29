@@ -1108,7 +1108,6 @@ describe('lifecycle, recovery, backup/restore, history, and administration targe
     let manager = await openRuntimeConfig({
       dataRoot,
       mode: 'local',
-      providerCredentialConfigured: onlyOpenAi,
     });
     const standing = await startStandingCore(dataRoot);
     onTestFinished(standing.stop);
@@ -1181,7 +1180,6 @@ describe('lifecycle, recovery, backup/restore, history, and administration targe
     manager = await openRuntimeConfig({
       dataRoot,
       mode: 'local',
-      providerCredentialConfigured: onlyOpenAi,
     });
     const restartedApp = buildApp();
     const thirdRes = await restartedApp.request('/v1/responses', {

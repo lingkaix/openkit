@@ -138,11 +138,9 @@ const boot = await runBootPhases({
       critical: true,
       run: async () => {
         bootReleaseIdentity = readBootReleaseIdentity();
-        const options = { quarantineMalformedWorkspaceConfig: true, version: 1 };
         const startup = loadStartupBootAndConfig({
           dataRoot,
           env: process.env,
-          runtimeConfigOptions: options,
         });
         mode = startup.mode;
         configureCoreStorageMode(dataRoot, mode);
@@ -157,17 +155,11 @@ const boot = await runBootPhases({
           checkListenerTlsChange: listeners.checkTlsChange,
           verifyVaultKeyFile: (path) => vault.verifyKeyFile(path),
           // The modules that hold these facts do not exist yet; each check reads them when it runs.
-          get providerCredentialConfigured() {
-            return facts.providerCredentialConfigured;
-          },
           get readNanoHostResidentTurnLimit() {
             return facts.readNanoHostResidentTurnLimit;
           },
           get readNanoHostSandboxCapacity() {
             return facts.readNanoHostSandboxCapacity;
-          },
-          get subscriptionAccounts() {
-            return facts.subscriptionAccounts;
           },
         });
         for (const { message } of initialSnapshot.diagnostics) console.warn(message);
