@@ -118,6 +118,7 @@ export function analyzeStructure(repoRoot, options = {}) {
   if (resolve(repoRoot) === resolve(REPO_ROOT) && !options.scopeRoots) ctx.refusals.assertScopes();
   const uncheckedOwners = checkModuleEntries(directories, sources, ctx.moduleImports);
   checkGoalRecordBoundary(sources);
+  checkMcpCredentialOpening(sources);
   const parsedSet = new Set(parsed);
   const valueEdges = resolveEdges(ctx.valueImports, parsedSet);
   addCycles(findings, valueEdges, tarjan(parsed, valueEdges));
@@ -1059,6 +1060,53 @@ function checkGoalRecordBoundary(sources) {
         throw new Error(
           `Goal record boundary: ${rel}:${line} queries raw Goal tables outside goals/ (use apps/nanocore/src/goals/index.ts)`
         );
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+  }
+}
+
+/** MCP callers use the shared opener. Other Worker, provider and Vault claims are independent. */
+function checkMcpCredentialOpening(sources) {
+  const preview = 'capability/mcp-discovery-preview.ts';
+  const owner = `${CORE_SRC}runtime/team-tool-credentials.ts`;
+  const retired = new Set(['assertCurrentInjections', 'materialChanged']);
+  const direct = new Set(['claimVaultValue', 'recordVaultUseDeliveredOffMain']);
+  for (const path of [
+    preview,
+    'capability/server-mcp-operations.ts',
+    'capability/worker-mcp-gateway.ts',
+    'composition/gateway.ts',
+    'generative-kernel/external-actions.ts',
+    'runtime/team-tools.ts',
+  ]) {
+    const rel = CORE_SRC + path;
+    const source = sources.get(rel);
+    if (!source) continue;
+    const refuse = (node, name, allowed) => {
+      throw new Error(
+        `MCP credential opening: ${rel}:${lineOf(source, node)} uses ${name}. Allowed modules: [${allowed}]`
+      );
+    };
+    const visit = (node) => {
+      if (
+        path === preview &&
+        (ts.isVariableDeclaration(node) || isFn(node) || ts.isPropertyAssignment(node)) &&
+        retired.has(propText(node.name))
+      ) {
+        refuse(node, propText(node.name), '');
+      }
+      if (ts.isImportSpecifier(node) && !node.isTypeOnly && !node.parent.parent.isTypeOnly) {
+        const name = (node.propertyName ?? node.name).text;
+        if (direct.has(name)) refuse(node, name, owner);
+      }
+      if (ts.isCallExpression(node)) {
+        const fn = unwrap(node.expression);
+        const name = ts.isElementAccessExpression(fn)
+          ? literalText(fn.argumentExpression)
+          : propText(ts.isPropertyAccessExpression(fn) ? fn.name : fn);
+        if (direct.has(name)) refuse(node, name, owner);
       }
       ts.forEachChild(node, visit);
     };
