@@ -226,7 +226,12 @@ export function createTeamToolServers(
           credentialGrantIds: credentials.grantIds,
           credentialVersions: credentials.credentialVersions,
           recheckAdmission,
-          ...(credentials.material ? { credentials: credentials.material } : {}),
+          ...(credentials.material
+            ? {
+                credentials: credentials.material,
+                recheckCredentials: credentials.recheckCredentials,
+              }
+            : {}),
         });
       } catch (error) {
         if (error instanceof WorkerMcpGatewayCallError && error.credentialsMaterialized)

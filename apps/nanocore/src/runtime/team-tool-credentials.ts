@@ -64,6 +64,8 @@ export interface PersonActionCredentialUse {
 /** The opened credentials of one tool server. They stay in Core and in its connection to the server. */
 export interface ToolCredentials {
   readonly material?: WorkerMcpGatewayCredentials;
+  /** Vault evidence only. Safe to keep with this exact cached transport. */
+  readonly recheckCredentials?: () => Promise<void>;
   readonly grantIds: readonly string[];
   readonly credentialVersions: readonly {
     readonly grantId: string;
@@ -258,6 +260,46 @@ function credentialFailure(input: CredentialOpening, cause: unknown): never {
   throw new OperationError(input.refusalCode, input.refusalMessage, input.refusalStatus, { cause });
 }
 
+type CredentialPin = {
+  slot: string;
+  grant: VaultGrantRecord;
+  referenceId: string;
+  version: number;
+};
+async function checkClaimedSet(
+  pins: readonly CredentialPin[],
+  expiresAt: number,
+  resolve: (pin: CredentialPin) => Promise<VaultReferenceRecord | null>,
+  changed: () => Error
+) {
+  for (const pin of pins) {
+    const current = await resolve(pin);
+    if (
+      !current ||
+      current.referenceId !== pin.referenceId ||
+      current.currentVersion !== pin.version
+    )
+      throw changed();
+  }
+  // A first field or share can expire during the last read.
+  if (!(Date.now() < expiresAt)) throw changed();
+}
+
+// Capture only the selection and its bound. Cached HTTP cleanup has no Turn or admission to replay.
+function transportCredentialCheck(
+  dataRoot: string,
+  pins: readonly CredentialPin[],
+  expiresAt: number
+) {
+  return () =>
+    checkClaimedSet(
+      pins,
+      expiresAt,
+      ({ grant }) => getGrantedReferenceOffMain(dataRoot, grant),
+      () => new OperationError('forbidden', 'MCP credential is no longer current.', 403)
+    );
+}
+
 /** Gateway openings share one claim, current-set check and delivery path (A-VLT-9, A-VLT-33). */
 async function openClaimedVaultGrants(
   dataRoot: string,
@@ -303,16 +345,12 @@ async function openClaimedVaultGrants(
   const check = async () => {
     try {
       await checkAdmission();
-      for (const { slot, grant, referenceId, version } of opened) {
-        const { reference } = await input.requireCurrent(slot, grant.grantId);
-        if (reference.referenceId !== referenceId || reference.currentVersion !== version) {
-          throw changed();
-        }
-      }
-      // A first field or its share can expire while the last field is being checked.
-      if (!(Date.now() < expiresAt)) {
-        throw changed();
-      }
+      await checkClaimedSet(
+        opened,
+        expiresAt,
+        async ({ slot, grant }) => (await input.requireCurrent(slot, grant.grantId)).reference,
+        changed
+      );
     } catch (error) {
       credentialFailure(input, error);
     }
@@ -383,6 +421,16 @@ async function openClaimedVaultGrants(
       secretVersion: version,
     })),
     check,
+    recheckCredentials: transportCredentialCheck(
+      dataRoot,
+      opened.map(({ slot, grant, referenceId, version }) => ({
+        slot,
+        grant,
+        referenceId,
+        version,
+      })),
+      expiresAt
+    ),
     delivered: async () => {
       const deliveredAt = new Date().toISOString();
       for (const { grant, useId, summary } of opened) {
@@ -477,6 +525,7 @@ export async function openBoundMcpCredentials(
     grantIds: claimed.grantIds,
     credentialVersions: claimed.credentialVersions,
     check: claimed.check,
+    recheckCredentials: claimed.recheckCredentials,
     delivered: claimed.delivered,
   };
 }

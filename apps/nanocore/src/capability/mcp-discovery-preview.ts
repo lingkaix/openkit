@@ -351,7 +351,12 @@ export async function previewMcpDiscovery(
           packageRootDigest: source.version.packageRootDigest,
           catalogDigest: source.version.digest,
         },
-        ...(credentials.material ? { credentials: credentials.material } : {}),
+        ...(credentials.material
+          ? {
+              credentials: credentials.material,
+              recheckCredentials: credentials.recheckCredentials,
+            }
+          : {}),
         signal,
       };
       await recheckAdmission();
@@ -383,12 +388,14 @@ export async function previewMcpDiscovery(
       failure =
         error instanceof OperationError
           ? error
-          : new OperationError(
-              'mcp_preview_unavailable',
-              'MCP preview failed. Upstream contact may have occurred.',
-              503,
-              { cause: error }
-            );
+          : error instanceof WorkerMcpGatewayCallError && error.cause instanceof OperationError
+            ? error.cause
+            : new OperationError(
+                'mcp_preview_unavailable',
+                'MCP preview failed. Upstream contact may have occurred.',
+                503,
+                { cause: error }
+              );
     }
 
     try {

@@ -940,7 +940,12 @@ async function prepareMcpActionCall(
         credentialGrantIds: credentials.grantIds,
         credentialVersions: credentials.credentialVersions,
         recheckAdmission,
-        ...(credentials.material ? { credentials: credentials.material } : {}),
+        ...(credentials.material
+          ? {
+              credentials: credentials.material,
+              recheckCredentials: credentials.recheckCredentials,
+            }
+          : {}),
       };
 
       await verifyLiveToolDefinition(gateway, connection, resolved.tool, recordDelivery);
