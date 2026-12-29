@@ -17,6 +17,7 @@ import { asOperationError } from '../api-errors.js';
 import { prepareAuditEvent } from '../audit-events.js';
 import type { CoreModule, CoreServices } from '../composition/core-module.js';
 import { creationManagedKnowledgeMount } from '../config/knowledge-base.js';
+import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { FileAdmissionError, type FileStorageAdmission } from '../files/file-admission.js';
 import type { WorkSources } from '../history/source-lineage-read.js';
 import { workspaceHistory } from '../history/work-history.js';
@@ -29,6 +30,7 @@ import {
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
 import { isCurrentDeploymentAdministrator, permitsEntry } from '../policy/operation-authorizer.js';
+import { type StoragePolicyActor, toStoragePolicyActor } from '../policy/policy-storage.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   FileWorkerError,
@@ -128,6 +130,7 @@ async function readWorkspaceKnowledgeMountsOffMain(input: {
   readonly signal?: AbortSignal | undefined;
 }): Promise<{
   readonly revisionId: string;
+  readonly targetGeneration: string;
   readonly storedMounts: readonly KnowledgeMount[] | undefined;
   readonly effectiveMounts: readonly KnowledgeMount[];
 }> {
@@ -137,7 +140,7 @@ async function readWorkspaceKnowledgeMountsOffMain(input: {
   });
   const read = await getCoreStorageClient(input.dataRoot).read(
     wsTarget,
-    configStorageOperations.ops.readHeadOrRevision,
+    configStorageOperations.ops.readHeadOrRevisionWithGenerationWorkspace,
     {
       key: {
         scopeKind: 'workspace',
@@ -175,6 +178,7 @@ async function readWorkspaceKnowledgeMountsOffMain(input: {
   );
   return {
     revisionId: read.selected.revisionId,
+    targetGeneration: read.targetGeneration,
     storedMounts,
     effectiveMounts,
   };
@@ -499,12 +503,14 @@ export async function importKnowledgePackageOffMain(input: {
   readonly workspaceId: string;
   readonly requestId: string;
   readonly caller: StorageCaller;
+  readonly policyActor?: StoragePolicyActor | undefined;
   readonly actor: AdmittedOperationContext['actorRef'];
   readonly delegatedBy?: AdmittedOperationContext['delegatedBy'];
   /** Whether the caller passes the person-only decision class for schema changes. */
   readonly mayChangeSchema?: boolean;
   /** The pages of this Workspace that a package may not change, as its settings are now. */
   readonly reviewRequiredPageIds: () => readonly string[];
+  readonly runtimeConfig?: RuntimeConfigManager | undefined;
   readonly directory: string;
   readonly fileAdmission: FileStorageAdmission;
   readonly recheckAdmission?: (() => Promise<void> | void) | undefined;
@@ -515,10 +521,12 @@ export async function importKnowledgePackageOffMain(input: {
     workspaceId,
     requestId,
     caller,
+    policyActor,
     actor,
     delegatedBy,
     mayChangeSchema = false,
     reviewRequiredPageIds,
+    runtimeConfig,
     directory,
     fileAdmission,
     recheckAdmission,
@@ -736,8 +744,16 @@ export async function importKnowledgePackageOffMain(input: {
 
     const copied: string[] = [];
     const createdDirectories: string[] = [];
+    let mountWriteSubmitted = false;
     let publishedMountsRevisionId: string | null = null;
     let commitSubmitted = false;
+    const settingsKey = {
+      scopeKind: 'workspace' as const,
+      ownerId: workspaceId,
+      kind: 'workspace.settings' as const,
+      instanceId: 'default',
+    };
+    const importRequestKeyPrefix = `knowledge.package.import:${workspaceId}:${requestId}:import:`;
 
     const publicationBytes = manifest.contentInventory.reduce(
       (sum, entry) => sum + entry.byteLength,
@@ -770,15 +786,18 @@ export async function importKnowledgePackageOffMain(input: {
         signal?.throwIfAborted();
       }
       if (!isDeepStrictEqual(currentSettingsMounts.storedMounts, replacementMounts)) {
+        mountWriteSubmitted = true;
         const publishedMounts = await getCoreStorageClient(dataRoot).write(
           writeTarget,
           workspaceStorageOperations.ops.publishKnowledgeMounts,
           {
             caller,
+            ...(policyActor !== undefined ? { policyActor } : {}),
             actor,
             workspaceId,
             knowledgeBaseId,
             expectedRevisionId: currentSettingsMounts.revisionId,
+            expectedTargetGeneration: currentSettingsMounts.targetGeneration,
             requestId,
             mode: 'import',
             mounts: replacementMounts,
@@ -787,6 +806,15 @@ export async function importKnowledgePackageOffMain(input: {
           { signal }
         );
         publishedMountsRevisionId = publishedMounts.value.revisionId;
+        runtimeConfig?.publishCommittedConfigRevision(
+          settingsKey,
+          publishedMounts.value.document,
+          false,
+          {
+            revisionId: publishedMounts.value.revisionId,
+            documentDigest: publishedMounts.value.documentDigest,
+          }
+        );
       }
 
       const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
@@ -907,16 +935,56 @@ export async function importKnowledgePackageOffMain(input: {
       }
       const cleanupSignal = AbortSignal.timeout(5_000);
       try {
+        // Distinguish an unknown/lost mount-write reply from a proved non-commit before touching
+        // copied files or rolling back. Never roll back an intervening owner's revision.
+        if (mountWriteSubmitted && publishedMountsRevisionId === null) {
+          const inspected = await getCoreStorageClient(dataRoot).read(
+            writeTarget,
+            configStorageOperations.ops.readHeadOrRevision,
+            { key: settingsKey },
+            { signal: cleanupSignal }
+          );
+          if (!inspected.selected || inspected.selected.removed || !inspected.selected.document) {
+            throw new NotebookError('recovery_required', undefined, undefined, undefined, {
+              cause: error,
+            });
+          }
+          if (inspected.currentRevisionId !== currentSettingsMounts.revisionId) {
+            const isOurCommittedImport =
+              inspected.selected.predecessorId === currentSettingsMounts.revisionId &&
+              typeof inspected.selected.requestKey === 'string' &&
+              inspected.selected.requestKey.startsWith(importRequestKeyPrefix);
+            if (!isOurCommittedImport || !inspected.currentRevisionId) {
+              // Either an intervening owner advanced workspace.settings or provenance is unproved;
+              // preserve copied files and committed mount evidence and require explicit recovery.
+              throw new NotebookError('recovery_required', undefined, undefined, undefined, {
+                cause: error,
+              });
+            }
+            publishedMountsRevisionId = inspected.currentRevisionId;
+            runtimeConfig?.publishCommittedConfigRevision(
+              settingsKey,
+              inspected.selected.document,
+              false,
+              {
+                revisionId: inspected.selected.revisionId,
+                documentDigest: inspected.selected.documentDigest,
+              }
+            );
+          }
+        }
         if (publishedMountsRevisionId !== null) {
-          await getCoreStorageClient(dataRoot).write(
+          const rolledBack = await getCoreStorageClient(dataRoot).write(
             writeTarget,
             workspaceStorageOperations.ops.publishKnowledgeMounts,
             {
               caller,
+              ...(policyActor !== undefined ? { policyActor } : {}),
               actor,
               workspaceId,
               knowledgeBaseId,
               expectedRevisionId: publishedMountsRevisionId,
+              expectedTargetGeneration: currentSettingsMounts.targetGeneration,
               requestId,
               mode: 'rollback',
               mounts: currentSettingsMounts.storedMounts
@@ -926,11 +994,23 @@ export async function importKnowledgePackageOffMain(input: {
             },
             { signal: cleanupSignal }
           );
+          runtimeConfig?.publishCommittedConfigRevision(
+            settingsKey,
+            rolledBack.value.document,
+            false,
+            {
+              revisionId: rolledBack.value.revisionId,
+              documentDigest: rolledBack.value.documentDigest,
+            }
+          );
         }
         if (copied.length > 0 || createdDirectories.length > 0) {
           await fileWorkerRemovePackageFiles({ copied, createdDirectories }, cleanupSignal);
         }
       } catch (cleanupError) {
+        if (cleanupError instanceof NotebookError && cleanupError.code === 'recovery_required') {
+          throw cleanupError;
+        }
         throw new NotebookError('recovery_required', undefined, undefined, undefined, {
           cause: cleanupError,
         });
@@ -948,9 +1028,10 @@ export async function importKnowledgePackageOffMain(input: {
  */
 export function registerKnowledgePackageRoutesOffMain(
   app: Parameters<NonNullable<CoreModule['routes']>>[0],
-  services: Pick<CoreServices, 'admission' | 'dataRoot' | 'fileAdmission'>
+  services: Pick<CoreServices, 'admission' | 'dataRoot' | 'fileAdmission'> &
+    Partial<Pick<CoreServices, 'runtimeConfig'>>
 ): void {
-  const { admission, dataRoot, fileAdmission } = services;
+  const { admission, dataRoot, fileAdmission, runtimeConfig } = services;
   for (const id of ['knowledge.package.export', 'knowledge.package.import'] as const) {
     registerAppApiRoute(app, id, async (c) => {
       c.header('Cache-Control', 'no-store');
@@ -1007,11 +1088,13 @@ export function registerKnowledgePackageRoutesOffMain(
               workspaceId: parsed.workspaceId,
               requestId: parsed.requestId,
               caller: context.caller,
+              policyActor: toStoragePolicyActor(context.actor),
               actor: context.actorRef,
               ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
               mayChangeSchema,
               reviewRequiredPageIds: () =>
                 reviewRequiredPagesIn(admission.runtimeConfig)(parsed.workspaceId),
+              ...(runtimeConfig !== undefined ? { runtimeConfig } : {}),
               directory,
               fileAdmission,
               recheckAdmission: context.recheckAdmission,

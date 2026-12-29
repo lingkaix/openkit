@@ -30,6 +30,7 @@ import {
 } from '../operation-error.js';
 import { requireScopedPolicy } from '../policy/admitted-document.js';
 import { isWorkspaceOperationAuthorized } from '../policy/operation-authorizer.js';
+import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
@@ -49,13 +50,15 @@ type RepositorySupplyView = NonNullable<OperationOutput<'workspace.read'>['repos
 const configureAccess = { policyOperation: 'workspace.configure', mutating: true } as const;
 
 interface WorkspaceDataSourcesHeadState {
+  readonly missingAuthority: boolean;
   readonly rawRevisionId: string | null;
   readonly revision: string | null;
+  readonly targetGeneration: string;
   readonly isUntouchedEmptySeed: boolean;
   readonly catalog: WorkspaceDataSourceCatalog | null;
 }
 
-/** Reads the committed SQLite `workspace.data-sources/default` head off Main. */
+/** Reads the committed SQLite `workspace.data-sources/default` head and generation off Main. */
 async function readWorkspaceDataSourcesHeadOffMain(
   dataRoot: string,
   workspaceId: string,
@@ -64,7 +67,7 @@ async function readWorkspaceDataSourcesHeadOffMain(
   const wsTarget = await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal });
   const read = await getCoreStorageClient(dataRoot).read(
     wsTarget,
-    configStorageOperations.ops.readHeadOrRevision,
+    configStorageOperations.ops.readHeadOrRevisionWithGenerationWorkspace,
     {
       key: {
         scopeKind: 'workspace',
@@ -76,15 +79,25 @@ async function readWorkspaceDataSourcesHeadOffMain(
     { signal }
   );
   const selected = read.selected;
+  // Mandatory singleton: missing or removed head is damaged authority, never empty (A-STO-43, A-SUP-18).
   if (!selected || selected.removed || selected.document === null) {
-    return { rawRevisionId: null, revision: null, isUntouchedEmptySeed: false, catalog: null };
+    return {
+      missingAuthority: true,
+      rawRevisionId: null,
+      revision: null,
+      targetGeneration: read.targetGeneration,
+      isUntouchedEmptySeed: false,
+      catalog: null,
+    };
   }
   const doc = selected.document as WorkspaceDataSourcesConfigV2;
   const isUntouchedEmptySeed = selected.origin === 'shipped-defaults' && doc.sources.length === 0;
   try {
     return {
+      missingAuthority: false,
       rawRevisionId: selected.revisionId,
       revision: isUntouchedEmptySeed ? null : selected.revisionId,
+      targetGeneration: read.targetGeneration,
       isUntouchedEmptySeed,
       catalog: projectWorkspaceDataSourcesV2ToCatalog(doc),
     };
@@ -142,11 +155,12 @@ export function createWorkspaceRepositoryOperations(dependencies: {
   ): Promise<RepositorySupplyView | undefined> {
     if (!canConfigure(context, workspaceId)) return;
     try {
-      const { catalog, revision } = await readWorkspaceDataSourcesHeadOffMain(
+      const { missingAuthority, catalog, revision } = await readWorkspaceDataSourcesHeadOffMain(
         dataRoot,
         workspaceId,
         context.signal
       );
+      if (missingAuthority) return { state: 'unavailable' };
       if (!catalog?.sources.length) return { state: 'empty', revision };
       const source = workspaceRepositorySource(catalog);
       if (!source || revision === null || catalog.sources.length !== 1)
@@ -201,6 +215,13 @@ export function createWorkspaceRepositoryOperations(dependencies: {
           );
         } finally {
           leavePrecheck();
+        }
+        if (initial.missingAuthority) {
+          throw new OperationError(
+            'recovery_required',
+            'Workspace data source authority is missing and requires recovery.',
+            409
+          );
         }
         if (
           initial.revision !== expectedRevision &&
@@ -258,6 +279,13 @@ export function createWorkspaceRepositoryOperations(dependencies: {
             workspaceId,
             context.signal
           );
+          if (current.missingAuthority) {
+            throw new OperationError(
+              'recovery_required',
+              'Workspace data source authority is missing and requires recovery.',
+              409
+            );
+          }
           if (
             current.revision !== expectedRevision &&
             !(current.isUntouchedEmptySeed && expectedRevision === current.rawRevisionId)
@@ -301,10 +329,12 @@ export function createWorkspaceRepositoryOperations(dependencies: {
                 isDeploymentAdministrator:
                   context.caller.kind === 'user' ? context.caller.isDeploymentAdministrator : false,
               },
+              actor: toStoragePolicyActor(actor),
               workspaceId,
               url: repository,
               commit,
               expectedRevision,
+              expectedTargetGeneration: current.targetGeneration,
               ...(authentication ? { authentication } : {}),
               dataRoot,
             },
@@ -362,6 +392,17 @@ export function createWorkspaceRepositoryOperations(dependencies: {
             );
           }
           if (error.code === 'conflict') {
+            if (
+              error.diagnostic?.check === 'workspace-mutation-target-generation-mismatch' ||
+              error.diagnostic?.check === 'workspace-mutation-generation-mismatch'
+            ) {
+              throw new OperationError(
+                'config_revision_conflict',
+                'The Workspace generation changed before the repository configuration could be saved. Reload and retry.',
+                409,
+                { cause: error }
+              );
+            }
             throw new OperationError(
               'workspace_repository_unavailable',
               'This Workspace already has different source configuration.',

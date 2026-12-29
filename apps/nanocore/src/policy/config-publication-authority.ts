@@ -33,6 +33,7 @@ import {
 import { serverRuntimeKindDescriptor } from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { readConfigHeadInTx } from '../config/config-spine-sql.js';
+import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   StorageOperationRefusalError,
   type StorageReadContext,
@@ -1197,5 +1198,153 @@ export function authorizeInitialBrowserOriginOperatorInTx(
         refuse('config-publication-changed');
       }
     },
+  };
+}
+
+/** Input to winning-transaction Workspace standing configuration mutation authority checks. */
+export interface WorkspaceMutationAuthorityInput {
+  readonly workspaceId: string;
+  readonly caller: StorageCaller;
+  readonly action: 'workspace.configure' | 'knowledge.write';
+  readonly actor?: StoragePolicyActor | undefined;
+  readonly expectedTargetGeneration?: string | undefined;
+}
+
+/** Verified winning-transaction Policy snapshot, generation digest, and evaluated rules. */
+export interface WorkspaceMutationAuthorityResult {
+  readonly policySnapshotId: string;
+  readonly workspacePolicySnapshotId: string;
+  readonly generationDigest: string;
+  readonly evaluatedRules: PolicyEvaluatedRulesV1 | undefined;
+}
+
+/**
+ * Authorizes a Workspace standing configuration mutation (`workspace.configure` or
+ * `knowledge.write`) inside the winning Workspace Storage Worker transaction (`readsCore: true`),
+ * binding live active membership, Server & Workspace Policy heads, and Core's trusted generation
+ * digest without substituting `'initial'` or copying a stale predecessor generation.
+ */
+export function authorizeWorkspaceMutationInTx(
+  ctx: StorageReadContext,
+  input: WorkspaceMutationAuthorityInput
+): WorkspaceMutationAuthorityResult {
+  const core = ctx.coreTx;
+  if (ctx.scope !== 'workspace' || ctx.dbKey !== `workspace:${input.workspaceId}` || !core) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Entry',
+      check: 'workspace-mutation-core-tx-missing',
+      stage: 'authorize',
+    });
+  }
+  const generation = readRevisionGenerationContextInTx(core, [input.workspaceId]);
+  const workspace = generation.workspaces[0];
+  if (
+    !workspace ||
+    workspace.activeDbGeneration !== ctx.generation ||
+    !core.get(
+      "SELECT 1 FROM workspace_registry WHERE workspace_id = ? AND status = 'active' AND lifecycle_state = 'active'",
+      input.workspaceId
+    ) ||
+    !ctx.tx.get('SELECT 1 FROM control_workspaces WHERE id = ?', input.workspaceId)
+  ) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Entry',
+      check: 'workspace-mutation-generation-mismatch',
+      stage: 'authorize',
+    });
+  }
+  if (
+    input.expectedTargetGeneration !== undefined &&
+    input.expectedTargetGeneration !== generation.generationDigest
+  ) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Entry',
+      check: 'workspace-mutation-target-generation-mismatch',
+      stage: 'authorize',
+    });
+  }
+
+  const server = readActiveCompiledPolicyInTx(core, { kind: 'server' });
+  const workspacePolicy = readActiveCompiledPolicyInTx(ctx.tx, {
+    kind: 'workspace',
+    workspaceId: input.workspaceId,
+  });
+
+  if (input.caller.kind !== 'user') {
+    if (input.action !== 'knowledge.write') {
+      throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
+        owner: 'Policy',
+        check: 'workspace-mutation-user-required',
+        stage: 'authorize',
+      });
+    }
+    return {
+      policySnapshotId: server.headRevisionId,
+      workspacePolicySnapshotId: workspacePolicy.headRevisionId,
+      generationDigest: generation.generationDigest,
+      evaluatedRules: undefined,
+    };
+  }
+
+  const callerUserId = input.caller.userId;
+  const runtimeActor = input.actor
+    ? toRuntimeActor(input.actor)
+    : ({ kind: 'local', userId: callerUserId } as const);
+  if (runtimeActor.userId !== callerUserId) {
+    throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
+      owner: 'Policy',
+      check: 'workspace-mutation-actor-mismatch',
+      stage: 'authorize',
+    });
+  }
+  const reader: AuthorityFactReader = {
+    ...txAuthorityReader(core),
+    readWorkspaceTarget(id, userId) {
+      if (id !== input.workspaceId) {
+        throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
+          owner: 'Policy',
+          check: 'workspace-mutation-membership',
+          stage: 'authorize',
+        });
+      }
+      const member =
+        reader.isUserActive(userId) &&
+        readActiveMemberRevision(ctx.tx, id, userId) !== null &&
+        readActiveMemberRevision(ctx.tx, id, workspace.ownerUserId) !== null;
+      return {
+        kind: 'workspace',
+        workspaceId: id,
+        active: true,
+        membership: !member ? null : workspace.ownerUserId === userId ? 'owner' : 'member',
+      };
+    },
+  };
+  const now = new Date();
+  const target = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+  const productInput = readProductAuthInput(reader, runtimeActor, target, input.action, true, now);
+  if (!productInput.facts.activeUser || !productInput.facts.credential.current) {
+    throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
+      owner: 'Policy',
+      check: 'workspace-mutation-credential',
+      stage: 'authorize',
+    });
+  }
+  const kernel = evaluateWithClientAuthority(
+    productInput,
+    readClientAuthorityInputs(reader, runtimeActor, target, input.action, true, now),
+    { serverPolicy: { document: server.revision.document, now: now.getTime() } }
+  );
+  if (kernel.effect !== 'allow') {
+    throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
+      owner: 'Policy',
+      check: 'workspace-mutation-authority',
+      stage: 'authorize',
+    });
+  }
+  return {
+    policySnapshotId: server.headRevisionId,
+    workspacePolicySnapshotId: workspacePolicy.headRevisionId,
+    generationDigest: generation.generationDigest,
+    evaluatedRules: buildEvaluatedRulesOrUndefined(evaluatedRulesOfKernelDecision(kernel)),
   };
 }
