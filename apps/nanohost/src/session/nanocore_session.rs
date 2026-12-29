@@ -6418,6 +6418,55 @@ mod tests {
         (context, presentation)
     }
 
+    #[tokio::test]
+    async fn admission_rejects_a_non_successor_or_a_different_host_before_readiness() {
+        for (generation, identity, expected) in [
+            (
+                6,
+                "nanohost-a",
+                "outer-session admission generation invalid",
+            ),
+            (
+                7,
+                "nanohost-a",
+                "outer-session admission generation invalid",
+            ),
+            (
+                8,
+                "nanohost-other",
+                "outer-session admission binding invalid",
+            ),
+        ] {
+            let (io, server) = scripted_outer_server(
+                generation,
+                TestReadinessResponse::NotRequested,
+                None,
+                vec![],
+            );
+            let (mut context, presentation) = test_outer_credentials();
+            context.identity_id = identity.to_owned();
+            let result = establish_outer_session(
+                io,
+                "http://nanocore.test",
+                &context,
+                &presentation,
+                Some(7),
+                (
+                    TEST_PHYSICAL_EPOCH,
+                    TEST_RECEIPT_STORE_ID,
+                    test_startup_deadline(),
+                    None,
+                    || panic!("refused admission reached readiness"),
+                ),
+            )
+            .await;
+            let failure = result.err().expect("stale or foreign admission");
+            assert_eq!(failure.disposition(), OuterSessionDisposition::Terminal);
+            assert_eq!(failure.reason(), expected);
+            server.await.expect("no readiness request");
+        }
+    }
+
     /// Admission revision refusal must end before readiness or an effect callback.
     #[tokio::test]
     async fn transport_revision_mismatch_is_typed_before_readiness_or_effects() {
