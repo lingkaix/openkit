@@ -88,7 +88,6 @@ export async function prepareDatabases(
   if (options.freshInitialization && options.initializeShippedConfigDefaults === true) {
     ensureLayout(dataRoot, {
       releaseWorkerImage: options.releaseWorkerImage,
-      seedLegacyConfigTemplates: false,
     });
   }
   const core = openCoreDbWithIntegrityCheck(dataRoot, options);

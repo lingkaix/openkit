@@ -179,7 +179,6 @@ const boot = await runBootPhases({
         if (freshInitialization)
           ensureLayout(dataRoot, {
             releaseWorkerImage: required(bootReleaseIdentity, 'release identity').workerImage,
-            seedLegacyConfigTemplates: false,
           });
         // A restored data root can lack the empty directory that holds the lock.
         else ensureCanonicalDirectory(dirname(dataRootLockPath(dataRoot)), 0o777, 'retry-creation');
