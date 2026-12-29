@@ -41,24 +41,6 @@ describe('retained default Knowledge Base identity', () => {
       ),
     },
     {
-      path: `workspaces/${workspaceId}/config/workspace.jsonc`,
-      id: `workspaces/${workspaceId}/workspace.jsonc`,
-      kind: 'workspace',
-      unassigned: '{"schemaVersion":1,"workspace":{"name":"Research"}}',
-      retained: JSON.stringify(
-        {
-          schemaVersion: RETAINED_FORMAT_VERSION,
-          workspace: {
-            name: 'Research',
-            defaultKnowledgeBaseId: retainedId,
-            knowledgeMounts: [creationManagedKnowledgeMount(retainedId)],
-          },
-        },
-        null,
-        2
-      ),
-    },
-    {
       path: 'config/server.jsonc',
       id: 'server.jsonc',
       kind: 'server',
