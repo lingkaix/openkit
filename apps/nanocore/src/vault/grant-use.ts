@@ -50,8 +50,6 @@ export function materialRefusal(
   const authority = referenceRefusal(item.reference, now);
   if (authority) return authority;
   if (item.materialVersion !== item.reference.currentVersion) return 'backend-unavailable';
-  if (item.session?.invalidatedAt || !liveExpiry(item.session?.expiresAt, now))
-    return 'login-required';
   return null;
 }
 

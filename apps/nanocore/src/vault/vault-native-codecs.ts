@@ -1350,16 +1350,6 @@ export interface VaultSessionRow {
   readonly session_invalidated_at: string | null;
 }
 
-export function mapVaultSessionRow(row: VaultSessionRow): VaultSession | null {
-  const {
-    verified_account: verifiedAccount,
-    session_expires_at: expiresAt,
-    session_invalidated_at: invalidatedAt,
-  } = row;
-  if (verifiedAccount === null && expiresAt === null && invalidatedAt === null) return null;
-  return VaultSessionSchema.parse({ verifiedAccount, expiresAt, invalidatedAt });
-}
-
 export const SealedValueSchema = z
   .object({
     formatVersion: z.literal(1),

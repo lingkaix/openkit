@@ -1841,17 +1841,6 @@ function hasOpenStopWishForLaunchInTx(tx: StorageReadTx, launchId: string): bool
   );
 }
 
-function earliestIso(values: readonly (string | null | undefined)[]): string | null {
-  let earliestMs: number | undefined;
-  for (const value of values) {
-    if (!value) continue;
-    const ms = Date.parse(value);
-    if (!Number.isFinite(ms)) continue;
-    earliestMs = earliestMs === undefined ? ms : Math.min(earliestMs, ms);
-  }
-  return earliestMs === undefined ? null : new Date(earliestMs).toISOString();
-}
-
 export function deliversValueToWorker(
   injectionPath: string | null | undefined,
   helperProtocol: string | null | undefined
@@ -2516,7 +2505,6 @@ function executeVaultClaimInTx(
   // 8. Record succeeded use + linked Audit event atomically and return sealed material.
   const valueExpiresAt = earliestIso([
     reference.expiresAt,
-    item.session?.expiresAt,
     grant?.expiresAt,
     shareExpiresAt,
     payload.valueExpiresAt,
