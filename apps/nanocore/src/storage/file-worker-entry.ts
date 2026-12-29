@@ -20,14 +20,12 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { Readable } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
 import { parentPort } from 'node:worker_threads';
-import { type KnowledgeMount, UserConfigSchema } from '@openkit/config-schema';
+import type { KnowledgeMount } from '@openkit/config-schema';
 import {
   allocateEntityId,
   compareCodeUnits,
   KnowledgeBaseIdSchema,
-  readRetainedV1,
   WorkspaceIdSchema,
-  writeRetainedV1,
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
@@ -47,7 +45,6 @@ import {
   writePrivateMetadataText,
   writePrivateTreeFile,
 } from '@openkit/storage';
-import { applyEdits, modify } from 'jsonc-parser';
 import { ZodError } from 'zod';
 import { projectEffectiveWorkspaceMcpCatalog } from '../catalog/resource-catalog.js';
 import {
@@ -59,11 +56,7 @@ import { classifyDataRootConfigAuthority, compareBootLaunchView } from '../confi
 import { workspaceDataSourcesKindDescriptor } from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { readConfigHeadInTx } from '../config/config-spine-sql.js';
-import { parseJsoncObject } from '../config/jsonc.js';
-import {
-  assertKnowledgeMountNamespaces,
-  creationManagedKnowledgeMount,
-} from '../config/knowledge-base.js';
+import { assertKnowledgeMountNamespaces } from '../config/knowledge-base.js';
 import {
   deleteConfigFileSync,
   listConfigFilesSync,
@@ -1474,52 +1467,6 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
         });
       }
       return { files };
-    }
-
-    case 'user-kb-config': {
-      const { configPath, memoryRoot, ensure } = request;
-      const readExisting = (): string | null => {
-        if (!lstatSync(configPath, { throwIfNoEntry: false })) return null;
-        try {
-          const parsed = readRetainedV1(
-            parseJsoncObject(readCanonicalTextFile(configPath)),
-            (val) => UserConfigSchema.parse(val)
-          );
-          return parsed.defaultKnowledgeBaseId ?? null;
-        } catch (error) {
-          logRedactedErrorCause('user_config_unreadable', error);
-          throw new WorkerTaskError('recovery_required', 'User config is unreadable.', {
-            cause: error,
-          });
-        }
-      };
-      const existing = readExisting();
-      if (!ensure) {
-        return { knowledgeBaseId: existing };
-      }
-      if (existing) {
-        if (!lstatSync(memoryRoot, { throwIfNoEntry: false })) {
-          throw new WorkerTaskError('recovery_required', 'Orphaned user Knowledge Base config.');
-        }
-        return { knowledgeBaseId: KnowledgeBaseIdSchema.parse(existing) };
-      }
-      const knowledgeBaseId = allocateEntityId('kb');
-      const mount = creationManagedKnowledgeMount(knowledgeBaseId);
-      const configDir = dirname(configPath);
-      mkdirSync(configDir, { recursive: true, mode: 0o700 });
-      const rawText = existsSync(configPath)
-        ? readCanonicalTextFile(configPath)
-        : `${JSON.stringify(writeRetainedV1({}))}\n`;
-      const options = { formattingOptions: { insertSpaces: true, tabSize: 2 } };
-      let updated = applyEdits(
-        rawText,
-        modify(rawText, ['defaultKnowledgeBaseId'], knowledgeBaseId, options)
-      );
-      updated = applyEdits(updated, modify(updated, ['knowledgeMounts'], [mount], options));
-      readRetainedV1(parseJsoncObject(updated), (value) => UserConfigSchema.parse(value));
-      atomicWrite(configPath, updated);
-      syncCanonicalDirectory(configDir);
-      return { knowledgeBaseId };
     }
 
     case 'assert-knowledge-mount-namespaces': {

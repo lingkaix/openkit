@@ -279,13 +279,6 @@ export type FileWorkerRequest =
     }
   | {
       readonly id: number;
-      readonly kind: 'user-kb-config';
-      readonly configPath: string;
-      readonly memoryRoot: string;
-      readonly ensure: boolean;
-    }
-  | {
-      readonly id: number;
       readonly kind: 'assert-knowledge-mount-namespaces';
       readonly notebookRoot: string;
       readonly mounts: readonly KnowledgeMount[];

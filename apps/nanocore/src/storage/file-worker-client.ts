@@ -148,7 +148,6 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'config-delete' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'append-text-durable' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-jsonl-dir' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'user-kb-config' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'assert-knowledge-mount-namespaces' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'dir-is-empty' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'assert-canonical-dirs' }>, 'id'>
@@ -226,7 +225,6 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'match-history-items' }>, 'id'>;
 
 function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
-  if (request.kind === 'user-kb-config') return request.ensure;
   if (request.kind === 'exec-notebook-git') return request.mutating;
   if (request.kind === 'measure-derived-tree') return request.ensure;
   return (
@@ -888,19 +886,6 @@ export function fileWorkerReadJsonlDir(
       signal
     )
     .then((res) => res.files);
-}
-
-export function fileWorkerUserKnowledgeConfig(
-  input: {
-    readonly configPath: string;
-    readonly memoryRoot: string;
-    readonly ensure: boolean;
-  },
-  signal?: AbortSignal
-): Promise<string | null> {
-  return sharedFileWorker
-    .call<{ readonly knowledgeBaseId: string | null }>({ kind: 'user-kb-config', ...input }, signal)
-    .then((res) => res.knowledgeBaseId);
 }
 
 export function fileWorkerAssertKnowledgeMountNamespaces(

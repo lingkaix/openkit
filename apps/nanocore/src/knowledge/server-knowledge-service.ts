@@ -2,24 +2,35 @@ import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import type { HumanAttentionRow, ReadKnowledgeProposalResponse } from '@openkit/app-api-schemas';
 import {
+  type KnowledgeMount,
+  KnowledgeMountsSchema,
+  type ServerRuntimeConfigV1,
+} from '@openkit/config-schema';
+import {
   allocateEntityId,
   compareCodeUnits,
+  KnowledgeBaseIdSchema,
   KnowledgeContentReferenceSchema,
   type KnowledgeNotebookAdmission,
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { prepareAuditEvent } from '../audit-events.js';
-import { findDefaultKnowledgeBaseIdAsync } from '../config/knowledge-base.js';
+import { creationManagedKnowledgeMount } from '../config/knowledge-base.js';
 import { contextIsExternallyInfluenced } from '../history/context-influence.js';
 import type { HistoryScope } from '../history/work-history.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { fileWorkerSyncTree, fileWorkerWriteAtomic } from '../storage/file-worker-client.js';
+import {
+  fileWorkerAssertKnowledgeMountNamespaces,
+  fileWorkerSyncTree,
+  fileWorkerWriteAtomic,
+} from '../storage/file-worker-client.js';
 import { serverKnowledgeRoot } from '../storage/fs-layout.js';
 import { coreTarget, serverKnowledgeTarget } from '../storage/workspace-target.js';
+import { configStorageOperations } from '../storage-operations/config.js';
 import {
   type MaintenanceEffect,
   type NotebookReadOutput,
@@ -204,7 +215,6 @@ async function start(scope: ServerKnowledgeScope): Promise<NotebookHeadRecord> {
   const { dataRoot, signal } = scope;
   const { caller, client, options, target } = connect(scope);
   const repositoryPath = repositoryOf(dataRoot);
-  const known = await findDefaultKnowledgeBaseIdAsync({ dataRoot, scope: SERVER_SCOPE });
   const existing = new KnowledgeNotebook({ repositoryPath });
   if (!(await existing.isUnfinishedStart())) {
     throw new NotebookError('recovery_required');
@@ -242,7 +252,7 @@ async function start(scope: ServerKnowledgeScope): Promise<NotebookHeadRecord> {
   // SQLite's POSIX fcntl WAL locks.
   await fileWorkerSyncTree(repositoryOf(dataRoot), signal);
   const head: NotebookHeadRecord = {
-    knowledgeBaseId: known ?? allocateEntityId('kb'),
+    knowledgeBaseId: allocateEntityId('kb'),
     notebookCommit: candidateRevision,
   };
   const resource = `knowledge-notebook:${candidateRevision}`;
@@ -291,7 +301,73 @@ async function start(scope: ServerKnowledgeScope): Promise<NotebookHeadRecord> {
   return value.head;
 }
 
-async function openLoadedHead(dataRoot: string, head: NotebookHeadRecord): Promise<LoadedNotebook> {
+/** Reads committed SQLite `server.runtime/default` mounts off-Main and checks namespaces. */
+async function readServerKnowledgeMountsOffMain(input: {
+  readonly dataRoot: string;
+  readonly knowledgeBaseId: string;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<readonly KnowledgeMount[]> {
+  const read = await getCoreStorageClient(input.dataRoot)
+    .read(
+      coreTarget(input.dataRoot),
+      configStorageOperations.ops.readHeadOrRevision,
+      {
+        key: {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'server.runtime',
+          instanceId: 'default',
+        },
+      },
+      { signal: input.signal }
+    )
+    .catch((error: unknown) => {
+      if (error instanceof ControlStoreWorkerError && error.code === 'not-open') {
+        return null;
+      }
+      throw new NotebookError('recovery_required', undefined, undefined, undefined, {
+        cause: error,
+      });
+    });
+  const storedMounts =
+    read?.selected && !read.selected.removed && read.selected.document !== null
+      ? (read.selected.document as ServerRuntimeConfigV1).knowledgeMounts
+      : undefined;
+  let effectiveMounts: readonly KnowledgeMount[];
+  try {
+    effectiveMounts =
+      storedMounts === undefined
+        ? [creationManagedKnowledgeMount(input.knowledgeBaseId)]
+        : KnowledgeMountsSchema.parse(storedMounts);
+  } catch (cause) {
+    throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause });
+  }
+  if (effectiveMounts.some((mount) => mount.knowledgeBaseId !== input.knowledgeBaseId)) {
+    throw new NotebookError('recovery_required');
+  }
+  try {
+    await fileWorkerAssertKnowledgeMountNamespaces(
+      { notebookRoot: serverKnowledgeRoot(input.dataRoot), mounts: effectiveMounts },
+      input.signal
+    );
+  } catch (cause) {
+    throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause });
+  }
+  return effectiveMounts;
+}
+
+async function openLoadedHead(
+  dataRoot: string,
+  head: NotebookHeadRecord,
+  signal?: AbortSignal
+): Promise<LoadedNotebook> {
+  let knowledgeBaseId: string;
+  try {
+    knowledgeBaseId = KnowledgeBaseIdSchema.parse(head.knowledgeBaseId);
+  } catch (cause) {
+    throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause });
+  }
+  await readServerKnowledgeMountsOffMain({ dataRoot, knowledgeBaseId, signal });
   const notebook = new KnowledgeNotebook({
     repositoryPath: repositoryOf(dataRoot),
     selectedRevision: head.notebookCommit,
@@ -310,7 +386,7 @@ export async function loadReadOnly(scope: ServerKnowledgeScope): Promise<LoadedN
     if (row.hasPriorAdmissionAudit) throw new NotebookError('recovery_required');
     return null;
   }
-  return openLoadedHead(scope.dataRoot, row.head);
+  return openLoadedHead(scope.dataRoot, row.head, scope.signal);
 }
 
 /** Loads the notebook for a write, creating the store and initial revision on first write. */
@@ -328,7 +404,7 @@ async function loadForWrite(
   const head =
     (await current()) ??
     (isInGate ? await first() : await withNotebookGate(dataRoot, SERVER_SCOPE, first));
-  return openLoadedHead(dataRoot, head);
+  return openLoadedHead(dataRoot, head, scope.signal);
 }
 
 /** Lets the branch of the repository name the published revision. The database decides which it is. */

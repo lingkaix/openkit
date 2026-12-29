@@ -10,9 +10,16 @@ import {
   MemoryPublicationSchema,
 } from '@openkit/app-api-schemas';
 import {
+  type KnowledgeMount,
+  KnowledgeMountsSchema,
+  type UserPreferencesConfigV1,
+} from '@openkit/config-schema';
+import {
   type ActorRef,
+  allocateEntityId,
   compareCodeUnits,
   ItemIdSchema,
+  KnowledgeBaseIdSchema,
   KnowledgeContentReferenceSchema,
   type KnowledgeNotebookAdmission,
 } from '@openkit/protocol';
@@ -23,6 +30,7 @@ import { z } from 'zod';
 import { prepareAuditEvent } from '../audit-events.js';
 import { resolveWorkspaceAuthoritySnapshot } from '../auth/identity-port.js';
 import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
+import { creationManagedKnowledgeMount } from '../config/knowledge-base.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { contextIsExternallyInfluenced } from '../history/context-influence.js';
 import { PendingRequestCommandError } from '../history/pending-request-error.js';
@@ -43,12 +51,12 @@ import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import {
   FileWorkerError,
+  fileWorkerAssertKnowledgeMountNamespaces,
   fileWorkerExists,
   fileWorkerParseScopeSchema,
   fileWorkerReadNotebookPages,
   fileWorkerReadVerifiedText,
   fileWorkerSyncTree,
-  fileWorkerUserKnowledgeConfig,
   fileWorkerValidateMemoryCandidate,
   fileWorkerWriteAtomic,
 } from '../storage/file-worker-client.js';
@@ -56,6 +64,7 @@ import type { FileWorkerNotebookValidation } from '../storage/file-worker-protoc
 import { userDbPath, userMemoryRoot } from '../storage/fs-layout.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { userTarget } from '../storage/workspace-target.js';
+import { configStorageOperations } from '../storage-operations/config.js';
 import {
   type NotebookReadOutput,
   userNotebookStorageOperations,
@@ -158,10 +167,6 @@ function sha256Digest(bytes: Uint8Array | string): string {
 
 async function pathExists(filePath: string, signal?: AbortSignal): Promise<boolean> {
   return fileWorkerExists(filePath, signal);
-}
-
-function userConfigPath(dataRoot: string, userId: string): string {
-  return join(dataRoot, 'users', userId, 'config', 'user.jsonc');
 }
 
 function userNotebookRepoPath(dataRoot: string, userId: string): string {
@@ -324,45 +329,55 @@ export function requireSelfUserId(context: AdmittedOperationContext): string {
   return actor.userId;
 }
 
-async function readUserConfigKnowledgeBaseIdAsync(
-  dataRoot: string,
-  userId: string,
-  signal?: AbortSignal
-): Promise<string | null> {
-  try {
-    return await fileWorkerUserKnowledgeConfig(
+/** Reads committed SQLite `user.preferences/default` mounts off-Main and checks namespaces. */
+async function readUserKnowledgeMountsOffMain(input: {
+  readonly dataRoot: string;
+  readonly userId: string;
+  readonly knowledgeBaseId: string;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<readonly KnowledgeMount[]> {
+  const read = await getCoreStorageClient(input.dataRoot)
+    .read(
+      userTarget(input.dataRoot, input.userId),
+      configStorageOperations.ops.readHeadOrRevision,
       {
-        configPath: userConfigPath(dataRoot, userId),
-        memoryRoot: userMemoryRoot(dataRoot, userId),
-        ensure: false,
+        key: {
+          scopeKind: 'user',
+          ownerId: input.userId,
+          kind: 'user.preferences',
+          instanceId: 'default',
+        },
       },
-      signal
-    );
-  } catch (error) {
-    throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause: error });
-  }
-}
-
-async function ensureUserConfigKnowledgeBaseIdAsync(
-  dataRoot: string,
-  userId: string,
-  signal?: AbortSignal
-): Promise<string> {
+      { signal: input.signal }
+    )
+    .catch((cause: unknown) => {
+      throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause });
+    });
+  const storedMounts =
+    read.selected && !read.selected.removed && read.selected.document !== null
+      ? (read.selected.document as UserPreferencesConfigV1).knowledgeMounts
+      : undefined;
+  let effectiveMounts: readonly KnowledgeMount[];
   try {
-    const kbId = await fileWorkerUserKnowledgeConfig(
-      {
-        configPath: userConfigPath(dataRoot, userId),
-        memoryRoot: userMemoryRoot(dataRoot, userId),
-        ensure: true,
-      },
-      signal
-    );
-    if (!kbId) throw new NotebookError('recovery_required');
-    return kbId;
-  } catch (error) {
-    if (error instanceof NotebookError) throw error;
-    throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause: error });
+    effectiveMounts =
+      storedMounts === undefined
+        ? [creationManagedKnowledgeMount(input.knowledgeBaseId)]
+        : KnowledgeMountsSchema.parse(storedMounts);
+  } catch (cause) {
+    throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause });
   }
+  if (effectiveMounts.some((mount) => mount.knowledgeBaseId !== input.knowledgeBaseId)) {
+    throw new NotebookError('recovery_required');
+  }
+  try {
+    await fileWorkerAssertKnowledgeMountNamespaces(
+      { notebookRoot: userMemoryRoot(input.dataRoot, input.userId), mounts: effectiveMounts },
+      input.signal
+    );
+  } catch (cause) {
+    throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause });
+  }
+  return effectiveMounts;
 }
 
 async function readUserEvidenceOffMain(
@@ -401,8 +416,7 @@ async function assertFreshPreDbStateAsync(
   if (
     !allowInitialize ||
     (await pathExists(memoryRoot, signal)) ||
-    (await pathExists(sourcesRoot, signal)) ||
-    (await readUserConfigKnowledgeBaseIdAsync(dataRoot, userId, signal)) !== null
+    (await pathExists(sourcesRoot, signal))
   ) {
     throw new NotebookError('recovery_required');
   }
@@ -694,11 +708,7 @@ export async function loadExistingUserMemoryAsync(
   const dbExists = await pathExists(userDbPath(dataRoot, userId), signal);
   const dirExists = await pathExists(memoryRoot, signal);
   if (!dbExists) {
-    if (
-      dirExists ||
-      (await pathExists(join(dirname(memoryRoot), 'sources'), signal)) ||
-      (await readUserConfigKnowledgeBaseIdAsync(dataRoot, userId, signal)) !== null
-    ) {
+    if (dirExists || (await pathExists(join(dirname(memoryRoot), 'sources'), signal))) {
       throw new NotebookError('recovery_required');
     }
     return null;
@@ -722,10 +732,13 @@ export async function loadExistingUserMemoryAsync(
   if (!evidence.head) {
     throw new NotebookError('recovery_required');
   }
-  const knowledgeBaseId = await readUserConfigKnowledgeBaseIdAsync(dataRoot, userId, signal);
-  if (!knowledgeBaseId || evidence.head.knowledgeBaseId !== knowledgeBaseId) {
-    throw new NotebookError('recovery_required');
+  let knowledgeBaseId: string;
+  try {
+    knowledgeBaseId = KnowledgeBaseIdSchema.parse(evidence.head.knowledgeBaseId);
+  } catch (cause) {
+    throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause });
   }
+  await readUserKnowledgeMountsOffMain({ dataRoot, userId, knowledgeBaseId, signal });
   const notebookRevision = evidence.head.notebookCommit;
   const notebook = new KnowledgeNotebook({
     repositoryPath: repoPath,
@@ -760,7 +773,7 @@ async function initializeUserMemoryInsideGate(
   if (evidence.head || evidence.hasPriorAdmissionAudit || evidence.captures.length > 0) {
     throw new NotebookError('recovery_required');
   }
-  const knowledgeBaseId = await ensureUserConfigKnowledgeBaseIdAsync(dataRoot, userId, signal);
+  const knowledgeBaseId = allocateEntityId('kb');
   const scopeSchemaText = createDefaultScopeKnowledgeSchemaText(new Date().toISOString());
 
   const repoPath = userNotebookRepoPath(dataRoot, userId);
@@ -2348,11 +2361,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
 
           // A fresh User scope has no registered Sources yet; refuse dangling sources before init.
           const scopeSchemaText = createDefaultScopeKnowledgeSchemaText(new Date().toISOString());
-          const knowledgeBaseId = await ensureUserConfigKnowledgeBaseIdAsync(
-            dataRoot,
-            userId,
-            context.signal
-          );
+          const knowledgeBaseId = allocateEntityId('kb');
           const normalized = attributedNotebookPageBytes(
             path,
             input.content,
