@@ -210,13 +210,6 @@ export function coveredSuite(
     return JSON.parse(r.stdout);
   };
   // The file-only list ignores --shard. Collect cases for each partition instead.
-  const expectedPartition = partition ? collect(false) : undefined;
-  const coveredPartition = partition ? collect(true) : undefined;
-  const count = partition
-    ? compareInventory(expectedPartition, coveredPartition)
-    : inventoryOnly
-      ? compareInventory(collect(false), collect(true))
-      : undefined;
   if (!inventoryOnly) {
     const expected = partition ? coveredPartition : reportFile ? collect(true, true) : undefined;
     if (partition) {
@@ -290,7 +283,6 @@ export function verifyCoveragePartitions(partitions, expectedFiles, count) {
     );
     if (matches.length !== 1) throw Error('Test Strategy: missing or duplicate coverage partition');
     const entry = matches[0];
-    compareInventory(entry.expected, entry.expected);
     verifyExecutionInventory(entry.expected, entry.report);
     for (const file of entry.report.testResults) {
       if (

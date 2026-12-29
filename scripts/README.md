@@ -31,7 +31,6 @@ Two directories have their own guide: [`docker/`](docker/README.md) for the imag
 | `check-package-boundaries.mjs` | A package that imports an app, and a schema package that depends on a runtime |
 | `check-structure.mjs` | A new copy of a shared decision and a new import cycle; [the toolchain guide](../docs/toolchain.md#structural-fitness-check) owns the list and the rules. It also runs the lifecycle check below. |
 | `quality-trend.mjs` | Nothing. It prints one non-blocking quality trend line for PR and L0-L2 CI runs and exits non-zero on unreadable or malformed inputs; [the toolchain guide](../docs/toolchain.md#structural-fitness-check) defines each number. |
-| `check-lifecycle-contract.mjs` | A state change in the code that the lifecycle contract does not have, or by a writer that it does not name |
 | `check-storage-path.mjs` | See [Storage Path](#storage-path) |
 | `check-workspace-config-files.mjs` | Retired `workspace.jsonc`, `data-sources.jsonc`, `server.jsonc`, and `user.jsonc` filenames in production sources outside the explicit minimal allowed-module lists (export/apply round trips, explicit retired-file refusal, and deferred Sprint-11 dormant loaders only, with no grandfathered counts) |
 | `check-generated-files.mjs` | A committed generated file that differs from what its generator writes now. It writes nothing. |

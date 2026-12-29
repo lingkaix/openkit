@@ -132,20 +132,8 @@ export const REPO_CHECKS = Object.freeze([
     deps: [],
   },
   {
-    name: 'build-operation-schemas',
-    command: [
-      'turbo',
-      'run',
-      'build',
-      '--filter=@openkit/policy-kernel',
-      '--filter=@openkit/app-api-schemas',
-    ],
-    deps: [],
-  },
-  {
     name: 'validate-operation-stability',
     command: ['node', 'scripts/validate-operation-stability.mjs'],
-    deps: ['build-operation-schemas'],
   },
   {
     name: 'operation-definitions-test',
@@ -159,7 +147,6 @@ export const REPO_CHECKS = Object.freeze([
       'src/operation-definitions.test.ts',
       '--reporter=tap-flat',
     ],
-    deps: ['build-operation-schemas'],
   },
 ]);
 
