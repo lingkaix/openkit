@@ -198,12 +198,12 @@ export async function terminateChildProcessGroup(child, timeoutMs, killProcess) 
     typeof child.pid === 'number' && child.pid > 0,
     'Detached process group does not have a valid leader.'
   );
-  const termWasDelivered = signalProcessGroup(child.pid, 'SIGTERM', killProcess);
-  if (await waitForProcessGroupExit(child.pid, timeoutMs, killProcess, termWasDelivered)) return;
+  if (!signalProcessGroup(child.pid, 'SIGTERM', killProcess)) return;
+  if (await waitForProcessGroupExit(child.pid, timeoutMs, killProcess)) return;
 
-  signalProcessGroup(child.pid, 'SIGKILL', killProcess);
+  if (!signalProcessGroup(child.pid, 'SIGKILL', killProcess)) return;
   assert(
-    await waitForProcessGroupExit(child.pid, timeoutMs, killProcess, false),
+    await waitForProcessGroupExit(child.pid, timeoutMs, killProcess),
     'Detached process group did not terminate before the cleanup deadline.'
   );
 }
@@ -354,23 +354,18 @@ function signalProcessGroup(groupId, signal, killProcess) {
 /**
  * Waits until one detached process group has no addressable members.
  *
+ * Only positive `ESRCH` absence proves the process group stopped. Any other
+ * probe error, including `EPERM`, fails closed as an unknown stop outcome.
+ *
  * @param {number} groupId Detached process-group id.
  * @param {number} timeoutMs Maximum wait in milliseconds.
  * @param {typeof process.kill} killProcess Process signaling implementation.
- * @param {boolean} allowFirstProbePermissionError Whether the first post-TERM EPERM is terminal.
  * @returns {Promise<boolean>} Whether the process group disappeared before the deadline.
- * @throws {Error} When inspection fails outside absence or the allowed first-probe permission loss.
+ * @throws {Error} When inspection fails outside positive `ESRCH` absence.
  */
-async function waitForProcessGroupExit(
-  groupId,
-  timeoutMs,
-  killProcess,
-  allowFirstProbePermissionError
-) {
+async function waitForProcessGroupExit(groupId, timeoutMs, killProcess) {
   const deadline = Date.now() + timeoutMs;
-  let firstProbe = true;
-  while (processGroupExists(groupId, killProcess, allowFirstProbePermissionError && firstProbe)) {
-    firstProbe = false;
+  while (processGroupExists(groupId, killProcess)) {
     if (Date.now() >= deadline) return false;
     await new Promise((resolveWait) => setTimeout(resolveWait, 10));
   }
@@ -382,20 +377,15 @@ async function waitForProcessGroupExit(
  *
  * @param {number} groupId Detached process-group id.
  * @param {typeof process.kill} killProcess Process signaling implementation.
- * @param {boolean} allowPermissionError Whether EPERM means supervision ended for this probe.
  * @returns {boolean} Whether signal zero can address the process group.
- * @throws {Error} When inspection fails outside absence or the allowed permission loss.
+ * @throws {Error} When inspection fails outside positive `ESRCH` absence.
  */
-function processGroupExists(groupId, killProcess, allowPermissionError) {
+function processGroupExists(groupId, killProcess) {
   try {
     killProcess(-groupId, 0);
     return true;
   } catch (error) {
-    if (
-      error &&
-      typeof error === 'object' &&
-      (error.code === 'ESRCH' || (allowPermissionError && error.code === 'EPERM'))
-    ) {
+    if (error && typeof error === 'object' && error.code === 'ESRCH') {
       return false;
     }
     throw error;

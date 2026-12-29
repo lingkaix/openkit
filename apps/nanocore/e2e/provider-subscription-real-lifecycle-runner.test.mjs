@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import {
   copyFileSync,
   existsSync,
@@ -678,7 +678,7 @@ test('C05 evidence contract: preserves the first lifecycle failure after cleanup
       {
         evidenceMode: 0o600,
         propagatedFirstFailure: true,
-        runRootRemoved: true,
+        runRootRemoved: false,
         summary: failedRunSummary({
           cleanupCompleted: false,
           completed: true,
@@ -687,6 +687,7 @@ test('C05 evidence contract: preserves the first lifecycle failure after cleanup
           outputNonEmpty: true,
           phase: 'public-lifecycle',
           streamHttpStatus: 200,
+          temporaryRootRemoved: false,
         }),
       }
     );
@@ -765,7 +766,7 @@ test('C05 evidence contract: reports credential and cleanup-first phase semantic
       {
         cleanup: {
           propagatedCleanupFailure: true,
-          rootRemoved: true,
+          rootRemoved: false,
           summary: failedRunSummary({
             cleanupCompleted: false,
             completed: true,
@@ -774,6 +775,7 @@ test('C05 evidence contract: reports credential and cleanup-first phase semantic
             outputNonEmpty: true,
             phase: 'cleanup',
             streamHttpStatus: 200,
+            temporaryRootRemoved: false,
           }),
         },
         credential: {
@@ -1258,57 +1260,394 @@ test('fails closed with redacted evidence when fake auth metadata changes after 
 });
 
 test('refuses credential binding and retains the root when initial boot shutdown is uncertain', async () => {
-  const source = writeAuthSource();
-  const testRoot = mkdtempSync(join(tmpdir(), 'openkit-c05-init-stop-uncertain-'));
-  const evidenceDir = join(testRoot, 'evidence');
-  const { fetcher } = scriptedFetcher(ACCOUNT_CREATE_SCRIPT());
-  const stopFailure = new Error('initial shutdown uncertain');
-  let bindCount = 0;
-  let initRunRoot;
+  const termFailure = new Error('initial shutdown uncertain');
+  const epermFailure = Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
 
-  try {
-    const outcome = await runProviderSubscriptionRealLifecycleTest({
-      bindCredential: async () => {
-        bindCount += 1;
-      },
-      env: {
-        ...enabledRunnerEnv(source.path, evidenceDir),
-        OPENKIT_E2E_LIFECYCLE_RUN_COUNT: '1',
-      },
-      fetchImpl: async (url, init) =>
-        String(url).endsWith('/api/health')
-          ? { ok: true, status: 200, text: async () => '{"status":"ok"}' }
-          : fetcher(url, init),
+  for (const scenario of [
+    {
+      expectedError: termFailure,
+      expectedSignals: [[-9_955, 'SIGTERM']],
       killProcess: (_target, signal) => {
-        if (signal === 'SIGTERM') throw stopFailure;
+        if (signal === 'SIGTERM') throw termFailure;
         throw new Error(`unexpected cleanup signal: ${signal}`);
       },
-      spawnProcess: (_command, _args, options) => {
-        initRunRoot = options.env.TMPDIR;
-        return { pid: 9_955, ref: () => {} };
+      name: 'SIGTERM fails',
+    },
+    {
+      expectedError: epermFailure,
+      expectedSignals: [
+        [-9_955, 'SIGTERM'],
+        [-9_955, 0],
+      ],
+      killProcess: (_target, signal) => {
+        if (signal === 'SIGTERM') return true;
+        if (signal === 0) throw epermFailure;
+        throw new Error(`unexpected cleanup signal: ${signal}`);
       },
-      stdout: () => {},
-    }).then(
-      () => ({ error: undefined }),
-      (error) => ({ error })
-    );
-    const evidence = readRunnerEvidence(evidenceDir);
+      name: 'first post-TERM probe reports EPERM',
+    },
+  ]) {
+    const source = writeAuthSource();
+    const testRoot = mkdtempSync(join(tmpdir(), 'openkit-c05-init-stop-uncertain-'));
+    const evidenceDir = join(testRoot, 'evidence');
+    const { fetcher } = scriptedFetcher(ACCOUNT_CREATE_SCRIPT());
+    const signalCalls = [];
+    let bindCount = 0;
+    let spawnCount = 0;
+    let initRunRoot;
 
-    assert.equal(outcome.error, stopFailure);
-    assert.equal(bindCount, 0);
-    assert.equal(existsSync(initRunRoot), true);
-    assert.deepEqual(
-      evidence.runs[0],
-      failedRunSummary({
-        cleanupCompleted: false,
-        phase: 'runtime',
-        temporaryRootRemoved: false,
-      })
-    );
-  } finally {
-    if (initRunRoot) rmSync(initRunRoot, { force: true, recursive: true });
-    rmSync(testRoot, { force: true, recursive: true });
-    source.cleanup();
+    try {
+      const outcome = await runProviderSubscriptionRealLifecycleTest({
+        bindCredential: async () => {
+          bindCount += 1;
+        },
+        env: {
+          ...enabledRunnerEnv(source.path, evidenceDir),
+          OPENKIT_E2E_LIFECYCLE_RUN_COUNT: '1',
+        },
+        fetchImpl: async (url, init) =>
+          String(url).endsWith('/api/health')
+            ? { ok: true, status: 200, text: async () => '{"status":"ok"}' }
+            : fetcher(url, init),
+        killProcess: (target, signal) => {
+          signalCalls.push([target, signal]);
+          return scenario.killProcess(target, signal);
+        },
+        spawnProcess: (_command, _args, options) => {
+          spawnCount += 1;
+          initRunRoot = options.env.TMPDIR;
+          return { pid: 9_955, ref: () => {} };
+        },
+        stdout: () => {},
+      }).then(
+        () => ({ error: undefined }),
+        (error) => ({ error })
+      );
+      const evidence = readRunnerEvidence(evidenceDir);
+
+      assert.equal(outcome.error, scenario.expectedError, scenario.name);
+      assert.deepEqual(signalCalls, scenario.expectedSignals, scenario.name);
+      assert.equal(spawnCount, 1, scenario.name);
+      assert.equal(bindCount, 0, scenario.name);
+      assert.equal(existsSync(initRunRoot), true, scenario.name);
+      assert.deepEqual(
+        evidence.runs[0],
+        failedRunSummary({
+          cleanupCompleted: false,
+          phase: 'runtime',
+          temporaryRootRemoved: false,
+        }),
+        scenario.name
+      );
+    } finally {
+      if (initRunRoot) rmSync(initRunRoot, { force: true, recursive: true });
+      rmSync(testRoot, { force: true, recursive: true });
+      source.cleanup();
+    }
+  }
+});
+
+test('waits for pending credential binding on SIGINT and never starts binding or a second Core after interruption', async () => {
+  // Subcase A: SIGINT arrives while credential binding is pending; root removal waits for bind to settle and Core #2 never starts.
+  {
+    const source = writeAuthSource();
+    const testRoot = mkdtempSync(join(tmpdir(), 'openkit-c05-bind-interrupt-'));
+    const evidenceDir = join(testRoot, 'evidence');
+    const { fetcher } = scriptedFetcher(ACCOUNT_CREATE_SCRIPT());
+    const signalTarget = new EventEmitter();
+    let bindEnteredResolve;
+    const bindEntered = new Promise((resolve) => {
+      bindEnteredResolve = resolve;
+    });
+    let releaseBind;
+    const bindGate = new Promise((resolve) => {
+      releaseBind = resolve;
+    });
+    let bindSettled = false;
+    let bindSettledBeforeRemoval = false;
+    let removeCalls = 0;
+    let spawnCount = 0;
+    let runRoot;
+    let runSettled = false;
+
+    try {
+      const runPromise = runProviderSubscriptionRealLifecycleTest({
+        bindCredential: async () => {
+          bindEnteredResolve();
+          await bindGate;
+          bindSettled = true;
+        },
+        env: {
+          ...enabledRunnerEnv(source.path, evidenceDir),
+          OPENKIT_E2E_LIFECYCLE_RUN_COUNT: '1',
+        },
+        fetchImpl: async (url, init) =>
+          String(url).endsWith('/api/health')
+            ? { ok: true, status: 200, text: async () => '{"status":"ok"}' }
+            : fetcher(url, init),
+        killProcess: (_target, signal) => {
+          if (signal === 'SIGTERM') return true;
+          if (signal === 0)
+            throw Object.assign(new Error('process group not found'), { code: 'ESRCH' });
+          throw new Error(`unexpected cleanup signal: ${signal}`);
+        },
+        removeTemporaryRoot: (target) => {
+          removeCalls += 1;
+          bindSettledBeforeRemoval = bindSettled;
+          rmSync(target, { force: true, recursive: true });
+        },
+        signalTarget,
+        spawnProcess: (_command, _args, options) => {
+          spawnCount += 1;
+          runRoot = options.env.TMPDIR;
+          return { pid: 9_961, ref: () => {} };
+        },
+        stdout: () => {},
+      }).then(
+        () => {
+          runSettled = true;
+          return { error: undefined };
+        },
+        (error) => {
+          runSettled = true;
+          return { error };
+        }
+      );
+
+      await bindEntered;
+      signalTarget.emit('SIGINT');
+      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      assert.equal(runSettled, false);
+      assert.equal(removeCalls, 0);
+      assert.equal(spawnCount, 1);
+      assert.equal(existsSync(runRoot), true);
+
+      releaseBind();
+      const outcome = await runPromise;
+      const evidence = readRunnerEvidence(evidenceDir);
+
+      assert.match(outcome.error?.message ?? '', /interrupted/i);
+      assert.equal(bindSettledBeforeRemoval, true);
+      assert.equal(removeCalls, 1);
+      assert.equal(spawnCount, 1);
+      assert.equal(existsSync(runRoot), false);
+      assert.deepEqual(
+        evidence.runs[0],
+        failedRunSummary({
+          cleanupCompleted: true,
+          phase: 'credential',
+          temporaryRootRemoved: true,
+        })
+      );
+    } finally {
+      if (runRoot) rmSync(runRoot, { force: true, recursive: true });
+      rmSync(testRoot, { force: true, recursive: true });
+      source.cleanup();
+    }
+  }
+
+  // Subcase B: SIGINT arrives during initial Core shutdown; binding and Core #2 never start afterward.
+  {
+    const source = writeAuthSource();
+    const testRoot = mkdtempSync(join(tmpdir(), 'openkit-c05-init-stop-interrupt-'));
+    const evidenceDir = join(testRoot, 'evidence');
+    const { fetcher } = scriptedFetcher(ACCOUNT_CREATE_SCRIPT());
+    const signalTarget = new EventEmitter();
+    let bindCount = 0;
+    let spawnCount = 0;
+    let runRoot;
+
+    try {
+      const outcome = await runProviderSubscriptionRealLifecycleTest({
+        bindCredential: async () => {
+          bindCount += 1;
+        },
+        env: {
+          ...enabledRunnerEnv(source.path, evidenceDir),
+          OPENKIT_E2E_LIFECYCLE_RUN_COUNT: '1',
+        },
+        fetchImpl: async (url, init) =>
+          String(url).endsWith('/api/health')
+            ? { ok: true, status: 200, text: async () => '{"status":"ok"}' }
+            : fetcher(url, init),
+        killProcess: (_target, signal) => {
+          if (signal === 'SIGTERM') {
+            signalTarget.emit('SIGINT');
+            return true;
+          }
+          if (signal === 0)
+            throw Object.assign(new Error('process group not found'), { code: 'ESRCH' });
+          throw new Error(`unexpected cleanup signal: ${signal}`);
+        },
+        signalTarget,
+        spawnProcess: (_command, _args, options) => {
+          spawnCount += 1;
+          runRoot = options.env.TMPDIR;
+          return { pid: 9_962, ref: () => {} };
+        },
+        stdout: () => {},
+      }).then(
+        () => ({ error: undefined }),
+        (error) => ({ error })
+      );
+      const evidence = readRunnerEvidence(evidenceDir);
+
+      assert.match(outcome.error?.message ?? '', /interrupted/i);
+      assert.equal(bindCount, 0);
+      assert.equal(spawnCount, 1);
+      assert.equal(existsSync(runRoot), false);
+      assert.deepEqual(
+        evidence.runs[0],
+        failedRunSummary({
+          cleanupCompleted: true,
+          phase: 'runtime',
+          temporaryRootRemoved: true,
+        })
+      );
+    } finally {
+      if (runRoot) rmSync(runRoot, { force: true, recursive: true });
+      rmSync(testRoot, { force: true, recursive: true });
+      source.cleanup();
+    }
+  }
+});
+
+test('attempts storage drain after close failure and retains the root without spawning a second Core when bind shutdown rejects', async () => {
+  const closeFailure = new Error('sqlite close rejected');
+  const drainFailure = new Error('storage drain rejected');
+  const modifyFailure = new Error('credential bind write rejected');
+
+  for (const scenario of [
+    {
+      closeError: closeFailure,
+      drainError: undefined,
+      expectedError: closeFailure,
+      modifyError: undefined,
+      name: 'sqlite close throws while drain succeeds',
+    },
+    {
+      closeError: undefined,
+      drainError: drainFailure,
+      expectedError: drainFailure,
+      modifyError: undefined,
+      name: 'storage drain rejects after clean close',
+    },
+    {
+      closeError: closeFailure,
+      drainError: undefined,
+      expectedError: modifyFailure,
+      modifyError: modifyFailure,
+      name: 'bind write fails and sqlite close also throws',
+    },
+  ]) {
+    const source = writeAuthSource();
+    const testRoot = mkdtempSync(join(tmpdir(), 'openkit-c05-bind-shutdown-fail-'));
+    const evidenceDir = join(testRoot, 'evidence');
+    const { fetcher } = scriptedFetcher(ACCOUNT_CREATE_SCRIPT());
+    const masterKeyBuffer = Buffer.alloc(32, 0xaa);
+    let closeCalls = 0;
+    let drainCalls = 0;
+    let vaultLocked = false;
+    let spawnCount = 0;
+    let runRoot;
+
+    class FakeManager {
+      async getPairHandle() {
+        return {
+          credentials: {
+            modify: async (_providerId, updater) => {
+              if (scenario.modifyError) throw scenario.modifyError;
+              await updater(undefined);
+            },
+          },
+        };
+      }
+
+      async getStatus() {
+        return { status: 'logged_in' };
+      }
+    }
+
+    try {
+      const outcome = await runProviderSubscriptionRealLifecycleTest({
+        bindStorageDependencies: {
+          ProviderSubscriptionAccountManager: FakeManager,
+          SOURCE_BUILD_WORKER_IMAGE: 'fake-worker-image',
+          closeRevokedCredentialBindings: async () => {},
+          createVaultUnlockState: () => ({
+            backend: () => ({}),
+            lock: () => {
+              vaultLocked = true;
+            },
+            unlock: async () => {},
+          }),
+          loadEncryptedFileVaultKeyFile: () => masterKeyBuffer,
+          openCoreDb: () => ({
+            sqlite: {
+              close: () => {
+                closeCalls += 1;
+                if (scenario.closeError) throw scenario.closeError;
+              },
+            },
+          }),
+          shutdownCoreStorageClient: async () => {
+            drainCalls += 1;
+            if (scenario.drainError) throw scenario.drainError;
+          },
+        },
+        env: {
+          ...enabledRunnerEnv(source.path, evidenceDir),
+          OPENKIT_E2E_LIFECYCLE_RUN_COUNT: '1',
+        },
+        fetchImpl: async (url, init) =>
+          String(url).endsWith('/api/health')
+            ? { ok: true, status: 200, text: async () => '{"status":"ok"}' }
+            : fetcher(url, init),
+        killProcess: (_target, signal) => {
+          if (signal === 'SIGTERM') return true;
+          if (signal === 0)
+            throw Object.assign(new Error('process group not found'), { code: 'ESRCH' });
+          throw new Error(`unexpected cleanup signal: ${signal}`);
+        },
+        spawnProcess: (_command, _args, options) => {
+          spawnCount += 1;
+          runRoot = options.env.TMPDIR;
+          return { pid: 9_965, ref: () => {} };
+        },
+        stdout: () => {},
+      }).then(
+        () => ({ error: undefined }),
+        (error) => ({ error })
+      );
+      const evidence = readRunnerEvidence(evidenceDir);
+
+      assert.equal(outcome.error, scenario.expectedError, scenario.name);
+      assert.equal(vaultLocked, true, scenario.name);
+      assert.equal(
+        masterKeyBuffer.every((byte) => byte === 0),
+        true,
+        scenario.name
+      );
+      assert.equal(closeCalls, 1, scenario.name);
+      assert.equal(drainCalls, 1, scenario.name);
+      assert.equal(spawnCount, 1, scenario.name);
+      assert.equal(existsSync(runRoot), true, scenario.name);
+      assert.deepEqual(
+        evidence.runs[0],
+        failedRunSummary({
+          cleanupCompleted: false,
+          phase: 'credential',
+          temporaryRootRemoved: false,
+        }),
+        scenario.name
+      );
+    } finally {
+      if (runRoot) rmSync(runRoot, { force: true, recursive: true });
+      rmSync(testRoot, { force: true, recursive: true });
+      source.cleanup();
+    }
   }
 });
 
@@ -1362,22 +1701,30 @@ test('writes exclusive redacted failure evidence when the build artifact is miss
   }
 });
 
-test('bounds macOS EPERM to the first post-TERM liveness probe', async () => {
+test('treats any EPERM liveness probe as unknown shutdown and retains the run root', async () => {
   for (const scenario of [
     {
       expected: {
-        activeProcessGroupCount: 0,
-        errorCode: undefined,
-        remainingRequests: 0,
-        runCount: 2,
-        runRootsExist: [false, false],
+        activeProcessGroupCount: 1,
+        errorCode: 'EPERM',
+        remainingRequests: LIFECYCLE_SCRIPT().length,
+        runCount: undefined,
+        runRootsExist: [true],
         signalCalls: [
           [-9101, 'SIGTERM'],
           [-9101, 0],
-          [-9102, 'SIGTERM'],
-          [-9102, 0],
         ],
-        status: 'passed',
+        status: undefined,
+        summary: failedRunSummary({
+          cleanupCompleted: false,
+          completed: true,
+          errorEvents: false,
+          eventsObserved: 2,
+          outputNonEmpty: true,
+          phase: 'cleanup',
+          streamHttpStatus: 200,
+          temporaryRootRemoved: false,
+        }),
       },
       name: 'first probe reports EPERM',
       pidBase: 9100,
@@ -1389,13 +1736,23 @@ test('bounds macOS EPERM to the first post-TERM liveness probe', async () => {
         errorCode: 'EPERM',
         remainingRequests: LIFECYCLE_SCRIPT().length,
         runCount: undefined,
-        runRootsExist: [false],
+        runRootsExist: [true],
         signalCalls: [
           [-9201, 'SIGTERM'],
           [-9201, 0],
           [-9201, 0],
         ],
         status: undefined,
+        summary: failedRunSummary({
+          cleanupCompleted: false,
+          completed: true,
+          errorEvents: false,
+          eventsObserved: 2,
+          outputNonEmpty: true,
+          phase: 'cleanup',
+          streamHttpStatus: 200,
+          temporaryRootRemoved: false,
+        }),
       },
       name: 'one live probe precedes EPERM',
       pidBase: 9200,
@@ -1432,7 +1789,6 @@ test('bounds macOS EPERM to the first post-TERM liveness probe', async () => {
           const probeOutcome = scenario.probeOutcomes[probeIndex];
           if (probeOutcome === 'alive') return true;
           if (probeOutcome === 'EPERM') {
-            if (probeIndex === 0) activeProcessGroups.delete(groupId);
             throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
           }
           throw new Error(`unexpected liveness probe ${probeIndex + 1}`);
@@ -1449,6 +1805,7 @@ test('bounds macOS EPERM to the first post-TERM liveness probe', async () => {
         (result) => ({ error: undefined, result }),
         (error) => ({ error, result: undefined })
       );
+      const evidence = readRunnerEvidence(evidenceDir);
 
       assert.deepEqual(
         {
@@ -1459,6 +1816,7 @@ test('bounds macOS EPERM to the first post-TERM liveness probe', async () => {
           runRootsExist: runRoots.map((runRoot) => existsSync(runRoot)),
           signalCalls,
           status: outcome.result?.status,
+          summary: evidence.runs[0],
         },
         scenario.expected,
         scenario.name

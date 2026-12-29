@@ -130,7 +130,7 @@ export function evaluateRealLifecyclePrerequisites(options = {}) {
  * disposable artifact. SIGINT interrupts the active lifecycle but waits for
  * that same cleanup path. The originating credential source is never modified.
  *
- * @param {{ bindCredential?: typeof bindPreparedCredential, env?: Record<string, string | undefined>, fetchImpl?: typeof fetch, fileExists?: (path: string) => boolean, killProcess?: typeof process.kill, now?: Date, prepareCredential?: (authSourcePath: string, dataRoot: string, keyFilePath: string) => Promise<void>, removeTemporaryRoot?: (path: string) => void, spawnProcess?: typeof spawn, stdout?: (message: string) => void, wait?: typeof delay }} options Test options.
+ * @param {{ bindCredential?: typeof bindPreparedCredential, bindStorageDependencies?: Record<string, any>, env?: Record<string, string | undefined>, fetchImpl?: typeof fetch, fileExists?: (path: string) => boolean, killProcess?: typeof process.kill, now?: Date, prepareCredential?: (authSourcePath: string, dataRoot: string, keyFilePath: string) => Promise<void>, removeTemporaryRoot?: (path: string) => void, signalTarget?: { on: typeof process.on, removeListener: typeof process.removeListener }, spawnProcess?: typeof spawn, stdout?: (message: string) => void, wait?: typeof delay }} options Test options.
  * @returns {Promise<Record<string, unknown>>} Redacted test result.
  * @throws {Error} When interrupted or when lifecycle execution or cleanup fails.
  */
@@ -153,12 +153,21 @@ export async function runProviderSubscriptionRealLifecycleTest(options = {}) {
   const config = prerequisites.config;
   prepareEvidenceDirectory(config.evidenceDir, [RESULT_FILE]);
 
+  const signalTarget = options.signalTarget ?? process;
   let rejectInterruption;
-  const interruption = new Promise((_, reject) => {
+  let interruptionError;
+  const interruptionPromise = new Promise((_, reject) => {
     rejectInterruption = reject;
   });
+  interruptionPromise.catch(() => {});
+  const interruption = {
+    getError: () => interruptionError,
+    promise: interruptionPromise,
+  };
   const onSigint = () => {
-    rejectInterruption(new Error('Provider-subscription real lifecycle test interrupted.'));
+    if (interruptionError !== undefined) return;
+    interruptionError = new Error('Provider-subscription real lifecycle test interrupted.');
+    rejectInterruption(interruptionError);
   };
   const runs = [];
   let authSourceMetadataBefore;
@@ -167,7 +176,7 @@ export async function runProviderSubscriptionRealLifecycleTest(options = {}) {
   try {
     assertBuilt(nanoCoreDist);
     authSourceMetadataBefore = snapshotAuthSourceMetadata(config.authSourcePath);
-    process.on('SIGINT', onSigint);
+    signalTarget.on('SIGINT', onSigint);
     listeningForSigint = true;
     for (let index = 1; index <= runCount; index += 1) {
       const outcome = await runOneLifecycle(index, config, options, interruption);
@@ -175,7 +184,7 @@ export async function runProviderSubscriptionRealLifecycleTest(options = {}) {
       if (outcome.failed) throw outcome.error;
     }
   } finally {
-    if (listeningForSigint) process.removeListener('SIGINT', onSigint);
+    if (listeningForSigint) signalTarget.removeListener('SIGINT', onSigint);
     try {
       authSourceMetadataUnchanged =
         authSourceMetadataBefore !== undefined &&
@@ -231,12 +240,24 @@ function snapshotAuthSourceMetadata(authSourcePath) {
 }
 
 /**
+ * Throws when a SIGINT interruption has already been observed.
+ *
+ * @param {{ getError: () => Error | undefined }} interruption Interruption state.
+ * @returns {void}
+ * @throws {Error} When interrupted.
+ */
+function assertNotInterrupted(interruption) {
+  const error = interruption.getError();
+  if (error !== undefined) throw error;
+}
+
+/**
  * Runs one complete disposable lifecycle and cleans up unconditionally.
  *
  * @param {number} index One-based run index.
  * @param {Record<string, any>} config Runner configuration.
  * @param {Record<string, any>} options Runner seams.
- * @param {Promise<never>} interruption Rejection that interrupts active lifecycle work.
+ * @param {{ getError: () => Error | undefined, promise: Promise<never> }} interruption Interruption state and rejection promise.
  * @returns {Promise<{ error: unknown, failed: boolean, result: Record<string, unknown> }>} Settled failure or redacted success observations.
  */
 async function runOneLifecycle(index, config, options, interruption) {
@@ -256,7 +277,10 @@ async function runOneLifecycle(index, config, options, interruption) {
   let lifecycleFailed = false;
   let initShutdownUncertain = false;
   let initShutdownError;
+  let storageShutdownConfirmed = true;
+  let bindShutdownError;
   try {
+    assertNotInterrupted(interruption);
     runRoot = mkdtempSync(join(tmpdir(), 'openkit-e2e-lifecycle-'));
     const dataRoot = join(runRoot, 'data-root');
     const keyFilePath = join(runRoot, 'vault.key');
@@ -267,17 +291,25 @@ async function runOneLifecycle(index, config, options, interruption) {
     const wait = options.wait ?? delay;
     if (options.prepareCredential) {
       phase = 'credential';
-      await Promise.race([
-        options.prepareCredential(config.authSourcePath, dataRoot, keyFilePath),
-        interruption,
-      ]);
+      try {
+        await options.prepareCredential(config.authSourcePath, dataRoot, keyFilePath);
+      } catch (error) {
+        storageShutdownConfirmed = false;
+        bindShutdownError ??= error;
+        throw error;
+      }
+      assertNotInterrupted(interruption);
     } else {
       phase = 'credential';
       const credential = readCodexCredential(config.authSourcePath);
+      assertNotInterrupted(interruption);
       phase = 'runtime';
       owner = startNanoCore(dataRoot, config.port, runRoot, options);
-      await Promise.race([waitForHealth(fetcher, config.port, wait), interruption]);
-      await Promise.race([createSubscriptionAccountSlot(fetcher, config.port), interruption]);
+      await Promise.race([waitForHealth(fetcher, config.port, wait), interruption.promise]);
+      await Promise.race([
+        createSubscriptionAccountSlot(fetcher, config.port),
+        interruption.promise,
+      ]);
       const initOwner = owner;
       owner = undefined;
       try {
@@ -287,21 +319,39 @@ async function runOneLifecycle(index, config, options, interruption) {
         initShutdownError = error;
         throw error;
       }
+      assertNotInterrupted(interruption);
       phase = 'credential';
-      await Promise.race([
-        (options.bindCredential ?? bindPreparedCredential)(credential, dataRoot, keyFilePath),
-        interruption,
-      ]);
+      if (options.bindCredential) {
+        try {
+          await options.bindCredential(credential, dataRoot, keyFilePath);
+        } catch (error) {
+          storageShutdownConfirmed = false;
+          bindShutdownError ??= error;
+          throw error;
+        }
+      } else {
+        await bindPreparedCredential(credential, dataRoot, keyFilePath, {
+          dependencies: options.bindStorageDependencies,
+          onShutdownUncertain: (error) => {
+            storageShutdownConfirmed = false;
+            bindShutdownError ??= error;
+          },
+        });
+      }
+      assertNotInterrupted(interruption);
     }
 
     phase = 'runtime';
     owner = startNanoCore(dataRoot, config.port, runRoot, options);
-    await Promise.race([waitForHealth(fetcher, config.port, wait), interruption]);
-    await Promise.race([publishStandingProviderAndGateway(fetcher, config.port), interruption]);
+    await Promise.race([waitForHealth(fetcher, config.port, wait), interruption.promise]);
+    await Promise.race([
+      publishStandingProviderAndGateway(fetcher, config.port),
+      interruption.promise,
+    ]);
     phase = 'public-lifecycle';
     observations = await Promise.race([
       runPublicSequence(fetcher, config.port, streamFacts),
-      interruption,
+      interruption.promise,
     ]);
     assertLifecycleOutcomes(observations);
     assertNoPublicSecretLeak(observations, [config.authSourcePath, dataRoot, keyFilePath]);
@@ -310,7 +360,7 @@ async function runOneLifecycle(index, config, options, interruption) {
     lifecycleFailed = true;
   }
 
-  let cleanupError = initShutdownError;
+  let cleanupError = initShutdownError ?? bindShutdownError;
   let processGroupStopped = !initShutdownUncertain;
   let rootRemovalSettled = true;
   if (owner) {
@@ -321,7 +371,8 @@ async function runOneLifecycle(index, config, options, interruption) {
       processGroupStopped = false;
     }
   }
-  if (runRoot && !initShutdownUncertain) {
+  const allOwnersConfirmedStopped = processGroupStopped && storageShutdownConfirmed;
+  if (runRoot && allOwnersConfirmedStopped) {
     try {
       (options.removeTemporaryRoot ?? rmSync)(runRoot, { force: true, recursive: true });
     } catch (error) {
@@ -331,7 +382,7 @@ async function runOneLifecycle(index, config, options, interruption) {
   }
   const temporaryRootRemoved = runRoot === undefined || !existsSync(runRoot);
   rootRemovalSettled &&= temporaryRootRemoved;
-  const cleanupCompleted = processGroupStopped && rootRemovalSettled;
+  const cleanupCompleted = allOwnersConfirmedStopped && rootRemovalSettled;
   if (!cleanupCompleted && cleanupError === undefined) {
     cleanupError = new Error('Disposable lifecycle cleanup did not complete.');
   }
@@ -530,18 +581,11 @@ async function createSubscriptionAccountSlot(fetcher, port) {
 }
 
 /**
- * Binds one validated Codex OAuth credential into an already-created subscription slot on a
- * confirmed-stopped, Core-initialized Data Root through `ProviderSubscriptionAccountManager`.
+ * Loads the real NanoCore modules used to bind a prepared Codex credential on a stopped root.
  *
- * Core itself initializes the fresh root and creates the account slot before this runs; this step
- * never prepares or migrates databases and never executes raw SQL.
- *
- * @param {{ accountId: string, access: string, expires: number, refresh: string, type: 'oauth' }} credential Validated OAuth credential.
- * @param {string} dataRoot Core-initialized, confirmed-stopped Data Root.
- * @param {string} keyFilePath External Vault key file path.
- * @returns {Promise<void>} Completion after the credential is bound and storage is cleanly closed.
+ * @returns {Promise<Record<string, any>>} Loaded NanoCore storage, vault, and subscription owners.
  */
-async function bindPreparedCredential(credential, dataRoot, keyFilePath) {
+async function loadBindPreparedCredentialDependencies() {
   const nanoCoreModule = (relativePath) =>
     import(pathToFileURL(join(repoRoot, 'apps/nanocore/dist', relativePath)).href);
   const [
@@ -559,15 +603,60 @@ async function bindPreparedCredential(credential, dataRoot, keyFilePath) {
     nanoCoreModule('vault/vault-unlock-state.js'),
     nanoCoreModule('llm/provider-subscription-accounts.js'),
   ]);
+  return {
+    ProviderSubscriptionAccountManager,
+    SOURCE_BUILD_WORKER_IMAGE,
+    closeRevokedCredentialBindings: async (context, input) => {
+      const { closeRevokedCredentialBindings } = await nanoCoreModule(
+        'vault/vault-operation-implementations.js'
+      );
+      await closeRevokedCredentialBindings(context, input);
+    },
+    createVaultUnlockState,
+    loadEncryptedFileVaultKeyFile,
+    openCoreDb,
+    shutdownCoreStorageClient,
+  };
+}
+
+/**
+ * Binds one validated Codex OAuth credential into an already-created subscription slot on a
+ * confirmed-stopped, Core-initialized Data Root through `ProviderSubscriptionAccountManager`.
+ *
+ * Core itself initializes the fresh root and creates the account slot before this runs; this step
+ * never prepares or migrates databases and never executes raw SQL. Every shutdown step runs
+ * independently, and any close or drain failure reports uncertain storage shutdown so the caller
+ * retains the root fail-closed.
+ *
+ * @param {{ accountId: string, access: string, expires: number, refresh: string, type: 'oauth' }} credential Validated OAuth credential.
+ * @param {string} dataRoot Core-initialized, confirmed-stopped Data Root.
+ * @param {string} keyFilePath External Vault key file path.
+ * @param {{ dependencies?: Record<string, any>, onShutdownUncertain?: (error: unknown) => void }} [bindOptions] Optional dependency and shutdown seams.
+ * @returns {Promise<void>} Completion after the credential is bound and storage is cleanly closed.
+ */
+async function bindPreparedCredential(credential, dataRoot, keyFilePath, bindOptions = {}) {
+  const {
+    ProviderSubscriptionAccountManager,
+    SOURCE_BUILD_WORKER_IMAGE,
+    closeRevokedCredentialBindings,
+    createVaultUnlockState,
+    loadEncryptedFileVaultKeyFile,
+    openCoreDb,
+    shutdownCoreStorageClient,
+  } = bindOptions.dependencies ?? (await loadBindPreparedCredentialDependencies());
 
   const pair = { accountSlotId: ACCOUNT_SLOT_ID, subscriptionProviderId: SUBSCRIPTION_PROVIDER_ID };
-  const coreDb = openCoreDb(dataRoot, {
-    freshInitialization: false,
-    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-  });
+  let coreDb;
   let masterKey;
   let vaultState;
+  let primaryError;
+  let primaryFailed = false;
+  const shutdownErrors = [];
   try {
+    coreDb = openCoreDb(dataRoot, {
+      freshInitialization: false,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
     masterKey = loadEncryptedFileVaultKeyFile({ dataRoot, keyFilePath });
     vaultState = createVaultUnlockState({ dataRoot });
     await vaultState.unlock({ masterKey });
@@ -575,9 +664,6 @@ async function bindPreparedCredential(credential, dataRoot, keyFilePath) {
       coreDb,
       vaultBackend: () => vaultState.backend(),
       onReferenceRevoked: async (referenceId) => {
-        const { closeRevokedCredentialBindings } = await nanoCoreModule(
-          'vault/vault-operation-implementations.js'
-        );
         await closeRevokedCredentialBindings({ coreDb }, { referenceId });
       },
     });
@@ -591,15 +677,39 @@ async function bindPreparedCredential(credential, dataRoot, keyFilePath) {
       bound.status === 'logged_in',
       `Bound subscription pair did not report logged_in (status ${bound.status}).`
     );
+  } catch (error) {
+    primaryError = error;
+    primaryFailed = true;
   } finally {
     try {
       vaultState?.lock();
-    } finally {
-      masterKey?.fill(0);
-      coreDb.sqlite.close();
+    } catch (error) {
+      shutdownErrors.push(error);
+    }
+    masterKey?.fill(0);
+    if (coreDb) {
+      try {
+        coreDb.sqlite.close();
+      } catch (error) {
+        shutdownErrors.push(error);
+      }
+    }
+    try {
       await shutdownCoreStorageClient(dataRoot, { drain: true });
+    } catch (error) {
+      shutdownErrors.push(error);
     }
   }
+  if (shutdownErrors.length > 0) {
+    const shutdownError =
+      shutdownErrors.length === 1
+        ? shutdownErrors[0]
+        : new AggregateError(shutdownErrors, 'Prepared credential storage shutdown failed.');
+    bindOptions.onShutdownUncertain?.(shutdownError);
+    if (primaryFailed) throw primaryError;
+    throw shutdownError;
+  }
+  if (primaryFailed) throw primaryError;
 }
 
 /**
