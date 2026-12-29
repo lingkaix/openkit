@@ -28,7 +28,6 @@ import {
   userPreferencesKindDescriptor,
   workspaceSettingsKindDescriptor,
 } from '../config/config-kind-descriptors.js';
-import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import {
   initializeConfigRevisionInTx,
@@ -1207,14 +1206,6 @@ describe('Wave 2 Runner Finding 2 consumer: worker-turn-runner pinned config lau
     const expectedAgentGeneration = agentHead.targetGeneration;
 
     const realRuntimeConfig = await openRuntimeConfig({ dataRoot: ctx.dataRoot });
-    const runtimeConfigForExec = {
-      ...realRuntimeConfig,
-      reload: async () => {
-        await hydrateRuntimeConfigFromS2Storage(ctx.dataRoot, realRuntimeConfig);
-        return { status: 'applied' } as never;
-      },
-    };
-
     const shutdown = new AbortController();
     const inspectedImages: { readonly objectId: string; readonly imageDigest: string }[] = [];
     const imageObjectRows = new Map<string, Record<string, unknown>>();
