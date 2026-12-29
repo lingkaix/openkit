@@ -7,7 +7,6 @@ import {
   type Item,
   RequestIdSchema,
   ThreadIdSchema,
-  TimestampSchema,
   TurnIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
@@ -15,11 +14,9 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   GoalActorContextSchema,
   GoalBoardChangeOpSchema,
-  GoalClaimedScopeSchema,
   GoalModeSchema,
   type GoalSettings,
   GoalSettingsSchema,
-  GoalUpstreamInputSchema,
   type GoalView,
   GoalViewSchema,
 } from '@openkit/protocol/retained';
@@ -137,13 +134,7 @@ import { taskKey } from './goal-task-state.js';
 
 const id = z.string().min(1).max(160);
 const text = z.string().trim().min(1).max(16_000);
-const label = z.string().trim().min(1).max(120);
 const revision = z.int().nonnegative();
-const isoDatetimeWithOffset = z.iso.datetime({ offset: true });
-const goalTimestamp = TimestampSchema.refine(
-  (value) => isoDatetimeWithOffset.safeParse(value).success,
-  'Timestamp must be a valid ISO-8601 datetime with offset.'
-);
 
 /** Default empty settings when a caller omits settings: no hardcoded Goal limits (Decision 2). */
 export const DEFAULT_UNBOUNDED_GOAL_SETTINGS: GoalSettings = {
@@ -199,23 +190,6 @@ const address = { ...command, threadId: ThreadIdSchema, goalId: id };
 /** The Coordinator does this work too. Then the command names the Turn in which it does. */
 const work = { ...address, coordinatorTurnId: TurnIdSchema.optional() };
 const card = { ...work, cardId: id, expectedRevision: revision };
-
-const optionalCardMeta = {
-  acceptanceCriteria: z.array(text).max(50).optional(),
-  line: label.nullable().optional(),
-  wave: label.nullable().optional(),
-  labels: z.array(label).max(20).optional(),
-  disposition: z.enum(['proposed', 'backlog', 'selected', 'parked']).optional(),
-  dispositionReason: text.nullable().optional(),
-  parentCardId: id.nullable().optional(),
-  dependsOn: z.array(id).max(50).optional(),
-  claimedScopes: z.array(GoalClaimedScopeSchema).max(50).optional(),
-  startAt: goalTimestamp.nullable().optional(),
-  dueAt: goalTimestamp.nullable().optional(),
-  dueAtRequired: z.boolean().optional(),
-  upstreamInputs: z.array(GoalUpstreamInputSchema).max(50).optional(),
-  designatedKnowledgePages: z.array(z.string().trim().min(1).max(512)).max(50).optional(),
-};
 
 const changes = z.discriminatedUnion('operation', [
   z.strictObject({
