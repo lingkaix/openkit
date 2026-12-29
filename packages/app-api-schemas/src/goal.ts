@@ -5,18 +5,15 @@ import {
   PolicyResourceV1Schema,
   RequestIdSchema,
   ThreadIdSchema,
-  TimestampSchema,
   TurnIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import {
   GoalBoardChangeOpSchema,
-  GoalClaimedScopeSchema,
   GoalCompletionCandidateSchema,
   GoalEvidenceSchema,
   GoalModeSchema,
   GoalSettingsSchema,
-  GoalUpstreamInputSchema,
   GoalViewSchema,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
@@ -27,12 +24,6 @@ import type { OperationDefinition } from './operation-contract.js';
 const id = z.string().min(1).max(160);
 const revision = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const text = z.string().trim().min(1).max(16_000);
-const label = z.string().trim().min(1).max(120);
-const isoDatetimeWithOffset = z.iso.datetime({ offset: true });
-const goalTimestamp = TimestampSchema.refine(
-  (value) => isoDatetimeWithOffset.safeParse(value).success,
-  'Timestamp must be a valid ISO-8601 datetime with offset.'
-);
 
 /** The result that a Coordinator hands in. Core captures each digest that it leaves out. */
 const GoalCompletionProposalSchema = GoalCompletionCandidateSchema.omit({
@@ -103,23 +94,6 @@ export const GoalDelegationProposalSchema = z
     notAfter: z.iso.datetime({ offset: true }).optional(),
   })
   .strict();
-
-const optionalCardFields = {
-  acceptanceCriteria: z.array(text).max(50).optional(),
-  line: label.nullable().optional(),
-  wave: label.nullable().optional(),
-  labels: z.array(label).max(20).optional(),
-  disposition: z.enum(['proposed', 'backlog', 'selected', 'parked']).optional(),
-  dispositionReason: text.nullable().optional(),
-  parentCardId: id.nullable().optional(),
-  dependsOn: z.array(id).max(50).optional(),
-  claimedScopes: z.array(GoalClaimedScopeSchema).max(50).optional(),
-  startAt: goalTimestamp.nullable().optional(),
-  dueAt: goalTimestamp.nullable().optional(),
-  dueAtRequired: z.boolean().optional(),
-  upstreamInputs: z.array(GoalUpstreamInputSchema).max(50).optional(),
-  designatedKnowledgePages: z.array(z.string().trim().min(1).max(512)).max(50).optional(),
-};
 
 const publicCredentials = [
   'local-user',
@@ -252,7 +226,6 @@ export const GOAL_OPERATION_DEFINITIONS = {
       .object({
         ...command,
         description: text,
-        boardOrder: z.number().int().optional(),
         ...optionalCardFields,
       })
       .strict(),
@@ -270,7 +243,6 @@ export const GOAL_OPERATION_DEFINITIONS = {
         cardId: id,
         expectedRevision: revision,
         description: text,
-        boardOrder: z.number().int().optional(),
         ...optionalCardFields,
       })
       .strict(),
