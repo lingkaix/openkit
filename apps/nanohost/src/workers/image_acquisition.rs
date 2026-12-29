@@ -4712,14 +4712,17 @@ mod tests {
                 .iter()
                 .any(|arg| arg.ends_with("/context/policy.rego"))
         );
-        assert!(plan.args().windows(2).any(|args| {
-            args[0] == "--output"
-                && args[1]
-                    == format!(
-                        "type=oci,dest={}",
-                        build_root.join("result.oci.tar").display()
-                    )
-        }));
+        let outputs: Vec<_> = plan
+            .args()
+            .windows(2)
+            .filter(|args| args[0] == "--output")
+            .map(|args| args[1].as_str())
+            .collect();
+        let expected = format!(
+            "type=oci,dest={}",
+            build_root.join("result.oci.tar").display()
+        );
+        assert_eq!(outputs, [expected.as_str()]);
         let argv = plan.args().join(" ");
         for forbidden in [
             "--network host",
