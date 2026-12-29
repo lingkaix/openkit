@@ -36,27 +36,29 @@ test('a person sees what the cancel of a Goal affects before they confirm it, on
 
   // Wait through public Goal and Target reads until the Coordinator finishes considering the
   // newly created card and is idle, so Cancel runs from a defined state instead of racing a wake.
+  // Observe target availability strictly after goal.read reports caught up so an earlier pre-wake
+  // idle reading cannot pair with a later post-wake caught-up reading.
   await expect
     .poll(
       async () => {
-        const [view, targets] = await Promise.all([
-          operation('goal.read', {
-            workspaceId,
-            threadId: createdGoal.goal.threadId,
-          }) as Promise<{
-            goal?: { changeRevision: number; consideredRevision: number };
-          }>,
-          operation('conversation.targets', {
-            workspaceId,
-            threadId: createdGoal.goal.threadId,
-          }) as Promise<{
-            targets: Array<{ kind: string; availability: string }>;
-          }>,
-        ]);
+        const view = (await operation('goal.read', {
+          workspaceId,
+          threadId: createdGoal.goal.threadId,
+        })) as {
+          goal?: { changeRevision: number; consideredRevision: number };
+        };
+        if (view.goal === undefined || view.goal.consideredRevision < view.goal.changeRevision) {
+          return { caughtUp: false, availability: null };
+        }
+        const targets = (await operation('conversation.targets', {
+          workspaceId,
+          threadId: createdGoal.goal.threadId,
+        })) as {
+          targets: Array<{ kind: string; availability: string }>;
+        };
         const coordinator = targets.targets.find((target) => target.kind === 'goal-coordinator');
         return {
-          caughtUp:
-            view.goal !== undefined && view.goal.consideredRevision >= view.goal.changeRevision,
+          caughtUp: true,
           availability: coordinator?.availability ?? null,
         };
       },
