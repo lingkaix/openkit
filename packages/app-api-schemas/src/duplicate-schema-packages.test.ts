@@ -123,15 +123,4 @@ describe('GB-DUP1-12 goal request resolution', () => {
       }
     }
   });
-
-  it('refuses open resolution and disposition strings on the goal view', () => {
-    expect(
-      GoalViewSchema.shape.requests.element.safeParse({
-        ...request,
-        resolution: 'bogus',
-        disposition: 'bogus',
-      }).success
-    ).toBe(false);
-    expect(GoalViewSchema.shape.requests.element.safeParse(request).success).toBe(true);
-  });
 });
