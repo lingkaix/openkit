@@ -247,6 +247,21 @@ client.prepare('request UPDATE status');
   }
 });
 
+// TA-6 requires setup through the configuration owner on running Core.
+for (const name of ['useModelProvider', 'oneWorkerPerSandbox']) {
+  test(`NanoCore test support refuses the retired ${name} helper`, async () => {
+    const { validateTestGovernance } = await loadGovernance();
+    const root = writeFixtureRepo({
+      'apps/nanocore/src/test-support/setup.ts': `export function ${name}() {}`,
+    });
+    try {
+      assert.ok(validateTestGovernance(root).some((error) => error.includes(name)));
+    } finally {
+      rmSync(root, { force: true, recursive: true });
+    }
+  });
+}
+
 // Contract: docs/decisions/20261224-one_storage_rule_for_tests_and_their_support.md.
 test('validateTestGovernance refuses storage access in NanoCore test support outside the storage owner, with no filename filter', async () => {
   const { validateTestGovernance } = await loadGovernance();

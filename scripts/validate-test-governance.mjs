@@ -121,11 +121,7 @@ export function validateTestGovernance(root) {
       }
     });
   }
-  for (const access of supportStorageAccesses(resolvedRoot)) {
-    errors.push(
-      `${access}: test support reads storage around its owner; use an owner operation or a named owner read, or keep it under the storage owner`
-    );
-  }
+  errors.push(...supportFindings(resolvedRoot));
   return errors;
 }
 
@@ -191,20 +187,15 @@ function storageTestSupportImports(path, relativePath, source) {
   return errors;
 }
 
-/**
- * Lists every storage access in NanoCore test support outside the storage owner, as `path:line`.
- * The same syntactic detector and the same owner as for test files apply, with no filename filter, so
- * nested worker modules count.
- */
-export function supportStorageAccesses(root) {
-  const resolvedRoot = resolve(root);
+/** Checks shared setup, including nested worker modules that are not test files. */
+function supportFindings(resolvedRoot) {
   const base = join(resolvedRoot, NANOCORE_ROOT);
   if (!existsSync(base)) return [];
   const result = [];
   for (const path of sourceFiles(base)) {
     const relativePath = relative(resolvedRoot, path).split('\\').join('/');
     if (TEST_FILE.test(path) || !NANOCORE_SUPPORT_FILE.test(relativePath)) continue;
-    if (STORAGE_OWNER_TEST_ROOTS.some((prefix) => relativePath.startsWith(prefix))) continue;
+    const storageOwner = STORAGE_OWNER_TEST_ROOTS.some((prefix) => relativePath.startsWith(prefix));
     const source = ts.createSourceFile(
       path,
       readFileSync(path, 'utf8'),
@@ -212,9 +203,20 @@ export function supportStorageAccesses(root) {
       true
     );
     visit(source, (node) => {
-      if (!testStorageAccess(node) && !importsStorageTestSupport(relativePath, node)) return;
-      const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
-      result.push(`${path}:${line}`);
+      if (ts.isIdentifier(node) && /^(?:useModelProvider|oneWorkerPerSandbox)$/u.test(node.text)) {
+        result.push(finding(path, source, node, `retired setup helper ${node.text}`));
+      }
+      if (storageOwner) return;
+      if (testStorageAccess(node) || importsStorageTestSupport(relativePath, node)) {
+        result.push(
+          finding(
+            path,
+            source,
+            node,
+            'test support reads storage around its owner; use an owner operation or a named owner read, or keep it under the storage owner'
+          )
+        );
+      }
     });
   }
   return result;
