@@ -1185,3 +1185,144 @@ test('Goal record boundary rejects private goals/* imports and raw Goal reads ou
     });
   }
 });
+
+const previewPath = `${core}/capability/mcp-discovery-preview.ts`;
+const claimOwnerPath = `${core}/vault/vault-claim.ts`;
+const sharedOpenerPath = `${core}/runtime/team-tool-credentials.ts`;
+
+function structureRefusal(root) {
+  try {
+    return { refused: false, text: JSON.stringify(analyzeStructure(root).findings) };
+  } catch (error) {
+    return { refused: true, text: String(error?.message ?? error) };
+  }
+}
+
+function assertStructureRefuses(root, pattern, label) {
+  const outcome = structureRefusal(root);
+  assert.equal(outcome.refused || pattern.test(outcome.text), true, `${label}: ${outcome.text}`);
+  assert.match(outcome.text, pattern, label);
+}
+
+const claimOwner = [
+  'export async function claimVaultValue() { return null; }',
+  'export async function recordVaultUseDeliveredOffMain() {}',
+  '',
+].join('\n');
+
+test('D20 refuses retired preview opener forms and direct Vault claim use outside the shared opener', () => {
+  const allowed = {
+    [claimOwnerPath]: claimOwner,
+    [sharedOpenerPath]: [
+      "import { claimVaultValue, recordVaultUseDeliveredOffMain } from '../vault/vault-claim.js';",
+      'export async function openClaimedVaultGrants() {',
+      '  await claimVaultValue();',
+      '  await recordVaultUseDeliveredOffMain();',
+      '}',
+      '',
+    ].join('\n'),
+    [`${core}/runtime/worker-secrets.ts`]: [
+      "import { claimVaultValue } from '../vault/vault-claim.js';",
+      'export async function openWorkerSecret() { return claimVaultValue(); }',
+      '',
+    ].join('\n'),
+    [`${core}/providers/vault-credential-resolver.ts`]: [
+      "import { claimVaultValue } from '../vault/vault-claim.js';",
+      'export async function resolveProviderCredential() { return claimVaultValue(); }',
+      '',
+    ].join('\n'),
+    [previewPath]: [
+      "import { recordServerAuditEvent } from '../audit-events.js';",
+      'export async function previewMcpDiscovery() {',
+      "  await recordServerAuditEvent('administration.mcp-discovery-preview');",
+      '}',
+      '',
+    ].join('\n'),
+    [`${core}/audit-events.ts`]: 'export async function recordServerAuditEvent() {}\n',
+  };
+
+  withTree(allowed, (root) => {
+    assert.doesNotThrow(() => analyzeStructure(root));
+  });
+
+  const retired = [
+    [
+      'preview defines assertCurrentInjections',
+      {
+        ...allowed,
+        [previewPath]: [
+          'export async function previewMcpDiscovery() {}',
+          'async function assertCurrentInjections() {}',
+          '',
+        ].join('\n'),
+      },
+      /mcp-discovery-preview\.ts.*assertCurrentInjections|assertCurrentInjections.*mcp-discovery-preview/,
+    ],
+    [
+      'preview defines materialChanged',
+      {
+        ...allowed,
+        [previewPath]: [
+          'export async function previewMcpDiscovery() {}',
+          'function materialChanged() { return new Error("changed"); }',
+          '',
+        ].join('\n'),
+      },
+      /mcp-discovery-preview\.ts.*materialChanged|materialChanged.*mcp-discovery-preview/,
+    ],
+    [
+      'preview imports claimVaultValue',
+      {
+        ...allowed,
+        [previewPath]: [
+          "import { claimVaultValue } from '../vault/vault-claim.js';",
+          'export async function previewMcpDiscovery() { return claimVaultValue(); }',
+          '',
+        ].join('\n'),
+      },
+      /mcp-discovery-preview\.ts.*claimVaultValue|claimVaultValue.*mcp-discovery-preview/,
+    ],
+    [
+      'preview imports claimVaultValue under an alias',
+      {
+        ...allowed,
+        [previewPath]: [
+          "import { claimVaultValue as openPreviewClaim } from '../vault/vault-claim.js';",
+          'export async function previewMcpDiscovery() { return openPreviewClaim(); }',
+          '',
+        ].join('\n'),
+      },
+      /mcp-discovery-preview\.ts.*claimVaultValue|claimVaultValue.*mcp-discovery-preview|openPreviewClaim/,
+    ],
+    [
+      'preview calls recordVaultUseDeliveredOffMain',
+      {
+        ...allowed,
+        [previewPath]: [
+          "import { recordVaultUseDeliveredOffMain } from '../vault/vault-claim.js';",
+          'export async function previewMcpDiscovery() { await recordVaultUseDeliveredOffMain(); }',
+          '',
+        ].join('\n'),
+      },
+      /mcp-discovery-preview\.ts.*recordVaultUseDeliveredOffMain|recordVaultUseDeliveredOffMain.*mcp-discovery-preview/,
+    ],
+    [
+      'MCP gateway claims Vault material outside the shared opener',
+      {
+        ...allowed,
+        [`${core}/capability/worker-mcp-gateway.ts`]: [
+          "import { claimVaultValue } from '../vault/vault-claim.js';",
+          'export async function openGatewayCredential() { return claimVaultValue(); }',
+          '',
+        ].join('\n'),
+      },
+      /worker-mcp-gateway\.ts.*claimVaultValue|claimVaultValue.*worker-mcp-gateway/,
+    ],
+  ];
+
+  for (const [label, files, pattern] of retired) {
+    withTree(files, (root) => {
+      assertStructureRefuses(root, pattern, label);
+    });
+  }
+});
