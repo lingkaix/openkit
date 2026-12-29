@@ -2,10 +2,10 @@
 status: Accepted
 id: boot_host_eligibility
 date: "2026-12-29"
-level: L1
-decider: "LINE-M (implementation) with independent LINE-Q format review under ENG-FORMAT-GRANT-020-1224"
-ruling: "ENG-MULTI-HOST-1212, SUP-M4-TWO-TARGET-1227, LINE-M 690346ac (brief-rc9-host-eligibility-1229.md 319ec8806649)"
-discussion: "brief-rc9-host-eligibility-1229.md"
+level: L2
+decider: "Delegated independent non-author format reviewer (LINE-Q) for the L2 retained BootV1 member under ENG-FORMAT-GRANT-020-1224; LINE-M for L1 implementation only"
+ruling: "ENG-MULTI-HOST-1212, SUP-M4-TWO-TARGET-1227, ENG-FORMAT-GRANT-020-1224, LINE-Q 1e65c97b (independent non-author FORMAT YES on 4c7a43a35845), LINE-M 690346ac (brief-rc9-host-eligibility-1229.md 319ec8806649) and 7680034c (L1 production code YES)"
+discussion: "brief-rc9-host-eligibility-1229.md, LINE-Q 1e65c97b, LINE-M 7680034c"
 supersedes: "none"
 ---
 
@@ -39,7 +39,7 @@ Engineering Doctrine D-P4, D-P6, D-P8, and D-P15; Core anchors A-STO-43, A-RUN-7
 
 - `packages/config-schema/src/server.ts` exports `OpenKitNanoHostAdditionalIdentityIdsSchema` and `addNanoHostIdentityIssues`, reused by `packages/config-schema/src/boot.ts` in `BootNanoHostConfigSchema`.
 - `apps/nanocore/src/config/boot-config.ts` records canonical sorted `additionalIdentityIds` on `BootLaunchView['nanohost']` and compares canonical sets in `compareBootLaunchView` (omission, `[]`, reordering, and reverting to the launch set report no drift; adding or removing a member reports `nanohost.transport`; malformed on-disk `boot.jsonc` reports `unreadableOnDisk: true`).
-- `packages/config-schema/README.md`, `apps/nanocore/src/config/README.md`, `apps/nanocore/README.md`, and `docs/INDEX.md` document `BootV1.nanohost.additionalIdentityIds` and restart-only observation.
+- `packages/config-schema/README.md`, `apps/nanocore/src/config/README.md`, and `apps/nanocore/README.md` document `BootV1.nanohost.additionalIdentityIds` and restart-only observation, and `skills/openkit-ops/scripts/openkit` is regenerated for the updated `BootV1` schema.
 
 ## Reasoning
 
