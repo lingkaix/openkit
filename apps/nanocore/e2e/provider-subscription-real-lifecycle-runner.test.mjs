@@ -1651,6 +1651,147 @@ test('attempts storage drain after close failure and retains the root without sp
   }
 });
 
+test('reports interruption without PASS when SIGINT arrives during final process-group shutdown', async () => {
+  // Subcase A: happy single run receives SIGINT during final TERM and stops cleanly (ESRCH).
+  {
+    const source = writeAuthSource();
+    const testRoot = mkdtempSync(join(tmpdir(), 'openkit-c05-final-stop-sigint-'));
+    const evidenceDir = join(testRoot, 'evidence');
+    const signalTarget = new EventEmitter();
+    const { options, runRoots } = passingLifecycleSeams(LIFECYCLE_SCRIPT());
+    const stdoutLines = [];
+
+    try {
+      const outcome = await runProviderSubscriptionRealLifecycleTest({
+        ...options,
+        env: {
+          ...enabledRunnerEnv(source.path, evidenceDir),
+          OPENKIT_E2E_LIFECYCLE_RUN_COUNT: '1',
+        },
+        killProcess: (_target, signal) => {
+          if (signal === 'SIGTERM') {
+            signalTarget.emit('SIGINT');
+            return true;
+          }
+          if (signal === 0)
+            throw Object.assign(new Error('process group not found'), { code: 'ESRCH' });
+          throw new Error(`unexpected cleanup signal: ${signal}`);
+        },
+        signalTarget,
+        stdout: (line) => stdoutLines.push(line),
+      }).then(
+        (result) => ({ error: undefined, result }),
+        (error) => ({ error, result: undefined })
+      );
+      const evidence = readRunnerEvidence(evidenceDir);
+
+      assert.equal(outcome.result, undefined);
+      assert.match(outcome.error?.message ?? '', /interrupted/i);
+      assert.equal(
+        stdoutLines.some((line) => line.includes('PASS')),
+        false
+      );
+      assert.equal(existsSync(runRoots[0]), false);
+      assert.equal(evidence.status, 'failed');
+      assert.deepEqual(
+        evidence.runs[0],
+        failedRunSummary({
+          cleanupCompleted: true,
+          completed: true,
+          errorEvents: false,
+          eventsObserved: 2,
+          outputNonEmpty: true,
+          phase: 'cleanup',
+          streamHttpStatus: 200,
+          temporaryRootRemoved: true,
+        })
+      );
+    } finally {
+      for (const runRoot of runRoots) rmSync(runRoot, { force: true, recursive: true });
+      rmSync(testRoot, { force: true, recursive: true });
+      source.cleanup();
+    }
+  }
+
+  // Subcase B: primary failure + SIGINT at final TERM + unknown EPERM preserves primary failure and retains root.
+  {
+    const source = writeAuthSource();
+    const testRoot = mkdtempSync(join(tmpdir(), 'openkit-c05-final-stop-sigint-unknown-'));
+    const evidenceDir = join(testRoot, 'evidence');
+    const signalTarget = new EventEmitter();
+    const primaryFailure = new Error('primary lifecycle failure before final stop');
+    const epermFailure = Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+    const { fetcher } = scriptedFetcher(LIFECYCLE_SCRIPT());
+    const stdoutLines = [];
+    let statusReads = 0;
+    let runRoot;
+
+    try {
+      const outcome = await runProviderSubscriptionRealLifecycleTest({
+        env: {
+          ...enabledRunnerEnv(source.path, evidenceDir),
+          OPENKIT_E2E_LIFECYCLE_RUN_COUNT: '1',
+        },
+        fetchImpl: async (url, init) => {
+          if (String(url).endsWith('/api/health')) {
+            return { ok: true, status: 200, text: async () => '{"status":"ok"}' };
+          }
+          if (String(url).endsWith('/api/app/operations/provider-subscription.account-status')) {
+            statusReads += 1;
+            if (statusReads === 2) throw primaryFailure;
+          }
+          return fetcher(url, init);
+        },
+        killProcess: (_target, signal) => {
+          if (signal === 'SIGTERM') {
+            signalTarget.emit('SIGINT');
+            return true;
+          }
+          if (signal === 0) throw epermFailure;
+          throw new Error(`unexpected cleanup signal: ${signal}`);
+        },
+        prepareCredential: async () => {},
+        signalTarget,
+        spawnProcess: (_command, _args, spawnOptions) => {
+          runRoot = spawnOptions.env.TMPDIR;
+          return { pid: 9_968, ref: () => {} };
+        },
+        stdout: (line) => stdoutLines.push(line),
+      }).then(
+        (result) => ({ error: undefined, result }),
+        (error) => ({ error, result: undefined })
+      );
+      const evidence = readRunnerEvidence(evidenceDir);
+
+      assert.equal(outcome.result, undefined);
+      assert.equal(outcome.error, primaryFailure);
+      assert.equal(
+        stdoutLines.some((line) => line.includes('PASS')),
+        false
+      );
+      assert.equal(existsSync(runRoot), true);
+      assert.equal(evidence.status, 'failed');
+      assert.deepEqual(
+        evidence.runs[0],
+        failedRunSummary({
+          cleanupCompleted: false,
+          completed: true,
+          errorEvents: false,
+          eventsObserved: 2,
+          outputNonEmpty: true,
+          phase: 'public-lifecycle',
+          streamHttpStatus: 200,
+          temporaryRootRemoved: false,
+        })
+      );
+    } finally {
+      if (runRoot) rmSync(runRoot, { force: true, recursive: true });
+      rmSync(testRoot, { force: true, recursive: true });
+      source.cleanup();
+    }
+  }
+});
+
 test('writes exclusive redacted failure evidence when the build artifact is missing', async () => {
   const source = writeAuthSource();
   const testRoot = mkdtempSync(join(tmpdir(), 'openkit-c05-missing-build-'));

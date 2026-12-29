@@ -387,9 +387,14 @@ async function runOneLifecycle(index, config, options, interruption) {
     cleanupError = new Error('Disposable lifecycle cleanup did not complete.');
   }
 
-  if (lifecycleFailed || !cleanupCompleted) {
+  const interruptionError = interruption.getError();
+  if (lifecycleFailed || !cleanupCompleted || interruptionError !== undefined) {
     return {
-      error: lifecycleFailed ? lifecycleError : cleanupError,
+      error: lifecycleFailed
+        ? lifecycleError
+        : !cleanupCompleted
+          ? cleanupError
+          : interruptionError,
       failed: true,
       result: {
         runIndex: index,
