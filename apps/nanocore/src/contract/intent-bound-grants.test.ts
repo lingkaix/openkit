@@ -530,7 +530,8 @@ describe('Goal Task intent-bound grants (gh-698)', () => {
     expect(next.input).not.toContain(withheld);
     await finish(next);
     const { dataRoot } = goal.core();
-    await goal.crash();
+    await goal.host.disconnect();
+    await goal.core().stop();
     try {
       const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
       const receipt = await getCoreStorageClient(dataRoot).read(

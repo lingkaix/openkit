@@ -62,6 +62,10 @@ import {
 } from '../history/pending-request-operations.js';
 import { registerAppApiRoute } from '../openapi.js';
 import { OperationError, projectOperationError } from '../operation-error.js';
+import {
+  declareShutdownRejection,
+  finishDeclaredShutdown,
+} from '../test-support/declared-shutdown.js';
 import { ControlStoreBusyError, controlStoreFor } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
@@ -90,10 +94,6 @@ import {
 } from './lifecycle-commit-p03.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 import { type StorageWorkerReply, wireStorageWorker } from './storage-worker.js';
-import {
-  declareShutdownRejection,
-  finishDeclaredShutdown,
-} from './test-support/declared-shutdown-rejection.js';
 import { workspaceGenerationTarget } from './workspace-target.js';
 
 const WORKSPACE_ID = 'ws_00000000-0000-7000-8000-000000000011';

@@ -29,6 +29,7 @@ import {
   readCoreJournal,
   readServerOwnerJournal,
 } from './migrate.js';
+import { withReadOnlySqliteCopy } from './test-support/read-sqlite-copy.js';
 import { coreTarget, nanohostTarget } from './workspace-target.js';
 
 const SHIPPED_DRIZZLE_DIR = fileURLToPath(new URL('../../drizzle', import.meta.url));
@@ -742,25 +743,16 @@ describe('database upgrade admission at start, restore, and serving boundaries (
 
     await withCwd(v1Workdir, async () => {
       // Direct current-schema guards refuse both out-of-date databases.
-      const coreRo = new Database(coreDbPath(dataRoot), { fileMustExist: true, readonly: true });
-      try {
+      withReadOnlySqliteCopy(coreDbPath(dataRoot), (coreRo) => {
         expect(() => assertCurrentCoreSchema(coreRo, () => new Database(':memory:'))).toThrow(
           /behind the shipped schema|must be migrated/i
         );
-      } finally {
-        coreRo.close();
-      }
-      const nhRo = new Database(serverStoragePath(dataRoot, 'nanohost'), {
-        fileMustExist: true,
-        readonly: true,
       });
-      try {
+      withReadOnlySqliteCopy(serverStoragePath(dataRoot, 'nanohost'), (nhRo) => {
         expect(() =>
           assertCurrentServerOwnerSchema(nhRo, 'nanohost', () => new Database(':memory:'))
         ).toThrow(/recovery-required/);
-      } finally {
-        nhRo.close();
-      }
+      });
 
       // The storage worker refuses to open either out-of-date database to serve traffic.
       await expect(

@@ -1478,8 +1478,10 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     );
     expect(received.filter((m) => m === 'crash')).toHaveLength(1);
 
-    // Restart Core with an explicit Policy require_approval rule!
+    // Crash Core, recover on the same root, then stop cleanly for Policy setup.
     await core.kill();
+    core = await startCore({ dataRoot: core.dataRoot, mode: 'server', env: local.env });
+    await core.stop();
     await arrangeActionRules(core.dataRoot, team.administrator.userId, [
       {
         workspaceId: team.workspaceId,

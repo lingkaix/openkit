@@ -22,13 +22,14 @@ import {
   policyRevisionKind,
 } from '../policy/policy-revision-kind.js';
 import { toStoragePolicyActor } from '../policy/policy-storage.js';
-import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
+import { EMPTY_POLICY_DOCUMENT, validatePolicyDocument } from '../policy/statements.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { writeInstallationAuditIdInTx } from './installation-audit.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 import type { StorageCaller } from './storage-caller.js';
+import { withReadOnlySqliteCopy } from './test-support/read-sqlite-copy.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { coreTarget } from './workspace-target.js';
 
@@ -1825,8 +1826,7 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
     expect(published.outcome).toBe('active');
     await expect(applyPolicyOffline(wrongCredential)).rejects.toMatchObject({ status: 403 });
     expect(await applyPolicyOffline(request)).toEqual({ ...published, replayed: true });
-    const check = new Database(h.sharedWorkspaceDbPath, { readonly: true });
-    try {
+    withReadOnlySqliteCopy(h.sharedWorkspaceDbPath, (check) => {
       expect(
         check
           .prepare('SELECT claim, disposition FROM pending_requests WHERE request_id=?')
@@ -1838,9 +1838,7 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
           .pluck()
           .get(approvalRequestId)
       ).toBe(1);
-    } finally {
-      check.close();
-    }
+    });
   });
 
   it('runs offline break-glass apply only when Core is stopped with exclusive lock, exact confirmation, and eligible admin authority', async () => {
@@ -1992,5 +1990,102 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
     );
     expect(headAfter.headRevisionId).toBe(applied.revisionId);
     expect(headAfter.revision.document.statements.map((s) => s.id)).toEqual(['offline-ban']);
+  });
+
+  it('refuses even an inactive Goal delegation on standing import or preview without changing stored revisions', async () => {
+    const h = createHarness({ skipInitialPolicy: true });
+    cleanups.push(h.close);
+    const workspaceId = h.sharedWorkspaceId;
+    const delegation: PolicyDocumentV1['statements'][number] = {
+      id: 'goal-domain',
+      kind: 'delegation',
+      state: 'inactive',
+      purpose: 'goal-domain',
+      author: { kind: 'human', id: h.adminUserId },
+      authority: { kind: 'human', userId: h.adminUserId },
+      authoredAt: PAST,
+      delegate: { kind: 'agent', id: 'goal-coordinator' },
+      source: {
+        workspaceId,
+        goalId: 'goal',
+        intentRevision: 2,
+        commandRequestId: randomUUID(),
+        rootCardId: null,
+      },
+      scope: {
+        subjects: [{ kind: 'agent', id: 'design-worker' }],
+        actions: ['turn.run'],
+        resources: [{ kind: 'mcp-tool', workspaceId, serverId: 'issues', toolName: 'read' }],
+      },
+      lifetime: { anchor: { owner: { kind: 'workspace', workspaceId }, kind: 'goal', id: 'goal' } },
+    };
+    const document = { schemaVersion: 1 as const, statements: [delegation] };
+    expect(validatePolicyDocument(document)).toEqual(document);
+
+    const coreDb = new Database(coreDbPath(h.dataRoot));
+    try {
+      expect(() =>
+        controlStoreFor(coreDb).write((tx) =>
+          ensureInitialPolicyRevisionInTx(
+            tx,
+            { kind: 'server' },
+            {
+              origin: 'shipped-defaults',
+              sourceFormat: 'shipped-template-v1',
+              sourceDigest: policyDigest(document),
+              sourceReason: 'Attempt initial Server Policy with inactive Goal delegation.',
+              document,
+              auditAction: 'core.initialize',
+            }
+          )
+        )
+      ).toThrow(/A Goal delegation belongs to its Goal command\./);
+    } finally {
+      controlStoreFor(coreDb).closeClean();
+    }
+
+    withReadOnlySqliteCopy(coreDbPath(h.dataRoot), (db) => {
+      expect(db.prepare('SELECT COUNT(*) FROM policy_revisions').pluck().get()).toBe(0);
+      expect(
+        db
+          .prepare('SELECT COUNT(*) FROM sqlite_schema WHERE name=?')
+          .pluck()
+          .get('policy_revision_delegations')
+      ).toBe(0);
+    });
+
+    // Live standing Policy preview also refuses an inactive Goal delegation and leaves the head unchanged.
+    const live = createHarness();
+    cleanups.push(live.close);
+    const service = createRevisionService();
+    const headBefore = await service.readHead<PolicyDocumentV1>(
+      live.dataRoot,
+      'policy',
+      { kind: 'server' },
+      live.adminCaller
+    );
+    await expect(
+      service.preview(
+        live.dataRoot,
+        'policy',
+        { kind: 'server' },
+        {
+          expectedHeadRevisionId: headBefore.headRevisionId,
+          proposed: JSON.stringify(document),
+          rationale: 'Attempt inactive Goal delegation on standing Policy',
+          proposer: { kind: 'human', id: live.adminUserId },
+          serverMode: true,
+        },
+        live.adminCaller
+      )
+    ).rejects.toMatchObject({ code: 'invalid_request' });
+    const headAfter = await service.readHead<PolicyDocumentV1>(
+      live.dataRoot,
+      'policy',
+      { kind: 'server' },
+      live.adminCaller
+    );
+    expect(headAfter.headRevisionId).toBe(headBefore.headRevisionId);
+    expect(headAfter.revision.document).toEqual(headBefore.revision.document);
   });
 });

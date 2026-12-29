@@ -2,13 +2,11 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect } from 'vitest';
 import { workerPlaceStorageOperations } from '../runtime/worker-work-place.js';
-import {
-  getCoreStorageClient,
-  shutdownAllCoreStorageClients,
-} from '../storage/core-write-entry.js';
+import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { nanohostTarget } from '../storage/workspace-target.js';
 import { type Core, type CoreStart, ok, startCore } from './core-process.js';
+import { declareShutdownRejection, finishDeclaredShutdown } from './declared-shutdown.js';
 import {
   completeTurn,
   type OutsideHost,
@@ -147,7 +145,9 @@ export async function killWithConversationOnRecord(
   await expect.poll(conversation, PATIENCE).not.toBeNull();
   await core.kill();
   // Only now, because the connection of the case cannot close while Core still runs.
-  await shutdownAllCoreStorageClients();
+  // The killed Core intentionally left crashed WAL sidecars that the next start recovers.
+  declareShutdownRejection(dataRoot);
+  await finishDeclaredShutdown(dataRoot, [() => shutdownCoreStorageClient(dataRoot)]);
 }
 
 /** Ends the processes of Core and of its connection to the Host, without any shutdown work. */

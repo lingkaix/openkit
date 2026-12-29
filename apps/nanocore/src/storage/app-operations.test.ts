@@ -20,6 +20,7 @@ import { allocateAppId } from '../generative-kernel/uuid.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { lightAppDbPath } from './fs-layout.js';
+import { withReadOnlySqliteCopy } from './test-support/read-sqlite-copy.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { lightAppTarget, workspaceGenerationTarget } from './workspace-target.js';
 
@@ -573,27 +574,22 @@ it.each(['before', 'after'])(
     );
     expect(child.status, child.stderr).toBe(when === 'before' ? 71 : 72);
     expect(existsSync(root)).toBe(when === 'after');
-    const candidate = new Database(join(when === 'before' ? stage : root, 'data.sqlite'), {
-      readonly: true,
-      fileMustExist: true,
-    });
     const receipt = 'SELECT * FROM idempotency_requests WHERE request_id=?';
-    const original = candidate.prepare(receipt).get(proposal.requestId);
-    candidate.close();
+    const original = withReadOnlySqliteCopy(
+      join(when === 'before' ? stage : root, 'data.sqlite'),
+      (candidate) => candidate.prepare(receipt).get(proposal.requestId)
+    );
     expect(original).toBeDefined();
     expect((await operations['kernel.apps.list']({ workspaceId }, caller)).totalItems).toBe(
       when === 'after' ? 1 : 0
     );
     await expect(log()).resolves.toMatchObject({ appId });
     expect(existsSync(stage)).toBe(false);
-    const actual = new Database(target.dbPath, { readonly: true, fileMustExist: true });
-    try {
+    withReadOnlySqliteCopy(target.dbPath, (actual) => {
       const committed = actual.prepare(receipt).all(proposal.requestId);
       expect(committed).toHaveLength(1);
       if (when === 'after') expect(committed[0]).toEqual(original);
-    } finally {
-      actual.close();
-    }
+    });
   },
   25000
 );

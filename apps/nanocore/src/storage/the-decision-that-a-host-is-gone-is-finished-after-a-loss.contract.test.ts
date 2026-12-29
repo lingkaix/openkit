@@ -17,6 +17,10 @@ import {
   startCore,
   unknownErrorOf,
 } from '../test-support/core-process.js';
+import {
+  declareShutdownRejection,
+  finishDeclaredShutdown,
+} from '../test-support/declared-shutdown.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   configureNewHost,
@@ -29,9 +33,10 @@ import {
 } from '../test-support/outside-host.js';
 import * as files from '../test-support/worker-files.js';
 import { crash, PATIENCE } from '../test-support/worker-files.js';
-import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { shutdownAllCoreStorageClients, shutdownCoreStorageClient } from './core-write-entry.js';
 import { coreDbPath, serverStoragePath, workspaceGenerationPath } from './fs-layout.js';
 import { fenceHost, requestHostFence } from './test-support/fenced-host.js';
+import { withReadOnlySqliteCopy } from './test-support/read-sqlite-copy.js';
 
 /*
  * The decision that a Host never comes back is a request in the Core store, the decision in the store of
@@ -68,6 +73,12 @@ afterAll(async () => {
 
 const start = ({ dataRoot }: Core) =>
   startCore({ dataRoot, mode: 'server', identified: true, ...SHORT_SILENCE });
+
+/** Closes the test's storage client on a root whose Core was SIGKILLed and will recover on next start. */
+async function closeAfterCrash(dataRoot: string): Promise<void> {
+  declareShutdownRejection(dataRoot);
+  await finishDeclaredShutdown(dataRoot, [() => shutdownCoreStorageClient(dataRoot)]);
+}
 
 /** Changes one database of a running deployment. The change is undone before the next start. */
 function change(path: string, sql: string): void {
@@ -133,7 +144,7 @@ it('finishes a decision once when Core ended before it wrote the outcome', async
   await crash(work);
   // Another person decided than the one who reads it later.
   await fenceHost(work.core.dataRoot, HOST, owner.userId);
-  await shutdownAllCoreStorageClients();
+  await closeAfterCrash(work.core.dataRoot);
 
   const core = await start(work.core);
   await files.released(core, seed);
@@ -150,7 +161,7 @@ it('names the person who fenced the Host, when another one sends a request befor
   const { core: before, host } = await openWorkers(seed);
   await crash({ core: before, host });
   await fenceHost(before.dataRoot, HOST, owner.userId);
-  await shutdownAllCoreStorageClients();
+  await closeAfterCrash(before.dataRoot);
   const core = await start(before);
   // The start of Core adds the outcome. Here it is as if the store had refused that.
   await expect.poll(async () => (await records(core)).length, PATIENCE).toBe(2);
@@ -172,7 +183,7 @@ it('keeps only the places of its own Host when another release wrote the outcome
   const { dataRoot } = work.core;
   await fenceHost(dataRoot, HOST, owner.userId);
   await settleHostFencesOffMain(dataRoot, { hostId: HOST, notDoneBecause: null });
-  await shutdownAllCoreStorageClients();
+  await closeAfterCrash(dataRoot);
   const version = (value: number) =>
     change(
       coreDbPath(dataRoot),
@@ -202,7 +213,7 @@ it('records that nothing came of a request when Core ended before the decision',
   const { core: before, host } = await openWorkers(seed);
   await crash({ core: before, host });
   await requestHostFence(before.dataRoot, HOST, owner.userId);
-  await shutdownAllCoreStorageClients();
+  await closeAfterCrash(before.dataRoot);
 
   const core = await start(before);
   const interrupted = [requested(owner), notDone(owner, 'nanohost_fence_interrupted')];
@@ -304,12 +315,12 @@ it('records why nothing came of a request when the Host calls before the decisio
   const { core: before, host } = await openWorkers(seed);
   await crash({ core: before, host });
   const { dataRoot } = before;
-  const count = (action: string) => {
-    const database = new Database(coreDbPath(dataRoot), { readonly: true });
-    const found = database.prepare('SELECT 1 FROM audit_events WHERE action = ?').all(action);
-    database.close();
-    return found.length;
-  };
+  const count = (action: string) =>
+    withReadOnlySqliteCopy(
+      coreDbPath(dataRoot),
+      (database) =>
+        database.prepare('SELECT 1 FROM audit_events WHERE action = ?').all(action).length
+    );
   /** Another person sends the same request at that moment. */
   const alsoAsks = () =>
     change(
@@ -350,7 +361,7 @@ it('records why nothing came of a request when the Host calls before the decisio
   await expect(operations['nanohost.fence'](input, context)).rejects.toMatchObject({
     code: 'nanohost_not_silent',
   });
-  await shutdownAllCoreStorageClients();
+  await closeAfterCrash(dataRoot);
   const core = await start(before);
   // Only the start of Core ended the request of the other person.
   const told = await records(core);

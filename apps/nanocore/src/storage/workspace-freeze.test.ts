@@ -5,6 +5,10 @@ import { MessageChannel, type MessagePort, type Worker } from 'node:worker_threa
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { auditStorageOperations } from '../audit-events.js';
+import {
+  declareShutdownRejection,
+  finishDeclaredShutdown,
+} from '../test-support/declared-shutdown.js';
 import { CoreStorageClient, type StorageDbTarget } from './core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
@@ -15,10 +19,6 @@ import { lightAppDbPath } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { wireStorageWorker } from './storage-worker.js';
-import {
-  declareShutdownRejection,
-  finishDeclaredShutdown,
-} from './test-support/declared-shutdown-rejection.js';
 import {
   addUserDatabase,
   createStorageFixture,

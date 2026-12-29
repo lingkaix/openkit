@@ -40,6 +40,10 @@ import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
 import { configStorageOperations } from '../storage-operations/config.js';
 import { storageOperationRegistry } from '../storage-worker-entry.js';
 import { disposeCores, seedTeam } from '../test-support/core-process.js';
+import {
+  declareShutdownRejection,
+  finishDeclaredShutdown,
+} from '../test-support/declared-shutdown.js';
 import { createDataRootAdminOperationImplementations } from '../workspace/data-root-admin-operations.js';
 import { sealDataRootBackup } from '../workspace/data-root-backup.js';
 import { captureDataRoot } from '../workspace/data-root-capture.js';
@@ -52,10 +56,6 @@ import { bindCoreSqlite } from './db.js';
 import { coreDbPath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { wireStorageWorker } from './storage-worker.js';
-import {
-  declareShutdownRejection,
-  finishDeclaredShutdown,
-} from './test-support/declared-shutdown-rejection.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from './test-support/local-user.js';
 import {
   addUserDatabase,

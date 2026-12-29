@@ -15,6 +15,10 @@ import {
 } from '../runtime/execution-turn-storage-ops.js';
 import { readWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import { type Core, disposeCores, ok } from '../test-support/core-process.js';
+import {
+  declareShutdownRejection,
+  finishDeclaredShutdown,
+} from '../test-support/declared-shutdown.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   completeTurn,
@@ -26,7 +30,7 @@ import {
 } from '../test-support/outside-host.js';
 import * as files from '../test-support/worker-files.js';
 import { crash, PATIENCE, restart, type WorkWithFiles } from '../test-support/worker-files.js';
-import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { shutdownAllCoreStorageClients, shutdownCoreStorageClient } from './core-write-entry.js';
 import { coreDbPath, serverStoragePath, workspaceGenerationPath } from './fs-layout.js';
 
 /*
@@ -40,6 +44,12 @@ import { coreDbPath, serverStoragePath, workspaceGenerationPath } from './fs-lay
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
+
+/** Closes the loss-window storage step on a crashed root before restarting Core to recover it. */
+async function closeAfterCrash(dataRoot: string): Promise<void> {
+  declareShutdownRejection(dataRoot);
+  await finishDeclaredShutdown(dataRoot, [() => shutdownCoreStorageClient(dataRoot)]);
+}
 
 beforeAll(async () => {
   provider = await startModelProvider();
@@ -266,6 +276,10 @@ describe('the end of a Sandbox', () => {
     ).rejects.toMatchObject(refused);
     await expect(complete(core, replacedBy(sandbox, replaced))).rejects.toMatchObject(refused);
     expect(await heldBy(work)).toMatchObject({ sandboxRuntimeId });
+    await closeAfterCrash(core.dataRoot);
+    const recovered = await restart(core);
+    expect(await heldSandboxes(recovered)).toMatchObject([{ target: { sandboxRuntimeId } }]);
+    await recovered.stop();
   });
 
   it('is proved by another process of the Host only for the connections that Core knows as closed, and only for this place', async () => {
@@ -333,6 +347,10 @@ describe('the end of a Sandbox', () => {
     expect(await readWorkerStorageBindingOffMain(core.dataRoot, sandbox.storageRef!)).toMatchObject(
       { state: 'idle' }
     );
+    await closeAfterCrash(core.dataRoot);
+    const recovered = await restart(core);
+    expect(await heldSandboxes(recovered)).toEqual([]);
+    await recovered.stop();
   });
 
   it('changes nothing for the next Sandbox of the same storage when Core reports it a second time', async () => {
@@ -341,7 +359,7 @@ describe('the end of a Sandbox', () => {
     const { workspaceId, owner } = seed.team;
     await crash(work);
     const first = await heldBy(work);
-    await shutdownAllCoreStorageClients();
+    await closeAfterCrash(core.dataRoot);
 
     const again = await restart(core);
     host.stops = true;
@@ -365,6 +383,12 @@ describe('the end of a Sandbox', () => {
     expect(await listOpenExecutionSandboxesOffMain(core.dataRoot)).toMatchObject([
       { sandboxRuntimeId: next!.sandboxRuntimeId, lifecycleState: next!.lifecycleState },
     ]);
+    await closeAfterCrash(core.dataRoot);
+    const recovered = await restart(again);
+    expect(await heldSandboxes(recovered)).toMatchObject([
+      { target: { sandboxRuntimeId: next!.sandboxRuntimeId } },
+    ]);
+    await recovered.stop();
   });
 
   it('is what the Host reads first after Core was lost between the decision to stop and the order for it', async () => {
@@ -418,6 +442,12 @@ describe('the end of a Sandbox', () => {
     expect(answer.objects.filter(({ id }) => id === sandboxRuntimeId)).toMatchObject([
       { want: 'absent' },
     ]);
+    await closeAfterCrash(core.dataRoot);
+    const recovered = await restart(core);
+    expect(await heldSandboxes(recovered)).toMatchObject([
+      { target: { sandboxRuntimeId }, state: { lifecycleState: 'closing' } },
+    ]);
+    await recovered.stop();
   });
 
   it('heals unfenced rc.6/rc.7 successor epoch rows on reconnect, omits the old Sandbox, and keeps the original fence immutable across later Epochs', async () => {

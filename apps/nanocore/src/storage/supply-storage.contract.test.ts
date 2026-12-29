@@ -2886,6 +2886,8 @@ describe('Supply storage and composition contract', () => {
       'retired-echo',
       `sha256:${'e'.repeat(64)}`
     );
+    damagedWs.fixture.workspace.close();
+    damagedWs.fixture.core.close();
     await shutdownCoreStorageClient(damagedWs.fixture.dataRoot, { drain: true });
 
     let wsReadErr: unknown;
@@ -2914,6 +2916,8 @@ describe('Supply storage and composition contract', () => {
       'legacy-stdio',
       `sha256:${'f'.repeat(64)}`
     );
+    damagedSrv.fixture.workspace.close();
+    damagedSrv.fixture.core.close();
     await shutdownCoreStorageClient(damagedSrv.fixture.dataRoot, { drain: true });
 
     const damagedSrvOps = createServerMcpOperationImplementations({

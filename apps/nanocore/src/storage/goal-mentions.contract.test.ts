@@ -1,6 +1,5 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import { disposeCores, ok, stopCores } from '../test-support/core-process.js';
 import {
@@ -15,6 +14,7 @@ import { type ModelProvider, startModelProvider } from '../test-support/model-pr
 import { seedWorkers, WORKER_AGENT, type WorkerSeed } from '../test-support/outside-host.js';
 import { useTool } from '../test-support/worker-tools.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
+import { withReadOnlySqliteCopy } from './test-support/read-sqlite-copy.js';
 import { workspaceTarget } from './workspace-target.js';
 
 let seed: WorkerSeed;
@@ -198,11 +198,11 @@ it('A-MED-27: a person sees the addressed note only with current access and gets
 
   // A person has no agent occurrence ID. Check by source, with a real agent mention as control.
   const { dataRoot } = goal.core();
-  await goal.crash();
+  await goal.host.disconnect();
+  await goal.core().stop();
   try {
     const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
-    const db = new Database(target.dbPath, { readonly: true });
-    try {
+    withReadOnlySqliteCopy(target.dbPath, (db) => {
       const receipts = db.prepare(
         "SELECT occurrence_id FROM agent_deliveries WHERE json_extract(payload_json, '$.source.sourceRef') = ?"
       );
@@ -210,9 +210,7 @@ it('A-MED-27: a person sees the addressed note only with current access and gets
         { occurrence_id: `mention:${control}:goal-holder` },
       ]);
       expect(receipts.all(`item:${id}`)).toEqual([]);
-    } finally {
-      db.close();
-    }
+    });
   } finally {
     await shutdownCoreStorageClient(dataRoot);
   }

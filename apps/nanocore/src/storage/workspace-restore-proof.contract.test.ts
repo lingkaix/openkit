@@ -37,6 +37,10 @@ import {
   workspaceRestoreServerPolicyNarrowingDigest,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
+import {
+  declareShutdownRejection,
+  finishDeclaredShutdown,
+} from '../test-support/declared-shutdown.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
 import {
   createVaultGrantOffMain,
@@ -64,7 +68,11 @@ import { admittedServerPolicyWithHead } from '../workspace/workspace-restore-ste
 import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { controlStoreFor } from './control-store.js';
-import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
+import {
+  getCoreStorageClient,
+  shutdownAllCoreStorageClients,
+  shutdownCoreStorageClient,
+} from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import { shutdownFileWorker } from './file-worker-client.js';
 import {
@@ -86,11 +94,25 @@ async function stop() {
   await shutdownFileWorker();
 }
 afterEach(async () => {
-  await stop();
-  for (const root of roots.splice(0)) {
+  const activeRoots = roots.splice(0);
+  const errors: unknown[] = [];
+  for (const root of activeRoots) {
+    try {
+      await finishDeclaredShutdown(root, [() => shutdownCoreStorageClient(root, { drain: true })]);
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  try {
+    await stop();
+  } catch (error) {
+    errors.push(error);
+  }
+  for (const root of activeRoots) {
     rmSync(root, { recursive: true, force: true });
     rmSync(`${root}.backups`, { recursive: true, force: true });
   }
+  if (errors.length > 0) throw errors[0];
 });
 function stored<T>(path: string, read: (db: Database.Database) => T): T {
   const db = new Database(path, { fileMustExist: true });
@@ -1298,6 +1320,7 @@ it.each(['inspect', 'finish', 'abandon', 'intact'] as const)(
         unreadableState: expect.arrayContaining(['Restore slot contents']),
       });
     } else {
+      declareShutdownRejection(dataRoot);
       const act =
         action === 'finish' ? finishWorkspaceRestoreAttempt : abandonWorkspaceRestoreAttempt;
       await expect(act(dataRoot, input)).rejects.toMatchObject({

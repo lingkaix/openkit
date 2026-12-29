@@ -68,6 +68,7 @@ import { agentScopeKey } from './lifecycle-bindings-agents.js';
 import { assertLifecycleEffects, declareLifecycleEffects } from './lifecycle-commit-p03.js';
 import { applyMigrations } from './migrate.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
+import { withReadOnlySqliteCopy } from './test-support/read-sqlite-copy.js';
 import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 import { coreTarget, nanohostTarget, workspaceTarget } from './workspace-target.js';
 
@@ -214,16 +215,13 @@ function states(generation: number) {
     workspaceId,
     generation
   );
-  const db = new Database(path, { readonly: true, fileMustExist: true });
-  try {
-    return db
+  return withReadOnlySqliteCopy(path, (db) =>
+    db
       .prepare(
         `SELECT json_extract(j.value,'$.state') AS state,json_extract(j.value,'$.active_turn_id') AS slot FROM control_threads t,json_each(t.agent_scopes_json) j`
       )
-      .all();
-  } finally {
-    db.close();
-  }
+      .all()
+  );
 }
 const stopped = [{ state: 'Stopped', slot: null }];
 

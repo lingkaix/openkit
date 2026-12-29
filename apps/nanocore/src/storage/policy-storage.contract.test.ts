@@ -1571,7 +1571,7 @@ describe('Policy Tier 1 storage contracts', () => {
   });
 
   it('A-POL-33/34: neither mutable inputs nor compiled copies can supply or replace the active Server Policy', async () => {
-    const { dataRoot, coreDb, workspaceId, ownerUserId, memberUserId } =
+    const { dataRoot, coreDb, workspaceDb, userDb, workspaceId, ownerUserId, memberUserId } =
       setupCoreWithUserAndWorkspace('openkit-pol-offmain-mutable-');
     const rawPolicy = {
       schemaVersion: 1 as const,
@@ -1633,6 +1633,8 @@ describe('Policy Tier 1 storage contracts', () => {
       ).rejects.toMatchObject({ code: 'policy_admission_unavailable', status: 503 });
     }
 
+    controlStoreFor(workspaceDb.sqlite).closeClean();
+    controlStoreFor(userDb.sqlite).closeClean();
     coreDb.sqlite.close();
     await shutdownCoreStorageClient(dataRoot);
     const imported = openCoreDb(dataRoot);
@@ -1651,6 +1653,7 @@ describe('Policy Tier 1 storage contracts', () => {
         }
       )
     );
+    controlStoreFor(imported.sqlite).closeClean();
     for (const [candidate, cached] of inputs) {
       const active = await readAdmittedPolicyDocumentOffMain(dataRoot, candidate, cached);
       expect(active).toEqual(captured);
