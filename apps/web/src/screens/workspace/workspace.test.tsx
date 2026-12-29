@@ -7845,11 +7845,14 @@ async function expectWelcome(client: CoreClient, role: 'administrator' | 'member
   );
   expect(client.operations['config.apply']).not.toHaveBeenCalled();
 
-  // The first Task path connects a provider and Host before activating the shipped environment.
+  // apps/web/README.md: first-run Server settings guidance belongs to administrators.
   for (const step of [
     'Connect an AI provider',
     'Connect a Host',
     'Prepare and activate the Worker environment',
+    /Settings\s*→\s*Configuration/i,
+    /default Worker/i,
+    /Server settings/i,
   ]) {
     if (role === 'administrator') expect(main).toHaveTextContent(step);
     else expect(main).not.toHaveTextContent(step);
@@ -7857,7 +7860,9 @@ async function expectWelcome(client: CoreClient, role: 'administrator' | 'member
   const links = page.getAllByRole('link');
   if (role === 'member') {
     expect(links).toHaveLength(1);
-    expect(main).not.toHaveTextContent(/Prepare candidate|Review activation|Activate candidate/);
+    expect(main).not.toHaveTextContent(
+      /Prepare candidate|Review activation|Activate candidate|defaults\.defaultAgentId|agent_pi/
+    );
     return;
   }
 
@@ -7871,6 +7876,7 @@ async function expectWelcome(client: CoreClient, role: 'administrator' | 'member
   expect(links[1]).toHaveAccessibleName('Hosts');
   expect(links[2]).toHaveAccessibleName('Open Administration');
   expect(main).toHaveTextContent(/Prepare candidate.*Review activation.*Activate candidate/);
+  expect(main).toHaveTextContent(/defaults\.defaultAgentId\b[^.]*\bagent_pi\b/);
 }
 
 describe('First run (board 18)', () => {
@@ -7879,57 +7885,40 @@ describe('First run (board 18)', () => {
     const queries = renderApp('/first-run', client);
     await expectWelcome(client, 'administrator');
     const main = await screen.findByRole('main', { name: 'Workspace' });
-    const links = within(main).getAllByRole('link');
     const member = {
       items: [],
       canManageServerCredentials: false,
       canManageOperationsDelegation: false,
     };
-    let finish!: () => void;
-    const refresh = new Promise<typeof member>((resolve) => {
-      finish = () => resolve(member);
-    });
-    vi.mocked(client.operations['credential.list']).mockReturnValueOnce(refresh);
+    const refresh = createDeferred<typeof member>();
+    const list = vi.mocked(client.operations['credential.list']);
+    list.mockClear().mockReturnValue(refresh.promise);
     await act(async () => {
       void queries.invalidateQueries({ queryKey: credentialsKey });
     });
-    await waitFor(() => expect(queries.isFetching({ queryKey: credentialsKey })).toBe(1));
-    expect(within(main).getAllByRole('link')).toEqual(links);
-    await act(async () => finish());
+    await waitFor(() => expect(list).toHaveBeenCalled());
+    await expectWelcome(client, 'administrator');
+    await act(async () => refresh.resolve(member));
     await waitFor(() => expect(within(main).getAllByRole('link')).toHaveLength(1));
     await expectWelcome(client, 'member');
-    expect(main).not.toHaveTextContent('defaults.defaultAgentId');
   });
 
-  it('shows a connect error with retry when the runtime is unreachable', async () => {
+  it('restores first-run guidance when the user retries a failed connection', async () => {
     const user = userEvent.setup();
-    const meta = vi
-      .fn()
+    const client = welcomeClient('member', { items: [] });
+    vi.mocked(client.core.meta)
       .mockRejectedValueOnce(new Error('down'))
-      .mockRejectedValueOnce(new Error('down'))
-      .mockResolvedValue({});
-    const client = makeClient({
-      core: { meta },
-      operations: {
-        'workspace.list': vi.fn().mockResolvedValue({
-          items: [].map((workspace) => ({
-            membershipStatus: 'active' as const,
-            accessCause: 'membership' as const,
-            workspace,
-            isOwner: true,
-            membershipRevision: 1,
-            ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-            registryRevision: 1,
-          })),
-        }),
-      },
-    });
+      .mockRejectedValueOnce(new Error('down'));
     renderApp('/first-run', client);
-    await waitFor(() => expect(screen.getAllByText(/Offline/i).length).toBeGreaterThan(0), {
-      timeout: 3000,
-    });
-    await user.click(screen.getByRole('button', { name: 'Retry' }));
-    await waitFor(() => expect(meta.mock.calls.length).toBeGreaterThan(2));
+    const main = await screen.findByRole('main', { name: 'Workspace' });
+    const page = within(main);
+    const retry = await page.findByRole('button', { name: 'Retry' });
+    expect(main).toHaveTextContent(/OpenKit is not connected/i);
+    expect(screen.getAllByText(/Offline/i).length).toBeGreaterThan(0);
+    expect(page.queryByRole('link', { name: 'Create workspace' })).not.toBeInTheDocument();
+    await user.click(retry);
+    await expectWelcome(client, 'member');
+    expect(screen.queryByText(/OpenKit is not connected/i)).not.toBeInTheDocument();
   });
 
   it.each(['administrator', 'member'] as const)(
