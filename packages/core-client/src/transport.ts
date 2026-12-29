@@ -268,18 +268,6 @@ export function createClientTransport(options: ClientTransportOptions): ClientTr
     return parseJsonResponse(response, schema);
   };
 
-  const postStream: ClientTransport['postStream'] = async (path, body, headers, schema) => {
-    await admitContract();
-    const response = await fetcher(url(path), {
-      body,
-      credentials: 'include',
-      duplex: 'half',
-      headers: mergeHeaders(headers),
-      method: 'POST',
-    } as RequestInit & { duplex: 'half' });
-    return parseJsonResponse(response, schema);
-  };
-
   return {
     baseUrl: normalizedBaseUrl,
     fetch: fetcher,
