@@ -70,12 +70,6 @@ export const FALLBACK_SAMPLE: A2UIDocument = {
 };
 
 /**
- * Minimal document with a single unknown root — used by unit tests for the
- * plain-content fallback predicate.
- */
-export const unknownComponentDocument: A2UIDocument = FALLBACK_SAMPLE;
-
-/**
  * Attributed result item after the ready sample is submitted.
  */
 export const RESULT_ITEM_SAMPLE: A2UIDocument = {

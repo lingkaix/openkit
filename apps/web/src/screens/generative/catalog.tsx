@@ -145,16 +145,6 @@ export const A2UI_CATALOG: Readonly<Record<string, CatalogRenderer>> = {
 };
 
 /**
- * Returns whether a declarative type name is in the OpenKit A2UI whitelist.
- *
- * @param type Component type string from an A2UI node.
- * @returns True when a catalog renderer exists.
- */
-export function isWhitelisted(type: string): boolean {
-  return Object.hasOwn(A2UI_CATALOG, type);
-}
-
-/**
  * Builds a plain-text projection of a node for unknown-type fallback.
  *
  * Prefer explicit `content`, then a human note in props, then a compact props dump.
