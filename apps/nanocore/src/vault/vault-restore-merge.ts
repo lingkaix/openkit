@@ -1,7 +1,12 @@
 import { ActorRefSchema } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { StorageReadTx, StorageWriteTx } from '../storage/control-store.js';
-import { mapVaultSessionRow, type VaultSessionRow } from './vault-native-codecs.js';
+import {
+  mapVaultGrantRow,
+  mapVaultSessionRow,
+  type VaultGrantRow,
+  type VaultSessionRow,
+} from './vault-native-codecs.js';
 import { endRestoredGrants, endRestoredShares, writeRestoredVaultRow } from './vault-storage.js';
 import {
   deleteVaultValue,
@@ -663,6 +668,9 @@ export function keepCurrentVault(
       writeRestoredVaultRow(copy, 'vault_use_records', live);
     }
   }
+  // A whole-deployment restore can have no readable predecessor or Workspace copy verifier.
+  for (const grant of rows<Row & VaultGrantRow>(copy, 'vault_grants', 'grant_id'))
+    mapVaultGrantRow({ ...grant, schemaVersion: grant.schema_version });
   endRestoredGrants(copy, options.restoreId, options.now);
   const unbound: string[] = [];
   for (const item of rows<Item>(copy, 'vault_references', 'reference_id')) {
