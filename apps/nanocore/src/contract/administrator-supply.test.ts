@@ -513,6 +513,76 @@ it('lets a Workspace member with workspace.configure read, validate, list, and s
   await core.stop();
 }, 120_000);
 
+it('requires workspace.configure to lift a Channel refusal by editing Workspace settings', async () => {
+  const { administrator, member, owner, workspaceId } = team;
+  const dataRoot = await copyRoot(team.dataRoot);
+  const container = {
+    owner: { kind: 'workspace' as const, workspaceId },
+    kind: 'workspace' as const,
+    id: workspaceId,
+  };
+  await arrangePolicy(dataRoot, administrator.userId, [
+    {
+      id: 'prohibit-member-configure',
+      effect: 'prohibit',
+      scope: {
+        subjects: [{ kind: 'human', id: member.userId }],
+        actions: ['workspace.configure'],
+        resources: [{ kind: 'container', container }],
+      },
+      lifetime: { anchor: { owner: { kind: 'server' }, kind: 'server', id: 'server' } },
+    },
+  ]);
+  const core = await startCore({ dataRoot, mode: 'server' });
+  const key = {
+    scopeKind: 'workspace' as const,
+    ownerId: workspaceId,
+    kind: 'workspace.settings',
+    instanceId: 'default',
+  };
+  try {
+    ok(await core.call('workspace.update', { workspaceId, channels: 'off' }, owner.session));
+    const before = await readStandingConfig(core, owner.session, key);
+    const { channels, ...allow } = before.document;
+    expect(channels).toBe('off');
+    const refused = await callBound(
+      core,
+      'config.apply',
+      {
+        key,
+        requestId: randomUUID(),
+        expectedRevisionId: before.currentRevisionId,
+        targetGeneration: before.targetGeneration,
+        expectedReadSet: before.readSet,
+        text: JSON.stringify(allow),
+        remove: false,
+        reason: 'Allow Channels in this Workspace.',
+      },
+      member.session
+    );
+    expect(refused.status).toBe(403);
+    expect((await readStandingConfig(core, owner.session, key)).currentRevisionId).toBe(
+      before.currentRevisionId
+    );
+    expect(ok(await core.call('workspace.read', { workspaceId }, member.session)).channels).toBe(
+      'off'
+    );
+    await applyStandingConfig(
+      core,
+      owner.session,
+      key,
+      allow,
+      before,
+      'Allow Channels in this Workspace.'
+    );
+    expect(
+      ok(await core.call('workspace.read', { workspaceId }, member.session)).channels
+    ).toBeUndefined();
+  } finally {
+    await core.stop();
+  }
+}, 120_000);
+
 it('refuses standing configuration for workspace.read alone and for a restricted User while keeping healthy siblings working', async () => {
   const { administrator, owner, member, outsider, workspaceId } = team;
   const dataRoot = await copyRoot(team.dataRoot);

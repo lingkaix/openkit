@@ -1,7 +1,9 @@
+// openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import type { ConfigEntityKey, GatewayConfigV1, ProviderConfigV2 } from '@openkit/config-schema';
 import type { ActorRef } from '@openkit/protocol';
 import Database from 'better-sqlite3';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   agentKindDescriptor,
   applyTextConfigChangeInTx,
@@ -17,6 +19,89 @@ import {
   initializeConfigRevisionInTx,
   readConfigHeadInTx,
 } from '../config/config-spine-sql.js';
+import {
+  disposeCores,
+  fixtureRoot,
+  ok,
+  readStandingConfig,
+  startCore,
+} from '../test-support/core-process.js';
+import { controlStoreFor } from './control-store.js';
+import { coreDbPath } from './fs-layout.js';
+
+afterEach(disposeCores);
+
+it('refuses an unknown Gateway authority extension without changing the active revision', async () => {
+  const core = await startCore({ dataRoot: await fixtureRoot(), mode: 'local' });
+  const key = {
+    scopeKind: 'server',
+    ownerId: 'server',
+    kind: 'gateway',
+    instanceId: 'default',
+  } as const;
+  const before = await readStandingConfig(core, {}, key);
+  const candidate = {
+    key,
+    expectedRevisionId: before.currentRevisionId,
+    text: JSON.stringify({
+      ...before.document,
+      extensions: { schemaVersion: 1, smuggledFlag: true },
+    }),
+    remove: false,
+  };
+  expect(ok(await core.call('config.validate', candidate))).toMatchObject({ valid: false });
+  const requestId = randomUUID();
+  const reply = await core.call(
+    'config.apply',
+    {
+      ...candidate,
+      requestId,
+      targetGeneration: before.targetGeneration,
+      expectedReadSet: before.readSet,
+      reason: 'Attempt to introduce a new Gateway authority field.',
+    },
+    {},
+    requestId
+  );
+  expect(reply.status).toBe(400);
+  expect((await readStandingConfig(core, {}, key)).currentRevisionId).toBe(
+    before.currentRevisionId
+  );
+}, 60_000);
+
+it('requires recovery for stored Agent connector items without their feature marker', async () => {
+  const dataRoot = await fixtureRoot();
+  const core = await startCore({ dataRoot, mode: 'local' });
+  const key = {
+    scopeKind: 'server',
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: 'agent_codex_host',
+  } as const;
+  const before = await readStandingConfig(core, {}, key);
+  expect(before.document.connectors).toBeUndefined();
+  await core.stop();
+  const db = new Database(coreDbPath(dataRoot), { fileMustExist: true });
+  try {
+    controlStoreFor(db).write((tx) => {
+      tx.run(
+        `INSERT INTO config_agent_items (
+          scope_kind, owner_id, kind, instance_id, revision_id, item_kind, ordinal, item_id, detail_json
+        ) VALUES ('server', 'server', 'agent', ?, ?, 'connector', 0, 'orders', NULL)`,
+        key.instanceId,
+        before.currentRevisionId
+      ); // write-time-exception: damage a stopped Core by inserting a connector without its feature marker
+      expect(() => readConfigHeadInTx(tx, agentKindDescriptor, key)).toThrow(
+        expect.objectContaining({
+          code: 'recovery_required',
+          message: expect.stringMatching(/without required feature openkit\.agent-connectors\.v1/i),
+        })
+      );
+    });
+  } finally {
+    db.close();
+  }
+}, 60_000);
 
 function makeDb(scope: 'server' | 'workspace' | 'user'): ConfigSqlHandle {
   const db = new Database(':memory:');

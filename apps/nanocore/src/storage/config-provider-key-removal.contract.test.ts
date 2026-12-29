@@ -10,6 +10,7 @@ import {
   ConfigApplyResponseSchema,
   ConfigProviderKeyBindingSchema,
   ConfigReadResponseSchema,
+  selectReviewedWriteReadSet,
 } from '@openkit/app-api-schemas';
 import { type ConfigEntityKey, formatSubscriptionInstanceId } from '@openkit/config-schema';
 import { createCoreClient } from '@openkit/core-client';
@@ -1733,6 +1734,90 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       referenceId: intactKey.referenceId,
     });
     expect(await canOpenServerKey(boot.vault, intactKey.referenceId)).toBe(false);
+  });
+
+  it('keeps the authored route and withdraws the Provider key when external erasure is unknown', async () => {
+    const boot = await bootRealComposedCore('local');
+    const { referenceId, secretRef } = await storeServerKeyThroughOwner(boot);
+    const ops = boot.client.operations;
+    const key: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'prov_erasure',
+    };
+    const initial = await ops['config.read']({ key });
+    await ops['config.apply']({
+      key,
+      expectedRevisionId: initial.currentRevisionId,
+      targetGeneration: initial.targetGeneration,
+      text: vaultKeyProviderText(key.instanceId, 'Route Provider', secretRef),
+      remove: false,
+      reason: 'Bind the route Provider to its key.',
+      requestId: randomUUID(),
+    });
+    const gateway: ConfigEntityKey = { ...key, kind: 'gateway', instanceId: 'default' };
+    const base = await ops['config.read']({ key: gateway });
+    const route = { id: 'r1', providerProfileId: key.instanceId, providerModel: 'gpt-5' };
+    const candidate = {
+      key: gateway,
+      expectedRevisionId: base.currentRevisionId,
+      text: JSON.stringify({
+        schemaVersion: 1,
+        requiredFeatures: ['gateway.routing.v1'],
+        enabled: true,
+        logicalModels: [
+          {
+            id: 'core',
+            displayName: 'Core',
+            contextManagement: [{ type: 'compaction', compactThreshold: 120_000 }],
+            routes: [route],
+          },
+        ],
+      }),
+      remove: false,
+    };
+    const preview = await ops['config.validate'](candidate);
+    expect(preview.valid).toBe(true);
+    const published = await ops['config.apply']({
+      ...candidate,
+      expectedReadSet: selectReviewedWriteReadSet(base.readSet, preview),
+      targetGeneration: base.targetGeneration,
+      reason: 'Route Core through the bound Provider.',
+      requestId: randomUUID(),
+    });
+    const before = await ops['config.read']({ key });
+    expect(await canOpenServerKey(boot.vault, referenceId)).toBe(true);
+    const erase = vi
+      .spyOn(boot.vault.backend(), 'erase')
+      .mockRejectedValueOnce(new Error('timeout'));
+    try {
+      const removed = await ops['config.apply']({
+        key,
+        expectedRevisionId: before.currentRevisionId,
+        targetGeneration: before.targetGeneration,
+        expectedProviderKey: before.providerKeyBinding,
+        text: null,
+        remove: true,
+        reason: 'Retire the bound Provider.',
+        requestId: randomUUID(),
+      });
+      expect(removed.externalErasure).toEqual({ status: 'unknown', referenceId });
+      expect(await ops['config.read']({ key })).toMatchObject({
+        currentRevisionId: removed.revisionId,
+        selectedRevision: { removed: true },
+      });
+      expect(await canOpenServerKey(boot.vault, referenceId)).toBe(false);
+      expect(await ops['config.read']({ key: gateway })).toMatchObject({
+        currentRevisionId: published.revisionId,
+        document: { logicalModels: [{ id: 'core', routes: [route] }] },
+        readSet: {
+          dependencies: [{ kind: 'gateway-provider-route', status: 'retained-unavailable' }],
+        },
+      });
+    } finally {
+      erase.mockRestore();
+    }
   });
 
   it('binds config.read key version through real config.apply removal, refusing stale revision and completed rotation while withdrawing exact key once', async () => {
