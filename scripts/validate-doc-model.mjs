@@ -815,7 +815,7 @@ export function changedGuidanceErrors(repoRoot, env) {
 
 /** Markdown paragraph tokens distinguish ordinary wrapping from tables, fences and explicit breaks. */
 function* softBreaks(text) {
-  const require = createRequire(new URL('../apps/nanocore/package.json', import.meta.url));
+  const require = createRequire(new URL('../apps/nanocore/', import.meta.url));
   const MarkdownIt = require('markdown-it');
   const body = text.replace(/^---\r?\n[\s\S]*?\n---\r?\n/u, (header) =>
     header.replace(/[^\n]/gu, '')
