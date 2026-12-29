@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -25,6 +26,7 @@ import {
   assertUnresolvedChannelRefusal,
   leaveChannelRefusalUnresolved,
   recordUnresolvedChannelRefusal,
+  reviewChannelAllow,
 } from '../test-support/unresolved-channel-refusal.js';
 
 const NAMES = [
@@ -70,8 +72,16 @@ async function corruptWorkspacePolicy(dataRoot: string, workspaceId: string): Pr
   expect(replaced).toBeGreaterThan(0);
 }
 
-const choose = (core: Core, name: Name, channels: 'on' | 'off') =>
-  core.call('workspace.update', { workspaceId: ids[name], channels }, owner.session);
+const choose = async (core: Core, name: Name, channels: 'on' | 'off') =>
+  core.call(
+    'workspace.update',
+    {
+      workspaceId: ids[name],
+      channels,
+      ...(channels === 'on' ? await reviewChannelAllow(core, ids[name], owner.session) : {}),
+    },
+    owner.session
+  );
 
 beforeAll(async () => {
   const team = await seedTeam();
