@@ -4,19 +4,33 @@ import { policyDigest } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, expect, it, vi } from 'vitest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { applyControlBetterAuthInTx } from '../auth/better-auth-native.js';
 import {
   insertOpenKitAccessTokenRecordInTx,
   revokeOpenKitAccessTokenRecordInTx,
 } from '../auth/identity-tx.js';
-import { agentKindDescriptor } from '../config/config-kind-descriptors.js';
-import { publishConfigRevisionInTx } from '../config/config-spine-sql.js';
+import { applyUserDisableInTx } from '../auth/user-disable-native.js';
+import {
+  agentKindDescriptor,
+  userPreferencesKindDescriptor,
+  workspaceSettingsKindDescriptor,
+} from '../config/config-kind-descriptors.js';
+import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
+import { publishConfigRevisionInTx, readConfigHeadInTx } from '../config/config-spine-sql.js';
 import {
   authorizeConfigPublicationInTx,
   type ConfigPublicationAuthorityInput,
   type ConfigPublicationMember,
 } from '../policy/config-publication-authority.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
-import { asReadOnlyTx, controlStoreFor, type StorageWriteTx } from './control-store.js';
+import { writePublishedPolicyRevisionInTx } from '../policy/policy-revision-sql.js';
+import { recordProductPermissionDecisionInTx } from '../policy/policy-storage.js';
+import {
+  asReadOnlyTx,
+  controlStoreFor,
+  type StorageReadTx,
+  type StorageWriteTx,
+} from './control-store.js';
 import type { StorageReadContext } from './core-write-operation-table.js';
 import { userDbPath } from './fs-layout.js';
 import {
@@ -374,3 +388,656 @@ it.each(['workspace', 'user'] as const)(
     }
   }
 );
+
+function toReadOnlyConfigSql(tx: StorageReadTx): ConfigSqlHandle {
+  return {
+    get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      tx.get<T>(sql, ...params),
+    all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      tx.all<T>(sql, ...params),
+    run: () => {
+      throw new Error('Read-only config SQL handle cannot mutate.');
+    },
+  };
+}
+
+function setupNonAdminMember() {
+  const ownerId = allocateEntityId('usr');
+  const memberId = allocateEntityId('usr');
+  const memberSessionId = allocateEntityId('auth');
+  const memberSessionToken = randomUUID();
+  const fixture = createStorageFixture([ownerId, memberId]);
+  fixtures.push(fixture);
+  addUserDatabase(fixture, memberId);
+  const { core, workspace, workspaceId } = fixture;
+  const now = new Date();
+  const expires = new Date(now.getTime() + 60_000);
+  const store = controlStoreFor(core);
+  store.write((tx) => {
+    for (const [id, name, email] of [
+      [ownerId, 'Owner', 'owner@example.test'],
+      [memberId, 'Member', 'member@example.test'],
+    ] as const) {
+      applyControlBetterAuthInTx(
+        tx,
+        {
+          kind: 'human-create',
+          requireBootstrap: false,
+          record: {
+            id,
+            displayName: name,
+            email,
+            emailVerified: false,
+            image: null,
+            createdAt: now,
+            updatedAt: now,
+            kind: 'human',
+            lastSeenAt: null,
+            status: 'active',
+            disabledAt: null,
+          },
+        },
+        now
+      );
+    }
+    applyControlBetterAuthInTx(
+      tx,
+      {
+        kind: 'session-create',
+        record: {
+          id: memberSessionId,
+          userId: memberId,
+          token: memberSessionToken,
+          expiresAt: expires,
+          createdAt: now,
+          updatedAt: now,
+        },
+      },
+      now
+    );
+    const auditEventId = allocateEntityId('aud');
+    appendAuditEvent(
+      tx,
+      prepareAuditEvent({
+        auditEventId,
+        action: 'core.initialize',
+        actor: null,
+        summary: 'Initialized Core.',
+        now,
+        outcome: 'succeeded',
+      })
+    );
+    writeInstallationAuditIdInTx(tx, { auditEventId, now: now.toISOString() });
+    ensureInitialPolicyRevisionInTx(tx, { kind: 'server' });
+  });
+  controlStoreFor(workspace).write((tx) =>
+    ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId })
+  );
+  return {
+    fixture,
+    store,
+    ownerId,
+    memberId,
+    memberSessionId,
+    memberSessionToken,
+    expires: expires.getTime(),
+  };
+}
+
+function publishServerProhibitionInCoreTx(
+  coreTx: StorageWriteTx,
+  authorId: string,
+  targetUserId: string,
+  action: 'workspace.configure' | 'api.call',
+  container:
+    | {
+        readonly owner: { readonly kind: 'server' };
+        readonly kind: 'server';
+        readonly id: 'server';
+      }
+    | {
+        readonly owner: { readonly kind: 'workspace'; readonly workspaceId: string };
+        readonly kind: 'workspace';
+        readonly id: string;
+      }
+): void {
+  const initial = ensureInitialPolicyRevisionInTx(coreTx, { kind: 'server' });
+  const nowDate = new Date();
+  const publishedAt = nowDate.toISOString();
+  const document = {
+    schemaVersion: 1 as const,
+    statements: [
+      {
+        id: `prohibit-${action}-${randomUUID()}`,
+        kind: 'permission' as const,
+        state: 'active' as const,
+        effect: 'prohibit' as const,
+        grant: { kind: 'ordinary' as const },
+        author: { kind: 'human' as const, id: authorId },
+        authority: { kind: 'human' as const, userId: authorId },
+        authoredAt: publishedAt,
+        scope: {
+          subjects: [{ kind: 'human' as const, id: targetUserId }],
+          actions: [action],
+          resources: [{ kind: 'container' as const, container }],
+        },
+        lifetime: {
+          anchor: { owner: { kind: 'server' as const }, kind: 'server' as const, id: 'server' },
+        },
+      },
+    ],
+  };
+  const contentDigest = policyDigest(document);
+  const revisionId = policyDigest({
+    scope: { kind: 'server' },
+    predecessorRevisionId: initial.revisionId,
+    contentDigest,
+    nonce: randomUUID(),
+  });
+  const auditEventId = allocateEntityId('aud');
+  const decisionId = allocateEntityId('pd');
+  const requestKey = randomUUID();
+  appendAuditEvent(
+    coreTx,
+    prepareAuditEvent({
+      auditEventId,
+      workspaceId: null,
+      category: 'approval',
+      action: 'policy.write',
+      actor: { kind: 'user', id: authorId },
+      resource: 'policy:server',
+      outcome: 'succeeded',
+      severity: 'info',
+      permissionDecisionId: decisionId,
+      summary: 'Published server Policy prohibition before commit.',
+      occurredAt: nowDate,
+      now: nowDate,
+    })
+  );
+  recordProductPermissionDecisionInTx(coreTx, {
+    ownerScope: 'server',
+    workspaceId: null,
+    decision: {
+      decisionId,
+      action: 'workspace.configure',
+      result: 'allow',
+      reasonCode: 'granted',
+      policyEngineVersion: 'nanocore-policy:v1',
+      policySnapshotId: initial.revisionId,
+      subjectSummary: { principal: { kind: 'human', id: authorId } },
+      resourceSummary: { kind: 'policy', scope: { kind: 'server' }, policyRevision: contentDigest },
+      contextSummary: { operation: 'policy.write', requestKey },
+      enforcementPoint: 'policy.write@decide',
+      auditEventId,
+      now: publishedAt,
+    },
+  });
+  writePublishedPolicyRevisionInTx(coreTx, { kind: 'server' }, initial.revisionId, {
+    scope: { kind: 'server' },
+    revisionId,
+    predecessorRevisionId: initial.revisionId,
+    origin: 'publication',
+    contentDigest,
+    documentSchemaVersion: 1,
+    requiredFormatVersion: 1,
+    document,
+    initial: null,
+    publication: {
+      proposer: { kind: 'human', id: authorId },
+      rationale: 'Prohibit standing config right before commit.',
+      decisionId,
+      decidingActor: { kind: 'user', id: authorId },
+      requestKey,
+      originalInputHash: contentDigest,
+      targetGenerationDigest: initial.revisionId,
+      candidate: null,
+      approvalRequestId: null,
+      rollbackSourceRevisionId: null,
+    },
+    auditEventId,
+    publishedAt,
+    extensions: null,
+  });
+}
+
+it('commits workspace.settings/default for a non-admin member with workspace.configure and rolls back revision, decision, and Audit when authority is lost before commit', () => {
+  // Allowed control: non-admin member with workspace.configure commits cleanly with reciprocal decision + Audit.
+  const allowed = setupNonAdminMember();
+  const allowedWsKey = {
+    scopeKind: 'workspace' as const,
+    ownerId: allowed.fixture.workspaceId,
+    kind: 'workspace.settings' as const,
+    instanceId: 'default',
+  };
+  const { document: wsDoc } = workspaceSettingsKindDescriptor.parseDocument(
+    { schemaVersion: 2, channels: 'off' },
+    allowedWsKey
+  );
+  const allowedReqId = randomUUID();
+  const allowedInput: ConfigPublicationAuthorityInput = {
+    actor: { kind: 'session', userId: allowed.memberId, sessionId: allowed.memberSessionId },
+    actorRef: { kind: 'user', id: allowed.memberId },
+    caller: { kind: 'user', userId: allowed.memberId, isDeploymentAdministrator: false },
+    serverMode: true,
+    operation: 'config.apply',
+    scopeKind: 'workspace',
+    ownerId: allowed.fixture.workspaceId,
+    key: allowedWsKey,
+    requestId: allowedReqId,
+  };
+  let allowedBeforeCommit: () => void;
+  allowed.store.read((coreTx) =>
+    controlStoreFor(allowed.fixture.workspace).write(
+      (tx) => {
+        const ctx: StorageReadContext = {
+          tx: asReadOnlyTx(tx),
+          coreTx,
+          scope: 'workspace',
+          dbKey: `workspace:${allowed.fixture.workspaceId}`,
+          generation: 1,
+        };
+        const grant = authorizeConfigPublicationInTx(ctx, allowedInput);
+        const memberChange: ConfigPublicationMember = {
+          key: allowedWsKey,
+          action: 'create',
+          expectedRevisionId: null,
+          documentDigest: workspaceSettingsKindDescriptor.computeDocumentDigest(wsDoc),
+          widening: workspaceSettingsKindDescriptor.diff({
+            key: allowedWsKey,
+            base: null,
+            next: wsDoc,
+            remove: false,
+          }).widening,
+          removesChannelRefusal: false,
+          rollbackSourceRevisionId: null,
+          targetGeneration: readRevisionGenerationContextInTx(coreTx, [allowed.fixture.workspaceId])
+            .generationDigest,
+          inputHash: policyDigest([allowedReqId, allowedWsKey, wsDoc]),
+          dependenciesDigest: policyDigest('workspace-settings-deps'),
+        };
+        grant.check(memberChange);
+        const nowIso = new Date().toISOString();
+        const links = grant.record({ ...ctx, tx, readTx: ctx.tx, now: nowIso }, memberChange);
+        publishConfigRevisionInTx(tx, workspaceSettingsKindDescriptor, {
+          key: allowedWsKey,
+          document: wsDoc,
+          expectedRevisionId: null,
+          proposer: allowedInput.actorRef,
+          reason: 'Member saves Workspace settings.',
+          publishedAt: nowIso,
+          targetGeneration: memberChange.targetGeneration,
+          requestKey: allowedReqId,
+          inputHash: memberChange.inputHash,
+          ...links,
+        });
+        allowedBeforeCommit = grant.beforeCommit;
+      },
+      { beforeCommit: () => allowedBeforeCommit() }
+    )
+  );
+  const committedHead = controlStoreFor(allowed.fixture.workspace).read((tx) =>
+    readConfigHeadInTx(toReadOnlyConfigSql(tx), workspaceSettingsKindDescriptor, allowedWsKey)
+  );
+  expect(committedHead?.document?.channels).toBe('off');
+  expect(
+    allowed.fixture.workspace
+      .prepare(
+        `SELECT d.owner_scope, d.action, d.result, a.request_id, a.action AS audit_action
+         FROM permission_decisions d
+         JOIN audit_events a ON a.permission_decision_id = d.decision_id AND d.audit_event_id = a.audit_event_id
+         WHERE a.request_id = ?`
+      )
+      .all(allowedReqId)
+  ).toEqual([
+    {
+      owner_scope: 'workspace',
+      action: 'workspace.configure',
+      result: 'allow',
+      request_id: allowedReqId,
+      audit_action: 'config.apply',
+    },
+  ]);
+
+  // Pre-commit authority loss: valid grant earlier in the tx refuses at beforeCommit and rolls back completely.
+  for (const loss of ['session revoked', 'workspace.configure prohibited'] as const) {
+    const lost = setupNonAdminMember();
+    const wsKey = {
+      scopeKind: 'workspace' as const,
+      ownerId: lost.fixture.workspaceId,
+      kind: 'workspace.settings' as const,
+      instanceId: 'default',
+    };
+    const lostReqId = randomUUID();
+    const lostInput: ConfigPublicationAuthorityInput = {
+      actor: { kind: 'session', userId: lost.memberId, sessionId: lost.memberSessionId },
+      actorRef: { kind: 'user', id: lost.memberId },
+      caller: { kind: 'user', userId: lost.memberId, isDeploymentAdministrator: false },
+      serverMode: true,
+      operation: 'config.apply',
+      scopeKind: 'workspace',
+      ownerId: lost.fixture.workspaceId,
+      key: wsKey,
+      requestId: lostReqId,
+    };
+    let beforeCommit: () => void;
+    expect(() =>
+      lost.store.write((coreTx) =>
+        controlStoreFor(lost.fixture.workspace).write(
+          (tx) => {
+            const ctx: StorageReadContext = {
+              tx: asReadOnlyTx(tx),
+              coreTx: asReadOnlyTx(coreTx),
+              scope: 'workspace',
+              dbKey: `workspace:${lost.fixture.workspaceId}`,
+              generation: 1,
+            };
+            const grant = authorizeConfigPublicationInTx(ctx, lostInput);
+            const memberChange: ConfigPublicationMember = {
+              key: wsKey,
+              action: 'create',
+              expectedRevisionId: null,
+              documentDigest: workspaceSettingsKindDescriptor.computeDocumentDigest(wsDoc),
+              widening: workspaceSettingsKindDescriptor.diff({
+                key: wsKey,
+                base: null,
+                next: wsDoc,
+                remove: false,
+              }).widening,
+              removesChannelRefusal: false,
+              rollbackSourceRevisionId: null,
+              targetGeneration: readRevisionGenerationContextInTx(asReadOnlyTx(coreTx), [
+                lost.fixture.workspaceId,
+              ]).generationDigest,
+              inputHash: policyDigest([lostReqId, wsKey, wsDoc]),
+              dependenciesDigest: policyDigest('workspace-settings-deps'),
+            };
+            grant.check(memberChange);
+            const nowIso = new Date().toISOString();
+            const links = grant.record({ ...ctx, tx, readTx: ctx.tx, now: nowIso }, memberChange);
+            publishConfigRevisionInTx(tx, workspaceSettingsKindDescriptor, {
+              key: wsKey,
+              document: wsDoc,
+              expectedRevisionId: null,
+              proposer: lostInput.actorRef,
+              reason: 'Must roll back when authority is lost before commit.',
+              publishedAt: nowIso,
+              targetGeneration: memberChange.targetGeneration,
+              requestKey: lostReqId,
+              inputHash: memberChange.inputHash,
+              ...links,
+            });
+            expect(tx.all('SELECT decision_id FROM permission_decisions')).toHaveLength(1);
+            grant.beforeCommit();
+            if (loss === 'session revoked') {
+              applyControlBetterAuthInTx(
+                coreTx,
+                {
+                  kind: 'session-delete',
+                  token: lost.memberSessionToken,
+                },
+                new Date()
+              );
+            } else {
+              publishServerProhibitionInCoreTx(
+                coreTx,
+                lost.ownerId,
+                lost.memberId,
+                'workspace.configure',
+                {
+                  owner: { kind: 'workspace', workspaceId: lost.fixture.workspaceId },
+                  kind: 'workspace',
+                  id: lost.fixture.workspaceId,
+                }
+              );
+            }
+            beforeCommit = grant.beforeCommit;
+          },
+          { beforeCommit: () => beforeCommit() }
+        )
+      )
+    ).toThrow(
+      expect.objectContaining({
+        code: 'forbidden',
+        diagnostic: expect.objectContaining({
+          check:
+            loss === 'session revoked'
+              ? 'config-publication-caller'
+              : 'config-publication-authority',
+        }),
+      })
+    );
+    expect(
+      controlStoreFor(lost.fixture.workspace).read((tx) =>
+        readConfigHeadInTx(toReadOnlyConfigSql(tx), workspaceSettingsKindDescriptor, wsKey)
+      )
+    ).toBeNull();
+    expect(lost.fixture.workspace.prepare('SELECT 1 FROM permission_decisions').all()).toEqual([]);
+    expect(
+      lost.fixture.workspace
+        .prepare('SELECT 1 FROM audit_events WHERE request_id = ?')
+        .all(lostReqId)
+    ).toEqual([]);
+  }
+});
+
+it('commits own user.preferences/default for a non-admin User and rolls back revision, decision, and Audit when authority is lost before commit', () => {
+  // Allowed control: non-admin User commits own preferences with reciprocal decision + Audit.
+  const allowed = setupNonAdminMember();
+  const allowedUserKey = {
+    scopeKind: 'user' as const,
+    ownerId: allowed.memberId,
+    kind: 'user.preferences' as const,
+    instanceId: 'default',
+  };
+  const { document: userDoc } = userPreferencesKindDescriptor.parseDocument(
+    { schemaVersion: 1, workspaces: [] },
+    allowedUserKey
+  );
+  const allowedUserDb = new Database(userDbPath(allowed.fixture.dataRoot, allowed.memberId));
+  try {
+    const allowedReqId = randomUUID();
+    const allowedInput: ConfigPublicationAuthorityInput = {
+      actor: { kind: 'session', userId: allowed.memberId, sessionId: allowed.memberSessionId },
+      actorRef: { kind: 'user', id: allowed.memberId },
+      caller: { kind: 'user', userId: allowed.memberId, isDeploymentAdministrator: false },
+      serverMode: true,
+      operation: 'config.apply',
+      scopeKind: 'user',
+      ownerId: allowed.memberId,
+      key: allowedUserKey,
+      requestId: allowedReqId,
+    };
+    let allowedBeforeCommit: () => void;
+    allowed.store.read((coreTx) =>
+      controlStoreFor(allowedUserDb).write(
+        (tx) => {
+          const ctx: StorageReadContext = {
+            tx: asReadOnlyTx(tx),
+            coreTx,
+            scope: 'user',
+            dbKey: `user:${allowed.memberId}`,
+            generation: undefined,
+          };
+          const grant = authorizeConfigPublicationInTx(ctx, allowedInput);
+          const memberChange: ConfigPublicationMember = {
+            key: allowedUserKey,
+            action: 'create',
+            expectedRevisionId: null,
+            documentDigest: userPreferencesKindDescriptor.computeDocumentDigest(userDoc),
+            widening: userPreferencesKindDescriptor.diff({
+              key: allowedUserKey,
+              base: null,
+              next: userDoc,
+              remove: false,
+            }).widening,
+            removesChannelRefusal: false,
+            rollbackSourceRevisionId: null,
+            targetGeneration: readRevisionGenerationContextInTx(coreTx, []).generationDigest,
+            inputHash: policyDigest([allowedReqId, allowedUserKey, userDoc]),
+            dependenciesDigest: policyDigest('user-prefs-deps'),
+          };
+          grant.check(memberChange);
+          const nowIso = new Date().toISOString();
+          const links = grant.record({ ...ctx, tx, readTx: ctx.tx, now: nowIso }, memberChange);
+          publishConfigRevisionInTx(tx, userPreferencesKindDescriptor, {
+            key: allowedUserKey,
+            document: userDoc,
+            expectedRevisionId: null,
+            proposer: allowedInput.actorRef,
+            reason: 'User saves own preferences.',
+            publishedAt: nowIso,
+            targetGeneration: memberChange.targetGeneration,
+            requestKey: allowedReqId,
+            inputHash: memberChange.inputHash,
+            ...links,
+          });
+          allowedBeforeCommit = grant.beforeCommit;
+        },
+        { beforeCommit: () => allowedBeforeCommit() }
+      )
+    );
+    const committedHead = controlStoreFor(allowedUserDb).read((tx) =>
+      readConfigHeadInTx(toReadOnlyConfigSql(tx), userPreferencesKindDescriptor, allowedUserKey)
+    );
+    expect(committedHead?.document?.schemaVersion).toBe(1);
+    expect(
+      allowedUserDb
+        .prepare(
+          `SELECT d.owner_scope, d.action, d.result, a.request_id, a.action AS audit_action
+           FROM permission_decisions d
+           JOIN audit_events a ON a.permission_decision_id = d.decision_id AND d.audit_event_id = a.audit_event_id
+           WHERE a.request_id = ?`
+        )
+        .all(allowedReqId)
+    ).toEqual([
+      {
+        owner_scope: 'user',
+        action: 'api.call',
+        result: 'allow',
+        request_id: allowedReqId,
+        audit_action: 'config.apply',
+      },
+    ]);
+  } finally {
+    allowedUserDb.close();
+  }
+
+  // Pre-commit authority loss: valid grant earlier in the tx refuses at beforeCommit and rolls back completely.
+  for (const loss of ['session expiry', 'user disabled', 'api.call prohibited'] as const) {
+    vi.useRealTimers();
+    const lost = setupNonAdminMember();
+    if (loss === 'session expiry') vi.useFakeTimers({ toFake: ['Date'] });
+    const userKey = {
+      scopeKind: 'user' as const,
+      ownerId: lost.memberId,
+      kind: 'user.preferences' as const,
+      instanceId: 'default',
+    };
+    const userDb = new Database(userDbPath(lost.fixture.dataRoot, lost.memberId));
+    try {
+      const lostReqId = randomUUID();
+      const lostInput: ConfigPublicationAuthorityInput = {
+        actor: { kind: 'session', userId: lost.memberId, sessionId: lost.memberSessionId },
+        actorRef: { kind: 'user', id: lost.memberId },
+        caller: { kind: 'user', userId: lost.memberId, isDeploymentAdministrator: false },
+        serverMode: true,
+        operation: 'config.apply',
+        scopeKind: 'user',
+        ownerId: lost.memberId,
+        key: userKey,
+        requestId: lostReqId,
+      };
+      let beforeCommit: () => void;
+      expect(() =>
+        lost.store.write((coreTx) =>
+          controlStoreFor(userDb).write(
+            (tx) => {
+              const ctx: StorageReadContext = {
+                tx: asReadOnlyTx(tx),
+                coreTx: asReadOnlyTx(coreTx),
+                scope: 'user',
+                dbKey: `user:${lost.memberId}`,
+                generation: undefined,
+              };
+              const grant = authorizeConfigPublicationInTx(ctx, lostInput);
+              const memberChange: ConfigPublicationMember = {
+                key: userKey,
+                action: 'create',
+                expectedRevisionId: null,
+                documentDigest: userPreferencesKindDescriptor.computeDocumentDigest(userDoc),
+                widening: userPreferencesKindDescriptor.diff({
+                  key: userKey,
+                  base: null,
+                  next: userDoc,
+                  remove: false,
+                }).widening,
+                removesChannelRefusal: false,
+                rollbackSourceRevisionId: null,
+                targetGeneration: readRevisionGenerationContextInTx(asReadOnlyTx(coreTx), [])
+                  .generationDigest,
+                inputHash: policyDigest([lostReqId, userKey, userDoc]),
+                dependenciesDigest: policyDigest('user-prefs-deps'),
+              };
+              grant.check(memberChange);
+              const nowIso = new Date().toISOString();
+              const links = grant.record({ ...ctx, tx, readTx: ctx.tx, now: nowIso }, memberChange);
+              publishConfigRevisionInTx(tx, userPreferencesKindDescriptor, {
+                key: userKey,
+                document: userDoc,
+                expectedRevisionId: null,
+                proposer: lostInput.actorRef,
+                reason: 'Must roll back when User authority is lost before commit.',
+                publishedAt: nowIso,
+                targetGeneration: memberChange.targetGeneration,
+                requestKey: lostReqId,
+                inputHash: memberChange.inputHash,
+                ...links,
+              });
+              expect(tx.all('SELECT decision_id FROM permission_decisions')).toHaveLength(1);
+              grant.beforeCommit();
+              if (loss === 'session expiry') {
+                vi.setSystemTime(lost.expires);
+              } else if (loss === 'user disabled') {
+                applyUserDisableInTx(coreTx, {
+                  actorId: lost.ownerId,
+                  requestId: randomUUID(),
+                  targetUserId: lost.memberId,
+                });
+              } else {
+                publishServerProhibitionInCoreTx(coreTx, lost.ownerId, lost.memberId, 'api.call', {
+                  owner: { kind: 'server' },
+                  kind: 'server',
+                  id: 'server',
+                });
+              }
+              beforeCommit = grant.beforeCommit;
+            },
+            { beforeCommit: () => beforeCommit() }
+          )
+        )
+      ).toThrow(
+        expect.objectContaining({
+          code: 'forbidden',
+          diagnostic: expect.objectContaining({
+            check:
+              loss === 'api.call prohibited'
+                ? 'config-publication-authority'
+                : 'config-publication-caller',
+          }),
+        })
+      );
+      expect(
+        controlStoreFor(userDb).read((tx) =>
+          readConfigHeadInTx(toReadOnlyConfigSql(tx), userPreferencesKindDescriptor, userKey)
+        )
+      ).toBeNull();
+      expect(userDb.prepare('SELECT 1 FROM permission_decisions').all()).toEqual([]);
+      expect(
+        userDb.prepare('SELECT 1 FROM audit_events WHERE request_id = ?').all(lostReqId)
+      ).toEqual([]);
+    } finally {
+      userDb.close();
+      vi.useRealTimers();
+    }
+  }
+});

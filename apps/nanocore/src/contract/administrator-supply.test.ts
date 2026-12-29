@@ -865,7 +865,8 @@ it('refuses cross-owner configuration identically for present and absent targets
 
 it('refuses standing configuration saves and replays after losing authority without changing state or leaking evidence', async () => {
   const { administrator, owner, member, outsider, workspaceId } = team;
-  const core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
+  const dataRoot = await copyRoot(team.dataRoot);
+  let core = await startCore({ dataRoot, mode: 'server' });
 
   // 1. Workspace member commits R1, prepares R2 via read+validate, then loses membership before R2 save and R1 replay.
   const wsKey = {
@@ -1008,7 +1009,7 @@ it('refuses standing configuration saves and replays after losing authority with
     'Healthy sibling save after member removal.'
   );
 
-  // 2. User commits U1, prepares U2 via read+validate, then is disabled before U2 save and U1 replay.
+  // 2. User commits U1, prepares U2 via read+validate, then loses api.call authority before U2 save and U1 replay.
   const userKey = {
     scopeKind: 'user' as const,
     ownerId: outsider.userId,
@@ -1051,7 +1052,7 @@ it('refuses standing configuration saves and replays after losing authority with
     knowledgeMaintenance: {
       enabled: false,
       schedule: { enabled: true },
-      reviewRequiredPageIds: ['user-post-disable-blocked'],
+      reviewRequiredPageIds: ['user-post-restriction-blocked'],
     },
   });
   expect(
@@ -1069,7 +1070,11 @@ it('refuses standing configuration saves and replays after losing authority with
     ).valid
   ).toBe(true);
 
-  ok(await core.call('user.disable', { targetUserId: outsider.userId }, administrator.session));
+  await core.stop();
+  await arrangePolicy(dataRoot, administrator.userId, [
+    restrictionOf(outsider.userId, ['api.call']),
+  ]);
+  core = await startCore({ dataRoot, mode: 'server' });
 
   const userLostReqId = randomUUID();
   const userAfterLoss = await core.call(
@@ -1081,18 +1086,16 @@ it('refuses standing configuration saves and replays after losing authority with
       expectedRevisionId: userHead2.currentRevisionId,
       text: userDoc2Text,
       remove: false,
-      reason: 'Save after user.disable must fail.',
+      reason: 'Save after api.call restriction must fail.',
     },
     outsider.session,
     userLostReqId
   );
-  expect(userAfterLoss.status).toBe(401);
-  const userExportAfter = ok(
-    await core.call('config.export', { key: userKey }, administrator.session)
-  ) as { currentRevisionId: string | null; text: string };
-  expect(userExportAfter.currentRevisionId).toBe(userCommitted.revisionId);
-  expect(userExportAfter.text).toContain(userMarker);
-  expect(userExportAfter.text).not.toContain('user-post-disable-blocked');
+  expect(userAfterLoss.status).toBe(403);
+  const userAfter = await readStandingConfig(core, administrator.session, userKey);
+  expect(userAfter.currentRevisionId).toBe(userCommitted.revisionId);
+  expect(JSON.stringify(userAfter.document)).toContain(userMarker);
+  expect(JSON.stringify(userAfter.document)).not.toContain('user-post-restriction-blocked');
 
   const userReplay = await core.call(
     'config.apply',
@@ -1100,7 +1103,7 @@ it('refuses standing configuration saves and replays after losing authority with
     outsider.session,
     userCommittedReqId
   );
-  expect(userReplay.status).toBe(401);
+  expect(userReplay.status).toBe(403);
   for (const evidence of [
     userCommitted.revisionId,
     userCommitted.decisionId,
@@ -1109,5 +1112,324 @@ it('refuses standing configuration saves and replays after losing authority with
   ]) {
     expect(userReplay.raw).not.toContain(evidence);
   }
+
+  // Healthy sibling User control: owner still saves own user.preferences/default.
+  const ownerPrefsKey = {
+    scopeKind: 'user' as const,
+    ownerId: owner.userId,
+    kind: 'user.preferences',
+    instanceId: 'default',
+  };
+  const ownerPrefsHead = await readStandingConfig(core, owner.session, ownerPrefsKey);
+  await applyStandingConfig(
+    core,
+    owner.session,
+    ownerPrefsKey,
+    {
+      ...(ownerPrefsHead.document ?? { schemaVersion: 1, workspaces: [] }),
+      knowledgeMaintenance: {
+        enabled: false,
+        schedule: { enabled: true },
+        reviewRequiredPageIds: ['owner-user-after-outsider-disable'],
+      },
+    },
+    ownerPrefsHead,
+    'Healthy sibling User save after another User was disabled.'
+  );
   await core.stop();
+}, 120_000);
+
+// A-POL-60, A-POL-63, A-POL-74, A-POL-75: schema-valid Workspace bundle off-to-allow authority.
+it('enforces administrator and workspace.configure authority on a Workspace bundle off-to-allow settings change including protected replay', async () => {
+  const { administrator, owner, member, workspaceId } = team;
+  const wsSettingsKey = {
+    scopeKind: 'workspace' as const,
+    ownerId: workspaceId,
+    kind: 'workspace.settings',
+    instanceId: 'default',
+  };
+  const workspaceContainer = {
+    owner: { kind: 'workspace' as const, workspaceId },
+    kind: 'workspace' as const,
+    id: workspaceId,
+  };
+  const prohibitAdminConfigure = [
+    {
+      id: 'prohibit-admin-workspace-bundle-configure',
+      effect: 'prohibit' as const,
+      scope: {
+        subjects: [{ kind: 'human' as const, id: administrator.userId }],
+        actions: ['workspace.configure' as const],
+        resources: [{ kind: 'container' as const, container: workspaceContainer }],
+      },
+      lifetime: {
+        anchor: { owner: { kind: 'server' as const }, kind: 'server' as const, id: 'server' },
+      },
+    },
+  ];
+
+  // Build a real schema-valid Workspace bundle with Channels allowed (channels omitted) via public config.bundle-export.
+  const dataRoot = await copyRoot(team.dataRoot);
+  let core = await startCore({ dataRoot, mode: 'server' });
+  const initialHead = await readStandingConfig(core, administrator.session, wsSettingsKey);
+  const { channels: _omitChannels, ...allowDoc } = (initialHead.document ?? {
+    schemaVersion: 2,
+  }) as Record<string, unknown>;
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    wsSettingsKey,
+    { schemaVersion: 2, ...allowDoc },
+    initialHead,
+    'Ensure Channels allowed before exporting schema-valid Workspace bundle.'
+  );
+  const exported = ok(
+    await core.call(
+      'config.bundle-export',
+      { scopeKind: 'workspace', ownerId: workspaceId },
+      administrator.session
+    )
+  ) as {
+    manifest: { documents: Array<{ kind: string; instanceId: string }> };
+    files: Record<string, string>;
+  };
+  expect(
+    exported.manifest.documents.some(
+      (doc) => doc.kind === 'workspace.settings' && doc.instanceId === 'default'
+    )
+  ).toBe(true);
+
+  // Move live workspace.settings/default to channels: 'off' so the bundle performs an off-to-allow change.
+  const allowHead = await readStandingConfig(core, administrator.session, wsSettingsKey);
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    wsSettingsKey,
+    { ...(allowHead.document ?? { schemaVersion: 2 }), channels: 'off' },
+    allowHead,
+    'Set channels off before Workspace bundle apply.'
+  );
+  const offHead = await readStandingConfig(core, administrator.session, wsSettingsKey);
+  expect(offHead.document?.channels).toBe('off');
+
+  const currentList = ok(
+    await core.call(
+      'config.list',
+      { scopeKind: 'workspace', ownerId: workspaceId },
+      administrator.session
+    )
+  ) as {
+    items: Array<{ key: { kind: string; instanceId: string }; revisionId: string | null }>;
+  };
+  const expectedRevisions = Object.fromEntries(
+    exported.manifest.documents.map((doc) => {
+      const slot = `${doc.kind}/${doc.instanceId}`;
+      const found = currentList.items.find(
+        (item) => item.key.kind === doc.kind && item.key.instanceId === doc.instanceId
+      );
+      return [slot, found?.revisionId ?? null];
+    })
+  );
+  const bundleReqId = randomUUID();
+  const bundlePayload = {
+    scopeKind: 'workspace' as const,
+    ownerId: workspaceId,
+    targetGeneration: offHead.targetGeneration,
+    expectedRevisions,
+    manifest: exported.manifest,
+    files: exported.files,
+    dryRun: false,
+    reason: 'Enable Channels through Workspace bundle.',
+    requestId: bundleReqId,
+  };
+
+  // (1) Non-admin Workspace member (even with workspace.configure) is refused at authorization (403, not 400).
+  const memberBundleReply = await core.call(
+    'config.bundle-apply',
+    bundlePayload,
+    member.session,
+    randomUUID()
+  );
+  expect(memberBundleReply.status).toBe(403);
+  const memberDryRunReply = await core.call(
+    'config.bundle-apply',
+    { ...bundlePayload, dryRun: true, requestId: randomUUID() },
+    member.session
+  );
+  expect(memberDryRunReply.status).toBe(403);
+  const afterMemberRefusal = await readStandingConfig(core, administrator.session, wsSettingsKey);
+  expect(afterMemberRefusal.currentRevisionId).toBe(offHead.currentRevisionId);
+  expect(afterMemberRefusal.document?.channels).toBe('off');
+
+  // (2) Authorized administrator succeeds with a linked workspace.configure decision for this Workspace.
+  const adminBundleReply = await core.call(
+    'config.bundle-apply',
+    bundlePayload,
+    administrator.session,
+    bundleReqId
+  );
+  expect(adminBundleReply.status).toBe(200);
+  const adminBundle = adminBundleReply.body as {
+    missingBindings: string[];
+    results: Array<{ key: { kind: string; instanceId: string }; revisionId: string | null }>;
+  };
+  expect(adminBundle.missingBindings).toEqual([]);
+  const settingsResult = adminBundle.results.find(
+    (entry) => entry.key.kind === 'workspace.settings' && entry.key.instanceId === 'default'
+  );
+  expect(settingsResult?.revisionId).toMatch(/^sha256:/);
+  const afterAdminApply = await readStandingConfig(core, administrator.session, wsSettingsKey);
+  expect(afterAdminApply.currentRevisionId).toBe(settingsResult!.revisionId);
+  expect(afterAdminApply.document?.channels).toBeUndefined();
+
+  const bundleAudits = ok(
+    await core.call('audit.workspace-list', { workspaceId, limit: 100 }, administrator.session)
+  ) as {
+    auditEvents: Array<{
+      id: string;
+      action: string;
+      outcome: string;
+      requestId?: string | null;
+      permissionDecisionId?: string | null;
+    }>;
+  };
+  const bundleAudit = bundleAudits.auditEvents.find(
+    (event) =>
+      event.action === 'config.bundle-apply' &&
+      event.outcome === 'succeeded' &&
+      event.requestId === bundleReqId
+  );
+  expect(bundleAudit?.permissionDecisionId).toBeTruthy();
+  const bundleDecision = ok(
+    await core.call(
+      'permission.decision-read',
+      { workspaceId, decisionId: bundleAudit!.permissionDecisionId! },
+      administrator.session
+    )
+  );
+  expect(bundleDecision.permissionDecision).toMatchObject({
+    decisionId: bundleAudit!.permissionDecisionId,
+    workspaceId,
+    action: 'workspace.configure',
+    result: 'allow',
+    auditEventId: bundleAudit!.id,
+  });
+
+  // (3a) Current workspace.configure restriction refuses protected replay of the committed bundle.
+  await core.stop();
+  await arrangePolicy(dataRoot, administrator.userId, prohibitAdminConfigure);
+  core = await startCore({ dataRoot, mode: 'server' });
+  const restrictedReplay = await core.call(
+    'config.bundle-apply',
+    bundlePayload,
+    administrator.session,
+    bundleReqId
+  );
+  expect(restrictedReplay.status).toBe(403);
+  for (const evidence of [
+    settingsResult!.revisionId!,
+    bundleAudit!.id,
+    bundleAudit!.permissionDecisionId!,
+  ]) {
+    expect(restrictedReplay.raw).not.toContain(evidence);
+  }
+  await core.stop();
+
+  // (3b) Current workspace.configure restriction refuses initial publication of the off-to-allow bundle.
+  const restrictedRoot = await copyRoot(team.dataRoot);
+  const setupCore = await startCore({ dataRoot: restrictedRoot, mode: 'server' });
+  const setupHead = await readStandingConfig(setupCore, administrator.session, wsSettingsKey);
+  await applyStandingConfig(
+    setupCore,
+    administrator.session,
+    wsSettingsKey,
+    { ...(setupHead.document ?? { schemaVersion: 2 }), channels: 'off' },
+    setupHead,
+    'Seed channels off before restricted Workspace bundle apply.'
+  );
+  const restrictedOffHead = await readStandingConfig(
+    setupCore,
+    administrator.session,
+    wsSettingsKey
+  );
+  const restrictedList = ok(
+    await setupCore.call(
+      'config.list',
+      { scopeKind: 'workspace', ownerId: workspaceId },
+      administrator.session
+    )
+  ) as {
+    items: Array<{ key: { kind: string; instanceId: string }; revisionId: string | null }>;
+  };
+  const restrictedExpectedRevisions = Object.fromEntries(
+    exported.manifest.documents.map((doc) => {
+      const slot = `${doc.kind}/${doc.instanceId}`;
+      const found = restrictedList.items.find(
+        (item) => item.key.kind === doc.kind && item.key.instanceId === doc.instanceId
+      );
+      return [slot, found?.revisionId ?? null];
+    })
+  );
+  await setupCore.stop();
+
+  await arrangePolicy(restrictedRoot, administrator.userId, prohibitAdminConfigure);
+  const restrictedCore = await startCore({ dataRoot: restrictedRoot, mode: 'server' });
+  const restrictedDecisionsBefore = (
+    ok(
+      await restrictedCore.call(
+        'permission.workspace-list',
+        { workspaceId, limit: 100 },
+        owner.session
+      )
+    ).permissionDecisions as Array<{ action: string; result: string }>
+  ).filter((d) => d.action === 'workspace.configure' && d.result === 'allow');
+  const restrictedAuditsBefore = (
+    ok(
+      await restrictedCore.call('audit.workspace-list', { workspaceId, limit: 100 }, owner.session)
+    ).auditEvents as Array<{ action: string; outcome: string }>
+  ).filter((event) => event.action === 'config.bundle-apply' && event.outcome === 'succeeded');
+
+  const restrictedFirstReqId = randomUUID();
+  const restrictedFirst = await restrictedCore.call(
+    'config.bundle-apply',
+    {
+      scopeKind: 'workspace',
+      ownerId: workspaceId,
+      targetGeneration: restrictedOffHead.targetGeneration,
+      expectedRevisions: restrictedExpectedRevisions,
+      manifest: exported.manifest,
+      files: exported.files,
+      dryRun: false,
+      reason: 'Must be refused under workspace.configure restriction.',
+      requestId: restrictedFirstReqId,
+    },
+    administrator.session,
+    restrictedFirstReqId
+  );
+  expect(restrictedFirst.status).toBe(403);
+
+  const afterRestrictedFirst = await readStandingConfig(
+    restrictedCore,
+    owner.session,
+    wsSettingsKey
+  );
+  expect(afterRestrictedFirst.currentRevisionId).toBe(restrictedOffHead.currentRevisionId);
+  expect(afterRestrictedFirst.document?.channels).toBe('off');
+  const restrictedDecisionsAfter = (
+    ok(
+      await restrictedCore.call(
+        'permission.workspace-list',
+        { workspaceId, limit: 100 },
+        owner.session
+      )
+    ).permissionDecisions as Array<{ action: string; result: string }>
+  ).filter((d) => d.action === 'workspace.configure' && d.result === 'allow');
+  expect(restrictedDecisionsAfter).toHaveLength(restrictedDecisionsBefore.length);
+  const restrictedAuditsAfter = (
+    ok(
+      await restrictedCore.call('audit.workspace-list', { workspaceId, limit: 100 }, owner.session)
+    ).auditEvents as Array<{ action: string; outcome: string }>
+  ).filter((event) => event.action === 'config.bundle-apply' && event.outcome === 'succeeded');
+  expect(restrictedAuditsAfter).toHaveLength(restrictedAuditsBefore.length);
+  await restrictedCore.stop();
 }, 120_000);
