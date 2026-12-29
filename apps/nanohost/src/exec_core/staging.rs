@@ -1517,21 +1517,6 @@ impl FileStage {
         if let Some(directory) = &self.directory {
             fs::rename(directory.join("partial"), directory.join("payload"))?;
             File::open(directory)?.sync_all()?;
-        } else {
-            if unsafe {
-                libc::fcntl(
-                    self.file.as_raw_fd(),
-                    libc::F_ADD_SEALS,
-                    libc::F_SEAL_WRITE
-                        | libc::F_SEAL_GROW
-                        | libc::F_SEAL_SHRINK
-                        | libc::F_SEAL_SEAL,
-                )
-            } != 0
-            {
-                return Err(file_stage_invalid());
-            }
-            self.sealed = true;
         }
         Ok(VerifiedFile {
             backing: VerifiedBacking::File(self),
@@ -1543,33 +1528,6 @@ impl FileStage {
     /// Returns actual bytes, used to refuse nonempty optional absence or helper refusal.
     pub fn length(&self) -> u64 {
         self.length
-    }
-
-    /// Verifies a complete source while deferring anonymous memory seals until delivery gate entry.
-    pub fn complete_unsealed(mut self, expected: Option<(u64, &str)>) -> io::Result<VerifiedFile> {
-        self.file.sync_all()?;
-        if let Some(directory) = &self.directory {
-            require_file_stage_capacity(
-                &File::open(directory)?,
-                *FILE_STAGE_RESERVED_BYTES
-                    .lock()
-                    .map_err(|_| file_stage_invalid())?,
-            )?;
-        }
-        let digest = format!("sha256:{:x}", self.digest.clone().finalize());
-        if expected.is_some_and(|(length, hash)| length != self.length || hash != digest) {
-            return Err(file_stage_invalid());
-        }
-        self.file.seek(SeekFrom::Start(0))?;
-        if let Some(directory) = &self.directory {
-            fs::rename(directory.join("partial"), directory.join("payload"))?;
-            File::open(directory)?.sync_all()?;
-        }
-        Ok(VerifiedFile {
-            backing: VerifiedBacking::File(self),
-            digest,
-            revoked: Arc::new(AtomicBool::new(false)),
-        })
     }
 }
 
