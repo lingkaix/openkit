@@ -519,6 +519,9 @@ function inspectFile(source, rel, ctx) {
       `${rel}: direct Light App publication can leave a partial file. Use writeFileAtomic in create mode.`
     );
   }
+  if (/\blastObservationEnvelope\b/u.test(source.text)) {
+    throw Error(`${rel}: retired observation envelope. Check the timestamp at intake.`);
+  }
   const anons = new Map();
   const isMultiModule = ctx.bridgeFiles.has(rel);
   const file = {

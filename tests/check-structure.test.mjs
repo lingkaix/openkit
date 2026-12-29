@@ -596,6 +596,16 @@ test('Light App publication rejects writing directly to the final name', () => {
   );
 });
 
+// The timestamp limit applies before reserving content, independent of a final Turn record.
+test('observation intake rejects sizing a retired final record', () => {
+  withTree(
+    { 'apps/nanocore/src/history/turn-observation-account.ts': 'lastObservationEnvelope(id, ts);' },
+    (root) => {
+      assert.throws(() => analyzeStructure(root), /retired observation envelope/);
+    }
+  );
+});
+
 test('missing docs/core/module-map.json fails closed and names the file and owner', () => {
   withTree(
     {
