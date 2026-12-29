@@ -588,6 +588,24 @@ it('keeps the setup an already-admitted Task was accepted with when gateway rout
     status: 'completed',
     error: null,
   });
+  const admitted = await readTask(restarted, task, owner);
+  expect(admitted).toMatchObject({ status: 'completed', id: task.turnId });
+  const admittedDashboard = ok(
+    await restarted.call(
+      'thread.dashboard',
+      { workspaceId, threadId: task.threadId },
+      owner.session
+    )
+  );
+  expect(admittedDashboard.now).toMatchObject({ turnId: task.turnId, status: 'completed' });
+  expect(admittedDashboard.turns[0]).toMatchObject({
+    id: task.turnId,
+    status: 'completed',
+    logicalModelId: 'local-chat',
+  });
+  const admittedDashboardText = JSON.stringify(admittedDashboard);
+  expect(admittedDashboardText).not.toContain('local-custom');
+  expect(admittedDashboardText).not.toContain('local/image-only');
 
   // 4. A new Task sees the live image-only route and the member-facing refusal.
   const afterChange = ok(
@@ -612,17 +630,18 @@ it('keeps the setup an already-admitted Task was accepted with when gateway rout
   expect(refused.body.message).toContain('text input');
   expect(refused.body.message).not.toContain('local-custom');
   expect(refused.body.message).not.toContain('local/image-only');
-
-  const dashboard = ok(
+  const refusedDashboard = ok(
     await restarted.call(
       'thread.dashboard',
       { workspaceId, threadId: afterChange.id },
       owner.session
     )
   );
-  const dashboardText = JSON.stringify(dashboard);
-  expect(dashboardText).not.toContain('local-custom');
-  expect(dashboardText).not.toContain('local/image-only');
+  expect(refusedDashboard.now).toMatchObject({ turnId: null, status: 'idle' });
+  expect(refusedDashboard.turns).toEqual([]);
+  const refusedDashboardText = JSON.stringify(refusedDashboard);
+  expect(refusedDashboardText).not.toContain('local-custom');
+  expect(refusedDashboardText).not.toContain('local/image-only');
 
   const setup = ok(await restarted.call('diagnostics.setup', {}, administrator.session));
   const piSetup = setup.agents.find((agent: { id: string }) => agent.id === 'agent_pi');
