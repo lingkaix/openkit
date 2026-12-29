@@ -36,7 +36,10 @@ import {
   remainingTimeMs,
   scheduleMonotonicTimer,
 } from './core-write-time.js';
-import { replaceWorkspaceLifecycleProjection } from './db.js';
+import {
+  invalidateWorkspaceLifecycleProjection,
+  replaceWorkspaceLifecycleProjection,
+} from './db.js';
 import type { StorageWorkerReply, StorageWorkerRequest } from './storage-worker.js';
 
 /**
@@ -121,6 +124,7 @@ export interface CoreStorageShutdownOptions {
 interface PendingCall {
   readonly kind: StorageWorkerRequest['kind'];
   readonly mutating: boolean;
+  readonly invalidatesLifecycleOnUnknown?: boolean | undefined;
   readonly resolve: (reply: Extract<StorageWorkerReply, { ok: true }>) => void;
   readonly reject: (error: Error) => void;
   readonly stopWaiting: () => void;
@@ -745,6 +749,8 @@ export class CoreStorageClient {
           },
           {
             mutating: call.kind === 'write' && call.replayOnly !== true,
+            invalidatesLifecycleOnUnknown:
+              target.scope === 'core' && call.kind === 'write' && call.replayOnly !== true,
             deadline,
             signal: options.signal,
           }
@@ -914,9 +920,11 @@ export class CoreStorageClient {
     const slot: WorkerSlot = { worker, pending, exited: false, failed: false };
 
     worker.on('message', (reply: StorageWorkerReply) => {
-      // The write is committed even when its caller stopped waiting for the answer.
+      // The write is committed even when its caller stopped waiting for the answer (D4).
       if (reply.ok && reply.lifecycleProjections) {
         replaceWorkspaceLifecycleProjection(this.dataRoot, reply.lifecycleProjections);
+      } else if (reply.invalidateLifecycleProjection) {
+        invalidateWorkspaceLifecycleProjection(this.dataRoot);
       }
       if (reply.ok && reply.grownTurnStreams) this.wakeTurnStreamReaders(reply.grownTurnStreams);
       if (reply.ok && reply.pendingRequest) {
@@ -935,6 +943,13 @@ export class CoreStorageClient {
       if (reply.ok) {
         entry.resolve(reply);
       } else {
+        if (
+          entry.invalidatesLifecycleOnUnknown &&
+          reply.error.kind === 'ControlStoreWorkerError' &&
+          reply.error.commit !== 'not-committed'
+        ) {
+          invalidateWorkspaceLifecycleProjection(this.dataRoot);
+        }
         reportStoredDamage(reply.error);
         entry.reject(deserializeStorageError(reply.error, mapOperationRefusal));
       }
@@ -973,6 +988,7 @@ export class CoreStorageClient {
     request: StorageWorkerRequest,
     options: {
       readonly mutating: boolean;
+      readonly invalidatesLifecycleOnUnknown?: boolean | undefined;
       readonly deadline: AbsoluteMonotonicDeadline;
       readonly signal?: AbortSignal | undefined;
       readonly allowWhileClosed?: boolean | undefined;
@@ -1003,6 +1019,9 @@ export class CoreStorageClient {
         if (!slot.pending.has(request.id)) return;
         if (!options.mutating) slot.pending.delete(request.id);
         stopWaiting();
+        if (options.invalidatesLifecycleOnUnknown) {
+          invalidateWorkspaceLifecycleProjection(this.dataRoot);
+        }
         rejectPromise(
           new ControlStoreWorkerError('unavailable', options.mutating ? 'unknown' : 'not-committed')
         );
@@ -1014,6 +1033,7 @@ export class CoreStorageClient {
       slot.pending.set(request.id, {
         kind: request.kind,
         mutating: options.mutating,
+        ...(options.invalidatesLifecycleOnUnknown ? { invalidatesLifecycleOnUnknown: true } : {}),
         resolve: resolvePromise,
         reject: rejectPromise,
         stopWaiting,
@@ -1053,6 +1073,9 @@ export class CoreStorageClient {
         if (!entry) return;
         if (!options.mutating) slot.pending.delete(request.id);
         stopWaiting();
+        if (options.invalidatesLifecycleOnUnknown) {
+          invalidateWorkspaceLifecycleProjection(this.dataRoot);
+        }
         entry.reject(
           new ControlStoreWorkerError(
             options.mutating ? 'unavailable' : 'busy',
@@ -1080,6 +1103,9 @@ export class CoreStorageClient {
         // Worker error or rejected termination is not settlement: bound the caller
         // with unknown and keep occupancy until reply or confirmed exit.
         entry.stopWaiting();
+      }
+      if (entry.invalidatesLifecycleOnUnknown) {
+        invalidateWorkspaceLifecycleProjection(this.dataRoot);
       }
       entry.reject(
         new ControlStoreWorkerError('unavailable', entry.mutating ? 'unknown' : 'not-committed')

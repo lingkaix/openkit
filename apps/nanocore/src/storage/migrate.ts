@@ -10,6 +10,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   type Stats,
@@ -17,7 +18,7 @@ import {
 } from 'node:fs';
 import { access, lstat, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { copyFileForCut, createPrivateTree, removePrivateTree } from '@openkit/storage';
@@ -973,6 +974,14 @@ export function stageNewWorkspaceGeneration(
     return { dbPath: targetPath, reused: true };
   }
 
+  for (const journalPath of [`${targetPath}-journal`, `${targetPath}.creating-journal`]) {
+    if (lstatSync(journalPath, { throwIfNoEntry: false }) !== undefined) {
+      throw new StoppedSqliteInspectionUnavailableError(
+        'journal-present',
+        `SQLite rollback journal is present on unpublished candidate; keeping files unchanged: ${journalPath}`
+      );
+    }
+  }
   const unfinished = `${targetPath}.creating`;
   for (const file of [unfinished, `${unfinished}-wal`, `${unfinished}-shm`]) {
     rmSync(file, { force: true });
@@ -995,7 +1004,15 @@ export function finishRestoredWorkspaceGeneration(
   targetPath: string,
   change: (write: (work: (tx: StorageWriteTx) => void) => void) => void
 ): void {
-  for (const suffix of ['', '-wal', '-shm', '-journal', '.creating-wal', '.creating-shm'])
+  for (const suffix of [
+    '',
+    '-wal',
+    '-shm',
+    '-journal',
+    '.creating-wal',
+    '.creating-shm',
+    '.creating-journal',
+  ])
     if (existsSync(`${targetPath}${suffix}`))
       throw new Error(`Another database is at the place of the restore: ${targetPath}${suffix}`);
   const copied = new Database(`${targetPath}.creating`, { fileMustExist: true });
@@ -1161,6 +1178,27 @@ export function inspectExistingWorkspaceGeneration(
   options?: { readonly exclusive?: boolean | undefined }
 ): WorkspaceGenerationInspection {
   if (!targetPath) return { status: 'incomplete' };
+  // D3 / B.4: never treat an unpublished candidate with an accompanying crash journal (either on
+  // the final file or on its `.creating` staging path) as incomplete or deletable, even when the
+  // final file is missing or zero-length.
+  for (const journalPath of [`${targetPath}-journal`, `${targetPath}.creating-journal`]) {
+    let journalStat: ReturnType<typeof lstatSync>;
+    try {
+      journalStat = lstatSync(journalPath, { throwIfNoEntry: false });
+    } catch (error) {
+      return { status: 'unverifiable', reasonCategory: 'unreadable', cause: error };
+    }
+    if (journalStat !== undefined) {
+      return {
+        status: 'unverifiable',
+        reasonCategory: 'unreadable',
+        cause: new StoppedSqliteInspectionUnavailableError(
+          'journal-present',
+          `SQLite rollback journal is present on unpublished candidate; keeping files unchanged: ${journalPath}`
+        ),
+      };
+    }
+  }
   let stats: ReturnType<typeof lstatSync>;
   try {
     stats = lstatSync(targetPath);
@@ -1401,6 +1439,8 @@ export interface StoppedSqliteInspectionInfo {
 export interface StoppedSqliteInspectionOptions {
   /** Single wait budget in milliseconds for SQLite lock acquisition (`busy_timeout`). Defaults to 5. */
   readonly timeoutMs?: number | undefined;
+  /** Optional DATA_ROOT boundary: rejects any symlinked directory or file segment inside DATA_ROOT (D1). */
+  readonly dataRoot?: string | undefined;
   /** Runs the read inside `BEGIN EXCLUSIVE` (staged candidate exclusion, Consensus B.4). */
   readonly exclusive?: boolean | undefined;
   /** Defaults to `true`. Set `false` only for `VACUUM INTO` on a portable snapshot. */
@@ -1417,6 +1457,48 @@ export interface StoppedSqliteInspectionOptions {
   readonly allowReadOnlyRollbackFile?: boolean | undefined;
 }
 
+/**
+ * Verifies that `targetPath` lies inside `dataRoot` with no symlinked directory or file segment
+ * anywhere below `dataRoot` (Consensus Point 7 / D1).
+ */
+export function assertNoSymlinkSegmentsInRoot(targetPath: string, dataRoot: string): void {
+  const lexicalRoot = resolve(dataRoot);
+  const lexicalTarget = resolve(targetPath);
+  const rel = relative(lexicalRoot, lexicalTarget);
+  if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new StoppedSqliteInspectionUnavailableError(
+      'nonregular',
+      `SQLite path escapes DATA_ROOT: ${targetPath}`
+    );
+  }
+  const parts = rel.split(sep).filter((segment) => segment.length > 0);
+  let cursor = lexicalRoot;
+  for (let i = 0; i < parts.length; i += 1) {
+    cursor = join(cursor, parts[i]!);
+    const meta = lstatSync(cursor);
+    if (meta.isSymbolicLink()) {
+      throw new StoppedSqliteInspectionUnavailableError(
+        'nonregular',
+        `SQLite path traverses symbolic link inside DATA_ROOT: ${cursor}`
+      );
+    }
+    if (i < parts.length - 1 ? !meta.isDirectory() : !meta.isFile()) {
+      throw new StoppedSqliteInspectionUnavailableError(
+        'nonregular',
+        `SQLite path has nonregular entry inside DATA_ROOT: ${cursor}`
+      );
+    }
+  }
+  const canonicalRoot = realpathSync(lexicalRoot);
+  const canonicalTarget = realpathSync(lexicalTarget);
+  if (canonicalTarget !== join(canonicalRoot, rel)) {
+    throw new StoppedSqliteInspectionUnavailableError(
+      'nonregular',
+      `SQLite path resolves outside its canonical DATA_ROOT location: ${targetPath}`
+    );
+  }
+}
+
 function openStoppedSqliteForInspection(
   sqlitePath: string,
   options?: StoppedSqliteInspectionOptions
@@ -1425,6 +1507,9 @@ function openStoppedSqliteForInspection(
   readonly info: StoppedSqliteInspectionInfo;
   readonly beganTransaction: boolean;
 } {
+  if (options?.dataRoot) {
+    assertNoSymlinkSegmentsInRoot(sqlitePath, options.dataRoot);
+  }
   const mainStat = lstatSync(sqlitePath);
   if (!mainStat.isFile()) {
     throw new StoppedSqliteInspectionUnavailableError(

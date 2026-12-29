@@ -38,6 +38,7 @@ import {
 import {
   assertCurrentCoreSchema,
   assertCurrentServerOwnerSchema,
+  assertNoSymlinkSegmentsInRoot,
   assertSupportedNativeLedger,
   readCoreJournal,
   readServerOwnerJournal,
@@ -152,9 +153,10 @@ export function bindWorkspaceSqlite(
 /** Opens one connection; scoped admission and pure integrity inspection retain their separate policies. */
 function openSqliteConnection(
   path: string,
-  options: { fileMustExist?: boolean; readonly?: boolean }
+  options: { fileMustExist?: boolean; readonly?: boolean },
+  timeout = 5
 ): Database.Database {
-  return new Database(path, { ...options, timeout: 5 });
+  return new Database(path, { ...options, timeout });
 }
 
 /** Tests the same owned file presence for initialization and integrity admission. */
@@ -178,7 +180,8 @@ function openOwnedSqlite(
   path: string,
   scope: StorageMigrationScope,
   options: { fileMustExist?: boolean; readonly?: boolean } = {},
-  busyTimeoutMs = 5
+  busyTimeoutMs = 5,
+  dataRoot?: string
 ): Database.Database {
   // Even closing a writable connection can checkpoint a retained WAL. Admit existing
   // history through the stopped-inspection owner before any mutable connection can be constructed.
@@ -188,10 +191,12 @@ function openOwnedSqlite(
       (inspection) => {
         assertSupportedNativeLedger(inspection, scope);
       },
-      { timeoutMs: busyTimeoutMs }
+      { timeoutMs: busyTimeoutMs, ...(dataRoot ? { dataRoot } : {}) }
     );
+  } else if (dataRoot && sqlitePathExists(path)) {
+    assertNoSymlinkSegmentsInRoot(path, dataRoot);
   }
-  const sqlite = openSqliteConnection(path, options);
+  const sqlite = openSqliteConnection(path, options, busyTimeoutMs);
   try {
     if (busyTimeoutMs !== 5) sqlite.pragma(`busy_timeout = ${busyTimeoutMs}`);
     // A read-only open cannot rewrite the file. Admission still runs before any WAL switch.
@@ -690,10 +695,20 @@ export function openExistingCoreDbWithIntegrityCheck(dataRoot: string): CoreDb {
  * @param userId User id that owns the database.
  * @returns Raw SQLite handle for the user-scope database.
  */
-export function openUserDb(dataRoot: string, userId: string): UserDb {
+export function openUserDb(
+  dataRoot: string,
+  userId: string,
+  options?: { readonly timeoutMs?: number | undefined }
+): UserDb {
   ensureUserLayout(dataRoot, userId);
 
-  const sqlite = openOwnedSqlite(userDbPath(dataRoot, userId), 'user');
+  const sqlite = openOwnedSqlite(
+    userDbPath(dataRoot, userId),
+    'user',
+    {},
+    options?.timeoutMs ?? 5,
+    dataRoot
+  );
 
   return { scope: 'user', sqlite, dataRoot, userId };
 }
@@ -725,7 +740,10 @@ export function openWorkspaceDb(dataRoot: string, workspaceId: string): Workspac
 export function openBootVerifiedWorkspaceDb(
   dataRoot: string,
   workspaceId: string,
-  options?: { readonly allowNonActiveForBootMigration?: boolean | undefined }
+  options?: {
+    readonly allowNonActiveForBootMigration?: boolean | undefined;
+    readonly timeoutMs?: number | undefined;
+  }
 ): WorkspaceDb {
   const selected = readWorkspaceLifecycleAtRoot(dataRoot, workspaceId);
   const allowedNonActive =
@@ -735,9 +753,15 @@ export function openBootVerifiedWorkspaceDb(
     assertSelectedWorkspaceWritable(dataRoot, workspaceId);
   }
   assertScopeAdmitted(dataRoot, 'workspace', workspaceId);
-  const sqlite = openOwnedSqlite(workspaceDbPath(dataRoot, workspaceId), 'workspace', {
-    fileMustExist: true,
-  });
+  const sqlite = openOwnedSqlite(
+    workspaceDbPath(dataRoot, workspaceId),
+    'workspace',
+    {
+      fileMustExist: true,
+    },
+    options?.timeoutMs ?? 5,
+    dataRoot
+  );
 
   return bindWorkspaceSqlite(sqlite, dataRoot, workspaceId);
 }
@@ -746,14 +770,18 @@ export function openBootVerifiedWorkspaceDb(
  * Fails closed when an existing authoritative SQLite database is corrupt.
  *
  * @param path SQLite database path.
+ * @param options Optional DATA_ROOT boundary and bounded wait timeout.
  * @throws When SQLite cannot open or validate the existing file.
  */
-export function assertSqliteIntegrity(path: string): void {
+export function assertSqliteIntegrity(
+  path: string,
+  options?: { readonly dataRoot?: string | undefined; readonly timeoutMs?: number | undefined }
+): void {
   if (!sqlitePathExists(path)) {
     return;
   }
 
-  const integrity = checkSqliteIntegrity(path);
+  const integrity = checkSqliteIntegrity(path, options);
   if (integrity.ok) {
     return;
   }
@@ -795,12 +823,18 @@ export function listChildDirectories(path: string): string[] {
  * @param path SQLite database path.
  * @returns Integrity check result.
  */
-function checkSqliteIntegrity(path: string): { ok: true } | { ok: false; detail: string } {
+function checkSqliteIntegrity(
+  path: string,
+  options?: { readonly dataRoot?: string | undefined; readonly timeoutMs?: number | undefined }
+): { ok: true } | { ok: false; detail: string } {
   try {
     const result = withStoppedSqliteInspection(
       path,
       (sqlite) => sqlite.prepare('PRAGMA quick_check').pluck().get(),
-      { timeoutMs: 5000 }
+      {
+        timeoutMs: options?.timeoutMs ?? 5000,
+        ...(options?.dataRoot ? { dataRoot: options.dataRoot } : {}),
+      }
     );
 
     return result === 'ok' ? { ok: true } : { ok: false, detail: String(result) };

@@ -193,7 +193,11 @@ export type StorageAuthorityDecision<TGrant = unknown> =
 /** The Workspace, person or NanoHost store whose database a Core operation reads as well. */
 export type StorageRecordOwner =
   | { readonly scope: 'nanohost' }
-  | { readonly scope: 'workspace'; readonly workspaceId: string }
+  | {
+      readonly scope: 'workspace';
+      readonly workspaceId: string;
+      readonly optional?: true | undefined;
+    }
   | { readonly scope: 'user'; readonly userId: string };
 
 /** One Workspace read view requested alongside a Core or Workspace operation. */
@@ -458,10 +462,10 @@ export interface StorageWriteSpec<
    */
   readonly readsCore?: true | undefined;
   /**
-   * Gives a Workspace operation a read-only view of the NanoHost store as `nanohostTx`, or
+   * Gives a Core or Workspace operation a read-only view of the NanoHost store as `nanohostTx`, or
    * undefined when no NanoHost store was ever created.
    */
-  readonly readsNanoHost?: true | undefined;
+  readonly readsNanoHost?: true | 'optional' | undefined;
   /**
    * Gives a Core operation a view of one Workspace, person or NanoHost database as `ownerTx`, for a
    * deciding fact that only that owner stores, such as whether a grant is still active. It holds for
@@ -518,7 +522,7 @@ export type AnyStorageOperationSpec =
       readonly changesTables?: true | undefined;
       readonly createsApp?: true | undefined;
       readonly readsCore?: true | undefined;
-      readonly readsNanoHost?: true | undefined;
+      readonly readsNanoHost?: true | 'optional' | undefined;
       readonly readsOwnerOf?: ((payload: never) => StorageRecordOwner | null) | undefined;
       readonly readsWorkspacesOf?:
         | ((payload: never) => readonly WorkspaceViewRequest[])
@@ -649,7 +653,7 @@ interface RegisteredWriteEntry {
   readonly owner: CoreOwnerModuleId;
   readonly families: ReadonlySet<StorageScope>;
   readonly readsCore?: true | undefined;
-  readonly readsNanoHost?: true | undefined;
+  readonly readsNanoHost?: true | 'optional' | undefined;
   readonly readsOwnerOf?: ((payload: unknown) => StorageRecordOwner | null) | undefined;
   readonly readsWorkspacesOf?: ((payload: unknown) => readonly WorkspaceViewRequest[]) | undefined;
   readonly beforeCommit?:
@@ -841,8 +845,13 @@ export function defineOwnerStorageOperations<
         `Only a Workspace, User, or NanoHost operation reads Core as well, not "${spec.op}".`
       );
     }
-    if (spec.readsNanoHost && (spec.families.length !== 1 || spec.families[0] !== 'workspace')) {
-      throw new Error(`Only a Workspace operation reads NanoHost as well, not "${spec.op}".`);
+    if (
+      spec.readsNanoHost &&
+      (spec.families.length !== 1 || !['workspace', 'core'].includes(spec.families[0]))
+    ) {
+      throw new Error(
+        `Only a Core or Workspace operation reads NanoHost as well, not "${spec.op}".`
+      );
     }
     if (
       spec.readsOwnerOf &&
@@ -933,7 +942,7 @@ export function defineOwnerStorageOperations<
         owner,
         families: familySet,
         ...(spec.readsCore ? { readsCore: true as const } : {}),
-        ...(spec.readsNanoHost ? { readsNanoHost: true as const } : {}),
+        ...(spec.readsNanoHost ? { readsNanoHost: spec.readsNanoHost } : {}),
         ...(spec.readsOwnerOf
           ? { readsOwnerOf: spec.readsOwnerOf as RegisteredWriteEntry['readsOwnerOf'] }
           : {}),

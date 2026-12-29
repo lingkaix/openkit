@@ -35,6 +35,7 @@ import {
   type AbsoluteMonotonicDeadline,
   hasRemainingTime,
   type MonotonicMs,
+  remainingTimeMs,
 } from './core-write-time.js';
 import type { ControlWorkerFailureCode } from './core-write-types.js';
 import type { WorkspaceLifecycleProjectionEntry } from './db.js';
@@ -139,11 +140,15 @@ export type StorageWorkerReply =
       readonly pendingRequest?: boolean | undefined;
       /** Authoritative Core `workspace_registry` snapshot to feed Main's lifecycle projection (D4). */
       readonly lifecycleProjections?: readonly WorkspaceLifecycleProjectionEntry[] | undefined;
+      /** Evicts Main's lifecycle projection when a committed Workspace write could not refresh it (D4). */
+      readonly invalidateLifecycleProjection?: true | undefined;
     }
   | {
       readonly id: number;
       readonly ok: false;
       readonly error: SerializedStorageError;
+      /** Evicts Main's lifecycle projection when a committed Workspace reply failed delivery (D4). */
+      readonly invalidateLifecycleProjection?: true | undefined;
     };
 
 export interface WireStorageWorkerOptions {
@@ -394,10 +399,24 @@ function migrationScopeFor(scope: StorageScope) {
  * identities, mismatched baseline hashes, or wrong Workspace file identity without modifying
  * the file or creating WAL/SHM sidecars.
  */
+function remainingDeadlineTimeoutMs(
+  deadline: AbsoluteMonotonicDeadline | undefined,
+  fallbackMs: number
+): number {
+  if (!deadline) return fallbackMs;
+  const remaining = Math.floor(remainingTimeMs(deadline));
+  if (remaining <= 0) {
+    throw new ControlStoreBusyError();
+  }
+  return Math.max(1, remaining);
+}
+
 function admitExistingFileReadOnly(
   canonicalPath: string,
   scope: StorageScope,
-  subjectId: string
+  subjectId: string,
+  deadline?: AbsoluteMonotonicDeadline,
+  dataRoot?: string | null
 ): void {
   const scopedCheck = scopedTargetDbFaultCheck(scope);
   if (statSync(canonicalPath).size === 0) {
@@ -410,6 +429,7 @@ function admitExistingFileReadOnly(
       scopedCheck ? { diagnostic: { check: scopedCheck, stage: 'open' } } : undefined
     );
   }
+  const timeoutMs = remainingDeadlineTimeoutMs(deadline, 5);
   try {
     withStoppedSqliteInspection(
       canonicalPath,
@@ -479,7 +499,7 @@ function admitExistingFileReadOnly(
           }
         }
       },
-      { timeoutMs: 5 }
+      { timeoutMs, ...(dataRoot ? { dataRoot } : {}) }
     );
   } catch (error) {
     if (error instanceof StoppedSqliteInspectionUnavailableError && error.reason === 'nonregular') {
@@ -493,6 +513,9 @@ function admitExistingFileReadOnly(
           cause: error,
         }
       );
+    }
+    if (deadline && !hasRemainingTime(deadline)) {
+      throw new ControlStoreBusyError();
     }
     rethrowWithLocalTargetDbAttribution(error, scope, 'open');
   }
@@ -902,7 +925,8 @@ export function wireStorageWorker(
     dbPath: string,
     scope: StorageScope,
     generation: number | undefined,
-    access: Access
+    access: Access,
+    deadline?: AbsoluteMonotonicDeadline
   ): OpenDbEntry => {
     const canonicalRoot = getCanonicalRoot();
     const { subjectId, expectedPath, normalizedGeneration } = resolveOwnedTargetPath(
@@ -1004,11 +1028,21 @@ export function wireStorageWorker(
     refuseReplacedFile(dbKey, normalizedGeneration, existingPhysical.fileIdentity);
 
     // Non-mutating read-only disk admission BEFORE any writable open or WAL configuration.
-    admitExistingFileReadOnly(existingPhysical.canonicalPath, scope, subjectId);
+    admitExistingFileReadOnly(
+      existingPhysical.canonicalPath,
+      scope,
+      subjectId,
+      deadline,
+      configuredRoot
+    );
 
+    const openTimeoutMs = remainingDeadlineTimeoutMs(deadline, 5000);
     let sqlite: Database.Database | undefined;
     try {
-      sqlite = new Database(existingPhysical.canonicalPath, { fileMustExist: true });
+      sqlite = new Database(existingPhysical.canonicalPath, {
+        fileMustExist: true,
+        timeout: openTimeoutMs,
+      });
       // Re-verify physical file identity after writable open to close symlink/rename TOCTOU.
       const reopenedPhysical = canonicalizeExistingPath(
         expectedPath,
@@ -1024,6 +1058,10 @@ export function wireStorageWorker(
       assertNoPhysicalAlias(dbKey, reopenedPhysical.canonicalPath);
 
       configureOwnedSqlite(sqlite);
+      if (deadline) {
+        // Restore normal driver wait on the cached connection after bounded open succeeded.
+        sqlite.pragma('busy_timeout = 5000');
+      }
       const journalMode = String(sqlite.pragma('journal_mode', { simple: true })).toLowerCase();
       const synchronous = Number(sqlite.pragma('synchronous', { simple: true }));
       if (journalMode !== 'wal' || synchronous !== 2) {
@@ -1056,18 +1094,25 @@ export function wireStorageWorker(
       return entry;
     } catch (error) {
       if (sqlite?.open) sqlite.close();
+      if (deadline && !hasRemainingTime(deadline)) {
+        throw new ControlStoreBusyError();
+      }
       rethrowWithLocalTargetDbAttribution(error, scope, 'open');
     }
   };
 
   /** Opens the active database of one Workspace, or returns null when it has none. */
-  const openActiveWorkspace = (workspaceId: string, access: Access): OpenDbEntry | null => {
+  const openActiveWorkspace = (
+    workspaceId: string,
+    access: Access,
+    deadline?: AbsoluteMonotonicDeadline
+  ): OpenDbEntry | null => {
     if (frozen.has(workspaceId)) throw new ControlStoreWorkerError('frozen', 'not-committed');
     const generation = readWorkspaceSelection(workspaceId)?.generation;
     if (generation === undefined || generation === null) return null;
     const root = join(configuredRoot!, 'workspaces', workspaceId);
     const path = workspaceGenerationPath(root, workspaceId, generation);
-    return ensureOpen(`workspace:${workspaceId}`, path, 'workspace', generation, access);
+    return ensureOpen(`workspace:${workspaceId}`, path, 'workspace', generation, access, deadline);
   };
 
   /**
@@ -1075,7 +1120,10 @@ export function wireStorageWorker(
    * a `whileFrozen` Core write, never caching it in `openDbs`. The caller MUST close it clean after
    * the read view ends so the held Workspace stays clean at rest.
    */
-  const openHeldWorkspaceForRead = (workspaceId: string): Database.Database | null => {
+  const openHeldWorkspaceForRead = (
+    workspaceId: string,
+    deadline?: AbsoluteMonotonicDeadline
+  ): Database.Database | null => {
     if (frozen.get(workspaceId) !== 'held') {
       throw new ControlStoreWorkerError('frozen', 'not-committed');
     }
@@ -1112,9 +1160,19 @@ export function wireStorageWorker(
     if (statSync(existingPhysical.canonicalPath).size === 0) {
       throw new ControlStoreWorkerError('not-open', 'not-committed');
     }
-    admitExistingFileReadOnly(existingPhysical.canonicalPath, 'workspace', subjectId);
+    admitExistingFileReadOnly(
+      existingPhysical.canonicalPath,
+      'workspace',
+      subjectId,
+      deadline,
+      configuredRoot
+    );
 
-    const sqlite = new Database(existingPhysical.canonicalPath, { fileMustExist: true });
+    const openTimeoutMs = remainingDeadlineTimeoutMs(deadline, 5000);
+    const sqlite = new Database(existingPhysical.canonicalPath, {
+      fileMustExist: true,
+      timeout: openTimeoutMs,
+    });
     try {
       const reopenedPhysical = canonicalizeExistingPath(
         expectedPath,
@@ -1139,16 +1197,26 @@ export function wireStorageWorker(
       return sqlite;
     } catch (error) {
       if (sqlite.open) sqlite.close();
+      if (deadline && !hasRemainingTime(deadline)) {
+        throw new ControlStoreBusyError();
+      }
       throw error;
     }
   };
 
   /** Opens the NanoHost store, or returns null when it was never created. A lost one is an error. */
-  const openNanoHost = (): OpenDbEntry | null => {
-    const core = ensureOpen('core', coreDbPath(configuredRoot!), 'core', undefined, 'read').sqlite;
+  const openNanoHost = (deadline?: AbsoluteMonotonicDeadline): OpenDbEntry | null => {
+    const core = ensureOpen(
+      'core',
+      coreDbPath(configuredRoot!),
+      'core',
+      undefined,
+      'read',
+      deadline
+    ).sqlite;
     if (nanoHostDatabaseState(core, configuredRoot!) === 'never-created') return null;
     const path = serverStoragePath(configuredRoot!, 'nanohost');
-    return ensureOpen('nanohost', path, 'nanohost', undefined, 'read');
+    return ensureOpen('nanohost', path, 'nanohost', undefined, 'read', deadline);
   };
 
   type OtherView = Pick<
@@ -1177,7 +1245,8 @@ export function wireStorageWorker(
     },
     { entry, payload }: PreparedStorageWriteRequest | PreparedStorageReadRequest,
     run: (view: OtherView) => T,
-    heldWorkspaceId?: string
+    heldWorkspaceId?: string,
+    deadline?: AbsoluteMonotonicDeadline
   ): T => {
     const owner = entry.readsOwnerOf?.(payload) ?? null;
     const requestedWorkspaces =
@@ -1242,12 +1311,12 @@ export function wireStorageWorker(
     if (entry.readsNanoHost) {
       if (entry.readsNanoHost === 'optional') {
         try {
-          nanohostSqlite = openNanoHost()?.sqlite ?? null;
+          nanohostSqlite = openNanoHost(deadline)?.sqlite ?? null;
         } catch {
           nanohostUnavailable = true;
         }
       } else {
-        nanohostSqlite = openNanoHost()?.sqlite ?? null;
+        nanohostSqlite = openNanoHost(deadline)?.sqlite ?? null;
       }
     }
     const openedWorkspaces: { readonly workspaceId: string; readonly sqlite: Database.Database }[] =
@@ -1268,7 +1337,7 @@ export function wireStorageWorker(
       if (expected !== undefined && selection.generation !== expected) {
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       }
-      const wsEntry = openActiveWorkspace(wsId, 'read');
+      const wsEntry = openActiveWorkspace(wsId, 'read', deadline);
       if (!wsEntry || (expected !== undefined && wsEntry.generation !== expected)) {
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       }
@@ -1351,7 +1420,8 @@ export function wireStorageWorker(
         coreDbPath(configuredRoot),
         'core',
         undefined,
-        'read'
+        'read',
+        deadline
       ).sqlite;
       let nested: { readonly value: T } | undefined;
       let innerError: { readonly error: unknown } | undefined;
@@ -1379,7 +1449,11 @@ export function wireStorageWorker(
     let field: keyof OtherView;
     if (target.scope === 'app') {
       field = 'workspaceTx';
-      const other = openActiveWorkspace(target.dbKey.split(':')[1] ?? '', accessOf(entry));
+      const other = openActiveWorkspace(
+        target.dbKey.split(':')[1] ?? '',
+        accessOf(entry),
+        deadline
+      );
       if (!other) throw new ControlStoreWorkerError('not-open', 'not-committed');
       if (other.generation !== target.generation)
         throw new ControlStoreWorkerError('precondition', 'not-committed');
@@ -1392,15 +1466,30 @@ export function wireStorageWorker(
         owner!.workspaceId === heldWorkspaceId &&
         frozen.get(heldWorkspaceId) === 'held'
       ) {
-        otherSqlite = openHeldWorkspaceForRead(owner!.workspaceId);
+        otherSqlite = openHeldWorkspaceForRead(owner!.workspaceId, deadline);
         temporaryHeldRead = otherSqlite !== null;
       } else if (owner!.scope === 'workspace') {
-        otherSqlite = openActiveWorkspace(owner!.workspaceId, 'read')?.sqlite ?? null;
+        if (owner!.optional) {
+          try {
+            otherSqlite = openActiveWorkspace(owner!.workspaceId, 'read', deadline)?.sqlite ?? null;
+          } catch {
+            otherSqlite = null;
+          }
+        } else {
+          otherSqlite = openActiveWorkspace(owner!.workspaceId, 'read', deadline)?.sqlite ?? null;
+        }
       } else if (owner!.scope === 'nanohost') {
-        otherSqlite = openNanoHost()?.sqlite ?? null;
+        otherSqlite = openNanoHost(deadline)?.sqlite ?? null;
       } else {
         const path = userDbPath(configuredRoot, owner!.userId);
-        otherSqlite = ensureOpen(`user:${owner!.userId}`, path, 'user', undefined, 'read').sqlite;
+        otherSqlite = ensureOpen(
+          `user:${owner!.userId}`,
+          path,
+          'user',
+          undefined,
+          'read',
+          deadline
+        ).sqlite;
       }
       if (!otherSqlite) return runWithOptionalCore({});
     }
@@ -1469,6 +1558,9 @@ export function wireStorageWorker(
             message: 'Control database writer operation failed.',
             diagnostic: { check: 'reply-delivery', stage: 'post-commit' },
           },
+          ...(reply.lifecycleProjections || reply.invalidateLifecycleProjection
+            ? { invalidateLifecycleProjection: true as const }
+            : {}),
         } satisfies StorageWorkerReply);
       } catch {
         port.close();
@@ -1636,14 +1728,16 @@ export function wireStorageWorker(
                   message.dbPath,
                   message.scope,
                   message.generation,
-                  accessOf(prepared.entry)
+                  accessOf(prepared.entry),
+                  deadline
                 );
                 try {
                   const writeResult = withOtherView(
                     message,
                     prepared,
                     (view) => executeWithView(entry.sqlite, view),
-                    needed
+                    needed,
+                    deadline
                   );
                   if (accessOf(prepared.entry) === 'write' && entry.sqlite.open) {
                     scheduleBoundedPrunePass(entry);
@@ -1666,7 +1760,8 @@ export function wireStorageWorker(
                       message.dbPath,
                       message.scope,
                       message.generation,
-                      accessOf(prepared.entry)
+                      accessOf(prepared.entry),
+                      deadline
                     );
                     try {
                       return execute(entry.sqlite);
@@ -1705,13 +1800,15 @@ export function wireStorageWorker(
                       )
                   );
                 },
-                needed
+                needed,
+                deadline
               );
           // Execution has durably committed: separate post-commit reply delivery from execution catch.
-          const lifecycleProjections =
-            message.scope === 'core' && prepared.entry.lifecycleObjects?.includes('Workspace')
-              ? readCoreLifecycleProjections()
-              : undefined;
+          const needsLifecycleRefresh =
+            message.scope === 'core' && prepared.entry.lifecycleObjects?.includes('Workspace');
+          const lifecycleProjections = needsLifecycleRefresh
+            ? readCoreLifecycleProjections()
+            : undefined;
           postCommittedReply({
             id,
             ok: true,
@@ -1719,7 +1816,11 @@ export function wireStorageWorker(
             replayed: result.replayed,
             grownTurnStreams: result.grownTurnStreams,
             pendingRequest: result.pendingRequest,
-            ...(lifecycleProjections ? { lifecycleProjections } : {}),
+            ...(lifecycleProjections
+              ? { lifecycleProjections }
+              : needsLifecycleRefresh
+                ? { invalidateLifecycleProjection: true as const }
+                : {}),
           });
           return;
         }
@@ -1743,7 +1844,8 @@ export function wireStorageWorker(
             message.dbPath,
             message.scope,
             message.generation,
-            'read'
+            'read',
+            deadline
           );
           stage = 'execute';
           const isolatedTargetRead =
@@ -1753,23 +1855,28 @@ export function wireStorageWorker(
             (prepared.entry.readsOwnerOf?.(prepared.payload) ?? null) === null;
           let value: unknown;
           try {
-            value = withOtherView(entry, prepared, (view) =>
-              executeRegisteredStorageRead(
-                registry,
-                entry.sqlite,
-                entry.dbKey,
-                entry.scope,
-                entry.generation,
-                message.op,
-                message.payload,
-                {
-                  ...(deadline ? { deadline } : {}),
-                  ...(configuredRoot ? { dataRoot: configuredRoot } : {}),
-                  ...(message.coreMode ? { coreMode: message.coreMode } : {}),
-                  ...view,
-                },
-                prepared
-              )
+            value = withOtherView(
+              entry,
+              prepared,
+              (view) =>
+                executeRegisteredStorageRead(
+                  registry,
+                  entry.sqlite,
+                  entry.dbKey,
+                  entry.scope,
+                  entry.generation,
+                  message.op,
+                  message.payload,
+                  {
+                    ...(deadline ? { deadline } : {}),
+                    ...(configuredRoot ? { dataRoot: configuredRoot } : {}),
+                    ...(message.coreMode ? { coreMode: message.coreMode } : {}),
+                    ...view,
+                  },
+                  prepared
+                ),
+              undefined,
+              deadline
             );
           } catch (error) {
             if (isolatedTargetRead) {

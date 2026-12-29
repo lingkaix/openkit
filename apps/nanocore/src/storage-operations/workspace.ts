@@ -588,19 +588,17 @@ function readWorkspaceMemberStatusInTx(
 }
 
 function liveHostingCount(
-  tx: StorageReadTx,
+  ctx: Pick<StorageReadContext, 'tx' | 'nanohostTx' | 'nanohostUnavailable'>,
   dataRoot: string,
   workspaceId: string,
   generation: number
 ) {
-  const status = nanoHostStoreStatusInCoreTx(tx, dataRoot);
+  const status = nanoHostStoreStatusInCoreTx(ctx.tx, dataRoot);
   if (status === 'never-created') return 0;
-  if (status === 'unavailable')
+  if (status === 'unavailable' || ctx.nanohostUnavailable || !ctx.nanohostTx)
     throw refusal('recovery_required', 'workspace-archive-host-unavailable', 'execute');
   try {
-    return withReadOnlyTxInWorker(nanohostTarget(dataRoot).dbPath, (host) =>
-      countUnfinishedHostingInTx(host, workspaceId, generation)
-    );
+    return countUnfinishedHostingInTx(ctx.nanohostTx, workspaceId, generation);
   } catch (error) {
     logRedactedErrorCause('workspace-archive-host-read', error);
     throw new StorageOperationRefusalError(
@@ -3242,6 +3240,9 @@ function archiveStep<const Op extends string>(
     kind: 'write',
     op,
     whileFrozen: (input: { commit: { workspaceId: string } }) => input.commit.workspaceId,
+    ...(stage === 'finish' || stage === 'chain' || stage === 'reopen'
+      ? { readsNanoHost: 'optional' as const }
+      : {}),
     readsOwnerOf: (input: ArchiveInput) => ({
       scope: 'workspace' as const,
       workspaceId: input.commit.workspaceId,
@@ -3449,7 +3450,7 @@ function archiveStep<const Op extends string>(
           );
         }
         const liveHosting = liveHostingCount(
-          ctx.tx,
+          ctx,
           dataRoot,
           commit.workspaceId,
           row.active_db_generation
@@ -3491,7 +3492,7 @@ function archiveStep<const Op extends string>(
                   ...examined,
                   humanCancellation: true,
                   physicalBlockers: liveHostingCount(
-                    ctx.tx,
+                    ctx,
                     dataRoot,
                     workspaceId,
                     row.active_db_generation
@@ -8437,6 +8438,16 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     kind: 'read',
     op: 'workspace.lifecycle.restore-current-holds',
     families: ['core'],
+    readsOwnerOf: (input: {
+      readonly query: { readonly workspaceId: string; readonly omitLive: boolean };
+    }) =>
+      input.query.omitLive
+        ? null
+        : {
+            scope: 'workspace' as const,
+            workspaceId: input.query.workspaceId,
+            optional: true as const,
+          },
     validateInput: (payload: unknown) => {
       const caller = requireUserCaller(
         parseStorageCaller((payload as { caller?: unknown } | null)?.caller),
@@ -8482,10 +8493,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         };
       }
     ) => {
-      const dataRoot = requireWorkerDataRoot(
-        ctx.dataRoot ?? input.query.dataRoot,
-        'workspace-restore-holds-root'
-      );
+      requireWorkerDataRoot(ctx.dataRoot ?? input.query.dataRoot, 'workspace-restore-holds-root');
       const { workspaceId } = input.query;
       const row = readRegistryRow(ctx.tx, workspaceId);
       const pendingVaultConfirmations = ctx.tx
@@ -8522,22 +8530,19 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       if (input.query.omitLive) {
         unreadableState.push('running-work', 'legal-holds');
       } else if (row && row.active_db_generation !== null && row.lifecycle_state !== 'deleted') {
-        const liveDir = workspaceLiveDir(dataRoot, workspaceId);
-        const liveDbPath = workspaceGenerationPath(liveDir, workspaceId, row.active_db_generation);
-        try {
-          withReadOnlyTxInWorker(liveDbPath, (wsTx) => {
-            runningWorkCount = countUnfinishedWorkInTx(wsTx, workspaceId);
-          });
-        } catch {
-          unreadableState.push('running-work');
-        }
-        try {
-          legalHoldRecordIds = readWorkspaceLegalHoldIdsInGenerationReadOnly(
-            liveDbPath,
-            workspaceId
-          );
-        } catch {
-          unreadableState.push('legal-holds');
+        if (!ctx.ownerTx) {
+          unreadableState.push('running-work', 'legal-holds');
+        } else {
+          try {
+            runningWorkCount = countUnfinishedWorkInTx(ctx.ownerTx, workspaceId);
+          } catch {
+            unreadableState.push('running-work');
+          }
+          try {
+            legalHoldRecordIds = readWorkspaceLegalHoldIdsInTx(ctx.ownerTx, workspaceId);
+          } catch {
+            unreadableState.push('legal-holds');
+          }
         }
       }
       return {
@@ -10171,6 +10176,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     kind: 'read',
     op: 'workspace.backup-capture.preflight',
     families: ['core'],
+    readsNanoHost: 'optional' as const,
     validateInput: (payload: unknown) => {
       const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
       const parsed = WorkspaceBackupCapturePreflightSchema.safeParse(
@@ -10281,25 +10287,26 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         throw refusal('recovery_required', 'workspace-backup-host-unavailable', 'read');
       }
       if (hostStatus === 'present') {
+        if (ctx.nanohostUnavailable || !ctx.nanohostTx) {
+          throw refusal('recovery_required', 'workspace-backup-host-unavailable', 'read');
+        }
         try {
-          withReadOnlyTxInWorker(nanohostTarget(dataRoot).dbPath, (hostTx) => {
-            if (requireIdleCut) {
-              unfinishedHosting = countUnfinishedHostingInTx(
-                hostTx,
-                workspaceId,
-                row.active_db_generation!
-              );
-            }
-            omittedVolumes = hostTx
-              .all<{ readonly storage_ref: string }>(
-                `SELECT storage_ref
-                 FROM worker_storage_bindings
-                 WHERE workspace_id = ? AND state <> 'purged'
-                 ORDER BY storage_ref ASC`,
-                workspaceId
-              )
-              .map((entry) => entry.storage_ref);
-          });
+          if (requireIdleCut) {
+            unfinishedHosting = countUnfinishedHostingInTx(
+              ctx.nanohostTx,
+              workspaceId,
+              row.active_db_generation!
+            );
+          }
+          omittedVolumes = ctx.nanohostTx
+            .all<{ readonly storage_ref: string }>(
+              `SELECT storage_ref
+               FROM worker_storage_bindings
+               WHERE workspace_id = ? AND state <> 'purged'
+               ORDER BY storage_ref ASC`,
+              workspaceId
+            )
+            .map((entry) => entry.storage_ref);
         } catch (error) {
           if (error instanceof StorageOperationRefusalError) throw error;
           logRedactedErrorCause('workspace-backup-host-read', error);
