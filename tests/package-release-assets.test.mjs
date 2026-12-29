@@ -119,18 +119,13 @@ test('release packager archives the complete Skill and writes its SHA-256', (t) 
   );
 });
 
-test('the packaged CLI comes from the selected commit despite a newer HEAD and stale local command', (t) => {
+test('the packaged CLI comes from the selected commit despite a newer HEAD', (t) => {
   const repoRoot = candidateOperationsRepository();
   t.after(() => rmSync(repoRoot, { recursive: true, force: true }));
   const ref = git(repoRoot, ['rev-parse', 'HEAD']);
   const entry = join(repoRoot, 'skills/openkit-cli.mjs');
   writeFileSync(entry, '#!/usr/bin/env node\nconsole.log("newer source");\n');
   git(repoRoot, ['commit', '-qam', 'newer CLI']);
-  const cli = 'skills/openkit-ops/scripts/openkit';
-  mkdirSync(dirname(join(repoRoot, cli)), { recursive: true });
-  writeFileSync(join(repoRoot, cli), '#!/usr/bin/env node\nconsole.log("stale checkout");\n', {
-    mode: 0o755,
-  });
   const { opsArchivePath } = packageReleaseAssets({
     repoRoot,
     ref,
@@ -147,6 +142,25 @@ test('the packaged CLI comes from the selected commit despite a newer HEAD and s
   );
   const discovery = execFileSync(verified.cliPath, ['ops', 'search', 'workspace']);
   assert.equal(JSON.parse(discovery).source, 'fixture');
+});
+
+test('packaging ignores and preserves a stale local administrator command', (t) => {
+  const repoRoot = candidateOperationsRepository();
+  t.after(() => rmSync(repoRoot, { recursive: true, force: true }));
+  const cli = 'skills/openkit-ops/scripts/openkit';
+  mkdirSync(dirname(join(repoRoot, cli)), { recursive: true });
+  writeFileSync(join(repoRoot, cli), '#!/usr/bin/env node\nconsole.log("stale checkout");\n', {
+    mode: 0o755,
+  });
+  const { opsArchivePath } = packageReleaseAssets({
+    repoRoot,
+    tag: 'v0.0.0-stale',
+    outputDir: join(repoRoot, 'out'),
+  });
+  verifyOperationsSkillArchive({
+    archivePath: opsArchivePath,
+    destDir: join(repoRoot, 'inspection'),
+  });
   assert.match(readFileSync(join(repoRoot, cli), 'utf8'), /stale checkout/u);
 });
 

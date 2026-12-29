@@ -106,8 +106,7 @@ function packageOperationsSkill(repoRoot, ref, tag, outputDir) {
     run('tar', ['-xf', tar, '-C', source], { message: 'Unable to stage release sources' });
     const scripts = 'skills/openkit-ops/scripts';
     const cli = join(source, scripts, 'openkit');
-    if (lstatSync(cli, { throwIfNoEntry: false }))
-      throw Error('The selected release tracks the administrator CLI.');
+    const preexisting = lstatSync(cli, { throwIfNoEntry: false });
     // A temporary filesystem can otherwise select an empty store even after a frozen install.
     const store = run('pnpm', ['store', 'path'], {
       message: 'Unable to locate the pnpm store',
@@ -121,8 +120,8 @@ function packageOperationsSkill(repoRoot, ref, tag, outputDir) {
       message: 'Unable to bundle the administrator CLI',
     });
     const built = lstatSync(cli, { throwIfNoEntry: false });
-    if (!built?.isFile() || !(built.mode & 0o111))
-      throw Error('The selected build must produce an executable administrator CLI.');
+    if (preexisting || !built?.isFile() || !(built.mode & 0o111))
+      throw Error('The selected build must produce a new executable administrator CLI.');
 
     const identity = join(temporary, 'release-identity.json');
     writeMode(
