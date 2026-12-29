@@ -43,6 +43,7 @@ const descriptiveFixtures = {
     value: {
       schemaVersion: 2,
       credentialSource: { kind: 'none' },
+      extensions: { schemaVersion: 1 },
       id: 'future',
       displayName: 'Future',
       kind: 'custom',
@@ -312,6 +313,7 @@ describe('standing configuration keys', () => {
     expect(JSON.stringify(result.error)).not.toContain('ignored-private-canary');
   });
   it.each([
+    { kind: 'provider', location: ['extensions'], field: 'openkit', value: { futureRule: true } },
     { kind: 'agent', location: [], field: 'vault', value: { futureRule: true } },
     { kind: 'agent', location: [], field: 'policy', value: { futureRule: true } },
     { kind: 'agent', location: [], field: 'providers', value: { futureRule: true } },
