@@ -7,10 +7,17 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { type APIRequestContext, type Browser, expect, type Page, test } from '@playwright/test';
+import { ok } from '../../nanocore/src/test-support/core-process.js';
 import { releaseHostPorts, reserveHostPort } from '../../nanocore/src/test-support/host-port.js';
+import {
+  configureModelProvider,
+  proposePolicy,
+  startModelProvider,
+} from '../../nanocore/src/test-support/model-provider-stub.js';
 import { expectNoSeriousAxeViolations } from './_lib/axe.js';
 import { openLoadedView } from './_lib/loaded-view.js';
 import { startIsolatedWebDevServer } from './_lib/servers.js';
+import { publicCore } from './_lib/stand-in-workers.js';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const nanoCoreDist = resolve(repoRoot, 'apps/nanocore/dist');
@@ -29,9 +36,10 @@ interface InProcessStack {
   readonly coreUrl: string;
   readonly webUrl: string;
   readonly primaryWorkspaceId: string;
+  readonly primaryWorkspaceName: string;
   readonly otherWorkspaceId: string;
   readonly localUserId: string;
-  readonly installActionProhibitionAndRestartCore: (input: {
+  readonly installActionProhibition: (input: {
     readonly statementId: string;
     readonly workspaceId: string;
     readonly entryId: string;
@@ -307,6 +315,7 @@ async function startInProcessCoreAndWeb(owner?: Administrator): Promise<InProces
   ]);
 
   let coreClient = createCoreClient({ baseUrl: coreUrl });
+  let bearerToken: string | null = null;
   const ownerUserId = allocateEntityId('usr');
   interface LiveCoreHandle {
     readonly localUserId: string;
@@ -373,7 +382,10 @@ async function startInProcessCoreAndWeb(owner?: Administrator): Promise<InProces
     if (localUserId) ensureUserLayout(dataRoot, localUserId);
 
     const bootReadiness = computeBootReadinessSnapshot({ bootId });
-    const facts: Record<string, unknown> = {};
+    const facts: {
+      modelsAvailable?: () => boolean;
+      modelsUnavailableReason?: () => string | undefined;
+    } = {};
     const composition = composeCore(
       {
         dataRoot,
@@ -389,7 +401,8 @@ async function startInProcessCoreAndWeb(owner?: Administrator): Promise<InProces
           computeCurrentReadiness({
             snapshot: bootReadiness,
             vaultHealth: vault.backend().health().state,
-            llmGatewayAvailable: false,
+            llmGatewayAvailable: facts.modelsAvailable?.() ?? false,
+            llmGatewayUnavailableMessage: facts.modelsUnavailableReason?.(),
             dataRoot,
             nanoHostListenerCertificateNotAfter: null,
           }),
@@ -453,6 +466,7 @@ async function startInProcessCoreAndWeb(owner?: Administrator): Promise<InProces
         token: bootstrap.token,
         tokenExpiresAt: new Date(Date.now() + 3600000).toISOString(),
       });
+      bearerToken = issued.token;
       coreClient = createCoreClient({
         baseUrl: coreUrl,
         headers: { authorization: `Bearer ${issued.token}` },
@@ -498,16 +512,18 @@ async function startInProcessCoreAndWeb(owner?: Administrator): Promise<InProces
     };
   }
 
-  let liveCore = await bootInProcessCore();
+  const liveCore = await bootInProcessCore();
   const localUserId = liveCore.localUserId;
 
   let primaryWorkspaceId: string;
+  let primaryWorkspaceName: string;
   let otherWorkspaceId: string;
   let web: Awaited<ReturnType<typeof startIsolatedWebDevServer>>;
   try {
     // Ensure two distinct Workspaces exist so scoping is proven live.
     const listed = await coreClient.operations['workspace.list']({});
     primaryWorkspaceId = listed.items[0]!.workspace.id;
+    primaryWorkspaceName = listed.items[0]!.workspace.name;
     const createdOther = await coreClient.operations['workspace.create']({
       name: 'Separate Team',
       requestId: randomUUID(),
@@ -530,115 +546,59 @@ async function startInProcessCoreAndWeb(owner?: Administrator): Promise<InProces
     client: coreClient,
     webUrl,
     primaryWorkspaceId,
+    primaryWorkspaceName,
     otherWorkspaceId,
     localUserId,
-    installActionProhibitionAndRestartCore: async ({
-      statementId,
-      workspaceId,
-      entryId,
-      actionId,
-    }) => {
-      await liveCore.stopCore();
+    installActionProhibition: async ({ statementId, workspaceId, entryId, actionId }) => {
       const person = { kind: 'human' as const, id: localUserId };
       const anchor = {
         kind: 'workspace' as const,
         owner: { kind: 'workspace' as const, workspaceId },
         id: workspaceId,
       };
-      const document = {
-        schemaVersion: 1 as const,
-        statements: [
-          {
-            id: statementId,
-            kind: 'permission' as const,
-            grant: { kind: 'ordinary' as const },
-            state: 'active' as const,
-            effect: 'prohibit' as const,
-            author: person,
-            authority: { kind: 'human' as const, userId: localUserId },
-            authoredAt: '2026-12-27T14:00:00.000Z',
-            scope: {
-              subjects: [person],
-              actions: ['action.read', 'action.execute'],
-              resources: [
-                {
-                  kind: 'action',
-                  workspaceId,
-                  sourceId: entryId,
-                  sourceKind: 'connector',
-                  sourceScope: 'server',
-                  memberName: actionId,
-                },
-              ],
+      const statement = {
+        id: statementId,
+        kind: 'permission' as const,
+        grant: { kind: 'ordinary' as const },
+        state: 'active' as const,
+        effect: 'prohibit' as const,
+        author: person,
+        authority: { kind: 'human' as const, userId: localUserId },
+        authoredAt: '2026-12-27T14:00:00.000Z',
+        scope: {
+          subjects: [person],
+          actions: ['action.read', 'action.execute'],
+          resources: [
+            {
+              kind: 'action',
+              workspaceId,
+              sourceId: entryId,
+              sourceKind: 'connector',
+              sourceScope: 'server',
+              memberName: actionId,
             },
-            lifetime: { anchor },
-          },
-        ],
-      };
-      const [
-        { preparePolicyConfiguration },
-        { readActiveServerPolicyOffMain },
-        { createConfigurationRevisionRegistry, createConfigurationRevisionService },
-        { policyRevisionKind },
-        { resolveSessionDeploymentAdminTokenIdOffMain },
-      ] = await Promise.all([
-        import(distUrl('policy/configuration.js')),
-        import(distUrl('policy/policy-storage.js')),
-        import(distUrl('config/index.js')),
-        import(distUrl('policy/policy-revision-kind.js')),
-        import(distUrl('auth/identity-storage.js')),
-      ]);
-      const active = await readActiveServerPolicyOffMain(dataRoot, {
-        kind: 'core',
-      });
-      const actor = {
-        kind: 'session' as const,
-        userId: localUserId,
-        isDeploymentAdministrator: true,
-      };
-      const prepared = await preparePolicyConfiguration({
-        request: {
-          targetFamily: 'policy',
-          targetId: 'server',
-          expectedRevision: active.headRevisionId,
-          changes: {
-            proposed: document,
-            rationale: 'Restrict the listed Action for the outside systems hold.',
-          },
+          ],
         },
-        actor,
-        mode: 'server',
-        coreDb: { dataRoot },
-      });
-      const revisions = createConfigurationRevisionService(
-        createConfigurationRevisionRegistry([policyRevisionKind])
-      );
-      const tokenId = await resolveSessionDeploymentAdminTokenIdOffMain(dataRoot, localUserId);
-      if (!tokenId) throw new Error('Policy setup requires a current administrator credential.');
-      const edit = {
-        expectedHeadRevisionId: active.headRevisionId,
-        proposed: prepared.policyProposal.proposed,
-        rationale: prepared.policyProposal.rationale,
-        proposer: prepared.policyProposal.proposer,
-        serverMode: true,
+        lifetime: { anchor },
       };
-      const preview = await revisions.preview(dataRoot, 'policy', { kind: 'server' }, edit, {
-        kind: 'core',
-      });
-      await revisions.publish(
-        dataRoot,
-        'policy',
-        { kind: 'server' },
-        {
-          ...edit,
-          requestId: randomUUID(),
-          actor: { kind: 'token', userId: localUserId, tokenId, tokenScope: 'server-admin' },
-          reviewContextDigest: preview.reviewContextDigest,
-        },
-        { kind: 'core' }
-      );
-      await shutdownCoreStorageClient(dataRoot);
-      liveCore = await bootInProcessCore();
+      const provider = await startModelProvider();
+      try {
+        const livePublicCore = publicCore(coreUrl, dataRoot);
+        const caller = bearerToken ? { authorization: `Bearer ${bearerToken}` } : {};
+        await configureModelProvider(livePublicCore, caller, provider);
+        const proposal = await proposePolicy(
+          livePublicCore,
+          provider,
+          { userId: localUserId, email: '', session: caller },
+          (document) => ({
+            ...document,
+            statements: [...document.statements, statement],
+          })
+        );
+        ok(await livePublicCore.call('administration.configuration-apply', proposal, caller));
+      } finally {
+        await provider.close();
+      }
     },
     stop: async () => {
       try {
@@ -991,9 +951,9 @@ test('proves zero-contact check, Vault secret activation, lost replies before an
   await expect(page.getByRole('button', { name: 'Turn on outside system' })).toBeDisabled();
 
   // 7. REAL Core Policy hold refusal (ZERO route mocks):
-  //    Prohibit `list_tickets` on `unsent-tracker` in Server Policy, restart Core on same dataRoot,
-  //    then propose renaming `list_tickets` -> `list_tickets_v2`. Core refuses in check AND select!
-  await stack!.installActionProhibitionAndRestartCore({
+  //    Prohibit `list_tickets` on `unsent-tracker` in Server Policy through public administration
+  //    operations, then propose renaming `list_tickets` -> `list_tickets_v2`. Core refuses in check AND select!
+  await stack!.installActionProhibition({
     statementId: 'restricted-list-tickets',
     workspaceId: stack!.primaryWorkspaceId,
     entryId: 'unsent-tracker',
@@ -1813,50 +1773,54 @@ test('proves explicit Worker supply grants, Base Agent confirmation, phone write
     confirmedVersionHeaders: [{ name: 'X-Api-Version', value: '2026-01' }],
   });
 
-  // 2. Base Agent explicit confirmation in Configuration preserves JSONC comments, adds feature flag,
-  //    and runs live administration.connector-worker-check after applying configuration.
-  const agentFiles = (await stack.client.operations['runtime.file-list']({})).files.filter(
-    (file) => file.kind === 'agent'
-  );
-  expect(agentFiles.length).toBeGreaterThan(0);
-  const targetAgentFile = agentFiles[0]!;
+  // 2. Base Agent explicit confirmation in Configuration adds the feature flag via public
+  //    config.apply and runs live administration.connector-worker-check against the saved config.
+  const agentEntries = (
+    await stack.client.operations['config.list']({
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'agent',
+    })
+  ).items;
+  expect(agentEntries.length).toBeGreaterThan(0);
+  const targetAgentEntry = agentEntries[0]!;
+  const targetAgentId = targetAgentEntry.key.instanceId;
   await openLoadedView(page, `${stack.webUrl}/settings/configuration`);
   await expect(page.getByRole('heading', { level: 1, name: 'Configuration' })).toBeVisible();
-  const agentFileName = targetAgentFile.path.split('/').pop()!;
-  await page.getByRole('row', { name: agentFileName }).click();
+  await page.getByRole('button', { name: `Agent · ${targetAgentId}`, exact: true }).click();
   await expect(page.getByText(/Outside systems for /i)).toBeVisible();
-  // Before confirming and applying, live connector-worker-check must not fabricate Worker availability.
-  await expect(page.getByText('Available to Workers')).toHaveCount(0);
+  // Before confirming and saving, live connector-worker-check must not fabricate Worker availability.
+  await expect(page.getByText(/Available to Workers/i)).toHaveCount(0);
   await page.getByText(entryId, { exact: true }).click();
   await expect(page.getByRole('switch', { name: entryId })).toBeChecked();
   await page.getByText(peopleOnlyEntryId, { exact: true }).click();
   await expect(page.getByRole('switch', { name: peopleOnlyEntryId })).toBeChecked();
   await page.getByRole('button', { name: 'Confirm these systems' }).click();
-  await page.getByRole('button', { name: 'Save file' }).click();
+  await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+  await expect(page.getByText('Configuration saved', { exact: true })).toBeVisible();
   await expect
     .poll(async () => {
-      const read = await stack!.client.operations['runtime.file-read']({
-        id: targetAgentFile.id,
+      const read = await stack!.client.operations['config.read']({
+        key: targetAgentEntry.key,
       });
-      return read.content;
+      return read.document;
     })
-    .toContain('"openkit.agent-connectors.v1"');
-  const savedAgentContent = (
-    await stack.client.operations['runtime.file-read']({
-      id: targetAgentFile.id,
-    })
-  ).content;
-  expect(savedAgentContent).toContain(`"${entryId}"`);
-  expect(savedAgentContent).toContain(`"${peopleOnlyEntryId}"`);
-  const targetAgentId = savedAgentContent.match(/"id"\s*:\s*"([^"]+)"/)?.[1];
-  expect(targetAgentId).toBeTruthy();
+    .toMatchObject({
+      requiredFeatures: expect.arrayContaining(['openkit.agent-connectors.v1']),
+      connectors: expect.arrayContaining([entryId, peopleOnlyEntryId]),
+    });
 
-  await page.getByRole('button', { name: 'Apply saved configuration' }).click();
-  await expect(page.getByText('Configuration applied')).toBeVisible();
-  await expect(page.getByText('Available to Workers', { exact: true })).toBeVisible();
-  await expect(page.getByText('Unavailable to Workers', { exact: true })).toBeVisible();
   await expect(
-    page.getByText(new RegExp(`${peopleOnlyEntryId} is unavailable to Workers in`, 'i'))
+    page.getByText(`Available to Workers in ${stack.primaryWorkspaceName}`, { exact: true })
+  ).toBeVisible();
+  await expect(
+    page.getByText(`Not ready for Workers in ${stack.primaryWorkspaceName}`, { exact: true })
+  ).toBeVisible();
+  await expect(
+    page.getByText(
+      `Not ready for Workers in ${stack.primaryWorkspaceName}: ${peopleOnlyEntryId}.`,
+      { exact: true }
+    )
   ).toBeVisible();
 
   // Command-line parity for live administration.connector-worker-check across both Workspaces.
