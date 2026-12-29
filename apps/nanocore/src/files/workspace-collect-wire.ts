@@ -1,4 +1,3 @@
-import { SandboxIncarnationIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 
 /**
@@ -35,49 +34,6 @@ export const WorkspaceCollectionRecoveryCauseSchema = z.enum([
   'baseline_mismatch',
   'baseline_source_unavailable',
 ]);
-const IdentitySchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
-const RequestIdSchema = z.string().regex(/^[0-9a-f]{64}$/);
-const AssociationSchema = z.object({
-  requestId: RequestIdSchema,
-  storageRef: z
-    .string()
-    .min(1)
-    .refine(
-      (value) => Buffer.byteLength(value) <= 512 && value.trim() === value && !/\p{Cc}/u.test(value)
-    ),
-  scopeDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-  attachmentGeneration: z.number().int().positive(),
-  sandboxId: SandboxIncarnationIdSchema,
-  workSlot: IdentitySchema,
-  collectionId: IdentitySchema,
-  checkValues: z.object({
-    runtimeEnv: z
-      .array(
-        z
-          .string()
-          .min(1)
-          .refine((value) => !value.includes('\0') && Buffer.byteLength(value) <= 65536)
-      )
-      .max(128),
-    loopbackDigests: z.tuple([RequestIdSchema, RequestIdSchema]),
-  }),
-});
-/** Admits the closed command core while dropping additive untrusted members. */
-export const WorkspaceCollectCommandSchema = z.discriminatedUnion('mode', [
-  AssociationSchema.extend({
-    mode: z.literal('baseline'),
-    acceptedBase: z.null(),
-    previousHead: z.null(),
-  }),
-  AssociationSchema.extend({
-    mode: z.literal('capture'),
-    acceptedBase: WorkspaceSnapshotPairSchema,
-    previousHead: WorkspaceSnapshotPairSchema,
-  }),
-]);
-/** Already admitted collection command. */
-export type WorkspaceCollectCommand = z.infer<typeof WorkspaceCollectCommandSchema>;
-const ResultSchema = z.object({ requestId: RequestIdSchema });
 /**
  * The path of a file in the directory of the Worker in which the Host found a credential. The Host leaves
  * it out when the path itself has the credential, or when no present file has it.
@@ -93,29 +49,6 @@ export function credentialHitFile(result: Readonly<Record<string, unknown>>): st
     .catch(null)
     .parse(result.file ?? null);
 }
-/** Collection JSON results have no file-export absence or failureCode aliases. */
-export const WorkspaceCollectJsonResultSchema = z.discriminatedUnion('outcome', [
-  ResultSchema.extend({ outcome: z.literal('baseline'), head: WorkspaceSnapshotPairSchema }),
-  ResultSchema.extend({ outcome: z.literal('no_new_head'), unstable: z.boolean() }),
-  ResultSchema.extend({
-    outcome: z.literal('empty'),
-    head: WorkspaceSnapshotPairSchema,
-    previousHead: WorkspaceSnapshotPairSchema,
-    acceptedBase: WorkspaceSnapshotPairSchema,
-    unstable: z.boolean(),
-  }),
-  ResultSchema.extend({
-    outcome: z.literal('credential_hit'),
-    file: CredentialHitFileSchema.optional(),
-  }),
-  ResultSchema.extend({ outcome: z.literal('effect_failed') }),
-  ResultSchema.extend({
-    outcome: z.literal('recovery_required'),
-    cause: WorkspaceCollectionRecoveryCauseSchema,
-  }),
-]);
-/** Closed JSON result admitted by the private transport boundary. */
-export type WorkspaceCollectJsonResult = z.infer<typeof WorkspaceCollectJsonResultSchema>;
 
 /** Compares both snapshot components; tree equality alone loses permission-only captures. */
 export function sameWorkspaceSnapshot(
@@ -123,33 +56,6 @@ export function sameWorkspaceSnapshot(
   right: WorkspaceSnapshotPair
 ): boolean {
   return left.tree === right.tree && left.manifest === right.manifest;
-}
-
-/** Validates correlation and command form before acknowledging a collection JSON result. */
-export function admitWorkspaceCollectJsonResult(
-  value: unknown,
-  command: WorkspaceCollectCommand
-): WorkspaceCollectJsonResult {
-  const result = WorkspaceCollectJsonResultSchema.parse(value);
-  if (result.requestId !== command.requestId)
-    throw new Error('Workspace collection request identity disagrees.');
-  if (result.outcome === 'baseline' && command.mode !== 'baseline')
-    throw new Error('Workspace collection baseline result disagrees with capture mode.');
-  if (
-    (result.outcome === 'empty' || result.outcome === 'no_new_head') &&
-    command.mode !== 'capture'
-  )
-    throw new Error('Workspace collection capture result disagrees with baseline mode.');
-  if (
-    result.outcome === 'empty' &&
-    command.mode === 'capture' &&
-    (!sameWorkspaceSnapshot(result.previousHead, command.previousHead) ||
-      !sameWorkspaceSnapshot(result.acceptedBase, command.acceptedBase) ||
-      sameWorkspaceSnapshot(result.head, command.previousHead) ||
-      !sameWorkspaceSnapshot(result.head, command.acceptedBase))
-  )
-    throw new Error('Workspace collection empty result disagrees with its snapshot chain.');
-  return result;
 }
 
 /** Closed collection failure propagated without converting it into an empty capture or apply conflict. */
