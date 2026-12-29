@@ -276,13 +276,13 @@ function useQuestionAnswers(item: QuestionItem | null) {
     ? [item.threadId, item.turnId, item.id, item.userInputRequestId].join('/')
     : '';
   const [forItem, setForItem] = useState(identity);
-  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [answers, setAnswers] = useState(() => new Map<string, string>());
   if (forItem !== identity) {
     setForItem(identity);
-    setAnswers({});
+    setAnswers(new Map());
   }
   return {
-    answers: forItem === identity ? answers : {},
+    answers: forItem === identity ? answers : new Map<string, string>(),
     setAnswers,
   };
 }
@@ -325,7 +325,7 @@ function QuestionBody({
   item: QuestionItem;
   pending: boolean;
   held: boolean;
-  state: { answers: Record<string, string>; setAnswers: (value: Record<string, string>) => void };
+  state: ReturnType<typeof useQuestionAnswers>;
   onHandoffReady: (ready: boolean) => void;
 }) {
   const seen = new Set<string>();
@@ -351,8 +351,10 @@ function QuestionBody({
                 <RadioGroup
                   aria-label={entry.header}
                   isDisabled={pending || held}
-                  value={state.answers[entry.id] ?? null}
-                  onChange={(value) => state.setAnswers({ ...state.answers, [entry.id]: value })}
+                  value={state.answers.get(entry.id) ?? null}
+                  onChange={(value) =>
+                    state.setAnswers(new Map(state.answers).set(entry.id, value))
+                  }
                   items={entry.options.map((option) => ({
                     id: option.label,
                     label: option.label,
@@ -368,11 +370,13 @@ function QuestionBody({
                   <AriaTextField
                     isDisabled={pending || held}
                     value={
-                      entry.options.some((option) => option.label === state.answers[entry.id])
+                      entry.options.some((option) => option.label === state.answers.get(entry.id))
                         ? ''
-                        : (state.answers[entry.id] ?? '')
+                        : (state.answers.get(entry.id) ?? '')
                     }
-                    onChange={(value) => state.setAnswers({ ...state.answers, [entry.id]: value })}
+                    onChange={(value) =>
+                      state.setAnswers(new Map(state.answers).set(entry.id, value))
+                    }
                     className="flex flex-col gap-1"
                   >
                     <Label className="ok-field-label text-fg-muted">Other</Label>
@@ -386,8 +390,8 @@ function QuestionBody({
             ) : (
               <AriaTextField
                 isDisabled={pending || held}
-                value={state.answers[entry.id] ?? ''}
-                onChange={(value) => state.setAnswers({ ...state.answers, [entry.id]: value })}
+                value={state.answers.get(entry.id) ?? ''}
+                onChange={(value) => state.setAnswers(new Map(state.answers).set(entry.id, value))}
                 className="flex flex-col gap-1"
               >
                 <Label className="ok-field-label text-fg-muted">{entry.header}</Label>
@@ -441,9 +445,9 @@ export function useQuestionForm({
   if (reason) return { body: <QuestionInspection item={item} reason={reason} />, submit: null };
   const complete =
     item.questions.length > 0 &&
-    item.questions.every((entry) => Boolean(state.answers[entry.id]?.trim()));
+    item.questions.every((entry) => Boolean(state.answers.get(entry.id)?.trim()));
   const confirming =
-    item.assistantHandoff && Object.values(state.answers).includes('Confirm exact handoff');
+    item.assistantHandoff && [...state.answers.values()].includes('Confirm exact handoff');
   const canSubmit =
     complete &&
     (!confirming || readyRequestId === requestId) &&
@@ -481,7 +485,7 @@ export function useQuestionForm({
             onSubmit(
               item.userInputRequestId,
               Object.fromEntries(
-                item.questions.map((entry) => [entry.id, [state.answers[entry.id] as string]])
+                item.questions.map((entry) => [entry.id, [state.answers.get(entry.id) as string]])
               )
             );
           }}

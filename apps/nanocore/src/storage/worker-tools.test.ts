@@ -11,6 +11,7 @@ import {
 } from '../test-support/model-provider-stub.js';
 import {
   accepted,
+  askingTask,
   endOfTask,
   eventually,
   openWorkers,
@@ -560,6 +561,44 @@ it('A-VLT-17: a file outside the output directory, a missing file and one with a
   expect(await use(worker, SUBMIT, report(worker))).toMatchObject({
     artifactId: expect.any(String),
   });
+});
+
+it('keeps the rest of the Workspace dashboard when a question record is unreadable', async () => {
+  const { workspaceId, owner } = seed.team;
+  const { core, host } = await openWorkers(seed);
+  const damaged = await askingTask(core, host, workspaceId, owner);
+  const other = await askingTask(core, host, workspaceId, owner);
+  const dashboard = async (client: typeof core) =>
+    ok(await client.call('workspace.dashboard', { workspaceId }, owner.session)).attentionNeeded;
+  const row = (threadId: string) => expect.objectContaining({ kind: 'question', threadId });
+  expect(await dashboard(core)).toEqual(
+    expect.arrayContaining([row(damaged.task.threadId), row(other.task.threadId)])
+  );
+  const { dataRoot } = core;
+  await core.stop();
+  const { dbPath } = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+  await shutdownAllCoreStorageClients();
+  const db = new Database(dbPath, { fileMustExist: true });
+  try {
+    db.prepare('UPDATE pending_requests SET questions_json = ? WHERE request_id = ?').run(
+      '[',
+      damaged.requestId
+    ); // write-time-exception: damage-class setup truncates one stored question
+  } finally {
+    db.close();
+  }
+  const restarted = await startCore({ dataRoot, mode: 'server', identified: true });
+  const remaining = await dashboard(restarted);
+  expect(remaining).toContainEqual(row(other.task.threadId));
+  expect(remaining).not.toContainEqual(row(damaged.task.threadId));
+  const { items } = ok(await restarted.call('attention.list', { workspaceId }, owner.session));
+  const question = items.find(
+    (item: { threadId?: string; kind: string }) =>
+      item.kind === 'question' && item.threadId === damaged.task.threadId
+  );
+  expect(question.actions.filter((action: { disabled?: boolean }) => !action.disabled)).toEqual([
+    expect.objectContaining({ kind: 'open_thread' }),
+  ]);
 });
 
 it('A-PRT-63: a question is asked once, never for a secret, and only a bounded number waits', async () => {

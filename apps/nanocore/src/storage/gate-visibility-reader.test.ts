@@ -184,6 +184,17 @@ describe('Gate visibility follows loaded reader closed lists', () => {
         (await listGates(s.dataRoot, s.target, s.workspaceId, caller, { state: 'pending' })).find(
           (row) => row.requestId === id
         ),
+      withdraw: () =>
+        withdrawGate(s.dataRoot, s.target, {
+          ...caller,
+          pendingRequestId: id,
+          workspaceId: s.workspaceId,
+          threadId: s.childThreadId,
+          requestId: randomUUID(),
+          expectedUpdatedAt: lineage.updatedAt,
+          expectedGeneration: 1,
+          expectedTurnRevision,
+        }),
       answer: () =>
         answerGate(s.dataRoot, s.target, {
           ...caller,
@@ -212,6 +223,10 @@ describe('Gate visibility follows loaded reader closed lists', () => {
         status: 409,
         code: 'recovery_required',
       });
+      await expect(question.withdraw()).rejects.toMatchObject({
+        status: 409,
+        code: 'recovery_required',
+      });
       expect(await question.listed()).toMatchObject({ questions: null });
       expect(await question.read()).toMatchObject({
         state: 'pending',
@@ -220,6 +235,32 @@ describe('Gate visibility follows loaded reader closed lists', () => {
         answerMap: null,
       });
     }
+  });
+
+  it('preserves the recorded answer when the request still says pending', async () => {
+    const question = await pendingQuestion();
+    const first = { q1: ['West'] };
+    fixture.workspace
+      .prepare('UPDATE pending_requests SET answer_map_json = ? WHERE request_id = ?')
+      .run(JSON.stringify(first), (await question.read())?.requestId); // write-time-exception: damage-class setup leaves an answer in a pending row
+    await expect(question.answer()).rejects.toMatchObject({
+      status: 409,
+      code: 'recovery_required',
+    });
+    expect(await question.read()).toMatchObject({ state: 'pending', answerMap: first });
+    expect(await question.listed()).toMatchObject({ questions: null, answerMap: null });
+    fixture.workspace
+      .prepare('UPDATE pending_requests SET answer_map_json = ? WHERE request_id = ?')
+      .run('{', (await question.read())?.requestId); // write-time-exception: damage-class setup truncates a stored answer
+    expect(await question.listed()).toMatchObject({ questions: null, answerMap: null });
+    await expect(question.answer()).rejects.toMatchObject({
+      status: 409,
+      code: 'recovery_required',
+    });
+    await expect(question.withdraw()).rejects.toMatchObject({
+      status: 409,
+      code: 'recovery_required',
+    });
   });
 
   it('keeps a secret question visible without accepting its answer', async () => {
@@ -232,6 +273,10 @@ describe('Gate visibility follows loaded reader closed lists', () => {
       state: 'pending',
       questions: [{ isSecret: true }],
       answerMap: null,
+    });
+    expect((await question.withdraw()).record).toMatchObject({
+      state: 'ended',
+      ending: 'withdrawn',
     });
   });
 

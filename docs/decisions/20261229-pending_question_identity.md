@@ -2,9 +2,9 @@
 status: Accepted
 id: pending_question_identity
 date: "2026-12-29"
-level: L1
-decider: SUPERVISOR
-ruling: "Quality hunt D15, LINE-M de8cd7a3 under ENG-FORMAT-GRANT-020-1224"
+level: L2
+decider: SUPERVISOR with LINE-M under ENG-FORMAT-GRANT-020-1224
+ruling: "Quality hunt D15, duplicate IDs at creation return 400 invalid_request and stored duplicates return 409 recovery_required. LINE-M de8cd7a3 reviewed the contract."
 discussion: "Quality hunt Q3, duplicate questions and stale answers, December 29, decisions-qh.md D14–D16 and D35–D38"
 supersedes: none
 ---
@@ -25,7 +25,7 @@ Engineering Doctrine D-P4, D-P6 and D-P15. Protocol A-PRT-56, A-PRT-57 and A-PRT
 
 ## Choice
 
-Reject an ambiguous request while its author can correct it. If an already stored request is ambiguous, keep it available for inspection and require recovery before accepting a new answer.
+Reject an ambiguous request while its author can correct it. If an already stored request is ambiguous, keep it available for inspection and require recovery before accepting a new answer or withdrawal.
 
 ## Premises
 
@@ -33,7 +33,8 @@ Each question has one answer slot keyed by its ID. The person reads the complete
 
 ## Effects
 
-- [Protocol](../core/protocol.md#pending-request-semantics) adds A-PRT-134. A-PRT-57 continues to govern exact replay.
+- [Protocol](../core/protocol.md#pending-request-semantics) adds A-PRT-134. A-PRT-57 continues to govern exact replay. The implementation is L1.
+- `PendingQuestionsSchema` replaces independent array checks in `runtime/openkit-work-supply.ts` and `runtime/worker-tool-operations.ts`. The shared Gate comparison replaces the local uniqueness check in `storage-operations/workspace.ts` and joins answer validation in `history/gate.ts`, which previously accepted any answer object.
 - The distinction clarifies the duplicate-ID clause of the September 30 pending request contract in light of its missing-owner rule and the May 31 human attention contract. Retained Item decoding stays unchanged.
 
 ## Reasoning

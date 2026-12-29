@@ -651,10 +651,20 @@ function pendingQuestion(reader: HistoryReader, row: StoredGateRow) {
   }
 }
 
+/** Both answering and withdrawing consume the same pending question. */
+function requirePendingQuestion(ctx: StorageReadContext, row: StoredGateRow) {
+  const reader = openHistoryReaderInTx(ctx, {
+    owner: { kind: 'workspace', workspaceId: row.workspace_id },
+  });
+  const item = pendingQuestion(reader, row);
+  if (!item) throw new StorageOperationRefusalError('recovery_required');
+  return item;
+}
+
 /** Keep the stored state, but withhold contradictory questions from decision surfaces. */
 export function gateForDisplay(reader: HistoryReader, row: StoredGateRow): GateRecord {
   if (row.kind === 'user-input' && row.state === 'pending' && !pendingQuestion(reader, row))
-    return rowToGateRecord({ ...row, questions_json: null });
+    return rowToGateRecord({ ...row, questions_json: null, answer_map_json: null });
   return rowToGateRecord(row);
 }
 
@@ -2565,14 +2575,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
               owningWaitingTurnId = turn.id;
             }
             if (authorized) {
-              const reader = openHistoryReaderInTx(
-                { ...ctx, tx: readTx },
-                {
-                  owner: { kind: 'workspace', workspaceId: current.workspace_id },
-                }
-              );
-              const item = pendingQuestion(reader, current);
-              if (!item) throw new StorageOperationRefusalError('recovery_required');
+              const item = requirePendingQuestion({ ...ctx, tx: readTx }, current);
               if (item.questions.some(({ isSecret }) => isSecret))
                 throw new StorageOperationRefusalError('secret_input_not_supported');
               if (
@@ -2815,7 +2818,8 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
                 stage: 'load',
               });
             }
-            assertLinkedRequestItemPresent(readTx, current);
+            if (current.kind !== 'user-input' || current.state !== 'pending')
+              assertLinkedRequestItemPresent(readTx, current);
             const authorized = authorizeGateDecider(
               readTx,
               current,
@@ -2856,6 +2860,8 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
               }
               owningWaitingTurnId = turn.id;
             }
+            if (authorized && current.kind === 'user-input')
+              requirePendingQuestion({ ...ctx, tx: readTx }, current);
             const disposition = current.kind === 'approval' ? 'denied-not-executed' : null;
             const dispositionReason = current.kind === 'approval' ? 'withdrawn' : null;
             return {

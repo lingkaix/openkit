@@ -1,6 +1,7 @@
 import { ItemSchema } from '@openkit/protocol';
 import { render, screen } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
 import { INLINE_OUTPUT_BYTE_CAP } from '../../../primitives/inline-output';
 import { plainApprovalEffect } from '../approval-effect';
 import { DecisionRowSheet, DecisionSheet } from './decision-sheet';
@@ -117,6 +118,34 @@ describe('decision sheet', () => {
     expect(screen.getByText('Which delimiter should exports use?')).toBeInTheDocument();
     expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Submit answers' })).not.toBeInTheDocument();
+  });
+
+  it('collects a question whose ID is constructor only after the person answers it', async () => {
+    if (question.type !== 'user-input-request') throw new Error('expected a question');
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+    const item = {
+      ...question,
+      questions: question.questions.map((field) => ({ ...field, id: 'constructor' })),
+    };
+    render(
+      <TimelineNowProvider now={NOW}>
+        <DecisionSheet
+          item={item}
+          actor="Worker"
+          blocking={false}
+          effect={null}
+          more={0}
+          onSubmitAnswers={onSubmit}
+          onClose={() => {}}
+        />
+      </TimelineNowProvider>
+    );
+    const submit = screen.getByRole('button', { name: 'Submit answers' });
+    expect(submit).toBeDisabled();
+    await user.type(screen.getByRole('textbox'), 'ISO');
+    await user.click(submit);
+    expect(onSubmit).toHaveBeenCalledWith(item.userInputRequestId, { constructor: ['ISO'] });
   });
 
   it('shows a question once and puts the answer field under it', () => {

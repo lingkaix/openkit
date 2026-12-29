@@ -11,25 +11,30 @@ export function matchesPendingQuestion(
   row: StoredGateRow | null,
   item: Item | null
 ): item is Extract<Item, { type: 'user-input-request' }> {
-  return (
-    row?.kind === 'user-input' &&
-    row.state === 'pending' &&
-    item?.type === 'user-input-request' &&
-    item.status === 'completed' &&
-    item.owner.kind === 'workspace' &&
-    item.owner.workspaceId === row.workspace_id &&
-    item.threadId === row.thread_id &&
-    item.turnId === row.raising_turn_id &&
-    item.id === row.request_item_id &&
-    item.userInputRequestId === row.request_id &&
-    item.responsibleUserId === row.responsible_user_id &&
-    PendingQuestionsSchema.safeParse(item.questions).success &&
-    isDeepStrictEqual(item.questions, JSON.parse(row.questions_json ?? 'null')) &&
-    isDeepStrictEqual(
-      item.assistantHandoff ?? null,
-      JSON.parse(row.assistant_handoff_json ?? 'null')
-    )
-  );
+  if (row?.kind !== 'user-input' || row.state !== 'pending' || row.answer_map_json !== null)
+    return false;
+  try {
+    return (
+      item?.type === 'user-input-request' &&
+      item.status === 'completed' &&
+      item.owner.kind === 'workspace' &&
+      item.owner.workspaceId === row.workspace_id &&
+      item.threadId === row.thread_id &&
+      item.turnId === row.raising_turn_id &&
+      item.id === row.request_item_id &&
+      item.userInputRequestId === row.request_id &&
+      item.responsibleUserId === row.responsible_user_id &&
+      PendingQuestionsSchema.safeParse(item.questions).success &&
+      isDeepStrictEqual(item.questions, JSON.parse(row.questions_json ?? 'null')) &&
+      isDeepStrictEqual(
+        item.assistantHandoff ?? null,
+        JSON.parse(row.assistant_handoff_json ?? 'null')
+      )
+    );
+  } catch (error) {
+    if (error instanceof SyntaxError) return false;
+    throw error;
+  }
 }
 
 /** Every column of a Gate row, in the shape that readers decode. */

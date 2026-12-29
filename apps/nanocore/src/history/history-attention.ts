@@ -150,7 +150,7 @@ function questionRow(gate: GateRecord): HumanAttentionRow {
             ? { disabled: true, reason: 'Secret answers are not supported.' }
             : {}),
       },
-      withdraw,
+      ...(gate.questions ? [withdraw] : []),
       openThreadAction(gate.threadId),
     ],
   };
