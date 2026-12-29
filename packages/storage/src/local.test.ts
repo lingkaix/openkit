@@ -207,7 +207,6 @@ describe('trusted canonical directory ensure and sync', () => {
 describe('trusted private tree failure paths', () => {
   it('records actual short writes before validation refusal and leaves cleanup with the tree owner', async () => {
     const f = await fixture();
-    expect(typeof treeStorage.writePrivateTreeFile).toBe('function');
     const root = await treeStorage.createPrivateTree(f.stagingRoot, 'zip-');
     const path = join(root, 'member.bin');
     const bytes = Buffer.from('123456789');
@@ -256,7 +255,6 @@ describe('trusted private tree failure paths', () => {
 
   it('closes a destination acquired after cancellation without consuming or accounting for a chunk', async () => {
     const f = await fixture();
-    expect(typeof treeStorage.writePrivateTreeFile).toBe('function');
     const root = await treeStorage.createPrivateTree(f.stagingRoot, 'zip-');
     const path = join(root, 'member.bin');
     const source = Readable.from([Buffer.from('unconsumed')]);
@@ -310,7 +308,6 @@ describe('trusted private tree failure paths', () => {
 
   it('refuses zero write progress without charging unwritten bytes or validating a partial member', async () => {
     const f = await fixture();
-    expect(typeof treeStorage.writePrivateTreeFile).toBe('function');
     const root = await treeStorage.createPrivateTree(f.stagingRoot, 'zip-');
     const path = join(root, 'member.bin');
     const source = Readable.from([Buffer.from('not written')]);
@@ -346,7 +343,6 @@ describe('trusted private tree failure paths', () => {
 
   it('retains accepted partial-write accounting when a later sink write fails', async () => {
     const f = await fixture();
-    expect(typeof treeStorage.writePrivateTreeFile).toBe('function');
     const root = await treeStorage.createPrivateTree(f.stagingRoot, 'zip-');
     const path = join(root, 'member.bin');
     const bytes = Buffer.from('partially written');
@@ -389,7 +385,6 @@ describe('trusted private tree failure paths', () => {
 
   it('reports metadata synchronization failure after accounting accepted bytes and closing the file', async () => {
     const f = await fixture();
-    expect(typeof treeStorage.writePrivateTreeMetadata).toBe('function');
     const root = await treeStorage.createPrivateTree(f.stagingRoot, 'zip-complete-');
     const path = join(root, 'inventory.json');
     const bytes = Buffer.from('{"files":[],"directories":[]}');
@@ -416,7 +411,6 @@ describe('trusted private tree failure paths', () => {
 
   it('preserves a moved complete tree when its publication parent synchronization fails', async () => {
     const f = await fixture();
-    expect(typeof treeStorage.movePrivateTree).toBe('function');
     const stage = await treeStorage.createPrivateTree(f.stagingRoot, 'zip-complete-');
     await treeStorage.makePrivateTreeDirectory(join(stage, 'tree', 'empty'));
     await writeFile(join(stage, 'tree', 'member.bin'), 'complete member');
