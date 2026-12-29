@@ -692,12 +692,9 @@ pub(crate) fn desired(
         revision,
         objects: vec![object],
     };
-    session.control.step(
-        ControlEvent::DesiredReceived {
-            desired,
-        },
-        now,
-    )
+    session
+        .control
+        .step(ControlEvent::DesiredReceived { desired }, now)
 }
 
 pub(crate) fn admit(

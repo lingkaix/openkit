@@ -2246,6 +2246,7 @@ mod session_publish_gate {
 /// What Core answered to one complete inventory.
 #[derive(Debug)]
 pub enum ExchangeAnswer {
+    /// The full desired set.
     Desired(Box<crate::contract::HostDesiredSet>),
     /// Core could not say in time that it stored the inventory (`503`). The session goes on, and the
     /// next exchange carries the full inventory again.
@@ -6075,6 +6076,19 @@ mod tests {
         .unwrap()
     }
 
+    fn desired_reply_bytes(generation: u64) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 1,
+            "revision": 1,
+            "session": {
+                "physicalEpoch": TEST_PHYSICAL_EPOCH,
+                "connectionGeneration": generation,
+            },
+            "objects": [],
+        }))
+        .unwrap()
+    }
+
     async fn exchange_session(
         generation: u64,
         objects: serde_json::Value,
@@ -6121,6 +6135,10 @@ mod tests {
                     assert_eq!(desired.session.physical_epoch, TEST_PHYSICAL_EPOCH);
                     assert_eq!(desired.revision, 1);
                     assert!(desired.objects.is_empty());
+                    assert_eq!(
+                        serde_json::to_vec(&serde_json::to_value(&desired).unwrap()).unwrap(),
+                        desired_reply_bytes(generation)
+                    );
                 }
                 Ok(())
             },
@@ -6298,15 +6316,14 @@ mod tests {
                         while connection.accept().await.is_some_and(|next| next.is_ok()) {}
                         return;
                     }
-                    ExchangeReply::Rejected(status) => (status, br#"{"code":"unavailable"}"#.to_vec()),
+                    ExchangeReply::Rejected(status) => {
+                        (status, br#"{"code":"unavailable"}"#.to_vec())
+                    }
                     ExchangeReply::OversizedBody => (
-                        StatusCode::OK, vec![b'x'; crate::contract::MAX_SNAPSHOT_BYTES + 1],
+                        StatusCode::OK,
+                        vec![b'x'; crate::contract::MAX_SNAPSHOT_BYTES + 1],
                     ),
-                    ExchangeReply::Desired => (StatusCode::OK, serde_json::to_vec(&serde_json::json!({
-                        "schemaVersion":1, "revision":1,
-                        "session":{"physicalEpoch":TEST_PHYSICAL_EPOCH,"connectionGeneration":generation},
-                        "objects":[],
-                    })).unwrap()),
+                    ExchangeReply::Desired => (StatusCode::OK, desired_reply_bytes(generation)),
                 };
                 let mut response = respond
                     .send_response(Response::builder().status(status).body(()).unwrap(), false)

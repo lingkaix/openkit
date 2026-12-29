@@ -3543,12 +3543,7 @@ mod tests {
                 spec,
             }],
         };
-        let actions = control.step(
-            ControlEvent::DesiredReceived {
-                desired,
-            },
-            clock.now(),
-        );
+        let actions = control.step(ControlEvent::DesiredReceived { desired }, clock.now());
         let (grant, loans) = actions
             .into_iter()
             .find_map(|a| match a {
@@ -3740,12 +3735,7 @@ mod tests {
                 spec: valid_sandbox_spec(epoch, inc),
             }],
         };
-        let actions = control.step(
-            ControlEvent::DesiredReceived {
-                desired,
-            },
-            clock.now(),
-        );
+        let actions = control.step(ControlEvent::DesiredReceived { desired }, clock.now());
         let grant = actions
             .into_iter()
             .find_map(|a| match a {
@@ -3807,9 +3797,7 @@ mod tests {
             }],
         };
         let _ = control.step(
-            ControlEvent::DesiredReceived {
-                desired: withdraw,
-            },
+            ControlEvent::DesiredReceived { desired: withdraw },
             clock.now(),
         );
 

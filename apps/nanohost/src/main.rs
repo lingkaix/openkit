@@ -2477,9 +2477,7 @@ async fn run_object_exchange(
             let actions = session_loop.control.step(
                 ControlEvent::ExchangeCompleted {
                     generation: result_gen,
-                    event: Box::new(ControlEvent::DesiredReceived {
-                        desired: *desired,
-                    }),
+                    event: Box::new(ControlEvent::DesiredReceived { desired: *desired }),
                 },
                 session_loop.clock.now(),
             );

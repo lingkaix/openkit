@@ -7738,12 +7738,7 @@ mod tests {
                 }),
             }],
         };
-        let actions = control.step(
-            ControlEvent::DesiredReceived {
-                desired,
-            },
-            clock.now(),
-        );
+        let actions = control.step(ControlEvent::DesiredReceived { desired }, clock.now());
         let grant = actions
             .into_iter()
             .find_map(|a| match a {

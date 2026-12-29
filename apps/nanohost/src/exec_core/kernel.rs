@@ -3473,9 +3473,7 @@ mod tests {
             revision,
             objects,
         };
-        KernelEvent::DesiredReceived {
-            desired,
-        }
+        KernelEvent::DesiredReceived { desired }
     }
 
     fn image_acquire_obj(id: &str, want: HostObjectWant) -> HostDesiredObject {
@@ -4028,9 +4026,7 @@ mod tests {
             revision,
             objects,
         };
-        KernelEvent::DesiredReceived {
-            desired,
-        }
+        KernelEvent::DesiredReceived { desired }
     }
 
     fn successor_connected(epoch: &str) -> KernelEvent {
@@ -4650,12 +4646,7 @@ mod tests {
                 image_acquire_obj("pull-2", HostObjectWant::Run),
             ],
         };
-        let after_desired = kernel.decide(
-            KernelEvent::DesiredReceived {
-                desired,
-            },
-            300,
-        );
+        let after_desired = kernel.decide(KernelEvent::DesiredReceived { desired }, 300);
         assert!(
             after_desired
                 .iter()
@@ -6186,9 +6177,7 @@ mod tests {
                         revision: rev,
                         objects: objs,
                     };
-                    KernelEvent::DesiredReceived {
-                        desired,
-                    }
+                    KernelEvent::DesiredReceived { desired }
                 };
 
             for step in 0..80usize {
