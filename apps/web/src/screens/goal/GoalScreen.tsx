@@ -1256,6 +1256,19 @@ function GoalScreenContent({
     const createOutcomeUnknown = Boolean(
       createGoal.error && !isConfirmedGoalCommandRefusal(createGoal.error)
     );
+    const createLocked = disabled || createOutcomeUnknown || createGoal.isSuccess;
+    const submitCreateGoal = (variables: Parameters<typeof createGoal.mutate>[0]) =>
+      createGoal.mutate(variables, {
+        onSuccess: (result) => {
+          if (result.view.goal) {
+            void navigate(threadPath(workspaceId, result.view.goal.threadId), {
+              state: result.permissionGrantFailed
+                ? { ...threadRouteState('goal'), permissionGrantFailed: true }
+                : threadRouteState('goal'),
+            });
+          }
+        },
+      });
     const createError = createGoal.error ? (
       <InlineAlert
         message={
@@ -1270,7 +1283,7 @@ function GoalScreenContent({
               : () => void view.refetch()
             : disabled || !createGoal.variables
               ? undefined
-              : () => createGoal.mutate(createGoal.variables!)
+              : () => submitCreateGoal(createGoal.variables!)
         }
       />
     ) : null;
@@ -1281,7 +1294,7 @@ function GoalScreenContent({
           label="Goal intent"
           value={intent}
           onChange={setIntent}
-          isDisabled={disabled}
+          isDisabled={createLocked}
         />
         <GoalCreatePermissionPicker
           workspaceId={workspaceId}
@@ -1289,32 +1302,19 @@ function GoalScreenContent({
           agentsLoading={workspaceAgents.isLoading}
           agentsError={workspaceAgents.isError}
           onRetryAgents={workspaceAgents.refetch}
-          disabled={disabled}
+          disabled={createLocked}
           onChange={handleCreatePermissionChange}
         />
         {createError}
         <Button
-          isDisabled={disabled || !intent.trim() || !createPermission.valid}
+          isDisabled={createLocked || !intent.trim() || !createPermission.valid}
           onPress={() =>
-            createGoal.mutate(
-              {
-                intent,
-                ...(createPermission.enabled && createPermission.delegation
-                  ? { delegation: createPermission.delegation }
-                  : {}),
-              },
-              {
-                onSuccess: (result) => {
-                  if (result.view.goal) {
-                    void navigate(threadPath(workspaceId, result.view.goal.threadId), {
-                      state: result.permissionGrantFailed
-                        ? { ...threadRouteState('goal'), permissionGrantFailed: true }
-                        : threadRouteState('goal'),
-                    });
-                  }
-                },
-              }
-            )
+            submitCreateGoal({
+              intent,
+              ...(createPermission.enabled && createPermission.delegation
+                ? { delegation: createPermission.delegation }
+                : {}),
+            })
           }
         >
           Create Goal

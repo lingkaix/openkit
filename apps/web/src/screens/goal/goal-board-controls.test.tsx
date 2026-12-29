@@ -619,6 +619,89 @@ describe('Goal Web — Coordinator permission (#6)', () => {
     expect(goalCreate).toHaveBeenCalledTimes(2);
   });
 
+  it('replays a lost empty-GoalScreen create with the same requestId, opens the returned Thread with partial permission notice, and blocks a second write while unknown', async () => {
+    const user = userEvent.setup();
+    const CREATED_THREAD = 'th_00000000-0000-7000-8000-000000000099';
+    const createdView = baseView({
+      goal: {
+        ...baseView().goal!,
+        goalId: 'g_created_on_retry',
+        threadId: CREATED_THREAD,
+        intent: 'Build trail guide',
+        intentRevision: 0,
+        intentHistory: [
+          {
+            revision: 0,
+            intent: 'Build trail guide',
+            actorId: OWNER,
+            at: AT,
+            commandRequestId: '00000000-0000-7000-8000-000000000001',
+            delegation: null,
+          },
+        ],
+      },
+      cards: [],
+      board: { cardStates: {}, issues: [] },
+    });
+    const emptyView: GoalView = {
+      ...baseView(),
+      goal: null,
+      cards: [],
+      board: { cardStates: {}, issues: [] },
+    };
+    const goalCreate = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Network error'))
+      .mockResolvedValueOnce(createdView);
+    const goalRevise = vi.fn().mockRejectedValueOnce(new ApiCallError(503, 'Policy busy'));
+    const { operations } = mountGoal(emptyView);
+    operations['goal.read'].mockImplementation(async (input?: { readonly threadId?: string }) =>
+      input?.threadId === CREATED_THREAD ? createdView : emptyView
+    );
+    operations['goal.create'] = goalCreate;
+    operations['goal.intent.revise'] = goalRevise;
+
+    const intentField = await screen.findByLabelText('Goal intent');
+    await user.type(intentField, 'Build trail guide');
+    await user.click(
+      screen.getByRole('checkbox', {
+        name: 'Give the Coordinator permission to start Workers now',
+      })
+    );
+    await user.click(await screen.findByRole('checkbox', { name: /Pi Worker/ }));
+    await user.click(screen.getByRole('checkbox', { name: /Start and continue Worker runs/ }));
+
+    await user.click(screen.getByRole('button', { name: 'Create Goal' }));
+    const alert = await screen.findByRole('alert');
+    expect(
+      within(alert).getByText(
+        'Could not confirm whether this Goal was created. Try again to check or finish with the same request.'
+      )
+    ).toBeVisible();
+    // While the first create outcome is unknown, the original form cannot submit a second write with a fresh requestId.
+    expect(screen.getByLabelText('Goal intent')).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Create Goal' })).toBeDisabled();
+    expect(goalCreate).toHaveBeenCalledTimes(1);
+
+    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+
+    await screen.findByRole('heading', { name: 'Build trail guide' });
+    const permSection = screen.getByRole('region', { name: 'Coordinator permission' });
+    expect(goalCreate).toHaveBeenCalledTimes(2);
+    expect(goalCreate.mock.calls[0]![0]).toEqual(goalCreate.mock.calls[1]![0]);
+    expect(goalRevise).toHaveBeenCalledOnce();
+    expect(operations['goal.read']).toHaveBeenCalledWith({
+      workspaceId: WS,
+      threadId: CREATED_THREAD,
+    });
+    expect(screen.queryByRole('heading', { name: 'Create Goal' })).toBeNull();
+    expect(
+      within(permSection).getByText(
+        'The Goal was created without Coordinator permission because saving the permission did not finish. Use Grant permission here to grant it now.'
+      )
+    ).toBeVisible();
+  });
+
   it('grants permission for one card by title, shows plain-English scope, detects concurrent changes without overwriting, and takes back in one step', async () => {
     const user = userEvent.setup();
     const initial = baseView();
