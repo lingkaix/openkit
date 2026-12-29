@@ -125,7 +125,6 @@ import {
   assertThreadOpenToWholeWorkspaceInTx,
   assertValidUpstreamInputsInTx,
   goalContentRoot,
-  sanitizeAuditOperationsForGoalThread,
 } from './goal-evidence.js';
 import { projectGoalInTx, visibleGoalInTx } from './goal-reader.js';
 import { goalResults, listGoalEntryItemsInTx } from './goal-results.js';
@@ -898,18 +897,6 @@ function singleCardChangeIds(
   };
 }
 
-const MAX_INLINE_BOARD_CHANGE_BYTES = 60_000;
-
-function assertInlineBoardChangeSize(payload: unknown): void {
-  if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > MAX_INLINE_BOARD_CHANGE_BYTES) {
-    throw new StorageOperationRefusalError('invalid_request', {
-      owner: 'History',
-      check: 'goal-board-change-size',
-      stage: 'execute',
-    });
-  }
-}
-
 function startSimpleTurn(
   writer: {
     tx: StorageWriteTx;
@@ -939,64 +926,6 @@ function startSimpleTurn(
     start: true,
     captureCoverage: null,
   });
-}
-
-function recordDirectBoardChangeAudit(
-  tx: StorageWriteTx,
-  now: string,
-  row: GoalRow,
-  params: {
-    readonly requestId: string;
-    readonly actorId: string;
-    readonly caller: StorageCaller;
-    readonly createNewTurn: boolean;
-    readonly turnId: string;
-    readonly itemId: string;
-    readonly changeRevision: number;
-    readonly summary: string;
-    readonly operations: readonly Record<string, unknown>[];
-    readonly affectedCardRevisions: readonly {
-      readonly cardId: string;
-      readonly revision: number;
-    }[];
-    readonly assignedCardIds?: Readonly<Record<string, string>>;
-  }
-): void {
-  const { goal } = row;
-  const owner = { kind: 'workspace' as const, workspaceId: goal.workspaceId };
-  const thread = readThreadRow(tx, owner, goal.threadId);
-  if (!thread) throw new StorageOperationRefusalError('not_found');
-  const sanitizedOperations = sanitizeAuditOperationsForGoalThread(params.operations);
-  const changeItem: Item = {
-    id: params.itemId,
-    owner,
-    threadId: goal.threadId,
-    turnId: params.turnId,
-    type: 'status',
-    ingress: 'core',
-    status: 'completed',
-    level: 'info',
-    title: 'Goal board change',
-    summary: params.summary,
-    goalBoardChange: {
-      goalId: goal.goalId,
-      intentRevision: goal.intentRevision,
-      changeRevision: params.changeRevision,
-      summary: params.summary,
-      actorId: params.actorId,
-      operations: sanitizedOperations,
-      affectedCardRevisions: [...params.affectedCardRevisions],
-      assignedCardIds: { ...(params.assignedCardIds ?? {}) },
-    },
-    createdAt: now,
-    completedAt: now,
-  };
-  assertInlineBoardChangeSize(changeItem);
-  const writer = { tx, now, owner, contentRoot: null, requestId: params.requestId };
-  if (params.createNewTurn)
-    startSimpleTurn(writer, thread, params.turnId, params.actorId, params.summary.slice(0, 100));
-  if (!params.createNewTurn) putItems(writer, params.turnId, [changeItem]);
-  else endTurn(writer, params.turnId, { outcome: 'completed', items: [changeItem] });
 }
 
 function entryIds(tx: StorageReadTx, input: Extract<Change, { operation: 'goal.entry.add' }>) {

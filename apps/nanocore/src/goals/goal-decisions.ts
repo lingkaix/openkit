@@ -648,59 +648,6 @@ export function applyGoalDecision(
         goal.threadId,
         gate.request_id
       );
-      const writer = { tx, now, owner, contentRoot: null, requestId };
-      if (createNewTurn) {
-        createTurn(writer, thread, {
-          turn: {
-            id: turnId,
-            threadId: goal.threadId,
-            owner,
-            triggerActor: { kind: 'user', id: gate.deciding_actor_id },
-            error: null,
-            configVersion: null,
-            startedAt: now,
-            completedAt: null,
-            durationMs: null,
-          },
-          preview: 'Board change approved',
-          start: true,
-          captureCoverage: null,
-        });
-      }
-      const sanitizedOperations = sanitizeAuditOperationsForGoalThread(intent.operations);
-      const changeItem: Item = {
-        id: itemId,
-        owner,
-        threadId: goal.threadId,
-        turnId,
-        type: 'status',
-        ingress: 'core',
-        status: 'completed',
-        level: 'info',
-        title: 'Goal board change',
-        summary: intent.summary,
-        goalBoardChange: {
-          goalId: goal.goalId,
-          intentRevision: intent.intentRevision,
-          changeRevision: nextChangeRevision,
-          summary: intent.summary,
-          actorId: gate.deciding_actor_id,
-          operations: sanitizedOperations,
-          affectedCardRevisions: intent.affectedCardRevisions,
-          assignedCardIds,
-        },
-        createdAt: now,
-        completedAt: now,
-      };
-      if (Buffer.byteLength(JSON.stringify(changeItem), 'utf8') > 60_000) {
-        throw new StorageOperationRefusalError('invalid_request', {
-          owner: 'History',
-          check: 'goal-board-change-size',
-          stage: 'execute',
-        });
-      }
-      if (!createNewTurn) putItems(writer, turnId, [changeItem]);
-      else endTurn(writer, turnId, { outcome: 'completed', items: [changeItem] });
     }
   }
   const patch = {
