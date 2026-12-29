@@ -224,6 +224,10 @@ it('admits only configured Hosts and preserves ownership while a sibling is disc
   expect(a.failure).toBeUndefined();
   expect(b.failure).toBeUndefined();
   expect(await postureCodes(next, administrator.session)).toContain('listener_restart_pending');
+  for (const hostId of ['stand-in-host', 'second-host']) {
+    const view = ok(await next.call('nanohost.fence-read', { hostId }, administrator.session));
+    expect(view).toMatchObject({ isConfigured: true, refusal: { code: 'nanohost_online' } });
+  }
   await setAdditionalIdentityIds(dataRoot, ['stand-in-host']);
   expect(a.failure).toBeUndefined();
   expect(b.failure).toBeUndefined();

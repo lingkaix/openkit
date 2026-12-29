@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { mergeBootConfig } from '../test-support/core-process.js';
 import { bootConfigPath, compareBootLaunchView, loadBootConfig } from './boot-config.js';
 
 const tempDirs: string[] = [];
@@ -144,7 +145,7 @@ describe('S2 Boot contract (loadBootConfig)', () => {
     expect(() => loadBootConfig({ dataRoot: root, env: {} })).toThrow(/Duplicate JSONC key/i);
   });
 
-  it('accepts additional Host identities in Boot and refuses a malformed value', () => {
+  it('accepts additional Host identities in Boot and refuses a malformed value', async () => {
     const root = makeRoot();
     mkdirSync(join(root, 'config'), { recursive: true });
     mkdirSync(join(root, 'server'), { recursive: true });
@@ -163,15 +164,11 @@ describe('S2 Boot contract (loadBootConfig)', () => {
         B: { secretPath: '/etc/openkit/b.sec', companionPath: '/etc/openkit/b.env' },
       },
     };
-    writeFileSync(
-      bootConfigPath(root),
-      JSON.stringify({
-        schemaVersion: 1,
-        mode: 'server',
-        server: { bind: { host: '0.0.0.0', port: 4100 } },
-        nanohost: { ...nanohost, additionalIdentityIds: ['stand-in-host'] },
-      })
-    );
+    await mergeBootConfig(root, {
+      mode: 'server',
+      server: { bind: { host: '0.0.0.0', port: 4100 } },
+      nanohost: { ...nanohost, additionalIdentityIds: ['stand-in-host'] },
+    });
     const accepted = loadBootConfig({
       dataRoot: root,
       env: { BETTER_AUTH_SECRET: 's'.repeat(32) },
@@ -186,13 +183,13 @@ describe('S2 Boot contract (loadBootConfig)', () => {
         server: { bind: { host: '0.0.0.0', port: 4100 } },
         nanohost: { ...nanohost, additionalIdentityIds: [' nh-2'] },
       })
-    );
+    ); // write-time-exception: inject padded additionalIdentityIds that Boot schema refuses
     expect(() =>
       loadBootConfig({ dataRoot: root, env: { BETTER_AUTH_SECRET: 's'.repeat(32) } })
-    ).toThrow();
+    ).toThrow(/additionalIdentityIds/);
   });
 
-  it('reports NanoHost transport drift when additional Host identities change and none when they do not', () => {
+  it('reports NanoHost transport drift when additional Host identities change and none when they do not', async () => {
     const root = makeRoot();
     mkdirSync(join(root, 'config'), { recursive: true });
     mkdirSync(join(root, 'server'), { recursive: true });
@@ -212,45 +209,32 @@ describe('S2 Boot contract (loadBootConfig)', () => {
         B: { secretPath: '/etc/openkit/b.sec', companionPath: '/etc/openkit/b.env' },
       },
     };
-    writeFileSync(
-      bootConfigPath(root),
-      JSON.stringify({
-        schemaVersion: 1,
-        mode: 'server',
-        server: { bind: { host: '0.0.0.0', port: 4100 } },
-        nanohost,
-      })
-    );
+    await mergeBootConfig(root, {
+      mode: 'server',
+      server: { bind: { host: '0.0.0.0', port: 4100 } },
+      nanohost,
+    });
     const launched = loadBootConfig({
       dataRoot: root,
       env: { BETTER_AUTH_SECRET: 's'.repeat(32) },
     });
-    writeFileSync(
-      bootConfigPath(root),
-      JSON.stringify({
-        schemaVersion: 1,
-        mode: 'server',
-        server: { bind: { host: '0.0.0.0', port: 4100 } },
-        nanohost: { ...nanohost, additionalIdentityIds: ['spare-host', 'stand-in-host'] },
-      })
-    );
-    expect(
-      compareBootLaunchView(root, launched.launchView, { BETTER_AUTH_SECRET: 's'.repeat(32) })
-        .changedFields
-    ).not.toContain('nanohost.transport');
+    await mergeBootConfig(root, {
+      nanohost: { ...nanohost, additionalIdentityIds: ['spare-host', 'stand-in-host'] },
+    });
+    const reordered = compareBootLaunchView(root, launched.launchView, {
+      BETTER_AUTH_SECRET: 's'.repeat(32),
+    });
+    expect(reordered.unreadableOnDisk).toBe(false);
+    expect(reordered.restartRequired).toBe(false);
+    expect(reordered.changedFields).toEqual([]);
 
-    writeFileSync(
-      bootConfigPath(root),
-      JSON.stringify({
-        schemaVersion: 1,
-        mode: 'server',
-        server: { bind: { host: '0.0.0.0', port: 4100 } },
-        nanohost: { ...nanohost, additionalIdentityIds: ['stand-in-host'] },
-      })
-    );
+    await mergeBootConfig(root, {
+      nanohost: { ...nanohost, additionalIdentityIds: ['stand-in-host'] },
+    });
     const drift = compareBootLaunchView(root, launched.launchView, {
       BETTER_AUTH_SECRET: 's'.repeat(32),
     });
+    expect(drift.unreadableOnDisk).toBe(false);
     expect(drift.restartRequired).toBe(true);
     expect(drift.changedFields).toContain('nanohost.transport');
   });
