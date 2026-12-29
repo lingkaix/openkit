@@ -22,7 +22,7 @@ describe('workspace collection closed wire', () => {
       () => new WorkspaceCollectionError({ outcome: 'recovery_required', cause: 'future' })
     ).toThrow();
   });
-  it('requires both snapshot components and a contiguous empty return to the accepted base', () => {
+  it('distinguishes snapshots with the same tree and different permissions', () => {
     expect(sameWorkspaceSnapshot(pair, { ...pair, manifest: other.manifest })).toBe(false);
   });
 });
