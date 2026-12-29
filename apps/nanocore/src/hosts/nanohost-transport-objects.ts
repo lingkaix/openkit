@@ -81,66 +81,6 @@ class ObjectRouteTransportError extends Error {
   }
 }
 
-function isNormalizedRelativePath(value: string): boolean {
-  if (!value || value.length > 512 || value.startsWith('/') || value.endsWith('/')) return false;
-  if (value.includes('\\') || value.includes('\0')) return false;
-  const segments = value.split('/');
-  return segments.every((segment) => segment.length > 0 && segment !== '.' && segment !== '..');
-}
-
-function readRelativePath(value: unknown): string {
-  if (typeof value !== 'string' || !isNormalizedRelativePath(value)) {
-    throw new ObjectRouteTransportError(
-      400,
-      'nanohost_transfer_bytes_invalid',
-      'NanoHost file-data relative path is invalid.'
-    );
-  }
-  return value;
-}
-
-function decodeRelativePath(encoded: string): string {
-  if (!encoded || encoded.length > 1536) {
-    throw new ObjectRouteTransportError(
-      400,
-      'nanohost_transfer_bytes_invalid',
-      'NanoHost file-data relative path is invalid.'
-    );
-  }
-  let decoded: string;
-  try {
-    decoded = encoded
-      .split('/')
-      .map((segment) => decodeURIComponent(segment))
-      .join('/');
-  } catch (cause) {
-    throw new ObjectRouteTransportError(
-      400,
-      'nanohost_transfer_bytes_invalid',
-      'NanoHost file-data relative path encoding is invalid.',
-      { cause }
-    );
-  }
-  return readRelativePath(decoded);
-}
-
-function encodeRelativePath(value: string): string {
-  const encoded = readRelativePath(value)
-    .split('/')
-    .map((segment) =>
-      encodeURIComponent(segment).replace(/%[0-9a-f]{2}/g, (part) => part.toUpperCase())
-    )
-    .join('/');
-  if (encoded.length > 1536) {
-    throw new ObjectRouteTransportError(
-      400,
-      'nanohost_transfer_bytes_invalid',
-      'NanoHost file-data relative path exceeds header bound.'
-    );
-  }
-  return encoded;
-}
-
 function readCanonicalByteLength(value: unknown, maxBytes: number): number {
   if (!Number.isSafeInteger(value) || (value as number) < 0 || (value as number) > maxBytes) {
     throw new ObjectRouteTransportError(

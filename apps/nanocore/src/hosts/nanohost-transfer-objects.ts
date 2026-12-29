@@ -50,7 +50,6 @@ export function buildTurnTransferObjectInput(
           : incarnationId,
       attachmentGeneration: Number(raw.attachmentGeneration),
       slot,
-      relativePath: String(raw.relativePath ?? ''),
       entryKind,
       ...(entryKind === 'file' && executable !== undefined ? { executable } : {}),
       ...(entryKind === 'file' && byteLength !== undefined ? { byteLength } : {}),
@@ -94,7 +93,6 @@ export function buildTurnTransferObjectInput(
           ? raw.sandboxId
           : incarnationId,
       slot: String(raw.slot ?? ''),
-      relativePath: String(raw.relativePath ?? ''),
       presence: raw.presence === 'optional' ? 'optional' : 'required',
       purpose,
       maxByteLength: Number(raw.maxByteLength),

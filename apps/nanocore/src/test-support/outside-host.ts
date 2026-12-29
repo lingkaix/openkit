@@ -1288,7 +1288,6 @@ export class OutsideHost {
       'content-type': 'application/octet-stream',
       'x-openkit-byte-length': String(bytes.byteLength),
       'x-openkit-object-id': id,
-      'x-openkit-relative-path': spec.relativePath,
       'x-openkit-request-id': id,
       'x-openkit-sha256': digest,
       'x-openkit-slot': spec.slot,
