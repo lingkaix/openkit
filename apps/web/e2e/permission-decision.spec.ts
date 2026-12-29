@@ -1,4 +1,3 @@
-import { createCoreClient } from '@openkit/core-client';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { expect, test } from '@playwright/test';
 import { ok } from '../../nanocore/src/test-support/core-process.js';
@@ -13,7 +12,7 @@ import {
   signInStandInOwner,
   startWorkerWebStack,
 } from './_lib/servers.js';
-import { publicCore } from './_lib/stand-in-workers.js';
+import { discoverTeamEchoTool, publicCore } from './_lib/stand-in-workers.js';
 
 let stack: IsolatedWebStack | null = null;
 let echo: { url: string; close(): Promise<void> } | null = null;
@@ -39,24 +38,7 @@ test('a person goes from a Tool call to why it was allowed and back, on a deskto
   const { userId } = (await operation('user.lookup', { selector: { email: owner.email } })) as {
     userId: string;
   };
-  const adminClient = createCoreClient({
-    baseUrl: stack.coreUrl,
-    headers: { authorization: `Bearer ${owner.token}` },
-  });
-  const catalog = await adminClient.operations['catalog.read']({ workspaceId });
-  const echoEntry = catalog.mcp.find((server) => server.id === 'echo');
-  if (!echoEntry?.currentVersionDigest) throw new Error('Expected bound echo MCP entry.');
-  const echoPreview = await adminClient.operations['administration.mcp-discovery-preview']({
-    catalogScope: { kind: 'workspace', workspaceId },
-    mcpId: echoEntry.id,
-    versionDigest: echoEntry.currentVersionDigest,
-    expectedRevision: catalog.revision,
-    expectedBindingRevision: echoEntry.bindingRevision || null,
-    credentialBindings: [],
-    timeoutMs: 10_000,
-  });
-  const echoDef = echoPreview.tools.find((tool) => tool.name === 'echo');
-  if (!echoDef) throw new Error('Expected discovered echo tool definition.');
+  const { tool: echoDef } = await discoverTeamEchoTool(stack.coreUrl, workspaceId, owner.token);
   const connectionId = `sha256:${sha256CanonicalJson({
     id: 'echo',
     enabled: true,

@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { createCoreClient } from '@openkit/core-client';
 import { expect, test } from '@playwright/test';
 import { accepted, toolResult } from '../../nanocore/src/test-support/outside-host.js';
 import { postWhenCaptureAllows } from './_lib/capture-fence.js';
@@ -10,6 +9,7 @@ import {
   signInStandInOwner,
   startIsolatedWebStack,
 } from './_lib/servers.js';
+import { markTeamEchoRead } from './_lib/stand-in-workers.js';
 
 let stack: IsolatedWebStack | null = null;
 let echo: { close(): Promise<void> } | null = null;
@@ -44,40 +44,7 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
   const coreUrl = stack.coreUrl;
   if (!stack.owner) throw new Error('The server stack created no owner session.');
   echo = await bindTeamEcho(coreUrl, workspaceId, stack.owner.token);
-  const adminClient = createCoreClient({
-    baseUrl: coreUrl,
-    headers: { authorization: `Bearer ${stack.owner.token}` },
-  });
-  const catalog = await adminClient.operations['catalog.read']({ workspaceId });
-  const echoEntry = catalog.mcp.find((server) => server.id === 'echo');
-  if (!echoEntry?.currentVersionDigest) throw new Error('Expected bound echo MCP entry.');
-  const echoPreview = await adminClient.operations['administration.mcp-discovery-preview']({
-    catalogScope: { kind: 'workspace', workspaceId },
-    mcpId: echoEntry.id,
-    versionDigest: echoEntry.currentVersionDigest,
-    expectedRevision: catalog.revision,
-    expectedBindingRevision: echoEntry.bindingRevision || null,
-    credentialBindings: [],
-    timeoutMs: 10_000,
-  });
-  const echoDef = echoPreview.tools.find((tool) => tool.name === 'echo');
-  if (!echoDef) throw new Error('Expected discovered echo tool definition.');
-  await adminClient.operations['catalog.mcp-binding']({
-    workspaceId,
-    mcpId: echoEntry.id,
-    allowedTools: ['echo'],
-    enabled: true,
-    schemaPolicy: 'tracking',
-    timeoutMs: 10_000,
-    credentialBindings: [],
-    bindingRevision: echoEntry.bindingRevision,
-    expectedRevision: catalog.revision,
-    personActions: {
-      tools: [{ name: 'echo', effect: 'read', definition: echoDef }],
-      credentialBindings: [],
-    },
-    requestId: randomUUID(),
-  });
+  await markTeamEchoRead(coreUrl, workspaceId, stack.owner.token);
 
   const operation = async (name: string, input: unknown) => {
     const body = input && typeof input === 'object' ? (input as Record<string, unknown>) : {};

@@ -538,6 +538,60 @@ export async function bindTeamEcho(
   return { url: upstream.url, close: () => upstream.close() };
 }
 
+/**
+ * Reads the Workspace catalog and runs public discovery for the bound `echo` MCP server without
+ * changing its approval posture.
+ */
+export async function discoverTeamEchoTool(coreUrl: string, workspaceId: string, token: string) {
+  const client = createCoreClient({
+    baseUrl: coreUrl,
+    headers: { authorization: `Bearer ${token}` },
+  });
+  const catalog = await client.operations['catalog.read']({ workspaceId });
+  const entry = catalog.mcp.find((server) => server.id === 'echo');
+  if (!entry?.currentVersionDigest) throw new Error('Expected bound echo MCP entry.');
+  const preview = await client.operations['administration.mcp-discovery-preview']({
+    catalogScope: { kind: 'workspace', workspaceId },
+    mcpId: entry.id,
+    versionDigest: entry.currentVersionDigest,
+    expectedRevision: catalog.revision,
+    expectedBindingRevision: entry.bindingRevision || null,
+    credentialBindings: [],
+    timeoutMs: 10_000,
+  });
+  const tool = preview.tools.find((candidate) => candidate.name === 'echo');
+  if (!tool) throw new Error('Expected discovered echo tool definition.');
+  return { client, revision: catalog.revision, entry, tool };
+}
+
+/**
+ * Explicitly marks the bound `echo` tool as an approved read tool through public catalog discovery
+ * and binding operations. Call only from cases whose fact opts into an automatic read.
+ */
+export async function markTeamEchoRead(
+  coreUrl: string,
+  workspaceId: string,
+  token: string
+): Promise<void> {
+  const { client, revision, entry, tool } = await discoverTeamEchoTool(coreUrl, workspaceId, token);
+  await client.operations['catalog.mcp-binding']({
+    workspaceId,
+    mcpId: entry.id,
+    allowedTools: ['echo'],
+    enabled: true,
+    schemaPolicy: 'tracking',
+    timeoutMs: 10_000,
+    credentialBindings: [],
+    bindingRevision: entry.bindingRevision,
+    expectedRevision: revision,
+    personActions: {
+      tools: [{ name: 'echo', effect: 'read', definition: tool }],
+      credentialBindings: [],
+    },
+    requestId: randomUUID(),
+  });
+}
+
 /** Holds one Worker Turn open until the case releases it. */
 export function holdTurn(): { readonly worker: WorkerScript; release(): void } {
   let release = (): void => undefined;
