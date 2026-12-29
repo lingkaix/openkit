@@ -301,7 +301,9 @@ describe('exact Artifact candidate comparison', () => {
       'Later edition considered.'
     );
     await user.click(screen.getByRole('button', { name: 'Record choice' }));
-    expect(await screen.findByText('Later edition considered.')).toBeInTheDocument();
+    expect(
+      await screen.findByText('Later edition considered.', { selector: 'p' })
+    ).toBeInTheDocument();
     await user.clear(screen.getByRole('textbox', { name: 'Choice note' }));
     await user.click(screen.getByRole('button', { name: /Candidate choice/ }));
     await user.click(await screen.findByRole('option', { name: /Report · version 1/ }));
@@ -317,7 +319,9 @@ describe('exact Artifact candidate comparison', () => {
       choice: first,
       note: 'Keep the earlier result.',
     });
-    expect(await screen.findByText('Keep the earlier result.')).toBeInTheDocument();
+    expect(
+      await screen.findByText('Keep the earlier result.', { selector: 'p' })
+    ).toBeInTheDocument();
     expect(screen.getByText('Later edition considered.')).toBeInTheDocument();
     expect(screen.getAllByText(actor.id).length).toBeGreaterThan(0);
     await user.click(screen.getByRole('button', { name: /Next conversation/ }));

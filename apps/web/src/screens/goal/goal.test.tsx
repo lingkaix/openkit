@@ -894,7 +894,7 @@ describe('Exact Review feedback and candidate choice', () => {
       })
     );
     expect(await screen.findByText('user-choice')).toBeInTheDocument();
-    expect(screen.getByText('Clearer result')).toBeInTheDocument();
+    expect(screen.getByText('Clearer result', { selector: 'p' })).toBeInTheDocument();
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Use in next Turn' })).toBeEnabled()
     );
