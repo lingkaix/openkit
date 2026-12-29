@@ -255,6 +255,17 @@ function main() {
         checkLifecycleRepository();
         checkCoreBuild();
         const coreSource = 'apps/nanocore/src';
+        const retiredMcpChecks = [
+          ['runtime/worker-tools.ts', '.upstreamEffect'],
+          ['generative-kernel/external-actions.ts', '.upstreamEffect'],
+          ['generative-kernel/external-actions.ts', 'definitelyNotContacted'],
+        ].filter(([file, symbol]) =>
+          readFileSync(join(REPO_ROOT, coreSource, file), 'utf8').includes(symbol)
+        );
+        if (retiredMcpChecks.length)
+          throw Error(
+            `Retired MCP certainty checks: ${retiredMcpChecks.map(([file, symbol]) => `${file}: ${symbol}`).join(', ')}. .upstreamEffect allowed modules: [apps/nanocore/src/capability/worker-mcp-gateway.ts]. definitelyNotContacted allowed modules: []`
+          );
         const retiredQuestions = [
           ['runtime/openkit-work-supply.ts', 'questions: z.array(UserInputQuestionSchema).min(1)'],
           [

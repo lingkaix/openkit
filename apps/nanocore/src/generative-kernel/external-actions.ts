@@ -28,6 +28,7 @@ import {
   startCapabilityCallOffMain,
 } from '../capability/usage-ledger.js';
 import {
+  mcpCallFailure,
   type WorkerMcpGateway,
   WorkerMcpGatewayCallError,
   type WorkerMcpGatewayServerInput,
@@ -1025,6 +1026,7 @@ export async function executeMcpActionRead(
     return { result: jsonResult, externallyInfluenced: true };
   } catch (error) {
     if (recorded) throw error;
+    const isUnknown = mcpCallFailure(error, 'read').status === 'unknown';
     const isDenied =
       error instanceof OperationError && (error.status === 403 || error.status === 404);
     const status = isUnknown ? 'unknown' : isDenied ? 'denied' : 'failed';
@@ -1136,6 +1138,7 @@ export async function executeMcpActionWrite(
     return { result: jsonResult, externallyInfluenced: true };
   } catch (error) {
     if (finishing) throw error;
+    const { status: terminalStatus, notContacted } = mcpCallFailure(error, 'write');
     const errorCode =
       error instanceof OperationError
         ? error.code
@@ -1148,7 +1151,7 @@ export async function executeMcpActionWrite(
       errorCode,
       ...gatewayFailureDetails(error),
     }).catch(() => undefined);
-    if (definitelyNotContacted) {
+    if (notContacted) {
       throw new OperationError(
         'action_not_run',
         'The call did not run before contact failed. A new call needs a new requestId.',

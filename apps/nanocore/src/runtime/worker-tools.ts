@@ -46,6 +46,7 @@ import {
 import {
   MCP_RESULT_MAX_BYTES,
   MCP_RESULT_TOO_LARGE_MESSAGE,
+  mcpCallFailure,
   WorkerMcpGatewayCallError,
 } from '../capability/worker-mcp-gateway.js';
 import {
@@ -850,7 +851,7 @@ export function createWorkerTools(
       }
       return buildEvaluatedRulesOrUndefined(entries);
     };
-    return { conditions, needsApproval, evaluatedRulesOf };
+    return { conditions, needsApproval, classifiedRead, evaluatedRulesOf };
   }
 
   /**
@@ -1088,6 +1089,7 @@ export function createWorkerTools(
     const { agentId } = environment.agent;
     const owner = { scope: 'workspace', dataRoot, workspaceId } as const;
     let isSending = false;
+    let mcpEffect: 'read' | 'write' = 'write';
     /** What the Thread may show of this call. Nothing in it is a credential that Core knows. */
     const shownOf = ({ status, result, isWithheld }: CallEnd): ShownCall => {
       const checked = (value: Record<string, unknown>) => {
@@ -1198,6 +1200,7 @@ export function createWorkerTools(
               });
               throw error;
             }
+            if (outside) mcpEffect = outside.classifiedRead ? 'read' : 'write';
           };
           let limits = await readToolLimits(worker);
           await refuseIfHeld(limits);
@@ -1695,7 +1698,11 @@ export function createWorkerTools(
         } catch (error) {
           if (pendingAction)
             return { status: 'denied', code: 'approval_required', result: pendingAction };
-          used = !isWithoutContact(error, server);
+          const failure =
+            error instanceof WorkerMcpGatewayCallError ? mcpCallFailure(error, mcpEffect) : null;
+          used = failure
+            ? !failure.notContacted
+            : server.needsRunningTurn || !(error instanceof OperationError);
           if (recordsTeamDecision && isDecisionRefusal(error) && allowRecorded) {
             const evidence = decisionEvidenceOf(error);
             await storeLater(
@@ -1710,7 +1717,7 @@ export function createWorkerTools(
               )
             );
           }
-          throw error;
+          return endFor(error, failure);
         }
       }));
     // What a server answered is only for a person who may still use it.
@@ -2031,7 +2038,12 @@ async function endOf(act: () => Promise<CallEnd>): Promise<CallEnd> {
   }
 }
 
-function endFor(error: unknown): CallEnd {
+function endFor(
+  error: unknown,
+  failure = error instanceof WorkerMcpGatewayCallError ? mcpCallFailure(error, 'read') : null
+): CallEnd {
+  if (error instanceof UnknownToolOutcomeError || failure?.status === 'unknown')
+    return unknownOutcome();
   if (error instanceof OperationError || error instanceof WorkerControlGatewayError)
     return ended('failed', error.code, error.message);
   console.warn('A Tool call of a Worker failed.', error);

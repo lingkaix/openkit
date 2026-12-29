@@ -78,6 +78,16 @@ export class WorkerMcpGatewayCallError extends WorkerControlGatewayError {
   }
 }
 
+/** Contact alone cannot confirm whether an unacknowledged write took effect. */
+export function mcpCallFailure(error: unknown, effect: 'read' | 'write') {
+  const contact = error instanceof WorkerMcpGatewayCallError ? error.upstreamEffect : undefined;
+  const notContacted = contact === 'not-contacted';
+  return {
+    status: contact === 'unknown' || (effect === 'write' && !notContacted) ? 'unknown' : 'failed',
+    notContacted,
+  } as const;
+}
+
 /** Gateway-private credentials resolved for one MCP server connection. */
 export interface WorkerMcpGatewayCredentials {
   /** Unchanged HTTP bearer material; serializable for private session identity, never a provider. */

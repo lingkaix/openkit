@@ -7,7 +7,11 @@ import {
   WebStandardStreamableHTTPServerTransport,
 } from '@modelcontextprotocol/server';
 import { resolveWorkspaceMcpServer, WorkspaceMcpServerCatalogSchema } from '@openkit/config-schema';
-import type { PolicyDocumentV1, PolicyExternalActionResourceV1 } from '@openkit/protocol';
+import {
+  deriveEntityId,
+  type PolicyDocumentV1,
+  type PolicyExternalActionResourceV1,
+} from '@openkit/protocol';
 import { Hono } from 'hono';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { listWorkspacePermissionDecisionsOffMain } from '../policy/permission-decisions.js';
@@ -148,6 +152,12 @@ async function startCustomMcpStub(): Promise<UpstreamStub> {
         : undefined;
     if (!session) return new Response('Unknown MCP session.', { status: 404 });
     const response = await session.transport.handleRequest(c.req.raw);
+    if (
+      body?.method === 'tools/call' &&
+      body.params?.name === 'write_note' &&
+      body.params.arguments?.message === 'lost-confirmation'
+    )
+      return new Response(null, { status: 504 });
     const outSessionId = response.headers.get('mcp-session-id');
     if (outSessionId) sessions.set(outSessionId, session);
     if (c.req.method === 'DELETE' && sessionId) sessions.delete(sessionId);
@@ -466,6 +476,53 @@ describe('Worker outside MCP default-ask and A-POL-102 exception contract (SUP-M
     });
     await shutdownCoreStorageClient(dataRoot);
   }, 60_000);
+
+  it('reports an unconfirmed write once when a gateway timeout follows execution', async () => {
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    host.worker = (turn) => turn.start();
+    const task = await startTask(core, workspaceId, owner);
+    const turn = await workerTurn(host, task);
+    const before = upstream.calls.length;
+    const pending = await callTeamTool(turn, 'write_note', 'lost-confirmation', 'timeout-write');
+    expect(pending.structuredContent.status).toBe('pending-approval');
+    const approvalRequestId = pending.structuredContent.requestId as string;
+    expect(upstream.calls).toHaveLength(before);
+    accepted(await turn.finish());
+    await endOfTask(core, host, task, owner);
+
+    const requestId = randomUUID();
+    const grant = { ...task, approvalRequestId, decision: 'granted', requestId };
+    ok(await core.call('approval.respond', grant, owner.session, requestId));
+    ok(await core.call('approval.respond', grant, owner.session, requestId));
+    const next = await eventually(
+      'the outcome of the approved write',
+      async () =>
+        host.turns.find(
+          ({ lineage }) => lineage.threadId === task.threadId && lineage.turnId !== task.turnId
+        ),
+      host
+    );
+    const { capabilityCalls } = ok(await core.call('usage.read', { workspaceId }, owner.session));
+    expect(upstream.calls.slice(before)).toMatchObject([
+      { name: 'write_note', message: 'lost-confirmation' },
+    ]);
+    expect(capabilityCalls).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ status: 'denied', errorCode: 'approval_required' }),
+        expect.objectContaining({
+          id: deriveEntityId('cap', ['pending', approvalRequestId]),
+          status: 'unknown',
+          errorCode: 'outcome_unknown',
+        }),
+      ])
+    );
+    expect(next.input).toContain(approvalRequestId);
+    expect(next.input).toContain('"disposition":"outcome-unknown"');
+    expect(next.input).toContain('"reason":"outcome_unknown"');
+    accepted(await next.consume(next.input));
+    accepted(await next.finish());
+  });
 
   it('sends zero upstream contact after access withdrawal or Vault grant revocation', async () => {
     const { workspaceId, administrator, member } = seed.team;
