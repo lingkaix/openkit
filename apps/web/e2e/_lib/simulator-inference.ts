@@ -1,108 +1,131 @@
-import { mkdir, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { join } from 'node:path';
+import {
+  applyStandingConfig,
+  type Caller,
+  type Core,
+  readStandingConfig,
+} from '../../../nanocore/src/test-support/core-process.js';
 import { STAND_IN_LOGICAL_MODEL } from './stand-in-workers.js';
 
 /**
- * Installs the secret-free provider profile, Gateway route, and internal-role profile.
+ * Publishes the secret-free simulator provider, Gateway routes (`reasoning` default + `core`
+ * for shipped Worker templates), and internal-role profiles through public `config.read` and
+ * `config.apply` on a running S2 SQLite Core.
  *
- * The shipped internal-role template prefers `core` or `flash`. This seed's Gateway
- * declares `reasoning` as default plus `core` for the shipped Worker templates, and
- * writes explicit internal-role profiles before Core copies those templates.
- *
- * @param dataRoot NanoCore data root to seed.
+ * @param core Running Core public operation caller.
+ * @param caller Authorized local (`{}`) or server administrator headers.
  * @param providerBaseUrl Optional loopback endpoint for Assistant inference.
- * @returns Resolves after the provider profile, Gateway route, and role profile are durable.
- * @throws When the config directory or any of those files cannot be written.
  */
-export async function seedSimulatorInferenceConfig(
-  dataRoot: string,
+export async function configureSimulatorInference(
+  core: Core,
+  caller: Caller,
   providerBaseUrl?: string
 ): Promise<void> {
-  const providersRoot = join(dataRoot, 'config', 'providers');
-  await mkdir(providersRoot, { recursive: true });
-  await writeFile(
-    join(providersRoot, 'agent-openrouter.provider.jsonc'),
-    `${JSON.stringify(
-      {
-        schemaVersion: 1,
-        id: 'agent-openrouter',
-        displayName: 'Agent OpenRouter test local',
-        kind: 'local',
-        ...(providerBaseUrl ? { baseUrl: providerBaseUrl } : {}),
-        defaultModel: 'openai/gpt-5.2',
-        models: ['openai/gpt-5.2'],
-      },
-      null,
-      2
-    )}\n`
+  const providerKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'provider',
+    instanceId: 'agent-openrouter',
+  };
+  const providerPrior = await readStandingConfig(core, caller, providerKey);
+  await applyStandingConfig(
+    core,
+    caller,
+    providerKey,
+    {
+      schemaVersion: 2,
+      id: 'agent-openrouter',
+      displayName: 'Agent OpenRouter test local',
+      kind: 'local',
+      ...(providerBaseUrl ? { baseUrl: providerBaseUrl } : {}),
+      defaultModel: 'openai/gpt-5.2',
+      models: ['openai/gpt-5.2'],
+      credentialSource: { kind: 'none' },
+    },
+    providerPrior,
+    'Publish simulator provider for Web E2E fixture.'
   );
-  await writeFile(
-    join(dataRoot, 'config', 'gateway.jsonc'),
-    `${JSON.stringify(
-      {
-        schemaVersion: 1,
-        enabled: true,
-        defaultLogicalModelId: 'reasoning',
-        requiredFeatures: ['gateway.routing.v1'],
-        logicalModels: [
-          {
-            id: 'reasoning',
-            displayName: 'Reasoning',
-            contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
-            routes: [
-              {
-                id: 'simulator',
-                providerProfileId: 'agent-openrouter',
-                providerModel: 'openai/gpt-5.2',
-              },
-            ],
-          },
-          {
-            id: STAND_IN_LOGICAL_MODEL.id,
-            displayName: STAND_IN_LOGICAL_MODEL.displayName,
-            contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
-            routes: [
-              {
-                id: `simulator-${STAND_IN_LOGICAL_MODEL.id}`,
-                providerProfileId: 'agent-openrouter',
-                providerModel: 'openai/gpt-5.2',
-              },
-            ],
-          },
-        ],
-        extensions: {},
-      },
-      null,
-      2
-    )}\n`
+
+  const gatewayKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'gateway',
+    instanceId: 'default',
+  };
+  const gatewayPrior = await readStandingConfig(core, caller, gatewayKey);
+  await applyStandingConfig(
+    core,
+    caller,
+    gatewayKey,
+    {
+      schemaVersion: 1,
+      enabled: true,
+      defaultLogicalModelId: 'reasoning',
+      requiredFeatures: ['gateway.routing.v1'],
+      logicalModels: [
+        {
+          id: 'reasoning',
+          displayName: 'Reasoning',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [
+            {
+              id: 'simulator',
+              providerProfileId: 'agent-openrouter',
+              providerModel: 'openai/gpt-5.2',
+            },
+          ],
+        },
+        {
+          id: STAND_IN_LOGICAL_MODEL.id,
+          displayName: STAND_IN_LOGICAL_MODEL.displayName,
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [
+            {
+              id: `simulator-${STAND_IN_LOGICAL_MODEL.id}`,
+              providerProfileId: 'agent-openrouter',
+              providerModel: 'openai/gpt-5.2',
+            },
+          ],
+        },
+      ],
+    },
+    gatewayPrior,
+    'Publish simulator Gateway routes for Web E2E fixture.'
   );
-  await writeFile(
-    join(dataRoot, 'config', 'internal-role-profiles.jsonc'),
-    `${JSON.stringify(
-      {
-        schemaVersion: 1,
-        defaultLogicalModelId: 'reasoning',
-        profiles: [
-          {
-            id: 'assistant-default',
-            roleId: 'assistant',
-            preferredLogicalModelId: 'reasoning',
-            compatibleLogicalModelIds: ['reasoning'],
-            requiredLogicalModelCapabilities: ['chat-completions'],
-          },
-          {
-            id: 'knowledge-manager-default',
-            roleId: 'knowledge-manager',
-            preferredLogicalModelId: 'reasoning',
-            compatibleLogicalModelIds: ['reasoning'],
-            requiredLogicalModelCapabilities: ['chat-completions'],
-          },
-        ],
-      },
-      null,
-      2
-    )}\n`
+
+  const rolesKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'internal-roles',
+    instanceId: 'default',
+  };
+  const rolesPrior = await readStandingConfig(core, caller, rolesKey);
+  await applyStandingConfig(
+    core,
+    caller,
+    rolesKey,
+    {
+      schemaVersion: 1,
+      defaultLogicalModelId: 'reasoning',
+      profiles: [
+        {
+          id: 'assistant-default',
+          roleId: 'assistant',
+          preferredLogicalModelId: 'reasoning',
+          compatibleLogicalModelIds: ['reasoning'],
+          requiredLogicalModelCapabilities: ['chat-completions'],
+        },
+        {
+          id: 'knowledge-manager-default',
+          roleId: 'knowledge-manager',
+          preferredLogicalModelId: 'reasoning',
+          compatibleLogicalModelIds: ['reasoning'],
+          requiredLogicalModelCapabilities: ['chat-completions'],
+        },
+      ],
+    },
+    rolesPrior,
+    'Publish simulator internal-role profiles for Web E2E fixture.'
   );
 }
 

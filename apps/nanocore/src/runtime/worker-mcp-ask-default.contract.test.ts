@@ -1,8 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
 import type { Server as HttpServer } from 'node:http';
-import { join } from 'node:path';
 import { serve } from '@hono/node-server';
 import {
   Server as McpServer,
@@ -17,10 +15,12 @@ import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { publishServerPolicy } from '../test-support/conversation-policy.js';
 import {
+  applyStandingConfig,
   copyRoot,
   disposeCores,
   endsWhenItsCaseEnds,
   ok,
+  readStandingConfig,
   removeMember,
   startCore,
 } from '../test-support/core-process.js';
@@ -32,6 +32,7 @@ import {
   openWorkers,
   seedWorkers,
   startTask,
+  WORKER_AGENT,
   type WorkerSeed,
   type WorkerTurn,
   workerTurn,
@@ -272,6 +273,21 @@ beforeAll(async () => {
       operator
     )
   );
+  const agentKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: WORKER_AGENT,
+  };
+  const currentAgent = await readStandingConfig(core, administrator.session, agentKey);
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    agentKey,
+    { ...currentAgent.document, mcp: [{ id: SERVER }] },
+    currentAgent,
+    `Attach MCP server ${SERVER} to ${WORKER_AGENT}`
+  );
   await core.stop();
 
   const effectiveCatalog = WorkspaceMcpServerCatalogSchema.parse({
@@ -295,10 +311,6 @@ beforeAll(async () => {
     catalog: effectiveCatalog,
     serverId: SERVER,
   }).catalogDigest;
-
-  const agent = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-  const text = await readFile(agent, 'utf8');
-  await writeFile(agent, text.replace(/"mcp":\s*\[\]/, `"mcp": [{ "id": "${SERVER}" }]`));
 }, 120_000);
 
 afterAll(async () => {

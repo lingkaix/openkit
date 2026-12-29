@@ -1,10 +1,14 @@
 // openkit-test-platform: posix
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { allocateEntityId, type PolicyDocumentV1 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import type { SwitchableRoute } from '@openkit/protocol/operations';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  initializeFreshCoreShippedDefaultsInTx,
+  loadVerifiedShippedCoreDefaults,
+} from '../config/fresh-core-defaults.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import {
   ensureInitialPolicyRevisionInTx,
@@ -12,25 +16,30 @@ import {
 } from '../policy/policy-revision-kind.js';
 import { arrangeSwitchedOff, switchOf } from '../test-support/conversation-policy.js';
 import {
+  applyStandingConfig,
   type Core,
   copyRoot,
   disposeCores,
+  enableTestWebOrigin,
   fixtureRoot,
+  mergeBootConfig,
   neverInReplies,
   ok,
   openSession,
   PASSWORD,
   type Person,
+  readStandingConfig,
+  SERVER_RUNTIME_KEY,
   startCore,
   WEB_ORIGIN,
 } from '../test-support/core-process.js';
 import { configureSignIn, connection, registerClient } from '../test-support/mcp-sign-in.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   proposePolicy,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { issueToken } from '../test-support/outside-agent.js';
 import {
@@ -43,15 +52,17 @@ import {
   prepareImage,
   seedWorkers,
   startTask,
+  WORKER_AGENT,
   type WorkerSeed,
   type WorkerTask,
   type WorkerTurn,
   workerTurn,
 } from '../test-support/outside-host.js';
-import { placeVaultKey } from '../test-support/stored-credentials.js';
+import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
 import { controlStoreFor } from './control-store.js';
 import { openCoreDb } from './db.js';
-import { ensureConfigTemplateSurface, ensureLayout } from './fs-layout.js';
+import { ensureLayout, readDataRootLayoutMarker } from './fs-layout.js';
+import { requireInstallationAuditIdInTx } from './installation-audit.js';
 import { applyMigrations } from './migrate.js';
 import { createNanoHostDatabase } from './user-database.js';
 
@@ -94,7 +105,11 @@ beforeAll(async () => {
   // What a person cannot make any more when the entries are off.
   const { dataRoot, owner: seeded, workspaceId } = seed.team;
   const before = await startCore({ dataRoot, mode: 'server' });
-  await configureSignIn(before, await openSession(before, 'administrator'), WEB_ORIGIN);
+  await configureSignIn(
+    before,
+    await openOperator(before, await openSession(before, 'administrator')),
+    WEB_ORIGIN
+  );
   const owner = await openSession(before, 'owner');
   administrator = await openSession(before, 'administrator');
   const { token } = await issueToken(before, administrator, seeded, {
@@ -421,23 +436,19 @@ function groupOf({ scope }: Statement): string | undefined {
 }
 
 /** Prepares a change of the Policy with the steps of an administrator. */
-const propose = (core: Core, revise: Revision, admin: Person = administrator) =>
+const propose = (core: Core, revise: Revision, admin = administrator) =>
   proposePolicy(core, provider, admin, (document) => ({
     ...document,
     statements: revise(document.statements),
   }));
 
-async function change(core: Core, revise: Revision, admin: Person = administrator): Promise<void> {
+async function change(core: Core, revise: Revision, admin = administrator): Promise<void> {
   const proposal = await propose(core, revise, admin);
   ok(await core.call('administration.configuration-apply', proposal, admin.session));
 }
 
 /** What an administrator is told when Core prepares no candidate for a change. */
-async function refusalOf(
-  core: Core,
-  revise: Revision,
-  admin: Person = administrator
-): Promise<string> {
+async function refusalOf(core: Core, revise: Revision, admin = administrator): Promise<string> {
   const outcome = await propose(core, revise, admin).catch((error: Error) => error);
   if (!(outcome instanceof Error)) throw new Error('Core prepared a candidate for this change.');
   return outcome.message;
@@ -487,11 +498,13 @@ async function switchedOff(core: Core, admin: Person = administrator): Promise<s
 interface PredecessorPolicySeed {
   readonly dataRoot: string;
   readonly administrator: Person;
+  readonly place?: Awaited<ReturnType<typeof configureHost>> | undefined;
 }
 
 /**
- * Seeds a stopped predecessor root whose initial Server Policy revision was admitted by stopped
- * import before any fresh `shipped-defaults` head existed, with its real administrator.
+ * Seeds a stopped current-shape Data Root whose initial Server Policy head is an admitted
+ * predecessor import carrying the given route-group switches before first Core boot, then
+ * bootstraps its administrator and configures current standing Server config via public owners.
  */
 async function seedPredecessorPolicyRoot(
   groups: readonly string[],
@@ -504,20 +517,11 @@ async function seedPredecessorPolicyRoot(
     statements: groups.map((group) => switchOf(adminId, group)),
   };
 
-  ensureConfigTemplateSurface(dataRoot, { releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE });
-  await mkdir(join(dataRoot, 'config'), { recursive: true, mode: 0o700 });
-  await writeFile(
-    join(dataRoot, 'config', 'server.jsonc'),
-    JSON.stringify({
-      schemaVersion: 1,
-      server: { cors: { origins: [WEB_ORIGIN] } },
-      auth: { signup: { enabled: true } },
-    })
-  );
   ensureLayout(dataRoot, {
     releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-    seedLegacyConfigTemplates: true,
+    seedLegacyConfigTemplates: false,
   });
+  await mergeBootConfig(dataRoot, { mode: 'server' });
 
   const coreDb = openCoreDb(dataRoot, {
     freshInitialization: true,
@@ -525,6 +529,9 @@ async function seedPredecessorPolicyRoot(
   });
   try {
     applyMigrations(coreDb);
+    const shippedDefaults = loadVerifiedShippedCoreDefaults(SOURCE_BUILD_WORKER_IMAGE);
+    const deploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
+    const initializedAt = new Date().toISOString();
     controlStoreFor(coreDb.sqlite).write((tx) => {
       const expectedDigest = policyDigest(document);
       const seeded = ensureInitialPolicyRevisionInTx(
@@ -545,6 +552,12 @@ async function seedPredecessorPolicyRoot(
       ) {
         throw new Error('Predecessor Policy import did not activate the requested statements.');
       }
+      initializeFreshCoreShippedDefaultsInTx(tx, {
+        deploymentId,
+        auditEventId: requireInstallationAuditIdInTx(tx),
+        publishedAt: initializedAt,
+        defaults: shippedDefaults,
+      });
     });
     if (options.withNanoHost) {
       createNanoHostDatabase(coreDb.sqlite, dataRoot);
@@ -553,7 +566,12 @@ async function seedPredecessorPolicyRoot(
     coreDb.sqlite.close();
   }
 
-  await useModelProvider(dataRoot, provider);
+  let place: Awaited<ReturnType<typeof configureHost>> | undefined;
+  if (options.withNanoHost) {
+    await placeVaultKey(dataRoot);
+    place = await configureHost(dataRoot);
+  }
+
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
   try {
     const emission = await readFile(
@@ -562,7 +580,7 @@ async function seedPredecessorPolicyRoot(
     );
     const setupToken = /^Token: (\S+)$/m.exec(emission)?.[1];
     if (!setupToken) throw new Error('Core wrote no setup Token.');
-    ok(
+    const setup = ok(
       await core.call('bootstrap.consume', {
         displayName: 'administrator',
         email: 'administrator@example.invalid',
@@ -572,9 +590,30 @@ async function seedPredecessorPolicyRoot(
         tokenExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
       })
     );
+    await enableTestWebOrigin(core, { authorization: `Bearer ${setup.token}` }, { signup: true });
     const rootAdmin = await openSession(core, 'administrator');
     expect(rootAdmin.userId).toBe(adminId);
-    return { dataRoot, administrator: rootAdmin };
+    await configureModelProvider(core, rootAdmin.session, provider);
+    if (options.withNanoHost) {
+      const operator = await openOperator(core, rootAdmin);
+      await configureSignIn(core, operator, WEB_ORIGIN);
+      const currentRuntime = await readStandingConfig(core, operator, SERVER_RUNTIME_KEY);
+      if (!currentRuntime.currentRevisionId || !currentRuntime.document) {
+        throw new Error('Expected selected Server runtime configuration before default Agent.');
+      }
+      await applyStandingConfig(
+        core,
+        operator,
+        SERVER_RUNTIME_KEY,
+        {
+          ...currentRuntime.document,
+          defaults: { ...(currentRuntime.document.defaults ?? {}), defaultAgentId: WORKER_AGENT },
+        },
+        currentRuntime,
+        `Select ${WORKER_AGENT} as default Worker Agent for stored predecessor Policy fixture.`
+      );
+    }
+    return { dataRoot, administrator: rootAdmin, place };
   } finally {
     await core.stop();
   }
@@ -605,10 +644,8 @@ async function coreWithStoredSwitches(
 /** A running deployment with Worker whose initial Policy holds predecessor non-switchable groups. */
 async function storedDeploymentWithout(...groups: readonly string[]): Promise<Deployment> {
   seed.needHost();
-  const { dataRoot } = await seedPredecessorPolicyRoot(groups, { withNanoHost: true });
-  await placeVaultKey(dataRoot);
-  await configureSignIn(dataRoot, WEB_ORIGIN);
-  const place = await configureHost(dataRoot);
+  const { dataRoot, place } = await seedPredecessorPolicyRoot(groups, { withNanoHost: true });
+  if (!place) throw new Error('Expected configured Host for predecessor Worker deployment.');
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
   const rootAdmin = await openSession(core, 'administrator');
   expect(await switchedOff(core, rootAdmin)).toEqual([...groups]);

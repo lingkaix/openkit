@@ -1,9 +1,8 @@
 // openkit-test-platform: posix
 
 import { randomUUID } from 'node:crypto';
-import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { digestMcpConfig } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
@@ -17,7 +16,8 @@ import {
   recoverRunningCapabilityCallsOffMain,
 } from '../capability/usage-ledger.js';
 import { composeCore } from '../composition/compose.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
+import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
   readBootReleaseIdentity,
   SOURCE_BUILD_WORKER_IMAGE,
@@ -61,10 +61,10 @@ import {
 import { localMcp, mcpToolDef, workspaceMcpSetup } from '../test-support/mcp-action-fixture.js';
 import { createMcpHttpStub } from '../test-support/mcp-http-stub.js';
 import {
+  configureModelProvider,
   type ModelProvider,
   proposePolicy,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import {
   closeAgents,
@@ -92,7 +92,9 @@ beforeAll(async () => {
   setupWorkspaceMcpServer = workspaceMcpSetup(team);
   await placeVaultKey(team.dataRoot);
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
+  const setupCore = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  await configureModelProvider(setupCore, team.administrator.session, provider);
+  await setupCore.stop();
 });
 
 afterAll(async () => {
@@ -782,7 +784,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     expect(received).toEqual(['still-requires-confirmation']);
   }, 120_000);
 
-  it('enforces read-only Token, Policy write prohibition, outsider refusal, effect boundaries, and unknown-effect catalog fault isolation', async () => {
+  it('enforces read-only Token, Policy write prohibition, outsider refusal, and effect boundaries', async () => {
     const stub = await createMcpHttpStub({ toolNames: ['read_note', 'write_note'] });
     const dataRoot = await copyRoot(team.dataRoot);
     await arrangeActionRules(dataRoot, team.administrator.userId, [
@@ -894,78 +896,6 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       }),
       'not_found'
     );
-
-    // Catalog fault isolation: a stored MCP binding holding an unknown future effect
-    // leaves the rest of the catalog readable and valid read tools usable while never opening that tool.
-    await core.stop();
-    const catPath = join(core.dataRoot, 'workspaces', team.workspaceId, 'catalog', 'catalog.json');
-    const rawCatalog = JSON.parse(await readFile(catPath, 'utf8'));
-    const futureDecl = { kind: 'http' as const, endpoint: stub.url, headers: {} };
-    const futureDigest = digestMcpConfig(futureDecl, null);
-    rawCatalog.mcp.entries.push({
-      id: 'future-srv',
-      displayName: 'Future Server',
-      availability: 'available',
-      currentVersionDigest: futureDigest,
-    });
-    rawCatalog.mcp.versions.push({
-      entryId: 'future-srv',
-      digest: futureDigest,
-      digestFormat: 'openkit-mcp-config-v1',
-      createdAt: new Date().toISOString(),
-      declaration: futureDecl,
-      packageRootDigest: null,
-      provenance: { sourceKind: 'manual' },
-    });
-    rawCatalog.mcp.bindings.push({
-      entryId: 'future-srv',
-      packageDataKey: 'future-srv',
-      enabled: true,
-      allowedTools: ['read_note', 'future_tool'],
-      credentialBindings: [],
-      schemaPolicy: 'tracking',
-      pinnedSchemaSnapshotId: null,
-      revision: 1,
-      timeoutMs: 10_000,
-      personActions: {
-        futureSection: 'kept-on-read',
-        tools: [
-          { name: 'read_note', effect: 'read', definition: mcpToolDef('read_note') },
-          {
-            name: 'future_tool',
-            effect: 'future_authority',
-            definition: mcpToolDef('future_tool'),
-          },
-        ],
-        credentialBindings: [],
-      },
-    });
-    await writeFile(catPath, JSON.stringify(rawCatalog));
-
-    const restarted = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
-    const afterRestartAgent = await agentOf(restarted, team.owner);
-    const searchedAfter = await afterRestartAgent.read('action.search', {
-      workspaceId: team.workspaceId,
-      query: '',
-      limit: 100,
-    });
-    expect(searchedAfter.refused, searchedAfter.texts[0]).toBe(false);
-    const itemsAfter = searchedAfter.answer.items as Array<{
-      readonly key: {
-        readonly origin: string;
-        readonly serverId?: string;
-        readonly toolName?: string;
-      };
-    }>;
-    expect(
-      itemsAfter.some((item) => item.key.serverId === 'notes' && item.key.toolName === 'read_note')
-    ).toBe(true);
-    expect(
-      itemsAfter.some(
-        (item) => item.key.serverId === 'future-srv' && item.key.toolName === 'read_note'
-      )
-    ).toBe(true);
-    expect(itemsAfter.some((item) => item.key.toolName === 'future_tool')).toBe(false);
   });
 
   it('isolates Worker vs person grants, invalidates grants on endpoint change, audits write->read downgrade, and blocks live definition drift before tools/call', async () => {
@@ -1940,12 +1870,12 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     const memberAuth = `Bearer ${memberToken}`;
     await bootstrapCore.stop();
 
-    const serverConfig = JSON.parse(
-      await readFile(join(dataRoot, 'config', 'server.jsonc'), 'utf8')
+    const bootConfig = JSON.parse(
+      await readFile(join(dataRoot, 'config', 'boot.jsonc'), 'utf8')
     ) as {
       readonly vault?: { readonly encryptedFile?: { readonly keyFilePath?: string } };
     };
-    const keyFilePath = serverConfig.vault?.encryptedFile?.keyFilePath;
+    const keyFilePath = bootConfig.vault?.encryptedFile?.keyFilePath;
     if (!keyFilePath) throw new Error('Expected vault keyFilePath on seeded Data Root.');
     const masterKey = await readFile(keyFilePath);
 
@@ -1960,6 +1890,10 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     let onExchange: (() => Promise<void>) | undefined;
     const stopping = new AbortController();
     const bootId = createBootId();
+    const startup = loadStartupBootAndConfig({
+      dataRoot,
+      env: { BETTER_AUTH_SECRET: 'external-actions-test-secret-0123456789abcdef' },
+    });
 
     const composition = composeCore(
       {
@@ -1969,7 +1903,11 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         bootId,
         releaseIdentity: readBootReleaseIdentity().build,
         releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-        runtimeConfig: createRuntimeConfigManager({ dataRoot }),
+        runtimeConfig: createRuntimeConfigManager({
+          dataRoot,
+          initialSnapshot: startup.initialSnapshot,
+          s2ConfigActive: startup.s2ConfigActive,
+        }),
         vault,
         fileAdmission: new FileStorageAdmission(dataRoot, () => BigInt(DEFAULT_FILE_RESERVE_BYTES)),
         readiness: () => computeBootReadinessSnapshot({ bootId }),
@@ -2296,7 +2234,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     }
   });
 
-  it('hides and refuses a shared Server MCP tool switched off in the Workspace, and fails closed with 503 when the Workspace catalog is unreadable', async () => {
+  it('hides and refuses a shared Server MCP tool switched off in the Workspace', async () => {
     const received: string[] = [];
     const stub = await createMcpHttpStub({
       toolNames: ['read_note', 'write_note'],
@@ -2543,9 +2481,19 @@ for (const first of ['unknown', 'succeeded'] as const) {
     let calls = 0;
     try {
       await vault.unlock({ masterKey: await readFile(keyPath) });
+      const startup = loadStartupBootAndConfig({
+        dataRoot,
+        env: { BETTER_AUTH_SECRET: 'external-actions-test-secret-0123456789abcdef' },
+      });
+      const runtimeConfig = createRuntimeConfigManager({
+        dataRoot,
+        initialSnapshot: startup.initialSnapshot,
+        s2ConfigActive: startup.s2ConfigActive,
+      });
+      await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
       const owner = {
         dataRoot,
-        runtimeConfig: createRuntimeConfigManager({ dataRoot }),
+        runtimeConfig,
         readers: {},
       };
       const result = { content: [{ type: 'text' as const, text: 'delayed' }] };

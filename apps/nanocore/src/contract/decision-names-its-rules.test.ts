@@ -1,8 +1,6 @@
 // openkit-test-platform: posix
 
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import {
   POLICY_EVALUATED_RULES_MAX_ENTRIES,
   type PolicyDocumentV1,
@@ -26,13 +24,16 @@ import { withReadOnlyTxInWorker } from '../storage/migrate.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
+  applyStandingConfig,
   type Core,
   disposeCores,
   ok,
   type Person,
+  readStandingConfig,
   startCore,
   stopCores,
 } from '../test-support/core-process.js';
+import { mcpToolDef } from '../test-support/mcp-action-fixture.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
 import {
   type ModelProvider,
@@ -45,6 +46,7 @@ import {
   openWorkers,
   seedWorkers,
   startTask,
+  WORKER_AGENT,
   type WorkerSeed,
   type WorkerTurn,
   workerTurn,
@@ -132,12 +134,41 @@ beforeAll(async () => {
   provider = await startModelProvider();
   seed = await seedWorkers(provider);
   const { dataRoot, administrator } = seed.team;
-  const agentPath = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-  const agentText = await readFile(agentPath, 'utf8');
-  await writeFile(agentPath, agentText.replace(/"mcp":\s*\[\]/, `"mcp": [{ "id": "${SERVER}" }]`));
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  const agentKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: WORKER_AGENT,
+  };
+  const currentAgent = await readStandingConfig(core, administrator.session, agentKey);
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    agentKey,
+    { ...currentAgent.document, mcp: [{ id: SERVER }] },
+    currentAgent,
+    `Attach MCP server ${SERVER} to ${WORKER_AGENT}`
+  );
   const operator = await openOperator(core, administrator);
   await registerTool(core, operator, { kind: 'server' }, upstream.url);
+  const { referenceId: personRef } = ok(
+    await core.call(
+      'vault.server-mcp-secret-create',
+      { material: `fixture-person-${randomUUID()}` },
+      operator
+    )
+  );
+  const { grantId: personGrantId } = ok(
+    await core.call(
+      'vault.server-mcp-grant-create',
+      {
+        referenceId: personRef,
+        actionMcpTarget: { serverId: SERVER, endpoint: upstream.url, slot: 'token' },
+      },
+      operator
+    )
+  );
   const { entry, revision, credentialBindings } = ok(
     await core.call('administration.server-mcp-read', { mcpId: SERVER }, operator)
   );
@@ -152,6 +183,17 @@ beforeAll(async () => {
         enabled: true,
         schemaPolicy: 'tracking',
         timeoutMs: 10_000,
+        personActions: {
+          tools: [{ name: 'echo', effect: 'read', definition: mcpToolDef('echo') }],
+          credentialBindings: [
+            {
+              slot: 'token',
+              vaultGrantId: personGrantId,
+              sink: { kind: 'header', name: 'Authorization' },
+              presentation: 'bearer',
+            },
+          ],
+        },
         credentialBindings,
       },
       operator
@@ -189,7 +231,8 @@ describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () =
     const turn: WorkerTurn = await workerTurn(host, task);
 
     // 1. The routine Team Tool allow is proved by the call and its admission Audit (A-EVD-3, A-EVD-8).
-    const allowedReply = await turn.tool(SERVER, 'echo', { message: 'first' }, randomUUID());
+    const allowedRequestId = RequestIdSchema.parse(randomUUID());
+    const allowedReply = await turn.tool(SERVER, 'echo', { message: 'first' }, allowedRequestId);
     expect(allowedReply.status).toBe(200);
     expect(JSON.parse(allowedReply.text).result.isError).not.toBe(true);
 
@@ -355,7 +398,6 @@ describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () =
         },
       ]);
       const call = calls[0]!;
-      const requestId = RequestIdSchema.parse(call.request_id);
       const proof = readCapabilityAdmissionProofInTx(tx, call.call_id);
       expect(proof).toMatchObject({
         kind: 'baseline',
@@ -363,7 +405,7 @@ describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () =
         enforcementPoint: 'worker.tool-call',
         policySnapshotId: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
         actor: { kind: 'agent', id: turn.package.agent.agentId, responsibleUserId: owner.userId },
-        requestId,
+        requestId: allowedRequestId,
         occurredAt: call.started_at,
       });
       if (proof.kind !== 'baseline') throw new Error('Missing Team Tool admission proof.');
@@ -378,7 +420,7 @@ describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () =
           audit_event_id: proof.auditEventId,
           action: 'capability.admit',
           resource: `capability:${capability}`,
-          request_id: requestId,
+          request_id: allowedRequestId,
           permission_decision_id: null,
         },
       ]);

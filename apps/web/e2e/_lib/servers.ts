@@ -1,7 +1,7 @@
 import { type ChildProcessByStdio, execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants, lstatSync, statSync } from 'node:fs';
-import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -12,27 +12,27 @@ import { promisify, stripVTControlCharacters } from 'node:util';
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import type { Page } from '@playwright/test';
-import type { Core } from '../../../nanocore/src/test-support/core-process.js';
+import { type Core, mergeBootConfig } from '../../../nanocore/src/test-support/core-process.js';
 import { releaseHostPorts } from '../../../nanocore/src/test-support/host-port.js';
 import {
   admitConversations,
-  useModelProvider as applyModelProvider,
+  configureModelProvider,
   type ModelProvider,
   startModelProvider,
 } from '../../../nanocore/src/test-support/model-provider-stub.js';
 import type { OutsideHost } from '../../../nanocore/src/test-support/outside-host.js';
 import { type LocalDemoSetup, setupLocalDemo } from './demo-data.js';
 import {
+  configureSimulatorInference,
   FIXTURE_ASSISTANT_ANSWER,
-  seedSimulatorInferenceConfig,
   startFixtureAssistantProvider,
 } from './simulator-inference.js';
 import {
+  applyServerRuntimeOriginPolicy,
   configureStandInHost,
   reconnectStandInHost,
   type StandInOwner,
   type StandInWorkers,
-  seedStandInModel,
   startStandInModel,
   startStandInWorkers,
 } from './stand-in-workers.js';
@@ -46,6 +46,7 @@ const nanoCoreEntry = join(nanoCoreRoot, 'dist', 'index.js');
 const PORT_START_ATTEMPTS = 3;
 const CORE_DIAGNOSTIC_LOG_CAP = 24_000;
 const useWebProcessGroup = process.platform !== 'win32';
+const gatewaySeedPending = new WeakSet<IsolatedWebStack>();
 type HarnessChildProcess = ChildProcessByStdio<null, Readable, Readable>;
 
 /** Running isolated Vite dev server owned by a test stack. */
@@ -198,19 +199,10 @@ export async function startIsolatedWebStack(
     throw new Error('A Worker Host needs a server-mode Core.');
   }
   const writeServerConfig = async (): Promise<void> => {
-    await writeFile(
-      join(dataRoot, 'config', 'server.jsonc'),
-      JSON.stringify({
-        schemaVersion: 1,
-        mode: 'server',
-        auth: { signup: { enabled: true } },
-        server: {
-          bind: { host: '127.0.0.1', port: corePort },
-          cors: { origins: webUrls },
-          publicBaseUrl: coreUrl,
-        },
-      })
-    );
+    await mergeBootConfig(dataRoot, {
+      mode: 'server',
+      server: { bind: { host: '127.0.0.1', port: corePort } },
+    });
   };
 
   try {
@@ -225,21 +217,11 @@ export async function startIsolatedWebStack(
     }
 
     if (mode === 'server' && !options.dataRoot) {
-      await mkdir(join(dataRoot, 'config'), { recursive: true });
       await writeServerConfig();
-      if (options.withGateway) await seedSimulatorInferenceConfig(dataRoot);
     }
 
-    if (mode === 'local') {
-      if (options.withAssistant) assistantProvider = await startFixtureAssistantProvider();
-      if (options.useSimulator ?? true) {
-        await seedSimulatorInferenceConfig(dataRoot, assistantProvider?.baseUrl);
-      }
-      if (options.withAssistant) {
-        administrationProvider = await startModelProvider();
-        await applyModelProvider(dataRoot, administrationProvider);
-        await routeReasoningToProvider(dataRoot);
-      }
+    if (mode === 'local' && options.withAssistant) {
+      assistantProvider = await startFixtureAssistantProvider();
     }
   } catch (error) {
     return await teardownAfterFailure(error, () =>
@@ -431,12 +413,11 @@ export async function startIsolatedWebStack(
     if (prepareWorkers) {
       await stopProcess(core);
       workerProvider = await startStandInModel();
-      await seedStandInModel(dataRoot, workerProvider);
       const place = await configureStandInHost(dataRoot);
       hostPortReserved = true;
       core = spawnCore();
       await waitForHttp(`${coreUrl}/api/health`, core, coreInstanceOwnsPort, () => coreFailureCode);
-      workers = await startStandInWorkers(coreUrl, dataRoot, place, workerProvider, webUrls[0]!, {
+      workers = await startStandInWorkers(coreUrl, dataRoot, place, workerProvider, webUrls, {
         onHost: (host) => {
           pendingWorkerHost = host;
         },
@@ -447,6 +428,14 @@ export async function startIsolatedWebStack(
       demo = await setupLocalDemo(coreUrl, workers.owner.session);
     }
     if (mode === 'local') {
+      const liveCore = runningCore(coreUrl, dataRoot);
+      if (options.useSimulator ?? true) {
+        await configureSimulatorInference(liveCore, {}, assistantProvider?.baseUrl);
+      }
+      if (options.withAssistant) {
+        administrationProvider = await startModelProvider();
+        await configureModelProvider(liveCore, {}, administrationProvider);
+      }
       demo = await setupLocalDemo(coreUrl);
     }
     if (administrationProvider) {
@@ -487,7 +476,7 @@ export async function startIsolatedWebStack(
       stop
     );
   }
-  return {
+  const stack: IsolatedWebStack = {
     corePid: core.pid,
     coreUrl,
     dataRoot,
@@ -501,6 +490,10 @@ export async function startIsolatedWebStack(
     stop,
     coreLog: readCoreLog,
   };
+  if (mode === 'server' && options.withGateway === true) {
+    gatewaySeedPending.add(stack);
+  }
+  return stack;
 }
 
 /**
@@ -682,6 +675,14 @@ export async function signInWithSupplyOperator(stack: IsolatedWebStack, page: Pa
     data: { email: owner.email, password: owner.password },
   });
   if (!session.ok()) throw new Error(`Fixture owner sign-in failed with HTTP ${session.status()}.`);
+  if (gatewaySeedPending.delete(stack)) {
+    const cookie = session
+      .headersArray()
+      .filter((header) => header.name.toLowerCase() === 'set-cookie')
+      .map((header) => header.value.split(';')[0])
+      .join('; ');
+    await configureSimulatorInference(runningCore(stack.coreUrl, stack.dataRoot), { cookie });
+  }
   const client = createCoreClient({
     baseUrl: stack.coreUrl,
     fetch: async (url, init) => {
@@ -746,6 +747,12 @@ async function bootstrapOwner(stack: IsolatedWebStack, owner: ServerBootstrapOwn
   const tokenId = body.record?.tokenId;
   if (typeof tokenId !== 'string' || typeof body.token !== 'string')
     throw new Error('Public server bootstrap did not return administrator access.');
+  await applyServerRuntimeOriginPolicy(
+    runningCore(stack.coreUrl, stack.dataRoot),
+    { authorization: `Bearer ${body.token}` },
+    [stack.webUrl],
+    stack.coreUrl
+  );
   return { ownerUserId, tokenId, token: body.token };
 }
 
@@ -1311,29 +1318,6 @@ async function findOpenPorts(count: number): Promise<number[]> {
       )
     );
   }
-}
-
-/** Points the seeded Reasoning route at the stand-in that can script administration Tools. */
-async function routeReasoningToProvider(dataRoot: string): Promise<void> {
-  const path = join(dataRoot, 'config', 'gateway.jsonc');
-  const gateway = JSON.parse(await readFile(path, 'utf8')) as {
-    logicalModels: Array<{ id: string; routes?: unknown }>;
-  };
-  gateway.logicalModels = gateway.logicalModels.map((model) =>
-    model.id === 'reasoning'
-      ? {
-          ...model,
-          routes: [
-            {
-              id: 'reasoning-stand-in',
-              providerProfileId: 'provider_stand_in',
-              providerModel: 'stand-in-model',
-            },
-          ],
-        }
-      : model
-  );
-  await writeFile(path, JSON.stringify(gateway));
 }
 
 /** Public JSON calls of a Core that this stack already started. */

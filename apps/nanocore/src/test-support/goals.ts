@@ -2,11 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { expect } from 'vitest';
 import { disposeCores, ok, startCore } from './core-process.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelReply,
   type ModelRequest,
   startModelProvider,
-  useModelProvider,
 } from './model-provider-stub.js';
 import { copyTeam } from './stopped-team.js';
 
@@ -28,10 +28,10 @@ export async function arrangeGoals(answer: (request: ModelRequest) => ModelReply
   const team = await copyTeam();
   const provider = await startModelProvider(answer);
   providers.push(provider);
-  await useModelProvider(team.dataRoot, provider);
   const { workspaceId, dataRoot, owner } = team;
   const start = () => startCore({ dataRoot, mode: 'server', identified: true });
   let core = await start();
+  await configureModelProvider(core, team.administrator.session, provider);
   const call = (name: string, input: object, requestId = randomUUID(), session = owner.session) =>
     core.call(name, { workspaceId, ...input }, session, requestId);
   const goalOf = async (intent = 'Publish one field guide') => {

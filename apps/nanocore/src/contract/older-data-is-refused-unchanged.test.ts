@@ -1,13 +1,14 @@
 // openkit-test-platform: posix
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, readFile, readlink, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { disposeCores, startCore } from '../test-support/core-process.js';
+import { assertEarlierReleaseRootRefused } from '../config/boot-config.js';
+import { disposeCores, ok, runRestoreCommand, startCore } from '../test-support/core-process.js';
 
 /**
  * Data Roots that the named releases wrote themselves, in local mode on an empty directory.
@@ -16,17 +17,37 @@ import { disposeCores, startCore } from '../test-support/core-process.js';
  */
 const ARCHIVES = fileURLToPath(new URL('../test-support/older-data-roots/', import.meta.url));
 
-/** Every file under one directory with the digest of its bytes. */
+/** Every directory, symlink target, and regular-file digest under one directory. */
 async function digests(root: string): Promise<Record<string, string>> {
   const files: Record<string, string> = {};
   for (const entry of await readdir(root, { recursive: true, withFileTypes: true })) {
-    if (!entry.isFile()) continue;
     const path = join(entry.parentPath, entry.name);
-    files[path.slice(root.length)] = createHash('sha256')
-      .update(await readFile(path))
-      .digest('hex');
+    const rel = path.slice(root.length);
+    if (entry.isDirectory()) {
+      files[rel] = 'directory';
+    } else if (entry.isSymbolicLink()) {
+      files[rel] = `symlink:${await readlink(path)}`;
+    } else if (entry.isFile()) {
+      files[rel] = `file:${createHash('sha256')
+        .update(await readFile(path))
+        .digest('hex')}`;
+    }
   }
   return files;
+}
+
+function assertEarlierReleaseRootRefusal(message: string): void {
+  expect(message).toMatch(/This Data Root comes from an earlier release/i);
+  expect(message).toMatch(/fresh install only/i);
+  expect(message).toMatch(/Nothing was changed/i);
+  expect(message).toMatch(/whole-Server backup made by this release/i);
+}
+
+function assertEarlierReleaseBackupRefusal(message: string): void {
+  expect(message).toMatch(/This whole-Server backup comes from an earlier release/i);
+  expect(message).toMatch(/fresh install only/i);
+  expect(message).toMatch(/Nothing was changed/i);
+  expect(message).toMatch(/restore only a whole-Server backup made by this release/i);
 }
 
 describe('a Data Root that an older release wrote', () => {
@@ -42,9 +63,8 @@ describe('a Data Root that an older release wrote', () => {
   });
 
   it.each(['v0.1.1', 'v0.2.0-rc.4'])(
-    'is refused at the start and keeps every byte, for %s',
+    'is refused plainly at startup before database open and keeps every byte, for %s',
     async (release) => {
-      // A-EVO-26, A-EVO-27
       const dataRoot = join(parent, release);
       await mkdir(dataRoot);
       await promisify(execFile)('tar', [
@@ -53,6 +73,33 @@ describe('a Data Root that an older release wrote', () => {
         '-C',
         dataRoot,
       ]);
+      const before = await digests(dataRoot);
+      expect(Object.keys(before)).toContain('/config/server.jsonc');
+      expect(Object.keys(before)).toContain('/server/db/core.sqlite');
+
+      const bootErr = await startCore({
+        dataRoot,
+        env: { OPENKIT_CORE_MODE: '' },
+      }).catch((error: unknown) => error);
+      expect(bootErr).toBeInstanceOf(Error);
+      assertEarlierReleaseRootRefusal((bootErr as Error).message);
+      expect(await digests(dataRoot)).toEqual(before);
+    }
+  );
+
+  it.each(['v0.1.1', 'v0.2.0-rc.4'])(
+    'is still refused by the Core database baseline when config/server.jsonc is absent and keeps every byte, for %s',
+    async (release) => {
+      // A-EVO-26, A-EVO-27
+      const dataRoot = join(parent, `${release}-no-server-jsonc`);
+      await mkdir(dataRoot);
+      await promisify(execFile)('tar', [
+        '-xzf',
+        join(ARCHIVES, `${release}.tar.gz`),
+        '-C',
+        dataRoot,
+      ]);
+      await rm(join(dataRoot, 'config', 'server.jsonc'));
       const before = await digests(dataRoot);
       expect(Object.keys(before)).toContain('/server/db/core.sqlite');
 
@@ -66,4 +113,86 @@ describe('a Data Root that an older release wrote', () => {
       expect(await digests(dataRoot)).toEqual(before);
     }
   );
+
+  it('refuses an RC8 earlier-release Data Root plainly at startup with every byte unchanged', async () => {
+    const source = join(parent, 'rc8-root-source');
+    const dataRoot = join(parent, 'rc8-root');
+    await mkdir(source);
+    await promisify(execFile)('tar', ['-xzf', join(ARCHIVES, 'restore-rc8.tar.gz'), '-C', source]);
+    await cp(source, dataRoot, {
+      recursive: true,
+      filter: (path) => path !== join(source, 'openkit-data-root-backup.json'),
+    });
+    const before = await digests(dataRoot);
+    expect(Object.keys(before)).toContain('/config/server.jsonc');
+    expect(Object.keys(before)).toContain('/server/db/core.sqlite');
+
+    const bootErr = await startCore({
+      dataRoot,
+      env: { OPENKIT_CORE_MODE: '' },
+    }).catch((error: unknown) => error);
+    expect(bootErr).toBeInstanceOf(Error);
+    assertEarlierReleaseRootRefusal((bootErr as Error).message);
+    expect(await digests(dataRoot)).toEqual(before);
+  });
+
+  it('refuses an earlier-release whole-Server backup plainly before any replacement, keeping both destination and backup bytes unchanged', async () => {
+    const backupRoot = join(parent, 'rc8-backup');
+    const destinationRoot = join(parent, 'current-destination');
+    await mkdir(backupRoot);
+    await promisify(execFile)('tar', [
+      '-xzf',
+      join(ARCHIVES, 'restore-rc8.tar.gz'),
+      '-C',
+      backupRoot,
+    ]);
+    const backupBefore = await digests(backupRoot);
+    expect(Object.keys(backupBefore)).toContain('/openkit-data-root-backup.json');
+    expect(Object.keys(backupBefore)).toContain('/config/server.jsonc');
+
+    // Seed a live current-shape destination root with real state before stopping and attempting restore.
+    const live = await startCore({ dataRoot: destinationRoot });
+    let workspaceId: string;
+    try {
+      workspaceId = ok(await live.call('workspace.create', { name: 'Current Destination WS' }))
+        .id as string;
+    } finally {
+      expect(await live.stop()).toBe(0);
+    }
+    const destinationBefore = await digests(destinationRoot);
+
+    let ownerRefusal: unknown;
+    try {
+      assertEarlierReleaseRootRefused(backupRoot, 'backup');
+    } catch (error) {
+      ownerRefusal = error;
+    }
+    expect(ownerRefusal).toMatchObject({
+      status: 409,
+      code: 'unconverted_root_requires_stopped_conversion',
+    });
+    assertEarlierReleaseBackupRefusal((ownerRefusal as Error).message);
+
+    const refused = await runRestoreCommand(
+      '--backup-root',
+      backupRoot,
+      '--data-root',
+      destinationRoot
+    );
+    expect(refused.code).not.toBe(0);
+    assertEarlierReleaseBackupRefusal(refused.output);
+    expect(await digests(destinationRoot)).toEqual(destinationBefore);
+    expect(await digests(backupRoot)).toEqual(backupBefore);
+
+    // Destination root still boots intact with its original Workspace untouched.
+    const reopened = await startCore({ dataRoot: destinationRoot });
+    try {
+      const listed = ok(await reopened.call('workspace.list', {})).items as Array<{
+        readonly workspace: { readonly id: string; readonly name: string };
+      }>;
+      expect(listed.some((item) => item.workspace.id === workspaceId)).toBe(true);
+    } finally {
+      expect(await reopened.stop()).toBe(0);
+    }
+  });
 });

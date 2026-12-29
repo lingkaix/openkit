@@ -13,11 +13,6 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { BootConfigError } from '../config/mode.js';
 import { createRuntimeConfigManager, loadRuntimeConfig } from '../config/runtime-config.js';
-import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
-import { sealDataRootBackup } from '../workspace/data-root-backup.js';
-import { captureDataRoot } from '../workspace/data-root-capture.js';
-import { restoreDataRootBackup } from '../workspace/data-root-restore.js';
-import { prepareDatabases } from './boot-preparation.js';
 import { ensureConfigTemplateSurface, ensureLayout } from './fs-layout.js';
 
 const roots: string[] = [];
@@ -208,43 +203,4 @@ it('fails closed when server.jsonc is absent after initialization and reports ot
     ])
   );
   expect(snapshot.diagnostics.every((entry) => entry.severity === 'warning')).toBe(true);
-});
-
-it('never reaches server.jsonc absent during normal first start or whole-deployment restore', async () => {
-  // 1. Normal first start supplies server.jsonc before writing server/layout.json.
-  const firstStartRoot = freshRoot();
-  ensureConfigTemplateSurface(firstStartRoot);
-  expect(existsSync(join(firstStartRoot, 'config', 'server.jsonc'))).toBe(true);
-  ensureLayout(firstStartRoot);
-  expect(existsSync(join(firstStartRoot, 'server', 'layout.json'))).toBe(true);
-  expect(loadRuntimeConfig(firstStartRoot).diagnostics).toEqual([]);
-
-  // 2. Whole-deployment backup and restore preserves server.jsonc alongside server/layout.json.
-  const container = freshRoot();
-  const sourceRoot = join(container, 'source');
-  const backupRoot = join(container, 'backup');
-  const restoredRoot = join(freshRoot(), 'restored');
-  await prepareDatabases(sourceRoot, {
-    freshInitialization: true,
-    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-  });
-  const captured = await captureDataRoot({
-    dataRoot: sourceRoot,
-    backupRoot,
-    earlier: null,
-    isHeld: true,
-  });
-  await sealDataRootBackup({
-    backupId: 'drb_00000000-0000-72d0-89a7-67474a8170dc',
-    backupRoot,
-    captured,
-    startedAt: '2026-12-27T00:00:00.000Z',
-  });
-  await restoreDataRootBackup({ backupRoot, dataRoot: restoredRoot, replaces: 'none' });
-  expect(existsSync(join(restoredRoot, 'server', 'layout.json'))).toBe(true);
-  expect(existsSync(join(restoredRoot, 'config', 'server.jsonc'))).toBe(true);
-  expect(loadRuntimeConfig(restoredRoot).diagnostics).toEqual([]);
-
-  // Deleted step 3 (run-app.sh seed-only server.jsonc): covered by
-  // config/shipped-templates.test.ts run-app.sh Boot-only seed and earlier-root refusal.
 });

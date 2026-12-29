@@ -206,84 +206,43 @@ describe('One Workspace name Step 1: StoredWorkspaceV1Schema and readWorkspaceId
     }
   });
 
-  it('refuses mixed roots (legacy server.jsonc coexisting with boot.json or an S2 settings head)', () => {
-    const mixedBoot = createWorkspaceDb({
+  it('keeps retired config/workspace.jsonc inert even if legacy server.jsonc is present, failing closed without a settings head and reading SQLite when a head exists', () => {
+    const missingHead = createWorkspaceDb({
       seedLegacyTemplates: true,
-      rowName: 'Mixed Boot',
+      rowName: 'Missing Head',
       seedSettingsHead: null,
       writeBootJson: true,
       writeLegacyWorkspaceJsonc: { name: 'Legacy File Name' },
     });
     try {
       expect(() =>
-        readWorkspaceIdentityInTx(toSql(mixedBoot.db), mixedBoot.workspaceId, {
-          dataRoot: mixedBoot.dataRoot,
-          workspaceRoot: mixedBoot.wsDir,
+        readWorkspaceIdentityInTx(toSql(missingHead.db), missingHead.workspaceId, {
+          dataRoot: missingHead.dataRoot,
+          workspaceRoot: missingHead.wsDir,
         })
-      ).toThrow(/mixed legacy and S2 Data Root/i);
+      ).toThrow(/missing an active SQLite workspace\.settings\/default head/i);
     } finally {
-      mixedBoot.db.close();
+      missingHead.db.close();
     }
 
-    const mixedHead = createWorkspaceDb({
+    const activeHead = createWorkspaceDb({
       seedLegacyTemplates: true,
-      rowName: 'Mixed Head',
+      rowName: 'Active Head',
       seedSettingsHead: {},
       writeLegacyWorkspaceJsonc: { name: 'Legacy File Name' },
     });
     try {
-      expect(() =>
-        readWorkspaceIdentityInTx(toSql(mixedHead.db), mixedHead.workspaceId, {
-          dataRoot: mixedHead.dataRoot,
-          workspaceRoot: mixedHead.wsDir,
+      expect(
+        readWorkspaceIdentityInTx(toSql(activeHead.db), activeHead.workspaceId, {
+          dataRoot: activeHead.dataRoot,
+          workspaceRoot: activeHead.wsDir,
         })
-      ).toThrow(/mixed legacy and S2 Data Root/i);
-    } finally {
-      mixedHead.db.close();
-    }
-  });
-
-  it('reads config/workspace.jsonc ONLY on a positively proved unconverted legacy root and fails closed when missing', () => {
-    const legacy = createWorkspaceDb({
-      seedLegacyTemplates: true,
-      rowName: undefined,
-      seedSettingsHead: null,
-      writeLegacyWorkspaceJsonc: { name: 'Legacy Workshop', channels: 'off' },
-    });
-    try {
-      const identity = readWorkspaceIdentityInTx(toSql(legacy.db), legacy.workspaceId, {
-        dataRoot: legacy.dataRoot,
-        workspaceRoot: legacy.wsDir,
+      ).toMatchObject({
+        name: 'Active Head',
+        storageOwner: 's2-sqlite',
       });
-      expect(identity).not.toBeNull();
-      expect(identity?.storageOwner).toBe('legacy-file');
-      expect(identity?.name).toBe('Legacy Workshop');
-      expect(identity?.channels).toBe('off');
-      expect(identity?.settingsHead).toBeNull();
-
-      // Without positive dataRoot authority context, the same DB refuses legacy fallback!
-      expect(() => readWorkspaceIdentityInTx(toSql(legacy.db), legacy.workspaceId)).toThrow(
-        /missing an active SQLite workspace\.settings\/default head/i
-      );
     } finally {
-      legacy.db.close();
-    }
-
-    const missingFile = createWorkspaceDb({
-      seedLegacyTemplates: true,
-      rowName: undefined,
-      seedSettingsHead: null,
-      writeLegacyWorkspaceJsonc: null,
-    });
-    try {
-      expect(() =>
-        readWorkspaceIdentityInTx(toSql(missingFile.db), missingFile.workspaceId, {
-          dataRoot: missingFile.dataRoot,
-          workspaceRoot: missingFile.wsDir,
-        })
-      ).toThrow(/config\/workspace\.jsonc could not be read/i);
-    } finally {
-      missingFile.db.close();
+      activeHead.db.close();
     }
   });
 
@@ -398,7 +357,7 @@ describe('One Workspace name Step 1: StoredWorkspaceV1Schema and readWorkspaceId
       currentMissingTables.db.close();
     }
 
-    // 2. Root with legacy server.jsonc + dropped config_heads table + surviving config_revisions history.
+    // 2. Root with dropped config_heads table + surviving config_revisions history + decoy workspace.jsonc.
     const survivingHistory = createWorkspaceDb({
       seedLegacyTemplates: true,
       rowName: 'Surviving History',
@@ -412,7 +371,7 @@ describe('One Workspace name Step 1: StoredWorkspaceV1Schema and readWorkspaceId
           dataRoot: survivingHistory.dataRoot,
           workspaceRoot: survivingHistory.wsDir,
         })
-      ).toThrow(/mixed legacy and S2 Data Root/i);
+      ).toThrow(/missing the S2 configuration spine/i);
     } finally {
       survivingHistory.db.close();
     }

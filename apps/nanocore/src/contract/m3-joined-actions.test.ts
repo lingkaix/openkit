@@ -8,7 +8,7 @@ import { afterAll, beforeAll, expect, it, onTestFinished } from 'vitest';
 import { compileConnectorDeclaration } from '../catalog/connector-compiler.js';
 import { readSupplyPolicy } from '../catalog/connector-review.js';
 import { selectConnectorOffMain, stageConnectorOffMain } from '../catalog/supply-storage.js';
-import { createRuntimeConfigManager, loadRuntimeConfig } from '../config/runtime-config.js';
+import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import { createAuditOperations } from '../entry/audit-operations.js';
 import { createActionCalls } from '../generative-kernel/action-calls.js';
 import { createActionOperations } from '../generative-kernel/action-operations.js';
@@ -19,7 +19,11 @@ import {
 } from '../history/pending-request-operations.js';
 import { OperationError } from '../operation-error.js';
 import { createOperationEngine } from '../operation-invocation.js';
-import { registerLoadedServerPolicy } from '../policy/admitted-document.js';
+import {
+  compileServerPolicy,
+  readAdmittedPolicyDocumentOffMain,
+  registerLoadedServerPolicy,
+} from '../policy/admitted-document.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
@@ -67,7 +71,9 @@ const declaration: ConnectorDeclaration = {
 async function setup() {
   const { workspaceId, member, administrator } = team;
   const dataRoot = await copyRoot(team.dataRoot);
-  const { compiledServerPolicy } = loadRuntimeConfig(dataRoot);
+  const compiledServerPolicy = compileServerPolicy(
+    await readAdmittedPolicyDocumentOffMain(dataRoot)
+  );
   onTestFinished(registerLoadedServerPolicy(dataRoot, () => compiledServerPolicy));
   const sender = { actor: { kind: 'user' as const, id: administrator.userId } };
   const entryId = 'orders';
@@ -111,9 +117,17 @@ async function setup() {
   const calls: string[] = [];
   let loseReply = false;
   const connect = () => {
+    const startup = loadStartupBootAndConfig({
+      dataRoot,
+      env: { BETTER_AUTH_SECRET: 'm3-joined-actions-test-secret-0123456789' },
+    });
     const owner = {
       dataRoot,
-      runtimeConfig: createRuntimeConfigManager({ dataRoot }),
+      runtimeConfig: createRuntimeConfigManager({
+        dataRoot,
+        initialSnapshot: startup.initialSnapshot,
+        s2ConfigActive: startup.s2ConfigActive,
+      }),
       readers: {},
     };
     const actions = createActionCalls(owner, {

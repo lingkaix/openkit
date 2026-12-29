@@ -1,8 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import {
@@ -10,9 +8,6 @@ import {
   readWorkspaceMembershipForRestoreInTx,
 } from '../auth/membership-copy.js';
 import { readServerCatalogOffMain } from '../catalog/supply-storage.js';
-import { convertA1DataRootInStaging } from '../config/a1-root-converter.js';
-import { legacyMixedServerConfigPath } from '../config/boot-config.js';
-import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import {
   copyRoot,
   disposeCores,
@@ -26,62 +21,9 @@ import {
 } from '../test-support/core-process.js';
 import { reconcileStagedRestoreEndings } from '../workspace/data-root-restore-endings.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
-import { coreDbPath, workspaceDbPath, workspaceGenerationPath } from './fs-layout.js';
-import { requireInstallationAuditIdInTx } from './installation-audit.js';
+import { workspaceDbPath } from './fs-layout.js';
 import { createStagingReadTx } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
-
-const convertedTempDirs: string[] = [];
-
-async function ensureCurrentS2Root(sourceRoot: string): Promise<string> {
-  if (!existsSync(legacyMixedServerConfigPath(sourceRoot))) return sourceRoot;
-  const recoveryCopyRoot = await copyRoot(sourceRoot);
-  const stagingParent = mkdtempSync(join(tmpdir(), 'openkit-restore-auth-s2-'));
-  convertedTempDirs.push(stagingParent);
-  const candidateRoot = join(stagingParent, 'root');
-  const coreDb = new Database(coreDbPath(sourceRoot), { readonly: true, fileMustExist: true });
-  let conversionAuditEventId: string;
-  try {
-    conversionAuditEventId = requireInstallationAuditIdInTx(createStagingReadTx(coreDb));
-  } finally {
-    coreDb.close();
-  }
-  convertA1DataRootInStaging({
-    sourceRoot,
-    recoveryCopyRoot,
-    candidateRoot,
-    sqlRunner: {
-      runInTransaction(dbPath, fn) {
-        mkdirSync(dirname(dbPath), { recursive: true });
-        const db = new Database(dbPath);
-        try {
-          db.exec('BEGIN IMMEDIATE');
-          const handle: ConfigSqlHandle = {
-            get: <T = Record<string, unknown>>(s: string, ...p: unknown[]) =>
-              db.prepare(s).get(...p) as T | undefined,
-            all: <T = Record<string, unknown>>(s: string, ...p: unknown[]) =>
-              db.prepare(s).all(...p) as T[],
-            run: (s: string, ...p: unknown[]) => ({ changes: db.prepare(s).run(...p).changes }),
-          };
-          const out = fn(handle);
-          db.exec('COMMIT');
-          return out;
-        } catch (error) {
-          db.exec('ROLLBACK');
-          throw error;
-        } finally {
-          db.close();
-        }
-      },
-      resolveWorkspaceDbPath(root, wsId) {
-        return workspaceGenerationPath(join(root, 'workspaces', wsId), wsId, 1);
-      },
-    },
-    conversionAuditEventId,
-    convertedAt: new Date().toISOString(),
-  });
-  return candidateRoot;
-}
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let backupId: string;
@@ -102,18 +44,12 @@ beforeAll(async () => {
   await core.stop();
 });
 
-afterAll(async () => {
-  await disposeCores();
-  for (const dir of convertedTempDirs) {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+afterAll(disposeCores);
 
 it('keeps an unchanged connector declaration but requires a new human selection after deployment restore (A-FLT-71)', async () => {
-  const seeded = await seedTeam();
-  const dataRoot = await ensureCurrentS2Root(seeded.dataRoot);
+  const { dataRoot, administrator } = await seedTeam();
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
-  const admin = seeded.administrator.session;
+  const admin = administrator.session;
   const workspaceId = ok(await core.call('workspace.create', { name: 'Orders' }, admin)).id;
   const entryId = 'orders';
   const endpoint = 'https://orders.example.test';

@@ -1,7 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import {
-  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -18,11 +17,11 @@ import { allocateEntityId, deriveEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { ensureLocalUserOffMain } from '../auth/identity-storage.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
 import { composeCore } from '../composition/compose.js';
-import { convertA1DataRootInStaging } from '../config/a1-root-converter.js';
 import { bootConfigPath, legacyMixedServerConfigPath } from '../config/boot-config.js';
 import { workspaceSettingsKindDescriptor } from '../config/config-kind-descriptors.js';
 import {
@@ -50,23 +49,27 @@ import { enqueueSchedulerAdmissionOffMain } from '../runtime/scheduler-storage-o
 import { readWorkerConnectorSupply } from '../runtime/worker-supply.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { configStorageOperations } from '../storage-operations/config.js';
+import { seedTeam } from '../test-support/core-process.js';
 import { createTurnAdmission, pinTurnConfigRefs } from '../turns/turn-admission.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import {
+  isChannelReleaseBlockedInSql,
   keepChannelRefusalInSql,
   readReplacedWorkspaceChannelsStateInSql,
+  WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
 } from '../workspace/channel-refusal.js';
 import { prepareDatabases } from './boot-preparation.js';
+import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
 import { admitDataRootForBoot, type CoreDb } from './db.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from './file-reserve.js';
 import { shutdownFileWorker } from './file-worker-client.js';
 import {
   coreDbPath,
-  ensureConfigTemplateSurface,
   ensureLayout,
   ensureUserLayout,
   userDbPath,
+  workspaceGenerationPath,
 } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 import { workspaceTarget } from './workspace-target.js';
@@ -410,170 +413,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
     }
   });
 
-  it('excludes competing active values on unconverted legacy and mixed roots at startup and caller boundaries', async () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-unconverted-'));
-    tempRoots.push(dataRoot);
-    const freshInitialization = await admitDataRootForBoot(dataRoot);
-    ensureConfigTemplateSurface(dataRoot, {
-      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-    });
-    ensureLayout(dataRoot);
-    await prepareDatabases(dataRoot, {
-      freshInitialization,
-      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-    });
-    const localUserId = await ensureLocalUserOffMain(dataRoot, { freshInitialization });
-    ensureUserLayout(dataRoot, localUserId);
-    await shutdownCoreStorageClient(dataRoot, { drain: true });
-    applyPendingS2ScopedDdl(userDbPath(dataRoot, localUserId), 'user');
-
-    // Startup preserves §5.4 stopped-only conversion (never auto-converts live) on unconverted roots.
-    const startup = loadStartupBootAndConfig({
-      dataRoot,
-      env: { OPENKIT_CORE_MODE: 'local' },
-    });
-    expect(startup.authority).toBe('unconverted-legacy');
-    expect(startup.s2ConfigActive).toBe(false);
-    expect(existsSync(legacyMixedServerConfigPath(dataRoot))).toBe(true);
-
-    const bootId = createBootId();
-    const stopping = new AbortController();
-    const vault = createVaultUnlockState({ dataRoot });
-    const runtimeConfig = createRuntimeConfigManager({
-      dataRoot,
-      initialSnapshot: startup.initialSnapshot,
-      s2ConfigActive: startup.s2ConfigActive,
-    });
-    try {
-      const composition = composeCore(
-        {
-          dataRoot,
-          deploymentId: 'dep_0195f000-0000-7000-8000-000000000101',
-          mode: 'local',
-          bootId,
-          releaseIdentity: readBootReleaseIdentity().build,
-          releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-          runtimeConfig,
-          vault,
-          fileAdmission: new FileStorageAdmission(dataRoot, () =>
-            BigInt(DEFAULT_FILE_RESERVE_BYTES)
-          ),
-          readiness: () => computeBootReadinessSnapshot({ bootId }),
-          listenerPosture: () => ({
-            app: {
-              bindHost: '127.0.0.1',
-              port: 0,
-              loopback: true,
-              tlsEnabled: false,
-              certificateNotAfter: null,
-            },
-            nanoHost: null,
-          }),
-          shutdown: stopping.signal,
-        },
-        {}
-      );
-      for (const module of composition.modules) await module.recover?.();
-
-      const app = createApp({ composition, localUserId });
-      const client = createCoreClient({
-        baseUrl: 'http://localhost',
-        fetch: (input, init) => Promise.resolve(app.fetch(new Request(input, init))),
-      });
-
-      const ownUserKey = {
-        scopeKind: 'user' as const,
-        ownerId: localUserId,
-        kind: 'user.preferences' as const,
-        instanceId: 'default',
-      };
-
-      // Unconverted legacy root MUST refuse config.apply so it cannot acquire competing SQLite values.
-      await expect(
-        client.operations['config.apply']({
-          requestId: randomUUID(),
-          key: ownUserKey,
-          targetGeneration: 'usr_gen_1',
-          expectedRevisionId: null,
-          text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
-          remove: false,
-          reason: 'Must be refused on unconverted legacy root',
-        })
-      ).rejects.toMatchObject({
-        status: 409,
-        code: 'unconverted_root_requires_stopped_conversion',
-      });
-
-      // Unconverted legacy root MUST also refuse config.bundle-apply.
-      const bundleDocText = JSON.stringify({ schemaVersion: 1, workspaces: [] });
-      await expect(
-        client.operations['config.bundle-apply']({
-          requestId: randomUUID(),
-          scopeKind: 'user',
-          ownerId: localUserId,
-          targetGeneration: 'usr_gen_1',
-          expectedRevisions: { 'user.preferences/default': null },
-          manifest: {
-            schemaVersion: 1,
-            requiredFeatures: [],
-            scopeKind: 'user',
-            documents: [
-              {
-                kind: 'user.preferences',
-                instanceId: 'default',
-                documentVersion: 1,
-                path: 'user.preferences/default.json',
-                byteLength: Buffer.byteLength(bundleDocText, 'utf8'),
-                digest: 'sha256:0000000000000000000000000000000000000000000000000000000000000000',
-              },
-            ],
-          },
-          files: {
-            'user.preferences/default.json': bundleDocText,
-          },
-          bindings: { credentials: {}, principals: {}, resources: {} },
-          dryRun: false,
-          reason: 'Must be refused on unconverted legacy root',
-        })
-      ).rejects.toMatchObject({
-        status: 409,
-        code: 'unconverted_root_requires_stopped_conversion',
-      });
-
-      // Verify zero S2 config heads were written into SQLite on the unconverted root.
-      const heads = await client.operations['config.list']({
-        scopeKind: 'user',
-        ownerId: localUserId,
-      });
-      expect(heads.items).toEqual([]);
-
-      // Adding config/boot.jsonc alongside config/server.jsonc creates an unconverted mixed root:
-      // startup AND both config.apply and runtime.reload fail closed!
-      writeFileSync(bootConfigPath(dataRoot), JSON.stringify({ schemaVersion: 1, mode: 'local' }));
-      expect(() =>
-        loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } })
-      ).toThrow(/unconverted mixed/i);
-      await expect(
-        client.operations['config.apply']({
-          requestId: randomUUID(),
-          key: ownUserKey,
-          targetGeneration: 'usr_gen_1',
-          expectedRevisionId: null,
-          text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
-          remove: false,
-          reason: 'Must be refused on mixed root',
-        })
-      ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
-      await expect(client.operations['runtime.reload']({})).rejects.toMatchObject({
-        status: 409,
-        code: 'unconverted_mixed_root',
-      });
-    } finally {
-      vault.lock();
-    }
-  });
-
-  it('persists fresh and stopped-converted S2 values across real startup restarts while refusing legacy file mutations and reload', async () => {
+  it('persists fresh S2 values across real startup restarts while refusing legacy file mutations and reload', async () => {
     const startFreshInstance = async (
       dataRoot: string,
       localUserId: string,
@@ -741,192 +581,10 @@ describe('S2 real client end-to-end configuration publication, activation bounda
     } finally {
       boot2.vault.lock();
     }
-
-    // Part B: Stopped-converted S2 root boots cleanly via loadBootConfig + Config.recover() without
-    // config/server.jsonc or workspace.jsonc, serves converted SQLite values across restart, and
-    // refuses legacy runtime.reload.
-    const legacySrc = mkdtempSync(join(tmpdir(), 'openkit-s2-conv-src-'));
-    const legacyRec = mkdtempSync(join(tmpdir(), 'openkit-s2-conv-rec-'));
-    const convertedRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-conv-cand-'));
-    tempRoots.push(legacySrc, legacyRec, convertedRoot);
-
-    const convInit = await admitDataRootForBoot(legacySrc);
-    ensureConfigTemplateSurface(legacySrc, {
-      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-    });
-    ensureLayout(legacySrc);
-    await prepareDatabases(legacySrc, {
-      freshInitialization: convInit,
-      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-    });
-    const convUserId = await ensureLocalUserOffMain(legacySrc, { freshInitialization: convInit });
-    ensureUserLayout(legacySrc, convUserId);
-
-    // Create a real Workspace in legacySrc so core.sqlite workspace_registry + workspace DB exist.
-    const legBootId = createBootId();
-    const legVault = createVaultUnlockState({ dataRoot: legacySrc });
-    const legRt = createRuntimeConfigManager({ dataRoot: legacySrc });
-    let convWsId: string;
-    let convWsDbRelPath: string;
-    try {
-      const legComp = composeCore(
-        {
-          dataRoot: legacySrc,
-          deploymentId: 'dep_0195f000-0000-7000-8000-000000000103',
-          mode: 'local',
-          bootId: legBootId,
-          releaseIdentity: readBootReleaseIdentity().build,
-          releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-          runtimeConfig: legRt,
-          vault: legVault,
-          fileAdmission: new FileStorageAdmission(legacySrc, () =>
-            BigInt(DEFAULT_FILE_RESERVE_BYTES)
-          ),
-          readiness: () => computeBootReadinessSnapshot({ bootId: legBootId }),
-          listenerPosture: () => ({
-            app: {
-              bindHost: '127.0.0.1',
-              port: 0,
-              loopback: true,
-              tlsEnabled: false,
-              certificateNotAfter: null,
-            },
-            nanoHost: null,
-          }),
-          shutdown: new AbortController().signal,
-        },
-        {}
-      );
-      const legApp = createApp({ composition: legComp, localUserId: convUserId });
-      const legClient = createCoreClient({
-        baseUrl: 'http://localhost',
-        fetch: (input, init) => Promise.resolve(legApp.fetch(new Request(input, init))),
-      });
-      const ws = await legClient.operations['workspace.create']({
-        name: 'Converted Restart WS',
-        requestId: randomUUID(),
-      });
-      convWsId = ws.id;
-      const wsTargetInfo = await workspaceTarget(legacySrc, convWsId);
-      convWsDbRelPath = wsTargetInfo.dbPath.slice(legacySrc.length + 1);
-    } finally {
-      legVault.lock();
-    }
-    await shutdownCoreStorageClient(legacySrc, { drain: true });
-
-    // Author legacy workspace.jsonc (channels: 'off') and user.jsonc on frozen source + recovery copy.
-    mkdirSync(join(legacySrc, 'workspaces', convWsId, 'config'), { recursive: true });
-    writeFileSync(
-      join(legacySrc, 'workspaces', convWsId, 'config', 'workspace.jsonc'),
-      JSON.stringify({
-        schemaVersion: 1,
-        workspace: { name: 'Converted Restart WS', channels: 'off' },
-      })
-    );
-    mkdirSync(join(legacySrc, 'users', convUserId, 'config'), { recursive: true });
-    writeFileSync(
-      join(legacySrc, 'users', convUserId, 'config', 'user.jsonc'),
-      JSON.stringify({ schemaVersion: 1, workspaces: [] })
-    );
-    mkdirSync(join(legacyRec, 'server'), { recursive: true });
-    copyFileSync(
-      join(legacySrc, 'server', 'layout.json'),
-      join(legacyRec, 'server', 'layout.json')
-    );
-
-    // Run real stopped a1 conversion into convertedRoot, preserving core.sqlite schema parity
-    // until M6 journals Core 0015 while converting Workspace + User standing config into SQLite.
-    const converted = convertA1DataRootInStaging({
-      sourceRoot: legacySrc,
-      recoveryCopyRoot: legacyRec,
-      candidateRoot: convertedRoot,
-      sqlRunner: {
-        runInTransaction(dbPath, fn) {
-          mkdirSync(dirname(dbPath), { recursive: true });
-          const db = new Database(dbPath);
-          try {
-            db.exec('BEGIN IMMEDIATE');
-            const handle: ConfigSqlHandle = {
-              get: <T = Record<string, unknown>>(s: string, ...p: unknown[]) =>
-                db.prepare(s).get(...p) as T | undefined,
-              all: <T = Record<string, unknown>>(s: string, ...p: unknown[]) =>
-                db.prepare(s).all(...p) as T[],
-              run: (s: string, ...p: unknown[]) => ({ changes: db.prepare(s).run(...p).changes }),
-            };
-            const out = fn(handle);
-            db.exec('COMMIT');
-            return out;
-          } catch (error) {
-            db.exec('ROLLBACK');
-            throw error;
-          } finally {
-            db.close();
-          }
-        },
-        resolveWorkspaceDbPath(root, wsId) {
-          return join(
-            root,
-            wsId === convWsId ? convWsDbRelPath : join('workspaces', wsId, 'db', 'ws.sqlite')
-          );
-        },
-      },
-      conversionAuditEventId: 'aud_conv_restart',
-      convertedAt: '2026-12-28T08:15:00.000Z',
-    });
-    expect(converted.retiredObsoleteFiles).toContain('config/server.jsonc');
-    expect(converted.retiredObsoleteFiles).toContain(
-      `workspaces/${convWsId}/config/workspace.jsonc`
-    );
-    expect(existsSync(legacyMixedServerConfigPath(convertedRoot))).toBe(false);
-    expect(
-      existsSync(join(convertedRoot, 'workspaces', convWsId, 'config', 'workspace.jsonc'))
-    ).toBe(false);
-
-    // Restore pre-0015 core.sqlite copy so Storage Worker's assertCurrentCoreSchema matches the
-    // current journal (workspace/user SQLite hold the converted config_heads/config_revisions).
-    copyFileSync(coreDbPath(legacySrc), coreDbPath(convertedRoot));
-    // Operator provisions read-only config/boot.jsonc on candidateRoot.
-    writeFileSync(
-      bootConfigPath(convertedRoot),
-      JSON.stringify({ schemaVersion: 1, mode: 'local' })
-    );
-    // Run real boot migrations/preparation on convertedRoot (just like index.ts boot phase).
-    await prepareDatabases(convertedRoot, {
-      freshInitialization: false,
-      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-    });
-
-    // Boot #1 of convertedRoot via real startup + Config.recover() (no server.jsonc, no workspace.jsonc!).
-    const convBoot1 = await startFreshInstance(convertedRoot, convUserId, {});
-    try {
-      expect(convBoot1.startup.boot?.launchView.bootFilePresent).toBe(true);
-      expect(convBoot1.runtimeConfig.refusesChannels(convWsId)).toBe(true);
-      expect(
-        convBoot1.runtimeConfig.current().userConfigs.some((u) => u.userId === convUserId)
-      ).toBe(true);
-      await expect(convBoot1.client.operations['runtime.reload']({})).rejects.toMatchObject({
-        status: 409,
-        code: 'legacy_config_retired_on_s2_root',
-      });
-    } finally {
-      convBoot1.vault.lock();
-    }
-
-    // Boot #2 (restart of convertedRoot): values STILL survive from SQLite with zero legacy files!
-    await shutdownCoreStorageClient(convertedRoot, { drain: true });
-    const convBoot2 = await startFreshInstance(convertedRoot, convUserId, {});
-    try {
-      expect(convBoot2.runtimeConfig.refusesChannels(convWsId)).toBe(true);
-      expect(
-        convBoot2.runtimeConfig.current().userConfigs.some((u) => u.userId === convUserId)
-      ).toBe(true);
-    } finally {
-      convBoot2.vault.lock();
-    }
   });
 
-  it('refuses mixed fileless local S2 root when legacy config/server.jsonc appears alone, both live and after restart, without activation, lost heads, or legacy edits', async () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-fileless-mixed-'));
+  it('refuses live config.apply, config.bundle-apply, and legacy file operations without mutation when config/server.jsonc appears after startup', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-live-stray-server-'));
     tempRoots.push(dataRoot);
     const freshInit = await admitDataRootForBoot(dataRoot);
     ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
@@ -936,86 +594,73 @@ describe('S2 real client end-to-end configuration publication, activation bounda
     });
     const localUserId = await ensureLocalUserOffMain(dataRoot, { freshInitialization: freshInit });
     ensureUserLayout(dataRoot, localUserId);
-    await shutdownCoreStorageClient(dataRoot, { drain: true });
-    applyPendingS2ScopedDdl(userDbPath(dataRoot, localUserId), 'user');
 
-    // Confirm fileless local root has NEITHER config/boot.jsonc NOR config/server.jsonc.
-    expect(existsSync(bootConfigPath(dataRoot))).toBe(false);
-    expect(existsSync(legacyMixedServerConfigPath(dataRoot))).toBe(false);
-
-    const buildCoreInstance = (env: Record<string, string>) => {
-      const startup = loadStartupBootAndConfig({ dataRoot, env });
-      const bootId = createBootId();
-      const stopping = new AbortController();
-      const vault = createVaultUnlockState({ dataRoot });
-      const runtimeConfig = createRuntimeConfigManager({
+    const startup = loadStartupBootAndConfig({
+      dataRoot,
+      env: { OPENKIT_CORE_MODE: 'local' },
+    });
+    const bootId = createBootId();
+    const stopping = new AbortController();
+    const vault = createVaultUnlockState({ dataRoot });
+    const runtimeConfig = createRuntimeConfigManager({
+      dataRoot,
+      initialSnapshot: startup.initialSnapshot,
+      s2ConfigActive: startup.s2ConfigActive,
+    });
+    const composition = composeCore(
+      {
         dataRoot,
-        initialSnapshot: startup.initialSnapshot,
-        s2ConfigActive: startup.s2ConfigActive,
-      });
-      const composition = composeCore(
-        {
-          dataRoot,
-          deploymentId: 'dep_0195f000-0000-7000-8000-000000000109',
-          mode: startup.mode,
-          bootId,
-          releaseIdentity: readBootReleaseIdentity().build,
-          releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-          runtimeConfig,
-          vault,
-          fileAdmission: new FileStorageAdmission(dataRoot, () =>
-            BigInt(DEFAULT_FILE_RESERVE_BYTES)
-          ),
-          readiness: () => computeBootReadinessSnapshot({ bootId }),
-          listenerPosture: () => ({
-            app: {
-              bindHost: '127.0.0.1',
-              port: 0,
-              loopback: true,
-              tlsEnabled: false,
-              certificateNotAfter: null,
-            },
-            nanoHost: null,
-          }),
-          shutdown: stopping.signal,
-        },
-        {}
-      );
-      const app = createApp({ composition, localUserId });
-      const client = createCoreClient({
-        baseUrl: 'http://localhost',
-        fetch: (input, init) => Promise.resolve(app.fetch(new Request(input, init))),
-      });
-      return { startup, runtimeConfig, vault, composition, client };
-    };
+        deploymentId: 'dep_0195f000-0000-7000-8000-000000000109',
+        mode: startup.mode,
+        bootId,
+        releaseIdentity: readBootReleaseIdentity().build,
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+        runtimeConfig,
+        vault,
+        fileAdmission: new FileStorageAdmission(dataRoot, () => BigInt(DEFAULT_FILE_RESERVE_BYTES)),
+        readiness: () => computeBootReadinessSnapshot({ bootId }),
+        listenerPosture: () => ({
+          app: {
+            bindHost: '127.0.0.1',
+            port: 0,
+            loopback: true,
+            tlsEnabled: false,
+            certificateNotAfter: null,
+          },
+          nanoHost: null,
+        }),
+        shutdown: stopping.signal,
+      },
+      {}
+    );
+    const app = createApp({ composition, localUserId });
+    const client = createCoreClient({
+      baseUrl: 'http://localhost',
+      fetch: (input, init) => Promise.resolve(app.fetch(new Request(input, init))),
+    });
 
     const strayLegacyContent = `${JSON.stringify({ schemaVersion: 1, mode: 'local' })}\n`;
     const strayLegacyPath = legacyMixedServerConfigPath(dataRoot);
-    let workspaceId: string;
-    let committedRevisionId: string;
 
-    // 1. Live fileless local S2 root commits a real SQLite head, then acquires config/server.jsonc ALONE.
-    const live = buildCoreInstance({ OPENKIT_CORE_MODE: 'local' });
     try {
-      for (const module of live.composition.modules) await module.recover?.();
-      expect(live.startup.authority).toBe('s2-sqlite');
+      for (const module of composition.modules) await module.recover?.();
+      expect(startup.authority).toBe('s2-sqlite');
 
-      const ws = await live.client.operations['workspace.create']({
-        name: 'Fileless Mixed WS',
+      const ws = await client.operations['workspace.create']({
+        name: 'Live Stray Server WS',
         requestId: randomUUID(),
       });
-      workspaceId = ws.id;
       const wsSettingsKey = {
         scopeKind: 'workspace' as const,
-        ownerId: workspaceId,
+        ownerId: ws.id,
         kind: 'workspace.settings' as const,
         instanceId: 'default',
       };
-      const initialWsHead = await live.client.operations['config.read']({ key: wsSettingsKey });
-      const applied = await live.client.operations['config.apply']({
+      const initialWsHead = await client.operations['config.read']({ key: wsSettingsKey });
+      const applied = await client.operations['config.apply']({
         requestId: randomUUID(),
         key: wsSettingsKey,
-        targetGeneration: 'gen_1',
+        targetGeneration: initialWsHead.targetGeneration,
         expectedRevisionId: initialWsHead.currentRevisionId,
         text: JSON.stringify({
           schemaVersion: 2,
@@ -1027,39 +672,43 @@ describe('S2 real client end-to-end configuration publication, activation bounda
         remove: false,
         reason: 'Commit real S2 head on fileless local root',
       });
-      committedRevisionId = applied.revisionId;
-      expect(live.runtimeConfig.refusesChannels(workspaceId)).toBe(true);
+      const committedRevisionId = applied.revisionId;
+      expect(runtimeConfig.refusesChannels(ws.id)).toBe(true);
+      const wsBundle = await client.operations['config.bundle-export']({
+        scopeKind: 'workspace',
+        ownerId: ws.id,
+        keys: [{ kind: 'workspace.settings', instanceId: 'default' }],
+      });
 
-      // Introduce legacy config/server.jsonc ALONE (still NO config/boot.jsonc!).
+      // Introduce legacy config/server.jsonc AFTER startup (still no config/boot.jsonc).
       mkdirSync(dirname(strayLegacyPath), { recursive: true });
       writeFileSync(strayLegacyPath, strayLegacyContent);
       expect(existsSync(bootConfigPath(dataRoot))).toBe(false);
 
-      // Live path MUST refuse ALL legacy reads/validate/writes/reload AND new S2 writes as unconverted_mixed_root!
-      await expect(live.client.operations['runtime.file-list']({})).rejects.toMatchObject({
+      await expect(client.operations['runtime.file-list']({})).rejects.toMatchObject({
         status: 409,
         code: 'unconverted_mixed_root',
       });
       await expect(
-        live.client.operations['runtime.file-read']({ id: 'server.jsonc' })
+        client.operations['runtime.file-read']({ id: 'server.jsonc' })
       ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
       await expect(
-        live.client.operations['runtime.file-update']({
+        client.operations['runtime.file-update']({
           id: 'server.jsonc',
           kind: 'server',
           content: '{"schemaVersion":1,"mode":"server"}\n',
           expectedRevision: 'rev-1',
         })
       ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
-      await expect(live.client.operations['runtime.reload']({})).rejects.toMatchObject({
+      await expect(client.operations['runtime.reload']({})).rejects.toMatchObject({
         status: 409,
         code: 'unconverted_mixed_root',
       });
       await expect(
-        live.client.operations['config.apply']({
+        client.operations['config.apply']({
           requestId: randomUUID(),
           key: wsSettingsKey,
-          targetGeneration: 'gen_1',
+          targetGeneration: initialWsHead.targetGeneration,
           expectedRevisionId: committedRevisionId,
           text: JSON.stringify({
             schemaVersion: 2,
@@ -1070,70 +719,96 @@ describe('S2 real client end-to-end configuration publication, activation bounda
           remove: false,
           reason: 'Must fail closed while stray server.jsonc exists',
         })
-      ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
+      ).rejects.toMatchObject({
+        status: 409,
+        code: 'unconverted_root_requires_stopped_conversion',
+      });
+      await expect(
+        client.operations['config.bundle-apply']({
+          requestId: randomUUID(),
+          scopeKind: 'workspace',
+          ownerId: ws.id,
+          targetGeneration: initialWsHead.targetGeneration,
+          expectedRevisions: { 'workspace.settings/default': committedRevisionId },
+          manifest: wsBundle.manifest,
+          files: wsBundle.files,
+          bindings: { credentials: {}, principals: {}, resources: {} },
+          dryRun: false,
+          reason: 'Must fail closed on bundle write while stray server.jsonc exists',
+        })
+      ).rejects.toMatchObject({
+        status: 409,
+        code: 'unconverted_root_requires_stopped_conversion',
+      });
 
       // Neither legacy file nor committed SQLite head was mutated.
       expect(readFileSync(strayLegacyPath, 'utf8')).toBe(strayLegacyContent);
-      const headAfterLiveRefusal = await live.client.operations['config.read']({
+      const headAfterLiveRefusal = await client.operations['config.read']({
         key: wsSettingsKey,
       });
       expect(headAfterLiveRefusal.currentRevisionId).toBe(committedRevisionId);
     } finally {
-      live.vault.lock();
+      vault.lock();
     }
+  });
 
-    // 2. Restart with stray config/server.jsonc still present and NO config/boot.jsonc:
-    // Config.recover() MUST fail closed with unconverted_mixed_root instead of reverting to file authority!
-    await shutdownCoreStorageClient(dataRoot, { drain: true });
-    const restartedMixed = buildCoreInstance({ OPENKIT_CORE_MODE: 'local' });
+  it('keeps Channel refusal in SQL across single-Workspace restore when replaced state had channels on with an open refusal', async () => {
+    const team = await seedTeam();
+    tempRoots.push(team.dataRoot);
+    const wsId = team.workspaceId;
+    const actorUserId = team.administrator.userId;
+
+    const wsDbPath = workspaceGenerationPath(join(team.dataRoot, 'workspaces', wsId), wsId, 1);
+    const stagedDb = new Database(wsDbPath);
     try {
-      const configModule = restartedMixed.composition.modules.find((m) => m.owner === 'Config');
-      expect(configModule?.recover).toBeDefined();
-      await expect(configModule!.recover!()).rejects.toMatchObject({
-        status: 409,
-        code: 'unconverted_mixed_root',
+      const restoreRequestId = randomUUID();
+      const keepRefusalAudit = prepareAuditEvent({
+        workspaceId: wsId,
+        action: 'workspace.channels.keep-refusal',
+        category: 'command',
+        actor: WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
+        requestId: restoreRequestId,
+        outcome: 'succeeded',
+        resource: `workspace:${wsId}`,
+        severity: 'info',
+        now: new Date('2026-12-28T05:00:00.000Z'),
+        summary: 'Preserved Channel refusal during single-Workspace restore.',
       });
-
-      // Even after catching startup recovery failure, every legacy read/write/reload and S2 write refuses closed!
-      await expect(restartedMixed.client.operations['runtime.file-list']({})).rejects.toMatchObject(
-        { status: 409, code: 'unconverted_mixed_root' }
-      );
-      await expect(restartedMixed.client.operations['runtime.reload']({})).rejects.toMatchObject({
-        status: 409,
-        code: 'unconverted_mixed_root',
+      controlStoreFor(stagedDb).write((tx) => {
+        const stagedTx: ConfigSqlHandle = {
+          get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+            tx.get<T>(sql, ...params),
+          all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+            tx.all<T>(sql, ...params),
+          run: (sql: string, ...params: unknown[]) => ({
+            changes: tx.run(sql, ...params).changes,
+          }),
+        };
+        const keepRes = keepChannelRefusalInSql({
+          stagedTx,
+          workspaceId: wsId,
+          targetGeneration: '2',
+          actor: { kind: 'user', id: actorUserId },
+          requestId: restoreRequestId,
+          decisionId: null,
+          auditEventId: keepRefusalAudit.id,
+          publishedAt: '2026-12-28T05:00:00.000Z',
+          replacedState: { channels: 'on', hasOpenRefusal: true, liveBlocked: false },
+          onRecordKeepRefusalAudit: () => {
+            appendAuditEvent(tx, keepRefusalAudit);
+          },
+        });
+        expect(keepRes.addedRefusal).toBe(true);
+        expect(
+          isChannelReleaseBlockedInSql({
+            tx: stagedTx,
+            workspaceId: wsId,
+            liveBlocked: false,
+          })
+        ).toEqual({ blocked: true, reason: 'workspace_settings_channels_off' });
       });
-      await expect(
-        restartedMixed.client.operations['runtime.file-update']({
-          id: 'server.jsonc',
-          kind: 'server',
-          content: '{"schemaVersion":1,"mode":"server"}\n',
-          expectedRevision: 'rev-1',
-        })
-      ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
-      expect(readFileSync(strayLegacyPath, 'utf8')).toBe(strayLegacyContent);
     } finally {
-      restartedMixed.vault.lock();
-    }
-
-    // 3. Removing the stray config/server.jsonc restores clean S2 restart with ZERO lost SQLite heads!
-    rmSync(strayLegacyPath, { force: true });
-    await shutdownCoreStorageClient(dataRoot, { drain: true });
-    const recoveredClean = buildCoreInstance({ OPENKIT_CORE_MODE: 'local' });
-    try {
-      for (const module of recoveredClean.composition.modules) await module.recover?.();
-      expect(recoveredClean.startup.authority).toBe('s2-sqlite');
-      expect(recoveredClean.runtimeConfig.refusesChannels(workspaceId)).toBe(true);
-      const headAfterCleanRestart = await recoveredClean.client.operations['config.read']({
-        key: {
-          scopeKind: 'workspace',
-          ownerId: workspaceId,
-          kind: 'workspace.settings',
-          instanceId: 'default',
-        },
-      });
-      expect(headAfterCleanRestart.currentRevisionId).toBe(committedRevisionId);
-    } finally {
-      recoveredClean.vault.lock();
+      stagedDb.close();
     }
   });
 

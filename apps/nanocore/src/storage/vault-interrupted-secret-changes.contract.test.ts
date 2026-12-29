@@ -2,21 +2,24 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
-import { parse } from 'jsonc-parser';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { providerKindDescriptor } from '../config/config-kind-descriptors.js';
+import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
+import { readConfigHeadInTx } from '../config/config-spine-sql.js';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   type Core,
   copyRoot,
   disposeCores,
   fixtureRoot,
+  mergeBootConfig,
   ok,
+  readStandingConfig,
   seedTeam,
   snapshotDataRoot,
   startCore,
@@ -24,6 +27,7 @@ import {
 import { dailyBackupIsMade } from '../test-support/outside-host.js';
 import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
 import { installWorkspaceMoveCopy, storedBytes } from '../test-support/vault-values.js';
+import { readVaultItem } from '../vault/vault-storage.js';
 import {
   verifyServerWorkspaceBackupBundleSync,
   WORKSPACE_BACKUP_MANIFEST_FILE,
@@ -179,13 +183,55 @@ it('keeps both earlier and recorded withdrawals and the live item through backup
   ok(await call('vault.grant-create', { referenceId: live, injectionPath: 'runtime-env' }));
 }, 120_000);
 
+type ProviderKeyBinding =
+  | { readonly secretRef: string; readonly state: 'absent' }
+  | { readonly secretRef: string; readonly state: 'active'; readonly materialVersion: number };
+
+interface ProviderReadWithBinding {
+  readonly targetGeneration: string;
+  readonly currentRevisionId: string | null;
+  readonly document: Record<string, unknown> | null;
+  readonly providerKeyBinding?: ProviderKeyBinding;
+}
+
+function readStoppedProviderHead(
+  dataRoot: string,
+  key: {
+    readonly scopeKind: 'server';
+    readonly ownerId: 'server';
+    readonly kind: 'provider';
+    readonly instanceId: string;
+  }
+) {
+  const db = new Database(coreDbPath(dataRoot), { readonly: true });
+  try {
+    const sql: ConfigSqlHandle = {
+      get: <T = Record<string, unknown>>(statement: string, ...params: unknown[]) =>
+        db.prepare(statement).get(...params) as T | undefined,
+      all: <T = Record<string, unknown>>(statement: string, ...params: unknown[]) =>
+        db.prepare(statement).all(...params) as T[],
+      run: () => {
+        throw new Error('Read-only inspection handle cannot write.');
+      },
+    };
+    return readConfigHeadInTx(sql, providerKindDescriptor, key);
+  } finally {
+    db.close();
+  }
+}
+
 async function stoppedProviderWithKey() {
   const dataRoot = await copyRoot(team.dataRoot);
   const session = team.administrator.session;
-  const id = 'providers/openrouter-default.provider.jsonc';
+  const key = {
+    scopeKind: 'server' as const,
+    ownerId: 'server' as const,
+    kind: 'provider' as const,
+    instanceId: 'openrouter',
+  };
   const first = await startCore({ dataRoot, mode: 'server' });
-  const { file, content } = ok(await first.call('runtime.file-read', { id }, session));
-  const { secretRef } = parse(content);
+  const initial = await readStandingConfig(first, session, key);
+  const secretRef = initial.document.credentialSource.secretRef as string;
   ok(
     await first.call(
       'vault.provider-api-key-set',
@@ -197,19 +243,28 @@ async function stoppedProviderWithKey() {
       session
     )
   );
+  // Read the paired revision, generation, and active key binding AFTER key set and BEFORE damage.
+  const prior = ok(await first.call('config.read', { key }, session)) as ProviderReadWithBinding;
+  expect(prior.providerKeyBinding).toEqual({
+    secretRef,
+    state: 'active',
+    materialVersion: 1,
+  });
   await first.stop();
 
   const referenceId = secretRef.slice('vault://'.length);
-  return { dataRoot, session, id, file, content, referenceId };
+  return { dataRoot, session, key, prior, referenceId };
 }
 
 // A-VLT-2, A-VLT-7. A missing record with retained material is not an unused provider.
 it('keeps the provider and its encrypted value when the reference record is missing', async () => {
-  const { dataRoot, session, id, file, content, referenceId } = await stoppedProviderWithKey();
-  const material = 'SELECT 1 FROM vault_material WHERE reference_id = ?';
+  const { dataRoot, session, key, prior, referenceId } = await stoppedProviderWithKey();
+  const material = 'SELECT * FROM vault_material WHERE reference_id = ?';
   const db = new Database(coreDbPath(dataRoot), { fileMustExist: true });
+  let beforeMaterial: unknown;
   try {
-    expect(db.prepare(material).get(referenceId)).toBeDefined();
+    beforeMaterial = db.prepare(material).get(referenceId);
+    expect(beforeMaterial).toBeDefined();
     expect(
       db.prepare('DELETE FROM vault_references WHERE reference_id = ?').run(referenceId).changes
     ).toBe(1);
@@ -217,22 +272,37 @@ it('keeps the provider and its encrypted value when the reference record is miss
     db.close();
   }
   const restarted = await startCore({ dataRoot, mode: 'server' });
+  const removeRequestId = randomUUID();
   const reply = await restarted.call(
-    'runtime.file-delete',
+    'config.apply',
     {
-      id,
-      kind: 'provider',
-      expectedRevision: file.revision,
+      requestId: removeRequestId,
+      key,
+      targetGeneration: prior.targetGeneration,
+      expectedRevisionId: prior.currentRevisionId,
+      text: null,
+      remove: true,
+      expectedProviderKey: prior.providerKeyBinding,
+      reason: 'Remove provider with missing Vault reference record',
     },
-    session
+    session,
+    removeRequestId
   );
   expect(reply.status).toBe(409);
-  expect(reply.body.code).toBe('vault_mutation_failed');
-  expect(ok(await restarted.call('runtime.file-read', { id }, session)).content).toBe(content);
+  expect(reply.body.code).toBe('recovery_required');
+  const postDamageRead = await restarted.call('config.read', { key }, session);
+  expect(postDamageRead.status).toBe(409);
+  expect(postDamageRead.body.code).toBe('recovery_required');
   await restarted.stop();
+  const afterHead = readStoppedProviderHead(dataRoot, key);
+  expect(afterHead?.revisionId).toBe(prior.currentRevisionId);
+  expect(afterHead?.removed).toBe(false);
+  expect(afterHead?.document).toEqual(prior.document);
   const inspection = new Database(coreDbPath(dataRoot), { readonly: true });
   try {
-    expect(inspection.prepare(material).get(referenceId)).toBeDefined();
+    expect(isDeepStrictEqual(inspection.prepare(material).get(referenceId), beforeMaterial)).toBe(
+      true
+    );
   } finally {
     inspection.close();
   }
@@ -240,14 +310,12 @@ it('keeps the provider and its encrypted value when the reference record is miss
 
 // A-VLT-7, A-VLT-10. An active status cannot override an earlier ending.
 it('keeps the prior ending, encrypted value and provider file when an active key records an ending', async () => {
-  const { dataRoot, session, id, file, content, referenceId } = await stoppedProviderWithKey();
+  const { dataRoot, session, key, prior, referenceId } = await stoppedProviderWithKey();
   const ending = {
     ended_at: '2026-01-01T00:00:00.000Z',
     ended_by_json: JSON.stringify({ kind: 'system', id: 'core', responsibleUserId: null }),
     ended_reason: 'withdrawn',
   };
-  const record =
-    'SELECT status, ended_at, ended_by_json, ended_reason FROM vault_references WHERE reference_id = ?';
   const material = 'SELECT * FROM vault_material WHERE reference_id = ?';
   const db = new Database(coreDbPath(dataRoot), { fileMustExist: true });
   let before: unknown;
@@ -268,29 +336,50 @@ it('keeps the prior ending, encrypted value and provider file when an active key
   }
 
   const restarted = await startCore({ dataRoot, mode: 'server' });
+  const removeRequestId = randomUUID();
   const reply = await restarted.call(
-    'runtime.file-delete',
+    'config.apply',
     {
-      id,
-      kind: 'provider',
-      expectedRevision: file.revision,
+      requestId: removeRequestId,
+      key,
+      targetGeneration: prior.targetGeneration,
+      expectedRevisionId: prior.currentRevisionId,
+      text: null,
+      remove: true,
+      expectedProviderKey: prior.providerKeyBinding,
+      reason: 'Remove provider whose active Vault reference has a prior ending',
     },
-    session
+    session,
+    removeRequestId
   );
-  const current = await restarted.call('runtime.file-read', { id }, session);
+  const postDamageRead = await restarted.call('config.read', { key }, session);
   await restarted.stop();
+  let storedAfter: Awaited<ReturnType<typeof readVaultItem>>;
+  try {
+    storedAfter = await readVaultItem(dataRoot, { ownerScope: 'server' }, referenceId);
+  } finally {
+    await shutdownCoreStorageClient(dataRoot, { drain: true });
+  }
+  const afterHead = readStoppedProviderHead(dataRoot, key);
   const inspection = new Database(coreDbPath(dataRoot), { readonly: true });
   try {
     expect.soft(reply.status).toBe(409);
-    expect.soft(reply.body?.code).toBe('vault_mutation_failed');
-    expect
-      .soft(inspection.prepare(record).get(referenceId))
-      .toEqual({ status: 'active', ...ending });
+    expect.soft(reply.body?.code).toBe('recovery_required');
+    expect.soft(postDamageRead.status).toBe(409);
+    expect.soft(postDamageRead.body?.code).toBe('recovery_required');
+    expect.soft(storedAfter?.reference).toMatchObject({
+      status: 'active',
+      endedAt: ending.ended_at,
+      endedBy: { kind: 'system', id: 'core', responsibleUserId: null },
+      endedReason: ending.ended_reason,
+    });
     // Compare the full encrypted row without exposing it in assertion output.
     expect
       .soft(isDeepStrictEqual(inspection.prepare(material).get(referenceId), before))
       .toBe(true);
-    expect.soft(current.body?.content === content).toBe(true);
+    expect.soft(afterHead?.revisionId).toBe(prior.currentRevisionId);
+    expect.soft(afterHead?.removed).toBe(false);
+    expect.soft(isDeepStrictEqual(afterHead?.document, prior.document)).toBe(true);
   } finally {
     inspection.close();
   }
@@ -298,56 +387,79 @@ it('keeps the prior ending, encrypted value and provider file when an active key
 
 // A-VLT-7. The actor admitted to delete a profile also ends its key.
 it('records the administrator Token and its responsible person on provider removal', async () => {
-  const caller = await openOperator(core, team.administrator);
-  const referenceId = allocateEntityId('vault');
-  const id = 'providers/example.provider.jsonc';
-  const content = JSON.stringify({
-    schemaVersion: 1,
-    id: 'example',
-    displayName: 'Example',
-    kind: 'custom',
-    baseUrl: 'https://example.org/api/v1',
-    models: ['example'],
-    defaultModel: 'example',
-    secretRef: `vault://${referenceId}`,
-  });
-  const { file } = ok(
-    await core.call('runtime.file-create', { id, kind: 'provider', content }, caller)
-  );
+  const dataRoot = await copyRoot(team.dataRoot);
+  const started = await startCore({ dataRoot, mode: 'server', identified: true });
+  const caller = await openOperator(started, team.administrator);
+  const key = {
+    scopeKind: 'server' as const,
+    ownerId: 'server' as const,
+    kind: 'provider' as const,
+    instanceId: 'openrouter',
+  };
+  const initial = await readStandingConfig(started, caller, key);
+  const secretRef = initial.document.credentialSource.secretRef as string;
+  const referenceId = secretRef.slice('vault://'.length);
   ok(
-    await core.call(
+    await started.call(
       'vault.provider-api-key-set',
-      { providerId: 'example', expectedSecretRef: `vault://${referenceId}`, apiKey: randomUUID() },
+      { providerId: 'openrouter', expectedSecretRef: secretRef, apiKey: randomUUID() },
       caller
     )
   );
-  ok(
-    await core.call(
-      'runtime.file-delete',
-      { id, kind: 'provider', expectedRevision: file.revision },
-      caller
+  const beforeRemove = ok(
+    await started.call('config.read', { key }, caller)
+  ) as ProviderReadWithBinding;
+  expect(beforeRemove.providerKeyBinding).toEqual({
+    secretRef,
+    state: 'active',
+    materialVersion: 1,
+  });
+  const removeRequestId = randomUUID();
+  const removed = ok(
+    await started.call(
+      'config.apply',
+      {
+        requestId: removeRequestId,
+        key,
+        targetGeneration: beforeRemove.targetGeneration,
+        expectedRevisionId: beforeRemove.currentRevisionId,
+        text: null,
+        remove: true,
+        expectedProviderKey: beforeRemove.providerKeyBinding,
+        reason: 'Remove shipped OpenRouter provider profile through administrator token',
+      },
+      caller,
+      removeRequestId
     )
   );
-  const db = new Database(coreDbPath(core.dataRoot), { readonly: true });
+  expect(removed.removed).toBe(true);
+  expect(removed.externalErasure).toEqual({
+    status: 'confirmed',
+    referenceId,
+  });
+  expect((await readStandingConfig(started, caller, key)).document).toBeNull();
+  await started.stop();
+
+  let item: Awaited<ReturnType<typeof readVaultItem>>;
   try {
-    const row = db
-      .prepare('SELECT created_by_json, ended_by_json FROM vault_references WHERE reference_id=?')
-      .get(referenceId) as { created_by_json: string; ended_by_json: string };
-    expect(JSON.parse(row.ended_by_json)).toMatchObject({
-      kind: 'integration',
-      responsibleUserId: team.administrator.userId,
-    });
-    expect(row.ended_by_json).toBe(row.created_by_json);
+    item = await readVaultItem(dataRoot, { ownerScope: 'server' }, referenceId);
   } finally {
-    db.close();
+    await shutdownCoreStorageClient(dataRoot, { drain: true });
   }
-});
+  expect(item?.reference.status).toBe('revoked');
+  expect(item?.reference.endedBy).toMatchObject({
+    kind: 'integration',
+    responsibleUserId: team.administrator.userId,
+  });
+  expect(item?.reference.endedBy).toEqual(item?.reference.createdBy);
+  expect(item?.materialVersion).toBeNull();
+  expect(item?.sealed).toBeUndefined();
+}, 120_000);
 
 // A-VLT-2, A-VLT-7. Only the account that owns the old reference can replace it.
 it('lists, removes and replaces unavailable subscription credentials independently', async () => {
   const dataRoot = join(await fixtureRoot(), 'data');
-  await mkdir(join(dataRoot, 'config'), { recursive: true, mode: 0o700 });
-  await writeFile(join(dataRoot, 'config', 'server.jsonc'), JSON.stringify({ schemaVersion: 1 }));
+  await mergeBootConfig(dataRoot, { mode: 'local' });
   await placeVaultKey(dataRoot);
   let local = await startCore({ dataRoot });
   const provider = { subscriptionProviderId: 'xai' } as const;

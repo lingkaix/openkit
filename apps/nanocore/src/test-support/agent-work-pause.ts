@@ -5,19 +5,17 @@ import {
   readStandingConfig,
   SERVER_RUNTIME_KEY,
 } from './core-process.js';
-import { openOperator } from './stored-credentials.js';
 
 /** An administrator pauses the work of agents, or ends the pause, in the Server runtime configuration of a running Core. */
 export async function pauseAgentWork(
   core: Core,
-  administrator: Person,
+  { session }: Person,
   pauseAgentWork: boolean
 ): Promise<void> {
-  const operator = await openOperator(core, administrator);
-  const current = await readStandingConfig(core, operator, SERVER_RUNTIME_KEY);
+  const current = await readStandingConfig(core, session, SERVER_RUNTIME_KEY);
   await applyStandingConfig(
     core,
-    operator,
+    session,
     SERVER_RUNTIME_KEY,
     { ...current.document, security: { ...current.document?.security, pauseAgentWork } },
     current,

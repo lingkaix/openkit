@@ -1,11 +1,9 @@
 // openkit-test-platform: posix
-import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cp, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 import { afterAll, expect, it } from 'vitest';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
@@ -19,32 +17,8 @@ import {
 } from '../test-support/core-process.js';
 import { page } from '../test-support/workspace-content.js';
 
-// Local Core c4514df7b5db2f1890c254e4d3f51408c3e3f354 wrote this sealed deployment backup
-// after workspace.create, thread.create, memory.create and workspace.backup-capture. No credentials.
-// The last captured journal indices are Core 8, Workspace 8, User 7 and NanoHost 5.
-const capture = fileURLToPath(
-  new URL('../test-support/older-data-roots/restore-rc8.tar.gz', import.meta.url)
-);
-const manifest = 'openkit-data-root-backup.json';
 const capturedId = 'wsbak_01a29bf6-0000-7000-8000-000000000001';
 const laterId = 'wsbak_01a29bf6-0000-7000-8000-000000000002';
-
-/** The operator follows “Update From RC8” on the stopped working copy. */
-async function updateFromRC8(root: string) {
-  const config = join(root, 'config');
-  const gateway = join(config, 'gateway.jsonc');
-  const presets = join(config, 'model-presets.jsonc');
-  const saved = await fixtureRoot();
-  await cp(gateway, join(saved, 'gateway.jsonc'));
-  const original = await readFile(gateway, 'utf8');
-  expect(original).toContain('"routes": "shipped"');
-  if ((await readdir(config)).includes('model-presets.jsonc')) {
-    await cp(presets, join(saved, 'model-presets.jsonc'));
-  } else {
-    await cp(new URL('../../data-templates/config/model-presets.jsonc', import.meta.url), presets);
-  }
-  await writeFile(gateway, original.replaceAll('"routes": "shipped"', '"routes": "preset"'));
-}
 
 /** Both copies get the same transformed membership. Comparing the old and new IDs instead
  * would unnecessarily replace the membership and increase its public revision. */
@@ -107,29 +81,61 @@ afterAll(disposeCores);
 
 it('compares current memberships before publishing an earlier deployment or Workspace (DA-1, A-STO-35, A-STO-57)', async () => {
   const parent = await fixtureRoot();
-  const dataRoot = join(parent, 'present');
   const source = join(parent, 'captured');
+  const dataRoot = join(parent, 'present');
   await mkdir(source);
-  await promisify(execFile)('tar', ['-xzf', capture, '-C', source]);
-  const { id: backupId } = JSON.parse(await readFile(join(source, manifest), 'utf8'));
+
+  // Seed a current-shape local deployment with one Workspace, one Thread, one Memory page,
+  // one Workspace backup, and one whole-Server backup on the shipped schema step.
+  const seedCore = await startCore({ dataRoot: source, identified: true });
+  let workspaceId: string;
+  let userId: string;
+  let backupId: string;
+  try {
+    workspaceId = ok(await call(seedCore, 'workspace.create', { name: 'Captured workspace' })).id;
+    const seedMembers = ok(await call(seedCore, 'workspace.member-list', { workspaceId })).items;
+    expect(seedMembers).toMatchObject([{ isOwner: true, status: 'active' }]);
+    userId = seedMembers[0].userId;
+    ok(
+      await call(seedCore, 'thread.create', {
+        workspaceId,
+        name: 'Captured thread',
+        visibility: 'workspace',
+      })
+    );
+    const { notebookRevision: baseRevision } = ok(await call(seedCore, 'memory.list', {}));
+    ok(
+      await call(seedCore, 'memory.create', {
+        pageId: 'captured',
+        baseRevision,
+        summary: 'Capture',
+        content: page('Captured', 'Captured page', { kind: 'user', userId }),
+      })
+    );
+    ok(
+      await call(seedCore, 'workspace.backup-capture', {
+        workspaceId,
+        backupId: capturedId,
+        purpose: 'backup',
+      })
+    );
+    backupId = ok(await call(seedCore, 'backup.create', {})).backupId;
+  } finally {
+    await seedCore.stop();
+  }
+
+  const sourceBackup = join(`${source}.backups`, backupId);
   const earlier = join(`${dataRoot}.backups`, backupId);
-  await cp(source, earlier, { recursive: true });
-  const original = await digests(source);
-  const install = (target: string) =>
-    cp(source, target, { recursive: true, filter: (path) => path !== join(source, manifest) });
+  await cp(sourceBackup, earlier, { recursive: true });
+  const original = await digests(sourceBackup);
+  const install = (target: string) => cp(source, target, { recursive: true });
   await install(dataRoot);
-  await updateFromRC8(dataRoot);
   const drizzleDir = await laterReader();
   const start = () => startCore({ dataRoot, identified: true, drizzleDir });
   let core = await start();
-  const workspace = ok(await call(core, 'workspace.list', {})).items.find(
-    (item: { workspace: { name: string } }) => item.workspace.name === 'Captured workspace'
-  ).workspace;
-  const workspaceId = workspace.id;
   const members = async () => ok(await call(core, 'workspace.member-list', { workspaceId })).items;
   const originalMembers = await members();
-  expect(originalMembers).toMatchObject([{ isOwner: true, status: 'active' }]);
-  const userId = originalMembers[0].userId;
+  expect(originalMembers).toMatchObject([{ isOwner: true, status: 'active', userId }]);
   const whole = { backupId };
   const one = { workspaceId, backupId: capturedId };
   const workspaceCopy = (root: string, id: string) =>
@@ -193,7 +199,6 @@ it('compares current memberships before publishing an earlier deployment or Work
   const newerRoot = join(`${dataRoot}.backups`, newer);
   const olderRoot = join(parent, 'older');
   await install(olderRoot);
-  await updateFromRC8(olderRoot);
   await cp(newerRoot, join(`${olderRoot}.backups`, newer), { recursive: true });
   await cp(workspaceCopy(dataRoot, laterId), workspaceCopy(olderRoot, laterId), {
     recursive: true,
@@ -203,7 +208,6 @@ it('compares current memberships before publishing an earlier deployment or Work
   const restored = await runRestoreCommandWith(args, { drizzleDir });
   expect(restored.code, restored.output).toBe(0);
   expect(await digests(earlier)).toEqual(original);
-  await updateFromRC8(dataRoot);
   core = await start();
   await check(false, false);
   await core.stop();
@@ -238,5 +242,5 @@ it('compares current memberships before publishing an earlier deployment or Work
   core = await startCore({ dataRoot: olderRoot, identified: true });
   await check(true, true);
   await core.stop();
-  expect(await digests(source)).toEqual(original);
+  expect(await digests(sourceBackup)).toEqual(original);
 }, 180_000);

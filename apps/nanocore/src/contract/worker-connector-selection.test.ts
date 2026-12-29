@@ -1,18 +1,24 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import type { ConnectorDeclaration } from '@openkit/config-schema/action-declaration';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { readSupplyPolicy } from '../catalog/connector-review.js';
 import { selectConnectorOffMain, stageConnectorOffMain } from '../catalog/supply-storage.js';
-import { loadRuntimeConfig } from '../config/runtime-config.js';
-import { registerLoadedServerPolicy } from '../policy/admitted-document.js';
+import {
+  compileServerPolicy,
+  readAdmittedPolicyDocumentOffMain,
+  registerLoadedServerPolicy,
+} from '../policy/admitted-document.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { arrangePolicy } from '../test-support/conversation-policy.js';
-import { disposeCores, ok } from '../test-support/core-process.js';
+import {
+  applyStandingConfig,
+  disposeCores,
+  ok,
+  readStandingConfig,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -20,6 +26,7 @@ import {
   openWorkers,
   seedWorkers,
   startTask,
+  WORKER_AGENT,
   type WorkerSeed,
   workerTurn,
 } from '../test-support/outside-host.js';
@@ -58,7 +65,9 @@ beforeAll(async () => {
   seed.needHost();
   const { workspaceId, dataRoot, administrator, owner } = seed.team;
   const sender = { actor: { kind: 'user' as const, id: administrator.userId } };
-  const { compiledServerPolicy } = loadRuntimeConfig(dataRoot);
+  const compiledServerPolicy = compileServerPolicy(
+    await readAdmittedPolicyDocumentOffMain(dataRoot)
+  );
   const unregisterPolicy = registerLoadedServerPolicy(dataRoot, () => compiledServerPolicy);
   let revision = 0;
   try {
@@ -133,17 +142,41 @@ const target = (entryId: string, actionId: string) => ({
   bindingRevision: 1,
 });
 async function configuredWorker(selection: string[] | null) {
-  let agentId: string | undefined;
-  const { core, host } = await openWorkers(seed, async (root) => {
-    const path = join(root, 'config', 'agents', 'codex.agent.jsonc');
-    const base = JSON.parse(await readFile(path, 'utf8'));
-    agentId = base.id;
-    base.connectors = selection ?? ['orders'];
-    if (selection)
-      base.requiredFeatures = [...(base.requiredFeatures ?? []), 'openkit.agent-connectors.v1'];
-    await writeFile(path, JSON.stringify(base));
-  });
-  return { core, host, agentId };
+  const { core, host } = await openWorkers(seed);
+  const agentKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: WORKER_AGENT,
+  };
+  const currentAgent = await readStandingConfig(core, seed.team.administrator.session, agentKey);
+  const {
+    connectors: _removedConnectors,
+    requiredFeatures: currentFeatures,
+    ...baseDoc
+  } = currentAgent.document;
+  const remainingFeatures = (Array.isArray(currentFeatures) ? currentFeatures : []).filter(
+    (feature: unknown) => feature !== 'openkit.agent-connectors.v1'
+  );
+  const nextDoc = selection
+    ? {
+        ...baseDoc,
+        connectors: selection,
+        requiredFeatures: [...remainingFeatures, 'openkit.agent-connectors.v1'],
+      }
+    : {
+        ...baseDoc,
+        ...(remainingFeatures.length > 0 ? { requiredFeatures: remainingFeatures } : {}),
+      };
+  await applyStandingConfig(
+    core,
+    seed.team.administrator.session,
+    agentKey,
+    nextDoc,
+    currentAgent,
+    'Configure Agent connector selection for worker-connector-selection test'
+  );
+  return { core, host, agentId: WORKER_AGENT };
 }
 
 it('A-POL-65/104: only the administrator sees which active selection has no Worker pin', async () => {
@@ -247,7 +280,7 @@ async function worker(selection: string[] | null) {
   return { call, requests, finish, refuse };
 }
 
-it('A-SUP-4, A-POL-80: a legacy key does not expose either eligible connector', async () => {
+it('A-SUP-4, A-POL-80: no connector selection exposes neither eligible connector', async () => {
   const { call, finish } = await worker(null);
   const search = await call('action_search', { query: '', limit: 50 }, 'search');
   expect(
