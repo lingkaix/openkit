@@ -468,6 +468,12 @@ function isProduction(name) {
 
 function inspectFile(source, rel, ctx) {
   if (
+    rel.startsWith('apps/web/src/screens/generative/') &&
+    /\b(?:resolveRenderState|documentHasUnknown)\b/u.test(source.text)
+  ) {
+    throw Error(`${rel}: retired generative demo state resolver. Allowed modules: []`);
+  }
+  if (
     rel === 'packages/app-api-schemas/src/workspace-archive-history.ts' ||
     /\bArchivedGitPushRecordSchema\b/u.test(source.text)
   ) {

@@ -563,6 +563,17 @@ test('Shrink-only baseline evaluation and --update cover sandbox-delete-effect a
   });
 });
 
+// DESIGN.md §11 keeps the review page separate from published Thread presentations.
+test('the generative demo cannot restore a separate state resolver', () => {
+  for (const name of ['resolveRenderState', 'documentHasUnknown']) {
+    withTree(
+      { 'apps/web/src/screens/generative/states.ts': `export function ${name}() {}` },
+      (root) =>
+        assert.throws(() => analyzeStructure(root), /retired generative demo state resolver/)
+    );
+  }
+});
+
 // Workspace exports no longer carry host Git configuration or push records.
 for (const [file, source] of [
   ['workspace-archive-history.ts', 'export {};'],
