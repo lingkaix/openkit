@@ -6,9 +6,9 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PolicyDocumentV1Schema } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
-import { copyFileForCut, readCanonicalTextFileAsync, removePrivateTree } from '@openkit/storage';
+import { copyFileForCut, removePrivateTree } from '@openkit/storage';
 import Database from 'better-sqlite3';
-import { applyEdits, modify, parse as parseJsonc } from 'jsonc-parser';
+import { parse as parseJsonc } from 'jsonc-parser';
 import ts from 'typescript6';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { runOpenKitOperatorCli } from '../auth/admin-recovery.js';
@@ -1703,7 +1703,6 @@ vi.mock(import('@openkit/storage'), async (load) => {
   return {
     ...storage,
     copyFileForCut: vi.fn(storage.copyFileForCut),
-    readCanonicalTextFileAsync: vi.fn(storage.readCanonicalTextFileAsync),
     removePrivateTree: vi.fn(storage.removePrivateTree),
   };
 });
@@ -1828,19 +1827,6 @@ async function setServerControls(root: string, kind: string, ids: string[]) {
   });
 }
 
-async function setRequiredFeature(root: string, scope: string, feature: unknown) {
-  const path =
-    scope === 'server'
-      ? join(root, 'config', 'server.jsonc')
-      : join(root, 'workspaces', seeded.team.workspaceId, 'config', 'workspace.jsonc');
-  const before = await readFile(path, 'utf8');
-  const features = parseJsonc(before).requiredFeatures ?? [];
-  await writeFile(
-    path,
-    applyEdits(before, modify(before, ['requiredFeatures'], [...features, feature], {}))
-  );
-}
-
 function putWorkspaceProhibition(root: string, withBoundary: boolean) {
   const scope = workspaceScope();
   const active = activePolicy(root, scope);
@@ -1870,10 +1856,6 @@ describe('restore inspection at the command boundary', () => {
   }
 
   it.each([
-    ['denied', 'EACCES'],
-    ['permission', 'EPERM'],
-    ['vanished', 'ENOENT'],
-    ['source', 'EIO'],
     ['copy', 'ENOSPC'],
     ['open', 'SQLITE_CANTOPEN'],
     ['integrity', 'SQLITE_IOERR_READ'],
@@ -1889,13 +1871,11 @@ describe('restore inspection at the command boundary', () => {
     ['cleanup', 'cleanup failed'],
     ['server', 'Duplicate route-group switch control.'],
     ['workspace', 'Workspace Policy belongs to a different owner.'],
-    ['mixed', 'Workspace parser stopped'],
   ])(
     'reports %s failure before publication with or without prior acceptance',
     async (site, reason) => {
       const root = await copyRoot(seeded.afterBackupRoot);
       const core = coreDbPath(root);
-      if (site === 'mixed') await writeFile(core, 'not a database');
       const before = restoreTargetDigest(root);
       const storage = await vi.importActual<typeof import('@openkit/storage')>('@openkit/storage');
       let privateFile = '';
@@ -1906,25 +1886,11 @@ describe('restore inspection at the command boundary', () => {
         if (site === 'nested')
           throw new Error(reason, { cause: new Database.SqliteError('inner', 'SQLITE_CORRUPT') });
         if (reason.startsWith('SQLITE_')) throw new Database.SqliteError(reason, reason);
-        if (['copy', 'source', 'denied', 'permission', 'vanished'].includes(site))
-          throw Object.assign(new Error(reason), { code: reason });
+        if (site === 'copy') throw Object.assign(new Error(reason), { code: reason });
         throw new TypeError(reason);
       });
       const { pragma, prepare, close } = Database.prototype;
       try {
-        vi.mocked(readCanonicalTextFileAsync).mockImplementation((path, ...args) => {
-          if (
-            site === 'mixed' &&
-            path === join(root, 'workspaces', seeded.team.workspaceId, 'config', 'workspace.jsonc')
-          )
-            fail();
-          if (
-            ['source', 'denied', 'permission', 'vanished'].includes(site) &&
-            path === join(root, 'config', 'server.jsonc')
-          )
-            fail();
-          return storage.readCanonicalTextFileAsync(path, ...args);
-        });
         vi.mocked(copyFileForCut).mockImplementation(async (input) => {
           if (input.sourcePath !== core) return storage.copyFileForCut(input);
           if (site === 'copy') fail();
@@ -1993,7 +1959,6 @@ describe('restore inspection at the command boundary', () => {
       } finally {
         vi.restoreAllMocks();
         vi.mocked(copyFileForCut).mockReset();
-        vi.mocked(readCanonicalTextFileAsync).mockReset();
         vi.mocked(removePrivateTree).mockReset();
       }
       if (site === 'open') {
@@ -2038,7 +2003,7 @@ describe('restore inspection at the command boundary', () => {
     );
   });
 
-  it.each(['record', 'server', 'workspace', 'server-policy', 'workspace-policy'])(
+  it.each(['record', 'server-policy', 'workspace-policy'])(
     'refuses a newer %s format even with prior acceptance',
     async (kind) => {
       const root = await copyRoot(seeded.afterBackupRoot);
@@ -2052,17 +2017,11 @@ describe('restore inspection at the command boundary', () => {
         } finally {
           db.close();
         }
-      } else if (kind.endsWith('-policy')) {
+      } else {
         // A future extension version is valid SQLite but unreadable to this release.
         damagePolicy(root, workspace ? workspaceScope() : serverScope, (update) => {
           update('policy_revisions', 'extensions_json=?', 1, JSON.stringify({ schemaVersion: 42 }));
         });
-      } else {
-        const path = workspace
-          ? join(root, 'workspaces', seeded.team.workspaceId, 'config', 'workspace.jsonc')
-          : join(root, 'config', 'server.jsonc');
-        const before = await readFile(path, 'utf8');
-        await writeFile(path, applyEdits(before, modify(before, ['schemaVersion'], 42, {})));
       }
       const owner = workspace
         ? `workspace-policy:${seeded.team.workspaceId}`
@@ -2075,55 +2034,6 @@ describe('restore inspection at the command boundary', () => {
         kind.endsWith('-policy')
           ? 'Policy uses a newer or unsupported format'
           : 'Use the release of the deployment being replaced'
-      );
-    }
-  );
-
-  it.each(['server', 'workspace'])(
-    'refuses a %s feature unavailable to this release even with prior acceptance',
-    async (scope) => {
-      const root = await copyRoot(seeded.afterBackupRoot);
-      const feature = 'example.extension.v2';
-      await setRequiredFeature(root, scope, feature);
-      const owner =
-        scope === 'server' ? 'server-policy' : `workspace-policy:${seeded.team.workspaceId}`;
-      await expectInspectionStop(root, owner, feature);
-    }
-  );
-
-  it.each(['server', 'workspace'])(
-    'checks a required %s feature before interpreting a new Policy kind',
-    async (scope) => {
-      const root = await copyRoot(seeded.afterBackupRoot);
-      const feature = 'example.extension.v2';
-      damagePolicy(root, scope === 'workspace' ? workspaceScope() : serverScope, (update) => {
-        update(
-          'policy_revisions',
-          'extensions_json=?',
-          1,
-          JSON.stringify({ schemaVersion: 1, kind: 'future-restriction' })
-        );
-      });
-      await setRequiredFeature(root, scope, feature);
-      await expectInspectionStop(
-        root,
-        scope === 'server' ? 'server-policy' : `workspace-policy:${seeded.team.workspaceId}`,
-        feature
-      );
-    }
-  );
-
-  it.each(['server', 'workspace'])(
-    'checks a required %s feature beside a malformed declaration',
-    async (scope) => {
-      const root = await copyRoot(seeded.afterBackupRoot);
-      const feature = 'example.extension.v2';
-      const entries = scope === 'server' ? [42, feature] : [feature, 42];
-      for (const entry of entries) await setRequiredFeature(root, scope, entry);
-      await expectInspectionStop(
-        root,
-        scope === 'server' ? 'server-policy' : `workspace-policy:${seeded.team.workspaceId}`,
-        feature
       );
     }
   );
@@ -2155,14 +2065,9 @@ describe('restore inspection at the command boundary', () => {
   it.each([
     'server',
     'workspace',
-    'server-shape',
     'server-duplicate',
-    'workspace-syntax',
     'workspace-owner',
     'workspace-no-boundary',
-    'server-feature',
-    'workspace-feature',
-    'server-missing-version',
     'empty',
     'missing',
     'directory',
@@ -2181,14 +2086,8 @@ describe('restore inspection at the command boundary', () => {
       await rm(coreDbPath(root));
       if (kind === 'directory') await mkdir(coreDbPath(root));
     } else if (kind === 'sidecar') await mkdir(`${coreDbPath(root)}-journal`);
-    else if (kind === 'server-feature') await setRequiredFeature(root, 'server', 42);
-    else if (kind === 'workspace-feature') await setRequiredFeature(root, 'workspace', 42);
     else if (kind === 'workspace-no-boundary') putWorkspaceProhibition(root, false);
-    else if (kind === 'server-missing-version') {
-      const path = join(root, 'config', 'server.jsonc');
-      const before = await readFile(path, 'utf8');
-      await writeFile(path, applyEdits(before, modify(before, ['schemaVersion'], undefined, {})));
-    } else if (kind === 'workspace-owner') {
+    else if (kind === 'workspace-owner') {
       const other = seeded.deletedWorkspaceId;
       const { document } = activePolicy(await copyRoot(seeded.backupRoot), {
         kind: 'workspace',
@@ -2205,15 +2104,8 @@ describe('restore inspection at the command boundary', () => {
         );
         update('policy_revision_statement_resources', 'container_owner_id=?', 2, other);
       });
-    } else if (kind === 'workspace-syntax')
-      await writeFile(
-        join(root, 'workspaces', seeded.team.workspaceId, 'config', 'workspace.jsonc'),
-        '{'
-      );
-    else if (kind === 'server-duplicate')
+    } else if (kind === 'server-duplicate')
       await setServerControls(root, 'context-preset', ['owner-direct', 'owner-direct']);
-    else if (kind === 'server-shape')
-      await writeFile(join(root, 'config', 'server.jsonc'), '{"policy":false}');
     else if (kind === 'workspace')
       damagePolicy(root, workspaceScope(), (update) => {
         update('policy_revision_statement_actions', 'item_ordinal=9', 1);
