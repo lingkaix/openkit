@@ -39,7 +39,33 @@ import {
   invalidateWorkspaceLifecycleProjection,
   replaceWorkspaceLifecycleProjection,
 } from './db.js';
-import type { StorageWorkerReply, StorageWorkerRequest } from './storage-worker.js';
+import type {
+  DatabaseHeldCheck,
+  StorageWorkerReply,
+  StorageWorkerRequest,
+} from './storage-worker.js';
+
+const DATABASE_HELD_CHECK: DatabaseHeldCheck = 'database-held';
+const SAFE_HOLD_SCOPE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+function isHoldableDbKey(dbKey: string): boolean {
+  if (dbKey === 'core' || dbKey === 'nanohost' || dbKey === 'server-knowledge') return true;
+  return dbKey.startsWith('user:') && SAFE_HOLD_SCOPE_ID.test(dbKey.slice('user:'.length));
+}
+
+function databaseHeldKeyOf(error: unknown): string | undefined {
+  if (
+    error instanceof ControlStoreWorkerError &&
+    error.code === 'frozen' &&
+    error.commit === 'not-committed' &&
+    error.diagnostic?.check === DATABASE_HELD_CHECK &&
+    typeof error.diagnostic.stage === 'string' &&
+    error.diagnostic.stage.length > 0
+  ) {
+    return error.diagnostic.stage;
+  }
+  return undefined;
+}
 
 /**
  * Tells the operator which check found stored records that cannot be used. The caller only learns
@@ -209,6 +235,8 @@ export class CoreStorageClient {
   /** True while an offline replacement holds exclusive same-process admission on this root. */
   private excludedForReplacement = false;
   private readonly holds = new Map<string, Promise<void>>();
+  /** Non-Workspace databases held closed on the worker; a new worker learns them before any other call. */
+  private readonly heldDbs = new Set<string>();
   /** Workspaces that the worker keeps closed; a new worker learns them before any other call. */
   private readonly frozen = new Set<string>();
   /** The freeze that holds each Workspace now. */
@@ -352,12 +380,16 @@ export class CoreStorageClient {
   }
 
   /**
-   * Closes the Core, User or NanoHost database clean and keeps every caller of it waiting while `fn`
-   * runs. A Workspace needs `withWorkspaceFreeze`, which covers its Light Apps as well.
+   * Closes the Core, User, NanoHost, or Server Knowledge database clean and keeps every direct,
+   * indirect, and maintenance open of it excluded on the worker while `fn` runs. A Workspace needs
+   * `withWorkspaceFreeze`, which covers its Light Apps as well.
    */
   async withDatabaseHold<T>(dbKey: string, fn: () => Promise<T>): Promise<T> {
     this.assertOpenForAdmission();
     if (workspaceIdOf(dbKey) !== null) throw new Error('A Workspace is held by a freeze.');
+    if (!isHoldableDbKey(dbKey) || canonicalPathForDbKey(this.dataRoot, dbKey) === undefined) {
+      throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+    }
     const deadline = this.resolveSubmissionDeadline(undefined);
     while (this.isHeld(dbKey)) {
       await this.waitForHold(dbKey, deadline, undefined);
@@ -366,10 +398,18 @@ export class CoreStorageClient {
     this.assertOpenForAdmission();
     const release = this.hold(dbKey);
     try {
-      await this.closeDb(dbKey);
+      this.heldDbs.add(dbKey);
+      if (this.activeWorker) {
+        await this.send(
+          { id: this.allocateId(), kind: 'hold', dbKey },
+          { mutating: false, deadline }
+        );
+      }
       await this.proveDatabaseAtRest(dbKey);
       return await fn();
     } finally {
+      this.heldDbs.delete(dbKey);
+      await this.releaseHeldDb(dbKey);
       release();
     }
   }
@@ -399,49 +439,75 @@ export class CoreStorageClient {
     const inside = this.insideOf(workspaceId);
     inside.freezes += 1;
     try {
-      while (inside.entries > 0 || this.isHeld(key)) {
-        if (this.isHeld(key)) await this.waitForHold(key, deadline, options.signal);
-        else await this.waitUntil(() => inside.entries === 0, deadline, options.signal);
+      for (;;) {
+        while (inside.entries > 0 || this.isHeld(key) || this.isHeld('core')) {
+          if (this.isHeld(key)) await this.waitForHold(key, deadline, options.signal);
+          else if (this.isHeld('core')) await this.waitForHold('core', deadline, options.signal);
+          else await this.waitUntil(() => inside.entries === 0, deadline, options.signal);
+          this.assertOpenForAdmission();
+        }
         this.assertOpenForAdmission();
-      }
-      this.assertOpenForAdmission();
-      const release = this.hold(key);
-      try {
-        this.frozen.add(workspaceId);
-        const take = async (step: 'close' | 'hold' | ColdDatabase) =>
-          await this.send(
-            { id: this.allocateId(), kind: 'freeze', workspaceId, step },
-            { mutating: false, deadline, signal: options.signal }
-          );
-        // After this answer nothing opens a database of the Workspace, so the search finds each one
-        // that is not clean. One call for each lets the work of other Workspaces run between them.
-        const selected = (await take('close')).value as number | null;
-        for await (const cold of findColdDatabases(this.dataRoot, workspaceId, selected)) {
+        const release = this.hold(key);
+        let retryAfterCoreHold = false;
+        try {
+          this.frozen.add(workspaceId);
+          const take = async (step: 'close' | 'hold' | ColdDatabase) =>
+            await this.send(
+              { id: this.allocateId(), kind: 'freeze', workspaceId, step },
+              { mutating: false, deadline, signal: options.signal }
+            );
+          // After this answer nothing opens a database of the Workspace, so the search finds each one
+          // that is not clean. One call for each lets the work of other Workspaces run between them.
+          let selected: number | null = null;
           try {
-            await take(cold);
+            selected = (await take('close')).value as number | null;
           } catch (error) {
-            if (
-              !(
-                options.tolerateCorruptCold &&
-                error instanceof ControlStoreWorkerError &&
-                error.code === 'integrity'
-              )
-            ) {
+            if (databaseHeldKeyOf(error) === 'core') {
+              retryAfterCoreHold = true;
+            } else {
               throw error;
             }
           }
+          if (!retryAfterCoreHold) {
+            for await (const cold of findColdDatabases(this.dataRoot, workspaceId, selected)) {
+              for (;;) {
+                try {
+                  await take(cold);
+                  break;
+                } catch (error) {
+                  if (databaseHeldKeyOf(error) === 'core') {
+                    await this.waitForHold('core', deadline, options.signal);
+                    this.assertOpenForAdmission();
+                    continue;
+                  }
+                  if (
+                    !(
+                      options.tolerateCorruptCold &&
+                      error instanceof ControlStoreWorkerError &&
+                      error.code === 'integrity'
+                    )
+                  ) {
+                    throw error;
+                  }
+                  break;
+                }
+              }
+            }
+            await take('hold');
+            if (!(await workspaceDatabasesAreAtRest(this.dataRoot, workspaceId))) {
+              throw atRestUnproved([`workspace:${workspaceId}`]);
+            }
+            const freeze: WorkspaceFreeze = Object.freeze({ workspaceId });
+            this.freezes.set(workspaceId, freeze);
+            return await fn(freeze);
+          }
+        } finally {
+          this.freezes.delete(workspaceId);
+          await this.thaw(workspaceId);
+          release();
         }
-        await take('hold');
-        if (!(await workspaceDatabasesAreAtRest(this.dataRoot, workspaceId))) {
-          throw atRestUnproved([`workspace:${workspaceId}`]);
-        }
-        const freeze: WorkspaceFreeze = Object.freeze({ workspaceId });
-        this.freezes.set(workspaceId, freeze);
-        return await fn(freeze);
-      } finally {
-        this.freezes.delete(workspaceId);
-        await this.thaw(workspaceId);
-        release();
+        await this.waitForHold('core', deadline, options.signal);
+        this.assertOpenForAdmission();
       }
     } finally {
       inside.freezes -= 1;
@@ -551,6 +617,26 @@ export class CoreStorageClient {
       this.dropInside(key, inside);
       this.releaseClosedClientIfIdle();
     };
+  }
+
+  /** Orders the end of a non-Workspace database hold behind every earlier call. A lost worker ended it. */
+  private async releaseHeldDb(dbKey: string): Promise<void> {
+    while (
+      this.activeWorker &&
+      !this.activeWorker.failed &&
+      !this.closed &&
+      !this.atRestProofPending
+    ) {
+      try {
+        await this.send(
+          { id: this.allocateId(), kind: 'release', dbKey },
+          { mutating: false, deadline: this.resolveSubmissionDeadline(undefined) }
+        );
+        return;
+      } catch {
+        // The worker still runs an earlier call, or it is gone and the loop ends.
+      }
+    }
   }
 
   /** Orders the end of a freeze behind every earlier call. A lost worker has ended them all. */
@@ -788,11 +874,20 @@ export class CoreStorageClient {
         );
       } catch (error) {
         if (
-          options.failOnFrozen ||
           !(error instanceof ControlStoreWorkerError) ||
-          error.code !== 'frozen'
-        )
+          error.code !== 'frozen' ||
+          error.commit !== 'not-committed'
+        ) {
           throw error;
+        }
+        const heldDbKey = databaseHeldKeyOf(error);
+        if (heldDbKey !== undefined) {
+          await this.waitForHold(heldDbKey, deadline, options.signal);
+          continue;
+        }
+        if (options.failOnFrozen) {
+          throw error;
+        }
         if (this.holds.size > 0)
           await this.waitFor(Promise.race(this.holds.values()), deadline, options.signal);
       }
@@ -1020,17 +1115,20 @@ export class CoreStorageClient {
     });
 
     for (const workspaceId of this.frozen) {
-      // A new worker has nothing open. The freeze is complete there if it was complete before.
-      const steps = this.freezes.has(workspaceId)
-        ? (['close', 'hold'] as const)
-        : ['close' as const];
-      for (const step of steps)
-        worker.postMessage({
-          id: this.allocateId(),
-          kind: 'freeze',
-          workspaceId,
-          step,
-        } satisfies StorageWorkerRequest);
+      // A new worker has nothing open; restore freeze exclusion without opening Core.
+      worker.postMessage({
+        id: this.allocateId(),
+        kind: 'freeze',
+        workspaceId,
+        step: this.freezes.has(workspaceId) ? 'restore-held' : 'restore-closing',
+      } satisfies StorageWorkerRequest);
+    }
+    for (const dbKey of this.heldDbs) {
+      worker.postMessage({
+        id: this.allocateId(),
+        kind: 'hold',
+        dbKey,
+      } satisfies StorageWorkerRequest);
     }
     this.liveSlots.add(slot);
     this.activeWorker = slot;
@@ -1180,7 +1278,13 @@ export class CoreStorageClient {
 
   /** True while counted file/Workspace work, holds, freezes, or backup pauses remain active on this root. */
   private hasCountedActivity(): boolean {
-    if (this.holds.size > 0 || this.pauses > 0 || this.frozen.size > 0 || this.freezes.size > 0) {
+    if (
+      this.holds.size > 0 ||
+      this.heldDbs.size > 0 ||
+      this.pauses > 0 ||
+      this.frozen.size > 0 ||
+      this.freezes.size > 0
+    ) {
       return true;
     }
     for (const entry of this.inside.values()) {

@@ -81,8 +81,9 @@ class WritersStillBusyError extends Error {
 
 /**
  * Lets the work with files come to its end, closes every database under `dataRoot` clean, and keeps
- * all callers waiting while `fn` runs. Core comes first of the databases, so that no Workspace or
- * person can be added. Each freeze reads its selection from Core, so Core closes once more at the end.
+ * all callers waiting while `fn` runs. Workspaces freeze first so selection reads from Core without
+ * reopening a held Core database, leaf server and user databases hold next, and Core holds last so
+ * every database stays continuously closed and proved at rest through `fn`.
  */
 async function withDataRootStorageHold<T>(dataRoot: string, fn: () => Promise<T>): Promise<T> {
   const client = getCoreStorageClient(dataRoot);
@@ -102,37 +103,94 @@ async function withDatabasesHeld<T>(
   dataRoot: string,
   fn: () => Promise<T>
 ): Promise<T> {
-  return client.withDatabaseHold('core', async () => {
-    const [userIds, workspaceIds] = await Promise.all([
-      listScopeIds(join(dataRoot, 'users')),
-      listScopeIds(join(dataRoot, 'workspaces')),
-    ]);
-    const holds = [
-      (next: () => Promise<T>) => client.withDatabaseHold('nanohost', next),
-      (next: () => Promise<T>) => client.withDatabaseHold('server-knowledge', next),
-      ...userIds.map(
-        (id) => (next: () => Promise<T>) => client.withDatabaseHold(`user:${id}`, next)
-      ),
-      ...workspaceIds.map((id) => (next: () => Promise<T>) => {
-        let isHeld = false;
-        return client
-          .withWorkspaceFreeze(id, () => {
-            isHeld = true;
-            return next();
-          })
-          .catch((cause: unknown) => {
-            throw isHeld ? cause : new WorkspaceNotHeldError(id, cause);
-          });
-      }),
-    ];
-    return holds.reduceRight<() => Promise<T>>(
-      (next, hold) => () => hold(next),
+  const heldWorkspaces = new Set<string>();
+  const heldUsers = new Set<string>();
+
+  const holdWorkspace = <R>(workspaceId: string, next: () => Promise<R>): Promise<R> => {
+    let isHeld = false;
+    return client
+      .withWorkspaceFreeze(workspaceId, () => {
+        isHeld = true;
+        heldWorkspaces.add(workspaceId);
+        return next();
+      })
+      .catch((cause: unknown) => {
+        if (isHeld || (cause instanceof ControlStoreWorkerError && cause.code === 'replaced')) {
+          throw cause;
+        }
+        throw new WorkspaceNotHeldError(workspaceId, cause);
+      })
+      .finally(() => {
+        heldWorkspaces.delete(workspaceId);
+      });
+  };
+
+  const holdUser = <R>(userId: string, next: () => Promise<R>): Promise<R> =>
+    client.withDatabaseHold(`user:${userId}`, () => {
+      heldUsers.add(userId);
+      return next().finally(() => {
+        heldUsers.delete(userId);
+      });
+    });
+
+  const holdCoreAndRun = async (discoveryAttemptsRemaining: number): Promise<T> => {
+    const outcome = await client.withDatabaseHold(
+      'core',
+      async (): Promise<
+        | { readonly status: 'done'; readonly value: T }
+        | { readonly status: 'new-workspaces'; readonly ids: readonly string[] }
+      > => {
+        const [currentUsers, currentWorkspaces] = await Promise.all([
+          listScopeIds(join(dataRoot, 'users')),
+          listScopeIds(join(dataRoot, 'workspaces')),
+        ]);
+        const newWorkspaces = currentWorkspaces.filter((id) => !heldWorkspaces.has(id));
+        if (newWorkspaces.length > 0) {
+          return { status: 'new-workspaces', ids: newWorkspaces };
+        }
+        const newUsers = currentUsers.filter((id) => !heldUsers.has(id));
+        const runWithNewUsers = newUsers.reduceRight<() => Promise<T>>(
+          (next, id) => () => holdUser(id, next),
+          fn
+        );
+        return { status: 'done', value: await runWithNewUsers() };
+      }
+    );
+    if (outcome.status === 'new-workspaces') {
+      if (discoveryAttemptsRemaining <= 0) {
+        throw new ControlStoreWorkerError('busy', 'not-committed');
+      }
+      return holdWorkspacesAndCore(outcome.ids, false, discoveryAttemptsRemaining - 1);
+    }
+    return outcome.value;
+  };
+
+  const holdWorkspacesAndCore = async (
+    pendingWorkspaces: readonly string[],
+    holdLeafDatabases: boolean,
+    discoveryAttemptsRemaining: number
+  ): Promise<T> =>
+    pendingWorkspaces.reduceRight<() => Promise<T>>(
+      (next, id) => () => holdWorkspace(id, next),
       async () => {
-        await client.closeDb('core');
-        return fn();
+        if (!holdLeafDatabases) {
+          return holdCoreAndRun(discoveryAttemptsRemaining);
+        }
+        const initialUsers = await listScopeIds(join(dataRoot, 'users'));
+        const leafHolds = [
+          (next: () => Promise<T>) => client.withDatabaseHold('nanohost', next),
+          (next: () => Promise<T>) => client.withDatabaseHold('server-knowledge', next),
+          ...initialUsers.map((id) => (next: () => Promise<T>) => holdUser(id, next)),
+        ];
+        return leafHolds.reduceRight<() => Promise<T>>(
+          (next, hold) => () => hold(next),
+          () => holdCoreAndRun(discoveryAttemptsRemaining)
+        )();
       }
     )();
-  });
+
+  const initialWorkspaces = await listScopeIds(join(dataRoot, 'workspaces'));
+  return holdWorkspacesAndCore(initialWorkspaces, true, 4);
 }
 
 /**

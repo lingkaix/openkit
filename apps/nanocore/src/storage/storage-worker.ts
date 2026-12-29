@@ -64,10 +64,15 @@ import {
   userDatabaseState,
 } from './user-database.js';
 
+/** Diagnostic check token emitted when a non-Workspace database is temporarily held closed. */
+export type DatabaseHeldCheck = 'database-held';
+
+const DATABASE_HELD_CHECK: DatabaseHeldCheck = 'database-held';
+
 /**
  * The single generic off-Main storage wire envelope (CLEAN-BASE-1222 one shape).
  *
- * Only structural kinds exist (`open`, `checkpoint`, `close`, `freeze`, `thaw`, `write`, `read`) — zero
+ * Only structural kinds exist (`open`, `checkpoint`, `close`, `hold`, `release`, `freeze`, `thaw`, `write`, `read`) — zero
  * per-domain message kinds and zero domain imports in Database. Every serving `open`, `write`, and `read` binds the
  * owner-derived canonical file under `dataRoot` and (for a Workspace and its Light Apps) the active
  * generation of that Workspace (CR-STORAGE-INV-1222 #1).
@@ -87,17 +92,22 @@ export type StorageWorkerRequest =
       readonly dbKey: string;
       readonly checkpoint?: boolean | undefined;
     }
+  /** Closes one non-Workspace database clean and keeps every direct or indirect open refused until `release`. */
+  | { readonly id: number; readonly kind: 'hold'; readonly dbKey: string }
+  /** Ends one non-Workspace database hold behind every earlier call. */
+  | { readonly id: number; readonly kind: 'release'; readonly dbKey: string }
   /**
    * Freezes a Workspace in steps, so that the work of others runs between them. `close` closes its open
    * databases clean, opens none of them again before `thaw`, and answers with the generation that Core
    * selects. A cold database is one that an earlier process left with a WAL; its step closes it clean.
    * `hold` ends the steps: only then may Core decide about the frozen Workspace (`whileFrozen`).
+   * `restore-closing` and `restore-held` replay active freeze state onto a newly spawned worker without opening Core.
    */
   | {
       readonly id: number;
       readonly kind: 'freeze';
       readonly workspaceId: string;
-      readonly step: 'close' | 'hold' | ColdDatabase;
+      readonly step: 'close' | 'hold' | 'restore-closing' | 'restore-held' | ColdDatabase;
     }
   /** The answer proves that every earlier call has ended. */
   | { readonly id: number; readonly kind: 'thaw'; readonly workspaceId: string }
@@ -168,6 +178,25 @@ interface OpenDbEntry {
 }
 
 const SAFE_SCOPE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+function isHoldableDbKey(dbKey: string): boolean {
+  if (dbKey === 'core' || dbKey === 'nanohost' || dbKey === 'server-knowledge') return true;
+  return dbKey.startsWith('user:') && SAFE_SCOPE_ID.test(dbKey.slice('user:'.length));
+}
+
+function databaseHeldError(dbKey: string): ControlStoreWorkerError {
+  return new ControlStoreWorkerError('frozen', 'not-committed', undefined, undefined, null, {
+    diagnostic: { check: DATABASE_HELD_CHECK, stage: dbKey },
+  });
+}
+
+function isTemporaryHoldError(error: unknown): boolean {
+  return (
+    error instanceof ControlStoreWorkerError &&
+    error.code === 'frozen' &&
+    error.commit === 'not-committed'
+  );
+}
 
 function readPhysicalIdentity(canonicalPath: string): string {
   const stats = statSync(canonicalPath);
@@ -546,6 +575,8 @@ export function wireStorageWorker(
   >();
   /** Workspaces whose databases stay closed until `thaw`, and whether their freeze is complete. */
   const frozen = new Map<string, 'closing' | 'held'>();
+  /** Non-Workspace databases held closed until `release`, blocking direct, indirect, and prune opens. */
+  const heldDbs = new Set<string>();
   /** Deduplicates yielding continuation prune passes per open writable database (S3 §4.5 #3). */
   const pendingPruneDbKeys = new Set<string>();
 
@@ -586,8 +617,9 @@ export function wireStorageWorker(
 
   const runBoundedPruneBatch = (entry: OpenDbEntry): void => {
     if (!entry.sqlite.open || openDbs.get(entry.dbKey) !== entry) return;
+    if (heldDbs.has(entry.dbKey)) return;
     if (entry.scope === 'workspace') {
-      if (frozen.has(entry.subjectId)) return;
+      if (frozen.has(entry.subjectId) || heldDbs.has('core')) return;
       if (readWorkspaceSelection(entry.subjectId)?.state !== 'active') return;
     }
     if (
@@ -699,6 +731,7 @@ export function wireStorageWorker(
     workspaceId: string,
     deadline?: AbsoluteMonotonicDeadline
   ): { readonly state: string; readonly generation: number | null } | undefined => {
+    if (heldDbs.has('core')) throw databaseHeldError('core');
     if (!configuredRoot || !existsSync(coreDbPath(configuredRoot))) return undefined;
     const core = ensureOpen(
       'core',
@@ -882,6 +915,7 @@ export function wireStorageWorker(
 
   /** Creates a person's database on first use, and refuses one that Core knows and that is gone. */
   const admitUserDatabase = (userId: string, deadline?: AbsoluteMonotonicDeadline): void => {
+    if (heldDbs.has('core')) throw databaseHeldError('core');
     const corePath = coreDbPath(configuredRoot!);
     if (!existsSync(corePath)) return;
     const core = ensureOpen('core', corePath, 'core', undefined, 'write', deadline).sqlite;
@@ -893,6 +927,7 @@ export function wireStorageWorker(
 
   /** Refuses a cold NanoHost extension open when the extension store is absent, emptied, or lost. */
   const admitNanoHostDatabase = (deadline?: AbsoluteMonotonicDeadline): void => {
+    if (heldDbs.has('core')) throw databaseHeldError('core');
     const corePath = coreDbPath(configuredRoot!);
     if (!existsSync(corePath)) return;
     const core = ensureOpen('core', corePath, 'core', undefined, 'read', deadline).sqlite;
@@ -909,6 +944,7 @@ export function wireStorageWorker(
     access: Access,
     deadline?: AbsoluteMonotonicDeadline
   ): void => {
+    if (heldDbs.has('core')) throw databaseHeldError('core');
     const corePath = coreDbPath(configuredRoot!);
     if (!existsSync(corePath)) return;
     const core = ensureOpen(
@@ -949,6 +985,10 @@ export function wireStorageWorker(
       scope,
       generation
     );
+
+    if (heldDbs.has(dbKey)) {
+      throw databaseHeldError(dbKey);
+    }
 
     const workspaceId = workspaceIdOf(dbKey);
     if (workspaceId !== null) {
@@ -1219,6 +1259,8 @@ export function wireStorageWorker(
 
   /** Opens the NanoHost store, or returns null when it was never created. A lost one is an error. */
   const openNanoHost = (deadline?: AbsoluteMonotonicDeadline): OpenDbEntry | null => {
+    if (heldDbs.has('nanohost')) throw databaseHeldError('nanohost');
+    if (heldDbs.has('core')) throw databaseHeldError('core');
     const core = ensureOpen(
       'core',
       coreDbPath(configuredRoot!),
@@ -1325,7 +1367,11 @@ export function wireStorageWorker(
       if (entry.readsNanoHost === 'optional') {
         try {
           nanohostSqlite = openNanoHost(deadline)?.sqlite ?? null;
-        } catch {
+        } catch (error) {
+          // A temporary database hold is not missing evidence; let CoreStorageClient wait for release.
+          if (isTemporaryHoldError(error)) {
+            throw error;
+          }
           nanohostUnavailable = true;
         }
       } else {
@@ -1486,8 +1532,8 @@ export function wireStorageWorker(
           try {
             otherSqlite = openActiveWorkspace(owner!.workspaceId, 'read', deadline)?.sqlite ?? null;
           } catch (error) {
-            // A temporary freeze is not missing evidence; let CoreStorageClient wait for thaw.
-            if (error instanceof ControlStoreWorkerError && error.code === 'frozen') {
+            // A temporary freeze or database hold is not missing evidence; let CoreStorageClient wait.
+            if (isTemporaryHoldError(error)) {
               throw error;
             }
             otherSqlite = null;
@@ -1669,12 +1715,38 @@ export function wireStorageWorker(
           postReadReply({ id, ok: true, value: undefined });
           return;
         }
+        case 'hold': {
+          stage = 'close';
+          if (!isHoldableDbKey(message.dbKey)) {
+            throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+          }
+          verifyKnownFile(message.dbKey);
+          closeEntry(message.dbKey, true);
+          heldDbs.add(message.dbKey);
+          postReadReply({ id, ok: true, value: undefined });
+          return;
+        }
+        case 'release': {
+          heldDbs.delete(message.dbKey);
+          postReadReply({ id, ok: true, value: undefined });
+          return;
+        }
         case 'freeze': {
           stage = 'close';
           const { workspaceId, step } = message;
           let value: number | null = null;
           if (step === 'close') value = freezeWorkspace(workspaceId);
-          else if (!frozen.has(workspaceId))
+          else if (step === 'restore-closing' || step === 'restore-held') {
+            if (!SAFE_SCOPE_ID.test(workspaceId)) {
+              throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+            }
+            for (const key of openDbs.keys()) {
+              if (workspaceIdOf(key) === workspaceId) {
+                throw new ControlStoreWorkerError('precondition', 'not-committed');
+              }
+            }
+            frozen.set(workspaceId, step === 'restore-held' ? 'held' : 'closing');
+          } else if (!frozen.has(workspaceId))
             throw new ControlStoreWorkerError('precondition', 'not-committed');
           else if (step === 'hold') frozen.set(workspaceId, 'held');
           else closeColdDatabase(workspaceId, step);
