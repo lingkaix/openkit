@@ -71,10 +71,6 @@ async function createMountedDataRootFixture(workspaceId: string): Promise<string
     '{ "schemaVersion": 1, "mode": "local" }\n'
   );
   writeFileSync(
-    join(workspaceRoot, 'config', 'workspace.jsonc'),
-    '{ "schemaVersion": 1, "workspace": { "name": "Smoke Workspace", "defaultAgentId": null } }\n'
-  );
-  writeFileSync(
     join(dataRoot, 'server', 'runtime', 'agents', 'agent_codex_host', 'resolved', 'latest.json'),
     '{ "agentId": "agent_codex_host" }\n'
   );
