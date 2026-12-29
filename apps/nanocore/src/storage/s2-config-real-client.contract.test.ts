@@ -27,7 +27,7 @@ import { bootConfigPath, legacyMixedServerConfigPath } from '../config/boot-conf
 import { workspaceSettingsKindDescriptor } from '../config/config-kind-descriptors.js';
 import {
   hydrateRuntimeConfigFromS2Storage,
-  refreshRestoredWorkspaceConfigFromS2Storage,
+  publishActiveWorkspaceConfigFromS2Storage,
 } from '../config/config-operation-implementations.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import {
@@ -50,7 +50,8 @@ import { enqueueSchedulerAdmissionOffMain } from '../runtime/scheduler-storage-o
 import { readWorkerConnectorSupply } from '../runtime/worker-supply.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { configStorageOperations } from '../storage-operations/config.js';
-import { seedTeam } from '../test-support/core-process.js';
+import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import { openNotebook } from '../test-support/notebook.js';
 import { createTurnAdmission, pinTurnConfigRefs } from '../turns/turn-admission.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import {
@@ -71,6 +72,7 @@ import {
   ensureUserLayout,
   userDbPath,
   workspaceGenerationPath,
+  workspaceLiveDir,
 } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 import { createStorageFixture } from './test-support/storage-fixture.js';
@@ -1937,10 +1939,10 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       expect(staleManager.current().workspaceConfigs).toEqual([]);
 
       let assertRan = false;
-      const refreshed = await refreshRestoredWorkspaceConfigFromS2Storage(
+      const refreshed = await publishActiveWorkspaceConfigFromS2Storage(
         dataRoot,
-        ws.id,
         staleManager,
+        ws.id,
         {
           assertCurrent: () => {
             assertRan = true;
@@ -2378,6 +2380,137 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       expect(bodyText).not.toContain('connectors');
     } finally {
       srvVault.lock();
+    }
+  });
+
+  it('fails closed with 409 recovery_required when unarchiving a Workspace missing its standing settings head while a healthy sibling Workspace keeps working', async () => {
+    const team = await seedTeam();
+    try {
+      let core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+      const createReqId = randomUUID();
+      const damaged = ok(
+        await core.call(
+          'workspace.create',
+          { requestId: createReqId, name: 'Damaged Archive' },
+          team.owner.session,
+          createReqId
+        )
+      );
+      const archiveReqId = randomUUID();
+      expect(
+        ok(
+          await core.call(
+            'workspace.archive',
+            { workspaceId: damaged.id },
+            team.owner.session,
+            archiveReqId
+          )
+        ).state
+      ).toBe('archived');
+      await core.stop();
+
+      const damagedDb = new Database(
+        workspaceGenerationPath(workspaceLiveDir(team.dataRoot, damaged.id), damaged.id, 1)
+      );
+      try {
+        damagedDb.pragma('foreign_keys = OFF');
+        const settingsHeadRow = () =>
+          damagedDb
+            .prepare(
+              'SELECT COUNT(*) AS count FROM config_heads WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ?'
+            )
+            .get('workspace', damaged.id, 'workspace.settings', 'default') as { count: number };
+        expect(settingsHeadRow().count).toBe(1);
+        damagedDb.exec('DROP TRIGGER IF EXISTS config_heads_no_delete');
+        damagedDb
+          .prepare(
+            'DELETE FROM config_heads WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ?'
+          )
+          .run('workspace', damaged.id, 'workspace.settings', 'default'); // write-time-exception: damage-class setup removing standing Workspace settings head from an archived Workspace database
+        ensureConfigSpineSchema(
+          {
+            get: <T = Record<string, unknown>>(s: string, ...p: unknown[]) =>
+              damagedDb.prepare(s).get(...p) as T | undefined,
+            all: <T = Record<string, unknown>>(s: string, ...p: unknown[]) =>
+              damagedDb.prepare(s).all(...p) as T[],
+            run: (s: string, ...p: unknown[]) => ({
+              changes: damagedDb.prepare(s).run(...p).changes,
+            }),
+          },
+          'workspace'
+        );
+        expect(settingsHeadRow().count).toBe(0);
+        damagedDb.pragma('wal_checkpoint(TRUNCATE)');
+      } finally {
+        damagedDb.close();
+      }
+
+      core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+      const unarchiveReqId = randomUUID();
+      const unarchiveReply = await core.call(
+        'workspace.unarchive',
+        { workspaceId: damaged.id },
+        team.owner.session,
+        unarchiveReqId
+      );
+      expect({
+        status: unarchiveReply.status,
+        code: unarchiveReply.body?.error?.code ?? unarchiveReply.body?.code,
+      }).toEqual({
+        status: 409,
+        code: 'recovery_required',
+      });
+
+      const fencedRead = await core.call(
+        'config.read',
+        {
+          key: {
+            scopeKind: 'workspace',
+            ownerId: damaged.id,
+            kind: 'workspace.settings',
+            instanceId: 'default',
+          },
+        },
+        team.administrator.session
+      );
+      expect({
+        status: fencedRead.status,
+        code: fencedRead.body?.error?.code ?? fencedRead.body?.code,
+      }).toEqual({
+        status: 409,
+        code: 'recovery_required',
+      });
+
+      // Healthy sibling Workspace stays active and continues serving reads, config, and Notebook writes.
+      const siblingRead = ok(
+        await core.call('workspace.read', { workspaceId: team.workspaceId }, team.owner.session)
+      );
+      expect(siblingRead.id).toBe(team.workspaceId);
+      const siblingSettings = ok(
+        await core.call(
+          'config.read',
+          {
+            key: {
+              scopeKind: 'workspace',
+              ownerId: team.workspaceId,
+              kind: 'workspace.settings',
+              instanceId: 'default',
+            },
+          },
+          team.administrator.session
+        )
+      );
+      expect(siblingSettings.currentRevisionId).toBeTruthy();
+      const siblingNotebook = openNotebook(() => core, team.workspaceId, team.owner);
+      ok(
+        await siblingNotebook.create(
+          'healthy-sibling-note',
+          siblingNotebook.text('healthy-sibling-note', 'Sibling keeps working.')
+        )
+      );
+      expect(await siblingNotebook.ids()).toContain('healthy-sibling-note');
+    } finally {
+      await disposeCores();
     }
   });
 });

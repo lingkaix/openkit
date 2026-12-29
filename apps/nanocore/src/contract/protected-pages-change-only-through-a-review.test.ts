@@ -1,6 +1,8 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   type Core,
   disposeCores,
@@ -138,4 +140,236 @@ it('Proposal Review, Application, And Reversal: refuses a Knowledge package that
   await protect(into, 'vows');
   ok(await load());
   expect(await fresh.ids()).toEqual(['rules']);
+});
+
+it('activates a newly created Workspace immediately across create and exact replay without restarting Core', async () => {
+  const createRequestId = randomUUID();
+  const created = ok(
+    await core.call(
+      'workspace.create',
+      { requestId: createRequestId, name: 'Studio' },
+      team.owner.session,
+      createRequestId
+    )
+  );
+  const replayed = ok(
+    await core.call(
+      'workspace.create',
+      { requestId: createRequestId, name: 'Studio' },
+      team.owner.session,
+      createRequestId
+    )
+  );
+  expect(replayed.id).toBe(created.id);
+
+  const read = ok(
+    await core.call('workspace.read', { workspaceId: created.id }, team.owner.session)
+  );
+  expect(read.id).toBe(created.id);
+  const settings = ok(
+    await core.call(
+      'config.read',
+      {
+        key: {
+          scopeKind: 'workspace',
+          ownerId: created.id,
+          kind: 'workspace.settings',
+          instanceId: 'default',
+        },
+      },
+      team.administrator.session
+    )
+  );
+  expect(settings.currentRevisionId).toBeTruthy();
+
+  const studioNotebook = openNotebook(() => core, created.id, team.owner);
+  ok(await studioNotebook.create('charter', studioNotebook.text('charter', 'Original charter.')));
+  await protect(created.id, 'charter');
+  const before = await studioNotebook.revision();
+  const direct = await studioNotebook.update(
+    'charter',
+    studioNotebook.text('charter', 'Bypass review.')
+  );
+  expect(refusal(direct), direct.raw).toEqual({ status: 409, code: 'review_required' });
+  expect(await studioNotebook.revision()).toBe(before);
+});
+
+it('enforces protected-page review immediately after unarchive and exact unarchive replay following a restart while archived', async () => {
+  const createRequestId = randomUUID();
+  const created = ok(
+    await core.call(
+      'workspace.create',
+      { requestId: createRequestId, name: 'Vaulted' },
+      team.owner.session,
+      createRequestId
+    )
+  );
+  const vaultedNotebook = openNotebook(() => core, created.id, team.owner);
+  ok(
+    await vaultedNotebook.create(
+      'protected-guide',
+      vaultedNotebook.text('protected-guide', 'Keep reviewed.')
+    )
+  );
+  await protect(created.id, 'protected-guide');
+
+  const archiveRequestId = randomUUID();
+  expect(
+    ok(
+      await core.call(
+        'workspace.archive',
+        { workspaceId: created.id },
+        team.owner.session,
+        archiveRequestId
+      )
+    ).state
+  ).toBe('archived');
+  await core.stop();
+  core = await start();
+
+  const unarchiveRequestId = randomUUID();
+  const unarchived = ok(
+    await core.call(
+      'workspace.unarchive',
+      { workspaceId: created.id },
+      team.owner.session,
+      unarchiveRequestId
+    )
+  );
+  expect(unarchived).toMatchObject({ workspaceId: created.id, state: 'active' });
+  const replayed = ok(
+    await core.call(
+      'workspace.unarchive',
+      { workspaceId: created.id },
+      team.owner.session,
+      unarchiveRequestId
+    )
+  );
+  expect(replayed).toMatchObject({ workspaceId: created.id, state: 'active' });
+
+  const before = await vaultedNotebook.revision();
+  const direct = await vaultedNotebook.update(
+    'protected-guide',
+    vaultedNotebook.text('protected-guide', 'Bypass after unarchive.')
+  );
+  expect(refusal(direct), direct.raw).toEqual({ status: 409, code: 'review_required' });
+  expect(await vaultedNotebook.revision()).toBe(before);
+});
+
+it('restores a same-name Workspace onto a fresh generation across restore and exact replay while keeping protected-page review isolated from a same-name sibling', async () => {
+  const targetCreateReqId = randomUUID();
+  const target = ok(
+    await core.call(
+      'workspace.create',
+      { requestId: targetCreateReqId, name: 'Harbor' },
+      team.owner.session,
+      targetCreateReqId
+    )
+  );
+  const targetNotebook = openNotebook(() => core, target.id, team.owner);
+  ok(
+    await targetNotebook.create(
+      'protected-guide',
+      targetNotebook.text('protected-guide', 'Protected in backup.')
+    )
+  );
+  await protect(target.id, 'protected-guide');
+
+  const backupId = allocateEntityId('wsbak');
+  const captureReqId = randomUUID();
+  expect(
+    ok(
+      await core.call(
+        'workspace.backup-capture',
+        { workspaceId: target.id, backupId, purpose: 'backup' },
+        team.administrator.session,
+        captureReqId
+      )
+    ).disposition
+  ).toBe('sealed');
+
+  const siblingCreateReqId = randomUUID();
+  const sibling = ok(
+    await core.call(
+      'workspace.create',
+      { requestId: siblingCreateReqId, name: 'Harbor' },
+      team.owner.session,
+      siblingCreateReqId
+    )
+  );
+  expect(sibling.id).not.toBe(target.id);
+  const siblingNotebook = openNotebook(() => core, sibling.id, team.owner);
+  ok(
+    await siblingNotebook.create(
+      'protected-guide',
+      siblingNotebook.text('protected-guide', 'Unprotected sibling copy.')
+    )
+  );
+
+  // Remove protection on target before archiving so only the restored generation enforces review.
+  await protect(target.id);
+  const archiveReqId = randomUUID();
+  expect(
+    ok(
+      await core.call(
+        'workspace.archive',
+        { workspaceId: target.id },
+        team.owner.session,
+        archiveReqId
+      )
+    ).state
+  ).toBe('archived');
+  await core.stop();
+  core = await start();
+
+  const choice = await reviewedRestore(core, target.id, backupId, team.administrator.session);
+  const restoreReqId = randomUUID();
+  const firstRestore = ok(
+    await core.call(
+      'workspace.backup-restore',
+      { ...choice, requestId: restoreReqId },
+      team.administrator.session,
+      restoreReqId
+    )
+  );
+  expect(firstRestore.disposition).toBe('restored');
+  expect(firstRestore.state).toBe('completed');
+  expect(firstRestore.outcome.kind).toBe('completed');
+  expect(firstRestore.outcome.toGeneration).toBeGreaterThanOrEqual(2);
+
+  const replayedRestore = ok(
+    await core.call(
+      'workspace.backup-restore',
+      { ...choice, requestId: restoreReqId },
+      team.administrator.session,
+      restoreReqId
+    )
+  );
+  expect(replayedRestore.disposition).toBe('restored');
+  expect(replayedRestore.state).toBe('completed');
+  expect(replayedRestore.outcome.kind).toBe('completed');
+  expect(replayedRestore.outcome.toGeneration).toBe(firstRestore.outcome.toGeneration);
+
+  // Restored Workspace enforces review immediately without restart or another config write.
+  const targetBefore = await targetNotebook.revision();
+  const targetDirect = await targetNotebook.update(
+    'protected-guide',
+    targetNotebook.text('protected-guide', 'Bypass after restore.')
+  );
+  expect(refusal(targetDirect), targetDirect.raw).toEqual({
+    status: 409,
+    code: 'review_required',
+  });
+  expect(await targetNotebook.revision()).toBe(targetBefore);
+
+  // Same-name active sibling stays isolated and allows direct update of its own unprotected page.
+  ok(
+    await siblingNotebook.update(
+      'protected-guide',
+      siblingNotebook.text('protected-guide', 'Updated sibling directly.')
+    )
+  );
+  expect(
+    (await siblingNotebook.list()).find(({ id }) => id === 'protected-guide')?.content
+  ).toContain('Updated sibling directly.');
 });

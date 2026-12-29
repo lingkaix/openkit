@@ -11,7 +11,7 @@ import {
 } from '../config/config-kind-descriptors.js';
 import {
   hydrateRuntimeConfigFromS2Storage,
-  refreshRestoredWorkspaceConfigFromS2Storage,
+  publishActiveWorkspaceConfigFromS2Storage,
 } from '../config/config-operation-implementations.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
@@ -172,7 +172,7 @@ describe('One Workspace name S2 runtime projection and fail-closed controls (S2 
       .run(JSON.stringify(renamedRow), workspaceId);
     wsRenamed.close();
 
-    await refreshRestoredWorkspaceConfigFromS2Storage(dataRoot, workspaceId, runtimeConfig);
+    await publishActiveWorkspaceConfigFromS2Storage(dataRoot, runtimeConfig, workspaceId);
     const refreshedWs = runtimeConfig
       .current()
       .workspaceConfigs.find((entry) => entry.workspaceId === workspaceId)?.config.workspace;

@@ -12,7 +12,7 @@ import { readWorkspaceCatalogOffMain } from '../catalog/supply-storage.js';
 import { workspaceSettingsKindDescriptor } from '../config/config-kind-descriptors.js';
 import {
   hydrateRuntimeConfigFromS2Storage,
-  refreshRestoredWorkspaceConfigFromS2Storage,
+  publishActiveWorkspaceConfigFromS2Storage,
 } from '../config/config-operation-implementations.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
@@ -86,7 +86,7 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
     seedFixturePolicies(fixture);
     const { dataRoot, workspaceId } = fixture;
 
-    // Seed workspace.settings/default in Workspace SQLite so refreshRestoredWorkspaceConfigFromS2Storage
+    // Seed workspace.settings/default in Workspace SQLite so publishActiveWorkspaceConfigFromS2Storage
     // has a valid S2 Workspace standing settings head alongside supply.catalog/default.
     initializeConfigRevisionInTx(wrapDbSql(fixture.workspace), workspaceSettingsKindDescriptor, {
       key: {
@@ -233,10 +233,10 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
     expect(restarted.matchesWorkspaceMcpEntry(workspaceId, 'mcp-echo', afterReauthDoc)).toBe(true);
     expect(restarted.matchesWorkspaceMcpEntry(workspaceId, 'mcp-beta', afterReauthDoc)).toBe(true);
 
-    // 4. Post-restore targeted SQLite refresh (refreshRestoredWorkspaceConfigFromS2Storage) plus
+    // 4. Post-restore targeted SQLite refresh (publishActiveWorkspaceConfigFromS2Storage) plus
     // full safe S2 refresh (hydrateRuntimeConfigFromS2Storage) both populate entryIdentities.
     const restored = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
-    await refreshRestoredWorkspaceConfigFromS2Storage(dataRoot, workspaceId, restored, { signal });
+    await publishActiveWorkspaceConfigFromS2Storage(dataRoot, restored, workspaceId, { signal });
     expect(restored.matchesWorkspaceMcpEntry(workspaceId, 'mcp-echo', afterReauthDoc)).toBe(true);
     expect(restored.matchesWorkspaceMcpEntry(workspaceId, 'mcp-beta', afterReauthDoc)).toBe(true);
     await hydrateRuntimeConfigFromS2Storage(dataRoot, restored, signal);
