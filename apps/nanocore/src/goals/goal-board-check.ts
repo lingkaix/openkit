@@ -9,11 +9,7 @@ import type {
 import type { z } from 'zod';
 import { artifactOriginThread } from '../history/artifact-version-records.js';
 import { SELECT_GATE_COLUMNS } from '../history/gate-records.js';
-import {
-  listThreadTurnRows,
-  readActiveTurnRow,
-  readThreadRow,
-} from '../history/history-records.js';
+import { listThreadTurnRows, readThreadRow } from '../history/history-records.js';
 import {
   StorageOperationRefusalError,
   type StorageReadTx,
@@ -460,7 +456,6 @@ export function checkGoalBoardInTx(
   const activeLinkThreads = new Set<string>();
   const pendingUserInputsByThread = new Map<string, readonly StoredGateRow[]>();
   for (const link of visibleLinks) {
-    if (readActiveTurnRow(tx, owner, link.threadId) !== null) activeLinkThreads.add(link.threadId);
     const pending = tx.all<StoredGateRow>(
       `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
        WHERE workspace_id = ? AND thread_id = ? AND state = 'pending' AND kind = 'user-input'`,
@@ -841,25 +836,8 @@ export function assertDispatchAllowedByBoard(
   }
 
   const activeCardIds = new Set<string>();
-  let activeTaskCount = 0;
-  for (const link of links) {
-    if (readActiveTurnRow(tx, owner, link.threadId)) {
-      activeTaskCount += 1;
-      activeCardIds.add(link.cardId);
-    }
-  }
+  const activeTaskCount = 0;
 
-  if (
-    options.role === 'worker' &&
-    links.some(
-      (link) =>
-        link.cardId === card.cardId &&
-        link.role === 'worker' &&
-        readActiveTurnRow(tx, owner, link.threadId)
-    )
-  ) {
-    throw new StorageOperationRefusalError('revision_conflict');
-  }
   if (
     goal.settings.maxConcurrentTasks !== null &&
     activeTaskCount >= goal.settings.maxConcurrentTasks

@@ -36,7 +36,6 @@ import {
   nextCardBoardOrder,
   readCard,
   readCards,
-  readTaskLinks,
   tryReadCard,
 } from './goal-cards.js';
 import { resolveCurrentGoalDelegation } from './goal-delegation.js';
@@ -437,22 +436,8 @@ export function applyBoardChangeOperations(
       if (card.record.revision !== op.expectedRevision)
         throw new StorageOperationRefusalError('revision_conflict');
       if (card.record.stopping) throw new StorageOperationRefusalError('revision_conflict');
-      if (openTasks(tx, goal, card.record.cardId).length > 0)
-        throw new StorageOperationRefusalError('revision_conflict');
       if (hasOpenDescendants(readCards(tx, goalId), card.record.cardId))
         throw new StorageOperationRefusalError('revision_conflict');
-      const cardTaskThreads = readTaskLinks(tx, goalId)
-        .filter((link) => link.cardId === card.record.cardId)
-        .map((link) => link.threadId);
-      const hasOpenGate = cardTaskThreads.some(
-        (tid) =>
-          tx.get(
-            `SELECT 1 FROM pending_requests WHERE workspace_id = ? AND thread_id = ? AND state = 'pending'`,
-            workspaceId,
-            tid
-          ) !== undefined
-      );
-      if (hasOpenGate) throw new StorageOperationRefusalError('revision_conflict');
       changeCard(tx, card, now, {
         archived: { reason: op.reason ?? null, actorId, at: now },
       });

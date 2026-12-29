@@ -10,7 +10,7 @@ import {
   ruleNotWritten,
   startStateOnly,
 } from './lifecycle-binding.js';
-import { type AgentKey, readAgent } from './lifecycle-bindings-agents.js';
+import type { AgentKey } from './lifecycle-bindings-agents.js';
 
 /*
  * The Tasks of a Thread. One Task is the work of one Worker Thread for one card of a Goal. It stays
@@ -109,21 +109,9 @@ export function isOutcomeUnknown(tx: StorageReadTx, { fact }: TaskRow): boolean 
   return last?.turn.error?.code === 'worker_outcome_unknown';
 }
 
-/** Whether nothing works for a Task any more, so that it can end. */
-export function hasStopped(tx: StorageReadTx, task: TaskRow): boolean {
-  return (
-    readAgent(tx, taskAgent(task))?.fact.state === 'Stopped' &&
-    !tx.get(
-      `SELECT 1 FROM control_turns WHERE thread_id=? AND status NOT IN ('Completed','Failed','Cancelled') LIMIT 1`,
-      task.fact.threadId
-    )
-  );
-}
-
 const mayEnd =
   (end: TaskEnd) =>
   ({ tx, current }: EdgeGuardInput<'Task'>): string | null => {
-    if (!hasStopped(tx, current)) return 'a stopped Agent without an unfinished Turn';
     const isUnknown = isOutcomeUnknown(tx, current);
     const isAsked = current.fact.target_terminal === end;
     if (end === 'Failed') return isAsked || isUnknown ? null : 'a failure or an unknown outcome';

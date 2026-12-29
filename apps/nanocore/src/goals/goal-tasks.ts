@@ -23,7 +23,6 @@ import {
 import { agentScopeKey } from '../storage/lifecycle-bindings-agents.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import {
-  hasStopped,
   isOutcomeUnknown,
   isTaskEnded,
   type TaskRow,
@@ -254,8 +253,7 @@ export function stopTask(
 function endOf(reader: HistoryReader, task: TaskRow) {
   const { tx } = reader;
   const { state, threadId, workspaceId, taskId } = task.fact;
-  if (state !== 'Stopping' || !hasStopped(tx, task) || hasExecutingRequest(tx, threadId))
-    return null;
+  if (state !== 'Stopping' || hasExecutingRequest(tx, threadId)) return null;
   return {
     failed: isOutcomeUnknown(tx, task),
     closed: requestsToCloseOut(tx, threadId, 'task-stopped'),
