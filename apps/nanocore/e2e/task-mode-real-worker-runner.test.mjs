@@ -25,6 +25,11 @@ const TASK_MODE_GIT_URL = 'https://git.example.test/openkit/repository.git';
 const TASK_MODE_GIT_COMMIT = '89abcdef0123456789abcdef0123456789abcdef';
 /** Fixed catalog source referenced by the preprovisioned Task Mode Agent. */
 const TASK_MODE_GIT_SOURCE_ID = 'task-mode-repository';
+const PREPARED_RUNTIME = {
+  agentId: 'agent_codex_host',
+  modelId: 'coding',
+  providerId: 'openai_codex',
+};
 
 /**
  * Builds one complete opt-in Task Mode env with the required evidence identities.
@@ -563,7 +568,7 @@ describe('real Task Mode worker L3 test policy', () => {
       await assert.rejects(
         runTaskModeRealWorkerTest({
           clients: fixture.clients,
-          configureRuntime: async () => ({ providerId: 'openai_codex' }),
+          configureRuntime: async () => PREPARED_RUNTIME,
           env: enabledTaskModeEnv({ OPENKIT_L6_EVIDENCE_DIR: join(tempRoot, 'evidence') }),
           stdout: () => {},
         }),
@@ -642,7 +647,7 @@ describe('real Task Mode worker L3 test policy', () => {
 
       const result = await runTaskModeRealWorkerTest({
         clients: fixture.clients,
-        configureRuntime: async () => ({ providerId: 'openai_codex' }),
+        configureRuntime: async () => PREPARED_RUNTIME,
         env,
         stdout: () => {},
       });
@@ -674,7 +679,7 @@ describe('real Task Mode worker L3 test policy', () => {
     try {
       const failure = await runTaskModeRealWorkerTest({
         clients: fixture.clients,
-        configureRuntime: async () => ({ providerId: 'openai_codex' }),
+        configureRuntime: async () => PREPARED_RUNTIME,
         env: enabledTaskModeEnv({
           OPENKIT_L6_EVIDENCE_DIR: join(tempRoot, 'evidence'),
         }),
@@ -718,7 +723,7 @@ describe('real Task Mode worker L3 test policy', () => {
           () =>
             runTaskModeRealWorkerTest({
               clients: fixture.clients,
-              configureRuntime: async () => ({ providerId: 'openai_codex' }),
+              configureRuntime: async () => PREPARED_RUNTIME,
               env: enabledTaskModeEnv({
                 OPENKIT_L6_EVIDENCE_DIR: evidenceDir,
                 OPENKIT_L6_TASK_WORKER_IMAGE_REF: workerImageRef,
@@ -758,7 +763,7 @@ describe('real Task Mode worker L3 test policy', () => {
     try {
       const result = await runTaskModeRealWorkerTest({
         clients: fixture.clients,
-        configureRuntime: async () => ({ providerId: derivedProviderId }),
+        configureRuntime: async () => ({ ...PREPARED_RUNTIME, providerId: derivedProviderId }),
         env: enabledTaskModeEnv({
           OPENKIT_L6_EVIDENCE_DIR: evidenceDir,
           OPENKIT_L6_TASK_WORKER_IMAGE_REF: workerImageRef,
@@ -812,7 +817,7 @@ describe('real Task Mode worker L3 test policy', () => {
           assert.equal(client, admin);
           await new Promise((resolve) => setImmediate(resolve));
           preflightCompleted = true;
-          return { providerId: 'openai_codex' };
+          return PREPARED_RUNTIME;
         },
         env: enabledTaskModeEnv({
           OPENKIT_L6_EVIDENCE_DIR: evidenceDir,
@@ -862,7 +867,7 @@ describe('real Task Mode worker L3 test policy', () => {
         () =>
           runTaskModeRealWorkerTest({
             clients: { admin: core, core: admin },
-            configureRuntime: async () => ({ providerId: 'openai_codex' }),
+            configureRuntime: async () => PREPARED_RUNTIME,
             env: enabledTaskModeEnv({
               OPENKIT_L6_EVIDENCE_DIR: evidenceDir,
               OPENKIT_L6_TASK_WORKER_IMAGE_REF: workerImageRef,
@@ -942,7 +947,7 @@ describe('real Task Mode worker L3 test policy', () => {
     try {
       const result = await runTaskModeRealWorkerTest({
         clients,
-        configureRuntime: async () => ({ providerId: 'openai_codex' }),
+        configureRuntime: async () => PREPARED_RUNTIME,
         env: enabledTaskModeEnv({
           OPENKIT_L6_EVIDENCE_DIR: evidenceDir,
           OPENKIT_L6_TASK_NANOCORE_URL: 'http://127.0.0.1:3000/private/nanocore/path?view=debug',
@@ -1148,7 +1153,7 @@ describe('real Task Mode worker L3 test policy', () => {
           },
           configureRuntime: async () => {
             configureRuntimeCalls += 1;
-            return { providerId: 'openai_codex' };
+            return PREPARED_RUNTIME;
           },
           env,
           fileExists: () => true,
@@ -1366,8 +1371,10 @@ describe('real Task Mode worker L3 test policy', () => {
     let originalInput;
     fixture.clients.core.operations['task.start'] = async (input) => {
       events.push('task.start');
+      assert.equal(input.agentId, 'agent_codex_host');
+      assert.equal(input.modelId, 'coding-replay');
       if (!originalInput) {
-        originalInput = input;
+        originalInput = structuredClone(input);
         return { state: 'running', turn: { id: 'turn_acceptance' }, evidence: { reviewIds: [] } };
       }
       assert.deepEqual(input, originalInput);
@@ -1382,7 +1389,7 @@ describe('real Task Mode worker L3 test policy', () => {
     try {
       const result = await runTaskModeRealWorkerTest({
         clients: fixture.clients,
-        configureRuntime: async () => ({ providerId: 'openai_codex' }),
+        configureRuntime: async () => ({ ...PREPARED_RUNTIME, modelId: 'coding-replay' }),
         env: enabledTaskModeEnv({
           OPENKIT_L6_EVIDENCE_DIR: join(tempRoot, 'evidence'),
           OPENKIT_L6_TASK_WORKER_IMAGE_REF: workerImageRef,
@@ -1431,7 +1438,7 @@ describe('real Task Mode worker L3 test policy', () => {
     try {
       const result = await runTaskModeRealWorkerTest({
         clients: fixture.clients,
-        configureRuntime: async () => ({ providerId: 'openai_codex' }),
+        configureRuntime: async () => PREPARED_RUNTIME,
         env: enabledTaskModeEnv({
           OPENKIT_L6_EVIDENCE_DIR: join(tempRoot, 'evidence'),
           OPENKIT_L6_TASK_WORKER_IMAGE_REF: workerImageRef,
@@ -1506,7 +1513,7 @@ describe('real Task Mode worker L3 test policy', () => {
         () =>
           runTaskModeRealWorkerTest({
             clients: fixture.clients,
-            configureRuntime: async () => ({ providerId: 'openai_codex' }),
+            configureRuntime: async () => PREPARED_RUNTIME,
             env: enabledTaskModeEnv({
               OPENKIT_L6_EVIDENCE_DIR: evidenceDir,
               OPENKIT_L6_TASK_WORKER_IMAGE_REF: workerImageRef,
@@ -1563,7 +1570,7 @@ describe('real Task Mode worker L3 test policy', () => {
     try {
       const result = await runTaskModeRealWorkerTest({
         clients: fixture.clients,
-        configureRuntime: async () => ({ providerId: 'openai_codex' }),
+        configureRuntime: async () => PREPARED_RUNTIME,
         env: enabledTaskModeEnv({
           OPENKIT_L6_EVIDENCE_DIR: join(tempRoot, 'evidence'),
           OPENKIT_L6_TASK_WORKER_IMAGE_REF: workerImageRef,
@@ -1602,7 +1609,7 @@ describe('real Task Mode worker L3 test policy', () => {
         () =>
           runTaskModeRealWorkerTest({
             clients: fixture.clients,
-            configureRuntime: async () => ({ providerId: 'openai_codex' }),
+            configureRuntime: async () => PREPARED_RUNTIME,
             env: enabledTaskModeEnv({
               OPENKIT_L6_EVIDENCE_DIR: evidenceDir,
               OPENKIT_L6_TASK_WORKER_IMAGE_REF: workerImageRef,
@@ -1645,7 +1652,7 @@ describe('real Task Mode worker L3 test policy', () => {
         () =>
           runTaskModeRealWorkerTest({
             clients: fixture.clients,
-            configureRuntime: async () => ({ providerId: 'openai_codex' }),
+            configureRuntime: async () => PREPARED_RUNTIME,
             env: enabledTaskModeEnv({
               OPENKIT_L6_EVIDENCE_DIR: evidenceDir,
               OPENKIT_L6_TASK_WORKER_IMAGE_REF: workerImageRef,
@@ -1685,7 +1692,7 @@ describe('real Task Mode worker L3 test policy', () => {
         () =>
           runTaskModeRealWorkerTest({
             clients: fixture.clients,
-            configureRuntime: async () => ({ providerId: 'openai_codex' }),
+            configureRuntime: async () => PREPARED_RUNTIME,
             env: enabledTaskModeEnv({
               OPENKIT_L6_EVIDENCE_DIR: evidenceDir,
               OPENKIT_L6_TASK_WORKER_IMAGE_REF: workerImageRef,
@@ -1771,7 +1778,7 @@ describe('real Task Mode worker L3 test policy', () => {
           () =>
             runTaskModeRealWorkerTest({
               clients,
-              configureRuntime: async () => ({ providerId: 'openai_codex' }),
+              configureRuntime: async () => PREPARED_RUNTIME,
               env: enabledTaskModeEnv({
                 OPENKIT_L6_EVIDENCE_DIR: evidenceDir,
                 OPENKIT_L6_TASK_WORKER_IMAGE_REF: workerImageRef,
@@ -1825,7 +1832,7 @@ describe('real Task Mode worker L3 test policy', () => {
         const run = () =>
           runTaskModeRealWorkerTest({
             clients: fixture.clients,
-            configureRuntime: async () => ({ providerId: 'openai_codex' }),
+            configureRuntime: async () => PREPARED_RUNTIME,
             env: enabledTaskModeEnv({
               OPENKIT_L6_EVIDENCE_DIR: evidenceDir,
               OPENKIT_L6_TASK_WORKER_IMAGE_REF: workerImageRef,

@@ -32,7 +32,7 @@ export const REAL_CODEX_MODEL_ID = 'openai-codex/gpt-5.6-sol';
  * Verifies the prepared Codex subscription account, provider profile, Agent selection, and Gateway route.
  *
  * @param {Record<string, any>} core Public composed Core Client.
- * @returns {Promise<{ providerId: string }>} Provider identity derived from the selected agent.
+ * @returns {Promise<{ agentId: string, modelId: string, providerId: string }>} Task selectors and the Provider expected in the observed route.
  * @throws {Error} When the subscription account, runtime profile, Agent, model, or revision differs.
  */
 export async function verifyRealCodexRuntime(core) {
@@ -47,9 +47,11 @@ export async function verifyRealCodexRuntime(core) {
     return document;
   };
   const agent = await read('agent', AGENT_ID);
-  const modelId = agent.models?.preferredLogicalModelId;
+  const { preferredLogicalModelId: modelId, allowedLogicalModelIds: allowed } = agent.models ?? {};
   assert(
-    agent.id === AGENT_ID && modelId && agent.models.allowedLogicalModelIds?.includes(modelId),
+    agent.id === AGENT_ID &&
+      modelId &&
+      (allowed === 'all' || (Array.isArray(allowed) && allowed.includes(modelId))),
     'Prepared Codex agent or model selection is incorrect.'
   );
   const gateway = await read('gateway', 'default');
@@ -111,7 +113,7 @@ export async function verifyRealCodexRuntime(core) {
       'Prepared Codex configuration changed during verification.'
     );
   }
-  return { providerId: provider.id };
+  return { agentId: agent.id, modelId, providerId: provider.id };
 }
 
 /**

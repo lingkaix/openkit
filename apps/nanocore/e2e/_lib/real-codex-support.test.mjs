@@ -133,7 +133,19 @@ test('verifies the prepared real Codex account and unchanged Agent, Gateway and 
     },
   };
 
-  assert.deepEqual(await verifyRealCodexRuntime(core), { providerId: 'a1-openai-codex' });
+  const expected = {
+    providerId: 'a1-openai-codex',
+    agentId: 'agent_codex_host',
+    modelId: 'coding',
+  };
+  const allowed = agent.models.allowedLogicalModelIds;
+  agent.models.allowedLogicalModelIds = 'all';
+  assert.deepEqual(await verifyRealCodexRuntime(core), expected);
+  // Damage only the permission in the public reply, leaving the preferred route available.
+  agent.models.allowedLogicalModelIds = ['other'];
+  await assert.rejects(() => verifyRealCodexRuntime(core), /agent or model selection/i);
+  agent.models.allowedLogicalModelIds = allowed;
+  assert.deepEqual(await verifyRealCodexRuntime(core), expected);
   assert.deepEqual(requestedKeys.slice(0, 3), [
     { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'agent_codex_host' },
     { scopeKind: 'server', ownerId: 'server', kind: 'gateway', instanceId: 'default' },

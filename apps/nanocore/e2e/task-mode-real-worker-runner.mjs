@@ -448,7 +448,7 @@ export function assertTaskModeAgentEnvironment(input) {
 /**
  * Runs the opt-in real OpenShell/Codex Task Mode L3 test.
  *
- * @param {{ clients?: { admin: Record<string, any>, core: Record<string, any> }, configureRuntime?: (admin: Record<string, any>) => Promise<{ providerId: string }>, createClients?: (config: TaskModeRealWorkerRunnerConfig) => Promise<{ admin: Record<string, any>, core: Record<string, any> }>, env?: Record<string, string | undefined>, now?: Date, stdout?: (message: string) => void, terminalReplayBudgetMs?: number }} options Runner options. `terminalReplayBudgetMs` overrides `TASK_MODE_TERMINAL_REPLAY_BUDGET`.
+ * @param {{ clients?: { admin: Record<string, any>, core: Record<string, any> }, configureRuntime?: typeof verifyRealCodexRuntime, createClients?: (config: TaskModeRealWorkerRunnerConfig) => Promise<{ admin: Record<string, any>, core: Record<string, any> }>, env?: Record<string, string | undefined>, now?: Date, stdout?: (message: string) => void, terminalReplayBudgetMs?: number }} options Runner options. `terminalReplayBudgetMs` overrides `TASK_MODE_TERMINAL_REPLAY_BUDGET`.
  * @returns {Promise<Record<string, unknown>>} Runner result.
  */
 export async function runTaskModeRealWorkerTest(options = {}) {
@@ -476,7 +476,7 @@ export async function runTaskModeRealWorkerTest(options = {}) {
 
     return await executeTaskModeRealWorkerTest({
       clients,
-      expectedProviderId: runtime.providerId,
+      runtime,
       options,
       prerequisites,
       stdout,
@@ -490,16 +490,10 @@ export async function runTaskModeRealWorkerTest(options = {}) {
 /**
  * Executes the real Task test through an injected Core Client.
  *
- * @param {{ clients: { admin: Record<string, any>, core: Record<string, any> }, expectedProviderId: string, options: Record<string, any>, prerequisites: ReturnType<typeof evaluateTaskModeRealWorkerPrerequisites>, stdout: (message: string) => void }} input Execution dependencies.
+ * @param {{ clients: { admin: Record<string, any>, core: Record<string, any> }, runtime: Awaited<ReturnType<typeof verifyRealCodexRuntime>>, options: Record<string, any>, prerequisites: ReturnType<typeof evaluateTaskModeRealWorkerPrerequisites>, stdout: (message: string) => void }} input Execution dependencies.
  * @returns {Promise<Record<string, unknown>>} Redacted test result.
  */
-async function executeTaskModeRealWorkerTest({
-  clients,
-  expectedProviderId,
-  options,
-  prerequisites,
-  stdout,
-}) {
+async function executeTaskModeRealWorkerTest({ clients, runtime, options, prerequisites, stdout }) {
   const diagnostics = await clients.admin.operations['diagnostics.app']({});
   assert(
     diagnostics.boot?.acceptingProductWork === true,
@@ -562,6 +556,8 @@ async function executeTaskModeRealWorkerTest({
   const taskInput = {
     workspaceId,
     threadId,
+    agentId: runtime.agentId,
+    modelId: runtime.modelId,
     input: prerequisites.config.taskInput,
     requestId: randomUUID(),
   };
@@ -641,7 +637,7 @@ async function executeTaskModeRealWorkerTest({
       expectedGitCommit: prerequisites.config.gitCommit,
       expectedGitUrl: prerequisites.config.gitUrl,
       expectedImageRef: prerequisites.config.workerImageRef,
-      expectedProviderId,
+      expectedProviderId: runtime.providerId,
       packageSnapshotId: provenance.packageSnapshotId,
       turnId: task.turn.id,
     });
