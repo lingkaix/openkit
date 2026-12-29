@@ -152,16 +152,9 @@ it('activates a newly created Workspace immediately across create and exact repl
       createRequestId
     )
   );
-  const replayed = ok(
-    await core.call(
-      'workspace.create',
-      { requestId: createRequestId, name: 'Studio' },
-      team.owner.session,
-      createRequestId
-    )
-  );
-  expect(replayed.id).toBe(created.id);
 
+  // Observe public settings-dependent activation immediately on the first eligible operation,
+  // before any exact replay or config.apply (protect).
   const read = ok(
     await core.call('workspace.read', { workspaceId: created.id }, team.owner.session)
   );
@@ -184,6 +177,21 @@ it('activates a newly created Workspace immediately across create and exact repl
 
   const studioNotebook = openNotebook(() => core, created.id, team.owner);
   ok(await studioNotebook.create('charter', studioNotebook.text('charter', 'Original charter.')));
+  ok(await studioNotebook.update('charter', studioNotebook.text('charter', 'First edit live.')));
+  expect((await studioNotebook.list()).find(({ id }) => id === 'charter')?.content).toContain(
+    'First edit live.'
+  );
+
+  const replayed = ok(
+    await core.call(
+      'workspace.create',
+      { requestId: createRequestId, name: 'Studio' },
+      team.owner.session,
+      createRequestId
+    )
+  );
+  expect(replayed.id).toBe(created.id);
+
   await protect(created.id, 'charter');
   const before = await studioNotebook.revision();
   const direct = await studioNotebook.update(
@@ -237,6 +245,19 @@ it('enforces protected-page review immediately after unarchive and exact unarchi
     )
   );
   expect(unarchived).toMatchObject({ workspaceId: created.id, state: 'active' });
+
+  // Observe protected-page review enforcement immediately after the first unarchive, before replay.
+  const beforeFirst = await vaultedNotebook.revision();
+  const directBeforeReplay = await vaultedNotebook.update(
+    'protected-guide',
+    vaultedNotebook.text('protected-guide', 'Bypass after first unarchive.')
+  );
+  expect(refusal(directBeforeReplay), directBeforeReplay.raw).toEqual({
+    status: 409,
+    code: 'review_required',
+  });
+  expect(await vaultedNotebook.revision()).toBe(beforeFirst);
+
   const replayed = ok(
     await core.call(
       'workspace.unarchive',
@@ -247,13 +268,16 @@ it('enforces protected-page review immediately after unarchive and exact unarchi
   );
   expect(replayed).toMatchObject({ workspaceId: created.id, state: 'active' });
 
-  const before = await vaultedNotebook.revision();
-  const direct = await vaultedNotebook.update(
+  const beforeAfterReplay = await vaultedNotebook.revision();
+  const directAfterReplay = await vaultedNotebook.update(
     'protected-guide',
-    vaultedNotebook.text('protected-guide', 'Bypass after unarchive.')
+    vaultedNotebook.text('protected-guide', 'Bypass after unarchive replay.')
   );
-  expect(refusal(direct), direct.raw).toEqual({ status: 409, code: 'review_required' });
-  expect(await vaultedNotebook.revision()).toBe(before);
+  expect(refusal(directAfterReplay), directAfterReplay.raw).toEqual({
+    status: 409,
+    code: 'review_required',
+  });
+  expect(await vaultedNotebook.revision()).toBe(beforeAfterReplay);
 });
 
 it('restores a same-name Workspace onto a fresh generation across restore and exact replay while keeping protected-page review isolated from a same-name sibling', async () => {
@@ -337,6 +361,25 @@ it('restores a same-name Workspace onto a fresh generation across restore and ex
   expect(firstRestore.outcome.kind).toBe('completed');
   expect(firstRestore.outcome.toGeneration).toBeGreaterThanOrEqual(2);
 
+  // Observe protected-page review enforcement immediately after the first restore, before replay,
+  // while the same-name active sibling remains isolated and directly writable.
+  const targetBeforeFirst = await targetNotebook.revision();
+  const targetDirectBeforeReplay = await targetNotebook.update(
+    'protected-guide',
+    targetNotebook.text('protected-guide', 'Bypass after first restore.')
+  );
+  expect(refusal(targetDirectBeforeReplay), targetDirectBeforeReplay.raw).toEqual({
+    status: 409,
+    code: 'review_required',
+  });
+  expect(await targetNotebook.revision()).toBe(targetBeforeFirst);
+  ok(
+    await siblingNotebook.update(
+      'protected-guide',
+      siblingNotebook.text('protected-guide', 'Updated sibling after first restore.')
+    )
+  );
+
   const replayedRestore = ok(
     await core.call(
       'workspace.backup-restore',
@@ -350,17 +393,17 @@ it('restores a same-name Workspace onto a fresh generation across restore and ex
   expect(replayedRestore.outcome.kind).toBe('completed');
   expect(replayedRestore.outcome.toGeneration).toBe(firstRestore.outcome.toGeneration);
 
-  // Restored Workspace enforces review immediately without restart or another config write.
-  const targetBefore = await targetNotebook.revision();
-  const targetDirect = await targetNotebook.update(
+  // Restored Workspace continues enforcing review after exact replay without restart or config write.
+  const targetBeforeAfterReplay = await targetNotebook.revision();
+  const targetDirectAfterReplay = await targetNotebook.update(
     'protected-guide',
-    targetNotebook.text('protected-guide', 'Bypass after restore.')
+    targetNotebook.text('protected-guide', 'Bypass after restore replay.')
   );
-  expect(refusal(targetDirect), targetDirect.raw).toEqual({
+  expect(refusal(targetDirectAfterReplay), targetDirectAfterReplay.raw).toEqual({
     status: 409,
     code: 'review_required',
   });
-  expect(await targetNotebook.revision()).toBe(targetBefore);
+  expect(await targetNotebook.revision()).toBe(targetBeforeAfterReplay);
 
   // Same-name active sibling stays isolated and allows direct update of its own unprotected page.
   ok(
