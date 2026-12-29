@@ -17,6 +17,7 @@ import {
   samplePreview,
   sampleProposal,
   setup,
+  supplyReview,
   WORKSPACE_A,
   WORKSPACE_B,
 } from './outside-systems-test-support';
@@ -38,7 +39,7 @@ describe('outside-systems-model safety invariants', () => {
       preview,
       inspect: null,
       inspectStatus: 'failed',
-      serverCatalogRevision: null,
+      serverReadSet: null,
       expectedWorkspaceIds: [WORKSPACE_A.id],
       expectedAccountId: 'acct-a',
       expectedConnectionId: 'issue-tracker-main',
@@ -49,6 +50,7 @@ describe('outside-systems-model safety invariants', () => {
 
     const unknownSelect = {
       ...initial,
+      observedReadSet: supplyReview(3),
       stagedVersionDigest: DECLARATION_DIGEST,
       steps: {
         ...initial.steps,
@@ -57,10 +59,10 @@ describe('outside-systems-model safety invariants', () => {
       },
     };
     const afterAbsentSelectInspect = reconcileActivationFromLiveState(unknownSelect, {
-      preview: { ...preview, catalogRevision: 3 },
+      preview: { ...preview, catalogRevision: 3, readSet: supplyReview(3) },
       inspect: null,
       inspectStatus: 'not-found',
-      serverCatalogRevision: 3,
+      serverReadSet: supplyReview(3),
       expectedWorkspaceIds: [WORKSPACE_A.id],
       expectedAccountId: 'acct-a',
       expectedConnectionId: 'issue-tracker-main',
@@ -77,6 +79,7 @@ describe('outside-systems-model safety invariants', () => {
     const initial = createInitialActivationState(preview);
     const unknownSelect = {
       ...initial,
+      observedReadSet: supplyReview(3),
       stagedVersionDigest: DECLARATION_DIGEST,
       steps: {
         ...initial.steps,
@@ -86,6 +89,7 @@ describe('outside-systems-model safety invariants', () => {
     };
     const workersOnlyOtherConn = {
       revision: 4,
+      readSet: supplyReview(4),
       entry: {
         id: 'issue-tracker',
         removed: false,
@@ -115,10 +119,10 @@ describe('outside-systems-model safety invariants', () => {
       ],
     };
     const reconciled = reconcileActivationFromLiveState(unknownSelect, {
-      preview: { ...preview, catalogRevision: 4 },
+      preview: { ...preview, catalogRevision: 4, readSet: supplyReview(4) },
       inspect: workersOnlyOtherConn as never,
       inspectStatus: 'found',
-      serverCatalogRevision: 4,
+      serverReadSet: supplyReview(4),
       expectedWorkspaceIds: [WORKSPACE_A.id],
       expectedAccountId: 'acct-a',
       expectedConnectionId: 'issue-tracker-main',
@@ -133,19 +137,25 @@ describe('outside-systems-model safety invariants', () => {
     const preview1 = projectConnectorPreview(
       samplePreview({
         authentication: { kind: 'none' },
+        catalogRevision: 1,
+        policyWrites: 10,
+        readSet: supplyReview(1, 10),
       }) as never
     );
     const state = createInitialActivationState(preview1);
     const preview2 = projectConnectorPreview(
       samplePreview({
         authentication: { kind: 'none' },
+        catalogRevision: 2,
+        policyWrites: 11,
+        readSet: supplyReview(2, 11),
       }) as never
     );
     const firstRead = reconcileActivationFromLiveState(state, {
       preview: preview2,
       inspect: null,
       inspectStatus: 'not-found',
-      serverCatalogRevision: 2,
+      serverReadSet: supplyReview(2, 11),
       expectedWorkspaceIds: [WORKSPACE_A.id],
       expectedAccountId: 'acct-a',
       expectedConnectionId: 'issue-tracker-main',
@@ -153,12 +163,13 @@ describe('outside-systems-model safety invariants', () => {
       connectionCheckedByCore: false,
     });
     expect(firstRead.staleReason).toBeTruthy();
+    expect(firstRead.observedReadSet).toEqual(supplyReview(1, 10));
 
     const secondRead = reconcileActivationFromLiveState(firstRead, {
       preview: preview2,
       inspect: null,
       inspectStatus: 'not-found',
-      serverCatalogRevision: 2,
+      serverReadSet: supplyReview(2, 11),
       expectedWorkspaceIds: [WORKSPACE_A.id],
       expectedAccountId: 'acct-a',
       expectedConnectionId: 'issue-tracker-main',
@@ -166,6 +177,7 @@ describe('outside-systems-model safety invariants', () => {
       connectionCheckedByCore: false,
     });
     expect(secondRead.staleReason).toBe(firstRead.staleReason);
+    expect(secondRead.observedReadSet).toEqual(supplyReview(1, 10));
   });
 
   it('never reuses a grant issued for secret r1 when r2 is selected', () => {
@@ -346,11 +358,13 @@ describe('OutsideSystemsScreen', () => {
   });
 
   it('sends reviewed stage/select fields, real connectorTarget grant, clears secret from DOM, and runs one person read', async () => {
+    const list = vi.fn().mockResolvedValue({ revision: 2, readSet: supplyReview(2), entries: [] });
     const { operations } = setup({
       'administration.connector-list': list,
       'administration.connector-select': vi.fn(async () => {
         list.mockResolvedValue({
           revision: 4,
+          readSet: supplyReview(4),
           entries: [
             {
               id: 'issue-tracker',
@@ -373,6 +387,7 @@ describe('OutsideSystemsScreen', () => {
             },
           ],
         });
+        return { revision: 4 };
       }),
     });
     await pasteAndCheck();
@@ -399,6 +414,7 @@ describe('OutsideSystemsScreen', () => {
     expect(operations['administration.connector-stage']).toHaveBeenCalledWith(
       expect.objectContaining({
         entryId: 'issue-tracker',
+        expectedReadSet: supplyReview(2),
         expectedProposalDigest: PROPOSAL_DIGEST,
         proposedEndpoint: 'https://api.example.test',
       })
@@ -430,6 +446,7 @@ describe('OutsideSystemsScreen', () => {
     expect(operations['administration.connector-select']).toHaveBeenCalledWith(
       expect.objectContaining({
         entryId: 'issue-tracker',
+        expectedReadSet: supplyReview(3),
         expectedProposalDigest: PROPOSAL_DIGEST,
         confirmedVersionHeaders: [{ name: 'X-Api-Version', value: '2026-01' }],
         versionDigest: DECLARATION_DIGEST,
@@ -461,6 +478,7 @@ describe('OutsideSystemsScreen', () => {
   function selectionSetup(nextRevision: 3 | 4) {
     const selected = {
       revision: 4,
+      readSet: supplyReview(4),
       entry: {
         id: 'issue-tracker',
         removed: false,
@@ -494,6 +512,7 @@ describe('OutsideSystemsScreen', () => {
         authentication: { kind: 'none' },
         versionHeadersToConfirm: [],
         catalogRevision,
+        readSet: supplyReview(catalogRevision),
         currentSelection:
           catalogRevision === 4
             ? {
@@ -516,6 +535,7 @@ describe('OutsideSystemsScreen', () => {
     const selectMock = vi
       .fn()
       .mockRejectedValueOnce(new TypeError('network connection dropped'))
+      .mockResolvedValueOnce({ revision: 4 });
     const { operations } = setup({
       'action.connector-check': vi
         .fn()
@@ -530,6 +550,7 @@ describe('OutsideSystemsScreen', () => {
             ? selected
             : {
                 revision: 3,
+                readSet: supplyReview(3),
                 entry: { id: 'issue-tracker', removed: false, currentDigest: null, binding: null },
                 versions: selected.versions,
               }
@@ -617,6 +638,7 @@ describe('OutsideSystemsScreen', () => {
       .fn()
       .mockResolvedValueOnce({
         revision: 4,
+        readSet: supplyReview(4),
         entry: {
           id: 'issue-tracker',
           removed: false,
@@ -709,6 +731,7 @@ describe('OutsideSystemsScreen', () => {
     const { operations } = setup({
       'administration.connector-list': vi.fn().mockResolvedValue({
         revision: 3,
+        readSet: supplyReview(3),
         entries: [
           {
             id: 'issue-tracker',
