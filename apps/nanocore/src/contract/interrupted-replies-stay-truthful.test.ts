@@ -96,7 +96,14 @@ describe('a reply that the model provider did not finish', () => {
     const message = `Question that the provider ${how}`;
     provider.answer = () => answer;
     const reply = await submit(message);
-    expect(reply?.status).toBeGreaterThanOrEqual(400);
+    expect(ok(reply!)).toMatchObject({
+      outcome: 'refused',
+      turn: {
+        status: 'failed',
+        error: { code: expect.any(String), message: expect.any(String) },
+      },
+      item: { type: 'status', level: 'warning' },
+    });
     expect(reply?.raw).not.toContain(UPSTREAM);
     const turnId = await expectUnfinished(message);
     const { turn } = await turnOf(message);
@@ -121,7 +128,15 @@ describe('a reply that the model provider did not finish', () => {
     ok(
       await core.call('turn.interrupt', { ...thread, turnId: running.turnId }, team.owner.session)
     );
-    expect((await reply)?.status).toBeGreaterThanOrEqual(400);
+    expect(ok((await reply)!)).toMatchObject({
+      outcome: 'refused',
+      turn: {
+        id: running.turnId,
+        status: 'interrupted',
+        error: { code: 'provider_call_aborted' },
+      },
+      item: { type: 'status', level: 'warning' },
+    });
     await expectUnfinished(message);
   });
 
@@ -140,7 +155,15 @@ describe('a reply that the model provider did not finish', () => {
     core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
     const turnId = await expectUnfinished(message);
     // The same request asks about the same work. It does not start that work a second time.
-    expect((await submit(message, requestId))?.status).toBeGreaterThanOrEqual(400);
+    expect(ok((await submit(message, requestId))!)).toMatchObject({
+      outcome: 'refused',
+      turn: {
+        id: turnId,
+        status: 'interrupted',
+        error: { code: 'server_stopped' },
+      },
+      item: { type: 'status', level: 'warning' },
+    });
     await new Promise((resolve) => setTimeout(resolve, 2000));
     expect(await expectUnfinished(message)).toBe(turnId);
     expect(provider.requests).toHaveLength(sent);

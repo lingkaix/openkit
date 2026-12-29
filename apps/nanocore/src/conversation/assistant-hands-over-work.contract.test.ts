@@ -208,7 +208,14 @@ describe('a proposal', () => {
     let asked = 0;
     provider.answer = () =>
       asked++ === 0 ? { toolCalls: [task()] } : { status: 400, message: 'No.' };
-    expect((await talking.submit()).status).toBeGreaterThanOrEqual(400);
+    expect(await talking.submit()).toMatchObject({
+      status: 200,
+      body: {
+        outcome: 'refused',
+        handoff: null,
+        turn: { status: 'failed' },
+      },
+    });
     expect(await talking.items()).not.toEqual(
       expect.arrayContaining([expect.objectContaining({ type: 'user-input-request' })])
     );
@@ -637,7 +644,7 @@ it('starts nothing when nobody answered in time, and the conversation shows it',
   expect(titled(await items(), 'Task Mode handoff')).toEqual([]);
 });
 
-it('XM2 (INTERRUPT-CONTRACT-1224): stopping an active Assistant chat answers the waiting submission with 499 provider_call_aborted and stores the Turn as interrupted, while a provider failure stays 502', async () => {
+it('stopping an active Assistant chat settles the waiting submission and replay as refused with interrupted provider_call_aborted, while a provider failure settles as failed', async () => {
   const { core } = await open(seed);
   const talking = await talk(core);
   const previousAnswer = provider.answer;
@@ -657,9 +664,14 @@ it('XM2 (INTERRUPT-CONTRACT-1224): stopping an active Assistant chat answers the
     ok(await talking.call('turn.interrupt', { threadId: talking.threadId, turnId: activeTurn.id }));
 
     const abortedResponse = await pendingSubmit;
-    expect(abortedResponse).toMatchObject({
-      status: 499,
-      body: { code: 'provider_call_aborted' },
+    expect(ok(abortedResponse)).toMatchObject({
+      outcome: 'refused',
+      turn: {
+        id: activeTurn.id,
+        status: 'interrupted',
+        error: { code: 'provider_call_aborted' },
+      },
+      item: { type: 'status', level: 'warning' },
     });
 
     const storedTurn = ok(
@@ -668,21 +680,26 @@ it('XM2 (INTERRUPT-CONTRACT-1224): stopping an active Assistant chat answers the
     expect(storedTurn.status).toBe('interrupted');
     expect(storedTurn.error?.code).toBe('provider_call_aborted');
 
-    // Replaying the exact same requestId returns the same typed 499 confirmation.
+    // Replaying the exact same requestId returns the identical settled interrupted response.
     const replayAborted = await talking.submit(
       'Draft a summary that I will stop mid-flight.',
       requestId
     );
-    expect(replayAborted).toMatchObject({
-      status: 499,
-      body: { code: 'provider_call_aborted' },
-    });
+    expect(replayAborted.status).toBe(200);
+    expect(replayAborted.body).toEqual(abortedResponse.body);
 
     // Negative control: a provider failure without a stop must NOT look like a stop.
     provider.answer = () => ({ status: 500, message: 'Upstream down' });
     const failedResponse = await talking.submit('Trigger a provider error without stopping.');
-    expect(failedResponse.status).toBe(502);
-    expect(failedResponse.body.code).not.toBe('provider_call_aborted');
+    expect(ok(failedResponse)).toMatchObject({
+      outcome: 'refused',
+      turn: {
+        status: 'failed',
+        error: { code: expect.any(String) },
+      },
+      item: { type: 'status', level: 'warning' },
+    });
+    expect(failedResponse.body.turn.error.code).not.toBe('provider_call_aborted');
   } finally {
     provider.answer = previousAnswer;
     provider.settle('complete');
