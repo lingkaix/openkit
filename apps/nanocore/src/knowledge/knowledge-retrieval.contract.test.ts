@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { formatReferenceUri } from '@openkit/protocol';
@@ -6,6 +7,7 @@ import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
+  joinWorkspace,
   ok,
   type Person,
   runningCore,
@@ -119,7 +121,58 @@ it('Retrieval And Context: tells why a page is no fact, and nothing more about a
   expect(ids((await search('lantern oil', { types: ['Rule'] })).selected)).toEqual([]);
 });
 
-it('Scope And Relationships: a page is closed to the people to whom its conversation was closed', async () => {
+it('Scope And Relationships: notebook list, app.search, and retrieval follow one audience and sensitivity rule', async () => {
+  const { workspaceId, owner, member, administrator } = team;
+  const setField = (field: string, value: string) => (bytes: string) =>
+    bytes.replace(new RegExp(`^${field}: .*$`, 'm'), `${field}: ${JSON.stringify(value)}`);
+  const cites = (reference: string) => (bytes: string) =>
+    bytes.replace('sources: []', `sources: ${JSON.stringify([{ resource: reference }])}`);
+  const withGoalScope = (goalId: string) => (bytes: string) =>
+    bytes
+      .replace(
+        /^x-openkit-required-features: .*$/m,
+        'x-openkit-required-features: ["openkit.knowledge-owner-scope.v1","openkit.knowledge-git-notebook.v1","openkit.knowledge-goal-scope.v1"]'
+      )
+      .replace(
+        /^x-openkit-scope: .*$/m,
+        (line) => `${line}\nx-openkit-goal-id: ${JSON.stringify(goalId)}`
+      );
+
+  // Enable 'restricted' sensitivity through the public Scope Knowledge Schema flow.
+  const exported = await core.send(
+    `/api/app/operations/knowledge.package.export?workspaceId=${workspaceId}`,
+    { method: 'POST' },
+    owner.session
+  );
+  expect(exported.status).toBe(200);
+  const tar = Buffer.from(await exported.arrayBuffer()).toString('utf8');
+  const [, currentSchema] = /\0(schema_version: [^\0]*)/.exec(tar)!;
+  const schemaText = currentSchema!.replace('"confidential"]', '"confidential","restricted"]');
+  const schemaRequestId = randomUUID();
+  const schemaBaseRevision = ok(await call('knowledge.notebook.list', {}))
+    .notebookRevision as string;
+  const reviewedReport = ok(
+    await call('knowledge.schema.preview', {
+      requestId: schemaRequestId,
+      baseRevision: schemaBaseRevision,
+      schemaText,
+    })
+  );
+  ok(
+    await core.call(
+      'knowledge.schema.apply',
+      {
+        workspaceId,
+        requestId: schemaRequestId,
+        baseRevision: schemaBaseRevision,
+        schemaText,
+        reviewedReport,
+      },
+      owner.session,
+      schemaRequestId
+    )
+  );
+
   const { id: threadId } = ok(
     await call('thread.create', { name: 'Talk', visibility: 'workspace' })
   );
@@ -131,14 +184,14 @@ it('Scope And Relationships: a page is closed to the people to whom its conversa
       originatingThreadId: threadId,
     })
   );
-  const cites = (reference: string) => (bytes: string) =>
-    bytes.replace('sources: []', `sources: ${JSON.stringify([{ resource: reference }])}`);
-  await write(
-    'comet',
-    'Comet',
-    'The comet returns in spring.',
-    cites(`source:${source.id}@${source.contentDigest}`)
-  );
+  const sourceRef = `source:${source.id}@${source.contentDigest}`;
+  const otherGoal = ok(await call('goal.create', { intent: 'Separate Goal notebook scope' }))
+    .goal as {
+    goalId: string;
+  };
+
+  await write('baseline-open', 'Baseline Open', 'Open baseline note perigeeopen.');
+  await write('comet', 'Comet', 'The comet returns in spring cometperigee.', cites(sourceRef));
   const own = await search('comet returns');
   expect(ids(own.selected)).toEqual(['comet']);
   const [{ reference, contentDigest }] = own.selected;
@@ -146,23 +199,361 @@ it('Scope And Relationships: a page is closed to the people to whom its conversa
   await write(
     'comet-summary',
     'Comet summary',
-    'A comet returns.',
+    'A comet returns cometsummaryonly.',
     cites(formatReferenceUri(reference, contentDigest))
   );
   expect(ids((await search('comet returns')).selected).sort()).toEqual(['comet', 'comet-summary']);
-  const { workspaceId } = team;
-  await restrictThread(core, workspaceId, team.owner, { target: threadId, readers: [team.owner] });
-  const other = await search('comet returns', {}, team.member);
+
+  // Goal-scoped page, masked page, and sensitive pages (open and closed-origin, confidential and restricted).
+  await write(
+    'goal-scoped-note',
+    'Goal Scoped Note',
+    'Goal-only note heliospheregoal.',
+    withGoalScope(otherGoal.goalId)
+  );
+  await write('masked-note', 'Masked Note', 'Withdrawn note eclipsemasked.');
+  await write(
+    'open-confidential',
+    'Open Confidential',
+    'Open confidential note nebulaopenconf.',
+    setField('x-openkit-sensitivity', 'confidential')
+  );
+  await write(
+    'open-restricted',
+    'Open Restricted',
+    'Open restricted note quasaropenrestr.',
+    setField('x-openkit-sensitivity', 'restricted')
+  );
+  await write(
+    'closed-confidential',
+    'Closed Confidential',
+    'Closed confidential note pulsarcrossconf.',
+    (bytes) => setField('x-openkit-sensitivity', 'confidential')(cites(sourceRef)(bytes))
+  );
+  await write(
+    'closed-restricted',
+    'Closed Restricted',
+    'Closed restricted note magnetarcrossrestr.',
+    (bytes) => setField('x-openkit-sensitivity', 'restricted')(cites(sourceRef)(bytes))
+  );
+
+  // Mask the masked page through the public confirmation flow, then restrict the origin thread.
+  const { notebookRevision: maskBase } = ok(await call('knowledge.notebook.list', {}));
+  const maskInput = {
+    pageId: 'masked-note',
+    baseRevision: maskBase,
+    reason: 'Withdrawn from notebook.',
+  };
+  const challenge = await call('knowledge.notebook.mask', maskInput, administrator);
+  expect(challenge.status).toBe(409);
+  ok(
+    await call(
+      'knowledge.notebook.mask',
+      { ...maskInput, confirmationDigest: challenge.body.details.confirmationDigest },
+      administrator
+    )
+  );
+  await restrictThread(core, workspaceId, owner, { target: threadId, readers: [owner] });
+
+  const listIdsAndTitles = async (person: Person, targetWorkspaceId = workspaceId) => {
+    const { pages } = ok(
+      await core.call('knowledge.notebook.list', { workspaceId: targetWorkspaceId }, person.session)
+    ) as {
+      pages: Array<{ id: string; content: string }>;
+    };
+    const titleOf = (id: string, content: string) => {
+      const match = /^title: (".*")$/m.exec(content);
+      return match ? (JSON.parse(match[1]!) as string) : id;
+    };
+    return new Map(pages.map(({ id, content }) => [id, titleOf(id, content)]));
+  };
+  const appSearchKnowledge = async (
+    query: string,
+    person: Person,
+    targetWorkspaceId = workspaceId
+  ) => {
+    const reply = ok(await core.call('app.search', { query }, person.session)) as {
+      items: Array<{ kind: string; id: string; title: string; workspaceId?: string }>;
+      truncated?: boolean;
+    };
+    return {
+      items: reply.items.filter(
+        (entry) => entry.kind === 'knowledge' && entry.workspaceId === targetWorkspaceId
+      ),
+      truncated: reply.truncated,
+    };
+  };
+
+  const ownerList = await listIdsAndTitles(owner);
+  const memberList = await listIdsAndTitles(member);
+
+  // Existing retrieval checks for closed-origin + citing pages and pinned exclusion.
+  const other = await search('comet returns', {}, member);
   expect({ selected: other.selected, excluded: other.excluded }).toEqual({
     selected: [],
     excluded: [],
   });
-  const pinned = await search('comet', { pinnedReferences: [reference] }, team.member);
+  const pinned = await search('comet', { pinnedReferences: [reference] }, member);
   expect(pinned.excluded).toMatchObject([
     { reason: 'policy_excluded', contentDigest: null, sourceReferences: [] },
   ]);
-  // The same question of the owner still finds both.
   expect(ids((await search('comet returns')).selected).sort()).toEqual(['comet', 'comet-summary']);
+
+  const cases: ReadonlyArray<{
+    readonly id: string;
+    readonly title: string;
+    readonly word: string;
+    readonly owner: {
+      readonly listed: boolean;
+      readonly retrieval: 'selected' | 'sensitive' | 'absent';
+    };
+    readonly member: {
+      readonly listed: boolean;
+      readonly retrieval: 'selected' | 'sensitive' | 'absent';
+    };
+  }> = [
+    {
+      id: 'baseline-open',
+      title: 'Baseline Open',
+      word: 'perigeeopen',
+      owner: { listed: true, retrieval: 'selected' },
+      member: { listed: true, retrieval: 'selected' },
+    },
+    {
+      id: 'comet',
+      title: 'Comet',
+      word: 'cometperigee',
+      owner: { listed: true, retrieval: 'selected' },
+      member: { listed: false, retrieval: 'absent' },
+    },
+    {
+      id: 'comet-summary',
+      title: 'Comet summary',
+      word: 'cometsummaryonly',
+      owner: { listed: true, retrieval: 'selected' },
+      member: { listed: false, retrieval: 'absent' },
+    },
+    {
+      id: 'goal-scoped-note',
+      title: 'Goal Scoped Note',
+      word: 'heliospheregoal',
+      owner: { listed: false, retrieval: 'absent' },
+      member: { listed: false, retrieval: 'absent' },
+    },
+    {
+      id: 'masked-note',
+      title: 'Masked Note',
+      word: 'eclipsemasked',
+      owner: { listed: false, retrieval: 'absent' },
+      member: { listed: false, retrieval: 'absent' },
+    },
+    {
+      id: 'open-confidential',
+      title: 'Open Confidential',
+      word: 'nebulaopenconf',
+      owner: { listed: true, retrieval: 'sensitive' },
+      member: { listed: true, retrieval: 'sensitive' },
+    },
+    {
+      id: 'open-restricted',
+      title: 'Open Restricted',
+      word: 'quasaropenrestr',
+      owner: { listed: true, retrieval: 'sensitive' },
+      member: { listed: true, retrieval: 'sensitive' },
+    },
+    {
+      id: 'closed-confidential',
+      title: 'Closed Confidential',
+      word: 'pulsarcrossconf',
+      owner: { listed: true, retrieval: 'sensitive' },
+      member: { listed: false, retrieval: 'absent' },
+    },
+    {
+      id: 'closed-restricted',
+      title: 'Closed Restricted',
+      word: 'magnetarcrossrestr',
+      owner: { listed: true, retrieval: 'sensitive' },
+      member: { listed: false, retrieval: 'absent' },
+    },
+  ];
+
+  for (const entry of cases) {
+    for (const [role, person, visibleMap, expected] of [
+      ['owner', owner, ownerList, entry.owner],
+      ['member', member, memberList, entry.member],
+    ] as const) {
+      expect(visibleMap.has(entry.id), `${role} list ${entry.id}`).toBe(expected.listed);
+      const foundSearch = await appSearchKnowledge(entry.word, person);
+      expect(foundSearch.truncated, `${role} app.search truncated ${entry.id}`).toBeUndefined();
+      if (expected.listed) {
+        expect(foundSearch.items, `${role} app.search ${entry.id}`).toEqual([
+          { kind: 'knowledge', id: entry.id, title: entry.title, workspaceId },
+        ]);
+        expect(visibleMap.get(entry.id), `${role} list title ${entry.id}`).toBe(entry.title);
+      } else {
+        expect(foundSearch.items, `${role} app.search ${entry.id}`).toEqual([]);
+      }
+
+      const retrieved = await search(entry.word, {}, person);
+      if (expected.retrieval === 'selected') {
+        expect(ids(retrieved.selected), `${role} retrieval selected ${entry.id}`).toEqual([
+          entry.id,
+        ]);
+        expect(retrieved.excluded, `${role} retrieval excluded ${entry.id}`).toEqual([]);
+      } else if (expected.retrieval === 'sensitive') {
+        expect(retrieved.selected, `${role} retrieval selected ${entry.id}`).toEqual([]);
+        expect(retrieved.excluded, `${role} retrieval excluded ${entry.id}`).toMatchObject([
+          {
+            reference: { objectId: entry.id },
+            reason: 'sensitive_content',
+            contentDigest: null,
+            sourceReferences: [],
+          },
+        ]);
+        expect(JSON.stringify(retrieved)).not.toContain(entry.word);
+      } else {
+        expect(
+          { selected: retrieved.selected, excluded: retrieved.excluded },
+          `${role} retrieval absent ${entry.id}`
+        ).toEqual({ selected: [], excluded: [] });
+      }
+    }
+  }
+
+  // Count and truncated flag in an isolated Workspace: 2 closed-origin + 1 Goal-scoped + 1 masked
+  // sorted before 50 open pages so hidden pages cannot consume member slots or flip truncated.
+  const capWorkspaceId = ok(
+    await core.call('workspace.create', { name: 'Search Cap Scope' }, owner.session)
+  ).id as string;
+  await joinWorkspace(core, capWorkspaceId, owner, member);
+  await joinWorkspace(core, capWorkspaceId, owner, administrator);
+  const capCall = (operation: string, input: object, person: Person = owner) =>
+    core.call(operation, { workspaceId: capWorkspaceId, ...input }, person.session);
+
+  const { id: capThreadId } = ok(
+    await capCall('thread.create', { name: 'Cap Talk', visibility: 'workspace' })
+  );
+  const { source: capSource } = ok(
+    await capCall('knowledge.source.register', {
+      kind: 'transcript',
+      title: 'Cap Notes',
+      content: 'Cap origin transcript.',
+      originatingThreadId: capThreadId,
+    })
+  );
+  const capSourceRef = `source:${capSource.id}@${capSource.contentDigest}`;
+  const capGoal = ok(await capCall('goal.create', { intent: 'Cap Goal Scope' })).goal as {
+    goalId: string;
+  };
+  const capWord = 'solsticecapword';
+  const capChanges: Array<{ path: string; content: string }> = [
+    {
+      path: 'aaa-cap-closed-00.md',
+      content: cites(capSourceRef)(
+        page('Cap Closed 00', `Closed cap entry ${capWord} 00.`, {
+          kind: 'workspace',
+          workspaceId: capWorkspaceId,
+        })
+      ),
+    },
+    {
+      path: 'aaa-cap-closed-01.md',
+      content: cites(capSourceRef)(
+        page('Cap Closed 01', `Closed cap entry ${capWord} 01.`, {
+          kind: 'workspace',
+          workspaceId: capWorkspaceId,
+        })
+      ),
+    },
+    {
+      path: 'aaa-cap-goal-00.md',
+      content: withGoalScope(capGoal.goalId)(
+        page('Cap Goal 00', `Goal cap entry ${capWord} 00.`, {
+          kind: 'workspace',
+          workspaceId: capWorkspaceId,
+        })
+      ),
+    },
+    {
+      path: 'aaa-cap-masked-00.md',
+      content: page('Cap Masked 00', `Masked cap entry ${capWord} 00.`, {
+        kind: 'workspace',
+        workspaceId: capWorkspaceId,
+      }),
+    },
+  ];
+  for (let i = 0; i < 50; i += 1) {
+    const suffix = String(i).padStart(2, '0');
+    capChanges.push({
+      path: `zzz-cap-open-${suffix}.md`,
+      content: page(`Cap Open ${suffix}`, `Open cap entry ${capWord} ${suffix}.`, {
+        kind: 'workspace',
+        workspaceId: capWorkspaceId,
+      }),
+    });
+  }
+  const capBaseRevision = ok(await capCall('knowledge.notebook.list', {}))
+    .notebookRevision as string;
+  const capRequestId = randomUUID();
+  ok(
+    await core.call(
+      'knowledge.notebook.update',
+      {
+        workspaceId: capWorkspaceId,
+        requestId: capRequestId,
+        baseRevision: capBaseRevision,
+        summary: 'Seed search cap boundary pages',
+        changes: capChanges,
+      },
+      owner.session,
+      capRequestId
+    )
+  );
+  const { notebookRevision: capMaskBase } = ok(await capCall('knowledge.notebook.list', {}));
+  const capMaskInput = {
+    pageId: 'aaa-cap-masked-00',
+    baseRevision: capMaskBase,
+    reason: 'Withdrawn from cap notebook.',
+  };
+  const capMaskChallenge = await capCall('knowledge.notebook.mask', capMaskInput, administrator);
+  expect(capMaskChallenge.status).toBe(409);
+  ok(
+    await capCall(
+      'knowledge.notebook.mask',
+      {
+        ...capMaskInput,
+        confirmationDigest: capMaskChallenge.body.details.confirmationDigest,
+      },
+      administrator
+    )
+  );
+  await restrictThread(core, capWorkspaceId, owner, { target: capThreadId, readers: [owner] });
+
+  const ownerCapList = await listIdsAndTitles(owner, capWorkspaceId);
+  const memberCapList = await listIdsAndTitles(member, capWorkspaceId);
+  const expectedOpenCapIds = Array.from(
+    { length: 50 },
+    (_, index) => `zzz-cap-open-${String(index).padStart(2, '0')}`
+  );
+  const ownerCapSearch = await appSearchKnowledge(capWord, owner, capWorkspaceId);
+  expect(ownerCapSearch.items).toHaveLength(50);
+  expect(ownerCapSearch.truncated).toBe(true);
+  for (const item of ownerCapSearch.items) {
+    expect(ownerCapList.get(item.id)).toBe(item.title);
+  }
+  expect(ownerCapSearch.items.map(({ id }) => id)).toEqual([
+    'aaa-cap-closed-00',
+    'aaa-cap-closed-01',
+    ...expectedOpenCapIds.slice(0, 48),
+  ]);
+
+  const memberCapSearch = await appSearchKnowledge(capWord, member, capWorkspaceId);
+  expect(memberCapSearch.items).toHaveLength(50);
+  expect(memberCapSearch.truncated).toBeUndefined();
+  for (const item of memberCapSearch.items) {
+    expect(memberCapList.get(item.id)).toBe(item.title);
+  }
+  expect(memberCapSearch.items.map(({ id }) => id)).toEqual(expectedOpenCapIds);
 });
 
 it('A-STO-48: the index is derived: without it, the same question has the same answer', async () => {
