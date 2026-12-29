@@ -1257,6 +1257,23 @@ interface StoredRevisionEvidenceRow {
  * Proof completeness ALWAYS precedes input-hash conflict classification so damaged evidence
  * fails closed as `'unknown'` (`409 recovery_required`) even when the retry changes input.
  */
+/** Validates one persisted `config_revisions` key against the closed entity schema and bound scope. */
+function parseStoredConfigKey(
+  raw: {
+    readonly scopeKind: string;
+    readonly ownerId: string;
+    readonly kind: string;
+    readonly instanceId: string;
+  },
+  expected: { readonly scopeKind: ConfigScopeKind; readonly ownerId: string }
+): ConfigEntityKey | null {
+  if (raw.scopeKind !== expected.scopeKind || raw.ownerId !== expected.ownerId) {
+    return null;
+  }
+  const parsed = ConfigEntityKeySchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
 function verifyConfigPublicationEvidenceInTx(
   tx: StorageReadTx,
   args: {
@@ -1399,12 +1416,18 @@ function verifyConfigPublicationEvidenceInTx(
       return 'unknown';
     }
 
-    const rowKey = {
-      scopeKind: row.scope_kind,
-      ownerId: row.owner_id,
-      kind: row.kind,
-      instanceId: row.instance_id,
-    };
+    const rowKey = parseStoredConfigKey(
+      {
+        scopeKind: row.scope_kind,
+        ownerId: row.owner_id,
+        kind: row.kind,
+        instanceId: row.instance_id,
+      },
+      { scopeKind: args.scopeKind, ownerId: args.ownerId }
+    );
+    if (!rowKey) {
+      return 'unknown';
+    }
     const expectedAction: ConfigPublicationMember['action'] =
       row.removed === 1
         ? 'remove'
@@ -2588,14 +2611,17 @@ function collectBundleReplayMemberKeysInTx(
       prefix
     );
     for (const row of rows) {
-      const parsed = ConfigEntityKeySchema.safeParse({
-        scopeKind: input.scopeKind,
-        ownerId: input.ownerId,
-        kind: row.kind,
-        instanceId: row.instance_id,
-      });
-      if (parsed.success) {
-        keys.set(`${parsed.data.kind}/${parsed.data.instanceId}`, parsed.data);
+      const parsed = parseStoredConfigKey(
+        {
+          scopeKind: input.scopeKind,
+          ownerId: input.ownerId,
+          kind: row.kind,
+          instanceId: row.instance_id,
+        },
+        input
+      );
+      if (parsed) {
+        keys.set(`${parsed.kind}/${parsed.instanceId}`, parsed);
       }
     }
   }
@@ -2637,7 +2663,7 @@ function makeOrderedBundleApplySpec<TFamily extends 'core' | 'workspace' | 'user
         scopeKind: input.scopeKind,
         ownerId: input.ownerId,
         key: null,
-        memberKeys: extractBundleMemberKeys(input),
+        memberKeys: collectBundleReplayMemberKeysInTx(ctx.tx, input),
         requestId: input.requestId,
       });
       return { allowed: true as const, grant };

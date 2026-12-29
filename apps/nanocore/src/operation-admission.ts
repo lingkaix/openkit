@@ -227,6 +227,17 @@ export function evaluateConfigScopeAuthority(
   if (requirement.target.kind === 'server') {
     return { allowed: false, targetKind: 'server', adminRequired: true };
   }
+  const canLiftListFilter = (): boolean => {
+    try {
+      return (
+        evaluateProductAuthorization(owner, actor, { kind: 'server' }, 'api.call', false).effect ===
+        'allow'
+      );
+    } catch (error) {
+      if (error instanceof DeploymentAdminRequiredError) return false;
+      throw error;
+    }
+  };
   if (requirement.target.kind === 'user') {
     const allowed =
       'userId' in requirement.target
@@ -246,14 +257,16 @@ export function evaluateConfigScopeAuthority(
     if (!allowed) {
       return { allowed: false, targetKind: 'user', adminRequired: false };
     }
+    const nonAdminListFilter =
+      requirement.nonAdminListFilter && !canLiftListFilter()
+        ? requirement.nonAdminListFilter
+        : undefined;
     return {
       allowed: true,
       targetKind: 'user',
       authority: {
         allowChannelRefusalRemoval: false,
-        ...(requirement.nonAdminListFilter
-          ? { nonAdminListFilter: requirement.nonAdminListFilter }
-          : {}),
+        ...(nonAdminListFilter ? { nonAdminListFilter } : {}),
       },
     };
   }
@@ -287,15 +300,17 @@ export function evaluateConfigScopeAuthority(
             mutating: true,
           })
         );
+  const nonAdminListFilter =
+    requirement.nonAdminListFilter && !canLiftListFilter()
+      ? requirement.nonAdminListFilter
+      : undefined;
   return {
     allowed: true,
     targetKind: 'workspace',
     workspaceId,
     authority: {
       allowChannelRefusalRemoval,
-      ...(requirement.nonAdminListFilter
-        ? { nonAdminListFilter: requirement.nonAdminListFilter }
-        : {}),
+      ...(nonAdminListFilter ? { nonAdminListFilter } : {}),
     },
   };
 }

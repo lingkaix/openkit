@@ -389,10 +389,7 @@ export function createConfigOperationImplementations(
           { signal: context.signal }
         );
       }
-      const filter =
-        context.caller.kind === 'user' && context.caller.isDeploymentAdministrator
-          ? undefined
-          : authority.nonAdminListFilter;
+      const filter = authority.nonAdminListFilter;
       const items = result.items
         .map(rowToRevisionSummary)
         .filter(
