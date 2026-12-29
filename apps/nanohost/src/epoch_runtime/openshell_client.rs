@@ -2936,11 +2936,10 @@ mod tests {
         create_gateway_fixture, create_gateway_fixture_for, on_create_fixture_stack,
     };
     use super::{
-        AbortOnDropJoin, CreateCertaintyLossPoint, LifecycleEffectKind,
-        LifecycleEffectRequest, ReadinessFailure, StorageMount,
-        WorkerBootstrapMonitor, classify_ready_observation, monitor_worker_bootstrap,
-        open_gateway_netns_stream, run_on_gateway_connector_thread, storage_driver_config,
-        validate_gateway_connector_uri,
+        AbortOnDropJoin, CreateCertaintyLossPoint, LifecycleEffectKind, LifecycleEffectRequest,
+        ReadinessFailure, StorageMount, WorkerBootstrapMonitor, classify_ready_observation,
+        monitor_worker_bootstrap, open_gateway_netns_stream, run_on_gateway_connector_thread,
+        storage_driver_config, validate_gateway_connector_uri,
     };
 
     /// Exact fixed worker-entry vocabulary accepted from stdout.
