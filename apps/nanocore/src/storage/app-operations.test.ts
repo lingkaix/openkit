@@ -13,7 +13,11 @@ import type { OperationInput } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { lightAppRoot } from '../generative-kernel/app-db.js';
+import {
+  lightAppRoot,
+  readVerifiedAppDefinition,
+  writeDurableFile,
+} from '../generative-kernel/app-db.js';
 import { appSender, createKernelOperations } from '../generative-kernel/commands.js';
 import { MAX_RESTORE_BYTES, snapshotRoot } from '../generative-kernel/snapshots.js';
 import { allocateAppId } from '../generative-kernel/uuid.js';
@@ -258,6 +262,78 @@ it('A-GEN-20: a schema change publishes a consistent recovery copy and replays w
   await expect(
     operations['kernel.records.list']({ ...target, schemaRevision: 2 }, caller)
   ).resolves.toMatchObject({ items: [{ data: { note: 'before', comment: null } }] });
+});
+
+// A-GEN-20, A-GEN-29. Stop only the child running the schema update, after one byte.
+it.each(['definitions', 'snapshots'])(
+  'retries the same edit after an interrupted %s write and lists the recovery copies',
+  async (directory) => {
+    const { workspaceId, appId } = await log();
+    const key = { workspaceId, appId };
+    const current = await operations['kernel.apps.get'](key, caller);
+    const { appId: _app, schemaRevision: _revision, ...schema } = current.schema!;
+    const input = {
+      ...key,
+      expectedAppRevision: 1,
+      expectedSchemaRevision: 1,
+      requestId: randomUUID(),
+      schema: { ...schema, title: 'Revised' },
+    };
+    const { dataRoot } = fixture;
+    const target = join(lightAppRoot(dataRoot, workspaceId, appId), directory);
+    const interrupt = `
+      import fs from 'node:fs';
+      import { dirname } from 'node:path';
+      import { syncBuiltinESMExports } from 'node:module';
+      const open = fs.openSync;
+      fs.openSync = (path, flags, mode) => {
+        const fd = open(path, flags, mode);
+        if ((flags === 'wx' || flags & fs.constants.O_EXCL) && dirname(path) === ${JSON.stringify(target)}) {
+          fs.writeSync(fd, '{');
+          process.kill(process.pid, 'SIGKILL');
+        }
+        return fd;
+      };
+      syncBuiltinESMExports();
+    `;
+    const child = spawnSync(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        '--import',
+        `data:text/javascript,${encodeURIComponent(interrupt)}`,
+        '-e',
+        `
+          import { readFileSync } from 'node:fs';
+          import { createKernelOperations } from './src/generative-kernel/commands.ts';
+          const { dataRoot, input, caller } = JSON.parse(readFileSync(0, 'utf8'));
+          await createKernelOperations(dataRoot, () => false)['kernel.schema.update'](input, caller);
+        `,
+      ],
+      { input: JSON.stringify({ dataRoot, input, caller }), encoding: 'utf8', timeout: 20000 }
+    );
+    expect(child.signal, child.stderr).toBe('SIGKILL');
+    await expect(operations['kernel.schema.update'](input, caller)).resolves.toMatchObject({
+      schemaRevision: 2,
+    });
+    const { snapshots } = await operations['kernel.snapshots.list'](key, caller);
+    expect(snapshots).toContainEqual(
+      expect.objectContaining({ schemaRevision: 1, definitionVersion: current.schemaDigest })
+    );
+  },
+  30000
+);
+
+it('keeps the published definition when a competing creator writes different bytes', async () => {
+  const { appId, schemaDigest } = await operations['kernel.apps.create'](proposal, caller);
+  const root = lightAppRoot(fixture.dataRoot, fixture.workspaceId, appId);
+  const winner = readVerifiedAppDefinition(root, schemaDigest);
+  const path = join(root, 'definitions', `${schemaDigest.slice('sha256:'.length)}.json`);
+  expect(() => writeDurableFile(path, 'other')).toThrowError(
+    expect.objectContaining({ code: 'EEXIST' })
+  );
+  expect(readVerifiedAppDefinition(root, schemaDigest)).toEqual(winner);
 });
 
 async function twoRevisions() {
