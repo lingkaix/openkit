@@ -1,3 +1,4 @@
+import { upsertSubscriptionObservationOffMain } from '../llm/provider-subscription-sql.js';
 // openkit-test-platform: posix
 
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -16,8 +17,7 @@ import { ProviderSubscriptionAccountManager } from '../llm/provider-subscription
 import {
   readSubscriptionAccountObservationInTx,
   upsertSubscriptionAccountObservationInTx,
-  upsertSubscriptionObservationOffMain,
-} from '../llm/provider-subscription-sql.js';
+} from '../llm/provider-subscription-observations.js';
 import {
   advanceVaultReferenceOffMain,
   createVaultReferenceOffMain,

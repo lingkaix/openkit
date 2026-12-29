@@ -5,9 +5,9 @@ import { ensureConfigSpineSchema } from '../config/config-spine-sql.js';
 import {
   ensureProviderSubscriptionAccountsSchema,
   readSubscriptionAccountObservationInTx,
-  resolveActiveSubscriptionVaultBinding,
   upsertSubscriptionAccountObservationInTx,
-} from '../llm/provider-subscription-sql.js';
+} from '../llm/provider-subscription-observations.js';
+import { resolveActiveSubscriptionVaultBinding } from '../llm/provider-subscription-sql.js';
 
 function makeDb(): ConfigSqlHandle {
   const db = new Database(':memory:');

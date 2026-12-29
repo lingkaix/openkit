@@ -24,7 +24,7 @@ import { readThreadRow } from '../history/history-records.js';
 import {
   readSubscriptionAccountObservationInTx,
   upsertSubscriptionAccountObservationInTx,
-} from '../llm/provider-subscription-sql.js';
+} from '../llm/provider-subscription-observations.js';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
 import {
   readWorkerHolderEndProofsOffMain,
@@ -2525,6 +2525,93 @@ export interface VaultStoredItem {
   sealed?: SealedValue;
 }
 
+/** Revoke the reference and dependent grants in the transaction that owns the change. */
+export function revokeVaultReferenceInTx(
+  ctx: StorageWriteContext,
+  payload: z.infer<typeof ReferenceRevokeInputSchema>
+) {
+  const reference = readVaultReferenceInTx(ctx.tx, payload, payload.referenceId);
+  if (!reference) refuse('vault_reference_not_found', 'reference-exists');
+  if (payload.providerSubscriptionAccount) {
+    if (ctx.scope !== 'core' || reference.secretKind !== 'provider-subscription-oauth')
+      refuse('invalid_request', 'subscription-account-reference', 'validate');
+    setSubscription(ctx.tx, payload.referenceId, payload.providerSubscriptionAccount, false);
+  }
+  const timestamp = payload.now ?? new Date().toISOString();
+  const writer = vaultCredentialWriterOf(reference);
+  if (writer.mode === 'gateway' && writer.state !== 'fenced') {
+    writeCredentialWriterInTx(
+      ctx.tx,
+      reference.referenceId,
+      {
+        ...writer,
+        generation: nextWriterGeneration(writer),
+        state: 'fenced',
+      },
+      timestamp
+    );
+  }
+  const actor = JSON.stringify(payload.actor);
+  ctx.tx.run(
+    `UPDATE vault_references SET status = 'revoked', updated_at = ?, ended_at = ?,
+     ended_by_json = ?, ended_reason = 'withdrawn' WHERE reference_id = ? AND status <> 'revoked'`,
+    timestamp,
+    timestamp,
+    actor,
+    payload.referenceId
+  );
+  deleteVaultValue(ctx.tx, payload.referenceId);
+  const targetGrants = listVaultGrantsInTx(ctx.tx, payload, {
+    vaultReferenceId: payload.referenceId,
+    onlyTarget: true,
+  });
+  const revokedGrantIds: string[] = [];
+  for (const grant of targetGrants) {
+    revokedGrantIds.push(grant.grantId);
+    if (grant.status === 'active')
+      endGrant(ctx.tx, grant.grantId, timestamp, actor, 'item-withdrawn');
+  }
+  if (ctx.scope === 'user') {
+    ctx.tx.run(
+      `UPDATE vault_shares
+       SET ended_at = ?, ended_by_json = ?, ended_reason = 'item-withdrawn'
+       WHERE vault_reference_id = ? AND ended_at IS NULL`,
+      timestamp,
+      actor,
+      payload.referenceId
+    );
+  }
+  let stopRequestedLaunchIds: readonly string[] = [];
+  if (payload.markStopRequestedAt) {
+    stopRequestedLaunchIds = markReferenceStopWishesInTx(ctx.tx, {
+      referenceId: payload.referenceId,
+      requestedAt: payload.markStopRequestedAt,
+      openLaunchIds: payload.openLaunchIds,
+      markUsedAtOrAfter: payload.markUsedAtOrAfter,
+    }).launchIds;
+  }
+  if (ctx.scope === 'core') {
+    const nowDate = new Date(timestamp);
+    for (const grantId of revokedGrantIds) {
+      cascadeGrantRevocationInTx(ctx.tx, grantId, nowDate);
+    }
+  }
+  if (payload.subscriptionObservation) {
+    applySubscriptionObservationInTx(
+      ctx,
+      reference.secretKind,
+      payload.providerSubscriptionAccount,
+      payload.subscriptionObservation
+    );
+  }
+  if (payload.audit) {
+    appendAuditEvent(ctx.tx, payload.audit as PreparedAuditEvent);
+  }
+  const stored = readVaultReferenceInTx(ctx.tx, payload, payload.referenceId);
+  if (!stored) refuse('vault_reference_not_found', 'reference-readback');
+  return { reference: stored, revokedGrantIds, stopRequestedLaunchIds };
+}
+
 function setSubscription(
   tx: StorageWriteTx,
   referenceId: string,
@@ -3416,88 +3503,7 @@ const vaultOperations = {
       key: (result: { readonly reference: VaultReferenceRecord }) => result.reference.referenceId,
     },
     receipt: { mode: 'none' },
-    handler: (ctx: StorageWriteContext, payload: z.infer<typeof ReferenceRevokeInputSchema>) => {
-      const reference = readVaultReferenceInTx(ctx.tx, payload, payload.referenceId);
-      if (!reference) refuse('vault_reference_not_found', 'reference-exists');
-      if (payload.providerSubscriptionAccount) {
-        if (ctx.scope !== 'core' || reference.secretKind !== 'provider-subscription-oauth')
-          refuse('invalid_request', 'subscription-account-reference', 'validate');
-        setSubscription(ctx.tx, payload.referenceId, payload.providerSubscriptionAccount, false);
-      }
-      const timestamp = payload.now ?? new Date().toISOString();
-      const writer = vaultCredentialWriterOf(reference);
-      if (writer.mode === 'gateway' && writer.state !== 'fenced') {
-        writeCredentialWriterInTx(
-          ctx.tx,
-          reference.referenceId,
-          {
-            ...writer,
-            generation: nextWriterGeneration(writer),
-            state: 'fenced',
-          },
-          timestamp
-        );
-      }
-      const actor = JSON.stringify(payload.actor);
-      ctx.tx.run(
-        `UPDATE vault_references SET status = 'revoked', updated_at = ?, ended_at = ?,
-         ended_by_json = ?, ended_reason = 'withdrawn' WHERE reference_id = ? AND status <> 'revoked'`,
-        timestamp,
-        timestamp,
-        actor,
-        payload.referenceId
-      );
-      deleteVaultValue(ctx.tx, payload.referenceId);
-      const targetGrants = listVaultGrantsInTx(ctx.tx, payload, {
-        vaultReferenceId: payload.referenceId,
-        onlyTarget: true,
-      });
-      const revokedGrantIds: string[] = [];
-      for (const grant of targetGrants) {
-        revokedGrantIds.push(grant.grantId);
-        if (grant.status === 'active')
-          endGrant(ctx.tx, grant.grantId, timestamp, actor, 'item-withdrawn');
-      }
-      if (ctx.scope === 'user') {
-        ctx.tx.run(
-          `UPDATE vault_shares
-           SET ended_at = ?, ended_by_json = ?, ended_reason = 'item-withdrawn'
-           WHERE vault_reference_id = ? AND ended_at IS NULL`,
-          timestamp,
-          actor,
-          payload.referenceId
-        );
-      }
-      let stopRequestedLaunchIds: readonly string[] = [];
-      if (payload.markStopRequestedAt) {
-        stopRequestedLaunchIds = markReferenceStopWishesInTx(ctx.tx, {
-          referenceId: payload.referenceId,
-          requestedAt: payload.markStopRequestedAt,
-          openLaunchIds: payload.openLaunchIds,
-          markUsedAtOrAfter: payload.markUsedAtOrAfter,
-        }).launchIds;
-      }
-      if (ctx.scope === 'core') {
-        const nowDate = new Date(timestamp);
-        for (const grantId of revokedGrantIds) {
-          cascadeGrantRevocationInTx(ctx.tx, grantId, nowDate);
-        }
-      }
-      if (payload.subscriptionObservation) {
-        applySubscriptionObservationInTx(
-          ctx,
-          reference.secretKind,
-          payload.providerSubscriptionAccount,
-          payload.subscriptionObservation
-        );
-      }
-      if (payload.audit) {
-        appendAuditEvent(ctx.tx, payload.audit as PreparedAuditEvent);
-      }
-      const stored = readVaultReferenceInTx(ctx.tx, payload, payload.referenceId);
-      if (!stored) refuse('vault_reference_not_found', 'reference-readback');
-      return { reference: stored, revokedGrantIds, stopRequestedLaunchIds };
-    },
+    handler: revokeVaultReferenceInTx,
   },
 
   referenceRebind: {

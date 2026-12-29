@@ -6,7 +6,7 @@ import {
 import {
   listSubscriptionAccountObservationsInTx,
   reconcileRestoredSubscriptionObservationsInTx,
-} from '../llm/provider-subscription-sql.js';
+} from '../llm/provider-subscription-observations.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/control-store.js';
 import { transferServerVaultReceipt } from '../storage/core-write-operation-table.js';
 import {
