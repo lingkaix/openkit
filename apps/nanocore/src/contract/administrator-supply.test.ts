@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { formatSubscriptionInstanceId } from '@openkit/config-schema';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { arrangePolicy, restrictionOf } from '../test-support/conversation-policy.js';
 import {
@@ -23,6 +24,17 @@ import { openOperator, placeVaultKey } from '../test-support/stored-credentials.
 import { supplyCommands } from '../test-support/supply-commands.js';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
+
+/** Sends a request whose `x-openkit-request-id` header matches any `input.requestId` field so admission never stops at `bound_input_conflict`. */
+function callBound(
+  core: Core,
+  operation: string,
+  input: Readonly<Record<string, unknown>>,
+  caller: Caller
+) {
+  const requestId = typeof input.requestId === 'string' ? input.requestId : undefined;
+  return core.call(operation, input, caller, requestId);
+}
 
 beforeAll(async () => {
   team = await seedTeam();
@@ -588,8 +600,9 @@ it('refuses standing configuration for workspace.read alone and for a restricted
         },
       ],
     ] as const) {
-      const reply = await core.call(op, input, caller);
+      const reply = await callBound(core, op, input, caller);
       expect(reply.status, op).toBe(403);
+      expect(reply.body?.code, op).not.toBe('bound_input_conflict');
     }
   }
   const wsAfterRefusals = await readStandingConfig(core, administrator.session, wsKey);
@@ -631,8 +644,9 @@ it('refuses standing configuration for workspace.read alone and for a restricted
       },
     ],
   ] as const) {
-    const reply = await core.call(op, input, outsider.session);
+    const reply = await callBound(core, op, input, outsider.session);
     expect(reply.status, op).toBe(403);
+    expect(reply.body?.code, op).not.toBe('bound_input_conflict');
   }
   const outsiderAfter = await readStandingConfig(core, administrator.session, outsiderPrefsKey);
   expect(outsiderAfter.currentRevisionId).toBe(outsiderBefore.currentRevisionId);
@@ -747,9 +761,10 @@ it('refuses cross-owner configuration identically for present and absent targets
   for (let i = 0; i < presentWsCalls.length; i += 1) {
     const [op, presentInput] = presentWsCalls[i]!;
     const [, absentInput] = absentWsCalls[i]!;
-    const presentReply = await core.call(op, presentInput, outsider.session);
-    const absentReply = await core.call(op, absentInput, outsider.session);
+    const presentReply = await callBound(core, op, presentInput, outsider.session);
+    const absentReply = await callBound(core, op, absentInput, outsider.session);
     expect(presentReply.status, op).toBe(403);
+    expect(presentReply.body?.code, op).not.toBe('bound_input_conflict');
     expect(absentReply.status, op).toBe(presentReply.status);
     expect(presentReply.body, op).toEqual(absentReply.body);
     for (const secret of [wsMarker, wsSaved.currentRevisionId!, wsHead.targetGeneration]) {
@@ -806,9 +821,10 @@ it('refuses cross-owner configuration identically for present and absent targets
   for (let i = 0; i < presentUserCalls.length; i += 1) {
     const [op, presentInput] = presentUserCalls[i]!;
     const [, absentInput] = absentUserCalls[i]!;
-    const presentReply = await core.call(op, presentInput, member.session);
-    const absentReply = await core.call(op, absentInput, member.session);
+    const presentReply = await callBound(core, op, presentInput, member.session);
+    const absentReply = await callBound(core, op, absentInput, member.session);
     expect(presentReply.status, op).toBe(403);
+    expect(presentReply.body?.code, op).not.toBe('bound_input_conflict');
     expect(absentReply.status, op).toBe(presentReply.status);
     expect(presentReply.body, op).toEqual(absentReply.body);
     for (const secret of [userMarker, ownerSaved.currentRevisionId!, ownerHead.targetGeneration]) {
@@ -817,7 +833,8 @@ it('refuses cross-owner configuration identically for present and absent targets
   }
 
   // An administrator cannot write another User's preferences (present or absent), while own preferences still work.
-  const adminWriteOther = await core.call(
+  const adminWriteOther = await callBound(
+    core,
     'config.apply',
     {
       requestId: randomUUID(),
@@ -830,7 +847,8 @@ it('refuses cross-owner configuration identically for present and absent targets
     },
     administrator.session
   );
-  const adminWriteAbsent = await core.call(
+  const adminWriteAbsent = await callBound(
+    core,
     'config.apply',
     {
       requestId: randomUUID(),
@@ -844,6 +862,7 @@ it('refuses cross-owner configuration identically for present and absent targets
     administrator.session
   );
   expect(adminWriteOther.status).toBe(403);
+  expect(adminWriteOther.body?.code).not.toBe('bound_input_conflict');
   expect(adminWriteAbsent.status).toBe(403);
   expect(adminWriteOther.body).toEqual(adminWriteAbsent.body);
   expect(adminWriteOther.raw).not.toContain(userMarker);
@@ -1244,19 +1263,22 @@ it('enforces administrator and workspace.configure authority on a Workspace bund
   };
 
   // (1) Non-admin Workspace member (even with workspace.configure) is refused at authorization (403, not 400).
-  const memberBundleReply = await core.call(
+  const memberBundleReply = await callBound(
+    core,
     'config.bundle-apply',
-    bundlePayload,
-    member.session,
-    randomUUID()
+    { ...bundlePayload, requestId: randomUUID() },
+    member.session
   );
   expect(memberBundleReply.status).toBe(403);
-  const memberDryRunReply = await core.call(
+  expect(memberBundleReply.body?.code).not.toBe('bound_input_conflict');
+  const memberDryRunReply = await callBound(
+    core,
     'config.bundle-apply',
     { ...bundlePayload, dryRun: true, requestId: randomUUID() },
     member.session
   );
   expect(memberDryRunReply.status).toBe(403);
+  expect(memberDryRunReply.body?.code).not.toBe('bound_input_conflict');
   const afterMemberRefusal = await readStandingConfig(core, administrator.session, wsSettingsKey);
   expect(afterMemberRefusal.currentRevisionId).toBe(offHead.currentRevisionId);
   expect(afterMemberRefusal.document?.channels).toBe('off');
@@ -1432,4 +1454,579 @@ it('enforces administrator and workspace.configure authority on a Workspace bund
   ).filter((event) => event.action === 'config.bundle-apply' && event.outcome === 'succeeded');
   expect(restrictedAuditsAfter).toHaveLength(restrictedAuditsBefore.length);
   await restrictedCore.stop();
+}, 120_000);
+
+// A-POL-45, A-POL-65, A-POL-75, A-POL-79: subscription requires human administrator identity.
+it('requires human administrator identity for subscription single and bundle publication including preview and replay', async () => {
+  const { administrator } = team;
+  const core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
+  const delegatedOperator = await openOperator(core, administrator);
+
+  const subInstanceId = formatSubscriptionInstanceId('openai-codex', 'primary');
+  const subKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'subscription',
+    instanceId: subInstanceId,
+  };
+  const subDoc1 = {
+    schemaVersion: 1,
+    subscriptionProviderId: 'openai-codex',
+    accountSlotId: 'primary',
+    displayName: 'Primary Codex',
+  };
+  const subDoc1Text = JSON.stringify(subDoc1, null, 2);
+  const subBefore = await readStandingConfig(core, administrator.session, subKey);
+
+  // Single config.apply: delegated server-admin Token (supply class, not human) is refused before write.
+  const delegatedSingle = await callBound(
+    core,
+    'config.apply',
+    {
+      requestId: randomUUID(),
+      key: subKey,
+      targetGeneration: subBefore.targetGeneration,
+      expectedRevisionId: subBefore.currentRevisionId,
+      text: subDoc1Text,
+      remove: false,
+      reason: 'Delegated operator must not publish subscription.',
+    },
+    delegatedOperator
+  );
+  expect(delegatedSingle.status).toBe(403);
+  expect(delegatedSingle.body?.code).not.toBe('bound_input_conflict');
+  expect((await readStandingConfig(core, administrator.session, subKey)).currentRevisionId).toBe(
+    subBefore.currentRevisionId
+  );
+
+  // Human administrator succeeds on single config.apply, and replay checks current identity class.
+  const subSingleReqId = randomUUID();
+  const subSinglePayload = {
+    requestId: subSingleReqId,
+    key: subKey,
+    targetGeneration: subBefore.targetGeneration,
+    expectedRevisionId: subBefore.currentRevisionId,
+    text: subDoc1Text,
+    remove: false,
+    reason: 'Human administrator publishes subscription.',
+  };
+  const humanSingle = ok(
+    await core.call('config.apply', subSinglePayload, administrator.session, subSingleReqId)
+  ) as {
+    outcome: string;
+    revisionId: string;
+    decisionId: string;
+    auditEventId: string;
+  };
+  expect(humanSingle.outcome).toBe('active');
+
+  const delegatedSingleReplay = await core.call(
+    'config.apply',
+    subSinglePayload,
+    delegatedOperator,
+    subSingleReqId
+  );
+  expect(delegatedSingleReplay.status).toBe(403);
+  for (const secret of [
+    humanSingle.revisionId,
+    humanSingle.decisionId,
+    humanSingle.auditEventId,
+    'Primary Codex',
+  ]) {
+    expect(delegatedSingleReplay.raw).not.toContain(secret);
+  }
+  const humanSingleReplay = ok(
+    await core.call('config.apply', subSinglePayload, administrator.session, subSingleReqId)
+  ) as { revisionId: string };
+  expect(humanSingleReplay.revisionId).toBe(humanSingle.revisionId);
+
+  // Export a schema-valid Server bundle containing only this subscription document.
+  const exported = ok(
+    await core.call(
+      'config.bundle-export',
+      { scopeKind: 'server', ownerId: 'server' },
+      administrator.session
+    )
+  ) as {
+    manifest: {
+      schemaVersion: number;
+      scopeKind: string;
+      ownerId: string;
+      exportedAt: string;
+      documents: Array<{ kind: string; instanceId: string; path: string }>;
+    };
+    files: Record<string, string>;
+  };
+  const subEntry = exported.manifest.documents.find(
+    (doc) => doc.kind === 'subscription' && doc.instanceId === subInstanceId
+  );
+  expect(subEntry).toBeTruthy();
+  const subManifest = { ...exported.manifest, documents: [subEntry!] };
+  const subFiles = { [subEntry!.path]: exported.files[subEntry!.path]! };
+
+  // Move live subscription to a distinct displayName so the bundle commit performs a real change.
+  const afterSingle = await readStandingConfig(core, administrator.session, subKey);
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    subKey,
+    { ...subDoc1, displayName: 'Updated Before Bundle' },
+    afterSingle,
+    'Update subscription before Server bundle apply.'
+  );
+  const beforeBundle = await readStandingConfig(core, administrator.session, subKey);
+  const subBundleReqId = randomUUID();
+  const subBundlePayload = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    targetGeneration: beforeBundle.targetGeneration,
+    expectedRevisions: { [`subscription/${subInstanceId}`]: beforeBundle.currentRevisionId },
+    manifest: subManifest,
+    files: subFiles,
+    dryRun: false,
+    reason: 'Apply Server bundle carrying subscription.',
+    requestId: subBundleReqId,
+  };
+
+  // Server preview (dryRun: true) and commit (dryRun: false) checked separately.
+  const delegatedSubPreview = await callBound(
+    core,
+    'config.bundle-apply',
+    { ...subBundlePayload, dryRun: true, requestId: randomUUID() },
+    delegatedOperator
+  );
+  expect(delegatedSubPreview.status).toBe(403);
+  expect(delegatedSubPreview.body?.code).not.toBe('bound_input_conflict');
+  const delegatedSubCommit = await callBound(
+    core,
+    'config.bundle-apply',
+    { ...subBundlePayload, requestId: randomUUID() },
+    delegatedOperator
+  );
+  expect(delegatedSubCommit.status).toBe(403);
+  expect(delegatedSubCommit.body?.code).not.toBe('bound_input_conflict');
+  expect((await readStandingConfig(core, administrator.session, subKey)).currentRevisionId).toBe(
+    beforeBundle.currentRevisionId
+  );
+
+  const humanPreview = ok(
+    await callBound(
+      core,
+      'config.bundle-apply',
+      { ...subBundlePayload, dryRun: true, requestId: randomUUID() },
+      administrator.session
+    )
+  ) as { dryRun: boolean; missingBindings: string[] };
+  expect(humanPreview.dryRun).toBe(true);
+  expect(humanPreview.missingBindings).toEqual([]);
+  expect((await readStandingConfig(core, administrator.session, subKey)).currentRevisionId).toBe(
+    beforeBundle.currentRevisionId
+  );
+
+  const humanCommit = ok(
+    await core.call('config.bundle-apply', subBundlePayload, administrator.session, subBundleReqId)
+  ) as {
+    dryRun: boolean;
+    missingBindings: string[];
+    results: Array<{ revisionId: string | null }>;
+  };
+  expect(humanCommit.dryRun).toBe(false);
+  expect(humanCommit.missingBindings).toEqual([]);
+  const committedBundleRev = humanCommit.results[0]?.revisionId;
+  expect(committedBundleRev).toMatch(/^sha256:/);
+  expect(
+    (await readStandingConfig(core, administrator.session, subKey)).document?.displayName
+  ).toBe('Primary Codex');
+
+  // Replay of committed bundle: delegated operator refused with zero evidence; human replays cleanly.
+  const delegatedBundleReplay = await core.call(
+    'config.bundle-apply',
+    subBundlePayload,
+    delegatedOperator,
+    subBundleReqId
+  );
+  expect(delegatedBundleReplay.status).toBe(403);
+  expect(delegatedBundleReplay.raw).not.toContain(committedBundleRev!);
+  expect(delegatedBundleReplay.raw).not.toContain('Primary Codex');
+  const humanBundleReplay = ok(
+    await core.call('config.bundle-apply', subBundlePayload, administrator.session, subBundleReqId)
+  ) as { results: Array<{ revisionId: string | null }> };
+  expect(humanBundleReplay.results[0]?.revisionId).toBe(committedBundleRev);
+  await core.stop();
+}, 120_000);
+
+// A-POL-45, A-POL-65, A-POL-75, A-POL-79: supply.catalog requires supply credential class on Server and Workspace.
+it('requires supply credential class for supply.catalog single and bundle publication on Server and Workspace scopes including preview and replay', async () => {
+  const { administrator, workspaceId } = team;
+  const core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
+
+  // Non-delegated server-admin Token (active admin, NOT supply class) vs delegated server-admin Token (supply class).
+  const nonDelegatedIssued = ok(
+    await core.call(
+      'token.create',
+      {
+        scope: 'server-admin',
+        workspaceIds: [],
+        ownerUserId: administrator.userId,
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      },
+      administrator.session
+    )
+  ) as { token: string; record: { tokenId: string } };
+  const nonDelegatedAdmin: Caller = { authorization: `Bearer ${nonDelegatedIssued.token}` };
+  ok(await core.call('config.list', { scopeKind: 'server', ownerId: 'server' }, nonDelegatedAdmin));
+
+  const delegatedIssued = ok(
+    await core.call(
+      'token.create',
+      {
+        scope: 'server-admin',
+        workspaceIds: [],
+        ownerUserId: administrator.userId,
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      },
+      administrator.session
+    )
+  ) as { token: string; record: { tokenId: string } };
+  ok(
+    await core.call(
+      'token.set-delegation',
+      { tokenId: delegatedIssued.record.tokenId, enabled: true },
+      administrator.session
+    )
+  );
+  const delegatedAdmin: Caller = { authorization: `Bearer ${delegatedIssued.token}` };
+
+  // --- 1. Server scope supply.catalog/default (single + bundle preview/commit + replay) ---
+  const serverCatalogKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'supply.catalog',
+    instanceId: 'default',
+  };
+  const serverCatalogDoc = { schemaVersion: 2, scope: 'server' };
+  const serverCatalogText = JSON.stringify(serverCatalogDoc, null, 2);
+  const serverBefore = await readStandingConfig(core, administrator.session, serverCatalogKey);
+
+  const nonDelegatedServerSingle = await callBound(
+    core,
+    'config.apply',
+    {
+      requestId: randomUUID(),
+      key: serverCatalogKey,
+      targetGeneration: serverBefore.targetGeneration,
+      expectedRevisionId: serverBefore.currentRevisionId,
+      text: serverCatalogText,
+      remove: false,
+      reason: 'Non-delegated admin must not write Server supply.catalog.',
+    },
+    nonDelegatedAdmin
+  );
+  expect(nonDelegatedServerSingle.status).toBe(403);
+  expect(nonDelegatedServerSingle.body?.code).not.toBe('bound_input_conflict');
+
+  const serverSingleReqId = randomUUID();
+  const serverSinglePayload = {
+    requestId: serverSingleReqId,
+    key: serverCatalogKey,
+    targetGeneration: serverBefore.targetGeneration,
+    expectedRevisionId: serverBefore.currentRevisionId,
+    text: serverCatalogText,
+    remove: false,
+    reason: 'Delegated operator writes Server supply.catalog.',
+  };
+  const serverSingle = ok(
+    await core.call('config.apply', serverSinglePayload, delegatedAdmin, serverSingleReqId)
+  ) as { outcome: string; revisionId: string; decisionId: string; auditEventId: string };
+  expect(serverSingle.outcome).toBe('active');
+
+  const nonDelegatedServerReplay = await core.call(
+    'config.apply',
+    serverSinglePayload,
+    nonDelegatedAdmin,
+    serverSingleReqId
+  );
+  expect(nonDelegatedServerReplay.status).toBe(403);
+  for (const secret of [
+    serverSingle.revisionId,
+    serverSingle.decisionId,
+    serverSingle.auditEventId,
+  ]) {
+    expect(nonDelegatedServerReplay.raw).not.toContain(secret);
+  }
+  expect(
+    (
+      ok(
+        await core.call('config.apply', serverSinglePayload, delegatedAdmin, serverSingleReqId)
+      ) as { revisionId: string }
+    ).revisionId
+  ).toBe(serverSingle.revisionId);
+
+  const serverExported = ok(
+    await core.call(
+      'config.bundle-export',
+      { scopeKind: 'server', ownerId: 'server' },
+      administrator.session
+    )
+  ) as {
+    manifest: { documents: Array<{ kind: string; instanceId: string; path: string }> };
+    files: Record<string, string>;
+  };
+  const serverSupplyEntry = serverExported.manifest.documents.find(
+    (doc) => doc.kind === 'supply.catalog' && doc.instanceId === 'default'
+  );
+  expect(serverSupplyEntry).toBeTruthy();
+  const serverSupplyManifest = { ...serverExported.manifest, documents: [serverSupplyEntry!] };
+  const serverSupplyFiles = {
+    [serverSupplyEntry!.path]: serverExported.files[serverSupplyEntry!.path]!,
+  };
+  const serverHeadBeforeBundle = await readStandingConfig(
+    core,
+    administrator.session,
+    serverCatalogKey
+  );
+  const serverBundleReqId = randomUUID();
+  const serverBundlePayload = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    targetGeneration: serverHeadBeforeBundle.targetGeneration,
+    expectedRevisions: { 'supply.catalog/default': serverHeadBeforeBundle.currentRevisionId },
+    manifest: serverSupplyManifest,
+    files: serverSupplyFiles,
+    dryRun: false,
+    reason: 'Apply Server bundle carrying supply.catalog.',
+    requestId: serverBundleReqId,
+  };
+
+  // Server preview vs commit separately.
+  const nonDelegatedServerPreview = await callBound(
+    core,
+    'config.bundle-apply',
+    { ...serverBundlePayload, dryRun: true, requestId: randomUUID() },
+    nonDelegatedAdmin
+  );
+  expect(nonDelegatedServerPreview.status).toBe(403);
+  expect(nonDelegatedServerPreview.body?.code).not.toBe('bound_input_conflict');
+  const nonDelegatedServerBundle = await callBound(
+    core,
+    'config.bundle-apply',
+    { ...serverBundlePayload, requestId: randomUUID() },
+    nonDelegatedAdmin
+  );
+  expect(nonDelegatedServerBundle.status).toBe(403);
+  expect(nonDelegatedServerBundle.body?.code).not.toBe('bound_input_conflict');
+  const serverPreview = ok(
+    await callBound(
+      core,
+      'config.bundle-apply',
+      { ...serverBundlePayload, dryRun: true, requestId: randomUUID() },
+      delegatedAdmin
+    )
+  ) as { dryRun: boolean; missingBindings: string[] };
+  expect(serverPreview.dryRun).toBe(true);
+  expect(serverPreview.missingBindings).toEqual([]);
+  const serverBundleCommit = ok(
+    await core.call('config.bundle-apply', serverBundlePayload, delegatedAdmin, serverBundleReqId)
+  ) as { dryRun: boolean; results: Array<{ revisionId: string | null }> };
+  expect(serverBundleCommit.dryRun).toBe(false);
+  const serverBundleRev = serverBundleCommit.results[0]?.revisionId;
+  expect(serverBundleRev).toMatch(/^sha256:/);
+  const nonDelegatedServerBundleReplay = await core.call(
+    'config.bundle-apply',
+    serverBundlePayload,
+    nonDelegatedAdmin,
+    serverBundleReqId
+  );
+  expect(nonDelegatedServerBundleReplay.status).toBe(403);
+  expect(nonDelegatedServerBundleReplay.raw).not.toContain(serverBundleRev!);
+
+  // --- 2. Workspace scope supply.catalog/default (single + bundle + replay after delegation revoked) ---
+  const wsCatalogKey = {
+    scopeKind: 'workspace' as const,
+    ownerId: workspaceId,
+    kind: 'supply.catalog',
+    instanceId: 'default',
+  };
+  const wsCatalogDoc = { schemaVersion: 2, scope: 'workspace' };
+  const wsCatalogText = JSON.stringify(wsCatalogDoc, null, 2);
+  const wsBefore = await readStandingConfig(core, administrator.session, wsCatalogKey);
+
+  const nonDelegatedWsSingle = await callBound(
+    core,
+    'config.apply',
+    {
+      requestId: randomUUID(),
+      key: wsCatalogKey,
+      targetGeneration: wsBefore.targetGeneration,
+      expectedRevisionId: wsBefore.currentRevisionId,
+      text: wsCatalogText,
+      remove: false,
+      reason: 'Non-delegated admin must not write Workspace supply.catalog.',
+    },
+    nonDelegatedAdmin
+  );
+  expect(nonDelegatedWsSingle.status).toBe(403);
+  expect(nonDelegatedWsSingle.body?.code).not.toBe('bound_input_conflict');
+
+  const wsSingleReqId = randomUUID();
+  const wsSinglePayload = {
+    requestId: wsSingleReqId,
+    key: wsCatalogKey,
+    targetGeneration: wsBefore.targetGeneration,
+    expectedRevisionId: wsBefore.currentRevisionId,
+    text: wsCatalogText,
+    remove: false,
+    reason: 'Delegated operator writes Workspace supply.catalog.',
+  };
+  const wsSingle = ok(
+    await core.call('config.apply', wsSinglePayload, delegatedAdmin, wsSingleReqId)
+  ) as { outcome: string; revisionId: string; decisionId: string; auditEventId: string };
+  expect(wsSingle.outcome).toBe('active');
+
+  const wsExported = ok(
+    await core.call(
+      'config.bundle-export',
+      { scopeKind: 'workspace', ownerId: workspaceId },
+      administrator.session
+    )
+  ) as {
+    manifest: { documents: Array<{ kind: string; instanceId: string; path: string }> };
+    files: Record<string, string>;
+  };
+  const wsSupplyEntry = wsExported.manifest.documents.find(
+    (doc) => doc.kind === 'supply.catalog' && doc.instanceId === 'default'
+  );
+  expect(wsSupplyEntry).toBeTruthy();
+  const wsSupplyManifest = { ...wsExported.manifest, documents: [wsSupplyEntry!] };
+  const wsSupplyFiles = { [wsSupplyEntry!.path]: wsExported.files[wsSupplyEntry!.path]! };
+  const wsHeadBeforeBundle = await readStandingConfig(core, administrator.session, wsCatalogKey);
+  const wsBundleReqId = randomUUID();
+  const wsBundlePayload = {
+    scopeKind: 'workspace' as const,
+    ownerId: workspaceId,
+    targetGeneration: wsHeadBeforeBundle.targetGeneration,
+    expectedRevisions: { 'supply.catalog/default': wsHeadBeforeBundle.currentRevisionId },
+    manifest: wsSupplyManifest,
+    files: wsSupplyFiles,
+    dryRun: false,
+    reason: 'Apply Workspace bundle carrying supply.catalog.',
+    requestId: wsBundleReqId,
+  };
+
+  const nonDelegatedWsPreview = await callBound(
+    core,
+    'config.bundle-apply',
+    { ...wsBundlePayload, dryRun: true, requestId: randomUUID() },
+    nonDelegatedAdmin
+  );
+  expect(nonDelegatedWsPreview.status).toBe(403);
+  expect(nonDelegatedWsPreview.body?.code).not.toBe('bound_input_conflict');
+  const nonDelegatedWsBundle = await callBound(
+    core,
+    'config.bundle-apply',
+    { ...wsBundlePayload, requestId: randomUUID() },
+    nonDelegatedAdmin
+  );
+  expect(nonDelegatedWsBundle.status).toBe(403);
+  expect(nonDelegatedWsBundle.body?.code).not.toBe('bound_input_conflict');
+  const wsBundleCommit = ok(
+    await core.call('config.bundle-apply', wsBundlePayload, delegatedAdmin, wsBundleReqId)
+  ) as { dryRun: boolean; results: Array<{ revisionId: string | null }> };
+  expect(wsBundleCommit.dryRun).toBe(false);
+  const wsBundleRev = wsBundleCommit.results[0]?.revisionId;
+  expect(wsBundleRev).toMatch(/^sha256:/);
+
+  // Revoke delegation on the operator Token: replay of its own committed single & bundle keys must be refused.
+  ok(
+    await core.call(
+      'token.set-delegation',
+      { tokenId: delegatedIssued.record.tokenId, enabled: false },
+      administrator.session
+    )
+  );
+  const revokedSingleReplay = await core.call(
+    'config.apply',
+    wsSinglePayload,
+    delegatedAdmin,
+    wsSingleReqId
+  );
+  expect(revokedSingleReplay.status).toBe(403);
+  for (const secret of [wsSingle.revisionId, wsSingle.decisionId, wsSingle.auditEventId]) {
+    expect(revokedSingleReplay.raw).not.toContain(secret);
+  }
+  const revokedBundleReplay = await core.call(
+    'config.bundle-apply',
+    wsBundlePayload,
+    delegatedAdmin,
+    wsBundleReqId
+  );
+  expect(revokedBundleReplay.status).toBe(403);
+  expect(revokedBundleReplay.raw).not.toContain(wsBundleRev!);
+
+  // Human administrator control still succeeds on Workspace supply.catalog/default.
+  const wsHeadAfter = await readStandingConfig(core, administrator.session, wsCatalogKey);
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    wsCatalogKey,
+    wsCatalogDoc,
+    wsHeadAfter,
+    'Human administrator control on Workspace supply.catalog.'
+  );
+  await core.stop();
+}, 120_000);
+
+// A-POL-60, A-POL-75: unfiltered config.list respects a Server restriction identically to explicit technical list.
+it('enforces technical config.list parity when a current administrator has a Server restriction', async () => {
+  const { administrator, workspaceId } = team;
+  const dataRoot = await copyRoot(team.dataRoot);
+  const wsDataSourcesKey = {
+    scopeKind: 'workspace' as const,
+    ownerId: workspaceId,
+    kind: 'workspace.data-sources',
+    instanceId: 'default',
+  };
+
+  // Seed workspace.data-sources/default before restricting administrator's Server api.call.
+  const setupCore = await startCore({ dataRoot, mode: 'server' });
+  const dsBefore = await readStandingConfig(setupCore, administrator.session, wsDataSourcesKey);
+  await applyStandingConfig(
+    setupCore,
+    administrator.session,
+    wsDataSourcesKey,
+    { schemaVersion: 2, sources: [] },
+    dsBefore,
+    'Seed workspace.data-sources/default for technical list parity check.'
+  );
+  await setupCore.stop();
+
+  await arrangePolicy(dataRoot, administrator.userId, [
+    restrictionOf(administrator.userId, ['api.call']),
+  ]);
+  const core = await startCore({ dataRoot, mode: 'server' });
+
+  // Administrator still holds workspace.read on the Workspace, while explicit technical list is refused.
+  ok(await core.call('workspace.read', { workspaceId }, administrator.session));
+  const explicitTechnical = await core.call(
+    'config.list',
+    { scopeKind: 'workspace', ownerId: workspaceId, kind: 'workspace.data-sources' },
+    administrator.session
+  );
+  expect(explicitTechnical.status).toBe(403);
+
+  // Unfiltered Workspace config.list must not disclose technical kinds refused by explicit technical list.
+  const unfiltered = await core.call(
+    'config.list',
+    { scopeKind: 'workspace', ownerId: workspaceId },
+    administrator.session
+  );
+  if (unfiltered.status === 200) {
+    const slots = (
+      unfiltered.body.items as Array<{ key: { kind: string; instanceId: string } }>
+    ).map((item) => `${item.key.kind}/${item.key.instanceId}`);
+    expect(slots).toEqual(['workspace.settings/default']);
+  } else {
+    expect(unfiltered.status).toBe(403);
+  }
+  await core.stop();
 }, 120_000);

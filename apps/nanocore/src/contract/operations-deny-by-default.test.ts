@@ -33,6 +33,27 @@ const WELL_FORMED: Readonly<Record<string, Readonly<Record<string, unknown>>>> =
   'config.export': { key: gateway },
   'config.validate': { key: gateway },
   'config.apply': { key: gateway },
+  'administration.connector-stage': {
+    declaration: {
+      kind: 'http-openapi',
+      authentication: { kind: 'none' },
+      actions: [
+        {
+          id: 'lookup',
+          purpose: 'Find an item.',
+          effect: 'read',
+          objectType: 'item',
+          targets: ['itemId'],
+          dataClass: 'workspace',
+          openapi: {
+            method: 'GET',
+            path: '/items',
+            response: { successStatus: [200], emptyBody: true },
+          },
+        },
+      ],
+    },
+  },
   'action.connector-check': {
     entryId: 'orders',
     endpoint: 'https://orders.example.test',
