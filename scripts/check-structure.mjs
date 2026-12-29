@@ -254,6 +254,18 @@ function main() {
       if (args.root === REPO_ROOT && !args.report) {
         checkLifecycleRepository();
         checkCoreBuild();
+        const compiler = 'apps/nanocore/src/catalog/connector-compiler.ts';
+        const source = readFileSync(join(REPO_ROOT, compiler), 'utf8');
+        const retired = [
+          'toPublicJsonSchema(openapi.response.schema)',
+          'v.length > schema.maxLength',
+          'schema.const.length > schema.maxLength',
+          'value.length > schema.maxLength',
+        ].filter((call) => source.includes(call));
+        if (retired.length)
+          throw Error(
+            `${compiler}: retired connector checks: ${retired.join(', ')}. Allowed modules: []`
+          );
         const transport = 'packages/core-client/src/transport.ts';
         if (readFileSync(join(REPO_ROOT, transport), 'utf8').includes('await admitContract()'))
           throw Error(

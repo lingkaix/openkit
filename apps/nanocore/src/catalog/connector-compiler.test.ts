@@ -6,6 +6,7 @@ import type {
   ConnectorConnection,
   ConnectorDeclaration,
 } from '@openkit/config-schema/action-declaration';
+import { Ajv2020 } from 'ajv/dist/2020.js';
 import { describe, expect, it, vi } from 'vitest';
 import { testEntityId } from '../test-support/entity-ids.js';
 import {
@@ -461,6 +462,98 @@ describe('general HTTP-OpenAPI connector compiler and preview', () => {
 
   const notice = (pin = makePin(baseDeclaration(), 1)) =>
     prepareConnectorCall(pin, { channelId: 'ch-1', body: 'hello', expectedEtag: '"v1"' });
+
+  it('describes required fixed response fields without offering fixed inputs', async () => {
+    const action = baseDeclaration().actions[1]!;
+    const declaration = baseDeclaration({
+      actions: [
+        {
+          ...action,
+          openapi: {
+            ...action.openapi,
+            response: {
+              successStatus: [200],
+              schema: {
+                type: 'object',
+                properties: {
+                  ok: { const: true },
+                  count: { type: 'integer', minimum: 0, maximum: 10 },
+                },
+                required: ['ok', 'count'],
+              },
+            },
+          },
+        },
+      ],
+    });
+    const { callerInputSchema, outputSchema } =
+      compileConnectorDeclaration(declaration).actions[0]!;
+    expect(callerInputSchema.properties).not.toHaveProperty('mode');
+    expect(callerInputSchema.properties).not.toHaveProperty('account');
+    const validate = new Ajv2020().compile(outputSchema!);
+    const exchange = vi.fn(async () => Response.json({ ok: true, count: 2 }));
+    const { result } = await notice(makePin(declaration, 0)).dispatch({
+      secret: 'synthetic-token',
+      signal: new AbortController().signal,
+      recheckAdmission: () => {},
+      exchange,
+    });
+    expect(exchange).toHaveBeenCalledOnce();
+    expect(result).toEqual({ ok: true, count: 2 });
+    expect(validate(result)).toBe(true);
+    expect(validate({ count: 2 })).toBe(false);
+    expect(validate({ ok: false, count: 2 })).toBe(false);
+  });
+
+  it('counts Unicode code points in connector arguments and successful write replies', async () => {
+    const action = baseDeclaration().actions[1]!;
+    const body = action.openapi.requestBody!;
+    const label = { type: 'string', maxLength: 1 } as const;
+    const declaration = baseDeclaration({
+      actions: [
+        {
+          ...action,
+          openapi: {
+            ...action.openapi,
+            requestBody: {
+              ...body,
+              schema: { ...body.schema, properties: { ...body.schema.properties, body: label } },
+            },
+            response: {
+              successStatus: [200],
+              schema: {
+                type: 'object',
+                properties: {
+                  label,
+                  marks: {
+                    type: 'array',
+                    maxItems: 1,
+                    items: { ...label, enum: ['🍇'], const: '🍇' },
+                  },
+                },
+                required: ['label', 'marks'],
+              },
+            },
+          },
+        },
+      ],
+    });
+    const pin = makePin(declaration, 0);
+    const args = { channelId: 'ch-1', body: '🍇', expectedEtag: '"v1"' };
+    expect(() => prepareConnectorCall(pin, { ...args, body: '🍇🍇' })).toThrow(/string argument/i);
+    const reply = { label: '🍇', marks: ['🍇'] };
+    const exchange = vi.fn(async () => Response.json(reply));
+    const { result } = await prepareConnectorCall(pin, args).dispatch({
+      secret: 'synthetic-token',
+      signal: new AbortController().signal,
+      recheckAdmission: () => {},
+      exchange,
+    });
+    expect(exchange).toHaveBeenCalledOnce();
+    expect(result).toEqual(reply);
+    const { outputSchema } = compileConnectorDeclaration(declaration).actions[0]!;
+    expect(new Ajv2020().validate(outputSchema!, result)).toBe(true);
+  });
 
   it.each(['Z', 'ZX', 'ZXQ'])(
     'withholds a short credential echoed in a declared field (%#)',

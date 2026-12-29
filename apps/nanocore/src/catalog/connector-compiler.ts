@@ -62,6 +62,15 @@ function isConnectionFieldRef(
   return 'connectionField' in schema;
 }
 
+/** JSON Schema maxLength counts Unicode code points. Stop at the first excess point. */
+function exceedsMaxLength(value: string, maximum: number): boolean {
+  let count = 0;
+  for (const _ of value) {
+    if (++count > maximum) return true;
+  }
+  return false;
+}
+
 function validateStrictSchemaBounds(schema: StrictJsonSchema, depth = 0): void {
   if (depth > 10) invalid('Action JSON Schema nesting exceeds the limit.');
   if (isConnectionFieldRef(schema)) return;
@@ -100,7 +109,12 @@ function validateStrictSchemaBounds(schema: StrictJsonSchema, depth = 0): void {
       return;
     }
     if (schema.type === 'string') {
+      if (schema.enum?.some((v) => exceedsMaxLength(v, schema.maxLength))) {
+        invalid('String enum member exceeds maxLength.');
+      }
       if (schema.const !== undefined) {
+        if (exceedsMaxLength(schema.const, schema.maxLength))
+          invalid('Constant string exceeds maxLength.');
         if (schema.enum && !schema.enum.includes(schema.const)) {
           invalid('Constant string is not in enum.');
         }
@@ -182,14 +196,18 @@ function extractPathPlaceholders(path: string): string[] {
   return names;
 }
 
-function toPublicJsonSchema(schema: StrictJsonSchema): Record<string, unknown> | null {
-  if (isConstSchema(schema) || isConnectionFieldRef(schema)) return null;
+function toPublicJsonSchema(
+  schema: StrictJsonSchema,
+  role: 'input' | 'output'
+): Record<string, unknown> | null {
+  if (isConnectionFieldRef(schema)) return null;
+  if (isConstSchema(schema)) return role === 'output' ? { ...schema } : null;
   if ('type' in schema) {
     if (schema.type === 'object') {
       const properties: Record<string, unknown> = {};
       const required: string[] = [];
       for (const [key, child] of Object.entries(schema.properties)) {
-        const publicChild = toPublicJsonSchema(child);
+        const publicChild = toPublicJsonSchema(child, role);
         if (publicChild !== null) {
           properties[key] = publicChild;
           if (schema.required?.includes(key)) required.push(key);
@@ -204,7 +222,7 @@ function toPublicJsonSchema(schema: StrictJsonSchema): Record<string, unknown> |
       };
     }
     if (schema.type === 'array') {
-      const items = toPublicJsonSchema(schema.items);
+      const items = toPublicJsonSchema(schema.items, role);
       if (items === null) invalid('Array items cannot be pure const or connectionField.');
       return {
         type: 'array',
@@ -260,7 +278,7 @@ function collectBodyBindings(
         );
       }
     }
-    const pub = toPublicJsonSchema(child);
+    const pub = toPublicJsonSchema(child, 'input');
     if (pub !== null) {
       callerInputs.push({
         place: 'body',
@@ -321,7 +339,7 @@ function compileSingleAction(
         reservedCallerNames.add(param.name);
         targetCandidates.add(param.name);
       } else {
-        const pub = toPublicJsonSchema(param.schema);
+        const pub = toPublicJsonSchema(param.schema, 'input');
         if (!pub) invalid(`Invalid path parameter schema: ${param.name}`);
         if (Object.hasOwn(callerInputProperties, param.name)) {
           invalid(`Duplicate caller input name: ${param.name}`);
@@ -349,7 +367,7 @@ function compileSingleAction(
         reservedCallerNames.add(param.name);
         targetCandidates.add(param.name);
       } else {
-        const pub = toPublicJsonSchema(param.schema);
+        const pub = toPublicJsonSchema(param.schema, 'input');
         if (!pub) invalid(`Invalid query parameter schema: ${param.name}`);
         if (Object.hasOwn(callerInputProperties, param.name)) {
           invalid(`Duplicate caller input name: ${param.name}`);
@@ -440,7 +458,7 @@ function compileSingleAction(
       targetCandidates.add(cb.connectionField);
     }
     // Expose top-level caller-supplied body fields on callerInputSchema (without const/connectionField).
-    const pubBody = toPublicJsonSchema(openapi.requestBody.schema);
+    const pubBody = toPublicJsonSchema(openapi.requestBody.schema, 'input');
     if (pubBody && typeof pubBody.properties === 'object' && pubBody.properties !== null) {
       const pubProps = pubBody.properties as Record<string, unknown>;
       const pubReq = (pubBody.required as string[] | undefined) ?? [];
@@ -503,6 +521,9 @@ function compileSingleAction(
     }
   }
 
+  const outputSchema = openapi.response.schema
+    ? toPublicJsonSchema(openapi.response.schema, 'output')
+    : null;
   const callerInputSchema = {
     type: 'object',
     properties: callerInputProperties,
@@ -952,6 +973,16 @@ function encodePathSegmentStrict(value: unknown): string {
 
 function validateScalarInput(schema: StrictJsonSchema, value: unknown): string | number | boolean {
   if (!('type' in schema)) invalid('Expected scalar input schema.');
+  if (schema.type === 'string') {
+    if (
+      typeof value !== 'string' ||
+      exceedsMaxLength(value, schema.maxLength) ||
+      (schema.enum && !schema.enum.includes(value))
+    ) {
+      invalid('Invalid string argument.');
+    }
+    return value;
+  }
   if (schema.type === 'number' || schema.type === 'integer') {
     if (
       typeof value !== 'number' ||
