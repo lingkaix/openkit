@@ -1811,11 +1811,12 @@ function GatewayEditor({
             />
           ) : null}
           {target.type !== 'preset' ? (
-            <details spellCheck={false} {...(target.type === 'metadata' ? { open: true } : {})}>
+            <details {...(target.type === 'metadata' ? { open: true } : {})}>
               <summary className="cursor-pointer text-sm text-fg">
                 {target.type === 'metadata' ? 'Extension source' : 'Route source'}
               </summary>
               <TextAreaField
+                spellCheck="false"
                 label={
                   target.type === 'metadata' ? 'Extension metadata JSON' : 'Ordered routes JSON'
                 }
