@@ -91,7 +91,6 @@ export * from './vault-use.js';
 export * from './worker-environment.js';
 export { WORKER_OPERATION_DEFINITIONS } from './worker-operations.js';
 export * from './workers.js';
-export * from './workspace-archive-history.js';
 export * from './workspace-archive-operations.js';
 export * from './workspace-freeze.js';
 export * from './workspace-lifecycle-operations.js';

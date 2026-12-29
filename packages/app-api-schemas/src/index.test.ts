@@ -43,7 +43,6 @@ import {
   AppDiagnosticsClientResponseSchema,
   AppDiagnosticsResponseSchema,
   AppSearchResponseSchema,
-  ArchivedGitPushRecordSchema,
   AuthGetSessionResponseSchema,
   AuthGetSessionResultSchema,
   AuthSignInEmailResponseSchema,
@@ -3473,51 +3472,6 @@ describe('app api schemas', () => {
     for (const override of [{ providerId: 'caller-provider' }, { model: 'caller-model' }]) {
       expect(schema.safeParse({ ...input, ...override }).success).toBe(false);
     }
-  });
-
-  it('preserves ordinary Git push summaries and rejects host paths', () => {
-    const pushRecord = {
-      id: 'gpr_1',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      repositoryResourceId: 'repo_default',
-      approvalRowId: 'har_1',
-      policyDecisionId: 'pd_00000000-0000-7a55-84b6-910265042f6b',
-      actorId: 'usr_00000000-0000-7e68-8ab1-8dcac1be1b5b',
-      remoteSummary: 'GitHub repository openkit on origin',
-      sourceRef: 'HEAD',
-      targetBranch: 'main',
-      commitIds: ['abc123'],
-      reviewIds: ['swr_1'],
-      remoteHeadBefore: 'def456',
-      remoteHeadAfter: 'abc123',
-      outcome: 'pushed',
-      errorSummary: null,
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    };
-
-    expect(ArchivedGitPushRecordSchema.parse(pushRecord).outcome).toBe('pushed');
-    expect(
-      ArchivedGitPushRecordSchema.parse({
-        ...pushRecord,
-        errorSummary: 'Git push refused because V1 supports GitHub remotes only.',
-        outcome: 'unsupported-provider',
-        remoteHeadAfter: null,
-        remoteHeadBefore: null,
-      }).outcome
-    ).toBe('unsupported-provider');
-    expect(
-      ArchivedGitPushRecordSchema.safeParse({
-        ...pushRecord,
-        remoteSummary: 'GitHub repository at /Users/example/openkit',
-      }).success
-    ).toBe(false);
-    expect(
-      ArchivedGitPushRecordSchema.safeParse({
-        ...pushRecord,
-        errorSummary: 'public fixture ghp_FAKE_11',
-      }).success
-    ).toBe(true);
   });
 
   it('rejects raw-secret-shaped strings from setup diagnostics responses', () => {
