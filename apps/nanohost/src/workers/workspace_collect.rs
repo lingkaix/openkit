@@ -4324,6 +4324,12 @@ mod tests {
             "attemptNonce": "nonce-1",
             "hasCredentialChecks": true
         });
+        let mut bad_scope = spec.clone();
+        bad_scope["scopeDigest"] = json!("sha256:ABCD");
+        assert!(crate::contract::Contract::parse_transfer_spec(&bad_scope).is_err());
+        let mut bad_generation = spec.clone();
+        bad_generation["attachmentGeneration"] = json!(0);
+        assert!(crate::contract::Contract::parse_transfer_spec(&bad_generation).is_err());
         struct FakeChecksFetcher;
         impl CollectChecksFetcher for FakeChecksFetcher {
             fn fetch_checks<'a>(
@@ -5576,6 +5582,19 @@ mod tests {
             value.as_object_mut().unwrap().remove(key);
             reject(value);
         }
+        let mut baseline = valid_command();
+        baseline["mode"] = json!("baseline");
+        baseline["previousHead"] = json!(null);
+        reject(baseline);
+        let mut bad_storage = valid_command();
+        bad_storage["storageRef"] = json!(" storage-one");
+        reject(bad_storage);
+        let mut bad_sandbox = valid_command();
+        bad_sandbox["sandboxId"] = json!("a".repeat(513));
+        reject(bad_sandbox);
+        let mut bad_request = valid_command();
+        bad_request["requestId"] = json!("A".repeat(64));
+        reject(bad_request);
         let mut bad_hex = valid_command();
         bad_hex["acceptedBase"]["tree"] = json!("0123456789ABCDEF0123456789abcdef01234567");
         reject(bad_hex);
