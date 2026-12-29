@@ -33,6 +33,10 @@ import {
   type ConfigApplyTextResult,
   configStorageOperations,
 } from '../storage-operations/config.js';
+import {
+  type StandingConfigReadSet,
+  selectReviewedWriteReadSet,
+} from '../test-support/core-process.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { createVaultReferenceOffMain } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
@@ -1856,25 +1860,63 @@ describe('Ordered configuration publication with real authority, reciprocal evid
 
     // 6. Editing Gateway while keeping the retained unavailable reference unchanged STILL succeeds,
     // whereas introducing a NEW unresolved route refuses before any write!
+    const readGwBeforeRetained = (await h.ops['config.read'](
+      { key: gwKey },
+      h.makeContext({ kind: 'server' })
+    )) as {
+      readonly currentRevisionId: string | null;
+      readonly targetGeneration: string;
+      readonly readSet?: StandingConfigReadSet;
+    };
+    const retainedGwText = gwDocTo('prov_bound', 'gpt-5');
+    const validatedRetainedGw = readGwBeforeRetained.readSet
+      ? ((await h.ops['config.validate'](
+          {
+            key: gwKey,
+            expectedRevisionId: readGwBeforeRetained.currentRevisionId,
+            text: retainedGwText,
+            remove: false,
+          },
+          h.makeContext({ kind: 'server' })
+        )) as {
+          readonly currentReadSet?: StandingConfigReadSet;
+          readonly readSet?: StandingConfigReadSet;
+        })
+      : undefined;
+    const expectedRetainedReadSet = validatedRetainedGw
+      ? selectReviewedWriteReadSet(readGwBeforeRetained.readSet, validatedRetainedGw)
+      : readGwBeforeRetained.readSet;
     const gwKeptRetained = await h.ops['config.apply'](
       {
         key: gwKey,
         expectedRevisionId: gwRevId,
-        text: gwDocTo('prov_bound', 'gpt-5'),
+        ...(expectedRetainedReadSet ? { expectedReadSet: expectedRetainedReadSet } : {}),
+        text: retainedGwText,
         remove: false,
         reason: 'Keep retained broken route after removal',
         requestId: randomUUID(),
         targetGeneration: serverGen,
-      },
+      } as Parameters<(typeof h.ops)['config.apply']>[0],
       h.makeContext({ kind: 'server' })
     );
     expect(gwKeptRetained.replayed).toBe(false);
 
+    const readGwBeforeUnresolved = (await h.ops['config.read'](
+      { key: gwKey },
+      h.makeContext({ kind: 'server' })
+    )) as {
+      readonly currentRevisionId: string | null;
+      readonly targetGeneration: string;
+      readonly readSet?: StandingConfigReadSet;
+    };
     await expect(
       h.ops['config.apply'](
         {
           key: gwKey,
           expectedRevisionId: gwKeptRetained.revisionId,
+          ...(readGwBeforeUnresolved.readSet
+            ? { expectedReadSet: readGwBeforeUnresolved.readSet }
+            : {}),
           text: gwDocTo('prov_bound', 'gpt-5', {
             id: 'r2',
             providerId: 'prov_new_missing',
@@ -1884,10 +1926,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
           reason: 'Add new unresolved route',
           requestId: randomUUID(),
           targetGeneration: serverGen,
-        },
+        } as Parameters<(typeof h.ops)['config.apply']>[0],
         h.makeContext({ kind: 'server' })
       )
-    ).rejects.toMatchObject({ code: 'conflict' });
+    ).rejects.toMatchObject({ status: 409, code: 'config_dependency_unavailable' });
   });
 
   it('refuses replay live and post-7d-pruned when only decision rollbackSourceRevisionId is tampered, and replays JSONC comments-only retries (54147d2c Findings 3 & 4)', async () => {
@@ -2436,20 +2478,55 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     expect(provRemoved.removed).toBe(true);
 
     // Control: keeping the original retained route r1 unchanged still succeeds (S2 §4.8).
+    const readGwBeforeKeep = (await h.ops['config.read'](
+      { key: gwKey },
+      h.makeContext({ kind: 'server' })
+    )) as {
+      readonly currentRevisionId: string | null;
+      readonly targetGeneration: string;
+      readonly readSet?: StandingConfigReadSet;
+    };
+    const keepRetainedText = buildGatewayDoc(false, 'Core Retained');
+    const validatedKeepRetained = readGwBeforeKeep.readSet
+      ? ((await h.ops['config.validate'](
+          {
+            key: gwKey,
+            expectedRevisionId: readGwBeforeKeep.currentRevisionId,
+            text: keepRetainedText,
+            remove: false,
+          },
+          h.makeContext({ kind: 'server' })
+        )) as {
+          readonly currentReadSet?: StandingConfigReadSet;
+          readonly readSet?: StandingConfigReadSet;
+        })
+      : undefined;
+    const expectedKeepReadSet = validatedKeepRetained
+      ? selectReviewedWriteReadSet(readGwBeforeKeep.readSet, validatedKeepRetained)
+      : readGwBeforeKeep.readSet;
     const gwRetainedOnly = await h.ops['config.apply'](
       {
         key: gwKey,
         expectedRevisionId: gwCreated.revisionId,
-        text: buildGatewayDoc(false, 'Core Retained'),
+        ...(expectedKeepReadSet ? { expectedReadSet: expectedKeepReadSet } : {}),
+        text: keepRetainedText,
         remove: false,
         reason: 'Keep unchanged retained route r1 after provider removal',
         requestId: randomUUID(),
         targetGeneration: serverGen,
-      },
+      } as Parameters<(typeof h.ops)['config.apply']>[0],
       h.makeContext({ kind: 'server' })
     );
     expect(gwRetainedOnly.replayed).toBe(false);
 
+    const readGwBeforeNewUnavailable = (await h.ops['config.read'](
+      { key: gwKey },
+      h.makeContext({ kind: 'server' })
+    )) as {
+      readonly currentRevisionId: string | null;
+      readonly targetGeneration: string;
+      readonly readSet?: StandingConfigReadSet;
+    };
     const revCountBefore = h.fixture.core.prepare(`SELECT 1 FROM config_revisions`).all().length;
     const decCountBefore = h.fixture.core
       .prepare(`SELECT 1 FROM permission_decisions`)
@@ -2463,15 +2540,18 @@ describe('Ordered configuration publication with real authority, reciprocal evid
         {
           key: gwKey,
           expectedRevisionId: gwRetainedOnly.revisionId,
+          ...(readGwBeforeNewUnavailable.readSet
+            ? { expectedReadSet: readGwBeforeNewUnavailable.readSet }
+            : {}),
           text: buildGatewayDoc(true, 'Core Retained'),
           remove: false,
           reason: 'Introduce new logical model route to already-removed provider/model pair',
           requestId: randomUUID(),
           targetGeneration: serverGen,
-        },
+        } as Parameters<(typeof h.ops)['config.apply']>[0],
         h.makeContext({ kind: 'server' })
       )
-    ).rejects.toMatchObject({ code: 'conflict' });
+    ).rejects.toMatchObject({ status: 409, code: 'config_dependency_unavailable' });
 
     expect(h.fixture.core.prepare(`SELECT 1 FROM config_revisions`).all()).toHaveLength(
       revCountBefore

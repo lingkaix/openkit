@@ -260,12 +260,36 @@ describe('the environment of an Agent', () => {
         (shownG1.readSet as { targetGeneration?: string } | undefined)?.targetGeneration
       );
 
+      type ServerPermissionDecision = {
+        readonly decisionId: string;
+        readonly action: string;
+        readonly result: string;
+        readonly enforcementPoint: string;
+        readonly contextSummary?: {
+          readonly operation?: string;
+          readonly requestId?: string;
+        };
+      };
+      type ServerAuditEvent = {
+        readonly id: string;
+        readonly action: string;
+        readonly outcome: string;
+        readonly requestId?: string | null;
+      };
+      const isConfigApplyAllow = (decision: ServerPermissionDecision) =>
+        decision.action === 'api.call' &&
+        decision.enforcementPoint === 'config.apply@decide' &&
+        decision.result === 'allow' &&
+        decision.contextSummary?.operation === 'config.apply' &&
+        typeof decision.contextSummary?.requestId === 'string' &&
+        decision.contextSummary.requestId.length > 0;
+
       const headBefore = await readStandingConfig(g2Core, g2Admin, agentKey);
       const auditsBefore = ok(await g2Core.call('audit.server-list', { limit: 100 }, g2Admin))
-        .auditEvents as Array<{ id: string; action: string; outcome: string }>;
+        .auditEvents as ServerAuditEvent[];
       const decisionsBefore = ok(
         await g2Core.call('permission.server-list', { limit: 100 }, g2Admin)
-      ).permissionDecisions as Array<{ decisionId: string; action: string; result: string }>;
+      ).permissionDecisions as ServerPermissionDecision[];
       const seenAuditIds = new Set(auditsBefore.map((event) => event.id));
       const seenDecisionIds = new Set(decisionsBefore.map((decision) => decision.decisionId));
 
@@ -302,17 +326,14 @@ describe('the environment of an Agent', () => {
       expect(missingReadSet.body.code).toBe('config_read_set_required');
       expect(String(missingReadSet.body.message)).toMatch(/read|approve/i);
 
-      // Verify zero target write, zero success permission decision, and zero success Audit on both refusals.
+      // Verify zero target write, zero Policy allow decision, and zero success Audit on both refusals.
       const headAfterRefusals = await readStandingConfig(g2Core, g2Admin, agentKey);
       expect(headAfterRefusals.currentRevisionId).toBe(headBefore.currentRevisionId);
       expect(headAfterRefusals.document).toEqual(headBefore.document);
 
       const auditsAfterRefusals = (
-        ok(await g2Core.call('audit.server-list', { limit: 100 }, g2Admin)).auditEvents as Array<{
-          id: string;
-          action: string;
-          outcome: string;
-        }>
+        ok(await g2Core.call('audit.server-list', { limit: 100 }, g2Admin))
+          .auditEvents as ServerAuditEvent[]
       ).filter((event) => !seenAuditIds.has(event.id));
       expect(
         auditsAfterRefusals.filter(
@@ -322,15 +343,11 @@ describe('the environment of an Agent', () => {
 
       const decisionsAfterRefusals = (
         ok(await g2Core.call('permission.server-list', { limit: 100 }, g2Admin))
-          .permissionDecisions as Array<{ decisionId: string; action: string; result: string }>
+          .permissionDecisions as ServerPermissionDecision[]
       ).filter((decision) => !seenDecisionIds.has(decision.decisionId));
-      expect(
-        decisionsAfterRefusals.filter(
-          (decision) => decision.action === 'config.apply' && decision.result === 'allow'
-        )
-      ).toEqual([]);
+      expect(decisionsAfterRefusals.filter(isConfigApplyAllow)).toEqual([]);
 
-      // 3. Control: fresh readSet under G2 succeeds once and writes the updated environment.
+      // 3. Control: fresh readSet under G2 succeeds once, records exactly one allow decision and one succeeded Audit linked by requestId.
       const freshApplied = ok(
         await g2Core.call(
           'runtime.agent-environment-update',
@@ -351,18 +368,25 @@ describe('the environment of an Agent', () => {
       });
       const headAfterFresh = await readStandingConfig(g2Core, g2Admin, agentKey);
       expect(headAfterFresh.currentRevisionId).not.toBe(headBefore.currentRevisionId);
-      const auditsAfterFresh = (
-        ok(await g2Core.call('audit.server-list', { limit: 100 }, g2Admin)).auditEvents as Array<{
-          id: string;
-          action: string;
-          outcome: string;
-        }>
-      ).filter((event) => !seenAuditIds.has(event.id));
-      expect(
-        auditsAfterFresh.filter(
-          (event) => event.action === 'config.apply' && event.outcome === 'succeeded'
-        )
-      ).toHaveLength(1);
+
+      const allowDecisionsAfterFresh = (
+        ok(await g2Core.call('permission.server-list', { limit: 100 }, g2Admin))
+          .permissionDecisions as ServerPermissionDecision[]
+      )
+        .filter((decision) => !seenDecisionIds.has(decision.decisionId))
+        .filter(isConfigApplyAllow);
+      expect(allowDecisionsAfterFresh).toHaveLength(1);
+
+      const succeededAuditsAfterFresh = (
+        ok(await g2Core.call('audit.server-list', { limit: 100 }, g2Admin))
+          .auditEvents as ServerAuditEvent[]
+      )
+        .filter((event) => !seenAuditIds.has(event.id))
+        .filter((event) => event.action === 'config.apply' && event.outcome === 'succeeded');
+      expect(succeededAuditsAfterFresh).toHaveLength(1);
+      expect(succeededAuditsAfterFresh[0]?.requestId).toBe(
+        allowDecisionsAfterFresh[0]?.contextSummary?.requestId
+      );
     } finally {
       await g2Core.stop();
     }

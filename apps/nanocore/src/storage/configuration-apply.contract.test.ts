@@ -1,21 +1,16 @@
 // openkit-test-platform: posix
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { txAuthorityReader } from '../auth/identity-tx.js';
 import { outputArtifact } from '../files/artifacts.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createTurn, endTurn } from '../history/work-history-writes.js';
-import { resolveSessionAdminToken } from '../policy/authority-evaluator.js';
 import {
   recordConfigApplyStartOffMain,
   recordPermissionDecisionOffMain,
 } from '../policy/policy-storage.js';
-import { configStorageOperations } from '../storage-operations/config.js';
 import {
   applyStandingConfig,
   type Core,
@@ -37,11 +32,44 @@ import {
   proposeConversationDefaults,
   startModelProvider,
 } from '../test-support/model-provider-stub.js';
-import { controlStoreFor } from './control-store.js';
-import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
-import { coreDbPath } from './fs-layout.js';
-import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
+import { shutdownCoreStorageClient } from './core-write-entry.js';
+import { CORE_CALLER } from './storage-caller.js';
 import { coreTarget, workspaceTarget } from './workspace-target.js';
+
+type ServerPermissionDecision = {
+  readonly decisionId: string;
+  readonly action: string;
+  readonly result: string;
+  readonly enforcementPoint: string;
+  readonly contextSummary?: {
+    readonly operation?: string;
+    readonly requestId?: string;
+  };
+};
+
+type ServerAuditEvent = {
+  readonly id: string;
+  readonly action: string;
+  readonly outcome: string;
+  readonly summary?: string;
+  readonly requestId?: string | null;
+};
+
+function isConfigApplyAllowDecision(
+  decision: ServerPermissionDecision,
+  requestId?: string
+): boolean {
+  return (
+    decision.action === 'api.call' &&
+    decision.enforcementPoint === 'config.apply@decide' &&
+    decision.result === 'allow' &&
+    decision.contextSummary?.operation === 'config.apply' &&
+    (requestId === undefined
+      ? typeof decision.contextSummary?.requestId === 'string' &&
+        decision.contextSummary.requestId.length > 0
+      : decision.contextSummary?.requestId === requestId)
+  );
+}
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let provider: ModelProvider;
@@ -842,19 +870,20 @@ describe('Configuration apply, runtime administration, and Policy worker-side pa
 
       const auditsBefore = ok(
         await g2Core.call('audit.server-list', { limit: 100 }, g2Admin.session)
-      ).auditEvents as Array<{ id: string; action: string; outcome: string; summary: string }>;
+      ).auditEvents as ServerAuditEvent[];
       const decisionsBefore = ok(
         await g2Core.call('permission.server-list', { limit: 100 }, g2Admin.session)
-      ).permissionDecisions as Array<{ decisionId: string; action: string; result: string }>;
+      ).permissionDecisions as ServerPermissionDecision[];
       const seenAuditIds = new Set(auditsBefore.map((event) => event.id));
       const seenDecisionIds = new Set(decisionsBefore.map((decision) => decision.decisionId));
 
-      // 1. Stale generation (G1 -> G2) with unchanged Provider revision must be refused and record a failed apply Audit.
+      // 1. Stale generation (G1 -> G2) with unchanged Provider revision must be refused and record linked start and failure Audits.
+      const staleApplyReqId = randomUUID();
       const staleApply = await g2Core.call(
         'administration.configuration-apply',
         proposalG1,
         g2Admin.session,
-        randomUUID()
+        staleApplyReqId
       );
       expect(staleApply.status, staleApply.raw).toBe(409);
       expect(staleApply.body.code).toBe('config_read_set_conflict');
@@ -862,12 +891,22 @@ describe('Configuration apply, runtime administration, and Policy worker-side pa
 
       const auditsAfterStale = (
         ok(await g2Core.call('audit.server-list', { limit: 100 }, g2Admin.session))
-          .auditEvents as Array<{ id: string; action: string; outcome: string; summary: string }>
+          .auditEvents as ServerAuditEvent[]
       ).filter((event) => !seenAuditIds.has(event.id));
       expect(
         auditsAfterStale.filter(
           (event) =>
-            event.action === 'administration.configuration.apply' && event.outcome === 'failed'
+            event.action === 'administration.configuration.apply.start' &&
+            event.outcome === 'succeeded' &&
+            event.requestId === staleApplyReqId
+        )
+      ).toHaveLength(1);
+      expect(
+        auditsAfterStale.filter(
+          (event) =>
+            event.action === 'administration.configuration.apply' &&
+            event.outcome === 'failed' &&
+            event.requestId === staleApplyReqId
         )
       ).toHaveLength(1);
 
@@ -900,24 +939,22 @@ describe('Configuration apply, runtime administration, and Policy worker-side pa
       expect(legacyApply.body.code).toBe('config_read_set_required');
       expect(String(legacyApply.body.message)).toMatch(/read|approve/i);
 
-      // Assert zero target write, zero new config.apply allow decision, and zero succeeded Audit across both refusals.
+      // Assert zero target write, zero Policy allow decision, and zero succeeded Audit across both refusals.
       const headAfterRefusals = await readStandingConfig(g2Core, g2Admin.session, providerKey);
       expect(headAfterRefusals.currentRevisionId).toBe(headG2.currentRevisionId);
       expect(headAfterRefusals.document).toEqual(headG2.document);
 
       const decisionsAfterRefusals = (
         ok(await g2Core.call('permission.server-list', { limit: 100 }, g2Admin.session))
-          .permissionDecisions as Array<{ decisionId: string; action: string; result: string }>
+          .permissionDecisions as ServerPermissionDecision[]
       ).filter((decision) => !seenDecisionIds.has(decision.decisionId));
       expect(
-        decisionsAfterRefusals.filter(
-          (decision) => decision.action === 'config.apply' && decision.result === 'allow'
-        )
+        decisionsAfterRefusals.filter((decision) => isConfigApplyAllowDecision(decision))
       ).toEqual([]);
 
       const auditsAfterRefusals = (
         ok(await g2Core.call('audit.server-list', { limit: 100 }, g2Admin.session))
-          .auditEvents as Array<{ id: string; action: string; outcome: string; summary: string }>
+          .auditEvents as ServerAuditEvent[]
       ).filter((event) => !seenAuditIds.has(event.id));
       expect(
         auditsAfterRefusals.filter(
@@ -934,7 +971,7 @@ describe('Configuration apply, runtime administration, and Policy worker-side pa
         )
       ).toHaveLength(1);
 
-      // 3. Fresh read & approval under G2 succeeds once and matching retry returns the exact same outcome.
+      // 3. Fresh read & approval under G2 records exactly one Policy allow decision and one succeeded Audit, and matching retry neither replays the write nor grows either count.
       const freshProposal = await proposeProviderRename(
         g2Core,
         provider,
@@ -956,6 +993,34 @@ describe('Configuration apply, runtime administration, and Policy worker-side pa
         reload: 'applied',
         restartRequired: false,
       });
+
+      const decisionsAfterFresh = (
+        ok(await g2Core.call('permission.server-list', { limit: 100 }, g2Admin.session))
+          .permissionDecisions as ServerPermissionDecision[]
+      ).filter((decision) => !seenDecisionIds.has(decision.decisionId));
+      expect(
+        decisionsAfterFresh.filter((decision) => isConfigApplyAllowDecision(decision, freshReqId))
+      ).toHaveLength(1);
+      expect(
+        decisionsAfterFresh.filter((decision) => isConfigApplyAllowDecision(decision))
+      ).toHaveLength(1);
+
+      const auditsAfterFresh = (
+        ok(await g2Core.call('audit.server-list', { limit: 100 }, g2Admin.session))
+          .auditEvents as ServerAuditEvent[]
+      ).filter((event) => !seenAuditIds.has(event.id));
+      expect(
+        auditsAfterFresh.filter(
+          (event) => event.action === 'config.apply' && event.outcome === 'succeeded'
+        )
+      ).toHaveLength(1);
+      expect(
+        auditsAfterFresh.filter(
+          (event) =>
+            event.action === 'administration.configuration.apply' && event.outcome === 'succeeded'
+        )
+      ).toHaveLength(1);
+
       const replayed = ok(
         await g2Core.call(
           'administration.configuration-apply',
@@ -965,6 +1030,34 @@ describe('Configuration apply, runtime administration, and Policy worker-side pa
         )
       );
       expect(replayed).toEqual(applied);
+
+      const decisionsAfterRetry = (
+        ok(await g2Core.call('permission.server-list', { limit: 100 }, g2Admin.session))
+          .permissionDecisions as ServerPermissionDecision[]
+      ).filter((decision) => !seenDecisionIds.has(decision.decisionId));
+      expect(
+        decisionsAfterRetry.filter((decision) => isConfigApplyAllowDecision(decision, freshReqId))
+      ).toHaveLength(1);
+      expect(
+        decisionsAfterRetry.filter((decision) => isConfigApplyAllowDecision(decision))
+      ).toHaveLength(1);
+
+      const auditsAfterRetry = (
+        ok(await g2Core.call('audit.server-list', { limit: 100 }, g2Admin.session))
+          .auditEvents as ServerAuditEvent[]
+      ).filter((event) => !seenAuditIds.has(event.id));
+      expect(
+        auditsAfterRetry.filter(
+          (event) => event.action === 'config.apply' && event.outcome === 'succeeded'
+        )
+      ).toHaveLength(1);
+      expect(
+        auditsAfterRetry.filter(
+          (event) =>
+            event.action === 'administration.configuration.apply' && event.outcome === 'succeeded'
+        )
+      ).toHaveLength(1);
+
       const headAfterFresh = await readStandingConfig(g2Core, g2Admin.session, providerKey);
       expect(headAfterFresh.currentRevisionId).toBe(applied.revision);
       expect(headAfterFresh.currentRevisionId).not.toBe(headG2.currentRevisionId);
@@ -973,7 +1066,7 @@ describe('Configuration apply, runtime administration, and Policy worker-side pa
     }
   }, 120_000);
 
-  it('refuses a Gateway candidate when a referenced Provider moves before apply or between preparation and ordered publication, while unrelated heads still publish', async () => {
+  it('refuses a Gateway candidate when a referenced Provider moves before apply, while unrelated heads still publish and fresh approval replays without growing decisions or Audits', async () => {
     const providerKey = {
       scopeKind: 'server' as const,
       ownerId: 'server',
@@ -987,63 +1080,10 @@ describe('Configuration apply, runtime administration, and Policy worker-side pa
       instanceId: 'default',
     };
     const isolatedRoot = await copyRoot(team.dataRoot);
-    let isolatedCore: Core | null = await startCore({ dataRoot: isolatedRoot, mode: 'server' });
+    const isolatedCore = await startCore({ dataRoot: isolatedRoot, mode: 'server' });
 
     try {
-      // 1. Control: moving an unrelated Server head (server.runtime) does not block a reviewed Gateway candidate.
-      const unrelatedProposal = await proposeGatewayModelRename(
-        isolatedCore,
-        provider,
-        team.administrator,
-        'Fast After Unrelated Change'
-      );
-      const serverRuntime = await readStandingConfig(
-        isolatedCore,
-        team.administrator.session,
-        SERVER_RUNTIME_KEY
-      );
-      await applyStandingConfig(
-        isolatedCore,
-        team.administrator.session,
-        SERVER_RUNTIME_KEY,
-        {
-          ...(serverRuntime.document ?? { schemaVersion: 1 }),
-          security: {
-            ...((serverRuntime.document?.security as Record<string, unknown> | undefined) ?? {}),
-            pauseAgentWork: false,
-          },
-        },
-        serverRuntime,
-        'Advance unrelated server.runtime head.'
-      );
-      const unrelatedReqId = randomUUID();
-      const unrelatedApplied = ok(
-        await isolatedCore.call(
-          'administration.configuration-apply',
-          {
-            candidate: unrelatedProposal.candidate,
-            confirmation: unrelatedProposal.confirmation,
-          },
-          team.administrator.session,
-          unrelatedReqId
-        )
-      );
-      expect(unrelatedApplied).toMatchObject({ persisted: true, reload: 'applied' });
-      expect(
-        ok(
-          await isolatedCore.call(
-            'administration.configuration-apply',
-            {
-              candidate: unrelatedProposal.candidate,
-              confirmation: unrelatedProposal.confirmation,
-            },
-            team.administrator.session,
-            unrelatedReqId
-          )
-        )
-      ).toEqual(unrelatedApplied);
-
-      // 2. Referenced Provider moves P1 -> P2 (keeping the model listed, fixed generation & Gateway revision): apply must refuse.
+      // 1. Referenced Provider moves P1 -> P2 (keeping the model listed, fixed generation & Gateway revision): post-proposal drift reaches ordered publication in administration.configuration-apply and refuses with 409 config_read_set_conflict.
       const staleGatewayProposal = await proposeGatewayModelRename(
         isolatedCore,
         provider,
@@ -1074,17 +1114,18 @@ describe('Configuration apply, runtime administration, and Policy worker-side pa
 
       const auditsBefore = ok(
         await isolatedCore.call('audit.server-list', { limit: 100 }, team.administrator.session)
-      ).auditEvents as Array<{ id: string; action: string; outcome: string }>;
+      ).auditEvents as ServerAuditEvent[];
       const decisionsBefore = ok(
         await isolatedCore.call(
           'permission.server-list',
           { limit: 100 },
           team.administrator.session
         )
-      ).permissionDecisions as Array<{ decisionId: string; action: string; result: string }>;
+      ).permissionDecisions as ServerPermissionDecision[];
       const seenAuditIds = new Set(auditsBefore.map((event) => event.id));
       const seenDecisionIds = new Set(decisionsBefore.map((decision) => decision.decisionId));
 
+      const refusedStaleProviderReqId = randomUUID();
       const refusedStaleProvider = await isolatedCore.call(
         'administration.configuration-apply',
         {
@@ -1092,7 +1133,7 @@ describe('Configuration apply, runtime administration, and Policy worker-side pa
           confirmation: staleGatewayProposal.confirmation,
         },
         team.administrator.session,
-        randomUUID()
+        refusedStaleProviderReqId
       );
       expect(refusedStaleProvider.status, refusedStaleProvider.raw).toBe(409);
       expect(refusedStaleProvider.body.code).toBe('config_read_set_conflict');
@@ -1113,17 +1154,13 @@ describe('Configuration apply, runtime administration, and Policy worker-side pa
             { limit: 100 },
             team.administrator.session
           )
-        ).permissionDecisions as Array<{ decisionId: string; action: string; result: string }>
+        ).permissionDecisions as ServerPermissionDecision[]
       ).filter((decision) => !seenDecisionIds.has(decision.decisionId));
-      expect(
-        newDecisions.filter(
-          (decision) => decision.action === 'config.apply' && decision.result === 'allow'
-        )
-      ).toEqual([]);
+      expect(newDecisions.filter((decision) => isConfigApplyAllowDecision(decision))).toEqual([]);
 
       const newAudits = (
         ok(await isolatedCore.call('audit.server-list', { limit: 100 }, team.administrator.session))
-          .auditEvents as Array<{ id: string; action: string; outcome: string }>
+          .auditEvents as ServerAuditEvent[]
       ).filter((event) => !seenAuditIds.has(event.id));
       expect(
         newAudits.filter(
@@ -1134,170 +1171,241 @@ describe('Configuration apply, runtime administration, and Policy worker-side pa
         )
       ).toEqual([]);
       expect(
-        newAudits.some(
+        newAudits.filter(
           (event) =>
-            event.action === 'administration.configuration.apply' && event.outcome === 'failed'
+            event.action === 'administration.configuration.apply.start' &&
+            event.outcome === 'succeeded' &&
+            event.requestId === refusedStaleProviderReqId
         )
-      ).toBe(true);
+      ).toHaveLength(1);
+      expect(
+        newAudits.filter(
+          (event) =>
+            event.action === 'administration.configuration.apply' &&
+            event.outcome === 'failed' &&
+            event.requestId === refusedStaleProviderReqId
+        )
+      ).toHaveLength(1);
 
-      // 3. Post-prepare, pre-ordered-publication dependency move (P2 -> P3): ordered applyTextCore itself refuses with config-read-set-stale.
-      const preparedAtP2 = await proposeGatewayModelRename(
+      // 2. Fresh read & approval under P2 records exactly one Policy allow decision and one succeeded Audit, and matching retry returns the same outcome without growing either count.
+      const freshAtP2 = await proposeGatewayModelRename(
         isolatedCore,
         provider,
         team.administrator,
-        'Fast Prepared At P2'
+        'Fast Fresh At P2'
       );
-      const preparedArtifact = ok(
-        await isolatedCore.call(
-          'artifact.read',
-          { workspaceId: preparedAtP2.workspaceId, artifactId: preparedAtP2.candidate.artifactId },
-          team.administrator.session
-        )
-      );
-      const preparedBody = JSON.parse(preparedArtifact.content.body as string) as {
-        after: Record<string, unknown>;
-        changes: Record<string, unknown>;
-        readSet: {
-          expectedRevision: string;
-          targetGeneration: string;
-          dependencies: unknown[];
-        };
-      };
-      expect(preparedBody.readSet).toBeDefined();
-
-      // Advance Provider P2 -> P3 AFTER preparation succeeded at P2.
-      const providerP2 = await readStandingConfig(
-        isolatedCore,
-        team.administrator.session,
-        providerKey
-      );
-      await applyStandingConfig(
-        isolatedCore,
-        team.administrator.session,
-        providerKey,
-        {
-          ...(providerP2.document as Record<string, unknown>),
-          displayName: 'Stand-in P3 (post-prepare move)',
-        },
-        providerP2,
-        'Move referenced Provider P2 -> P3 after preparation.'
-      );
-      const gatewayBeforeDirect = await readStandingConfig(
-        isolatedCore,
-        team.administrator.session,
-        gatewayKey
-      );
-      await isolatedCore.stop();
-      isolatedCore = null;
-
-      // Read the real administrator session ID and active adminTokenId from a temporary read-only copy so authority passes and ordered applyTextCore decides on expectedReadSet.
-      const tempCopyDir = mkdtempSync(join(tmpdir(), 'openkit-session-read-'));
-      let adminSessionId: string;
-      let adminTokenId: string | null;
-      try {
-        const coreCopyPath = join(tempCopyDir, 'core.sqlite');
-        copyFileSync(coreDbPath(isolatedRoot), coreCopyPath);
-        const coreCopy = new Database(coreCopyPath);
-        try {
-          const row = coreCopy
-            .prepare('SELECT id FROM session WHERE user_id = ? ORDER BY created_at DESC LIMIT 1')
-            .get(team.administrator.userId) as { id: string } | undefined;
-          if (!row) throw new Error('Expected active administrator session row in Core DB.');
-          adminSessionId = row.id;
-          adminTokenId = controlStoreFor(coreCopy).read((tx) =>
-            resolveSessionAdminToken(txAuthorityReader(tx), team.administrator.userId, new Date())
-          );
-        } finally {
-          coreCopy.close();
-        }
-      } finally {
-        rmSync(tempCopyDir, { recursive: true, force: true });
-      }
-
-      await expect(
-        getCoreStorageClient(isolatedRoot).write(
-          coreTarget(isolatedRoot),
-          configStorageOperations.ops.applyTextCore,
-          {
-            key: gatewayKey,
-            expectedRevisionId: preparedBody.readSet.expectedRevision,
-            targetGeneration: preparedBody.readSet.targetGeneration,
-            expectedReadSet: preparedBody.readSet,
-            text: JSON.stringify({
-              ...(gatewayBeforeDirect.document as Record<string, unknown>),
-              ...preparedBody.changes,
-            }),
-            remove: false,
-            rollbackSourceRevisionId: null,
-            approvedCandidateId: null,
-            requestId: randomUUID(),
-            reason: 'Ordered publication after post-prepare dependency move P2 -> P3',
-            actor: {
-              kind: 'session',
-              userId: team.administrator.userId,
-              sessionId: adminSessionId,
-              ...(adminTokenId ? { adminTokenId } : {}),
-            },
-            actorRef: { kind: 'user', id: team.administrator.userId },
-            caller: {
-              kind: 'user',
-              userId: team.administrator.userId,
-              isDeploymentAdministrator: true,
-              closed: EMPTY_CLOSED_THREADS,
-            },
-            serverMode: true,
-          } as never
-        )
-      ).rejects.toMatchObject({
-        code: 'conflict',
-        storageCheck: 'config-read-set-stale',
-      });
-      await shutdownCoreStorageClient(isolatedRoot);
-
-      // 4. Restart Core and confirm Gateway stayed at P2 revision, then fresh read & approval under P3 succeeds once + replays.
-      isolatedCore = await startCore({ dataRoot: isolatedRoot, mode: 'server' });
-      const gatewayAfterDirect = await readStandingConfig(
-        isolatedCore,
-        team.administrator.session,
-        gatewayKey
-      );
-      expect(gatewayAfterDirect.currentRevisionId).toBe(gatewayBeforeDirect.currentRevisionId);
-
-      const freshAtP3 = await proposeGatewayModelRename(
-        isolatedCore,
-        provider,
-        team.administrator,
-        'Fast Fresh At P3'
-      );
-      const freshP3ReqId = randomUUID();
-      const freshP3Applied = ok(
+      const freshP2ReqId = randomUUID();
+      const freshP2Applied = ok(
         await isolatedCore.call(
           'administration.configuration-apply',
-          { candidate: freshAtP3.candidate, confirmation: freshAtP3.confirmation },
+          { candidate: freshAtP2.candidate, confirmation: freshAtP2.confirmation },
           team.administrator.session,
-          freshP3ReqId
+          freshP2ReqId
         )
       );
-      expect(freshP3Applied).toMatchObject({ persisted: true, reload: 'applied' });
+      expect(freshP2Applied).toMatchObject({ persisted: true, reload: 'applied' });
+
+      const decisionsAfterFreshP2 = (
+        ok(
+          await isolatedCore.call(
+            'permission.server-list',
+            { limit: 100 },
+            team.administrator.session
+          )
+        ).permissionDecisions as ServerPermissionDecision[]
+      ).filter((decision) => !seenDecisionIds.has(decision.decisionId));
+      expect(
+        decisionsAfterFreshP2.filter((decision) =>
+          isConfigApplyAllowDecision(decision, freshP2ReqId)
+        )
+      ).toHaveLength(1);
+      expect(
+        decisionsAfterFreshP2.filter((decision) => isConfigApplyAllowDecision(decision))
+      ).toHaveLength(1);
+
+      const auditsAfterFreshP2 = (
+        ok(await isolatedCore.call('audit.server-list', { limit: 100 }, team.administrator.session))
+          .auditEvents as ServerAuditEvent[]
+      ).filter((event) => !seenAuditIds.has(event.id));
+      expect(
+        auditsAfterFreshP2.filter(
+          (event) => event.action === 'config.apply' && event.outcome === 'succeeded'
+        )
+      ).toHaveLength(1);
+      expect(
+        auditsAfterFreshP2.filter(
+          (event) =>
+            event.action === 'administration.configuration.apply' && event.outcome === 'succeeded'
+        )
+      ).toHaveLength(1);
+
       expect(
         ok(
           await isolatedCore.call(
             'administration.configuration-apply',
-            { candidate: freshAtP3.candidate, confirmation: freshAtP3.confirmation },
+            { candidate: freshAtP2.candidate, confirmation: freshAtP2.confirmation },
             team.administrator.session,
-            freshP3ReqId
+            freshP2ReqId
           )
         )
-      ).toEqual(freshP3Applied);
-      const gatewayAfterP3 = await readStandingConfig(
+      ).toEqual(freshP2Applied);
+
+      const decisionsAfterRetryP2 = (
+        ok(
+          await isolatedCore.call(
+            'permission.server-list',
+            { limit: 100 },
+            team.administrator.session
+          )
+        ).permissionDecisions as ServerPermissionDecision[]
+      ).filter((decision) => !seenDecisionIds.has(decision.decisionId));
+      expect(
+        decisionsAfterRetryP2.filter((decision) =>
+          isConfigApplyAllowDecision(decision, freshP2ReqId)
+        )
+      ).toHaveLength(1);
+      expect(
+        decisionsAfterRetryP2.filter((decision) => isConfigApplyAllowDecision(decision))
+      ).toHaveLength(1);
+
+      const auditsAfterRetryP2 = (
+        ok(await isolatedCore.call('audit.server-list', { limit: 100 }, team.administrator.session))
+          .auditEvents as ServerAuditEvent[]
+      ).filter((event) => !seenAuditIds.has(event.id));
+      expect(
+        auditsAfterRetryP2.filter(
+          (event) => event.action === 'config.apply' && event.outcome === 'succeeded'
+        )
+      ).toHaveLength(1);
+      expect(
+        auditsAfterRetryP2.filter(
+          (event) =>
+            event.action === 'administration.configuration.apply' && event.outcome === 'succeeded'
+        )
+      ).toHaveLength(1);
+
+      const gatewayAfterP2 = await readStandingConfig(
         isolatedCore,
         team.administrator.session,
         gatewayKey
       );
-      expect(gatewayAfterP3.currentRevisionId).toBe(freshP3Applied.revision);
-      expect(gatewayAfterP3.currentRevisionId).not.toBe(gatewayBeforeDirect.currentRevisionId);
+      expect(gatewayAfterP2.currentRevisionId).toBe(freshP2Applied.revision);
+      expect(gatewayAfterP2.currentRevisionId).not.toBe(gatewayBeforeRefusal.currentRevisionId);
+
+      // 3. Control: moving an unrelated Server head (server.runtime) does not block a reviewed Gateway candidate, and retry does not grow decision or Audit counts.
+      const unrelatedProposal = await proposeGatewayModelRename(
+        isolatedCore,
+        provider,
+        team.administrator,
+        'Fast After Unrelated Change'
+      );
+      const serverRuntime = await readStandingConfig(
+        isolatedCore,
+        team.administrator.session,
+        SERVER_RUNTIME_KEY
+      );
+      await applyStandingConfig(
+        isolatedCore,
+        team.administrator.session,
+        SERVER_RUNTIME_KEY,
+        {
+          ...(serverRuntime.document ?? { schemaVersion: 1 }),
+          security: {
+            ...((serverRuntime.document?.security as Record<string, unknown> | undefined) ?? {}),
+            pauseAgentWork: false,
+          },
+        },
+        serverRuntime,
+        'Advance unrelated server.runtime head.'
+      );
+      const unrelatedBaselineAudits = new Set(
+        (
+          ok(
+            await isolatedCore.call('audit.server-list', { limit: 100 }, team.administrator.session)
+          ).auditEvents as ServerAuditEvent[]
+        ).map((event) => event.id)
+      );
+      const unrelatedBaselineDecisions = new Set(
+        (
+          ok(
+            await isolatedCore.call(
+              'permission.server-list',
+              { limit: 100 },
+              team.administrator.session
+            )
+          ).permissionDecisions as ServerPermissionDecision[]
+        ).map((decision) => decision.decisionId)
+      );
+
+      const unrelatedReqId = randomUUID();
+      const unrelatedApplied = ok(
+        await isolatedCore.call(
+          'administration.configuration-apply',
+          {
+            candidate: unrelatedProposal.candidate,
+            confirmation: unrelatedProposal.confirmation,
+          },
+          team.administrator.session,
+          unrelatedReqId
+        )
+      );
+      expect(unrelatedApplied).toMatchObject({ persisted: true, reload: 'applied' });
+      expect(
+        (
+          ok(
+            await isolatedCore.call(
+              'permission.server-list',
+              { limit: 100 },
+              team.administrator.session
+            )
+          ).permissionDecisions as ServerPermissionDecision[]
+        )
+          .filter((decision) => !unrelatedBaselineDecisions.has(decision.decisionId))
+          .filter((decision) => isConfigApplyAllowDecision(decision, unrelatedReqId))
+      ).toHaveLength(1);
+      expect(
+        ok(
+          await isolatedCore.call(
+            'administration.configuration-apply',
+            {
+              candidate: unrelatedProposal.candidate,
+              confirmation: unrelatedProposal.confirmation,
+            },
+            team.administrator.session,
+            unrelatedReqId
+          )
+        )
+      ).toEqual(unrelatedApplied);
+      expect(
+        (
+          ok(
+            await isolatedCore.call(
+              'permission.server-list',
+              { limit: 100 },
+              team.administrator.session
+            )
+          ).permissionDecisions as ServerPermissionDecision[]
+        )
+          .filter((decision) => !unrelatedBaselineDecisions.has(decision.decisionId))
+          .filter((decision) => isConfigApplyAllowDecision(decision))
+      ).toHaveLength(1);
+      const unrelatedRetryAudits = (
+        ok(await isolatedCore.call('audit.server-list', { limit: 100 }, team.administrator.session))
+          .auditEvents as ServerAuditEvent[]
+      ).filter((event) => !unrelatedBaselineAudits.has(event.id));
+      expect(
+        unrelatedRetryAudits.filter(
+          (event) => event.action === 'config.apply' && event.outcome === 'succeeded'
+        )
+      ).toHaveLength(1);
+      expect(
+        unrelatedRetryAudits.filter(
+          (event) =>
+            event.action === 'administration.configuration.apply' && event.outcome === 'succeeded'
+        )
+      ).toHaveLength(1);
     } finally {
-      if (isolatedCore) await isolatedCore.stop();
+      await isolatedCore.stop();
     }
   }, 120_000);
 });

@@ -1106,7 +1106,6 @@ describe('fresh server defaults (Standard 9)', () => {
       kind: 'agent',
       instanceId: 'agent_pi',
     };
-    const piHead = await readStandingConfig(core, admin.session, piKey);
     const gatewayKey = {
       scopeKind: 'server' as const,
       ownerId: 'server',
@@ -1129,6 +1128,7 @@ describe('fresh server defaults (Standard 9)', () => {
       gatewayHead,
       'Add alpha logical model for allowance precedence check'
     );
+    const piHead = await readStandingConfig(core, admin.session, piKey);
     await applyStandingConfig(
       core,
       admin.session,

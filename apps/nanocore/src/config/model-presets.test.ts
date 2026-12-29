@@ -54,6 +54,10 @@ import { admitDataRootForBoot } from '../storage/db.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from '../storage/file-reserve.js';
 import { ensureLayout, ensureUserLayout, readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
+import {
+  type StandingConfigReadSet,
+  selectReviewedWriteReadSet,
+} from '../test-support/core-process.js';
 import { subscriptions } from '../test-support/gateway-routing-fixture.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import {
@@ -173,16 +177,34 @@ async function applyStanding(
   text: string,
   reason: string
 ) {
-  const current = await client.operations['config.read']({ key });
+  const current = (await client.operations['config.read']({ key })) as {
+    readonly currentRevisionId: string | null;
+    readonly targetGeneration: string;
+    readonly readSet?: StandingConfigReadSet;
+  };
+  let expectedReadSet = current.readSet;
+  if (current.readSet) {
+    const checked = (await client.operations['config.validate']({
+      key,
+      expectedRevisionId: current.currentRevisionId,
+      text,
+      remove: false,
+    })) as {
+      readonly currentReadSet?: StandingConfigReadSet;
+      readonly readSet?: StandingConfigReadSet;
+    };
+    expectedReadSet = selectReviewedWriteReadSet(current.readSet, checked);
+  }
   return client.operations['config.apply']({
     key,
     expectedRevisionId: current.currentRevisionId,
     targetGeneration: current.targetGeneration,
+    ...(expectedReadSet ? { expectedReadSet } : {}),
     text,
     remove: false,
     reason,
     requestId: randomUUID(),
-  });
+  } as Parameters<(typeof client.operations)['config.apply']>[0]);
 }
 
 afterEach(async () => {
