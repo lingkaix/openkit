@@ -10,7 +10,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual, TextDecoder } from 'node:util';
-import { parse as parseJsonc } from 'jsonc-parser';
+import { selectReviewedWriteReadSet } from '@openkit/app-api-schemas';
 
 const AGENT_ID = 'agent_codex_host';
 const SUBSCRIPTION_PROVIDER_ID = 'openai-codex';
@@ -29,30 +29,47 @@ const PUBLIC_SECRET_LEAK_ERROR =
 export const REAL_CODEX_MODEL_ID = 'openai-codex/gpt-5.6-sol';
 
 /**
- * Verifies the prepared Codex subscription account, provider profile, agent selection, and reload state.
+ * Verifies the prepared Codex subscription account, provider profile, Agent selection, and Gateway route.
  *
  * @param {Record<string, any>} core Public composed Core Client.
  * @returns {Promise<{ providerId: string }>} Provider identity derived from the selected agent.
- * @throws {Error} When the subscription account, runtime profile, agent, model, or reload state differs.
+ * @throws {Error} When the subscription account, runtime profile, Agent, model, or revision differs.
  */
 export async function verifyRealCodexRuntime(core) {
-  const agent = parseConfig(agentRead.content, 'Codex agent profile');
-  const providerRef = agent.provider?.ref;
+  const reviewed = [];
+  const read = async (kind, instanceId) => {
+    const key = { scopeKind: 'server', ownerId: 'server', kind, instanceId };
+    const { document, currentRevisionId, targetGeneration } = await core.operations['config.read']({
+      key,
+    });
+    assert(document && currentRevisionId, `Prepared Codex ${kind} is missing.`);
+    reviewed.push({ key, currentRevisionId, targetGeneration });
+    return document;
+  };
+  const agent = await read('agent', AGENT_ID);
+  const modelId = agent.models?.preferredLogicalModelId;
   assert(
-    agent.id === AGENT_ID &&
-      typeof providerRef === 'string' &&
-      providerRef.length > 0 &&
-      isDeepStrictEqual(agent.provider, {
-        model: REAL_CODEX_MODEL_ID,
-        ref: providerRef,
-      }),
+    agent.id === AGENT_ID && modelId && agent.models.allowedLogicalModelIds?.includes(modelId),
     'Prepared Codex agent or model selection is incorrect.'
   );
-
-  const provider = parseConfig(providerRead.content, 'Codex provider profile');
-  const accountSlotId = provider.extensions?.openkit?.subscriptionAccount?.accountSlotId;
+  const gateway = await read('gateway', 'default');
+  const model = gateway.logicalModels?.find((entry) => entry.id === modelId);
+  const route = model?.routes?.[0];
+  const providerRef = route?.providerProfileId;
+  assert(
+    gateway.enabled &&
+      model?.routes?.length === 1 &&
+      route.providerModel === REAL_CODEX_MODEL_ID &&
+      typeof providerRef === 'string' &&
+      providerRef.length > 0,
+    'Prepared Codex Gateway model route is incorrect.'
+  );
+  const provider = await read('provider', providerRef);
+  const accountSlotId = provider.credentialSource?.accountSlotId;
   assert(
     provider.id === providerRef &&
+      provider.credentialSource?.kind === 'subscription' &&
+      provider.credentialSource.subscriptionProviderId === SUBSCRIPTION_PROVIDER_ID &&
       provider.vendor === SUBSCRIPTION_PROVIDER_ID &&
       provider.kind === 'oauth' &&
       provider.defaultModel === REAL_CODEX_MODEL_ID &&
@@ -86,6 +103,14 @@ export async function verifyRealCodexRuntime(core) {
     'Prepared Codex subscription account is not logged in.'
   );
 
+  for (const { key, currentRevisionId, targetGeneration } of reviewed) {
+    const current = await core.operations['config.read']({ key });
+    assert(
+      current.currentRevisionId === currentRevisionId &&
+        current.targetGeneration === targetGeneration,
+      'Prepared Codex configuration changed during verification.'
+    );
+  }
   return { providerId: provider.id };
 }
 
@@ -257,21 +282,44 @@ export function assertBuilt(filePath) {
 }
 
 /**
- * Parses one runtime configuration document.
- *
- * @param {string} content JSONC document.
- * @param {string} label Safe source label.
- * @returns {Record<string, any>} Parsed configuration.
- * @throws {Error} When the document is invalid or not an object.
+ * Publishes one reviewed change to a runner's Workspace and reads back that exact revision.
+ * @param {(id: string, input: Record<string, unknown>) => Promise<any>} call Administrator operation with the runner's deadline.
+ * @param {(condition: unknown, message: string) => void} requireResult Runner assertion for its public failure classification.
+ * @param {string} workspaceId Workspace created by this run.
+ * @param {string} kind Standing Workspace kind.
+ * @param {(document: Record<string, any> | null) => Record<string, unknown>} edit Change to the reviewed document.
+ * @returns {Promise<Record<string, any>>} Active document.
  */
-function parseConfig(content, label) {
-  const errors = [];
-  const parsed = parseJsonc(content, errors);
-  assert(
-    errors.length === 0 && parsed && typeof parsed === 'object' && !Array.isArray(parsed),
-    `${label} is invalid.`
+export async function editRunnerWorkspace(call, requireResult, workspaceId, kind, edit) {
+  const key = { scopeKind: 'workspace', ownerId: workspaceId, kind, instanceId: 'default' };
+  const current = await call('config.read', { key });
+  const proposal = {
+    key,
+    text: JSON.stringify(edit(current.document)),
+    expectedRevisionId: current.currentRevisionId,
+    remove: false,
+  };
+  const checked = await call('config.validate', proposal);
+  requireResult(checked.valid, 'Workspace data source or settings validation failed.');
+  const applied = await call('config.apply', {
+    ...proposal,
+    requestId: randomUUID(),
+    targetGeneration: current.targetGeneration,
+    expectedReadSet: selectReviewedWriteReadSet(current.readSet, checked),
+    reason: 'Prepare the Workspace for the real Worker run.',
+  });
+  requireResult(
+    applied.outcome === 'active',
+    'Workspace data source or settings did not activate.'
   );
-  return parsed;
+  const active = await call('config.read', { key });
+  requireResult(
+    active.currentRevisionId === applied.revisionId &&
+      active.targetGeneration === current.targetGeneration &&
+      active.document,
+    'Workspace data source or settings changed before readback.'
+  );
+  return active.document;
 }
 
 /**
