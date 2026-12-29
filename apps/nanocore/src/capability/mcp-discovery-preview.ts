@@ -22,26 +22,13 @@ import {
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { isActiveWorkspaceGeneration } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { originOfEndpoint } from '../vault/destination.js';
 import { isActiveServerMcpReference } from '../vault/server-mcp-authority.js';
-import {
-  claimVaultValue,
-  recordVaultUseDeliveredOffMain,
-  VaultClaimError,
-} from '../vault/vault-claim.js';
-import {
-  getGrantedReferenceOffMain,
-  getVaultGrantOffMain,
-  grantedItemOwner,
-  type VaultOwnerScopeTarget,
-} from '../vault/vault-storage.js';
 import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
 import { isTargetIssuedEffectAuthority } from '../workspace/workspace-import-authority.js';
 import {
   createDefaultWorkerMcpGateway,
   MCP_RESULT_MAX_BYTES,
   WorkerMcpGatewayCallError,
-  type WorkerMcpGatewayCredentials,
   type WorkerMcpGatewayServerInput,
 } from './worker-mcp-gateway.js';
 
@@ -157,18 +144,6 @@ export async function previewMcpDiscovery(
 
     const source = await current();
     const backend = dependencies.vaultUnlockState?.backend();
-    const headers: Record<string, string> = {};
-    const query: Record<string, string> = {};
-    let bearer: string | undefined;
-    const injections: Array<{
-      grantId: string;
-      referenceId: string;
-      version: number;
-      useId: string;
-      owner: VaultOwnerScopeTarget;
-      injectedAt: string;
-      expiresAt: string | null;
-    }> = [];
     const transport = mcpTransportFromDeclaration(source.version.declaration);
     const sinks = new Set<string>();
     const slots = new Set<string>();
@@ -222,22 +197,6 @@ export async function previewMcpDiscovery(
         }
         return { grant, reference };
       });
-
-    const materialChanged = () =>
-      new OperationError('forbidden', 'MCP preview material changed.', 403);
-
-    const assertCurrentInjections = async () => {
-      await current();
-      for (const item of injections) {
-        const now = await authority(item.grantId);
-        if (
-          now.reference.referenceId !== item.referenceId ||
-          now.reference.currentVersion !== item.version
-        ) {
-          throw materialChanged();
-        }
-      }
-    };
 
     for (const binding of input.credentialBindings) {
       const sinkKey = `${binding.sink.kind}:${binding.sink.kind === 'header' ? binding.sink.name.toLowerCase() : binding.sink.name}`;
@@ -317,90 +276,6 @@ export async function previewMcpDiscovery(
     let observation: OperationOutput<'administration.mcp-discovery-preview'> | undefined;
 
     try {
-      for (const binding of input.credentialBindings) {
-        const { grant, reference } = await authority(binding.vaultGrantId);
-        const recheck = async () => {
-          await context.recheckAdmission?.();
-          await current();
-          const fresh = await authority(binding.vaultGrantId);
-          if (
-            fresh.reference.referenceId !== reference.referenceId ||
-            fresh.reference.currentVersion !== reference.currentVersion
-          ) {
-            throw materialChanged();
-          }
-          signal.throwIfAborted();
-        };
-        await recheck();
-        const destinationOrigin = originOfEndpoint(transport.endpoint);
-        let claimed: Awaited<ReturnType<typeof claimVaultValue>>;
-        try {
-          claimed = await claimVaultValue({
-            dataRoot,
-            backend: backend!,
-            owner: grantedItemOwner(grant),
-            grantOwnerScope: grant.ownerScope,
-            ...(grant.referenceUserId
-              ? { consumerWorkspaceId: workspaceId, responsibleUserId: actor.userId }
-              : {}),
-            referenceId: reference.referenceId,
-            resolvingPath: 'grant',
-            expectedVersion: reference.currentVersion,
-            grantId: grant.grantId,
-            injectionPath: 'gateway-only',
-            destination: destinationOrigin,
-            capabilityId: 'mcp.list-tools',
-            actor: context.actorRef,
-            ...(context.delegatedBy ? { delegatedBy: context.delegatedBy } : {}),
-          });
-        } catch (error) {
-          if (
-            error instanceof VaultClaimError &&
-            error.refusalCode === 'grant-destination-missing'
-          ) {
-            throw new OperationError(
-              'forbidden',
-              `This tool-server grant has no approved destination and must be re-approved for ${destinationOrigin}.`,
-              403,
-              { cause: error }
-            );
-          }
-          throw new OperationError(
-            'forbidden',
-            'MCP preview credential authority is unavailable.',
-            403,
-            { cause: error }
-          );
-        }
-        const value = claimed.value.toString('utf8');
-        claimed.value.fill(0);
-        await recheck();
-        if (!value.length) {
-          throw new OperationError(
-            'forbidden',
-            'MCP preview credential material is unavailable.',
-            403
-          );
-        }
-        if (binding.presentation === 'bearer') bearer = value;
-        else if (binding.sink.kind === 'header') headers[binding.sink.name] = value;
-        else query[binding.sink.name] = value;
-        injections.push({
-          owner: grantedItemOwner(grant),
-          grantId: grant.grantId,
-          referenceId: reference.referenceId,
-          version: reference.currentVersion,
-          useId: claimed.use.useId,
-          injectedAt: new Date().toISOString(),
-          expiresAt: grant.expiresAt,
-        });
-      }
-
-      const credentials: WorkerMcpGatewayCredentials = {
-        ...(bearer !== undefined ? { bearer } : {}),
-        headers,
-        query,
-      };
       const connection: WorkerMcpGatewayServerInput = {
         recheckAdmission: async () => {
           await context.recheckAdmission?.();
@@ -441,11 +316,6 @@ export async function previewMcpDiscovery(
       }
       await gateway.close();
       cleanupProved = true;
-      await current();
-      for (const item of injections) {
-        const now = await authority(item.grantId);
-        if (now.reference.currentVersion !== item.version) throw materialChanged();
-      }
       observation = {
         mcpId: input.mcpId,
         versionDigest: input.versionDigest,
@@ -497,14 +367,6 @@ export async function previewMcpDiscovery(
 
     try {
       if (delivered) {
-        const deliveredAt = new Date().toISOString();
-        for (const item of injections) {
-          await recordVaultUseDeliveredOffMain(dataRoot, item.owner, {
-            useIds: [item.useId],
-            deliveredAt,
-            deliveryProof: { transport: `mcp-gateway:${transport.kind}:preview` },
-          });
-        }
         for (const item of injections) {
           const auditEventId = allocateEntityId('aud');
           await recordServerAuditEvent(dataRoot, {
