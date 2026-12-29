@@ -182,12 +182,40 @@ try {
 JS
 }
 
+# Reads the active selected Workspace database generation through a read-only SQLite connection.
+read_workspace_db_generation() {
+  node --disable-warning=ExperimentalWarning --input-type=module - "$1/server/db/core.sqlite" "$2" <<'JS'
+import { DatabaseSync } from 'node:sqlite';
+const db = new DatabaseSync(process.argv[2], { readOnly: true });
+try {
+  const row = db
+    .prepare(
+      "SELECT lifecycle_state, active_db_generation FROM workspace_registry WHERE workspace_id = ?"
+    )
+    .get(process.argv[3]);
+  if (
+    !row ||
+    row.lifecycle_state !== 'active' ||
+    typeof row.active_db_generation !== 'number' ||
+    !Number.isSafeInteger(row.active_db_generation) ||
+    row.active_db_generation < 1
+  ) {
+    throw new Error('Smoke requires an active Workspace database generation.');
+  }
+  process.stdout.write(String(row.active_db_generation));
+} finally {
+  db.close();
+}
+JS
+}
+
 # Verifies the mounted target data-root layout and persistence markers.
 assert_data_root_layout() {
   local data_root="$1"
   local workspace_id="$2"
   local workspace_root="${data_root}/workspaces/${workspace_id}"
   local local_user_id
+  local workspace_db_generation
   if ! local_user_id="$(read_local_user_id "${data_root}")"; then
     record_failure "data-root local User" "the unique recorded local User is unavailable"
     return
@@ -220,8 +248,15 @@ assert_data_root_layout() {
   assert_directory_exists "${data_root}/users/${local_user_id}/config" "data-root users/${local_user_id}/config"
   assert_directory_exists "${data_root}/workspaces" "data-root workspaces"
   assert_directory_exists "${workspace_root}" "data-root workspaces/${workspace_id}"
-  # workspace.list checks the SQLite-owned Workspace record after restart.
-  assert_file_exists "${workspace_root}/config/workspace.jsonc" "data-root workspaces/${workspace_id}/config/workspace.jsonc"
+  assert_directory_exists "${workspace_root}/config" "data-root workspaces/${workspace_id}/config"
+  # workspace.list checks the SQLite-owned Workspace record after restart; check the selected Workspace DB file here.
+  if workspace_db_generation="$(read_workspace_db_generation "${data_root}" "${workspace_id}")"; then
+    assert_file_exists \
+      "${workspace_root}/db/ws_${workspace_id}.gen_${workspace_db_generation}.sqlite" \
+      "data-root workspaces/${workspace_id}/db/ws_${workspace_id}.gen_${workspace_db_generation}.sqlite"
+  else
+    record_failure "data-root workspaces/${workspace_id}/db" "the active Workspace database generation is unavailable"
+  fi
   assert_directory_exists "${workspace_root}/files" "data-root workspaces/${workspace_id}/files"
   assert_directory_exists "${workspace_root}/data" "data-root workspaces/${workspace_id}/data"
   assert_directory_exists "${workspace_root}/db" "data-root workspaces/${workspace_id}/db"
