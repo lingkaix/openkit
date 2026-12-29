@@ -43,7 +43,7 @@ import {
   useCurrentWorkspaceId,
   useGoalCommand,
   useGoalView,
-  useGoalViewerUserId,
+  useGoalViewerAuthority,
   useGoalWorkspaceAgents,
 } from './data';
 import { GoalCreatePermissionPicker, GoalPermissionSection } from './GoalPermissionPanel';
@@ -121,16 +121,18 @@ function DraftConflictNotice({
   currentDetail,
   draftText,
   draftDetail,
-  onContinue,
-  onDiscard,
+  onUseNewer,
+  onKeepDraft,
+  onCancel,
 }: {
   readonly label: string;
   readonly currentText: string;
   readonly currentDetail?: string;
   readonly draftText: string;
   readonly draftDetail?: string;
-  readonly onContinue: () => void;
-  readonly onDiscard: () => void;
+  readonly onUseNewer: () => void;
+  readonly onKeepDraft: () => void;
+  readonly onCancel: () => void;
 }) {
   return (
     <section
@@ -153,11 +155,14 @@ function DraftConflictNotice({
         </div>
       </div>
       <div className="flex flex-wrap gap-2">
-        <Button size="sm" variant="secondary" onPress={onContinue}>
-          Continue editing from current version
+        <Button size="sm" variant="secondary" onPress={onUseNewer}>
+          Use newer version
         </Button>
-        <ActionButton isQuiet onPress={onDiscard}>
-          Discard draft
+        <Button size="sm" variant="secondary" onPress={onKeepDraft}>
+          Keep my draft on newer version
+        </Button>
+        <ActionButton isQuiet onPress={onCancel}>
+          Cancel
         </ActionButton>
       </div>
     </section>
@@ -465,12 +470,16 @@ function CardEditor({
                     disposition,
                     dispositionReason: disposition === 'parked' ? dispositionReason.trim() : null,
                   })}
-                  onContinue={() => {
+                  onUseNewer={resetCardDraft}
+                  onKeepDraft={() => {
                     setCardBaseRevision(card.revision);
                     setCardConflict(false);
                     onConflictChange(card.cardId, false);
                   }}
-                  onDiscard={resetCardDraft}
+                  onCancel={() => {
+                    resetCardDraft();
+                    setExpanded(false);
+                  }}
                 />
               ) : null}
               <TextAreaField
@@ -914,8 +923,11 @@ export function GoalScreen() {
   const [maxReturns, setMaxReturns] = useState('');
   const [reviewCadence, setReviewCadence] = useState('');
   const sheets = useTimelineSheets();
-  const viewerUserId = useGoalViewerUserId(Boolean(workspaceId));
   const currentGoal = view.data?.goal ?? null;
+  const { userId: viewerUserId, isAdministrator } = useGoalViewerAuthority(
+    Boolean(workspaceId),
+    Boolean(currentGoal?.stopping || currentGoal?.disposition?.kind === 'failed')
+  );
   const isResponsible =
     currentGoal !== null && viewerUserId !== null && viewerUserId === currentGoal.responsibleUserId;
   const workspaceAgents = useGoalWorkspaceAgents(
@@ -1198,10 +1210,31 @@ export function GoalScreen() {
           <StatusLight tone="neutral">{permissionStatusBadge(goal, data.cards)}</StatusLight>
         </div>
         {goal.stopping ? (
-          <InlineAlert
-            variant="notice"
-            message={`Stopping: ${goal.stopping.reason} Waiting for running work to end before this Goal closes. New changes and conversations are closed. If a Worker host is disconnected, an administrator can inspect or abandon held work under Cleanup in Administration.`}
-          />
+          <section
+            role="status"
+            aria-label="Goal stopping"
+            className="space-y-1.5 rounded-ok border border-notice-fg/40 bg-sunken/40 p-3 text-sm"
+          >
+            <p className="font-medium text-fg-strong">Stopping: {goal.stopping.reason}</p>
+            <p className="text-fg">
+              Waiting for running work to end before this Goal closes. You can wait here while it
+              finishes; this page refreshes automatically. New changes and conversations are closed.
+            </p>
+            {isAdministrator ? (
+              <p className="text-fg">
+                If work stays held because a Worker host is disconnected, check{' '}
+                <Link className="underline text-accent-fg" to="/settings/server-operations">
+                  Cleanup in Server operations
+                </Link>
+                .
+              </p>
+            ) : (
+              <p className="text-fg">
+                If work stays held because a Worker host is disconnected, ask a deployment
+                administrator to check Cleanup.
+              </p>
+            )}
+          </section>
         ) : null}
         {goal.paused ? <p>Paused: {goal.paused.reason}</p> : null}
         <p>Worker results remain evidence until a person accepts completion.</p>
@@ -1303,11 +1336,16 @@ export function GoalScreen() {
                   label="Goal intent conflict"
                   currentText={goal.intent}
                   draftText={intent}
-                  onContinue={() => {
+                  onUseNewer={() => {
+                    setIntent(goal.intent);
                     setIntentBaseRevision(goal.intentRevision);
                     setIntentConflict(false);
                   }}
-                  onDiscard={() => {
+                  onKeepDraft={() => {
+                    setIntentBaseRevision(goal.intentRevision);
+                    setIntentConflict(false);
+                  }}
+                  onCancel={() => {
                     setIntent('');
                     setIntentBaseRevision(null);
                     setIntentConflict(false);
@@ -1430,11 +1468,15 @@ export function GoalScreen() {
                 label="Goal settings conflict"
                 currentText={formatSettingsSummary(goal.settings)}
                 draftText={formatSettingsSummary(draftSettings)}
-                onContinue={() => {
+                onUseNewer={resetSettingsDraft}
+                onKeepDraft={() => {
                   setSettingsBaseRevision(goal.changeRevision);
                   setSettingsConflict(false);
                 }}
-                onDiscard={resetSettingsDraft}
+                onCancel={() => {
+                  resetSettingsDraft();
+                  setSettingsOpen(false);
+                }}
               />
             ) : null}
             <TextField

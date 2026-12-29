@@ -6,7 +6,7 @@ import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/
 import { useRef } from 'react';
 import { useCoreClient } from '../../app/core-client';
 import { accountGeneration } from '../account/generation';
-import { useAccountIdentity } from '../account/session';
+import { useAccountCredentials, useAccountIdentity } from '../account/session';
 import { workspaceKeys } from '../workspace/data';
 import {
   type GoalAgentChoice,
@@ -62,27 +62,57 @@ export function useGoalWorkspaceAgents(workspaceId: string | null, enabled: bool
 }
 
 /**
- * Resolves the signed-in user ID for Goal authority gating. Fails closed (`null`) whenever identity
- * is pending, errored, or unverified so non-responsible readers never see permission controls.
+ * Resolves the signed-in user ID and deployment-administrator capability for Goal authority gating.
+ * Fails closed (`userId: null`, `isAdministrator: false`) whenever identity or credentials are
+ * pending, errored, or unverified so non-authorized readers never see privileged controls or links.
  */
-export function useGoalViewerUserId(enabled: boolean): string | null {
+export function useGoalViewerAuthority(
+  enabled: boolean,
+  checkAdministrator: boolean
+): { readonly userId: string | null; readonly isAdministrator: boolean } {
   const client = useCoreClient();
   const identity = useAccountIdentity();
   const hasCallerRead = typeof client.operations?.['caller.read'] === 'function';
-  const fallbackCaller = useQuery<string | null>({
+  const hasCredentialList = typeof client.operations?.['credential.list'] === 'function';
+  const fallbackCaller = useQuery<{
+    readonly userId: string;
+    readonly kind: 'local' | 'session' | 'token' | null;
+  }>({
     queryKey: ['goal-viewer-caller', accountGeneration()],
     enabled: enabled && !identity.isSuccess && !identity.isError && hasCallerRead,
     retry: false,
     gcTime: 0,
     queryFn: async ({ signal }) => {
       const caller = await client.operations['caller.read']({}, { signal });
-      return caller.userId;
+      return { userId: caller.userId, kind: caller.credential?.kind ?? null };
     },
   });
-  if (identity.isSuccess) return identity.data.userId;
-  if (identity.isError) return null;
-  if (fallbackCaller.isSuccess) return fallbackCaller.data;
-  return null;
+  const caller = identity.isSuccess
+    ? { userId: identity.data.userId, kind: identity.data.kind }
+    : !identity.isError && fallbackCaller.isSuccess
+      ? fallbackCaller.data
+      : null;
+  const { current: credentials } = useAccountCredentials(
+    enabled &&
+      checkAdministrator &&
+      hasCredentialList &&
+      caller !== null &&
+      caller.kind !== null &&
+      caller.kind !== 'local'
+  );
+  if (!caller) return { userId: null, isAdministrator: false };
+  return {
+    userId: caller.userId,
+    isAdministrator: caller.kind === 'local' || credentials?.canManageServerCredentials === true,
+  };
+}
+
+/**
+ * Resolves the signed-in user ID for Goal authority gating. Fails closed (`null`) whenever identity
+ * is pending, errored, or unverified so non-responsible readers never see permission controls.
+ */
+export function useGoalViewerUserId(enabled: boolean): string | null {
+  return useGoalViewerAuthority(enabled, false).userId;
 }
 
 /** Reads only current owner projections; reading never proposes or admits work. */

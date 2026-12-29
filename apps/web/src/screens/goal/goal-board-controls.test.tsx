@@ -170,6 +170,8 @@ function mountGoal(
   initialView: GoalView,
   options: {
     readonly callerUserId?: string | null;
+    readonly callerKind?: 'local' | 'session' | 'token';
+    readonly canManageServerCredentials?: boolean;
     readonly callerError?: boolean;
     readonly feedItems?: readonly Record<string, unknown>[];
     readonly participants?: readonly {
@@ -211,8 +213,12 @@ function mountGoal(
         })
       : vi.fn(async () => ({
           userId: options.callerUserId ?? OWNER,
-          credential: { kind: 'local' as const, scope: null },
+          credential: { kind: options.callerKind ?? ('local' as const), scope: null },
         })),
+    'credential.list': vi.fn(async () => ({
+      canManageServerCredentials: options.canManageServerCredentials ?? false,
+      tokens: [],
+    })),
     'thread.items': vi.fn(async () => ({ items: options.feedItems ?? [], nextCursor: null })),
     'thread.timeline': vi.fn(async () =>
       ThreadTimelineResponseSchema.parse({
@@ -1571,7 +1577,7 @@ describe('Goal Web — Role mention delivery states in Goal feed (#5)', () => {
 });
 
 describe('Goal Web — Stopping state and concurrent draft revisions', () => {
-  it('shows Stopping with plain guidance and disables write controls while a Goal waits for work to end', async () => {
+  it('shows Stopping with waiting guidance, role-aware next step, and no enabled write controls', async () => {
     const view = baseView({
       goal: {
         ...baseView().goal!,
@@ -1583,21 +1589,38 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
         },
       },
     });
-    mountGoal(view);
+    mountGoal(view, { callerKind: 'local' });
 
     expect(await screen.findByText('Stopping')).toBeVisible();
     expect(screen.queryByText('Active')).toBeNull();
-    expect(
-      screen.getByText(/Waiting for running work to end before this Goal closes/)
-    ).toBeVisible();
-    expect(screen.getByText(/Cleanup in Administration/)).toBeVisible();
+    const stoppingNotice = screen.getByRole('status', { name: 'Goal stopping' });
+    expect(within(stoppingNotice).getByText(/You can wait here while it finishes/)).toBeVisible();
+    const cleanupLink = within(stoppingNotice).getByRole('link', {
+      name: 'Cleanup in Server operations',
+    });
+    expect(cleanupLink).toHaveAttribute('href', '/settings/server-operations');
     expect(screen.getByRole('button', { name: 'Start conversation' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Save intent' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Add card' })).toBeDisabled();
     expect(screen.queryByRole('button', { name: 'Cancel Goal' })).toBeNull();
+
+    cleanup();
+
+    mountGoal(view, {
+      callerUserId: OTHER_MEMBER,
+      callerKind: 'session',
+      canManageServerCredentials: false,
+    });
+    expect(await screen.findByText('Stopping')).toBeVisible();
+    const memberNotice = screen.getByRole('status', { name: 'Goal stopping' });
+    expect(
+      within(memberNotice).getByText(/ask a deployment administrator to check Cleanup/)
+    ).toBeVisible();
+    expect(within(memberNotice).queryByRole('link')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Start conversation' })).toBeDisabled();
   });
 
-  it('keeps the starting revision of a drafted Goal intent across refreshes and shows both texts on conflict', async () => {
+  it('keeps the starting revision of a drafted Goal intent across refreshes and offers all three conflict choices', async () => {
     const user = userEvent.setup();
     const initial = baseView();
     const refreshed: GoalView = {
@@ -1645,11 +1668,16 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
     const conflict = await screen.findByRole('region', { name: 'Goal intent conflict' });
     expect(within(conflict).getByText('Publish the coastal field guide')).toBeVisible();
     expect(within(conflict).getByText('Publish the alpine field guide')).toBeVisible();
+    expect(within(conflict).getByRole('button', { name: 'Use newer version' })).toBeVisible();
+    expect(
+      within(conflict).getByRole('button', { name: 'Keep my draft on newer version' })
+    ).toBeVisible();
+    expect(within(conflict).getByRole('button', { name: 'Cancel' })).toBeVisible();
     expect(intentField).toHaveValue('Publish the alpine field guide');
 
-    // Rebase explicitly onto revision 1 without losing the draft, merge both texts, and save.
+    // Deliberately keep own draft on top of revision 1, merge both texts, and save.
     await user.click(
-      within(conflict).getByRole('button', { name: 'Continue editing from current version' })
+      within(conflict).getByRole('button', { name: 'Keep my draft on newer version' })
     );
     expect(intentField).toHaveValue('Publish the alpine field guide');
     await user.clear(intentField);
@@ -1673,6 +1701,32 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
         })
       )
     );
+
+    // Taking over the newer version loads the newer text into the editor; Cancel clears without saving.
+    await user.type(intentField, 'Draft on rev 2');
+    await setView({
+      ...merged,
+      goal: {
+        ...merged.goal!,
+        intent: 'Publish the winter field guide',
+        intentRevision: 3,
+      },
+    });
+    const secondConflict = await screen.findByRole('region', { name: 'Goal intent conflict' });
+    await user.click(within(secondConflict).getByRole('button', { name: 'Use newer version' }));
+    expect(intentField).toHaveValue('Publish the winter field guide');
+    await setView({
+      ...merged,
+      goal: {
+        ...merged.goal!,
+        intent: 'Publish the spring field guide',
+        intentRevision: 4,
+      },
+    });
+    const thirdConflict = await screen.findByRole('region', { name: 'Goal intent conflict' });
+    await user.click(within(thirdConflict).getByRole('button', { name: 'Cancel' }));
+    expect(intentField).toHaveValue('');
+    expect(screen.queryByRole('region', { name: 'Goal intent conflict' })).toBeNull();
   });
 
   it('preserves card edit and Goal settings drafts and starting revisions across refreshes and conflicts', async () => {
@@ -1730,7 +1784,7 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
     expect(keptCardDesc).toHaveValue('Draft trail map sheet with contours');
 
     await user.click(
-      within(cardConflict).getByRole('button', { name: 'Continue editing from current version' })
+      within(cardConflict).getByRole('button', { name: 'Keep my draft on newer version' })
     );
     operations['goal.card.edit'].mockResolvedValueOnce(cardRefreshed);
     await user.click(within(updatedCard).getByRole('button', { name: 'Save card' }));
@@ -1786,7 +1840,7 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
 
     await user.click(
       within(settingsConflict).getByRole('button', {
-        name: 'Continue editing from current version',
+        name: 'Keep my draft on newer version',
       })
     );
     operations['goal.settings.update'].mockResolvedValueOnce(settingsRefreshed);
