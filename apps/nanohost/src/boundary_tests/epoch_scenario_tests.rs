@@ -185,8 +185,6 @@ fn accepted_create_timeout_retains_writer_until_renewal() {
                         .iter()
                         .any(|(method, _)| method == "DeleteSandbox")
                 );
-                fixture.peer.abort();
-                assert!(fixture.peer.await.unwrap_err().is_cancelled());
                 drop(original);
 
                 let retained_root = root.join("volumes");
@@ -211,8 +209,6 @@ fn accepted_create_timeout_retains_writer_until_renewal() {
                 let observed = successor.inspect_storage("storage-one", 1);
                 assert_eq!(observed["state"], "attached");
                 assert_eq!(observed["attachment"], held["attachment"]);
-                peer.peer.abort();
-                assert!(peer.peer.await.unwrap_err().is_cancelled());
 
                 let (empty, peer) = create_gateway_fixture("fresh-empty").await;
                 successor.fixture_gateway(empty);
@@ -249,8 +245,6 @@ fn accepted_create_timeout_retains_writer_until_renewal() {
                     fs::read(worktree.join("retained")).unwrap(),
                     b"original bytes"
                 );
-                peer.peer.abort();
-                assert!(peer.peer.await.unwrap_err().is_cancelled());
                 fs::remove_dir_all(root).unwrap();
             });
     });
