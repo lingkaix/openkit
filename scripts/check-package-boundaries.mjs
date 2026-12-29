@@ -48,9 +48,20 @@ function collectPackageSourceFiles(dir, out = []) {
   return out;
 }
 
-function extractSpecifiers(sourceFile) {
+function inspectPackageSource(sourceFile, pkgName, errors) {
   const specifiers = [];
   const visit = (node) => {
+    if (
+      pkgName === 'core-client' &&
+      (ts.isIdentifier(node) || ts.isStringLiteral(node)) &&
+      (node.text === 'subscribeTurnEventsWithFetch' ||
+        node.text === 'subscribeTurnEventsWithEventSource') &&
+      ts.isDeclarationName(node)
+    ) {
+      errors.push(
+        `${sourceFile.fileName}: ${node.text} splits Turn delivery. Use subscribeTurnEvents.`
+      );
+    }
     if (
       (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
       node.moduleSpecifier &&
@@ -84,20 +95,7 @@ if (existsSync(PACKAGES_ROOT)) {
       true,
       rel.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS
     );
-    if (pkgName === 'core-client') {
-      for (const statement of sourceFile.statements) {
-        if (
-          ts.isFunctionDeclaration(statement) &&
-          (statement.name?.text === 'subscribeTurnEventsWithFetch' ||
-            statement.name?.text === 'subscribeTurnEventsWithEventSource')
-        ) {
-          errors.push(
-            `${rel}: ${statement.name.text} splits Turn delivery. Use subscribeTurnEvents.`
-          );
-        }
-      }
-    }
-    for (const spec of extractSpecifiers(sourceFile)) {
+    for (const spec of inspectPackageSource(sourceFile, pkgName, errors)) {
       const rootPkg = spec.startsWith('@')
         ? spec.split('/').slice(0, 2).join('/')
         : spec.split('/')[0];
