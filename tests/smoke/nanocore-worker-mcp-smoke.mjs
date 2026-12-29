@@ -26,15 +26,13 @@ async function main() {
     });
     // These isolated delivery locations remain unused: readiness issues no credential.
     await writeFile(
-      join(dataRoot, 'config', 'server.jsonc'),
+      join(dataRoot, 'config', 'boot.jsonc'),
       JSON.stringify({
         schemaVersion: 1,
-        mode: 'local',
         nanohost: {
           bind: { host: '127.0.0.1', port: nanoHostPort },
           credentialRef: 'nanohost-transport:worker-readiness',
           credentialSlots: { A: slot('A'), B: slot('B') },
-          deploymentId: 'dep_0190f4c8-0000-7000-8000-000000000602',
           identityId: 'nanohost-worker-readiness',
           rendezvousUrl: `http://127.0.0.1:${nanoHostPort}`,
         },
