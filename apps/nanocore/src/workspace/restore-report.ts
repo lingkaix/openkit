@@ -51,11 +51,12 @@ type RestoreWrite = RestoreRequest & {
 
 /** Resolve the displayed Workspace identity from the single admitted owner at format time. */
 function resolveWorkspaceName(
-  input: Pick<RestoreRequest, 'workspaceId' | 'workspaceName'>
+  input: Pick<RestoreRequest, 'workspaceId' | 'workspaceName'>,
+  admittedCurrentName?: string | null
 ): string {
   const raw =
     typeof input.workspaceName === 'function' ? input.workspaceName() : input.workspaceName;
-  return raw?.trim() || input.workspaceId;
+  return raw?.trim() || admittedCurrentName?.trim() || input.workspaceId;
 }
 
 const damagePrompt = 'I understand that nobody can open, download or restore the damaged original.';
@@ -655,7 +656,10 @@ export function compare(
         409
       );
     }
-    const workspaceName = resolveWorkspaceName(input);
+    const admittedCurrentName = readable(live.inventory, 'settings')
+      ? live.inventory.settings.workspaceName
+      : null;
+    const workspaceName = resolveWorkspaceName(input, admittedCurrentName);
     return {
       workspaceId,
       workspaceName,
