@@ -21,7 +21,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value;
 use tokio::sync::{Semaphore, mpsc};
@@ -32,9 +32,9 @@ use super::capabilities::{
     AttemptKey, AttemptOp, RetainedCleanupFacts, SandboxFacts, StandingCustodyHandle,
     StandingServiceRecord,
 };
+use super::exec_ctx::ExecCtx;
 #[cfg(test)]
-use super::exec_ctx::{AttemptCancelHandle, Clock, EpochCancelToken, ManualClock};
-use super::exec_ctx::{ExecCtx, OwnerBudget};
+use super::exec_ctx::{AttemptCancelHandle, Clock, EpochCancelToken, ManualClock, OwnerBudget};
 use super::kernel::{ExactStopProof, ExecutorOutcome};
 use super::receipt_store::StorageEvidence;
 use super::staging::{MaterialRevocationScope, RevocableView, StagedTempDir};

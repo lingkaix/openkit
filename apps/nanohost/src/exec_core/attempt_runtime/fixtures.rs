@@ -7,7 +7,7 @@ use crate::contract::HostObjectKind;
 
 use super::{
     AttemptExitNotice, AttemptGrant, AttemptKey, AttemptOp, AttemptProof, AttemptResidue,
-    AttemptReturns, ExecCtx, ExecutorOutcome, MaterialRevocationScope, OwnerBudget, SandboxFacts,
+    AttemptReturns, ExecCtx, ExecutorOutcome, MaterialRevocationScope, SandboxFacts,
 };
 
 impl AttemptGrant {

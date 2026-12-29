@@ -24,7 +24,7 @@ use super::capabilities::{
 };
 #[cfg(test)]
 use super::exec_ctx::ManualClock;
-use super::exec_ctx::{AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, OwnerBudget};
+use super::exec_ctx::{AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx};
 use super::kernel::{
     ExactStopProof, ExecutorOutcome, HostKernel, HostResourcePressure, KernelAction, KernelEvent,
     T24_DEADLINE_BEFORE_START_CAUSE,
@@ -1539,11 +1539,8 @@ impl HostControl {
                 // H-P1 / U2: HostKernel validates session, connection_generation, revision,
                 // immutability, and wants FIRST. A refused snapshot has ZERO side effects.
                 let lookup = ControlKernelLookup(&self.driver_index);
-                let (kernel_actions, withdrawn_ids) = self.kernel.decide_desired_with_budgets(
-                    desired,
-                    now_ms,
-                    &lookup,
-                );
+                let (kernel_actions, withdrawn_ids) =
+                    self.kernel.decide_desired(desired, now_ms, &lookup);
                 for id in withdrawn_ids {
                     // U7: lock-free atomic revocation flag on kernel-accepted withdrawal (zero mutex/I/O).
                     self.revoke_object_material_flag(&id);
@@ -2493,6 +2490,37 @@ mod tests {
         assert_eq!(a2.as_u64(), 2);
         assert_eq!(a3.as_u64(), 3);
         assert!(a1 < a2 && a2 < a3);
+    }
+
+    #[test]
+    fn image_build_exec_ctx_uses_kernel_admission_deadline() {
+        // The image.build ceiling is set by docs/core/nanohost-object-contract.json.
+        for (time_limit_secs, expected_ms) in [(2, 2_000), (1_800, 1_800_000)] {
+            let (mut ctrl, clock) = make_control();
+            let desired = desired_image_build("obj-1", 1, time_limit_secs, HostObjectWant::Run);
+            let canonical_bytes = canonical_json_string(&serde_json::to_value(&desired).unwrap());
+            let actions = ctrl.step(
+                ControlEvent::DesiredReceived {
+                    desired,
+                    canonical_bytes,
+                },
+                clock.now(),
+            );
+            let ctx = actions
+                .into_iter()
+                .find_map(|action| match action {
+                    ControlAction::SpawnAttempt { grant, .. } => Some(grant.ctx),
+                    _ => None,
+                })
+                .expect("image build started");
+            assert_eq!(
+                ctx.remaining(),
+                std::time::Duration::from_millis(expected_ms)
+            );
+            clock.advance_ms(expected_ms);
+            assert_eq!(ctx.remaining(), std::time::Duration::ZERO);
+            assert!(!ctx.is_live());
+        }
     }
 
     #[test]

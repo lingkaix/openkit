@@ -1014,7 +1014,8 @@ impl HostKernel {
             .is_some_and(|obj| self.matches_stop_target(obj, proof))
     }
 
-    pub(super) fn decide_desired_with_budgets(
+    /// Applies a desired snapshot and returns actions and accepted withdrawals.
+    pub(super) fn decide_desired(
         &mut self,
         desired: HostDesiredSet,
         now_ms: u64,
@@ -1024,12 +1025,8 @@ impl HostKernel {
             return (Vec::new(), Vec::new());
         }
         let mut actions = Vec::new();
-        let withdrawn_ids = match self.handle_desired(
-            desired,
-            now_ms,
-            receipt_index,
-            &mut actions,
-        ) {
+        let withdrawn_ids = match self.handle_desired(desired, now_ms, receipt_index, &mut actions)
+        {
             DesiredAccept::Rejected => return (Vec::new(), Vec::new()),
             DesiredAccept::Conflict => {
                 // U2: equal-revision conflict reports Ending without running T24 or scheduling.
@@ -1145,10 +1142,8 @@ impl HostKernel {
             KernelEvent::ExchangeFailed => {
                 self.exchange_in_flight = false;
             }
-            KernelEvent::DesiredReceived {
-                desired,
-                canonical_bytes: _,
-            } => {
+            KernelEvent::DesiredReceived { desired, .. } => {
+                return self.decide_desired(desired, now_ms, receipt_index).0;
             }
             KernelEvent::Tick => {
                 // Late ticks process overdue deadlines without ending the Host generation.
@@ -1916,8 +1911,8 @@ impl HostKernel {
                         // durable receipts over all Epochs and both roles.
                         let order = self.next_admitted_order;
                         self.next_admitted_order += 1;
-                        let base_budget_ms = Self::admission_budget_ms(entry.kind, &entry.spec);
-                        let deadline_ms = now_ms.saturating_add(effective_ms);
+                        let deadline_ms = now_ms
+                            .saturating_add(Self::admission_budget_ms(entry.kind, &entry.spec));
                         let (phase, lineage) = if entry.kind == HostObjectKind::Sandbox {
                             match self.bind_sandbox_request_ids(
                                 &entry.id,
@@ -3208,16 +3203,16 @@ impl HostKernel {
         queued.sort_by_key(|(order, _)| *order);
 
         for (_, id) in queued {
-            let (kind, spec, queued_deadline_ms, pending_bind) = {
+            let (kind, spec, deadline_ms, pending_bind) = {
                 let obj = &self.objects[&id];
-                let queued_deadline_ms = match obj.phase {
+                let deadline_ms = match obj.phase {
                     ObjectPhaseState::Queued { deadline_ms, .. } => deadline_ms,
                     _ => continue,
                 };
                 (
                     obj.kind,
                     obj.spec.clone(),
-                    queued_deadline_ms,
+                    deadline_ms,
                     obj.kind == HostObjectKind::Sandbox
                         && matches!(obj.lineage, SandboxLineage::PendingBind),
                 )

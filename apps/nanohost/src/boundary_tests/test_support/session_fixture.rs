@@ -1,7 +1,7 @@
 //! Shared session/HTTP2 test fixtures for retained NanoHost Tier 1/2 boundary tests.
 #![allow(dead_code, unused_imports, unused_variables)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::future::poll_fn;
 use std::path::Path;
 use std::pin::Pin;
@@ -959,7 +959,9 @@ pub(crate) fn withdraw(
         matches!(action, Dispatch::CancelAttempt { ref id, kind } if id == &grant.key.object_id && kind == grant.kind)
     );
     if grant.op == AttemptOp::StopObject {
-        session.control.step(ControlEvent::Tick, grant.deadline_at);
+        session
+            .control
+            .step(ControlEvent::Tick, grant.ctx.deadline_at());
     } else {
         let now = session.clock.now();
         desired(

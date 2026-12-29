@@ -158,7 +158,7 @@ fn a_create_that_takes_too_long_keeps_the_epoch_and_the_next_connection() {
         gateway.leave_create_open(&open_name, CreateFault::NeverReady);
         let mut session = open_session(&root.0, &root.0.join("receipts"), &coordinator);
         let (grant, loans) = admit(&mut session, serde_json::from_value(open).unwrap());
-        let (key, deadline) = (grant.key.clone(), grant.deadline_at);
+        let (key, deadline) = (grant.key.clone(), grant.ctx.deadline_at());
         let spawn = ControlAction::SpawnAttempt { grant, loans };
         assert!(
             session
