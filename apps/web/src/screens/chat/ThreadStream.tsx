@@ -1575,6 +1575,8 @@ export function ThreadStream({
   });
   const profileId = profile.state === 'ready' ? profile.profile.id : 'default';
   const latestTurn = dashboard?.turns.at(-1);
+  const latestIsMessage =
+    latestTurn && entryByTurn.get(latestTurn.id)?.header?.copyKey === 'message-recorded';
   const dashboardNow = dashboard?.now;
   const lastKnownAt = latestTurn?.completedAt ?? latestTurn?.startedAt;
   const nowModel = nowFromThread({
@@ -1621,10 +1623,7 @@ export function ThreadStream({
       text: item.type === 'user-message' ? item.text : undefined,
       steps: item.type === 'plan' ? item.steps : undefined,
     })),
-    turn:
-      latestTurn && entryByTurn.get(latestTurn.id)?.header?.copyKey !== 'message-recorded'
-        ? latestTurn
-        : null,
+    turn: latestIsMessage ? null : (latestTurn ?? null),
     awaitingDecision: scoped.length > 0,
   });
   function openSheet(
@@ -1863,7 +1862,7 @@ export function ThreadStream({
             <p className="ok-meta truncate">{shortenProgress(alignment.progress)}</p>
           ) : null}
           <PhoneBar
-            now={nowModel}
+            now={latestIsMessage && nowModel.kind === 'hidden' ? { kind: 'hidden' } : nowModel}
             needsCount={decisionWalk.length}
             reducedMotion={reducedMotion}
             unavailable={timelineWindow.data?.requestUnavailable === true}

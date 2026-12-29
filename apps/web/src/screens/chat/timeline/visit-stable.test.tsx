@@ -112,31 +112,50 @@ it('keeps a recorded message separate from a later Worker completion on reload',
   const nextId = 'tu_00000000-0000-7000-8000-000000000009';
   const second = run([note('The Task finished.', EARLY, nextId)], nextId, 2);
   second.agentId = 'agent_codex_host';
-  for (const mode of ['chat', 'task'] as const) {
-    const runs = mode === 'chat' ? [first] : [first, second];
-    const api = client({
-      'thread.timeline': async () => page(runs),
-      'thread.dashboard': async () => ({ ...dashboard(), turns: [runs.at(-1)] }),
-    });
-    const visit = render(
-      <Frame api={api} cache={ownedCache()} entry={`/w/${WS}/t/${THREAD}`}>
-        <ThreadStream workspaceId={WS} threadId={THREAD} mode={mode} anchor={{ kind: 'latest' }} />
-      </Frame>
-    );
-    const entry = await waitFor(() => {
-      const row = screen.getByText(text).closest<HTMLElement>('[data-timeline-entry]');
-      if (!row) throw new Error('Expected the recorded Turn.');
-      expect(row).toHaveTextContent('You');
-      return row;
-    });
-    expect(entry).toHaveTextContent('Message recorded');
-    expect(entry).not.toHaveTextContent(/Worker|Agent|Finished|What started this run/);
-    expect(within(entry).getByRole('button', { name: 'Inspect' })).toBeVisible();
-    if (mode === 'task') {
-      const reply = await screen.findByText('The Task finished.');
-      expect(reply.closest('[data-timeline-entry]')).toHaveTextContent('Worker · Finished');
+  for (const phone of [false, true]) {
+    if (phone)
+      vi.stubGlobal('matchMedia', (media: string) => ({
+        media,
+        matches: media.includes('max-width: 799'),
+        addEventListener() {},
+        removeEventListener() {},
+      }));
+    for (const mode of ['chat', 'task'] as const) {
+      const runs = mode === 'chat' ? [first] : [first, second];
+      const api = client({
+        'thread.timeline': async () => page(runs),
+        'thread.dashboard': async () => ({ ...dashboard(), turns: [runs.at(-1)] }),
+      });
+      const visit = render(
+        <Frame api={api} cache={ownedCache()} entry={`/w/${WS}/t/${THREAD}`}>
+          <ThreadStream
+            workspaceId={WS}
+            threadId={THREAD}
+            mode={mode}
+            anchor={{ kind: 'latest' }}
+          />
+        </Frame>
+      );
+      const entry = await waitFor(() => {
+        const row = screen.getByText(text).closest<HTMLElement>('[data-timeline-entry]');
+        if (!row) throw new Error('Expected the recorded Turn.');
+        expect(row).toHaveTextContent('You');
+        return row;
+      });
+      expect(entry).toHaveTextContent('Message recorded');
+      expect(entry).not.toHaveTextContent(/Worker|Agent|Finished|What started this run/);
+      expect(within(entry).getByRole('button', { name: 'Inspect' })).toBeVisible();
+      if (mode === 'task') {
+        const reply = await screen.findByText('The Task finished.');
+        expect(reply.closest('[data-timeline-entry]')).toHaveTextContent('Worker · Finished');
+      }
+      if (phone) {
+        const bar = visit.container.querySelector('[data-phone-bar]');
+        if (mode === 'chat') expect(bar).not.toHaveTextContent('Finished');
+        else expect(bar).toHaveTextContent('Finished');
+      }
+      visit.unmount();
     }
-    visit.unmount();
   }
 });
 
