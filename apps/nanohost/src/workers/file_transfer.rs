@@ -2241,6 +2241,20 @@ mod tests {
         }
     }
 
+    fn read_staged_import(file: &VerifiedFile) -> Result<fs::File, &'static str> {
+        let request = FileEffectRequest::new_import(
+            "a".repeat(64),
+            crate::contract::Contract::sandbox_name("sbxi_019af584-1234-7abc-8123-456789abcdee")
+                .unwrap(),
+            "worker-supply".into(),
+            PathBuf::from("session/supply/inputs/skill/script"),
+            file.digest().to_owned(),
+            file.length(),
+            false,
+        );
+        OpenSandboxBridge::read_import_staging(file, &request)
+    }
+
     #[test]
     fn exact_empty_and_binary_originals_survive_repeated_delivery_and_cleanup() {
         for (bytes, digest) in [
@@ -2254,12 +2268,17 @@ mod tests {
             ),
         ] {
             let root = Fixture::new();
-            let mut stage = FileStage::create(&root.0, bytes.len() as u64, 0).unwrap();
+            let length = bytes.len() as u64;
+            let mut stage = FileStage::create(&root.0, length, length).unwrap();
             stage.write_all(bytes).unwrap();
-            let file = stage.complete(Some((bytes.len() as u64, digest))).unwrap();
+            let mut file = stage.complete_unsealed(Some((length, digest))).unwrap();
+            file.seal_for_delivery().unwrap();
             for _ in 0..2 {
                 let mut result = Vec::new();
-                file.reader().unwrap().read_to_end(&mut result).unwrap();
+                read_staged_import(&file)
+                    .unwrap()
+                    .read_to_end(&mut result)
+                    .unwrap();
                 assert_eq!(result, bytes);
             }
             assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
@@ -2275,25 +2294,32 @@ mod tests {
         stage.write_all(b"ab").unwrap();
         assert!(stage.write_all(b"c").is_err());
         assert_eq!(stage.length(), 2);
+        drop(stage);
         assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
     }
 
     #[test]
     fn changed_or_multiply_linked_retained_bytes_never_reach_a_successor() {
         let root = Fixture::new();
-        let mut stage = FileStage::create(&root.0, 3, 0).unwrap();
+        let mut stage = FileStage::create(&root.0, 3, 3).unwrap();
         stage.write_all(b"abc").unwrap();
-        let file = stage.complete(None).unwrap();
+        let mut file = stage
+            .complete_unsealed(Some((
+                3,
+                "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            )))
+            .unwrap();
+        file.seal_for_delivery().unwrap();
         let path = file.stage_directory_for_test().unwrap().join("payload");
         fs::hard_link(
             &path,
             file.stage_directory_for_test().unwrap().join("alias"),
         )
         .unwrap();
-        assert!(file.reader().is_err());
+        assert!(read_staged_import(&file).is_err());
         fs::remove_file(file.stage_directory_for_test().unwrap().join("alias")).unwrap();
         fs::write(path, b"xyz").unwrap();
-        assert!(file.reader().is_err());
+        assert!(read_staged_import(&file).is_err());
     }
 
     #[test]

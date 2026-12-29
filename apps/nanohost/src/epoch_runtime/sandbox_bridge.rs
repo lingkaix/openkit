@@ -1895,29 +1895,37 @@ mod tests {
     /// Exercises the current capture/staging boundary without a live Sandbox.
     #[test]
     fn synchronous_artifact_live_export_stages_one_bounded_output_without_terminal_proof() {
-        let root = std::env::temp_dir().join(format!("openkit-live-export-{}", std::process::id()));
-        let request = FileEffectRequest {
-            artifact_submission: true,
-            request_id: "e".repeat(64),
-            sandbox_id: "sandbox-live".into(),
-            slot: "main-worktree".into(),
-            relative_path: PathBuf::from("slot-a/report.md"),
-            sha256: String::new(),
-            byte_length: 17,
-            kind: FileEffectKind::ExportFile,
-            presence: FileEffectPresence::Optional,
-        };
-        let mut stage = crate::exec_core::FileStage::create(&root, request.byte_length, 0)
-            .expect("private file stage");
-        std::io::Write::write_all(&mut stage, b"finished report").expect("bounded export bytes");
-        let outcome = super::stage_export(&request, stage, false);
-        let succeeded = outcome.is_ok();
-        drop(outcome);
-        let _ = std::fs::remove_dir_all(&root);
-        assert!(
-            succeeded,
-            "admitted live Artifact capture must stage without fabricated final status"
+        use sha2::{Digest, Sha256};
+
+        let root =
+            crate::exec_core::StagedTempDir::create(&std::env::temp_dir(), "live-export").unwrap();
+        let request = FileEffectRequest::new_export(
+            true,
+            "e".repeat(64),
+            crate::contract::Contract::sandbox_name("sbxi_019af584-1234-7abc-8123-456789abcded")
+                .unwrap(),
+            "turn-output".into(),
+            PathBuf::from("launch-1/outputs/report.md"),
+            17,
+            true,
         );
+        let mut stage = crate::exec_core::FileStage::create(root.path(), request.byte_length, 0)
+            .expect("private file stage");
+        let bytes = b"finished report";
+        std::io::Write::write_all(&mut stage, bytes).expect("bounded export bytes");
+        let retained = super::OpenSandboxBridge::stage_export(&request, stage, false)
+            .expect("live Artifact capture without terminal proof");
+        assert_eq!(retained.request_id(), request.request_id);
+        assert_eq!(retained.slot(), request.slot);
+        assert_eq!(retained.relative_path(), request.relative_path);
+        assert_eq!(retained.byte_length(), bytes.len() as u64);
+        assert_eq!(
+            retained.sha256(),
+            format!("sha256:{:x}", Sha256::digest(bytes))
+        );
+        let mut delivered = Vec::new();
+        std::io::Read::read_to_end(&mut retained.reader().unwrap(), &mut delivered).unwrap();
+        assert_eq!(delivered, bytes);
     }
 
     #[test]
@@ -1982,14 +1990,14 @@ mod tests {
             kind: FileEffectKind::ExportFile,
             presence: FileEffectPresence::Optional,
         };
-        assert_eq!(
-            optional_export
-                .helper_command()
-                .expect("optional export command")
-                .last()
-                .map(String::as_str),
-            Some("--allow-missing")
-        );
+        let command = optional_export
+            .helper_command()
+            .expect("optional export command");
+        assert_eq!(command.last().map(String::as_str), Some("--allow-missing"));
+        assert!(command.windows(2).any(|args| {
+            args[0] == "--max-length"
+                && args[1] == crate::contract::Contract::EVIDENCE_BYTES.to_string()
+        }));
 
         let source = include_str!("sandbox_bridge.rs")
             .split_once("\n#[cfg(test)]\nmod tests")
