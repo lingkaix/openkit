@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import type { McpBindingMutationResponse, OperationInput } from '@openkit/app-api-schemas';
 import {
   type AgentEnvironmentPackage,
@@ -96,6 +96,7 @@ import {
   CatalogNotFoundError,
   CatalogRetentionError,
   type CatalogTreeFile,
+  catalogDocumentPath,
   connectorCatalog,
   createMcpConfig,
   importWorkspacePlugin,
@@ -131,8 +132,10 @@ import {
   setSharedMcpDisabled,
   setWorkspaceSkillPin,
   skillIdFromDisplayName,
+  skillSnapshotPath,
   submitWorkspaceSkillCandidate,
   updateMcpBinding,
+  verifySkillSnapshotAt,
 } from './resource-catalog.js';
 import {
   mcpRestrictionHold,
@@ -1205,6 +1208,196 @@ function parseScopedDigestResource(
   return digestSchema.safeParse(digest).success ? { entryId: expectedEntryId, digest } : null;
 }
 
+function parseAnySkillDigestResource(
+  resource: string | null
+): { readonly entryId: string; readonly digest: string } | null {
+  if (!resource || !resource.startsWith('skill:')) return null;
+  const atIndex = resource.lastIndexOf('@');
+  if (atIndex <= 'skill:'.length) return null;
+  const entryId = resource.slice('skill:'.length, atIndex);
+  const digest = resource.slice(atIndex + 1);
+  if (!ResourceCatalogIdSchema.safeParse(entryId).success) return null;
+  if (!digestSchema.safeParse(digest).success) return null;
+  return { entryId, digest };
+}
+
+interface UnconfirmedSkillPurge {
+  readonly requestId: string;
+  readonly entryId: string;
+  readonly digest: string;
+}
+
+function isSkillPayloadConfirmedPurgedInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  entryId: string,
+  digest: string
+): boolean {
+  const hasTable =
+    tx.get<{ readonly ok: number }>(
+      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'supply_payload_state'`
+    )?.ok === 1;
+  if (!hasTable) return false;
+  const row = tx.get<{
+    readonly content_state: string;
+    readonly purge_audit_ref: string | null;
+  }>(
+    `SELECT content_state, purge_audit_ref FROM supply_payload_state WHERE entry_id = ? AND digest = ?`,
+    entryId,
+    digest
+  );
+  if (row?.content_state !== 'purged' || !row.purge_audit_ref) {
+    return false;
+  }
+  const completion = tx.get<{ readonly ok: number }>(
+    `SELECT 1 AS ok FROM audit_events
+     WHERE audit_event_id = ?
+       AND workspace_id = ?
+       AND action = 'catalog.skill-purge'
+       AND outcome = 'succeeded'
+       AND resource = ?`,
+    row.purge_audit_ref,
+    workspaceId,
+    `skill:${entryId}@${digest}`
+  );
+  return completion?.ok === 1;
+}
+
+function findUnconfirmedSkillPurgesInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  excludeRequestId?: string
+): readonly UnconfirmedSkillPurge[] {
+  const rows = tx.all<{
+    readonly request_id: string | null;
+    readonly resource: string | null;
+  }>(
+    `SELECT a.request_id, a.resource
+     FROM audit_events a
+     WHERE a.workspace_id = ?
+       AND a.action = 'catalog.skill-purge.admit'
+       AND a.outcome = 'succeeded'
+       AND NOT EXISTS (
+         SELECT 1 FROM audit_events c
+         WHERE c.workspace_id = a.workspace_id
+           AND c.action = 'catalog.skill-purge'
+           AND c.request_id = a.request_id
+           AND c.outcome = 'succeeded'
+       )`,
+    workspaceId
+  );
+  const pending: UnconfirmedSkillPurge[] = [];
+  for (const row of rows) {
+    if (!row.request_id) {
+      throw new StorageOperationRefusalError('recovery_required', {
+        owner: 'Supply',
+        check: 'unconfirmed-skill-purge-malformed',
+        stage: 'load',
+      });
+    }
+    if (excludeRequestId !== undefined && row.request_id === excludeRequestId) {
+      continue;
+    }
+    const parsed = parseAnySkillDigestResource(row.resource);
+    if (!parsed) {
+      throw new StorageOperationRefusalError('recovery_required', {
+        owner: 'Supply',
+        check: 'unconfirmed-skill-purge-malformed',
+        stage: 'load',
+      });
+    }
+    if (!isSkillPayloadConfirmedPurgedInTx(tx, workspaceId, parsed.entryId, parsed.digest)) {
+      pending.push({
+        requestId: row.request_id,
+        entryId: parsed.entryId,
+        digest: parsed.digest,
+      });
+    }
+  }
+  return pending;
+}
+
+function assertSkillPurgeConfirmedInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  scope:
+    | {
+        readonly kind: 'entry';
+        readonly entryId: string;
+        readonly allowExactPendingDigest?: string | undefined;
+        readonly excludeRequestId?: string | undefined;
+      }
+    | {
+        readonly kind: 'entries';
+        readonly entryIds: ReadonlySet<string>;
+      }
+    | { readonly kind: 'all-skills' },
+  stage: 'admit' | 'handler' | 'load' = 'load'
+): void {
+  const pending = findUnconfirmedSkillPurgesInTx(
+    tx,
+    workspaceId,
+    scope.kind === 'entry' ? scope.excludeRequestId : undefined
+  );
+  if (pending.length === 0) return;
+  const blocked =
+    scope.kind === 'all-skills'
+      ? true
+      : scope.kind === 'entries'
+        ? pending.some((item) => scope.entryIds.has(item.entryId))
+        : pending.some(
+            (item) =>
+              item.entryId === scope.entryId &&
+              (scope.allowExactPendingDigest === undefined ||
+                item.digest !== scope.allowExactPendingDigest)
+          );
+  if (blocked) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Supply',
+      check: 'unconfirmed-skill-purge',
+      stage,
+    });
+  }
+}
+
+function verifySkillPurgeBytesInTx(
+  tx: StorageReadTx,
+  args: {
+    readonly dataRoot: string;
+    readonly workspaceId: string;
+    readonly current: ResourceCatalogDocument;
+    readonly entryId: string;
+    readonly digest: string;
+    readonly currentRequestId: string;
+  }
+): void {
+  const version = args.current.skills.versions.find(
+    (item) => item.entryId === args.entryId && item.digest === args.digest
+  );
+  if (!version || version.contentState === 'purged') {
+    return;
+  }
+  const snapshotPath = skillSnapshotPath(
+    args.dataRoot,
+    args.workspaceId,
+    args.entryId,
+    args.digest
+  );
+  const priorPendingForExactTarget = findUnconfirmedSkillPurgesInTx(
+    tx,
+    args.workspaceId,
+    args.currentRequestId
+  ).some((item) => item.entryId === args.entryId && item.digest === args.digest);
+
+  if (existsSync(snapshotPath) || !priorPendingForExactTarget) {
+    verifySkillSnapshotAt(
+      dirname(catalogDocumentPath(args.dataRoot, args.workspaceId)),
+      version,
+      true
+    );
+  }
+}
+
 function parseSkillCandidateSubmitResource(
   resource: string | null,
   expectedSkillId: string
@@ -1709,9 +1902,21 @@ function inspectSupplyAdmission(
           workspaceId: payload.publicInput.workspaceId,
         })
       );
+      assertSkillPurgeConfirmedInTx(
+        ctx.readTx,
+        workspaceId,
+        { kind: 'entry', entryId: checked.id },
+        'admit'
+      );
       return { resource: `skill:${checked.id}@${checked.digest}` };
     }
     case 'catalog.skill-select': {
+      assertSkillPurgeConfirmedInTx(
+        ctx.readTx,
+        workspaceId,
+        { kind: 'entry', entryId: payload.input.skillId },
+        'admit'
+      );
       runSupplyCatalog('skill-select-admit', () =>
         inspectWorkspaceSkillDefault({
           baseCatalog: current,
@@ -1727,6 +1932,12 @@ function inspectSupplyAdmission(
       return { resource: `skill:${payload.input.skillId}@${payload.input.digest}` };
     }
     case 'catalog.skill-pin': {
+      assertSkillPurgeConfirmedInTx(
+        ctx.readTx,
+        workspaceId,
+        { kind: 'entry', entryId: payload.input.skillId },
+        'admit'
+      );
       runSupplyCatalog('skill-pin-admit', () =>
         inspectWorkspaceSkillPin({
           baseCatalog: current,
@@ -1744,6 +1955,12 @@ function inspectSupplyAdmission(
       };
     }
     case 'catalog.skill-remove': {
+      assertSkillPurgeConfirmedInTx(
+        ctx.readTx,
+        workspaceId,
+        { kind: 'entry', entryId: payload.input.skillId },
+        'admit'
+      );
       runSupplyCatalog('skill-remove-admit', () =>
         inspectWorkspaceSkillRemove({
           baseCatalog: current,
@@ -1756,6 +1973,17 @@ function inspectSupplyAdmission(
       return { resource: `skill:${payload.input.skillId}` };
     }
     case 'catalog.skill-purge': {
+      assertSkillPurgeConfirmedInTx(
+        ctx.readTx,
+        workspaceId,
+        {
+          kind: 'entry',
+          entryId: payload.input.skillId,
+          allowExactPendingDigest: payload.input.digest,
+          excludeRequestId: payload.input.requestId,
+        },
+        'admit'
+      );
       const retainedReferences = retainedWorkspaceSkillReferencesInTx(dataRoot, ctx.readTx, {
         workspaceId: payload.input.workspaceId,
         entryId: payload.input.skillId,
@@ -1780,10 +2008,24 @@ function inspectSupplyAdmission(
         if (!eligibility.eligible) {
           throw new CatalogRetentionError([eligibility.reason]);
         }
+        verifySkillPurgeBytesInTx(ctx.readTx, {
+          dataRoot,
+          workspaceId: payload.input.workspaceId,
+          current,
+          entryId: payload.input.skillId,
+          digest: payload.input.digest,
+          currentRequestId: payload.input.requestId,
+        });
       });
       return { resource: `skill:${payload.input.skillId}@${payload.input.digest}` };
     }
     case 'catalog.skill-candidate-submit': {
+      assertSkillPurgeConfirmedInTx(
+        ctx.readTx,
+        workspaceId,
+        { kind: 'entry', entryId: payload.input.skillId },
+        'admit'
+      );
       const submitterUserId = requireProducerUserId(payload.sender, 'skill-candidate-submitter');
       runSupplyCatalog('skill-candidate-submit-admit', () =>
         inspectWorkspaceSkillCandidateSubmit({
@@ -1806,6 +2048,15 @@ function inspectSupplyAdmission(
       };
     }
     case 'catalog.skill-candidate-decide': {
+      const targetCandidate = readSkillCandidateInTx(ctx.readTx, payload.input.candidateId);
+      if (targetCandidate) {
+        assertSkillPurgeConfirmedInTx(
+          ctx.readTx,
+          workspaceId,
+          { kind: 'entry', entryId: targetCandidate.entryId },
+          'admit'
+        );
+      }
       const human = requireHumanSender(payload.sender, 'skill-candidate-decide-human');
       runSupplyCatalog('skill-candidate-decide-admit', () =>
         inspectWorkspaceSkillCandidateDecision({
@@ -1824,6 +2075,15 @@ function inspectSupplyAdmission(
       return { resource: `skill-candidate:${payload.input.candidateId}` };
     }
     case 'catalog.skill-candidate-withdraw': {
+      const targetCandidate = readSkillCandidateInTx(ctx.readTx, payload.input.candidateId);
+      if (targetCandidate) {
+        assertSkillPurgeConfirmedInTx(
+          ctx.readTx,
+          workspaceId,
+          { kind: 'entry', entryId: targetCandidate.entryId },
+          'admit'
+        );
+      }
       const human = requireHumanSender(payload.sender, 'skill-candidate-withdraw-human');
       runSupplyCatalog('skill-candidate-withdraw-admit', () =>
         inspectWorkspaceSkillCandidateDecision({
@@ -2655,13 +2915,54 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     authorize: (ctx: StorageReadContext, payload: CatalogReadPayload) =>
       authorizeWorkspaceCaller(ctx, payload.workspaceId, payload.caller),
     validateOutput: (value: unknown) => CatalogDocumentResultSchema.parse(value),
-    handler: (ctx: StorageReadContext, payload: CatalogReadPayload) =>
-      runSupplyCatalog('catalog-read', () =>
+    handler: (ctx: StorageReadContext, payload: CatalogReadPayload) => {
+      if (payload.requireConfirmed !== false) {
+        if (payload.confirmedTargetKeys !== undefined) {
+          const entryIds = new Set<string>();
+          for (const targetKey of payload.confirmedTargetKeys) {
+            if (targetKey.startsWith('skill:')) {
+              entryIds.add(targetKey.slice('skill:'.length));
+            } else if (targetKey.startsWith('skill-candidate:')) {
+              const candidate = readSkillCandidateInTx(
+                ctx.tx,
+                targetKey.slice('skill-candidate:'.length)
+              );
+              if (candidate) entryIds.add(candidate.entryId);
+            }
+          }
+          if (entryIds.size > 0) {
+            assertSkillPurgeConfirmedInTx(
+              ctx.tx,
+              payload.workspaceId,
+              { kind: 'entries', entryIds },
+              'load'
+            );
+          }
+        } else if (payload.confirmedTargetKinds !== undefined) {
+          if (payload.confirmedTargetKinds.includes('skill')) {
+            assertSkillPurgeConfirmedInTx(
+              ctx.tx,
+              payload.workspaceId,
+              { kind: 'all-skills' },
+              'load'
+            );
+          }
+        } else {
+          assertSkillPurgeConfirmedInTx(
+            ctx.tx,
+            payload.workspaceId,
+            { kind: 'all-skills' },
+            'load'
+          );
+        }
+      }
+      return runSupplyCatalog('catalog-read', () =>
         readSupplyCatalogDocumentInTx(ctx.tx, {
           kind: 'workspace',
           workspaceId: payload.workspaceId,
         })
-      ),
+      );
+    },
   },
 
   skillInspect: {
@@ -2686,6 +2987,12 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     validateOutput: (value: unknown) => SkillInspectResultSchema.parse(value),
     handler: (ctx: StorageReadContext, payload: SkillInspectPayload) => {
       const dataRoot = requireDataRoot(ctx);
+      assertSkillPurgeConfirmedInTx(
+        ctx.tx,
+        payload.workspaceId,
+        { kind: 'entry', entryId: payload.entryId },
+        'load'
+      );
       return runSupplyCatalog(`skill-inspect-${payload.kind}`, () => {
         const owner = { kind: 'workspace' as const, workspaceId: payload.workspaceId };
         const catalog = readSupplyCatalogDocumentInTx(ctx.tx, owner);
@@ -3020,6 +3327,12 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         admissionAuditEventId: payload.admissionAuditEventId,
         expectedInputHash,
       });
+      assertSkillPurgeConfirmedInTx(
+        ctx.readTx,
+        publicInput.workspaceId,
+        { kind: 'entry', entryId: payload.entryId },
+        'handler'
+      );
       const current = runSupplyCatalog('skill-import-read', () =>
         readSupplyCatalogDocumentInTx(ctx.readTx, owner)
       );
@@ -3136,6 +3449,12 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         admissionAuditEventId: payload.admissionAuditEventId,
         expectedInputHash,
       });
+      assertSkillPurgeConfirmedInTx(
+        ctx.readTx,
+        input.workspaceId,
+        { kind: 'entry', entryId: input.skillId },
+        'handler'
+      );
       const current = runSupplyCatalog('skill-select-read', () =>
         readSupplyCatalogDocumentInTx(ctx.readTx, owner)
       );
@@ -3246,6 +3565,12 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         admissionAuditEventId: payload.admissionAuditEventId,
         expectedInputHash,
       });
+      assertSkillPurgeConfirmedInTx(
+        ctx.readTx,
+        input.workspaceId,
+        { kind: 'entry', entryId: input.skillId },
+        'handler'
+      );
       const current = runSupplyCatalog('skill-pin-read', () =>
         readSupplyCatalogDocumentInTx(ctx.readTx, owner)
       );
@@ -3357,6 +3682,12 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         admissionAuditEventId: payload.admissionAuditEventId,
         expectedInputHash,
       });
+      assertSkillPurgeConfirmedInTx(
+        ctx.readTx,
+        input.workspaceId,
+        { kind: 'entry', entryId: input.skillId },
+        'handler'
+      );
       const current = runSupplyCatalog('skill-remove-read', () =>
         readSupplyCatalogDocumentInTx(ctx.readTx, owner)
       );
@@ -3463,6 +3794,17 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         admissionAuditEventId: payload.admissionAuditEventId,
         expectedInputHash,
       });
+      assertSkillPurgeConfirmedInTx(
+        ctx.readTx,
+        input.workspaceId,
+        {
+          kind: 'entry',
+          entryId: input.skillId,
+          allowExactPendingDigest: input.digest,
+          excludeRequestId: input.requestId,
+        },
+        'handler'
+      );
       const current = runSupplyCatalog('skill-purge-read', () =>
         readSupplyCatalogDocumentInTx(ctx.readTx, owner)
       );
@@ -3481,6 +3823,14 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         if (!eligibility.eligible) {
           throw new CatalogRetentionError([eligibility.reason]);
         }
+        verifySkillPurgeBytesInTx(ctx.readTx, {
+          dataRoot,
+          workspaceId: input.workspaceId,
+          current,
+          entryId: input.skillId,
+          digest: input.digest,
+          currentRequestId: input.requestId,
+        });
         purgeWorkspaceSkillVersionSync({
           baseCatalog: current,
           dataRoot,
@@ -3637,6 +3987,12 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         admissionAuditEventId: payload.admissionAuditEventId,
         expectedInputHash,
       });
+      assertSkillPurgeConfirmedInTx(
+        ctx.readTx,
+        input.workspaceId,
+        { kind: 'entry', entryId: input.skillId },
+        'handler'
+      );
       const current = runSupplyCatalog('skill-candidate-submit-read', () =>
         readSupplyCatalogDocumentInTx(ctx.readTx, owner)
       );
@@ -3802,6 +4158,15 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         admissionAuditEventId: payload.admissionAuditEventId,
         expectedInputHash,
       });
+      const targetCandidate = readSkillCandidateInTx(ctx.readTx, input.candidateId);
+      if (targetCandidate) {
+        assertSkillPurgeConfirmedInTx(
+          ctx.readTx,
+          input.workspaceId,
+          { kind: 'entry', entryId: targetCandidate.entryId },
+          'handler'
+        );
+      }
       const current = runSupplyCatalog('skill-candidate-decide-read', () =>
         readSupplyCatalogDocumentInTx(ctx.readTx, owner)
       );
@@ -4002,6 +4367,15 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         admissionAuditEventId: payload.admissionAuditEventId,
         expectedInputHash,
       });
+      const targetCandidate = readSkillCandidateInTx(ctx.readTx, input.candidateId);
+      if (targetCandidate) {
+        assertSkillPurgeConfirmedInTx(
+          ctx.readTx,
+          input.workspaceId,
+          { kind: 'entry', entryId: targetCandidate.entryId },
+          'handler'
+        );
+      }
       const current = runSupplyCatalog('skill-candidate-withdraw-read', () =>
         readSupplyCatalogDocumentInTx(ctx.readTx, owner)
       );
