@@ -22,6 +22,7 @@ import {
   StatusLight,
   TextField,
 } from '../../primitives';
+import { isUnauthenticated, useAccountCredentials, useAccountIdentity } from '../account/session';
 import { CascadeImpactList, useCascadePreview } from '../chat/CascadeImpactList';
 import { WorkspaceRepositoryCard } from '../workspace/WorkspaceRepositoryCard';
 import { parseWorkspaceFreezeRefusal, WorkspaceFreezeRefusalPanel } from '../workspace-freeze';
@@ -142,6 +143,22 @@ export function GeneralSettingsScreen() {
                 </Link>
                 .
               </p>
+              {expired ? (
+                <InlineAlert
+                  message="Your sign-in expired. This name stays here only while this page is open. Copy it before signing in again."
+                  action={
+                    <Button
+                      size="sm"
+                      isDisabled={disconnected}
+                      onPress={() => window.location.reload()}
+                    >
+                      Sign in again
+                    </Button>
+                  }
+                />
+              ) : updateName.isError ? (
+                <InlineAlert message="Couldn't save that display name." onRetry={save} />
+              ) : null}
               <div className="flex justify-end gap-2">
                 <ActionButton
                   isQuiet

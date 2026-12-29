@@ -1,4 +1,4 @@
-import type { CoreClient } from '@openkit/core-client';
+import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { KnowledgeBrowser } from '@openkit/knowledge-ui';
 import { QueryClient } from '@tanstack/react-query';
 import { render, screen } from '@testing-library/react';
@@ -139,6 +139,9 @@ describe('OpenKit knowledge cursor', () => {
     const update = vi
       .fn()
       .mockRejectedValueOnce(new TypeError('Reply lost'))
+      .mockRejectedValueOnce(
+        new ApiCallError(401, 'Sign in.', { code: 'core.auth.unauthenticated' })
+      )
       .mockResolvedValue({ notebookRevision: 'v2' });
     const adapter = createOpenKitKnowledgeClient({
       core: client({ 'knowledge.notebook.update': update }),
@@ -156,11 +159,14 @@ describe('OpenKit knowledge cursor', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(/confirm|unknown/i);
     await user.type(body, ' later');
     await click('Retry saved page edit');
+    expect(await screen.findByRole('alert')).toHaveTextContent(/unconfirmed/i);
+    await click('Retry saved page edit');
     await screen.findByRole('button', { name: 'Save' });
     expect(body).toHaveValue('Notes to share later');
     const original = update.mock.calls[0]?.[0];
     expect(original.requestId).toBeTruthy();
     expect(update.mock.calls[1]?.[0]).toEqual(original);
+    expect(update.mock.calls[2]?.[0]).toEqual(original);
   });
 
   it('reopens the saved text and revision while keeping a later page available', async () => {

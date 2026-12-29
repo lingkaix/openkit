@@ -39,8 +39,10 @@ export interface KnowledgeVersionConflict {
 
 /** The host can retry the original save after it loses the response. */
 export class UnknownKnowledgeSave extends Error {
-  constructor(readonly retry: () => Promise<{ version: string }>) {
+  readonly retry;
+  constructor(retry: () => Promise<{ version: string }>) {
     super("Couldn't confirm the save. Retry the original edit before saving more changes.");
+    this.retry = retry;
   }
 }
 

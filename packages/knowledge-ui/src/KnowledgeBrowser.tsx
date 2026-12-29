@@ -224,14 +224,18 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
         setSaving(null);
         setRequested(null);
         setUnconfirmed(
-          error instanceof UnknownKnowledgeSave ? { draft: submitted, retry: error.retry } : null
+          error instanceof UnknownKnowledgeSave
+            ? { draft: submitted, retry: error.retry }
+            : unconfirmed
         );
         setStatus(
           error instanceof UnknownKnowledgeSave
             ? error.message
-            : isKnowledgeVersionConflict(error)
-              ? `This page changed. Current version ${error.currentVersion}.`
-              : 'Could not save this page.'
+            : unconfirmed
+              ? 'The original save is still unconfirmed. Check your access before retrying.'
+              : isKnowledgeVersionConflict(error)
+                ? `This page changed. Current version ${error.currentVersion}.`
+                : 'Could not save this page.'
         );
       }
     );
