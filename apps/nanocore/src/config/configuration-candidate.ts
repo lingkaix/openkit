@@ -77,7 +77,7 @@ const changeSchemas = {
     modelMetadata: ProviderModelMetadataSchema.optional(),
   }),
   gateway: z.strictObject({
-    logicalModels: GatewayConfigV1Schema.shape.logicalModels.unwrap().optional(),
+    logicalModels: GatewayConfigV1Schema.out.shape.logicalModels.unwrap().optional(),
     defaultLogicalModelId: z.string().min(1).optional(),
   }),
   policy: ValidatedPolicyEditSchema,
