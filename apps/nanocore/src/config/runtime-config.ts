@@ -1,22 +1,10 @@
-import { join, relative } from 'node:path';
-
-import type {
-  RuntimeConfigChangeSchema,
-  RuntimeConfigReloadPlanSchema,
-  RuntimeConfigReloadRequest,
-  RuntimeConfigReloadResponse,
-  RuntimeConfigReloadSummarySchema,
-  SetupDiagnosticsResponse,
-} from '@openkit/app-api-schemas';
+import type { RuntimeConfigChangeSchema, SetupDiagnosticsResponse } from '@openkit/app-api-schemas';
 import {
   BLOCKED_DELEGATED_REFRESH_STRATEGIES,
   type ConfigEntityKey,
-  GATEWAY_PRESET_TIER_IDS,
   GATEWAY_ROUTING_FEATURE,
   type GatewayConfig,
-  GatewayConfigSchema,
   type InternalRoleProfilesConfig,
-  InternalRoleProfilesConfigSchema,
   isGatewayConcreteRouteMember,
   type ModelCatalog,
   type ModelPresetsConfig,
@@ -28,11 +16,8 @@ import {
   parseWorkspaceDataSourceCatalog,
   parseWorkspacePolicyDocument,
   type ResourceCatalogDocument,
-  resolveProviderSubscriptionFamily,
   type ServerRuntimeConfigV1,
-  SubscriptionProviderIdSchema,
   type UserConfig,
-  UserConfigSchema,
   type WorkspaceConfig,
   WorkspaceConfigSchema,
   type WorkspaceDataSourceCatalog,
@@ -40,47 +25,30 @@ import {
   type WorkspaceMcpServerCatalog,
   type WorkspaceSettingsConfigV2,
 } from '@openkit/config-schema';
-import {
-  canonicalJsonText,
-  compareCodeUnits,
-  readRetainedV1,
-  WorkspaceIdSchema,
-} from '@openkit/protocol';
+import { canonicalJsonText, compareCodeUnits, WorkspaceIdSchema } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { CaptureCoverageBinding } from '@openkit/worker-protocol';
-import { z } from 'zod';
+import type { z } from 'zod';
 import type { AgentManifest } from '../agents/manifest.js';
-import { assertAppUpdateSecretPath } from '../app-update/host-transport.js';
-import { refuseScope } from '../bootstrap/readiness.js';
-import {
-  parseLoadedResourceCatalogText,
-  projectEffectiveWorkspaceMcpCatalog,
-} from '../catalog/resource-catalog.js';
+import { projectEffectiveWorkspaceMcpCatalog } from '../catalog/resource-catalog.js';
 import { projectCommittedSupplyMcpSnapshot } from '../catalog/supply-catalog-sql.js';
 import { carryWorkerImageNotices } from '../diagnostics/setup.js';
 import {
-  assertConfiguredModelsHaveKnownContext,
   defaultUnstatedOutputLimit,
-  findConfiguredModelsMissingKnownContext,
   hasKnownContext,
   resolveEffectiveModelMetadata,
   resolveLogicalModelCatalog,
 } from '../llm/logical-models.js';
-import type { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
-import { officialProviderBaseUrl } from '../llm/stock-providers.js';
-import { LISTENER_TLS_PLAN_PATH, type NativeTlsReloadCheck } from '../native-listener-tls.js';
 import { OperationError } from '../operation-error-core.js';
 import { type CompiledServerPolicy, compileServerPolicy } from '../policy/admitted-document.js';
 import { registerCompiledPolicyDocument } from '../policy/compiled-policy.js';
 import type { ProviderDiagnosticsSnapshot } from '../providers/diagnostics.js';
 import { createProviderDiagnostics } from '../providers/diagnostics.js';
-import { type ProviderCredentialConfigured, ProviderRegistry } from '../providers/registry.js';
-import { fileWorkerReadConfigTree } from '../storage/file-worker-client.js';
+import { ProviderRegistry } from '../providers/registry.js';
 import {
   WORKSPACE_REPOSITORY_EXTENSION,
   WORKSPACE_REPOSITORY_SOURCE,
 } from '../workspace/repository-source.js';
-import { parseAgentManifestsFromEntries } from './agents-loader.js';
 import {
   assertEarlierReleaseRootRefused,
   type BootLaunchView,
@@ -94,26 +62,9 @@ import type {
   PinnedTurnConfigBlockCode,
   PinnedTurnConfigResolution,
 } from './config-turn-continuity.js';
-import { parseJsoncObject } from './jsonc.js';
-import { BootConfigError, type CoreMode } from './mode.js';
-import { extendProviderModelMetadata, parseModelCatalogFromText } from './model-catalog.js';
-import {
-  formatFirstZodIssueJsonPath,
-  ModelPresetsJsoncError,
-  parseModelPresetsFromText,
-} from './model-presets.js';
-import {
-  type OpenKitConfig,
-  type OpenKitConfigDiagnostic,
-  parseOpenKitConfigWithDiagnosticsFromText,
-} from './openkit-config.js';
-import { parseProviderProfilesFromEntries } from './providers-loader.js';
-import {
-  type TolerantConfigKind,
-  type UnknownConfigKey,
-  unknownConfigKeyMessage,
-  unknownConfigKeys,
-} from './unknown-config-keys.js';
+import type { CoreMode } from './mode.js';
+import { extendProviderModelMetadata } from './model-catalog.js';
+import type { OpenKitConfig } from './openkit-config.js';
 import { findWorkspaceConfig, type LoadedWorkspaceConfig } from './workspace-config-lookup.js';
 
 /** Shared truthful refusal for source kinds outside the release's work-slot importer. */
@@ -165,8 +116,6 @@ export function projectWorkspaceDataSourcesV2ToCatalog(
 }
 
 type RuntimeConfigChange = z.infer<typeof RuntimeConfigChangeSchema>;
-type RuntimeConfigReloadPlan = z.infer<typeof RuntimeConfigReloadPlanSchema>;
-type RuntimeConfigReloadSummary = z.infer<typeof RuntimeConfigReloadSummarySchema>;
 
 /** Runtime plan path for the current NanoHost transport fence. */
 export const NANO_HOST_TRANSPORT_RESTART_PATH = 'nanohost.transport';
@@ -428,46 +377,17 @@ export interface RuntimeConfigSnapshot {
 }
 
 /**
- * Options used when loading a runtime config snapshot from disk.
- */
-interface LoadRuntimeConfigOptions {
-  /** Snapshot version to assign. */
-  version?: number;
-  /** Timestamp to assign for deterministic tests. */
-  loadedAt?: string;
-  /** Live API-key presence, inspected without resolving Vault material. */
-  providerCredentialConfigured?: ProviderCredentialConfigured | undefined;
-  /** Live subscription owner for network-free Gateway supply admission. */
-  subscriptionAccounts?:
-    | Pick<ProviderSubscriptionAccountManager, 'gatewayUnavailableReason'>
-    | undefined;
-  /** Boot load only: refuse one malformed Workspace instead of failing the snapshot. */
-  quarantineMalformedWorkspaceConfig?: boolean;
-}
-
-/**
  * Runtime config manager construction input.
  */
 interface RuntimeConfigManagerOptions {
-  /** Data root to reload from. */
-  dataRoot: string | null;
-  /** The listener owner's bounded check for a new valid public certificate generation. */
-  checkListenerTlsChange?: NativeTlsReloadCheck | undefined;
-  /** Authenticate a replacement unlock source without unlocking or initializing a store. */
-  verifyVaultKeyFile?: (path: string) => Promise<void>;
-  /** Optional initial snapshot for tests or already-loaded startup state. */
-  initialSnapshot?: RuntimeConfigSnapshot;
+  /** Root and initial snapshot resolved together at startup. */
+  dataRoot: string;
+  initialSnapshot: RuntimeConfigSnapshot;
   /** Reports the current resident's exact comparable aggregate bound, when available. */
   readNanoHostResidentTurnLimit?: (() => number | null) | undefined;
   /** Reports the connected NanoHost's effective and machine Sandbox limits, when available. */
   readNanoHostSandboxCapacity?:
     | (() => { readonly effective: number; readonly machineMax: number } | null)
-    | undefined;
-  /** Live API-key presence, inspected without resolving Vault material. */
-  providerCredentialConfigured?: ProviderCredentialConfigured | undefined;
-  /** Live subscription owner reused at initial load and candidate reload. */
-  subscriptionAccounts?:
-    | Pick<ProviderSubscriptionAccountManager, 'gatewayUnavailableReason'>
     | undefined;
   /** Marks the manager as S2-SQLite-active from startup (converted or fresh S2 root). */
   s2ConfigActive?: boolean | undefined;
@@ -475,9 +395,6 @@ interface RuntimeConfigManagerOptions {
   bootLaunchView?: BootLaunchView | null | undefined;
 }
 
-/**
- * Last-known-good runtime config manager.
- */
 /** Thrown internally when a live Workspace refresh races with a newer committed publication. */
 export class StaleWorkspaceConfigRefreshError extends Error {
   readonly workspaceId: string;
@@ -538,17 +455,17 @@ export interface RuntimeConfigManager {
   refusesChannels(workspaceId: string): boolean;
   /**
    * Refuses Channels at once, whatever the settings say. Only a later choice that was stored in full
-   * ends it. A reload does not, because the files can lack the refusal. (A-COM-40)
+   * ends it. An earlier Workspace revision can lack the refusal. (A-COM-40)
    */
   blockChannels(workspaceId: string): void;
   unblockChannels(workspaceId: string): void;
-  /** Whether such a refusal stands now. A restore keeps it, because the present file may lack it. */
+  /** Whether such a refusal stands now. A restore keeps it even if the restored revision lacks it. */
   isBlockingChannels(workspaceId: string): boolean;
   /** Publishes the stored choice of a Workspace about Channels and no other saved edit. */
   publishWorkspaceChannels(workspaceId: string, channels: 'on' | 'off'): Promise<void>;
   /**
    * Projects one committed SQLite S2 standing configuration revision directly into the live
-   * runtime snapshot at its declared activation boundary without writing files or calling reload.
+   * runtime snapshot at its declared activation boundary.
    */
   publishCommittedConfigRevision(
     key: ConfigEntityKey,
@@ -598,7 +515,7 @@ export interface RuntimeConfigManager {
 /**
  * Resolves authored capture intent from Server to Workspace to the exact Workspace-scoped Task.
  *
- * @param config Parsed server.jsonc configuration.
+ * @param config Active Server settings.
  * @param workspace Optional parsed Workspace configuration; absence inherits the Server.
  * @param taskId Trusted Task identity from the admission owner, never a Goal card id.
  * @returns Immutable pair for admission; omitted Server policy is on.
@@ -643,13 +560,12 @@ export function resolveCaptureCoverageBinding(
 
 /**
  * Builds the pre-database initial runtime snapshot for an S2 Data Root strictly from
- * `ResolvedBootConfig`, without requiring or reading legacy `config/server.jsonc`.
+ * `ResolvedBootConfig`, before standing settings are available.
  * Standing configuration revisions are hydrated from SQLite `config_heads` during module recovery.
  */
 export function createBootRuntimeConfigSnapshot(
   dataRoot: string,
-  boot: ResolvedBootConfig,
-  options: LoadRuntimeConfigOptions = {}
+  boot: ResolvedBootConfig
 ): RuntimeConfigSnapshot {
   const openKitConfig: OpenKitConfig = {
     schemaVersion: 1,
@@ -687,7 +603,7 @@ export function createBootRuntimeConfigSnapshot(
       workspaceConfigs: [],
       workspaceDataSourceCatalogs: [],
       workspaceMcpServerCatalogs: [],
-      version: options.version ?? 1,
+      version: 1,
       diagnostics: [],
       sources: [
         {
@@ -698,7 +614,6 @@ export function createBootRuntimeConfigSnapshot(
         },
       ],
       bootLaunchView: boot.launchView,
-      ...(options.loadedAt ? { loadedAt: options.loadedAt } : {}),
     })
   );
 }
@@ -715,23 +630,18 @@ export interface StartupConfigResolution {
 /**
  * Real NanoCore startup entry point for pre-database boot configuration (S2 §§4.6, 5.4).
  *
- * Refuses any Data Root that still carries `config/server.jsonc`, then loads Boot and the
+ * Refuses any Data Root that still carries an earlier-release marker, then loads Boot and the
  * S2 SQLite standing-configuration snapshot. This release never boots a legacy file root.
  */
 export function loadStartupBootAndConfig(options: {
   readonly dataRoot: string;
   readonly env?: BootProcessEnv | undefined;
-  readonly runtimeConfigOptions?: LoadRuntimeConfigOptions | undefined;
   readonly hasActiveS2Config?: boolean | undefined;
 }): StartupConfigResolution {
   const { dataRoot, env = process.env as BootProcessEnv } = options;
   assertEarlierReleaseRootRefused(dataRoot);
   const boot = loadBootConfig({ dataRoot, env });
-  const initialSnapshot = createBootRuntimeConfigSnapshot(
-    dataRoot,
-    boot,
-    options.runtimeConfigOptions
-  );
+  const initialSnapshot = createBootRuntimeConfigSnapshot(dataRoot, boot);
   return {
     authority: 's2-sqlite',
     mode: boot.launchView.mode,
@@ -743,7 +653,6 @@ export function loadStartupBootAndConfig(options: {
 
 const gatewayCompositionCodes = {
   speechAsChat: 'gateway.speech_model_as_chat',
-  unknownContext: 'provider.unknown_model_context',
   invalidLogicalModel: 'gateway.invalid_logical_model',
   missingModelPresets: 'gateway.model_preset_missing',
   delegatedRefreshBlocked: 'credential_delegation_blocked',
@@ -751,15 +660,7 @@ const gatewayCompositionCodes = {
   modelDefaultedTextOnlyInput: 'gateway.model_defaulted_text_only_input',
   modelIncompatibleWorkerInputs: 'gateway.model_incompatible_worker_inputs',
 };
-const effectiveGatewayDiagnosticCodes = new Set([
-  gatewayCompositionCodes.speechAsChat,
-  gatewayCompositionCodes.invalidLogicalModel,
-  gatewayCompositionCodes.missingModelPresets,
-  gatewayCompositionCodes.delegatedRefreshBlocked,
-  gatewayCompositionCodes.modelDefaultedOutputLimit,
-  gatewayCompositionCodes.modelDefaultedTextOnlyInput,
-  gatewayCompositionCodes.modelIncompatibleWorkerInputs,
-]);
+const effectiveGatewayDiagnosticCodes = new Set<string>(Object.values(gatewayCompositionCodes));
 
 /** Checks the exact Gateway and Provider combination without contacting an upstream. */
 function gatewayCompositionDiagnostics(
@@ -775,9 +676,9 @@ function gatewayCompositionDiagnostics(
     if (presetTiers.length > 0) {
       gatewayDiagnostics.push({
         code: gatewayCompositionCodes.missingModelPresets,
-        message: `Model preset file DATA_ROOT/config/model-presets.jsonc is missing, required by preset routes in DATA_ROOT/config/gateway.jsonc (${presetTiers.join(', ')}). Create DATA_ROOT/config/model-presets.jsonc or author explicit routes in DATA_ROOT/config/gateway.jsonc.`,
+        message: `Gateway routes for ${presetTiers.join(', ')} require model presets. Configure model presets or use explicit Gateway routes.`,
         severity: 'error',
-        source: 'DATA_ROOT/config/model-presets.jsonc',
+        source: 'model-presets',
       });
     }
   }
@@ -792,7 +693,7 @@ function gatewayCompositionDiagnostics(
           code: gatewayCompositionCodes.speechAsChat,
           message: `Logical model ${model.id} names speech model ${route.providerModel}.`,
           severity: 'error',
-          source: 'DATA_ROOT/config/gateway.jsonc',
+          source: 'gateway',
         });
         continue;
       }
@@ -808,18 +709,18 @@ function gatewayCompositionDiagnostics(
         );
         gatewayDiagnostics.push({
           code: gatewayCompositionCodes.modelDefaultedOutputLimit,
-          message: `Model ${route.providerProfileId}/${route.providerModel} does not state limit.output; OpenKit caps replies at ${outputLimit} tokens. Set limit.output in DATA_ROOT/config/model-catalog.jsonc or the provider's modelMetadata to use the model's real limit.`,
+          message: `Model ${route.providerProfileId}/${route.providerModel} does not state limit.output; OpenKit caps replies at ${outputLimit} tokens. Set limit.output in the model catalog or the provider's modelMetadata to use the model's real limit.`,
           severity: 'info',
-          source: 'DATA_ROOT/config/gateway.jsonc',
+          source: 'gateway',
         });
       }
       const declaredInput = effective.modalities?.input;
       if (declaredInput === undefined) {
         gatewayDiagnostics.push({
           code: gatewayCompositionCodes.modelDefaultedTextOnlyInput,
-          message: `Model ${route.providerProfileId}/${route.providerModel} does not state modalities.input; OpenKit treats it as text-only (["text"]). Set modalities.input in DATA_ROOT/config/model-catalog.jsonc or the provider's modelMetadata if the model accepts other input kinds.`,
+          message: `Model ${route.providerProfileId}/${route.providerModel} does not state modalities.input; OpenKit treats it as text-only (["text"]). Set modalities.input in the model catalog or the provider's modelMetadata if the model accepts other input kinds.`,
           severity: 'info',
-          source: 'DATA_ROOT/config/gateway.jsonc',
+          source: 'gateway',
         });
       } else if (!declaredInput.includes('text')) {
         const kinds = declaredInput.length > 0 ? declaredInput.join(', ') : 'none';
@@ -827,7 +728,7 @@ function gatewayCompositionDiagnostics(
           code: gatewayCompositionCodes.modelIncompatibleWorkerInputs,
           message: `Model ${route.providerProfileId}/${route.providerModel} declares modalities.input (${kinds}) without "text"; the Assistant can use it, but a Worker cannot start with it.`,
           severity: 'warning',
-          source: 'DATA_ROOT/config/gateway.jsonc',
+          source: 'gateway',
         });
       }
     }
@@ -839,19 +740,10 @@ function gatewayCompositionDiagnostics(
         code: gatewayCompositionCodes.delegatedRefreshBlocked,
         message: `Provider access shape ${shape.id} cannot delegate refresh: rotating-family recovery is unproved.`,
         severity: 'warning',
-        source: 'DATA_ROOT/config/gateway.jsonc',
+        source: 'gateway',
       });
   }
-  for (const missing of findConfiguredModelsMissingKnownContext(providerRegistry, gatewayConfig)) {
-    gatewayDiagnostics.push({
-      code: gatewayCompositionCodes.unknownContext,
-      message: missing.message,
-      severity: 'warning',
-      source: 'DATA_ROOT/config/providers/*.provider.jsonc',
-    });
-  }
   try {
-    // Structural/contract admission runs on load and reload; missing supply stays silent here.
     resolveLogicalModelCatalog(gatewayConfig, providerRegistry, undefined, undefined, modelPresets);
   } catch (error) {
     gatewayDiagnostics.push({
@@ -859,7 +751,7 @@ function gatewayCompositionDiagnostics(
       message:
         error instanceof Error ? error.message : 'Gateway logical model configuration is invalid.',
       severity: 'error',
-      source: 'DATA_ROOT/config/gateway.jsonc',
+      source: 'gateway',
     });
   }
   return gatewayDiagnostics;
@@ -874,12 +766,13 @@ function gatewayCompositionDiagnostics(
 export function createRuntimeConfigManager(
   options: RuntimeConfigManagerOptions
 ): RuntimeConfigManager {
+  let current = options.initialSnapshot;
   const s2ConfigActive = Boolean(options.s2ConfigActive);
   const authoredS2Providers = new Map<string, ProviderProfile>();
   const capturedBootLaunchView: BootLaunchView | null =
     options.bootLaunchView ?? current.bootLaunchView ?? null;
-  let fenceNanoHostTransport: (() => Promise<void>) | undefined;
-  let nanoHostTransportFenced = false;
+  let _fenceNanoHostTransport: (() => Promise<void>) | undefined;
+  const nanoHostTransportFenced = false;
 
   const resumeListeners = new Set<() => void>();
   const workspacePublicationSeqs = new Map<string, number>();
@@ -893,13 +786,28 @@ export function createRuntimeConfigManager(
   function installSnapshot(
     next: RuntimeConfigSnapshot,
     validate: () => void = () => {},
-    installed: (previous: RuntimeConfigSnapshot, active: RuntimeConfigSnapshot) => void = () => {},
-    installTls?: () => void
+    installed: (previous: RuntimeConfigSnapshot, active: RuntimeConfigSnapshot) => void = () => {}
   ): void {
     validate();
     if (next === current) return;
     const previous = current;
-    installTls?.();
+    if (
+      next.gatewayConfig !== previous.gatewayConfig ||
+      next.providerRegistry !== previous.providerRegistry ||
+      next.modelPresets !== previous.modelPresets
+    ) {
+      next = {
+        ...next,
+        diagnostics: [
+          ...next.diagnostics.filter(({ code }) => !effectiveGatewayDiagnosticCodes.has(code)),
+          ...gatewayCompositionDiagnostics(
+            next.gatewayConfig,
+            next.providerRegistry,
+            next.modelPresets
+          ),
+        ],
+      };
+    }
     current = next;
     carryWorkerImageNotices(previous.agentManifests, next.agentManifests);
     installed(previous, next);
@@ -925,7 +833,7 @@ export function createRuntimeConfigManager(
     installSnapshot(
       createRuntimeConfigSnapshot({
         ...current,
-        dataRoot: requireDataRoot(options.dataRoot),
+        dataRoot: options.dataRoot,
         version: current.version + 1,
         loadedAt: new Date().toISOString(),
         workspaceConfigs: replaceWorkspaceConfigEntries(
@@ -1450,7 +1358,7 @@ export function createRuntimeConfigManager(
     },
     publishWorkspaceSourceCatalog: async (workspaceId, catalog, validate) => {
       WorkspaceIdSchema.parse(workspaceId);
-      const dataRoot = requireDataRoot(options.dataRoot);
+      const dataRoot = options.dataRoot;
       installSnapshot(
         createRuntimeConfigSnapshot({
           ...current,
@@ -1487,7 +1395,7 @@ export function createRuntimeConfigManager(
       expectedPublicationSeq
     ) => {
       WorkspaceIdSchema.parse(workspaceId);
-      const dataRoot = requireDataRoot(options.dataRoot);
+      const dataRoot = options.dataRoot;
       const now = new Date().toISOString();
       const ws = loaded.workspaceSettings.document;
       const previous = findWorkspaceConfig(current, workspaceId);
@@ -1644,7 +1552,7 @@ export function createRuntimeConfigManager(
       return current;
     },
     bindNanoHostTransportFence: (fence) => {
-      fenceNanoHostTransport = fence;
+      _fenceNanoHostTransport = fence;
       return () => nanoHostTransportFenced;
     },
     onAgentWorkResumed: (listener) => {
@@ -1711,9 +1619,9 @@ export function createRuntimeConfigManager(
     return {
       currentVersion: current.version,
       loadedAt: current.loadedAt,
-      lastReload,
-      lastFailedReload,
-      pendingRestart: currentRestartReasons(pendingRestart),
+      lastReload: null,
+      lastFailedReload: null,
+      pendingRestart: currentRestartReasons([]),
       ...(desired === undefined
         ? {}
         : { nanoHostTurnCapacity: observeNanoHostTurnCapacity(desired, residentTurnLimit) }),

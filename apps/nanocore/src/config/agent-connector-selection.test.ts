@@ -61,10 +61,14 @@ it.each([false, true])(
       expect((shown.document.requiredFeatures ?? []).includes(marker)).toBe(marked);
     };
     await read();
+    const shown = ok(
+      await core.call('runtime.agent-environment-read', { agentId: WORKER_AGENT }, session)
+    );
     ok(
       await core.call(
         'runtime.agent-environment-update',
         {
+          agentId: WORKER_AGENT,
           expectedRevision: shown.persistedRevision,
           ...(shown.readSet !== undefined ? { readSet: shown.readSet } : {}),
           imageDigest: shown.desired.imageDigest,

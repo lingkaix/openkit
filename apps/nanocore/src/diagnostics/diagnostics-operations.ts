@@ -68,6 +68,7 @@ export function createDiagnosticsOperationImplementations(services: DiagnosticsO
         available.some((model) => model.id === defaultId)
       );
       const modelNotice = missingPreset
+        ? 'Configure model presets in Models and providers or author explicit Gateway routes.'
         : available.length === 0
           ? 'No model has a usable provider now. Connect a provider. To use one of your own, choose it in the route of a model.'
           : (refusal?.summary ?? refusal?.message ?? null);
