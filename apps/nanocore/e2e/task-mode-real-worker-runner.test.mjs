@@ -83,18 +83,6 @@ function createPassingTaskModeFixture(options) {
       admin: {
         operations: {
           'diagnostics.app': async () => ({ boot: { acceptingProductWork: true } }),
-          'runtime.file-create': async () => ({ diagnostics: [], file: { exists: true } }),
-          'runtime.reload': async () => ({
-            plan: {
-              applied: [],
-              deferred: [{ path: 'workspaceDataSources' }],
-              rejected: [],
-              requiresRestart: [],
-              warnings: [],
-            },
-            runtimeConfig: { pendingRestart: [] },
-            status: 'applied',
-          }),
         },
       },
       core: {
@@ -239,16 +227,6 @@ function createDistinctTaskModeActorClients(options) {
   const admin = {
     operations: {
       'diagnostics.app': track(originalGetDiagnostics, adminCalls, 'diagnostics.app'),
-      'runtime.file-create': track(
-        fixture.clients.admin.operations['runtime.file-create'],
-        adminCalls,
-        'createFile'
-      ),
-      'runtime.reload': track(
-        fixture.clients.admin.operations['runtime.reload'],
-        adminCalls,
-        'reload'
-      ),
       'usage.read': refuse('admin client must not read product capability usage'),
       'environment.snapshot-list': refuse('admin client must not list AEP snapshots'),
       'evidence.runtime-list': refuse('admin client must not list runtime evidence'),
@@ -301,8 +279,6 @@ function createDistinctTaskModeActorClients(options) {
     'listThreadItems'
   );
   Object.assign(product.operations, {
-    'runtime.file-create': refuse('product client must not create runtime config'),
-    'runtime.reload': refuse('product client must not reload runtime config'),
   });
   return { admin, adminCalls, core: product, productCalls };
 }
@@ -605,9 +581,6 @@ describe('real Task Mode worker L3 test policy', () => {
       calls.push('createThread');
       return originalCreateThread(...args);
     };
-    fixture.clients.admin.operations['runtime.file-create'] = async (input) => {
-      calls.push('createFile');
-      assert.equal(input.id, `workspaces/${fixture.ids.workspaceId}/data-sources.jsonc`);
       assert.equal(input.kind, 'data-source');
       assert.deepEqual(JSON.parse(input.content), {
         schemaVersion: 1,
@@ -624,23 +597,6 @@ describe('real Task Mode worker L3 test policy', () => {
           },
         ],
       });
-      return { diagnostics: [], file: { exists: true } };
-    };
-    fixture.clients.admin.operations['runtime.reload'] = async (input) => {
-      calls.push('reload');
-      assert.deepEqual(input, { mode: 'safe' });
-      return {
-        plan: {
-          applied: [],
-          deferred: [{ path: 'workspaceDataSources' }],
-          rejected: [],
-          requiresRestart: [],
-          warnings: [],
-        },
-        runtimeConfig: { pendingRestart: [] },
-        status: 'applied',
-      };
-    };
     const originalStartTaskMode = fixture.clients.core.operations['task.start'];
     fixture.clients.core.operations['task.start'] = async (...args) => {
       calls.push('startTaskMode');
@@ -672,55 +628,14 @@ describe('real Task Mode worker L3 test policy', () => {
     }
   });
 
-  for (const { description, plan } of [
-    {
-      description: 'omits workspaceDataSources from the deferred paths',
-      plan: { deferred: [], rejected: [], requiresRestart: [] },
-    },
-    {
-      description: 'duplicates one allowed deferred path',
-      plan: {
-        deferred: [{ path: 'workspaceDataSources' }, { path: 'workspaceDataSources' }],
-        rejected: [],
-        requiresRestart: [],
-      },
-    },
-    {
-      description: 'includes an unexpected deferred path',
-      plan: {
-        deferred: [{ path: 'workspaceDataSources' }, { path: 'agents' }],
-        rejected: [],
-        requiresRestart: [],
-      },
-    },
     {
       description: 'rejects the workspace data source change',
-      plan: {
-        deferred: [{ path: 'workspaceDataSources' }],
-        rejected: [{ path: 'workspaceDataSources' }],
-        requiresRestart: [],
-      },
-    },
-    {
-      description: 'requires a restart for the workspace data source change',
-      plan: {
-        deferred: [{ path: 'workspaceDataSources' }],
-        rejected: [],
-        requiresRestart: [{ path: 'workspaceDataSources' }],
-      },
-    },
-  ]) {
     it(`refuses to start Task Mode when safe reload ${description}`, async () => {
       const tempRoot = await mkdtemp(join(tmpdir(), 'openkit-task-remote-git-reload-'));
       const fixture = createPassingTaskModeFixture({
         workerImageRef: 'example.invalid/openkit-worker:test',
       });
       let startTaskModeCalls = 0;
-      fixture.clients.admin.operations['runtime.reload'] = async () => ({
-        plan: { applied: [], warnings: [], ...plan },
-        runtimeConfig: { pendingRestart: plan.requiresRestart },
-        status: 'applied',
-      });
       fixture.clients.core.operations['task.start'] = async () => {
         startTaskModeCalls += 1;
         return { evidence: { reviewIds: [] }, state: 'completed', turn: { id: 'turn_acceptance' } };
@@ -849,7 +764,6 @@ describe('real Task Mode worker L3 test policy', () => {
         );
         return operation(...args);
       };
-    for (const operationName of ['runtime.file-create', 'runtime.reload']) {
       admin.operations[operationName] = requireCompletedPreflight(admin.operations[operationName]);
     }
     for (const operationName of [
@@ -1169,13 +1083,6 @@ describe('real Task Mode worker L3 test policy', () => {
       let reloadCalls = 0;
       let startTaskModeCalls = 0;
       const stdout = [];
-      fixture.clients.admin.operations['runtime.file-create'] = async () => {
-        createFileCalls += 1;
-      };
-      fixture.clients.admin.operations['runtime.reload'] = async () => {
-        reloadCalls += 1;
-      };
-      fixture.clients.core.operations['task.start'] = async () => {
         startTaskModeCalls += 1;
         return {
           evidence: { reviewIds: [] },

@@ -23,7 +23,6 @@ import {
   readCatalogConfiguration,
 } from '../config/configuration-candidate.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
-import { RuntimeConfigFileServiceError } from '../config/runtime-config-files.js';
 import { connectArtifacts } from '../files/artifacts.js';
 import { administrationInvocationOperations } from '../history/administration-invocation.js';
 import type { WorkspaceHistoryScope } from '../history/work-history.js';
@@ -328,12 +327,10 @@ async function readAgentConfiguration(
   {
     dataRoot,
     snapshot,
-    files,
   }: Pick<AdministrationConfigurationOwner, 'dataRoot' | 'snapshot' | 'files'>,
   value: unknown
 ): Promise<AgentToolResult> {
   const args = value as { agentId?: string };
-  const hasActiveS2Config = snapshot.committedConfigRefs.size > 0;
   if (!args.agentId) {
     const resolved = await Promise.all(
       snapshot.agentManifests.map(async (manifest) => {
@@ -404,10 +401,8 @@ interface AgentConfigurationSource {
 
 /** Finds one unambiguous registered Agent identity off Main without accepting caller-selected paths. */
 async function findAgentSource(
-  files: ConfigurationCandidateOwner['files'],
   agentId: string,
   dataRoot?: string,
-  hasActiveS2Config = false
 ): Promise<AgentConfigurationSource | null> {
   try {
     const source = await findAgentConfiguration(files, agentId, dataRoot, hasActiveS2Config);

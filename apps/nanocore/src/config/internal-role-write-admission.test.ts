@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { createRuntimeConfigManager, loadRuntimeConfig } from './runtime-config.js';
-import { RuntimeConfigFileService } from './runtime-config-files.js';
 
 const dataRoots: string[] = [];
 
@@ -15,17 +14,6 @@ afterEach(() => {
 function fixture() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-internal-role-write-'));
   dataRoots.push(dataRoot);
-  mkdirSync(join(dataRoot, 'config'), { recursive: true });
-  const runtimeConfigManager = createRuntimeConfigManager({ dataRoot });
-  const files = new RuntimeConfigFileService({
-    dataRoot,
-    userId: 'usr_00000000-0000-7000-8000-000000000001',
-    workspaceIds: [],
-    runtimeConfigManager,
-    readRuntimeConfigStatus: () => runtimeConfigManager.status(),
-    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-  });
-  return { dataRoot, files };
 }
 
 function profileDocument(deadlineMs: number): string {
@@ -67,7 +55,6 @@ describe('internal-role write admission', () => {
     ).rejects.toMatchObject({ code: 'config_file_invalid' });
     expect(existsSync(join(dataRoot, 'config', 'internal-role-profiles.jsonc'))).toBe(false);
 
-    writeFileSync(join(dataRoot, 'config', 'internal-role-profiles.jsonc'), content);
     expect(loadRuntimeConfig(dataRoot).internalRoleProfiles.profiles[0]?.limits.deadlineMs).toBe(
       119_999
     );

@@ -576,39 +576,6 @@ describe('S2 real client end-to-end configuration publication, activation bounda
         ownerId: 'server',
       });
       expect(serverHeads.items.length).toBeGreaterThan(0);
-
-      // Legacy file listing, reading, validation, mutation & reload MUST fail closed on an S2 root.
-      await expect(boot1.client.operations['runtime.file-list']({})).rejects.toMatchObject({
-        status: 409,
-        code: 'legacy_config_retired_on_s2_root',
-      });
-      await expect(
-        boot1.client.operations['runtime.file-read']({ id: 'server.jsonc' })
-      ).rejects.toMatchObject({
-        status: 409,
-        code: 'legacy_config_retired_on_s2_root',
-      });
-      await expect(
-        boot1.client.operations['runtime.validate']({ files: [] })
-      ).rejects.toMatchObject({
-        status: 409,
-        code: 'legacy_config_retired_on_s2_root',
-      });
-      await expect(boot1.client.operations['runtime.reload']({})).rejects.toMatchObject({
-        status: 409,
-        code: 'legacy_config_retired_on_s2_root',
-      });
-      await expect(
-        boot1.client.operations['runtime.file-update']({
-          id: 'server.jsonc',
-          kind: 'server',
-          content: '{"schemaVersion":1,"mode":"local"}\n',
-          expectedRevision: 'rev-1',
-        })
-      ).rejects.toMatchObject({
-        status: 409,
-        code: 'legacy_config_retired_on_s2_root',
-      });
     } finally {
       boot1.vault.lock();
     }
@@ -625,26 +592,6 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       expect(boot2.runtimeConfig.current().userConfigs.some((u) => u.userId === localUserId)).toBe(
         true
       );
-      await expect(boot2.client.operations['runtime.file-list']({})).rejects.toMatchObject({
-        status: 409,
-        code: 'legacy_config_retired_on_s2_root',
-      });
-      await expect(
-        boot2.client.operations['runtime.file-read']({ id: 'server.jsonc' })
-      ).rejects.toMatchObject({
-        status: 409,
-        code: 'legacy_config_retired_on_s2_root',
-      });
-      await expect(
-        boot2.client.operations['runtime.validate']({ files: [] })
-      ).rejects.toMatchObject({
-        status: 409,
-        code: 'legacy_config_retired_on_s2_root',
-      });
-      await expect(boot2.client.operations['runtime.reload']({})).rejects.toMatchObject({
-        status: 409,
-        code: 'legacy_config_retired_on_s2_root',
-      });
     } finally {
       boot2.vault.lock();
     }
@@ -752,29 +699,6 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       writeFileSync(strayLegacyPath, strayLegacyContent);
       expect(existsSync(bootConfigPath(dataRoot))).toBe(false);
 
-      await expect(client.operations['runtime.file-list']({})).rejects.toMatchObject({
-        status: 409,
-        code: 'unconverted_mixed_root',
-      });
-      await expect(
-        client.operations['runtime.file-read']({ id: 'server.jsonc' })
-      ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
-      await expect(client.operations['runtime.validate']({ files: [] })).rejects.toMatchObject({
-        status: 409,
-        code: 'unconverted_mixed_root',
-      });
-      await expect(
-        client.operations['runtime.file-update']({
-          id: 'server.jsonc',
-          kind: 'server',
-          content: '{"schemaVersion":1,"mode":"server"}\n',
-          expectedRevision: 'rev-1',
-        })
-      ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
-      await expect(client.operations['runtime.reload']({})).rejects.toMatchObject({
-        status: 409,
-        code: 'unconverted_mixed_root',
-      });
       await expect(
         client.operations['config.apply']({
           requestId: randomUUID(),
@@ -2217,25 +2141,8 @@ describe('S2 real client end-to-end configuration publication, activation bounda
         inst1.runtimeConfig.current().agentManifests.find((a) => a.id === 'codex-conn')?.connectors
       ).toBeUndefined();
 
-      // With active S2 authority, runtime.schemas({}) continues serving standing S2 schemas while legacy file mutations & reload fail closed.
       const discoveredOnActiveS2 = await inst1.client.operations['runtime.schemas']({});
       expect(discoveredOnActiveS2.schemas.map((entry) => entry.kind)).toEqual([...CONFIG_KIND_IDS]);
-      await expect(inst1.client.operations['runtime.reload']({})).rejects.toMatchObject({
-        status: 409,
-        code: 'legacy_config_retired_on_s2_root',
-      });
-      await expect(
-        inst1.client.operations['runtime.file-update']({
-          id: 'server.jsonc',
-          kind: 'server',
-          content: '{"schemaVersion":1,"mode":"local"}\n',
-          expectedRevision: 'rev-1',
-        })
-      ).rejects.toMatchObject({
-        status: 409,
-        code: 'legacy_config_retired_on_s2_root',
-      });
-
       // Apply explicitly empty opt-in -> connectors === [] and Turn supply returns [].
       const emptyText = JSON.stringify({
         ...baseAgent,

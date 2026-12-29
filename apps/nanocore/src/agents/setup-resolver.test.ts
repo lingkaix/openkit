@@ -15,8 +15,6 @@ import {
   parseModelPresetsFromText,
   readSuppliedModelPresetsTemplate,
 } from '../config/model-presets.js';
-import { createRuntimeConfigManager, loadRuntimeConfig } from '../config/runtime-config.js';
-import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { resolveInternalRoleProfile } from '../internal-agents/profile-resolver.js';
 import { registerLocalSupplyProbe } from '../local-ai/supply.js';
@@ -1094,9 +1092,6 @@ describe('explicit Codex Login setup metadata', () => {
   it('starts a real Worker configuration for a single custom model without limit.output or modalities.input and reports informational setup diagnostics', () => {
     const root = mkdtempSync(join(tmpdir(), 'openkit-worker-fields-'));
     try {
-      mkdirSync(join(root, 'config', 'providers'), { recursive: true });
-      writeFileSync(
-        join(root, 'config', 'providers', 'custom-local.provider.jsonc'),
         JSON.stringify({
           schemaVersion: 1,
           id: 'custom-local',
@@ -1111,8 +1106,6 @@ describe('explicit Codex Login setup metadata', () => {
           },
         })
       );
-      writeFileSync(
-        join(root, 'config', 'gateway.jsonc'),
         JSON.stringify({
           schemaVersion: 1,
           enabled: true,
@@ -1136,7 +1129,6 @@ describe('explicit Codex Login setup metadata', () => {
       );
 
       // Save / load succeeds with informational notes (not warnings that block a Worker).
-      const snapshot = loadRuntimeConfig(root);
       expect(snapshot.diagnostics.filter((entry) => entry.severity !== 'info')).toEqual([]);
       const outputInfo = snapshot.diagnostics.find(
         (entry) => entry.code === 'gateway.model_defaulted_output_limit'
@@ -1279,9 +1271,6 @@ describe('explicit Codex Login setup metadata', () => {
     onTestFinished(() => registerLocalSupplyProbe(undefined));
     const root = mkdtempSync(join(tmpdir(), 'openkit-worker-modalities-'));
     try {
-      mkdirSync(join(root, 'config', 'providers'), { recursive: true });
-      writeFileSync(
-        join(root, 'config', 'providers', 'custom-local.provider.jsonc'),
         JSON.stringify({
           schemaVersion: 1,
           id: 'custom-local',
@@ -1313,8 +1302,6 @@ describe('explicit Codex Login setup metadata', () => {
           },
         })
       );
-      writeFileSync(
-        join(root, 'config', 'providers', 'unkeyed-audio.provider.jsonc'),
         JSON.stringify({
           schemaVersion: 1,
           id: 'unkeyed-audio',
@@ -1331,8 +1318,6 @@ describe('explicit Codex Login setup metadata', () => {
           },
         })
       );
-      writeFileSync(
-        join(root, 'config', 'providers', 'away-audio.provider.jsonc'),
         JSON.stringify({
           schemaVersion: 1,
           id: 'away-audio',
@@ -1349,8 +1334,6 @@ describe('explicit Codex Login setup metadata', () => {
           },
         })
       );
-      writeFileSync(
-        join(root, 'config', 'gateway.jsonc'),
         JSON.stringify({
           schemaVersion: 1,
           enabled: true,
@@ -1468,7 +1451,6 @@ describe('explicit Codex Login setup metadata', () => {
         reason: 'local_backend_unhealthy',
         baseUrl: null,
       }));
-      const snapshot = loadRuntimeConfig(root);
       expect(snapshot.diagnostics.filter((entry) => entry.severity === 'error')).toEqual([]);
       expect(snapshot.diagnostics).toContainEqual(
         expect.objectContaining({
@@ -1705,9 +1687,6 @@ describe('explicit Codex Login setup metadata', () => {
   it('admits Worker setup for multi-route, nested, and manual models with unstated limit.output using one bounded default rule', () => {
     const root = mkdtempSync(join(tmpdir(), 'openkit-worker-multi-routes-'));
     try {
-      mkdirSync(join(root, 'config', 'providers'), { recursive: true });
-      writeFileSync(
-        join(root, 'config', 'providers', 'custom-local.provider.jsonc'),
         JSON.stringify({
           schemaVersion: 1,
           id: 'custom-local',
@@ -1728,8 +1707,6 @@ describe('explicit Codex Login setup metadata', () => {
           },
         })
       );
-      writeFileSync(
-        join(root, 'config', 'gateway.jsonc'),
         JSON.stringify({
           schemaVersion: 1,
           enabled: true,
@@ -1827,7 +1804,6 @@ describe('explicit Codex Login setup metadata', () => {
         })
       );
 
-      const snapshot = loadRuntimeConfig(root);
       const checkWorker = (modelId: string) =>
         resolveAgentSetup(
           agentConfig({
@@ -1866,16 +1842,6 @@ describe('explicit Codex Login setup metadata', () => {
   it('returns non-blocking informational model default diagnostics from real provider and gateway file writes', async () => {
     const root = mkdtempSync(join(tmpdir(), 'openkit-worker-save-warnings-'));
     try {
-      mkdirSync(join(root, 'config', 'providers'), { recursive: true });
-      const manager = createRuntimeConfigManager({ dataRoot: root });
-      const fileService = new RuntimeConfigFileService({
-        dataRoot: root,
-        runtimeConfigManager: manager,
-        readRuntimeConfigStatus: () => manager.status(),
-        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-        userId: 'usr_00000000-0000-7000-8000-000000000001',
-        workspaceIds: [],
-      });
 
       const providerContent = JSON.stringify(
         {

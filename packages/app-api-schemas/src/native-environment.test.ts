@@ -8,7 +8,6 @@ import { WorkerEnvironmentImageInspectionSchema } from './worker-environment.js'
 const digest = `sha256:${'a'.repeat(64)}`;
 const identity = { imageDigest: digest, defaultsDigest: digest, values: { PUBLIC: '' } };
 const request = {
-  fileId: 'agents/a.agent.jsonc',
   expectedRevision: digest,
   imageDigest: digest,
   defaultsDigest: digest,
@@ -16,7 +15,6 @@ const request = {
 };
 const response = {
   agentId: 'agent',
-  fileId: request.fileId,
   persistedRevision: digest,
   defaults: { PUBLIC: '' },
   overrides: { PUBLIC: null },
@@ -48,7 +46,6 @@ const image = {
   },
 };
 const cases = [
-  ['request', UpdateAgentNativeEnvironmentRequestSchema, request, []],
   ['response', AgentNativeEnvironmentResponseSchema, response, []],
   ['desired', AgentNativeEnvironmentResponseSchema, response, ['desired']],
   ['reload', AgentNativeEnvironmentResponseSchema, response, ['reload']],

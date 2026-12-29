@@ -13,7 +13,6 @@ import {
 import { ADMINISTRATION_AGENT_ID } from '../administration/conversation-identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
-import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { connectArtifacts } from '../files/artifacts.js';
 import { administrationInvocationOperations } from '../history/administration-invocation.js';
@@ -63,9 +62,6 @@ async function setup() {
   controlStoreFor(workspace).write((tx) =>
     ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId })
   );
-  mkdirSync(join(dataRoot, 'config'), { recursive: true });
-  writeFileSync(join(dataRoot, 'config', 'server.jsonc'), JSON.stringify(writeRetainedV1({})));
-  const manager = createRuntimeConfigManager({ dataRoot });
   const actor = { kind: 'local' as const, userId };
   const history = workspaceHistory(dataRoot, workspaceId, {
     kind: 'user',
@@ -109,14 +105,6 @@ async function setup() {
     mode: 'local',
     snapshot: manager.current(),
     runtimeConfig: () => manager.current(),
-    files: new RuntimeConfigFileService({
-      dataRoot,
-      workspaceIds: [],
-      userId,
-      runtimeConfigManager: manager,
-      readRuntimeConfigStatus: () => manager.status(),
-      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-    }).asyncView(),
     publish: async () => {
       throw new Error('Generic publication cannot issue Policy.');
     },

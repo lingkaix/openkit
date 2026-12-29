@@ -440,64 +440,6 @@ export async function runWorkerResponsesRelayRealProviderTest(options = {}) {
  * @returns {Promise<{ model: string, providerId: string }>} Observed AEP gateway route identity.
  */
 async function runSelectedAgentRelay(client, configuration, input) {
-  const fileId = `workspaces/${input.workspaceId}/workspace.jsonc`;
-  const files = await awaitRelayDeadline(configuration['runtime.file-list']({}), input.timeoutMs);
-  if (!files.files.some((file) => file.id === fileId && file.exists)) {
-    await awaitRelayDeadline(
-      configuration['runtime.file-create']({
-        id: fileId,
-        kind: 'workspace',
-        expectedRevision: null,
-      }),
-      input.timeoutMs,
-      input.effectfulTimeout
-    );
-  }
-  const source = await awaitRelayDeadline(
-    configuration['runtime.file-read']({ id: fileId }),
-    input.timeoutMs
-  );
-  assert(
-    typeof source.file.revision === 'string' && source.file.revision.length > 0,
-    'Workspace configuration revision is missing.'
-  );
-  const updated = await awaitRelayDeadline(
-    configuration['runtime.file-update']({
-      id: fileId,
-      kind: 'workspace',
-      expectedRevision: source.file.revision,
-      content: applyEdits(
-        source.content,
-        modify(source.content, ['workspace', 'defaultAgentId'], input.agentId, {})
-      ),
-    }),
-    input.timeoutMs,
-    input.effectfulTimeout
-  );
-  assert(
-    !updated.diagnostics.some((entry) => entry.severity === 'error'),
-    'Workspace configuration update was not valid.'
-  );
-  const reload = await awaitRelayDeadline(
-    configuration['runtime.reload']({ mode: 'safe' }),
-    input.timeoutMs,
-    input.effectfulTimeout
-  );
-  assert(
-    reload.status === 'applied' &&
-      reload.plan.rejected.length === 0 &&
-      reload.plan.requiresRestart.length === 0 &&
-      reload.runtimeConfig.pendingRestart.length === 0,
-    'Workspace agent configuration did not activate for subsequent Turns.'
-  );
-  const readback = await awaitRelayDeadline(
-    configuration['runtime.file-read']({ id: fileId }),
-    input.timeoutMs
-  );
-  assert(
-    readback.file.revision === updated.file.revision,
-    'Workspace configuration revision changed before readback.'
-  );
   const errors = [];
   const authored = parse(readback.content, errors);
   assert(

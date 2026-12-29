@@ -56,8 +56,6 @@ function writeConfiguredProviderAndAgentTree(
   mkdirSync(join(dataRoot, 'config', 'providers'), { recursive: true });
   mkdirSync(join(dataRoot, 'config', 'agents'), { recursive: true });
 
-  writeFileSync(
-    join(dataRoot, 'config', 'providers', 'vault-api.provider.jsonc'),
     `${JSON.stringify(
       {
         schemaVersion: 1,
@@ -75,8 +73,6 @@ function writeConfiguredProviderAndAgentTree(
     )}\n`
   );
 
-  writeFileSync(
-    join(dataRoot, 'config', 'providers', 'codex-sub.provider.jsonc'),
     `${JSON.stringify(
       {
         schemaVersion: 1,
@@ -99,8 +95,6 @@ function writeConfiguredProviderAndAgentTree(
     )}\n`
   );
 
-  writeFileSync(
-    join(dataRoot, 'config', 'gateway.jsonc'),
     `${JSON.stringify(
       {
         schemaVersion: 1,
@@ -139,8 +133,6 @@ function writeConfiguredProviderAndAgentTree(
     )}\n`
   );
 
-  writeFileSync(
-    join(dataRoot, 'config', 'agents', 'default.agent.jsonc'),
     `${JSON.stringify(
       {
         schemaVersion: 1,
@@ -261,7 +253,6 @@ describe('Diagnostics internal placement and live-count checks', () => {
           ).reference
       );
     }
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
     const counter = createInFlightMutatingCommandCounter();
     const baseServices = {
       dataRoot: fixture.dataRoot,

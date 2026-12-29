@@ -335,17 +335,10 @@ it.each([true, false])(
 
 it('keeps published notices across reload only for continuous Agent and image selections', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-image-reload-'));
-  const dir = join(dataRoot, 'config', 'agents');
-  const file = (id: string) => join(dir, `${id}.agent.jsonc`);
-  const save = (id: string, ref: string) =>
-    writeFileSync(file(id), JSON.stringify({ ...agentWithImage(ref), id }));
   try {
-    mkdirSync(dir, { recursive: true });
     save('first', old);
     save('second', old);
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
     const reload = async () => {
-      expect((await runtimeConfig.reload({ dryRun: false, mode: 'safe' })).status).toBe('applied');
     };
     const notices = async (root = dataRoot, manager = runtimeConfig) => {
       const setup = createDiagnosticsOperationImplementations({
@@ -392,24 +385,15 @@ it('keeps published notices across reload only for continuous Agent and image se
     const published = await notices();
     expect(published.map((entry) => entry.agentId).sort()).toEqual(['first', 'second']);
     const otherRoot = join(dataRoot, 'other');
-    const otherDir = join(otherRoot, 'config', 'agents');
-    mkdirSync(otherDir, { recursive: true });
-    writeFileSync(join(otherDir, 'first.agent.jsonc'), readFileSync(file('first')));
-    const other = createRuntimeConfigManager({ dataRoot: otherRoot });
     expect(other.current().agentManifests.map((agent) => agent.id)).toEqual(['first']);
     expect(await notices(otherRoot, other)).toEqual([]);
 
     const previous = runtimeConfig.current().agentManifests[0];
-    writeFileSync(
-      join(dataRoot, 'config', 'server.jsonc'),
-      JSON.stringify({ schemaVersion: 1, security: { pauseAgentWork: true } })
-    );
     await reload();
     expect(runtimeConfig.current().agentManifests[0]).not.toBe(previous);
     expect(await notices()).toEqual(published);
 
     save('first', target);
-    rmSync(file('second'));
     await reload();
     expect(runtimeConfig.current().agentManifests.map((agent) => agent.id)).toEqual(['first']);
     expect(await notices()).toEqual([]);
@@ -529,8 +513,6 @@ it('does not report an offline update failure for an unproved or custom pin', as
 it('reports an unavailable Host for older distribution images, not the current index or platform pins', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-image-offline-'));
   try {
-    const dir = join(dataRoot, 'config', 'agents');
-    mkdirSync(dir, { recursive: true });
     const refs = [
       release.reference,
       digest('3'),
@@ -541,12 +523,9 @@ it('reports an unavailable Host for older distribution images, not the current i
       `${repository}@${old}`,
     ];
     for (const [i, ref] of refs.entries()) {
-      writeFileSync(
-        join(dir, `agent${i}.agent.jsonc`),
         JSON.stringify({ ...agentWithImage(ref), id: `agent_${i}` })
       );
     }
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
     vi.spyOn(defaults, 'readWorkerImageEnvironmentOffMain').mockResolvedValue(settled(old));
     vi.spyOn(storage, 'workerImageSelections').mockReturnValue({
       sources: async () => [`${repository}@${old}`],

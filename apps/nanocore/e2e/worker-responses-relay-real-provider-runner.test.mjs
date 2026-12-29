@@ -195,44 +195,6 @@ function createRelayStandIn(options = {}) {
   let defaultAgentId = null;
   const configCalls = [];
   const configuration = {
-    'runtime.file-list': async () => ({
-      files: [{ id: `workspaces/${workspaceId}/workspace.jsonc`, exists: configExists }],
-    }),
-    'runtime.file-create': async (input) => {
-      assert.equal(configExists, false);
-      assert.equal(input.id, `workspaces/${workspaceId}/workspace.jsonc`);
-      assert.equal(input.kind, 'workspace');
-      assert.equal(input.expectedRevision, null);
-      configCalls.push({ operation: 'createFile', ...input });
-      configExists = true;
-      return { file: { id: input.id, revision: String(revision) }, diagnostics: [] };
-    },
-    'runtime.file-read': async ({ id }) => {
-      assert.equal(configExists, true);
-      configCalls.push({ operation: 'getFile', id, revision });
-      return { file: { id, revision: String(revision) }, content: configContent };
-    },
-    'runtime.file-update': async (input) => {
-      assert.equal(input.id, `workspaces/${workspaceId}/workspace.jsonc`);
-      assert.equal(input.kind, 'workspace');
-      assert.equal(input.expectedRevision, String(revision));
-      assert.deepEqual(JSON.parse(input.content).extensions, { sentinel: 'preserve' });
-      assert.deepEqual(JSON.parse(input.content).workspace.roots, []);
-      configCalls.push({ operation: 'updateFile', ...input });
-      configContent = input.content;
-      revision += 1;
-      return { file: { id: input.id, revision: String(revision) }, diagnostics: [] };
-    },
-    'runtime.reload': async () => {
-      configCalls.push({ operation: 'reload' });
-      defaultAgentId = JSON.parse(configContent).workspace.defaultAgentId;
-      selectedTurn = turns.find((turn) => turn.agentId === defaultAgentId) ?? selectedTurn;
-      return {
-        status: options.failActivation ? 'rejected' : 'applied',
-        plan: { rejected: [], requiresRestart: [] },
-        runtimeConfig: { pendingRestart: [] },
-      };
-    },
   };
   let selectedTurn = turns[0];
 

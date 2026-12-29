@@ -36,10 +36,6 @@ import { materializeRuntimeImage } from '../worker-environments/worker-environme
 import { isActiveS2ConfigRoot } from './boot-config.js';
 import type { CoreMode } from './mode.js';
 import type { RuntimeConfigManager } from './runtime-config.js';
-import {
-  type AsyncRuntimeConfigFileService,
-  RuntimeConfigFileServiceError,
-} from './runtime-config-files.js';
 
 const IMAGE_DIGEST = /^sha256:[0-9a-f]{64}$/;
 const AGENT_FILE_ID_RE = /^agents\/([A-Za-z0-9][A-Za-z0-9._-]*)\.agent\.jsonc$/;
@@ -49,7 +45,6 @@ export function createAgentNativeEnvironmentService(input: {
   readonly dataRoot: string;
   readonly mode?: CoreMode | undefined;
   readonly manager: RuntimeConfigManager;
-  readonly filesForActor: (actor: Actor) => AsyncRuntimeConfigFileService;
 }) {
   const requireAdmin = (actor: Actor) => {
     try {
@@ -68,15 +63,6 @@ export function createAgentNativeEnvironmentService(input: {
 
   const readAgent = async (actor: Actor, fileId: string) => {
     requireAdmin(actor);
-    if (isActiveS2ConfigRoot(input.dataRoot, input.manager.hasActiveS2Config())) {
-      const match = AGENT_FILE_ID_RE.exec(fileId);
-      if (!match?.[1])
-        throw new RuntimeConfigFileServiceError(
-          'invalid_request',
-          'An Agent configuration is required.',
-          400
-        );
-      const agentId = match[1];
       const key = {
         scopeKind: 'server' as const,
         ownerId: 'server',
@@ -101,13 +87,6 @@ export function createAgentNativeEnvironmentService(input: {
           'Agent configuration is invalid.',
           400
         );
-      const parsed = AuthoredAgentConfigSchema.safeParse({ ...parsedV2.data, schemaVersion: 1 });
-      if (!parsed.success)
-        throw new RuntimeConfigFileServiceError(
-          'invalid_request',
-          'Agent configuration is invalid.',
-          400
-        );
       if (!read.readSet)
         throw new RuntimeConfigFileServiceError(
           'config_read_set_required',
@@ -115,43 +94,8 @@ export function createAgentNativeEnvironmentService(input: {
           409
         );
       return {
-        source: {
-          file: { id: fileId, kind: 'agent' as const, revision: read.selected.revisionId },
-          content: JSON.stringify(parsedV2.data, null, 2),
-        },
-        manifest: parsed.data,
         s2: { key, document: parsedV2.data, readSet: read.readSet },
       };
-    }
-    const source = await input.filesForActor(actor).readFile(fileId);
-    if (source.file.kind !== 'agent')
-      throw new RuntimeConfigFileServiceError(
-        'invalid_request',
-        'An Agent configuration is required.',
-        400
-      );
-    if (!source.file.revision)
-      throw new RuntimeConfigFileServiceError(
-        'invalid_request',
-        'Agent configuration has no revision.',
-        400
-      );
-    const errors: ParseError[] = [];
-    const json = parse(source.content, errors);
-    if (errors.length)
-      throw new RuntimeConfigFileServiceError(
-        'invalid_request',
-        'Agent configuration is invalid.',
-        400
-      );
-    const parsed = AuthoredAgentConfigSchema.safeParse(json);
-    if (!parsed.success)
-      throw new RuntimeConfigFileServiceError(
-        'invalid_request',
-        'Agent configuration is invalid.',
-        400
-      );
-    return { source, manifest: parsed.data, s2: null };
   };
 
   const readImage = async (
@@ -265,7 +209,6 @@ export function createAgentNativeEnvironmentService(input: {
     }
     return AgentNativeEnvironmentResponseSchema.parse({
       agentId: manifest.id,
-      fileId,
       persistedRevision: source.file.revision,
       ...(s2 ? { readSet: s2.readSet } : {}),
       defaults: defaults.values,
@@ -314,7 +257,6 @@ export function createAgentNativeEnvironmentService(input: {
       const { defaults } = await readImage(manifest, 'defaults');
       const desired = resolveNativeEnvironment(manifest, defaults);
       if (
-        (!s2 && source.file.revision !== request.expectedRevision) ||
         desired.imageDigest !== request.imageDigest ||
         desired.defaultsDigest !== request.defaultsDigest
       )
@@ -349,7 +291,6 @@ export function createAgentNativeEnvironmentService(input: {
         );
       resolveNativeEnvironment(next.data, defaults);
       requireAdmin(actor);
-      if (s2) {
         const reviewedReadSet = request.readSet;
         if (!reviewedReadSet)
           throw new RuntimeConfigFileServiceError(
@@ -416,21 +357,6 @@ export function createAgentNativeEnvironmentService(input: {
             documentDigest: applied.value.revision.documentDigest,
           }
         );
-        return view(actor, request.fileId);
-      }
-      const content = applyEdits(
-        source.content,
-        modify(source.content, ['runtime', 'environment'], request.environment, {
-          formattingOptions: { insertSpaces: true, tabSize: 2 },
-        })
-      );
-      await input.filesForActor(actor).updateFile({
-        id: request.fileId,
-        kind: 'agent',
-        expectedRevision: request.expectedRevision,
-        content,
-      });
-      await input.manager.reload({ mode: 'safe', dryRun: false });
       return view(actor, request.fileId);
     },
   };

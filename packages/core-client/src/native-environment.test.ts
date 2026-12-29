@@ -7,7 +7,6 @@ import { createClientTransport as createClient } from './transport.js';
 const digest = `sha256:${'a'.repeat(64)}`;
 const view = {
   agentId: 'agent',
-  fileId: 'agents/a b.agent.jsonc',
   persistedRevision: digest,
   defaults: { A: 'image' },
   overrides: { A: null },
@@ -45,7 +44,6 @@ describe('native environment configuration client', () => {
     const client = createOperationClient(
       createClientTransport({ baseUrl: 'http://127.0.0.1:9', fetch })
     );
-    expect(await client['runtime.agent-environment-read']({ fileId: view.fileId })).toEqual({
       ...view,
       applied: [
         {
@@ -67,12 +65,10 @@ describe('native environment configuration client', () => {
     const client = createOperationClient(
       createClientTransport({ baseUrl: 'http://127.0.0.1:9', fetch })
     );
-    expect(await client['runtime.agent-environment-read']({ fileId: view.fileId })).toEqual(view);
     expect(fetch.mock.calls[0]?.[0]).toBe(
       'http://127.0.0.1:9/api/app/operations/runtime.agent-environment-read'
     );
     const request = {
-      fileId: view.fileId,
       expectedRevision: digest,
       imageDigest: digest,
       defaultsDigest: digest,

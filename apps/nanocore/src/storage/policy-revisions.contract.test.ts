@@ -1280,11 +1280,6 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
       }
       await shutdownAllCoreStorageClients();
       if (state === 'live offline') {
-        mkdirSync(join(h.dataRoot, 'config'), { recursive: true });
-        writeFileSync(
-          join(h.dataRoot, 'config', 'server.jsonc'),
-          JSON.stringify({ schemaVersion: 1, mode: 'server' })
-        );
         const result = await applyPolicyOffline({
           ...removal,
           dataRoot: h.dataRoot,
@@ -1768,11 +1763,6 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
       workspace: true,
     });
     await shutdownAllCoreStorageClients();
-    mkdirSync(join(h.dataRoot, 'config'), { recursive: true });
-    writeFileSync(
-      join(h.dataRoot, 'config', 'server.jsonc'),
-      JSON.stringify({ schemaVersion: 1, mode: 'server' })
-    );
     const approvalRequestId = insertApprovedWorkspaceGate(
       h.sharedWorkspaceDbPath,
       h.sharedWorkspaceId,
@@ -1859,11 +1849,6 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
       statements: [serverProhibition('offline-ban', h.adminUserId, h.memberUserId)],
     };
     const proposedDigest = policyDigest(docRecovery);
-    mkdirSync(join(h.dataRoot, 'config'), { recursive: true });
-    writeFileSync(
-      join(h.dataRoot, 'config', 'server.jsonc'),
-      JSON.stringify({ schemaVersion: 1, mode: 'server' })
-    );
     const recoveryReview = await review(
       h,
       head0.headRevisionId,

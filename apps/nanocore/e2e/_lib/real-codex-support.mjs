@@ -12,7 +12,6 @@ import { join } from 'node:path';
 import { isDeepStrictEqual, TextDecoder } from 'node:util';
 import { parse as parseJsonc } from 'jsonc-parser';
 
-const AGENT_FILE_ID = 'agents/codex.agent.jsonc';
 const AGENT_ID = 'agent_codex_host';
 const SUBSCRIPTION_PROVIDER_ID = 'openai-codex';
 
@@ -37,7 +36,6 @@ export const REAL_CODEX_MODEL_ID = 'openai-codex/gpt-5.6-sol';
  * @throws {Error} When the subscription account, runtime profile, agent, model, or reload state differs.
  */
 export async function verifyRealCodexRuntime(core) {
-  const agentRead = await core.operations['runtime.file-read']({ id: AGENT_FILE_ID });
   const agent = parseConfig(agentRead.content, 'Codex agent profile');
   const providerRef = agent.provider?.ref;
   assert(
@@ -51,9 +49,6 @@ export async function verifyRealCodexRuntime(core) {
     'Prepared Codex agent or model selection is incorrect.'
   );
 
-  const providerRead = await core.operations['runtime.file-read']({
-    id: `providers/${providerRef}.provider.jsonc`,
-  });
   const provider = parseConfig(providerRead.content, 'Codex provider profile');
   const accountSlotId = provider.extensions?.openkit?.subscriptionAccount?.accountSlotId;
   assert(
@@ -91,8 +86,6 @@ export async function verifyRealCodexRuntime(core) {
     'Prepared Codex subscription account is not logged in.'
   );
 
-  const reload = await core.operations['runtime.reload']({ dryRun: true, mode: 'strict' });
-  assert(isStrictNoOp(reload), 'Strict runtime config reload verification did not return a no-op.');
   return { providerId: provider.id };
 }
 
@@ -279,26 +272,6 @@ function parseConfig(content, label) {
     `${label} is invalid.`
   );
   return parsed;
-}
-
-/**
- * Returns whether one strict runtime reload is a complete dry-run no-op.
- *
- * @param {Record<string, any>} reload Runtime reload response.
- * @returns {boolean} Whether the response proves no runtime mutation is pending or applied.
- */
-function isStrictNoOp(reload) {
-  const plan = reload?.plan;
-  return (
-    reload?.status === 'dry-run' &&
-    Number.isInteger(plan?.previousVersion) &&
-    plan.nextVersion === plan.previousVersion + 1 &&
-    ['applied', 'deferred', 'requiresRestart', 'rejected', 'warnings'].every(
-      (key) => Array.isArray(plan[key]) && plan[key].length === 0
-    ) &&
-    Array.isArray(reload.runtimeConfig?.pendingRestart) &&
-    reload.runtimeConfig.pendingRestart.length === 0
-  );
 }
 
 /**

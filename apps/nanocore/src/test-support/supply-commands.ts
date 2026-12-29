@@ -56,14 +56,5 @@ export function supplyCommands(workspaceId: string) {
       connection.endpoint = 'https://example.invalid/api';
       connection.grants = {};
     }
-    const bodies = id.startsWith('runtime.file-')
-      ? (id === 'runtime.file-delete' ? ['provider'] : ['gateway', 'provider']).map((kind) => ({
-          ...base,
-          kind,
-          id: kind === 'gateway' ? 'gateway.jsonc' : 'providers/sample.provider.jsonc',
-          expectedRevision: 'stale',
-        }))
-      : [base];
-    return bodies.map((input) => ({ id, input }));
   });
 }

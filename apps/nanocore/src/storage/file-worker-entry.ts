@@ -57,13 +57,6 @@ import { workspaceDataSourcesKindDescriptor } from '../config/config-kind-descri
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { readConfigHeadInTx } from '../config/config-spine-sql.js';
 import { assertKnowledgeMountNamespaces } from '../config/knowledge-base.js';
-import {
-  deleteConfigFileSync,
-  listConfigFilesSync,
-  readConfigFileSync,
-  readConfigTreeSync,
-  saveConfigFileSync,
-} from '../config/runtime-config-file-ops.js';
 import { projectExcerptMessage, projectToolMessage } from '../history/history-message-search.js';
 import { decodeItemBody } from '../history/history-records.js';
 import type { WorkSources } from '../history/source-lineage-read.js';
@@ -1407,21 +1400,6 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
 
     case 'remint-knowledge-package':
       return orRefusal(() => remintKnowledgePackage(request.content));
-
-    case 'config-list':
-      return listConfigFilesSync(request.input);
-
-    case 'config-read':
-      return readConfigFileSync(request.input);
-
-    case 'config-read-tree':
-      return readConfigTreeSync(request.input);
-
-    case 'config-save':
-      return saveConfigFileSync(request.input);
-
-    case 'config-delete':
-      return deleteConfigFileSync(request.input);
 
     case 'append-text-durable': {
       assertCanonicalDirectory(request.parentDir);

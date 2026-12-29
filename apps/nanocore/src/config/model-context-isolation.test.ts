@@ -15,10 +15,6 @@ afterEach(() => {
 function fixture() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-context-isolation-'));
   roots.push(dataRoot);
-  mkdirSync(join(dataRoot, 'config', 'providers'), { recursive: true });
-  writeFileSync(join(dataRoot, 'config', 'server.jsonc'), JSON.stringify({ schemaVersion: 1 }));
-  writeFileSync(
-    join(dataRoot, 'config', 'providers', 'mixed.provider.jsonc'),
     JSON.stringify({
       schemaVersion: 1,
       id: 'mixed',
@@ -29,8 +25,6 @@ function fixture() {
       models: ['openai/gpt-5.1', 'handwritten/metadata-lost'],
     })
   );
-  writeFileSync(
-    join(dataRoot, 'config', 'gateway.jsonc'),
     JSON.stringify({
       schemaVersion: 1,
       enabled: true,
@@ -56,7 +50,6 @@ function fixture() {
 describe('unknown model context isolation (T5)', () => {
   it('admits a mixed profile with a warning and refuses only the unroutable model before dispatch', async () => {
     const dataRoot = fixture();
-    const snapshot = loadRuntimeConfig(dataRoot, { version: 1 });
     expect(snapshot.diagnostics).toContainEqual(
       expect.objectContaining({
         code: 'provider.unknown_model_context',
@@ -100,8 +93,6 @@ describe('unknown model context isolation (T5)', () => {
 
   it('continues rejecting a known context bound that cannot fit its authored compaction policy', () => {
     const dataRoot = fixture();
-    writeFileSync(
-      join(dataRoot, 'config', 'providers', 'mixed.provider.jsonc'),
       JSON.stringify({
         schemaVersion: 1,
         id: 'mixed',

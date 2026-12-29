@@ -14,14 +14,6 @@ import type {
 } from '@openkit/protocol/retained';
 import type { BootLaunchView } from '../config/boot-config.js';
 import type {
-  ConfigDeleteInput,
-  ConfigListInput,
-  ConfigReadInput,
-  ConfigReadTreeInput,
-  ConfigSaveInput,
-  RawWorkspaceConfigFiles,
-} from '../config/runtime-config-file-ops.js';
-import type {
   MatchedExcerptMessage,
   MatchedToolMessage,
 } from '../history/history-message-search.js';
@@ -236,31 +228,6 @@ export type FileWorkerRequest =
       readonly id: number;
       readonly kind: 'remint-knowledge-package';
       readonly content: KnowledgePackageContent;
-    }
-  | {
-      readonly id: number;
-      readonly kind: 'config-list';
-      readonly input: ConfigListInput;
-    }
-  | {
-      readonly id: number;
-      readonly kind: 'config-read';
-      readonly input: ConfigReadInput;
-    }
-  | {
-      readonly id: number;
-      readonly kind: 'config-read-tree';
-      readonly input: ConfigReadTreeInput;
-    }
-  | {
-      readonly id: number;
-      readonly kind: 'config-save';
-      readonly input: ConfigSaveInput;
-    }
-  | {
-      readonly id: number;
-      readonly kind: 'config-delete';
-      readonly input: ConfigDeleteInput;
     }
   | {
       readonly id: number;
@@ -905,7 +872,6 @@ export type DeletedWorkspace =
 /** It is gone when Core has recorded that nothing of it is left at its place. */
 export type FileWorkerDeletedWorkspace = DeletedWorkspace & { readonly isGone: boolean };
 
-export type { RawWorkspaceConfigFiles, SerializedAepSnapshotRecord };
 
 /** Result of off-Main Workspace export verification before archive streaming. */
 export interface FileWorkerWorkspaceExportVerifyResult {

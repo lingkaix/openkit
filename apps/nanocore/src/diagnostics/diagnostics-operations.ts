@@ -68,7 +68,6 @@ export function createDiagnosticsOperationImplementations(services: DiagnosticsO
         available.some((model) => model.id === defaultId)
       );
       const modelNotice = missingPreset
-        ? 'Model preset file DATA_ROOT/config/model-presets.jsonc is missing. Create it in Models and providers (or with runtime.file-create) and reload configuration, or author explicit routes in DATA_ROOT/config/gateway.jsonc.'
         : available.length === 0
           ? 'No model has a usable provider now. Connect a provider. To use one of your own, choose it in the route of a model.'
           : (refusal?.summary ?? refusal?.message ?? null);

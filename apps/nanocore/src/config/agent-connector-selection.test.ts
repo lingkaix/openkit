@@ -14,7 +14,6 @@ import {
   type WorkerSeed,
 } from '../test-support/outside-host.js';
 
-const fileId = `agents/${WORKER_AGENT}.agent.jsonc`;
 const marker = 'openkit.agent-connectors.v1';
 const AGENT_KEY = {
   scopeKind: 'server' as const,
@@ -62,12 +61,10 @@ it.each([false, true])(
       expect((shown.document.requiredFeatures ?? []).includes(marker)).toBe(marked);
     };
     await read();
-    const shown = ok(await core.call('runtime.agent-environment-read', { fileId }, session));
     ok(
       await core.call(
         'runtime.agent-environment-update',
         {
-          fileId,
           expectedRevision: shown.persistedRevision,
           ...(shown.readSet !== undefined ? { readSet: shown.readSet } : {}),
           imageDigest: shown.desired.imageDigest,

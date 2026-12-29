@@ -46,16 +46,6 @@ export interface OpenKitConfigLoadResult {
 }
 
 /**
- * Returns the OpenKit config path for one data root.
- *
- * @param dataRoot Data root directory.
- * @returns Absolute or relative path to data/config/server.jsonc.
- */
-export function openKitConfigPath(dataRoot = 'data'): string {
-  return join(dataRoot, 'config', 'server.jsonc');
-}
-
-/**
  * Parses and validates OpenKit config from pre-read text without touching the filesystem.
  *
  * @param content File text, or null when the file is absent.

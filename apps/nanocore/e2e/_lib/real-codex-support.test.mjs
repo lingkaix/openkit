@@ -118,14 +118,6 @@ test('verifies the prepared real Codex account, profiles, and strict no-op reloa
           },
         ],
       }),
-      'runtime.file-read': async ({ id }) => {
-        requestedFiles.push(id);
-        return {
-          content: JSON.stringify(id.startsWith('providers/') ? provider : agent),
-          file: { revision: 'prepared-1' },
-        };
-      },
-      'runtime.reload': async () => reload,
     },
   };
 

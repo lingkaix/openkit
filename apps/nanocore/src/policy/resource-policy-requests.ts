@@ -28,7 +28,6 @@ import {
 } from '../config/index.js';
 import type { CoreMode } from '../config/mode.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
-import type { AsyncRuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { runApprovedCommand } from '../history/approved-commands.js';
 import {
   createGate,
@@ -107,7 +106,6 @@ export interface ResourcePolicyRequestDependencies {
   readonly mode?: CoreMode | undefined;
   readonly revisions?: ConfigurationRevisionService | undefined;
   readonly manager: RuntimeConfigManager;
-  readonly files: Pick<AsyncRuntimeConfigFileService, 'readFile' | 'updateFile'>;
   readonly readWorkerAdmission?:
     | ((lineage: {
         readonly workspaceId: string;

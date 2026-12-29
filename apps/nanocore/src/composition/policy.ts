@@ -2,7 +2,6 @@ import { PermissionDecisionIdSchema, WorkspaceIdSchema } from '@openkit/protocol
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import type { ConfigurationRevisionService } from '../config/index.js';
-import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { decodeContinuation, encodeContinuation } from '../evidence-paging.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error.js';
@@ -56,23 +55,12 @@ export function createPolicyModule(
   configurationRevisions?: ConfigurationRevisionService
 ): CoreModule {
   const { dataRoot, runtimeConfig } = services;
-  const filesForActor = (actor: Actor, workspaceId: string) =>
-    new RuntimeConfigFileService({
-      actor: { kind: 'user', id: actor.userId },
-      dataRoot,
-      userId: actor.userId,
-      workspaceIds: [workspaceId],
-      runtimeConfigManager: runtimeConfig,
-      readRuntimeConfigStatus: () => runtimeConfig.status(),
-      releaseWorkerImage: services.releaseWorkerImage,
-    }).asyncView();
   const resourcePolicyOps = createResourcePolicyOperationImplementations({
     dataRoot,
     mode: services.mode,
     revisions: configurationRevisions,
     runtimeConfigOperations: {
       manager: runtimeConfig,
-      filesForActor,
     },
   });
   return {
@@ -85,7 +73,6 @@ export function createPolicyModule(
             mode: services.mode,
             revisions: configurationRevisions,
             manager: runtimeConfig,
-            files: filesForActor(actor, record.workspaceId),
           },
           record,
           actor

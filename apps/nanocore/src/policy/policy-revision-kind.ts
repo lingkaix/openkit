@@ -1740,15 +1740,6 @@ function createPolicyRevisionKindDefinition(
             400
           );
         }
-        const config = parseStrictRevisionJsonc(
-          readFileSync(join(dataRoot, 'config', 'server.jsonc'), 'utf8'),
-          2 * 1024 * 1024,
-          'server.jsonc'
-        );
-        const mode = resolveMode(
-          process.env,
-          z.object({ mode: CoreModeSchema.optional() }).parse(config)
-        );
         if (
           mode === 'server' &&
           (input.actor.kind === 'local' || input.decidingActor?.kind === 'local')

@@ -10,7 +10,6 @@ import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { applyDelegatedConfiguration } from '../config/configuration-apply.js';
 import { captureCoverageOf } from '../config/runtime-config.js';
-import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { outputArtifact } from '../files/artifacts.js';
 import type { ConversationMessage } from '../history/conversation-turns.js';
 import { getThread, type WorkspaceHistoryScope } from '../history/work-history.js';
@@ -143,14 +142,6 @@ export function createAdministrationConversation(
         mode: services.mode,
         snapshot: runtimeConfig.current(),
         runtimeConfig: () => runtimeConfig.current(),
-        files: new RuntimeConfigFileService({
-          dataRoot,
-          workspaceIds: [],
-          userId: actor.userId,
-          runtimeConfigManager: runtimeConfig,
-          readRuntimeConfigStatus: () => runtimeConfig.status(),
-          releaseWorkerImage: services.releaseWorkerImage,
-        }).asyncView(),
         readTurn: (failed) =>
           invoke('turn.read', failed, { kind: 'public', actor, signal: run.signal }),
         dispatch: (candidate) =>

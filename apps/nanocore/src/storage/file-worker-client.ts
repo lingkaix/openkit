@@ -8,18 +8,6 @@ import { Worker } from 'node:worker_threads';
 import type { AgentEnvironmentPackage, KnowledgeMount } from '@openkit/config-schema';
 import type { KnowledgeOwnerScope } from '@openkit/protocol';
 import type { BootDriftReport, BootLaunchView } from '../config/boot-config.js';
-import type {
-  ConfigDeleteInput,
-  ConfigDeleteResult,
-  ConfigFileTreeSnapshot,
-  ConfigListInput,
-  ConfigListResult,
-  ConfigReadInput,
-  ConfigReadResult,
-  ConfigReadTreeInput,
-  ConfigSaveInput,
-  ConfigSaveResult,
-} from '../config/runtime-config-file-ops.js';
 import type { FileBackedEntry } from '../history/history-records.js';
 import type {
   KnowledgePackageFile,
@@ -140,11 +128,6 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'validate-memory-candidate' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'compute-suppression-impact' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'remint-knowledge-package' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'config-list' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'config-read' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'config-read-tree' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'config-save' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'config-delete' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'append-text-durable' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-jsonl-dir' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'assert-knowledge-mount-namespaces' }>, 'id'>
@@ -231,8 +214,6 @@ function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
     request.kind === 'write-content-verified' ||
     request.kind === 'sync-tree' ||
     request.kind === 'ensure-workspace-kb-config' ||
-    request.kind === 'config-save' ||
-    request.kind === 'config-delete' ||
     request.kind === 'append-text-durable' ||
     request.kind === 'write-derived-text' ||
     request.kind === 'write-derived-texts' ||
@@ -815,41 +796,6 @@ export function fileWorkerRemintKnowledgePackage(
   signal?: AbortSignal
 ): Promise<RemintedKnowledgePackage | FileWorkerNotebookRefusal> {
   return sharedFileWorker.call({ kind: 'remint-knowledge-package', content }, signal);
-}
-
-export function fileWorkerListConfigFiles(
-  input: ConfigListInput,
-  signal?: AbortSignal
-): Promise<ConfigListResult> {
-  return sharedFileWorker.call<ConfigListResult>({ kind: 'config-list', input }, signal);
-}
-
-export function fileWorkerReadConfigFile(
-  input: ConfigReadInput,
-  signal?: AbortSignal
-): Promise<ConfigReadResult> {
-  return sharedFileWorker.call<ConfigReadResult>({ kind: 'config-read', input }, signal);
-}
-
-export function fileWorkerReadConfigTree(
-  input: ConfigReadTreeInput,
-  signal?: AbortSignal
-): Promise<ConfigFileTreeSnapshot> {
-  return sharedFileWorker.call<ConfigFileTreeSnapshot>({ kind: 'config-read-tree', input }, signal);
-}
-
-export function fileWorkerSaveConfigFile(
-  input: ConfigSaveInput,
-  signal?: AbortSignal
-): Promise<ConfigSaveResult> {
-  return sharedFileWorker.call<ConfigSaveResult>({ kind: 'config-save', input }, signal);
-}
-
-export function fileWorkerDeleteConfigFile(
-  input: ConfigDeleteInput,
-  signal?: AbortSignal
-): Promise<ConfigDeleteResult> {
-  return sharedFileWorker.call<ConfigDeleteResult>({ kind: 'config-delete', input }, signal);
 }
 
 export function fileWorkerAppendTextDurable(

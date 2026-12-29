@@ -487,10 +487,8 @@ export interface StandingConfigHead {
   readonly readSet?: ConfigReadSetLike;
 }
 
-/** Reads every TCP port already named in a Data Root's `config/boot.jsonc` (or a refusal test's `config/server.jsonc`), if readable. */
 export async function configuredCorePorts(dataRoot: string): Promise<Set<number>> {
   const ports = new Set<number>();
-  for (const name of ['boot.jsonc', 'server.jsonc'] as const) {
     let text: string;
     try {
       text = await readFile(join(dataRoot, 'config', name), 'utf8');

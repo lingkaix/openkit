@@ -241,34 +241,6 @@ test('pending request commands forward exact path identities and bodies', async 
   );
 });
 
-test('Provider removal forwards exact file identity and revision through the existing client', async () => {
-  const { operationCatalog } = await import('../skills/openkit-operations.mjs');
-  const operation = operationCatalog.find((entry) => entry.id === 'runtime.file-delete');
-  const input = {
-    id: 'providers/exact.provider.jsonc',
-    kind: 'provider',
-    expectedRevision: 'exact-revision',
-  };
-  assert.equal(operation.appOperationId, 'runtime.file-delete');
-  assert.equal(operation.mutating, true);
-  assert.deepEqual(operation.inputSchema.parse(input), input);
-  assert.equal(operation.inputSchema.safeParse({ ...input, force: true }).success, false);
-  const calls = [];
-  await operation.handler(
-    {
-      client: {
-        operations: {
-          'runtime.file-delete': async (command) => {
-            calls.push(command);
-          },
-        },
-      },
-    },
-    input
-  );
-  assert.deepEqual(calls, [input]);
-});
-
 test('native environment administration maps exact public reads and revision-bound edits', async () => {
   const { operationCatalog } = await operations();
   const read = operationCatalog.find((entry) => entry.id === 'runtime.agent-environment-read');
@@ -1119,15 +1091,8 @@ test('one catalog covers the checked App API and public Core projection', async 
       'provider-subscription.provider-list',
       'runtime.agent-environment-read',
       'runtime.agent-environment-update',
-      'runtime.file-create',
-      'runtime.file-delete',
-      'runtime.file-list',
-      'runtime.file-read',
-      'runtime.file-update',
-      'runtime.reload',
       'runtime.schemas',
       'runtime.tls-renew',
-      'runtime.validate',
       'storage.layout-report',
       'thread.server.list',
       'thread.server.read',
@@ -2006,7 +1971,6 @@ for (const [label, executable] of [
       assert.doesNotMatch(entry.summary, /[\r\n]/);
     }
     const descriptions = new Map();
-    for (const id of ['runtime.file-create', 'knowledge.answer', 'runtime.validate']) {
       const result = await runCli(['ops', 'describe', id], {}, '{}', [], undefined, executable);
       assert.equal(result.code, 0, result.stdout + result.stderr);
       const envelope = JSON.parse(result.stdout);
@@ -2025,7 +1989,6 @@ for (const [label, executable] of [
       }
       descriptions.set(id, envelope.data.inputSchema);
     }
-    const create = descriptions.get('runtime.file-create');
     assert.deepEqual([...create.required].sort(), ['id', 'kind']);
     assert.equal(create.properties.id.type, 'string');
     assert.equal(create.properties.id.minLength, 1);
@@ -2052,13 +2015,11 @@ for (const [label, executable] of [
       answer.properties.limit.minimum === 1 || answer.properties.limit.exclusiveMinimum === 0,
       'The optional integer limit must remain positive.'
     );
-    const validation = descriptions.get('runtime.validate');
     assert.equal(validation.properties.files.type, 'array');
     assert.equal(validation.required?.includes('files') ?? false, false);
   });
 
   test(`${label} CLI full-schema opt-in returns shared JSON schemas without Zod state`, async () => {
-    const id = 'runtime.validate';
     const definition = appSchemas.OPERATION_DEFINITIONS[id];
     const expectedInput = z.toJSONSchema(definition.inputSchema.strict(), {
       target: 'draft-7',

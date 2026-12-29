@@ -49,11 +49,6 @@ import {
   createConfigurationRevisionRegistry,
   createConfigurationRevisionService,
 } from './index.js';
-import {
-  RuntimeConfigFileService,
-  RuntimeConfigFileServiceError,
-  runtimeConfigCandidateRequiresRestart,
-} from './runtime-config-files.js';
 import { admitDelegatedRepair, delegationRequired } from './worker-git-read-delegation.js';
 
 const MAX_OUTCOME_BYTES = 1_048_576;
@@ -186,16 +181,6 @@ async function applyCandidate(
   const coreHistory = { ...workspaceHistory(dataRoot, workspaceId, CORE_CALLER), ...untilStopped };
   const authentication = applier.authentication ?? auditAuthenticationFromActor(actor);
   const sender = { actor: actorRef, ...(authentication ? { authentication } : {}) };
-
-  const files = new RuntimeConfigFileService({
-    actor: actorRef,
-    dataRoot,
-    workspaceIds: [],
-    userId: actor.userId,
-    runtimeConfigManager: runtimeConfig,
-    readRuntimeConfigStatus: () => runtimeConfig.status(),
-    releaseWorkerImage: services.releaseWorkerImage,
-  }).asyncView();
 
   const requireAdmin = () => {
     try {
@@ -404,7 +389,6 @@ async function applyCandidate(
           dataRoot,
           actor,
           mode: services.mode,
-          files,
           runtimeConfig: () => runtimeConfig.current(),
           readTurn: (turn: { workspaceId: string; threadId: string; turnId: string }) =>
             invoke('turn.read', turn, { kind: 'public', actor, ...untilStopped }),
@@ -494,7 +478,6 @@ async function applyCandidate(
         try {
           requireAdmin();
           writing = true;
-          if (currentPrepared.s2Target) {
             const reviewedReadSet = body.readSet;
             if (!reviewedReadSet) {
               throw new OperationError(
@@ -538,27 +521,11 @@ async function applyCandidate(
               }
             );
             reload = 'applied';
-          } else {
-            const written = await files.updateFile({
-              id: prepared.current.read.file.id,
-              kind: prepared.current.read.file.kind,
-              content: prepared.content,
-              expectedRevision: body.expectedRevision,
-            });
-            persisted = true;
-            revision = written.file.revision;
-            reload = 'failed';
-            const reloadResult = await runtimeConfig.reload({ dryRun: false, mode: 'safe' });
-            reload = reloadResult.status === 'dry-run' ? 'failed' : reloadResult.status;
-            restartRequired = runtimeConfigCandidateRequiresRestart(reloadResult.plan);
-          }
         } catch (error) {
           if (!persisted) {
             // Only these ends come surely before the write. After any other one the file can be new.
             const unwritten =
               !writing ||
-              (error instanceof RuntimeConfigFileServiceError &&
-                error.code === 'config_revision_conflict') ||
               (error instanceof OperationError &&
                 (error.code === 'config_revision_conflict' ||
                   error.code === 'config_read_set_required' ||
@@ -658,9 +625,6 @@ async function applyCandidate(
     );
   } catch (error) {
     if (error instanceof OperationError) throw error;
-    if (error instanceof RuntimeConfigFileServiceError) {
-      throw new OperationError(error.code, error.message, error.status, { cause: error });
-    }
     if (error instanceof StorageOperationRefusalError) {
       throw new OperationError(error.code, error.message, error.status, { cause: error });
     }

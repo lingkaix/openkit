@@ -6,25 +6,9 @@ import { RETAINED_FORMAT_VERSION } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
 
 import { BootConfigError } from './mode.js';
-import { openKitConfigPath, parseOpenKitConfigWithDiagnosticsFromText } from './openkit-config.js';
 
-function loadOpenKitConfigWithDiagnostics(dataRoot: string) {
-  const path = openKitConfigPath(dataRoot);
-  return parseOpenKitConfigWithDiagnosticsFromText(
-    existsSync(path) ? readFileSync(path, 'utf8') : null,
-    path
-  );
-}
-
-function loadOpenKitConfig(dataRoot: string) {
-  return loadOpenKitConfigWithDiagnostics(dataRoot).config;
-}
 
 describe('loadOpenKitConfig', () => {
-  it('keeps openKitConfigPath pointed at server.jsonc', () => {
-    expect(openKitConfigPath('/tmp/openkit')).toBe('/tmp/openkit/config/server.jsonc');
-  });
-
   it('returns defaults when server.jsonc is absent', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-'));
     const config = loadOpenKitConfig(dataRoot);
@@ -35,9 +19,6 @@ describe('loadOpenKitConfig', () => {
 
   it('treats a config without defaults as having no default Agent', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-'));
-    mkdirSync(join(dataRoot, 'config'), { recursive: true });
-    writeFileSync(
-      join(dataRoot, 'config', 'server.jsonc'),
       '{ "schemaVersion": 1, "mode": "local" }'
     );
 
@@ -49,9 +30,6 @@ describe('loadOpenKitConfig', () => {
 
   it('loads defaults.defaultAgentId when it is a valid string', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-'));
-    mkdirSync(join(dataRoot, 'config'), { recursive: true });
-    writeFileSync(
-      join(dataRoot, 'config', 'server.jsonc'),
       JSON.stringify({
         schemaVersion: RETAINED_FORMAT_VERSION,
         defaults: {
@@ -72,9 +50,6 @@ describe('loadOpenKitConfig', () => {
 
   it('rejects non-string defaults.defaultAgentId values with a boot error', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-'));
-    mkdirSync(join(dataRoot, 'config'), { recursive: true });
-    writeFileSync(
-      join(dataRoot, 'config', 'server.jsonc'),
       JSON.stringify({
         schemaVersion: RETAINED_FORMAT_VERSION,
         defaults: {
@@ -95,9 +70,6 @@ describe('loadOpenKitConfig', () => {
 
   it('loads and validates server.jsonc from data/config', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-'));
-    mkdirSync(join(dataRoot, 'config'), { recursive: true });
-    writeFileSync(
-      join(dataRoot, 'config', 'server.jsonc'),
       `{
         // Explicit mode from file-backed config.
         "schemaVersion": 1,
@@ -119,9 +91,6 @@ describe('loadOpenKitConfig', () => {
 
   it('loads the canonical server.jsonc shape from data/config', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-'));
-    mkdirSync(join(dataRoot, 'config'), { recursive: true });
-    writeFileSync(
-      join(dataRoot, 'config', 'server.jsonc'),
       `{
         "schemaVersion": 1,
         "mode": "server",
@@ -161,9 +130,6 @@ describe('loadOpenKitConfig', () => {
 
   it('ignores an unowned provider config field without exposing its raw API key', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-'));
-    mkdirSync(join(dataRoot, 'config'), { recursive: true });
-    writeFileSync(
-      join(dataRoot, 'config', 'server.jsonc'),
       JSON.stringify({
         schemaVersion: RETAINED_FORMAT_VERSION,
         providers: [
@@ -190,9 +156,6 @@ describe('loadOpenKitConfig', () => {
     ['extraHeaders', { 'x-provider-feature': 'enabled' }],
   ] as const)('ignores unowned top-level provider field %s', (field, value) => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-'));
-    mkdirSync(join(dataRoot, 'config'), { recursive: true });
-    writeFileSync(
-      join(dataRoot, 'config', 'server.jsonc'),
       JSON.stringify({
         schemaVersion: RETAINED_FORMAT_VERSION,
         providers: [
@@ -215,9 +178,6 @@ describe('loadOpenKitConfig', () => {
 
   it('rejects invalid config values with a boot error', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-'));
-    mkdirSync(join(dataRoot, 'config'), { recursive: true });
-    writeFileSync(
-      join(dataRoot, 'config', 'server.jsonc'),
       '{ "schemaVersion": 1, "mode": "desktop" }'
     );
 

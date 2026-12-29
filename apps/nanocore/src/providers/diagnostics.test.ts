@@ -4,7 +4,6 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { loadProviderProfiles } from '../config/providers-loader.js';
 import { createProviderDiagnostics } from './diagnostics.js';
 
 /**
@@ -24,8 +23,6 @@ function createProviderRoot(): { dataRoot: string; providersRoot: string } {
 describe('createProviderDiagnostics', () => {
   it('blocks raw provider secrets and unknown required sections without leaking secrets', () => {
     const { dataRoot, providersRoot } = createProviderRoot();
-    writeFileSync(
-      join(providersRoot, 'raw.provider.jsonc'),
       JSON.stringify({
         apiKey: 'sk-FAKE_43d0',
         displayName: 'Raw',
@@ -34,8 +31,6 @@ describe('createProviderDiagnostics', () => {
         models: ['raw-model'],
       })
     );
-    writeFileSync(
-      join(providersRoot, 'required-extension.provider.jsonc'),
       JSON.stringify({
         schemaVersion: 1,
         displayName: 'Required Extension',
@@ -48,7 +43,6 @@ describe('createProviderDiagnostics', () => {
       })
     );
 
-    const diagnostics = createProviderDiagnostics(loadProviderProfiles(dataRoot));
 
     expect(diagnostics.summaries).toEqual(
       expect.arrayContaining([
@@ -79,8 +73,6 @@ describe('createProviderDiagnostics', () => {
 
     try {
       const { dataRoot, providersRoot } = createProviderRoot();
-      writeFileSync(
-        join(providersRoot, 'core-openrouter.provider.jsonc'),
         JSON.stringify({
           schemaVersion: 1,
           baseUrl: 'https://openrouter.ai/api/v1',
@@ -93,7 +85,6 @@ describe('createProviderDiagnostics', () => {
           vendor: 'openrouter',
         })
       );
-      const diagnostics = createProviderDiagnostics(loadProviderProfiles(dataRoot));
       const serialized = JSON.stringify(diagnostics);
 
       // The inert built-in local profiles are always loaded; only authored profiles are asserted.

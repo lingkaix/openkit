@@ -10,10 +10,6 @@ import type { ConfigurationRevisionService } from '../config/index.js';
 import type { CoreMode } from '../config/mode.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import {
-  type AsyncRuntimeConfigFileService,
-  RuntimeConfigFileServiceError,
-} from '../config/runtime-config-files.js';
-import {
   type GateReadCaller,
   getGate,
   type PendingRequestRecord,
@@ -49,10 +45,6 @@ export interface ResourcePolicyOperationDependencies {
   readonly runtimeConfigOperations?:
     | {
         readonly manager: RuntimeConfigManager;
-        readonly filesForActor: (
-          actor: Actor,
-          workspaceId: string
-        ) => Pick<AsyncRuntimeConfigFileService, 'readFile' | 'updateFile'>;
       }
     | undefined;
 }
@@ -77,7 +69,6 @@ function resourcePolicyDependencies(
     mode: dependencies.mode,
     revisions: dependencies.revisions,
     manager: services.manager,
-    files: services.filesForActor(actor, workspaceId),
   };
 }
 

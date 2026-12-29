@@ -237,7 +237,6 @@ function entryClassRule<const Ops extends readonly ApiOperationId[]>(
 }
 
 export const SUPPLY_OPERATION_IDS = [
-  'runtime.file-delete',
   'vault.provider-api-key-set',
   'administration.connector-stage',
   'administration.connector-select',
@@ -437,8 +436,6 @@ const ENTRY_CLASS_RULES = [
 ] as const;
 
 export const RUNTIME_FILE_SUPPLY_BY_KIND = [
-  'runtime.file-create',
-  'runtime.file-update',
 ] as const satisfies readonly ApiOperationId[];
 
 /** Operations whose entry-class rules depend on input fields inside `entryClasses`. */
@@ -528,7 +525,6 @@ const UNRESTRICTED_MUTATING_OPERATION_IDS = [
   'memory.update',
   'recovery.checkpoint-retry',
   'runtime.agent-environment-update',
-  'runtime.reload',
   'runtime.tls-renew',
   'scheduler.cancel',
   'task.start',

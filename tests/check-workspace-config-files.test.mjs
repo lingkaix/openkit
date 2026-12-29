@@ -52,13 +52,6 @@ test('refuses live server.jsonc and user.jsonc reintroduction in unlisted produc
 
 test('permits the explicit retired-file refusal and marker/template modules and ignores unit tests', () => {
   assert.deepEqual(
-    checkWorkspaceConfigFileText(
-      'apps/nanocore/src/config/runtime-config-file-ops.ts',
-      `if (parts[2] === 'workspace.jsonc' || parts[2] === 'data-sources.jsonc') throw new Error('retired');\n`
-    ),
-    []
-  );
-  assert.deepEqual(
     checkServerUserConfigFileText(
       'apps/nanocore/src/config/boot-config.ts',
       `return join(dataRoot, 'config', 'server.jsonc');\n`

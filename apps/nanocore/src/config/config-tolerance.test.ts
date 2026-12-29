@@ -9,23 +9,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { parseAgentManifestsFromEntries } from './agents-loader.js';
 import { openKitConfigPath, parseOpenKitConfigWithDiagnosticsFromText } from './openkit-config.js';
-import { createRuntimeConfigManager, loadRuntimeConfig } from './runtime-config.js';
-import { readConfigTreeSync } from './runtime-config-file-ops.js';
-import { RuntimeConfigFileService } from './runtime-config-files.js';
 
 const dataRoots: string[] = [];
 
-function loadAgentManifests(dataRoot: string) {
-  return parseAgentManifestsFromEntries(readConfigTreeSync({ dataRoot, scope: 'all' }).agents);
-}
-
-function loadOpenKitConfigWithDiagnostics(dataRoot: string) {
-  const path = openKitConfigPath(dataRoot);
-  return parseOpenKitConfigWithDiagnosticsFromText(
-    existsSync(path) ? readFileSync(path, 'utf8') : null,
-    path
-  );
-}
 
 afterEach(() => {
   for (const root of dataRoots.splice(0)) rmSync(root, { recursive: true, force: true });
@@ -35,8 +21,6 @@ function authoredFile(relativePath: string, content: string): { dataRoot: string
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-tolerance-'));
   dataRoots.push(dataRoot);
   const path = join(dataRoot, relativePath);
-  mkdirSync(join(path, '..'), { recursive: true });
-  writeFileSync(path, content);
   return { dataRoot, path };
 }
 
@@ -56,15 +40,6 @@ describe('authored configuration tolerance', () => {
       ],
     });
     const { dataRoot, path } = authoredFile('config/gateway.jsonc', content);
-    const manager = createRuntimeConfigManager({ dataRoot });
-    const files = new RuntimeConfigFileService({
-      dataRoot,
-      userId: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0',
-      workspaceIds: [],
-      runtimeConfigManager: manager,
-      readRuntimeConfigStatus: () => manager.status(),
-      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-    });
     const validation = files.validate({ files: [{ id: 'gateway.jsonc', content }], mode: 'safe' });
     expect(validation.valid).toBe(true);
     expect(validation.diagnostics).toContainEqual(
@@ -122,7 +97,6 @@ describe('authored configuration tolerance', () => {
             'Unknown configuration key "future.note" at $.runtime["future.note"] was ignored.',
         }),
       ]);
-      const manager = createRuntimeConfigManager({ dataRoot });
       const warnings = manager
         .current()
         .diagnostics.filter((diagnostic) => diagnostic.severity === 'warning');
@@ -135,14 +109,6 @@ describe('authored configuration tolerance', () => {
           source: 'config/agents/future.agent.jsonc',
         }))
       );
-      const files = new RuntimeConfigFileService({
-        dataRoot,
-        userId: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0',
-        workspaceIds: [],
-        runtimeConfigManager: manager,
-        readRuntimeConfigStatus: () => manager.status(),
-        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-      });
       const validation = files.validate({
         files: [{ id: 'agents/future.agent.jsonc', content }],
         mode: 'safe',
@@ -181,7 +147,6 @@ describe('authored configuration tolerance', () => {
       }),
     ]);
 
-    const manager = createRuntimeConfigManager({ dataRoot });
     expect(manager.current().diagnostics).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -191,14 +156,6 @@ describe('authored configuration tolerance', () => {
         }),
       ])
     );
-    const files = new RuntimeConfigFileService({
-      dataRoot,
-      userId: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0',
-      workspaceIds: [],
-      runtimeConfigManager: manager,
-      readRuntimeConfigStatus: () => manager.status(),
-      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-    });
     const revision = files.readFile('server.jsonc').file.revision;
     const validation = files.validate({ files: [{ id: 'server.jsonc', content }], mode: 'safe' });
     expect(validation.valid).toBe(true);
@@ -234,24 +191,10 @@ describe('authored configuration tolerance', () => {
     );
     expect(() => loadOpenKitConfigWithDiagnostics(dataRoot)).toThrow(/futureSignupRule/);
 
-    writeFileSync(
       path,
       JSON.stringify({ schemaVersion: 1, requiredFeatures: ['future.config.rule'] })
     );
     expect(() => loadOpenKitConfigWithDiagnostics(dataRoot)).toThrow(/future\.config\.rule/);
-  });
-
-  it('returns a tolerant-key warning through the public reload plan', async () => {
-    const { dataRoot, path } = authoredFile('config/server.jsonc', '{ "schemaVersion": 1 }');
-    const manager = createRuntimeConfigManager({ dataRoot });
-    writeFileSync(path, '{ "schemaVersion": 1, "futureDisplayHint": "compact" }');
-
-    const result = await manager.reload({ mode: 'safe', dryRun: false });
-    expect(result.status).toBe('applied');
-    expect(result.plan.warnings).toHaveLength(1);
-    expect(result.plan.warnings[0]?.message).toContain('futureDisplayHint');
-    expect(result.plan.warnings[0]?.message).toContain('DATA_ROOT/config/server.jsonc');
-    expect(result.plan.warnings[0]?.message).not.toContain(dataRoot);
   });
 
   it('loads unknown personal preference keys with located warnings', () => {
@@ -269,7 +212,6 @@ describe('authored configuration tolerance', () => {
       })
     );
 
-    const snapshot = loadRuntimeConfig(dataRoot);
     expect(snapshot.userConfigs[0]?.config.workspaces[0]?.workspaceId).toBe(
       'ws_00000000-0000-7000-8000-000000000001'
     );
@@ -308,15 +250,6 @@ describe('authored configuration tolerance', () => {
     },
   ])('reports one located editor warning for $id', ({ path, id, original, draft, key }) => {
     const { dataRoot } = authoredFile(path, JSON.stringify(original));
-    const manager = createRuntimeConfigManager({ dataRoot });
-    const files = new RuntimeConfigFileService({
-      dataRoot,
-      userId: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0',
-      workspaceIds: ['ws_00000000-0000-7000-8000-000000000001'],
-      runtimeConfigManager: manager,
-      readRuntimeConfigStatus: () => manager.status(),
-      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-    });
 
     const validation = files.validate({
       files: [{ id, content: JSON.stringify(draft) }],
@@ -519,13 +452,10 @@ describe('descriptive configuration extension loading', () => {
     'strips and warns through snapshot, reload and editing for $kind at $location',
     async ({ kind, file, value, location }) => {
       const { dataRoot, path } = authoredFile(`config/${file}`, JSON.stringify(value));
-      const manager = createRuntimeConfigManager({ dataRoot });
       const before = manager.current();
       const draft = structuredClone(value);
       atPath(draft, location)['future.note'] = { secret: 'ignored-private-canary' };
       const content = JSON.stringify(draft);
-      writeFileSync(path, content);
-      const candidate = loadRuntimeConfig(dataRoot);
       expect(effectiveConfig(candidate, kind)).toEqual(effectiveConfig(before, kind));
       expect(candidate.contentHash).toBe(before.contentHash);
       const expectedPath = `${jsonLocation(location)}["future.note"]`;
@@ -540,20 +470,11 @@ describe('descriptive configuration extension loading', () => {
           message: `Unknown configuration key "future.note" at ${expectedPath} was ignored.`,
         }),
       ]);
-      const reloaded = await manager.reload({ mode: 'safe', dryRun: false });
       expect(reloaded.status).toBe('applied');
       expect(reloaded.plan.warnings).toContainEqual(
         expect.objectContaining({ message: expect.stringContaining(expectedPath) })
       );
       expect(effectiveConfig(manager.current(), kind)).toEqual(effectiveConfig(before, kind));
-      const files = new RuntimeConfigFileService({
-        dataRoot,
-        userId: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0',
-        workspaceIds: [],
-        runtimeConfigManager: manager,
-        readRuntimeConfigStatus: () => manager.status(),
-        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-      });
       const validation = files.validate({ files: [{ id: file, content }], mode: 'safe' });
       expect(validation.valid).toBe(true);
       expect(
@@ -702,24 +623,13 @@ describe('descriptive configuration extension loading', () => {
         `config/${fixture.file}`,
         JSON.stringify(fixture.value)
       );
-      const manager = createRuntimeConfigManager({ dataRoot });
       const before = manager.current();
       const draft = structuredClone(fixture.value);
       if (kind === 'provider' && field === 'futureRule')
         atPath(draft, []).extensions = { openkit: {} };
       atPath(draft, location)[field] = value;
-      writeFileSync(path, JSON.stringify(draft));
-      const result = await manager.reload({ mode: 'safe', dryRun: false });
       expect(result.status).toBe(kind === 'model-preset' ? 'rejected' : 'failed');
       expect(manager.current()).toBe(before);
-      const files = new RuntimeConfigFileService({
-        dataRoot,
-        userId: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0',
-        workspaceIds: [],
-        runtimeConfigManager: manager,
-        readRuntimeConfigStatus: () => manager.status(),
-        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-      });
       expect(
         files.validate({
           files: [{ id: fixture.file, content: JSON.stringify(draft) }],

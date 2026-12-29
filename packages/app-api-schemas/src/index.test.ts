@@ -118,12 +118,8 @@ import {
   RevokeInboundCredentialResponseSchema,
   RotateOpenKitAccessTokenRequestSchema,
   RotateOpenKitAccessTokenResponseSchema,
-  RuntimeConfigFileListResponseSchema,
-  RuntimeConfigFileWriteRequestSchema,
-  RuntimeConfigReloadResponseSchema,
   RuntimeConfigSchemaCatalogResponseSchema,
   RuntimeConfigStatusSchema,
-  RuntimeConfigValidationResponseSchema,
   SetMyAdminAccessTokenDefaultRequestSchema,
   SetProviderApiKeyRequestSchema,
   SetProviderApiKeyResponseSchema,
@@ -767,23 +763,6 @@ function setupDiagnosticsPayload(): Record<string, unknown> {
     },
     providers: [],
     agents: [],
-    runtimeConfig: runtimeConfigStatus(),
-  };
-}
-
-function runtimeConfigReloadResponse(): Record<string, unknown> {
-  return {
-    status: 'applied',
-    runtimeConfig: runtimeConfigStatus(),
-    plan: runtimeConfigPlan(),
-  };
-}
-
-function runtimeConfigValidationResponse(): Record<string, unknown> {
-  return {
-    valid: true,
-    diagnostics: [],
-    plan: runtimeConfigPlan(),
     runtimeConfig: runtimeConfigStatus(),
   };
 }
@@ -3190,34 +3169,9 @@ describe('app api schemas', () => {
     expect(
       SetupDiagnosticsResponseSchema.parse(setupDiagnosticsPayload()).runtimeConfig.currentVersion
     ).toBe(1);
-
-    expect(RuntimeConfigReloadResponseSchema.parse(runtimeConfigReloadResponse()).status).toBe(
-      'applied'
-    );
   });
 
   it('accepts Workspace catalog runtime config file metadata', () => {
-    expect(
-      RuntimeConfigFileListResponseSchema.parse({
-        files: [
-          {
-            id: 'workspaces/ws_00000000-0000-7000-8000-000000000001/data-sources.jsonc',
-            kind: 'data-source',
-            path: 'workspaces/ws_00000000-0000-7000-8000-000000000001/data-sources.jsonc',
-            exists: true,
-            revision: 'sha256:abc',
-            updatedAt: timestamp,
-          },
-        ],
-      }).files[0]?.kind
-    ).toBe('data-source');
-    expect(
-      RuntimeConfigFileWriteRequestSchema.parse({
-        id: 'workspaces/ws_00000000-0000-7000-8000-000000000001/data-sources.jsonc',
-        kind: 'data-source',
-        content: '{"schemaVersion":1,"sources":[]}',
-      }).kind
-    ).toBe('data-source');
     expect(
       RuntimeConfigSchemaCatalogResponseSchema.parse({
         schemas: [
@@ -3228,13 +3182,6 @@ describe('app api schemas', () => {
     expect(
       RuntimeConfigSchemaCatalogResponseSchema.safeParse({
         schemas: [{ kind: 'data-source', title: 'Workspace data sources', schema: {} }],
-      }).success
-    ).toBe(false);
-    expect(
-      RuntimeConfigFileWriteRequestSchema.safeParse({
-        id: 'workspaces/ws_00000000-0000-7000-8000-000000000001/mcp-servers.jsonc',
-        kind: 'mcp-server',
-        content: '{"schemaVersion":1,"servers":[]}',
       }).success
     ).toBe(false);
   });
@@ -3629,74 +3576,6 @@ describe('app api schemas', () => {
     expect(SetupDiagnosticsResponseSchema.parse(payload).server.dataRoot).toBe('configured');
   });
 
-  it('rejects raw-secret-shaped strings from runtime reload and validation responses', () => {
-    for (const rawSecret of rawSecretShapes) {
-      expect(
-        RuntimeConfigReloadResponseSchema.safeParse({
-          ...runtimeConfigReloadResponse(),
-          runtimeConfig: {
-            ...runtimeConfigStatus(),
-            lastReload: {
-              at: timestamp,
-              mode: 'safe',
-              dryRun: false,
-              previousVersion: 1,
-              currentVersion: 2,
-              status: 'failed',
-              message: `Reload leaked ${rawSecret}`,
-            },
-          },
-          plan: {
-            previousVersion: 1,
-            nextVersion: 2,
-            applied: [
-              {
-                path: 'providers.openai',
-                category: 'hot-swappable',
-                action: 'applied',
-                summary: `Applied ${rawSecret}`,
-              },
-            ],
-            deferred: [],
-            requiresRestart: [],
-            rejected: [],
-            warnings: [{ code: 'unsafe-warning', message: `Warning leaked ${rawSecret}` }],
-          },
-        }).success
-      ).toBe(false);
-      expect(
-        RuntimeConfigValidationResponseSchema.safeParse({
-          ...runtimeConfigValidationResponse(),
-          diagnostics: [
-            {
-              fileId: 'provider:openai',
-              severity: 'error',
-              code: 'invalid-provider',
-              message: `Diagnostic leaked ${rawSecret}`,
-              source: 'config/providers/openai.provider.jsonc',
-            },
-          ],
-          plan: {
-            previousVersion: 1,
-            nextVersion: 2,
-            applied: [],
-            deferred: [],
-            requiresRestart: [],
-            rejected: [
-              {
-                path: 'providers.openai',
-                category: 'rejected',
-                action: 'rejected',
-                summary: `Rejected ${rawSecret}`,
-              },
-            ],
-            warnings: [],
-          },
-        }).success
-      ).toBe(false);
-    }
-  });
-
   it('accepts safe redacted markers and normal config paths in renderable responses', () => {
     expect(
       SetupDiagnosticsResponseSchema.parse({
@@ -3714,46 +3593,6 @@ describe('app api schemas', () => {
         ],
       }).providers[0]?.secret.ref
     ).toBe('env:OPENAI_API_KEY');
-    expect(
-      RuntimeConfigReloadResponseSchema.parse({
-        ...runtimeConfigReloadResponse(),
-        plan: {
-          previousVersion: 1,
-          nextVersion: 2,
-          applied: [
-            {
-              path: 'config/providers/openai.provider.jsonc',
-              category: 'hot-swappable',
-              action: 'applied',
-              summary: 'redacted secret-ref env:OPENAI_API_KEY',
-            },
-          ],
-          deferred: [],
-          requiresRestart: [],
-          rejected: [],
-          warnings: [
-            {
-              code: 'safe-warning',
-              message: 'config/providers/openai.provider.jsonc uses secret-ref',
-            },
-          ],
-        },
-      }).status
-    ).toBe('applied');
-    expect(
-      RuntimeConfigValidationResponseSchema.parse({
-        ...runtimeConfigValidationResponse(),
-        diagnostics: [
-          {
-            fileId: 'provider:openai',
-            severity: 'info',
-            code: 'safe-diagnostic',
-            message: 'redacted provider uses env:OPENAI_API_KEY',
-            source: 'config/providers/openai.provider.jsonc',
-          },
-        ],
-      }).valid
-    ).toBe(true);
     expect(
       AppDiagnosticsResponseSchema.parse({
         ...appDiagnosticsPayload(),

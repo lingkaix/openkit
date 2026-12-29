@@ -1358,35 +1358,6 @@ class FakeEventSource {
 }
 
 describe('createCoreClient', () => {
-  it('sends exact revision-bound Provider deletion JSON and validates before transport', async () => {
-    const { client, requests } = createFakeClient({
-      'POST /api/app/operations/runtime.file-delete': { status: 204 },
-    });
-    const input = {
-      id: 'providers/exact.provider.jsonc',
-      kind: 'provider' as const,
-      expectedRevision: 'exact-revision',
-    };
-    await expect(client.operations['runtime.file-delete'](input)).resolves.toBeNull();
-    expect(requests).toEqual([
-      expect.objectContaining({
-        body: input,
-        method: 'POST',
-        path: '/api/app/operations/runtime.file-delete',
-        headers: {
-          'content-type': 'application/json',
-          'x-openkit-request-id': expect.any(String),
-        },
-      }),
-    ]);
-    expect(RequestIdSchema.safeParse(requests[0]?.headers['x-openkit-request-id']).success).toBe(
-      true
-    );
-    await expect(
-      client.operations['runtime.file-delete']({ ...input, expectedRevision: '' })
-    ).rejects.toThrow();
-    expect(requests).toHaveLength(1);
-  });
   it('streams portable Workspace archive downloads without JSON encoding', async () => {
     const archive = new Uint8Array([40, 181, 47, 253]);
     const requests: Array<{ body: Uint8Array; headers: Headers; method: string; path: string }> =
@@ -4706,73 +4677,16 @@ describe('createCoreClient', () => {
   });
 
   it('routes runtime config calls and treats empty delete success explicitly', async () => {
-    const file = {
-      file: {
-        id: 'server',
-        kind: 'server',
-        path: '/config/server.jsonc',
-        exists: true,
-        revision: 'rev_1',
-        updatedAt: timestamp,
-      },
-      content: '{}',
-    };
     const { client } = createFakeClient({
-      'POST /api/app/operations/runtime.reload': {
-        body: {
-          status: 'dry-run',
-          runtimeConfig: runtimeConfigStatus(),
-          plan: runtimeConfigPlan(),
-        },
-      },
-      'POST /api/app/operations/runtime.file-list': { body: { files: [file.file] } },
-      'POST /api/app/operations/runtime.file-read': { body: file },
-      'POST /api/app/operations/runtime.file-update': {
-        body: { file: file.file, diagnostics: [] },
-      },
-      'POST /api/app/operations/runtime.validate': {
-        body: {
-          valid: true,
-          diagnostics: [],
-          runtimeConfig: runtimeConfigStatus(),
-          plan: runtimeConfigPlan(),
-        },
-      },
       'POST /api/app/operations/runtime.schemas': {
         body: { schemas: [{ kind: 'server.runtime', title: 'Server runtime', schema: {} }] },
       },
-      'POST /api/app/operations/runtime.file-delete': { status: 204 },
       'POST /api/app/operations/automation.delete': { status: 204 },
     });
 
-    await expect(
-      client.operations['runtime.reload']({ dryRun: true, mode: 'safe' })
-    ).resolves.toMatchObject({
-      status: 'dry-run',
-    });
-    await expect(client.operations['runtime.file-list']({})).resolves.toEqual({
-      files: [file.file],
-    });
-    await expect(client.operations['runtime.file-read']({ id: 'server' })).resolves.toEqual(file);
-    await expect(
-      client.operations['runtime.file-update']({ id: 'server', kind: 'server', content: '{}' })
-    ).resolves.toEqual({
-      file: file.file,
-      diagnostics: [],
-    });
-    await expect(client.operations['runtime.validate']({ files: [] })).resolves.toMatchObject({
-      diagnostics: [],
-    });
     await expect(client.operations['runtime.schemas']({})).resolves.toEqual({
       schemas: [{ kind: 'server.runtime', title: 'Server runtime', schema: {} }],
     });
-    await expect(
-      client.operations['runtime.file-delete']({
-        id: 'providers/exact.provider.jsonc',
-        kind: 'provider',
-        expectedRevision: 'exact-revision',
-      })
-    ).resolves.toBeNull();
     expect('runtimeConfig' in client).toBe(false);
     await expect(
       client.operations['automation.delete']({

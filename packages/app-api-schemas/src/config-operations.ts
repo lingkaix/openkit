@@ -285,7 +285,6 @@ export const ListenerTlsRenewResponseSchema = z
   .strict();
 
 /**
- * Uniform S2 configuration operations replacing `runtime.file-*` and `runtime.reload`.
  * Every operation routes through the Policy Kernel on exact `(scopeKind, ownerId, kind, instanceId)`.
  */
 export const CONFIG_OPERATION_DEFINITIONS = {

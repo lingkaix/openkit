@@ -37,7 +37,6 @@ import {
 } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import { classifyDataRootConfigAuthority } from '../config/boot-config.js';
-import { loadProviderProfiles } from '../config/providers-loader.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import {
@@ -2308,7 +2307,6 @@ export function createVaultOperationImplementations(dependencies: {
             readonly expectedSecretRef: string;
           }
         | undefined;
-      if (authority === 's2-sqlite') {
         let head: Awaited<ReturnType<typeof readServerProviderKeyHeadOffMain>>;
         try {
           head = await readServerProviderKeyHeadOffMain(coreDb.dataRoot, providerId);
@@ -2334,39 +2332,6 @@ export function createVaultOperationImplementations(dependencies: {
         }
         selectedRevisionId = head.revisionId;
         currentSecretRef = head.secretRef ?? null;
-      } else {
-        let loaded: ReturnType<typeof loadProviderProfiles>;
-        try {
-          loaded = loadProviderProfiles(dataRoot);
-        } catch (error) {
-          if (error instanceof OperationError) throw error;
-          return providerApiKeyError(
-            c,
-            'Provider profile configuration is invalid.',
-            'provider_configuration_invalid',
-            409,
-            'failed',
-            error
-          );
-        }
-        const matchingProfiles = loaded.profiles.filter((candidate) => candidate.id === providerId);
-        const hasProfileDiagnostic = loaded.diagnostics.some(
-          (diagnostic) => diagnostic.profileId === providerId
-        );
-
-        if (matchingProfiles.length === 0 && !hasProfileDiagnostic) {
-          return providerApiKeyError(c, 'Provider profile not found.', 'provider_not_found', 404);
-        }
-        if (matchingProfiles.length !== 1 || hasProfileDiagnostic) {
-          return providerApiKeyError(
-            c,
-            'Provider profile configuration is invalid.',
-            'provider_configuration_invalid',
-            409
-          );
-        }
-        currentSecretRef = matchingProfiles[0]!.secretRef ?? null;
-      }
 
       if (currentSecretRef !== expectedSecretRef) {
         return providerApiKeyError(

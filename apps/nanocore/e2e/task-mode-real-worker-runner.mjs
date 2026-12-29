@@ -520,47 +520,6 @@ async function executeTaskModeRealWorkerTest({
 
   assert(typeof threadId === 'string' && threadId.length > 0, 'Thread id was not returned.');
 
-  const catalogCreate = await clients.admin.operations['runtime.file-create']({
-    content: `${JSON.stringify(
-      {
-        schemaVersion: 1,
-        sources: [
-          {
-            access: 'read-write',
-            allowedSlotKinds: ['worktree'],
-            displayName: 'Task Mode real worker repository',
-            id: TASK_MODE_GIT_SOURCE_ID,
-            kind: 'git',
-            locator: {
-              commit: prerequisites.config.gitCommit,
-              url: prerequisites.config.gitUrl,
-            },
-            sensitivity: 'internal',
-            status: 'active',
-          },
-        ],
-      },
-      null,
-      2
-    )}\n`,
-    id: `workspaces/${workspaceId}/data-sources.jsonc`,
-    kind: 'data-source',
-  });
-  assert(
-    catalogCreate?.file?.exists === true && catalogCreate?.diagnostics?.length === 0,
-    'Task Mode workspace data source catalog was not created cleanly.'
-  );
-  const reload = await clients.admin.operations['runtime.reload']({ mode: 'safe' });
-  const deferredPaths = reload?.plan?.deferred?.map((change) => change.path);
-  assert(
-    deferredPaths?.length === 1 &&
-      deferredPaths[0] === 'workspaceDataSources' &&
-      reload.plan.rejected?.length === 0 &&
-      reload.plan.requiresRestart?.length === 0 &&
-      reload.runtimeConfig?.pendingRestart?.length === 0,
-    'Task Mode workspace data source safe reload did not defer cleanly without restart.'
-  );
-
   const taskInput = {
     workspaceId,
     threadId,
