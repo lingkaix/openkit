@@ -29676,6 +29676,82 @@
           "replayed": {
             "type": "boolean"
           },
+          "readSet": {
+            "type": "object",
+            "properties": {
+              "expectedRevision": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              },
+              "targetGeneration": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              },
+              "dependencies": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "target": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "resolved",
+                        "retained-unavailable",
+                        "dependent-unavailable",
+                        "initial-provision"
+                      ]
+                    },
+                    "revisionId": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "pattern": "^sha256:[0-9a-f]{64}$"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "digest": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "pattern": "^sha256:[0-9a-f]{64}$"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "detail": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "target",
+                    "status"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "expectedRevision",
+              "targetGeneration",
+              "dependencies"
+            ],
+            "additionalProperties": false
+          },
           "externalErasure": {
             "type": "object",
             "properties": {
@@ -289336,5 +289412,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:0b5c62b9f50aaad3d3584e3189f277a6d919b83053331f79feffd55dc59a4ae7"
+  "x-openkit-source-digest": "sha256:ba3cd110644117336444fa4b0eba17b68db6fc5a07c5a2e77a09bf815d707e6d"
 }

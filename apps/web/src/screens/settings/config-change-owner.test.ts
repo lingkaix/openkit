@@ -6,13 +6,16 @@ import {
   type ConfigEntityKey,
   type ConfigProviderKeyBinding,
   type ConfigReadResult,
+  type ConfigReadSet,
   configKeyId,
   configSourceFromRead,
   type FrozenSettingsChange,
   INITIAL_SETTINGS_CHANGE_STATE,
+  nextCommittedConfigSource,
   type SettingsChangeEvent,
   type SettingsChangeState,
   SettingsChangeStore,
+  selectReviewedWriteReadSet,
   serverConfigKey,
   transitionSettingsChange,
   UnfinishedSettingsChangeError,
@@ -35,6 +38,7 @@ function makeRead(
     removed?: boolean;
     targetGeneration?: string;
     providerKeyBinding?: ConfigProviderKeyBinding;
+    readSet?: ConfigReadSet;
   }
 ): ConfigReadResult {
   const removed = options?.removed ?? false;
@@ -42,6 +46,7 @@ function makeRead(
     key,
     targetGeneration: options?.targetGeneration ?? GEN_1,
     currentRevisionId: revisionId,
+    ...(options?.readSet ? { readSet: options.readSet } : {}),
     selectedRevision: revisionId
       ? {
           key,
@@ -1450,5 +1455,304 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
       postCommitHeadVerified: false,
       movedOnMembers: [],
     });
+  });
+
+  it('freezes expectedReadSet on single writes, repeats it identically on unknown, and handles dependency refusals without losing the draft', async () => {
+    const gatewayKey = serverConfigKey('gateway');
+    const reviewedReadSet: ConfigReadSet = {
+      expectedRevision: REV_1,
+      targetGeneration: GEN_1,
+      dependencies: [
+        {
+          kind: 'provider',
+          target: 'p-alpha',
+          status: 'resolved',
+          revisionId: REV_2,
+          digest: REV_2,
+        },
+      ],
+    };
+    const driftedReadSet: ConfigReadSet = {
+      expectedRevision: REV_1,
+      targetGeneration: GEN_1,
+      dependencies: [
+        {
+          kind: 'provider',
+          target: 'p-alpha',
+          status: 'resolved',
+          revisionId: REV_3,
+          digest: REV_3,
+        },
+      ],
+    };
+    const newRouteReadSet: ConfigReadSet = {
+      expectedRevision: REV_1,
+      targetGeneration: GEN_1,
+      dependencies: [
+        {
+          kind: 'provider',
+          target: 'p-alpha',
+          status: 'resolved',
+          revisionId: REV_2,
+          digest: REV_2,
+        },
+        {
+          kind: 'provider',
+          target: 'p-beta',
+          status: 'resolved',
+          revisionId: REV_3,
+          digest: REV_3,
+        },
+      ],
+    };
+
+    // 1. Validate returning a drifted currentReadSet must NEVER silently replace the reviewed base readSet.
+    expect(
+      selectReviewedWriteReadSet(reviewedReadSet, {
+        currentReadSet: driftedReadSet,
+        readSet: driftedReadSet,
+      })
+    ).toEqual(reviewedReadSet);
+
+    // 2. When currentReadSet still matches the reviewed base readSet, an intentional route addition
+    // binds the candidate's full dependency readSet (preserving base proof + newly selected provider).
+    expect(
+      selectReviewedWriteReadSet(reviewedReadSet, {
+        currentReadSet: reviewedReadSet,
+        readSet: newRouteReadSet,
+      })
+    ).toEqual(newRouteReadSet);
+
+    // 3. Unknown single write repeats the exact same requestId, text, and expectedReadSet; a read never settles Unknown.
+    const gatewaySource = configSourceFromRead(
+      makeRead(gatewayKey, REV_1, { schemaVersion: 1 }, { readSet: reviewedReadSet })
+    );
+    const apply = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(makeApply(gatewayKey, REV_2, { replayed: true }));
+    const read = vi
+      .fn()
+      .mockResolvedValue(
+        makeRead(gatewayKey, REV_2, { schemaVersion: 1 }, { readSet: driftedReadSet })
+      );
+    const store = new SettingsChangeStore();
+    const client = makeMockClient({ 'config.apply': apply, 'config.read': read });
+
+    const unknown = await store.reviewAndSend(
+      'edit:gateway',
+      client,
+      {
+        kind: 'config-write',
+        scopeKind: 'server',
+        ownerId: 'server',
+        targetGeneration: GEN_1,
+        entries: [
+          {
+            key: gatewayKey,
+            expectedRevisionId: REV_1,
+            expectedReadSet: reviewedReadSet,
+            remove: false,
+            text: '{"schemaVersion":1,"models":[]}\n',
+            source: gatewaySource,
+          },
+        ],
+        reason: 'Update gateway routes',
+        requiresInitialKey: false,
+        label: 'Gateway',
+        noticeScope: 'gateway',
+      },
+      'gateway-v1'
+    );
+    expect(unknown.phase).toBe('unknown');
+    expect(apply).toHaveBeenCalledTimes(1);
+    const firstPayload = apply.mock.calls[0]?.[0];
+    expect(firstPayload?.expectedReadSet).toEqual(reviewedReadSet);
+
+    // A refresh/read event never settles an unknown write.
+    expect(store.dispatch('edit:gateway', { type: 'LIST_REFRESH' }).phase).toBe('unknown');
+    expect(store.dispatch('edit:gateway', { type: 'LATE_READ' }).phase).toBe('unknown');
+
+    // Repeating sends the exact same requestId, text, and expectedReadSet.
+    const committed = await store.repeatUnknown('edit:gateway', client);
+    expect(committed.phase).toBe('committed');
+    expect(apply).toHaveBeenCalledTimes(2);
+    expect(apply.mock.calls[1]?.[0]).toEqual(firstPayload);
+    expect(JSON.stringify(store.getState('edit:gateway'))).not.toContain(TEST_KEY);
+
+    // 4. Read-set drift refusal produces an ordinary conflict refusal in plain words and requires reviewing current state.
+    const driftStore = new SettingsChangeStore();
+    const driftApply = vi.fn().mockRejectedValueOnce(
+      new ApiCallError(
+        409,
+        'Read set is stale; read the current configuration and approve again.',
+        {
+          code: 'config_read_set_conflict',
+        }
+      )
+    );
+    const driftClient = makeMockClient({ 'config.apply': driftApply, 'config.read': read });
+    const refused = await driftStore.reviewAndSend(
+      'edit:gateway-drift',
+      driftClient,
+      {
+        kind: 'config-write',
+        scopeKind: 'server',
+        ownerId: 'server',
+        targetGeneration: GEN_1,
+        entries: [
+          {
+            key: gatewayKey,
+            expectedRevisionId: REV_1,
+            expectedReadSet: reviewedReadSet,
+            remove: false,
+            text: '{"schemaVersion":1,"models":[]}\n',
+            source: gatewaySource,
+          },
+        ],
+        reason: 'Update gateway routes',
+        requiresInitialKey: false,
+        label: 'Gateway',
+        noticeScope: 'gateway',
+      },
+      'gateway-draft-v2'
+    );
+    expect(refused.phase).toBe('refused');
+    if (refused.phase === 'refused') {
+      expect(refused.refusalKind).toBe('conflict');
+      expect(refused.message).toContain('A setting this change depends on was changed meanwhile.');
+      expect(refused.message).toContain('Your edits are still here.');
+      expect(refused.reviewedCurrentSources).toBeUndefined();
+    }
+    const reviewedAfterRefusal = await driftStore.reviewCurrentStateForRefusal(
+      'edit:gateway-drift',
+      driftClient
+    );
+    expect(reviewedAfterRefusal.phase).toBe('refused');
+    if (reviewedAfterRefusal.phase === 'refused') {
+      expect(reviewedAfterRefusal.reviewedCurrentSources?.[0]?.readSet).toEqual(driftedReadSet);
+    }
+
+    // 5. Newly added route losing its Provider maps config_dependency_unavailable as a conflict refusal too.
+    const missingStore = new SettingsChangeStore();
+    const missingApply = vi.fn().mockRejectedValueOnce(
+      new ApiCallError(409, 'A referenced configuration dependency is no longer available.', {
+        code: 'config_dependency_unavailable',
+      })
+    );
+    const missingClient = makeMockClient({ 'config.apply': missingApply, 'config.read': read });
+    const missingRefused = await missingStore.reviewAndSend(
+      'edit:gateway-missing',
+      missingClient,
+      {
+        kind: 'config-write',
+        scopeKind: 'server',
+        ownerId: 'server',
+        targetGeneration: GEN_1,
+        entries: [
+          {
+            key: gatewayKey,
+            expectedRevisionId: REV_1,
+            expectedReadSet: newRouteReadSet,
+            remove: false,
+            text: '{"schemaVersion":1,"models":[]}\n',
+            source: gatewaySource,
+          },
+        ],
+        reason: 'Add new route',
+        requiresInitialKey: false,
+        label: 'Gateway',
+        noticeScope: 'gateway',
+      },
+      'gateway-new-route'
+    );
+    expect(missingRefused.phase).toBe('refused');
+    if (missingRefused.phase === 'refused') {
+      expect(missingRefused.refusalKind).toBe('conflict');
+      expect(missingRefused.message).toContain(
+        'A setting this change depends on is no longer available.'
+      );
+    }
+
+    // 6. Missing read-set refusal (config_read_set_required) and moved target revision (config_revision_conflict)
+    // both map to ordinary conflict refusals requiring fresh review.
+    const requiredStore = new SettingsChangeStore();
+    const requiredApply = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new ApiCallError(
+          409,
+          'Editing an existing Gateway configuration requires the reviewed readSet from config.read.',
+          { code: 'config_read_set_required' }
+        )
+      );
+    const requiredRefused = await requiredStore.reviewAndSend(
+      'edit:gateway-required',
+      makeMockClient({ 'config.apply': requiredApply, 'config.read': read }),
+      {
+        kind: 'config-write',
+        scopeKind: 'server',
+        ownerId: 'server',
+        targetGeneration: GEN_1,
+        entries: [
+          {
+            key: gatewayKey,
+            expectedRevisionId: REV_1,
+            remove: false,
+            text: '{"schemaVersion":1,"models":[]}\n',
+            source: gatewaySource,
+          },
+        ],
+        reason: 'Edit gateway without readSet',
+        requiresInitialKey: false,
+        label: 'Gateway',
+        noticeScope: 'gateway',
+      },
+      'gateway-required-v1'
+    );
+    expect(requiredRefused.phase).toBe('refused');
+    if (requiredRefused.phase === 'refused') {
+      expect(requiredRefused.refusalKind).toBe('conflict');
+      expect(requiredRefused.message).toContain('Your edits are still here.');
+    }
+
+    // 7. Second edit after commit uses the exact post-save applied.readSet and NEVER reuses pre-save dependencies.
+    const postSaveReadSet: ConfigReadSet = {
+      expectedRevision: REV_2,
+      targetGeneration: GEN_1,
+      dependencies: [
+        {
+          kind: 'provider',
+          target: 'p-beta',
+          status: 'resolved',
+          revisionId: REV_3,
+          digest: REV_3,
+        },
+      ],
+    };
+    const nextWithPostSave = nextCommittedConfigSource(
+      gatewaySource,
+      { ...makeApply(gatewayKey, REV_2), readSet: postSaveReadSet },
+      '{"schemaVersion":1,"models":[{"id":"core"}]}\n',
+      'Edit 1'
+    );
+    expect(nextWithPostSave.readSet).toEqual(postSaveReadSet);
+    expect(nextWithPostSave.readSet).not.toEqual(reviewedReadSet);
+
+    // When applied.readSet is absent (or replayed), pre-save base.readSet is stripped rather than reused.
+    const nextWithoutReadSet = nextCommittedConfigSource(
+      gatewaySource,
+      makeApply(gatewayKey, REV_2),
+      '{"schemaVersion":1,"models":[{"id":"core"}]}\n',
+      'Edit 1 no readSet'
+    );
+    expect(nextWithoutReadSet.readSet).toBeUndefined();
+    const nextReplayed = nextCommittedConfigSource(
+      gatewaySource,
+      { ...makeApply(gatewayKey, REV_2, { replayed: true }), readSet: postSaveReadSet },
+      '{"schemaVersion":1,"models":[{"id":"core"}]}\n',
+      'Edit 1 replayed'
+    );
+    expect(nextReplayed.readSet).toBeUndefined();
   });
 });

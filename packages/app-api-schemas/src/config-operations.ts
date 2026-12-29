@@ -207,6 +207,7 @@ export const ConfigApplyResponseSchema = z
     horizons: z.array(ConfigFieldHorizonSchema),
     warnings: z.array(ConfigExtensionWarningSchema),
     replayed: z.boolean(),
+    readSet: ConfigReadSetSchema.optional(),
     externalErasure: z
       .object({
         status: z.enum(['confirmed', 'failed', 'unknown']),

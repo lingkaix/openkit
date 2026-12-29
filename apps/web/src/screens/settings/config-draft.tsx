@@ -26,6 +26,7 @@ export type ConfigRevisionSummary = ConfigListResult['items'][number];
 export type ConfigFieldHorizon = ConfigApplyResult['horizons'][number];
 export type ConfigExtensionWarning = ConfigApplyResult['warnings'][number];
 export type ConfigProviderKeyBinding = NonNullable<ConfigReadResult['providerKeyBinding']>;
+export type ConfigReadSet = NonNullable<ConfigReadResult['readSet']>;
 
 export interface ConfigSource {
   readonly key: ConfigEntityKey;
@@ -34,8 +35,65 @@ export interface ConfigSource {
   readonly selectedRevision: ConfigRevisionSummary | null;
   readonly document: Record<string, unknown> | null;
   readonly providerKeyBinding?: ConfigProviderKeyBinding;
+  readonly readSet?: ConfigReadSet;
   readonly content: string;
   readonly exists: boolean;
+}
+
+/** Exact equality check for two server-returned configuration read sets (no raw values or secrets). */
+export function sameConfigReadSet(
+  left: ConfigReadSet | undefined,
+  right: ConfigReadSet | undefined
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  if (
+    left.expectedRevision !== right.expectedRevision ||
+    left.targetGeneration !== right.targetGeneration ||
+    left.dependencies.length !== right.dependencies.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < left.dependencies.length; i += 1) {
+    const a = left.dependencies[i]!;
+    const b = right.dependencies[i]!;
+    if (
+      a.kind !== b.kind ||
+      a.target !== b.target ||
+      a.status !== b.status ||
+      (a.revisionId ?? undefined) !== (b.revisionId ?? undefined) ||
+      (a.digest ?? undefined) !== (b.digest ?? undefined) ||
+      (a.detail ?? undefined) !== (b.detail ?? undefined)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Selects the reviewed read set to freeze on a single-entity write without ever substituting a
+ * newer read for what the person reviewed. If `config.validate` confirms the current target and
+ * dependencies still match `baseReadSet`, its resolved candidate dependencies bind intentional
+ * route edits; otherwise the original `baseReadSet` is preserved verbatim so Core refuses drift.
+ */
+export function selectReviewedWriteReadSet(
+  baseReadSet: ConfigReadSet | undefined,
+  checked: Pick<ConfigValidateResult, 'currentReadSet' | 'readSet'>
+): ConfigReadSet | undefined {
+  if (!baseReadSet) return undefined;
+  if (
+    checked.currentReadSet &&
+    checked.readSet &&
+    sameConfigReadSet(baseReadSet, checked.currentReadSet)
+  ) {
+    return {
+      expectedRevision: baseReadSet.expectedRevision,
+      targetGeneration: baseReadSet.targetGeneration,
+      dependencies: checked.readSet.dependencies,
+    };
+  }
+  return baseReadSet;
 }
 
 type Snapshot<T> = { base: ConfigSource; value: T };
@@ -288,6 +346,7 @@ export async function readConfigSources(
 export interface ReviewedConfigEntry {
   readonly key: ConfigEntityKey;
   readonly expectedRevisionId: string | null;
+  readonly expectedReadSet?: ConfigReadSet;
   readonly remove: boolean;
   readonly text: string | null;
   readonly expectedProviderKey?: ConfigProviderKeyBinding;
@@ -323,11 +382,15 @@ async function commitReviewedWrite(
   }
   if (write.entries.length === 1) {
     const entry = write.entries[0]!;
+    const expectedReadSet = entry.remove
+      ? undefined
+      : (entry.expectedReadSet ?? entry.source.readSet);
     const applied = await client.operations['config.apply']({
       requestId: options?.requestId ?? createConfigRequestId(),
       key: entry.key,
       targetGeneration: write.targetGeneration,
       expectedRevisionId: entry.expectedRevisionId,
+      ...(expectedReadSet ? { expectedReadSet } : {}),
       text: entry.remove ? null : entry.text,
       remove: entry.remove,
       reason: write.reason,
@@ -777,6 +840,27 @@ function classifyRefusal(
         refusalKind: 'initial-key-unverifiable',
         message:
           'Could not verify whether this request used the same API key. The provider may already exist. Review the current state below.',
+      };
+    }
+    if (error.code === 'config_read_set_conflict') {
+      return {
+        refusalKind: 'conflict',
+        message:
+          'A setting this change depends on was changed meanwhile. Your edits are still here. Review the current setting before trying again.',
+      };
+    }
+    if (error.code === 'config_read_set_required') {
+      return {
+        refusalKind: 'conflict',
+        message:
+          'This change requires the current reviewed configuration state. Your edits are still here. Review the current setting before trying again.',
+      };
+    }
+    if (error.code === 'config_dependency_unavailable') {
+      return {
+        refusalKind: 'conflict',
+        message:
+          'A setting this change depends on is no longer available. Your edits are still here. Review the current setting before trying again.',
       };
     }
     if (isConfigConflictError(error)) {
@@ -1635,6 +1719,7 @@ export function configSourceFromRead(
     selectedRevision: read.selectedRevision,
     document: exists ? read.document : null,
     ...(read.providerKeyBinding ? { providerKeyBinding: read.providerKeyBinding } : {}),
+    ...(read.readSet ? { readSet: read.readSet } : {}),
     content,
     exists,
   };
@@ -1801,11 +1886,19 @@ export function useConfigDraft<T>(
 
   const latest = read.isSuccess ? read.data : null;
   const current = activeHeld ?? latest;
+  const dependencyChanged = Boolean(
+    latest &&
+      activeHeld &&
+      activeHeld.base.readSet &&
+      latest.base.readSet &&
+      !sameConfigReadSet(activeHeld.base.readSet, latest.base.readSet)
+  );
   const changed =
     latest &&
     activeHeld &&
     (latest.base.currentRevisionId !== activeHeld.base.currentRevisionId ||
-      latest.base.targetGeneration !== activeHeld.base.targetGeneration);
+      latest.base.targetGeneration !== activeHeld.base.targetGeneration ||
+      dependencyChanged);
   const removedWhileEditing = Boolean(activeHeld?.base.exists && latest && !latest.base.exists);
   if (
     activeHeld &&
@@ -1827,42 +1920,26 @@ export function useConfigDraft<T>(
     ) => {
       const applied = committed.applied;
       if (!applied || !sameConfigKey(selectedKeyRef.current, applied.key)) return;
-      const nextBase: ConfigSource = {
-        ...base,
-        currentRevisionId: applied.revisionId,
-        selectedRevision: {
-          key: applied.key,
-          revisionId: applied.revisionId,
-          predecessorId: applied.predecessorId,
-          documentDigest: applied.documentDigest,
-          documentVersion: configDocumentVersion(applied.key.kind),
-          schemaVersion: configDocumentVersion(applied.key.kind),
-          origin: 'publication',
-          removed: applied.removed,
-          publishedAt: applied.publishedAt,
-          decisionId: applied.decisionId,
-          auditEventId: applied.auditEventId,
-          reason: defaultReason,
-        },
-        document: tryParseObject(submittedText) ?? base.document,
-        content: submittedText,
-        exists: !applied.removed,
-      };
+      const nextBase = nextCommittedConfigSource(base, applied, submittedText, defaultReason);
       if (committed.movedOnSinceCommit) {
         void cache.invalidateQueries({ queryKey, exact: true });
         setIssue('changed');
       } else {
         void cache.cancelQueries({ queryKey, exact: true });
-        cache.setQueryData<ConfigReadResult>(queryKey, (observed) =>
-          observed && observed.currentRevisionId === base.currentRevisionId
-            ? {
-                ...observed,
-                currentRevisionId: applied.revisionId,
-                selectedRevision: nextBase.selectedRevision,
-                document: tryParseObject(submittedText) ?? observed.document,
-              }
-            : undefined
-        );
+        cache.setQueryData<ConfigReadResult>(queryKey, (observed) => {
+          if (!observed || observed.currentRevisionId !== base.currentRevisionId) return undefined;
+          const { readSet: _observedReadSet, ...observedWithoutReadSet } = observed;
+          return {
+            ...observedWithoutReadSet,
+            currentRevisionId: applied.revisionId,
+            selectedRevision: nextBase.selectedRevision,
+            document: tryParseObject(submittedText) ?? observed.document,
+            ...(nextBase.readSet ? { readSet: nextBase.readSet } : {}),
+          };
+        });
+        if (base.readSet && !nextBase.readSet) {
+          void cache.invalidateQueries({ queryKey, exact: true });
+        }
         setIssue(null);
         setHeld((draft) => {
           if (draft && !sameConfigKey(draft.base.key, applied.key)) return draft;
@@ -1887,7 +1964,6 @@ export function useConfigDraft<T>(
         text,
         remove: false,
       });
-      ctx.checked = checked;
       if (pending.current !== ctx) {
         return {
           checked,
@@ -1897,6 +1973,7 @@ export function useConfigDraft<T>(
           applied: null as ConfigApplyResult | null,
         };
       }
+      ctx.checked = checked;
       if (!checked.valid) {
         const generationChanged = checked.targetGeneration !== base.targetGeneration;
         const staleRevisionOnly =
@@ -1914,6 +1991,7 @@ export function useConfigDraft<T>(
           };
         }
       }
+      const expectedReadSet = selectReviewedWriteReadSet(base.readSet, checked);
       const result = await store.reviewAndSend(
         changeId,
         client,
@@ -1926,6 +2004,7 @@ export function useConfigDraft<T>(
             {
               key: base.key,
               expectedRevisionId: base.currentRevisionId,
+              ...(expectedReadSet ? { expectedReadSet } : {}),
               remove: false,
               text,
               source: base,
@@ -2039,6 +2118,9 @@ export function useConfigDraft<T>(
 
   function edit(value: T) {
     if (current) setHeld({ base: current.base, value });
+    if (pending.current && !pending.current.checked && changeState.phase !== 'sending') {
+      pending.current = null;
+    }
     if (changeId) {
       if (store.getState(changeId).phase === 'committed') {
         store.acceptReviewedState(changeId);
@@ -2071,7 +2153,10 @@ export function useConfigDraft<T>(
         observed &&
         activeHeld &&
         (observed.currentRevisionId !== activeHeld.base.currentRevisionId ||
-          observed.targetGeneration !== activeHeld.base.targetGeneration)
+          observed.targetGeneration !== activeHeld.base.targetGeneration ||
+          (activeHeld.base.readSet &&
+            observed.readSet &&
+            !sameConfigReadSet(activeHeld.base.readSet, observed.readSet)))
       ) {
         setIssue('changed');
       }
@@ -2144,16 +2229,40 @@ export function useConfigDraft<T>(
       }
       return null;
     }
+    const dependencyRefusalMessage =
+      changeState.phase === 'refused' &&
+      changeState.refusalKind === 'conflict' &&
+      changeState.error instanceof ApiCallError &&
+      (changeState.error.code === 'config_read_set_conflict' ||
+        changeState.error.code === 'config_read_set_required' ||
+        changeState.error.code === 'config_dependency_unavailable')
+        ? changeState.message
+        : null;
     const available = latest && (effectiveIssue === 'checked' || changed || removedWhileEditing);
     return (
       <>
         <InlineAlert
           message={
-            effectiveIssue === 'checked' && !changed && !removedWhileEditing
+            dependencyRefusalMessage ??
+            (effectiveIssue === 'checked' && !changed && !removedWhileEditing
               ? 'Compare your edits with the current setting.'
-              : 'This setting changed. Your edits are still here.'
+              : dependencyChanged
+                ? 'A setting this change depends on was changed meanwhile. Your edits are still here.'
+                : 'This setting changed. Your edits are still here.')
           }
         />
+        {isRefusedNeedingReview && !available ? (
+          <div>
+            <Button
+              size="sm"
+              variant="secondary"
+              isDisabled={read.isFetching || isSending || reviewingRefusal}
+              onPress={() => void reviewCurrentState()}
+            >
+              Review current state
+            </Button>
+          </div>
+        ) : null}
         {available ? (
           <div className="flex min-w-0 flex-col gap-2">
             <p>Latest revision: {latest.base.currentRevisionId ?? 'Not created yet'}</p>
@@ -2193,6 +2302,41 @@ export function useConfigDraft<T>(
     notice,
     discard,
     invalid: read.error instanceof InvalidConfigSource,
+  };
+}
+
+export function nextCommittedConfigSource(
+  base: ConfigSource,
+  applied: ConfigApplyResult,
+  submittedText: string,
+  defaultReason: string
+): ConfigSource {
+  const { readSet: _staleReadSet, ...baseWithoutReadSet } = base;
+  const committedReadSet =
+    !applied.replayed && applied.readSet && applied.readSet.expectedRevision === applied.revisionId
+      ? applied.readSet
+      : undefined;
+  return {
+    ...baseWithoutReadSet,
+    currentRevisionId: applied.revisionId,
+    ...(committedReadSet ? { readSet: committedReadSet } : {}),
+    selectedRevision: {
+      key: applied.key,
+      revisionId: applied.revisionId,
+      predecessorId: applied.predecessorId,
+      documentDigest: applied.documentDigest,
+      documentVersion: configDocumentVersion(applied.key.kind),
+      schemaVersion: configDocumentVersion(applied.key.kind),
+      origin: 'publication',
+      removed: applied.removed,
+      publishedAt: applied.publishedAt,
+      decisionId: applied.decisionId,
+      auditEventId: applied.auditEventId,
+      reason: defaultReason,
+    },
+    document: tryParseObject(submittedText) ?? base.document,
+    content: submittedText,
+    exists: !applied.removed,
   };
 }
 

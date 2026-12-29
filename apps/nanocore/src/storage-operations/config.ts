@@ -1643,6 +1643,20 @@ function executeOrderedSingleApply(
     }
   }
 
+  if (
+    input.key.scopeKind === 'server' &&
+    input.key.kind === 'gateway' &&
+    !input.remove &&
+    input.expectedRevisionId !== null &&
+    input.expectedReadSet === undefined
+  ) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Entry',
+      check: 'config-read-set-required',
+      stage: 'validate',
+    });
+  }
+
   const currentHead = readConfigHeadInTx(sql, descriptor, input.key);
   const currentHeadId = currentHead?.revisionId ?? null;
   if (input.expectedRevisionId !== currentHeadId) {

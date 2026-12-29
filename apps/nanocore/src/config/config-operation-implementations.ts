@@ -1,6 +1,6 @@
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import type { CONFIG_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
+import type { CONFIG_OPERATION_DEFINITIONS, ConfigReadSet } from '@openkit/app-api-schemas';
 import {
   type ConfigEntityKey,
   ConfigEntityKeySchema,
@@ -235,15 +235,33 @@ async function reconcileCurrentConfigHeadIntoRuntime(
   target: StorageDbTarget<'core' | 'workspace' | 'user'>,
   key: ConfigEntityKey,
   signal?: AbortSignal
-): Promise<void> {
+): Promise<{
+  readonly currentRevisionId: string | null;
+  readonly readSet?: ConfigReadSet | undefined;
+} | null> {
   const client = getCoreStorageClient(dataRoot);
-  const currentHead = await client.read(
-    target,
-    configStorageOperations.ops.readHeadOrRevision,
-    { key },
-    { signal }
-  );
-  if (!currentHead.selected) return;
+  const currentHead =
+    key.scopeKind === 'server'
+      ? await client.read(
+          target as StorageDbTarget<'core'>,
+          configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
+          { key },
+          { signal }
+        )
+      : key.scopeKind === 'user'
+        ? await client.read(
+            target as StorageDbTarget<'user'>,
+            configStorageOperations.ops.readHeadOrRevisionWithGenerationUser,
+            { key },
+            { signal }
+          )
+        : await client.read(
+            target as StorageDbTarget<'workspace'>,
+            configStorageOperations.ops.readHeadOrRevisionWithGenerationWorkspace,
+            { key },
+            { signal }
+          );
+  if (!currentHead.selected) return null;
 
   let workspaceName: string | undefined;
   if (key.kind === 'workspace.settings' && !currentHead.selected.removed) {
@@ -273,6 +291,10 @@ async function reconcileCurrentConfigHeadIntoRuntime(
       ...(workspaceName !== undefined ? { workspaceName } : {}),
     }
   );
+  return {
+    currentRevisionId: currentHead.currentRevisionId,
+    ...(currentHead.readSet ? { readSet: currentHead.readSet } : {}),
+  };
 }
 
 /**
@@ -763,29 +785,43 @@ export function createConfigOperationImplementations(
             );
           }
         } catch (error) {
-          if (
-            input.expectedReadSet !== undefined &&
-            error instanceof OperationError &&
-            error.code === 'conflict'
-          ) {
-            if (
-              error.storageCheck === 'config-read-set-stale' ||
-              error.storageCheck === 'config-target-generation-stale'
-            ) {
+          if (error instanceof OperationError && error.code === 'conflict') {
+            if (error.storageCheck === 'config-read-set-required') {
               throw new OperationError(
-                'config_read_set_conflict',
-                'The reviewed configuration revision, installation generation, or dependencies changed. Read the current configuration and approve the change again.',
+                'config_read_set_required',
+                'Editing an existing Gateway configuration requires the reviewed readSet from config.read. Read the current configuration and approve the change again.',
                 409,
                 { cause: error }
               );
             }
-            if (error.storageCheck === 'config-dependency-unavailable') {
-              throw new OperationError(
-                'config_dependency_unavailable',
-                'A reviewed configuration dependency is no longer available. Read the current configuration and approve the change again.',
-                409,
-                { cause: error }
-              );
+            if (input.expectedReadSet !== undefined) {
+              if (error.storageCheck === 'config-expected-revision-stale') {
+                throw new OperationError(
+                  'config_revision_conflict',
+                  'The configuration revision changed. Read the current configuration and approve the change again.',
+                  409,
+                  { cause: error }
+                );
+              }
+              if (
+                error.storageCheck === 'config-read-set-stale' ||
+                error.storageCheck === 'config-target-generation-stale'
+              ) {
+                throw new OperationError(
+                  'config_read_set_conflict',
+                  'The reviewed configuration revision, installation generation, or dependencies changed. Read the current configuration and approve the change again.',
+                  409,
+                  { cause: error }
+                );
+              }
+              if (error.storageCheck === 'config-dependency-unavailable') {
+                throw new OperationError(
+                  'config_dependency_unavailable',
+                  'A reviewed configuration dependency is no longer available. Read the current configuration and approve the change again.',
+                  409,
+                  { cause: error }
+                );
+              }
             }
           }
           throw error;
@@ -804,13 +840,19 @@ export function createConfigOperationImplementations(
 
       // Reconcile the live runtime snapshot ONLY against the current committed SQLite head so a
       // replayed earlier command can never overwrite a newer committed head (S2 §4.8).
-      await reconcileCurrentConfigHeadIntoRuntime(
+      const reconciled = await reconcileCurrentConfigHeadIntoRuntime(
         dataRoot,
         runtimeConfig,
         target,
         input.key,
         context.signal
       );
+      const committedReadSet =
+        !writeResult.replayed &&
+        !applied.revision.removed &&
+        reconciled?.currentRevisionId === applied.revision.revisionId
+          ? reconciled.readSet
+          : undefined;
 
       let externalErasure:
         | { readonly status: 'confirmed' | 'failed' | 'unknown'; readonly referenceId: string }
@@ -843,6 +885,7 @@ export function createConfigOperationImplementations(
         horizons: [...applied.horizons],
         warnings: [...applied.warnings],
         replayed: writeResult.replayed,
+        ...(committedReadSet ? { readSet: committedReadSet } : {}),
         ...(externalErasure ? { externalErasure } : {}),
       };
     },
