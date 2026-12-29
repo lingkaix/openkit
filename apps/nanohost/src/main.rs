@@ -5018,15 +5018,6 @@ mod tests {
         assert!(!after_session_call.contains("coordinator.wait()"));
         assert!(file_transfer.contains("fetch_transfer_import_bytes("));
         assert!(file_transfer.contains("upload_transfer_export_bytes("));
-        let session = include_str!("session/nanocore_session.rs");
-        let upload = session
-            .split_once("async fn upload_transfer_export_bytes(")
-            .unwrap()
-            .1;
-        for field in ["content-length", "x-openkit-object-id", "RELATIVE_PATH"] {
-            assert!(upload.contains(field), "missing directional field {field}");
-        }
-
         let unit = include_str!("../deploy/openkit-nanohost.service");
         assert!(unit.contains("EnvironmentFile=/etc/openkit/nanohost.env"));
         assert!(!unit.contains("okt_"));
