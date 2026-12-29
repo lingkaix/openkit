@@ -244,6 +244,8 @@ describe('timeline object resolver', () => {
       },
       threads(false)
     );
+    expect(denied).toEqual({ unavailable: timelineNotices.sourceNotAvailable });
+    expect(hrefOf(denied)).toBeNull();
     expect(referenceTitle(denied, 'Secret thread')).toBeNull();
   });
 
