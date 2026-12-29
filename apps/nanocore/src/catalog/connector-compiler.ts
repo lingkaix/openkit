@@ -100,11 +100,7 @@ function validateStrictSchemaBounds(schema: StrictJsonSchema, depth = 0): void {
       return;
     }
     if (schema.type === 'string') {
-      if (schema.enum?.some((v) => v.length > schema.maxLength)) {
-        invalid('String enum member exceeds maxLength.');
-      }
       if (schema.const !== undefined) {
-        if (schema.const.length > schema.maxLength) invalid('Constant string exceeds maxLength.');
         if (schema.enum && !schema.enum.includes(schema.const)) {
           invalid('Constant string is not in enum.');
         }
@@ -507,7 +503,6 @@ function compileSingleAction(
     }
   }
 
-  const outputSchema = openapi.response.schema ? toPublicJsonSchema(openapi.response.schema) : null;
   const callerInputSchema = {
     type: 'object',
     properties: callerInputProperties,
@@ -957,16 +952,6 @@ function encodePathSegmentStrict(value: unknown): string {
 
 function validateScalarInput(schema: StrictJsonSchema, value: unknown): string | number | boolean {
   if (!('type' in schema)) invalid('Expected scalar input schema.');
-  if (schema.type === 'string') {
-    if (
-      typeof value !== 'string' ||
-      value.length > schema.maxLength ||
-      (schema.enum && !schema.enum.includes(value))
-    ) {
-      invalid('Invalid string argument.');
-    }
-    return value;
-  }
   if (schema.type === 'number' || schema.type === 'integer') {
     if (
       typeof value !== 'number' ||
