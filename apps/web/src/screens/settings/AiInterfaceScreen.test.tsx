@@ -3112,11 +3112,7 @@ describe('Unified Gateway acceptance', () => {
     expect(await screen.findByText('Profile creation: completed')).toBeInTheDocument();
     expect(screen.getByText(`Profile saved revision: ${REV_2}`)).toBeInTheDocument();
     expect(screen.getByText('Device login: not started')).toBeInTheDocument();
-    expect(
-      screen.getByText(
-        /Guided setup ended after the earlier profile refusal\. Use Start login on the account card to sign in\./i
-      )
-    ).toBeVisible();
+    expect(screen.getByText(/account card.*sign in if needed/i)).toBeVisible();
     expect(apply.mock.calls[1]?.[0]?.expectedRevisionId).toBe(removedRev);
     expect(client.operations['provider-subscription.login-start']).not.toHaveBeenCalled();
     expect(client.operations['provider-subscription.account-status']).not.toHaveBeenCalledWith(
@@ -3127,7 +3123,7 @@ describe('Unified Gateway acceptance', () => {
     expect(modelsField).toHaveValue('gpt-5');
 
     // Start a second setup whose profile save loses its reply: guided setup ends there and points
-    // to the pending notice above and Start login on the account card; it never waits for or picks
+    // to the pending notice and then the account card. It never waits for or picks
     // up a later repeat answer.
     await user.click(screen.getByRole('button', { name: 'Start another setup' }));
     await user.clear(await screen.findByLabelText('Setup Provider id'));
@@ -3138,9 +3134,7 @@ describe('Unified Gateway acceptance', () => {
     await user.type(screen.getByLabelText('Setup models'), 'gpt-5');
     await user.click(screen.getByRole('button', { name: 'Add subscription Provider' }));
     expect(
-      await screen.findByText(
-        /guided setup stopped here\. Use the pending change notice above.*Start login on the account card/i
-      )
+      await screen.findByText(/pending change notice.*account card.*sign in if needed/i)
     ).toBeVisible();
     expect(
       await screen.findByText(

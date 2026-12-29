@@ -755,6 +755,7 @@ type SetupRequest = {
   models: string[];
   existing: boolean;
 };
+const ACCOUNT_GUIDANCE = 'Check the account card and sign in if needed.';
 const STEP_NAMES = [
   'Slot creation',
   'Profile creation',
@@ -1031,7 +1032,7 @@ export function GuidedSubscriptionSetup({
                     ? 'retained slot selected'
                     : 'completed'
                   : failedStep === index && index === 1 && endedAtUnknown
-                    ? 'outcome unknown — guided setup stopped here. Use the pending change notice above to try the same change again or leave it unresolved; once the provider is saved, use Start login on the account card.'
+                    ? 'outcome unknown — guided setup stopped here. Use the pending change notice above to retry this change or leave it unresolved. Once the provider is saved, check the account card and sign in if needed.'
                     : failedStep === index && setup.isError
                       ? failureMessage(setup.error, name.toLowerCase())
                       : failedStep === index
@@ -1048,8 +1049,8 @@ export function GuidedSubscriptionSetup({
               reviewedRefusalSource.exists
                 ? `Provider "${request?.id}" already exists at revision ${reviewedRefusalSource.currentRevisionId}. Start another setup with a different id.`
                 : reviewedRefusalSource.currentRevisionId
-                  ? `Provider "${request?.id}" was previously removed at revision ${reviewedRefusalSource.currentRevisionId}. Retrying saves only the provider profile; use Start login on the account card afterward.`
-                  : `Provider "${request?.id}" is not created yet. Retrying saves only the provider profile; use Start login on the account card afterward.`
+                  ? `Provider "${request?.id}" was previously removed at revision ${reviewedRefusalSource.currentRevisionId}. Retrying saves only the provider profile. ${ACCOUNT_GUIDANCE}`
+                  : `Provider "${request?.id}" is not created yet. Retrying saves only the provider profile. ${ACCOUNT_GUIDANCE}`
             }
           />
         ) : null}
@@ -1059,7 +1060,7 @@ export function GuidedSubscriptionSetup({
             <ActivationNotices horizons={profile.horizons} warnings={profile.warnings} />
             <p className="text-xs text-fg-muted">
               {savedProfileOnly
-                ? 'Guided setup ended after the earlier profile refusal. Use Start login on the account card to sign in.'
+                ? ACCOUNT_GUIDANCE
                 : 'Complete device login to connect the account slot. The provider profile activates as reported above once saved and signed in.'}
             </p>
           </>
