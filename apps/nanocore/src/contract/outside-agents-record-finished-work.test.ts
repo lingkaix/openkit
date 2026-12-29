@@ -1,23 +1,24 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
+  applyStandingConfig,
   type Core,
   copyRoot,
   disposeCores,
   ok,
   type Person,
+  readStandingConfig,
   removeMember,
+  SERVER_RUNTIME_KEY,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   type ModelProvider,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import {
   closeAgents,
@@ -90,8 +91,10 @@ beforeAll(async () => {
   team = await seedTeam();
   ({ workspaceId } = team);
   provider = await startModelProvider(() => ({ text: 'Nobody asked me.' }));
-  await useModelProvider(team.dataRoot, provider);
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
+  const setupCore = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  await configureModelProvider(setupCore, team.administrator.session, provider);
+  await setupCore.stop();
   core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
   writer = await agentOf(core, team.owner);
   colleague = await agentOf(core, team.member);
@@ -282,11 +285,19 @@ describe('a file of finished work', () => {
 
   it('is not taken when the server has no space for it, and nothing of it stays', async () => {
     const dataRoot = await copyRoot(team.dataRoot);
-    const path = join(dataRoot, 'config', 'server.jsonc');
-    const config = JSON.parse(await readFile(path, 'utf8'));
-    config.server = { ...config.server, fileReserveBytes: Number.MAX_SAFE_INTEGER };
-    await writeFile(path, JSON.stringify(config));
     const full = await startCore({ dataRoot, mode: 'server' });
+    const current = await readStandingConfig(full, team.administrator.session, SERVER_RUNTIME_KEY);
+    await applyStandingConfig(
+      full,
+      team.administrator.session,
+      SERVER_RUNTIME_KEY,
+      {
+        ...current.document,
+        server: { ...(current.document?.server ?? {}), fileReserveBytes: Number.MAX_SAFE_INTEGER },
+      },
+      current,
+      'Set fileReserveBytes to maximum safe integer for no-space test.'
+    );
     const agent = await agentOf(full, team.owner);
     const { answer } = await deposit(agent, inline('No space', Buffer.from('Notes')));
     expect(answer.code).toBe('storage_capacity_unavailable');

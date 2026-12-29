@@ -16,10 +16,10 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import {
   type ContentRead,
@@ -292,9 +292,9 @@ describe('storage that is lost or unreadable', () => {
     async (fault, harm) => {
       // A-STO-25: damaged Server Knowledge stays isolated to its service scope.
       const dataRoot = await copyRoot(team.dataRoot);
-      await useModelProvider(dataRoot, provider);
       await arrangeConversationPolicy(dataRoot, team.administrator.userId);
       let core = await startCore({ dataRoot, mode: 'server' });
+      await configureModelProvider(core, team.administrator.session, provider);
       const adminWorkspaceId = ok(await core.call('workspace.list', {}, team.administrator.session))
         .items[0].workspace.id;
       const wsListBefore = ok(

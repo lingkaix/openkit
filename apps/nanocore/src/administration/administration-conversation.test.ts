@@ -13,11 +13,11 @@ import {
 } from '../test-support/core-process.js';
 import { expectPromptToolAgreement } from '../test-support/internal-agent-prompts.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   proposeConversationDefaults,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
@@ -31,8 +31,8 @@ beforeEach(async () => {
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  await configureModelProvider(core, team.administrator.session, provider);
 });
 
 afterAll(async () => {

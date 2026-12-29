@@ -1,13 +1,18 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import {
+  applyStandingConfig,
+  disposeCores,
+  ok,
+  readStandingConfig,
+  seedTeam,
+  startCore,
+} from '../test-support/core-process.js';
+import {
+  configureModelProvider,
   type ModelProvider,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 
 /*
@@ -63,8 +68,8 @@ afterAll(async () => {
 
 it('A-MED-19, A-MED-20 (#900): preserves closed provider refusal codes and safe presentation across real Core process restart', async () => {
   const team = await seedTeam();
-  await useModelProvider(team.dataRoot, provider);
   const core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+  await configureModelProvider(core, team.administrator.session, provider);
   const { workspaceId, owner } = team;
 
   const recorded: Array<{
@@ -183,9 +188,9 @@ it('refuses an Assistant request without a usable model before storing a Turn', 
 }, 60_000);
 
 it('A-PRT-105: replays the same failure after a restart without calling the provider again', async () => {
-  const { dataRoot, workspaceId, owner } = await seedTeam();
-  await useModelProvider(dataRoot, provider);
+  const { dataRoot, workspaceId, owner, administrator } = await seedTeam();
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  await configureModelProvider(core, administrator.session, provider);
   const { id: threadId } = ok(
     await core.call(
       'thread.create',
@@ -214,30 +219,71 @@ it('A-PRT-105: replays the same failure after a restart without calling the prov
 }, 90_000);
 
 it('keeps a successful answer free of the first route’s refusal', async () => {
-  const { dataRoot, workspaceId, owner } = await seedTeam();
-  await useModelProvider(dataRoot, provider);
+  const { dataRoot, workspaceId, owner, administrator } = await seedTeam();
   const backup = await startModelProvider(() => ({ text: 'The second route answered.' }));
   try {
-    const config = join(dataRoot, 'config');
-    const profiles = join(config, 'providers');
-    const profile = JSON.parse(await readFile(join(profiles, 'stand-in.provider.jsonc'), 'utf8'));
-    profile.id = 'provider_backup';
-    profile.baseUrl = backup.baseUrl;
-    await writeFile(join(profiles, 'backup.provider.jsonc'), JSON.stringify(profile));
-    const path = join(config, 'gateway.jsonc');
-    const gateway = JSON.parse(await readFile(path, 'utf8'));
-    for (const model of gateway.logicalModels) {
-      if (model.routes[0]?.providerProfileId !== 'provider_stand_in') continue;
-      model.routing = { strategy: 'order' };
-      model.routes.push({
-        ...model.routes[0],
-        id: `${model.id}-backup`,
-        providerProfileId: profile.id,
-      });
-    }
-    await writeFile(path, JSON.stringify(gateway));
-    provider.answer = () => ({ status: 404, message: CASES[2].providerBody });
     const core = await startCore({ dataRoot, mode: 'server', identified: true });
+    await configureModelProvider(core, administrator.session, provider);
+    const standInKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'provider_stand_in',
+    };
+    const backupKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'provider_backup',
+    };
+    const gatewayKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'gateway',
+      instanceId: 'default',
+    };
+    const standIn = await readStandingConfig(core, administrator.session, standInKey);
+    const backupHead = await readStandingConfig(core, administrator.session, backupKey);
+    await applyStandingConfig(
+      core,
+      administrator.session,
+      backupKey,
+      { ...standIn.document, id: 'provider_backup', baseUrl: backup.baseUrl },
+      backupHead,
+      'Add backup stand-in model provider.'
+    );
+    const currentGateway = await readStandingConfig(core, administrator.session, gatewayKey);
+    const logicalModels = (
+      currentGateway.document.logicalModels as Array<{
+        id: string;
+        routing?: unknown;
+        routes: Array<{ id: string; providerProfileId: string; providerModel: string }>;
+      }>
+    ).map((model) =>
+      model.routes[0]?.providerProfileId === 'provider_stand_in'
+        ? {
+            ...model,
+            routing: { strategy: 'order' },
+            routes: [
+              ...model.routes,
+              {
+                ...model.routes[0],
+                id: `${model.id}-backup`,
+                providerProfileId: 'provider_backup',
+              },
+            ],
+          }
+        : model
+    );
+    await applyStandingConfig(
+      core,
+      administrator.session,
+      gatewayKey,
+      { ...currentGateway.document, logicalModels },
+      currentGateway,
+      'Add ordered backup route for fallback refusal test.'
+    );
+    provider.answer = () => ({ status: 404, message: CASES[2].providerBody });
     const { id: threadId } = ok(
       await core.call(
         'thread.create',

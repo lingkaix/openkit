@@ -18,9 +18,9 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   type ModelProvider,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { placeVaultKey } from '../test-support/stored-credentials.js';
 
@@ -45,7 +45,9 @@ beforeAll(async () => {
   await placeVaultKey(team.dataRoot);
   provider = await startModelProvider(() => ({ text: 'Acknowledged.' }));
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
-  await useModelProvider(team.dataRoot, provider);
+  const setupCore = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+  await configureModelProvider(setupCore, team.administrator.session, provider);
+  await setupCore.stop();
 }, 120_000);
 
 afterAll(async () => {

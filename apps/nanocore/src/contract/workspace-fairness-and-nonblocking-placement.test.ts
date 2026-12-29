@@ -1,14 +1,20 @@
 // openkit-test-platform: posix
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { disposeCores, ok, startCore } from '../test-support/core-process.js';
+import {
+  applyStandingConfig,
+  type Core,
+  disposeCores,
+  ok,
+  type Person,
+  readStandingConfig,
+  SERVER_RUNTIME_KEY,
+  startCore,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
-  type Author,
+  applyOneWorkerPerSandbox,
   endOfTask,
   firstRun,
-  oneWorkerPerSandbox,
   openBeforeTheHost,
   openWorkers,
   readTask,
@@ -20,17 +26,20 @@ import {
 } from '../test-support/outside-host.js';
 import { placementOrder, placementProbe } from '../test-support/placement-probe.js';
 
-const sharedTwoWorkers: Author = async (dataRoot) => {
-  const path = join(dataRoot, 'config', 'server.jsonc');
-  const authored = JSON.parse(await readFile(path, 'utf8'));
-  await writeFile(
-    path,
-    JSON.stringify({
-      ...authored,
-      nanohost: { ...(authored.nanohost ?? {}), maxActiveTurnsPerSandbox: 2 },
-    })
+async function applySharedTwoWorkers(core: Core, administrator: Person): Promise<void> {
+  const current = await readStandingConfig(core, administrator.session, SERVER_RUNTIME_KEY);
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    SERVER_RUNTIME_KEY,
+    {
+      ...current.document,
+      nanohost: { ...(current.document?.nanohost ?? {}), maxActiveTurnsPerSandbox: 2 },
+    },
+    current,
+    'Set nanohost.maxActiveTurnsPerSandbox = 2 for shared Sandbox test.'
   );
-};
+}
 
 const patient = { interval: 100, timeout: 30_000 };
 
@@ -49,8 +58,9 @@ afterAll(async () => {
 
 describe('cross-Workspace fairness and non-blocking placement', () => {
   it('places waiting Turns round-robin by Workspace and FIFO within each Workspace', async () => {
-    const { workspaceId: wsA, owner } = seed.team;
-    const { core, host } = await openWorkers(seed, oneWorkerPerSandbox, placementProbe);
+    const { workspaceId: wsA, owner, administrator } = seed.team;
+    const { core, host } = await openWorkers(seed, undefined, placementProbe);
+    await applyOneWorkerPerSandbox(core, administrator);
     const wsB = ok(await core.call('workspace.create', { name: 'Workspace B' }, owner.session))
       .id as string;
 
@@ -124,8 +134,9 @@ describe('cross-Workspace fairness and non-blocking placement', () => {
   for (const restart of [false, true]) {
     const when = restart ? 'after Core restarts' : 'during ordinary work';
     it(`keeps the only place for the older Turn of the same Workspace ${when}`, async () => {
-      const { workspaceId, owner } = seed.team;
-      const { core, host } = await openWorkers(seed, oneWorkerPerSandbox);
+      const { workspaceId, owner, administrator } = seed.team;
+      const { core, host } = await openWorkers(seed);
+      await applyOneWorkerPerSandbox(core, administrator);
       expect(host.capacity).toBe(1);
       const first = await startTask(core, workspaceId, owner);
       expect((await endOfTask(core, host, first, owner)).status).toBe('completed');
@@ -159,8 +170,9 @@ describe('cross-Workspace fairness and non-blocking placement', () => {
   }
 
   it('does not let a slow pre-placement storage inspection in one Workspace hold back another Workspace', async () => {
-    const { workspaceId: wsA, owner } = seed.team;
-    const { core, host } = await openWorkers(seed, oneWorkerPerSandbox);
+    const { workspaceId: wsA, owner, administrator } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    await applyOneWorkerPerSandbox(core, administrator);
     const wsB = ok(await core.call('workspace.create', { name: 'Workspace B' }, owner.session))
       .id as string;
 
@@ -184,8 +196,9 @@ describe('cross-Workspace fairness and non-blocking placement', () => {
   }, 180_000);
 
   it('counts yielded Turns and Automation together at the server limit of 20', async () => {
-    const { workspaceId, owner, member } = seed.team;
-    const { core, host } = await openBeforeTheHost(seed, sharedTwoWorkers);
+    const { workspaceId, owner, member, administrator } = seed.team;
+    const { core, host } = await openBeforeTheHost(seed);
+    await applySharedTwoWorkers(core, administrator);
     host.capacity = 2;
     await host.connect();
     const other = ok(await core.call('workspace.create', { name: 'B' }, owner.session)).id;
@@ -230,8 +243,9 @@ describe('cross-Workspace fairness and non-blocking placement', () => {
   }, 300_000);
 
   it('does not let an ineligible backlog in one Workspace block an eligible shared-Sandbox join in another Workspace', async () => {
-    const { workspaceId: wsA, owner, member } = seed.team;
-    const { core, host } = await openBeforeTheHost(seed, sharedTwoWorkers);
+    const { workspaceId: wsA, owner, member, administrator } = seed.team;
+    const { core, host } = await openBeforeTheHost(seed);
+    await applySharedTwoWorkers(core, administrator);
     host.capacity = 2;
     await host.connect();
     const wsB = ok(await core.call('workspace.create', { name: 'Workspace B' }, owner.session))

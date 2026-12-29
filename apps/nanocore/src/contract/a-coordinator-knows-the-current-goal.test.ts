@@ -16,11 +16,11 @@ import { workerDelegation } from '../test-support/goal-work.js';
 import { patient, recordOf } from '../test-support/goals.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   startModelProvider,
   toolNames,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { openNotebook } from '../test-support/notebook.js';
 
@@ -32,8 +32,8 @@ beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider(() => ({ text: 'Noted.' }));
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
-  await useModelProvider(team.dataRoot, provider);
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+  await configureModelProvider(core, team.administrator.session, provider);
 }, 120_000);
 afterAll(async () => {
   await disposeCores();

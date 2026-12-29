@@ -1,13 +1,19 @@
 // openkit-test-platform: posix
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { disposeCores, ok, startCore } from '../test-support/core-process.js';
+import {
+  applyStandingConfig,
+  type Core,
+  disposeCores,
+  ok,
+  type Person,
+  readStandingConfig,
+  SERVER_RUNTIME_KEY,
+  startCore,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
-  type Author,
+  applyOneWorkerPerSandbox,
   endOfTask,
-  oneWorkerPerSandbox,
   openWorkers,
   seedWorkers,
   startTask,
@@ -15,17 +21,20 @@ import {
   workerTurn,
 } from '../test-support/outside-host.js';
 
-const sharedFourWorkers: Author = async (dataRoot) => {
-  const path = join(dataRoot, 'config', 'server.jsonc');
-  const authored = JSON.parse(await readFile(path, 'utf8'));
-  await writeFile(
-    path,
-    JSON.stringify({
-      ...authored,
-      nanohost: { ...(authored.nanohost ?? {}), maxActiveTurnsPerSandbox: 4 },
-    })
+async function applySharedFourWorkers(core: Core, administrator: Person): Promise<void> {
+  const current = await readStandingConfig(core, administrator.session, SERVER_RUNTIME_KEY);
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    SERVER_RUNTIME_KEY,
+    {
+      ...current.document,
+      nanohost: { ...(current.document?.nanohost ?? {}), maxActiveTurnsPerSandbox: 4 },
+    },
+    current,
+    'Set nanohost.maxActiveTurnsPerSandbox = 4 for shared Sandbox test.'
   );
-};
+}
 
 const B1_HOST_AWAY_MESSAGE =
   'The execution Host is not connected, so Core cannot confirm that the earlier Worker of this Thread ended. Wait for the Host to reconnect, or start a new Task.';
@@ -49,8 +58,9 @@ afterAll(async () => {
 
 describe('follow-up message while an earlier Worker still holds a Thread', () => {
   it('waits inside the post-restart Host reconnect grace and starts once the Host reconnects (Group A1)', async () => {
-    const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed, oneWorkerPerSandbox);
+    const { workspaceId, owner, administrator } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    await applyOneWorkerPerSandbox(core, administrator);
     const ordinary = host.worker;
     host.worker = (turn) => turn.start();
 
@@ -89,8 +99,9 @@ describe('follow-up message while an earlier Worker still holds a Thread', () =>
   }, 120_000);
 
   it('refuses immediately with the Host-disconnected message once the Host has been away past the reconnect grace (Group B1)', async () => {
-    const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed, oneWorkerPerSandbox);
+    const { workspaceId, owner, administrator } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    await applyOneWorkerPerSandbox(core, administrator);
     host.worker = (turn) => turn.start();
 
     const first = await startTask(core, workspaceId, owner);
@@ -121,8 +132,9 @@ describe('follow-up message while an earlier Worker still holds a Thread', () =>
   }, 120_000);
 
   it('refuses with the unconfirmed-stop message when the Host is connected but never proves the earlier stop (Group B2)', async () => {
-    const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed, oneWorkerPerSandbox);
+    const { workspaceId, owner, administrator } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    await applyOneWorkerPerSandbox(core, administrator);
     host.worker = (turn) => turn.start();
     host.stops = false;
 
@@ -153,8 +165,9 @@ describe('follow-up message while an earlier Worker still holds a Thread', () =>
   }, 120_000);
 
   it('refuses with the cleanup-in-progress message when the Host is connected and a shared Sandbox still finishes sibling cleanup past 20 s (Group A2)', async () => {
-    const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed, sharedFourWorkers);
+    const { workspaceId, owner, administrator } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    await applySharedFourWorkers(core, administrator);
     let releaseFirst!: () => void;
     const firstGate = new Promise<void>((resolve) => {
       releaseFirst = resolve;
@@ -222,8 +235,9 @@ describe('follow-up message while an earlier Worker still holds a Thread', () =>
   }, 120_000);
 
   it('uses the Host owner disconnect time rather than stale runner readiness samples after an idle period', async () => {
-    const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed, sharedFourWorkers);
+    const { workspaceId, owner, administrator } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    await applySharedFourWorkers(core, administrator);
     let releaseFirst!: () => void;
     const firstGate = new Promise<void>((resolve) => {
       releaseFirst = resolve;

@@ -14,9 +14,9 @@ import {
 } from '../test-support/core-process.js';
 import {
   admitConversations,
+  configureModelProvider,
   type ModelProvider,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { openNotebook } from '../test-support/notebook.js';
 import { contentDigest, importFile } from '../test-support/workspace-content.js';
@@ -209,8 +209,8 @@ const CHANGES: readonly Change[] = [
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider(() => ({ text: 'Noted.' }));
-  await useModelProvider(team.dataRoot, provider);
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  await configureModelProvider(core, team.administrator.session, provider);
   threadId = ok(await call('thread.create', { name: 'Record', visibility: 'workspace' })).id;
   notebook = openNotebook(() => core, team.workspaceId, team.owner);
   cited = await notebook.source(threadId);
