@@ -3,13 +3,22 @@ import { randomUUID } from 'node:crypto';
 import type { ConnectorDeclaration } from '@openkit/config-schema/action-declaration';
 import { afterAll, describe, expect, it } from 'vitest';
 import { computeConnectorProposalDigest } from '../catalog/connector-compiler.js';
-import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import {
+  type Caller,
+  type Core,
+  disposeCores,
+  ok,
+  type Reply,
+  seedTeam,
+  startCore,
+} from '../test-support/core-process.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
 import { eventually } from '../test-support/outside-host.js';
 import {
   openOperator,
   placeVaultKey,
   presentCredential,
+  type RegisteredTool,
   registerTool,
 } from '../test-support/stored-credentials.js';
 
@@ -63,6 +72,40 @@ const RECORDS_CONNECTOR_DECLARATION: ConnectorDeclaration = {
     },
   ],
 };
+
+async function previewDiscovery(
+  core: Core,
+  caller: Caller,
+  upstream: McpHttpStub,
+  tool: RegisteredTool,
+  credentialBindings: readonly {
+    readonly slot: string;
+    readonly vaultGrantId: string;
+    readonly sink: { readonly kind: 'header'; readonly name: string };
+    readonly presentation?: 'bearer';
+  }[],
+  overrides: { readonly expectedRevision?: number } = {}
+): Promise<{ readonly reply: Reply; readonly presented: readonly (string | null)[] }> {
+  const before = upstream.observedHeaders.length;
+  const reply = await core.call(
+    'administration.mcp-discovery-preview',
+    {
+      catalogScope: tool.scope,
+      mcpId: tool.mcpId,
+      versionDigest: tool.versionDigest,
+      expectedRevision: overrides.expectedRevision ?? tool.revision,
+      expectedBindingRevision: null,
+      credentialBindings,
+      timeoutMs: 10_000,
+    },
+    caller
+  );
+  const presented = upstream.observedHeaders
+    .slice(before)
+    .map((headers) => headers.get('authorization'));
+  return { reply, presented };
+}
+
 const stageReviewFields = (entryId: string, declaration = RECORDS_CONNECTOR_DECLARATION) => ({
   proposedEndpoint: RECORDS_ENDPOINT,
   expectedProposalDigest: computeConnectorProposalDigest({
@@ -236,6 +279,313 @@ describe('Workspace-scoped administration MCP preview and connector operations (
     );
     expect(archivedStage.status, archivedStage.raw).toBeGreaterThanOrEqual(400);
     expect(archivedStage.status, archivedStage.raw).not.toBe(503);
+  });
+
+  it('keeps preview admission, same-version delivery, temporary cleanup, Audit, and safe errors', async () => {
+    const team = await seedTeam();
+    await placeVaultKey(team.dataRoot);
+    const localUpstream = await createMcpHttpStub();
+    const core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+    try {
+      const { workspaceId, administrator, member } = team;
+      const operator = await openOperator(core, administrator);
+      const workspaceScope = { kind: 'workspace', workspaceId } as const;
+      const origin = new URL(localUpstream.url).origin;
+      const firstToken = `preview-token-${randomUUID()}`;
+      const firstSession = `preview-session-${randomUUID()}`;
+      const wsTool = await registerTool(core, operator, workspaceScope, localUpstream.url);
+      const created = ok(
+        await core.call(
+          'vault.secret-create',
+          {
+            workspaceId,
+            secretKind: 'mcp-credential',
+            fields: [
+              { id: 'token', type: 'concealed', value: firstToken },
+              { id: 'session', type: 'concealed', value: firstSession },
+            ],
+            destinations: [origin],
+          },
+          administrator.session
+        )
+      );
+      expect(created.currentVersion).toBe(1);
+      const tokenGrant = ok(
+        await core.call(
+          'vault.grant-create',
+          {
+            workspaceId,
+            referenceId: created.referenceId,
+            field: 'token',
+            injectionPath: 'gateway-only',
+            destination: origin,
+          },
+          administrator.session
+        )
+      );
+      const sessionGrant = ok(
+        await core.call(
+          'vault.grant-create',
+          {
+            workspaceId,
+            referenceId: created.referenceId,
+            field: 'session',
+            injectionPath: 'gateway-only',
+            destination: origin,
+          },
+          administrator.session
+        )
+      );
+      const bindings = [
+        {
+          slot: 'token',
+          vaultGrantId: tokenGrant.grantId,
+          sink: { kind: 'header', name: 'Authorization' },
+          presentation: 'bearer' as const,
+        },
+        {
+          slot: 'session',
+          vaultGrantId: sessionGrant.grantId,
+          sink: { kind: 'header', name: 'X-Session' },
+        },
+      ];
+
+      const memberPreview = await previewDiscovery(
+        core,
+        member.session,
+        localUpstream,
+        wsTool,
+        bindings
+      );
+      expect(memberPreview.reply.status, memberPreview.reply.raw).toBe(403);
+      expect(memberPreview.presented).toEqual([]);
+      expect(memberPreview.reply.raw).not.toContain(firstToken);
+      expect(memberPreview.reply.raw).not.toContain(firstSession);
+
+      const stalePreview = await previewDiscovery(core, operator, localUpstream, wsTool, bindings, {
+        expectedRevision: wsTool.revision + 1,
+      });
+      expect(stalePreview.reply.status, stalePreview.reply.raw).toBe(409);
+      expect(stalePreview.reply.body?.code).toBe('conflict');
+      expect(stalePreview.presented).toEqual([]);
+      expect(stalePreview.reply.raw).not.toContain(firstToken);
+      expect(stalePreview.reply.raw).not.toContain(firstSession);
+
+      const beforeSuccess = localUpstream.observed.length;
+      const firstPreview = await previewDiscovery(core, operator, localUpstream, wsTool, bindings);
+      expect(firstPreview.reply.status, firstPreview.reply.raw).toBe(200);
+      expect(firstPreview.presented).toContain(`Bearer ${firstToken}`);
+      expect(
+        localUpstream.observedHeaders
+          .slice(beforeSuccess)
+          .some((headers) => headers.get('x-session') === firstSession)
+      ).toBe(true);
+      expect(firstPreview.reply.raw).not.toContain(firstToken);
+      expect(firstPreview.reply.raw).not.toContain(firstSession);
+      expect(
+        localUpstream.observed.slice(beforeSuccess).some((entry) => entry.includes('|DELETE|'))
+      ).toBe(true);
+
+      const firstUses = ok(
+        await core.call('vault.use-list', { workspaceId }, administrator.session)
+      ).vaultUseRecords as { materialVersion: number | null; grantId: string | null }[];
+      expect(
+        firstUses
+          .filter(
+            (record) =>
+              record.grantId === tokenGrant.grantId || record.grantId === sessionGrant.grantId
+          )
+          .every((record) => record.materialVersion === 1)
+      ).toBe(true);
+
+      const audit = ok(
+        await core.call('audit.workspace-list', { workspaceId, limit: 100 }, administrator.session)
+      ).auditEvents as { action: string; outcome: string; summary: string }[];
+      expect(audit).toContainEqual(
+        expect.objectContaining({
+          action: 'administration.mcp-discovery-preview',
+          outcome: 'succeeded',
+        })
+      );
+      expect(audit).toContainEqual(
+        expect.objectContaining({
+          action: 'administration.mcp-discovery-preview.delivery',
+          outcome: 'succeeded',
+        })
+      );
+      expect(JSON.stringify(audit)).not.toContain(firstToken);
+      expect(JSON.stringify(audit)).not.toContain(firstSession);
+
+      const secondToken = `preview-token-${randomUUID()}`;
+      const secondSession = `preview-session-${randomUUID()}`;
+      const rotated = ok(
+        await core.call(
+          'vault.secret-rotate',
+          {
+            workspaceId,
+            referenceId: created.referenceId,
+            fields: [
+              { id: 'token', type: 'concealed', value: secondToken },
+              { id: 'session', type: 'concealed', value: secondSession },
+            ],
+          },
+          administrator.session
+        )
+      );
+      expect(rotated.currentVersion).toBe(2);
+      const beforeRotatePreview = localUpstream.observed.length;
+      const secondPreview = await previewDiscovery(core, operator, localUpstream, wsTool, bindings);
+      expect(secondPreview.reply.status, secondPreview.reply.raw).toBe(200);
+      expect(secondPreview.presented).toContain(`Bearer ${secondToken}`);
+      expect(secondPreview.presented).not.toContain(`Bearer ${firstToken}`);
+      expect(
+        localUpstream.observedHeaders
+          .slice(beforeRotatePreview)
+          .some((headers) => headers.get('x-session') === secondSession)
+      ).toBe(true);
+      expect(
+        localUpstream.observedHeaders
+          .slice(beforeRotatePreview)
+          .some((headers) => headers.get('x-session') === firstSession)
+      ).toBe(false);
+      const secondUses = ok(
+        await core.call('vault.use-list', { workspaceId }, administrator.session)
+      ).vaultUseRecords as { materialVersion: number | null; grantId: string | null }[];
+      expect(
+        secondUses.some(
+          (record) =>
+            (record.grantId === tokenGrant.grantId || record.grantId === sessionGrant.grantId) &&
+            record.materialVersion === 2
+        )
+      ).toBe(true);
+    } finally {
+      await localUpstream.close();
+    }
+  });
+
+  it('withholds the complete credential set when one field is invalidated after admission and before delivery', async () => {
+    const team = await seedTeam();
+    await placeVaultKey(team.dataRoot);
+    let releaseHold: (() => void) | undefined;
+    const hold = new Promise<void>((resolve) => {
+      releaseHold = resolve;
+    });
+    let enteredHold = false;
+    const localUpstream = await createMcpHttpStub({
+      beforeInitialize: async () => {
+        enteredHold = true;
+        await hold;
+      },
+    });
+    const core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+    try {
+      const { workspaceId, administrator } = team;
+      const operator = await openOperator(core, administrator);
+      const workspaceScope = { kind: 'workspace', workspaceId } as const;
+      const origin = new URL(localUpstream.url).origin;
+      const token = `late-token-${randomUUID()}`;
+      const session = `late-session-${randomUUID()}`;
+      const wsTool = await registerTool(core, operator, workspaceScope, localUpstream.url);
+      const created = ok(
+        await core.call(
+          'vault.secret-create',
+          {
+            workspaceId,
+            secretKind: 'mcp-credential',
+            fields: [
+              { id: 'token', type: 'concealed', value: token },
+              { id: 'session', type: 'concealed', value: session },
+            ],
+            destinations: [origin],
+          },
+          administrator.session
+        )
+      );
+      const tokenGrant = ok(
+        await core.call(
+          'vault.grant-create',
+          {
+            workspaceId,
+            referenceId: created.referenceId,
+            field: 'token',
+            injectionPath: 'gateway-only',
+            destination: origin,
+          },
+          administrator.session
+        )
+      );
+      const sessionGrant = ok(
+        await core.call(
+          'vault.grant-create',
+          {
+            workspaceId,
+            referenceId: created.referenceId,
+            field: 'session',
+            injectionPath: 'gateway-only',
+            destination: origin,
+          },
+          administrator.session
+        )
+      );
+      const bindings = [
+        {
+          slot: 'token',
+          vaultGrantId: tokenGrant.grantId,
+          sink: { kind: 'header', name: 'Authorization' },
+          presentation: 'bearer' as const,
+        },
+        {
+          slot: 'session',
+          vaultGrantId: sessionGrant.grantId,
+          sink: { kind: 'header', name: 'X-Session' },
+        },
+      ];
+
+      const before = localUpstream.observedHeaders.length;
+      const pending = previewDiscovery(core, operator, localUpstream, wsTool, bindings);
+      await eventually('preview admission before delivery', async () => {
+        const audit = ok(
+          await core.call(
+            'audit.workspace-list',
+            { workspaceId, limit: 100 },
+            administrator.session
+          )
+        ).auditEvents as { action: string; summary: string }[];
+        return audit.some(
+          (event) =>
+            event.action === 'administration.mcp-discovery-preview' &&
+            event.summary.includes('started')
+        )
+          ? true
+          : undefined;
+      });
+      ok(
+        await core.call(
+          'vault.secret-rotate',
+          {
+            workspaceId,
+            referenceId: created.referenceId,
+            fields: [
+              { id: 'token', type: 'concealed', value: token },
+              { id: 'session', type: 'concealed', value: `late-session-${randomUUID()}` },
+            ],
+          },
+          administrator.session
+        )
+      );
+      releaseHold?.();
+      const late = await pending;
+      const presented = localUpstream.observedHeaders.slice(before);
+      expect(late.reply.status, late.reply.raw).toBeGreaterThanOrEqual(400);
+      expect(late.reply.status, late.reply.raw).not.toBe(503);
+      expect(late.reply.raw).not.toContain(token);
+      expect(late.reply.raw).not.toContain(session);
+      expect(presented).toEqual([]);
+      expect(enteredHold).toBe(false);
+    } finally {
+      releaseHold?.();
+      await localUpstream.close();
+    }
   });
 
   it('derives omitted Server MCP IDs consistently, preserves completed receipts across replay and restart, rejects conflicts, and rechecks authority on replay (A1, A2)', async () => {
