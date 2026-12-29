@@ -157,6 +157,39 @@ describe('Artifact binary client bindings', () => {
     }
   );
 
+  it.each(['admission', 'upload'])(
+    'sign-out cancels an Artifact import during %s',
+    async (stage) => {
+      let uploads = 0;
+      let observed: AbortSignal | null | undefined;
+      let signingOut = false;
+      const fetcher: typeof fetch = async (input, init) => {
+        const path = new URL(String(input)).pathname;
+        if (path === '/api/auth/sign-out') return Response.json({ success: true });
+        const admission = path === '/api/meta';
+        if (!admission) uploads++;
+        if (!signingOut && stage === (admission ? 'admission' : 'upload')) {
+          signingOut = true;
+          observed = init?.signal;
+          await client.auth.email.signOut();
+        }
+        return admission
+          ? Response.json({
+              protocolVersion: CURRENT_PROTOCOL,
+              capabilities: [],
+              eventFamilies: [],
+            })
+          : Response.json({ artifactId, artifactVersion: 1 }, { status: 201 });
+      };
+      const client = createClient({ baseUrl: 'http://127.0.0.1', fetch: fetcher });
+      await expect(client.artifactFiles.import(metadata, bytes)).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      expect(observed?.aborted).toBe(true);
+      expect(uploads).toBe(stage === 'admission' ? 0 : 1);
+    }
+  );
+
   it('keeps download lazy, preserves invalid UTF-8 bytes, and pins the requested version', async () => {
     let pulls = 0;
     const body = new ReadableStream<Uint8Array>(

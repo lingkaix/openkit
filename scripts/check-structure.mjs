@@ -254,6 +254,11 @@ function main() {
       if (args.root === REPO_ROOT && !args.report) {
         checkLifecycleRepository();
         checkCoreBuild();
+        const transport = 'packages/core-client/src/transport.ts';
+        if (readFileSync(join(REPO_ROOT, transport), 'utf8').includes('await admitContract()'))
+          throw Error(
+            `${transport}: retired await admitContract() loses cancellation. Allowed modules: []`
+          );
       }
       assertNamedPathsExist(args.root);
     } catch (error) {
