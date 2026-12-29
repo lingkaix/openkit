@@ -17,13 +17,13 @@ Find the few changes that most improve quality or speed, inside the product visi
 - AU-6: Questions to ask: Where does the same defect class recur, and why? Where did a decision or design not take effect? Which premise is stale? Which overhead (review rounds, ceremony, duplicate checks, prose) can go? Where does input framing cause poor output? Can a sampled module be rebuilt from Core and its contracts without current code?
 
 ## Output
-- AU-7: At most 5 findings, ranked by value. Each finding: evidence (paths, run IDs, counts), root cause, proposal, expected gain, cost, cheapest validation, level (L0/L1/L2).
+- AU-7: Rank findings by value. Give the evidence for the cause, the consequence and the cheapest way to validate the proposed change.
 - AU-8: Add a stop-doing list and a keep-doing list (short).
 - AU-9: Write the report to `docs/audits/<date>-<audit-id>.md` in neutral wording, with no fleet account or quota detail.
 
 ## Triggers
 - AU-10: Once per release-candidate cycle.
-- AU-11: Stall signals from line 2: one premise ID recorded on two failures, a repeated defect class, a wait past due with no exit.
+- AU-11: Stall signals from line 2: two failures on one premise, a repeated defect class, a wait past due with no exit.
 - AU-12: Engineer request.
 
 ## Handling
@@ -35,3 +35,5 @@ Find the few changes that most improve quality or speed, inside the product visi
 - AU-16: If adoption rate or realized gain stays low over two audits, change the model, the brief, or the trigger. Only the engineer retires an audit trigger.
 
 Trace: AU-1..3 -> D-P14, D-P18; AU-4..6 -> D-P2, D-P16, D-P18 (AU-6 clean-room rebuild: D-P7); AU-7..9 -> D-P18; AU-10..12 -> D-P16, D-P18; AU-13..14 -> D-P18, WCW; AU-15..16 -> D-P17, RT-2.
+
+Enforced-by: judgment.

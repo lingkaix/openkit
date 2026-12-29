@@ -5,6 +5,7 @@ These are the rules for every agent that works in this repository. Read this fil
 Each rule derives from the engineer's two intent documents: `docs/product-vision.md` (product intent) and `docs/engineering-doctrine.md` (engineering intent). Role details are in `docs/roles/`. Path-only rules are in the local `AGENTS.md` of that path.
 
 Rule row format: `ID | rule | enforced-by | traces to`.
+- enforced-by: `check:<path>` names an existing check. `judgment` names a decision a reviewer makes.
 - traces to: doctrine principle IDs `D-P1`..`D-P18`, doctrine sections (`PREM` = Premises of the Method, `RT-n` = ranked trade-off n, `NG` = Non-goals, `WCW` = Who Controls What, `FLOW` = How Intent Flows Down), or a product-vision section (`PV:<section>`). A rule with no trace is a deletion candidate.
 
 ## Terms
@@ -27,7 +28,7 @@ Rule row format: `ID | rule | enforced-by | traces to`.
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
-| R-1 | An agent that works as a role reads this file, then its role file in `docs/roles/`, then the task. If the role file is missing, unreadable, or conflicts with the task, report it before dependent work. | to-build:brief-lint (field `role`) | D-P2 |
+| R-1 | An agent that works as a role reads this file, then its role file in `docs/roles/`, then the task. If the role file is missing, unreadable, or conflicts with the task, report it before dependent work. | judgment | D-P2 |
 | R-2 | Enter through `README.md`. Use `docs/INDEX.md` to find the owner of a concern. Before you work in a directory, read its `README.md` and its local `AGENTS.md` if one exists. For setup, CI, dependencies, generators, deployment, or operations, read `docs/toolchain.md` and the relevant cookbook. Load only what the task type needs (P-7). A rule ID that this file routes to another file binds there; read that home whenever the rule's condition can apply to your task. | check:scripts/generate-doc-index.mjs --check (index is current) + judgment (reading) | D-P2, D-P8 |
 | R-5 | Root `AGENTS.md` stays strictly below 16,384 UTF-8 bytes at every commit, which leaves room for nested `AGENTS.md` files and for clients whose load limit is unmeasured. Text that does not fit moves to a file that this file references or to its owning role or guide file; nothing is dropped. | check:scripts/validate-doc-model.mjs (root byte limit) | D-P2, D-P11 |
 
@@ -37,10 +38,10 @@ Before you change a rule or a design: R-3 `docs/roles/writer.md`. Each important
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
-| H-1 | Authority flows down: the two intent documents, then this file and `docs/roles/`, then Core anchors, then structured contracts and checks, then code. Until v0.2.0 final, an accepted clause archived under DM-8 binds its area at the structured-contract layer until its reviewed successor lands or the engineer retires it. A lower layer never overrides a higher one. Every rule in this file, the role files, and CI traces to an intent document as P-25 defines. | to-build:rule-lint (trace) | FLOW, WCW |
+| H-1 | Authority flows down: the two intent documents, then this file and `docs/roles/`, then Core anchors, then structured contracts and checks, then code. Until v0.2.0 final, an accepted clause archived under DM-8 binds its area at the structured-contract layer until its reviewed successor lands or the engineer retires it. A lower layer never overrides a higher one. Every rule in this file, the role files, and CI traces to an intent document as P-25 defines. | check:tests/agents-rules-structure.test.mjs (rule traces) + judgment | FLOW, WCW |
 | H-2 | Do not modify `docs/product-vision.md` or `docs/engineering-doctrine.md` unless the engineer explicitly requests a change to that document. A general design, architecture, implementation, or alignment request does not authorize it. Agents only propose edits to the two intent documents. | judgment | WCW |
 | H-5 | If two owners of the same concern conflict, or governing intent is ambiguous, do not choose a side. Stop the dependent work and ask the engineer. | judgment | WCW, RT-3 |
-| H-6 | Before you change architecture, design, feature behavior, a public contract, or a durable lifecycle, find its accepted owner (H-1). Implementing or restoring what an owner already decided needs no new decision. An engineer delegation of implementation choices authorizes work inside its stated boundary. A new governing decision needs an accepted owner before production code, test infrastructure, or a public contract changes; investigation and independent work continue meanwhile. | to-build:decision-link (partial) | WCW, D-P6 |
+| H-6 | Before you change architecture, design, feature behavior, a public contract, or a durable lifecycle, find its accepted owner (H-1). Implementing or restoring what an owner already decided needs no new decision. An engineer delegation of implementation choices authorizes work inside its stated boundary. A new governing decision needs an accepted owner before production code, test infrastructure, or a public contract changes; investigation and independent work continue meanwhile. | judgment | WCW, D-P6 |
 | H-8 | Ask the engineer when P-5 or P-6 makes a question L2, for an important residual risk or an unresolved consequential disagreement, or when no credible route remains after a useful probe. State the choice and your recommendation. When local compliance no longer serves the goal, say so at once; do not wait for the primary to notice. Pause only the dependent work. Do not prolong empty work to avoid asking. A completion report never passes a gate that the engineer reserves. | judgment | WCW, RT-3, D-P16 |
 
 ## S. Safety
@@ -79,7 +80,7 @@ Every agent who runs or chooses checks, including a producer of a documentation-
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
 | T-1 | Write repository code, comments, and documentation in English. The only exceptions are the two Chinese meta-instructions in this file (DA-1, T-3), the Product Vision (engineer exception), and localized manuals, which follow the localized-manual rules of the document model. | check:scripts/validate-doc-model.mjs (manual language suffix, partial) | PREM, D-P2 |
-| T-3 | 在输出任何文本时，禁止在一个完整的语句或段落内插入换行符 | judgment (to-build:md-wrap-lint for repository Markdown) | D-P12 |
+| T-3 | 在输出任何文本时，禁止在一个完整的语句或段落内插入换行符 | check:scripts/validate-doc-model.mjs (added Markdown paragraph breaks) + judgment | D-P12 |
 
 Every agent who writes repository text, or requests or writes text for others, including reports to the engineer: T-5, T-6, T-7 `docs/roles/writer.md`.
 
@@ -89,7 +90,7 @@ Every agent who places, classifies, or changes a document: layer table, family t
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
-| DM-1 | Every fact has one home. A second copy is a defect: delete it or link to the home. A conflict between two homes is a defect that a decision record resolves. | to-build:truth-check (duplicate IDs, unresolved links) + judgment | D-P6 |
+| DM-1 | Every fact has one home. A second copy is a defect: delete it or link to the home. A conflict between two homes is a defect that a decision record resolves. | check:tests/agents-rules-structure.test.mjs (duplicate rule IDs) + check:scripts/check-named-core-tests.mjs (named tests) + judgment | D-P6 |
 
 ## K. Other machine-checked rules
 
@@ -103,7 +104,7 @@ Documents, stories, workflows: K-1, K-2, K-3 `docs/roles/writer.md`.
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
-| TC-2 | The scripts in root `package.json` are the only repository command surface; run them as bare `pnpm ...`. `.mise.toml` declares tool versions only and defines no task. Pin a tool there only when the repository uses it. Do not put a `mise exec --` or `mise run` prefix in active guidance, scripts, CI, or container files; `scripts/repo-init.sh` is the only exception. Put the mise shims directory on `PATH` for every shell, agent, and sandbox that runs repository commands. | to-build:toolchain-surface-lint | D-P5, D-P11 |
+| TC-2 | The scripts in root `package.json` are the only repository command surface; run them as bare `pnpm ...`. `.mise.toml` declares tool versions only and defines no task. Pin a tool there only when the repository uses it. Do not put a `mise exec --` or `mise run` prefix in active guidance, scripts, CI, or container files; `scripts/repo-init.sh` is the only exception. Put the mise shims directory on `PATH` for every shell, agent, and sandbox that runs repository commands. | check:scripts/validate-doc-model.mjs (added commands) + check:tests/toolchain-version-mirrors.test.mjs (no mise tasks) + judgment | D-P5, D-P11 |
 
 Every agent who changes a container image, a mirrored tool version, or a dependency, or who installs dependencies or downloads an artifact: TC-3, TC-4 `docs/roles/builder.md`.
 
@@ -129,15 +130,15 @@ Output follows input. The primary chooses the task type first. The type sets wha
 - P-7e review: `docs/roles/reviewer.md`
 - P-7f survey: `docs/roles/coordinator.md`
 
-The primary states the task type and input order, and names playbooks: P-7, P-31 `docs/roles/coordinator.md`. Every delegated unit: P-9, P-10, P-11 `docs/roles/coordinator.md`.
+The primary states the task type and input order, and names playbooks: P-7, P-31 `docs/roles/coordinator.md`. Every delegated unit: P-9, P-10 `docs/roles/coordinator.md`.
 
-A change to a normative unit: P-12, P-13 `docs/roles/writer.md`. Every rule identity and trace: P-25 `docs/roles/writer.md`.
+Decision records and their scope: P-12, P-13 `docs/roles/writer.md`. Every rule identity and trace: P-25 `docs/roles/writer.md`.
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
 | P-18 | A producer never accepts its own consequential work. A reviewer is at least the producer's tier; for kernel, format or safety work it is another model family. | judgment | D-P14 |
 
-Line 2 sweeps (mechanical sweeps and finding rows, P-21..P-24) and Line 3 inquiry (independent audit) are coordinator and auditor duties: see `docs/roles/coordinator.md` and `docs/roles/auditor.md`.
+Line 2 sweeps (checks and finding review, P-21..P-24) and Line 3 inquiry (independent audit) are coordinator and auditor duties: see `docs/roles/coordinator.md` and `docs/roles/auditor.md`.
 
 Every producer: P-20, P-29 `docs/roles/builder.md`.
 

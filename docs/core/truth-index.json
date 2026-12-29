@@ -555,7 +555,7 @@
       "kind": "rule",
       "source": "docs/roles/builder.md:23",
       "projection": true,
-      "enforcedBy": "to-build:brief-lint (field `paths`)",
+      "enforcedBy": "judgment",
       "traces": "D-P2, D-P3, D-P14"
     },
     {
@@ -1354,7 +1354,7 @@
       "kind": "rule",
       "source": "docs/roles/consultant.md:20",
       "projection": true,
-      "enforcedBy": "to-build:brief-lint (fields `gap`, `stance`)",
+      "enforcedBy": "judgment",
       "traces": "D-P2, D-P14"
     },
     {
@@ -1524,7 +1524,7 @@
     {
       "id": "DA-1",
       "kind": "rule",
-      "source": "AGENTS.md:63",
+      "source": "AGENTS.md:62",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P4, RT-5, NG"
@@ -1556,9 +1556,9 @@
     {
       "id": "DM-1",
       "kind": "rule",
-      "source": "AGENTS.md:94",
+      "source": "AGENTS.md:93",
       "projection": true,
-      "enforcedBy": "to-build:truth-check (duplicate IDs, unresolved links) + judgment",
+      "enforcedBy": "check:tests/agents-rules-structure.test.mjs (duplicate rule IDs) + check:scripts/check-named-core-tests.mjs (named tests) + judgment",
       "traces": "D-P6"
     },
     {
@@ -1574,7 +1574,7 @@
       "kind": "rule",
       "source": "docs/roles/writer.md:65",
       "projection": true,
-      "enforcedBy": "to-build:core-content-lint + judgment",
+      "enforcedBy": "judgment",
       "traces": "D-P6, D-P7"
     },
     {
@@ -1582,7 +1582,7 @@
       "kind": "rule",
       "source": "docs/roles/writer.md:66",
       "projection": true,
-      "enforcedBy": "to-build:truth-check (trace present)",
+      "enforcedBy": "check:tests/agents-rules-structure.test.mjs (rule traces) + judgment",
       "traces": "D-P6, D-P9"
     },
     {
@@ -1610,15 +1610,15 @@
     {
       "id": "H-1",
       "kind": "rule",
-      "source": "AGENTS.md:42",
+      "source": "AGENTS.md:41",
       "projection": true,
-      "enforcedBy": "to-build:rule-lint (trace)",
+      "enforcedBy": "check:tests/agents-rules-structure.test.mjs (rule traces) + judgment",
       "traces": "FLOW, WCW"
     },
     {
       "id": "H-2",
       "kind": "rule",
-      "source": "AGENTS.md:43",
+      "source": "AGENTS.md:42",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "WCW"
@@ -1626,7 +1626,7 @@
     {
       "id": "H-5",
       "kind": "rule",
-      "source": "AGENTS.md:44",
+      "source": "AGENTS.md:43",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "WCW, RT-3"
@@ -1634,15 +1634,15 @@
     {
       "id": "H-6",
       "kind": "rule",
-      "source": "AGENTS.md:45",
+      "source": "AGENTS.md:44",
       "projection": true,
-      "enforcedBy": "to-build:decision-link (partial)",
+      "enforcedBy": "judgment",
       "traces": "WCW, D-P6"
     },
     {
       "id": "H-8",
       "kind": "rule",
-      "source": "AGENTS.md:46",
+      "source": "AGENTS.md:45",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "WCW, RT-3, D-P16"
@@ -1784,25 +1784,17 @@
     {
       "id": "P-10",
       "kind": "rule",
-      "source": "docs/roles/coordinator.md:62",
-      "projection": true,
-      "enforcedBy": "to-build:brief-lint (field `failures` required when `type=repair`)",
-      "traces": "D-P2, D-P11, D-P13, D-P15"
-    },
-    {
-      "id": "P-11",
-      "kind": "rule",
       "source": "docs/roles/coordinator.md:63",
       "projection": true,
-      "enforcedBy": "to-build:brief-lint",
-      "traces": "D-P11"
+      "enforcedBy": "judgment",
+      "traces": "D-P2, D-P11, D-P13, D-P15"
     },
     {
       "id": "P-12",
       "kind": "rule",
       "source": "docs/roles/writer.md:69",
       "projection": true,
-      "enforcedBy": "to-build:decision-link (each normative unit changed in the diff appears in the `effects` of a decision in the same change)",
+      "enforcedBy": "judgment",
       "traces": "D-P6, D-P9"
     },
     {
@@ -1810,7 +1802,7 @@
       "kind": "rule",
       "source": "docs/roles/writer.md:70",
       "projection": true,
-      "enforcedBy": "to-build:decision-link (fields, supersede, premise flags)",
+      "enforcedBy": "check:scripts/validate-doc-model.mjs (metadata and sections) + judgment",
       "traces": "D-P9, D-P10"
     },
     {
@@ -1818,13 +1810,13 @@
       "kind": "rule",
       "source": "docs/roles/coordinator.md:64",
       "projection": true,
-      "enforcedBy": "to-build:sweep (repeated recorded premise ID per unit)",
+      "enforcedBy": "judgment",
       "traces": "D-P16"
     },
     {
       "id": "P-18",
       "kind": "rule",
-      "source": "AGENTS.md:140",
+      "source": "AGENTS.md:139",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P14"
@@ -1832,7 +1824,7 @@
     {
       "id": "P-2",
       "kind": "rule",
-      "source": "AGENTS.md:118",
+      "source": "AGENTS.md:117",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P6, D-P15"
@@ -1848,23 +1840,23 @@
     {
       "id": "P-21",
       "kind": "rule",
-      "source": "docs/roles/coordinator.md:38",
+      "source": "docs/roles/coordinator.md:39",
       "projection": true,
-      "enforcedBy": "to-build:sweep",
+      "enforcedBy": "judgment",
       "traces": "D-P11, D-P18"
     },
     {
       "id": "P-22",
       "kind": "rule",
-      "source": "docs/roles/coordinator.md:39",
+      "source": "docs/roles/coordinator.md:40",
       "projection": true,
-      "enforcedBy": "to-build:sweep (wraps existing drift checks)",
+      "enforcedBy": "check:tests/agents-rules-structure.test.mjs + check:scripts/check-lifecycle-contract.mjs (registration) + judgment",
       "traces": "D-P5, D-P6, D-P10, D-P11, D-P18"
     },
     {
       "id": "P-23",
       "kind": "rule",
-      "source": "docs/roles/coordinator.md:40",
+      "source": "docs/roles/coordinator.md:41",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P14, D-P18"
@@ -1872,9 +1864,9 @@
     {
       "id": "P-24",
       "kind": "rule",
-      "source": "docs/roles/coordinator.md:41",
+      "source": "docs/roles/coordinator.md:42",
       "projection": true,
-      "enforcedBy": "to-build:sweep (row fields)",
+      "enforcedBy": "judgment",
       "traces": "D-P18, WCW"
     },
     {
@@ -1882,7 +1874,7 @@
       "kind": "rule",
       "source": "docs/roles/writer.md:71",
       "projection": true,
-      "enforcedBy": "to-build:rule-lint",
+      "enforcedBy": "check:tests/agents-rules-structure.test.mjs",
       "traces": "D-P11, D-P12, D-P18"
     },
     {
@@ -1890,13 +1882,13 @@
       "kind": "rule",
       "source": "docs/roles/coordinator.md:65",
       "projection": true,
-      "enforcedBy": "to-build:sweep (violation count) + gov-docs-eval",
+      "enforcedBy": "judgment",
       "traces": "D-P12, D-P18"
     },
     {
       "id": "P-28",
       "kind": "rule",
-      "source": "AGENTS.md:150",
+      "source": "AGENTS.md:149",
       "projection": true,
       "enforcedBy": "judgment + existing safety checks",
       "traces": "D-P15, WCW"
@@ -1920,15 +1912,15 @@
     {
       "id": "P-31",
       "kind": "rule",
-      "source": "docs/roles/coordinator.md:60",
+      "source": "docs/roles/coordinator.md:61",
       "projection": true,
-      "enforcedBy": "to-build:brief-lint (playbook paths resolve)",
+      "enforcedBy": "judgment",
       "traces": "D-P2, D-P12, PREM"
     },
     {
       "id": "P-5",
       "kind": "rule",
-      "source": "AGENTS.md:122",
+      "source": "AGENTS.md:121",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "WCW, D-P4"
@@ -1936,7 +1928,7 @@
     {
       "id": "P-6",
       "kind": "rule",
-      "source": "AGENTS.md:123",
+      "source": "AGENTS.md:122",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "WCW, RT-1, RT-3, D-P15"
@@ -1944,17 +1936,17 @@
     {
       "id": "P-7",
       "kind": "rule",
-      "source": "docs/roles/coordinator.md:59",
+      "source": "docs/roles/coordinator.md:60",
       "projection": true,
-      "enforcedBy": "to-build:brief-lint (field `type` + `inputs` order)",
+      "enforcedBy": "judgment",
       "traces": "D-P1, D-P2"
     },
     {
       "id": "P-9",
       "kind": "rule",
-      "source": "docs/roles/coordinator.md:61",
+      "source": "docs/roles/coordinator.md:62",
       "projection": true,
-      "enforcedBy": "to-build:brief-lint",
+      "enforcedBy": "judgment",
       "traces": "D-P2, D-P3"
     },
     {
@@ -2400,7 +2392,7 @@
       "kind": "rule",
       "source": "docs/roles/builder.md:54",
       "projection": true,
-      "enforcedBy": "check:scripts/check-structure.mjs (shared-decision copies, import cycles) + to-build:sweep (residue)",
+      "enforcedBy": "check:scripts/check-structure.mjs (shared-decision copies, import cycles) + judgment",
       "traces": "D-P5, D-P6, NG"
     },
     {
@@ -2408,7 +2400,7 @@
       "kind": "rule",
       "source": "docs/roles/builder.md:55",
       "projection": true,
-      "enforcedBy": "check:scripts/check-package-boundaries.mjs (package-to-app imports, runtime-neutral schema packages) + to-build:module-port-lint (cross-module public entry points)",
+      "enforcedBy": "check:scripts/check-package-boundaries.mjs (package-to-app imports, runtime-neutral schema packages) + check:scripts/check-structure.mjs (mapped production modules)",
       "traces": "D-P8, D-P11"
     },
     {
@@ -2416,7 +2408,7 @@
       "kind": "rule",
       "source": "docs/roles/builder.md:56",
       "projection": true,
-      "enforcedBy": "to-build:decision-link (partial)",
+      "enforcedBy": "judgment",
       "traces": "D-P6"
     },
     {
@@ -2430,15 +2422,15 @@
     {
       "id": "R-1",
       "kind": "rule",
-      "source": "AGENTS.md:32",
+      "source": "AGENTS.md:31",
       "projection": true,
-      "enforcedBy": "to-build:brief-lint (field `role`)",
+      "enforcedBy": "judgment",
       "traces": "D-P2"
     },
     {
       "id": "R-2",
       "kind": "rule",
-      "source": "AGENTS.md:33",
+      "source": "AGENTS.md:32",
       "projection": true,
       "enforcedBy": "check:scripts/generate-doc-index.mjs --check (index is current) + judgment (reading)",
       "traces": "D-P2, D-P8"
@@ -2448,7 +2440,7 @@
       "kind": "rule",
       "source": "docs/roles/writer.md:75",
       "projection": true,
-      "enforcedBy": "to-build:decision-link (effects query, including older Affected Owners)",
+      "enforcedBy": "judgment",
       "traces": "D-P9"
     },
     {
@@ -2456,13 +2448,13 @@
       "kind": "rule",
       "source": "docs/roles/writer.md:76",
       "projection": true,
-      "enforcedBy": "to-build:sweep (duplicates)",
+      "enforcedBy": "judgment",
       "traces": "D-P8, D-P12"
     },
     {
       "id": "R-5",
       "kind": "rule",
-      "source": "AGENTS.md:34",
+      "source": "AGENTS.md:33",
       "projection": true,
       "enforcedBy": "check:scripts/validate-doc-model.mjs (root byte limit)",
       "traces": "D-P2, D-P11"
@@ -2472,7 +2464,7 @@
       "kind": "rule",
       "source": "docs/roles/README.md:24",
       "projection": true,
-      "enforcedBy": "to-build:brief-lint (field `role`)",
+      "enforcedBy": "judgment",
       "traces": "D-P2"
     },
     {
@@ -2496,7 +2488,7 @@
       "kind": "rule",
       "source": "docs/roles/README.md:32",
       "projection": true,
-      "enforcedBy": "to-build:decision-link",
+      "enforcedBy": "judgment",
       "traces": "D-P6, D-P9"
     },
     {
@@ -2512,7 +2504,7 @@
       "kind": "rule",
       "source": "docs/roles/researcher.md:19",
       "projection": true,
-      "enforcedBy": "to-build:sweep (residue)",
+      "enforcedBy": "judgment",
       "traces": "D-P9"
     },
     {
@@ -2680,7 +2672,7 @@
     {
       "id": "S-1",
       "kind": "rule",
-      "source": "AGENTS.md:52",
+      "source": "AGENTS.md:51",
       "projection": true,
       "enforcedBy": "judgment + check:scripts/check-security.mjs",
       "traces": "D-P15, RT-1"
@@ -2688,7 +2680,7 @@
     {
       "id": "S-2",
       "kind": "rule",
-      "source": "AGENTS.md:53",
+      "source": "AGENTS.md:52",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P15"
@@ -2696,7 +2688,7 @@
     {
       "id": "S-3",
       "kind": "rule",
-      "source": "AGENTS.md:54",
+      "source": "AGENTS.md:53",
       "projection": true,
       "enforcedBy": "check:scripts/check-secrets.mjs (commits only; pre-commit and CI)",
       "traces": "D-P15"
@@ -2704,7 +2696,7 @@
     {
       "id": "S-4",
       "kind": "rule",
-      "source": "AGENTS.md:55",
+      "source": "AGENTS.md:54",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P15, D-P11"
@@ -2712,7 +2704,7 @@
     {
       "id": "S-5",
       "kind": "rule",
-      "source": "AGENTS.md:56",
+      "source": "AGENTS.md:55",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P8, D-P15"
@@ -2720,7 +2712,7 @@
     {
       "id": "S-6",
       "kind": "rule",
-      "source": "AGENTS.md:57",
+      "source": "AGENTS.md:56",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P15, D-P13"
@@ -2728,7 +2720,7 @@
     {
       "id": "T-1",
       "kind": "rule",
-      "source": "AGENTS.md:83",
+      "source": "AGENTS.md:82",
       "projection": true,
       "enforcedBy": "check:scripts/validate-doc-model.mjs (manual language suffix, partial)",
       "traces": "PREM, D-P2"
@@ -2736,9 +2728,9 @@
     {
       "id": "T-3",
       "kind": "rule",
-      "source": "AGENTS.md:84",
+      "source": "AGENTS.md:83",
       "projection": true,
-      "enforcedBy": "judgment (to-build:md-wrap-lint for repository Markdown)",
+      "enforcedBy": "check:scripts/validate-doc-model.mjs (added Markdown paragraph breaks) + judgment",
       "traces": "D-P12"
     },
     {
@@ -2754,7 +2746,7 @@
       "kind": "rule",
       "source": "docs/roles/writer.md:78",
       "projection": true,
-      "enforcedBy": "to-build:decision-link",
+      "enforcedBy": "judgment",
       "traces": "D-P9"
     },
     {
@@ -2858,7 +2850,7 @@
       "kind": "rule",
       "source": "docs/roles/test-author.md:27",
       "projection": true,
-      "enforcedBy": "to-build:test-state-lint (optional)",
+      "enforcedBy": "check:scripts/validate-test-governance.mjs (SQL and configuration writes) + judgment",
       "traces": "D-P6, D-P13"
     },
     {
@@ -2888,9 +2880,9 @@
     {
       "id": "TC-2",
       "kind": "rule",
-      "source": "AGENTS.md:108",
+      "source": "AGENTS.md:107",
       "projection": true,
-      "enforcedBy": "to-build:toolchain-surface-lint",
+      "enforcedBy": "check:scripts/validate-doc-model.mjs (added commands) + check:tests/toolchain-version-mirrors.test.mjs (no mise tasks) + judgment",
       "traces": "D-P5, D-P11"
     },
     {
@@ -2954,7 +2946,7 @@
       "kind": "rule",
       "source": "docs/roles/test-author.md:48",
       "projection": true,
-      "enforcedBy": "to-build:test-tag-lint + to-build:public-seam-lint (public imports)",
+      "enforcedBy": "check:scripts/check-named-core-tests.mjs (Core citations) + judgment",
       "traces": "D-P6, D-P7, D-P8"
     },
     {
@@ -3002,7 +2994,7 @@
       "kind": "rule",
       "source": "docs/roles/builder.md:47",
       "projection": true,
-      "enforcedBy": "to-build:sweep (finding rows)",
+      "enforcedBy": "judgment",
       "traces": "D-P3, D-P18"
     },
     {
@@ -3010,7 +3002,7 @@
       "kind": "rule",
       "source": "docs/roles/builder.md:48",
       "projection": true,
-      "enforcedBy": "to-build:sweep (residue)",
+      "enforcedBy": "judgment",
       "traces": "D-P9, D-P6"
     },
     {
@@ -3104,7 +3096,7 @@
       "kind": "rule",
       "source": "docs/roles/writer.md:23",
       "projection": true,
-      "enforcedBy": "to-build:rule-lint (identifiers, partial)",
+      "enforcedBy": "judgment",
       "traces": "D-P7, D-P3"
     },
     {
@@ -3375,19 +3367,19 @@
       "kind": "rule-trace",
       "from": "DA-1",
       "to": "D-P4",
-      "source": "AGENTS.md:63"
+      "source": "AGENTS.md:62"
     },
     {
       "kind": "rule-trace",
       "from": "DA-1",
       "to": "NG",
-      "source": "AGENTS.md:63"
+      "source": "AGENTS.md:62"
     },
     {
       "kind": "rule-trace",
       "from": "DA-1",
       "to": "RT-5",
-      "source": "AGENTS.md:63"
+      "source": "AGENTS.md:62"
     },
     {
       "kind": "rule-trace",
@@ -3429,7 +3421,7 @@
       "kind": "rule-trace",
       "from": "DM-1",
       "to": "D-P6",
-      "source": "AGENTS.md:94"
+      "source": "AGENTS.md:93"
     },
     {
       "kind": "rule-trace",
@@ -3501,61 +3493,61 @@
       "kind": "rule-trace",
       "from": "H-1",
       "to": "FLOW",
-      "source": "AGENTS.md:42"
+      "source": "AGENTS.md:41"
     },
     {
       "kind": "rule-trace",
       "from": "H-1",
       "to": "WCW",
-      "source": "AGENTS.md:42"
+      "source": "AGENTS.md:41"
     },
     {
       "kind": "rule-trace",
       "from": "H-2",
       "to": "WCW",
+      "source": "AGENTS.md:42"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "H-5",
+      "to": "RT-3",
       "source": "AGENTS.md:43"
     },
     {
       "kind": "rule-trace",
       "from": "H-5",
-      "to": "RT-3",
-      "source": "AGENTS.md:44"
-    },
-    {
-      "kind": "rule-trace",
-      "from": "H-5",
       "to": "WCW",
-      "source": "AGENTS.md:44"
+      "source": "AGENTS.md:43"
     },
     {
       "kind": "rule-trace",
       "from": "H-6",
       "to": "D-P6",
-      "source": "AGENTS.md:45"
+      "source": "AGENTS.md:44"
     },
     {
       "kind": "rule-trace",
       "from": "H-6",
       "to": "WCW",
-      "source": "AGENTS.md:45"
+      "source": "AGENTS.md:44"
     },
     {
       "kind": "rule-trace",
       "from": "H-8",
       "to": "D-P16",
-      "source": "AGENTS.md:46"
+      "source": "AGENTS.md:45"
     },
     {
       "kind": "rule-trace",
       "from": "H-8",
       "to": "RT-3",
-      "source": "AGENTS.md:46"
+      "source": "AGENTS.md:45"
     },
     {
       "kind": "rule-trace",
       "from": "H-8",
       "to": "WCW",
-      "source": "AGENTS.md:46"
+      "source": "AGENTS.md:45"
     },
     {
       "kind": "rule-trace",
@@ -3705,30 +3697,24 @@
       "kind": "rule-trace",
       "from": "P-10",
       "to": "D-P11",
-      "source": "docs/roles/coordinator.md:62"
+      "source": "docs/roles/coordinator.md:63"
     },
     {
       "kind": "rule-trace",
       "from": "P-10",
       "to": "D-P13",
-      "source": "docs/roles/coordinator.md:62"
+      "source": "docs/roles/coordinator.md:63"
     },
     {
       "kind": "rule-trace",
       "from": "P-10",
       "to": "D-P15",
-      "source": "docs/roles/coordinator.md:62"
+      "source": "docs/roles/coordinator.md:63"
     },
     {
       "kind": "rule-trace",
       "from": "P-10",
       "to": "D-P2",
-      "source": "docs/roles/coordinator.md:62"
-    },
-    {
-      "kind": "rule-trace",
-      "from": "P-11",
-      "to": "D-P11",
       "source": "docs/roles/coordinator.md:63"
     },
     {
@@ -3765,19 +3751,19 @@
       "kind": "rule-trace",
       "from": "P-18",
       "to": "D-P14",
-      "source": "AGENTS.md:140"
+      "source": "AGENTS.md:139"
     },
     {
       "kind": "rule-trace",
       "from": "P-2",
       "to": "D-P15",
-      "source": "AGENTS.md:118"
+      "source": "AGENTS.md:117"
     },
     {
       "kind": "rule-trace",
       "from": "P-2",
       "to": "D-P6",
-      "source": "AGENTS.md:118"
+      "source": "AGENTS.md:117"
     },
     {
       "kind": "rule-trace",
@@ -3801,67 +3787,67 @@
       "kind": "rule-trace",
       "from": "P-21",
       "to": "D-P11",
-      "source": "docs/roles/coordinator.md:38"
+      "source": "docs/roles/coordinator.md:39"
     },
     {
       "kind": "rule-trace",
       "from": "P-21",
       "to": "D-P18",
-      "source": "docs/roles/coordinator.md:38"
+      "source": "docs/roles/coordinator.md:39"
     },
     {
       "kind": "rule-trace",
       "from": "P-22",
       "to": "D-P10",
-      "source": "docs/roles/coordinator.md:39"
+      "source": "docs/roles/coordinator.md:40"
     },
     {
       "kind": "rule-trace",
       "from": "P-22",
       "to": "D-P11",
-      "source": "docs/roles/coordinator.md:39"
+      "source": "docs/roles/coordinator.md:40"
     },
     {
       "kind": "rule-trace",
       "from": "P-22",
       "to": "D-P18",
-      "source": "docs/roles/coordinator.md:39"
+      "source": "docs/roles/coordinator.md:40"
     },
     {
       "kind": "rule-trace",
       "from": "P-22",
       "to": "D-P5",
-      "source": "docs/roles/coordinator.md:39"
+      "source": "docs/roles/coordinator.md:40"
     },
     {
       "kind": "rule-trace",
       "from": "P-22",
       "to": "D-P6",
-      "source": "docs/roles/coordinator.md:39"
+      "source": "docs/roles/coordinator.md:40"
     },
     {
       "kind": "rule-trace",
       "from": "P-23",
       "to": "D-P14",
-      "source": "docs/roles/coordinator.md:40"
+      "source": "docs/roles/coordinator.md:41"
     },
     {
       "kind": "rule-trace",
       "from": "P-23",
       "to": "D-P18",
-      "source": "docs/roles/coordinator.md:40"
+      "source": "docs/roles/coordinator.md:41"
     },
     {
       "kind": "rule-trace",
       "from": "P-24",
       "to": "D-P18",
-      "source": "docs/roles/coordinator.md:41"
+      "source": "docs/roles/coordinator.md:42"
     },
     {
       "kind": "rule-trace",
       "from": "P-24",
       "to": "WCW",
-      "source": "docs/roles/coordinator.md:41"
+      "source": "docs/roles/coordinator.md:42"
     },
     {
       "kind": "rule-trace",
@@ -3897,13 +3883,13 @@
       "kind": "rule-trace",
       "from": "P-28",
       "to": "D-P15",
-      "source": "AGENTS.md:150"
+      "source": "AGENTS.md:149"
     },
     {
       "kind": "rule-trace",
       "from": "P-28",
       "to": "WCW",
-      "source": "AGENTS.md:150"
+      "source": "AGENTS.md:149"
     },
     {
       "kind": "rule-trace",
@@ -3939,79 +3925,79 @@
       "kind": "rule-trace",
       "from": "P-31",
       "to": "D-P12",
-      "source": "docs/roles/coordinator.md:60"
+      "source": "docs/roles/coordinator.md:61"
     },
     {
       "kind": "rule-trace",
       "from": "P-31",
       "to": "D-P2",
-      "source": "docs/roles/coordinator.md:60"
+      "source": "docs/roles/coordinator.md:61"
     },
     {
       "kind": "rule-trace",
       "from": "P-31",
       "to": "PREM",
-      "source": "docs/roles/coordinator.md:60"
+      "source": "docs/roles/coordinator.md:61"
     },
     {
       "kind": "rule-trace",
       "from": "P-5",
       "to": "D-P4",
-      "source": "AGENTS.md:122"
+      "source": "AGENTS.md:121"
     },
     {
       "kind": "rule-trace",
       "from": "P-5",
       "to": "WCW",
-      "source": "AGENTS.md:122"
+      "source": "AGENTS.md:121"
     },
     {
       "kind": "rule-trace",
       "from": "P-6",
       "to": "D-P15",
-      "source": "AGENTS.md:123"
+      "source": "AGENTS.md:122"
     },
     {
       "kind": "rule-trace",
       "from": "P-6",
       "to": "RT-1",
-      "source": "AGENTS.md:123"
+      "source": "AGENTS.md:122"
     },
     {
       "kind": "rule-trace",
       "from": "P-6",
       "to": "RT-3",
-      "source": "AGENTS.md:123"
+      "source": "AGENTS.md:122"
     },
     {
       "kind": "rule-trace",
       "from": "P-6",
       "to": "WCW",
-      "source": "AGENTS.md:123"
+      "source": "AGENTS.md:122"
     },
     {
       "kind": "rule-trace",
       "from": "P-7",
       "to": "D-P1",
-      "source": "docs/roles/coordinator.md:59"
+      "source": "docs/roles/coordinator.md:60"
     },
     {
       "kind": "rule-trace",
       "from": "P-7",
       "to": "D-P2",
-      "source": "docs/roles/coordinator.md:59"
+      "source": "docs/roles/coordinator.md:60"
     },
     {
       "kind": "rule-trace",
       "from": "P-9",
       "to": "D-P2",
-      "source": "docs/roles/coordinator.md:61"
+      "source": "docs/roles/coordinator.md:62"
     },
     {
       "kind": "rule-trace",
       "from": "P-9",
       "to": "D-P3",
-      "source": "docs/roles/coordinator.md:61"
+      "source": "docs/roles/coordinator.md:62"
     },
     {
       "kind": "rule-trace",
@@ -4065,19 +4051,19 @@
       "kind": "rule-trace",
       "from": "R-1",
       "to": "D-P2",
-      "source": "AGENTS.md:32"
+      "source": "AGENTS.md:31"
     },
     {
       "kind": "rule-trace",
       "from": "R-2",
       "to": "D-P2",
-      "source": "AGENTS.md:33"
+      "source": "AGENTS.md:32"
     },
     {
       "kind": "rule-trace",
       "from": "R-2",
       "to": "D-P8",
-      "source": "AGENTS.md:33"
+      "source": "AGENTS.md:32"
     },
     {
       "kind": "rule-trace",
@@ -4101,13 +4087,13 @@
       "kind": "rule-trace",
       "from": "R-5",
       "to": "D-P11",
-      "source": "AGENTS.md:34"
+      "source": "AGENTS.md:33"
     },
     {
       "kind": "rule-trace",
       "from": "R-5",
       "to": "D-P2",
-      "source": "AGENTS.md:34"
+      "source": "AGENTS.md:33"
     },
     {
       "kind": "rule-trace",
@@ -4305,79 +4291,79 @@
       "kind": "rule-trace",
       "from": "S-1",
       "to": "D-P15",
-      "source": "AGENTS.md:52"
+      "source": "AGENTS.md:51"
     },
     {
       "kind": "rule-trace",
       "from": "S-1",
       "to": "RT-1",
-      "source": "AGENTS.md:52"
+      "source": "AGENTS.md:51"
     },
     {
       "kind": "rule-trace",
       "from": "S-2",
       "to": "D-P15",
-      "source": "AGENTS.md:53"
+      "source": "AGENTS.md:52"
     },
     {
       "kind": "rule-trace",
       "from": "S-3",
       "to": "D-P15",
-      "source": "AGENTS.md:54"
+      "source": "AGENTS.md:53"
     },
     {
       "kind": "rule-trace",
       "from": "S-4",
       "to": "D-P11",
-      "source": "AGENTS.md:55"
+      "source": "AGENTS.md:54"
     },
     {
       "kind": "rule-trace",
       "from": "S-4",
       "to": "D-P15",
+      "source": "AGENTS.md:54"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "S-5",
+      "to": "D-P15",
       "source": "AGENTS.md:55"
     },
     {
       "kind": "rule-trace",
       "from": "S-5",
-      "to": "D-P15",
-      "source": "AGENTS.md:56"
-    },
-    {
-      "kind": "rule-trace",
-      "from": "S-5",
       "to": "D-P8",
-      "source": "AGENTS.md:56"
+      "source": "AGENTS.md:55"
     },
     {
       "kind": "rule-trace",
       "from": "S-6",
       "to": "D-P13",
-      "source": "AGENTS.md:57"
+      "source": "AGENTS.md:56"
     },
     {
       "kind": "rule-trace",
       "from": "S-6",
       "to": "D-P15",
-      "source": "AGENTS.md:57"
+      "source": "AGENTS.md:56"
     },
     {
       "kind": "rule-trace",
       "from": "T-1",
       "to": "D-P2",
-      "source": "AGENTS.md:83"
+      "source": "AGENTS.md:82"
     },
     {
       "kind": "rule-trace",
       "from": "T-1",
       "to": "PREM",
-      "source": "AGENTS.md:83"
+      "source": "AGENTS.md:82"
     },
     {
       "kind": "rule-trace",
       "from": "T-3",
       "to": "D-P12",
-      "source": "AGENTS.md:84"
+      "source": "AGENTS.md:83"
     },
     {
       "kind": "rule-trace",
@@ -4563,13 +4549,13 @@
       "kind": "rule-trace",
       "from": "TC-2",
       "to": "D-P11",
-      "source": "AGENTS.md:108"
+      "source": "AGENTS.md:107"
     },
     {
       "kind": "rule-trace",
       "from": "TC-2",
       "to": "D-P5",
-      "source": "AGENTS.md:108"
+      "source": "AGENTS.md:107"
     },
     {
       "kind": "rule-trace",

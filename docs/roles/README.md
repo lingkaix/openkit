@@ -21,7 +21,7 @@ For one reviewed, current-model repository example per common work type, read [e
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
-| RL-1 | Dispatch a role with a structured brief (P-9 in `docs/roles/coordinator.md`) that names the role file. The agent reads AGENTS.md, then its role file, then the task (R-1). | to-build:brief-lint (field `role`) | D-P2 |
+| RL-1 | The primary names the role and its remit in the brief (P-9 in `docs/roles/coordinator.md`). Apply R-1 before work. | judgment | D-P2 |
 | RL-2 | No harness keeps a copy or adapter of a role. A runtime without the checkout gets the role file text inside its dispatch; that text is transient, not a maintained copy. | judgment | D-P6 |
 | RL-3 | Model, family, and tier bindings live in the coordinator's private fleet file, not in the repository. | judgment | D-P6, PREM |
 
@@ -29,4 +29,4 @@ For one reviewed, current-model repository example per common work type, read [e
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
-| RL-4 | Edit the role file. A role file ranks below AGENTS.md; resolve a conflict by correcting the role file. Adding or removing a role changes this index and its decision record in the same change (P-12 in `docs/roles/writer.md`). | to-build:decision-link | D-P6, D-P9 |
+| RL-4 | Edit the role file. A role file ranks below AGENTS.md; resolve a conflict by correcting the role file. Adding or removing a role changes this index and its decision record in the same change (P-12 in `docs/roles/writer.md`). | judgment | D-P6, D-P9 |
