@@ -2867,8 +2867,6 @@ const vaultOperations = {
     bindSubject: () => 'core',
     authorize: () => ({ allowed: true as const, grant: null }),
     validateOutput: (value: unknown) => value as ServerConnectorGrantEligibility | null,
-    handler: (ctx: StorageReadContext, input: ServerConnectorGrantCheck) =>
-      inspectServerConnectorGrantInTx(ctx.tx, input, Date.now()),
   },
 
   providerConfigHead: {

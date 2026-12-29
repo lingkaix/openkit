@@ -165,7 +165,6 @@ export async function inspectPersonActionGrants(
       : ({ ownerScope: 'workspace', workspaceId: input.scope.workspaceId } as const);
   for (const binding of input.credentialBindings) {
     const grant = await getVaultGrantOffMain(dataRoot, owner, binding.vaultGrantId);
-    const reference = grant && (await getGrantedReferenceOffMain(dataRoot, grant));
     if (
       !grant ||
       !reference ||
@@ -675,9 +674,7 @@ export async function inspectConnectorGrantMetadata(
         secretVersion: null,
       };
     }
-    return { usable: true, reason: 'active', grantId, ...verified };
   }
-  const reference = await getGrantedReferenceOffMain(dataRoot, grant);
   if (!reference || reference.status !== 'active') {
     return {
       usable: false,
@@ -687,14 +684,6 @@ export async function inspectConnectorGrantMetadata(
       secretVersion: null,
     };
   }
-  return {
-    usable: true,
-    ...(grant.field ? { field: grant.field } : {}),
-    reason: 'active',
-    grantId,
-    referenceId: reference.referenceId,
-    secretVersion: reference.currentVersion,
-  };
 }
 
 /** Opens the audience-bound Vault credential for one HTTP-OpenAPI connector call. */
