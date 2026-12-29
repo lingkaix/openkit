@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { parseAgentManifestsFromEntries } from './agents-loader.js';
+import { agentKindDescriptor } from './config-kind-descriptors.js';
 import { readConfigTreeSync } from './runtime-config-file-ops.js';
 
 /**
@@ -53,6 +54,29 @@ function loadAgentManifests(dataRoot: string) {
 }
 
 describe('agent manifest MCP entries', () => {
+  it('rejects executable or credential-bearing MCP entries on a standing Agent', () => {
+    const key = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: 'agent_unsafe_mcp',
+    } as const;
+    const document = {
+      schemaVersion: 2,
+      id: key.instanceId,
+      displayName: 'MCP selection',
+      models: logicalModels(),
+      runtime: workerRuntime(),
+      mcp: [{ id: 'github' }],
+    };
+    expect(agentKindDescriptor.parseDocument(document, key).document.mcp).toEqual(document.mcp);
+    for (const field of [{ command: 'git' }, { credentialRef: 'env:GITHUB_TOKEN' }]) {
+      expect(() =>
+        agentKindDescriptor.parseDocument({ ...document, mcp: [{ id: 'github', ...field }] }, key)
+      ).toThrow(/Unrecognized key/);
+    }
+  });
+
   it('rejects executable or credential-bearing MCP entries', () => {
     const { dataRoot, agentsRoot } = createAgentRoot();
     writeFileSync(

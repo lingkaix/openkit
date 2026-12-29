@@ -547,6 +547,45 @@ describe('real Task Mode worker L3 test policy', () => {
     }
   });
 
+  it('does not start a Task when a published repository is missing from the active sources', async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), 'openkit-task-missing-source-'));
+    const fixture = createPassingTaskModeFixture({
+      workerImageRef: 'example.invalid/openkit-worker:test',
+    });
+    const admin = fixture.clients.admin.operations;
+    let published = false;
+    let starts = 0;
+    admin['config.read'] = async () => ({
+      targetGeneration: 'generation',
+      currentRevisionId: published ? 'published' : null,
+      document: published ? { schemaVersion: 2, sources: [] } : null,
+    });
+    admin['config.validate'] = async () => ({ valid: true });
+    admin['config.apply'] = async () => {
+      published = true;
+      return { outcome: 'active', revisionId: 'published' };
+    };
+    fixture.clients.core.operations['task.start'] = async () => {
+      starts += 1;
+      throw new Error('Task started before the repository was available.');
+    };
+    try {
+      await assert.rejects(
+        runTaskModeRealWorkerTest({
+          clients: fixture.clients,
+          configureRuntime: async () => ({ providerId: 'openai_codex' }),
+          env: enabledTaskModeEnv({ OPENKIT_L6_EVIDENCE_DIR: join(tempRoot, 'evidence') }),
+          stdout: () => {},
+        }),
+        /workspace data source/i
+      );
+      assert.equal(published, true);
+      assert.equal(starts, 0);
+    } finally {
+      rmSync(tempRoot, { force: true, recursive: true });
+    }
+  });
+
   it('creates the fixed remote Git catalog before safe reload and product Task start', async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), 'openkit-task-remote-git-'));
     const evidenceDir = join(tempRoot, 'evidence');
