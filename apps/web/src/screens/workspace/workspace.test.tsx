@@ -5832,7 +5832,7 @@ describe('Knowledge (board 14)', () => {
       await retryScopedAlert(
         user,
         document.body,
-        /couldn't (save that entry|save those changes|remove that entry)/i,
+        operation === 'delete' ? /couldn't remove that entry/i : /couldn't confirm.*save/i,
         privateText
       );
       await waitFor(() => expect(mutation).toHaveBeenCalledTimes(2));

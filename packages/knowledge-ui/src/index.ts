@@ -8,6 +8,7 @@ export {
   type KnowledgeRead,
   type KnowledgeSearchPage,
   type KnowledgeVersionConflict,
+  UnknownKnowledgeSave,
 } from './client';
 export {
   KnowledgeBrowser,

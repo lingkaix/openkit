@@ -1,5 +1,8 @@
 import type { CoreClient } from '@openkit/core-client';
+import { KnowledgeBrowser } from '@openkit/knowledge-ui';
 import { QueryClient } from '@tanstack/react-query';
+import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { KNOWLEDGE_NOTEBOOK_PAGE_LIMIT, workspaceKeys } from './data';
 import { createOpenKitKnowledgeClient } from './knowledge-client';
@@ -129,6 +132,35 @@ describe('OpenKit knowledge cursor', () => {
       version: 'v2',
     });
     expect(await adapter.read('later')).toMatchObject({ body: 'Notes', version: 'v2' });
+  });
+
+  it('checks the same page edit after a lost reply and keeps later typing', async () => {
+    const user = userEvent.setup();
+    const update = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Reply lost'))
+      .mockResolvedValue({ notebookRevision: 'v2' });
+    const adapter = createOpenKitKnowledgeClient({
+      core: client({ 'knowledge.notebook.update': update }),
+      workspaceId: WORKSPACE_ID,
+      pages: [{ ...page('one'), content: '---\ntitle: First\n---\nNotes' }],
+      revision: 'v1',
+    });
+    render(<KnowledgeBrowser client={adapter} parentId={null} />);
+    const click = async (name: string) => user.click(await screen.findByRole('button', { name }));
+    await click('First');
+    await click('Edit');
+    const body = screen.getByRole('textbox', { name: 'Page body' });
+    await user.type(body, ' to share');
+    await click('Save');
+    expect(await screen.findByRole('alert')).toHaveTextContent(/confirm|unknown/i);
+    await user.type(body, ' later');
+    await click('Retry saved page edit');
+    await screen.findByRole('button', { name: 'Save' });
+    expect(body).toHaveValue('Notes to share later');
+    const original = update.mock.calls[0]?.[0];
+    expect(original.requestId).toBeTruthy();
+    expect(update.mock.calls[1]?.[0]).toEqual(original);
   });
 
   it('reopens the saved text and revision while keeping a later page available', async () => {

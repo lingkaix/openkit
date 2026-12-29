@@ -37,6 +37,13 @@ export interface KnowledgeVersionConflict {
   currentVersion: string;
 }
 
+/** The host can retry the original save after it loses the response. */
+export class UnknownKnowledgeSave extends Error {
+  constructor(readonly retry: () => Promise<{ version: string }>) {
+    super("Couldn't confirm the save. Retry the original edit before saving more changes.");
+  }
+}
+
 /** Host adapter. OpenKit and omni each implement this and nothing else. */
 export interface KnowledgeClient {
   list(parentId: string | null, cursor?: string): Promise<KnowledgeListPage>;

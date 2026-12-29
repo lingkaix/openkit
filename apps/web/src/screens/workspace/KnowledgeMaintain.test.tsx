@@ -1032,7 +1032,7 @@ function register_knowledge_source_link_test_tsx_2() {
       await user.click(screen.getByRole('button', { name: /Registered source/i }));
       await user.click(await screen.findByRole('option', { name: SELECTED_SOURCE.title }));
       await user.click(screen.getByRole('button', { name: 'Save' }));
-      expect(await screen.findByText("Couldn't save that entry.")).toBeVisible();
+      expect(await screen.findByText(/couldn't confirm.*save/i)).toBeVisible();
       await user.clear(screen.getByRole('textbox', { name: 'Title' }));
       await user.paste('Changed draft title');
       fixture.setSources([SOURCE_A]);
@@ -1042,7 +1042,7 @@ function register_knowledge_source_link_test_tsx_2() {
         });
       });
       const retry = within(
-        screen.getByText("Couldn't save that entry.").closest<HTMLElement>('[role="alert"]')!
+        screen.getByText(/couldn't confirm.*save/i).closest<HTMLElement>('[role="alert"]')!
       ).getByRole('button', { name: 'Try again' });
       await waitFor(() => expect(retry).toBeEnabled());
       await user.click(retry);

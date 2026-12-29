@@ -12,6 +12,7 @@ import {
   TextField,
 } from '../../primitives';
 import { workspaceKeys } from './data';
+import { knowledgeSaveUnconfirmed } from './knowledge-client';
 import {
   isKnowledgePageState,
   KNOWLEDGE_PAGE_STATES,
@@ -93,6 +94,7 @@ export function NotebookPageEditor(props: NotebookPageEditorProps) {
   const blocked = connection.checking || connection.failed || update.isPending;
   const frozen = intent !== null;
   const unchanged = editedContent === base.content;
+  const unknownResult = update.isError && knowledgeSaveUnconfirmed(update.error);
   const cause =
     update.error instanceof ApiCallError
       ? update.error.code === 'recovery_required'

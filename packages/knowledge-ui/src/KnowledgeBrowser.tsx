@@ -6,6 +6,7 @@ import {
   type KnowledgeClient,
   type KnowledgeNode,
   type KnowledgeRead,
+  UnknownKnowledgeSave,
 } from './client';
 import './knowledge.css';
 
@@ -108,6 +109,10 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
   const [searchOpen, setSearchOpen] = useState(false);
   const [draft, setDraft] = useState<string | null>(null);
   const [saving, setSaving] = useState<string | null>(null);
+  const [unconfirmed, setUnconfirmed] = useState<{
+    draft: string;
+    retry: UnknownKnowledgeSave['retry'];
+  } | null>(null);
   const [status, setStatus] = useState<string | null>(null);
 
   const openFolder = useCallback((id: string | null) => {
@@ -174,6 +179,7 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
         setRequested(null);
         setShowList(false);
         setSelected(opened);
+        setUnconfirmed(null);
         setDraft(null);
       },
       () => {
@@ -203,22 +209,29 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
     if (!selected || draft === null) return;
     setRequested(null);
     setStatus(null);
-    setSaving(draft);
-    const body = editedKnowledgeText(selected.body ?? '', draft);
+    const submitted = unconfirmed?.draft ?? draft;
+    setSaving(submitted);
+    const body = editedKnowledgeText(selected.body ?? '', submitted);
     void writes.run(
-      () => client.saveText(selected.node.id, body, selected.version),
+      unconfirmed?.retry ?? (() => client.saveText(selected.node.id, body, selected.version)),
       (saved) => {
         setSaving(null);
         setSelected({ ...selected, body, version: saved.version });
-        setDraft((current) => (current === draft ? null : current));
+        setUnconfirmed(null);
+        setDraft((current) => (current === submitted ? null : current));
       },
       (error) => {
         setSaving(null);
         setRequested(null);
+        setUnconfirmed(
+          error instanceof UnknownKnowledgeSave ? { draft: submitted, retry: error.retry } : null
+        );
         setStatus(
-          isKnowledgeVersionConflict(error)
-            ? `This page changed. Current version ${error.currentVersion}.`
-            : 'Could not save this page.'
+          error instanceof UnknownKnowledgeSave
+            ? error.message
+            : isKnowledgeVersionConflict(error)
+              ? `This page changed. Current version ${error.currentVersion}.`
+              : 'Could not save this page.'
         );
       }
     );
@@ -375,7 +388,7 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
                     <TextArea rows={10} />
                   </TextField>
                   <Button isDisabled={saving !== null} onPress={save}>
-                    Save
+                    {unconfirmed ? 'Retry saved page edit' : 'Save'}
                   </Button>
                 </div>
               ) : (

@@ -1,5 +1,9 @@
 import { ApiCallError, type CoreClient, createRequestId } from '@openkit/core-client';
-import type { KnowledgeClient, KnowledgeNode } from '@openkit/knowledge-ui';
+import {
+  type KnowledgeClient,
+  type KnowledgeNode,
+  UnknownKnowledgeSave,
+} from '@openkit/knowledge-ui';
 import { type QueryClient, useQueryClient } from '@tanstack/react-query';
 import { useMemo } from 'react';
 import { useCoreClient } from '../../app/core-client';
@@ -16,6 +20,13 @@ import {
 } from './knowledge-okf';
 
 const TEXT_PREVIEW = 240;
+
+/** A lost reply, server failure or missing publication evidence can follow a committed edit. */
+export function knowledgeSaveUnconfirmed(error: unknown) {
+  return (
+    !(error instanceof ApiCallError) || error.status >= 500 || error.code === 'recovery_required'
+  );
+}
 
 function nodeFromPage(page: KnowledgeNotebookPage): KnowledgeNode {
   const display = readKnowledgePageDisplay(page.path, page.content);
@@ -202,6 +213,32 @@ export function createOpenKitKnowledgeClient(input: {
         content: page.content,
         body,
       });
+      const command = {
+        workspaceId,
+        requestId: createRequestId(),
+        baseRevision: expectedVersion,
+        summary: `Edit ${page.path}`,
+        changes: [{ path: page.path, content }],
+      };
+      const publish = async (): Promise<{ version: string }> => {
+        const published = await core.operations['knowledge.notebook.update'](command).catch(
+          async (error) => {
+            if (knowledgeSaveUnconfirmed(error)) throw new UnknownKnowledgeSave(publish);
+            if (
+              error instanceof ApiCallError &&
+              (error.code === 'conflict' || error.code === 'stale')
+            ) {
+              const fresh = await core.operations['knowledge.notebook.list']({ workspaceId });
+              throw { kind: 'version-conflict' as const, currentVersion: fresh.notebookRevision };
+            }
+            throw error;
+          }
+        );
+        // A failed refresh does not reverse a confirmed publication.
+        await refreshRange(workspaceId);
+        return { version: published.notebookRevision };
+      };
+      return publish();
     },
 
     async importFile(_parentId, file) {

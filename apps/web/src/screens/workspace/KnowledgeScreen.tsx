@@ -68,7 +68,7 @@ import {
 } from './data';
 import { KnowledgeMasksPanel, MaskKnowledgePageModal } from './KnowledgeMasksPanel';
 import { KnowledgeProposalReview } from './KnowledgeProposalRow';
-import { useOpenKitKnowledgeClient } from './knowledge-client';
+import { knowledgeSaveUnconfirmed, useOpenKitKnowledgeClient } from './knowledge-client';
 import {
   composeUserAuthoredKnowledgePage,
   isKnowledgePageState,
@@ -180,6 +180,9 @@ async function refetchWorkspaceCatalog(
   }
 }
 
+const UNCONFIRMED_SAVE =
+  "Couldn't confirm the save. Choose Try again to repeat the original request without your later changes.";
+
 type SourceDraft = {
   kind: string | null;
   title: string;
@@ -255,6 +258,9 @@ export function KnowledgeScreen() {
     EMPTY_EDIT_DRAFT
   );
   const editing = editDraft.page;
+  // A retry publishes the original command. It must not dismiss text changed after a lost reply.
+  const submittedAdd = useRef<AddDraft | null>(null);
+  const submittedEdit = useRef<EditDraft | null>(null);
   const writePending =
     create.isPending || update.isPending || remove.isPending || proposalDecision.isPending;
   const entryWriteBlocked =
@@ -327,9 +333,10 @@ export function KnowledgeScreen() {
           }
         : undefined);
     if (!next || entryWriteBlocked) return;
+    if (!command) submittedAdd.current = addDraft;
     create.mutate(next, {
       onSuccess: (_data, settled) => {
-        resetForm(settled.workspaceId);
+        if (submittedAdd.current === addDraft) resetForm(settled.workspaceId);
       },
     });
   }
@@ -389,12 +396,15 @@ export function KnowledgeScreen() {
       };
     }
     if (entryWriteBlocked) return;
+    if (!command) submittedEdit.current = editDraft;
     update.mutate(next, {
       onSuccess: async (_data, settled) => {
         await refetchWorkspaceCatalog(
           queryClient,
           workspaceKeys.knowledge(settled.workspaceId),
-          () => settleEdit(settled.workspaceId)
+          () => {
+            if (submittedEdit.current === editDraft) settleEdit(settled.workspaceId);
+          }
         );
       },
     });
@@ -408,6 +418,7 @@ export function KnowledgeScreen() {
       workspaceId &&
       editing &&
       update.isSuccess &&
+      submittedEdit.current === editDraft &&
       matchesWorkspace(workspaceId, update.variables?.workspaceId)
     ) {
       settleEdit(workspaceId);
@@ -436,6 +447,16 @@ export function KnowledgeScreen() {
     update.isError && matchesWorkspace(workspaceId, update.variables?.workspaceId)
       ? update.variables
       : undefined;
+  const unsureAdd = Boolean(failedCreate && knowledgeSaveUnconfirmed(create.error));
+  const unsureEdit = Boolean(failedUpdate && knowledgeSaveUnconfirmed(update.error));
+  const savedAdd =
+    create.isSuccess &&
+    create.variables.workspaceId === workspaceId &&
+    submittedAdd.current !== addDraft;
+  const savedEdit =
+    update.isSuccess &&
+    update.variables.workspaceId === workspaceId &&
+    submittedEdit.current !== editDraft;
   const failedRemove =
     remove.isError && matchesWorkspace(workspaceId, remove.variables?.workspaceId)
       ? remove.variables
@@ -553,10 +574,15 @@ export function KnowledgeScreen() {
                 The selected source is unavailable. Select a current source before saving.
               </p>
             ) : null}
+            {savedAdd ? (
+              <p role="status">
+                The earlier version was saved. Copy your later changes before closing this draft.
+              </p>
+            ) : null}
             {failedCreate ? (
               <fieldset disabled={entryWriteBlocked} className="contents">
                 <InlineAlert
-                  message="Couldn't save that entry."
+                  message={unsureAdd ? UNCONFIRMED_SAVE : "Couldn't save that entry."}
                   onRetry={() => save(failedCreate)}
                 />
               </fieldset>
@@ -566,6 +592,8 @@ export function KnowledgeScreen() {
                 size="sm"
                 isDisabled={
                   entryWriteBlocked ||
+                  unsureAdd ||
+                  savedAdd ||
                   !selectedSourceReady ||
                   !addDraft.title.trim() ||
                   !addDraft.content.trim()
@@ -761,10 +789,18 @@ export function KnowledgeScreen() {
                               }
                             }}
                           />{' '}
+                          {savedEdit ? (
+                            <p role="status">
+                              The earlier version was saved. Copy your later changes before closing
+                              this draft.
+                            </p>
+                          ) : null}
                           {failedUpdate ? (
                             <fieldset disabled={entryWriteBlocked} className="contents">
                               <InlineAlert
-                                message="Couldn't save those changes."
+                                message={
+                                  unsureEdit ? UNCONFIRMED_SAVE : "Couldn't save those changes."
+                                }
                                 onRetry={() => saveEdit(failedUpdate)}
                               />
                             </fieldset>
@@ -772,7 +808,9 @@ export function KnowledgeScreen() {
                           <div className="flex gap-2">
                             <Button
                               size="sm"
-                              isDisabled={entryWriteBlocked || !editCanSave}
+                              isDisabled={
+                                entryWriteBlocked || unsureEdit || savedEdit || !editCanSave
+                              }
                               onPress={() => saveEdit()}
                             >
                               Save changes
