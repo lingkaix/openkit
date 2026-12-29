@@ -1221,3 +1221,20 @@ test('a missing comparison cannot admit an empty change', (t) => {
   assert.equal(result.status, 1);
   assert.match(result.stderr, /comparison/);
 });
+
+test('awaited damage accepts its own reason and bound values are not SQL', (t) => {
+  const r = repository(t);
+  const storage = join(r.dir, 'apps/nanocore/src/storage');
+  mkdirSync(storage, { recursive: true });
+  writeFileSync(
+    join(storage, 'fault.test.ts'),
+    `await writeFile('catalog.json', '{'); // write-time-exception: invalid syntax is rejected by apply
+db.prepare('SELECT ?').run('DELETE');
+db.run('DELETE FROM users');
+`
+  );
+  const result = changes(r);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /fault.test.ts:3: W1/);
+  assert.doesNotMatch(result.stderr, /fault.test.ts:[12]: W/);
+});

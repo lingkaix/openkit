@@ -536,7 +536,8 @@ function isCaseTitle(expr, aliases) {
 
 /** Accept only a trailing, nonempty reason after this write, never a waiver on a neighbouring line. */
 function damageReason(source, call) {
-  const end = ts.isExpressionStatement(call.parent) ? call.parent.end : call.end;
+  const expression = ts.isAwaitExpression(call.parent) ? call.parent : call;
+  const end = ts.isExpressionStatement(expression.parent) ? expression.parent.end : expression.end;
   return ts
     .getTrailingCommentRanges(source.text, end)
     ?.some(
@@ -583,7 +584,8 @@ function setupFindings({ path, text, lines, newName }) {
     const sql =
       ['prepare', 'exec', 'run'].includes(method) &&
       ts.isPropertyAccessExpression(call.expression) &&
-      !ts.isRegularExpressionLiteral(call.expression.expression);
+      !ts.isRegularExpressionLiteral(call.expression.expression) &&
+      !(method === 'run' && calleeName(call.expression.expression) === 'prepare');
     if (!sql && !['writeFile', 'writeFileSync', 'appendFile', 'appendFileSync'].includes(method))
       return;
     const write =
