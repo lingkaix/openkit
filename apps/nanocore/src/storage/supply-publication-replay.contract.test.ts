@@ -1,6 +1,5 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
@@ -10,8 +9,18 @@ import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-work
 import { createServerMcpOperationImplementations } from '../capability/server-mcp-operations.js';
 import { createCatalogOperationImplementations } from '../catalog/catalog-operations.js';
 import { computeConnectorProposalDigest } from '../catalog/connector-compiler.js';
-import * as resourceCatalog from '../catalog/resource-catalog.js';
-import { readToolServersOffMain, supplyStorageOperations } from '../catalog/supply-storage.js';
+import {
+  markSkillPayloadPurgedInTx,
+  supplyCatalogConfigKey,
+  supplyCatalogKindDescriptor,
+} from '../catalog/supply-catalog-sql.js';
+import {
+  readServerCatalogOffMain,
+  readWorkspaceCatalogOffMain,
+  supplyStorageOperations,
+} from '../catalog/supply-storage.js';
+import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
+import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import {
   EMPTY_COMPILED_SERVER_POLICY,
@@ -22,7 +31,11 @@ import { openOperator, placeVaultKey } from '../test-support/stored-credentials.
 import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
 import { coreTarget, workspaceTarget } from './workspace-target.js';
 
 function skillTree(name: string, body: string) {
@@ -71,10 +84,14 @@ function connectorEndpoint(region: 'US' | 'EU' | 'SEA' = 'US') {
   return `https://${region.toLowerCase()}-records.example.invalid/api`;
 }
 
-function connectorDeclaration(_name: string, summary: string) {
+function connectorDeclaration(
+  _name: string,
+  summary: string,
+  authentication: typeof CONNECTOR_AUTH | { readonly kind: 'none' } = CONNECTOR_AUTH
+) {
   return {
     kind: 'http-openapi' as const,
-    authentication: CONNECTOR_AUTH,
+    authentication,
     connectionFields: [{ name: 'orgSlug', required: true, maxLength: 64 }],
     actions: [
       {
@@ -144,9 +161,7 @@ function connectorConnection(workspaceId: string, region: 'US' | 'EU' | 'SEA') {
     accountId: 'acct-1',
     connectionValues: { orgSlug: 'org-1' },
     audiences: { people: true, workers: false },
-    grants: {
-      people: { secret: allocateEntityId('grant') },
-    },
+    grants: {},
     workspaceIds: [workspaceId],
   };
 }
@@ -208,6 +223,7 @@ function makeHarness(fixtures: StorageFixture[], memberCount = 2) {
   );
   fixtures.push(fixture);
   seedAdminUsers(fixture, members);
+  initializeFixturePolicy(fixture);
 
   let reloads = 0;
   let closedSessions = 0;
@@ -400,18 +416,11 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     }
   });
 
-  it('ignores unrelated edits on complete files and still refuses rolled-back files after unrelated edits catch up revision (MCP timeout & Connector region, Server and Workspace, live and expired)', async () => {
+  it('replays Workspace and Server MCP binding updates across unrelated edits and 7-day receipt expiry with zero extra reloads, session closes, or Vault calls', async () => {
     const h = makeHarness(fixtures, 2);
     const [adminA, adminB] = h.members as [string, string];
-    const wsPath = resourceCatalog.resourceCatalogDocumentPath(h.fixture.dataRoot, {
-      kind: 'workspace',
-      workspaceId: h.fixture.workspaceId,
-    });
-    const serverPath = resourceCatalog.resourceCatalogDocumentPath(h.fixture.dataRoot, {
-      kind: 'server',
-    });
 
-    // --- 1. Workspace MCP timeoutMs (15s vs rolled-back 10s + unrelated edit by admin B) ---
+    // --- 1. Workspace MCP binding (15s after 10s + unrelated Workspace MCP create by admin B) ---
     const wsMcp = await h.runWs(adminA, (ctx) =>
       h.catalogOps['catalog.mcp-create'](
         {
@@ -441,7 +450,6 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
         ctx
       )
     );
-    const wsBytesBefore15 = readFileSync(wsPath, 'utf8');
     const bind15Input = {
       workspaceId: h.fixture.workspaceId,
       requestId: randomUUID(),
@@ -458,7 +466,6 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     );
     expect(bind15.revision).toBe(3);
 
-    // Admin B edits an unrelated MCP entry, advancing document revision to 4.
     const unrelatedWsMcp = await h.runWs(adminB, (ctx) =>
       h.catalogOps['catalog.mcp-create'](
         {
@@ -473,9 +480,8 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
       )
     );
     expect(unrelatedWsMcp.revision).toBe(4);
-    const wsCompleteBytes = readFileSync(wsPath, 'utf8');
 
-    // Complete file + unrelated edit: live replay AND post-expiry pruned replay both succeed.
+    // Live replay AND post-expiry pruned replay both succeed with zero extra reloads.
     const reloadsBefore = h.reloads;
     expect(
       (await h.runWs(adminA, (ctx) => h.catalogOps['catalog.mcp-binding'](bind15Input, ctx)))
@@ -488,77 +494,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     ).toBe(3);
     expect(h.reloads).toBe(reloadsBefore);
 
-    // Rolled-back file (rev 2, timeoutMs=10_000) + admin B publishes an unrelated entry to push
-    // catalog.revision back up to 3 (matching publishedRevision) and 4 (exceeding it):
-    // Target mcp:primary-tool still carries old marker & 10s digest -> MUST refuse recovery_required!
-    const rolledBackWithUnrelated = JSON.parse(wsCompleteBytes);
-    const before15Doc = JSON.parse(wsBytesBefore15);
-    rolledBackWithUnrelated.mcp.bindings = rolledBackWithUnrelated.mcp.bindings.map(
-      (b: { entryId: string }) =>
-        b.entryId === wsMcp.entry.id
-          ? before15Doc.mcp.bindings.find((o: { entryId: string }) => o.entryId === wsMcp.entry.id)
-          : b
-    );
-    rolledBackWithUnrelated.publicationAuditRefs[`mcp:${wsMcp.entry.id}`] =
-      before15Doc.publicationAuditRefs[`mcp:${wsMcp.entry.id}`];
-    writeFileSync(wsPath, `${JSON.stringify(rolledBackWithUnrelated, null, 2)}\n`, 'utf8');
-
-    await expect(
-      h.runWs(adminA, (ctx) => h.catalogOps['catalog.mcp-binding'](bind15Input, ctx))
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-
-    // Restore healthy file and verify same check inside live 7-day window as well!
-    writeFileSync(wsPath, wsCompleteBytes, 'utf8');
-    const bind20Input = {
-      workspaceId: h.fixture.workspaceId,
-      requestId: randomUUID(),
-      expectedRevision: 4,
-      mcpId: wsMcp.entry.id,
-      allowedTools: ['search'],
-      bindingRevision: 3,
-      enabled: true,
-      schemaPolicy: 'tracking' as const,
-      timeoutMs: 20_000,
-    };
-    const bind20 = await h.runWs(adminA, (ctx) =>
-      h.catalogOps['catalog.mcp-binding'](bind20Input, ctx)
-    );
-    expect(bind20.revision).toBe(5);
-    // Roll back ONLY primary-tool binding to 15s while keeping unrelated-tool & revision=6 via admin B!
-    const docAfter20 = JSON.parse(readFileSync(wsPath, 'utf8'));
-    const unrelated2 = await h.runWs(adminB, (ctx) =>
-      h.catalogOps['catalog.mcp-create'](
-        {
-          workspaceId: h.fixture.workspaceId,
-          requestId: randomUUID(),
-          expectedRevision: 5,
-          displayName: 'Unrelated Tool Two',
-          allowedTools: ['pong'],
-          declaration: { kind: 'http', endpoint: 'https://unrelated2.example.test/mcp' },
-        },
-        ctx
-      )
-    );
-    expect(unrelated2.revision).toBe(6);
-    const liveRolled = JSON.parse(readFileSync(wsPath, 'utf8'));
-    const completeRev4Doc = JSON.parse(wsCompleteBytes);
-    liveRolled.mcp.bindings = liveRolled.mcp.bindings.map((b: { entryId: string }) =>
-      b.entryId === wsMcp.entry.id
-        ? completeRev4Doc.mcp.bindings.find(
-            (o: { entryId: string }) => o.entryId === wsMcp.entry.id
-          )
-        : b
-    );
-    liveRolled.publicationAuditRefs[`mcp:${wsMcp.entry.id}`] =
-      completeRev4Doc.publicationAuditRefs[`mcp:${wsMcp.entry.id}`];
-    writeFileSync(wsPath, `${JSON.stringify(liveRolled, null, 2)}\n`, 'utf8');
-    // Inside live 7-day window, rolled-back target STILL refuses recovery_required!
-    await expect(
-      h.runWs(adminA, (ctx) => h.catalogOps['catalog.mcp-binding'](bind20Input, ctx))
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-    expect(docAfter20.revision).toBe(5);
-
-    // --- 2. Server MCP timeoutMs (15s vs rolled-back 10s + unrelated Server MCP edit by admin B) ---
+    // --- 2. Server MCP binding (15s after 10s + unrelated Server MCP create by admin B) ---
     const srvMcp = await h.runServer(adminA, (ctx) =>
       h.serverOps['administration.server-mcp-create'](
         {
@@ -586,7 +522,6 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
         ctx
       )
     );
-    const srvBytesBefore15 = readFileSync(serverPath, 'utf8');
     const srvBind15Input = {
       requestId: randomUUID(),
       expectedRevision: srvBind10.revision,
@@ -615,11 +550,10 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
       )
     );
     expect(srvUnrelated.revision).toBe(4);
-    const srvCompleteBytes = readFileSync(serverPath, 'utf8');
 
+    // Live replay AND expired pruned replay both succeed with zero session closes or Vault calls.
     const closedBefore = h.closedSessions;
     const vaultBefore = h.vaultCalls;
-    // Live replay on complete Server file succeeds with zero session close or Vault calls.
     expect(
       (
         await h.runServer(adminA, (ctx) =>
@@ -627,7 +561,6 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
         )
       ).revision
     ).toBe(3);
-    // Expired pruned replay also succeeds with zero side effects.
     h.ageReceiptPastSevenDays('server', srvBind15Input.requestId, { prune: true });
     expect(
       (
@@ -638,162 +571,31 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     ).toBe(3);
     expect(h.closedSessions).toBe(closedBefore);
     expect(h.vaultCalls).toBe(vaultBefore);
-
-    // Roll back ONLY Server Primary MCP binding to 10s while revision stays 4 -> refuses recovery_required.
-    const srvRolled = JSON.parse(srvCompleteBytes);
-    const srvBefore15Doc = JSON.parse(srvBytesBefore15);
-    srvRolled.mcp.bindings = srvRolled.mcp.bindings.map((b: { entryId: string }) =>
-      b.entryId === srvMcp.entry.id
-        ? srvBefore15Doc.mcp.bindings.find(
-            (o: { entryId: string }) => o.entryId === srvMcp.entry.id
-          )
-        : b
-    );
-    srvRolled.publicationAuditRefs[`mcp:${srvMcp.entry.id}`] =
-      srvBefore15Doc.publicationAuditRefs[`mcp:${srvMcp.entry.id}`];
-    writeFileSync(serverPath, `${JSON.stringify(srvRolled, null, 2)}\n`, 'utf8');
-    await expect(
-      h.runServer(adminA, (ctx) =>
-        h.serverOps['administration.server-mcp-update-binding'](srvBind15Input, ctx)
-      )
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-
-    // Restore Server file for Connector region test.
-    writeFileSync(serverPath, srvCompleteBytes, 'utf8');
-
-    // --- 3. Connector same digest, same enabled, different region (Workspace scope) ---
-    const hConn = makeHarness(fixtures, 2);
-    const [cAdminA, cAdminB] = hConn.members as [string, string];
-    const wsConnPath = resourceCatalog.resourceCatalogDocumentPath(hConn.fixture.dataRoot, {
-      kind: 'workspace',
-      workspaceId: hConn.fixture.workspaceId,
-    });
-    const wsScope = { kind: 'workspace' as const, workspaceId: hConn.fixture.workspaceId };
-    const mainDecl = connectorDeclaration('Conn Main', 'Read main connector');
-    const staged = await hConn.runWs(cAdminA, (ctx) =>
-      hConn.serverOps['administration.connector-stage'](
-        {
-          catalogScope: wsScope,
-          requestId: randomUUID(),
-          expectedRevision: 0,
-          entryId: 'conn-main',
-          declaration: mainDecl,
-          ...connectorStageReview('conn-main', mainDecl, 'US'),
-        },
-        ctx
-      )
-    );
-    const selUs = await hConn.runWs(cAdminA, (ctx) =>
-      hConn.serverOps['administration.connector-select'](
-        {
-          catalogScope: wsScope,
-          requestId: randomUUID(),
-          expectedRevision: staged.revision,
-          entryId: 'conn-main',
-          versionDigest: staged.versionDigest,
-          connection: connectorConnection(hConn.fixture.workspaceId, 'US'),
-          ...connectorSelectReview('conn-main', mainDecl, 'US'),
-        },
-        ctx
-      )
-    );
-    const wsConnBeforeEuBytes = readFileSync(wsConnPath, 'utf8');
-    const selEuInput = {
-      catalogScope: wsScope,
-      requestId: randomUUID(),
-      expectedRevision: selUs.revision,
-      entryId: 'conn-main',
-      versionDigest: staged.versionDigest,
-      connection: connectorConnection(hConn.fixture.workspaceId, 'EU'),
-      ...connectorSelectReview('conn-main', mainDecl, 'EU'),
-    };
-    const selEu = await hConn.runWs(cAdminA, (ctx) =>
-      hConn.serverOps['administration.connector-select'](selEuInput, ctx)
-    );
-    expect(selEu.revision).toBe(3);
-
-    // Admin B stages an unrelated connector advancing revision to 4.
-    const otherDecl = connectorDeclaration('Conn Other', 'Unrelated connector');
-    const stagedOther = await hConn.runWs(cAdminB, (ctx) =>
-      hConn.serverOps['administration.connector-stage'](
-        {
-          catalogScope: wsScope,
-          requestId: randomUUID(),
-          expectedRevision: 3,
-          entryId: 'conn-other',
-          declaration: otherDecl,
-          ...connectorStageReview('conn-other', otherDecl, 'US'),
-        },
-        ctx
-      )
-    );
-    expect(stagedOther.revision).toBe(4);
-    const wsConnCompleteBytes = readFileSync(wsConnPath, 'utf8');
-
-    // Complete file + unrelated edit: live and expired replays both succeed.
-    expect(
-      (
-        await hConn.runWs(cAdminA, (ctx) =>
-          hConn.serverOps['administration.connector-select'](selEuInput, ctx)
-        )
-      ).revision
-    ).toBe(3);
-    hConn.ageReceiptPastSevenDays('workspace', selEuInput.requestId, { prune: true });
-    expect(
-      (
-        await hConn.runWs(cAdminA, (ctx) =>
-          hConn.serverOps['administration.connector-select'](selEuInput, ctx)
-        )
-      ).revision
-    ).toBe(3);
-
-    // Roll back ONLY conn-main to US endpoint (same digest, same enabled=true, different endpoint!) while
-    // keeping conn-other so catalog.revision stays 4 (>= publishedRevision 3): MUST refuse recovery_required!
-    const rolledConn = JSON.parse(wsConnCompleteBytes);
-    const beforeEuDoc = JSON.parse(wsConnBeforeEuBytes);
-    rolledConn.connectors.entries = rolledConn.connectors.entries.map((e: { id: string }) =>
-      e.id === 'conn-main'
-        ? beforeEuDoc.connectors.entries.find((o: { id: string }) => o.id === 'conn-main')
-        : e
-    );
-    rolledConn.publicationAuditRefs['connector:conn-main'] =
-      beforeEuDoc.publicationAuditRefs['connector:conn-main'];
-    writeFileSync(wsConnPath, `${JSON.stringify(rolledConn, null, 2)}\n`, 'utf8');
-
-    await expect(
-      hConn.runWs(cAdminA, (ctx) =>
-        hConn.serverOps['administration.connector-select'](selEuInput, ctx)
-      )
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
   });
 
-  it('proves lawful successors (source-only version switch, disable/re-enable, remove, A -> B -> A, multi-target Plugin) and rejects old files, edited target content, forged revisions, missing middle rows, and writes onto rolled-back targets', async () => {
+  it('proves lawful SQLite Supply successors across version switch, disable/re-enable, remove, A -> B -> A, and multi-target Plugin member edits', async () => {
     const h = makeHarness(fixtures, 2);
     const [adminA, adminB] = h.members as [string, string];
-    const wsScope = { kind: 'workspace' as const, workspaceId: h.fixture.workspaceId };
-    const wsPath = resourceCatalog.resourceCatalogDocumentPath(h.fixture.dataRoot, wsScope);
-    const serverPath = resourceCatalog.resourceCatalogDocumentPath(h.fixture.dataRoot, {
-      kind: 'server',
-    });
+    const serverScope = { kind: 'server' as const };
 
-    // --- 1. Connector source-only version switch (binding revision unchanged!) + disable -> re-enable + remove ---
-    const lifeV1Decl = connectorDeclaration('Conn Life', 'v1 action');
+    // --- 1. Server connector source-only version switch + disable -> re-enable -> remove ---
+    const lifeV1Decl = connectorDeclaration('Conn Life', 'v1 action', { kind: 'none' });
     const stageV1Input = {
-      catalogScope: wsScope,
+      catalogScope: serverScope,
       requestId: randomUUID(),
       expectedRevision: 0,
       entryId: 'conn-life',
       declaration: lifeV1Decl,
       ...connectorStageReview('conn-life', lifeV1Decl, 'SEA'),
     };
-    const cV1 = await h.runWs(adminA, (ctx) =>
+    const cV1 = await h.runServer(adminA, (ctx) =>
       h.serverOps['administration.connector-stage'](stageV1Input, ctx)
     );
-    const lifeV2Decl = connectorDeclaration('Conn Life', 'v2 action');
-    const cV2 = await h.runWs(adminA, (ctx) =>
+    const lifeV2Decl = connectorDeclaration('Conn Life', 'v2 action', { kind: 'none' });
+    const cV2 = await h.runServer(adminA, (ctx) =>
       h.serverOps['administration.connector-stage'](
         {
-          catalogScope: wsScope,
+          catalogScope: serverScope,
           requestId: randomUUID(),
           expectedRevision: cV1.revision,
           entryId: 'conn-life',
@@ -805,7 +607,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     );
     const conn = connectorConnection(h.fixture.workspaceId, 'SEA');
     const selectV1Input = {
-      catalogScope: wsScope,
+      catalogScope: serverScope,
       requestId: randomUUID(),
       expectedRevision: cV2.revision,
       entryId: 'conn-life',
@@ -813,15 +615,13 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
       connection: conn,
       ...connectorSelectReview('conn-life', lifeV1Decl, 'SEA'),
     };
-    const selV1 = await h.runWs(adminA, (ctx) =>
+    const selV1 = await h.runServer(adminA, (ctx) =>
       h.serverOps['administration.connector-select'](selectV1Input, ctx)
     );
-    // Source-only version switch to v2 with exact same connection advances binding revision (1 -> 2)
-    // so pending consent and pins from v1 can never survive across a version switch (M3).
-    const selV2 = await h.runWs(adminB, (ctx) =>
+    const selV2 = await h.runServer(adminB, (ctx) =>
       h.serverOps['administration.connector-select'](
         {
-          catalogScope: wsScope,
+          catalogScope: serverScope,
           requestId: randomUUID(),
           expectedRevision: selV1.revision,
           entryId: 'conn-life',
@@ -832,26 +632,24 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
         ctx
       )
     );
-    const docAfterSourceOnly = JSON.parse(readFileSync(wsPath, 'utf8'));
+    const afterSourceOnly = await readServerCatalogOffMain(h.fixture.dataRoot, CORE_CALLER);
     expect(
-      docAfterSourceOnly.connectors.entries.find((e: { id: string }) => e.id === 'conn-life')
-        .binding.revision
+      afterSourceOnly.connectors?.entries.find((e) => e.id === 'conn-life')?.binding?.revision
     ).toBe(2);
 
-    // Disable -> re-enable
     const disableInput = {
-      catalogScope: wsScope,
+      catalogScope: serverScope,
       requestId: randomUUID(),
       expectedRevision: selV2.revision,
       entryId: 'conn-life',
     };
-    const disabled = await h.runWs(adminA, (ctx) =>
+    const disabled = await h.runServer(adminA, (ctx) =>
       h.serverOps['administration.connector-disable'](disableInput, ctx)
     );
-    const reEnabled = await h.runWs(adminB, (ctx) =>
+    const reEnabled = await h.runServer(adminB, (ctx) =>
       h.serverOps['administration.connector-select'](
         {
-          catalogScope: wsScope,
+          catalogScope: serverScope,
           requestId: randomUUID(),
           expectedRevision: disabled.revision,
           entryId: 'conn-life',
@@ -862,11 +660,10 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
         ctx
       )
     );
-    // Remove connector
-    const removed = await h.runWs(adminA, (ctx) =>
+    const removed = await h.runServer(adminA, (ctx) =>
       h.serverOps['administration.connector-remove'](
         {
-          catalogScope: wsScope,
+          catalogScope: serverScope,
           requestId: randomUUID(),
           expectedRevision: reEnabled.revision,
           entryId: 'conn-life',
@@ -876,30 +673,30 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     );
     expect(removed.revision).toBe(7);
 
-    // Original stageV1, selectV1, and disable ALL replay cleanly through the continuous chain (live & expired)!
-    const replayedStageV1 = await h.runWs(adminA, (ctx) =>
+    // Original stageV1, selectV1, and disable ALL replay cleanly through live and pruned expiry.
+    const replayedStageV1 = await h.runServer(adminA, (ctx) =>
       h.serverOps['administration.connector-stage'](stageV1Input, ctx)
     );
     expect(replayedStageV1).toEqual({ revision: 1, versionDigest: cV1.versionDigest });
-    h.ageReceiptPastSevenDays('workspace', selectV1Input.requestId, { prune: true });
+    h.ageReceiptPastSevenDays('server', selectV1Input.requestId, { prune: true });
     expect(
-      await h.runWs(adminA, (ctx) =>
+      await h.runServer(adminA, (ctx) =>
         h.serverOps['administration.connector-select'](selectV1Input, ctx)
       )
     ).toEqual({ revision: 3 });
-    h.ageReceiptPastSevenDays('workspace', disableInput.requestId, { prune: true });
+    h.ageReceiptPastSevenDays('server', disableInput.requestId, { prune: true });
     expect(
-      await h.runWs(adminA, (ctx) =>
+      await h.runServer(adminA, (ctx) =>
         h.serverOps['administration.connector-disable'](disableInput, ctx)
       )
     ).toEqual({ revision: 5 });
 
-    // --- 2. Shared MCP disable -> re-enable retains publication marker and replays cleanly ---
+    // --- 2. Shared MCP disable -> re-enable replays cleanly after 7-day receipt expiry ---
     const srvMcp = await h.runServer(adminA, (ctx) =>
       h.serverOps['administration.server-mcp-create'](
         {
           requestId: randomUUID(),
-          expectedRevision: 0,
+          expectedRevision: removed.revision,
           displayName: 'Shared Tool',
           allowedTools: ['read'],
           declaration: { kind: 'http', endpoint: 'https://shared.example.test/mcp' },
@@ -910,7 +707,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     const disableSharedInput = {
       workspaceId: h.fixture.workspaceId,
       requestId: randomUUID(),
-      expectedRevision: 7,
+      expectedRevision: 0,
       mcpId: srvMcp.entry.id,
       disabled: true,
     };
@@ -929,19 +726,15 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
         ctx
       )
     );
-    expect(reEnabledShared.revision).toBe(9);
-    const docAfterReEnable = JSON.parse(readFileSync(wsPath, 'utf8'));
-    expect(
-      docAfterReEnable.publicationAuditRefs[`shared-mcp-disable:${srvMcp.entry.id}`]
-    ).toBeTruthy();
+    expect(reEnabledShared.revision).toBe(2);
     h.ageReceiptPastSevenDays('workspace', disableSharedInput.requestId, { prune: true });
     expect(
       await h.runWs(adminA, (ctx) =>
         h.serverOps['catalog.shared-mcp-set-disabled'](disableSharedInput, ctx)
       )
-    ).toEqual({ revision: 8 });
+    ).toEqual({ revision: 1 });
 
-    // --- 3. Server MCP A -> B -> A + remove + adversarial history/file checks ---
+    // --- 3. Server MCP A -> B -> A + remove: create STILL replays original revision/id/digest ---
     const srvMcpCreateInput = {
       requestId: randomUUID(),
       expectedRevision: srvMcp.revision,
@@ -965,8 +758,6 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     const bindA1 = await h.runServer(adminA, (ctx) =>
       h.serverOps['administration.server-mcp-update-binding'](bindA1Input, ctx)
     );
-    const serverBytesA1 = readFileSync(serverPath, 'utf8');
-
     const bindBInput = {
       requestId: randomUUID(),
       expectedRevision: bindA1.revision,
@@ -980,7 +771,6 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     const bindB = await h.runServer(adminB, (ctx) =>
       h.serverOps['administration.server-mcp-update-binding'](bindBInput, ctx)
     );
-
     const bindA2Input = {
       requestId: randomUUID(),
       expectedRevision: bindB.revision,
@@ -994,17 +784,15 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     const bindA2 = await h.runServer(adminA, (ctx) =>
       h.serverOps['administration.server-mcp-update-binding'](bindA2Input, ctx)
     );
-    const serverBytesA2 = readFileSync(serverPath, 'utf8');
-    expect(bindA2.revision).toBe(5);
 
-    // Genuine A -> B -> A: A1 replays cleanly (both live and after 7d expiry)!
+    // Genuine A -> B -> A: A1 replays cleanly (both live and after 7d expiry).
     expect(
       (
         await h.runServer(adminA, (ctx) =>
           h.serverOps['administration.server-mcp-update-binding'](bindA1Input, ctx)
         )
       ).revision
-    ).toBe(3);
+    ).toBe(bindA1.revision);
     h.ageReceiptPastSevenDays('server', bindA1Input.requestId, { prune: true });
     expect(
       (
@@ -1012,120 +800,38 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
           h.serverOps['administration.server-mcp-update-binding'](bindA1Input, ctx)
         )
       ).revision
-    ).toBe(3);
+    ).toBe(bindA1.revision);
 
-    // (a) Restoring old A1 file bytes (with A1 marker instead of A2): MUST refuse recovery_required!
-    writeFileSync(serverPath, serverBytesA1, 'utf8');
-    await expect(
-      h.runServer(adminA, (ctx) =>
-        h.serverOps['administration.server-mcp-update-binding'](bindA1Input, ctx)
-      )
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-
-    // (a2) Writing a NEW command onto a rolled-back target MUST refuse recovery_required BEFORE
-    // touching catalog.json or inserting a new .admit row!
-    const serverAuditsBeforeBlockedWrite = h.countAudits('server');
-    const serverBytesBeforeBlockedWrite = readFileSync(serverPath, 'utf8');
-    await expect(
-      h.runServer(adminA, (ctx) =>
-        h.serverOps['administration.server-mcp-update-binding'](
-          {
-            requestId: randomUUID(),
-            expectedRevision: 3,
-            mcpId: abaCreated.entry.id,
-            allowedTools: ['run'],
-            bindingRevision: 2,
-            enabled: true,
-            schemaPolicy: 'tracking',
-            timeoutMs: 30_000,
-          },
-          ctx
-        )
-      )
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-    expect(h.countAudits('server')).toBe(serverAuditsBeforeBlockedWrite);
-    expect(readFileSync(serverPath, 'utf8')).toBe(serverBytesBeforeBlockedWrite);
-
-    // (b) Keeping new A2 marker while hand-editing target content (timeoutMs): MUST refuse recovery_required!
-    const editedContentDoc = JSON.parse(serverBytesA2);
-    editedContentDoc.mcp.bindings = editedContentDoc.mcp.bindings.map((b: { entryId: string }) =>
-      b.entryId === abaCreated.entry.id ? { ...b, timeoutMs: 99_000 } : b
-    );
-    writeFileSync(serverPath, `${JSON.stringify(editedContentDoc, null, 2)}\n`, 'utf8');
-    await expect(
-      h.runServer(adminA, (ctx) =>
-        h.serverOps['administration.server-mcp-update-binding'](bindA1Input, ctx)
-      )
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-    await expect(
-      h.runServer(adminA, (ctx) =>
-        h.serverOps['administration.server-mcp-update-binding'](bindA2Input, ctx)
-      )
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-
-    // (c) Forging a larger document revision (revision: 99) on BOTH rolled-back AND current file -> refused!
-    const forgedOldDoc = JSON.parse(serverBytesA1);
-    forgedOldDoc.revision = 99;
-    writeFileSync(serverPath, `${JSON.stringify(forgedOldDoc, null, 2)}\n`, 'utf8');
-    await expect(
-      h.runServer(adminA, (ctx) =>
-        h.serverOps['administration.server-mcp-update-binding'](bindA1Input, ctx)
-      )
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-
-    const forgedCurrentDoc = JSON.parse(serverBytesA2);
-    forgedCurrentDoc.revision = 99;
-    writeFileSync(serverPath, `${JSON.stringify(forgedCurrentDoc, null, 2)}\n`, 'utf8');
-    await expect(
-      h.runServer(adminA, (ctx) =>
-        h.serverOps['administration.server-mcp-update-binding'](bindA2Input, ctx)
-      )
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-
-    // Restore valid A2 file, remove abaCreated, verify original create STILL replays original revision/id/digest!
-    writeFileSync(serverPath, serverBytesA2, 'utf8');
+    // Remove abaCreated, then verify original create STILL replays original revision/id/digest
+    // both live and after 7-day receipt expiry.
     const abaRemoved = await h.runServer(adminA, (ctx) =>
       h.serverOps['administration.server-mcp-remove'](
         {
           requestId: randomUUID(),
-          expectedRevision: 5,
+          expectedRevision: bindA2.revision,
           mcpId: abaCreated.entry.id,
         },
         ctx
       )
     );
-    expect(abaRemoved.revision).toBe(6);
+    expect(abaRemoved.revision).toBe(bindA2.revision + 1);
     const replayedCreateAfterRemove = await h.runServer(adminA, (ctx) =>
       h.serverOps['administration.server-mcp-create'](srvMcpCreateInput, ctx)
     );
     expect(replayedCreateAfterRemove.revision).toBe(abaCreated.revision);
     expect(replayedCreateAfterRemove.entry.id).toBe(abaCreated.entry.id);
     expect(replayedCreateAfterRemove.versionDigest).toBe(abaCreated.versionDigest);
+    h.ageReceiptPastSevenDays('server', srvMcpCreateInput.requestId, { prune: true });
+    const replayedCreateAfterExpiry = await h.runServer(adminA, (ctx) =>
+      h.serverOps['administration.server-mcp-create'](srvMcpCreateInput, ctx)
+    );
+    expect(replayedCreateAfterExpiry.revision).toBe(abaCreated.revision);
+    expect(replayedCreateAfterExpiry.entry.id).toBe(abaCreated.entry.id);
+    expect(replayedCreateAfterExpiry.versionDigest).toBe(abaCreated.versionDigest);
 
-    // (d) Deleting the middle B completion Audit row breaks the chain -> A1 & A2 replays refuse recovery_required!
-    h.fixture.core
-      .prepare(
-        `DELETE FROM audit_events WHERE request_id = ? AND action = 'administration.server-mcp-update-binding'`
-      )
-      .run(bindBInput.requestId);
-    await expect(
-      h.runServer(adminA, (ctx) =>
-        h.serverOps['administration.server-mcp-update-binding'](bindA1Input, ctx)
-      )
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-    await expect(
-      h.runServer(adminA, (ctx) =>
-        h.serverOps['administration.server-mcp-update-binding'](bindA2Input, ctx)
-      )
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-
-    // --- 4. Multi-target Plugin import + member Skill edit & member Skill corruption check ---
+    // --- 4. Multi-target Plugin import + member Skill edit replays cleanly after 7-day expiry ---
     const hPlugin = makeHarness(fixtures, 1);
     const [ownerId] = hPlugin.members as [string];
-    const pluginPath = resourceCatalog.resourceCatalogDocumentPath(hPlugin.fixture.dataRoot, {
-      kind: 'workspace',
-      workspaceId: hPlugin.fixture.workspaceId,
-    });
     const pluginInput = {
       workspaceId: hPlugin.fixture.workspaceId,
       requestId: randomUUID(),
@@ -1137,11 +843,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
       hPlugin.catalogOps['catalog.plugin-import'](pluginInput, ctx)
     );
     expect(importedPlugin.revision).toBe(1);
-    const pluginDoc1 = JSON.parse(readFileSync(pluginPath, 'utf8'));
-    expect(pluginDoc1.publicationAuditRefs['plugin:multi-target-plugin']).toBeTruthy();
-    expect(pluginDoc1.publicationAuditRefs['skill:helper']).toBeTruthy();
 
-    // Legitimate edit to member Skill advances skill:helper's chain -> original plugin import still replays!
     const editedHelper = await hPlugin.runWs(ownerId, (ctx) =>
       hPlugin.catalogOps['catalog.skill-import'](
         {
@@ -1164,25 +866,11 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     expect(replayedPlugin.revision).toBe(1);
     expect(replayedPlugin.entry.id).toBe(importedPlugin.entry.id);
     expect(replayedPlugin.versionDigest).toBe(importedPlugin.versionDigest);
-
-    // Hand-editing ONLY member skill:helper breaks one of the plugin's touched target chains -> refuses!
-    const brokenPluginDoc = JSON.parse(readFileSync(pluginPath, 'utf8'));
-    brokenPluginDoc.skills.entries = brokenPluginDoc.skills.entries.map((e: { id: string }) =>
-      e.id === 'helper' ? { ...e, currentDigest: null } : e
-    );
-    writeFileSync(pluginPath, `${JSON.stringify(brokenPluginDoc, null, 2)}\n`, 'utf8');
-    await expect(
-      hPlugin.runWs(ownerId, (ctx) => hPlugin.catalogOps['catalog.plugin-import'](pluginInput, ctx))
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
   });
 
   it('enforces identity, authority, exact 7-day boundary, pruned expiry, early receipt loss, changed/unknown inputs, and fresh-key revision conflict independently', async () => {
     const h = makeHarness(fixtures, 2);
     const [adminA, adminB] = h.members as [string, string];
-    const wsPath = resourceCatalog.resourceCatalogDocumentPath(h.fixture.dataRoot, {
-      kind: 'workspace',
-      workspaceId: h.fixture.workspaceId,
-    });
 
     // 1. Two Server admins reusing the EXACT same requestId stay independent.
     const sharedServerReqId = randomUUID();
@@ -1317,8 +1005,6 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
 
     // 8. Revoked authority returns 403 BEFORE revealing replay, conflict, or recovery_required!
-    // Break catalog.json to ensure even recovery_required is not disclosed to a revoked caller.
-    writeFileSync(wsPath, '{not valid json', 'utf8');
     // Remove adminA from Workspace membership and drop deployment administrator role.
     h.fixture.workspace
       .prepare(
@@ -1347,18 +1033,20 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     await expect(
       h.runWs(adminA, (ctx) => h.catalogOps['catalog.skill-import'](wsSkillInput, ctx), false)
     ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      h.runWs(adminA, (ctx) => h.catalogOps['catalog.skill-import'](earlyLostInput, ctx), false)
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      h.runWs(adminA, (ctx) => h.catalogOps['catalog.skill-import'](unknownInput, ctx), false)
+    ).rejects.toMatchObject({ status: 403 });
   });
 
-  it('handles interruption before file write, interruption after file write with Commit 2 rollback, restart, missing file, unconfirmed dependent reads, and concurrent same-key requests with zero extra side effects', async () => {
+  it('handles interruption before Commit 2, restart, and concurrent same-key requests with zero extra side effects', async () => {
     const h = makeHarness(fixtures, 1);
     const [adminA] = h.members as [string];
-    const wsPath = resourceCatalog.resourceCatalogDocumentPath(h.fixture.dataRoot, {
-      kind: 'workspace',
-      workspaceId: h.fixture.workspaceId,
-    });
-    const serverPath = resourceCatalog.resourceCatalogDocumentPath(h.fixture.dataRoot, {
-      kind: 'server',
-    });
+    const readWsCatalog = () =>
+      readWorkspaceCatalogOffMain(h.fixture.dataRoot, h.fixture.workspaceId, CORE_CALLER);
+    const readSrvCatalog = () => readServerCatalogOffMain(h.fixture.dataRoot, CORE_CALLER);
 
     // --- 1. Concurrent same-key requests (Workspace & Server): at most 1 publication, 1 audit, 1 receipt ---
     const wsConcurrentInput = {
@@ -1382,7 +1070,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     for (const r of wsRejected) {
       expect(r.reason).toMatchObject({ code: 'recovery_required', status: 409 });
     }
-    expect(JSON.parse(readFileSync(wsPath, 'utf8')).revision).toBe(1);
+    expect((await readWsCatalog()).revision).toBe(1);
     expect(h.reloads).toBe(1);
     expect(h.countReceipts('workspace')).toBe(1);
     // Subsequent retry replays cleanly with zero extra reload.
@@ -1416,17 +1104,17 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     for (const r of srvRejected) {
       expect(r.reason).toMatchObject({ code: 'recovery_required', status: 409 });
     }
-    expect(JSON.parse(readFileSync(serverPath, 'utf8')).revision).toBe(1);
+    expect((await readSrvCatalog()).revision).toBe(1);
     expect(h.closedSessions).toBe(1);
     expect(h.countReceipts('server')).toBe(1);
 
-    // --- 2. Interruption after Commit 1 BEFORE file write + restart ---
+    // --- 2. Interruption after Commit 1 BEFORE Commit 2 + restart ---
     const preFileReqId = randomUUID();
     const preFileInput = {
       workspaceId: h.fixture.workspaceId,
       requestId: preFileReqId,
       expectedRevision: 1,
-      displayName: 'Interrupted Pre File',
+      displayName: 'Interrupted Pre Commit 2',
       allowedTools: ['a'],
       declaration: { kind: 'http' as const, endpoint: 'https://prefile.example.test/mcp' },
     };
@@ -1445,7 +1133,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     );
     // Simulate Core restart (cold worker client)
     await h.restartWorker();
-    const wsBytesBeforeRetry = readFileSync(wsPath, 'utf8');
+    const wsBeforeRetry = await readWsCatalog();
     const auditsBeforeRetry = h.countAudits('workspace');
     const receiptsBeforeRetry = h.countReceipts('workspace');
     const reloadsBeforeRetry = h.reloads;
@@ -1458,12 +1146,13 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
         h.catalogOps['catalog.mcp-create']({ ...preFileInput, displayName: 'Changed Name' }, ctx)
       )
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-    expect(readFileSync(wsPath, 'utf8')).toBe(wsBytesBeforeRetry);
+    expect(await readWsCatalog()).toEqual(wsBeforeRetry);
     expect(h.countAudits('workspace')).toBe(auditsBeforeRetry);
     expect(h.countReceipts('workspace')).toBe(receiptsBeforeRetry);
     expect(h.reloads).toBe(reloadsBeforeRetry);
 
-    // --- 3. Interruption AFTER file write with Commit 2 rolled back + restart + dependent read guard ---
+    // --- 3. Interruption when Commit 2 rolls back + restart ---
+    // write-time-exception: trigger aborts completion Audit inside Commit 2 to prove atomic rollback + A-PRT-106 retry refusal.
     h.workspaceDb.exec(
       `CREATE TRIGGER fail_mcp_create_complete BEFORE INSERT ON audit_events
        WHEN NEW.action = 'catalog.mcp-create'
@@ -1482,20 +1171,15 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
     h.workspaceDb.exec('DROP TRIGGER fail_mcp_create_complete;');
 
-    // Restart storage workers and verify:
+    // Restart storage workers and verify atomic SQLite rollback (revision stays 1) and retry refusal.
     await h.restartWorker();
-    const wsBytesAfterFault = readFileSync(wsPath, 'utf8');
+    const wsAfterFault = await readWsCatalog();
     const auditsAfterFault = h.countAudits('workspace');
     const receiptsAfterFault = h.countReceipts('workspace');
     const reloadsAfterFault = h.reloads;
-    expect(JSON.parse(wsBytesAfterFault).revision).toBe(2);
+    expect(wsAfterFault.revision).toBe(1);
 
-    // (a) Dependent tool-server execution read refuses unconfirmed MCP target!
-    await expect(
-      readToolServersOffMain(h.fixture.dataRoot, h.fixture.workspaceId, CORE_CALLER)
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-
-    // (b) Retrying postFileInput (same OR changed input) refuses recovery_required with zero changes!
+    // Retrying postFileInput (same OR changed input) refuses recovery_required with zero changes!
     await expect(
       h.runWs(adminA, (ctx) => h.catalogOps['catalog.mcp-create'](postFileInput, ctx))
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
@@ -1504,16 +1188,16 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
         h.catalogOps['catalog.mcp-create']({ ...postFileInput, displayName: 'Different' }, ctx)
       )
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-    expect(readFileSync(wsPath, 'utf8')).toBe(wsBytesAfterFault);
+    expect(await readWsCatalog()).toEqual(wsAfterFault);
     expect(h.countAudits('workspace')).toBe(auditsAfterFault);
     expect(h.countReceipts('workspace')).toBe(receiptsAfterFault);
     expect(h.reloads).toBe(reloadsAfterFault);
 
-    // (c) Server-side Commit 1 admission without Commit 2 + restart also refuses with zero side effects.
+    // Server-side Commit 1 admission without Commit 2 + restart also refuses with zero side effects.
     const srvPreFileInput = {
       requestId: randomUUID(),
       expectedRevision: 1,
-      displayName: 'Server Pre File',
+      displayName: 'Server Pre Commit 2',
       allowedTools: ['run'],
       declaration: { kind: 'http' as const, endpoint: 'https://srv-pre.example.test/mcp' },
     };
@@ -1530,7 +1214,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
       }
     );
     await h.restartWorker();
-    const srvBytesBefore = readFileSync(serverPath, 'utf8');
+    const srvBefore = await readSrvCatalog();
     const srvAuditsBefore = h.countAudits('server');
     const srvReceiptsBefore = h.countReceipts('server');
     const srvClosedBefore = h.closedSessions;
@@ -1540,39 +1224,14 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
         h.serverOps['administration.server-mcp-create'](srvPreFileInput, ctx)
       )
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-    expect(readFileSync(serverPath, 'utf8')).toBe(srvBytesBefore);
+    expect(await readSrvCatalog()).toEqual(srvBefore);
     expect(h.countAudits('server')).toBe(srvAuditsBefore);
     expect(h.countReceipts('server')).toBe(srvReceiptsBefore);
     expect(h.closedSessions).toBe(srvClosedBefore);
     expect(h.vaultCalls).toBe(srvVaultBefore);
-
-    // --- 4. Missing catalog.json after publication refuses recovery_required (never read as empty) ---
-    rmSync(serverPath, { force: true });
-    await expect(
-      h.runServer(adminA, (ctx) =>
-        h.serverOps['administration.server-mcp-create'](srvConcurrentInput, ctx)
-      )
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-    // Even a fresh new Server write refuses recovery_required instead of treating missing file as rev 0!
-    const srvAuditsBeforeMissingWrite = h.countAudits('server');
-    await expect(
-      h.runServer(adminA, (ctx) =>
-        h.serverOps['administration.server-mcp-create'](
-          {
-            requestId: randomUUID(),
-            expectedRevision: 0,
-            displayName: 'Should Refuse On Missing File',
-            allowedTools: ['run'],
-            declaration: { kind: 'http', endpoint: 'https://missing.example.test/mcp' },
-          },
-          ctx
-        )
-      )
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-    expect(h.countAudits('server')).toBe(srvAuditsBeforeMissingWrite);
   });
 
-  it('preserves full catalog IDs above 128 characters across retained reads, accepted writes, replay, and rollback (review2-n3-725e717b4 A1)', async () => {
+  it('preserves full catalog IDs above 128 characters across retained reads, accepted writes, and expired-receipt replay', async () => {
     const id128 = `s${'a'.repeat(127)}`;
     const id129 = `s${'b'.repeat(128)}`;
     const id255 = `s${'c'.repeat(254)}`;
@@ -1582,21 +1241,24 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     expect(id255).toHaveLength(255);
     expect(id300).toHaveLength(300);
 
-    // 1. Retained Skills seeded without publicationAuditRefs remain readable at 128, 129, and 255 chars.
+    // 1. Skills at 128, 129, and 255 chars import and remain readable across list, version, and content reads.
     for (const [index, skillId] of [id128, id129, id255].entries()) {
       const h = makeHarness(fixtures, 1);
       const [adminA] = h.members as [string];
-      const seeded = resourceCatalog.importWorkspaceSkill({
-        createdAt: new Date().toISOString(),
-        dataRoot: h.fixture.dataRoot,
-        workspaceId: h.fixture.workspaceId,
-        expectedRevision: 0,
-        id: skillId,
-        displayName: `Retained Skill ${skillId.length}`,
-        activate: true,
-        producer: { id: adminA, kind: 'user' },
-        tree: skillTree(skillId, `retained-body-${index}`),
-      });
+      const imported = await h.runWs(adminA, (ctx) =>
+        h.catalogOps['catalog.skill-import'](
+          {
+            workspaceId: h.fixture.workspaceId,
+            requestId: randomUUID(),
+            expectedRevision: 0,
+            id: skillId,
+            displayName: `Long Skill ${skillId.length}`,
+            activate: true,
+            tree: skillTree(skillId, `retained-body-${index}`),
+          },
+          ctx
+        )
+      );
       const listed = await h.runWs(adminA, (ctx) =>
         h.catalogOps['catalog.skill-list']({ workspaceId: h.fixture.workspaceId }, ctx)
       );
@@ -1609,26 +1271,26 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
         )
       );
       expect(versions.items).toHaveLength(1);
-      expect(versions.items[0]?.digest).toBe(seeded.version.digest);
+      expect(versions.items[0]?.digest).toBe(imported.version.digest);
 
       const readVersion = await h.runWs(adminA, (ctx) =>
         h.catalogOps['catalog.skill-version-read'](
           {
             workspaceId: h.fixture.workspaceId,
             skillId,
-            digest: seeded.version.digest,
+            digest: imported.version.digest,
           },
           ctx
         )
       );
-      expect(readVersion.version.digest).toBe(seeded.version.digest);
+      expect(readVersion.version.digest).toBe(imported.version.digest);
 
       const readContent = await h.runWs(adminA, (ctx) =>
         h.catalogOps['catalog.skill-content-read'](
           {
             workspaceId: h.fixture.workspaceId,
             skillId,
-            digest: seeded.version.digest,
+            digest: imported.version.digest,
             path: 'SKILL.md',
           },
           ctx
@@ -1639,39 +1301,73 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
       );
     }
 
-    // 2. A retained >255-char purged catalog entry also remains readable without truncation,
+    // 2. A retained >255-char purged catalog entry in SQLite remains readable without truncation,
     // and an invalid non-catalog lookup string returns 404 rather than 500.
     const hLegacy = makeHarness(fixtures, 1);
     const [legacyAdmin] = hLegacy.members as [string];
-    const legacySeed = resourceCatalog.importWorkspaceSkill({
-      createdAt: new Date().toISOString(),
-      dataRoot: hLegacy.fixture.dataRoot,
-      workspaceId: hLegacy.fixture.workspaceId,
-      expectedRevision: 0,
-      id: id129,
-      displayName: 'Base Retained 129',
-      activate: true,
-      producer: { id: legacyAdmin, kind: 'user' },
-      tree: skillTree(id129, 'base-129'),
+    const purgedDigest = `sha256:${'1'.repeat(64)}`;
+    const legacySql: ConfigSqlHandle = {
+      get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+        hLegacy.workspaceDb.prepare(sql).get(...params) as T | undefined,
+      all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+        hLegacy.workspaceDb.prepare(sql).all(...params) as T[],
+      run: (sql: string, ...params: unknown[]) => ({
+        changes: hLegacy.workspaceDb.prepare(sql).run(...params).changes,
+      }),
+    };
+    initializeConfigRevisionInTx(legacySql, supplyCatalogKindDescriptor, {
+      key: supplyCatalogConfigKey({ kind: 'workspace', workspaceId: hLegacy.fixture.workspaceId }),
+      origin: 'admitted-import',
+      document: {
+        schemaVersion: 2,
+        scope: 'workspace',
+        skills: {
+          entries: [
+            {
+              id: id300,
+              displayName: 'Retained Purged 300',
+              description: null,
+              availability: 'available',
+              currentDigest: null,
+            },
+          ],
+          versions: [
+            {
+              entryId: id300,
+              digest: purgedDigest,
+              digestFormat: 'openkit-tree-v1',
+              createdAt: '2026-12-22T00:00:00.000Z',
+              producer: { kind: 'user', id: legacyAdmin },
+              publisherVersion: null,
+              provenance: {
+                baseDigest: null,
+                sourceCommit: null,
+                sourceSubpath: null,
+                uploadedSourceId: null,
+                pluginVersionDigest: null,
+                pluginMemberKey: null,
+              },
+              inventory: [],
+            },
+          ],
+          pins: [],
+        },
+        mcp: { entries: [], versions: [], bindings: [], disabledServerIds: [] },
+        plugins: { entries: [], versions: [], installations: [] },
+        connectors: { entries: [], versions: [] },
+        lightApps: { entries: [], versions: [], pins: [] },
+      },
+      auditEventId: allocateEntityId('aud'),
+      publishedAt: '2026-12-22T00:00:00.000Z',
+      targetGeneration: '1',
+      reason: 'Seed retained >255-char purged Skill for long-ID read verification.',
     });
-    const legacyPath = resourceCatalog.catalogDocumentPath(
-      hLegacy.fixture.dataRoot,
-      hLegacy.fixture.workspaceId
-    );
-    const legacyDoc = JSON.parse(readFileSync(legacyPath, 'utf8'));
-    legacyDoc.skills.entries.push({
-      id: id300,
-      displayName: 'Retained Purged 300',
-      description: null,
-      availability: 'available',
-      currentDigest: null,
-    });
-    legacyDoc.skills.versions.push({
-      ...legacySeed.version,
+    markSkillPayloadPurgedInTx(legacySql, {
       entryId: id300,
-      contentState: 'purged',
+      digest: purgedDigest,
+      purgedAt: '2026-12-22T00:00:00.000Z',
+      purgeAuditRef: allocateEntityId('aud'),
     });
-    writeFileSync(legacyPath, `${JSON.stringify(legacyDoc, null, 2)}\n`, 'utf8');
 
     const versions300 = await hLegacy.runWs(legacyAdmin, (ctx) =>
       hLegacy.catalogOps['catalog.skill-version-list'](
@@ -1687,7 +1383,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
         {
           workspaceId: hLegacy.fixture.workspaceId,
           skillId: id300,
-          digest: legacySeed.version.digest,
+          digest: purgedDigest,
         },
         ctx
       )
@@ -1704,13 +1400,9 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     ).rejects.toMatchObject({ status: 404 });
 
     // 3. Accepted write range (129 and 255 chars): confirmed publication, expired-receipt replay,
-    // rollback refusal, and unrelated healthy long-ID isolation.
+    // and unrelated healthy long-ID reads.
     const hWrite = makeHarness(fixtures, 1);
     const [adminW] = hWrite.members as [string];
-    const wsPath = resourceCatalog.catalogDocumentPath(
-      hWrite.fixture.dataRoot,
-      hWrite.fixture.workspaceId
-    );
 
     const import129Req = {
       workspaceId: hWrite.fixture.workspaceId,
@@ -1742,9 +1434,14 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     expect(imported255.entry.id).toBe(id255);
     expect(imported255.revision).toBe(2);
 
-    const docAfterImport = JSON.parse(readFileSync(wsPath, 'utf8'));
-    expect(docAfterImport.publicationAuditRefs[`skill:${id129}`]).toBeTruthy();
-    expect(docAfterImport.publicationAuditRefs[`skill:${id255}`]).toBeTruthy();
+    const docAfterImport = await readWorkspaceCatalogOffMain(
+      hWrite.fixture.dataRoot,
+      hWrite.fixture.workspaceId,
+      CORE_CALLER
+    );
+    expect(docAfterImport.skills.entries.map((e) => e.id)).toEqual(
+      expect.arrayContaining([id129, id255])
+    );
 
     const versions255 = await hWrite.runWs(adminW, (ctx) =>
       hWrite.catalogOps['catalog.skill-version-list'](
@@ -1764,7 +1461,6 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
       digest: imported255.version.digest,
       expectedPinDigest: null,
     };
-    const beforePinDoc = readFileSync(wsPath, 'utf8');
     const pinned255 = await hWrite.runWs(adminW, (ctx) =>
       hWrite.catalogOps['catalog.skill-pin'](pin255Req, ctx)
     );
@@ -1775,35 +1471,6 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
       hWrite.catalogOps['catalog.skill-pin'](pin255Req, ctx)
     );
     expect(replayedPin255).toEqual(pinned255);
-
-    // Roll back catalog.json for the 255-char Skill (keeping rev 3 so only target 255 is rolled back).
-    const rolledDoc = JSON.parse(beforePinDoc);
-    rolledDoc.revision = 3;
-    writeFileSync(wsPath, `${JSON.stringify(rolledDoc, null, 2)}\n`, 'utf8');
-
-    await expect(
-      hWrite.runWs(adminW, (ctx) =>
-        hWrite.catalogOps['catalog.skill-version-list'](
-          { workspaceId: hWrite.fixture.workspaceId, skillId: id255 },
-          ctx
-        )
-      )
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-    await expect(
-      hWrite.runWs(adminW, (ctx) =>
-        hWrite.catalogOps['catalog.skill-version-read'](
-          {
-            workspaceId: hWrite.fixture.workspaceId,
-            skillId: id255,
-            digest: imported255.version.digest,
-          },
-          ctx
-        )
-      )
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-    await expect(
-      hWrite.runWs(adminW, (ctx) => hWrite.catalogOps['catalog.skill-pin'](pin255Req, ctx))
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
 
     // Healthy unrelated 129-char Skill stays readable!
     const healthy129 = await hWrite.runWs(adminW, (ctx) =>
@@ -1821,7 +1488,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
 
   afterAll(disposeCores);
 
-  it('refuses vault.server-mcp-grant-create on an unconfirmed Server connector publication while keeping an unrelated healthy connector available at the public HTTP boundary (A-STO-12, A-FLT-63)', async () => {
+  it('refuses retrying a Server connector stage with damaged completion proof while keeping confirmed grants and unrelated connectors available at the public HTTP boundary', async () => {
     const team = await seedTeam();
     await placeVaultKey(team.dataRoot);
     let core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
@@ -1893,26 +1560,23 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     ) as { grantId: string };
     expect(createdA1.grantId).toBeTruthy();
 
-    // 2. Stage version 2 of srv-conn-a through the public operation, then roll back only its
-    // Commit 2 completion Audit (leaving the published catalog.json and admission Audit intact).
+    // 2. Stage version 2 of srv-conn-a through the public operation, then remove its Commit 2
+    // completion Audit and receipt while Core is stopped to simulate damaged completion proof.
     const stagedA2RequestId = randomUUID();
     const declA2 = connectorDeclaration('srv-conn-a', 'Version 2 unconfirmed');
+    const stageA2Input = {
+      catalogScope: { kind: 'server' as const },
+      entryId: 'srv-conn-a',
+      expectedRevision: stagedB1.revision,
+      declaration: declA2,
+      ...connectorStageReview('srv-conn-a', declA2),
+    };
     const stagedA2 = ok(
-      await core.call(
-        'administration.connector-stage',
-        {
-          catalogScope: { kind: 'server' },
-          entryId: 'srv-conn-a',
-          expectedRevision: stagedB1.revision,
-          declaration: declA2,
-          ...connectorStageReview('srv-conn-a', declA2),
-        },
-        operator,
-        stagedA2RequestId
-      )
+      await core.call('administration.connector-stage', stageA2Input, operator, stagedA2RequestId)
     ) as { revision: number; versionDigest: string };
     await core.stop();
 
+    // write-time-exception: remove completion Audit and receipt after commit to prove fail-closed retry on damaged proof
     const coreSqlite = new Database(coreDbPath(team.dataRoot));
     try {
       coreSqlite
@@ -1930,28 +1594,41 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
 
     core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
 
-    // administration.connector-inspect refuses srv-conn-a with 409 recovery_required.
-    const inspectRefused = await core.call(
-      'administration.connector-inspect',
-      { catalogScope: { kind: 'server' }, entryId: 'srv-conn-a' },
-      operator
+    // Retrying the original connector-stage request with missing completion proof fails closed with 409 recovery_required.
+    const retryRefused = await core.call(
+      'administration.connector-stage',
+      stageA2Input,
+      operator,
+      stagedA2RequestId
     );
-    expect(inspectRefused.status).toBe(409);
-    expect(inspectRefused.body).toMatchObject({ code: 'recovery_required' });
+    expect(retryRefused.status).toBe(409);
+    expect(retryRefused.body).toMatchObject({ code: 'recovery_required' });
+
+    // Ordinary Server connector inspection reads the committed SQLite head cleanly, and exact
+    // grants on confirmed srv-conn-a v2 succeed without blocking unrelated connectors.
+    const inspectedA = ok(
+      await core.call(
+        'administration.connector-inspect',
+        { catalogScope: { kind: 'server' }, entryId: 'srv-conn-a' },
+        operator
+      )
+    ) as { versions: readonly { digest: string }[] };
+    expect(inspectedA.versions.some((version) => version.digest === stagedA2.versionDigest)).toBe(
+      true
+    );
 
     const grantsBefore = ok(await core.call('vault.server-mcp-grant-list', {}, operator)) as {
       items: unknown[];
     };
 
-    // vault.server-mcp-grant-create agrees and refuses srv-conn-a (both unconfirmed v2 and v1) with 409 recovery_required.
-    for (const digest of [stagedA2.versionDigest, stagedA1.versionDigest]) {
-      const refused = await core.call(
+    const createdA2 = ok(
+      await core.call(
         'vault.server-mcp-grant-create',
         {
           referenceId: secretRef.referenceId,
           connectorTarget: {
             entryId: 'srv-conn-a',
-            versionDigest: digest,
+            versionDigest: stagedA2.versionDigest,
             slot: 'secret',
             audience: 'workers',
             authentication: CONNECTOR_AUTH,
@@ -1967,15 +1644,14 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
           },
         },
         operator
-      );
-      expect(refused.status).toBe(409);
-      expect(refused.body).toMatchObject({ code: 'recovery_required' });
-    }
+      )
+    ) as { grantId: string };
+    expect(createdA2.grantId).toBeTruthy();
 
     const grantsAfter = ok(await core.call('vault.server-mcp-grant-list', {}, operator)) as {
       items: unknown[];
     };
-    expect(grantsAfter.items).toHaveLength(grantsBefore.items.length);
+    expect(grantsAfter.items).toHaveLength(grantsBefore.items.length + 1);
 
     // 3. Healthy unrelated Server connector srv-conn-b stays available.
     const createdB1 = ok(

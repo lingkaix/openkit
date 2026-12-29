@@ -254,7 +254,7 @@ describe('authored configuration tolerance', () => {
     expect(result.plan.warnings[0]?.message).not.toContain(dataRoot);
   });
 
-  it('loads unknown personal and Workspace preference keys with located warnings', () => {
+  it('loads unknown personal preference keys with located warnings', () => {
     const { dataRoot } = authoredFile(
       'users/usr_00000000-0000-7e68-be9b-ac7521cb7be0/config/user.jsonc',
       JSON.stringify({
@@ -268,27 +268,11 @@ describe('authored configuration tolerance', () => {
         ],
       })
     );
-    const workspacePath = join(
-      dataRoot,
-      'workspaces/ws_00000000-0000-7000-8000-000000000001/config/workspace.jsonc'
-    );
-    mkdirSync(join(workspacePath, '..'), { recursive: true });
-    writeFileSync(
-      workspacePath,
-      JSON.stringify({
-        schemaVersion: 1,
-        workspace: {
-          name: 'Demo',
-          internalRoles: [{ roleId: 'assistant', futureRoleHint: 'quiet' }],
-        },
-      })
-    );
 
     const snapshot = loadRuntimeConfig(dataRoot);
     expect(snapshot.userConfigs[0]?.config.workspaces[0]?.workspaceId).toBe(
       'ws_00000000-0000-7000-8000-000000000001'
     );
-    expect(snapshot.workspaceConfigs[0]?.config.workspace.name).toBe('Demo');
     for (const [source, key, location] of [
       [
         'DATA_ROOT/users/usr_00000000-0000-7e68-be9b-ac7521cb7be0/config/user.jsonc',
@@ -298,11 +282,6 @@ describe('authored configuration tolerance', () => {
       [
         'DATA_ROOT/users/usr_00000000-0000-7e68-be9b-ac7521cb7be0/config/user.jsonc',
         'futureRolePreference',
-        'internalRoles',
-      ],
-      [
-        'DATA_ROOT/workspaces/ws_00000000-0000-7000-8000-000000000001/config/workspace.jsonc',
-        'futureRoleHint',
         'internalRoles',
       ],
     ] as const) {

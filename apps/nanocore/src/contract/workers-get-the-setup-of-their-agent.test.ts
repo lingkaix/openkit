@@ -1,18 +1,17 @@
 // openkit-test-platform: posix
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  applyStandingConfig,
   type Caller,
   type Core,
   disposeCores,
   ok,
+  readStandingConfig,
   startCore,
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
-  type Author,
   accepted,
   endOfTask,
   IMAGE_ENVIRONMENT,
@@ -30,7 +29,6 @@ import {
 } from '../test-support/outside-host.js';
 import { openOperator } from '../test-support/stored-credentials.js';
 
-const AGENT_FILE = 'agents/codex.agent.jsonc';
 const SKILL = 'house-rules';
 const SECRET = 'value-of-the-stored-token-7d1e';
 /** A Skill with a program, a page and an empty directory. */
@@ -94,13 +92,7 @@ async function importSkill(core: Core, rule: string): Promise<string> {
   return ok(await core.call('catalog.skill-import', input, operator)).version.digest;
 }
 
-/** Changes one authored file of a stopped Core, as an administrator does. */
-async function edit(path: string, change: (config: Json) => void): Promise<void> {
-  const config = JSON.parse(await readFile(path, 'utf8'));
-  change(config);
-  await writeFile(path, JSON.stringify(config));
-}
-// biome-ignore lint/suspicious/noExplicitAny: Authored configuration in the form of its file.
+// biome-ignore lint/suspicious/noExplicitAny: Standing configuration document mutated per case.
 type Json = any;
 
 /** What a case authors: the Agent, what the Workspace adds to it, the Workspace itself, the models. */
@@ -111,18 +103,64 @@ interface Setup {
   readonly gateway?: (gateway: Json) => void;
 }
 
-function authored({ agent, binding, workspace, gateway }: Setup): Author {
+async function editStanding(
+  core: Core,
+  key: {
+    readonly scopeKind: 'server' | 'workspace' | 'user';
+    readonly ownerId: string;
+    readonly kind: string;
+    readonly instanceId: string;
+  },
+  change: (config: Json) => void,
+  reason: string
+): Promise<void> {
+  const { administrator } = seed.team;
+  const prior = await readStandingConfig(core, administrator.session, key);
+  if (!prior.currentRevisionId || !prior.document) {
+    throw new Error(`Expected selected standing configuration for ${key.kind}/${key.instanceId}.`);
+  }
+  const next = structuredClone(prior.document);
+  change(next);
+  await applyStandingConfig(core, administrator.session, key, next, prior, reason);
+}
+
+async function applySetup(
+  core: Core,
+  { agent, binding, workspace, gateway }: Setup
+): Promise<void> {
   const { workspaceId } = seed.team;
-  return async (dataRoot) => {
-    const config = join(dataRoot, 'config');
-    if (agent) await edit(join(config, AGENT_FILE), agent);
-    if (gateway) await edit(join(config, 'gateway.jsonc'), gateway);
-    if (binding || workspace)
-      await edit(join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc'), (file) => {
-        if (binding) file.workspace.agents = [{ agentId: WORKER_AGENT, ...binding }];
-        workspace?.(file.workspace);
-      });
-  };
+  if (agent) {
+    await editStanding(
+      core,
+      { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: WORKER_AGENT },
+      agent,
+      'Update Worker Agent setup.'
+    );
+  }
+  if (gateway) {
+    await editStanding(
+      core,
+      { scopeKind: 'server', ownerId: 'server', kind: 'gateway', instanceId: 'default' },
+      gateway,
+      'Update Gateway setup.'
+    );
+  }
+  if (binding || workspace) {
+    await editStanding(
+      core,
+      {
+        scopeKind: 'workspace',
+        ownerId: workspaceId,
+        kind: 'workspace.settings',
+        instanceId: 'default',
+      },
+      (doc) => {
+        if (binding) doc.agents = [{ agentId: WORKER_AGENT, ...binding }];
+        workspace?.(doc);
+      },
+      'Update Workspace Worker setup.'
+    );
+  }
 }
 
 /** Starts Core with this setup and lets a Worker begin one Task. */
@@ -132,7 +170,8 @@ async function workerWith(setup: Setup): Promise<{
   task: WorkerTask;
   turn: WorkerTurn;
 }> {
-  const { core, host } = await openWorkers(seed, authored(setup));
+  const { core, host } = await openWorkers(seed);
+  await applySetup(core, setup);
   const task = await startTask(core, seed.team.workspaceId, seed.team.owner);
   return { core, host, task, turn: await workerTurn(host, task) };
 }
@@ -312,7 +351,8 @@ describe('the Skills of a Worker', () => {
   });
 
   it('must all be there before the Worker starts', async () => {
-    const { core, host } = await openWorkers(seed, authored({ agent: usesSkill }));
+    const { core, host } = await openWorkers(seed);
+    await applySetup(core, { agent: usesSkill });
     const { workspaceId } = seed.team;
     const expectedRevision = await catalogRevision(core);
     const remove = { workspaceId, skillId: SKILL, expectedRevision };
@@ -320,12 +360,10 @@ describe('the Skills of a Worker', () => {
     expect(await refusal(core, host)).toContain(SKILL);
   });
 
-  it('are still in the setup of its Agent when work that waited for its Host starts', async () => {
+  it('keeps the pinned Agent setup and selected Skill when work that waited for its Host starts after a later Agent edit', async () => {
     seed.needHost();
-    const { core: earlierCore, host } = await openBeforeTheHost(
-      seed,
-      authored({ agent: usesSkill })
-    );
+    const { core: earlierCore, host } = await openBeforeTheHost(seed);
+    await applySetup(earlierCore, { agent: usesSkill });
     const { workspaceId, owner } = seed.team;
     const { dataRoot } = earlierCore;
     const thread = { workspaceId, name: 'Work', visibility: 'workspace' };
@@ -335,17 +373,22 @@ describe('the Skills of a Worker', () => {
     const { id: turnId } = ok(
       await earlierCore.call('turn.start', { ...work, skillSelections }, owner.session)
     );
-    await earlierCore.stop();
-    await edit(join(dataRoot, 'config', AGENT_FILE), (agent) => {
-      agent.skills = [];
+    await applySetup(earlierCore, {
+      agent: (agent) => {
+        agent.skills = [];
+      },
     });
+    await earlierCore.stop();
     const core = await startCore({ dataRoot, mode: 'server', identified: true });
     await host.connect();
     const task = { workspaceId, threadId, turnId };
-    const { status, error } = await endOfTask(core, host, task, owner);
-    expect(status).toBe('failed');
-    expect(error.message).toContain(SKILL);
-    expect(host.turns).toEqual([]);
+    const waited = await workerTurn(host, task);
+    expect(placedSkill(waited)).toEqual({
+      digest: later,
+      source: 'run',
+      files: filesOf('Leave every room clean.'),
+    });
+    expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
   });
 
   it('leaves a Skill behind at the next start when the Agent setup no longer names it', async () => {
@@ -355,11 +398,13 @@ describe('the Skills of a Worker', () => {
     expect(placedSkill(turn)).toMatchObject({ digest: later, source: 'current' });
     expect((await endOfTask(firstCore, host, task, owner)).status).toBe('completed');
     await host.disconnect();
+    await applySetup(firstCore, {
+      agent: (agent) => {
+        agent.skills = [];
+      },
+    });
     await firstCore.stop();
 
-    await edit(join(dataRoot, 'config', AGENT_FILE), (agent) => {
-      agent.skills = [];
-    });
     const nextCore = await startCore({ dataRoot, mode: 'server', identified: true });
     await host.connect();
     const followUp = await workerTurn(
@@ -387,7 +432,7 @@ describe('the record of the work of a Worker', () => {
     await ordinaryCore.stop();
     const { turn: closed } = await workerWith({
       workspace: (workspace) => {
-        workspace.policy = { ...workspace.policy, workDataCapture: { value: 'off' } };
+        workspace.workDataCapture = { value: 'off' };
       },
     });
     expect(captured(closed)).toEqual({ scope: 'workspace', value: 'off' });
@@ -408,7 +453,8 @@ describe('the models of a Worker', () => {
       },
       binding: { allowedLogicalModelIds: ['core', 'quick'] },
     };
-    const { core, host } = await openWorkers(seed, authored(setup));
+    const { core, host } = await openWorkers(seed);
+    await applySetup(core, setup);
     host.worker = async () => {};
     const task = await startTask(core, seed.team.workspaceId, seed.team.owner);
     const turn = await workerTurn(host, task);
@@ -454,7 +500,8 @@ describe('a stored secret that a Worker needs', () => {
   it('keeps the Worker from starting when its grant ended or nobody granted it', async () => {
     // A-VLT-10
     const setup = { agent: needsToken, binding: bindsToken() };
-    const { core, host } = await openWorkers(seed, authored(setup));
+    const { core, host } = await openWorkers(seed);
+    await applySetup(core, setup);
     const { workspaceId, administrator } = seed.team;
     ok(await core.call('vault.grant-revoke', { workspaceId, grantId }, administrator.session));
     expect(await refusal(core, host)).toContain('github-environment');
@@ -462,7 +509,8 @@ describe('a stored secret that a Worker needs', () => {
     await core.stop();
 
     const { workspaceId: scope, owner } = seed.team;
-    const { core: other } = await openWorkers(seed, authored({ agent: needsToken }));
+    const { core: other } = await openWorkers(seed);
+    await applySetup(other, { agent: needsToken });
     const thread = { workspaceId: scope, name: 'Work', visibility: 'workspace' };
     const { id: threadId } = ok(await other.call('thread.create', thread, owner.session));
     const input = { workspaceId: scope, threadId, input: 'Do the work.', agentId: WORKER_AGENT };
@@ -472,21 +520,19 @@ describe('a stored secret that a Worker needs', () => {
   });
 
   it('keeps the Worker from starting when Core has no way to hand it over', async () => {
-    const { core, host } = await openWorkers(
-      seed,
-      authored({
-        agent: (agent) => {
-          agent.sandbox.credentialDeclarations = [
-            {
-              id: 'team-key',
-              visibility: 'external-handle',
-              consumer: 'ssh-agent',
-              vaultGrantId: grantId,
-            },
-          ];
-        },
-      })
-    );
+    const { core, host } = await openWorkers(seed);
+    await applySetup(core, {
+      agent: (agent) => {
+        agent.sandbox.credentialDeclarations = [
+          {
+            id: 'team-key',
+            visibility: 'external-handle',
+            consumer: 'ssh-agent',
+            vaultGrantId: grantId,
+          },
+        ];
+      },
+    });
     expect(await refusal(core, host)).toContain('team-key');
   });
 });

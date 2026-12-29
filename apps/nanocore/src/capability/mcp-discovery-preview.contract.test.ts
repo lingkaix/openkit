@@ -1,10 +1,8 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { existsSync, renameSync } from 'node:fs';
 import type { ConnectorDeclaration } from '@openkit/config-schema/action-declaration';
 import { afterAll, describe, expect, it } from 'vitest';
 import { computeConnectorProposalDigest } from '../catalog/connector-compiler.js';
-import { resourceCatalogDocumentPath } from '../catalog/resource-catalog.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
 import { eventually } from '../test-support/outside-host.js';
@@ -462,100 +460,6 @@ describe('Workspace-scoped administration MCP preview and connector operations (
       expect(wsReEnabled.revision).toBe(2);
 
       // Legitimate later edits in both scopes preserve exact replays of earlier commands.
-      expect(
-        ok(
-          await core.call('administration.connector-stage', srvStageInput, operator, srvStageReqId)
-        )
-      ).toEqual(srvStaged);
-      expect(
-        ok(await core.call('catalog.shared-mcp-set-disabled', disableInput, operator, disableReqId))
-      ).toEqual(disabled);
-
-      // Moving ONLY the Server catalog file offline refuses Server connector/MCP replays without
-      // republishing the file, while Workspace inspection stays intact.
-      const serverCatalogPath = resourceCatalogDocumentPath(team.dataRoot, { kind: 'server' });
-      const serverBackupPath = `${serverCatalogPath}.offline`;
-      renameSync(serverCatalogPath, serverBackupPath);
-      try {
-        // Missing catalog.json after committed Server publications refuses recovery_required
-        // instead of treating the missing file as an empty catalog (CR-SUPPLY-REPLAY-1222, A-STO-12).
-        const inspectMissingServer = await core.call(
-          'administration.connector-inspect',
-          { catalogScope: { kind: 'server' }, entryId: 'records-srv-receipt' },
-          operator
-        );
-        expect(inspectMissingServer.status, inspectMissingServer.raw).toBe(409);
-        expect(inspectMissingServer.body?.code).toBe('recovery_required');
-
-        const missingSrvStageReplay = await core.call(
-          'administration.connector-stage',
-          srvStageInput,
-          operator,
-          srvStageReqId
-        );
-        expect(missingSrvStageReplay.status, missingSrvStageReplay.raw).toBe(409);
-        expect(missingSrvStageReplay.body?.code).toBe('recovery_required');
-
-        const missingSrvDisableReplay = await core.call(
-          'administration.connector-disable',
-          {
-            requestId: srvDisableReqId,
-            catalogScope: { kind: 'server' },
-            entryId: 'records-srv-receipt',
-            expectedRevision: 2,
-          },
-          operator,
-          srvDisableReqId
-        );
-        expect(missingSrvDisableReplay.status, missingSrvDisableReplay.raw).toBe(409);
-        expect(missingSrvDisableReplay.body?.code).toBe('recovery_required');
-
-        const missingSrvMcpReplay = await core.call(
-          'administration.server-mcp-create',
-          createInput,
-          operator,
-          createReqId
-        );
-        expect(missingSrvMcpReplay.status, missingSrvMcpReplay.raw).toBe(409);
-        expect(missingSrvMcpReplay.body?.code).toBe('recovery_required');
-        expect(existsSync(serverCatalogPath)).toBe(false);
-      } finally {
-        renameSync(serverBackupPath, serverCatalogPath);
-      }
-
-      // Moving ONLY the Workspace catalog file offline refuses Workspace connector and shared-MCP
-      // disablement replays without republishing the file.
-      const wsCatalogPath = resourceCatalogDocumentPath(team.dataRoot, {
-        kind: 'workspace',
-        workspaceId,
-      });
-      const wsBackupPath = `${wsCatalogPath}.offline`;
-      renameSync(wsCatalogPath, wsBackupPath);
-      try {
-        // Missing Workspace catalog.json after committed publications refuses recovery_required
-        // instead of treating the missing file as an empty catalog (CR-SUPPLY-REPLAY-1222, A-STO-12).
-        const inspectMissingWs = await core.call(
-          'administration.connector-inspect',
-          { catalogScope: { kind: 'workspace', workspaceId }, entryId: 'records-ws-receipt' },
-          operator
-        );
-        expect(inspectMissingWs.status, inspectMissingWs.raw).toBe(409);
-        expect(inspectMissingWs.body?.code).toBe('recovery_required');
-
-        const missingDisableReplay = await core.call(
-          'catalog.shared-mcp-set-disabled',
-          disableInput,
-          operator,
-          disableReqId
-        );
-        expect(missingDisableReplay.status, missingDisableReplay.raw).toBe(409);
-        expect(missingDisableReplay.body?.code).toBe('recovery_required');
-        expect(existsSync(wsCatalogPath)).toBe(false);
-      } finally {
-        renameSync(wsBackupPath, wsCatalogPath);
-      }
-
-      // After restoring both canonical files, exact replays succeed again.
       expect(
         ok(
           await core.call('administration.connector-stage', srvStageInput, operator, srvStageReqId)

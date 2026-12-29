@@ -1,11 +1,15 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { arrangePolicy } from '../test-support/conversation-policy.js';
-import { disposeCores, ok, removeMember } from '../test-support/core-process.js';
+import {
+  applyStandingConfig,
+  disposeCores,
+  ok,
+  readStandingConfig,
+  removeMember,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -16,6 +20,7 @@ import {
   scheduleWork,
   seedWorkers,
   startTask,
+  WORKER_AGENT,
   type WorkerSeed,
   workerTurn,
 } from '../test-support/outside-host.js';
@@ -146,19 +151,40 @@ async function launch(
     : publicOrders.authentication;
   const declaration = { ...publicOrders, authentication };
   const { workspaceId, administrator, owner } = seed.team;
-  let agentId: string | undefined;
   const { core, host } = await openWorkers(
     seed,
     async (root) => {
       if (mode === 'direct') await arrangePolicy(root, administrator.userId, []);
-      const path = join(root, 'config', 'agents', 'codex.agent.jsonc');
-      const agent = JSON.parse(await readFile(path, 'utf8'));
-      agentId = agent.id;
-      agent.connectors = [entryId];
-      agent.requiredFeatures = [...(agent.requiredFeatures ?? []), 'openkit.agent-connectors.v1'];
-      await writeFile(path, JSON.stringify(agent));
     },
     { env: { NODE_OPTIONS: localOrders() } }
+  );
+  const agentKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: WORKER_AGENT,
+  };
+  const currentAgent = await readStandingConfig(core, administrator.session, agentKey);
+  if (!currentAgent.currentRevisionId || !currentAgent.document) {
+    throw new Error(`Expected selected Server Agent configuration for ${WORKER_AGENT}.`);
+  }
+  const agentId: string | undefined = currentAgent.document.id ?? WORKER_AGENT;
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    agentKey,
+    {
+      ...currentAgent.document,
+      connectors: [entryId],
+      requiredFeatures: [
+        ...new Set([
+          ...(currentAgent.document.requiredFeatures ?? []),
+          'openkit.agent-connectors.v1',
+        ]),
+      ],
+    },
+    currentAgent,
+    'Bind orders connector to Worker Agent.'
   );
   const binding = {
     kind: 'http-openapi',

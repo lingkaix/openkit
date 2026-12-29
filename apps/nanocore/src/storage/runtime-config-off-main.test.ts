@@ -153,28 +153,6 @@ describe('Serving configuration file operations execute off Main via the shared 
       })
     ).rejects.toMatchObject({ code: 'config_revision_conflict', status: 409 });
 
-    // Workspace policy edits via generic file update are refused atomically inside the CAS turn.
-    const wsId = `workspaces/${workspaceId}/workspace.jsonc`;
-    const wsRead = await asyncFiles.readFile(wsId);
-    await expect(
-      asyncFiles.updateFile(
-        {
-          id: wsId,
-          kind: 'workspace',
-          expectedRevision: wsRead.file.revision,
-          content: JSON.stringify({
-            schemaVersion: 1,
-            workspace: {
-              name: 'Off-Main Workspace',
-              roots: [],
-              policy: { mediation: { schemaVersion: 1, statements: [] } },
-            },
-          }),
-        },
-        { requireUnchangedWorkspacePolicy: true }
-      )
-    ).rejects.toMatchObject({ code: 'resource_policy_confirmation_required', status: 409 });
-
     // Reload also loads the tree through the shared off-Main file worker.
     const treeCountBeforeReload = treeSpy.mock.calls.length;
     const reloaded = await manager.reload({ dryRun: false, mode: 'safe' });

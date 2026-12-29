@@ -1,5 +1,4 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { SERVER_MCP_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import type { ConnectorDeclaration } from '@openkit/config-schema/action-declaration';
 import { allocateEntityId } from '@openkit/protocol';
@@ -11,7 +10,10 @@ import {
   withWorkerWorkspaceMembership,
 } from '../auth/workspace-membership-worker-read.js';
 import { createServerMcpOperationImplementations } from '../capability/server-mcp-operations.js';
-import { computeConnectorProposalDigest } from '../catalog/connector-compiler.js';
+import {
+  compileConnectorDeclaration,
+  computeConnectorProposalDigest,
+} from '../catalog/connector-compiler.js';
 import * as reviews from '../catalog/connector-review.js';
 import { reviewConnectorProposal } from '../catalog/connector-review.js';
 import * as resourceCatalog from '../catalog/resource-catalog.js';
@@ -25,7 +27,11 @@ import { claimVaultValue } from '../vault/vault-claim.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { coreDbPath } from './fs-layout.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
 
 const PLACEMENT_ENDPOINT = 'https://records.example.invalid/api';
 const PLACEMENT_AUTH = {
@@ -100,6 +106,7 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
          VALUES (?, ?, ?, 1, 'human', 'active', ?, ?)`
       )
       .run(adminA, adminA, `${adminA}@example.test`, 1_766_361_600_000, 1_766_361_600_000);
+    initializeFixturePolicy(fixture);
 
     const serverOps = createServerMcpOperationImplementations({
       dataRoot: fixture.dataRoot,
@@ -637,34 +644,34 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
       expect(createdA1.grantId).toBeTruthy();
       expect(mainLoadSpy).not.toHaveBeenCalled();
 
-      // Simulate Commit 2 failure after server/catalog/catalog.json publishes v2 of srv-conn-a.
+      // write-time-exception: block completion Audit insert to simulate interrupted Server connector staging
       coreDb.exec(`
         CREATE TRIGGER fail_srv_conn_a_v2_complete
         BEFORE INSERT ON audit_events
         WHEN NEW.action = 'administration.connector-stage'
         BEGIN
-          SELECT RAISE(ABORT, 'simulated commit 2 failure after server connector file publish');
+          SELECT RAISE(ABORT, 'simulated commit 2 failure during server connector SQLite publish');
         END;
       `);
       const declA2 = connectorDeclaration('Version 2 unconfirmed');
+      const v2Digest = compileConnectorDeclaration(declA2).digest;
+      const failedA2ReqId = randomUUID();
+      const stageA2Input = {
+        catalogScope: { kind: 'server' as const },
+        entryId: 'srv-conn-a',
+        expectedRevision: stagedB1.revision,
+        expectedProposalDigest: computeConnectorProposalDigest({
+          entryId: 'srv-conn-a',
+          endpoint: PLACEMENT_ENDPOINT,
+          declaration: declA2,
+        }),
+        proposedEndpoint: PLACEMENT_ENDPOINT,
+        expectedPolicyWrites: 0,
+        requestId: failedA2ReqId,
+        declaration: declA2,
+      };
       await expect(
-        serverOps['administration.connector-stage'](
-          {
-            catalogScope: { kind: 'server' },
-            entryId: 'srv-conn-a',
-            expectedRevision: stagedB1.revision,
-            expectedProposalDigest: computeConnectorProposalDigest({
-              entryId: 'srv-conn-a',
-              endpoint: PLACEMENT_ENDPOINT,
-              declaration: declA2,
-            }),
-            proposedEndpoint: PLACEMENT_ENDPOINT,
-            expectedPolicyWrites: 0,
-            requestId: randomUUID(),
-            declaration: declA2,
-          },
-          makeServerContext(adminA)
-        )
+        serverOps['administration.connector-stage'](stageA2Input, makeServerContext(adminA))
       ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
       coreDb.exec('DROP TRIGGER fail_srv_conn_a_v2_complete;');
       if (fixture.workspace.open) fixture.workspace.close();
@@ -672,15 +679,11 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
       await shutdownCoreStorageClient(fixture.dataRoot);
       coreDb = new Database(coreDbPath(fixture.dataRoot));
 
-      const serverPath = resourceCatalog.resourceCatalogDocumentPath(fixture.dataRoot, {
-        kind: 'server',
-      });
-      const unconfirmedDoc = JSON.parse(readFileSync(serverPath, 'utf8'));
-      const v2Version = unconfirmedDoc.connectors.versions.find(
-        (v: { entryId: string; digest: string }) =>
-          v.entryId === 'srv-conn-a' && v.digest !== stagedA1.versionDigest
-      );
-      expect(v2Version?.digest).toBeTruthy();
+      // Retrying the interrupted staging command stays fail-closed (recovery_required), while
+      // atomic single-tx rollback means v2 was never published and cannot be granted.
+      await expect(
+        serverOps['administration.connector-stage'](stageA2Input, makeServerContext(adminA))
+      ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
 
       await expect(
         runVaultServer((ctx) =>
@@ -690,7 +693,7 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
               referenceId: secretRef.referenceId,
               connectorTarget: {
                 entryId: 'srv-conn-a',
-                versionDigest: v2Version.digest,
+                versionDigest: v2Digest,
                 slot: 'secret',
                 audience: 'workers',
                 authentication: PLACEMENT_AUTH,
@@ -708,7 +711,7 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
             ctx
           )
         )
-      ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+      ).rejects.toMatchObject({ code: 'not_found' });
 
       const createdB1 = (await runVaultServer((ctx) =>
         grantCreate(

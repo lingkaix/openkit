@@ -1,167 +1,266 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { WorkspaceConfigSchema } from '@openkit/config-schema';
-import { afterEach, describe, expect, it } from 'vitest';
-import { importWorkspaceSkill } from '../catalog/resource-catalog.js';
-import { parseJsoncObject } from './jsonc.js';
-import { createRuntimeConfigManager, loadRuntimeConfig } from './runtime-config.js';
+// openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
+import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
+import {
+  applyStandingConfig,
+  type Caller,
+  type Core,
+  copyRoot,
+  disposeCores,
+  ok,
+  readStandingConfig,
+  seedTeam,
+  startCore,
+} from '../test-support/core-process.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
+import { openOperator } from '../test-support/stored-credentials.js';
 
-const dataRoots: string[] = [];
+let seeded: Awaited<ReturnType<typeof seedTeam>>;
 
-afterEach(() => {
-  for (const root of dataRoots.splice(0)) rmSync(root, { recursive: true, force: true });
+beforeAll(async () => {
+  seeded = await seedTeam();
+  const core = await startCore({ dataRoot: seeded.dataRoot, mode: 'server' });
+  const operator = await openOperator(core, seeded.administrator);
+  let revision = ok(await core.call('catalog.read', { workspaceId: seeded.workspaceId }, operator))
+    .revision as number;
+  for (const id of ['skill-review', 'skill-research']) {
+    const requestId = randomUUID();
+    const imported = ok(
+      await core.call(
+        'catalog.skill-import',
+        {
+          workspaceId: seeded.workspaceId,
+          requestId,
+          expectedRevision: revision,
+          id,
+          displayName: id,
+          activate: true,
+          tree: [
+            {
+              kind: 'file',
+              path: 'SKILL.md',
+              contentBase64: Buffer.from(
+                `---\nname: ${id}\ndescription: Fixture selection Skill.\n---\n# ${id}\n`
+              ).toString('base64'),
+            },
+          ],
+        },
+        operator,
+        requestId
+      )
+    );
+    revision = imported.revision as number;
+  }
+  await core.stop();
+}, 120_000);
+
+afterAll(async () => {
+  await disposeCores();
 });
 
-/** Creates an isolated authored Workspace file with two existing catalog Skills. */
-function createSelectionFixture(): { dataRoot: string; path: string } {
-  const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-assistant-selection-'));
-  dataRoots.push(dataRoot);
-  let revision = 0;
-  for (const id of ['skill-review', 'skill-research']) {
-    const imported = importWorkspaceSkill({
-      activate: true,
-      createdAt: '2026-10-15T00:00:00.000Z',
-      dataRoot,
-      displayName: id,
-      expectedRevision: revision,
-      id,
-      producer: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
-      tree: [
-        {
-          kind: 'file',
-          path: 'SKILL.md',
-          contentBase64: Buffer.from(
-            `---\nname: ${id}\ndescription: Fixture selection Skill.\n---\n# ${id}\n`
-          ).toString('base64'),
-        },
-      ],
-      workspaceId: 'ws_selection',
-    });
-    revision = imported.catalog.revision;
-  }
-  const path = join(dataRoot, 'workspaces', 'ws_selection', 'config', 'workspace.jsonc');
-  mkdirSync(join(path, '..'), { recursive: true });
-  return { dataRoot, path };
+function workspaceSettingsKey(workspaceId: string) {
+  return {
+    scopeKind: 'workspace' as const,
+    ownerId: workspaceId,
+    kind: 'workspace.settings',
+    instanceId: 'default',
+  };
 }
 
-/** Keeps comments and a harmless future field in authored bytes, outside authority objects. */
-function authoredSelection(assistant?: unknown): string {
-  return `// Workspace-owned Assistant selection\n${JSON.stringify(
-    {
-      schemaVersion: 1,
-      futureDisplayHint: 'compact',
-      workspace: {
-        name: 'Resource selection',
-        ...(assistant === undefined ? {} : { assistant }),
-      },
-    },
-    null,
-    2
-  )}\n`;
+async function openSelectionCore(): Promise<{
+  core: Core;
+  dataRoot: string;
+  workspaceId: string;
+  admin: Caller;
+}> {
+  const dataRoot = await copyRoot(seeded.dataRoot);
+  const core = await startCore({ dataRoot, mode: 'server' });
+  return {
+    core,
+    dataRoot,
+    workspaceId: seeded.workspaceId,
+    admin: seeded.administrator.session,
+  };
+}
+
+async function applyAssistantSelection(
+  core: Core,
+  admin: Caller,
+  workspaceId: string,
+  assistant?: unknown
+) {
+  const key = workspaceSettingsKey(workspaceId);
+  const prior = await readStandingConfig(core, admin, key);
+  const nextDoc: Record<string, unknown> = {
+    schemaVersion: 2,
+    agents: prior.document?.agents ?? [],
+    internalRoles: prior.document?.internalRoles ?? [],
+    roots: prior.document?.roots ?? [],
+    ...(prior.document?.channels ? { channels: prior.document.channels } : {}),
+    ...(prior.document?.knowledgeMounts ? { knowledgeMounts: prior.document.knowledgeMounts } : {}),
+    ...(assistant === undefined ? {} : { assistant }),
+  };
+  await applyStandingConfig(
+    core,
+    admin,
+    key,
+    nextDoc,
+    prior,
+    'Update Assistant resource selection.'
+  );
+  return readStandingConfig(core, admin, key);
+}
+
+async function hydrateWorkspaceAssistant(dataRoot: string, workspaceId: string) {
+  const manager = await openRuntimeConfig({ dataRoot, mode: 'server', hydrate: false });
+  try {
+    await hydrateRuntimeConfigFromS2Storage(dataRoot, manager);
+    return {
+      snapshot: manager.current(),
+      workspace: manager
+        .current()
+        .workspaceConfigs.find((entry) => entry.workspaceId === workspaceId),
+    };
+  } finally {
+    await shutdownCoreStorageClient(dataRoot);
+  }
 }
 
 describe('Assistant resource selection configuration seam', () => {
-  it('carries real schema output through file load, reload and restart without rewriting source', async () => {
-    const { dataRoot, path } = createSelectionFixture();
+  it('carries real schema output through config apply, live update and restart', async () => {
+    const { core, dataRoot, workspaceId, admin } = await openSelectionCore();
     const inspection = { enabled: false, excludedPaths: ['private'] };
-    const initialBytes = authoredSelection({
+
+    const firstHead = await applyAssistantSelection(core, admin, workspaceId, {
       repositoryInspection: inspection,
       resources: { skillIds: ['skill-review'] },
     });
-    const produced = WorkspaceConfigSchema.parse(parseJsoncObject(initialBytes, path));
-    writeFileSync(path, initialBytes);
-
-    const manager = createRuntimeConfigManager({ dataRoot });
-    const initial = manager.current();
-    expect(initial.workspaceConfigs[0]?.config).toEqual(produced);
-    expect(initial.workspaceConfigs[0]?.config.workspace.assistant).toEqual({
+    expect(firstHead.document?.assistant).toEqual({
       repositoryInspection: inspection,
       resources: { skillIds: ['skill-review'] },
     });
-    expect(readFileSync(path, 'utf8')).toBe(initialBytes);
-    expect(initial.diagnostics).not.toContainEqual(expect.objectContaining({ severity: 'error' }));
 
-    const nextBytes = authoredSelection({
+    await core.stop();
+    const afterFirstHydration = await hydrateWorkspaceAssistant(dataRoot, workspaceId);
+    expect(afterFirstHydration.workspace?.config.workspace.assistant).toEqual({
+      repositoryInspection: inspection,
+      resources: { skillIds: ['skill-review'] },
+    });
+    expect(afterFirstHydration.snapshot.diagnostics).not.toContainEqual(
+      expect.objectContaining({ severity: 'error' })
+    );
+
+    const restarted = await startCore({ dataRoot, mode: 'server' });
+    const afterRestart = await readStandingConfig(
+      restarted,
+      admin,
+      workspaceSettingsKey(workspaceId)
+    );
+    expect(afterRestart.document?.assistant).toEqual({
+      repositoryInspection: inspection,
+      resources: { skillIds: ['skill-review'] },
+    });
+
+    const secondHead = await applyAssistantSelection(restarted, admin, workspaceId, {
       repositoryInspection: inspection,
       resources: { skillIds: ['skill-research', 'skill-review'] },
     });
-    writeFileSync(path, nextBytes);
-    expect((await manager.reload({ dryRun: false, mode: 'safe' })).status).toBe('applied');
-    expect(manager.current().workspaceConfigs[0]?.config.workspace.assistant).toEqual({
+    expect(secondHead.document?.assistant).toEqual({
       repositoryInspection: inspection,
       resources: { skillIds: ['skill-research', 'skill-review'] },
     });
-    expect(initial.workspaceConfigs[0]?.config.workspace.assistant).toMatchObject({
-      resources: { skillIds: ['skill-review'] },
+    await restarted.stop();
+
+    const afterSecondHydration = await hydrateWorkspaceAssistant(dataRoot, workspaceId);
+    expect(afterSecondHydration.workspace?.config.workspace.assistant).toEqual({
+      repositoryInspection: inspection,
+      resources: { skillIds: ['skill-research', 'skill-review'] },
     });
-    expect(loadRuntimeConfig(dataRoot).workspaceConfigs).toEqual(
-      manager.current().workspaceConfigs
+    expect(afterSecondHydration.snapshot.contentHash).not.toBe(
+      afterFirstHydration.snapshot.contentHash
     );
-    expect(manager.current().contentHash).not.toBe(initial.contentHash);
-    expect(manager.current().workspaceConfigs[0]?.config).not.toHaveProperty('futureDisplayHint');
-    expect(manager.current().diagnostics).toContainEqual(
-      expect.objectContaining({
-        severity: 'warning',
-        message: expect.stringContaining('futureDisplayHint'),
-      })
-    );
-    expect(readFileSync(path, 'utf8')).toBe(nextBytes);
-  });
+  }, 120_000);
 
   it.each([undefined, {}, { resources: { skillIds: [] } }])(
     'loads an empty or omitted selection without selecting installed Skills: %j',
-    (assistant) => {
-      const { dataRoot, path } = createSelectionFixture();
-      const bytes = authoredSelection(assistant);
-      const produced = WorkspaceConfigSchema.parse(parseJsoncObject(bytes, path));
-      writeFileSync(path, bytes);
+    async (assistant) => {
+      const { core, dataRoot, workspaceId, admin } = await openSelectionCore();
+      await applyAssistantSelection(core, admin, workspaceId, assistant);
+      await core.stop();
 
-      const snapshot = loadRuntimeConfig(dataRoot);
-      expect(snapshot.workspaceConfigs[0]?.config).toEqual(produced);
-      expect(snapshot.workspaceConfigs[0]?.config.workspace.assistant).not.toHaveProperty(
+      const hydrated = await hydrateWorkspaceAssistant(dataRoot, workspaceId);
+      expect(hydrated.workspace?.config.workspace.assistant).not.toHaveProperty(
         'resources.skillIds.0'
       );
-      expect(snapshot.workspaceConfigs[0]?.config.workspace.assistant).toMatchObject({
+      expect(hydrated.workspace?.config.workspace.assistant).toMatchObject({
         repositoryInspection: { enabled: true, excludedPaths: [] },
       });
-      expect(readFileSync(path, 'utf8')).toBe(bytes);
-    }
+    },
+    120_000
   );
 
   it('retains the last good snapshot after invalid selection and recovers from corrected source', async () => {
-    const { dataRoot, path } = createSelectionFixture();
-    writeFileSync(path, authoredSelection());
-    const manager = createRuntimeConfigManager({ dataRoot });
-    const initial = manager.current();
+    const { core, dataRoot, workspaceId, admin } = await openSelectionCore();
+    const key = workspaceSettingsKey(workspaceId);
+    const initial = await applyAssistantSelection(core, admin, workspaceId, {
+      resources: { skillIds: ['skill-review'] },
+    });
 
     for (const resources of [
       { skillIds: ['skill-review', 'skill-review'] },
       { skillIds: [''] },
       { skillIds: ['skill-review'], command: 'sh' },
     ]) {
-      const invalidBytes = authoredSelection({ resources });
-      writeFileSync(path, invalidBytes);
-      const failed = await manager.reload({ dryRun: false, mode: 'safe' });
-      expect(failed.status).toBe('failed');
-      expect(manager.current()).toBe(initial);
-      expect(readFileSync(path, 'utf8')).toBe(invalidBytes);
+      const requestId = randomUUID();
+      const refused = await core.call(
+        'config.apply',
+        {
+          requestId,
+          key,
+          targetGeneration: initial.targetGeneration,
+          expectedRevisionId: initial.currentRevisionId,
+          text: JSON.stringify({
+            schemaVersion: 2,
+            agents: [],
+            internalRoles: [],
+            roots: [],
+            assistant: { resources },
+          }),
+          remove: false,
+          reason: 'Reject invalid Assistant resource selection.',
+        },
+        admin,
+        requestId
+      );
+      expect(refused.status).toBe(400);
+      const stillGood = await readStandingConfig(core, admin, key);
+      expect(stillGood.currentRevisionId).toBe(initial.currentRevisionId);
+      expect(stillGood.document?.assistant).toMatchObject({
+        resources: { skillIds: ['skill-review'] },
+      });
     }
 
-    const correctedBytes = authoredSelection({ resources: { skillIds: [] } });
-    writeFileSync(path, correctedBytes);
-    expect((await manager.reload({ dryRun: false, mode: 'safe' })).status).toBe('applied');
-    expect(manager.current().workspaceConfigs[0]?.config.workspace.assistant).toMatchObject({
-      resources: { skillIds: [] },
+    await applyAssistantSelection(core, admin, workspaceId, { resources: { skillIds: [] } });
+    await core.stop();
+    const afterCleared = await hydrateWorkspaceAssistant(dataRoot, workspaceId);
+    expect(afterCleared.workspace?.config.workspace.assistant).toMatchObject({
+      repositoryInspection: { enabled: true, excludedPaths: [] },
     });
-    expect(readFileSync(path, 'utf8')).toBe(correctedBytes);
-
-    const removedBytes = authoredSelection();
-    writeFileSync(path, removedBytes);
-    expect((await manager.reload({ dryRun: false, mode: 'safe' })).status).toBe('applied');
-    expect(loadRuntimeConfig(dataRoot).workspaceConfigs).toEqual(
-      manager.current().workspaceConfigs
+    expect(afterCleared.workspace?.config.workspace.assistant).not.toHaveProperty(
+      'resources.skillIds.0'
     );
-    expect(readFileSync(path, 'utf8')).toBe(removedBytes);
-  });
+
+    const restarted = await startCore({ dataRoot, mode: 'server' });
+    await applyAssistantSelection(restarted, admin, workspaceId, undefined);
+    await restarted.stop();
+    const afterRemoved = await hydrateWorkspaceAssistant(dataRoot, workspaceId);
+    expect(afterRemoved.workspace?.config.workspace.assistant).toMatchObject({
+      repositoryInspection: { enabled: true, excludedPaths: [] },
+    });
+    expect(afterRemoved.workspace?.config.workspace.assistant).not.toHaveProperty(
+      'resources.skillIds.0'
+    );
+  }, 120_000);
 });

@@ -1,8 +1,16 @@
 // openkit-test-platform: posix
-import { readFile, unlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { disposeCores, joinWorkspace, ok, startCore } from '../test-support/core-process.js';
+import {
+  applyStandingConfig,
+  type Caller,
+  type Core,
+  disposeCores,
+  joinWorkspace,
+  ok,
+  readStandingConfig,
+  startCore,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   CANCELLED,
@@ -238,6 +246,46 @@ it.each([
   120_000
 );
 
+const STAND_IN_KEY = {
+  scopeKind: 'server' as const,
+  ownerId: 'server',
+  kind: 'provider',
+  instanceId: 'provider_stand_in',
+};
+const BACKUP_KEY = {
+  scopeKind: 'server' as const,
+  ownerId: 'server',
+  kind: 'provider',
+  instanceId: 'provider_backup',
+};
+const GATEWAY_KEY = {
+  scopeKind: 'server' as const,
+  ownerId: 'server',
+  kind: 'gateway',
+  instanceId: 'default',
+};
+
+async function removeStandInProvider(core: Core, admin: Caller): Promise<void> {
+  const prior = await readStandingConfig(core, admin, STAND_IN_KEY);
+  const requestId = randomUUID();
+  ok(
+    await core.call(
+      'config.apply',
+      {
+        requestId,
+        key: STAND_IN_KEY,
+        targetGeneration: prior.targetGeneration,
+        expectedRevisionId: prior.currentRevisionId,
+        text: null,
+        remove: true,
+        reason: 'Remove stand-in model provider.',
+      },
+      admin,
+      requestId
+    )
+  );
+}
+
 it('a running Worker loses its provider between two calls and the reason survives restart', async () => {
   provider.answer = () => ({ text: 'First answer.' });
   const { core, host } = await openWorkers(seed);
@@ -246,10 +294,7 @@ it('a running Worker loses its provider between two calls and the reason survive
   host.worker = async (turn) => {
     await turn.start();
     expect((await turn.infer('First question.')).text).toContain('First answer.');
-    await unlink(join(core.dataRoot, 'config', 'providers', 'stand-in.provider.jsonc'));
-    expect(
-      ok(await core.call('runtime.reload', { mode: 'safe' }, administrator.session)).status
-    ).toBe('applied');
+    await removeStandInProvider(core, administrator.session);
     expect((await turn.infer('Second question.')).status).toBe(503);
     await turn.finish({ status: 'failed', stopReason: 'model_error' });
   };
@@ -309,10 +354,7 @@ it.each([
     await workerTurn(host, task);
     try {
       await entered.promise;
-      await unlink(join(core.dataRoot, 'config', 'providers', 'stand-in.provider.jsonc'));
-      expect(
-        ok(await core.call('runtime.reload', { mode: 'safe' }, administrator.session)).status
-      ).toBe('applied');
+      await removeStandInProvider(core, administrator.session);
     } finally {
       release.resolve();
     }
@@ -336,35 +378,58 @@ it.each([
     const pending = when === 'stream still open after context reduction';
     const reducedContext = pending || when === 'stream with reduced context';
     const backup = when === 'stream with another provider';
-    const { core, host } = await openWorkers(seed, async (root) => {
-      if (!streaming) return;
-      const config = join(root, 'config');
-      const profiles = join(config, 'providers');
-      const path = join(profiles, 'stand-in.provider.jsonc');
-      const profile = JSON.parse(await readFile(path, 'utf8'));
+    const { core, host } = await openWorkers(seed);
+    const { workspaceId, owner, administrator } = seed.team;
+    if (streaming) {
+      const priorProfile = await readStandingConfig(core, administrator.session, STAND_IN_KEY);
+      const profile = structuredClone(priorProfile.document);
       if (reducedContext) {
         // A Worker pins limits only when the provider declares complete model parameters.
         const metadata = profile.modelMetadata['stand-in-model'];
         metadata.limit.output = 8192;
         metadata.modalities = { input: ['text'], output: ['text'] };
-        await writeFile(path, JSON.stringify(profile));
-        return;
+        await applyStandingConfig(
+          core,
+          administrator.session,
+          STAND_IN_KEY,
+          profile,
+          priorProfile,
+          'Declare complete stand-in model parameters.'
+        );
+      } else {
+        const backupPrior = await readStandingConfig(core, administrator.session, BACKUP_KEY);
+        await applyStandingConfig(
+          core,
+          administrator.session,
+          BACKUP_KEY,
+          { ...profile, id: 'provider_backup' },
+          backupPrior,
+          'Publish backup model provider.'
+        );
+        const gatewayPrior = await readStandingConfig(core, administrator.session, GATEWAY_KEY);
+        const gateway = structuredClone(gatewayPrior.document);
+        const model = gateway.logicalModels.find(({ id }: { id: string }) => id === 'core');
+        model.routing = { strategy: 'order' };
+        model.routes.push({
+          ...model.routes[0],
+          id: 'backup',
+          providerProfileId: 'provider_backup',
+        });
+        await applyStandingConfig(
+          core,
+          administrator.session,
+          GATEWAY_KEY,
+          gateway,
+          gatewayPrior,
+          'Add backup route to core model.'
+        );
       }
-      profile.id = 'provider_backup';
-      await writeFile(join(profiles, 'backup.provider.jsonc'), JSON.stringify(profile));
-      const file = join(config, 'gateway.jsonc');
-      const gateway = JSON.parse(await readFile(file, 'utf8'));
-      const model = gateway.logicalModels.find(({ id }: { id: string }) => id === 'core');
-      model.routing = { strategy: 'order' };
-      model.routes.push({ ...model.routes[0], id: 'backup', providerProfileId: profile.id });
-      await writeFile(file, JSON.stringify(gateway));
-    });
-    const { workspaceId, owner, administrator } = seed.team;
+    }
     const before = provider.requests.length;
     provider.answer = streaming
       ? () => ({ text: 'Started.', hold: true })
       : () => ({ status: 429, message: 'rate_limit_exceeded: temporary limit' });
-    // Hold the first chunk until reload, then keep the native source open until Core cancels it.
+    // Hold the first chunk until config apply, then keep the native source open until Core cancels it.
     const firstChunk = pending ? Promise.withResolvers<void>() : undefined;
     if (firstChunk) {
       provider.answer = async () => {
@@ -383,23 +448,27 @@ it.each([
           undefined,
         host
       );
-      const profilePath = join(core.dataRoot, 'config', 'providers', 'stand-in.provider.jsonc');
       if (reducedContext) {
         const coreRoute = turn.package.llm.routes.find(
           ({ model }: { model: string }) => model === 'core'
         );
         expect(coreRoute.modelParameters?.contextWindow).toBe(200_000);
-        const profile = JSON.parse(await readFile(profilePath, 'utf8'));
+        const priorProfile = await readStandingConfig(core, administrator.session, STAND_IN_KEY);
+        const profile = structuredClone(priorProfile.document);
         const limit = profile.modelMetadata['stand-in-model'].limit;
         expect(limit.context).toBe(200_000);
         limit.context = 190_000;
-        await writeFile(profilePath, JSON.stringify(profile));
+        await applyStandingConfig(
+          core,
+          administrator.session,
+          STAND_IN_KEY,
+          profile,
+          priorProfile,
+          'Reduce stand-in model context window.'
+        );
       } else {
-        await unlink(profilePath);
+        await removeStandInProvider(core, administrator.session);
       }
-      expect(
-        ok(await core.call('runtime.reload', { mode: 'safe' }, administrator.session)).status
-      ).toBe('applied');
     } finally {
       if (firstChunk) firstChunk.resolve();
       else provider.settle('complete');
