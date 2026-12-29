@@ -46,6 +46,7 @@ export interface PresetTierExpansion {
   readonly lookedForProviders: readonly string[];
   /** Per-entry active/unused status from the same pass that builds `members`. */
   readonly presetEntries: readonly PresetEntryDiagnostic[];
+  /** True when the Server has no model presets document. */
   readonly missingPreset: boolean;
   /** Human-readable explanation when `members` is empty. */
   readonly emptyReason?: string | undefined;
@@ -168,7 +169,7 @@ function billingGroupKey(provider: string, entryModel: string): string {
 
 /**
  * Computes the read-time ordered concrete routes and per-entry diagnostics for a `routes: "preset"`
- * logical model from the server's authored `model-presets.jsonc` without rewriting configuration
+ * logical model from the Server's standing model presets without rewriting configuration
  * and without any fallback model list in code.
  */
 export function expandPresetTierRoutes(input: {
@@ -189,6 +190,7 @@ export function expandPresetTierRoutes(input: {
       lookedForProviders: [],
       presetEntries: [],
       missingPreset: true,
+      emptyReason: `Configure model presets for tier ${input.tierId} or specify explicit Gateway routes.`,
     };
   }
 
@@ -365,7 +367,7 @@ export function expandPresetTierRoutes(input: {
         ? `None of the connected models for ${input.tierId} has a large enough context: ${skippedForContextLimits.join(', ')}. Connect one of these providers: ${lookedForProviders.join(', ')}. Or lower the compaction threshold of ${input.tierId}.`
         : lookedForProviders.length > 0
           ? `No connected official provider among ${lookedForProviders.join(', ')} lists a preset ${input.tierId} model.`
-          : `No preset tier entries are defined for ${input.tierId} in DATA_ROOT/config/model-presets.jsonc.`;
+          : `The model presets have no entries for tier ${input.tierId}.`;
 
   return {
     tierId: input.tierId,

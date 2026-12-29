@@ -152,6 +152,7 @@ test('blocks retired file configuration operations, services and loaders in prod
     [`${config}/configuration-candidate.ts`, 'AuthoredAgentConfigSchema.safeParse(document)'],
     [`${config}/configuration-apply.ts`, 'prepared.current.read.file.id'],
     [`${config}/config-view-cache.ts`, ''],
+    [`${config}/model-presets.ts`, 'function modelPresetsConfigPath() {}'],
     [`${config}/runtime-config.ts`, 'function providerCredentialHandoverRequired() {}'],
     [`${config}/openkit-config.ts`, 'function parseConfigText(text) {}'],
     ['apps/nanocore/src/storage/file-worker-entry.ts', "case 'config-read-tree':"],

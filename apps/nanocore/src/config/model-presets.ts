@@ -128,7 +128,7 @@ function checkDuplicateObjectKeys(
  */
 export function parseModelPresetsJsonc(
   source: string,
-  sourceName = 'DATA_ROOT/config/model-presets.jsonc'
+  sourceName: string
 ): Record<string, unknown> {
   const errors: ParseError[] = [];
   const root = parseTree(source, errors, {
@@ -214,17 +214,14 @@ export function parseModelPresetsFromText(
   reportUnknownKey?: (key: UnknownConfigKey, path: string) => void
 ): ModelPresetsConfig | null {
   if (content === null) return null;
-  const canonicalSource = sourcePath.startsWith('DATA_ROOT/')
-    ? sourcePath
-    : 'DATA_ROOT/config/model-presets.jsonc';
-  const raw = parseModelPresetsJsonc(content, canonicalSource);
+  const raw = parseModelPresetsJsonc(content, sourcePath);
   let parsed: ReturnType<typeof ModelPresetsConfigSchema.safeParse>;
   try {
     parsed = readRetainedV1(raw, (record) => ModelPresetsConfigSchema.safeParse(record));
   } catch (cause) {
     throw new ModelPresetsJsoncError(
       'invalid_model_presets_config',
-      `Invalid model presets ${canonicalSource} at $.schemaVersion: Unsupported retained record format.`,
+      `Invalid model presets ${sourcePath} at $.schemaVersion: Unsupported retained record format.`,
       { jsonPath: '$.schemaVersion', cause }
     );
   }
@@ -232,7 +229,7 @@ export function parseModelPresetsFromText(
     const jsonPath = formatFirstZodIssueJsonPath(parsed.error);
     throw new ModelPresetsJsoncError(
       'invalid_model_presets_config',
-      `Invalid model presets ${canonicalSource} at ${jsonPath}: ${z.prettifyError(parsed.error)}`,
+      `Invalid model presets ${sourcePath} at ${jsonPath}: ${z.prettifyError(parsed.error)}`,
       { jsonPath }
     );
   }

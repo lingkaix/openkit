@@ -622,7 +622,7 @@ function resolveLogicalModelCatalogForConnection(
       throw new Error(
         logicalModel.routes === 'preset'
           ? modelPresets === null
-            ? `Preset logical model ${logicalModel.id} cannot resolve because DATA_ROOT/config/model-presets.jsonc is missing.`
+            ? `Preset logical model ${logicalModel.id} cannot resolve because the Server has no model presets.`
             : `Preset logical model ${logicalModel.id} has no OpenAI Codex profile that matches its preset tier.`
           : `Logical model has no admitted Codex native mapping: ${logicalModel.id}.`
       );
