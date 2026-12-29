@@ -51,34 +51,6 @@ it('validates each health field on the dashboard and health refresh', () => {
   }
 });
 
-describe('GB-DUP1-02 agent health', () => {
-  it('refuses a bogus status and empty health strings on both copies', () => {
-    const drifted = { status: 'bogus', message: '', checkedAt: '' };
-    const row = {
-      agentId: 'ag_00000000-0000-7000-8000-000000000001',
-      ...drifted,
-    };
-    expect(AgentHealthSchema.safeParse(drifted).success).toBe(false);
-    expect(WorkspaceDashboardResponseSchema.shape.agentHealth.element.safeParse(row).success).toBe(
-      false
-    );
-    expect(AgentHealthRefreshResponseSchema.shape.items.element.safeParse(row).success).toBe(false);
-
-    const accepted = {
-      agentId: 'agent_demo',
-      status: 'ready' as const,
-      message: null,
-      checkedAt: '2026-10-01T10:00:00.000Z',
-    };
-    expect(AgentHealthSchema.extend({ agentId: AgentIdSchema }).safeParse(accepted).success).toBe(
-      true
-    );
-    expect(
-      WorkspaceDashboardResponseSchema.shape.agentHealth.element.safeParse(accepted).success
-    ).toBe(true);
-  });
-});
-
 describe('GB-DUP1-09 notebook publication page ids', () => {
   const rev1 = '1'.repeat(64);
   const rev2 = '2'.repeat(64);
