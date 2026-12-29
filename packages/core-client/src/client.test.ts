@@ -4739,7 +4739,7 @@ describe('createCoreClient', () => {
         },
       },
       'POST /api/app/operations/runtime.schemas': {
-        body: { schemas: [{ kind: 'server', title: 'Server config', schema: {} }] },
+        body: { schemas: [{ kind: 'server.runtime', title: 'Server runtime', schema: {} }] },
       },
       'POST /api/app/operations/runtime.file-delete': { status: 204 },
       'POST /api/app/operations/automation.delete': { status: 204 },
@@ -4764,7 +4764,7 @@ describe('createCoreClient', () => {
       diagnostics: [],
     });
     await expect(client.operations['runtime.schemas']({})).resolves.toEqual({
-      schemas: [{ kind: 'server', title: 'Server config', schema: {} }],
+      schemas: [{ kind: 'server.runtime', title: 'Server runtime', schema: {} }],
     });
     await expect(
       client.operations['runtime.file-delete']({

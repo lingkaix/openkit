@@ -207,7 +207,7 @@ impl CoreProcess {
 }
 
 fn write_config(root: &Path, config: Value) {
-    std::fs::write(root.join("data/config/server.jsonc"), config.to_string()).unwrap();
+    std::fs::write(root.join("data/config/boot.jsonc"), config.to_string()).unwrap();
 }
 
 fn log_tail(root: &Path) -> String {
