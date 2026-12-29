@@ -342,7 +342,6 @@ it('a new inside end goes on with the same confirmation, its start and its code'
   const { connection } = await connect();
   const { id, code } = await openWaiting(connection);
   const { since } = stored(id)!;
-  const change = { kind: 'inside', inside: { kind: 'inbox', workspaces: ['space'] } } as const;
   Object.assign(context, { now: () => now + 60_000 });
   const step = await manage('prepare', { id, owner, change });
   if ('refused' in step) throw new Error(step.refused);
@@ -388,7 +387,6 @@ it.each([0, -60_000])(
       await manage('pause', owned);
       await agree(await manage('prepare', { ...owned, change: { kind: 'resume' } }));
     };
-    const inside = { kind: 'inbox', workspaces: ['space'] } as const;
     const turn = async () =>
       agree(await manage('prepare', { ...owned, change: { kind: 'inside', inside } }));
     const bind = async () => {

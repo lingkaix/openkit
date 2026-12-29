@@ -152,7 +152,6 @@ export async function imitateEndpoint({
       for (;;) {
         for (const request of endpoint.requests)
           if (request.method === method) {
-            const { params } = request as Extract<ChannelRequest, { method: Method }>;
             if (fits(params)) return params;
           }
         await changed.promise;
