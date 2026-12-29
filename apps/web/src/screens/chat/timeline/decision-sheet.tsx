@@ -204,27 +204,29 @@ export function DecisionRowSheet({
   onClose: () => void;
 }) {
   const runAt = attentionRunClock(startedAt);
-  const footer = (
-    <div
-      data-decision-footer=""
-      className="flex min-h-0 max-h-[50dvh] flex-col gap-2 overflow-y-auto pb-3"
-    >
-      {actions}
-      {!children && !outcome && onRefresh && !loading ? (
-        <Button onPress={onRefresh}>{failed ? 'Try again' : 'Refresh'}</Button>
-      ) : null}
-      {onOpen ? (
-        <Button variant="secondary" onPress={onOpen}>
-          Open conversation
-        </Button>
-      ) : null}
-      {more > 0 && onNext ? (
-        <Button variant="secondary" onPress={onNext}>
-          {fillCopy(timelineCopy.nextDecision, { count: more })}
-        </Button>
-      ) : null}
-    </div>
-  );
+  const needsRefresh = !children && !outcome && onRefresh && !loading;
+  const footer =
+    actions || onOpen || (more > 0 && onNext) || needsRefresh ? (
+      <div
+        data-decision-footer=""
+        className="flex min-h-0 max-h-[50dvh] flex-col gap-2 overflow-y-auto pb-3"
+      >
+        {actions}
+        {needsRefresh ? (
+          <Button onPress={onRefresh}>{failed ? 'Try again' : 'Refresh'}</Button>
+        ) : null}
+        {onOpen ? (
+          <Button variant="secondary" onPress={onOpen}>
+            Open conversation
+          </Button>
+        ) : null}
+        {more > 0 && onNext ? (
+          <Button variant="secondary" onPress={onNext}>
+            {fillCopy(timelineCopy.nextDecision, { count: more })}
+          </Button>
+        ) : null}
+      </div>
+    ) : null;
   const body = (
     <div data-decision-body="" className="flex flex-col gap-3 [overflow-wrap:anywhere]">
       {children ??
