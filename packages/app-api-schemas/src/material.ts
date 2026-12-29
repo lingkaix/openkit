@@ -20,14 +20,6 @@ import { z } from 'zod';
 /** Opaque non-empty identifier used by app-local Material contracts. */
 const opaqueIdSchema = z.string().min(1);
 
-/** Lowercase SHA-256 digest over exact canonical content bytes. */
-const contentDigestSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
-
-/** Caller-supplied idempotency key excluding reserved import lineage. */
-const requestIdSchema = opaqueIdSchema.refine((value) => !value.startsWith('import-lineage:'), {
-  message: 'requestId uses a reserved import-lineage prefix',
-});
-
 /** Retained immutable Artifact history in increasing version order. */
 export const ListArtifactVersionsResponseSchema = z.object({
   items: z.array(ArtifactVersionSchema),
@@ -88,12 +80,6 @@ export type CommitArtifactFileVersionRequest = z.infer<
 >;
 /** Public exact committed version result. */
 export type CommitArtifactVersionResponse = z.infer<typeof CommitArtifactVersionResponseSchema>;
-
-/** Material kinds supported by the app-local Workspace authority. */
-const materialKindSchema = z.enum(['markdown', 'text']);
-
-/** Material sensitivity classes exposed by the App API. */
-const materialSensitivitySchema = z.enum(['public', 'internal', 'restricted']);
 
 /** Canonical media types derived from one Material kind. */
 const materialMediaTypeSchema = z.enum(['text/markdown', 'text/plain']);
