@@ -85,6 +85,13 @@
       "when": 1798583031248,
       "tag": "0011_vault_session",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1798588257924,
+      "tag": "0012_vault_session_fields",
+      "breakpoints": true
     }
   ]
 }

@@ -3,15 +3,16 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { StorageReadTx, StorageWriteTx } from '../storage/control-store.js';
 import {
   mapVaultGrantRow,
-  mapVaultSessionRow,
   type VaultGrantRow,
   type VaultSessionRow,
 } from './vault-native-codecs.js';
 import { endRestoredGrants, endRestoredShares, writeRestoredVaultRow } from './vault-storage.js';
 import {
   deleteVaultValue,
+  readVaultSession,
   restoredSession,
   SESSION_COLUMNS,
+  verifySessionFieldOwners,
   writeVaultValue,
 } from './vault-value-rows.js';
 
@@ -415,7 +416,7 @@ export function projectWorkspaceSavedSecrets(input: {
 
 function value(tx: StorageReadTx, id: string) {
   return tx.get<Value>(
-    `SELECT material_version,format_version,nonce,ciphertext,created_at, ${SESSION_COLUMNS} FROM vault_material WHERE reference_id=?`,
+    `SELECT material_version,format_version,nonce,ciphertext,created_at, ${SESSION_COLUMNS} FROM vault_material m WHERE reference_id=?`,
     id
   );
 }
@@ -611,7 +612,9 @@ export function keepCurrentVault(
   replaced: StorageReadTx | null,
   options: Restore
 ) {
+  verifySessionFieldOwners(copy);
   if (replaced) {
+    verifySessionFieldOwners(replaced);
     for (const live of rows<Item>(replaced, 'vault_references', 'reference_id')) {
       // The Server rotation owner selects the value, transition prefix and live receipts together.
       if (live.owner_scope === 'server' && live.secret_kind === 'mcp-credential') continue;
@@ -629,7 +632,7 @@ export function keepCurrentVault(
           (previous && previous.material_version !== current.material_version)
         )
           throw new Error('Vault value version does not match its item.');
-        const session = mapVaultSessionRow(current);
+        const session = readVaultSession(replaced, id, current);
         writeVaultValue(
           copy,
           id,
@@ -640,7 +643,7 @@ export function keepCurrentVault(
             ciphertext: current.ciphertext,
           },
           current.created_at,
-          previous ? restoredSession(session, mapVaultSessionRow(previous)) : session
+          previous ? restoredSession(session, readVaultSession(copy, id, previous)) : session
         );
       } else deleteVaultValue(copy, id);
     }
@@ -698,7 +701,7 @@ export function keepCurrentVault(
     if (material) {
       if (material.material_version !== item.current_version)
         throw new Error('Vault value version does not match its item.');
-      mapVaultSessionRow(material);
+      readVaultSession(copy, id, material);
       continue;
     }
     writeRestoredVaultRow(copy, 'vault_references', {

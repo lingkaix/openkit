@@ -102,6 +102,7 @@ export function wholeVaultRestore(input: {
           const tables = [
             'vault_references',
             'vault_material',
+            'vault_session_fields',
             'vault_grants',
             'vault_use_records',
           ];

@@ -38,6 +38,26 @@ export function referenceRefusal(reference: VaultReferenceRecord, now: number) {
   return liveExpiry(reference.expiresAt, now) ? null : 'reference-expired';
 }
 
+export function earliestIso(values: readonly (string | null | undefined)[]): string | null {
+  let earliestMs: number | undefined;
+  for (const value of values) {
+    if (!value) continue;
+    const ms = Date.parse(value);
+    if (!Number.isFinite(ms)) continue;
+    earliestMs = earliestMs === undefined ? ms : Math.min(earliestMs, ms);
+  }
+  return earliestMs === undefined ? null : new Date(earliestMs).toISOString();
+}
+
+/** Optional fields cannot shorten a login or extend a required field's deadline. */
+export function sessionExpiry(session: VaultSession | null) {
+  if (!session?.login) return session?.expiresAt ?? null;
+  return earliestIso([
+    session.expiresAt,
+    ...session.login.fields.map((field) => (field.required ? field.expiresAt : null)),
+  ]);
+}
+
 /** A session refusal is only disclosable after checking the viewer and the exact use. */
 export function materialRefusal(
   item: {
@@ -50,6 +70,8 @@ export function materialRefusal(
   const authority = referenceRefusal(item.reference, now);
   if (authority) return authority;
   if (item.materialVersion !== item.reference.currentVersion) return 'backend-unavailable';
+  if (item.session?.invalidatedAt || !liveExpiry(sessionExpiry(item.session), now))
+    return 'login-required';
   return null;
 }
 

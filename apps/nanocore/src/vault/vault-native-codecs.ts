@@ -1336,15 +1336,37 @@ export const VaultSessionSchema = z
     verifiedAccount: boundedLoginIdentity(256).nullable(),
     expiresAt: canonicalLoginTime.nullable(),
     invalidatedAt: canonicalLoginTime.nullable(),
+    login: z
+      .strictObject({
+        loginVersion: z.number().int().positive(),
+        loginStartedAt: canonicalLoginTime,
+        fields: z
+          .array(
+            z.strictObject({
+              id: VaultFieldDeclarationSchema.shape.id,
+              required: z.boolean(),
+              expiresAt: canonicalLoginTime.nullable(),
+            })
+          )
+          .min(1)
+          .max(MAX_VAULT_FIELDS_COUNT),
+      })
+      .nullable(),
   })
   .refine(
     (value) =>
-      value.verifiedAccount !== null || (value.expiresAt === null && value.invalidatedAt !== null)
+      value.verifiedAccount !== null ||
+      (value.login === null && value.expiresAt === null && value.invalidatedAt !== null)
   );
 
 export type VaultSession = z.infer<typeof VaultSessionSchema>;
 
 export interface VaultSessionRow {
+  readonly material_version: number | null;
+  readonly material_created_at: string | null;
+  readonly login_version: number | null;
+  readonly login_started_at: string | null;
+  readonly has_session_fields: number;
   readonly verified_account: string | null;
   readonly session_expires_at: string | null;
   readonly session_invalidated_at: string | null;

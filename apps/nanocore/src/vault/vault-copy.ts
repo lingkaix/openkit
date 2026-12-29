@@ -6,7 +6,6 @@ import {
 import {
   mapVaultGrantRow,
   mapVaultReferenceRow,
-  mapVaultSessionRow,
   mapVaultUseRow,
   type VaultGrantRow,
   type VaultReferenceRow,
@@ -14,7 +13,12 @@ import {
   type VaultUseRow,
 } from './vault-native-codecs.js';
 import { keepCurrentVault, workspaceVaultRestoreId } from './vault-restore-merge.js';
-import { SESSION_COLUMNS, VALID_SEALED_VALUE } from './vault-value-rows.js';
+import {
+  readVaultSession,
+  SESSION_COLUMNS,
+  VALID_SEALED_VALUE,
+  verifySessionFieldOwners,
+} from './vault-value-rows.js';
 
 /** The columns of a grant that say who could use which secret for what. */
 const EXPORTED_GRANT = `grant_id, issuance, vault_reference_id, reference_scope, reference_owner_id,
@@ -35,7 +39,13 @@ function restoreVault(restore: WorkspaceRestore) {
 
 const vault: WorkspaceRecords = {
   name: 'Vault history',
-  tables: ['vault_references', 'vault_grants', 'vault_use_records', 'vault_material'],
+  tables: [
+    'vault_references',
+    'vault_grants',
+    'vault_use_records',
+    'vault_material',
+    'vault_session_fields',
+  ],
   paths: [],
   restore: restoreVault,
   verify: (copy) => {
@@ -45,8 +55,12 @@ const vault: WorkspaceRecords = {
       OR m.material_version<>item.current_version OR NOT (${VALID_SEALED_VALUE}) LIMIT 1`)
     )
       throw new Error('The Vault has an unreadable stored value.');
-    for (const row of copy.rows<VaultSessionRow>('vault_material', SESSION_COLUMNS))
-      mapVaultSessionRow(row);
+    verifySessionFieldOwners(copy.tx);
+    for (const row of copy.rows<VaultSessionRow & { reference_id: string }>(
+      'vault_material m',
+      `reference_id, material_version, ${SESSION_COLUMNS}`
+    ))
+      readVaultSession(copy.tx, row.reference_id, row);
     for (const row of copy.rows<VaultReferenceRow>('vault_references')) mapVaultReferenceRow(row);
     for (const row of copy.rows<VaultGrantRow>(
       'vault_grants',
@@ -57,7 +71,10 @@ const vault: WorkspaceRecords = {
   },
   // The names and the use of secrets, never their values, Host places, or stop wishes.
   exports: {
-    leftOut: { vault_material: 'A Workspace export holds no secret values.' },
+    leftOut: {
+      vault_material: 'A Workspace export holds no secret values.',
+      vault_session_fields: 'Login deadlines belong only to the omitted material.',
+    },
     written: ['vault_references', 'vault_grants', 'vault_use_records'],
     write: async (copy, out) => {
       await out.lines(

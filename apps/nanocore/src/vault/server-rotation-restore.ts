@@ -17,7 +17,6 @@ import {
 } from './server-rotation-history.js';
 import {
   mapVaultReferenceRow,
-  mapVaultSessionRow,
   type SealedValue,
   SealedValueSchema,
   type VaultReferenceRow,
@@ -27,6 +26,7 @@ import {
 import { writeRestoredVaultRow } from './vault-storage.js';
 import {
   deleteVaultValue,
+  readVaultSession,
   restoredSession,
   SESSION_COLUMNS,
   writeVaultValue,
@@ -54,6 +54,7 @@ function checkTransferSize(tx: StorageReadTx, nowMs: number) {
   for (const table of [
     'vault_references',
     'vault_material',
+    'vault_session_fields',
     'vault_server_rotations',
     'idempotency_requests',
   ] as const) {
@@ -98,8 +99,8 @@ function inventory<T>(
     const id = reference.reference_id;
     if (!isServerMcpReference(mapVaultReferenceRow(reference)) || items.has(id)) invalidHistory();
     const material = tx.get<SealedValue & VaultSessionRow & { createdAt: string }>(
-      `SELECT format_version AS formatVersion,nonce,ciphertext,created_at AS createdAt, ${SESSION_COLUMNS}
-        FROM vault_material WHERE reference_id=?`,
+      `SELECT material_version,format_version AS formatVersion,nonce,ciphertext,created_at AS createdAt, ${SESSION_COLUMNS}
+        FROM vault_material m WHERE reference_id=?`,
       id
     );
     let sealed: Item<T>['sealed'] = null;
@@ -129,7 +130,7 @@ function inventory<T>(
     items.set(id, {
       reference,
       sealed,
-      session: material ? mapVaultSessionRow(material) : null,
+      session: material ? readVaultSession(tx, id, material) : null,
       rows,
       receipts: originals,
     });

@@ -71,7 +71,14 @@ import {
   normalizeExactOrigin,
   normalizeItemDestinations,
 } from './destination.js';
-import { canonicalIsoOrNull, grantUseRefusal, liveExpiry, materialRefusal } from './grant-use.js';
+import {
+  canonicalIsoOrNull,
+  earliestIso,
+  grantUseRefusal,
+  liveExpiry,
+  materialRefusal,
+  sessionExpiry,
+} from './grant-use.js';
 import { type NativeThreadLogin, NativeThreadLoginSchema } from './native-thread-login.js';
 import {
   encodeHolderEndProof,
@@ -115,7 +122,6 @@ import {
   isKnownVaultFieldType,
   mapVaultGrantRow,
   mapVaultReferenceRow,
-  mapVaultSessionRow,
   mapVaultUseRow,
   type NarrowVaultGrantConstraints,
   REPLACEMENT_COLUMNS,
@@ -155,6 +161,7 @@ import {
 import {
   deleteVaultValue,
   invalidateVaultValue,
+  readVaultSession,
   SESSION_COLUMNS,
   VALID_SEALED_VALUE,
   writeVaultValue,
@@ -2505,6 +2512,7 @@ function executeVaultClaimInTx(
   // 8. Record succeeded use + linked Audit event atomically and return sealed material.
   const valueExpiresAt = earliestIso([
     reference.expiresAt,
+    sessionExpiry(item.session),
     grant?.expiresAt,
     shareExpiresAt,
     payload.valueExpiresAt,
@@ -2775,7 +2783,7 @@ function storedItems(
   return rows.map((row) => ({
     reference: mapVaultReferenceRow(stampOwner(row, input)),
     materialVersion: row.material_version,
-    session: mapVaultSessionRow(row),
+    session: readVaultSession(ctx.tx, row.reference_id, row),
     pair:
       row.subscription_provider_id == null
         ? undefined
