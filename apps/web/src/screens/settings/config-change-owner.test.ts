@@ -1,3 +1,4 @@
+import { selectReviewedWriteReadSet } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -15,7 +16,6 @@ import {
   type SettingsChangeEvent,
   type SettingsChangeState,
   SettingsChangeStore,
-  selectReviewedWriteReadSet,
   serverConfigKey,
   transitionSettingsChange,
   UnfinishedSettingsChangeError,
