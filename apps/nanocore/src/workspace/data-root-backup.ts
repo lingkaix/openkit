@@ -461,10 +461,13 @@ async function assertDatabasesAdmitted(
       // Authenticate the captured bytes before migration. Never update an immutable App snapshot.
       const scope = 'owner' in binding ? SPLIT_STORAGE_JOURNALS[binding.owner] : binding.scope;
       const live = scope !== 'app' || path.endsWith('/data.sqlite');
-      const view = purpose === 'restore' && live ? join(root, path) : dbPath;
-      if (purpose !== 'seal') upgradeRestoreCopy(view, scope);
+      if (purpose !== 'seal') {
+        upgradeRestoreCopy(dbPath, scope);
+        if (purpose === 'restore' && live) upgradeRestoreCopy(join(root, path), scope);
+      }
       if ('owner' in binding) continue;
-      sqlite = openSupportedScopeReadOnlySqlite(view, binding.scope);
+      // Read-only SQLite opens can leave -wal/-shm beside a WAL-mode database, so inspect only the private copy.
+      sqlite = openSupportedScopeReadOnlySqlite(dbPath, binding.scope);
       if (binding.scope === 'core') {
         for (const owner of Object.keys(SPLIT_STORAGE_JOURNALS) as SplitStorageOwner[]) {
           const recorded = sqlite

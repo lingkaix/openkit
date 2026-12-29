@@ -207,6 +207,8 @@ export class CoreStorageClient {
   private closed = false;
   /** True while disk proof is running or the last proof left the root unproved. */
   private atRestProofPending = false;
+  /** True while an offline replacement holds exclusive same-process admission on this root. */
+  private excludedForReplacement = false;
   private readonly holds = new Map<string, Promise<void>>();
   /** Workspaces that the worker keeps closed; a new worker learns them before any other call. */
   private readonly frozen = new Set<string>();
@@ -355,6 +357,9 @@ export class CoreStorageClient {
    * runs. A Workspace needs `withWorkspaceFreeze`, which covers its Light Apps as well.
    */
   async withDatabaseHold<T>(dbKey: string, fn: () => Promise<T>): Promise<T> {
+    if (this.excludedForReplacement) {
+      throw new ControlStoreWorkerError('unavailable', 'not-committed');
+    }
     if (workspaceIdOf(dbKey) !== null) throw new Error('A Workspace is held by a freeze.');
     const deadline = this.resolveSubmissionDeadline(undefined);
     while (this.isHeld(dbKey)) await this.waitForHold(dbKey, deadline, undefined);
@@ -382,6 +387,9 @@ export class CoreStorageClient {
     fn: (freeze: WorkspaceFreeze) => Promise<T>,
     options: WorkspaceFreezeOptions = {}
   ): Promise<T> {
+    if (this.excludedForReplacement) {
+      throw new ControlStoreWorkerError('unavailable', 'not-committed');
+    }
     if (options.within) {
       if (this.freezes.get(workspaceId) !== options.within)
         throw new Error('This freeze does not cover the Workspace.');
@@ -448,6 +456,9 @@ export class CoreStorageClient {
    * after it entered, never before; the worker compares it with Core at each use.
    */
   enterWorkspace(workspaceId: string): () => void {
+    if (this.excludedForReplacement) {
+      throw new ControlStoreWorkerError('unavailable', 'not-committed');
+    }
     if (!this.isWorkspaceOpen(workspaceId))
       throw new OperationError('workspace_frozen', 'Workspace is temporarily frozen.', 409);
     return this.enter(workspaceId);
@@ -481,6 +492,9 @@ export class CoreStorageClient {
    * is made. Work that is part of counted work does not wait, because the copy waits for it.
    */
   async asFileWriter<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (this.excludedForReplacement) {
+      throw new ControlStoreWorkerError('unavailable', 'not-committed');
+    }
     const deadline = this.resolveSubmissionDeadline(undefined);
     // The last look at the pauses and the entry are one step, so no copy can begin between them.
     while (this.pauses > 0 && !this.isInFileWriter())
@@ -509,6 +523,9 @@ export class CoreStorageClient {
    * `fn` may hold them. It refuses when the work does not end in time.
    */
   async withoutFileWriters<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.excludedForReplacement) {
+      throw new ControlStoreWorkerError('unavailable', 'not-committed');
+    }
     const deadline = this.resolveSubmissionDeadline(FILE_WRITERS_END_MS);
     this.pauses += 1;
     try {
@@ -561,6 +578,9 @@ export class CoreStorageClient {
    *   never `not-committed` (`A-FLT-59`, `A-STO-17`).
    */
   async shutdown(options: CoreStorageShutdownOptions = {}): Promise<void> {
+    if (this.excludedForReplacement) {
+      throw new ControlStoreWorkerError('unavailable', 'unknown');
+    }
     this.closed = true;
     this.atRestProofPending = true;
     // A second shutdown during a pending terminate must see the same occupancy, not an idle root.
@@ -1130,13 +1150,110 @@ export class CoreStorageClient {
     return this.closed;
   }
 
-  /** The registry keeps this client while occupancy remains or a worker has not exited. */
+  /** The registry keeps this client while occupancy remains, replacement holds it, or a worker has not exited. */
   keepsRoot(): boolean {
+    if (this.excludedForReplacement) return true;
     if (this.holdsOccupancy()) return true;
     for (const slot of this.liveSlots) {
       if (!slot.exited) return true;
     }
     return false;
+  }
+
+  /** Creates a closed sentinel client that excludes same-process admission during offline replacement. */
+  static createReplacementExclusion(dataRoot: string): CoreStorageClient {
+    const client = new CoreStorageClient(dataRoot);
+    client.closed = true;
+    client.excludedForReplacement = true;
+    return client;
+  }
+
+  /**
+   * Transitions an existing registered client into replacement exclusion after proving no active
+   * work, hold, freeze, pause, pending shutdown, failed worker, or unexited worker remains.
+   * Never weakens `shutdown()` or certifies a damaged predecessor on disk as clean at rest.
+   */
+  async excludeForReplacement(
+    options: { readonly drainTimeoutMs?: number | undefined } = {}
+  ): Promise<void> {
+    if (this.excludedForReplacement) {
+      throw new ControlStoreWorkerError('unavailable', 'not-committed');
+    }
+    if (this.shutdownInFlight || this.atRestProofPending) {
+      throw new ControlStoreWorkerError('unavailable', 'unknown');
+    }
+    if (
+      this.holdsOccupancy() ||
+      this.holds.size > 0 ||
+      this.pauses > 0 ||
+      this.inside.size > 0 ||
+      this.frozen.size > 0 ||
+      this.freezes.size > 0
+    ) {
+      throw new ControlStoreWorkerError('busy', 'not-committed');
+    }
+    const slots = [...this.liveSlots];
+    for (const slot of slots) {
+      if (slot.failed) {
+        throw new ControlStoreWorkerError('unavailable', 'unknown');
+      }
+      if (slot.pending.size > 0) {
+        throw new ControlStoreWorkerError('busy', 'not-committed');
+      }
+    }
+    this.closed = true;
+    this.excludedForReplacement = true;
+    if (slots.length === 0) return;
+
+    const drainTimeoutMs = options.drainTimeoutMs ?? 5_000;
+    let closeError: unknown;
+    try {
+      for (const slot of slots) {
+        if (slot.pending.size > 0) {
+          closeError ??= new ControlStoreWorkerError('busy', 'unknown');
+        } else if (this.activeWorker === slot && !slot.failed) {
+          try {
+            await this.closeDb('*', { checkpoint: true, timeoutMs: drainTimeoutMs });
+          } catch (error) {
+            closeError ??= error;
+          }
+        }
+        let terminateConfirmed = false;
+        try {
+          terminateConfirmed = await this.waitForTerminate(slot, drainTimeoutMs);
+        } catch (error) {
+          if (!slot.exited && closeError === undefined) {
+            closeError = new ControlStoreWorkerError(
+              'unavailable',
+              'unknown',
+              undefined,
+              undefined,
+              null,
+              { cause: error }
+            );
+          }
+        }
+        const confirmedExit = slot.exited || terminateConfirmed;
+        this.settleWorkerPending(slot.pending, { confirmedExit });
+        if (confirmedExit) this.observeWorkerExit(slot);
+      }
+      if (this.liveSlots.size > 0 || this.holdsOccupancy()) {
+        throw closeError ?? new ControlStoreWorkerError('unavailable', 'unknown');
+      }
+      if (closeError !== undefined) {
+        throw closeError;
+      }
+    } catch (error) {
+      this.excludedForReplacement = false;
+      this.releaseClosedClientIfIdle();
+      throw error;
+    }
+  }
+
+  /** Releases same-process replacement exclusion after the swap or rollback completes. */
+  releaseReplacementExclusion(): void {
+    this.excludedForReplacement = false;
+    this.releaseClosedClientIfIdle();
   }
 
   /** Confirmed exit ends occupancy for that incarnation and permits a later replacement. */
@@ -1219,6 +1336,41 @@ export function getCoreStorageClient(dataRoot: string): CoreStorageClient {
     clientsByRoot.set(key, client);
   }
   return client;
+}
+
+/**
+ * Excludes same-process storage admission for `dataRoot` in the single client registry while an
+ * offline restore replaces the target directory. Refuses busy, shutting-down, failed, or unexited
+ * owners without weakening `shutdownCoreStorageClient` or certifying a damaged predecessor as
+ * clean at rest.
+ */
+export async function withDataRootReplacementExclusion<T>(
+  dataRoot: string,
+  fn: () => Promise<T>,
+  options?: { readonly drainTimeoutMs?: number | undefined }
+): Promise<T> {
+  const key = resolve(dataRoot);
+  const existing = clientsByRoot.get(key);
+  let sentinel: CoreStorageClient;
+  if (existing) {
+    if (existing.isClosed() && !existing.keepsRoot() && !existing.keepsUnprovedRoot()) {
+      clientsByRoot.delete(key);
+      sentinel = CoreStorageClient.createReplacementExclusion(key);
+      clientsByRoot.set(key, sentinel);
+    } else {
+      await existing.excludeForReplacement(options);
+      sentinel = existing;
+    }
+  } else {
+    sentinel = CoreStorageClient.createReplacementExclusion(key);
+    clientsByRoot.set(key, sentinel);
+  }
+  try {
+    return await fn();
+  } finally {
+    coreModeByRoot.delete(key);
+    sentinel.releaseReplacementExclusion();
+  }
 }
 
 /**

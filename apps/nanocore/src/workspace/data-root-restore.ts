@@ -11,6 +11,7 @@ import {
   syncCanonicalTree,
 } from '@openkit/storage';
 import {
+  acquireAdmissionDataRootLock,
   acquireDataRootLock,
   acquireReadOnlyDataRootLock,
   type DataRootLock,
@@ -21,7 +22,11 @@ import {
   retainDataRootLock,
 } from '../bootstrap/lock.js';
 import { assertEarlierReleaseRootRefused } from '../config/boot-config.js';
-import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
+import {
+  canonicalDatabasesAreAtRest,
+  findUncleanDatabaseScopes,
+} from '../storage/cold-databases.js';
+import { withDataRootReplacementExclusion } from '../storage/core-write-entry.js';
 import {
   assertDataRootRestoreRecoveryClear,
   invalidateWorkspaceLifecycleProjection,
@@ -209,8 +214,14 @@ export async function restoreAdmittedDataRootBackup(
   const replaceExistingTarget =
     input.replaceExistingTarget ?? hasExistingDataRootContent(input.dataRoot);
 
-  let predecessor: 'original' | 'unacknowledged' | 'moved' = 'original';
-  let published = false;
+  const swapState: {
+    predecessor: 'original' | 'unacknowledged' | 'moved';
+    published: boolean;
+  } = {
+    predecessor: 'original',
+    published: false,
+  };
+  let directTargetLock: DataRootLock | undefined;
   let publicationLock: DataRootLock | undefined;
   let replacesLock: DataRootLock | undefined;
   let releaseTargetLockRetention: (() => void) | undefined;
@@ -223,6 +234,18 @@ export async function restoreAdmittedDataRootBackup(
       const retention = retainDataRootLock(input.targetLock, input.dataRoot);
       if (!retention) throw new Error('Restore target lock does not match the target data root.');
       releaseTargetLockRetention = retention;
+    } else if (fsSync.lstatSync(input.dataRoot, { throwIfNoEntry: false })?.isDirectory()) {
+      try {
+        directTargetLock = acquireAdmissionDataRootLock(input.dataRoot);
+      } catch (lockError) {
+        if (lockError instanceof DataRootLockError) {
+          throw new Error(
+            `Refusing to restore while NanoCore appears to be running: ${dataRootLockPath(input.dataRoot)}`,
+            { cause: lockError }
+          );
+        }
+        throw lockError;
+      }
     }
 
     ensureCanonicalDirectory(targetParent, 0o777, 'retry-creation');
@@ -295,99 +318,118 @@ export async function restoreAdmittedDataRootBackup(
         ensureCanonicalDirectory(dirname(publicationLockPath), 0o777, 'retry-creation');
         publicationLock = acquireDataRootLock(stagingRoot, { bootId: randomUUID() });
       }
-      await shutdownCoreStorageClient(input.dataRoot, { drain: true });
-      invalidateWorkspaceLifecycleProjection(input.dataRoot);
-      syncCanonicalTree(stagingRoot);
-      syncCanonicalDirectory(stagingParent);
-
-      writeRestoreInProgressMarker(inProgressPath, {
-        dataRoot: resolve(input.dataRoot),
-        replacedRoot: replaceExistingTarget ? resolve(replacedRoot) : null,
-        stagingRoot: resolve(stagingRoot),
-        backupId: verified.manifest.id,
-      });
-      syncCanonicalDirectory(targetParent);
-
-      if (fsSync.existsSync(input.dataRoot)) {
-        fsSync.renameSync(input.dataRoot, moveAsidePath);
-        predecessor = 'unacknowledged';
-        if (input.targetLock) rebindDataRootLock(input.targetLock, moveAsidePath);
-        if (replaceExistingTarget) enforcePrivateDirectoryMode(replacedRoot);
-        syncCanonicalDirectory(targetParent);
-        predecessor = 'moved';
-      }
-      fsSync.renameSync(stagingRoot, input.dataRoot);
-      published = true;
-      if (publicationLock) rebindDataRootLock(publicationLock, input.dataRoot);
-    } catch (error) {
-      if (published) {
-        const keptDetail =
-          replaceExistingTarget && predecessor === 'moved'
-            ? ` and kept the replaced Data Root complete at ${resolve(replacedRoot)}`
-            : '';
-        throw new Error(
-          `Restore published ${resolve(input.dataRoot)}${keptDetail}, but finishing lock rebind failed. ${STOPPED_HOLD_GUIDE}`,
-          { cause: error }
-        );
-      }
-      if (predecessor === 'unacknowledged') {
-        const keptTarget = resolve(moveAsidePath);
-        throw new Error(
-          `Restore stopped while moving the replaced Data Root to ${keptTarget}; staging tree remains at ${resolve(stagingRoot)}. Recovery is required. ${STOPPED_HOLD_GUIDE}`,
-          { cause: error }
-        );
-      }
-      if (predecessor === 'moved' && !published) {
+      await withDataRootReplacementExclusion(input.dataRoot, async () => {
         try {
-          fsSync.renameSync(moveAsidePath, input.dataRoot);
-          if (input.targetLock) rebindDataRootLock(input.targetLock, input.dataRoot);
+          invalidateWorkspaceLifecycleProjection(input.dataRoot);
+          if (!(await canonicalDatabasesAreAtRest(stagingRoot))) {
+            const unsettled = await findUncleanDatabaseScopes(stagingRoot);
+            const scopeDetail =
+              unsettled && unsettled.length > 0 ? ` (${unsettled.join(', ')})` : '';
+            throw new Error(
+              `Staged restore backup is not proved closed at rest${scopeDetail}: ${resolve(stagingRoot)}`
+            );
+          }
+          syncCanonicalTree(stagingRoot);
+          syncCanonicalDirectory(stagingParent);
+
+          writeRestoreInProgressMarker(inProgressPath, {
+            dataRoot: resolve(input.dataRoot),
+            replacedRoot: replaceExistingTarget ? resolve(replacedRoot) : null,
+            stagingRoot: resolve(stagingRoot),
+            backupId: verified.manifest.id,
+          });
           syncCanonicalDirectory(targetParent);
-          fsSync.rmSync(stagingRoot, { recursive: true, force: true });
-          removeRestoreInProgressMarker(inProgressPath, targetParent);
-        } catch (rollbackError) {
-          const keptTarget = resolve(moveAsidePath);
+
+          if (fsSync.existsSync(input.dataRoot)) {
+            fsSync.renameSync(input.dataRoot, moveAsidePath);
+            swapState.predecessor = 'unacknowledged';
+            if (input.targetLock) rebindDataRootLock(input.targetLock, moveAsidePath);
+            if (replaceExistingTarget) enforcePrivateDirectoryMode(replacedRoot);
+            syncCanonicalDirectory(targetParent);
+            swapState.predecessor = 'moved';
+          }
+          fsSync.renameSync(stagingRoot, input.dataRoot);
+          swapState.published = true;
+          if (publicationLock) rebindDataRootLock(publicationLock, input.dataRoot);
+        } catch (error) {
+          if (swapState.published) {
+            const keptDetail =
+              replaceExistingTarget && swapState.predecessor === 'moved'
+                ? ` and kept the replaced Data Root complete at ${resolve(replacedRoot)}`
+                : '';
+            throw new Error(
+              `Restore published ${resolve(input.dataRoot)}${keptDetail}, but finishing lock rebind failed. ${STOPPED_HOLD_GUIDE}`,
+              { cause: error }
+            );
+          }
+          if (swapState.predecessor === 'unacknowledged') {
+            const keptTarget = resolve(moveAsidePath);
+            throw new Error(
+              `Restore stopped while moving the replaced Data Root to ${keptTarget}; staging tree remains at ${resolve(stagingRoot)}. Recovery is required. ${STOPPED_HOLD_GUIDE}`,
+              { cause: error }
+            );
+          }
+          if (swapState.predecessor === 'moved' && !swapState.published) {
+            try {
+              fsSync.renameSync(moveAsidePath, input.dataRoot);
+              if (input.targetLock) rebindDataRootLock(input.targetLock, input.dataRoot);
+              syncCanonicalDirectory(targetParent);
+              fsSync.rmSync(stagingRoot, { recursive: true, force: true });
+              removeRestoreInProgressMarker(inProgressPath, targetParent);
+            } catch (rollbackError) {
+              const keptTarget = resolve(moveAsidePath);
+              throw new Error(
+                `Restore failed before publishing ${resolve(input.dataRoot)} and rolling back failed. The replaced Data Root remains complete at ${keptTarget}; staging tree remains at ${resolve(stagingRoot)}. ${STOPPED_HOLD_GUIDE}`,
+                { cause: rollbackError }
+              );
+            }
+            throw error;
+          }
+          throw error;
+        }
+
+        // Either parent sync can fail after publication. Keep the marker until both succeed.
+        try {
+          syncCanonicalDirectory(targetParent);
+          if (stagingParent !== targetParent) syncCanonicalDirectory(stagingParent);
+        } catch (syncError) {
+          const keptDetail =
+            replaceExistingTarget && swapState.predecessor === 'moved'
+              ? ` and kept the replaced Data Root complete at ${resolve(replacedRoot)}`
+              : '';
           throw new Error(
-            `Restore failed before publishing ${resolve(input.dataRoot)} and rolling back failed. The replaced Data Root remains complete at ${keptTarget}; staging tree remains at ${resolve(stagingRoot)}. ${STOPPED_HOLD_GUIDE}`,
-            { cause: rollbackError }
+            `Restore published ${resolve(input.dataRoot)}${keptDetail}, but syncing the parent directory failed. ${STOPPED_HOLD_GUIDE}`,
+            { cause: syncError }
           );
         }
-        throw error;
+
+        // Release the lock on the moved-aside root before removing the empty shell or measuring the kept root.
+        if (input.targetLock && !targetLockReleased) {
+          releaseTargetLockRetention?.();
+          releaseTargetLockRetention = undefined;
+          releaseReplacedDataRootLock(input.targetLock);
+          targetLockReleased = true;
+        }
+        if (directTargetLock) {
+          directTargetLock.release();
+          directTargetLock = undefined;
+        }
+
+        if (!replaceExistingTarget && swapState.predecessor === 'moved') {
+          fsSync.rmSync(emptyLockShell, { recursive: true, force: true });
+        }
+        removeRestoreInProgressMarker(inProgressPath, targetParent);
+      });
+    } catch (error) {
+      if (!swapState.published && swapState.predecessor === 'original') {
+        fsSync.rmSync(stagingRoot, { recursive: true, force: true });
+        removeRestoreInProgressMarker(inProgressPath, targetParent);
       }
-      fsSync.rmSync(stagingRoot, { recursive: true, force: true });
-      removeRestoreInProgressMarker(inProgressPath, targetParent);
       throw error;
     }
 
-    // Either parent sync can fail after publication. Keep the marker until both succeed.
-    try {
-      syncCanonicalDirectory(targetParent);
-      if (stagingParent !== targetParent) syncCanonicalDirectory(stagingParent);
-    } catch (syncError) {
-      const keptDetail =
-        replaceExistingTarget && predecessor === 'moved'
-          ? ` and kept the replaced Data Root complete at ${resolve(replacedRoot)}`
-          : '';
-      throw new Error(
-        `Restore published ${resolve(input.dataRoot)}${keptDetail}, but syncing the parent directory failed. ${STOPPED_HOLD_GUIDE}`,
-        { cause: syncError }
-      );
-    }
-
-    // Release the lock on the moved-aside root before removing the empty shell or measuring the kept root.
-    if (input.targetLock && !targetLockReleased) {
-      releaseTargetLockRetention?.();
-      releaseTargetLockRetention = undefined;
-      releaseReplacedDataRootLock(input.targetLock);
-      targetLockReleased = true;
-    }
-
-    if (!replaceExistingTarget && predecessor === 'moved') {
-      fsSync.rmSync(emptyLockShell, { recursive: true, force: true });
-    }
-    removeRestoreInProgressMarker(inProgressPath, targetParent);
-
     const replacedDataRoot =
-      replaceExistingTarget && predecessor === 'moved'
+      replaceExistingTarget && swapState.predecessor === 'moved'
         ? await buildReplacedDataRootInfo(resolve(replacedRoot), resolve(input.dataRoot))
         : null;
 
@@ -399,7 +441,11 @@ export async function restoreAdmittedDataRootBackup(
       try {
         if (publicationLock) releaseReplacedDataRootLock(publicationLock);
       } finally {
-        releaseTargetLockRetention?.();
+        try {
+          if (directTargetLock) directTargetLock.release();
+        } finally {
+          releaseTargetLockRetention?.();
+        }
       }
     }
   }
