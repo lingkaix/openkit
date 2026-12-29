@@ -12,6 +12,7 @@ import {
   readTask,
   seedWorkers,
   startTask,
+  toolResult,
   type WorkerSeed,
   type WorkerTurn,
   workerTurn,
@@ -33,10 +34,10 @@ afterAll(async () => {
 });
 
 /** The Worker submits its finished report, which Core then collects from the Sandbox. */
-const submitReport = (turn: WorkerTurn, requestId: string) =>
+const submitReport = (turn: WorkerTurn, requestId: string, path = 'report.md') =>
   turn.tool('openkit-work', 'work_artifact_submit', {
     requestId,
-    path: `/openkit/sessions/${turn.lineage.launchId}/outputs/report.md`,
+    path: `/openkit/sessions/${turn.lineage.launchId}/outputs/${path}`,
     kind: 'report',
     title: 'Report',
     mediaType: 'text/markdown',
@@ -61,7 +62,21 @@ const artifacts = async (core: Core) =>
       { workspaceId: seed.team.workspaceId },
       seed.team.owner.session
     )
-  ).items as { turnId: string }[];
+  ).items as { id: string; turnId: string }[];
+
+it('publishes both short and nested report paths for the same running Worker', async () => {
+  const { workspaceId, member, owner } = seed.team;
+  const { core, host } = await openReporters();
+  const task = await startTask(core, workspaceId, member);
+  const worker = await workerTurn(host, task);
+  const short = toolResult(await submitReport(worker, 'short'));
+  const directories = Array(6).fill('a'.repeat(80)).join('/');
+  const nested = toolResult(await submitReport(worker, 'nested', `${directories}/report.md`));
+  const published = (await artifacts(core)).map(({ id }) => id);
+  expect(published.sort()).toEqual([short.artifactId, nested.artifactId].sort());
+  await worker.finish();
+  await endOfTask(core, host, task, owner);
+});
 
 describe('a running Worker of a person who loses access', () => {
   it.each([

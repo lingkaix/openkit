@@ -19,6 +19,8 @@ import {
   removePrivateTree,
 } from '@openkit/storage';
 import {
+  decodeHostTransferPath,
+  encodeHostTransferPath,
   type HostTransferObjectSpec,
   NANOHOST_OBJECT_EXCHANGE_MAX_BYTES,
 } from '@openkit/worker-protocol';
@@ -350,7 +352,14 @@ function sendTransferImportStream(
       'NanoHost Provider metadata exceeded its control-body bound.'
     );
   }
-  const relativePath = readRelativePath(spec.relativePath);
+  const relativePath = encodeHostTransferPath(spec.relativePath);
+  if (relativePath === null) {
+    throw new ObjectRouteTransportError(
+      400,
+      'nanohost_transfer_bytes_invalid',
+      'NanoHost file-data relative path is invalid.'
+    );
+  }
   const slot = readSlot(spec.slot);
   if (payload.entryKind === 'directory') {
     if (slot !== 'worker-supply' || providerMetadata) {
@@ -369,7 +378,7 @@ function sendTransferImportStream(
         'x-openkit-entry-kind': 'directory',
         [REFERENCE_IMPORT_SELECTOR_HEADERS.incarnationId]: spec.incarnationId,
         [REFERENCE_IMPORT_SELECTOR_HEADERS.attachmentGeneration]: String(spec.attachmentGeneration),
-        [FILE_DATA_HEADERS.relativePath]: encodeRelativePath(relativePath),
+        [FILE_DATA_HEADERS.relativePath]: relativePath,
         [FILE_DATA_HEADERS.requestId]: objectId,
         [FILE_DATA_HEADERS.slot]: slot,
       },
@@ -435,7 +444,7 @@ function sendTransferImportStream(
       'x-openkit-entry-kind': 'file',
       [REFERENCE_IMPORT_SELECTOR_HEADERS.incarnationId]: spec.incarnationId,
       [REFERENCE_IMPORT_SELECTOR_HEADERS.attachmentGeneration]: String(spec.attachmentGeneration),
-      [FILE_DATA_HEADERS.relativePath]: encodeRelativePath(relativePath),
+      [FILE_DATA_HEADERS.relativePath]: relativePath,
       [FILE_DATA_HEADERS.requestId]: objectId,
       [FILE_DATA_HEADERS.slot]: slot,
       [FILE_DATA_HEADERS.byteLength]: String(byteLength),
@@ -603,7 +612,16 @@ export function createNanoHostTransferStagers(input: {
           'NanoHost file effect requestId is invalid.'
         );
       }
-      const relativePath = decodeRelativePath(headers.get(FILE_DATA_HEADERS.relativePath) ?? '');
+      const relativePath = decodeHostTransferPath(
+        headers.get(FILE_DATA_HEADERS.relativePath) ?? ''
+      );
+      if (relativePath === null) {
+        throw new ObjectRouteTransportError(
+          400,
+          'nanohost_transfer_bytes_invalid',
+          'NanoHost file-data relative path is invalid.'
+        );
+      }
       const byteLengthText = headers.get(FILE_DATA_HEADERS.byteLength) ?? '';
       const contentLengthText = headers.get('content-length') ?? '';
       const byteLength = readCanonicalByteLengthText(byteLengthText, spec.maxByteLength);

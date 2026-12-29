@@ -1,4 +1,4 @@
-import type { HostSandboxObjectSpec } from '@openkit/worker-protocol';
+import { HostDesiredObjectSchema, type HostSandboxObjectSpec } from '@openkit/worker-protocol';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
@@ -106,6 +106,42 @@ beforeEach(() => {
 });
 
 describe('NanoHost desired-object admission commit-certainty (S-2, A-FLT-26)', () => {
+  it('reads a retained export but refuses an oversized live path before delivery or mutation', async () => {
+    const exchange = makeExchange();
+    const directories = Array(6).fill('界'.repeat(80)).join('/');
+    const object = HostDesiredObjectSchema.parse({
+      id: HEX_OBJ_ID,
+      kind: 'transfer',
+      want: 'run',
+      spec: {
+        operation: 'export',
+        incarnationId: 'sbxi_01960000-0000-7000-8000-000000000001',
+        sandboxId: 'sbxi_01960000-0000-7000-8000-000000000001',
+        slot: 'turn-output',
+        relativePath: `launch-1/outputs/${directories}/report.md`,
+        presence: 'optional',
+        purpose: 'artifact-submission',
+        maxByteLength: 1024,
+      },
+    });
+    if (object.kind !== 'transfer') throw new Error('Expected a transfer.');
+    const beforeDelivery = vi.fn();
+    await expect(
+      exchange.admitTransferObject({
+        operation: 'file.export',
+        objectId: object.id,
+        spec: object.spec,
+        beforeDelivery,
+      })
+    ).rejects.toBeInstanceOf(NanoHostEffectNotEnqueuedError);
+    expect(beforeDelivery).not.toHaveBeenCalled();
+    await expect(exchange.upsertDesiredObject('nh_target_1', object)).rejects.toMatchObject({
+      status: 409,
+      code: 'nanohost_object_protocol_fault',
+    });
+    expect(mutateMock).not.toHaveBeenCalled();
+  });
+
   it('admitSandboxObject does not return NanoHostEffectNotEnqueuedError when storage commit is unknown', async () => {
     const exchange = makeExchange();
     mutateMock.mockRejectedValueOnce(new ControlStoreWorkerError('busy', 'unknown'));

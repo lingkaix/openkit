@@ -1,4 +1,4 @@
-import { deepStrictEqual } from 'node:assert/strict';
+import { deepStrictEqual, throws } from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
   EMPTY_BUILD_CONTEXT_DIGEST,
@@ -129,6 +129,27 @@ const collect = {
 };
 const place = { sandboxId, slot: 'session', maxByteLength: 1024 };
 const work = { turnId: 'tu_00000000-0000-7000-8000-000000000001', launchId: 'launch-1' };
+// The Host refuses the entire revision if even one final export path exceeds its byte bound.
+const launch = 'launch_00000000-0000-7000-8000-000000000001';
+const directories = Array(18).fill('界'.repeat(80)).join('/');
+throws(
+  () =>
+    buildTurnTransferObjectInput('file.export', {
+      identity,
+      attemptId,
+      carriage: {
+        ...place,
+        ...work,
+        launchId: launch,
+        slot: 'turn-output',
+        relativePath: `${launch}/outputs/${directories}/report.md`,
+        presence: 'optional',
+        purpose: 'artifact-submission',
+        submissionRequestId: 'submission-1',
+      },
+    }),
+  /Invalid NanoHost transfer path/
+);
 const transfers = [
   ...[
     { slot: 'worker-supply', relativePath: 'skills', entryKind: 'directory' },

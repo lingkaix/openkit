@@ -17,6 +17,7 @@ import {
   HostStorageObjectSpecSchema,
   type HostTransferObjectSpec,
   HostTransferObjectSpecSchema,
+  HostTransferPathSchema,
   NANOHOST_OBJECT_EXCHANGE_MAX_BYTES,
 } from '@openkit/worker-protocol';
 import { OperationError } from '../operation-error.js';
@@ -131,6 +132,13 @@ export function validatePreparedImageAdmission(
   }
 }
 
+/** Collect has no file-data path. Only new import and export runs require a wire path. */
+function hasValidTransferPath(spec: HostTransferObjectSpec): boolean {
+  return (
+    spec.operation === 'collect' || HostTransferPathSchema.safeParse(spec.relativePath).success
+  );
+}
+
 /**
  * Shared S4/S5 admission validator run before any desired-object write so inputs that
  * settlement receivers would refuse are rejected at admission.
@@ -151,6 +159,13 @@ export function validateDesiredObjectAdmission(input: {
       409,
       'nanohost_object_protocol_fault',
       'Public desired-object upsert cannot set want to forget.'
+    );
+  }
+  if (object.kind === 'transfer' && object.want === 'run' && !hasValidTransferPath(object.spec)) {
+    throw new NanoHostObjectExchangeError(
+      409,
+      'nanohost_object_protocol_fault',
+      'Invalid NanoHost transfer path.'
     );
   }
   if (object.kind === 'image') {
@@ -4316,6 +4331,13 @@ export function createNanoHostObjectExchange(
         frozen.operation,
         frozen.objectId,
         `Transfer spec operation ${spec.operation} does not match ${frozen.operation}.`
+      );
+    }
+    if (!hasValidTransferPath(spec)) {
+      throw new NanoHostEffectNotEnqueuedError(
+        frozen.operation,
+        frozen.objectId,
+        'Invalid NanoHost transfer path.'
       );
     }
     assertFrozenEntryActive(entry, frozen.operation, frozen.objectId);

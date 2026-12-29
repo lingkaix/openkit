@@ -4,6 +4,7 @@ import {
   HostTransferExportSpecSchema,
   HostTransferImportSpecSchema,
   type HostTransferObjectSpec,
+  HostTransferPathSchema,
 } from '@openkit/worker-protocol';
 import type { ControlBackendSessionResult } from '../runtime/worker-backend-session-storage-ops.js';
 import type {
@@ -50,6 +51,7 @@ export function buildTurnTransferObjectInput(
           : incarnationId,
       attachmentGeneration: Number(raw.attachmentGeneration),
       slot,
+      relativePath: HostTransferPathSchema.parse(raw.relativePath),
       entryKind,
       ...(entryKind === 'file' && executable !== undefined ? { executable } : {}),
       ...(entryKind === 'file' && byteLength !== undefined ? { byteLength } : {}),
@@ -93,6 +95,7 @@ export function buildTurnTransferObjectInput(
           ? raw.sandboxId
           : incarnationId,
       slot: String(raw.slot ?? ''),
+      relativePath: HostTransferPathSchema.parse(raw.relativePath),
       presence: raw.presence === 'optional' ? 'optional' : 'required',
       purpose,
       maxByteLength: Number(raw.maxByteLength),

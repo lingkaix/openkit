@@ -254,6 +254,15 @@ function main() {
       if (args.root === REPO_ROOT && !args.report) {
         checkLifecycleRepository();
         checkCoreBuild();
+        const byteRoute = 'apps/nanocore/src/hosts/nanohost-transport-objects.ts';
+        const routeSource = readFileSync(join(REPO_ROOT, byteRoute), 'utf8');
+        const retiredPaths = ['function isNormalizedRelativePath(', 'encoded.length > 1536'].filter(
+          (literal) => routeSource.includes(literal)
+        );
+        if (retiredPaths.length)
+          throw Error(
+            `${byteRoute}: retired transfer checks: ${retiredPaths.join(', ')}. Allowed modules: []`
+          );
         const compiler = 'apps/nanocore/src/catalog/connector-compiler.ts';
         const source = readFileSync(join(REPO_ROOT, compiler), 'utf8');
         const retired = [

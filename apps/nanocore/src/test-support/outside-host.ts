@@ -10,6 +10,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   canonicalNativeEnvironment,
+  encodeHostTransferPath,
   HARNESS_DEFAULT_MAX_ACTIVE_TURNS,
   HarnessCommandBodySchemas,
   HarnessCommandEnvelopeReaderSchema,
@@ -1283,11 +1284,14 @@ export class OutsideHost {
     const bytes = exportTurn ? await this.exported(spec.relativePath, exportTurn) : null;
     if (!bytes) return { state: 'absent' };
     const digest = sha256(bytes);
+    const relativePath = encodeHostTransferPath(spec.relativePath);
+    if (relativePath === null) throw new Error('Core issued an invalid export path.');
     const { status } = await this.#request(NANOHOST_OBJECT_BYTE_PATHS.exportUpload, bytes, {
       'content-length': String(bytes.byteLength),
       'content-type': 'application/octet-stream',
       'x-openkit-byte-length': String(bytes.byteLength),
       'x-openkit-object-id': id,
+      'x-openkit-relative-path': relativePath,
       'x-openkit-request-id': id,
       'x-openkit-sha256': digest,
       'x-openkit-slot': spec.slot,
