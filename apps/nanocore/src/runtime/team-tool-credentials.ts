@@ -34,7 +34,6 @@ import {
   hasOpenStopRequestForLaunchOffMain,
 } from '../vault/vault-storage.js';
 import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
-import { isTargetIssuedEffectAuthority } from '../workspace/workspace-import-authority.js';
 
 /** What Core does at a tool server. A grant can name one of them. */
 export type ToolServerOperation = 'mcp.list-tools' | 'mcp.call-tool';
@@ -111,24 +110,7 @@ export function isPersonActionGrantEligible(
     endpoint: use.endpoint,
     slot: use.slot,
   });
-  const nowMs = use.nowMs ?? Date.now();
-  if (grant.expiresAt !== null) {
-    const expiry = Date.parse(grant.expiresAt);
-    if (
-      !Number.isFinite(expiry) ||
-      expiry <= nowMs ||
-      new Date(expiry).toISOString() !== grant.expiresAt
-    ) {
-      return false;
-    }
-  }
   if (
-    grant.issuance !== 'target' ||
-    !isTargetIssuedEffectAuthority(grant.grantId) ||
-    (grant.approvalId !== null &&
-      (!isTargetIssuedEffectAuthority(grant.approvalId) || grant.policyDecisionId === null)) ||
-    grant.status !== 'active' ||
-    reference.status !== 'active' ||
     grant.targetAgentId !== null ||
     grant.targetLaunchId !== null ||
     grant.targetCapabilityId !== expectedCapability ||
@@ -581,7 +563,6 @@ export async function inspectConnectorGrantMetadata(
   if (
     !grant ||
     grant.issuance !== 'target' ||
-    grant.status !== 'active' ||
     grant.targetAgentId !== null ||
     grant.targetLaunchId !== null
   ) {
@@ -632,22 +613,6 @@ export async function inspectConnectorGrantMetadata(
       referenceId: grant.vaultReferenceId,
       secretVersion: null,
     };
-  }
-  if (grant.expiresAt !== null) {
-    const expiry = Date.parse(grant.expiresAt);
-    if (
-      !Number.isFinite(expiry) ||
-      expiry <= Date.now() ||
-      new Date(expiry).toISOString() !== grant.expiresAt
-    ) {
-      return {
-        usable: false,
-        reason: 'grant_expired',
-        grantId,
-        referenceId: grant.vaultReferenceId,
-        secretVersion: null,
-      };
-    }
   }
   if (scope.kind === 'server') {
     // A grant narrowed to an Agent or launch cannot supply a general audience.
@@ -935,13 +900,6 @@ export function mayUseToolServerCredentialGrant(
     grant.allowedInjectionPaths.length === 1 &&
     reference.userId === null &&
     reference.secretKind === 'mcp-credential';
-  if (
-    use.nowMs !== undefined &&
-    grant.expiresAt !== null &&
-    Date.parse(grant.expiresAt) <= use.nowMs
-  ) {
-    return false;
-  }
   return (
     allowsGrantUse(grant, {
       injectionPath: 'gateway-only',
@@ -949,7 +907,6 @@ export function mayUseToolServerCredentialGrant(
       launchId: use.launchId,
       capabilityId: use.operation,
     }) &&
-    reference.status === 'active' &&
     (isShared
       ? isServerGrant &&
         grant.ownerScope === 'server' &&

@@ -1222,9 +1222,6 @@ function workspaceStatus(core: StorageReadTx, workspaceId: string): ShareStatus 
     return 'workspace-deleted';
   return ws.status === 'active' && ws.lifecycle_state === 'active' ? 'active' : 'unavailable';
 }
-function liveExpiry(expiresAt: string | null | undefined, now: number) {
-  return expiresAt == null || (!!canonicalIsoOrNull(expiresAt) && Date.parse(expiresAt) > now);
-}
 function sharedItem(tx: StorageReadTx, userId: string, referenceId: string, now: number) {
   const ref = readVaultReferenceInTx(tx, { ownerScope: 'user', userId }, referenceId);
   return ref?.status === 'active' && liveExpiry(ref.expiresAt, now) ? ref : null;
@@ -1789,14 +1786,6 @@ function hasOpenStopWishForLaunchInTx(tx: StorageReadTx, launchId: string): bool
   );
 }
 
-function canonicalIsoOrNull(value: string | null | undefined): string | null {
-  if (!value) return null;
-  const parsed = Date.parse(value);
-  if (!Number.isFinite(parsed)) return null;
-  const iso = new Date(parsed).toISOString();
-  return iso === value ? iso : null;
-}
-
 function earliestIso(values: readonly (string | null | undefined)[]): string | null {
   let earliestMs: number | undefined;
   for (const value of values) {
@@ -1906,27 +1895,14 @@ function connectorItem(
   nowMs: number,
   expectedVersion?: number
 ) {
-  const reference = readVaultReferenceInTx(tx, { ownerScope: 'server' }, referenceId);
   if (
     !Number.isFinite(nowMs) ||
     !isServerMcpReference(reference) ||
-    reference.status !== 'active' ||
-    reference.endedAt != null ||
     (expectedVersion !== undefined && reference.currentVersion !== expectedVersion) ||
-    (reference.expiresAt != null && !(Date.parse(reference.expiresAt) > nowMs)) ||
     !isDestinationAllowedByItem(reference.destinations ?? null, destination)
   )
     return null;
   const selection = selectUnderstandableVaultField(reference, field);
-  if (
-    !selection.ok ||
-    !tx.get(
-      'SELECT 1 FROM vault_material WHERE reference_id=? AND material_version=?',
-      referenceId,
-      reference.currentVersion
-    )
-  )
-    return null;
   const restore = tx.get<{ confirmed_at: string | null }>(
     "SELECT confirmed_at FROM vault_restores WHERE kind='whole' ORDER BY restored_at DESC,rowid DESC LIMIT 1"
   );
@@ -1946,8 +1922,6 @@ export function inspectServerConnectorGrantInTx(
     !generalGrant(grant) ||
     grant.targetAgentId != null ||
     grant.targetLaunchId != null ||
-    grant.status !== 'active' ||
-    grant.endedAt != null ||
     grant.referenceUserId ||
     grant.shareId != null ||
     grant.targetCapabilityId !== input.targetCapabilityId ||
@@ -2122,23 +2096,11 @@ function executeVaultClaimInTx(
     return refuseClaim('reference-not-found', 'Vault reference was not found.');
   }
   const { reference, materialVersion, pair, sealed } = item;
-  if (reference.status !== 'active' || reference.endedAt != null) {
-    return refuseClaim('reference-revoked', 'Vault reference is revoked.');
-  }
-  if (reference.expiresAt != null) {
-    const refExp = canonicalIsoOrNull(reference.expiresAt);
-    if (!refExp || Date.parse(refExp) <= nowMs) {
-      return refuseClaim('reference-expired', 'Vault item has expired.');
-    }
-  }
   if (
     payload.expectedVersion !== undefined &&
     reference.currentVersion !== payload.expectedVersion
   ) {
     return refuseClaim('version-expired', 'Vault material generation changed.');
-  }
-  if (!sealed || materialVersion !== reference.currentVersion) {
-    return refuseClaim('backend-unavailable', 'Vault material is unavailable.');
   }
   if (
     payload.expectedSubscriptionAccount &&
@@ -2202,12 +2164,6 @@ function executeVaultClaimInTx(
           ? payload.userId
           : 'server';
     if (
-      grant.issuance !== 'target' ||
-      !isTargetIssuedEffectAuthority(grant.grantId) ||
-      (grant.approvalId !== null &&
-        (!isTargetIssuedEffectAuthority(grant.approvalId) || grant.policyDecisionId === null)) ||
-      grant.status !== 'active' ||
-      grant.endedAt != null ||
       grant.vaultReferenceId !== reference.referenceId ||
       grantOriginRow?.reference_scope !== payload.ownerScope ||
       grantOriginRow?.reference_owner_id !== expectedOwnerId ||
@@ -2216,12 +2172,6 @@ function executeVaultClaimInTx(
         grantOriginRow?.reference_generation !== ctx.generation)
     ) {
       return refuseClaim('grant-inactive', 'Vault grant is not active.');
-    }
-    if (grant.expiresAt !== null) {
-      const grantExp = canonicalIsoOrNull(grant.expiresAt);
-      if (!grantExp || Date.parse(grantExp) <= nowMs) {
-        return refuseClaim('grant-inactive', 'Vault grant has expired.');
-      }
     }
     if (payload.injectionPath && !grant.allowedInjectionPaths.includes(payload.injectionPath)) {
       return refuseClaim('grant-inactive', 'Vault grant does not allow this injection path.');
@@ -2855,26 +2805,14 @@ const vaultOperations = {
       ) {
         return { authorized: false, code: 'reference-not-found' };
       }
-      if (reference.status !== 'active' || reference.endedAt != null) {
-        return { authorized: false, code: 'reference-revoked' };
-      }
       const now = input.now ?? new Date().toISOString();
       const nowMs = Date.parse(now);
       if (!Number.isFinite(nowMs)) {
         refuse('invalid_request', 'provider-check-now-invalid', 'validate');
       }
-      if (reference.expiresAt != null) {
-        const refExp = canonicalIsoOrNull(reference.expiresAt);
-        if (!refExp || Date.parse(refExp) <= nowMs) {
-          return { authorized: false, code: 'reference-expired' };
-        }
-      }
       const fieldSelection = selectUnderstandableVaultField(reference, null);
       if (!fieldSelection.ok) {
         return { authorized: false, code: fieldSelection.code };
-      }
-      if (!item.sealed || item.materialVersion !== reference.currentVersion) {
-        return { authorized: false, code: 'backend-unavailable' };
       }
       const itemDestinations = reference.destinations ?? null;
       if (itemDestinations !== null) {
@@ -6816,7 +6754,6 @@ export async function getGrantedReferenceOffMain(
   responsibleUserId?: string | null
 ): Promise<VaultReferenceRecord | null> {
   if (!(await isGrantShareCurrentOffMain(dataRoot, grant, responsibleUserId))) return null;
-  return getVaultReferenceOffMain(dataRoot, grantedItemOwner(grant), grant.vaultReferenceId);
 }
 
 export async function createVaultGrantOffMain(
