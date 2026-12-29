@@ -597,18 +597,20 @@ export class CoreStorageClient {
 
   private async runShutdown(options: CoreStorageShutdownOptions): Promise<void> {
     const drainTimeoutMs = options.drainTimeoutMs ?? 5_000;
+    const drainDeadline = deadlineFromTimeoutMs(drainTimeoutMs);
     if (options.drain === true && this.hasCountedActivity()) {
-      await this.waitForCountedActivityDrain(deadlineFromTimeoutMs(drainTimeoutMs));
+      await this.waitForCountedActivityDrain(drainDeadline);
     }
     let shutdownError: unknown = this.hasCountedActivity()
       ? new ControlStoreWorkerError('busy', 'unknown')
       : undefined;
     const slots = [...this.liveSlots];
     if (slots.length > 0) {
-      shutdownError ??= await this.closeAndTerminateWorkers(slots, {
+      const workerError = await this.closeAndTerminateWorkers(slots, {
         drain: options.drain === true,
-        drainTimeoutMs,
+        drainTimeoutMs: Math.max(1, Math.ceil(remainingTimeMs(drainDeadline))),
       });
+      shutdownError ??= workerError;
     }
     if (this.keepsRoot()) {
       this.atRestProofPending = false;
