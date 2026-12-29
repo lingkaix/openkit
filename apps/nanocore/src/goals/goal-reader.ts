@@ -29,7 +29,6 @@ import {
 } from '../storage/core-write-operation-table.js';
 import { type GoalRow, readGoal } from '../storage/lifecycle-bindings-agents.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
-import { readTask } from '../storage/lifecycle-bindings-tasks.js';
 import {
   authorizeWorkspaceCaller,
   mayReadThreadRecord,
@@ -69,7 +68,7 @@ import {
 } from './goal-evidence.js';
 import { goalResults } from './goal-results.js';
 import { returnAllowance } from './goal-retained-v1.js';
-import { readTaskWorkState, taskKey, visibleGoalInTx } from './goal-task-state.js';
+import { readTaskWorkState, tryReadTaskForGoalView, visibleGoalInTx } from './goal-task-state.js';
 
 export { visibleGoalInTx };
 
@@ -763,10 +762,16 @@ export function projectGoalInTx(
 
   let cleanupSummary: GoalView['cleanupSummary'];
   if (!workerTaskScope && goal.disposition?.kind === 'failed') {
-    const unresolvedTasks = links.flatMap(({ threadId: tid }) => {
-      const task = readTask(tx, taskKey(workspaceId, tid));
-      return task?.fact.cleanup_unresolved ? [task] : [];
-    });
+    const unresolvedTasks = [];
+    let hasUnreadableTask = false;
+    for (const { threadId: tid } of links) {
+      const taskRead = tryReadTaskForGoalView(tx, workspaceId, tid);
+      if (!taskRead.ok) {
+        hasUnreadableTask = true;
+      } else if (taskRead.task.fact.cleanup_unresolved) {
+        unresolvedTasks.push(taskRead.task);
+      }
+    }
     const storedIds = goal.disposition.unresolvedIds ?? [];
     const unconfirmedWorkerCount =
       unresolvedTasks.length > 0 ? unresolvedTasks.length : storedIds.length > 0 ? 1 : 0;
@@ -816,15 +821,15 @@ export function projectGoalInTx(
       }
       const barrierReader: HistoryReader = { tx, ...execution, owner, contentRoot };
       const cleanupStillHeld =
-        unresolvedTasks.length === 0
-          ? true
-          : unresolvedTasks.some(
-              (task) =>
-                readTaskWorkState(barrierReader, task, {
-                  onProofUnavailable: 'unknown',
-                  includeExecutionForTerminal: true,
-                }).hasHeldClaims
-            );
+        hasUnreadableTask ||
+        unresolvedTasks.length === 0 ||
+        unresolvedTasks.some(
+          (task) =>
+            readTaskWorkState(barrierReader, task, {
+              onProofUnavailable: 'unknown',
+              includeExecutionForTerminal: true,
+            }).hasHeldClaims
+        );
       cleanupSummary = {
         unconfirmedWorkerCount,
         ...(requestedEnd ? { requestedEnd } : {}),

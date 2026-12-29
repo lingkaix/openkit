@@ -1,4 +1,5 @@
-import type { Thread } from '@openkit/protocol';
+import { LifecycleGateError, type Thread } from '@openkit/protocol';
+import { ZodError } from 'zod';
 import { hasExecutingRequest } from '../history/gate-records.js';
 import type { HistoryReader } from '../history/history-events.js';
 import { readActiveTurnRow, readThreadRow } from '../history/history-records.js';
@@ -54,6 +55,30 @@ function requireTask(tx: StorageReadTx, workspaceId: string, threadId: string): 
       stage: 'load',
     });
   return task;
+}
+
+/**
+ * Reads a linked Task for authorized Goal views without throwing on missing or malformed Task
+ * records (Condition 6). Mutating paths keep strict `readTask` / `requireTask`.
+ */
+export function tryReadTaskForGoalView(
+  tx: StorageReadTx,
+  workspaceId: string,
+  threadId: string
+): { readonly ok: true; readonly task: TaskRow } | { readonly ok: false } {
+  try {
+    const task = readTask(tx, taskKey(workspaceId, threadId));
+    return task ? { ok: true, task } : { ok: false };
+  } catch (error) {
+    if (
+      error instanceof ZodError ||
+      error instanceof SyntaxError ||
+      error instanceof LifecycleGateError
+    ) {
+      return { ok: false };
+    }
+    throw error;
+  }
 }
 
 /** Combined Workspace and Execution work-state verdict owned here for one Goal Task. */

@@ -31,7 +31,12 @@ import { resolveCurrentGoalDelegation } from './goal-delegation.js';
 import { artifactHeadInfo } from './goal-evidence.js';
 import { goalResults, listGoalEntryItemsInTx } from './goal-results.js';
 import { returnAllowance } from './goal-retained-v1.js';
-import { readTaskWorkState, taskHasLiveWork, taskKey } from './goal-task-state.js';
+import {
+  readTaskWorkState,
+  taskHasLiveWork,
+  taskKey,
+  tryReadTaskForGoalView,
+} from './goal-task-state.js';
 
 export type DerivedCardStatus = z.output<typeof GoalDerivedCardStatusSchema>;
 
@@ -465,9 +470,13 @@ export function checkGoalBoardInTx(
   const unknownLinkThreads = new Set<string>();
   const pendingUserInputsByThread = new Map<string, readonly StoredGateRow[]>();
   for (const link of visibleLinks) {
-    const task = readTask(tx, taskKey(workspaceId, link.threadId));
-    if (task && !isTaskEnded(task)) {
-      const work = readTaskWorkState(barrierReader, task, { onProofUnavailable: 'unknown' });
+    const taskRead = tryReadTaskForGoalView(tx, workspaceId, link.threadId);
+    if (!taskRead.ok) {
+      unknownLinkThreads.add(link.threadId);
+    } else if (!isTaskEnded(taskRead.task)) {
+      const work = readTaskWorkState(barrierReader, taskRead.task, {
+        onProofUnavailable: 'unknown',
+      });
       if (work.unknown) unknownLinkThreads.add(link.threadId);
       else if (work.hasLiveWork) activeLinkThreads.add(link.threadId);
     }
@@ -618,6 +627,8 @@ export function checkGoalBoardInTx(
         message: `The delivery for card ${card.cardId} cannot be read.`,
       });
     }
+    const hasUnknownWork = links.some((link) => unknownLinkThreads.has(link.threadId));
+    if (hasUnknownWork) blockedReasons.push('work_state_unknown');
 
     if (isAcceptedAvailable(card.cardId)) {
       cardStates[card.cardId] = { status: 'done', blockedReasons, returnCount, upstreamChanged };
@@ -695,8 +706,6 @@ export function checkGoalBoardInTx(
     if (goal.paused !== null) blockedReasons.push('goal_paused');
     if (goal.stopping) blockedReasons.push('goal_stopping');
     else if (goal.disposition !== null) blockedReasons.push('goal_closed');
-    const hasUnknownWork = links.some((link) => unknownLinkThreads.has(link.threadId));
-    if (hasUnknownWork) blockedReasons.push('work_state_unknown');
 
     for (const link of links) {
       if (!readThreadRow(tx, owner, link.threadId)?.thread) {

@@ -956,6 +956,37 @@ export function GoalScreen() {
   );
 }
 
+function formatGoalCommandError(error: unknown, isClosed: boolean): string {
+  if (isRevisionConflictError(error)) {
+    return 'This Goal changed meanwhile. Refresh and review the current state before trying again.';
+  }
+  if (isClosed) {
+    return 'This Goal is stopping or has ended, so nothing was changed. Refresh to see where it stands.';
+  }
+  if (error instanceof ApiCallError) {
+    if (error.status === 403 || error.code === 'forbidden') {
+      return 'The change was not saved. You do not have permission to make this change.';
+    }
+    if (error.code === 'goal_not_active') {
+      return 'The change was not saved. This Goal is paused or no longer active.';
+    }
+    if (error.code === 'goal_domain_invalid') {
+      return 'The change was not saved. Check the delegation scope and try again.';
+    }
+    if (error.code === 'goal_task_not_allowed') {
+      return 'The change was not saved. This card is not ready for that change right now.';
+    }
+    if (error.code === 'goal_evidence_unavailable') {
+      return 'The change was not saved. Required evidence is unavailable right now.';
+    }
+    if (error.code === 'recovery_required') {
+      return 'The change was not saved. Work state could not be verified right now. Refresh or try again later.';
+    }
+    return 'The change was not saved. Try again or refresh.';
+  }
+  return 'The change was not saved. Try again or refresh.';
+}
+
 function GoalScreenContent({
   workspaceId,
   threadId,
@@ -1181,15 +1212,7 @@ function GoalScreenContent({
   const error =
     command.error && !(handledConflict && isRevisionConflictError(command.error)) ? (
       <InlineAlert
-        message={
-          isRevisionConflictError(command.error)
-            ? 'This Goal changed meanwhile. Refresh and review the current state before trying again.'
-            : goalClosedError
-              ? 'Goal command rejected: goal_closed. This Goal is stopping or ended; refresh to view its current state.'
-              : command.error instanceof ApiCallError
-                ? `Goal command rejected: ${command.error.code ?? command.error.status}.`
-                : "Couldn't update this Goal."
-        }
+        message={formatGoalCommandError(command.error, goalClosedError)}
         onRetry={
           isRevisionConflictError(command.error) || goalClosedError
             ? disabled
@@ -1204,11 +1227,7 @@ function GoalScreenContent({
   if (!goal) {
     const createError = createGoal.error ? (
       <InlineAlert
-        message={
-          createGoal.error instanceof ApiCallError
-            ? `Goal command rejected: ${createGoal.error.code ?? createGoal.error.status}.`
-            : "Couldn't update this Goal."
-        }
+        message={formatGoalCommandError(createGoal.error, isGoalClosedError(createGoal.error))}
         onRetry={
           disabled || !createGoal.variables
             ? undefined

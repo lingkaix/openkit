@@ -724,7 +724,11 @@ function countUnfinishedHostingInTx(
      WHERE b.workspace_id=? AND b.state <> 'cleaned' AND b.sandbox_binding_ref IS NOT NULL
        AND NOT EXISTS (SELECT 1 FROM sandbox_participants p WHERE p.attempt_id = b.attempt_id)) +
     (SELECT count(*) FROM worker_storage_bindings
-     WHERE workspace_id=? AND state IN ('attached', 'unknown', 'purge-pending')) +
+     WHERE workspace_id=? AND (
+       state IN ('attached', 'purge-pending')
+       OR writer_hold <> 0
+       OR (state = 'unknown' AND current_sandbox_binding_ref IS NOT NULL)
+     )) +
     -- V1 can reserve the Sandbox before the first participant joins.
     (SELECT count(*) FROM worker_storage_bindings v
      LEFT JOIN sandbox_runtime_records s ON s.sandbox_binding_ref=v.current_sandbox_binding_ref

@@ -103,7 +103,10 @@ function abandonmentOf(
   const { attemptId, turnId, threadId, launchId, phase, disposition, terminalCause } = attempt;
   const claims = host
     ? heldClaimsOfAttempt(host, attempt)
-    : { sandboxes: [], volumes: [], unlinkedSessionRefs: [] };
+    : { sandboxes: [], volumes: [], unlinkedSessions: [] };
+  if (claims.unlinkedSessions.length > 0) {
+    refuse('recovery_required', 'attempt-abandon.unlinked-session', 'load');
+  }
   const sandboxesById = new Map<string, HeldClaims['sandboxes'][number]>();
   for (const sb of claims.sandboxes) {
     if (!sandboxesById.has(sb.id)) sandboxesById.set(sb.id, { id: sb.id, state: sb.state });

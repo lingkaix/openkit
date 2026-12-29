@@ -54,6 +54,38 @@ export interface AttemptVolumeClaim {
   readonly currentSandboxBindingRef: string | null;
 }
 
+export interface AttemptUnlinkedSessionClaim {
+  readonly attemptId: string;
+  readonly state: string;
+  readonly sandboxBindingRef: string;
+  readonly sandboxRuntimeId: string | null;
+  readonly sandboxStopped: boolean;
+}
+
+interface ParticipantClaimRow {
+  readonly workspaceId: string;
+  readonly dbGeneration: number;
+  readonly sandboxId: string;
+  readonly sandboxIncarnation: string;
+  readonly participantId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly attemptId: string;
+  readonly originalLaunchRef: string;
+  readonly storageRef: string | null;
+  readonly attachmentGeneration: number | null;
+  readonly state: 'claimed' | 'closing' | 'disposed';
+}
+
+const PARTICIPANT_COLUMNS = `workspace_id AS workspaceId, db_generation AS dbGeneration,
+  sandbox_id AS sandboxId, sandbox_incarnation AS sandboxIncarnation,
+  participant_id AS participantId, thread_id AS threadId, turn_id AS turnId,
+  attempt_id AS attemptId, original_launch_ref AS originalLaunchRef,
+  storage_ref AS storageRef, attachment_generation AS attachmentGeneration, state`;
+
+const LIVE_VOLUME_PREDICATE = `(b.state IN ('attached', 'purge-pending') OR b.writer_hold <> 0
+  OR (b.state = 'unknown' AND b.current_sandbox_binding_ref IS NOT NULL))`;
+
 /**
  * Single owner query for the live NanoHost claims of one Execution attempt (used by abandonment,
  * Cleanup view, live Task settlement, and whole-deployment restore). Callers must verify Host
@@ -65,38 +97,71 @@ export function heldClaimsOfAttempt(
     ExecutionAttemptSummary,
     'attemptId' | 'workspaceId' | 'threadId' | 'turnId' | 'launchId'
   >,
-  dbGeneration?: number
+  dbGeneration?: number,
+  preloadedParticipants?: readonly ParticipantClaimRow[]
 ): {
   readonly sandboxes: readonly AttemptSandboxClaim[];
   readonly volumes: readonly AttemptVolumeClaim[];
-  readonly unlinkedSessionRefs: readonly string[];
+  readonly unlinkedSessions: readonly AttemptUnlinkedSessionClaim[];
 } {
   const sandboxes: AttemptSandboxClaim[] = [];
-  const unlinkedSessionRefs: string[] = [];
-  const participants = host.all<{
-    workspaceId: string;
-    dbGeneration: number;
-    sandboxIncarnation: string;
-    participantId: string;
-    threadId: string;
-    turnId: string;
-    originalLaunchRef: string;
-    state: 'claimed' | 'closing' | 'disposed';
-  }>(
-    `SELECT workspace_id AS workspaceId, db_generation AS dbGeneration,
-            sandbox_incarnation AS sandboxIncarnation, participant_id AS participantId,
-            thread_id AS threadId, turn_id AS turnId, original_launch_ref AS originalLaunchRef, state
-     FROM sandbox_participants WHERE attempt_id = ?
-     ORDER BY sandbox_incarnation ASC, participant_id ASC`,
-    attempt.attemptId
+  const unlinkedSessions: AttemptUnlinkedSessionClaim[] = [];
+  const byKey = new Map<string, ParticipantClaimRow>();
+  const addParticipant = (row: ParticipantClaimRow) => {
+    byKey.set(`${row.sandboxIncarnation}\0${row.participantId}`, row);
+  };
+
+  if (preloadedParticipants !== undefined) {
+    for (const row of preloadedParticipants) addParticipant(row);
+  } else if (dbGeneration !== undefined) {
+    for (const row of host.all<ParticipantClaimRow>(
+      `SELECT ${PARTICIPANT_COLUMNS} FROM sandbox_participants
+       WHERE workspace_id = ? AND db_generation = ? AND thread_id = ?`,
+      attempt.workspaceId,
+      dbGeneration,
+      attempt.threadId
+    )) {
+      if (row.attemptId === attempt.attemptId) addParticipant(row);
+    }
+  } else {
+    for (const row of host.all<ParticipantClaimRow>(
+      `SELECT ${PARTICIPANT_COLUMNS} FROM sandbox_participants
+       WHERE workspace_id = ? AND thread_id = ?`,
+      attempt.workspaceId,
+      attempt.threadId
+    )) {
+      if (row.attemptId === attempt.attemptId) addParticipant(row);
+    }
+  }
+  if (attempt.launchId !== null) {
+    const byLaunch = host.get<ParticipantClaimRow>(
+      `SELECT ${PARTICIPANT_COLUMNS} FROM sandbox_participants WHERE original_launch_ref = ?`,
+      attempt.launchId
+    );
+    if (byLaunch) addParticipant(byLaunch);
+  }
+
+  const participants = [...byKey.values()].sort((a, b) =>
+    a.sandboxIncarnation !== b.sandboxIncarnation
+      ? a.sandboxIncarnation < b.sandboxIncarnation
+        ? -1
+        : 1
+      : a.participantId < b.participantId
+        ? -1
+        : a.participantId > b.participantId
+          ? 1
+          : 0
   );
 
+  const heldVolumeAttachments = new Set<string>();
+  const writerOrDeleteVolumeAttachments = new Set<string>();
   for (const p of participants) {
     if (
       p.workspaceId !== attempt.workspaceId ||
       (dbGeneration !== undefined && p.dbGeneration !== dbGeneration) ||
       p.threadId !== attempt.threadId ||
       p.turnId !== attempt.turnId ||
+      p.attemptId !== attempt.attemptId ||
       attempt.launchId === null ||
       p.originalLaunchRef !== attempt.launchId
     )
@@ -116,32 +181,68 @@ export function heldClaimsOfAttempt(
     const otherSiblingOpen =
       host.get(
         `SELECT 1 FROM sandbox_participants
-         WHERE sandbox_incarnation = ? AND state <> 'disposed' AND thread_id <> ? LIMIT 1`,
+         WHERE workspace_id = ? AND db_generation = ? AND sandbox_id = ? AND sandbox_incarnation = ?
+           AND state <> 'disposed' AND thread_id <> ? LIMIT 1`,
+        p.workspaceId,
+        p.dbGeneration,
+        p.sandboxId,
         sb.id,
         attempt.threadId
       ) !== undefined;
-    if (
-      p.state === 'disposed' &&
-      (sb.state === 'stopped' || sb.wholeRetirementPinned !== 1 || otherSiblingOpen)
-    )
+    if (p.state === 'disposed' && otherSiblingOpen) {
       continue;
+    }
+    if (p.state === 'disposed' && sb.state === 'stopped') {
+      if (p.storageRef !== null && p.attachmentGeneration !== null) {
+        heldVolumeAttachments.add(`${p.storageRef}\0${p.attachmentGeneration}`);
+      }
+      continue;
+    }
+    if (p.state === 'disposed' && sb.wholeRetirementPinned !== 1) {
+      if (p.storageRef !== null && p.attachmentGeneration !== null) {
+        writerOrDeleteVolumeAttachments.add(`${p.storageRef}\0${p.attachmentGeneration}`);
+      }
+      continue;
+    }
     if (p.state !== 'disposed' && sb.state === 'stopped')
       refuse('recovery_required', 'execution-barrier.stopped-sandbox-open-member', 'load');
     sandboxes.push({
       ...sb,
       ref: boundedRef(`participant:${p.participantId}@${p.sandboxIncarnation}`),
     });
+    if (p.storageRef !== null && p.attachmentGeneration !== null) {
+      heldVolumeAttachments.add(`${p.storageRef}\0${p.attachmentGeneration}`);
+    }
   }
 
-  // Keep non-cleaned Backend sessions with a binding as claims when no participant row exists yet.
+  // Keep non-cleaned Backend sessions with a binding as claims when no participant row exists yet,
+  // resolving to a real Sandbox occurrence or failing closed on contradictory/missing proof.
   if (participants.length === 0) {
-    for (const session of host.all<{ runtimeTargetId: string | null; sandboxBindingRef: string }>(
-      `SELECT runtime_target_id AS runtimeTargetId, sandbox_binding_ref AS sandboxBindingRef
+    for (const session of host.all<{
+      workspaceId: string;
+      threadId: string;
+      turnId: string;
+      launchId: string;
+      state: string;
+      runtimeTargetId: string | null;
+      sandboxBindingRef: string;
+    }>(
+      `SELECT workspace_id AS workspaceId, thread_id AS threadId, turn_id AS turnId,
+              launch_id AS launchId, state, runtime_target_id AS runtimeTargetId,
+              sandbox_binding_ref AS sandboxBindingRef
        FROM worker_backend_sessions
        WHERE attempt_id = ? AND state <> 'cleaned' AND sandbox_binding_ref IS NOT NULL`,
       attempt.attemptId
     )) {
-      const matched = host.all<{
+      if (
+        session.workspaceId !== attempt.workspaceId ||
+        session.threadId !== attempt.threadId ||
+        session.turnId !== attempt.turnId ||
+        attempt.launchId === null ||
+        session.launchId !== attempt.launchId
+      )
+        refuse('recovery_required', 'execution-barrier.session-scope', 'load');
+      const sb = host.get<{
         id: string;
         runtimeTargetId: string;
         sandboxBindingRef: string;
@@ -150,47 +251,95 @@ export function heldClaimsOfAttempt(
         wholeRetirementPinned: 0 | 1;
       }>(
         `SELECT ${SANDBOX_COLUMNS} FROM sandbox_runtime_records
-         WHERE sandbox_binding_ref = ? AND (? IS NULL OR runtime_target_id = ?) AND lifecycle_state <> 'stopped'
-         ORDER BY sandbox_runtime_id ASC`,
-        session.sandboxBindingRef,
-        session.runtimeTargetId,
-        session.runtimeTargetId
+         WHERE sandbox_binding_ref = ?`,
+        session.sandboxBindingRef
       );
-      if (matched.length === 0) {
-        unlinkedSessionRefs.push(boundedRef(`sandbox:${session.sandboxBindingRef}`));
+      if (!sb) {
+        if (session.state !== 'materializing') {
+          refuse('recovery_required', 'execution-barrier.session-sandbox-missing', 'load');
+        }
+        unlinkedSessions.push({
+          attemptId: attempt.attemptId,
+          state: session.state,
+          sandboxBindingRef: session.sandboxBindingRef,
+          sandboxRuntimeId: null,
+          sandboxStopped: false,
+        });
       } else {
-        for (const sb of matched) sandboxes.push({ ...sb, ref: boundedRef(`sandbox:${sb.id}`) });
+        if (session.runtimeTargetId !== null && sb.runtimeTargetId !== session.runtimeTargetId) {
+          refuse('recovery_required', 'execution-barrier.session-target-mismatch', 'load');
+        }
+        if (sb.state === 'stopped') {
+          unlinkedSessions.push({
+            attemptId: attempt.attemptId,
+            state: session.state,
+            sandboxBindingRef: session.sandboxBindingRef,
+            sandboxRuntimeId: sb.id,
+            sandboxStopped: true,
+          });
+        } else {
+          sandboxes.push({ ...sb, ref: boundedRef(`sandbox:${sb.id}`) });
+        }
       }
     }
   }
 
   // Volumes linked strictly by (storage_ref, attachment_generation). Volume proves target identity;
   // matching Sandbox supplies origin_physical_epoch (never inferred from Volume or current Host).
-  const volumes = host.all<AttemptVolumeClaim>(
-    `SELECT b.storage_ref AS storageRef, b.state, b.revision, b.delete_deadline_at AS deleteDeadlineAt,
-            b.runtime_target_id AS runtimeTargetId, b.current_sandbox_binding_ref AS currentSandboxBindingRef
-     FROM worker_storage_bindings b
-     WHERE b.workspace_id = ? AND b.state NOT IN ('idle', 'purged')
-       AND ((? IS NOT NULL AND EXISTS (
-              SELECT 1 FROM worker_storage_contributors c
-              WHERE c.storage_ref = b.storage_ref AND c.attachment_generation = b.attachment_generation
-                AND c.reservation_launch_id = ?))
-         OR EXISTS (
-              SELECT 1 FROM sandbox_participants p
-              WHERE p.storage_ref = b.storage_ref AND p.attachment_generation = b.attachment_generation
-                AND p.workspace_id = ? AND (? IS NULL OR p.db_generation = ?)
-                AND p.attempt_id = ? AND p.state <> 'disposed'))
-     ORDER BY b.storage_ref ASC`,
-    attempt.workspaceId,
-    attempt.launchId,
-    attempt.launchId,
-    attempt.workspaceId,
-    dbGeneration ?? null,
-    dbGeneration ?? null,
-    attempt.attemptId
+  // Distinguish an outstanding pre-join reservation (no participant row yet) from historical
+  // creator attribution on a Volume whose participant has already been disposed.
+  const volumesByRef = new Map<string, AttemptVolumeClaim>();
+  if (participants.length === 0 && attempt.launchId !== null) {
+    for (const v of host.all<AttemptVolumeClaim>(
+      `SELECT b.storage_ref AS storageRef, b.state, b.revision, b.delete_deadline_at AS deleteDeadlineAt,
+              b.runtime_target_id AS runtimeTargetId, b.current_sandbox_binding_ref AS currentSandboxBindingRef
+       FROM worker_storage_bindings b
+       WHERE b.workspace_id = ? AND ${LIVE_VOLUME_PREDICATE}
+         AND EXISTS (
+           SELECT 1 FROM worker_storage_contributors c
+           WHERE c.storage_ref = b.storage_ref AND c.attachment_generation = b.attachment_generation
+             AND c.reservation_launch_id = ?)`,
+      attempt.workspaceId,
+      attempt.launchId
+    )) {
+      volumesByRef.set(v.storageRef, v);
+    }
+  }
+  for (const key of heldVolumeAttachments) {
+    const [storageRef, generationText] = key.split('\0');
+    const attachmentGeneration = Number(generationText);
+    const v = host.get<AttemptVolumeClaim>(
+      `SELECT b.storage_ref AS storageRef, b.state, b.revision, b.delete_deadline_at AS deleteDeadlineAt,
+              b.runtime_target_id AS runtimeTargetId, b.current_sandbox_binding_ref AS currentSandboxBindingRef
+       FROM worker_storage_bindings b
+       WHERE b.storage_ref = ? AND b.workspace_id = ? AND b.attachment_generation = ?
+         AND ${LIVE_VOLUME_PREDICATE}`,
+      storageRef!,
+      attempt.workspaceId,
+      attachmentGeneration
+    );
+    if (v) volumesByRef.set(v.storageRef, v);
+  }
+  for (const key of writerOrDeleteVolumeAttachments) {
+    const [storageRef, generationText] = key.split('\0');
+    const attachmentGeneration = Number(generationText);
+    const v = host.get<AttemptVolumeClaim>(
+      `SELECT b.storage_ref AS storageRef, b.state, b.revision, b.delete_deadline_at AS deleteDeadlineAt,
+              b.runtime_target_id AS runtimeTargetId, b.current_sandbox_binding_ref AS currentSandboxBindingRef
+       FROM worker_storage_bindings b
+       WHERE b.storage_ref = ? AND b.workspace_id = ? AND b.attachment_generation = ?
+         AND (b.writer_hold <> 0 OR b.state = 'purge-pending')`,
+      storageRef!,
+      attempt.workspaceId,
+      attachmentGeneration
+    );
+    if (v) volumesByRef.set(v.storageRef, v);
+  }
+  const volumes = [...volumesByRef.values()].sort((a, b) =>
+    a.storageRef < b.storageRef ? -1 : a.storageRef > b.storageRef ? 1 : 0
   );
 
-  return { sandboxes, volumes, unlinkedSessionRefs };
+  return { sandboxes, volumes, unlinkedSessions };
 }
 
 /** Admitted NanoHost store state derived from Core owner evidence and Data Root files. */
@@ -307,16 +456,22 @@ export function readThreadExecutionBarrierInTx(
       input.threadId
     );
     const attemptIds = new Set(attempts.map((a) => a.attemptId));
+    const participantsByAttempt = new Map<string, ParticipantClaimRow[]>();
     if (hostTx) {
-      for (const { attemptId } of hostTx.all<{ attemptId: string }>(
-        `SELECT attempt_id AS attemptId FROM sandbox_participants
-         WHERE workspace_id = ? AND db_generation = ? AND thread_id = ? AND state <> 'disposed'`,
+      // Single indexed read via sandbox_participants_thread_idx avoids per-attempt scans.
+      for (const row of hostTx.all<ParticipantClaimRow>(
+        `SELECT ${PARTICIPANT_COLUMNS} FROM sandbox_participants
+         WHERE workspace_id = ? AND db_generation = ? AND thread_id = ?`,
         input.workspaceId,
         input.dbGeneration,
         input.threadId
       )) {
-        if (!attemptIds.has(attemptId))
+        if (row.state !== 'disposed' && !attemptIds.has(row.attemptId)) {
           refuse('recovery_required', 'execution-barrier.orphan-participant', 'load');
+        }
+        const list = participantsByAttempt.get(row.attemptId);
+        if (list) list.push(row);
+        else participantsByAttempt.set(row.attemptId, [row]);
       }
       for (const { attemptId } of hostTx.all<{ attemptId: string }>(
         `SELECT attempt_id AS attemptId FROM worker_backend_sessions
@@ -346,7 +501,12 @@ export function readThreadExecutionBarrierInTx(
 
       let attemptQuarantined = false;
       if (hostTx) {
-        const claims = heldClaimsOfAttempt(hostTx, attempt, input.dbGeneration);
+        const claims = heldClaimsOfAttempt(
+          hostTx,
+          attempt,
+          input.dbGeneration,
+          participantsByAttempt.get(attempt.attemptId) ?? []
+        );
         const lostBySandbox = new Map<
           string,
           { claim: AttemptSandboxClaim; boundIso: string | null; quarantined: boolean }
@@ -376,15 +536,19 @@ export function readThreadExecutionBarrierInTx(
           }
         }
 
-        for (const ref of claims.unlinkedSessionRefs) {
+        for (const session of claims.unlinkedSessions) {
           hasLiveWork = true;
           hasHeldClaims = true;
           if (input.mode === 'whole-deployment-restore') {
-            unresolvedSet.add(ref);
-            attemptQuarantined = true;
-          } else {
-            waiting = true;
+            refuse(
+              'recovery_required',
+              session.sandboxStopped
+                ? 'execution-barrier.uncleaned-session-stopped-sandbox'
+                : 'execution-barrier.session-sandbox-missing',
+              'load'
+            );
           }
+          waiting = true;
         }
 
         for (const volume of claims.volumes) {
