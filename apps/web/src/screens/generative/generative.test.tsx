@@ -10,7 +10,8 @@ import { surfaceById } from '../../app/surfaces';
 import { A2UI_CATALOG, isWhitelisted } from './catalog';
 import { FALLBACK_SAMPLE, READY_SAMPLE, unknownComponentDocument } from './fixtures';
 import { GenerativeScreen } from './GenerativeScreen';
-import { A2UIRenderer, PlainContentFallback, renderA2UINode } from './render';
+import { A2UIRenderer, PlainContentFallback } from './index';
+import { renderA2UINode } from './render';
 import { resolveRenderState } from './states';
 
 /** Minimal client — generative shell uses fixtures only. */
@@ -119,6 +120,39 @@ describe('WP-9 whitelist catalog', () => {
     expect(isWhitelisted('EmbeddedFrame')).toBe(false);
     expect(isWhitelisted('Select')).toBe(false);
     expect(Object.keys(A2UI_CATALOG)).toHaveLength(8);
+  });
+});
+
+describe('Generated interfaces — plain content (DESIGN.md §10.8)', () => {
+  it('preserves known siblings and displays unknown content as inert text', () => {
+    const content = 'Prices <iframe></iframe><script>plain text</script>';
+    const root = {
+      type: 'Card',
+      children: [
+        { type: 'Text', content: 'Quarterly comparison' },
+        { type: 'Chart', content },
+      ],
+    };
+    const { container } = render(<A2UIRenderer state="fallback" document={{ root }} />);
+    expect(screen.getByText('Quarterly comparison')).toBeInTheDocument();
+    expect(screen.getByRole('note').textContent).toBe(content);
+    expect(container.querySelector('iframe, script')).toBeNull();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it.each(['EmbeddedFrame', 'Select'])('shows the supplied note when %s has no content', (type) => {
+    const root = { type, props: { note: 'Read the attached report' } };
+    const { container } = render(<A2UIRenderer state="fallback" document={{ root }} />);
+    expect(screen.getByRole('note')).toHaveTextContent('Read the attached report');
+    expect(container.querySelector('iframe, script, select')).toBeNull();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('identifies an unsupported component with no supplied content', () => {
+    const root = { type: 'ExoticWidget' };
+    render(<A2UIRenderer state="fallback" document={{ root }} />);
+    expect(screen.getByRole('note')).toHaveTextContent('ExoticWidget');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 });
 
