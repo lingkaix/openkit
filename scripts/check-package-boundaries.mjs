@@ -84,6 +84,19 @@ if (existsSync(PACKAGES_ROOT)) {
       true,
       rel.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS
     );
+    if (pkgName === 'core-client') {
+      for (const statement of sourceFile.statements) {
+        if (
+          ts.isFunctionDeclaration(statement) &&
+          (statement.name?.text === 'subscribeTurnEventsWithFetch' ||
+            statement.name?.text === 'subscribeTurnEventsWithEventSource')
+        ) {
+          errors.push(
+            `${rel}: ${statement.name.text} splits Turn delivery. Use subscribeTurnEvents.`
+          );
+        }
+      }
+    }
     for (const spec of extractSpecifiers(sourceFile)) {
       const rootPkg = spec.startsWith('@')
         ? spec.split('/').slice(0, 2).join('/')

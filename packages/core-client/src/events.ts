@@ -1,5 +1,6 @@
 import {
   isSealedTurnTerminal,
+  ProductSseEventEnvelopeSchema,
   ProductTurnSchema,
   type TurnOutcomeStreamEvent,
   TurnOutcomeStreamEventSchema,
@@ -16,6 +17,30 @@ type FetchLike = typeof globalThis.fetch;
  * Validated SSE event envelope delivered by the core event stream.
  */
 export type SseEventEnvelope = z.infer<typeof ProductSseEventEnvelopeSchema>;
+
+/** Validates the entire frame before the subscription examines its sequence. */
+function decodeSseFrame(data: string): SseEventEnvelope {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(data) as unknown;
+  } catch (error) {
+    throw new ProtocolValidationError(
+      { path: [], code: 'invalid_payload', message: 'SSE event failed protocol validation.' },
+      { cause: error }
+    );
+  }
+
+  const product = ProductSseEventEnvelopeSchema.safeParse(payload);
+  if (product.success) return product.data;
+  throw new ProtocolValidationError(
+    product.error.issues[0] ?? {
+      path: [],
+      code: 'invalid_payload',
+      message: 'SSE event failed protocol validation.',
+    },
+    { cause: product.error }
+  );
+}
 
 /**
  * Options for subscribing to one turn's event stream.
@@ -73,6 +98,110 @@ function classifyTurnEventDelivery(
     turn.id === options.turnId
     ? 'terminal'
     : 'withhold';
+}
+
+/** Subscribes to one Turn. Both transports deliver through the same cursor and queue. */
+export function subscribeTurnEvents(
+  options: SubscribeTurnEventsOptions
+): AsyncIterable<SseEventEnvelope> {
+  const baseUrl = options.baseUrl.replace(/\/$/, '');
+  const queue: QueueState = { values: [], errors: [], resolvers: [] };
+  let lastSeen = options.since ?? 0;
+  let stopped = false;
+  let activeController: AbortController | null = null;
+  let source: EventSourceLike | null = null;
+
+  const wake = () => {
+    for (const resolve of queue.resolvers.splice(0)) resolve();
+  };
+  const stop = () => {
+    stopped = true;
+    activeController?.abort();
+    source?.close();
+    wake();
+  };
+  const fail = (error: unknown) => {
+    queue.errors.push(error);
+    stop();
+  };
+  const deliver = (data: string) => {
+    try {
+      const envelope = decodeSseFrame(data);
+      if (envelope.sequence <= lastSeen) return;
+      // A validated candidate advances replay even when it cannot establish completion.
+      lastSeen = envelope.sequence;
+      const delivery = classifyTurnEventDelivery(envelope, options);
+      if (delivery === 'withhold') return;
+      queue.values.push(envelope);
+      if (delivery === 'terminal') stop();
+      else wake();
+    } catch (error) {
+      fail(error);
+    }
+  };
+
+  const runFetch = async (fetcher: FetchLike) => {
+    while (!stopped) {
+      activeController = new AbortController();
+      try {
+        const response = await fetcher(buildTurnEventsUrl(baseUrl, options, lastSeen), {
+          credentials: 'include',
+          headers: mergeHeaders(options.headers, { accept: 'text/event-stream' }),
+          signal: activeController.signal,
+        });
+        if (response.status === 204) {
+          stopped = true;
+          wake();
+          return;
+        }
+        if (!response.ok) {
+          try {
+            await parseJsonResponse(response, z.never());
+          } catch (error) {
+            fail(error);
+          }
+          return;
+        }
+        await readSseBody(response, deliver, () => stopped);
+      } catch (error) {
+        if (!stopped && !isAbortError(error)) fail(error);
+      } finally {
+        activeController = null;
+      }
+    }
+  };
+
+  if (options.fetch !== undefined || options.eventSource === undefined) {
+    const fetcher = options.fetch ?? globalThis.fetch;
+    if (fetcher === undefined) {
+      throw new Error('fetch or EventSource is required to subscribe to turn events');
+    }
+    void runFetch(fetcher);
+  } else {
+    const EventSource = options.eventSource;
+    const open = () => {
+      // Invalidate callbacks before close, which may itself emit a final event.
+      const previous = source;
+      source = null;
+      previous?.close();
+      const current = new EventSource(buildTurnEventsUrl(baseUrl, options, lastSeen));
+      source = current;
+      current.addEventListener('message', (event) => {
+        if (!stopped && source === current) deliver((event as MessageEvent<string>).data);
+      });
+      current.addEventListener('error', () => {
+        if (stopped || source !== current) return;
+        try {
+          open();
+        } catch (error) {
+          fail(error);
+        }
+      });
+    };
+    open();
+  }
+
+  return createIterator(queue, () => stopped, stop);
 }
 
 /**
