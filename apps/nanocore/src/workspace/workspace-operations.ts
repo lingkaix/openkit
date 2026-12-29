@@ -887,6 +887,7 @@ export function createWorkspaceOperations(
                   ...(name !== undefined ? { name } : {}),
                   ...(kind !== undefined ? { kind } : {}),
                   ...(channels !== undefined ? { channels } : {}),
+                  ...(input.expectedReadSet ? { expectedReadSet: input.expectedReadSet } : {}),
                 },
               },
               { signal: context.signal }
