@@ -1621,6 +1621,10 @@ export function ThreadStream({
       text: item.type === 'user-message' ? item.text : undefined,
       steps: item.type === 'plan' ? item.steps : undefined,
     })),
+    turn:
+      latestTurn && entryByTurn.get(latestTurn.id)?.header?.copyKey !== 'message-recorded'
+        ? latestTurn
+        : null,
     awaitingDecision: scoped.length > 0,
   });
   function openSheet(
@@ -2430,6 +2434,10 @@ export function ThreadStream({
                 groupTurn?.status === 'running' ? latestRunningStep(group.items) : undefined;
               const timelineRun = shownRuns?.find((run) => run.id === group.turnId);
               const agentId = groupTurn?.agentId ?? timelineRun?.agentId;
+              const actorName = plainActorName(
+                turnAuthors.get(group.turnId),
+                agentId ? 'worker' : 'agent'
+              );
               const trigger = groupTurn?.triggerActor ?? timelineRun?.triggerActor;
               const triggerName = trigger
                 ? plainActorName(
@@ -2495,6 +2503,13 @@ export function ThreadStream({
                   ref={addressedHere ? focusedElement : undefined}
                   tabIndex={addressedHere ? -1 : undefined}
                 >
+                  {addressedHere ? (
+                    <p className="text-sm text-fg-muted">
+                      {entry.header?.copyKey === 'message-recorded'
+                        ? timelineCopy['message-recorded']
+                        : selectedRunLabel(selectedTurn?.status ?? timelineRun?.status)}
+                    </p>
+                  ) : null}
                   <TurnSeparator
                     label={runSeparatorCopy(timelineRun?.admissionOrder ?? index + 1)}
                   />

@@ -24,6 +24,7 @@ export const timelineCopy = {
   plan: 'Plan',
   'generative-ui-reference': 'Interactive result',
   'run-trigger': 'What started this run',
+  'message-recorded': 'Message recorded',
   'run-outcome': 'Run outcome',
   'run-queued': 'Waiting to start',
   'phase-marker': 'Phase',

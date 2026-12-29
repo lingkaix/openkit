@@ -255,6 +255,17 @@ function main() {
         checkLifecycleRepository();
         checkCoreBuild();
         const coreSource = 'apps/nanocore/src';
+        const modeAttribution = "agentId || mode === 'task' ? 'worker' : 'agent'";
+        for (const file of ['ThreadStream.tsx', 'timeline/present.ts', 'timeline/RunEntry.tsx']) {
+          if (
+            readFileSync(join(REPO_ROOT, 'apps/web/src/screens/chat', file), 'utf8').includes(
+              modeAttribution
+            )
+          )
+            throw Error(
+              `Retired historical attribution in ${file}: ${modeAttribution}. Allowed modules: []`
+            );
+        }
         const retiredMcpChecks = [
           ['runtime/worker-tools.ts', '.upstreamEffect'],
           ['generative-kernel/external-actions.ts', '.upstreamEffect'],

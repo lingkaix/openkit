@@ -1,3 +1,4 @@
+import type { TimelineRunEntry } from '@openkit/app-api-schemas';
 import type { ThreadItem } from '../data';
 import { fillCopy, lintCopyText, timelineCopy } from './copy';
 import type { LensName, VoiceCategory } from './types';
@@ -122,6 +123,25 @@ export function runFilesLabel({ fileCount, collectedFileCount = 0 }: StepStats):
   if (fileCount > 0 || collectedFileCount === 0) return filesChangedLabel(fileCount);
   const copy = collectedFileCount === 1 ? timelineCopy.collectedFile : timelineCopy.collectedFiles;
   return fillCopy(copy, { count: collectedFileCount });
+}
+
+/** A message append records one message. An agentless handoff or decision has other Items. */
+export function turnHeader(
+  turn: { status: string; agentId?: string | null; triggerSource?: { kind: string } | null },
+  evidence: TimelineRunEntry['statistics'] | readonly ThreadItem[]
+) {
+  const messageOnly =
+    'itemCounts' in evidence
+      ? evidence.coverage === 'complete' &&
+        evidence.itemCounts['user-message'] === 1 &&
+        Object.keys(evidence.itemCounts).length === 1
+      : evidence.length === 1 && evidence[0]?.type === 'user-message';
+  return turn.status === 'completed' &&
+    turn.agentId === null &&
+    turn.triggerSource?.kind === 'user-input' &&
+    messageOnly
+    ? { copyKey: 'message-recorded' as const }
+    : { copyKey: 'run-trigger' as const };
 }
 
 /** Summary counted from records. The actor is already a plain name. */

@@ -7,7 +7,7 @@ import type {
 import type { ThreadItem } from '../data';
 import { noteAdmittedArgumentDigest } from './argument-digest';
 import { recordedFailureText } from './owner-error';
-import { isStepItem, outcomeLine, recordedCount } from './present';
+import { isStepItem, outcomeLine, recordedCount, turnHeader } from './present';
 import type { AgentProfileId } from './profiles';
 import type { TimelineEntry } from './source';
 
@@ -495,6 +495,7 @@ export function entryFromRun(run: TimelineRunEntry): TimelineEntry {
   return {
     turnId: run.id,
     status: run.status,
+    header: turnHeader(run, run.statistics),
     narrative: run.narrative.map((item) => ({ kind: item.type, itemId: item.id })),
     notes: run.noteItemIds.map((itemId) => ({
       kind: 'assistant-message-earlier' as const,

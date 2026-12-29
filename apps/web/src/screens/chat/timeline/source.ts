@@ -2,7 +2,14 @@ import type { TimelineItem, TimelineRunEntry } from '@openkit/app-api-schemas';
 import { groupItemsByTurn, type ThreadItem } from '../data';
 import { fillCopy, timelineCopy } from './copy';
 import { recordedFailureText } from './owner-error';
-import { countSteps, isLongRun, isStepItem, outcomeLine, type StepStats } from './present';
+import {
+  countSteps,
+  isLongRun,
+  isStepItem,
+  outcomeLine,
+  type StepStats,
+  turnHeader,
+} from './present';
 import type { EntryKind } from './registry';
 
 /**
@@ -13,7 +20,7 @@ import type { EntryKind } from './registry';
 export interface TimelineEntry {
   turnId: string;
   status?: TimelineRunEntry['status'];
-  header: { copyKey: 'run-trigger' } | null;
+  header: ReturnType<typeof turnHeader> | null;
   narrative: { kind: EntryKind; itemId: string }[];
   notes: { kind: 'assistant-message-earlier'; itemId: string }[];
   plan: { itemId: string } | null;
@@ -41,6 +48,8 @@ export interface TimelineEntry {
 }
 
 export interface TimelineTurn {
+  agentId?: string | null;
+  triggerSource?: { kind: string } | null;
   id: string;
   status: string;
   error?: { message?: string } | null;
@@ -114,6 +123,7 @@ export function projectTimeline(input: {
     const otherOutcome = failed || !turn ? null : outcomeLine(turn.status, turn.error?.message);
     return {
       turnId: group.turnId,
+      header: turn ? turnHeader(turn, group.items) : null,
       narrative: group.items
         .filter((item) => !isStepItem(item))
         .map((item) => ({ kind: kindOf(item), itemId: item.id })),

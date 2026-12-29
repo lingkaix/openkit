@@ -1,11 +1,13 @@
 import { ApiCallError } from '@openkit/core-client';
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { ItemSchema } from '@openkit/protocol';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { useSendTurn } from '../data';
 import { ThreadStream } from '../ThreadStream';
 import {
+  AT,
   B,
   client,
   dashboard,
@@ -16,6 +18,8 @@ import {
   queryOwner,
   run,
   THREAD,
+  TURN,
+  USER,
   WS,
 } from './__fixtures__/tw9verify';
 
@@ -68,6 +72,73 @@ function renderChat(
 }
 
 const dividerName = 'New since you were here';
+
+it('keeps a recorded message separate from a later Worker completion on reload', async () => {
+  const actor = { kind: 'user' as const, id: USER };
+  const text = 'Keep this note for the next visit.';
+  const value = ItemSchema.parse({
+    id: B,
+    threadId: THREAD,
+    turnId: TURN,
+    owner: { kind: 'workspace', workspaceId: WS },
+    type: 'user-message',
+    status: 'completed',
+    actor,
+    ingress: 'api',
+    text,
+    createdAt: AT,
+    completedAt: AT,
+  });
+  const first = run(
+    [
+      {
+        id: B,
+        turnId: TURN,
+        type: 'user-message',
+        status: 'completed',
+        createdAt: AT,
+        completedAt: AT,
+        actor,
+        placement: 'narrative',
+        detail: { kind: 'complete', value },
+        steer: null,
+      },
+    ],
+    TURN,
+    1
+  );
+  first.triggerSource = { kind: 'user-input', summary: null };
+  first.statistics.itemCounts = { 'user-message': 1 };
+  const nextId = 'tu_00000000-0000-7000-8000-000000000009';
+  const second = run([note('The Task finished.', EARLY, nextId)], nextId, 2);
+  second.agentId = 'agent_codex_host';
+  for (const mode of ['chat', 'task'] as const) {
+    const runs = mode === 'chat' ? [first] : [first, second];
+    const api = client({
+      'thread.timeline': async () => page(runs),
+      'thread.dashboard': async () => ({ ...dashboard(), turns: [runs.at(-1)] }),
+    });
+    const visit = render(
+      <Frame api={api} cache={ownedCache()} entry={`/w/${WS}/t/${THREAD}`}>
+        <ThreadStream workspaceId={WS} threadId={THREAD} mode={mode} anchor={{ kind: 'latest' }} />
+      </Frame>
+    );
+    const entry = await waitFor(() => {
+      const row = screen.getByText(text).closest<HTMLElement>('[data-timeline-entry]');
+      if (!row) throw new Error('Expected the recorded Turn.');
+      expect(row).toHaveTextContent('You');
+      return row;
+    });
+    expect(entry).toHaveTextContent('Message recorded');
+    expect(entry).not.toHaveTextContent(/Worker|Agent|Finished|What started this run/);
+    expect(within(entry).getByRole('button', { name: 'Inspect' })).toBeVisible();
+    if (mode === 'task') {
+      const reply = await screen.findByText('The Task finished.');
+      expect(reply.closest('[data-timeline-entry]')).toHaveTextContent('Worker · Finished');
+    }
+    visit.unmount();
+  }
+});
 
 it('keeps the catch-up divider and the Unread mark after a later read clears unread ids', async () => {
   let unread = [B];

@@ -296,6 +296,16 @@ function RunEntryBody({
   const knowledge = items.filter((item) => item.type === 'knowledge-injection');
   const showKnowledgeRows = runLens === 'full';
   let knowledgeLineShown = false;
+  const recordedMessage = entry.header?.copyKey === 'message-recorded';
+  const summary = recordedMessage
+    ? [!omitTrigger && triggerName, timelineCopy['message-recorded']].filter(Boolean).join(' · ')
+    : summaryLine({
+        actor: actorName,
+        running: (turn?.status ?? entry.status) === 'running',
+        status: waiting ? undefined : (turn?.status ?? entry.status),
+        durationMs,
+        stats: entry.stats,
+      });
 
   function requestFor(item: ThreadItem): RequestLifecycle | null {
     const id = requestItemId(item);
@@ -530,6 +540,7 @@ function RunEntryBody({
         ) : null}
         {turn || entry.status ? (
           <p data-voice="fact" className="ok-voice-fact ok-meta min-w-0">
+            <SummaryText summary={summary} durationMs={recordedMessage ? null : durationMs} />
             <span className="sr-only"> {timelineCopy.countedFromRecords}</span>
           </p>
         ) : null}
@@ -650,6 +661,14 @@ function RunEntryBody({
   const request = narrative.find((item) => item.type === 'user-message');
   return (
     <article data-voice="fact" data-entry="run" className="ok-run flex min-w-0 flex-col gap-2">
+      {!recordedMessage && !omitTrigger && triggerName ? (
+        <details data-voice="fact" className="ok-voice-fact ok-meta">
+          <summary className="cursor-pointer">
+            {timelineCopy['run-trigger']} · {actorName}
+          </summary>
+          <p>Started by {triggerName}</p>
+        </details>
+      ) : null}
       {!request ? work : null}
       {narrative.map((item) => (
         <Fragment key={item.id}>
