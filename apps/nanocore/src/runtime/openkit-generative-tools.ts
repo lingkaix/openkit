@@ -16,7 +16,7 @@ import {
 } from '../generative-kernel/action-calls.js';
 import { presentationResource } from '../generative-ui/commands.js';
 import { parseOperationInput } from '../operation-admission.js';
-import { OperationError } from '../operation-error.js';
+import { ActionLoginRequiredError, OperationError } from '../operation-error.js';
 import { isIntentionallyUnwiredOperation } from '../operation-invocation.js';
 import { OPENKIT_GENERATIVE_MCP_ID, toolCallNeedsRunningTurn } from './built-in-tool-servers.js';
 import {
@@ -159,7 +159,10 @@ export function createOpenkitGenerativeTools(
               mayHaveChanged ||
               (error instanceof OperationError && error.code === 'outcome_unknown')
             )
-              throw new UnknownToolOutcomeError({ cause: error });
+              throw new UnknownToolOutcomeError(
+                { cause: error },
+                error instanceof ActionLoginRequiredError ? error : undefined
+              );
             throw error;
           }
         };

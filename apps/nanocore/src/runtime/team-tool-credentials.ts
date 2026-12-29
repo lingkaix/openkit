@@ -24,6 +24,7 @@ import { claimVaultValue, recordVaultUseDeliveredOffMain } from '../vault/vault-
 import type { VaultGrantRecord } from '../vault/vault-grants.js';
 import {
   inspectServerConnectorGrant,
+  inspectSession,
   type ServerConnectorGrantCheck,
 } from '../vault/vault-port.js';
 import type { VaultReferenceRecord } from '../vault/vault-references.js';
@@ -146,6 +147,7 @@ export function isPersonActionGrantEligible(
 /** Checks current eligibility of every person-Action credential binding without reading secret bytes. */
 export async function inspectPersonActionGrants(
   dataRoot: string,
+  actor: ActorRef,
   vault: VaultUnlockState,
   input: {
     readonly scope: ResourceCatalogOwner;
@@ -156,7 +158,8 @@ export async function inspectPersonActionGrants(
 ) {
   const versions: { grantId: string; referenceId: string; field: string; secretVersion: number }[] =
     [];
-  if (input.credentialBindings.length === 0) return versions;
+  let loginRequired = false;
+  if (input.credentialBindings.length === 0) return { versions, loginRequired };
   const backend = vault.backend();
   if (backend.health().state !== 'available') return null;
   const owner =
@@ -165,6 +168,9 @@ export async function inspectPersonActionGrants(
       : ({ ownerScope: 'workspace', workspaceId: input.scope.workspaceId } as const);
   for (const binding of input.credentialBindings) {
     const grant = await getVaultGrantOffMain(dataRoot, owner, binding.vaultGrantId);
+    const session =
+      grant && (await inspectSession(dataRoot, grant, responsibleUserIdForActor(actor) ?? null));
+    const reference = session?.reference;
     if (
       !grant ||
       !reference ||
@@ -182,6 +188,7 @@ export async function inspectPersonActionGrants(
     ) {
       return null;
     }
+    if (session?.status === 'login-required') loginRequired = true;
     versions.push({
       grantId: binding.vaultGrantId,
       referenceId: reference.referenceId,
@@ -189,7 +196,7 @@ export async function inspectPersonActionGrants(
       secretVersion: reference.currentVersion,
     });
   }
-  return versions;
+  return { versions, loginRequired };
 }
 
 /** One HTTP-OpenAPI connector call opening its audience-bound Vault credential (or none). */
@@ -674,8 +681,20 @@ export async function inspectConnectorGrantMetadata(
         secretVersion: null,
       };
     }
+    const { loginRequired, ...pin } = verified;
+    return {
+      usable: !loginRequired,
+      reason: loginRequired ? 'login-required' : 'active',
+      grantId,
+      ...pin,
+    };
   }
-  if (!reference || reference.status !== 'active') {
+  const session = await inspectSession(dataRoot, grant);
+  const reference = session?.reference;
+  if (
+    !reference ||
+    (check.expectedVersion !== undefined && check.expectedVersion !== reference.currentVersion)
+  ) {
     return {
       usable: false,
       reason: 'reference_inactive',
@@ -684,6 +703,14 @@ export async function inspectConnectorGrantMetadata(
       secretVersion: null,
     };
   }
+  return {
+    usable: session.status === 'usable',
+    ...(grant.field ? { field: grant.field } : {}),
+    reason: session.status === 'usable' ? 'active' : 'login-required',
+    grantId,
+    referenceId: reference.referenceId,
+    secretVersion: reference.currentVersion,
+  };
 }
 
 /** Opens the audience-bound Vault credential for one HTTP-OpenAPI connector call. */

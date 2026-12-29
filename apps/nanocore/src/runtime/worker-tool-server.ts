@@ -1,7 +1,7 @@
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import type { ActorRef } from '@openkit/protocol';
 import { MCP_RESULT_TOO_LARGE_MESSAGE } from '../capability/worker-mcp-gateway.js';
-import { OperationError } from '../operation-error.js';
+import { type ActionLoginRequiredError, OperationError } from '../operation-error.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 
 /*
@@ -74,7 +74,10 @@ export const resultTooLong = () =>
 
 /** A call failed after its effect can have happened. */
 export class UnknownToolOutcomeError extends Error {
-  constructor(options?: ErrorOptions) {
+  constructor(
+    options?: ErrorOptions,
+    readonly login?: ActionLoginRequiredError
+  ) {
     super('It is not known whether this call took effect.', options);
   }
 }

@@ -265,6 +265,7 @@ const ConnectorGrantCheck = z.strictObject({
 });
 export type ServerConnectorGrantCheck = z.infer<typeof ConnectorGrantCheck>;
 export interface ServerConnectorGrantEligibility {
+  readonly loginRequired?: true;
   readonly field: string;
   readonly secretVersion: number;
   readonly referenceId: string;
@@ -1948,7 +1949,7 @@ function connectorItem(
   field: string | null,
   nowMs: number,
   expectedVersion?: number,
-  purpose: 'use' | 'confirm-account' = 'use'
+  purpose: 'use' | 'inspect' | 'confirm-account' = 'use'
 ) {
   const [item] = storedItems(
     { tx, scope: 'core' },
@@ -1958,7 +1959,7 @@ function connectorItem(
   const { reference } = item;
   const refusal = materialRefusal(item, nowMs);
   if (
-    (refusal && !(purpose === 'confirm-account' && refusal === 'login-required')) ||
+    (refusal && !(purpose !== 'use' && refusal === 'login-required')) ||
     (expectedVersion !== undefined && reference.currentVersion !== expectedVersion) ||
     !isDestinationAllowedByItem(reference.destinations ?? null, destination)
   )
@@ -1969,7 +1970,12 @@ function connectorItem(
     "SELECT confirmed_at FROM vault_restores WHERE kind='whole' ORDER BY restored_at DESC,rowid DESC LIMIT 1"
   );
   if (restore && restore.confirmed_at === null) return null;
-  return { field: selection.field.id, secretVersion: reference.currentVersion, referenceId };
+  return {
+    field: selection.field.id,
+    secretVersion: reference.currentVersion,
+    referenceId,
+    ...(refusal === 'login-required' ? { loginRequired: true as const } : {}),
+  };
 }
 
 /** One Core snapshot proves eligibility, not a reservation. Claim must check the observed version again. */
@@ -1985,7 +1991,7 @@ function serverConnectorGrantInTx(
   tx: StorageReadTx,
   input: ServerConnectorGrantCheck,
   nowMs: number,
-  purpose: 'use' | 'confirm-account'
+  purpose: 'use' | 'inspect' | 'confirm-account'
 ) {
   const grant = readVaultGrantInTx(tx, { ownerScope: 'server' }, input.grantId);
   if (
@@ -2867,6 +2873,8 @@ const vaultOperations = {
     bindSubject: () => 'core',
     authorize: () => ({ allowed: true as const, grant: null }),
     validateOutput: (value: unknown) => value as ServerConnectorGrantEligibility | null,
+    handler: (ctx: StorageReadContext, input: ServerConnectorGrantCheck) =>
+      serverConnectorGrantInTx(ctx.tx, input, Date.now(), 'inspect'),
   },
 
   providerConfigHead: {

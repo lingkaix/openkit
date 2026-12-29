@@ -102,6 +102,26 @@ export function projectOperationError(error: unknown) {
   };
 }
 
+/** Only an authorized external Action can disclose the current Vault stop. */
+export class ActionLoginRequiredError extends OperationError {
+  declare readonly details: {
+    readonly status: 'login-required';
+    readonly outcome: 'failed' | 'unknown';
+    readonly renewer: null;
+  };
+
+  constructor(outcome: 'failed' | 'unknown') {
+    super(
+      outcome === 'unknown' ? 'outcome_unknown' : 'login_required',
+      outcome === 'unknown'
+        ? 'Login required. The write may have taken effect. Inspect the original request before any new call.'
+        : 'Login required to use this connection.',
+      409,
+      { details: { status: 'login-required', outcome, renewer: null } }
+    );
+  }
+}
+
 /**
  * Validation failure that can be returned to UI clients as a typed API error.
  */

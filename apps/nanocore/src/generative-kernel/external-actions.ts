@@ -83,6 +83,7 @@ export interface ExternalActionRuntime {
 
 /** Resolved, currently-eligible pinned external MCP Action ready for describe or execution. */
 export interface ResolvedMcpPersonAction {
+  readonly loginRequired?: boolean;
   readonly credentials: readonly CredentialPin[];
   readonly scope: ResourceCatalogOwner;
   readonly serverId: string;
@@ -99,6 +100,7 @@ export interface ResolvedMcpPersonAction {
 
 /** Resolved, currently-eligible pinned HTTP connector Action ready for describe or read. */
 export interface ResolvedConnectorPersonAction {
+  readonly loginRequired?: boolean;
   readonly credentials: readonly CredentialPin[];
   readonly pin: ConnectorAction;
   readonly description: OperationOutput<'action.describe'>;
@@ -447,6 +449,7 @@ async function readWorkspaceAndServerCatalogs(
 
 async function collectMcpActionsFromCatalog(
   runtime: ExternalActionRuntime,
+  context: AdmittedOperationContext,
   catalog: ResourceCatalogDocument,
   scope: ResourceCatalogOwner,
   skipServerIds: ReadonlySet<string>
@@ -464,16 +467,23 @@ async function collectMcpActionsFromCatalog(
     const personActions = binding.personActions;
     if (!slotsMatchServerBindings(binding, personActions)) continue;
     let credentials: readonly CredentialPin[] = [];
+    let loginRequired = false;
     if (personActions.credentialBindings.length > 0) {
       if (!runtime.vault) continue;
-      const current = await inspectPersonActionGrants(runtime.dataRoot, runtime.vault, {
-        scope,
-        serverId: entry.id,
-        endpoint: versionRecord.declaration.endpoint,
-        credentialBindings: personActions.credentialBindings,
-      });
+      const current = await inspectPersonActionGrants(
+        runtime.dataRoot,
+        context.actorRef,
+        runtime.vault,
+        {
+          scope,
+          serverId: entry.id,
+          endpoint: versionRecord.declaration.endpoint,
+          credentialBindings: personActions.credentialBindings,
+        }
+      );
       if (!current) continue;
-      credentials = current;
+      credentials = current.versions;
+      loginRequired = current.loginRequired;
     }
     const allowedSet = new Set(binding.allowedTools);
     const nameCounts = new Map<string, number>();
@@ -506,7 +516,7 @@ async function collectMcpActionsFromCatalog(
         narrowedTool,
         credentials
       );
-      if (resolved) results.push(resolved);
+      if (resolved) results.push(loginRequired ? { ...resolved, loginRequired } : resolved);
     }
   }
   return results;
@@ -579,7 +589,7 @@ async function resolveConnector(
     pin,
     worker ? 'workers' : 'people'
   );
-  if (!grant.usable) return null;
+  if (!grant.usable && grant.reason !== 'login-required') return null;
   const credentials: CredentialPin[] = [];
   if (pin.authentication.kind === 'header') {
     if (!grant.grantId || !grant.referenceId || !grant.field || grant.secretVersion === null)
@@ -591,7 +601,12 @@ async function resolveConnector(
       secretVersion: grant.secretVersion,
     });
   }
-  return { pin, credentials, description: describeConnectorAction(pin) };
+  return {
+    pin,
+    credentials,
+    ...(grant.usable ? {} : { loginRequired: true }),
+    description: describeConnectorAction(pin),
+  };
 }
 
 async function visible(
@@ -641,9 +656,16 @@ export async function listExternalActionSummaries(
     const shadowedOrDisabledServerIds = hiddenServerMcpIds(workspaceCatalog);
 
     const mcpActions: ResolvedMcpPersonAction[] = [
-      ...(await collectMcpActionsFromCatalog(runtime, workspaceCatalog, workspaceScope, new Set())),
       ...(await collectMcpActionsFromCatalog(
         runtime,
+        context,
+        workspaceCatalog,
+        workspaceScope,
+        new Set()
+      )),
+      ...(await collectMcpActionsFromCatalog(
+        runtime,
+        context,
         serverCatalog,
         serverScope,
         shadowedOrDisabledServerIds
@@ -710,7 +732,13 @@ export async function findPinnedMcpAction(
   if (key.scope.kind === 'server' && hiddenServerMcpIds(workspaceCatalog).has(key.serverId))
     return null;
   const catalog = key.scope.kind === 'workspace' ? workspaceCatalog : serverCatalog;
-  const candidates = await collectMcpActionsFromCatalog(runtime, catalog, key.scope, new Set());
+  const candidates = await collectMcpActionsFromCatalog(
+    runtime,
+    context,
+    catalog,
+    key.scope,
+    new Set()
+  );
   const matched = candidates.find(
     (candidate) =>
       candidate.serverId === key.serverId &&

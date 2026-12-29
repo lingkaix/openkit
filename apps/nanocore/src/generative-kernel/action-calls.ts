@@ -21,7 +21,7 @@ import { type CapturedCall, changedNothing } from '../history/approved-commands.
 import type { GateRecord } from '../history/gate.js';
 import type { OperationAdmissionOwner } from '../operation-admission.js';
 import type { AdmittedOperationContext, ApprovalRequirement } from '../operation-contract.js';
-import { OperationError } from '../operation-error.js';
+import { ActionLoginRequiredError, OperationError } from '../operation-error.js';
 import { createOperationEngine } from '../operation-invocation.js';
 import { requireMcpToolArguments } from '../runtime/team-tools.js';
 import { contentMount } from '../storage/content-body.js';
@@ -664,7 +664,8 @@ export function createActionCalls(
         409,
         { details }
       );
-    await proposal(runtime, input, 'action.call', context);
+    const live = await proposal(runtime, input, 'action.call', context);
+    if (live.resolved.loginRequired) throw new ActionLoginRequiredError('unknown');
     return receipt.resultOmitted
       ? {
           result: null,
@@ -726,6 +727,8 @@ export function createActionCalls(
         !isDeepStrictEqual(previous.requirement, requirement))
     )
       throw stale();
+    if (first.resolved.loginRequired && context.kind !== 'worker')
+      throw new ActionLoginRequiredError('failed');
     if (gate) {
       if (
         operation === 'action.read' &&
@@ -736,6 +739,7 @@ export function createActionCalls(
       throw withoutResult(gate);
     }
     validateArguments(first, input);
+    let writeRecorded = false;
     const current = {
       ...context,
       recheckAdmission: async () => {
@@ -753,6 +757,8 @@ export function createActionCalls(
             decision.decisionEvidence.matchedExceptionStatementId
         )
           throw stale();
+        if (live.resolved.loginRequired)
+          throw new ActionLoginRequiredError(writeRecorded ? 'unknown' : 'failed');
       },
     };
     let approvalId = approved?.requestId;
@@ -814,7 +820,10 @@ export function createActionCalls(
         threadId: approved?.threadId ?? lineage?.threadId ?? null,
         turnId: approved?.raisingTurnId ?? lineage?.turnId ?? null,
         ...(identified && operation === 'action.read' ? { commandRequestId: input.requestId } : {}),
-        onWriteRecorded,
+        onWriteRecorded: () => {
+          writeRecorded = true;
+          onWriteRecorded?.();
+        },
       },
     };
     await current.recheckAdmission();
@@ -913,7 +922,7 @@ export function createActionCalls(
       return {
         disposition: !unknown && changedNothing(error) ? 'execution-error' : 'outcome-unknown',
         reason: error instanceof OperationError ? error.code : 'effect-unproven',
-        result: null,
+        result: error instanceof ActionLoginRequiredError ? error.details : null,
       };
     }
   };
