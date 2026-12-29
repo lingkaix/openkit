@@ -42,7 +42,14 @@ export type OperationPolicy =
 
 /** Scope selection never infers a record owner from an input field or operation name. */
 export type OperationScope =
-  | { readonly kind: 'server' | 'user' | 'authorized-workspace-set' | 'actor-quick-chat-workspace' }
+  | {
+      readonly kind:
+        | 'server'
+        | 'user'
+        | 'config-scope'
+        | 'authorized-workspace-set'
+        | 'actor-quick-chat-workspace';
+    }
   | { readonly kind: 'body-workspace'; readonly field: string }
   | {
       readonly kind: 'opaque-child-workspace';
@@ -232,7 +239,7 @@ export const OPERATION_METADATA = deepFreeze({
   'config.read': {
     binding: 'json',
     scope: {
-      kind: 'server',
+      kind: 'config-scope',
     },
     mutating: false,
     policyOperation: 'api.call',
@@ -245,7 +252,7 @@ export const OPERATION_METADATA = deepFreeze({
   'config.list': {
     binding: 'json',
     scope: {
-      kind: 'server',
+      kind: 'config-scope',
     },
     mutating: false,
     policyOperation: 'api.call',
@@ -258,7 +265,7 @@ export const OPERATION_METADATA = deepFreeze({
   'config.list-revisions': {
     binding: 'json',
     scope: {
-      kind: 'server',
+      kind: 'config-scope',
     },
     mutating: false,
     policyOperation: 'api.call',
@@ -284,7 +291,7 @@ export const OPERATION_METADATA = deepFreeze({
   'config.validate': {
     binding: 'json',
     scope: {
-      kind: 'server',
+      kind: 'config-scope',
     },
     mutating: false,
     policyOperation: 'api.call',
@@ -297,7 +304,7 @@ export const OPERATION_METADATA = deepFreeze({
   'config.apply': {
     binding: 'json',
     scope: {
-      kind: 'server',
+      kind: 'config-scope',
     },
     mutating: true,
     policyOperation: 'api.call',

@@ -51,6 +51,10 @@ import {
   resolveSessionAdminToken,
 } from './authority-evaluator.js';
 import { compiledPolicyDigest } from './compiled-policy.js';
+import {
+  type ResolvedConfigScopeAuthority,
+  resolveConfigScopeAuthority,
+} from './config-scope-authority.js';
 import { statementAuthorApplies } from './default-policy.js';
 import { readActiveCompiledPolicyInTx } from './policy-revision-kind.js';
 import {
@@ -509,13 +513,23 @@ function currentAuthority(ctx: StorageReadContext, input: ConfigPublicationAutho
     refuse('config-publication-credential');
   const server = readActiveCompiledPolicyInTx(core, { kind: 'server' });
   const serverPolicy = { document: server.revision.document, now: now.getTime() };
-  const apiTarget = { kind: 'server' } as const;
-  const api = readProductAuthInput(reader, actor, apiTarget, 'api.call', true, now);
+  const requirement: ResolvedConfigScopeAuthority =
+    operation === 'config.apply'
+      ? resolveConfigScopeAuthority({ operation: 'config.apply', key: key! }, actor.userId)
+      : {
+          effect: 'evaluate',
+          target: { kind: 'server' },
+          policyOperation: 'api.call',
+          mutating: true,
+        };
+  if (requirement.effect === 'deny') refuse(requirement.check);
+  const { target, policyOperation: action } = requirement;
+  const authInput = readProductAuthInput(reader, actor, target, action, true, now);
   if (
-    !api.facts.activeUser ||
-    !api.facts.credential.current ||
-    api.facts.administrator !== caller.isDeploymentAdministrator ||
-    (scopeKind === 'server' && !api.facts.administrator) ||
+    !authInput.facts.activeUser ||
+    !authInput.facts.credential.current ||
+    authInput.facts.administrator !== caller.isDeploymentAdministrator ||
+    (target.kind === 'server' && !authInput.facts.administrator) ||
     !isDeepStrictEqual(
       actorRef,
       actor.kind === 'token'
@@ -525,26 +539,11 @@ function currentAuthority(ctx: StorageReadContext, input: ConfigPublicationAutho
     !permitsNativeEntryInTx(core, actor, operation, key ? { key } : { scopeKind })
   )
     refuse('config-publication-caller');
-  const entry = evaluateWithClientAuthority(
-    api,
-    readClientAuthorityInputs(reader, actor, apiTarget, 'api.call', true, now),
+  const kernel = evaluateWithClientAuthority(
+    authInput,
+    readClientAuthorityInputs(reader, actor, target, action, true, now),
     { serverPolicy }
   );
-  if (entry.effect !== 'allow') refuse('config-publication-entry');
-  const target = workspaceId
-    ? { kind: 'workspace' as const, workspaceId }
-    : scopeKind === 'user'
-      ? { kind: 'user' as const, userId: ownerId }
-      : apiTarget;
-  const action = workspaceId ? 'workspace.configure' : 'api.call';
-  const kernel =
-    scopeKind === 'server'
-      ? entry
-      : evaluateWithClientAuthority(
-          readProductAuthInput(reader, actor, target, action, true, now),
-          readClientAuthorityInputs(reader, actor, target, action, true, now),
-          { serverPolicy }
-        );
   if (kernel.effect !== 'allow') refuse('config-publication-authority');
   const evaluatedRules = buildEvaluatedRulesOrUndefined(evaluatedRulesOfKernelDecision(kernel));
   return {

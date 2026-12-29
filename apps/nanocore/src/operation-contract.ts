@@ -12,6 +12,7 @@ import type {
   ActionAuthorityCaller,
   EvaluateActionAuthorityInput,
 } from './policy/action-conditions.js';
+import type { AdmittedConfigAuthority } from './policy/config-scope-authority.js';
 import type { ActionAuthorityDecision } from './policy/policy-port.js';
 import type { SchedulerExecutionLineage } from './runtime/scheduler-records.js';
 import type { StorageCaller } from './storage/storage-caller.js';
@@ -147,6 +148,8 @@ export type AdmittedOperationContext = Exclude<
   readonly recheckAdmission?: () => Promise<void>;
   /** Re-evaluates the bound User policy synchronously against the current authority snapshot. */
   readonly isCurrentUserAuthorized?: () => boolean;
+  /** Supplied only by config-scope admission for `config.*` handlers without a second rule. */
+  readonly configAuthority?: AdmittedConfigAuthority | undefined;
   readonly scope: AdmittedOperationScope;
   readonly resolvedLineage?: {
     readonly workspaceId: string;

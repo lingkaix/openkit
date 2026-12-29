@@ -50,9 +50,17 @@ import {
   evaluateActionAuthority,
 } from './policy/action-conditions.js';
 import { admittedPolicyWrites, readAdmittedWorkspacePolicy } from './policy/admitted-document.js';
+import {
+  type AdmittedConfigAuthority,
+  type ConfigScopeAuthorityDecision,
+  parseConfigScopeRequest,
+  type ResolvedConfigScopeAuthority,
+  resolveConfigScopeAuthority,
+} from './policy/config-scope-authority.js';
 import { SELF_PROTECTIVE_OPERATIONS } from './policy/default-policy.js';
 import { PolicyInterception } from './policy/interception.js';
 import {
+  type AuthorityDataRoot,
   authorizedWorkspaceSet,
   authorizeWorkspace,
   classifyUnusableCredentialDenial,
@@ -167,6 +175,110 @@ const operationIds = new WeakMap<OperationDefinition, OperationId>(
 /** Finds the id of a declared operation. A definition that is not in the table has none. */
 export function operationIdOf(definition: OperationDefinition): OperationId | null {
   return operationIds.get(definition) ?? null;
+}
+
+/**
+ * Evaluates a resolved config-scope authority requirement against the already-loaded authority
+ * snapshot through the Policy Kernel.
+ */
+export function evaluateConfigScopeAuthority(
+  owner: AuthorityDataRoot,
+  actor: Actor,
+  requirement: ResolvedConfigScopeAuthority,
+  options?: {
+    readonly diagnoseOwnedScope?:
+      | {
+          readonly ownerUserId: string;
+          readonly assertAdmitted: () => void;
+        }
+      | undefined;
+  }
+): ConfigScopeAuthorityDecision {
+  if (requirement.effect === 'deny') {
+    return { allowed: false, targetKind: requirement.targetKind, adminRequired: false };
+  }
+  if (requirement.target.kind === 'server') {
+    try {
+      const decision = evaluateProductAuthorization(
+        owner,
+        actor,
+        { kind: 'server' },
+        requirement.policyOperation,
+        requirement.mutating
+      );
+      if (decision.effect !== 'allow') {
+        return { allowed: false, targetKind: 'server', adminRequired: false };
+      }
+      return {
+        allowed: true,
+        targetKind: 'server',
+        authority: { allowChannelRefusalRemoval: true },
+      };
+    } catch (error) {
+      if (error instanceof DeploymentAdminRequiredError) {
+        return { allowed: false, targetKind: 'server', adminRequired: true };
+      }
+      throw error;
+    }
+  }
+  if (requirement.target.kind === 'user') {
+    const allowed =
+      'userId' in requirement.target
+        ? evaluateOwnedUserOperation(
+            owner,
+            actor,
+            requirement.target.userId,
+            requirement.policyOperation,
+            requirement.mutating
+          ).effect === 'allow'
+        : isCanonicalUserOperationAuthorized(
+            owner,
+            actor,
+            requirement.policyOperation,
+            requirement.mutating
+          );
+    if (!allowed) {
+      return { allowed: false, targetKind: 'user', adminRequired: false };
+    }
+    return {
+      allowed: true,
+      targetKind: 'user',
+      authority: {
+        allowChannelRefusalRemoval: false,
+        ...(requirement.nonAdminListFilter
+          ? { nonAdminListFilter: requirement.nonAdminListFilter }
+          : {}),
+      },
+    };
+  }
+  const { workspaceId } = requirement.target;
+  const authorized = authorizeWorkspace(owner, actor, workspaceId, {
+    policyOperation: requirement.policyOperation,
+    mutating: requirement.mutating,
+    ...(options?.diagnoseOwnedScope ? { diagnoseOwnedScope: options.diagnoseOwnedScope } : {}),
+  });
+  if (!authorized) {
+    return { allowed: false, targetKind: 'workspace', adminRequired: false };
+  }
+  const allowChannelRefusalRemoval = requirement.mutating
+    ? true
+    : Boolean(
+        authorizeWorkspace(owner, actor, workspaceId, {
+          policyOperation: 'workspace.configure',
+          mutating: true,
+        })
+      );
+  return {
+    allowed: true,
+    targetKind: 'workspace',
+    workspaceId,
+    authority: {
+      allowChannelRefusalRemoval,
+      ...(requirement.nonAdminListFilter
+        ? { nonAdminListFilter: requirement.nonAdminListFilter }
+        : {}),
+    },
+  };
 }
 
 /** What everybody who sees a Workspace may do in it. */
@@ -459,6 +571,15 @@ async function resolveWorkspace(
     }
     case 'authorized-workspace-set':
       return entry.kind === 'coordinator' ? { workspaceId: entry.workspaceId } : {};
+    case 'config-scope': {
+      if (entry.kind !== 'public') throw denied();
+      const request = parseConfigScopeRequest(operationIdOf(definition), input);
+      if (!request) return {};
+      const requirement = resolveConfigScopeAuthority(request, entry.actor.userId);
+      return requirement.effect === 'evaluate' && requirement.target.kind === 'workspace'
+        ? { workspaceId: requirement.target.workspaceId }
+        : {};
+    }
     default: {
       // User and server operations can still name the Workspace that they change.
       const { workspaceId } = { ...(input.catalogScope as object | undefined), ...input } as Record<
@@ -502,6 +623,26 @@ function selectAuthority(
   });
   const invitationId = input.invitationId;
   const authors = policyAuthorFacts(owner, workspaceId);
+  const configTargetUserId = (() => {
+    if (definition.scope.kind !== 'config-scope' || entry.kind !== 'public') return undefined;
+    const request = parseConfigScopeRequest(id, input);
+    if (!request) return undefined;
+    const requirement = resolveConfigScopeAuthority(request, entry.actor.userId);
+    return requirement.effect === 'evaluate' &&
+      requirement.target.kind === 'user' &&
+      'userId' in requirement.target
+      ? requirement.target.userId
+      : undefined;
+  })();
+  const extraUserIds = [
+    ...(authors.extraUserIds ?? []),
+    ...(definition.scope.kind === 'user' &&
+    id?.startsWith('vault.') &&
+    typeof input.targetUserId === 'string'
+      ? [input.targetUserId]
+      : []),
+    ...(configTargetUserId ? [configTargetUserId] : []),
+  ];
   const selection = {
     memberUserIds,
     ...(entry.kind === 'public' &&
@@ -518,11 +659,7 @@ function selectAuthority(
     ...(id === 'workspace.member-list' ? { listMembers: true } : {}),
     ...(id === 'workspace.invitation-list' ? { listInvitations: true } : {}),
     ...authors,
-    ...(definition.scope.kind === 'user' &&
-    id?.startsWith('vault.') &&
-    typeof input.targetUserId === 'string'
-      ? { extraUserIds: [...(authors.extraUserIds ?? []), input.targetUserId] }
-      : {}),
+    ...(extraUserIds.length > 0 ? { extraUserIds } : {}),
   };
   const everyWorkspace =
     (definition.scope.kind === 'authorized-workspace-set' && entry.kind !== 'coordinator') ||
@@ -756,6 +893,8 @@ async function permitsCaller(
       injectionPath: input.injectionPath,
       kind: input.kind,
       confirmCascadeDigest: input.confirmCascadeDigest,
+      ...(input.key !== undefined ? { key: input.key } : {}),
+      ...(input.scopeKind !== undefined ? { scopeKind: input.scopeKind } : {}),
     },
     actor: entry.kind === 'public' ? entry.actor : null,
     modelRole: modelRoleOf(entry),
@@ -867,6 +1006,7 @@ async function admit(
     ...(admission.isCurrentUserAuthorized && {
       isCurrentUserAuthorized: admission.isCurrentUserAuthorized,
     }),
+    ...(admission.configAuthority ? { configAuthority: admission.configAuthority } : {}),
     delivery: entry.kind === 'public' ? (entry.delivery ?? 'human') : 'model',
     ...(admission.lineage ? { resolvedLineage: admission.lineage } : {}),
     ...(admission.approvalRequirement
@@ -954,6 +1094,7 @@ interface ScopeAdmission {
   /** Workspace that the operation changes. It must be active. */
   readonly changesWorkspaceId?: string;
   readonly isCurrentUserAuthorized?: () => boolean;
+  readonly configAuthority?: AdmittedConfigAuthority | undefined;
 }
 
 /** @throws DeploymentAdminRequiredError when the caller is not an administrator now. */
@@ -1162,7 +1303,75 @@ async function admitScope(
               readCaller
             )
           : await readCaller();
-      return { scope: { kind: 'server' }, caller };
+      return {
+        scope: { kind: 'server' },
+        caller,
+        ...(call.id?.startsWith('config.') || call.id === 'runtime.tls-renew'
+          ? { configAuthority: { allowChannelRefusalRemoval: true } }
+          : {}),
+      };
+    }
+    case 'config-scope': {
+      if (entry.kind !== 'public') throw denied();
+      const request = parseConfigScopeRequest(call.id, call.input);
+      if (!request) throw denied();
+      const requirement = resolveConfigScopeAuthority(request, entry.actor.userId);
+      let diagnoseOwnedScope:
+        | { readonly ownerUserId: string; readonly assertAdmitted: () => void }
+        | undefined;
+      if (requirement.effect === 'evaluate' && requirement.target.kind === 'workspace') {
+        const workspaceId = requirement.target.workspaceId;
+        const registered = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces[
+          workspaceId
+        ];
+        const terminal = registered?.lifecycleState === 'deleted';
+        const pending =
+          registered?.status === 'deleting' && registered.lifecycleState === 'archived';
+        const drainingDelete =
+          registered?.status === 'deleting' &&
+          registered.lifecycleState === 'archiving' &&
+          registered.deleteAfter === 1;
+        if (terminal || pending || drainingDelete) throw denied();
+        if (registered?.generation != null) {
+          diagnoseOwnedScope = {
+            ownerUserId: registered.ownerUserId,
+            assertAdmitted: () => assertScopeAdmitted(owner.dataRoot, 'workspace', workspaceId),
+          };
+        }
+      }
+      const decision = evaluateConfigScopeAuthority(owner, entry.actor, requirement, {
+        diagnoseOwnedScope,
+      });
+      if (!decision.allowed) {
+        if (decision.adminRequired) {
+          const { code, message, status } = administratorRequired();
+          throw new OperationError(code, message, status);
+        }
+        throw denied();
+      }
+      if (decision.targetKind === 'server') {
+        return {
+          scope: { kind: 'server' },
+          caller: await threadReader(owner, entry, []),
+          configAuthority: decision.authority,
+        };
+      }
+      if (decision.targetKind === 'user') {
+        return {
+          scope: { kind: 'user' },
+          caller: await threadReader(owner, entry, []),
+          isCurrentUserAuthorized: () =>
+            evaluateConfigScopeAuthority(owner, entry.actor, requirement).allowed,
+          configAuthority: decision.authority,
+        };
+      }
+      assertScopeAdmitted(owner.dataRoot, 'workspace', decision.workspaceId);
+      return {
+        scope: { kind: 'workspace', workspaceId: decision.workspaceId },
+        caller: await threadReader(owner, entry, [decision.workspaceId]),
+        ...(definition.mutating ? { changesWorkspaceId: decision.workspaceId } : {}),
+        configAuthority: decision.authority,
+      };
     }
     case 'authorized-workspace-set': {
       if (entry.kind === 'worker') throw denied();
@@ -1778,6 +1987,27 @@ export async function callableOperations(
               }
             }
           );
+        case 'config-scope':
+          return await once(JSON.stringify(['config-scope', mutating]), async () => {
+            try {
+              if (permitsServer(owner, actor, id, definition)) return true;
+            } catch (error) {
+              if (!(error instanceof DeploymentAdminRequiredError)) throw error;
+            }
+            if (isCanonicalUserOperationAuthorized(owner, caller.entry.actor, 'api.call', mutating))
+              return true;
+            const within = mutating ? active : visible;
+            for (const workspaceId of within) {
+              if (
+                authorizeWorkspace(owner, actor, workspaceId, {
+                  policyOperation: 'workspace.configure',
+                  mutating,
+                })
+              )
+                return true;
+            }
+            return false;
+          });
         default: {
           const admissionOp = definition.policyOperation;
           const within = needsActiveWorkspace(id, definition) ? active : visible;

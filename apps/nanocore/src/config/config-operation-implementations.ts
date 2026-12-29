@@ -16,12 +16,19 @@ import {
 import { isScopeAdmitted, refuseScope, type ScopeFailureCategory } from '../bootstrap/readiness.js';
 import { projectCommittedSupplyMcpSnapshot } from '../catalog/supply-catalog-sql.js';
 import type { CoreServices } from '../composition/core-module.js';
-import { type FamilyImplementations, publicOperationActor } from '../operation-contract.js';
+import { evaluateConfigScopeAuthority } from '../operation-admission.js';
+import {
+  type AdmittedOperationContext,
+  type FamilyImplementations,
+  publicOperationActor,
+} from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
-  authorizeWorkspace,
-  isCurrentDeploymentAdministrator,
-} from '../policy/operation-authorizer.js';
+  type AdmittedConfigAuthority,
+  type ConfigScopeAuthorityRequest,
+  type ResolvedConfigScopeAuthority,
+  resolveConfigScopeAuthority,
+} from '../policy/config-scope-authority.js';
 import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
@@ -98,79 +105,76 @@ function rowToRevisionSummary(row: RawRevisionRow) {
 }
 
 /**
- * Authorizes a real public `config.*` operation against PRE-CHANGE Policy Kernel authority
- * per `(scopeKind, ownerId, mutating)` (ENG-NO-CEILING-FILE-1228, S2 §4.8).
+ * Consumes admission-owned config-scope authority on public requests; when a handler is invoked
+ * directly without operation admission, evaluates the exact same single owner rule fail-closed.
  */
-async function authorizeConfigScope(
+async function resolveAdmittedConfigAuthority(
   services: CoreServices,
   actor: Actor,
-  scopeKind: ConfigScopeKind,
-  ownerId: string,
-  mutating: boolean
-): Promise<{ readonly allowChannelRefusalRemoval: boolean }> {
+  context: AdmittedOperationContext,
+  request:
+    | ConfigScopeAuthorityRequest
+    | {
+        readonly operation:
+          | 'config.export'
+          | 'config.bundle-export'
+          | 'config.bundle-apply'
+          | 'runtime.tls-renew';
+      }
+): Promise<AdmittedConfigAuthority> {
+  if (context.configAuthority) return context.configAuthority;
   const owner = { dataRoot: services.dataRoot };
   const actorInput = authorityActorFromActor(actor);
-
-  if (scopeKind === 'server') {
-    const allowed = await withWorkerWorkspaceMembership(
-      owner,
-      { mode: 'none', actor: actorInput },
-      () => isCurrentDeploymentAdministrator(owner, actor)
-    );
-    if (!allowed) {
-      throw new OperationError(
-        'forbidden',
-        'Deployment administrator authority is required for server configuration.',
-        403
-      );
-    }
-    return { allowChannelRefusalRemoval: true };
+  let requirement: ResolvedConfigScopeAuthority;
+  switch (request.operation) {
+    case 'config.export':
+    case 'config.bundle-export':
+    case 'config.bundle-apply':
+    case 'runtime.tls-renew':
+      requirement = {
+        effect: 'evaluate',
+        target: { kind: 'server' },
+        policyOperation: 'api.call',
+        mutating:
+          request.operation === 'config.bundle-apply' || request.operation === 'runtime.tls-renew',
+      };
+      break;
+    default:
+      requirement = resolveConfigScopeAuthority(request, actor.userId);
+      break;
   }
-
-  if (scopeKind === 'workspace') {
-    return await withWorkerWorkspaceMembership(
-      owner,
-      { mode: 'workspace', workspaceId: ownerId, actor: actorInput },
-      () => {
-        const allowed = authorizeWorkspace(services.admission, actor, ownerId, {
-          mutating,
-          policyOperation: mutating ? 'workspace.configure' : 'workspace.read',
-        });
-        if (!allowed) {
-          throw new OperationError(
-            WORKSPACE_ACCESS_DENIED.code,
-            WORKSPACE_ACCESS_DENIED.message,
-            WORKSPACE_ACCESS_DENIED.status
-          );
+  const selector =
+    requirement.effect === 'evaluate' && requirement.target.kind === 'workspace'
+      ? {
+          mode: 'workspace' as const,
+          workspaceId: requirement.target.workspaceId,
+          memberUserIds: [actor.userId],
+          actor: actorInput,
         }
-        const allowChannelRefusalRemoval = Boolean(
-          authorizeWorkspace(services.admission, actor, ownerId, {
-            mutating: true,
-            policyOperation: 'workspace.configure',
-          })
-        );
-        return { allowChannelRefusalRemoval };
-      }
-    );
-  }
-
-  // User scope: only the owning user (or deployment admin for read-only inspection).
-  if (actor.userId !== ownerId) {
-    if (!mutating) {
-      const isAdmin = await withWorkerWorkspaceMembership(
-        owner,
-        { mode: 'none', actor: actorInput },
-        () => isCurrentDeploymentAdministrator(owner, actor)
+      : {
+          mode: 'none' as const,
+          memberUserIds: [actor.userId],
+          actor: actorInput,
+          ...(requirement.effect === 'evaluate' &&
+          requirement.target.kind === 'user' &&
+          'userId' in requirement.target
+            ? { extraUserIds: [requirement.target.userId] }
+            : {}),
+        };
+  const decision = await withWorkerWorkspaceMembership(owner, selector, () =>
+    evaluateConfigScopeAuthority(owner, actor, requirement)
+  );
+  if (!decision.allowed) {
+    if (decision.targetKind === 'workspace') {
+      throw new OperationError(
+        WORKSPACE_ACCESS_DENIED.code,
+        WORKSPACE_ACCESS_DENIED.message,
+        WORKSPACE_ACCESS_DENIED.status
       );
-      if (isAdmin) return { allowChannelRefusalRemoval: false };
     }
-    throw new OperationError(
-      'forbidden',
-      'User preferences may only be accessed by their owning user.',
-      403
-    );
+    throw new OperationError('forbidden', 'Operation is not permitted.', 403);
   }
-  return { allowChannelRefusalRemoval: false };
+  return decision.authority;
 }
 
 async function resolveScopeTarget(
@@ -309,7 +313,10 @@ export function createConfigOperationImplementations(
   return {
     'config.read': async (input, context) => {
       const actor = publicOperationActor(context);
-      await authorizeConfigScope(services, actor, input.key.scopeKind, input.key.ownerId, false);
+      await resolveAdmittedConfigAuthority(services, actor, context, {
+        operation: 'config.read',
+        key: input.key,
+      });
       const client = getCoreStorageClient(dataRoot);
       const readPayload = {
         key: input.key,
@@ -358,7 +365,12 @@ export function createConfigOperationImplementations(
 
     'config.list': async (input, context) => {
       const actor = publicOperationActor(context);
-      await authorizeConfigScope(services, actor, input.scopeKind, input.ownerId, false);
+      const authority = await resolveAdmittedConfigAuthority(services, actor, context, {
+        operation: 'config.list',
+        scopeKind: input.scopeKind,
+        ownerId: input.ownerId,
+        ...(input.kind ? { kind: input.kind } : {}),
+      });
       const client = getCoreStorageClient(dataRoot);
       const listPayload = {
         scopeKind: input.scopeKind,
@@ -393,15 +405,28 @@ export function createConfigOperationImplementations(
           { signal: context.signal }
         );
       }
+      const filter =
+        context.caller.kind === 'user' && context.caller.isDeploymentAdministrator
+          ? undefined
+          : authority.nonAdminListFilter;
+      const items = result.items
+        .map(rowToRevisionSummary)
+        .filter(
+          (item) =>
+            !filter || (item.key.kind === filter.kind && item.key.instanceId === filter.instanceId)
+        );
       return {
         targetGeneration: result.targetGeneration,
-        items: result.items.map(rowToRevisionSummary),
+        items,
       };
     },
 
     'config.list-revisions': async (input, context) => {
       const actor = publicOperationActor(context);
-      await authorizeConfigScope(services, actor, input.key.scopeKind, input.key.ownerId, false);
+      await resolveAdmittedConfigAuthority(services, actor, context, {
+        operation: 'config.list-revisions',
+        key: input.key,
+      });
       const target = await resolveScopeTarget(
         dataRoot,
         input.key.scopeKind,
@@ -430,7 +455,9 @@ export function createConfigOperationImplementations(
 
     'config.export': async (input, context) => {
       const actor = publicOperationActor(context);
-      await authorizeConfigScope(services, actor, input.key.scopeKind, input.key.ownerId, false);
+      await resolveAdmittedConfigAuthority(services, actor, context, {
+        operation: 'config.export',
+      });
       const target = await resolveScopeTarget(
         dataRoot,
         input.key.scopeKind,
@@ -459,12 +486,11 @@ export function createConfigOperationImplementations(
 
     'config.validate': async (input, context) => {
       const actor = publicOperationActor(context);
-      const { allowChannelRefusalRemoval } = await authorizeConfigScope(
+      const { allowChannelRefusalRemoval } = await resolveAdmittedConfigAuthority(
         services,
         actor,
-        input.key.scopeKind,
-        input.key.ownerId,
-        false
+        context,
+        { operation: 'config.validate', key: input.key }
       );
       const client = getCoreStorageClient(dataRoot);
       const validatePayload = {
@@ -892,7 +918,9 @@ export function createConfigOperationImplementations(
 
     'config.bundle-export': async (input, context) => {
       const actor = publicOperationActor(context);
-      await authorizeConfigScope(services, actor, input.scopeKind, input.ownerId, false);
+      await resolveAdmittedConfigAuthority(services, actor, context, {
+        operation: 'config.bundle-export',
+      });
       const target = await resolveScopeTarget(
         dataRoot,
         input.scopeKind,
@@ -923,7 +951,9 @@ export function createConfigOperationImplementations(
       const client = getCoreStorageClient(dataRoot);
 
       if (input.dryRun) {
-        await authorizeConfigScope(services, actor, input.scopeKind, input.ownerId, false);
+        await resolveAdmittedConfigAuthority(services, actor, context, {
+          operation: 'config.bundle-apply',
+        });
         const target = await resolveScopeTarget(
           dataRoot,
           input.scopeKind,
@@ -1041,7 +1071,9 @@ export function createConfigOperationImplementations(
 
     'runtime.tls-renew': async (_input, context) => {
       const actor = publicOperationActor(context);
-      await authorizeConfigScope(services, actor, 'server', 'server', true);
+      await resolveAdmittedConfigAuthority(services, actor, context, {
+        operation: 'runtime.tls-renew',
+      });
       if (!services.renewListenerTls) {
         throw new OperationError(
           'listener_tls_unavailable',

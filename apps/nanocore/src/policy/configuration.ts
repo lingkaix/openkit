@@ -90,6 +90,13 @@ const POLICY_OPERATION_CONTAINERS: ReadonlyMap<
   };
   for (const definition of Object.values(OPERATION_DEFINITIONS)) {
     const scopeKind = definition.scope.kind;
+    if (scopeKind === 'config-scope') {
+      add('api.call', 'server');
+      add('api.call', 'user');
+      add('api.call', 'workspace');
+      add('workspace.configure', 'workspace');
+      continue;
+    }
     const containerKind: 'server' | 'user' | 'workspace' =
       scopeKind === 'server' ? 'server' : scopeKind === 'user' ? 'user' : 'workspace';
     add(definition.policyOperation, containerKind);
