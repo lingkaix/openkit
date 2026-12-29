@@ -3613,6 +3613,13 @@ export function projectPinnedTurnConfigSnapshot(input: {
     initialSnapshot: liveSnapshot,
     s2ConfigActive: true,
   });
+  const hasPinnedModelCatalog = resolution.refs.some(
+    (ref) =>
+      ref.key.scopeKind === 'server' &&
+      ref.key.ownerId === 'server' &&
+      ref.key.kind === 'model-catalog' &&
+      ref.key.instanceId === 'default'
+  );
   const hasPinnedDataSources = resolution.refs.some(
     (ref) =>
       ref.key.scopeKind === 'workspace' &&
@@ -3631,6 +3638,21 @@ export function projectPinnedTurnConfigSnapshot(input: {
         ref.key.instanceId === 'default'
     );
   try {
+    // A pinned Turn with no stored model-catalog reference had no matching deployment catalog
+    // entry at admission; clear the overlay catalog so entries added later in live B cannot leak
+    // into pinned Provider metadata when resolution.applyTo replays the pinned Provider.
+    if (!hasPinnedModelCatalog) {
+      overlayManager.publishCommittedConfigRevision(
+        {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'model-catalog',
+          instanceId: 'default',
+        },
+        null,
+        true
+      );
+    }
     // A pinned Turn with no stored workspace.data-sources reference had no data sources at
     // admission; clear the overlay catalog so a repository added later in live B cannot leak.
     if (!hasPinnedDataSources) {
