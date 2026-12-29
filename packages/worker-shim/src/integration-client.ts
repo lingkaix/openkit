@@ -528,7 +528,8 @@ export class SandboxIntegrationClient {
         !isRecord(body.result.structuredContent)
       )
         throw new Error('Action outcome unknown.');
-      const output = JSON.stringify(body.result.structuredContent);
+      const result = body.result.structuredContent;
+      const output = JSON.stringify(result);
       if (
         containsExactCredentialValue(output, [
           turn.capabilityToken,
@@ -539,6 +540,25 @@ export class SandboxIntegrationClient {
         ])
       )
         throw new Error('Action output refused.');
+      const { isError } = body.result;
+      if (result.status === 'pending-approval') {
+        const { requestId, nextStep } = result;
+        if (
+          reply.status === 200 &&
+          isError === true &&
+          (params.name === 'action_read' || params.name === 'action_call') &&
+          Object.keys(result).length === 3 &&
+          typeof requestId === 'string' &&
+          requestId.trim() &&
+          requestId !== id &&
+          typeof nextStep === 'string' &&
+          nextStep.trim()
+        )
+          return { outcome: 'pending-approval', requestId, nextStep };
+        throw new Error('Action outcome unknown.');
+      }
+      if (isError !== undefined && isError !== false) throw new Error('Action outcome unknown.');
+      return { outcome: 'success', result };
     });
     return turn.actions.then(async (actions) => {
       if (!current()) {

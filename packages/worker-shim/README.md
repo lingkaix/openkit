@@ -24,7 +24,7 @@ What a Worker, a Sandbox and a Worker incarnation promise is defined in [Sandbox
 - `src/live-report.ts`: the contract and adapter versions that this image reports to Core.
 - `src/runtime-capture.ts`, `src/codex-runtime-capture.ts`, `src/adapters/pi-runtime-capture.ts`: the native records that a Turn keeps as evidence.
 - `src/credential-helper-*.ts`, `src/credential-ssh-agent.ts`: the Git, Docker, AWS, Kubernetes and Google credential helpers and the SSH agent. One executable, `dist/credential-helper-cli.js`, serves all helper names in `package.json`.
-- `src/action-client.ts`: the private socket for the [OpenKit Actions Skill](../../skills/openkit-actions/SKILL.md).
+- `src/action-client.ts`: the private socket for the [OpenKit Actions Skill](../../skills/openkit-actions/SKILL.md). The integration client checks the Turn and reply identity before forwarding a result. For a pending read or write it passes only the approval request ID and Core’s instructions with the pending outcome.
 - `src/neutral-worker-identity.txt`: the only text of the default Worker identity. Adapters project it through each runtime's own prompt mechanism, and a prompt that the user wrote wins. A runtime that cannot give the user's prompt this priority does not get the default identity.
 
 ## Adapters

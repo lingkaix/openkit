@@ -254,6 +254,17 @@ function main() {
       if (args.root === REPO_ROOT && !args.report) {
         checkLifecycleRepository();
         checkCoreBuild();
+        const shim = 'packages/worker-shim/src';
+        const retiredReplies = [
+          ['integration-client.ts', 'body.result.isError ||'],
+          ['action-client.ts', "JSON.stringify({ outcome: 'success', result })"],
+        ].filter(([file, call]) =>
+          readFileSync(join(REPO_ROOT, shim, file), 'utf8').includes(call)
+        );
+        if (retiredReplies.length)
+          throw Error(
+            `Retired Action replies: ${retiredReplies.map(([file, call]) => `${file}: ${call}`).join(', ')}. Allowed modules: []`
+          );
         const byteRoute = 'apps/nanocore/src/hosts/nanohost-transport-objects.ts';
         const routeSource = readFileSync(join(REPO_ROOT, byteRoute), 'utf8');
         const retiredPaths = ['function isNormalizedRelativePath(', 'encoded.length > 1536'].filter(

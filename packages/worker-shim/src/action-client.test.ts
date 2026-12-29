@@ -37,6 +37,8 @@ it('relays only the selected Action Skill through one Turn and cuts an outstandi
     inferenceToken: 'test-inf',
   };
   const entries: unknown[] = [];
+  let approval: { requestId: string; nextStep: string } | undefined;
+  let foreignReply = false;
   const pending = Promise.withResolvers<void>();
   const bridge = createServer();
   bridge.on('stream', (stream: ServerHttp2Stream, headers) => {
@@ -53,6 +55,20 @@ it('relays only the selected Action Skill through one Turn and cuts an outstandi
         method: rpc.method,
         params: rpc.params,
       });
+      if (approval) {
+        stream.respond({ ':status': 200 });
+        stream.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: foreignReply ? 'foreign' : rpc.id,
+            result: {
+              isError: true,
+              structuredContent: { status: 'pending-approval', ...approval },
+            },
+          })
+        );
+        return;
+      }
       if (rpc.params.name === 'action_call') {
         pending.resolve();
         return;
@@ -167,6 +183,38 @@ it('relays only the selected Action Skill through one Turn and cuts an outstandi
     await integration.clearTurnRouteTokens(launch);
     expect(await cli(installed, 'list', query)).toEqual({ code: 1, outcome: 'unavailable' });
     expect(entries).toHaveLength(6);
+    await integration.bindTurnRouteTokens(
+      launch,
+      tokens,
+      undefined,
+      selectActionClient(skills, servers, signal)
+    );
+    for (const [command, nextStep] of [
+      ['read', 'This request ends when this Turn ends.'],
+      ['call', 'The outcome arrives as input of a later Turn.'],
+    ] as const) {
+      approval = { requestId: `ap_${command}`, nextStep };
+      const before = entries.length;
+      expect(await cli(installed, command, readArgs)).toEqual({
+        code: 1,
+        outcome: 'pending-approval',
+        ...approval,
+      });
+      expect(entries.slice(before)).toMatchObject([
+        { params: { name: `action_${command}`, arguments: readArgs } },
+      ]);
+    }
+    const unknown = { code: 1, outcome: 'unknown' };
+    expect(await cli(installed, 'list', query)).toEqual(unknown);
+    expect(await cli(installed, 'describe', pin)).toEqual(unknown);
+    approval = { requestId: 'ap_bad', nextStep: '' };
+    expect(await cli(installed, 'call', readArgs)).toEqual(unknown);
+    approval = { requestId: 'ap_not_public', nextStep: tokens.controlToken };
+    expect(await cli(installed, 'read', readArgs)).toEqual(unknown);
+    approval = { requestId: 'ap_other', nextStep: 'Do not retry.' };
+    foreignReply = true;
+    expect(await cli(installed, 'call', readArgs)).toEqual(unknown);
+    await integration.clearTurnRouteTokens(launch);
   } finally {
     await integration.close();
     socket.destroy();

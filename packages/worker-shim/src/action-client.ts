@@ -49,7 +49,10 @@ function parseRequest(bytes: Buffer) {
 type Relay = (
   params: NonNullable<ReturnType<typeof parseRequest>>,
   signal: AbortSignal
-) => Promise<unknown>;
+) => Promise<
+  | { outcome: 'success'; result: Record<string, unknown> }
+  | { outcome: 'pending-approval'; requestId: string; nextStep: string }
+>;
 
 /** Accept a single bounded JSON request terminated by EOF. Never forward errors or retry a lost reply. */
 async function serve(socket: Socket, maxBytes: number, relay: Relay, signal: AbortSignal) {
@@ -71,6 +74,7 @@ async function serve(socket: Socket, maxBytes: number, relay: Relay, signal: Abo
     sent = true;
     const result = await relay(params, signal);
     signal.throwIfAborted();
+    const reply = JSON.stringify(result);
     if (Buffer.byteLength(reply) > maxBytes) throw new Error();
     socket.end(reply);
   } catch {
