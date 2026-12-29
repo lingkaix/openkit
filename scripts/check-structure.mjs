@@ -221,6 +221,28 @@ export function findMissingBaselinePaths(repoRoot, baseline) {
   return [...new Set(missing)];
 }
 
+/** Vitest consumes the shipped workers. Allowed modules for the alternate filenames: []. */
+function checkCoreBuild() {
+  const read = (path) => readFileSync(join(REPO_ROOT, 'apps/nanocore', path), 'utf8');
+  const retired = [];
+  // The shipping builder belongs in scripts/build-control-store-worker.mjs.
+  // The synthetic coverage subject in test-support/coverage-v8-core.test.ts uses esbuild independently.
+  const setup = read('vitest-worker-setup.mjs');
+  for (const symbol of ['esbuild', 'buildControlStoreWorker', 'buildFileWorker']) {
+    if (setup.includes(symbol)) retired.push(`vitest-worker-setup.mjs: ${symbol}`);
+  }
+  for (const [path, file] of [
+    ['src/storage/core-write-entry.ts', 'storage-worker-entry.mjs'],
+    ['src/storage/file-worker-client.ts', 'file-worker-entry.mjs'],
+  ]) {
+    if (setup.includes(file) || read(path).includes(file)) retired.push(file);
+  }
+  // The independent import in e2e/task-mode-real-worker-runner.mjs is outside Core boot.
+  if (/\b(?:from|import)\s*['"]undici['"]/u.test(read('src/catalog/skill-ecosystem-source.ts')))
+    retired.push('skill-ecosystem-source.ts: load undici only on download');
+  if (retired.length) throw Error(`Retired Core build paths: ${retired.join(', ')}`);
+}
+
 function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.init && existsSync(args.baseline)) {
@@ -229,7 +251,10 @@ function main() {
   }
   if (args.checkNamedPaths || resolve(args.root) === resolve(REPO_ROOT)) {
     try {
-      if (args.root === REPO_ROOT && !args.report) checkLifecycleRepository();
+      if (args.root === REPO_ROOT && !args.report) {
+        checkLifecycleRepository();
+        checkCoreBuild();
+      }
       assertNamedPathsExist(args.root);
     } catch (error) {
       console.error(error.message);
