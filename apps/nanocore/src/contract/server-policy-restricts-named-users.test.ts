@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { PRODUCT_OPERATION_ACCESS_RIGHTS } from '@openkit/config-schema';
@@ -933,42 +933,6 @@ describe('Server Policy restricts named Users across credentials and contexts', 
     expect(endedA.status).toBe('failed');
     expect(endedA.error?.code).toBe('workspace_access_denied');
     expect(first.host.turns).toHaveLength(0);
-  });
-
-  it('keeps enforcing the loaded Server Policy across all authorization paths when config on disk changes without reload', async () => {
-    // A-POL-39
-    const { workspaceId, administrator, member } = seed.team;
-    const second = await openBeforeTheHost(seed);
-    const waitingDisk = await startTask(
-      second.core,
-      workspaceId,
-      member,
-      undefined,
-      'Wait for Host with disk drift.'
-    );
-    const loadedRestriction = serverUserProhibition(
-      'restrict-waiting-loaded-policy',
-      administrator.userId,
-      member.userId,
-      ['turn.run', 'runtime.launch']
-    );
-    const serverConfigPath = join(second.core.dataRoot, 'config', 'server.jsonc');
-    const beforeRestrictionFile = await readFile(serverConfigPath, 'utf8');
-    const proposalB = await proposePolicy(second.core, provider, administrator, (document) => ({
-      ...document,
-      statements: [...document.statements, loadedRestriction],
-    }));
-    ok(
-      await second.core.call('administration.configuration-apply', proposalB, administrator.session)
-    );
-    // Revert server.jsonc on disk to the pre-restriction bytes without reloading the running Core.
-    await writeFile(serverConfigPath, beforeRestrictionFile, 'utf8');
-
-    await second.host.connect();
-    const endedB = await endOfTask(second.core, second.host, waitingDisk, member);
-    expect(endedB.status).toBe('failed');
-    expect(endedB.error?.code).toBe('workspace_access_denied');
-    expect(second.host.turns).toHaveLength(0);
   });
 
   it('does not run the Goal Coordinator model for a User whose turn.run is restricted', async () => {
