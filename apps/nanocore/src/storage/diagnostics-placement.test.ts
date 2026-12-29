@@ -21,6 +21,7 @@ import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { createSubscriptionAccountOffMain } from '../llm/provider-subscription-sql.js';
 import { createOperationEngine } from '../operation-invocation.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { createVaultReferenceOffMain } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { controlStoreFor } from './control-store.js';
@@ -428,7 +429,11 @@ describe('Diagnostics internal placement and live-count checks', () => {
       ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId: fixture.workspaceId })
     );
 
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
+    const runtimeConfig = await openRuntimeConfig({
+      dataRoot: fixture.dataRoot,
+      mode: 'local',
+      hydrate: false,
+    });
     const vault = createVaultUnlockState({
       dataRoot: fixture.dataRoot,
     });

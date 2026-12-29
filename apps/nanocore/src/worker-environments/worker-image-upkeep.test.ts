@@ -14,6 +14,7 @@ import type { PairedWorkerImage } from '../diagnostics/release-identity.js';
 import { reportWorkerImageNotice } from '../diagnostics/setup.js';
 import * as defaults from '../hosts/nanohost-desired-objects-storage-ops.js';
 import * as policy from '../policy/worker-environment-maintenance.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { activeWorkerDigest, planWorkerImageSelection } from './worker-environment-activation.js';
 import type { SelectedAgentConfigurationSnapshot } from './worker-environment-preparation.js';
 import * as storage from './worker-environment-storage-ops.js';
@@ -63,9 +64,9 @@ afterEach(() => {
 });
 
 const platform = { os: 'linux', architecture: 'amd64' };
-function configured(ref: string, app: PairedWorkerImage = release) {
+async function configured(ref: string, app: PairedWorkerImage = release) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-image-'));
-  const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+  const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
   const snapshot = runtimeConfig.current();
   const current = vi.spyOn(runtimeConfig, 'current');
   function publish(image: string) {
@@ -114,7 +115,7 @@ function configured(ref: string, app: PairedWorkerImage = release) {
 it.each([release.reference, digest('3')])(
   'uses only a proved platform for the release index %s',
   async (ref) => {
-    const f = configured(ref);
+    const f = await configured(ref);
     try {
       // Manual activation can use the platform of the Host that inspected the new image.
       expect(await activeWorkerDigest(f.dataRoot, f.agent.runtime.image, release, platform)).toBe(
@@ -157,7 +158,7 @@ const settled = (imageDigest: string) => ({
 it.each([release.reference, digest('3')])(
   'leaves a fresh release index silent and records the platform when the Host settles %s',
   async (ref) => {
-    const f = configured(ref);
+    const f = await configured(ref);
     try {
       await f.upkeep.recordActive();
       expect(f.record).not.toHaveBeenCalled();
@@ -176,7 +177,7 @@ it.each([release.reference, digest('3')])(
 );
 
 it('reports a failed history write even when the release platform is known', async () => {
-  const f = configured(target);
+  const f = await configured(target);
   try {
     f.record.mockRejectedValue(new Error('history unavailable'));
     await f.upkeep.recordActive();
@@ -192,7 +193,7 @@ it('reports a failed history write even when the release platform is known', asy
 it.each([digest('3'), release.reference, target, `${repository}@${target}`])(
   'uses the stored platform after an App change for %s',
   async (ref) => {
-    const f = configured(ref, later);
+    const f = await configured(ref, later);
     try {
       const index = ref.endsWith(digest('3'));
       f.read.mockImplementation(async (_, query) => {
@@ -215,7 +216,7 @@ it.each([digest('3'), release.reference, target, `${repository}@${target}`])(
 it.each([digest('3'), release.reference])(
   'does not treat an unproved former release index as a platform: %s',
   async (ref) => {
-    const f = configured(ref, later);
+    const f = await configured(ref, later);
     try {
       await f.upkeep.recordActive();
       await f.upkeep.select();
@@ -234,7 +235,7 @@ it.each([digest('3'), release.reference])(
 it.each([release.reference, digest('3'), target])(
   'remembers the platform and not the index at startup for %s',
   async (ref) => {
-    const f = configured(ref);
+    const f = await configured(ref);
     try {
       f.read.mockResolvedValue({
         defaults: { imageDigest: target, defaultsDigest: digest('5'), values: {} },
@@ -250,7 +251,7 @@ it.each([release.reference, digest('3'), target])(
 );
 
 it('a manual rollback blocks a used release, not a genuinely newer unused release', async () => {
-  const f = configured(`${repository}@${digest('9')}`);
+  const f = await configured(`${repository}@${digest('9')}`);
   try {
     const previous = await activeWorkerDigest(f.dataRoot, f.agent.runtime.image, release, platform);
     expect(previous).toBeNull();
@@ -296,7 +297,7 @@ it('a manual rollback blocks a used release, not a genuinely newer unused releas
 it.each([true, false])(
   'reconciles a notice with the image after reload during inspection (changed: %s)',
   async (changed) => {
-    const f = configured(old);
+    const f = await configured(old);
     try {
       f.read.mockResolvedValue({
         defaults: { imageDigest: old, defaultsDigest: digest('5'), values: {} },
@@ -423,7 +424,7 @@ it('keeps published notices across reload only for continuous Agent and image se
 });
 
 it('checks the live selection after a Host wait ends offline', async () => {
-  const f = configured(old);
+  const f = await configured(old);
   try {
     f.exchange.waitForSessionReady.mockImplementation(async () => {
       f.publish(release.reference);
@@ -506,7 +507,7 @@ it('keeps a manual rollback made during preparation even when the restored selec
 });
 
 it('does not report an offline update failure for an unproved or custom pin', async () => {
-  const f = configured(old);
+  const f = await configured(old);
   try {
     f.exchange.waitForSessionReady.mockRejectedValue(new Error('offline'));
     await f.upkeep.select();
