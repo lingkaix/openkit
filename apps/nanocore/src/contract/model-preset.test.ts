@@ -101,7 +101,8 @@ async function applyPresets(core: Core, document: Record<string, unknown>, reaso
   );
 }
 
-it('A-MED-41 sends the next Assistant request in preset order on immediate apply and keeps the edit on restart', async () => {
+// A-MED-41
+it('sends the next Assistant request in preset order on immediate apply and keeps the edit on restart', async () => {
   const upstream = await startModelProvider();
   const dataRoot = await copyRoot(team.dataRoot);
   const start = () =>
@@ -233,7 +234,8 @@ it('A-EVO-87/88 refuses ambiguous selection and paid-before-subscription entries
   }
 }, 120_000);
 
-it('A-MED-41 retains live routes when singleton preset removal is refused', async () => {
+// A-MED-41
+it('retains live routes when singleton preset removal is refused', async () => {
   const dataRoot = await copyRoot(team.dataRoot);
   const start = () => startCore({ dataRoot, mode: 'server' });
   const core = await start();
