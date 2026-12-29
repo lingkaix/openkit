@@ -544,6 +544,10 @@ test('routes the selected artifact version from the phone without submitting', a
     await page
       .getByRole('textbox', { name: 'Message' })
       .fill('Continue from the selected exact version.');
+    const catalogBeforeSubmit = await client.operations['conversation.targets']({
+      workspaceId: workspace.id,
+      threadId: handoff.receivingThreadId,
+    });
     const sending = page.waitForResponse(
       (response) => new URL(response.url()).pathname === '/api/app/operations/conversation.submit'
     );
@@ -552,11 +556,9 @@ test('routes the selected artifact version from the phone without submitting', a
     expect(sent.status()).toBe(202);
     const payload = sent.request().postDataJSON();
     expect(payload.artifactRefs).toEqual([{ artifactId: imported.artifactId, artifactVersion: 1 }]);
-    const catalog = await client.operations['conversation.targets']({
-      workspaceId: workspace.id,
-      threadId: handoff.receivingThreadId,
-    });
-    const admitted = catalog.targets.find((target) => target.targetRef === payload.targetRef);
+    const admitted = catalogBeforeSubmit.targets.find(
+      (target) => target.targetRef === payload.targetRef
+    );
     expect(admitted?.availability).toBe('available');
     expect(['new-task-worker', 'warm-worker', 'running-worker']).toContain(admitted?.kind);
     expect(runtimeErrors).toEqual([]);
