@@ -825,6 +825,7 @@ export function defineOwnerStorageOperations<
       owner === 'Vault' &&
       [
         'vault.claim',
+        'vault.material.read',
         'vault.share.create',
         'vault.share.list',
         'vault.grant.create',
@@ -839,6 +840,7 @@ export function defineOwnerStorageOperations<
       spec.readsCore &&
       !isVaultDecision &&
       !grantCommand &&
+      !(owner === 'Vault' && spec.kind === 'write' && spec.op === 'vault.reference.advance') &&
       (spec.families.length !== 1 || !['workspace', 'nanohost', 'user'].includes(spec.families[0]))
     ) {
       throw new Error(

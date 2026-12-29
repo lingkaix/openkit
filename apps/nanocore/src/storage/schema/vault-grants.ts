@@ -70,6 +70,12 @@ export const vaultGrants = sqliteTable(
     field: text('field'),
     destination: text('destination'),
     connectionId: text('connection_id'),
+    /** Set together only for the authorized replacement program. */
+    replacementProgram: text('replacement_program'),
+    replacementRelease: text('replacement_release'),
+    replacementConnection: text('replacement_connection'),
+    replacementAccount: text('replacement_account'),
+    replacementAuthor: text('replacement_author'),
     shareId: text('share_id'),
     endedAt: text('ended_at'),
     /** Workspace grants only. */

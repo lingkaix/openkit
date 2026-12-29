@@ -21,6 +21,7 @@ export function liveExpiry(expiresAt: string | null | undefined, now: number) {
 /** An imported decision, ended grant or expired term authorizes no delivery, even on an open transport. */
 export function grantUseRefusal(grant: VaultGrantRecord, now: number) {
   if (
+    grant.replacement ||
     grant.issuance !== 'target' ||
     !isTargetIssuedEffectAuthority(grant.grantId) ||
     (grant.approvalId !== null &&

@@ -31,6 +31,7 @@ import {
   isCredentialUsableInTx,
   isCurrentDeploymentAdministratorInTx,
   resolveSessionDeploymentAdminTokenIdInTx,
+  txAuthorityReader,
 } from '../auth/identity-tx.js';
 import { loadBootConfig } from '../config/boot-config.js';
 import {
@@ -57,10 +58,13 @@ import {
   authorizeServerCaller,
   authorizeWorkspaceCaller,
   CORE_CALLER,
+  readActiveMemberRevision,
 } from '../storage/storage-caller.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
+import { isServerPolicyAuthorEligible } from './authority-evaluator.js';
 import { RETIRED_SWITCH_ALIASES } from './compiled-policy.js';
 import {
+  delegatedRefreshAllowance,
   isPolicyRestriction,
   isServerUserProhibitionStatement,
   type PolicyStatement,
@@ -99,6 +103,7 @@ import {
   canPersonChangePolicy,
   evaluatedRulesOfKernelDecision,
   evaluatePolicyKernel,
+  type ProductAccessTarget,
   policyScopeContains,
 } from './workspace-access.js';
 
@@ -1871,6 +1876,113 @@ export function readActiveCompiledPolicyInTx(
     compiled,
     shippedDefaultsApply,
   };
+}
+
+/** A private grant requires a current human. Later program uses recheck that human without retaining a credential. */
+export function requireVaultReplacementAuthorityInTx(
+  ctx: StorageReadContext,
+  owner: {
+    ownerScope: 'server' | 'workspace' | 'user';
+    workspaceId?: string | null | undefined;
+    userId?: string | null | undefined;
+  },
+  humanId: string,
+  evidence: { kind: 'grant'; actor: StoragePolicyActor } | { kind: 'use' }
+) {
+  function denied(): never {
+    throw new StorageOperationRefusalError('forbidden', {
+      owner: 'Policy',
+      check: 'vault-replacement-authority',
+      stage: 'authorize',
+    });
+  }
+  const core = ctx.scope === 'core' ? ctx.tx : ctx.coreTx;
+  if (!core) denied();
+  const reader = txAuthorityReader(core);
+  if (!reader.isUserActive(humanId)) denied();
+  const now = new Date();
+  const authorCurrent = (id: string) => isServerPolicyAuthorEligible(reader, id, now);
+  const actor = evidence.kind === 'grant' ? evidence.actor : null;
+  if (actor) {
+    if (
+      actor.kind === 'token' ||
+      actor.userId !== humanId ||
+      (actor.kind === 'session' && !actor.sessionId)
+    )
+      denied();
+    verifyLocalActor(core, actor, ctx.coreMode !== 'local');
+    if (!isCredentialUsableInTx(core, toRuntimeActor(actor), now)) denied();
+  }
+  const administrator = actor
+    ? isCurrentDeploymentAdministratorInTx(core, toRuntimeActor(actor), now)
+    : authorCurrent(humanId);
+  const document = readActiveCompiledPolicyInTx(core, { kind: 'server' }).revision.document;
+  const serverPolicy = { document, now: now.getTime() };
+  const facts = {
+    userId: humanId,
+    activeUser: true,
+    administrator,
+    credential: {
+      kind: actor?.kind ?? 'retained-author',
+      current: true,
+      workspaceBound: true,
+      readOnly: false,
+    },
+  } as const;
+  let target: ProductAccessTarget;
+  if (owner.ownerScope === 'workspace') {
+    const id = owner.workspaceId;
+    if (!id || ctx.scope !== 'workspace' || ctx.dbKey !== `workspace:${id}`) denied();
+    verifyOwningWorkspaceInTx(core, ctx.tx, id);
+    const [workspace] = readRevisionGenerationContextInTx(core, [id]).workspaces;
+    if (
+      !workspace ||
+      workspace.activeDbGeneration !== ctx.generation ||
+      readActiveMemberRevision(ctx.tx, id, humanId) === null ||
+      readActiveMemberRevision(ctx.tx, id, workspace.ownerUserId) === null
+    )
+      denied();
+    target = {
+      kind: 'workspace',
+      workspaceId: id,
+      active: true,
+      membership: workspace.ownerUserId === humanId ? 'owner' : 'member',
+    };
+    const delegatedRefresh = delegatedRefreshAllowance(
+      document,
+      id,
+      serverPolicy.now,
+      authorCurrent
+    );
+    if (
+      evaluatePolicyKernel({
+        facts,
+        target,
+        operation: 'vault.delegate-refresh',
+        mutating: true,
+        serverPolicy,
+        delegatedRefresh,
+      }).effect !== 'allow'
+    )
+      denied();
+  } else if (owner.ownerScope === 'user') {
+    if (ctx.scope !== 'user' || owner.userId !== humanId) denied();
+    target = { kind: 'user', active: true };
+  } else {
+    if (ctx.scope !== 'core' || !administrator) denied();
+    target = { kind: 'server', family: 'mcp' };
+  }
+  const operation =
+    owner.ownerScope === 'user'
+      ? 'vault.write'
+      : owner.ownerScope === 'server'
+        ? 'api.call'
+        : 'vault.admin';
+  if (
+    evaluatePolicyKernel({ facts, target, operation, mutating: true, serverPolicy }).effect !==
+    'allow'
+  )
+    denied();
 }
 
 /** Ensures a plain `isEntityId('aud', ...)` check is re-exported for Policy tests if needed. */

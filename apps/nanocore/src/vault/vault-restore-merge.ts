@@ -690,6 +690,7 @@ export function keepCurrentVault(
     if (material) {
       if (material.material_version !== item.current_version)
         throw new Error('Vault value version does not match its item.');
+      mapVaultSessionRow(material);
       continue;
     }
     writeRestoredVaultRow(copy, 'vault_references', {
