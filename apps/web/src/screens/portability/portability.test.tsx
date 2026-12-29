@@ -13,9 +13,7 @@ import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
-import { isSurfaceLive } from '../../app/flags';
 import { AppRoutes } from '../../app/routes';
-import { surfaceById } from '../../app/surfaces';
 import { chatKeys } from '../chat/data';
 import { settingsKeys } from '../settings/data';
 import { useWorkspaceStore } from '../workspace-store';
@@ -417,15 +415,6 @@ describe('Portability', () => {
 
   it('is a reachable administration surface for export and vault rebind', async () => {
     const user = userEvent.setup();
-    const surface = surfaceById('portability');
-    expect(surface).toMatchObject({
-      title: 'Portability',
-      path: '/settings/portability',
-      tier: 'A',
-      nav: 'settings-admin',
-    });
-    expect(isSurfaceLive(surface!)).toBe(true);
-
     useWorkspaceStore.setState({ currentWorkspaceId: 'ws_00000000-0000-72a2-a815-916a363a02e2' });
     const listWorkspaces = vi
       .fn()

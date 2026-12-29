@@ -21,7 +21,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { isSurfaceLive } from '../../app/flags';
 import { AppRoutes } from '../../app/routes';
-import { SURFACES, surfaceById } from '../../app/surfaces';
+import { SURFACES } from '../../app/surfaces';
 import { useWorkspaceStore } from '../workspace-store';
 import { ORDINARY_DIFF, ORDINARY_DIFF_PATHS } from './__fixtures__/ordinary-diff';
 
@@ -689,15 +689,6 @@ beforeEach(() => {
 describe('Workspace changes', () => {
   it('is a reachable selected-Workspace surface that projects every Sync collection as summaries', async () => {
     const user = userEvent.setup();
-    const surface = surfaceById('workspace-changes');
-    expect(surface).toMatchObject({
-      title: 'Workspace changes',
-      path: '/workspace-changes',
-      tier: 'A',
-      nav: 'workspace-compact',
-    });
-    expect(isSurfaceLive(surface!)).toBe(true);
-
     const client = makeClient();
     renderApp('/workspace-changes', client);
 

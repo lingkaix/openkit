@@ -504,11 +504,6 @@ export const SURFACES: Surface[] = [
   },
 ];
 
-/** Look up a surface by id. */
-export function surfaceById(id: string): Surface | undefined {
-  return SURFACES.find((s) => s.id === id);
-}
-
 /** Surfaces in a given sidebar group, in declaration order. */
 export function surfacesInGroup(group: NavGroup, workspaceKind?: string): Surface[] {
   return SURFACES.filter((s) => {

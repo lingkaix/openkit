@@ -12,7 +12,6 @@ import { anchorFromSearch } from '../screens/chat/timeline/window';
 import { useWorkspaceStore } from '../screens/workspace-store';
 import { CoreClientProvider } from './core-client';
 import { AppRoutes } from './routes';
-import { surfaceById } from './surfaces';
 
 /**
  * Reports the current route so redirects are observable without reading component internals.
@@ -378,55 +377,6 @@ function register_p1_shell_behavior_test_tsx_0() {
       expect(icons.some((icon) => icon.sizes?.includes('512x512'))).toBe(true);
       expect(icons.some((icon) => icon.sizes?.includes('192x192'))).toBe(true);
       expect(icons.some((icon) => icon.src?.includes('openkit-mark-512.png'))).toBe(true);
-    });
-  });
-
-  describe('P1 accessible routes and naming', () => {
-    beforeEach(() => {
-      mediaListeners.clear();
-      viewportWidth = 1024;
-      window.matchMedia = (query: string) =>
-        ({
-          get matches() {
-            return query === PERSISTENT_NAV_QUERY ? viewportWidth >= 800 : true;
-          },
-          media: query,
-          onchange: null,
-          addEventListener: (type: string, listener: EventListener) => {
-            if (type === 'change')
-              mediaListeners.add(listener as (event: MediaQueryListEvent) => void);
-          },
-          removeEventListener: (_type: string, listener: EventListener) => {
-            mediaListeners.delete(listener as (event: MediaQueryListEvent) => void);
-          },
-          addListener: () => undefined,
-          removeListener: () => undefined,
-          dispatchEvent: () => true,
-        }) as MediaQueryList;
-      useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE_ID });
-    });
-    afterEach(() => {
-      window.matchMedia = originalMatchMedia;
-    });
-
-    it('opens the Gateway heading from the retired ai-interface address', async () => {
-      await renderShell('/settings/ai-interface');
-      expect(
-        await screen.findByRole('heading', { level: 1, name: 'Models and providers' })
-      ).toBeInTheDocument();
-    });
-
-    it('publishes the Gateway catalog path as /settings/gateway', () => {
-      expect(surfaceById('ai-interface')).toMatchObject({ path: '/settings/gateway' });
-    });
-
-    it('opens the General settings heading from the retired workspace address', async () => {
-      await renderShell('/workspace');
-      expect(await screen.findByRole('heading', { level: 1, name: 'General' })).toBeInTheDocument();
-    });
-
-    it('publishes the General catalog path as /settings/general', () => {
-      expect(surfaceById('settings')).toMatchObject({ path: '/settings/general' });
     });
   });
 

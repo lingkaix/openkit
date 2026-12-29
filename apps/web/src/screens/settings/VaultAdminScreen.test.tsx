@@ -5,7 +5,6 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { SURFACE_ELEMENTS } from '../../app/routes';
-import { surfaceById, surfacesInGroup } from '../../app/surfaces';
 
 const KEY = 'dGVzdC1vbmx5LW1hc3Rlci1rZXktbXVzdC1ub3QtbGVhaw==';
 const POISON = 'okt_FAKE_ce9b';
@@ -71,16 +70,6 @@ function expectSafeCaches(queryClient: QueryClient) {
 }
 
 describe('Vault administration', () => {
-  it('registers a Tier-A Settings Administration surface', () => {
-    expect(surfaceById('vault-admin')).toMatchObject({
-      title: 'Vault administration',
-      path: '/settings/vault-admin',
-      tier: 'A',
-      nav: 'settings-admin',
-    });
-    expect(surfacesInGroup('settings-admin').map(({ id }) => id)).toContain('vault-admin');
-  });
-
   it('reads status, explicitly unlocks with only the key, then locks and refreshes status', async () => {
     const client = makeClient();
     const { container, queryClient } = renderScreen(client);

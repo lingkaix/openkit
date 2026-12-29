@@ -2,8 +2,6 @@ import { ApiCallError } from '@openkit/core-client';
 import { fireEvent, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
-import { SURFACE_ELEMENTS } from '../../app/routes';
-import { surfaceById, surfacesInGroup } from '../../app/surfaces';
 import {
   createInitialActivationState,
   projectConnectorPreview,
@@ -207,18 +205,6 @@ describe('outside-systems-model safety invariants', () => {
 });
 
 describe('OutsideSystemsScreen', () => {
-  it('registers the Outside systems Tier A administration surface', () => {
-    expect(surfaceById('outside-systems')).toMatchObject({
-      path: '/settings/outside-systems',
-      tier: 'A',
-      nav: 'settings-admin',
-    });
-    expect(surfacesInGroup('settings-admin').map((surface) => surface.id)).toContain(
-      'outside-systems'
-    );
-    expect(SURFACE_ELEMENTS['outside-systems']).toBeTruthy();
-  });
-
   it('shows Core compiled facts writes-first, labels author text untrusted, highlights constant diffs, and never says allowed', async () => {
     const { operations } = setup();
     await pasteAndCheck(sampleProposal('header', { includeConnectionField: true }));

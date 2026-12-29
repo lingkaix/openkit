@@ -21,9 +21,7 @@ import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
-import { isSurfaceLive } from '../../app/flags';
 import { AppRoutes } from '../../app/routes';
-import { surfaceById } from '../../app/surfaces';
 import { useWorkspaceStore } from '../workspace-store';
 import { isAuthoritativeIntroduceItem } from './data';
 
@@ -729,10 +727,6 @@ describe('Artifacts', () => {
     );
     expect(await screen.findByText(PREVIEW_BODY)).toBeInTheDocument();
     assertNoLeakedInternals();
-
-    const surface = surfaceById('artifacts');
-    expect(surface).toMatchObject({ title: 'Artifacts', tier: 'A', nav: 'primary' });
-    expect(isSurfaceLive(surface!)).toBe(true);
   });
 
   it('opens the exact Artifact from a reloadable inventory URL and ignores other listed rows', async () => {

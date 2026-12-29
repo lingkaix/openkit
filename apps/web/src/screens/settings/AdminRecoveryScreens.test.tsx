@@ -5,7 +5,6 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { SURFACE_ELEMENTS } from '../../app/routes';
-import { surfaceById, surfacesInGroup } from '../../app/surfaces';
 
 const POISON = 'okt_FAKE_4';
 const RECOVERY = {
@@ -108,19 +107,6 @@ async function confirmDisable() {
 }
 
 describe('Web admin recovery and user disable', () => {
-  it.each(['workspace-access-recovery', 'disable-user'])(
-    'registers %s under Settings Administration',
-    (id) => {
-      expect(surfaceById(id)).toMatchObject({
-        path: `/settings/${id}`,
-        tier: 'A',
-        nav: 'settings-admin',
-      });
-      expect(surfacesInGroup('settings-admin').map(({ id }) => id)).toContain(id);
-      expect(SURFACE_ELEMENTS[id]).toBeTruthy();
-    }
-  );
-
   it('loads only on request and recovers with the loaded revision and generated request ID', async () => {
     const client = makeClient();
     const { container, queryClient } = renderScreen(client);

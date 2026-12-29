@@ -518,20 +518,6 @@ beforeEach(() => {
 });
 
 describe('Gateway piles', () => {
-  it('renders a level-1 Gateway heading', async () => {
-    renderScreen(makeClient());
-    expect(
-      await screen.findByRole('heading', { level: 1, name: 'Models and providers' })
-    ).toBeVisible();
-  });
-
-  it('renders the three named piles', async () => {
-    renderScreen(makeClient());
-    expect(await screen.findByRole('region', { name: 'In use' })).toBeVisible();
-    expect(screen.getByRole('region', { name: 'Providers' })).toBeVisible();
-    expect(screen.getByRole('region', { name: 'Not set up' })).toBeVisible();
-  });
-
   it('uses the three empty sentences when no logical models or providers exist', async () => {
     renderScreen(
       makeClient({

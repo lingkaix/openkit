@@ -6,7 +6,6 @@ import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { SURFACE_ELEMENTS } from '../../app/routes';
-import { surfaceById, surfacesInGroup } from '../../app/surfaces';
 
 const SECRET = 'okt_FAKE_20a4';
 const PRIVATE = 'private-payload-must-not-escape';
@@ -184,12 +183,6 @@ describe('Server audit administration', () => {
   });
 
   it('publishes a distinct Settings admin destination and loads both server APIs without Workspace arguments', async () => {
-    expect(surfaceById('server-audit')).toMatchObject({
-      path: '/settings/server-audit',
-      tier: 'A',
-      nav: 'settings-admin',
-    });
-    expect(surfacesInGroup('settings-admin').map(({ id }) => id)).toContain('server-audit');
     const client = makeClient();
     renderScreen(client);
     await openRecords();

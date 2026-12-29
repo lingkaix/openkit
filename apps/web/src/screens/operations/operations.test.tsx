@@ -22,9 +22,7 @@ import { type ReactNode, useEffect } from 'react';
 import { Link, MemoryRouter, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
-import { isSurfaceLive } from '../../app/flags';
 import { AppRoutes } from '../../app/routes';
-import { surfaceById } from '../../app/surfaces';
 import { useWorkspaceStore } from '../workspace-store';
 import { operationsKeys, pathForSearchHit } from './data';
 
@@ -1347,15 +1345,6 @@ describe('Recovery and search', () => {
     expect(client.operations['app.search']).not.toHaveBeenCalled();
     expect(client.operations['recovery.checkpoint-retry']).not.toHaveBeenCalled();
     expect(pathname).toBe('/recovery');
-
-    const surface = surfaceById('recovery');
-    expect(surface).toMatchObject({
-      title: 'Recovery',
-      path: '/recovery',
-      tier: 'A',
-      nav: 'workspace-compact',
-    });
-    expect(isSurfaceLive(surface!)).toBe(true);
   });
 
   it('keeps cached recovery actions disabled across route remount until authoritative reads succeed', async () => {

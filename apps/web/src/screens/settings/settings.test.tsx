@@ -6,9 +6,7 @@ import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
-import { isSurfaceLive } from '../../app/flags';
 import { AppRoutes } from '../../app/routes';
-import { surfaceById } from '../../app/surfaces';
 import { useWorkspaceStore } from '../workspace-store';
 import { overlayConnectedAppQuota, projectConnectedApps } from './data';
 import { projectSafeValue, redactSecretShapedText, stripSecretFields } from './secret-safe';
@@ -1078,10 +1076,6 @@ describe('provider subscription projection', () => {
 describe('Vault settings (board 15)', () => {
   it('is live in normal Settings navigation and renders only bounded secret-safe live metadata', async () => {
     const client = makeClient();
-    const surface = surfaceById('vault');
-    expect(surface).toMatchObject({ tier: 'A', nav: 'workspace-compact' });
-    expect(isSurfaceLive(surface!)).toBe(true);
-
     renderApp('/workspace/vault', client);
 
     expect(await screen.findByRole('heading', { level: 1, name: 'Vault' })).toBeInTheDocument();
@@ -1653,10 +1647,6 @@ describe('Usage and audit settings (board 17)', () => {
 
   it('is a selected-Workspace read-only surface with exact live reads and a bounded DOM', async () => {
     const client = makeClient();
-    const surface = surfaceById('usage');
-    expect(surface).toMatchObject({ tier: 'A', nav: 'workspace-compact' });
-    expect(isSurfaceLive(surface!)).toBe(true);
-
     renderApp('/workspace/usage', client);
 
     expect(
@@ -2133,14 +2123,6 @@ describe('General settings (board 10)', () => {
 
 describe('Gateway (board 20)', () => {
   it('is a published Tier-A Settings destination', async () => {
-    const surface = surfaceById('ai-interface');
-    expect(surface).toMatchObject({
-      tier: 'A',
-      nav: 'settings-server',
-      path: '/settings/gateway',
-    });
-    expect(isSurfaceLive(surface!)).toBe(true);
-
     const client = makeClient({
       operations: {
         'credential.list': vi

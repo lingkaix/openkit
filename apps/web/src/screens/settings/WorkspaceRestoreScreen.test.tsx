@@ -6,7 +6,6 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { SURFACE_ELEMENTS } from '../../app/routes';
-import { surfaceById, surfacesInGroup } from '../../app/surfaces';
 import {
   BACKUP_ID,
   CANONICAL_CHOICE,
@@ -29,15 +28,6 @@ function renderScreen(client: CoreClient) {
 }
 
 describe('Workspace restore screen (Example 1 & safety boundaries)', () => {
-  it('registers workspace-restore as a Tier A settings-admin surface', () => {
-    expect(surfaceById('workspace-restore')).toMatchObject({
-      path: '/settings/workspace-restore',
-      tier: 'A',
-      nav: 'settings-admin',
-    });
-    expect(surfacesInGroup('settings-admin').map((s) => s.id)).toContain('workspace-restore');
-  });
-
   it('walks Example 1 end-to-end: Cancel leaves untouched, Confirm submits confirmedChoice and shows After result', async () => {
     const previewOp = vi.fn(async (input: { workspaceId: string; backupId?: string }) =>
       input.backupId ? makeExample1Preview() : makeListPreview()

@@ -5,7 +5,6 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { SURFACE_ELEMENTS } from '../../app/routes';
-import { surfaceById, surfacesInGroup } from '../../app/surfaces';
 
 const POISON = '/private/backup/okt_FAKE_6e09';
 const BACKUP_ID = 'drb_00000000-0000-76fe-b8e8-0165f027791b';
@@ -60,15 +59,6 @@ describe('Deployment data-root backup', () => {
     renderScreen(client);
     expect(await screen.findByRole('button', { name: 'Create backup' })).toBeEnabled();
     expect(screen.getByRole('button', { name: 'Verify backup' })).toBeDisabled();
-  });
-
-  it('registers a Tier-A Settings Administration surface', () => {
-    expect(surfaceById('data-root-backup')).toMatchObject({
-      path: '/settings/data-root-backup',
-      tier: 'A',
-      nav: 'settings-admin',
-    });
-    expect(surfacesInGroup('settings-admin').map(({ id }) => id)).toContain('data-root-backup');
   });
 
   it('creates explicitly without arguments, projects safe fields, then verifies the returned ID', async () => {

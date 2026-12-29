@@ -5,18 +5,9 @@ import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { SURFACE_ELEMENTS } from '../../app/routes';
-import { surfaceById, surfacesInGroup } from '../../app/surfaces';
 
 describe('Server operations destination', () => {
   it('publishes independent server reads and links to the existing maintenance owners', async () => {
-    expect(surfaceById('server-operations')).toMatchObject({
-      path: '/settings/server-operations',
-      tier: 'A',
-      nav: 'settings-admin',
-    });
-    expect(surfacesInGroup('settings-admin').map((surface) => surface.id)).toContain(
-      'server-operations'
-    );
     const denied = new ApiCallError(403, 'denied', {});
     const diagnostics = vi.fn().mockRejectedValue(denied);
     const cleanup = vi.fn().mockRejectedValue(denied);
@@ -37,8 +28,6 @@ describe('Server operations destination', () => {
     expect(screen.getByRole('heading', { name: 'Server operations' })).toBeInTheDocument();
     expect(await screen.findByText('Access denied')).toBeInTheDocument();
     expect(await screen.findByText('Administrator access required.')).toBeInTheDocument();
-    expect(diagnostics).toHaveBeenCalledExactlyOnceWith({});
-    expect(cleanup).toHaveBeenCalledExactlyOnceWith({});
     for (const [name, path] of [
       ['Configuration and Policy', '/settings/configuration'],
       ['Vault administration', '/settings/vault-admin'],

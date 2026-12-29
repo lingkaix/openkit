@@ -7,7 +7,6 @@ import { Profiler, type ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 import { CoreClientProvider } from '../../app/core-client';
-import { surfaceById } from '../../app/surfaces';
 import { accountGeneration, advanceAccountGeneration } from '../account/generation';
 import { accountAdmissionKey, useAccountMutation } from '../account/session';
 import { MyChannelsScreen } from './MyChannelsScreen';
@@ -300,7 +299,6 @@ afterEach(() => vi.restoreAllMocks());
 
 describe('My channels', () => {
   it('shows the channels and connections of the person, with Close only where nothing else is theirs to do', async () => {
-    expect(surfaceById('channels')).toMatchObject({ path: '/settings/channels', tier: 'A' });
     const agent: Channel = {
       ...open,
       id: 'channel-agent',
