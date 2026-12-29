@@ -401,14 +401,14 @@ function migrationScopeFor(scope: StorageScope) {
  */
 function remainingDeadlineTimeoutMs(
   deadline: AbsoluteMonotonicDeadline | undefined,
-  fallbackMs: number
+  maxWaitMs: number
 ): number {
-  if (!deadline) return fallbackMs;
+  if (!deadline) return maxWaitMs;
   const remaining = Math.floor(remainingTimeMs(deadline));
   if (remaining <= 0) {
     throw new ControlStoreBusyError();
   }
-  return Math.max(1, remaining);
+  return Math.max(1, Math.min(maxWaitMs, remaining));
 }
 
 function admitExistingFileReadOnly(
@@ -696,10 +696,18 @@ export function wireStorageWorker(
 
   /** Reads the selection of a Workspace from Core. Undefined means that this root has no Core database. */
   const readWorkspaceSelection = (
-    workspaceId: string
+    workspaceId: string,
+    deadline?: AbsoluteMonotonicDeadline
   ): { readonly state: string; readonly generation: number | null } | undefined => {
     if (!configuredRoot || !existsSync(coreDbPath(configuredRoot))) return undefined;
-    const core = ensureOpen('core', coreDbPath(configuredRoot), 'core', undefined, 'read').sqlite;
+    const core = ensureOpen(
+      'core',
+      coreDbPath(configuredRoot),
+      'core',
+      undefined,
+      'read',
+      deadline
+    ).sqlite;
     const row = core
       .prepare(
         `SELECT lifecycle_state AS state, active_db_generation AS generation
@@ -765,9 +773,10 @@ export function wireStorageWorker(
     dbKey: string,
     workspaceId: string,
     generation: number,
-    access: Access
+    access: Access,
+    deadline?: AbsoluteMonotonicDeadline
   ): void => {
-    const selection = readWorkspaceSelection(workspaceId);
+    const selection = readWorkspaceSelection(workspaceId, deadline);
     if (
       selection &&
       admittedStates[access].has(selection.state) &&
@@ -872,10 +881,10 @@ export function wireStorageWorker(
   };
 
   /** Creates a person's database on first use, and refuses one that Core knows and that is gone. */
-  const admitUserDatabase = (userId: string): void => {
+  const admitUserDatabase = (userId: string, deadline?: AbsoluteMonotonicDeadline): void => {
     const corePath = coreDbPath(configuredRoot!);
     if (!existsSync(corePath)) return;
-    const core = ensureOpen('core', corePath, 'core', undefined, 'write').sqlite;
+    const core = ensureOpen('core', corePath, 'core', undefined, 'write', deadline).sqlite;
     const state = userDatabaseState(core, configuredRoot!, userId);
     if (state === 'present') recordUserDatabase(core, userId);
     else if (state === 'lost' || !createUserDatabase(core, configuredRoot!, userId))
@@ -883,10 +892,10 @@ export function wireStorageWorker(
   };
 
   /** Refuses a cold NanoHost extension open when the extension store is absent, emptied, or lost. */
-  const admitNanoHostDatabase = (): void => {
+  const admitNanoHostDatabase = (deadline?: AbsoluteMonotonicDeadline): void => {
     const corePath = coreDbPath(configuredRoot!);
     if (!existsSync(corePath)) return;
-    const core = ensureOpen('core', corePath, 'core', undefined, 'read').sqlite;
+    const core = ensureOpen('core', corePath, 'core', undefined, 'read', deadline).sqlite;
     if (nanoHostDatabaseState(core, configuredRoot!) !== 'present') {
       throw new ControlStoreWorkerError('not-open', 'not-committed');
     }
@@ -896,7 +905,10 @@ export function wireStorageWorker(
    * Creates the Server Knowledge store atomically on first write, leaves it absent on read when
    * never created (so audit.server-list creates nothing), and refuses with integrity when lost.
    */
-  const admitServerKnowledgeDatabase = (access: Access): void => {
+  const admitServerKnowledgeDatabase = (
+    access: Access,
+    deadline?: AbsoluteMonotonicDeadline
+  ): void => {
     const corePath = coreDbPath(configuredRoot!);
     if (!existsSync(corePath)) return;
     const core = ensureOpen(
@@ -904,7 +916,8 @@ export function wireStorageWorker(
       corePath,
       'core',
       undefined,
-      access === 'read' ? 'read' : 'write'
+      access === 'read' ? 'read' : 'write',
+      deadline
     ).sqlite;
     const state = serverKnowledgeDatabaseState(core, configuredRoot!);
     if (state === 'present') {
@@ -940,7 +953,7 @@ export function wireStorageWorker(
     const workspaceId = workspaceIdOf(dbKey);
     if (workspaceId !== null) {
       if (frozen.has(workspaceId)) throw new ControlStoreWorkerError('frozen', 'not-committed');
-      assertWorkspaceSelected(dbKey, workspaceId, normalizedGeneration!, access);
+      assertWorkspaceSelected(dbKey, workspaceId, normalizedGeneration!, access, deadline);
     }
 
     const existing = openDbs.get(dbKey);
@@ -996,9 +1009,9 @@ export function wireStorageWorker(
       openDbs.delete(dbKey);
     }
 
-    if (scope === 'user') admitUserDatabase(subjectId);
-    if (scope === 'nanohost') admitNanoHostDatabase();
-    if (scope === 'server-knowledge') admitServerKnowledgeDatabase(access);
+    if (scope === 'user') admitUserDatabase(subjectId, deadline);
+    if (scope === 'nanohost') admitNanoHostDatabase(deadline);
+    if (scope === 'server-knowledge') admitServerKnowledgeDatabase(access, deadline);
 
     const scopedCheck = scopedTargetDbFaultCheck(scope);
     let existingPhysical: { readonly canonicalPath: string; readonly fileIdentity: string };
@@ -1108,7 +1121,7 @@ export function wireStorageWorker(
     deadline?: AbsoluteMonotonicDeadline
   ): OpenDbEntry | null => {
     if (frozen.has(workspaceId)) throw new ControlStoreWorkerError('frozen', 'not-committed');
-    const generation = readWorkspaceSelection(workspaceId)?.generation;
+    const generation = readWorkspaceSelection(workspaceId, deadline)?.generation;
     if (generation === undefined || generation === null) return null;
     const root = join(configuredRoot!, 'workspaces', workspaceId);
     const path = workspaceGenerationPath(root, workspaceId, generation);
@@ -1127,7 +1140,7 @@ export function wireStorageWorker(
     if (frozen.get(workspaceId) !== 'held') {
       throw new ControlStoreWorkerError('frozen', 'not-committed');
     }
-    const selection = readWorkspaceSelection(workspaceId);
+    const selection = readWorkspaceSelection(workspaceId, deadline);
     if (!selection || selection.generation === null) return null;
     if (!admittedStates.read.has(selection.state)) {
       throw new ControlStoreWorkerError('precondition', 'not-committed');
@@ -1325,7 +1338,7 @@ export function wireStorageWorker(
       if (frozen.has(wsId)) {
         throw new ControlStoreWorkerError('frozen', 'not-committed');
       }
-      const selection = readWorkspaceSelection(wsId);
+      const selection = readWorkspaceSelection(wsId, deadline);
       if (
         !selection ||
         selection.generation === null ||
