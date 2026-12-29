@@ -14,6 +14,7 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   GoalActorContextSchema,
   GoalBoardChangeOpSchema,
+  GoalCardOptionalFields,
   GoalModeSchema,
   type GoalSettings,
   GoalSettingsSchema,
@@ -236,15 +237,13 @@ const changes = z.discriminatedUnion('operation', [
     targetThreadId: ThreadIdSchema.optional(),
     workerIntentRevision: revision.optional(),
     description: text,
-    boardOrder: z.int().optional(),
-    ...optionalCardMeta,
+    ...GoalCardOptionalFields,
   }),
   z.strictObject({
     ...card,
     operation: z.literal('goal.card.edit'),
     description: text,
-    boardOrder: z.int().optional(),
-    ...optionalCardMeta,
+    ...GoalCardOptionalFields,
   }),
   z.strictObject({
     ...card,
