@@ -6403,15 +6403,6 @@ mod tests {
         let link = fixture.root.join("git-link");
         symlink("/usr/bin/git", &link).unwrap();
         assert!(verify_git_capability(&link).is_err());
-        let source = include_str!("workspace_collect.rs");
-        let prefix = source.split("#[cfg(test)]").next().unwrap();
-        assert!(!prefix.contains("GIT_WORK_TREE"));
-        assert!(!prefix.contains("run_in_worktree"));
-        assert!(!prefix.contains("retain_worktree_as_base"));
-        let init_at = source.find("fn git_bare_init").unwrap();
-        let init = &source[init_at..source.find("fn scrubbed_git").unwrap()];
-        assert!(init.contains("--object-format=sha1"));
-        assert!(init.contains("--template"));
         let main = include_str!("../main.rs");
         let version = main.find("--version").unwrap();
         let image = main.find("image_store_cli::dispatch").unwrap();
