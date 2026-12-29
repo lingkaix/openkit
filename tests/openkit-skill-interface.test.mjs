@@ -1046,6 +1046,18 @@ test('one catalog covers the checked App API and public Core projection', async 
       .filter((entry) => entry.requiredAccess === requiredAccess)
       .map((entry) => entry.id)
       .sort();
+  const scopedConfig = operationCatalog.filter(
+    ({ id }) => appSchemas.OPERATION_DEFINITIONS[id]?.scope.kind === 'config-scope'
+  );
+  assert.deepEqual(scopedConfig.map(({ id }) => id).sort(), [
+    'config.apply',
+    'config.list',
+    'config.list-revisions',
+    'config.read',
+    'config.validate',
+  ]);
+  for (const { id, requiredAccess } of scopedConfig)
+    assert.equal(requiredAccess, 'authenticated user', id);
   assert.deepEqual(
     idsWithAccess('deployment admin: implicit local actor or server-admin bearer token'),
     [
