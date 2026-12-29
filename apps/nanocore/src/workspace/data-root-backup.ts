@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { lstat, readdir, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, relative, sep } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import {
   DATA_ROOT_BACKUP_FORMAT_VERSION,
   type DataRootBackupManifest,
@@ -34,7 +34,12 @@ import {
   verifyServerOwnerRestoreCopy,
 } from '../storage/db.js';
 import { WorkerTaskError } from '../storage/file-worker-error.js';
-import { readDataRootLayoutMarker, serverOwnerRelativePath } from '../storage/fs-layout.js';
+import {
+  readDataRootLayoutMarker,
+  serverOwnerRelativePath,
+  workspaceGenerationPath,
+  workspaceLiveDir,
+} from '../storage/fs-layout.js';
 import {
   assertNativeBaseline,
   backupVersionMismatchMessage,
@@ -95,6 +100,48 @@ class MissingRecordedServerOwnerError extends Error {
   constructor(readonly ownerPath: string) {
     super(`Restore backup is missing its recorded Server owner: ${ownerPath}.`);
   }
+}
+
+/** Non-deleted Workspace registry row required from a captured Core database. */
+export interface CapturedWorkspaceRegistryRow {
+  readonly workspace_id: string;
+  readonly owner_user_id: string;
+  readonly status: string;
+  readonly lifecycle_state: string;
+  readonly active_db_generation: number | null;
+  readonly revision: number;
+}
+
+/**
+ * Single owner of the non-deleted Workspace registry selection for backup admission and staged
+ * whole-deployment restore reconciliation (`ENG-UNIFIED-MECHANISM-1229`).
+ */
+export function selectCapturedWorkspaceRegistryRows(
+  readAll: (sql: string) => readonly CapturedWorkspaceRegistryRow[]
+): readonly CapturedWorkspaceRegistryRow[] {
+  return readAll(
+    `SELECT workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, revision
+     FROM workspace_registry
+     WHERE status <> 'deleted' AND lifecycle_state <> 'deleted'
+     ORDER BY workspace_id`
+  );
+}
+
+/**
+ * Resolves the inventory-normalized relative path of one captured Workspace generation through the
+ * `storage/fs-layout.ts` path and generation-validity owner.
+ */
+function capturedWorkspaceGenerationInventoryPath(
+  root: string,
+  workspaceId: string,
+  generation: number
+): string {
+  const absolutePath = workspaceGenerationPath(
+    workspaceLiveDir(root, workspaceId),
+    workspaceId,
+    generation
+  );
+  return relative(resolve(root), absolutePath).split(sep).join('/');
 }
 
 /** A non-deleted Workspace recorded in `core.sqlite` is missing its selected generation database in the backup inventory. */
@@ -525,27 +572,27 @@ async function assertDatabasesAdmitted(
             throw new MissingRecordedServerOwnerError(ownerPath);
           }
         }
-        // Match the exact non-deleted Workspace registry selection required by stopped restore.
-        const requiredWorkspaces = sqlite
-          .prepare(
-            `SELECT workspace_id AS workspaceId, active_db_generation AS activeDbGeneration
-             FROM workspace_registry
-             WHERE status <> 'deleted' AND lifecycle_state <> 'deleted'
-             ORDER BY workspace_id`
-          )
-          .all() as Array<{
-          readonly workspaceId: string;
-          readonly activeDbGeneration: number | null;
-        }>;
-        for (const { workspaceId, activeDbGeneration } of requiredWorkspaces) {
-          if (
-            activeDbGeneration === null ||
-            !Number.isSafeInteger(activeDbGeneration) ||
-            activeDbGeneration < 1
-          ) {
+        // Consume the single shared non-deleted Workspace registry selection and fs-layout path owner.
+        const requiredWorkspaces = selectCapturedWorkspaceRegistryRows(
+          (sql) => sqlite!.prepare(sql).all() as CapturedWorkspaceRegistryRow[]
+        );
+        for (const {
+          workspace_id: workspaceId,
+          active_db_generation: activeDbGeneration,
+        } of requiredWorkspaces) {
+          if (activeDbGeneration === null) {
             throw new MissingRecordedWorkspaceError(workspaceId, null);
           }
-          const workspacePath = `workspaces/${workspaceId}/db/ws_${workspaceId}.gen_${activeDbGeneration}.sqlite`;
+          let workspacePath: string;
+          try {
+            workspacePath = capturedWorkspaceGenerationInventoryPath(
+              root,
+              workspaceId,
+              activeDbGeneration
+            );
+          } catch {
+            throw new MissingRecordedWorkspaceError(workspaceId, null);
+          }
           if (!entries.has(workspacePath)) {
             throw new MissingRecordedWorkspaceError(workspaceId, workspacePath);
           }

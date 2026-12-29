@@ -61,7 +61,11 @@ import {
 } from '../storage/migrate.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import { createRestoredUserDatabase, userDatabaseRecordPrefix } from '../storage/user-database.js';
-import { DATA_ROOT_BACKUP_MANIFEST_FILE } from './data-root-backup.js';
+import {
+  type CapturedWorkspaceRegistryRow,
+  DATA_ROOT_BACKUP_MANIFEST_FILE,
+  selectCapturedWorkspaceRegistryRows,
+} from './data-root-backup.js';
 import { RestoreSourceUnreadableError } from './data-root-restore-record.js';
 import { hostEpochs, restoreWorkspaceVault, wholeVaultRestore } from './data-root-restore-vault.js';
 import { settleRestoredWork } from './workspace-drain.js';
@@ -528,11 +532,8 @@ export async function reconcileStagedRestoreEndings(input: {
     const { stagedWorkspaces, stagedUserIds } = await withPrivateReadOnlyDatabase(
       coreDbPath(input.stagingRoot),
       (tx) => ({
-        stagedWorkspaces: tx.all<WorkspaceRegistryRestoreRow>(
-          `SELECT workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, revision
-           FROM workspace_registry
-           WHERE status <> 'deleted' AND lifecycle_state <> 'deleted'
-           ORDER BY workspace_id`
+        stagedWorkspaces: selectCapturedWorkspaceRegistryRows((sql) =>
+          tx.all<CapturedWorkspaceRegistryRow>(sql)
         ),
         stagedUserIds: tx
           .all<{ id: string }>('SELECT id FROM users ORDER BY id')
