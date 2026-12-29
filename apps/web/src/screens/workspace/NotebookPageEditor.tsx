@@ -2,7 +2,15 @@ import { ApiCallError, type CoreClient, createRequestId } from '@openkit/core-cl
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { useConnection, useCoreClient } from '../../app/core-client';
-import { ActionButton, Button, DiffView, InlineAlert, Picker, TextField } from '../../primitives';
+import {
+  ActionButton,
+  Button,
+  DiffView,
+  InlineAlert,
+  Picker,
+  TextAreaField,
+  TextField,
+} from '../../primitives';
 import { workspaceKeys } from './data';
 import {
   isKnowledgePageState,
@@ -120,6 +128,15 @@ export function NotebookPageEditor(props: NotebookPageEditorProps) {
         Source access and keeps the earlier revision. Archive keeps the page available without
         retrieval.
       </p>
+      <TextAreaField
+        label="Page text/Markdown"
+        value={content}
+        onChange={setContent}
+        isDisabled={blocked || frozen}
+        isInvalid={pageTooLarge}
+        rows={12}
+        monospace
+      />
       <Picker
         label="Page state"
         items={PAGE_STATE_OPTIONS}

@@ -39,6 +39,7 @@ import {
   Skeleton,
   StatusLight,
   type StatusTone,
+  TextAreaField,
   useObservedQuery,
 } from '../../primitives';
 import {
@@ -1131,6 +1132,13 @@ function EnvironmentPreparation({
                   onSelectionChange={(key) => setSelectedThreadId(String(key))}
                 />
               )}
+              <TextAreaField
+                label="Successor Turn prompt"
+                value={prompt}
+                isDisabled={preparing}
+                onChange={setPrompt}
+                placeholder="Write the exact prompt for the ordinary successor Turn"
+              />
             </div>
           ) : null}
           {!administrationThreadId ? (

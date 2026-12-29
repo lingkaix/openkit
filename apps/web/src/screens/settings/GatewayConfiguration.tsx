@@ -28,6 +28,7 @@ import {
   Skeleton,
   StatusLight,
   Switch,
+  TextAreaField,
   TextField,
   useObservedQuery,
 } from '../../primitives';
@@ -1809,10 +1810,19 @@ function GatewayEditor({
             />
           ) : null}
           {target.type !== 'preset' ? (
-            <details {...(target.type === 'metadata' ? { open: true } : {})}>
+            <details spellCheck={false} {...(target.type === 'metadata' ? { open: true } : {})}>
               <summary className="cursor-pointer text-sm text-fg">
                 {target.type === 'metadata' ? 'Extension source' : 'Route source'}
               </summary>
+              <TextAreaField
+                label={
+                  target.type === 'metadata' ? 'Extension metadata JSON' : 'Ordered routes JSON'
+                }
+                value={fields.draft}
+                onChange={(draft) => edit({ draft })}
+                isDisabled={fields.masked || disconnected || save.isPending}
+                monospace
+              />
             </details>
           ) : null}
           {target.type === 'routing' ? (
