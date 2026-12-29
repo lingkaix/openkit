@@ -195,19 +195,24 @@ describe('Current S2 root hydration scoped failure isolation (A-FLT-64/65/66/68)
     const runtimeConfig = createHydrationRuntime(dataRoot);
     const client = getCoreStorageClient(dataRoot);
     const realRead = client.read.bind(client);
+    const targetDbPath = wsDbPathFor(dataRoot, base.healthyWsId);
+    let faultInjected = false;
     const injected = deserializeStorageError(
       serializeStorageError(new Error('unexpected-open-fault'), 'config.list-heads', {
         stage: 'open',
       })
     );
     vi.spyOn(client, 'read').mockImplementation(async (target, op, payload, opts) => {
-      if (target.scope === 'workspace') throw injected;
+      if (target.scope === 'workspace' && target.dbPath === targetDbPath) {
+        faultInjected = true;
+        throw injected;
+      }
       return realRead(target, op, payload, opts);
     });
 
-    await expect(hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig)).rejects.toThrow(
-      ControlStoreWorkerError
-    );
+    await expect(hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig)).rejects.toBe(injected);
+    expect(faultInjected).toBe(true);
+    expect(injected).toBeInstanceOf(ControlStoreWorkerError);
     expect(isScopeAdmitted(dataRoot, 'workspace', base.healthyWsId)).toBe(true);
     expect(scopeAuthorityFailure(dataRoot, 'workspace', base.healthyWsId)).toBeUndefined();
     expect(isScopeAdmitted(dataRoot, 'user', base.healthyUserId)).toBe(true);
@@ -218,19 +223,24 @@ describe('Current S2 root hydration scoped failure isolation (A-FLT-64/65/66/68)
     const runtimeConfig = createHydrationRuntime(dataRoot);
     const client = getCoreStorageClient(dataRoot);
     const realRead = client.read.bind(client);
+    const targetDbPath = userDbPath(dataRoot, base.healthyUserId);
+    let faultInjected = false;
     const injected = deserializeStorageError(
       serializeStorageError(new Error('unexpected-open-fault'), 'config.list-heads', {
         stage: 'open',
       })
     );
     vi.spyOn(client, 'read').mockImplementation(async (target, op, payload, opts) => {
-      if (target.scope === 'user') throw injected;
+      if (target.scope === 'user' && target.dbPath === targetDbPath) {
+        faultInjected = true;
+        throw injected;
+      }
       return realRead(target, op, payload, opts);
     });
 
-    await expect(hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig)).rejects.toThrow(
-      ControlStoreWorkerError
-    );
+    await expect(hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig)).rejects.toBe(injected);
+    expect(faultInjected).toBe(true);
+    expect(injected).toBeInstanceOf(ControlStoreWorkerError);
     expect(isScopeAdmitted(dataRoot, 'workspace', base.healthyWsId)).toBe(true);
     expect(isScopeAdmitted(dataRoot, 'user', base.healthyUserId)).toBe(true);
     expect(scopeAuthorityFailure(dataRoot, 'user', base.healthyUserId)).toBeUndefined();
