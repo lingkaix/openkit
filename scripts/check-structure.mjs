@@ -348,6 +348,7 @@ function main() {
           ],
           ['exec_core/host_control.rs', /\bcompute_admission_budget\b/u],
           ['exec_core/kernel.rs', /\b(?:decide_desired_with_budgets|core_remaining_ms)\b/u],
+          ['exec_core/staging.rs', /\bcomplete_unsealed\b/u],
           [
             'main.rs',
             /\b(?:stage_stop_or_check_liveness|submit_stop_before_fault|submit_live_stop)\b/u,
