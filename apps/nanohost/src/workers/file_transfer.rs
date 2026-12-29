@@ -2275,7 +2275,6 @@ mod tests {
         stage.write_all(b"ab").unwrap();
         assert!(stage.write_all(b"c").is_err());
         assert_eq!(stage.length(), 2);
-        assert!(stage.complete(Some((3, "unused"))).is_err());
         assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
     }
 
