@@ -206,6 +206,31 @@ describe('KnowledgeBrowser editing', () => {
     expect(saveText).toHaveBeenLastCalledWith('page-1', 'Updated body.', 'rev-2');
   });
 
+  it('keeps paragraphs, a list and an indented code block when editing one word', async () => {
+    const user = userEvent.setup();
+    const page = knowledgeNode({ id: 'page-1', title: 'Trail notes' });
+    let body =
+      'Nine o’clock.\r\n\r\nPack for the trail.\n\n- Compass\n- Map\n\n~~~js\r\n  return route;\r\n~~~\n';
+    const expected = body.replace('Nine', 'Ten');
+    const client = knowledgeClient({
+      list: async () => ({ nodes: [page], nextCursor: null }),
+      read: async () => ({ node: page, body, version: 'original' }),
+      saveText: async (_, text) => {
+        body = text;
+        return { version: 'edited' };
+      },
+    });
+    render(<KnowledgeBrowser client={client} parentId={null} />);
+    await user.click(await screen.findByRole('button', { name: page.title }));
+    await user.click(await screen.findByRole('button', { name: 'Edit' }));
+    await user.type(screen.getByRole('textbox', { name: 'Page body' }), 'Ten', {
+      initialSelectionStart: 0,
+      initialSelectionEnd: 4,
+    });
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    expect(body).toBe(expected);
+  });
+
   it('shows the current version when save reports a version conflict', async () => {
     const user = userEvent.setup();
     const page = knowledgeNode({ id: 'page-1', title: 'Reading room opening hours' });

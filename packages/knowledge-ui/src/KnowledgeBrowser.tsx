@@ -1,5 +1,5 @@
 import { type ReactNode, useCallback, useEffect, useState } from 'react';
-import { Button, Input, Label, TextField } from 'react-aria-components';
+import { Button, Input, Label, TextArea, TextField } from 'react-aria-components';
 import {
   isKnowledgeVersionConflict,
   type KnowledgeClient,
@@ -50,6 +50,31 @@ function requestScope() {
       if (started === generation) accept(value);
     },
   };
+}
+
+/** A textarea exposes LF even for CRLF and CR. Copy unchanged spans from the source. */
+function editBody(source: string, displayed: string, next: string): string {
+  if (source === displayed) return next;
+  let start = 0;
+  while (start < displayed.length && displayed[start] === next[start]) start++;
+  let end = displayed.length;
+  let nextEnd = next.length;
+  while (end > start && nextEnd > start && displayed[end - 1] === next[nextEnd - 1]) {
+    end--;
+    nextEnd--;
+  }
+  function sourceOffset(offset: number) {
+    let index = 0;
+    for (let i = 0; i < offset; i++) {
+      index += source[index] === '\r' && source[index + 1] === '\n' ? 2 : 1;
+    }
+    return index;
+  }
+  return (
+    source.slice(0, sourceOffset(start)) +
+    next.slice(start, nextEnd) +
+    source.slice(sourceOffset(end))
+  );
 }
 
 /** Phone width matches the shell break. Absent matchMedia stays desktop so jsdom does too. */
@@ -214,6 +239,7 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
     );
   }
 
+  const displayedDraft = draft?.replace(/\r\n?/g, '\n') ?? '';
   const showSearch = !phone || searchOpen;
   const reading = phone && selected !== null;
   const layoutClass = [
@@ -304,17 +330,21 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
               extensions.node(selected.node)
             ) : !isImage(selected.node.mediaType) &&
               !isPdf(selected.node.mediaType) &&
+              draft === null &&
               selected.body ? (
-              <p>{selected.body}</p>
+              <p className="knowledge-ui-body">{selected.body}</p>
             ) : null}
             {reading && extensions?.node ? null : selected.body !== null &&
               !isImage(selected.node.mediaType) &&
               !isPdf(selected.node.mediaType) ? (
               draft !== null ? (
                 <div>
-                  <TextField value={draft} onChange={setDraft}>
+                  <TextField
+                    value={displayedDraft}
+                    onChange={(next) => setDraft(editBody(draft, displayedDraft, next))}
+                  >
                     <Label>Page body</Label>
-                    <Input />
+                    <TextArea rows={10} />
                   </TextField>
                   <Button isDisabled={saving} onPress={save}>
                     Save
