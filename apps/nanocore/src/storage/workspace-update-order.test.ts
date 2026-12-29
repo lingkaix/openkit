@@ -1,14 +1,14 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
+import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
@@ -96,11 +96,13 @@ async function setupWorkspaceFixture() {
     name: 'Original Name',
   });
   const wsRoot = workspaceLiveDir(dataRoot, ws.id);
-  const configPath = join(wsRoot, 'config', 'workspace.jsonc');
-  const originalConfigText = readFileSync(configPath, 'utf8');
-  const originalDigest = sha256Hex(originalConfigText);
-
-  const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+  const startup = loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } });
+  const runtimeConfig = createRuntimeConfigManager({
+    dataRoot,
+    initialSnapshot: startup.initialSnapshot,
+    s2ConfigActive: startup.s2ConfigActive,
+  });
+  await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
   const fileAdmission = new FileStorageAdmission(dataRoot, () => 0n);
   const ops = createWorkspaceOperations({
     dataRoot,
@@ -142,9 +144,6 @@ async function setupWorkspaceFixture() {
     admin,
     ws,
     wsRoot,
-    configPath,
-    originalConfigText,
-    originalDigest,
     runtimeConfig,
     ops,
     runUpdate,
@@ -194,89 +193,10 @@ afterEach(async () => {
 });
 
 describe('workspace.update single-owner name, freeze exclusion, and CAS refusal (review2-n1-4f0842d45)', () => {
-  it('refuses an update with unproved file work as recovery_required, for any input and with or without its receipt', async () => {
-    const {
-      dataRoot,
-      admin,
-      ws,
-      wsRoot,
-      configPath,
-      originalConfigText,
-      originalDigest,
-      runtimeConfig,
-      runUpdate,
-      readName,
-    } = await setupWorkspaceFixture();
-
-    // 1. An update that fails before SQLite commits leaves workspace.jsonc untouched.
-    await expect(
-      runUpdate({
-        workspaceId: ws.id,
-        requestId: randomUUID(),
-        name: 'Uncommitted Name',
-        kind: 'personal',
-      })
-    ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
-    expect(readFileSync(configPath, 'utf8')).toBe(originalConfigText);
-
-    // 2. Core stops after SQLite commits req1 and before the file work: commit without file work.
-    const req1 = randomUUID();
-    const target = await workspaceTarget(dataRoot, ws.id, { access: 'write' });
-    const firstWrite = await getCoreStorageClient(dataRoot).write(
-      target,
-      workspaceStorageOperations.ops.recordUpdate,
-      {
-        caller: admin,
-        update: {
-          dataRoot,
-          workspaceId: ws.id,
-          requestId: req1,
-          updatedAt: new Date().toISOString(),
-          name: 'First name',
-        },
-      }
-    );
-    expect(readFileSync(configPath, 'utf8')).toBe(originalConfigText);
-    expect(firstWrite.value.configSyncCompleted).toBe(false);
-    expect(firstWrite.value.baseConfigDigest).toBe(originalDigest);
-    expect(await readName()).toBe('Original Name');
-
-    // 3. An immediate retry of req1 refuses and writes no file.
-    await expect(
-      runUpdate({ workspaceId: ws.id, requestId: req1, name: 'First name' })
-    ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
-    expect(readFileSync(configPath, 'utf8')).toBe(originalConfigText);
-
-    // 4. A later rename completes in the file and in the runtime configuration.
-    const req2 = randomUUID();
-    expect(
-      (await runUpdate({ workspaceId: ws.id, requestId: req2, name: 'Later name' })).name
-    ).toBe('Later name');
-    const laterText = readFileSync(configPath, 'utf8');
-    expect(JSON.parse(laterText).workspace.name).toBe('Later name');
-    expect(
-      runtimeConfig.current().workspaceConfigs.find((e) => e.workspaceId === ws.id)?.config
-        .workspace.name
-    ).toBe('Later name');
-
-    // 5. req1, the same or changed (A-PRT-106), with its receipt live, kept after expiry, or removed.
-    for (const cut of ['live', 'kept', 'removed'] as const) {
-      if (cut !== 'live') await endReceipt(wsRoot, ws.id, req1, cut);
-      for (const name of ['First name', 'Changed name']) {
-        await expect(
-          runUpdate({ workspaceId: ws.id, requestId: req1, name }),
-          `${cut} ${name}`
-        ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
-      }
-      expect(readFileSync(configPath, 'utf8')).toBe(laterText);
-      expect(await readName()).toBe('Later name');
-    }
-  });
-
   it.each(['kept', 'removed'] as const)(
     'refuses a completed rename sent again after its receipt ended (%s) and keeps the later name',
     async (cut) => {
-      const { ws, wsRoot, configPath, runUpdate, readName } = await setupWorkspaceFixture();
+      const { ws, wsRoot, runUpdate, readName } = await setupWorkspaceFixture();
       const req1 = randomUUID();
       const req2 = randomUUID();
       expect(
@@ -285,7 +205,6 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
       expect(
         (await runUpdate({ workspaceId: ws.id, requestId: req2, name: 'Later name' })).name
       ).toBe('Later name');
-      const laterText = readFileSync(configPath, 'utf8');
 
       // Live receipt: the same request answers with the current Workspace; a changed one conflicts.
       expect(
@@ -303,16 +222,15 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
           name
         ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
       }
-      expect(readFileSync(configPath, 'utf8')).toBe(laterText);
       expect(await readName()).toBe('Later name');
     }
   );
 
   it('completes an update without a name in its commit', async () => {
-    const { ws, wsRoot, configPath, originalConfigText, runUpdate } = await setupWorkspaceFixture();
+    const { ws, wsRoot, runUpdate, readName } = await setupWorkspaceFixture();
     const req = randomUUID();
     await runUpdate({ workspaceId: ws.id, requestId: req, kind: 'research' });
-    expect(readFileSync(configPath, 'utf8')).toBe(originalConfigText);
+    expect(await readName()).toBe('Original Name');
 
     // A changed input conflicts: no file work can be unproved here.
     await expect(
@@ -327,8 +245,7 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
   });
 
   it('B1: excludes configuration publication from withWorkspaceFreeze in both directions', async () => {
-    const { dataRoot, adminId, ws, configPath, originalConfigText, ops, runUpdate } =
-      await setupWorkspaceFixture();
+    const { dataRoot, adminId, ws, ops, runUpdate, readName } = await setupWorkspaceFixture();
     const client = getCoreStorageClient(dataRoot);
 
     // 1. Holding withWorkspaceFreeze causes workspace.update to fail closed with 409 workspace_frozen
@@ -345,10 +262,10 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
               makeAdminContext(adminId, ws.id, blockedReqId)
             )
           ).rejects.toMatchObject({ status: 409, code: 'workspace_frozen' });
-          expect(readFileSync(configPath, 'utf8')).toBe(originalConfigText);
         });
       }
     );
+    expect(await readName()).toBe('Original Name');
 
     // 2. Pausing delivery of recordUpdate's result keeps withWorkspaceFreeze waiting until file
     //    publication and confirmation settle (never overlapping with the held freeze).
@@ -379,21 +296,18 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
     await recordUpdateCommitted;
 
     let freezeEntered = false;
-    let nameObservedInsideFreeze: string | null = null;
     const freezePromise = client.withWorkspaceFreeze(ws.id, async () => {
       freezeEntered = true;
-      nameObservedInsideFreeze = JSON.parse(readFileSync(configPath, 'utf8')).workspace.name;
     });
 
     // Give the event loop several ticks: freeze MUST stay queued while update holds enterWorkspace.
     await new Promise((resolve) => setTimeout(resolve, 40));
     expect(freezeEntered).toBe(false);
-    expect(readFileSync(configPath, 'utf8')).toBe(originalConfigText);
 
     releaseRecordUpdateResult();
     const [updated] = await Promise.all([updatePromise, freezePromise]);
     expect(updated.name).toBe('Serialized Before Freeze');
     expect(freezeEntered).toBe(true);
-    expect(nameObservedInsideFreeze).toBe('Serialized Before Freeze');
+    expect(await readName()).toBe('Serialized Before Freeze');
   });
 });

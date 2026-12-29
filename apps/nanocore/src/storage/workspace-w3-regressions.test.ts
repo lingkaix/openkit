@@ -161,7 +161,7 @@ function createTestRoot(): {
 } {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-w3-reg-'));
   tempRoots.push(dataRoot, `${dataRoot}.backups`);
-  ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
+  ensureLayout(dataRoot);
   const core = openCoreDb(dataRoot);
   applyMigrations(core);
   controlStoreFor(core.sqlite).write((tx) =>

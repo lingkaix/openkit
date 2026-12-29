@@ -1,5 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { RuntimeConfigFileKind } from '@openkit/app-api-schemas';
@@ -14,14 +13,10 @@ import {
   WorkspaceConfigSchema,
 } from '@openkit/config-schema';
 import { readRetainedV1 } from '@openkit/protocol';
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import type { z } from 'zod';
 import { AuthoredAgentConfigSchema } from '../agents/manifest.js';
-import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
-import { ensureConfigTemplateSurface } from '../storage/fs-layout.js';
 import { parseJsoncObject } from './jsonc.js';
-import { createRuntimeConfigManager } from './runtime-config.js';
-import { RuntimeConfigFileService } from './runtime-config-files.js';
 import { unknownConfigKeys } from './unknown-config-keys.js';
 
 const REPOSITORY_ROOT = fileURLToPath(new URL('../../../..', import.meta.url));
@@ -146,18 +141,11 @@ function extractJsoncBlocks(markdown: string): ExtractedJsoncBlock[] {
   return blocks;
 }
 
-const roots: string[] = [];
-
-afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
-});
-
 describe('nanocore-data-root-config.en.md full-file JSONC examples', () => {
   it('maps every full-file JSONC example to its production schema and accepts each with zero errors or unknown keys', () => {
     const markdown = readFileSync(CONFIG_REFERENCE_PATH, 'utf8');
     const blocks = extractJsoncBlocks(markdown);
     const seenHeadings = new Set<string>();
-    const fullFileDrafts: { readonly id: string; readonly content: string }[] = [];
 
     for (const block of blocks) {
       const parsed = parseJsoncObject(
@@ -200,30 +188,8 @@ describe('nanocore-data-root-config.en.md full-file JSONC examples', () => {
           `Full-file example under "${block.heading}" (line ${block.startLine}) has unknown keys.`
         ).toEqual([]);
       }
-      fullFileDrafts.push({ id: spec!.fileId, content: block.source });
     }
 
     expect([...seenHeadings].sort()).toEqual([...FULL_FILE_EXAMPLES.keys()].sort());
-
-    // Also run every full-file example through the production RuntimeConfigFileService single-file validation boundary.
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-ref-examples-'));
-    roots.push(dataRoot);
-    ensureConfigTemplateSurface(dataRoot);
-    const runtimeConfigManager = createRuntimeConfigManager({ dataRoot });
-    const service = new RuntimeConfigFileService({
-      dataRoot,
-      runtimeConfigManager,
-      readRuntimeConfigStatus: () => runtimeConfigManager.status(),
-      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-      userId: EXAMPLE_USER_ID,
-      workspaceIds: [EXAMPLE_WORKSPACE_ID],
-    });
-    const validation = service.validate({ mode: 'safe', files: fullFileDrafts });
-    const fileDiagnostics = validation.diagnostics.filter((diagnostic) =>
-      fullFileDrafts.some(
-        ({ id }) => diagnostic.fileId === id || diagnostic.fileId === `config/${id}`
-      )
-    );
-    expect(fileDiagnostics).toEqual([]);
   });
 });

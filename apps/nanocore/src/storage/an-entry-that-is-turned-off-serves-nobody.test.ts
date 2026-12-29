@@ -1,10 +1,14 @@
 // openkit-test-platform: posix
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { allocateEntityId, type PolicyDocumentV1 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import type { SwitchableRoute } from '@openkit/protocol/operations';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  initializeFreshCoreShippedDefaultsInTx,
+  loadVerifiedShippedCoreDefaults,
+} from '../config/fresh-core-defaults.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import {
   ensureInitialPolicyRevisionInTx,
@@ -15,6 +19,7 @@ import {
   type Core,
   copyRoot,
   disposeCores,
+  enableTestWebOrigin,
   fixtureRoot,
   neverInReplies,
   ok,
@@ -26,11 +31,11 @@ import {
 } from '../test-support/core-process.js';
 import { configureSignIn, connection, registerClient } from '../test-support/mcp-sign-in.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   proposePolicy,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { issueToken } from '../test-support/outside-agent.js';
 import {
@@ -51,7 +56,8 @@ import {
 import { placeVaultKey } from '../test-support/stored-credentials.js';
 import { controlStoreFor } from './control-store.js';
 import { openCoreDb } from './db.js';
-import { ensureConfigTemplateSurface, ensureLayout } from './fs-layout.js';
+import { ensureLayout, readDataRootLayoutMarker } from './fs-layout.js';
+import { requireInstallationAuditIdInTx } from './installation-audit.js';
 import { applyMigrations } from './migrate.js';
 import { createNanoHostDatabase } from './user-database.js';
 
@@ -504,20 +510,7 @@ async function seedPredecessorPolicyRoot(
     statements: groups.map((group) => switchOf(adminId, group)),
   };
 
-  ensureConfigTemplateSurface(dataRoot, { releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE });
-  await mkdir(join(dataRoot, 'config'), { recursive: true, mode: 0o700 });
-  await writeFile(
-    join(dataRoot, 'config', 'server.jsonc'),
-    JSON.stringify({
-      schemaVersion: 1,
-      server: { cors: { origins: [WEB_ORIGIN] } },
-      auth: { signup: { enabled: true } },
-    })
-  );
-  ensureLayout(dataRoot, {
-    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-    seedLegacyConfigTemplates: true,
-  });
+  ensureLayout(dataRoot, { releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE });
 
   const coreDb = openCoreDb(dataRoot, {
     freshInitialization: true,
@@ -549,11 +542,18 @@ async function seedPredecessorPolicyRoot(
     if (options.withNanoHost) {
       createNanoHostDatabase(coreDb.sqlite, dataRoot);
     }
+    controlStoreFor(coreDb.sqlite).write((tx) => {
+      initializeFreshCoreShippedDefaultsInTx(tx, {
+        deploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
+        auditEventId: requireInstallationAuditIdInTx(tx),
+        publishedAt: new Date().toISOString(),
+        defaults: loadVerifiedShippedCoreDefaults(SOURCE_BUILD_WORKER_IMAGE),
+      });
+    });
   } finally {
     coreDb.sqlite.close();
   }
 
-  await useModelProvider(dataRoot, provider);
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
   try {
     const emission = await readFile(
@@ -562,7 +562,7 @@ async function seedPredecessorPolicyRoot(
     );
     const setupToken = /^Token: (\S+)$/m.exec(emission)?.[1];
     if (!setupToken) throw new Error('Core wrote no setup Token.');
-    ok(
+    const setup = ok(
       await core.call('bootstrap.consume', {
         displayName: 'administrator',
         email: 'administrator@example.invalid',
@@ -572,8 +572,14 @@ async function seedPredecessorPolicyRoot(
         tokenExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
       })
     );
+    await enableTestWebOrigin(
+      core,
+      { authorization: `Bearer ${setup.token}` },
+      { signup: true, requireShippedDefaults: true }
+    );
     const rootAdmin = await openSession(core, 'administrator');
     expect(rootAdmin.userId).toBe(adminId);
+    await configureModelProvider(core, rootAdmin.session, provider);
     return { dataRoot, administrator: rootAdmin };
   } finally {
     await core.stop();
@@ -607,9 +613,9 @@ async function storedDeploymentWithout(...groups: readonly string[]): Promise<De
   seed.needHost();
   const { dataRoot } = await seedPredecessorPolicyRoot(groups, { withNanoHost: true });
   await placeVaultKey(dataRoot);
-  await configureSignIn(dataRoot, WEB_ORIGIN);
   const place = await configureHost(dataRoot);
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  await configureSignIn(core, await openSession(core, 'administrator'), WEB_ORIGIN);
   const rootAdmin = await openSession(core, 'administrator');
   expect(await switchedOff(core, rootAdmin)).toEqual([...groups]);
   const owner = await openSession(core, 'owner', 'sign-up');

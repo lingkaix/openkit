@@ -283,7 +283,7 @@ function seedCapturedLiveWorkAllowGrant(
 async function createConvertedFixture(initialName = 'Original Harbor') {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-restore-name-narrow-'));
   roots.push(dataRoot);
-  ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
+  ensureLayout(dataRoot);
 
   const adminId = allocateEntityId('usr');
   const core = openCoreDb(dataRoot);
@@ -399,7 +399,7 @@ describe('One Workspace name disjoint paths (stopped listing, B7, B8, B9, B10)',
         workspaceRoot: wsDir,
         workspaceId: fx.workspaceId,
       })
-    ).rejects.toThrow(/mixed Data Root/i);
+    ).rejects.toThrow(/earlier release/);
   });
 
   it('verifies stored name on S2 Workspace copies and preserves name in exported workspace-record.json (B9)', async () => {

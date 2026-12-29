@@ -1,15 +1,21 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import {
   AgentEnvironmentLlmModelParametersSchema,
   GATEWAY_PRESET_TIER_IDS,
+  type GatewayConfig,
+  type InternalRoleProfilesConfig,
+  type ModelPresetsConfig,
+  type OpenKitConfig,
+  type ProviderConfigV2,
 } from '@openkit/config-schema';
 import { parse } from 'jsonc-parser';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import type { AgentManifest } from '../agents/manifest.js';
 import { resolveAgentSetup } from '../agents/setup-resolver.js';
 import {
   type ReleaseWorkerImageResolution,
@@ -29,9 +35,9 @@ import {
 import { modelOutputReserveTokens } from '../llm/model-request-admission.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { createProviderCredentialConfigured } from '../providers/vault-credential-resolver.js';
-import { ensureConfigTemplateSurface } from '../storage/fs-layout.js';
-import { createRuntimeConfigManager, loadRuntimeConfig } from './runtime-config.js';
-import { RuntimeConfigFileService } from './runtime-config-files.js';
+import { findConfigTemplateFile } from '../storage/fs-layout.js';
+import { loadVerifiedShippedCoreDefaults } from './fresh-core-defaults.js';
+import type { ProviderProfile } from './providers-loader.js';
 
 const roots: string[] = [];
 const releasePlatforms = [
@@ -39,12 +45,61 @@ const releasePlatforms = [
   { platform: 'linux/arm64', digest: `sha256:${'d'.repeat(64)}` },
 ];
 
-/** Copies the actual shipped templates into an isolated, credential-free Data Root. */
-function freshDataRoot(releaseWorkerImage?: ReleaseWorkerImageResolution): string {
-  const root = mkdtempSync(join(tmpdir(), 'openkit-shipped-tiers-'));
-  roots.push(root);
-  ensureConfigTemplateSurface(root, releaseWorkerImage ? { releaseWorkerImage } : undefined);
-  return root;
+function providerProfileFromV2(document: ProviderConfigV2): ProviderProfile {
+  return {
+    id: document.id,
+    kind: document.kind,
+    vendor: document.vendor,
+    displayName: document.displayName,
+    ...(document.baseUrl !== undefined ? { baseUrl: document.baseUrl } : {}),
+    models: document.models,
+    ...(document.modelMetadata !== undefined ? { modelMetadata: document.modelMetadata } : {}),
+    ...(document.credentialSource.kind === 'vault-key'
+      ? { secretRef: document.credentialSource.secretRef }
+      : {}),
+    ...(document.credentialSource.kind === 'subscription'
+      ? {
+          subscriptionAccount: {
+            subscriptionProviderId: document.credentialSource.subscriptionProviderId,
+            accountSlotId: document.credentialSource.accountSlotId,
+          },
+        }
+      : {}),
+  };
+}
+
+/** Reads the committed source templates that fresh Core initialization uses. */
+function shippedSnapshot(releaseWorkerImage?: ReleaseWorkerImageResolution): {
+  readonly openKitConfig: OpenKitConfig;
+  readonly gatewayConfig: GatewayConfig;
+  readonly modelPresets: ModelPresetsConfig;
+  readonly providerRegistry: ProviderRegistry;
+  readonly agentManifests: AgentManifest[];
+  readonly internalRoleProfiles: InternalRoleProfilesConfig;
+  readonly diagnostics: readonly unknown[];
+} {
+  const defaults = loadVerifiedShippedCoreDefaults(releaseWorkerImage);
+  const byKind = (kind: string) => defaults.filter((entry) => entry.key.kind === kind);
+  const serverRuntime = byKind('server.runtime')[0]?.document as OpenKitConfig;
+  const gatewayConfig = byKind('gateway')[0]?.document as GatewayConfig;
+  const modelPresets = byKind('model-presets')[0]?.document as ModelPresetsConfig;
+  const internalRoleProfiles = byKind('internal-roles')[0]?.document as InternalRoleProfilesConfig;
+  const providerRegistry = new ProviderRegistry(
+    byKind('provider').map((entry) => providerProfileFromV2(entry.document as ProviderConfigV2))
+  );
+  const agentManifests = byKind('agent').map((entry) => {
+    const document = entry.document as Record<string, unknown>;
+    return { ...document, schemaVersion: 1 } as unknown as AgentManifest;
+  });
+  return {
+    openKitConfig: serverRuntime,
+    gatewayConfig,
+    modelPresets,
+    providerRegistry,
+    agentManifests,
+    internalRoleProfiles,
+    diagnostics: [],
+  };
 }
 
 afterEach(() => {
@@ -54,7 +109,7 @@ afterEach(() => {
 describe('shipped tier templates', () => {
   it('ships routes: "preset" tiers with zero unconnected warnings and coherent contracts per official provider', () => {
     const noKeys = createProviderCredentialConfigured({ fallback: () => null });
-    const snapshot = loadRuntimeConfig(freshDataRoot(), { providerCredentialConfigured: noKeys });
+    const snapshot = shippedSnapshot();
 
     expect(snapshot.diagnostics).toEqual([]);
     expect(snapshot.openKitConfig.defaults?.defaultAgentId).toBe('agent_pi');
@@ -150,19 +205,25 @@ describe('shipped tier templates', () => {
   });
 
   it('fills every preset tier with only the supplied ChatGPT subscription example', () => {
-    const root = freshDataRoot();
-    const file = join(root, 'config', 'providers', 'openai-codex-subscription.provider.jsonc');
-    const profile = parse(readFileSync(file + '.example', 'utf8'));
-    profile.extensions.openkit.subscriptionAccount.accountSlotId = 'connected';
-    writeFileSync(file, JSON.stringify(profile));
+    const snapshot = shippedSnapshot();
+    const templateRoot = dirname(findConfigTemplateFile('server.jsonc')!);
+    const profile = parse(
+      readFileSync(
+        join(templateRoot, 'providers', 'openai-codex-subscription.provider.jsonc'),
+        'utf8'
+      )
+    ) as ProviderProfile;
+    profile.extensions = {
+      openkit: { subscriptionAccount: { accountSlotId: 'connected' } },
+    };
     const noKeys = createProviderCredentialConfigured({ fallback: () => null });
-    const snapshot = loadRuntimeConfig(root, { providerCredentialConfigured: noKeys });
+    const registry = new ProviderRegistry([...snapshot.providerRegistry.list(), profile]);
     expect(snapshot.diagnostics).toEqual([]);
     const presets = snapshot.modelPresets!;
     expect(presets).not.toBeNull();
     const catalog = resolveLogicalModelCatalog(
       snapshot.gatewayConfig,
-      snapshot.providerRegistry,
+      registry,
       {
         gatewayUnavailableReason: ({ subscriptionProviderId, accountSlotId }) =>
           subscriptionProviderId === 'openai-codex' && accountSlotId === 'connected'
@@ -189,7 +250,7 @@ describe('shipped tier templates', () => {
   });
 
   it('resolves every shipped Agent and internal-role profile against the preset tiers', () => {
-    const snapshot = loadRuntimeConfig(freshDataRoot());
+    const snapshot = shippedSnapshot();
     const openaiSecretRef = snapshot.providerRegistry.get('openai')!.secretRef;
     const oneConnected = (secretRef: string | undefined) =>
       secretRef !== undefined && secretRef === openaiSecretRef;
@@ -296,8 +357,7 @@ describe('shipped tier templates', () => {
       releaseTag: 'v0.2.0-rc.8',
     });
 
-    const root = freshDataRoot(bootIdentity1.workerImage);
-    const snapshot = loadRuntimeConfig(root);
+    const snapshot = shippedSnapshot(bootIdentity1.workerImage);
     expect(snapshot.agentManifests.length).toBe(4);
     for (const manifest of snapshot.agentManifests) {
       expect(manifest.runtime.image).toMatchObject({ kind: 'reference', ref: releaseRef });
@@ -383,8 +443,7 @@ describe('shipped tier templates', () => {
 
     // Invalid repository/tag/scheme text with a valid digest is never seeded into fresh Agent files.
     for (const badWorker of [taggedDigestWorker, schemeDigestWorker, wrongRepoWorker]) {
-      const badRoot = freshDataRoot(badWorker);
-      const badSnapshot = loadRuntimeConfig(badRoot);
+      const badSnapshot = shippedSnapshot(badWorker);
       const badPi = badSnapshot.agentManifests.find((agent) => agent.id === 'agent_pi')!;
       expect(badPi.runtime.image).toMatchObject({
         kind: 'reference',
@@ -393,8 +452,7 @@ describe('shipped tier templates', () => {
     }
 
     // Boot 1 on broken tagged release (missing workerImage): Assistant works, shipped :dev Agent is blocked.
-    const root = freshDataRoot(missingWorker);
-    const snapshot = loadRuntimeConfig(root);
+    const snapshot = shippedSnapshot(missingWorker);
     const openaiSecretRef = snapshot.providerRegistry.get('openai')!.secretRef;
     const oneConnected = (secretRef: string | undefined) =>
       secretRef !== undefined && secretRef === openaiSecretRef;
@@ -436,31 +494,6 @@ describe('shipped tier templates', () => {
       );
     }
 
-    // Boot 2 on the SAME root after restarting with a repaired valid tagged release:
-    // copy-on-init preserves saved Agent files (does not rewrite them), and resolveAgentSetup
-    // keeps the leftover :dev placeholder blocked with an actionable message naming the pinned ref.
-    const piPath = join(root, 'config', 'agents', 'pi.agent.jsonc');
-    const savedPiBytesBeforeRestart = readFileSync(piPath, 'utf8');
-    ensureConfigTemplateSurface(root, { releaseWorkerImage: repairedWorker });
-    expect(readFileSync(piPath, 'utf8')).toBe(savedPiBytesBeforeRestart);
-    const afterRestartSnapshot = loadRuntimeConfig(root);
-    const piAfterRestart = afterRestartSnapshot.agentManifests.find(
-      (agent) => agent.id === 'agent_pi'
-    )!;
-    const stillBlocked = resolveAgentSetup(piAfterRestart, {
-      gatewayConfig: afterRestartSnapshot.gatewayConfig,
-      providerRegistry: afterRestartSnapshot.providerRegistry,
-      providerCredentialConfigured: oneConnected,
-      releaseWorkerImage: repairedWorker,
-    });
-    expect(stillBlocked.setup).toBeNull();
-    expect(stillBlocked.diagnostics).toContainEqual(
-      expect.objectContaining({
-        code: 'agent_setup.release_worker_image_missing',
-        message: expect.stringContaining(repairedPinRef),
-      })
-    );
-
     // Changing release-identity.json on disk after boot does not alter the captured startup fact
     // until a restart reads it again.
     writeFileSync(
@@ -484,25 +517,6 @@ describe('shipped tier templates', () => {
         message: expect.stringContaining('does not include a pinned Worker image reference'),
       })
     );
-
-    // Creating a blank Agent file on a tagged release with missing or invalid Worker image refuses explicitly.
-    const runtimeConfigManager = createRuntimeConfigManager({ dataRoot: root });
-    for (const badWorker of [missingWorker, taggedDigestWorker, schemeDigestWorker]) {
-      const files = new RuntimeConfigFileService({
-        dataRoot: root,
-        userId: 'usr_00000000-0000-7000-8000-000000000001',
-        workspaceIds: [],
-        runtimeConfigManager,
-        readRuntimeConfigStatus: () => runtimeConfigManager.status(),
-        releaseWorkerImage: badWorker,
-      });
-      await expect(
-        files.createFile({ id: 'agents/blank.agent.jsonc', kind: 'agent' })
-      ).rejects.toMatchObject({
-        code: 'release_worker_image_missing',
-        status: 422,
-      });
-    }
 
     // An operator-pinned image stays ready on both broken and repaired releases, and a source build stays usable with :dev.
     const pinnedAgent = {
@@ -560,8 +574,10 @@ describe('shipped tier templates', () => {
         releaseWorkerImage: missingWorker,
       });
       expect(setupBlocked.setup).toBeNull();
+      const diagRoot = mkdtempSync(join(tmpdir(), 'openkit-setup-diag-'));
+      roots.push(diagRoot);
       const diag = createSetupDiagnostics({
-        dataRoot: root,
+        dataRoot: diagRoot,
         mode: 'server',
         openKitConfig: snapshot.openKitConfig,
         gatewayConfig: snapshot.gatewayConfig,

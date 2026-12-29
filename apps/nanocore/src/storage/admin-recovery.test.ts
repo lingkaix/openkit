@@ -449,9 +449,9 @@ describe('stopped-server administrator recovery', () => {
 
   it('reports a held lock without preparing or changing the existing layout', async () => {
     const dataRoot = createRecoveryDataRoot();
-    const configPath = join(dataRoot, 'config', 'server.jsonc');
+    const bootPath = join(dataRoot, 'config', 'boot.jsonc');
     const lock = acquireDataRootLock(dataRoot, { bootId: 'existing-holder' });
-    unlinkSync(configPath);
+    const bootBefore = existsSync(bootPath) ? readFileSync(bootPath) : null;
 
     try {
       await expect(
@@ -459,7 +459,8 @@ describe('stopped-server administrator recovery', () => {
           write() {},
         })
       ).rejects.toThrow(expect.objectContaining({ code: 'data_root_locked' }));
-      expect(existsSync(configPath)).toBe(false);
+      expect(existsSync(bootPath)).toBe(bootBefore !== null);
+      if (bootBefore) expect(readFileSync(bootPath).equals(bootBefore)).toBe(true);
     } finally {
       lock.release();
     }

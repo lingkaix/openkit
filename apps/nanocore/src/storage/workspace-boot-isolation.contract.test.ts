@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { allocateEntityId, RETAINED_FORMAT_VERSION, readRetainedV1 } from '@openkit/protocol';
@@ -417,10 +417,7 @@ describe('Workspace startup isolation and A-STO-58 pre-Policy candidate preserva
   it('continues refusing whole-server startup when the Server Policy head is missing (A-FLT-66)', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-boot-srv-pol-'));
     roots.push(dataRoot);
-    ensureLayout(dataRoot, {
-      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-      seedLegacyConfigTemplates: false,
-    });
+    ensureLayout(dataRoot, { releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE });
     // Create a migrated Core database with intact triggers and zero Server Policy head
     // (simulating an unconverted root that bypassed stopped Policy conversion).
     const core = new Database(coreDbPath(dataRoot));
@@ -711,19 +708,6 @@ describe('Workspace startup isolation and A-STO-58 pre-Policy candidate preserva
       seedRows: true,
       kind: 'general',
     });
-    const prePolicyConfigPath = join(
-      dataRoot,
-      'workspaces',
-      prePolicyWsId,
-      'config',
-      'workspace.jsonc'
-    );
-    mkdirSync(dirname(prePolicyConfigPath), { recursive: true });
-    writeFileSync(
-      prePolicyConfigPath,
-      JSON.stringify({ schemaVersion: 1, workspace: { name: 'Pending Pre-Policy' } }),
-      'utf8'
-    );
     const prePolicyBefore = readFileSync(prePolicyDbPath);
 
     const healthyId = allocateEntityId('ws');

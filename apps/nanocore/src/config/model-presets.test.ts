@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -14,17 +14,26 @@ import {
   ModelPresetsConfigSchema,
   type ProviderProfile,
 } from '@openkit/config-schema';
+import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { Hono } from 'hono';
 import { parse } from 'jsonc-parser';
 import { afterEach, describe, expect, it, onTestFinished } from 'vitest';
+import { createApp } from '../app.js';
+import { ensureLocalUserOffMain } from '../auth/identity-storage.js';
 import { type AuthVariables, createAuthMiddleware } from '../auth/middleware.js';
+import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
 import {
   listCapabilityCallsOffMain,
   startCapabilityCallOffMain,
   writeGatewayRouteLineageOffMain,
 } from '../capability/gateway-storage.js';
-import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
+import { composeCore } from '../composition/compose.js';
+import {
+  readBootReleaseIdentity,
+  SOURCE_BUILD_WORKER_IMAGE,
+} from '../diagnostics/release-identity.js';
+import { FileStorageAdmission } from '../files/file-admission.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn } from '../history/work-history-writes.js';
 import { registerLlmGatewayRoutes } from '../llm/gateway-routes.js';
@@ -39,11 +48,20 @@ import { LLMGatewayProviderDispatcher } from '../llm/provider-dispatcher.js';
 import { resolveProviderProfileToLLMConfig } from '../providers/llm-config.js';
 import { normalizeProviderId, readProviderAdapterId } from '../providers/profile-capabilities.js';
 import { ProviderRegistry } from '../providers/registry.js';
+import { prepareDatabases } from '../storage/boot-preparation.js';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import { ensureConfigTemplateSurface } from '../storage/fs-layout.js';
+import { admitDataRootForBoot } from '../storage/db.js';
+import { DEFAULT_FILE_RESERVE_BYTES } from '../storage/file-reserve.js';
+import { ensureLayout, ensureUserLayout, readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { subscriptions } from '../test-support/gateway-routing-fixture.js';
-import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
+import {
+  createLocalWorkspaceFixture,
+  createWorkspaceFixture,
+} from '../test-support/workspace-fixture.js';
+import { readServerProviderKeyHeadOffMain } from '../vault/vault-storage.js';
+import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { hydrateRuntimeConfigFromS2Storage } from './config-operation-implementations.js';
 import {
   type CandidateFileService,
   catalogChangeSchema,
@@ -56,8 +74,7 @@ import {
   parseModelPresetsJsonc,
   readSuppliedModelPresetsTemplate,
 } from './model-presets.js';
-import { createRuntimeConfigManager, loadRuntimeConfig } from './runtime-config.js';
-import { RuntimeConfigFileService } from './runtime-config-files.js';
+import { createRuntimeConfigManager, loadStartupBootAndConfig } from './runtime-config.js';
 
 const REPO_ROOT = fileURLToPath(new URL('../../../..', import.meta.url));
 const PROVIDERS_TEMPLATE_DIR = join(
@@ -77,20 +94,100 @@ function createTempDir(prefix = 'openkit-model-presets-'): string {
   return dir;
 }
 
-function createFreshDataRoot(): string {
+const MODEL_PRESETS_KEY = {
+  scopeKind: 'server' as const,
+  ownerId: 'server',
+  kind: 'model-presets' as const,
+  instanceId: 'default',
+};
+const GATEWAY_KEY = {
+  scopeKind: 'server' as const,
+  ownerId: 'server',
+  kind: 'gateway' as const,
+  instanceId: 'default',
+};
+
+async function createFreshDataRoot(): Promise<string> {
   const root = createTempDir();
-  ensureConfigTemplateSurface(root);
+  const freshInitialization = await admitDataRootForBoot(root);
+  ensureLayout(root);
+  await prepareDatabases(root, {
+    freshInitialization,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+  });
   return root;
 }
 
-function makeFileService(dataRoot: string, manager = createRuntimeConfigManager({ dataRoot })) {
-  return new RuntimeConfigFileService({
+async function startStandingCore(dataRoot: string) {
+  const localUserId = await ensureLocalUserOffMain(dataRoot, { freshInitialization: true });
+  ensureUserLayout(dataRoot, localUserId);
+  const startup = loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } });
+  const manager = createRuntimeConfigManager({
     dataRoot,
-    userId: allocateEntityId('usr'),
-    workspaceIds: [],
-    runtimeConfigManager: manager,
-    readRuntimeConfigStatus: () => manager.status(),
-    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    initialSnapshot: startup.initialSnapshot,
+    s2ConfigActive: startup.s2ConfigActive,
+  });
+  await hydrateRuntimeConfigFromS2Storage(dataRoot, manager);
+  const bootId = createBootId();
+  const stopping = new AbortController();
+  const composition = composeCore(
+    {
+      dataRoot,
+      deploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
+      mode: 'local',
+      bootId,
+      releaseIdentity: readBootReleaseIdentity().build,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+      runtimeConfig: manager,
+      vault: createVaultUnlockState({ dataRoot }),
+      fileAdmission: new FileStorageAdmission(dataRoot, () => BigInt(DEFAULT_FILE_RESERVE_BYTES)),
+      readiness: () => computeBootReadinessSnapshot({ bootId }),
+      listenerPosture: () => ({
+        app: {
+          bindHost: '127.0.0.1',
+          port: 0,
+          loopback: true,
+          tlsEnabled: false,
+          certificateNotAfter: null,
+        },
+        nanoHost: null,
+      }),
+      shutdown: stopping.signal,
+    },
+    {}
+  );
+  for (const mod of composition.modules) await mod.recover?.();
+  const app = createApp({ composition, localUserId });
+  const client = createCoreClient({
+    baseUrl: 'http://localhost',
+    fetch: async (input, init) => app.fetch(new Request(input, init)),
+  });
+  return {
+    client,
+    manager,
+    localUserId,
+    stop: async () => {
+      stopping.abort();
+      for (const mod of [...composition.modules].reverse()) await mod.stop?.();
+    },
+  };
+}
+
+async function applyStanding(
+  client: ReturnType<typeof createCoreClient>,
+  key: typeof MODEL_PRESETS_KEY | typeof GATEWAY_KEY,
+  text: string,
+  reason: string
+) {
+  const current = await client.operations['config.read']({ key });
+  return client.operations['config.apply']({
+    key,
+    expectedRevisionId: current.currentRevisionId,
+    targetGeneration: current.targetGeneration,
+    text,
+    remove: false,
+    reason,
+    requestId: randomUUID(),
   });
 }
 
@@ -319,102 +416,55 @@ describe('duplicate JSONC control keys rejected before object decoding', () => {
       expect(directError).toContain(expectedPath);
       expect(directError).toMatch(/line \d+, column \d+/);
 
-      // 2. Live server: validate, updateFile, and reload all fail and preserve disk & live snapshot.
-      const dataRoot = createFreshDataRoot();
-      const presetsPath = join(dataRoot, 'config', 'model-presets.jsonc');
-      const originalBytes = readFileSync(presetsPath, 'utf8');
-      const manager = createRuntimeConfigManager({ dataRoot });
-      const previousSnapshot = manager.current();
-      const files = makeFileService(dataRoot, manager);
-
-      const validation = files.validate({
-        files: [{ id: 'model-presets.jsonc', content }],
-        mode: 'safe',
-      });
-      expect(validation.valid).toBe(false);
-      expect(validation.diagnostics[0]?.message).toContain(expectedPath);
-
-      const currentRead = files.readFile('model-presets.jsonc');
-      await expect(
-        files.updateFile({
-          id: 'model-presets.jsonc',
-          kind: 'model-preset',
-          expectedRevision: currentRead.file.revision,
-          content,
-        })
-      ).rejects.toThrow(expectedPath);
-      expect(readFileSync(presetsPath, 'utf8')).toBe(originalBytes);
-
-      // Corrupt disk directly and reload: reload is rejected and previous live snapshot stays active.
-      writeFileSync(presetsPath, content);
-      const reload = await manager.reload({ mode: 'safe', dryRun: false });
-      expect(reload.status).toBe('rejected');
-      expect(reload.plan.rejected[0]?.summary).toContain(expectedPath);
-      expect(manager.current()).toBe(previousSnapshot);
-
-      // 3. Boot on the damaged duplicate-key file stops startup and leaves disk untouched.
-      expect(() => loadRuntimeConfig(dataRoot)).toThrow(expectedPath);
-      expect(readFileSync(presetsPath, 'utf8')).toBe(content);
+      // 2. Live server: config.apply refuses the duplicate text and keeps the current head.
+      const dataRoot = await createFreshDataRoot();
+      const standing = await startStandingCore(dataRoot);
+      try {
+        const before = await standing.client.operations['config.read']({ key: MODEL_PRESETS_KEY });
+        await expect(
+          applyStanding(standing.client, MODEL_PRESETS_KEY, content, 'Refuse duplicate keys.')
+        ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
+        const after = await standing.client.operations['config.read']({ key: MODEL_PRESETS_KEY });
+        expect(after.currentRevisionId).toBe(before.currentRevisionId);
+        expect(after.document).toEqual(before.document);
+      } finally {
+        await standing.stop();
+      }
     }
   );
 
   it('reports exact root token range and location for a non-object root across validate, update, reload, and boot', async () => {
     const content = '// comment\n  []';
-    const dataRoot = createFreshDataRoot();
-    const presetsPath = join(dataRoot, 'config', 'model-presets.jsonc');
-    const originalBytes = readFileSync(presetsPath, 'utf8');
-    const manager = createRuntimeConfigManager({ dataRoot });
-    const previousSnapshot = manager.current();
-    const files = makeFileService(dataRoot, manager);
+    let parserError = '';
+    try {
+      parseModelPresetsJsonc(content, 'DATA_ROOT/config/model-presets.jsonc');
+    } catch (error) {
+      parserError = error instanceof Error ? error.message : String(error);
+    }
+    expect(parserError).toContain('DATA_ROOT/config/model-presets.jsonc');
+    expect(parserError).toContain('$');
+    expect(parserError).toContain('line 2, column 3');
 
-    const validation = files.validate({
-      files: [{ id: 'model-presets.jsonc', content }],
-      mode: 'safe',
-    });
-    expect(validation.valid).toBe(false);
-    expect(validation.diagnostics[0]).toEqual(
-      expect.objectContaining({
-        code: 'invalid_jsonc_object',
-        source: 'DATA_ROOT/config/model-presets.jsonc',
-        jsonPath: '$',
-        range: { startLine: 2, startColumn: 3, endLine: 2, endColumn: 5 },
-      })
-    );
-    expect(validation.diagnostics[0]?.message).toContain('DATA_ROOT/config/model-presets.jsonc');
-    expect(validation.diagnostics[0]?.message).toContain('$');
-    expect(validation.diagnostics[0]?.message).toContain('line 2, column 3');
-
-    const currentRead = files.readFile('model-presets.jsonc');
-    await expect(
-      files.updateFile({
-        id: 'model-presets.jsonc',
-        kind: 'model-preset',
-        expectedRevision: currentRead.file.revision,
-        content,
-      })
-    ).rejects.toThrow(/DATA_ROOT\/config\/model-presets\.jsonc.*\$ \(line 2, column 3\)/);
-    expect(readFileSync(presetsPath, 'utf8')).toBe(originalBytes);
-
-    writeFileSync(presetsPath, content);
-    const reload = await manager.reload({ mode: 'safe', dryRun: false });
-    expect(reload.status).toBe('rejected');
-    expect(reload.plan.rejected[0]?.summary).toContain('DATA_ROOT/config/model-presets.jsonc');
-    expect(reload.plan.rejected[0]?.summary).toContain('$ (line 2, column 3)');
-    expect(manager.current()).toBe(previousSnapshot);
-
-    expect(() => loadRuntimeConfig(dataRoot)).toThrow(
-      /DATA_ROOT\/config\/model-presets\.jsonc.*\$ \(line 2, column 3\)/
-    );
+    const dataRoot = await createFreshDataRoot();
+    const standing = await startStandingCore(dataRoot);
+    try {
+      const before = await standing.client.operations['config.read']({ key: MODEL_PRESETS_KEY });
+      await expect(
+        applyStanding(standing.client, MODEL_PRESETS_KEY, content, 'Refuse a non-object root.')
+      ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
+      const after = await standing.client.operations['config.read']({ key: MODEL_PRESETS_KEY });
+      expect(after.currentRevisionId).toBe(before.currentRevisionId);
+      expect(after.document).toEqual(before.document);
+    } finally {
+      await standing.stop();
+    }
   });
 });
 
 describe('edited cross-key subscription priority and presetEntries status', () => {
   it('rejects inverted openai/openai-codex shared pairs (including prefixed spellings), allows distinct reordering, and enforces defense-in-depth at expansion', async () => {
-    const dataRoot = createFreshDataRoot();
-    const manager = createRuntimeConfigManager({ dataRoot });
-    const files = makeFileService(dataRoot, manager);
-    const read = files.readFile('model-presets.jsonc');
-
+    const dataRoot = await createFreshDataRoot();
+    const standing = await startStandingCore(dataRoot);
     const invertedPrefixed = JSON.stringify(
       {
         schemaVersion: 1,
@@ -431,20 +481,23 @@ describe('edited cross-key subscription priority and presetEntries status', () =
       null,
       2
     );
-    expect(
-      files.validate({
-        files: [{ id: 'model-presets.jsonc', content: invertedPrefixed }],
-        mode: 'safe',
-      }).valid
-    ).toBe(false);
+    expect(ModelPresetsConfigSchema.safeParse(JSON.parse(invertedPrefixed)).success).toBe(false);
+    const beforeInverted = await standing.client.operations['config.read']({
+      key: MODEL_PRESETS_KEY,
+    });
     await expect(
-      files.updateFile({
-        id: 'model-presets.jsonc',
-        kind: 'model-preset',
-        expectedRevision: read.file.revision,
-        content: invertedPrefixed,
-      })
-    ).rejects.toThrow(/openai-codex.*before.*openai/i);
+      applyStanding(
+        standing.client,
+        MODEL_PRESETS_KEY,
+        invertedPrefixed,
+        'Refuse an inverted subscription pair.'
+      )
+    ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
+    const afterInverted = await standing.client.operations['config.read']({
+      key: MODEL_PRESETS_KEY,
+    });
+    expect(afterInverted.currentRevisionId).toBe(beforeInverted.currentRevisionId);
+    expect(afterInverted.document).toEqual(beforeInverted.document);
 
     // Distinct models may be reordered freely, and either member of a shared pair may be removed.
     const distinctReordered = JSON.stringify(
@@ -463,14 +516,15 @@ describe('edited cross-key subscription priority and presetEntries status', () =
       null,
       2
     );
-    const saved = await files.updateFile({
-      id: 'model-presets.jsonc',
-      kind: 'model-preset',
-      expectedRevision: read.file.revision,
-      content: distinctReordered,
-    });
-    expect(saved.file.revision).not.toBe(read.file.revision);
-    expect((await manager.reload({ mode: 'safe', dryRun: false })).status).toBe('applied');
+    const before = await standing.client.operations['config.read']({ key: MODEL_PRESETS_KEY });
+    const saved = await applyStanding(
+      standing.client,
+      MODEL_PRESETS_KEY,
+      distinctReordered,
+      'Reorder distinct preset models.'
+    );
+    expect(saved.revisionId).not.toBe(before.currentRevisionId);
+    await standing.stop();
 
     // Defense-in-depth at expansion time: even a constructed inverted pair still puts openai-codex first.
     const subs = await subscriptions();
@@ -655,11 +709,13 @@ describe('edited cross-key subscription priority and presetEntries status', () =
 });
 
 describe('lifecycle, recovery, backup/restore, history, and administration target boundaries', () => {
-  it('warns without throwing on Object.prototype provider names like constructor and toString while keeping valid routes active', () => {
-    const dataRoot = createFreshDataRoot();
-    const presetsPath = join(dataRoot, 'config', 'model-presets.jsonc');
-    writeFileSync(
-      presetsPath,
+  it('warns without throwing on Object.prototype provider names like constructor and toString while keeping valid routes active', async () => {
+    const dataRoot = await createFreshDataRoot();
+    const standing = await startStandingCore(dataRoot);
+    onTestFinished(standing.stop);
+    await applyStanding(
+      standing.client,
+      MODEL_PRESETS_KEY,
       JSON.stringify({
         schemaVersion: 1,
         tiers: {
@@ -672,15 +728,11 @@ describe('lifecycle, recovery, backup/restore, history, and administration targe
           flash: [],
           lite: [],
         },
-      })
+      }),
+      'Keep valid routes when preset providers are prototype names.'
     );
-    const snapshot = loadRuntimeConfig(dataRoot);
-    const unknownWarnings = snapshot.diagnostics.filter(
-      (entry) => entry.code === 'model_presets.unknown_provider'
-    );
-    expect(unknownWarnings).toHaveLength(2);
-    expect(unknownWarnings[0]?.message).toContain('$.tiers.core[0].provider');
-    expect(unknownWarnings[1]?.message).toContain('$.tiers.core[1].provider');
+    await hydrateRuntimeConfigFromS2Storage(dataRoot, standing.manager);
+    const snapshot = standing.manager.current();
 
     const openaiProfile = snapshot.providerRegistry.get('openai')!;
     const catalog = resolveLogicalModelCatalog(
@@ -812,24 +864,65 @@ describe('lifecycle, recovery, backup/restore, history, and administration targe
   });
 
   it('keeps administration target gateway/model-presets distinct from a logical model of the same name and names model-presets.jsonc in the candidate', async () => {
-    const dataRoot = createFreshDataRoot();
-    // Add a logical model literally named "model-presets" inside gateway.jsonc.
-    const gatewayPath = join(dataRoot, 'config', 'gateway.jsonc');
-    const gatewayDoc = parse(readFileSync(gatewayPath, 'utf8')) as GatewayConfig;
+    const dataRoot = await createFreshDataRoot();
+    const standing = await startStandingCore(dataRoot);
+    onTestFinished(standing.stop);
+    const gatewayHead = await standing.client.operations['config.read']({ key: GATEWAY_KEY });
+    const gatewayDoc = gatewayHead.document as GatewayConfig;
     gatewayDoc.logicalModels.push({
       id: 'model-presets',
       displayName: 'Logical Model Named Model Presets',
       contextManagement: [{ type: 'compaction', compactThreshold: 48_000 }],
       routes: [],
     });
-    writeFileSync(gatewayPath, `${JSON.stringify(gatewayDoc, null, 2)}\n`);
-
-    const manager = createRuntimeConfigManager({ dataRoot });
-    const syncFiles = makeFileService(dataRoot, manager);
+    await applyStanding(
+      standing.client,
+      GATEWAY_KEY,
+      JSON.stringify(gatewayDoc),
+      'Add a logical model named model-presets.'
+    );
+    await hydrateRuntimeConfigFromS2Storage(dataRoot, standing.manager);
+    const manager = standing.manager;
+    const readStandingFile = async (id: string) => {
+      const key = id === 'model-presets.jsonc' ? MODEL_PRESETS_KEY : GATEWAY_KEY;
+      const head = await standing.client.operations['config.read']({ key });
+      return {
+        file: {
+          id,
+          kind: id === 'model-presets.jsonc' ? ('model-preset' as const) : ('gateway' as const),
+          path: `DATA_ROOT/config/${id}`,
+          exists: true,
+          revision: head.currentRevisionId,
+          updatedAt: null,
+        },
+        content: JSON.stringify(head.document),
+      };
+    };
     const asyncFiles: CandidateFileService = {
-      listFiles: async () => syncFiles.listFiles(),
-      readFile: async (id) => syncFiles.readFile(id),
-      validate: async (input) => syncFiles.validate(input),
+      listFiles: async () => ({
+        files: [
+          (await readStandingFile('gateway.jsonc')).file,
+          (await readStandingFile('model-presets.jsonc')).file,
+        ],
+      }),
+      readFile: readStandingFile,
+      validate: async () => {
+        const version = manager.current().version;
+        return {
+          valid: true,
+          diagnostics: [],
+          runtimeConfig: manager.status(),
+          plan: {
+            previousVersion: version,
+            nextVersion: version,
+            applied: [],
+            deferred: [],
+            requiresRestart: [],
+            rejected: [],
+            warnings: [],
+          },
+        };
+      },
     };
     const actor = {
       kind: 'session' as const,
@@ -1019,18 +1112,24 @@ describe('lifecycle, recovery, backup/restore, history, and administration targe
     if (!addr || typeof addr === 'string') throw new Error('Stub failed');
     const stubBaseUrl = `http://127.0.0.1:${addr.port}/v1`;
 
-    const userId = allocateEntityId('usr');
-    const fixture = await createWorkspaceFixture([userId]);
+    const fixture = await createLocalWorkspaceFixture();
     onTestFinished(fixture.close);
+    const userId = fixture.memberIds[0]!;
     const dataRoot = fixture.dataRoot;
-    ensureConfigTemplateSurface(dataRoot);
+    ensureLayout(dataRoot);
 
-    const openaiSecretRef = loadRuntimeConfig(dataRoot).providerRegistry.get('openai')!.secretRef;
+    const openaiSecretRef = (await readServerProviderKeyHeadOffMain(dataRoot, 'openai'))?.secretRef;
     const onlyOpenAi = (ref: string | undefined) => ref !== undefined && ref === openaiSecretRef;
+    const startup = loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } });
     let manager = createRuntimeConfigManager({
       dataRoot,
+      initialSnapshot: startup.initialSnapshot,
+      s2ConfigActive: startup.s2ConfigActive,
       providerCredentialConfigured: onlyOpenAi,
     });
+    await hydrateRuntimeConfigFromS2Storage(dataRoot, manager);
+    const standing = await startStandingCore(dataRoot);
+    onTestFinished(standing.stop);
     const dispatcher = new LLMGatewayProviderDispatcher({ piAiClient: new PiAiGatewayClient() });
 
     const buildApp = () => {
@@ -1065,9 +1164,7 @@ describe('lifecycle, recovery, backup/restore, history, and administration targe
     expect(firstRes.status).toBe(200);
     expect(requestedModels).toEqual(['gpt-6.2-sol']);
 
-    // 2. Edit model-presets.jsonc to put gpt-6.1-terra first for core, save, and reload.
-    const files = makeFileService(dataRoot, manager);
-    const read = files.readFile('model-presets.jsonc');
+    // 2. Edit model-presets to put gpt-6.1-terra first for core through config.apply.
     const editedDoc = {
       schemaVersion: 1,
       tiers: {
@@ -1077,13 +1174,13 @@ describe('lifecycle, recovery, backup/restore, history, and administration targe
         lite: [{ provider: 'openai', model: 'gpt-6-luna' }],
       },
     };
-    await files.updateFile({
-      id: 'model-presets.jsonc',
-      kind: 'model-preset',
-      expectedRevision: read.file.revision,
-      content: `${JSON.stringify(editedDoc, null, 2)}\n`,
-    });
-    expect((await manager.reload({ mode: 'safe', dryRun: false })).status).toBe('applied');
+    await applyStanding(
+      standing.client,
+      MODEL_PRESETS_KEY,
+      JSON.stringify(editedDoc),
+      'Put gpt-6.1-terra first for core.'
+    );
+    await hydrateRuntimeConfigFromS2Storage(dataRoot, manager);
 
     // 3. Next call hits the new model (gpt-6.1-terra) at the test provider.
     const secondRes = await app.request('/v1/responses', {
@@ -1099,11 +1196,14 @@ describe('lifecycle, recovery, backup/restore, history, and administration targe
     expect(requestedModels).toEqual(['gpt-6.2-sol', 'gpt-6.1-terra']);
 
     // 4. Restart / update on the same Data Root preserves the edit and still routes to gpt-6.1-terra.
-    ensureConfigTemplateSurface(dataRoot);
+    const restarted = loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } });
     manager = createRuntimeConfigManager({
       dataRoot,
+      initialSnapshot: restarted.initialSnapshot,
+      s2ConfigActive: restarted.s2ConfigActive,
       providerCredentialConfigured: onlyOpenAi,
     });
+    await hydrateRuntimeConfigFromS2Storage(dataRoot, manager);
     const restartedApp = buildApp();
     const thirdRes = await restartedApp.request('/v1/responses', {
       method: 'POST',

@@ -1,19 +1,23 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId, type PolicyDocumentV1, type Turn } from '@openkit/protocol';
 import { effectivePolicyStatementDigest, policyDigest } from '@openkit/protocol/digest';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { createApp } from '../app.js';
 import { recordServerAuditEvent } from '../audit-events.js';
+import { createBetterAuth } from '../auth/better-auth.js';
 import type { Actor } from '../auth/identity.js';
 import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
 import type { AssistantCoreModule } from '../composition/assistant.js';
 import { type CoreComposition, composeCore } from '../composition/compose.js';
 import type { LiveFacts } from '../composition/core-module.js';
+import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
 import { applyDelegatedConfiguration } from '../config/configuration-apply.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
   readBootReleaseIdentity,
   SOURCE_BUILD_WORKER_IMAGE,
@@ -38,31 +42,30 @@ import { prepareDatabases } from '../storage/boot-preparation.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from '../storage/file-reserve.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
-import {
-  readDataRootLayoutMarker,
-  resolveDataRootPath,
-  serverKnowledgeRoot,
-} from '../storage/fs-layout.js';
+import { readDataRootLayoutMarker, serverKnowledgeRoot } from '../storage/fs-layout.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
+  applyStandingConfig,
   type Core,
   copyRoot,
   disposeCores,
   ok,
   openSession,
   type Person,
+  readStandingConfig,
+  SERVER_RUNTIME_KEY,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
 import { expectPromptToolAgreement } from '../test-support/internal-agent-prompts.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   type ModelRequest,
   proposePolicy,
   startModelProvider,
   toolNames,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import {
   WORKER_AGENT as AGENT_ID,
@@ -265,11 +268,23 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
     const vault = createVaultUnlockState({ dataRoot });
     const facts: LiveFacts = {};
     const bootId = createBootId();
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
     await prepareDatabases(dataRoot, {
       freshInitialization: false,
       releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     });
+    const startup = loadStartupBootAndConfig({
+      dataRoot,
+      env: {
+        OPENKIT_CORE_MODE: 'server',
+        BETTER_AUTH_SECRET: 'core-process-fixture-only-secret-at-least-32-characters',
+      },
+    });
+    const runtimeConfig = createRuntimeConfigManager({
+      dataRoot,
+      initialSnapshot: startup.initialSnapshot,
+      s2ConfigActive: startup.s2ConfigActive,
+    });
+    await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
     const deploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
     const composition = composeCore(
       {
@@ -318,24 +333,112 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
 
   async function bootHarness(options?: { readonly disableModel?: boolean }): Promise<Harness> {
     const dataRoot = await copyRoot(baseTeam.dataRoot);
-    if (options?.disableModel) {
-      await rm(resolveDataRootPath(dataRoot, 'config', 'providers', 'stand-in.provider.jsonc'), {
-        force: true,
-      });
-      const gwPath = resolveDataRootPath(dataRoot, 'config', 'gateway.jsonc');
-      const gw = JSON.parse(await readFile(gwPath, 'utf8'));
-      for (const model of gw.logicalModels ?? []) {
-        model.routes = [];
+    const writer = await startCore({ dataRoot, mode: 'server', identified: true });
+    try {
+      if (options?.disableModel) {
+        const standInKey = {
+          scopeKind: 'server' as const,
+          ownerId: 'server',
+          kind: 'provider' as const,
+          instanceId: 'provider_stand_in',
+        };
+        const standIn = ok(
+          await writer.call('config.read', { key: standInKey }, baseTeam.administrator.session)
+        ) as {
+          targetGeneration: string;
+          currentRevisionId: string | null;
+          providerKeyBinding?: unknown;
+        };
+        const removeRequestId = randomUUID();
+        ok(
+          await writer.call(
+            'config.apply',
+            {
+              requestId: removeRequestId,
+              key: standInKey,
+              targetGeneration: standIn.targetGeneration,
+              expectedRevisionId: standIn.currentRevisionId,
+              text: null,
+              remove: true,
+              reason: 'Remove the stand-in provider.',
+              ...(standIn.providerKeyBinding
+                ? { expectedProviderKey: standIn.providerKeyBinding }
+                : {}),
+            },
+            baseTeam.administrator.session,
+            removeRequestId
+          )
+        );
+        const gatewayKey = {
+          scopeKind: 'server' as const,
+          ownerId: 'server',
+          kind: 'gateway' as const,
+          instanceId: 'default',
+        };
+        const gatewayHead = await readStandingConfig(
+          writer,
+          baseTeam.administrator.session,
+          gatewayKey
+        );
+        const gateway = gatewayHead.document as {
+          logicalModels?: Array<{ routes?: unknown[] }>;
+        };
+        await applyStandingConfig(
+          writer,
+          baseTeam.administrator.session,
+          gatewayKey,
+          {
+            ...gateway,
+            logicalModels: (gateway.logicalModels ?? []).map((model) => ({
+              ...model,
+              routes: [],
+            })),
+          },
+          gatewayHead,
+          'Clear Gateway routes.'
+        );
+      } else {
+        const runtime = await readStandingConfig(
+          writer,
+          baseTeam.administrator.session,
+          SERVER_RUNTIME_KEY
+        );
+        await applyStandingConfig(
+          writer,
+          baseTeam.administrator.session,
+          SERVER_RUNTIME_KEY,
+          {
+            ...runtime.document,
+            knowledgeMaintenance: { enabled: true, reviewRequiredPageIds: [] },
+          },
+          runtime,
+          'Enable automatic Server Knowledge publication.'
+        );
       }
-      await writeFile(gwPath, `${JSON.stringify(gw, null, 2)}\n`);
-    } else {
-      // Enable automatic Server Knowledge publication to prove operations findings ALWAYS stay Proposals.
-      const srvPath = resolveDataRootPath(dataRoot, 'config', 'server.jsonc');
-      const srv = JSON.parse(await readFile(srvPath, 'utf8'));
-      srv.knowledgeMaintenance = { enabled: true, reviewRequiredPageIds: [] };
-      await writeFile(srvPath, `${JSON.stringify(srv, null, 2)}\n`);
+    } finally {
+      await writer.stop();
     }
     const { composition, assistantMod, runtimeConfig, stop } = await bootComposition(dataRoot);
+    const betterAuth = createBetterAuth(
+      { dataRoot },
+      {
+        mode: 'server',
+        env: { BETTER_AUTH_SECRET: 'core-process-fixture-only-secret-at-least-32-characters' },
+        openKitConfig: runtimeConfig.current().openKitConfig,
+        currentOpenKitConfig: () => runtimeConfig.current().openKitConfig,
+      }
+    );
+    const app = createApp({ composition, betterAuth });
+    const client = createCoreClient({
+      baseUrl: 'http://localhost',
+      fetch: async (input, init) => {
+        const headers = new Headers(init?.headers);
+        for (const [name, value] of Object.entries(baseTeam.administrator.session)) {
+          headers.set(name, value);
+        }
+        return app.fetch(new Request(input, { ...init, headers }));
+      },
+    });
     let activeDoc = buildMaintenancePolicy(baseTeam.administrator.userId, [
       'status',
       'image-diff',
@@ -427,11 +530,22 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
         authorCurrent = fn;
       },
       setPauseAgentWork: async (paused) => {
-        const srvPath = resolveDataRootPath(dataRoot, 'config', 'server.jsonc');
-        const srv = JSON.parse(await readFile(srvPath, 'utf8'));
-        srv.security = { ...(srv.security ?? {}), pauseAgentWork: paused };
-        await writeFile(srvPath, `${JSON.stringify(srv, null, 2)}\n`);
-        await runtimeConfig.reload({ dryRun: false, mode: 'safe' });
+        const current = await client.operations['config.read']({ key: SERVER_RUNTIME_KEY });
+        await client.operations['config.apply']({
+          requestId: randomUUID(),
+          key: SERVER_RUNTIME_KEY,
+          targetGeneration: current.targetGeneration,
+          expectedRevisionId: current.currentRevisionId,
+          text: JSON.stringify({
+            ...(current.document as Record<string, unknown>),
+            security: {
+              ...((current.document as { security?: object } | null)?.security ?? {}),
+              pauseAgentWork: paused,
+            },
+          }),
+          remove: false,
+          reason: paused ? 'Pause the work of agents.' : 'End the pause of agent work.',
+        });
       },
       setStartOverride: (fn) => {
         startOverride = fn;
@@ -443,9 +557,9 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
   beforeAll(async () => {
     baseTeam = await seedTeam();
     provider = await startModelProvider();
-    await useModelProvider(baseTeam.dataRoot, provider);
     // Start once to create a second administrator and read canonical session/token IDs via public operations.
     const core = await startCore({ dataRoot: baseTeam.dataRoot, mode: 'server', identified: true });
+    await configureModelProvider(core, baseTeam.administrator.session, provider);
     secondAdmin = await openSession(core, 'second-ops-admin', 'sign-up');
     const secondAdminToken = ok(
       await core.call(
@@ -535,20 +649,33 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
     const administrator = baseTeam.administrator;
     const base = { dataRoot, mode: 'server' as const, identified: true };
     const repository = 'ghcr.io/example/openkit-worker-runtimes';
-    const path = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-    const readAgent = async () => JSON.parse(await readFile(path, 'utf8'));
+    const agentKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'agent' as const,
+      instanceId: AGENT_ID,
+    };
+    await placeVaultKey(dataRoot);
+    const firstCore = await startCore(base);
+    const readAgent = async (core: Core = firstCore) =>
+      (await readStandingConfig(core, administrator.session, agentKey)).document as {
+        runtime: { image: { ref: string } };
+      };
     const agent = await readAgent();
     const original = {
       kind: 'reference',
       pullPolicy: 'if-not-present',
       ref: `${repository}@${DIGEST_FRESH_A}`,
     };
-    await writeFile(
-      path,
-      JSON.stringify({ ...agent, runtime: { ...agent.runtime, image: original } })
+    await applyStandingConfig(
+      firstCore,
+      administrator.session,
+      agentKey,
+      { ...agent, runtime: { ...agent.runtime, image: original } },
+      await readStandingConfig(firstCore, administrator.session, agentKey),
+      'Pin the Codex Agent image for operations upkeep.'
     );
-    await placeVaultKey(dataRoot);
-    const first = await configureNewHost(await startCore(base), 'operations-upkeep');
+    const first = await configureNewHost(firstCore, 'operations-upkeep');
     const old = {
       ...first.host.image,
       digest: CURRENT_DIGEST,
@@ -562,7 +689,7 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
       const preparation = await prepareImage(first.core, first.host, administrator);
       expect(preparation.state).toBe('resolved');
       ok(await activateImage(first.core, administrator, preparation.result));
-      expect((await readAgent()).runtime.image.ref).toBe(CURRENT_DIGEST);
+      expect((await readAgent(first.core)).runtime.image.ref).toBe(CURRENT_DIGEST);
       await applyMaintenanceGrant(first.core);
     } finally {
       await first.host.disconnect();
@@ -631,7 +758,7 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
           );
           if (!update) return;
           expect(worker.readiness.status).toBe('ready');
-          expect((await readAgent()).runtime.image.ref).toBe(compatible.digest);
+          expect((await readAgent(core)).runtime.image.ref).toBe(compatible.digest);
           return update;
         },
         host
@@ -641,7 +768,7 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
       const selected = await eventually(
         'selection under the earlier permission',
         async () => {
-          const ref = (await readAgent()).runtime.image.ref;
+          const ref = (await readAgent(core)).runtime.image.ref;
           if (ref === compatible.digest) return ref;
           const setup = ok(await core.call('diagnostics.setup', {}, administrator.session));
           const worker = setup.agents.find((entry: { id: string }) => entry.id === AGENT_ID);
@@ -723,8 +850,6 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
     await withRelease(changed, async (core, host) => {
       const recommendation = await notice(core, host);
       expect(recommendation.message).toContain(review);
-      const reload = ok(await core.call('runtime.reload', { mode: 'safe' }, administrator.session));
-      expect(reload.status).toBe('applied');
       const setup = ok(await core.call('diagnostics.setup', {}, administrator.session));
       const worker = setup.agents.find((entry: { id: string }) => entry.id === AGENT_ID);
       expect(worker.setup.diagnostics).toContainEqual(recommendation);
@@ -778,13 +903,76 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
 
   it('leaves the case open when the manual route is unavailable and starts it once after recovery', async () => {
     const root = await admittedRoot();
-    const path = join(root, 'config', 'gateway.jsonc');
-    const gateway = JSON.parse(await readFile(path, 'utf8'));
-    const model = gateway.logicalModels.find((entry: { id: string }) => entry.id === 'core');
-    // The available sibling supplies the contract, but the Gateway can use only the picked route.
-    model.routes.push({ ...model.routes[0], id: 'picked', providerProfileId: 'provider_picked' });
-    model.routing = { strategy: 'manual', pick: 'picked' };
-    await writeFile(path, JSON.stringify(gateway));
+    const gatewayKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'gateway' as const,
+      instanceId: 'default',
+    };
+    const pickedKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'provider' as const,
+      instanceId: 'provider_picked',
+    };
+    const standInKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'provider' as const,
+      instanceId: 'provider_stand_in',
+    };
+    const writer = await startCore({ dataRoot: root, mode: 'server', identified: true });
+    try {
+      const gatewayHead = await readStandingConfig(
+        writer,
+        baseTeam.administrator.session,
+        gatewayKey
+      );
+      const gateway = gatewayHead.document as {
+        logicalModels: Array<{
+          id: string;
+          routes: Array<Record<string, unknown>>;
+          routing?: unknown;
+        }>;
+      };
+      const model = gateway.logicalModels.find((entry) => entry.id === 'core');
+      if (!model) throw new Error('The core logical model is missing.');
+      const pickedHead = await readStandingConfig(
+        writer,
+        baseTeam.administrator.session,
+        pickedKey
+      );
+      await applyStandingConfig(
+        writer,
+        baseTeam.administrator.session,
+        pickedKey,
+        {
+          schemaVersion: 2,
+          id: 'provider_picked',
+          kind: 'direct',
+          vendor: 'openai',
+          displayName: 'Picked OpenAI',
+          baseUrl: 'https://api.openai.com/v1',
+          models: ['stand-in-model'],
+          credentialSource: { kind: 'none' },
+        },
+        pickedHead,
+        'Publish the picked provider without a usable key.'
+      );
+      // The available sibling supplies the contract, but the Gateway can use only the picked route.
+      model.routes.push({ ...model.routes[0], id: 'picked', providerProfileId: 'provider_picked' });
+      model.routing = { strategy: 'manual', pick: 'picked' };
+      await applyStandingConfig(
+        writer,
+        baseTeam.administrator.session,
+        gatewayKey,
+        gateway as Record<string, unknown>,
+        gatewayHead,
+        'Pick a manual Gateway route.'
+      );
+    } finally {
+      await writer.stop();
+    }
     provider.requests.length = 0;
     provider.answer = () => ({ text: 'Review the layout before selecting this image.' });
     const unavailable = await bootComposition(root);
@@ -804,12 +992,29 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
       await unavailable.stop();
     }
 
-    const profiles = join(root, 'config', 'providers');
-    const profile = JSON.parse(await readFile(join(profiles, 'stand-in.provider.jsonc'), 'utf8'));
-    await writeFile(
-      join(profiles, 'picked.provider.jsonc'),
-      JSON.stringify({ ...profile, id: 'provider_picked' })
-    );
+    const recoverWriter = await startCore({ dataRoot: root, mode: 'server', identified: true });
+    try {
+      const standIn = await readStandingConfig(
+        recoverWriter,
+        baseTeam.administrator.session,
+        standInKey
+      );
+      const picked = await readStandingConfig(
+        recoverWriter,
+        baseTeam.administrator.session,
+        pickedKey
+      );
+      await applyStandingConfig(
+        recoverWriter,
+        baseTeam.administrator.session,
+        pickedKey,
+        { ...(standIn.document as Record<string, unknown>), id: 'provider_picked' },
+        picked,
+        'Publish the picked stand-in provider.'
+      );
+    } finally {
+      await recoverWriter.stop();
+    }
     const recovered = await bootComposition(root);
     try {
       const agent = recovered.assistantMod.operationsAgent;
@@ -1104,13 +1309,28 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
     expect(existingErr).toEqual(missingErr);
 
     // Private-Thread paths refuse the Server-owned administration Thread (QUALITY-LEAD check).
+    const agentHead = (await harness.composition.services.invoke(
+      'config.read',
+      {
+        key: {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'agent',
+          instanceId: AGENT_ID,
+        },
+      },
+      { kind: 'public', actor: adminActor() }
+    )) as { currentRevisionId: string; targetGeneration: string };
     await expect(
       harness.composition.services.invoke(
         'worker-environment.prepare',
         {
           administrationThreadId: SERVER_ADMINISTRATION_THREAD_ID,
           requestId: randomUUID(),
-          configuration: { fileId: 'agents/codex.agent.jsonc', expectedRevision: CURRENT_DIGEST },
+          configuration: {
+            expectedRevision: agentHead.currentRevisionId,
+            targetGeneration: agentHead.targetGeneration,
+          },
           declaration: { kind: 'reference', pullPolicy: 'never', ref: DIGEST_LAYOUT },
           target: { kind: 'agent', agentId: AGENT_ID },
         },

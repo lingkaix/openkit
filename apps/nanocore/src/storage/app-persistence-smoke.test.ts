@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { OpenKitConfigSchema } from '@openkit/config-schema';
+import { BootV1Schema } from '@openkit/config-schema';
 import { describe, expect, it } from 'vitest';
 import { openCoreDb } from './db.js';
 import { applyMigrations } from './migrate.js';
@@ -66,7 +66,10 @@ async function createMountedDataRootFixture(workspaceId: string): Promise<string
   } finally {
     coreDb.sqlite.close();
   }
-  writeFileSync(join(dataRoot, 'config', 'server.jsonc'), '{ "schemaVersion": 1 }\n');
+  writeFileSync(
+    join(dataRoot, 'config', 'boot.jsonc'),
+    '{ "schemaVersion": 1, "mode": "local" }\n'
+  );
   writeFileSync(
     join(workspaceRoot, 'config', 'workspace.jsonc'),
     '{ "schemaVersion": 1, "workspace": { "name": "Smoke Workspace", "defaultAgentId": null } }\n'
@@ -106,7 +109,7 @@ describe('app persistence smoke script', () => {
     const seededConfig = source.match(/cat >"\$\{config_path\}" <<'JSON'\n([\s\S]*?)\nJSON/);
 
     expect(seededConfig?.[1]).toBeDefined();
-    expect(() => OpenKitConfigSchema.parse(JSON.parse(seededConfig?.[1] ?? ''))).not.toThrow();
+    expect(() => BootV1Schema.parse(JSON.parse(seededConfig?.[1] ?? ''))).not.toThrow();
   });
 
   it('passes with the canonical layout and no obsolete Workspace record projection', async () => {
@@ -120,7 +123,7 @@ describe('app persistence smoke script', () => {
     );
     expect(result.status).toBe(0);
     expect(result.stdout).toContain('PASS data-root server/db/core.sqlite');
-    expect(result.stdout).toContain('PASS data-root config/server.jsonc');
+    expect(result.stdout).toContain('PASS data-root config/boot.jsonc');
     expect(result.stdout).toContain('PASS data-root server/files');
     expect(result.stdout).toContain('PASS data-root server/runtime');
     expect(result.stdout).toContain('PASS data-root server/vendor');
