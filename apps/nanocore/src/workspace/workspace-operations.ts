@@ -1950,6 +1950,8 @@ export function createWorkspaceOperations(
         confirmedChoice: value.confirmedChoice,
         acceptDamagedState: value.acceptDamagedState,
         fileAdmission,
+        publishActiveWorkspace: (workspaceId) =>
+          publishActiveWorkspace(workspaceId, context.signal),
         reloadRecoveredWorkspace,
         channelsBlocked: () => runtimeConfig.isBlockingChannels(value.workspaceId),
       }).catch(throwWorkspaceError),

@@ -476,6 +476,38 @@ interface RuntimeConfigManagerOptions {
 /**
  * Last-known-good runtime config manager.
  */
+/** Thrown internally when a live Workspace refresh races with a newer committed publication. */
+export class StaleWorkspaceConfigRefreshError extends Error {
+  readonly workspaceId: string;
+
+  constructor(workspaceId: string) {
+    super(`Workspace ${workspaceId} configuration changed during live refresh.`);
+    this.name = 'StaleWorkspaceConfigRefreshError';
+    this.workspaceId = workspaceId;
+  }
+}
+
+/**
+ * O(1) check that one specific Workspace currently has both its projected settings and its
+ * authoritative `workspace.settings/default` SQLite revision reference installed (no rescan).
+ */
+export function hasInstalledWorkspaceSettings(
+  snapshot: RuntimeConfigSnapshot,
+  workspaceId: string
+): boolean {
+  return (
+    findWorkspaceConfig(snapshot, workspaceId) !== undefined &&
+    snapshot.committedConfigRefs.has(
+      configEntityRefKey({
+        scopeKind: 'workspace',
+        ownerId: workspaceId,
+        kind: 'workspace.settings',
+        instanceId: 'default',
+      })
+    )
+  );
+}
+
 export interface RuntimeConfigManager {
   /** Returns the captured storage root for exact-target lifecycle dependency binding. */
   getDataRoot(): string | null;
@@ -549,13 +581,21 @@ export interface RuntimeConfigManager {
     validate: () => void
   ): Promise<void>;
   /**
+   * Monotonic per-Workspace publication counter incremented synchronously on every Workspace
+   * runtime-config install so a live refresh can refuse to overwrite a newer publication.
+   */
+  workspacePublicationSeq(workspaceId: string): number;
+  /**
    * Installs the configuration of one restored Workspace from pre-read off-Main S2 SQLite heads
    * without touching any legacy file on disk. `assertCurrent` runs immediately before the swap.
+   * When `expectedPublicationSeq` is supplied, throws `StaleWorkspaceConfigRefreshError` if a newer
+   * publication for `workspaceId` already installed before the swap.
    */
   reloadRecoveredWorkspaceFromSql(
     workspaceId: string,
     loaded: RecoveredWorkspaceSqlConfig,
-    assertCurrent?: () => void
+    assertCurrent?: () => void,
+    expectedPublicationSeq?: number
   ): RuntimeConfigSnapshot;
   /** Plans the draft or saved candidate with the same checks and live supply predicates. */
   prepareReloadCandidate(
@@ -1272,6 +1312,10 @@ export function createRuntimeConfigManager(
   }
 
   const resumeListeners = new Set<() => void>();
+  const workspacePublicationSeqs = new Map<string, number>();
+  const bumpWorkspacePublication = (workspaceId: string): void => {
+    workspacePublicationSeqs.set(workspaceId, (workspacePublicationSeqs.get(workspaceId) ?? 0) + 1);
+  };
   const isPaused = ({ openKitConfig }: RuntimeConfigSnapshot) =>
     openKitConfig.security?.pauseAgentWork === true;
 
@@ -1320,7 +1364,9 @@ export function createRuntimeConfigManager(
           workspaceId
         ),
         diagnostics: current.diagnostics,
-      })
+      }),
+      undefined,
+      () => bumpWorkspacePublication(workspaceId)
     );
   }
 
@@ -1376,7 +1422,9 @@ export function createRuntimeConfigManager(
                   key.ownerId
                 ),
                 committedConfigRefs: nextRefs,
-              })
+              }),
+              undefined,
+              () => bumpWorkspacePublication(key.ownerId)
             );
             return;
           }
@@ -1417,7 +1465,9 @@ export function createRuntimeConfigManager(
                 key.ownerId
               ),
               committedConfigRefs: nextRefs,
-            })
+            }),
+            undefined,
+            () => bumpWorkspacePublication(key.ownerId)
           );
           return;
         }
@@ -1728,7 +1778,9 @@ export function createRuntimeConfigManager(
               key.ownerId
             ),
             committedConfigRefs: nextRefs,
-          })
+          }),
+          undefined,
+          () => bumpWorkspacePublication(key.ownerId)
         );
         return;
       }
@@ -1758,7 +1810,9 @@ export function createRuntimeConfigManager(
               key.ownerId
             ),
             committedConfigRefs: nextRefs,
-          })
+          }),
+          undefined,
+          () => bumpWorkspacePublication(key.ownerId)
         );
         return;
       }
@@ -1792,7 +1846,9 @@ export function createRuntimeConfigManager(
           version: current.version + 1,
           loadedAt: now,
           committedConfigRefs: nextRefs,
-        })
+        }),
+        undefined,
+        key.scopeKind === 'workspace' ? () => bumpWorkspacePublication(key.ownerId) : undefined
       );
     },
     invalidateWorkspaceMcpCatalog: (workspaceId) => {
@@ -1819,7 +1875,9 @@ export function createRuntimeConfigManager(
             workspaceId
           ),
           committedConfigRefs: nextRefs,
-        })
+        }),
+        undefined,
+        () => bumpWorkspacePublication(workspaceId)
       );
     },
     publishWorkspaceSourceCatalog: async (workspaceId, catalog, validate) => {
@@ -1843,7 +1901,8 @@ export function createRuntimeConfigManager(
             workspaceId
           ),
         }),
-        validate
+        validate,
+        () => bumpWorkspacePublication(workspaceId)
       );
     },
     getDataRoot: () => options.dataRoot,
@@ -1852,7 +1911,13 @@ export function createRuntimeConfigManager(
     markS2ConfigActive: () => {
       // Authority is the boot decision. A later call cannot change it.
     },
-    reloadRecoveredWorkspaceFromSql: (workspaceId, loaded, assertCurrent) => {
+    workspacePublicationSeq: (workspaceId) => workspacePublicationSeqs.get(workspaceId) ?? 0,
+    reloadRecoveredWorkspaceFromSql: (
+      workspaceId,
+      loaded,
+      assertCurrent,
+      expectedPublicationSeq
+    ) => {
       WorkspaceIdSchema.parse(workspaceId);
       const dataRoot = requireDataRoot(options.dataRoot);
       const now = new Date().toISOString();
@@ -1995,7 +2060,19 @@ export function createRuntimeConfigManager(
         diagnostics: current.diagnostics.filter((entry) => !sources.has(entry.source)),
         committedConfigRefs: nextRefs,
       });
-      installSnapshot(next, assertCurrent);
+      installSnapshot(
+        next,
+        () => {
+          if (
+            expectedPublicationSeq !== undefined &&
+            (workspacePublicationSeqs.get(workspaceId) ?? 0) !== expectedPublicationSeq
+          ) {
+            throw new StaleWorkspaceConfigRefreshError(workspaceId);
+          }
+          assertCurrent?.();
+        },
+        () => bumpWorkspacePublication(workspaceId)
+      );
       return current;
     },
     prepareReloadCandidate,

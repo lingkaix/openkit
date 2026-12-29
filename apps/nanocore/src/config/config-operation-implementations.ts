@@ -62,10 +62,12 @@ import type { ConfigBundleApplyResult } from './config-bundle.js';
 import { providerKindDescriptor } from './config-kind-descriptors.js';
 import { type ConfigStoredRevision, parseStrictConfigJsonc } from './config-spine-contract.js';
 import type { RawRevisionRow } from './config-spine-sql.js';
-import type {
-  RecoveredWorkspaceSqlConfig,
-  RuntimeConfigManager,
-  RuntimeConfigSnapshot,
+import {
+  hasInstalledWorkspaceSettings,
+  type RecoveredWorkspaceSqlConfig,
+  type RuntimeConfigManager,
+  type RuntimeConfigSnapshot,
+  StaleWorkspaceConfigRefreshError,
 } from './runtime-config.js';
 
 function toRevisionSummary(record: ConfigStoredRevision<unknown>) {
@@ -1168,94 +1170,114 @@ export async function publishActiveWorkspaceConfigFromS2Storage(
     );
   }
   const client = getCoreStorageClient(dataRoot);
-  const wsTarget = await workspaceTarget(dataRoot, workspaceId, {
-    access: 'read',
-    signal: options?.signal,
-  });
-  if (!existsSync(wsTarget.dbPath)) {
-    throw new OperationError(
-      'recovery_required',
-      `Workspace ${workspaceId} database is missing.`,
-      409
+  const maxAttempts = 4;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const startSeq = runtimeConfig.workspacePublicationSeq(workspaceId);
+    const wsTarget = await workspaceTarget(dataRoot, workspaceId, {
+      access: 'read',
+      signal: options?.signal,
+    });
+    if (!existsSync(wsTarget.dbPath)) {
+      throw new OperationError(
+        'recovery_required',
+        `Workspace ${workspaceId} database is missing.`,
+        409
+      );
+    }
+
+    const identity = await client.read(
+      wsTarget,
+      configStorageOperations.ops.readWorkspaceIdentity,
+      { workspaceId },
+      { signal: options?.signal }
     );
-  }
+    if (!identity || !identity.settingsHead) {
+      throw new OperationError(
+        'recovery_required',
+        `Workspace ${workspaceId} is missing its authoritative SQLite name or workspace.settings/default head.`,
+        409
+      );
+    }
 
-  const identity = await client.read(
-    wsTarget,
-    configStorageOperations.ops.readWorkspaceIdentity,
-    { workspaceId },
-    { signal: options?.signal }
-  );
-  if (!identity || !identity.settingsHead) {
-    throw new OperationError(
-      'recovery_required',
-      `Workspace ${workspaceId} is missing its authoritative SQLite name or workspace.settings/default head.`,
-      409
+    const dataSourcesKey: ConfigEntityKey = {
+      scopeKind: 'workspace',
+      ownerId: workspaceId,
+      kind: 'workspace.data-sources',
+      instanceId: 'default',
+    };
+    const dataSourcesRead = await client.read(
+      wsTarget,
+      configStorageOperations.ops.readHeadOrRevision,
+      { key: dataSourcesKey },
+      { signal: options?.signal }
     );
+    const workspaceDataSources =
+      dataSourcesRead.selected &&
+      !dataSourcesRead.selected.removed &&
+      dataSourcesRead.selected.document !== null
+        ? {
+            revisionId: dataSourcesRead.selected.revisionId,
+            documentDigest: dataSourcesRead.selected.documentDigest,
+            document: dataSourcesRead.selected.document as WorkspaceDataSourcesConfigV2,
+          }
+        : null;
+
+    const supplyKey: ConfigEntityKey = {
+      scopeKind: 'workspace',
+      ownerId: workspaceId,
+      kind: 'supply.catalog',
+      instanceId: 'default',
+    };
+    const supplyRead = await client.read(
+      wsTarget,
+      configStorageOperations.ops.readHeadOrRevision,
+      { key: supplyKey },
+      { signal: options?.signal }
+    );
+    const workspaceMcpCatalog =
+      supplyRead.selected && !supplyRead.selected.removed && supplyRead.selected.document !== null
+        ? (() => {
+            const projected = projectCommittedSupplyMcpSnapshot({
+              key: supplyKey,
+              revisionId: supplyRead.selected.revisionId,
+              documentDigest: supplyRead.selected.documentDigest,
+              document: supplyRead.selected.document,
+            });
+            return {
+              revisionId: projected.revisionId,
+              documentDigest: projected.documentDigest,
+              catalog: projected.catalog,
+              entryIdentities: projected.entryIdentities,
+            };
+          })()
+        : null;
+
+    try {
+      return runtimeConfig.reloadRecoveredWorkspaceFromSql(
+        workspaceId,
+        {
+          workspaceName: identity.name,
+          workspaceSettings: identity.settingsHead,
+          workspaceDataSources,
+          workspaceMcpCatalog,
+        },
+        options?.assertCurrent,
+        startSeq
+      );
+    } catch (error) {
+      if (error instanceof StaleWorkspaceConfigRefreshError) {
+        continue;
+      }
+      throw error;
+    }
   }
-
-  const dataSourcesKey: ConfigEntityKey = {
-    scopeKind: 'workspace',
-    ownerId: workspaceId,
-    kind: 'workspace.data-sources',
-    instanceId: 'default',
-  };
-  const dataSourcesRead = await client.read(
-    wsTarget,
-    configStorageOperations.ops.readHeadOrRevision,
-    { key: dataSourcesKey },
-    { signal: options?.signal }
-  );
-  const workspaceDataSources =
-    dataSourcesRead.selected &&
-    !dataSourcesRead.selected.removed &&
-    dataSourcesRead.selected.document !== null
-      ? {
-          revisionId: dataSourcesRead.selected.revisionId,
-          documentDigest: dataSourcesRead.selected.documentDigest,
-          document: dataSourcesRead.selected.document as WorkspaceDataSourcesConfigV2,
-        }
-      : null;
-
-  const supplyKey: ConfigEntityKey = {
-    scopeKind: 'workspace',
-    ownerId: workspaceId,
-    kind: 'supply.catalog',
-    instanceId: 'default',
-  };
-  const supplyRead = await client.read(
-    wsTarget,
-    configStorageOperations.ops.readHeadOrRevision,
-    { key: supplyKey },
-    { signal: options?.signal }
-  );
-  const workspaceMcpCatalog =
-    supplyRead.selected && !supplyRead.selected.removed && supplyRead.selected.document !== null
-      ? (() => {
-          const projected = projectCommittedSupplyMcpSnapshot({
-            key: supplyKey,
-            revisionId: supplyRead.selected.revisionId,
-            documentDigest: supplyRead.selected.documentDigest,
-            document: supplyRead.selected.document,
-          });
-          return {
-            revisionId: projected.revisionId,
-            documentDigest: projected.documentDigest,
-            catalog: projected.catalog,
-            entryIdentities: projected.entryIdentities,
-          };
-        })()
-      : null;
-
-  return runtimeConfig.reloadRecoveredWorkspaceFromSql(
-    workspaceId,
-    {
-      workspaceName: identity.name,
-      workspaceSettings: identity.settingsHead,
-      workspaceDataSources,
-      workspaceMcpCatalog,
-    },
-    options?.assertCurrent
+  if (hasInstalledWorkspaceSettings(runtimeConfig.current(), workspaceId)) {
+    return runtimeConfig.current();
+  }
+  throw new OperationError(
+    'recovery_required',
+    `Workspace ${workspaceId} configuration changed repeatedly before activation settled.`,
+    409
   );
 }
 
@@ -1443,21 +1465,4 @@ export async function refreshWorkspaceSupplyCatalogFromS2Storage(
     revisionId: read.selected.revisionId,
     documentDigest: read.selected.documentDigest,
   };
-}
-
-/**
- * Refreshes one Workspace's live standing-configuration snapshot off-Main from its currently active
- * SQLite generation via the single active-Workspace publication owner (retained for existing
- * storage contract tests).
- */
-export async function refreshRestoredWorkspaceConfigFromS2Storage(
-  dataRoot: string,
-  workspaceId: string,
-  runtimeConfig: RuntimeConfigManager,
-  options?: {
-    readonly assertCurrent?: () => void;
-    readonly signal?: AbortSignal;
-  }
-): Promise<RuntimeConfigSnapshot> {
-  return publishActiveWorkspaceConfigFromS2Storage(dataRoot, runtimeConfig, workspaceId, options);
 }

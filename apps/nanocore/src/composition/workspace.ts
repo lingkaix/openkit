@@ -1,4 +1,5 @@
 import { publishActiveWorkspaceConfigFromS2Storage } from '../config/config-operation-implementations.js';
+import { hasInstalledWorkspaceSettings } from '../config/runtime-config.js';
 import { blockOpenChannelRefusals } from '../workspace/channel-refusal-at-start.js';
 import { createDailyWorkspaceBackups } from '../workspace/daily-backups.js';
 import { createDataRootAdminOperationImplementations } from '../workspace/data-root-admin-operations.js';
@@ -34,7 +35,11 @@ export function createWorkspaceModule(services: CoreServices): CoreModule {
     search: searchWorkspaceName(dataRoot),
     readers: {
       personalWorkspace: (userId) =>
-        ensurePersonalWorkspace(dataRoot, userId, { publishActiveWorkspace }),
+        ensurePersonalWorkspace(dataRoot, userId, {
+          publishActiveWorkspace,
+          isWorkspacePublished: (workspaceId) =>
+            hasInstalledWorkspaceSettings(runtimeConfig.current(), workspaceId),
+        }),
     },
     recover: async () => {
       await recoverRestoringWorkspaces(dataRoot, {

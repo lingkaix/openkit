@@ -740,6 +740,8 @@ export async function restoreWorkspaceBackupOffMain(
     /** When true, completed W1 replay returns proved surviving evidence without reading the source backup. */
     readonly replayWithoutSourceBackup?: boolean | undefined;
     readonly fileAdmission?: FileStorageAdmission | undefined;
+    /** Live Storage Worker publisher used for unfrozen active receipt replay (never calls frozen File Worker). */
+    readonly publishActiveWorkspace?: ((workspaceId: string) => Promise<void>) | undefined;
     readonly reloadRecoveredWorkspace?: ReloadRestoredWorkspace | undefined;
     readonly channelsBlocked?: (() => boolean) | undefined;
     readonly restoreBudgetMs?: number | undefined;
@@ -779,7 +781,9 @@ export async function restoreWorkspaceBackupOffMain(
       const client = getCoreStorageClient(dataRoot);
       const core = coreTarget(dataRoot);
 
-      const lookupAndReplayRestoreReceipt = async (): Promise<WorkspaceSnapshotReport | null> => {
+      const lookupAndReplayRestoreReceipt = async (
+        frozen: boolean
+      ): Promise<WorkspaceSnapshotReport | null> => {
         const existingReceipt = await client.read(
           core,
           workspaceStorageOperations.ops.restoreReceiptRead,
@@ -800,10 +804,28 @@ export async function restoreWorkspaceBackupOffMain(
           if (
             scopeOpen &&
             existingReceipt.record.lifecycleState === 'active' &&
-            input.reloadRecoveredWorkspace
+            (frozen
+              ? input.reloadRecoveredWorkspace
+              : (input.publishActiveWorkspace ?? input.reloadRecoveredWorkspace))
           ) {
             try {
-              await loadConfiguration(dataRoot, input.workspaceId, input.reloadRecoveredWorkspace);
+              if (frozen) {
+                await loadConfiguration(
+                  dataRoot,
+                  input.workspaceId,
+                  input.reloadRecoveredWorkspace
+                );
+              } else if (input.publishActiveWorkspace) {
+                await input.publishActiveWorkspace(input.workspaceId);
+              } else {
+                await client.withWorkspaceFreeze(input.workspaceId, async () => {
+                  await loadConfiguration(
+                    dataRoot,
+                    input.workspaceId,
+                    input.reloadRecoveredWorkspace
+                  );
+                });
+              }
             } catch (cause) {
               refuseScope(dataRoot, {
                 scope: 'workspace',
@@ -879,7 +901,7 @@ export async function restoreWorkspaceBackupOffMain(
       };
 
       // 1. Check completed restore receipt & prior W1 effects BEFORE acquiring freeze or touching files.
-      const earlyReplay = await lookupAndReplayRestoreReceipt();
+      const earlyReplay = await lookupAndReplayRestoreReceipt(false);
       if (earlyReplay) {
         await recheckRestore(dataRoot, input);
         return earlyReplay;
@@ -903,7 +925,7 @@ export async function restoreWorkspaceBackupOffMain(
       const report = await client.withWorkspaceFreeze(
         input.workspaceId,
         async (freeze) => {
-          const racedReplay = await lookupAndReplayRestoreReceipt();
+          const racedReplay = await lookupAndReplayRestoreReceipt(true);
           if (racedReplay) return racedReplay;
 
           // Read-only preflight under freeze: checks Archived + delete_after=0 + reads predecessor holds/members/invitations.

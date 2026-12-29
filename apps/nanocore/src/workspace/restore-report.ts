@@ -45,6 +45,7 @@ type RestoreWrite = RestoreRequest & {
   requestId: string;
   fileAdmission?: FileStorageAdmission | undefined;
   channelsBlocked?: (() => boolean) | undefined;
+  publishActiveWorkspace?: ((workspaceId: string) => Promise<void>) | undefined;
   reloadRecoveredWorkspace?: ReloadRestoredWorkspace | undefined;
 };
 

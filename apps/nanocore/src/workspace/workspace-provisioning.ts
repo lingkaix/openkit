@@ -365,6 +365,7 @@ export async function ensurePersonalWorkspace(
   userId: string,
   options?: {
     readonly publishActiveWorkspace?: (workspaceId: string) => Promise<void>;
+    readonly isWorkspacePublished?: (workspaceId: string) => boolean;
   }
 ): Promise<string> {
   const key = `${resolve(dataRoot)}\0${userId}`;
@@ -392,7 +393,18 @@ export async function ensurePersonalWorkspace(
         bindPersonalForUserId: userId,
       });
       await options?.publishActiveWorkspace?.(record.workspaceId);
-    } else if (record.lifecycleState !== 'active') {
+    } else if (record.lifecycleState === 'active') {
+      const held = scopeAuthorityFailure(dataRoot, 'workspace', record.workspaceId);
+      if (held) {
+        throw unpublishedWorkspaceHeldError(held);
+      }
+      if (
+        options?.publishActiveWorkspace &&
+        !(options.isWorkspacePublished?.(record.workspaceId) ?? false)
+      ) {
+        await options.publishActiveWorkspace(record.workspaceId);
+      }
+    } else {
       throw new OperationError(
         'workspace_lifecycle_conflict',
         'Personal Workspace state does not permit admission.',

@@ -1723,6 +1723,7 @@ export async function restoreWorkspaceWithChoice(
       | undefined;
     readonly fileAdmission?: FileStorageAdmission | undefined;
     readonly channelsBlocked?: (() => boolean) | undefined;
+    readonly publishActiveWorkspace?: ((workspaceId: string) => Promise<void>) | undefined;
     readonly reloadRecoveredWorkspace?: ReloadRestoredWorkspace | undefined;
     readonly restoreBudgetMs?: number | undefined;
     readonly signal?: AbortSignal | undefined;
@@ -1808,6 +1809,7 @@ export async function restoreWorkspaceWithChoice(
     },
     fileAdmission: input.fileAdmission,
     channelsBlocked: input.channelsBlocked,
+    publishActiveWorkspace: input.publishActiveWorkspace,
     reloadRecoveredWorkspace: input.reloadRecoveredWorkspace,
     restoreBudgetMs: input.restoreBudgetMs,
     signal: input.signal,
