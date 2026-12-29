@@ -199,6 +199,7 @@ function mountGoal(
     'goal.create': vi.fn(async () => currentView),
     'goal.card.create': vi.fn(async () => currentView),
     'goal.card.edit': vi.fn(async () => currentView),
+    'goal.settings.update': vi.fn(async () => currentView),
     'goal.conversation.link': vi.fn(async () => currentView),
     'goal.entry.add': vi.fn(async () => currentView),
     'approval.respond': vi.fn(async () => ({})),
@@ -1566,5 +1567,237 @@ describe('Goal Web — Role mention delivery states in Goal feed (#5)', () => {
         })
       );
     });
+  });
+});
+
+describe('Goal Web — Stopping state and concurrent draft revisions', () => {
+  it('shows Stopping with plain guidance and disables write controls while a Goal waits for work to end', async () => {
+    const view = baseView({
+      goal: {
+        ...baseView().goal!,
+        stopping: {
+          actorId: OWNER,
+          reason: 'Wait for worker stop.',
+          at: AT,
+          target_terminal: 'Cancelled',
+        },
+      },
+    });
+    mountGoal(view);
+
+    expect(await screen.findByText('Stopping')).toBeVisible();
+    expect(screen.queryByText('Active')).toBeNull();
+    expect(
+      screen.getByText(/Waiting for running work to end before this Goal closes/)
+    ).toBeVisible();
+    expect(screen.getByText(/Cleanup in Administration/)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Start conversation' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Save intent' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Add card' })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: 'Cancel Goal' })).toBeNull();
+  });
+
+  it('keeps the starting revision of a drafted Goal intent across refreshes and shows both texts on conflict', async () => {
+    const user = userEvent.setup();
+    const initial = baseView();
+    const refreshed: GoalView = {
+      ...initial,
+      goal: {
+        ...initial.goal!,
+        intent: 'Publish the coastal field guide',
+        intentRevision: 1,
+        intentHistory: [
+          ...initial.goal!.intentHistory,
+          {
+            revision: 1,
+            intent: 'Publish the coastal field guide',
+            actorId: OWNER,
+            at: AT,
+            commandRequestId: '00000000-0000-7000-8000-000000000011',
+            delegation: null,
+          },
+        ],
+      },
+    };
+    const { operations, setView } = mountGoal(initial);
+
+    const intentField = await screen.findByRole('textbox', { name: 'Revised intent' });
+    await user.type(intentField, 'Publish the alpine field guide');
+
+    // Background refresh advances the server revision while the person still holds their draft.
+    await setView(refreshed);
+    expect(intentField).toHaveValue('Publish the alpine field guide');
+
+    operations['goal.intent.revise'].mockRejectedValueOnce(
+      new ApiCallError(409, 'Revision conflict', { code: 'revision_conflict' })
+    );
+    await user.click(screen.getByRole('button', { name: 'Save intent' }));
+
+    await waitFor(() =>
+      expect(operations['goal.intent.revise']).toHaveBeenCalledWith(
+        expect.objectContaining({
+          expectedRevision: 0,
+          intent: 'Publish the alpine field guide',
+        })
+      )
+    );
+
+    const conflict = await screen.findByRole('region', { name: 'Goal intent conflict' });
+    expect(within(conflict).getByText('Publish the coastal field guide')).toBeVisible();
+    expect(within(conflict).getByText('Publish the alpine field guide')).toBeVisible();
+    expect(intentField).toHaveValue('Publish the alpine field guide');
+
+    // Rebase explicitly onto revision 1 without losing the draft, merge both texts, and save.
+    await user.click(
+      within(conflict).getByRole('button', { name: 'Continue editing from current version' })
+    );
+    expect(intentField).toHaveValue('Publish the alpine field guide');
+    await user.clear(intentField);
+    await user.type(intentField, 'Publish the coastal and alpine field guide');
+    const merged: GoalView = {
+      ...refreshed,
+      goal: {
+        ...refreshed.goal!,
+        intent: 'Publish the coastal and alpine field guide',
+        intentRevision: 2,
+      },
+    };
+    operations['goal.intent.revise'].mockResolvedValueOnce(merged);
+    await user.click(screen.getByRole('button', { name: 'Save intent' }));
+
+    await waitFor(() =>
+      expect(operations['goal.intent.revise']).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          expectedRevision: 1,
+          intent: 'Publish the coastal and alpine field guide',
+        })
+      )
+    );
+  });
+
+  it('preserves card edit and Goal settings drafts and starting revisions across refreshes and conflicts', async () => {
+    const user = userEvent.setup();
+    const initial = baseView();
+    const { operations, setView } = mountGoal(initial);
+
+    // 1. Expand card c_map (revision 1), edit its description and labels, then advance server revision to 2.
+    const mapCard = await screen.findByRole('listitem', { name: 'Draft trail map sheet' });
+    await user.click(within(mapCard).getByRole('button', { name: 'Details' }));
+    const cardDesc = within(mapCard).getByRole('textbox', { name: 'Card description' });
+    await user.clear(cardDesc);
+    await user.type(cardDesc, 'Draft trail map sheet with contours');
+
+    const cardRefreshed: GoalView = {
+      ...initial,
+      goal: { ...initial.goal!, changeRevision: 2 },
+      cards: [
+        cardFixture('c_map', 'Draft trail map sheet with rivers', {
+          revision: 2,
+          line: 'Maps',
+          labels: ['print', 'rivers'],
+        }),
+        initial.cards[1]!,
+      ],
+    };
+    await setView(cardRefreshed);
+
+    // CardEditor stayed mounted and kept the user's draft intact.
+    const updatedCard = await screen.findByRole('listitem', {
+      name: 'Draft trail map sheet with rivers',
+    });
+    const keptCardDesc = within(updatedCard).getByRole('textbox', { name: 'Card description' });
+    expect(keptCardDesc).toHaveValue('Draft trail map sheet with contours');
+
+    operations['goal.card.edit'].mockRejectedValueOnce(
+      new ApiCallError(409, 'Revision conflict', { code: 'revision_conflict' })
+    );
+    await user.click(within(updatedCard).getByRole('button', { name: 'Save card' }));
+
+    await waitFor(() =>
+      expect(operations['goal.card.edit']).toHaveBeenCalledWith(
+        expect.objectContaining({
+          cardId: 'c_map',
+          expectedRevision: 1,
+          description: 'Draft trail map sheet with contours',
+        })
+      )
+    );
+    const cardConflict = await within(updatedCard).findByRole('region', {
+      name: 'Card edit conflict',
+    });
+    expect(within(cardConflict).getByText('Draft trail map sheet with rivers')).toBeVisible();
+    expect(within(cardConflict).getByText('Draft trail map sheet with contours')).toBeVisible();
+    expect(keptCardDesc).toHaveValue('Draft trail map sheet with contours');
+
+    await user.click(
+      within(cardConflict).getByRole('button', { name: 'Continue editing from current version' })
+    );
+    operations['goal.card.edit'].mockResolvedValueOnce(cardRefreshed);
+    await user.click(within(updatedCard).getByRole('button', { name: 'Save card' }));
+    await waitFor(() =>
+      expect(operations['goal.card.edit']).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          cardId: 'c_map',
+          expectedRevision: 2,
+          description: 'Draft trail map sheet with contours',
+        })
+      )
+    );
+
+    // 2. Open Goal settings at changeRevision 2, edit maxConcurrentTasks, then advance server changeRevision to 3.
+    await user.click(screen.getByRole('button', { name: 'Goal settings' }));
+    const maxTasksInput = screen.getByRole('textbox', {
+      name: 'Max concurrent Tasks (blank for unlimited)',
+    });
+    await user.type(maxTasksInput, '4');
+
+    const settingsRefreshed: GoalView = {
+      ...cardRefreshed,
+      goal: {
+        ...cardRefreshed.goal!,
+        changeRevision: 3,
+        settings: {
+          ...cardRefreshed.goal!.settings,
+          maxConcurrentTasks: 2,
+        },
+      },
+    };
+    await setView(settingsRefreshed);
+    expect(maxTasksInput).toHaveValue('4');
+
+    operations['goal.settings.update'].mockRejectedValueOnce(
+      new ApiCallError(409, 'Revision conflict', { code: 'revision_conflict' })
+    );
+    await user.click(screen.getByRole('button', { name: 'Save settings' }));
+    await waitFor(() =>
+      expect(operations['goal.settings.update']).toHaveBeenCalledWith(
+        expect.objectContaining({
+          expectedRevision: 2,
+          settings: expect.objectContaining({ maxConcurrentTasks: 4 }),
+        })
+      )
+    );
+    const settingsConflict = await screen.findByRole('region', {
+      name: 'Goal settings conflict',
+    });
+    expect(within(settingsConflict).getByText(/Max concurrent Tasks: 2/)).toBeVisible();
+    expect(within(settingsConflict).getByText(/Max concurrent Tasks: 4/)).toBeVisible();
+    expect(maxTasksInput).toHaveValue('4');
+
+    await user.click(
+      within(settingsConflict).getByRole('button', {
+        name: 'Continue editing from current version',
+      })
+    );
+    operations['goal.settings.update'].mockResolvedValueOnce(settingsRefreshed);
+    await user.click(screen.getByRole('button', { name: 'Save settings' }));
+    await waitFor(() =>
+      expect(operations['goal.settings.update']).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          expectedRevision: 3,
+          settings: expect.objectContaining({ maxConcurrentTasks: 4 }),
+        })
+      )
+    );
   });
 });
