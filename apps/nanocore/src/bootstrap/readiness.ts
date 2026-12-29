@@ -212,8 +212,9 @@ function withNanoHostListenerCertificateReadiness(
         ? `The active NanoHost listener peer leaf certificate notAfter is ${notAfter}; renew it and reload the configuration before expiry.`
         : `The active NanoHost listener peer leaf certificate notAfter is ${notAfter}.`;
   const config = snapshot.subsystems.config;
-  return computeBootReadinessSnapshot({
+  const updated = computeBootReadinessSnapshot({
     bootId: snapshot.bootId,
+    ...(snapshot.overall === 'failed' ? { criticalFailure: true } : {}),
     subsystems: {
       ...snapshot.subsystems,
       config: {
@@ -232,6 +233,10 @@ function withNanoHostListenerCertificateReadiness(
       },
     },
   });
+  return {
+    ...updated,
+    acceptingProductWork: snapshot.acceptingProductWork && updated.acceptingProductWork,
+  };
 }
 
 type BootSubsystemName = keyof BootReadinessSnapshot['subsystems'];
@@ -245,7 +250,15 @@ const BOOT_SUBSYSTEMS: BootSubsystemName[] = [
   'llmGateway',
   'knowledgeIndex',
 ];
-const CRITICAL_SUBSYSTEMS = new Set<BootSubsystemName>(['config', 'storage', 'policy']);
+
+function subsystemBlocksProductWorkOnFailure(
+  subsystem: BootReadinessSnapshot['subsystems'][BootSubsystemName]
+): boolean {
+  return (
+    subsystem.state === 'failed' &&
+    subsystem.reasons.some((reason) => reason.blocks.includes('product_work'))
+  );
+}
 
 /** Input for computing a boot readiness snapshot. */
 export interface BootReadinessInput {
@@ -253,6 +266,11 @@ export interface BootReadinessInput {
   bootId: string;
   /** Subsystem states to override from the default ready baseline. */
   subsystems?: Partial<BootReadinessSnapshot['subsystems']>;
+  /**
+   * Whether a critical boot phase failed. Carries actual phase criticality into readiness so
+   * critical failures close product admission even if a phase reason omitted `product_work`.
+   */
+  criticalFailure?: boolean;
 }
 
 /**
@@ -274,9 +292,9 @@ export function computeBootReadinessSnapshot(input: BootReadinessInput): BootRea
   const subsystems = Object.fromEntries(
     BOOT_SUBSYSTEMS.map((name) => [name, input.subsystems?.[name] ?? readySubsystem()])
   ) as BootReadinessSnapshot['subsystems'];
-  const hasCriticalFailure = BOOT_SUBSYSTEMS.some(
-    (name) => CRITICAL_SUBSYSTEMS.has(name) && subsystems[name].state === 'failed'
-  );
+  const hasCriticalFailure =
+    input.criticalFailure === true ||
+    BOOT_SUBSYSTEMS.some((name) => subsystemBlocksProductWorkOnFailure(subsystems[name]));
   const hasNonReadySubsystem = BOOT_SUBSYSTEMS.some((name) => subsystems[name].state !== 'ready');
 
   return {
@@ -341,6 +359,7 @@ export function computeCurrentReadiness(input: {
 }): BootReadinessSnapshot {
   const current = computeBootReadinessSnapshot({
     bootId: input.snapshot.bootId,
+    ...(input.snapshot.overall === 'failed' ? { criticalFailure: true } : {}),
     subsystems: {
       ...input.snapshot.subsystems,
       storage: withWaitingResults(

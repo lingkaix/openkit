@@ -128,9 +128,13 @@ export async function runBootPhases(input: BootPhaseRunInput): Promise<BootPhase
     }
   }
 
+  const hasCriticalFailure = outcomes.some(
+    (outcome) => outcome.critical && outcome.outcome.status === 'failed'
+  );
   const readiness = computeBootReadinessSnapshot({
     bootId: input.bootId,
     subsystems: readinessSubsystemsForOutcomes(outcomes),
+    ...(hasCriticalFailure ? { criticalFailure: true } : {}),
   });
   return {
     outcomes,
@@ -153,7 +157,7 @@ async function runBootPhase(phase: BootPhase): Promise<BootPhaseOutcome> {
       reason: {
         code: `${phase.name}.failed`,
         message: error instanceof Error ? error.message : String(error),
-        blocks: ['product_work'],
+        blocks: phase.critical ? ['product_work'] : [],
       },
     };
   }
@@ -183,11 +187,11 @@ function readinessSubsystemsForOutcomes(
       continue;
     }
 
-    // A later non-ok status replaces the subsystem state. Earlier reasons stay,
-    // including an informational index rebuild recorded before this failure.
+    // A later non-ok status replaces the subsystem state without clearing an earlier failure.
+    // Earlier reasons stay, including an informational index rebuild recorded before this failure.
     const existing = subsystems[outcome.subsystem];
     subsystems[outcome.subsystem] = {
-      state: outcome.outcome.status,
+      state: existing?.state === 'failed' ? 'failed' : outcome.outcome.status,
       reasons: [...(existing?.reasons ?? []), outcome.outcome.reason],
     };
   }

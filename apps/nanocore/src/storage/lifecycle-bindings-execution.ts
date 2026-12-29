@@ -192,6 +192,25 @@ export interface OnlineHostSubject {
   readonly slotCount: number;
 }
 
+function isPhysicalEpochFenced(
+  tx: StorageReadTx,
+  deploymentId: string,
+  runtimeTargetId: string,
+  physicalEpoch: string
+): boolean {
+  return (
+    tx.get(
+      `SELECT 1 FROM nanohost_physical_epochs
+       WHERE deployment_id = ? AND runtime_target_id = ? AND physical_epoch = ?
+         AND fenced_by_epoch IS NOT NULL
+       LIMIT 1`,
+      deploymentId,
+      runtimeTargetId,
+      physicalEpoch
+    ) !== undefined
+  );
+}
+
 /** Reads the full current online Host subject; returns null when Host is offline, reattaching, closed, or unpinned. */
 export function onlineHostSubject(
   tx: StorageReadTx,
@@ -232,16 +251,9 @@ export function onlineHostSubject(
   ) {
     return null;
   }
-  const fencedEpoch = tx.get(
-    `SELECT 1 FROM nanohost_physical_epochs
-     WHERE deployment_id = ? AND runtime_target_id = ? AND physical_epoch = ?
-       AND fenced_by_epoch IS NOT NULL
-     LIMIT 1`,
-    row.deployment_id,
-    runtimeTargetId,
-    row.physical_epoch
-  );
-  if (fencedEpoch !== undefined) return null;
+  if (isPhysicalEpochFenced(tx, row.deployment_id, runtimeTargetId, row.physical_epoch)) {
+    return null;
+  }
   return {
     targetId: runtimeTargetId,
     deploymentId: row.deployment_id,
@@ -1322,6 +1334,27 @@ function sandboxHostIsOnlineOnOrigin(
   return host !== null && host.physicalEpoch === sandbox.origin_physical_epoch ? host : null;
 }
 
+/**
+ * Checks whether the Sandbox's target Host is Online on the Sandbox's own unfenced physical Epoch
+ * so Core can record stop intent (`S2`, `S6`, `S7`), including before the Host reattaches after a
+ * Core restart. Recording stop intent never authorizes live use (`S1`, `S4`, `S5`) or physical
+ * cleanup proof (`S12`, `S13`), which continue to require `onlineHostSubject`.
+ */
+function sandboxHostOnlineForStopOnOrigin(tx: StorageReadTx, sandbox: StoredSandboxRow): boolean {
+  const host = hostLifecycleRow(tx, sandbox.runtime_target_id);
+  return (
+    host !== null &&
+    host.lifecycle_state === 'Online' &&
+    host.physical_epoch === sandbox.origin_physical_epoch &&
+    !isPhysicalEpochFenced(
+      tx,
+      host.deployment_id,
+      sandbox.runtime_target_id,
+      sandbox.origin_physical_epoch
+    )
+  );
+}
+
 /** Members that have not left, by state. */
 function openMembers(tx: StorageReadTx, sandboxId: string, state?: SandboxParticipantSqlState) {
   return tx.get<{ count: number }>(
@@ -1467,8 +1500,8 @@ export const SANDBOX_BINDING: DeclarativeLifecycleBinding<'Sandbox'> = {
   guards: {
     S1: sandboxReadyGuard,
     S2: ({ tx, current, patch, evidence }) =>
-      sandboxHostIsOnlineOnOrigin(tx, current) === null
-        ? 'its own online Host Epoch'
+      !sandboxHostOnlineForStopOnOrigin(tx, current)
+        ? 'its own Online Host Epoch (including pre-reattach boot survivor drain)'
         : evidence?.kind !== 'sandbox-stop-intent' ||
             evidence.sandboxRuntimeId !== current.sandbox_runtime_id ||
             evidence.physicalEpoch !== current.origin_physical_epoch ||
@@ -1502,20 +1535,15 @@ export const SANDBOX_BINDING: DeclarativeLifecycleBinding<'Sandbox'> = {
               ? null
               : 'confirmed guest quiescence and continuing warm authority on its own Host Epoch',
     S6: ({ tx, current, patch }) =>
-      sandboxHostIsOnlineOnOrigin(tx, current) === null
-        ? 'its own online Host Epoch'
+      !sandboxHostOnlineForStopOnOrigin(tx, current)
+        ? 'its own Online Host Epoch (including pre-reattach boot survivor drain)'
         : openMembers(tx, current.sandbox_runtime_id) !== 0
           ? 'no member in the Sandbox'
           : typeof patch.stopDeadlineAt !== 'string' || patch.stopDeadlineAt.length === 0
             ? 'a bounded stop deadline'
             : null,
     S7: ({ tx, current, patch }) => {
-      const host = hostLifecycleRow(tx, current.runtime_target_id);
-      if (
-        !host ||
-        host.lifecycle_state !== 'Online' ||
-        host.physical_epoch !== current.origin_physical_epoch
-      ) {
+      if (!sandboxHostOnlineForStopOnOrigin(tx, current)) {
         return 'its own Online Host Epoch (including pre-reattach boot survivor drain)';
       }
       if (typeof patch.stopDeadlineAt !== 'string' || patch.stopDeadlineAt.length === 0) {

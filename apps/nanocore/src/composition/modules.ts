@@ -90,6 +90,10 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
   );
   const channels = createChannelsModule(services);
   const owners: readonly CoreModule[] = [
+    // Hydrate standing S2 configuration once before any recovery consumer (Workspace, Gateway,
+    // Execution, Channels, Assistant). Config has no start/stop hooks, so start and reverse-stop
+    // ordering of every other module stays unchanged.
+    createConfigModule(services, configurationRevisions),
     createIdentityModule(services, {
       workerControlGateway: execution.workerControlGateway,
       store: {
@@ -155,7 +159,6 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     hosts,
     execution,
     createLightAppsModule(services, actions),
-    createConfigModule(services, configurationRevisions),
     channels,
     appUpdate,
     createDiagnosticsModule(services, gateway, hosts, appUpdate),
