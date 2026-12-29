@@ -63,7 +63,7 @@ describe('a Data Root that an older release wrote', () => {
   });
 
   it.each(['v0.1.1', 'v0.2.0-rc.4'])(
-    'is refused plainly at startup before database open and keeps every byte, for %s',
+    'is refused at the start and keeps every byte, for %s',
     async (release) => {
       const dataRoot = join(parent, release);
       await mkdir(dataRoot);

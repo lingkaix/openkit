@@ -28,7 +28,7 @@ describe('S2 Boot contract (loadBootConfig)', () => {
     expect(existsSync(bootConfigPath(root))).toBe(false);
   });
 
-  it('refuses an earlier-release root carrying config/server.jsonc (regular file or directory) with exact code and plain operator wording', () => {
+  it('refuses an unconverted mixed config/server.jsonc root instead of treating it as fresh local', () => {
     const fileRoot = makeRoot();
     mkdirSync(join(fileRoot, 'config'), { recursive: true });
     writeFileSync(join(fileRoot, 'config', 'server.jsonc'), '{"schemaVersion":1,"mode":"local"}\n');
