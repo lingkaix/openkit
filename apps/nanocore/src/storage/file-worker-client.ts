@@ -302,6 +302,11 @@ class SharedFileWorkerClient {
 
   private spawn(): Worker {
     if (import.meta.url.endsWith('.ts')) {
+      if (process.env.VITEST === 'true') {
+        return new Worker(
+          join(tmpdir(), 'nanocore-worker', 'dist', 'storage', 'file-worker-entry.bundle.mjs')
+        );
+      }
       const require = createRequire(import.meta.url);
       const loader = pathToFileURL(require.resolve('tsx/esm/api')).href;
       const entryUrl = new URL('./file-worker-entry.ts', import.meta.url).href;

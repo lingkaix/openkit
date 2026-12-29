@@ -317,6 +317,7 @@ async function acquireDownloadedEcosystemSkill(
   readonly tree: readonly CatalogTreeFile[];
 }> {
   // A fresh plain Agent avoids process-global dispatchers and environment-proxy credentials.
+  const { Agent, fetch } = await import('undici');
   const dispatcher = new Agent();
   try {
     const source = parseSkillImportSource(input.url);

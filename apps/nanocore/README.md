@@ -115,6 +115,8 @@ For one archived Workspace, [restore-report.ts](src/workspace/restore-report.ts)
 
 ## Check A Change
 
+Vitest copies the built Core and its worker bundles into a private directory. Each Core fixture supplies its own release identity. Coverage maps the copies back to the original TypeScript.
+
 ```bash
 pnpm --filter @openkit/nanocore typecheck
 pnpm --filter @openkit/nanocore lint

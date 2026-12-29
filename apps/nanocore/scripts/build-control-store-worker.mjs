@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
-import { dirname, extname, join, relative, resolve, sep } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { dirname, extname, join, relative, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
 const appRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -17,7 +17,6 @@ const pdfEntry = 'pdfjs-dist/legacy/build/pdf.mjs';
  *   outfile: string;
  *   allowPdfDynamicImport?: boolean;
  * }} options Build parameters.
- * @returns {Promise<import('esbuild').BuildResult>} Build metadata for closed-graph verification.
  */
 async function buildNativeWorkerBundle({ entryPoint, outfile, allowPdfDynamicImport = false }) {
   const result = await build({
@@ -111,5 +110,16 @@ async function buildNativeWorkerBundle({ entryPoint, outfile, allowPdfDynamicImp
       throw new Error(`Native worker bundle has an unowned external import: ${dependency.path}`);
     }
   }
-  return result;
 }
+
+await Promise.all([
+  buildNativeWorkerBundle({
+    entryPoint: 'src/storage-worker-entry.ts',
+    outfile: join(storageOutput, 'storage-worker-entry.bundle.mjs'),
+    allowPdfDynamicImport: true,
+  }),
+  buildNativeWorkerBundle({
+    entryPoint: 'src/storage/file-worker-entry.ts',
+    outfile: join(storageOutput, 'file-worker-entry.bundle.mjs'),
+  }),
+]);

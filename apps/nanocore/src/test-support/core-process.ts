@@ -334,7 +334,7 @@ export async function copyRoot(dataRoot: string): Promise<string> {
 const layouts = new Map<string, Promise<string>>();
 
 /**
- * Places the build that the Vitest setup compiled into the layout of a repository checkout.
+ * Places the shipped build from Vitest setup into the layout of a repository checkout.
  *
  * Core finds its packages, assets and native Retrieval Kernel relative to its own location, so the compiled entry must stand where the shipped entry stands.
  *
@@ -801,7 +801,7 @@ export function coreProcessEnv(
 /**
  * Starts the real compiled Core entry on one Data Root and drives it only through its public HTTP surface.
  *
- * The build is the one that the Vitest setup compiles once for each run. A start that does not become healthy rejects with the process output.
+ * A start that does not become healthy rejects with the process output.
  */
 export async function startCore(options: CoreStart) {
   const port = await freePort(await configuredCorePorts(options.dataRoot));

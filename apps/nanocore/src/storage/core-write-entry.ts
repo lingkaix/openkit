@@ -1291,6 +1291,12 @@ export class CoreStorageClient {
 function spawnStorageWorker(dataRoot: string): Worker {
   const workerData = { dataRoot: resolve(dataRoot) };
   if (import.meta.url.endsWith('.ts')) {
+    if (process.env.VITEST === 'true') {
+      return new Worker(
+        join(tmpdir(), 'nanocore-worker', 'dist', 'storage', 'storage-worker-entry.bundle.mjs'),
+        { workerData }
+      );
+    }
     const require = createRequire(import.meta.url);
     const loader = pathToFileURL(require.resolve('tsx/esm/api')).href;
     const entryUrl = new URL('../storage-worker-entry.ts', import.meta.url).href;

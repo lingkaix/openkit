@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /**
@@ -35,16 +35,16 @@ export function absoluteSourceMap(map, mapPath) {
 /**
  * Rewrites every source map under the temporary test build so coverage can find the TypeScript.
  *
- * The shipped build is a different directory and is not walked.
- *
  * @param {string} distDir Absolute path of the test build's dist directory.
+ * @param {string} [originalDir] Location for resolving sources before the copy.
  */
-export function rewriteTestBuildSourceMaps(distDir) {
+export function rewriteTestBuildSourceMaps(distDir, originalDir = distDir) {
   for (const entry of readdirSync(distDir, { recursive: true, withFileTypes: true })) {
     if (!entry.isFile() || !entry.name.endsWith('.map')) continue;
     const mapPath = join(entry.parentPath, entry.name);
     const map = JSON.parse(readFileSync(mapPath, 'utf8'));
     if (!Array.isArray(map.sources)) continue;
-    writeFileSync(mapPath, JSON.stringify(absoluteSourceMap(map, mapPath)));
+    const original = join(originalDir, relative(distDir, mapPath));
+    writeFileSync(mapPath, JSON.stringify(absoluteSourceMap(map, original)));
   }
 }
