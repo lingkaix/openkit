@@ -80,6 +80,7 @@ import {
 import { parseAgentManifestsFromEntries } from './agents-loader.js';
 import {
   assertEarlierReleaseRootRefused,
+  type BootLaunchView,
   type BootProcessEnv,
   type DataRootConfigAuthority,
   loadBootConfig,
@@ -190,6 +191,8 @@ interface RuntimeConfigSnapshotConstructionInput {
   diagnostics: RuntimeConfigDiagnostic[];
   /** Active S2 SQLite standing configuration revision refs carried by this immutable snapshot. */
   committedConfigRefs?: ReadonlyMap<string, CommittedConfigRevisionRef> | undefined;
+  /** Fixed non-secret Boot launch view captured once at startup, when booted via S2 Boot. */
+  bootLaunchView?: BootLaunchView | null | undefined;
 }
 
 export { type CommittedConfigRevisionRef, configEntityRefKey };
@@ -418,6 +421,8 @@ export interface RuntimeConfigSnapshot {
   diagnostics: RuntimeConfigDiagnostic[];
   /** Active S2 SQLite standing configuration revision refs carried by this immutable snapshot. */
   readonly committedConfigRefs: ReadonlyMap<string, CommittedConfigRevisionRef>;
+  /** Fixed non-secret Boot launch view captured once at startup, when booted via S2 Boot. */
+  readonly bootLaunchView?: BootLaunchView | null | undefined;
 }
 
 /**
@@ -464,6 +469,8 @@ interface RuntimeConfigManagerOptions {
     | undefined;
   /** Marks the manager as S2-SQLite-active from startup (converted or fresh S2 root). */
   s2ConfigActive?: boolean | undefined;
+  /** Fixed non-secret Boot launch view captured once at startup for restart-drift observation. */
+  bootLaunchView?: BootLaunchView | null | undefined;
 }
 
 /**
@@ -472,6 +479,8 @@ interface RuntimeConfigManagerOptions {
 export interface RuntimeConfigManager {
   /** Returns the captured storage root for exact-target lifecycle dependency binding. */
   getDataRoot(): string | null;
+  /** Returns the fixed non-secret Boot launch view captured at startup, if any. */
+  bootLaunchView(): BootLaunchView | null;
   /** True once S2 SQLite standing configuration is active on this Data Root. */
   hasActiveS2Config(): boolean;
   /** Latches positive S2 SQLite standing-configuration evidence discovered on this Data Root. */
@@ -897,6 +906,7 @@ export function createBootRuntimeConfigSnapshot(
             : 'sqlite://core/config_heads',
         },
       ],
+      bootLaunchView: boot.launchView,
       ...(options.loadedAt ? { loadedAt: options.loadedAt } : {}),
     })
   );
@@ -1105,6 +1115,8 @@ export function createRuntimeConfigManager(
   let lastFailedReload: RuntimeConfigReloadSummary | null = null;
   let pendingRestart: RuntimeConfigChange[] = [];
   const s2ConfigActive = Boolean(options.s2ConfigActive);
+  const capturedBootLaunchView: BootLaunchView | null =
+    options.bootLaunchView ?? current.bootLaunchView ?? null;
   const authUrlOverridden = Boolean(process.env.BETTER_AUTH_URL);
   const bindOverrides = [
     process.env.OPENKIT_BIND_HOST ? 'OPENKIT_BIND_HOST' : undefined,
@@ -1839,6 +1851,7 @@ export function createRuntimeConfigManager(
       );
     },
     getDataRoot: () => options.dataRoot,
+    bootLaunchView: () => capturedBootLaunchView,
     hasActiveS2Config: () => s2ConfigActive,
     markS2ConfigActive: () => {
       // Authority is the boot decision. A later call cannot change it.

@@ -23,6 +23,7 @@ export function createDiagnosticsModule(
     releaseIdentity,
     openKitConfig: () => runtimeConfig.current().openKitConfig,
     runtimeConfigStatus: () => runtimeConfig.status(),
+    bootLaunchView: () => runtimeConfig.bootLaunchView(),
     appUpdateConfigured: () =>
       Boolean(appUpdate.transport && appUpdate.transport.configured !== false),
     listenerPosture: services.listenerPosture,

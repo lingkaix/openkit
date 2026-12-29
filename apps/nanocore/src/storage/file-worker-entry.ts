@@ -55,7 +55,7 @@ import {
   supplyCatalogKindDescriptor,
 } from '../catalog/supply-catalog-sql.js';
 import { projectSupplyToolResetInTx } from '../catalog/supply-copy.js';
-import { classifyDataRootConfigAuthority } from '../config/boot-config.js';
+import { classifyDataRootConfigAuthority, compareBootLaunchView } from '../config/boot-config.js';
 import { workspaceDataSourcesKindDescriptor } from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { readConfigHeadInTx } from '../config/config-spine-sql.js';
@@ -2018,6 +2018,9 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
 
     case 'inspect-workspace-backup-posture':
       return inspectWorkspaceBackupPosture(request.dataRoot, request.workspaceId);
+
+    case 'inspect-boot-drift':
+      return compareBootLaunchView(request.dataRoot, request.captured);
 
     case 'match-history-items': {
       const parsed = parseSearchQuery(request.query);

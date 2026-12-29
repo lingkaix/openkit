@@ -52,6 +52,13 @@ export interface BootLaunchView {
   readonly authUrlOverride: string | null;
   readonly bootFilePresent: boolean;
   readonly bootDocumentDigest: string | null;
+  /** Non-secret launch environment listener overrides captured once at startup. */
+  readonly envOverrides?:
+    | {
+        readonly bindHost: string | null;
+        readonly bindPort: number | null;
+      }
+    | undefined;
 }
 
 /** Observed boot-input drift compared to the captured non-secret launch view (restart-only). */
@@ -59,6 +66,8 @@ export interface BootDriftReport {
   readonly restartRequired: boolean;
   readonly changedFields: readonly string[];
   readonly observedBootFilePresent: boolean;
+  /** True when on-disk `boot.jsonc` could not be read or validated during observation. */
+  readonly unreadableOnDisk?: boolean | undefined;
 }
 
 /** Result of loading and validating pre-database process boot inputs. */
@@ -353,6 +362,7 @@ export function loadBootConfig(options: {
   readonly explicitMode?: CoreMode | undefined;
   readonly isEstablishedRoot?: boolean | undefined;
   readonly verifyExternalFilesExist?: boolean | undefined;
+  readonly skipEnvSecretCheck?: boolean | undefined;
 }): ResolvedBootConfig {
   const { dataRoot, env = process.env as BootProcessEnv } = options;
 
@@ -446,8 +456,8 @@ export function loadBootConfig(options: {
     );
   }
 
-  // Auth secret check for server mode.
-  if (mode === 'server') {
+  // Auth secret check for server mode (skipped for secret-free post-launch drift observation).
+  if (mode === 'server' && !options.skipEnvSecretCheck) {
     const authSecret = env.BETTER_AUTH_SECRET?.trim() ?? '';
     if (authSecret.length < 32) {
       throw new OperationError(
@@ -518,54 +528,93 @@ export function loadBootConfig(options: {
     authUrlOverride,
     bootFilePresent,
     bootDocumentDigest,
+    envOverrides: {
+      bindHost: env.OPENKIT_BIND_HOST?.trim() || null,
+      bindPort: envPort ?? null,
+    },
   };
 
   return { document, launchView };
 }
 
+/** Reconstructs the fixed non-secret launch environment selectors from a captured launch view. */
+function launchComparisonEnv(captured: BootLaunchView): BootProcessEnv {
+  return {
+    OPENKIT_CORE_MODE: captured.mode,
+    ...(captured.envOverrides?.bindHost
+      ? { OPENKIT_BIND_HOST: captured.envOverrides.bindHost }
+      : {}),
+    ...(captured.envOverrides?.bindPort !== undefined && captured.envOverrides.bindPort !== null
+      ? { PORT: String(captured.envOverrides.bindPort) }
+      : {}),
+    ...(captured.tlsCertFile ? { OPENKIT_TLS_CERT_FILE: captured.tlsCertFile } : {}),
+    ...(captured.tlsKeyFile ? { OPENKIT_TLS_KEY_FILE: captured.tlsKeyFile } : {}),
+    ...(captured.authUrlOverride ? { BETTER_AUTH_URL: captured.authUrlOverride } : {}),
+  };
+}
+
 /**
  * Compares observable on-disk `boot.jsonc` inputs against the captured non-secret launch view.
- * Never rebinds listeners or speculates about future process environment variables (S2 §4.8).
+ * Reports only effective resolved setting changes (never bare document-digest churn masked by
+ * launch environment overrides), never rebinds listeners, and never speculates about future
+ * process environment variables (S2 §4.8).
  */
 export function compareBootLaunchView(
   dataRoot: string,
   captured: BootLaunchView,
-  currentEnv: BootProcessEnv = process.env as BootProcessEnv
+  currentEnv?: BootProcessEnv
 ): BootDriftReport {
   const bootPath = bootConfigPath(dataRoot);
   const observedPresent = existsSync(bootPath);
   const changedFields: string[] = [];
+  const effectiveEnv = currentEnv ?? launchComparisonEnv(captured);
 
-  if (observedPresent !== captured.bootFilePresent) {
-    changedFields.push('boot.filePresence');
-  }
+  try {
+    const next = loadBootConfig({
+      dataRoot,
+      env: effectiveEnv,
+      explicitMode: captured.mode,
+      skipEnvSecretCheck: true,
+    }).launchView;
 
-  if (observedPresent) {
-    try {
-      const next = loadBootConfig({
-        dataRoot,
-        env: currentEnv,
-        explicitMode: captured.mode,
-      }).launchView;
-      if (next.bootDocumentDigest !== captured.bootDocumentDigest) {
-        changedFields.push('boot.document');
-      }
-      if (next.bindHost !== captured.bindHost) changedFields.push('server.bind.host');
-      if (next.bindPort !== captured.bindPort) changedFields.push('server.bind.port');
-      if (next.vaultKeyFilePath !== captured.vaultKeyFilePath) {
-        changedFields.push('vault.encryptedFile.keyFilePath');
-      }
-      if (JSON.stringify(next.nanohost) !== JSON.stringify(captured.nanohost)) {
-        changedFields.push('nanohost');
-      }
-    } catch {
-      changedFields.push('boot.invalidOnDisk');
+    if (next.bindHost !== captured.bindHost) changedFields.push('server.bind.host');
+    if (next.bindPort !== captured.bindPort) changedFields.push('server.bind.port');
+    if (next.vaultKeyFilePath !== captured.vaultKeyFilePath) {
+      changedFields.push('vault.encryptedFile.keyFilePath');
     }
+    if ((next.nanohost === null) !== (captured.nanohost === null)) {
+      changedFields.push('nanohost.bind');
+    } else if (next.nanohost && captured.nanohost) {
+      if (
+        next.nanohost.bindHost !== captured.nanohost.bindHost ||
+        next.nanohost.bindPort !== captured.nanohost.bindPort
+      ) {
+        changedFields.push('nanohost.bind');
+      }
+      if (next.nanohost.rendezvousUrl !== captured.nanohost.rendezvousUrl) {
+        changedFields.push('nanohost.rendezvousUrl');
+      }
+      if (
+        next.nanohost.identityId !== captured.nanohost.identityId ||
+        next.nanohost.deploymentId !== captured.nanohost.deploymentId ||
+        next.nanohost.credentialRef !== captured.nanohost.credentialRef
+      ) {
+        changedFields.push('nanohost.transport');
+      }
+    }
+  } catch {
+    return {
+      restartRequired: false,
+      changedFields: [],
+      observedBootFilePresent: observedPresent,
+      unreadableOnDisk: true,
+    };
   }
 
   return {
     restartRequired: changedFields.length > 0,
     changedFields,
     observedBootFilePresent: observedPresent,
+    unreadableOnDisk: false,
   };
 }

@@ -153,6 +153,7 @@ const boot = await runBootPhases({
           dataRoot,
           initialSnapshot,
           s2ConfigActive: startup.s2ConfigActive,
+          bootLaunchView: startup.boot?.launchView ?? null,
           checkListenerTlsChange: listeners.checkTlsChange,
           verifyVaultKeyFile: (path) => vault.verifyKeyFile(path),
           // The modules that hold these facts do not exist yet; each check reads them when it runs.

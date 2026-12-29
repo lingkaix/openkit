@@ -16,10 +16,12 @@ import {
 } from '../auth/identity-storage.js';
 import { isLoopbackHost } from '../auth/loopback-host.js';
 import type { CoreListenerEndpointSnapshot, CoreListenerSnapshot } from '../bootstrap/listeners.js';
+import type { BootDriftReport, BootLaunchView } from '../config/boot-config.js';
 import type { CoreMode } from '../config/mode.js';
 import type { OpenKitConfig } from '../config/openkit-config.js';
 import { listNanoHostTransportTokensOffMain } from '../hosts/nanohost-transport-native.js';
 import {
+  fileWorkerInspectBootDrift,
   fileWorkerInspectDataRootBackupPosture,
   fileWorkerInspectWorkspaceBackupPosture,
 } from '../storage/file-worker-client.js';
@@ -125,6 +127,7 @@ const UNSAFE_KEY_FILE_STATES = new Set([
 
 const isListenerRestartPath = (path: string) =>
   path === 'server.bind' ||
+  path.startsWith('server.bind.') ||
   path === 'server.tlsMaterial' ||
   path === 'nanohost.bind' ||
   path === 'nanohost.rendezvousUrl' ||
@@ -137,6 +140,7 @@ export interface SecurityPostureEvaluationInput {
   readonly openKitConfig: OpenKitConfig;
   readonly releaseIdentity: ReleaseBuildIdentity;
   readonly runtimeConfigStatus: RuntimeConfigStatus;
+  readonly bootDrift?: BootDriftReport | null | undefined;
   readonly appUpdateConfigured: boolean;
   readonly listener: CoreListenerSnapshot;
   readonly auth: AuthSecurityPostureSummary | null;
@@ -369,8 +373,13 @@ export function evaluateSecurityPosture(
   if (nonLoopbackHttpCorsOriginCount > 0) {
     addFinding('listener_insecure_cors_origin', 'listener', 'warning');
   }
-  const pendingRestart = input.runtimeConfigStatus.pendingRestart;
-  const listenerRestartPending = pendingRestart.some(({ path }) => isListenerRestartPath(path));
+  const bootDriftPaths =
+    input.bootDrift && !input.bootDrift.unreadableOnDisk ? input.bootDrift.changedFields : [];
+  const restartPaths = new Set<string>([
+    ...input.runtimeConfigStatus.pendingRestart.map(({ path }) => path),
+    ...bootDriftPaths,
+  ]);
+  const listenerRestartPending = [...restartPaths].some((path) => isListenerRestartPath(path));
   if (listenerRestartPending) addFinding('listener_restart_pending', 'listener', 'warning');
 
   // 2. Sign-up
@@ -457,7 +466,7 @@ export function evaluateSecurityPosture(
     if (buildKind === 'unknown') addFinding('version_unidentified_build', 'version', 'warning');
     else if (buildKind === 'source') addFinding('version_non_release_build', 'version', 'warning');
   }
-  if (pendingRestart.length > 0 && !listenerRestartPending) {
+  if (restartPaths.size > 0 && !listenerRestartPending) {
     addFinding('version_config_restart_pending', 'version', 'warning');
   }
   const reloadFailed = lastReloadFailed(input.runtimeConfigStatus);
@@ -510,7 +519,7 @@ export function evaluateSecurityPosture(
       buildKind,
       nodeVersion: input.nodeVersion ?? process.version,
       appUpdateConfigured: input.appUpdateConfigured,
-      pendingRestartCount: pendingRestart.length,
+      pendingRestartCount: restartPaths.size,
       lastConfigReloadFailed: reloadFailed,
       agentWorkPaused: input.openKitConfig.security?.pauseAgentWork === true,
     },
@@ -540,6 +549,7 @@ export interface SecurityPostureObservationPorts {
   readonly releaseIdentity: ReleaseBuildIdentity;
   readonly openKitConfig: () => OpenKitConfig;
   readonly runtimeConfigStatus: () => RuntimeConfigStatus;
+  readonly bootLaunchView?: (() => BootLaunchView | null) | undefined;
   readonly appUpdateConfigured: () => boolean;
   readonly listenerPosture: () => CoreListenerSnapshot;
   readonly vault: Pick<VaultUnlockState, 'backend'>;
@@ -562,6 +572,7 @@ export async function observeSecurityPosture(
     if (signal?.aborted) throw signal.reason ?? new Error('Security posture observation aborted.');
   };
 
+  const capturedBootLaunchView = ports.bootLaunchView?.() ?? null;
   const [
     auth,
     nanoHostTokens,
@@ -569,6 +580,7 @@ export async function observeSecurityPosture(
     vaultLegacyToolGrants,
     workspaceIds,
     lastDailyReportAt,
+    bootDrift,
   ] = await Promise.all([
     observe(
       'security_posture_auth_read_failed',
@@ -610,8 +622,23 @@ export async function observeSecurityPosture(
         signal,
       })
     ),
+    capturedBootLaunchView
+      ? observe(
+          'security_posture_boot_drift_inspect_failed',
+          fileWorkerInspectBootDrift(
+            { dataRoot: ports.dataRoot, captured: capturedBootLaunchView },
+            signal
+          )
+        )
+      : Promise.resolve(null),
   ]);
   throwIfAborted();
+  if (bootDrift?.unreadableOnDisk && !signal?.aborted) {
+    logRedactedErrorCause(
+      'security_posture_boot_drift_unreadable',
+      new Error('Boot configuration on disk could not be read or validated during observation.')
+    );
+  }
 
   const dataRootBackups = await observe(
     'security_posture_data_root_backup_inspect_failed',
@@ -646,6 +673,7 @@ export async function observeSecurityPosture(
     openKitConfig: config,
     releaseIdentity: ports.releaseIdentity,
     runtimeConfigStatus: ports.runtimeConfigStatus(),
+    bootDrift,
     appUpdateConfigured: ports.appUpdateConfigured(),
     listener: ports.listenerPosture(),
     auth,

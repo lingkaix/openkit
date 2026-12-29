@@ -12,6 +12,7 @@ import type {
   WorkspaceRestoreKnowledgeSchemaChange,
   WorkspaceRestoreVault,
 } from '@openkit/protocol/retained';
+import type { BootLaunchView } from '../config/boot-config.js';
 import type {
   ConfigDeleteInput,
   ConfigListInput,
@@ -660,6 +661,12 @@ export type FileWorkerRequest =
       readonly kind: 'inspect-workspace-backup-posture';
       readonly dataRoot: string;
       readonly workspaceId: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'inspect-boot-drift';
+      readonly dataRoot: string;
+      readonly captured: BootLaunchView;
     }
   | { readonly id: number; readonly kind: 'vault'; readonly step: VaultStep }
   | {

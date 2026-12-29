@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import type { AgentEnvironmentPackage, KnowledgeMount } from '@openkit/config-schema';
 import type { KnowledgeOwnerScope } from '@openkit/protocol';
+import type { BootDriftReport, BootLaunchView } from '../config/boot-config.js';
 import type {
   ConfigDeleteInput,
   ConfigDeleteResult,
@@ -215,6 +216,11 @@ type FileWorkerCallRequest =
       readonly kind: 'inspect-workspace-backup-posture';
       readonly dataRoot: string;
       readonly workspaceId: string;
+    }
+  | {
+      readonly kind: 'inspect-boot-drift';
+      readonly dataRoot: string;
+      readonly captured: BootLaunchView;
     }
   | { readonly kind: 'vault'; readonly step: VaultStep }
   | Omit<Extract<FileWorkerRequest, { kind: 'match-history-items' }>, 'id'>;
@@ -1581,6 +1587,14 @@ export function fileWorkerInspectWorkspaceBackupPosture(
   signal?: AbortSignal
 ): Promise<WorkspaceBackupPostureSummary> {
   return sharedFileWorker.call({ kind: 'inspect-workspace-backup-posture', ...input }, signal);
+}
+
+/** Compares observable on-disk `config/boot.jsonc` inputs against captured launch facts off-Main. */
+export function fileWorkerInspectBootDrift(
+  input: { readonly dataRoot: string; readonly captured: BootLaunchView },
+  signal?: AbortSignal
+): Promise<BootDriftReport> {
+  return sharedFileWorker.call({ kind: 'inspect-boot-drift', ...input }, signal);
 }
 
 /** Reads, verifies, matches, and projects file-backed history Items off the main loop. */
