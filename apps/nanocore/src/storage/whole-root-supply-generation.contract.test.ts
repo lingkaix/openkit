@@ -152,7 +152,7 @@ function buildEnabledMcpCatalog(scope: 'server' | 'workspace', now: string) {
 async function createNonInitialGenerationRoot(generation: number) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-whole-supply-gen-'));
   roots.push(dataRoot);
-  ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
+  ensureLayout(dataRoot);
   const adminId = allocateEntityId('usr');
 
   const core = openCoreDb(dataRoot);

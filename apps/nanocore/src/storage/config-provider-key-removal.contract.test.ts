@@ -84,7 +84,7 @@ async function bootRealComposedCore(mode: 'local' | 'server' = 'local') {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-provider-key-removal-'));
   tempRoots.push(dataRoot);
   const freshInitialization = await admitDataRootForBoot(dataRoot);
-  ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
+  ensureLayout(dataRoot);
   await prepareDatabases(dataRoot, {
     freshInitialization,
     releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
@@ -1176,7 +1176,10 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
         expectedSecretRef: secondKey.secretRef,
         apiKey: 'fixture-nonsecret-mixed-root',
       })
-    ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'unconverted_root_requires_stopped_conversion',
+    });
     expect(Boolean(created.revisionId)).toBe(true);
   });
 

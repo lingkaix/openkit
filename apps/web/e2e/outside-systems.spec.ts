@@ -1,12 +1,11 @@
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
-import { policyDigest } from '@openkit/protocol/digest';
 import { type APIRequestContext, type Browser, expect, type Page, test } from '@playwright/test';
 import { releaseHostPorts, reserveHostPort } from '../../nanocore/src/test-support/host-port.js';
 import { expectNoSeriousAxeViolations } from './_lib/axe.js';
@@ -265,7 +264,6 @@ async function startInProcessCoreAndWeb(owner?: Administrator): Promise<InProces
 
   const [
     { createApp },
-    { recordServerAuditEvent },
     { ensureLocalUserOffMain },
     { createBetterAuth },
     { ensureServerBootstrapTokenForStartup },
@@ -273,20 +271,20 @@ async function startInProcessCoreAndWeb(owner?: Administrator): Promise<InProces
     { loadBootPolicyKernel },
     { computeBootReadinessSnapshot, computeCurrentReadiness, createBootId },
     { composeCore },
-    { createRuntimeConfigManager, loadRuntimeConfig },
+    { createRuntimeConfigManager, loadStartupBootAndConfig },
     { readBootReleaseIdentity },
     { FileStorageAdmission },
-    { recordBootPolicySelfCheckDecisions, recordProductPermissionDecision },
+    { recordBootPolicySelfCheckDecisions },
     { prepareDatabases },
+    { hydrateRuntimeConfigFromS2Storage },
     { shutdownCoreStorageClient },
     { admitDataRootForBoot },
     { DEFAULT_FILE_RESERVE_BYTES },
     { shutdownFileWorker },
-    { ensureConfigTemplateSurface, ensureLayout, ensureUserLayout, readDataRootLayoutMarker },
+    { ensureLayout, ensureUserLayout, readDataRootLayoutMarker },
     { createVaultUnlockState },
   ] = await Promise.all([
     import(distUrl('app.js')),
-    import(distUrl('audit-events.js')),
     import(distUrl('auth/identity-storage.js')),
     import(distUrl('auth/better-auth.js')),
     import(distUrl('auth/bootstrap-ensure.js')),
@@ -299,6 +297,7 @@ async function startInProcessCoreAndWeb(owner?: Administrator): Promise<InProces
     import(distUrl('files/file-admission.js')),
     import(distUrl('policy/permission-decisions.js')),
     import(distUrl('storage/boot-preparation.js')),
+    import(distUrl('config/config-operation-implementations.js')),
     import(distUrl('storage/core-write-entry.js')),
     import(distUrl('storage/db.js')),
     import(distUrl('storage/file-reserve.js')),
@@ -319,26 +318,31 @@ async function startInProcessCoreAndWeb(owner?: Administrator): Promise<InProces
     const stopping = new AbortController();
     const freshInitialization = await admitDataRootForBoot(dataRoot);
     const bootReleaseIdentity = readBootReleaseIdentity();
-    ensureConfigTemplateSurface(dataRoot, { releaseWorkerImage: bootReleaseIdentity.workerImage });
+    ensureLayout(dataRoot, { releaseWorkerImage: bootReleaseIdentity.workerImage });
     if (owner) {
       await writeFile(
-        join(dataRoot, 'config', 'server.jsonc'),
+        join(dataRoot, 'config', 'boot.jsonc'),
         JSON.stringify({
           schemaVersion: 1,
           mode,
-          auth: { signup: { enabled: true } },
           server: {
             bind: { host: '127.0.0.1', port: corePort },
-            cors: { origins: [webUrl] },
-            publicBaseUrl: coreUrl,
           },
         })
       );
     }
-    const initialSnapshot = loadRuntimeConfig(dataRoot, {
-      quarantineMalformedWorkspaceConfig: true,
-      version: 1,
+    await prepareDatabases(dataRoot, {
+      freshInitialization,
+      releaseWorkerImage: bootReleaseIdentity.workerImage,
     });
+    const startup = loadStartupBootAndConfig({
+      dataRoot,
+      env: {
+        OPENKIT_CORE_MODE: mode,
+        ...(owner ? { BETTER_AUTH_SECRET: '0'.repeat(32) } : {}),
+      },
+    });
+    const initialSnapshot = startup.initialSnapshot;
     if (freshInitialization) {
       ensureLayout(dataRoot, { releaseWorkerImage: bootReleaseIdentity.workerImage });
     }
@@ -351,13 +355,11 @@ async function startInProcessCoreAndWeb(owner?: Administrator): Promise<InProces
     const runtimeConfig = createRuntimeConfigManager({
       dataRoot,
       initialSnapshot,
+      s2ConfigActive: startup.s2ConfigActive,
       checkListenerTlsChange: listeners.checkTlsChange,
       verifyVaultKeyFile: (path: string) => vault.verifyKeyFile(path),
     });
-    await prepareDatabases(dataRoot, {
-      freshInitialization,
-      releaseWorkerImage: bootReleaseIdentity.workerImage,
-    });
+    await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
     const layout = readDataRootLayoutMarker(dataRoot);
     await recordBootPolicySelfCheckDecisions({
       bootId,
@@ -456,6 +458,29 @@ async function startInProcessCoreAndWeb(owner?: Administrator): Promise<InProces
         headers: { authorization: `Bearer ${issued.token}` },
       });
       await preparePersonalWorkspace(ownerUserId);
+      const runtimeKey = {
+        scopeKind: 'server' as const,
+        ownerId: 'server',
+        kind: 'server.runtime' as const,
+        instanceId: 'default',
+      };
+      const runtimeHead = await coreClient.operations['config.read']({ key: runtimeKey });
+      await coreClient.operations['config.apply']({
+        key: runtimeKey,
+        expectedRevisionId: runtimeHead.currentRevisionId,
+        targetGeneration: runtimeHead.targetGeneration,
+        text: JSON.stringify({
+          schemaVersion: 1,
+          auth: { signup: { enabled: true } },
+          server: {
+            cors: { origins: [webUrl] },
+            publicBaseUrl: coreUrl,
+          },
+        }),
+        remove: false,
+        reason: 'Enable signup and the Web origin for outside systems.',
+        requestId: randomUUID(),
+      });
     }
     return {
       localUserId: localUserId ?? ownerUserId,
@@ -550,39 +575,68 @@ async function startInProcessCoreAndWeb(owner?: Administrator): Promise<InProces
           },
         ],
       };
-      const serverConfigPath = join(dataRoot, 'config', 'server.jsonc');
-      const config = JSON.parse(await readFile(serverConfigPath, 'utf8')) as Record<
-        string,
-        unknown
-      >;
-      const existingPolicy = (config.policy as Record<string, unknown> | undefined) ?? {};
-      config.policy = { ...existingPolicy, mediation: document };
-      await writeFile(serverConfigPath, JSON.stringify(config));
-      const policyRevision = policyDigest(document);
-      const decisionId = allocateEntityId('pd');
-      await recordProductPermissionDecision({
+      const [
+        { preparePolicyConfiguration },
+        { readActiveServerPolicyOffMain },
+        { createConfigurationRevisionRegistry, createConfigurationRevisionService },
+        { policyRevisionKind },
+        { resolveSessionDeploymentAdminTokenIdOffMain },
+      ] = await Promise.all([
+        import(distUrl('policy/configuration.js')),
+        import(distUrl('policy/policy-storage.js')),
+        import(distUrl('config/index.js')),
+        import(distUrl('policy/policy-revision-kind.js')),
+        import(distUrl('auth/identity-storage.js')),
+      ]);
+      const active = await readActiveServerPolicyOffMain(dataRoot, {
+        kind: 'core',
+      });
+      const actor = {
+        kind: 'session' as const,
+        userId: localUserId,
+        isDeploymentAdministrator: true,
+      };
+      const prepared = await preparePolicyConfiguration({
+        request: {
+          targetFamily: 'policy',
+          targetId: 'server',
+          expectedRevision: active.headRevisionId,
+          changes: {
+            proposed: document,
+            rationale: 'Restrict the listed Action for the outside systems hold.',
+          },
+        },
+        actor,
+        mode: 'server',
         coreDb: { dataRoot },
-        decisionId,
-        ownerScope: 'server',
-        policyEngineVersion: 'openkit-policy-kernel:v1',
-        policySnapshotId: policyRevision,
-        subjectSummary: person,
-        action: 'workspace.configure',
-        resourceSummary: { kind: 'policy-document', policyRevision },
-        contextSummary: { operation: 'policy.write' },
-        result: 'allow',
-        reasonCode: 'policy_write_admitted',
-        enforcementPoint: 'administration.configuration.apply',
       });
-      await recordServerAuditEvent(dataRoot, {
-        action: 'policy.write',
-        actor: { kind: 'user', id: localUserId },
-        category: 'system',
-        outcome: 'succeeded',
-        permissionDecisionId: decisionId,
-        resource: 'policy:server',
-        summary: 'Action restriction recorded for outside systems hold test.',
+      const revisions = createConfigurationRevisionService(
+        createConfigurationRevisionRegistry([policyRevisionKind])
+      );
+      const tokenId = await resolveSessionDeploymentAdminTokenIdOffMain(dataRoot, localUserId);
+      if (!tokenId) throw new Error('Policy setup requires a current administrator credential.');
+      const edit = {
+        expectedHeadRevisionId: active.headRevisionId,
+        proposed: prepared.policyProposal.proposed,
+        rationale: prepared.policyProposal.rationale,
+        proposer: prepared.policyProposal.proposer,
+        serverMode: true,
+      };
+      const preview = await revisions.preview(dataRoot, 'policy', { kind: 'server' }, edit, {
+        kind: 'core',
       });
+      await revisions.publish(
+        dataRoot,
+        'policy',
+        { kind: 'server' },
+        {
+          ...edit,
+          requestId: randomUUID(),
+          actor: { kind: 'token', userId: localUserId, tokenId, tokenScope: 'server-admin' },
+          reviewContextDigest: preview.reviewContextDigest,
+        },
+        { kind: 'core' }
+      );
       await shutdownCoreStorageClient(dataRoot);
       liveCore = await bootInProcessCore();
     },

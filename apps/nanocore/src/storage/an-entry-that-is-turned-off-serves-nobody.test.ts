@@ -517,10 +517,7 @@ async function seedPredecessorPolicyRoot(
     statements: groups.map((group) => switchOf(adminId, group)),
   };
 
-  ensureLayout(dataRoot, {
-    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-    seedLegacyConfigTemplates: false,
-  });
+  ensureLayout(dataRoot, { releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE });
   await mergeBootConfig(dataRoot, { mode: 'server' });
 
   const coreDb = openCoreDb(dataRoot, {
@@ -562,6 +559,14 @@ async function seedPredecessorPolicyRoot(
     if (options.withNanoHost) {
       createNanoHostDatabase(coreDb.sqlite, dataRoot);
     }
+    controlStoreFor(coreDb.sqlite).write((tx) => {
+      initializeFreshCoreShippedDefaultsInTx(tx, {
+        deploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
+        auditEventId: requireInstallationAuditIdInTx(tx),
+        publishedAt: new Date().toISOString(),
+        defaults: loadVerifiedShippedCoreDefaults(SOURCE_BUILD_WORKER_IMAGE),
+      });
+    });
   } finally {
     coreDb.sqlite.close();
   }
@@ -571,7 +576,6 @@ async function seedPredecessorPolicyRoot(
     await placeVaultKey(dataRoot);
     place = await configureHost(dataRoot);
   }
-
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
   try {
     const emission = await readFile(
@@ -590,7 +594,11 @@ async function seedPredecessorPolicyRoot(
         tokenExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
       })
     );
-    await enableTestWebOrigin(core, { authorization: `Bearer ${setup.token}` }, { signup: true });
+    await enableTestWebOrigin(
+      core,
+      { authorization: `Bearer ${setup.token}` },
+      { signup: true, requireShippedDefaults: true }
+    );
     const rootAdmin = await openSession(core, 'administrator');
     expect(rootAdmin.userId).toBe(adminId);
     await configureModelProvider(core, rootAdmin.session, provider);
@@ -647,6 +655,7 @@ async function storedDeploymentWithout(...groups: readonly string[]): Promise<De
   const { dataRoot, place } = await seedPredecessorPolicyRoot(groups, { withNanoHost: true });
   if (!place) throw new Error('Expected configured Host for predecessor Worker deployment.');
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  await configureSignIn(core, await openSession(core, 'administrator'), WEB_ORIGIN);
   const rootAdmin = await openSession(core, 'administrator');
   expect(await switchedOff(core, rootAdmin)).toEqual([...groups]);
   const owner = await openSession(core, 'owner', 'sign-up');

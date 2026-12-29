@@ -99,10 +99,6 @@ async function seededWorkspace() {
   } finally {
     ws.sqlite.close();
   }
-  await writeFile(
-    join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc'),
-    JSON.stringify({ schemaVersion: 1, workspace: { name: 'Channel messages' } })
-  );
   const wsDbPath = workspaceGenerationPath(
     join(dataRoot, 'workspaces', workspaceId),
     workspaceId,

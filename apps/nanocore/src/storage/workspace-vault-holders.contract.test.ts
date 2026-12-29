@@ -1,7 +1,8 @@
+import { existsSync, renameSync } from 'node:fs';
 import { allocateEntityId } from '@openkit/protocol';
 import { expect, it } from 'vitest';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import { recordUnavailableWorkerFiles } from '../files/workspace-snapshot-chain.js';
 import { PolicyInterception } from '../policy/interception.js';
 import { fixtureMaterial, installWorkspaceMoveCopy } from '../test-support/vault-values.js';
@@ -18,9 +19,27 @@ import {
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { shutdownFileWorker } from './file-worker-client.js';
-import { ensureConfigTemplateSurface } from './fs-layout.js';
+import { coreDbPath, ensureLayout } from './fs-layout.js';
 import { createStagingReadTx } from './migrate.js';
 import { createStorageFixture, initializeFixturePolicy } from './test-support/storage-fixture.js';
+
+/** Publishes the current layout marker on a fixture root that already holds a Core database. */
+function publishFixtureLayoutMarker(dataRoot: string): void {
+  const db = coreDbPath(dataRoot);
+  const parked = `${db}.parked-for-marker`;
+  renameSync(db, parked);
+  for (const suffix of ['-wal', '-shm'] as const) {
+    if (existsSync(`${db}${suffix}`)) renameSync(`${db}${suffix}`, `${parked}${suffix}`);
+  }
+  try {
+    ensureLayout(dataRoot);
+  } finally {
+    renameSync(parked, db);
+    for (const suffix of ['-wal', '-shm'] as const) {
+      if (existsSync(`${parked}${suffix}`)) renameSync(`${parked}${suffix}`, `${db}${suffix}`);
+    }
+  }
+}
 
 it('keeps Workspace use history after a move without waiting for holders at the source', async () => {
   // A-VLT-5, A-VLT-13, A-VLT-30
@@ -33,7 +52,7 @@ it('keeps Workspace use history after a move without waiting for holders at the 
   const actorRef = { kind: 'user', id: userId } as const;
   const actor = { kind: 'local', userId } as const;
   try {
-    ensureConfigTemplateSurface(dataRoot);
+    publishFixtureLayoutMarker(dataRoot);
     initializeFixturePolicy(fixture);
     await createVaultReferenceOffMain(dataRoot, {
       ...owner,
@@ -95,8 +114,13 @@ it('keeps Workspace use history after a move without waiting for holders at the 
       markedCount: 0,
     });
     const stopped: string[] = [];
+    const startup = loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } });
     const ops = createVaultOperationImplementations({
-      runtimeConfigManager: createRuntimeConfigManager({ dataRoot }),
+      runtimeConfigManager: createRuntimeConfigManager({
+        dataRoot,
+        initialSnapshot: startup.initialSnapshot,
+        s2ConfigActive: startup.s2ConfigActive,
+      }),
       coreDb: { dataRoot },
       dataRoot,
       vaultUnlockState: createVaultUnlockState({ dataRoot }),
@@ -157,8 +181,13 @@ it('shows uncollected files from a stopped local Worker alongside imported use h
   const imported = allocateEntityId('launch');
   const now = new Date().toISOString();
   try {
-    ensureConfigTemplateSurface(dataRoot);
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    publishFixtureLayoutMarker(dataRoot);
+    const startup = loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } });
+    const runtimeConfig = createRuntimeConfigManager({
+      dataRoot,
+      initialSnapshot: startup.initialSnapshot,
+      s2ConfigActive: startup.s2ConfigActive,
+    });
     const { reference } = await createVaultReferenceOffMain(dataRoot, {
       ...owner,
       referenceId,

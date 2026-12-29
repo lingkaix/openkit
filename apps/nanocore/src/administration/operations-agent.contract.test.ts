@@ -3,15 +3,19 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId, type PolicyDocumentV1, type Turn } from '@openkit/protocol';
 import { effectivePolicyStatementDigest, policyDigest } from '@openkit/protocol/digest';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { createApp } from '../app.js';
 import { recordServerAuditEvent } from '../audit-events.js';
+import { createBetterAuth } from '../auth/better-auth.js';
 import type { Actor } from '../auth/identity.js';
 import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
 import type { AssistantCoreModule } from '../composition/assistant.js';
 import { type CoreComposition, composeCore } from '../composition/compose.js';
 import type { LiveFacts } from '../composition/core-module.js';
+import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
 import { applyDelegatedConfiguration } from '../config/configuration-apply.js';
 import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
@@ -50,7 +54,6 @@ import {
   type Person,
   readStandingConfig,
   SERVER_RUNTIME_KEY,
-  type StandingConfigKey,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
@@ -271,13 +274,17 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
     });
     const startup = loadStartupBootAndConfig({
       dataRoot,
-      env: { BETTER_AUTH_SECRET: 'operations-agent-test-secret-0123456789abcdef' },
+      env: {
+        OPENKIT_CORE_MODE: 'server',
+        BETTER_AUTH_SECRET: 'core-process-fixture-only-secret-at-least-32-characters',
+      },
     });
     const runtimeConfig = createRuntimeConfigManager({
       dataRoot,
       initialSnapshot: startup.initialSnapshot,
       s2ConfigActive: startup.s2ConfigActive,
     });
+    await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
     const deploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
     const composition = composeCore(
       {
@@ -324,102 +331,114 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
     };
   }
 
-  async function readConfigInComp(
-    composition: CoreComposition,
-    key: StandingConfigKey
-  ): Promise<{
-    targetGeneration: string;
-    currentRevisionId: string | null;
-    document: Record<string, unknown> | null;
-  }> {
-    const res = (await composition.services.invoke(
-      'config.read',
-      { key },
-      { kind: 'public', actor: adminAActor }
-    )) as {
-      targetGeneration: string;
-      currentRevisionId: string | null;
-      document: Record<string, unknown> | null;
-    };
-    return res;
-  }
-
-  async function applyConfigInComp(
-    composition: CoreComposition,
-    key: StandingConfigKey,
-    document: unknown,
-    prior: { targetGeneration: string; currentRevisionId: string | null },
-    reason: string,
-    remove = false
-  ): Promise<void> {
-    await composition.services.invoke(
-      'config.apply',
-      {
-        requestId: randomUUID(),
-        key,
-        targetGeneration: prior.targetGeneration,
-        expectedRevisionId: prior.currentRevisionId,
-        ...(remove
-          ? { text: null, remove: true }
-          : { text: JSON.stringify(document), remove: false }),
-        reason,
-      },
-      { kind: 'public', actor: adminAActor }
-    );
-  }
-
   async function bootHarness(options?: { readonly disableModel?: boolean }): Promise<Harness> {
     const dataRoot = await copyRoot(baseTeam.dataRoot);
-    const { composition, assistantMod, stop } = await bootComposition(dataRoot);
-    if (options?.disableModel) {
-      const gwKey = {
-        scopeKind: 'server' as const,
-        ownerId: 'server' as const,
-        kind: 'gateway',
-        instanceId: 'default',
-      };
-      const gw = await readConfigInComp(composition, gwKey);
-      const logicalModels = (
-        (gw.document?.logicalModels ?? []) as Array<Record<string, unknown>>
-      ).map((model) => ({ ...model, routes: [] }));
-      await applyConfigInComp(
-        composition,
-        gwKey,
-        { ...gw.document, logicalModels },
-        gw,
-        'Clear Gateway routes for disableModel test.'
-      );
-      const provKey = {
-        scopeKind: 'server' as const,
-        ownerId: 'server' as const,
-        kind: 'provider',
-        instanceId: 'provider_stand_in',
-      };
-      const prov = await readConfigInComp(composition, provKey);
-      if (prov.currentRevisionId) {
-        await applyConfigInComp(
-          composition,
-          provKey,
-          null,
-          prov,
-          'Remove stand-in provider for disableModel test.',
-          true
+    const writer = await startCore({ dataRoot, mode: 'server', identified: true });
+    try {
+      if (options?.disableModel) {
+        const standInKey = {
+          scopeKind: 'server' as const,
+          ownerId: 'server',
+          kind: 'provider' as const,
+          instanceId: 'provider_stand_in',
+        };
+        const standIn = ok(
+          await writer.call('config.read', { key: standInKey }, baseTeam.administrator.session)
+        ) as {
+          targetGeneration: string;
+          currentRevisionId: string | null;
+          providerKeyBinding?: unknown;
+        };
+        const removeRequestId = randomUUID();
+        ok(
+          await writer.call(
+            'config.apply',
+            {
+              requestId: removeRequestId,
+              key: standInKey,
+              targetGeneration: standIn.targetGeneration,
+              expectedRevisionId: standIn.currentRevisionId,
+              text: null,
+              remove: true,
+              reason: 'Remove the stand-in provider.',
+              ...(standIn.providerKeyBinding
+                ? { expectedProviderKey: standIn.providerKeyBinding }
+                : {}),
+            },
+            baseTeam.administrator.session,
+            removeRequestId
+          )
+        );
+        const gatewayKey = {
+          scopeKind: 'server' as const,
+          ownerId: 'server',
+          kind: 'gateway' as const,
+          instanceId: 'default',
+        };
+        const gatewayHead = await readStandingConfig(
+          writer,
+          baseTeam.administrator.session,
+          gatewayKey
+        );
+        const gateway = gatewayHead.document as {
+          logicalModels?: Array<{ routes?: unknown[] }>;
+        };
+        await applyStandingConfig(
+          writer,
+          baseTeam.administrator.session,
+          gatewayKey,
+          {
+            ...gateway,
+            logicalModels: (gateway.logicalModels ?? []).map((model) => ({
+              ...model,
+              routes: [],
+            })),
+          },
+          gatewayHead,
+          'Clear Gateway routes.'
+        );
+      } else {
+        const runtime = await readStandingConfig(
+          writer,
+          baseTeam.administrator.session,
+          SERVER_RUNTIME_KEY
+        );
+        await applyStandingConfig(
+          writer,
+          baseTeam.administrator.session,
+          SERVER_RUNTIME_KEY,
+          {
+            ...runtime.document,
+            knowledgeMaintenance: { enabled: true, reviewRequiredPageIds: [] },
+          },
+          runtime,
+          'Enable automatic Server Knowledge publication.'
         );
       }
-    } else {
-      // Enable automatic Server Knowledge publication to prove operations findings ALWAYS stay Proposals.
-      const srv = await readConfigInComp(composition, SERVER_RUNTIME_KEY);
-      await applyConfigInComp(
-        composition,
-        SERVER_RUNTIME_KEY,
-        {
-          ...srv.document,
-          knowledgeMaintenance: { enabled: true, reviewRequiredPageIds: [] },
-        },
-        srv,
-        'Enable automatic Server Knowledge publication for operations-agent test.'
-      );
+    } finally {
+      await writer.stop();
     }
+    const { composition, assistantMod, runtimeConfig, stop } = await bootComposition(dataRoot);
+    const betterAuth = createBetterAuth(
+      { dataRoot },
+      {
+        mode: 'server',
+        env: { BETTER_AUTH_SECRET: 'core-process-fixture-only-secret-at-least-32-characters' },
+        openKitConfig: runtimeConfig.current().openKitConfig,
+        currentOpenKitConfig: () => runtimeConfig.current().openKitConfig,
+      }
+    );
+    const app = createApp({ composition, betterAuth });
+    const client = createCoreClient({
+      baseUrl: 'http://localhost',
+      fetch: async (input, init) => {
+        const headers = new Headers(init?.headers);
+        for (const [name, value] of Object.entries(baseTeam.administrator.session)) {
+          headers.set(name, value);
+        }
+        return app.fetch(new Request(input, { ...init, headers }));
+      },
+    });
     let activeDoc = buildMaintenancePolicy(baseTeam.administrator.userId, [
       'status',
       'image-diff',
@@ -511,20 +530,28 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
         authorCurrent = fn;
       },
       setPauseAgentWork: async (paused) => {
-        const srv = await readConfigInComp(composition, SERVER_RUNTIME_KEY);
-        await applyConfigInComp(
-          composition,
-          SERVER_RUNTIME_KEY,
-          {
-            ...srv.document,
+        const key = {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'server.runtime',
+          instanceId: 'default',
+        } as const;
+        const current = await client.operations['config.read']({ key });
+        await client.operations['config.apply']({
+          requestId: randomUUID(),
+          key,
+          targetGeneration: current.targetGeneration,
+          expectedRevisionId: current.currentRevisionId,
+          text: JSON.stringify({
+            ...(current.document as Record<string, unknown>),
             security: {
-              ...((srv.document?.security as Record<string, unknown> | undefined) ?? {}),
+              ...((current.document as { security?: object } | null)?.security ?? {}),
               pauseAgentWork: paused,
             },
-          },
-          srv,
-          `Set pauseAgentWork=${String(paused)} in operations-agent test.`
-        );
+          }),
+          remove: false,
+          reason: paused ? 'Pause the work of agents.' : 'End the pause of agent work.',
+        });
       },
       setStartOverride: (fn) => {
         startOverride = fn;
@@ -555,17 +582,12 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
       const creds = ok(await core.call('credential.list', {}, person.session)).items as Array<{
         kind: string;
         id: string;
-        record?: { scope?: string | null; ownerUserId?: string | null };
+        record?: { scope?: string | null };
       }>;
       const sessionId = creds.find((c) => c.kind === 'auth-session')?.id;
       const adminTokenId =
         explicitAdminTokenId ??
-        creds.find(
-          (c) =>
-            c.kind === 'access-token' &&
-            c.record?.scope === 'server-admin' &&
-            c.record?.ownerUserId === person.userId
-        )?.id;
+        creds.find((c) => c.kind === 'access-token' && c.record?.scope === 'server-admin')?.id;
       if (!sessionId) throw new Error(`Missing auth-session for ${person.email}`);
       return {
         kind: 'session',
@@ -635,37 +657,37 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
     const repository = 'ghcr.io/example/openkit-worker-runtimes';
     const agentKey = {
       scopeKind: 'server' as const,
-      ownerId: 'server' as const,
-      kind: 'agent',
+      ownerId: 'server',
+      kind: 'agent' as const,
       instanceId: AGENT_ID,
     };
-    const readAgent = async (at: Core) =>
-      (await readStandingConfig(at, administrator.session, agentKey)).document;
+    await placeVaultKey(dataRoot);
+    const firstCore = await startCore(base);
+    const readAgent = async (core: Core = firstCore) =>
+      (await readStandingConfig(core, administrator.session, agentKey)).document as {
+        runtime: { image: { ref: string } };
+      };
+    const agent = await readAgent();
     const original = {
       kind: 'reference',
       pullPolicy: 'if-not-present',
       ref: `${repository}@${DIGEST_FRESH_A}`,
     };
-    await placeVaultKey(dataRoot);
-    const first = await configureNewHost(await startCore(base), 'operations-upkeep');
+    await applyStandingConfig(
+      firstCore,
+      administrator.session,
+      agentKey,
+      { ...agent, runtime: { ...agent.runtime, image: original } },
+      await readStandingConfig(firstCore, administrator.session, agentKey),
+      'Pin the Codex Agent image for operations upkeep.'
+    );
+    const first = await configureNewHost(firstCore, 'operations-upkeep');
     const old = {
       ...first.host.image,
       digest: CURRENT_DIGEST,
       releaseIdentity: { sourceCommit: '1'.repeat(40), releaseTag: 'v0.2.0-rc.1' },
     };
     try {
-      const currentAgent = await readStandingConfig(first.core, administrator.session, agentKey);
-      await applyStandingConfig(
-        first.core,
-        administrator.session,
-        agentKey,
-        {
-          ...currentAgent.document,
-          runtime: { ...(currentAgent.document?.runtime ?? {}), image: original },
-        },
-        currentAgent,
-        'Set initial Worker image declaration.'
-      );
       await enrollHost(first.core, administrator);
       first.host.imagesByReference.set(original.ref, old);
       first.host.images.set(CURRENT_DIGEST, old);
@@ -887,69 +909,81 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
 
   it('leaves the case open when the manual route is unavailable and starts it once after recovery', async () => {
     const root = await admittedRoot();
-    const gwKey = {
+    const gatewayKey = {
       scopeKind: 'server' as const,
-      ownerId: 'server' as const,
-      kind: 'gateway',
+      ownerId: 'server',
+      kind: 'gateway' as const,
       instanceId: 'default',
-    };
-    const standInKey = {
-      scopeKind: 'server' as const,
-      ownerId: 'server' as const,
-      kind: 'provider',
-      instanceId: 'provider_stand_in',
     };
     const pickedKey = {
       scopeKind: 'server' as const,
-      ownerId: 'server' as const,
-      kind: 'provider',
+      ownerId: 'server',
+      kind: 'provider' as const,
       instanceId: 'provider_picked',
     };
+    const standInKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'provider' as const,
+      instanceId: 'provider_stand_in',
+    };
+    const writer = await startCore({ dataRoot: root, mode: 'server', identified: true });
+    try {
+      const gatewayHead = await readStandingConfig(
+        writer,
+        baseTeam.administrator.session,
+        gatewayKey
+      );
+      const gateway = gatewayHead.document as {
+        logicalModels: Array<{
+          id: string;
+          routes: Array<Record<string, unknown>>;
+          routing?: unknown;
+        }>;
+      };
+      const model = gateway.logicalModels.find((entry) => entry.id === 'core');
+      if (!model) throw new Error('The core logical model is missing.');
+      const pickedHead = await readStandingConfig(
+        writer,
+        baseTeam.administrator.session,
+        pickedKey
+      );
+      await applyStandingConfig(
+        writer,
+        baseTeam.administrator.session,
+        pickedKey,
+        {
+          schemaVersion: 2,
+          id: 'provider_picked',
+          kind: 'direct',
+          vendor: 'openai',
+          displayName: 'Picked OpenAI',
+          baseUrl: 'https://api.openai.com/v1',
+          models: ['stand-in-model'],
+          credentialSource: { kind: 'none' },
+        },
+        pickedHead,
+        'Publish the picked provider without a usable key.'
+      );
+      // The available sibling supplies the contract, but the Gateway can use only the picked route.
+      model.routes.push({ ...model.routes[0], id: 'picked', providerProfileId: 'provider_picked' });
+      model.routing = { strategy: 'manual', pick: 'picked' };
+      await applyStandingConfig(
+        writer,
+        baseTeam.administrator.session,
+        gatewayKey,
+        gateway as Record<string, unknown>,
+        gatewayHead,
+        'Pick a manual Gateway route.'
+      );
+    } finally {
+      await writer.stop();
+    }
     provider.requests.length = 0;
     provider.answer = () => ({ text: 'Review the layout before selecting this image.' });
     const unavailable = await bootComposition(root);
     const { judgment } = await layoutJudgment(root);
     try {
-      const standIn = await readConfigInComp(unavailable.composition, standInKey);
-      const picked = await readConfigInComp(unavailable.composition, pickedKey);
-      await applyConfigInComp(
-        unavailable.composition,
-        pickedKey,
-        {
-          ...standIn.document,
-          id: 'provider_picked',
-          modelMetadata: { 'stand-in-model': { limit: { context: 200_000 }, tool_call: false } },
-        },
-        picked,
-        'Create unavailable picked provider (missing tool_call capability) for operations-agent recovery test.'
-      );
-      const gw = await readConfigInComp(unavailable.composition, gwKey);
-      const logicalModels = (
-        (gw.document?.logicalModels ?? []) as Array<{
-          id: string;
-          routing?: unknown;
-          routes: Array<Record<string, unknown>>;
-        }>
-      ).map((entry) =>
-        entry.id === 'core'
-          ? {
-              ...entry,
-              // The available sibling supplies the contract, but the Gateway can use only the picked route.
-              routes: [
-                ...entry.routes,
-                { ...entry.routes[0], id: 'picked', providerProfileId: 'provider_picked' },
-              ],
-              routing: { strategy: 'manual', pick: 'picked' },
-            }
-          : entry
-      );
-      await applyConfigInComp(
-        unavailable.composition,
-        gwKey,
-        { ...gw.document, logicalModels },
-        gw,
-        'Pick unavailable manual route for operations-agent recovery test.'
-      );
       const result =
         await unavailable.assistantMod.operationsAgent.handleWorkerImageOutcome(judgment);
       expect(result).toEqual({ kind: 'ignored', reason: 'no_model' });
@@ -964,17 +998,31 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
       await unavailable.stop();
     }
 
+    const recoverWriter = await startCore({ dataRoot: root, mode: 'server', identified: true });
+    try {
+      const standIn = await readStandingConfig(
+        recoverWriter,
+        baseTeam.administrator.session,
+        standInKey
+      );
+      const picked = await readStandingConfig(
+        recoverWriter,
+        baseTeam.administrator.session,
+        pickedKey
+      );
+      await applyStandingConfig(
+        recoverWriter,
+        baseTeam.administrator.session,
+        pickedKey,
+        { ...(standIn.document as Record<string, unknown>), id: 'provider_picked' },
+        picked,
+        'Publish the picked stand-in provider.'
+      );
+    } finally {
+      await recoverWriter.stop();
+    }
     const recovered = await bootComposition(root);
     try {
-      const standIn = await readConfigInComp(recovered.composition, standInKey);
-      const picked = await readConfigInComp(recovered.composition, pickedKey);
-      await applyConfigInComp(
-        recovered.composition,
-        pickedKey,
-        { ...standIn.document, id: 'provider_picked' },
-        picked,
-        'Make picked provider available for operations-agent recovery test.'
-      );
       const agent = recovered.assistantMod.operationsAgent;
       const started = await agent.handleWorkerImageOutcome(judgment);
       if (started.kind !== 'started') throw new Error(`Expected a Turn, got ${started.kind}`);
@@ -1267,12 +1315,18 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
     expect(existingErr).toEqual(missingErr);
 
     // Private-Thread paths refuse the Server-owned administration Thread (QUALITY-LEAD check).
-    const agentHead = await readConfigInComp(harness.composition, {
-      scopeKind: 'server',
-      ownerId: 'server',
-      kind: 'agent',
-      instanceId: AGENT_ID,
-    });
+    const agentHead = (await harness.composition.services.invoke(
+      'config.read',
+      {
+        key: {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'agent',
+          instanceId: AGENT_ID,
+        },
+      },
+      { kind: 'public', actor: adminActor() }
+    )) as { currentRevisionId: string; targetGeneration: string };
     await expect(
       harness.composition.services.invoke(
         'worker-environment.prepare',
@@ -1280,7 +1334,7 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
           administrationThreadId: SERVER_ADMINISTRATION_THREAD_ID,
           requestId: randomUUID(),
           configuration: {
-            expectedRevision: agentHead.currentRevisionId!,
+            expectedRevision: agentHead.currentRevisionId,
             targetGeneration: agentHead.targetGeneration,
           },
           declaration: { kind: 'reference', pullPolicy: 'never', ref: DIGEST_LAYOUT },

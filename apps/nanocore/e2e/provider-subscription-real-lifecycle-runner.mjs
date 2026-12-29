@@ -274,6 +274,7 @@ async function runOneLifecycle(index, config, options, interruption) {
     owner = startNanoCore(dataRoot, config.port, runRoot, options);
     const fetcher = options.fetchImpl ?? fetch;
     await Promise.race([waitForHealth(fetcher, config.port, options.wait ?? delay), interruption]);
+    await Promise.race([publishStandingProviderAndGateway(fetcher, config.port), interruption]);
     phase = 'public-lifecycle';
     observations = await Promise.race([
       runPublicSequence(fetcher, config.port, streamFacts),
@@ -334,21 +335,16 @@ async function runOneLifecycle(index, config, options, interruption) {
 }
 
 /**
- * Authors the exact server configuration and one custom provider profile.
- *
- * `openCoreDb` materializes standard templates without overwriting these two
- * files, so authoring them before setup fixes the Gateway defaults the test
- * asserts.
+ * Authors Boot for the disposable Data Root, including the external Vault key path.
  *
  * @param {string} dataRoot Disposable Data Root.
  * @param {string} keyFilePath External Vault key file path.
  * @returns {void}
  */
 function authorRuntimeConfig(dataRoot, keyFilePath) {
-  const providersDir = join(dataRoot, 'config', 'providers');
-  mkdirSync(providersDir, { mode: 0o700, recursive: true });
+  mkdirSync(join(dataRoot, 'config'), { mode: 0o700, recursive: true });
   writeFileSync(
-    join(dataRoot, 'config', 'server.jsonc'),
+    join(dataRoot, 'config', 'boot.jsonc'),
     `${JSON.stringify(
       {
         mode: 'local',
@@ -360,49 +356,76 @@ function authorRuntimeConfig(dataRoot, keyFilePath) {
     )}\n`,
     { flag: 'wx', mode: 0o600 }
   );
-  writeFileSync(
-    join(dataRoot, 'config', 'gateway.jsonc'),
-    `${JSON.stringify(
-      {
-        defaultLogicalModelId: MODEL_ID,
-        enabled: true,
-        logicalModels: [
-          {
-            displayName: MODEL_ID,
-            id: MODEL_ID,
-            routes: [
-              {
-                id: 'primary',
-                providerModel: MODEL_ID,
-                providerProfileId: PROVIDER_PROFILE_ID,
-              },
-            ],
-          },
-        ],
-        requiredFeatures: ['gateway.routing.v1'],
-        schemaVersion: 1,
-      },
-      null,
-      2
-    )}\n`,
-    { flag: 'wx', mode: 0o600 }
+}
+
+/**
+ * Publishes the custom Codex provider and Gateway route through public config.apply.
+ *
+ * @param {typeof fetch} fetcher Fetch implementation.
+ * @param {number} port Loopback port.
+ * @returns {Promise<void>}
+ */
+async function publishStandingProviderAndGateway(fetcher, port) {
+  const base = `http://127.0.0.1:${port}`;
+  const read = async (key) =>
+    fetchJson(fetcher, `${base}/api/app/operations/config.read`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ key }),
+    });
+  const apply = async (key, document, reason) => {
+    const current = await read(key);
+    assert(current.status === 200, 'config.read failed for standing configuration.');
+    return fetchJson(fetcher, `${base}/api/app/operations/config.apply`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        key,
+        expectedRevisionId: current.json.currentRevisionId,
+        targetGeneration: current.json.targetGeneration,
+        text: JSON.stringify(document),
+        remove: false,
+        reason,
+        requestId: crypto.randomUUID(),
+      }),
+    });
+  };
+  await apply(
+    { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: PROVIDER_PROFILE_ID },
+    {
+      defaultModel: MODEL_ID,
+      displayName: 'Real Lifecycle OpenAI Codex',
+      extensions: { openkit: { subscriptionAccount: { accountSlotId: ACCOUNT_SLOT_ID } } },
+      id: PROVIDER_PROFILE_ID,
+      kind: 'oauth',
+      models: [MODEL_ID],
+      vendor: 'openai-codex',
+      schemaVersion: 1,
+    },
+    'Publish the real lifecycle Codex provider.'
   );
-  writeFileSync(
-    join(providersDir, `${PROVIDER_PROFILE_ID}.provider.jsonc`),
-    `${JSON.stringify(
-      {
-        defaultModel: MODEL_ID,
-        displayName: 'Real Lifecycle OpenAI Codex',
-        extensions: { openkit: { subscriptionAccount: { accountSlotId: ACCOUNT_SLOT_ID } } },
-        id: PROVIDER_PROFILE_ID,
-        kind: 'oauth',
-        models: [MODEL_ID],
-        vendor: 'openai-codex',
-      },
-      null,
-      2
-    )}\n`,
-    { flag: 'wx', mode: 0o600 }
+  await apply(
+    { scopeKind: 'server', ownerId: 'server', kind: 'gateway', instanceId: 'default' },
+    {
+      defaultLogicalModelId: MODEL_ID,
+      enabled: true,
+      logicalModels: [
+        {
+          displayName: MODEL_ID,
+          id: MODEL_ID,
+          routes: [
+            {
+              id: 'primary',
+              providerModel: MODEL_ID,
+              providerProfileId: PROVIDER_PROFILE_ID,
+            },
+          ],
+        },
+      ],
+      requiredFeatures: ['gateway.routing.v1'],
+      schemaVersion: 1,
+    },
+    'Route the real lifecycle model through the Codex provider.'
   );
 }
 
@@ -428,6 +451,8 @@ async function writePreparedCredential(authSourcePath, dataRoot, keyFilePath) {
     { shutdownCoreStorageClient },
     { openCoreDb },
     { applyMigrations },
+    { prepareDatabases },
+    { SOURCE_BUILD_WORKER_IMAGE },
     { loadEncryptedFileVaultKeyFile },
     { createVaultUnlockState },
     { ProviderSubscriptionAccountManager },
@@ -435,13 +460,22 @@ async function writePreparedCredential(authSourcePath, dataRoot, keyFilePath) {
     nanoCoreModule('storage/core-write-entry.js'),
     nanoCoreModule('storage/db.js'),
     nanoCoreModule('storage/migrate.js'),
+    nanoCoreModule('storage/boot-preparation.js'),
+    nanoCoreModule('diagnostics/release-identity.js'),
     nanoCoreModule('vault/vault-key-file.js'),
     nanoCoreModule('vault/vault-unlock-state.js'),
     nanoCoreModule('llm/provider-subscription-accounts.js'),
   ]);
 
+  await prepareDatabases(dataRoot, {
+    freshInitialization: true,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+  });
   const pair = { accountSlotId: ACCOUNT_SLOT_ID, subscriptionProviderId: SUBSCRIPTION_PROVIDER_ID };
-  const coreDb = openCoreDb(dataRoot);
+  const coreDb = openCoreDb(dataRoot, {
+    freshInitialization: false,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+  });
   let masterKey;
   let vaultState;
   try {

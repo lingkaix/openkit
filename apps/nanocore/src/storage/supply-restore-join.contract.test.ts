@@ -29,6 +29,7 @@ import {
   workspaceDataSourcesKindDescriptor,
   workspaceSettingsKindDescriptor,
 } from '../config/config-kind-descriptors.js';
+import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import {
   publishAutomaticRestoreNarrowingInTx,
@@ -92,7 +93,7 @@ function toConfigSqlHandle(db: Database.Database): ConfigSqlHandle {
 async function createFilelessS2WorkspaceFixture() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-fileless-s2-restore-'));
   roots.push(dataRoot);
-  ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
+  ensureLayout(dataRoot);
 
   const admin1 = allocateEntityId('usr');
   const member1 = allocateEntityId('usr');
@@ -1470,10 +1471,11 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
       initialSnapshot: startup.initialSnapshot,
       s2ConfigActive: true,
     });
+    await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
     // Seed live pre-restore snapshot with gen-1's re-allowed Channels so refusesChannels starts false!
     runtimeConfig.reloadRecoveredWorkspaceFromSql(
       workspaceId,
-      { workspaceSettings: gen1ReallowedSettings },
+      { workspaceSettings: gen1ReallowedSettings, workspaceName: 'Fileless S2 Garden' },
       () => undefined
     );
     expect(runtimeConfig.refusesChannels(workspaceId)).toBe(false);

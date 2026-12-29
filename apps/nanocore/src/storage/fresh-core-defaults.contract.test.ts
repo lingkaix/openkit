@@ -13,7 +13,6 @@ import {
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { disposeCores, fixtureRoot, ok, startCore } from '../test-support/core-process.js';
-import { prepareDatabases } from './boot-preparation.js';
 import { controlStoreFor } from './control-store.js';
 import { openCoreDbWithIntegrityCheck } from './db.js';
 import { coreDbPath, ensureLayout, readDataRootLayoutMarker } from './fs-layout.js';
@@ -44,6 +43,7 @@ describe('Fresh Core shipped defaults initialization (wave2-l3-1228 74b0f40a / S
     let initialOpenAiRevisionId: string;
     let initialCodexRevisionId: string;
     let initialOpencodeRevisionId: string;
+    let initialOpencodeGeneration: string;
     let deploymentId: string;
 
     try {
@@ -120,12 +120,13 @@ describe('Fresh Core shipped defaults initialization (wave2-l3-1228 74b0f40a / S
             instanceId: 'agent_opencode_server',
           },
         })
-      ) as { readonly currentRevisionId: string };
+      ) as { readonly currentRevisionId: string; readonly targetGeneration: string };
 
       expect(openAiRead.selectedRevision.origin).toBe('shipped-defaults');
       initialOpenAiRevisionId = openAiRead.currentRevisionId;
       initialCodexRevisionId = codexRead.currentRevisionId;
       initialOpencodeRevisionId = opencodeRead.currentRevisionId;
+      initialOpencodeGeneration = opencodeRead.targetGeneration;
     } finally {
       expect(await first.stop()).toBe(0);
     }
@@ -212,7 +213,7 @@ describe('Fresh Core shipped defaults initialization (wave2-l3-1228 74b0f40a / S
               kind: 'agent',
               instanceId: 'agent_opencode_server',
             },
-            targetGeneration: deploymentId,
+            targetGeneration: initialOpencodeGeneration,
             expectedRevisionId: initialOpencodeRevisionId,
             text: null,
             remove: true,
@@ -257,9 +258,7 @@ describe('Fresh Core shipped defaults initialization (wave2-l3-1228 74b0f40a / S
       legacyMixedServerConfigPath(dataRoot),
       JSON.stringify({ schemaVersion: 1, mode: 'local' })
     );
-    await expect(startCore({ dataRoot })).rejects.toThrow(
-      /unconverted mixed config\/server\.jsonc/
-    );
+    await expect(startCore({ dataRoot })).rejects.toThrow(/earlier release/);
   }, 90_000);
 
   it('initializes verified shipped defaults on genuinely fresh server Core with operator boot.jsonc and zero legacy files', async () => {
@@ -330,10 +329,7 @@ describe('Fresh Core shipped defaults initialization (wave2-l3-1228 74b0f40a / S
 
     // 1. No invented Audit IDs: missing audit_events row fails closed before writing any head.
     const badAuditRoot = makeTempRoot('fresh-bad-audit');
-    ensureLayout(badAuditRoot, {
-      releaseWorkerImage: DEV_IMAGE,
-      seedLegacyConfigTemplates: false,
-    });
+    ensureLayout(badAuditRoot, { releaseWorkerImage: DEV_IMAGE });
     const badCore = openCoreDbWithIntegrityCheck(badAuditRoot, {
       freshInitialization: true,
       releaseWorkerImage: DEV_IMAGE,
@@ -361,10 +357,7 @@ describe('Fresh Core shipped defaults initialization (wave2-l3-1228 74b0f40a / S
 
     // 2. Interrupted initialization rolls back Policy, Audit, and all S2 heads atomically (zero partial exposure).
     const interruptedRoot = makeTempRoot('fresh-interrupted');
-    ensureLayout(interruptedRoot, {
-      releaseWorkerImage: DEV_IMAGE,
-      seedLegacyConfigTemplates: false,
-    });
+    ensureLayout(interruptedRoot, { releaseWorkerImage: DEV_IMAGE });
     const intCore = openCoreDbWithIntegrityCheck(interruptedRoot, {
       freshInitialization: true,
       releaseWorkerImage: DEV_IMAGE,
@@ -420,23 +413,15 @@ describe('Fresh Core shipped defaults initialization (wave2-l3-1228 74b0f40a / S
       intCore.sqlite.close();
     }
 
-    // 3. Unchanged legacy predecessor root: prepareDatabases with config/server.jsonc present
-    //    initializes Policy only and leaves S2 config_heads untouched (0 rows).
+    // 3. An earlier-release root that still carries config/server.jsonc is refused.
     const legacyRoot = makeTempRoot('legacy-predecessor');
-    ensureLayout(legacyRoot, { releaseWorkerImage: DEV_IMAGE, seedLegacyConfigTemplates: true });
+    ensureLayout(legacyRoot, { releaseWorkerImage: DEV_IMAGE });
+    mkdirSync(join(legacyRoot, 'config'), { recursive: true });
+    writeFileSync(
+      legacyMixedServerConfigPath(legacyRoot),
+      JSON.stringify({ schemaVersion: 1, mode: 'local' })
+    );
     expect(existsSync(legacyMixedServerConfigPath(legacyRoot))).toBe(true);
-    await prepareDatabases(legacyRoot, {
-      freshInitialization: true,
-      releaseWorkerImage: DEV_IMAGE,
-    });
-    const legacyDb = new Database(coreDbPath(legacyRoot), { readonly: true });
-    try {
-      const heads = legacyDb
-        .prepare(`SELECT COUNT(*) AS count FROM config_heads WHERE scope_kind = 'server'`)
-        .get() as { readonly count: number };
-      expect(heads.count).toBe(0);
-    } finally {
-      legacyDb.close();
-    }
+    await expect(startCore({ dataRoot: legacyRoot })).rejects.toThrow(/earlier release/);
   });
 });

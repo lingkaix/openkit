@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { type JsonOperationId, OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
   readBootReleaseIdentity,
   SOURCE_BUILD_WORKER_IMAGE,
@@ -18,7 +18,7 @@ import {
   unexpectedUnavailableOperations,
 } from '../operation-invocation.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from '../storage/file-reserve.js';
-import { ensureConfigTemplateSurface } from '../storage/fs-layout.js';
+import { ensureLayout } from '../storage/fs-layout.js';
 import { disposeCores, fixtureRoot, startCore } from '../test-support/core-process.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { composeCore } from './compose.js';
@@ -42,10 +42,14 @@ describe('Core composition and unwired operation startup check', () => {
 
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-compose-census-'));
     tempRoots.push(dataRoot);
-    ensureConfigTemplateSurface(dataRoot);
+    ensureLayout(dataRoot);
     const bootId = createBootId();
     const stopping = new AbortController();
     const vault = createVaultUnlockState({ dataRoot });
+    const startup = loadStartupBootAndConfig({
+      dataRoot,
+      env: { OPENKIT_CORE_MODE: 'local' },
+    });
     try {
       const composed = composeCore(
         {
@@ -55,7 +59,11 @@ describe('Core composition and unwired operation startup check', () => {
           bootId,
           releaseIdentity: readBootReleaseIdentity().build,
           releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-          runtimeConfig: createRuntimeConfigManager({ dataRoot }),
+          runtimeConfig: createRuntimeConfigManager({
+            dataRoot,
+            initialSnapshot: startup.initialSnapshot,
+            s2ConfigActive: startup.s2ConfigActive,
+          }),
           vault,
           fileAdmission: new FileStorageAdmission(dataRoot, () =>
             BigInt(DEFAULT_FILE_RESERVE_BYTES)

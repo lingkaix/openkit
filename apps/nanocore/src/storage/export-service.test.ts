@@ -45,12 +45,7 @@ import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import * as fileWorkerClient from './file-worker-client.js';
-import {
-  type EnsureLayoutOptions,
-  ensureLayout,
-  workspaceGenerationPath,
-  workspaceLiveDir,
-} from './fs-layout.js';
+import { ensureLayout, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { workspaceTarget } from './workspace-target.js';
@@ -103,10 +98,10 @@ function parseTarArchive(zstdBytes: Uint8Array): Map<string, Buffer> {
 }
 
 /** A Workspace with its owner and two administrators of the deployment. */
-async function openWorkspace(options?: Pick<EnsureLayoutOptions, 'seedLegacyConfigTemplates'>) {
+async function openWorkspace() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-export-'));
   roots.push(dataRoot);
-  ensureLayout(dataRoot, options);
+  ensureLayout(dataRoot);
   const [ownerId, adminId, otherAdminId] = [
     allocateEntityId('usr'),
     allocateEntityId('usr'),
@@ -308,9 +303,7 @@ describe('what an export of a Workspace holds', () => {
   });
 
   it('holds the catalog and the kept bytes of its Skills', async () => {
-    const { dataRoot, workspaceId, owner, exportAs, filesOf } = await openWorkspace({
-      seedLegacyConfigTemplates: false,
-    });
+    const { dataRoot, workspaceId, owner, exportAs, filesOf } = await openWorkspace();
     expect(existsSync(legacyMixedServerConfigPath(dataRoot))).toBe(false);
     const sender = { actor: { kind: 'user' as const, id: owner.userId } };
     const { value: catalog } = await createMcpOffMain(dataRoot, {

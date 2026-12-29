@@ -12,7 +12,7 @@ import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import { ADMINISTRATION_TOOL_NAMES } from '../administration/administration-tools.js';
 import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
 import { composeCore } from '../composition/compose.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
   readBootReleaseIdentity,
   SOURCE_BUILD_WORKER_IMAGE,
@@ -25,7 +25,7 @@ import {
 import { internalContextSummaryMessage } from '../internal-agents/rolling-context.js';
 import { INTENTIONALLY_UNWIRED_OPERATIONS } from '../operation-invocation.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from '../storage/file-reserve.js';
-import { ensureConfigTemplateSurface } from '../storage/fs-layout.js';
+import { ensureLayout } from '../storage/fs-layout.js';
 import { APPROVED_STORAGE_REFUSALS } from '../storage/storage-refusals.js';
 import {
   type Core,
@@ -317,10 +317,14 @@ it('rolling context summaries and built-in role prompts name only wire Tools off
 
 function composeUnavailableOperations(): readonly JsonOperationId[] {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-text-truth-compose-'));
-  ensureConfigTemplateSurface(dataRoot);
+  ensureLayout(dataRoot);
   const bootId = createBootId();
   const stopping = new AbortController();
   const vault = createVaultUnlockState({ dataRoot });
+  const startup = loadStartupBootAndConfig({
+    dataRoot,
+    env: { OPENKIT_CORE_MODE: 'local' },
+  });
   try {
     const composed = composeCore(
       {
@@ -330,7 +334,11 @@ function composeUnavailableOperations(): readonly JsonOperationId[] {
         bootId,
         releaseIdentity: readBootReleaseIdentity().build,
         releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-        runtimeConfig: createRuntimeConfigManager({ dataRoot }),
+        runtimeConfig: createRuntimeConfigManager({
+          dataRoot,
+          initialSnapshot: startup.initialSnapshot,
+          s2ConfigActive: startup.s2ConfigActive,
+        }),
         vault,
         fileAdmission: new FileStorageAdmission(dataRoot, () => BigInt(DEFAULT_FILE_RESERVE_BYTES)),
         readiness: () => computeBootReadinessSnapshot({ bootId }),

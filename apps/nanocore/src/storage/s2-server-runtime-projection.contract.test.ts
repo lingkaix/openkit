@@ -48,7 +48,7 @@ describe('S2 server.runtime/default auth and server projection (S2 §§4.6-4.8, 
   it('projects signup, trustedProxyHops, CORS origins, publicBaseUrl, and fileReserveBytes live and on restart, clears disabled/removed settings, and preserves Boot values', async () => {
     const dataRoot = makeTempRoot('openkit-s2-server-runtime-');
     const freshInitialization = await admitDataRootForBoot(dataRoot);
-    ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
+    ensureLayout(dataRoot);
     const deploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
     mkdirSync(join(dataRoot, 'config'), { recursive: true });
     writeFileSync(
@@ -101,6 +101,7 @@ describe('S2 server.runtime/default auth and server projection (S2 §§4.6-4.8, 
       initialSnapshot: startup.initialSnapshot,
       s2ConfigActive: startup.s2ConfigActive,
     });
+    await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
     const composition = composeCore(
       {
         dataRoot,
@@ -176,7 +177,7 @@ describe('S2 server.runtime/default auth and server projection (S2 §§4.6-4.8, 
       const rev1 = await client.operations['config.apply']({
         key,
         expectedRevisionId: initialRead.currentRevisionId,
-        targetGeneration: deploymentId,
+        targetGeneration: initialRead.targetGeneration,
         text: JSON.stringify({
           schemaVersion: 1,
           auth: {
@@ -253,7 +254,7 @@ describe('S2 server.runtime/default auth and server projection (S2 §§4.6-4.8, 
       const rev2 = await client.operations['config.apply']({
         key,
         expectedRevisionId: rev1.revisionId,
-        targetGeneration: deploymentId,
+        targetGeneration: initialRead.targetGeneration,
         text: JSON.stringify({
           schemaVersion: 1,
           auth: { signup: { enabled: false } },
@@ -298,7 +299,7 @@ describe('S2 server.runtime/default auth and server projection (S2 §§4.6-4.8, 
       await client.operations['config.apply']({
         key,
         expectedRevisionId: rev2.revisionId,
-        targetGeneration: deploymentId,
+        targetGeneration: initialRead.targetGeneration,
         text: JSON.stringify({ schemaVersion: 1 }),
         reason: 'remove auth and server runtime settings',
         requestId: randomUUID(),
