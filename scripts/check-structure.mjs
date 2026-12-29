@@ -225,7 +225,7 @@ export function findMissingBaselinePaths(repoRoot, baseline) {
 function checkCoreBuild() {
   const read = (path) => readFileSync(join(REPO_ROOT, 'apps/nanocore', path), 'utf8');
   const retired = [];
-  // The shipping builder belongs in scripts/build-control-store-worker.mjs.
+  // NanoCore builds the shipped workers in build-control-store-worker.mjs.
   // The synthetic coverage subject in test-support/coverage-v8-core.test.ts uses esbuild independently.
   const setup = read('vitest-worker-setup.mjs');
   for (const symbol of ['esbuild', 'buildControlStoreWorker', 'buildFileWorker']) {
