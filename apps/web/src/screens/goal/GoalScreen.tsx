@@ -28,7 +28,7 @@ import {
   hasCascadePreviewSupport,
   useCascadePreview,
 } from '../chat/CascadeImpactList';
-import { threadPath, threadRouteState } from '../chat/data';
+import { threadPath, threadRouteState, useThreadDashboard } from '../chat/data';
 import type { GoalMentionDelivery } from '../chat/ItemView';
 import { ThreadStream } from '../chat/ThreadStream';
 import { runStatusLabel, timelineCopy } from '../chat/timeline/copy';
@@ -50,6 +50,7 @@ import { GoalCreatePermissionPicker, GoalPermissionSection } from './GoalPermiss
 import { BoardChangeProposalDetails, CompletionAcceptanceDetails } from './GoalProposalDetails';
 import {
   activeCoordinatorPermission,
+  formatGoalTimestamp,
   GOAL_CREATED_WITHOUT_PERMISSION_NOTICE,
   type GoalDelegationProposal,
   permissionStatusBadge,
@@ -291,7 +292,37 @@ function isGoalClosedError(error: unknown): boolean {
 }
 
 function formatBlockedReason(reason: string): string {
-  return reason === 'attachment_unavailable' ? GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE : reason;
+  switch (reason) {
+    case 'attachment_unavailable':
+      return GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE;
+    case 'work_state_unknown':
+      return 'State of the work not known';
+    case 'goal_stopping':
+      return 'Goal is stopping';
+    case 'goal_closed':
+      return 'Goal has ended';
+    default:
+      return reason;
+  }
+}
+
+function formatCleanupActor(
+  actorId: string | undefined,
+  viewerUserId: string | null,
+  responsibleUserId: string,
+  participants: readonly {
+    readonly kind: string;
+    readonly id: string;
+    readonly displayName: string;
+  }[]
+): string | null {
+  if (!actorId) return null;
+  if (viewerUserId && actorId === viewerUserId) return 'you';
+  const named = plainName(
+    participants.find((entry) => entry.kind === 'user' && entry.id === actorId)?.displayName
+  );
+  if (named) return named;
+  return actorId === responsibleUserId ? 'the responsible person' : 'a Workspace member';
 }
 
 /** One living-board card: disposition, derived execution status, entries, Tasks, and controls. */
@@ -393,6 +424,7 @@ function CardEditor({
   const closed = card.disposition === 'cut' || card.replacedBy.length > 0;
   const archived = card.archived !== null;
   const blockedReasons = boardStatus?.blockedReasons ?? [];
+  const hasUnknownWorkState = blockedReasons.includes('work_state_unknown');
   const hasUnavailableAttachment =
     card.upstreamInputs.some((input) => input.kind === 'unavailable') ||
     card.designatedKnowledgePages.includes(GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE);
@@ -766,7 +798,7 @@ function CardEditor({
               ) : (
                 <Button
                   variant="secondary"
-                  isDisabled={disabled || boardStatus?.status === 'running'}
+                  isDisabled={disabled || boardStatus?.status === 'running' || hasUnknownWorkState}
                   onPress={() =>
                     command.mutate({
                       operation: 'goal.change.propose',
@@ -982,6 +1014,16 @@ function GoalScreenContent({
   const { userId: viewerUserId, isAdministrator } = useGoalViewerAuthority(
     Boolean(workspaceId),
     Boolean(currentGoal?.stopping || currentGoal?.disposition?.kind === 'failed')
+  );
+  const cleanupDashboard = useThreadDashboard(
+    workspaceId,
+    threadId,
+    Boolean(
+      workspaceId &&
+        threadId &&
+        currentGoal?.disposition?.kind === 'failed' &&
+        matchedData?.cleanupSummary?.requestedByActorId
+    )
   );
   const isResponsible =
     currentGoal !== null && viewerUserId !== null && viewerUserId === currentGoal.responsibleUserId;
@@ -1307,6 +1349,37 @@ function GoalScreenContent({
   );
   const cardByThread = new Map(data.tasks.map((task) => [task.threadId, task.cardId] as const));
   const boardCardStates = data.board?.cardStates ?? {};
+  const hasAnyUnknownWorkState = Object.values(boardCardStates).some((state) =>
+    state.blockedReasons.includes('work_state_unknown')
+  );
+  const cleanupSummary = goal.disposition?.kind === 'failed' ? data.cleanupSummary : undefined;
+  const cleanupActorLabel = cleanupSummary
+    ? formatCleanupActor(
+        cleanupSummary.requestedByActorId,
+        viewerUserId,
+        goal.responsibleUserId,
+        cleanupDashboard.data?.participants ?? []
+      )
+    : null;
+  const cleanupWhen = cleanupSummary?.requestedAt
+    ? ` on ${formatGoalTimestamp(cleanupSummary.requestedAt)}`
+    : '';
+  const cleanupHeadline = cleanupSummary
+    ? cleanupSummary.requestedEnd === 'cancelled'
+      ? cleanupActorLabel
+        ? `Cancelled by ${cleanupActorLabel}${cleanupWhen}.`
+        : `Cancelled${cleanupWhen}.`
+      : cleanupSummary.requestedEnd === 'accepted'
+        ? cleanupActorLabel
+          ? `Completion accepted by ${cleanupActorLabel}${cleanupWhen}.`
+          : `Completion accepted${cleanupWhen}.`
+        : 'This Goal ended before running work could be confirmed as stopped.'
+    : null;
+  const cleanupWorkersLabel = cleanupSummary
+    ? cleanupSummary.unconfirmedWorkerCount === 1
+      ? '1 Worker'
+      : `${cleanupSummary.unconfirmedWorkerCount} Workers`
+    : null;
   const archivedCount = data.cards.filter((card) => card.archived !== null).length;
   const availableLabels = visibleBoardLabels(data.cards, showArchived);
   const activeSelectedLabel =
@@ -1354,7 +1427,15 @@ function GoalScreenContent({
       <header className="space-y-2">
         <h1>{goal.intent}</h1>
         <div className="flex flex-wrap items-center gap-2">
-          <StatusLight tone={goal.paused ? 'negative' : stopping ? 'notice' : 'neutral'}>
+          <StatusLight
+            tone={
+              goal.paused
+                ? 'negative'
+                : stopping || cleanupSummary?.cleanupStillHeld
+                  ? 'notice'
+                  : 'neutral'
+            }
+          >
             {goalStatus(goal)}
           </StatusLight>
           <StatusLight tone="neutral">
@@ -1387,6 +1468,33 @@ function GoalScreenContent({
                 administrator to check Cleanup.
               </p>
             )}
+          </section>
+        ) : null}
+        {cleanupSummary && cleanupHeadline && cleanupWorkersLabel ? (
+          <section
+            role="status"
+            aria-label="Goal ended with unconfirmed Worker stop"
+            className="space-y-1.5 rounded-ok border border-notice-fg/40 bg-sunken/40 p-3 text-sm"
+          >
+            <p className="font-medium text-fg-strong">{cleanupHeadline}</p>
+            <p className="text-fg">
+              {cleanupSummary.cleanupStillHeld
+                ? `${cleanupWorkersLabel} could not be confirmed as stopped before this Goal ended.`
+                : `${cleanupWorkersLabel} could not be confirmed as stopped when this Goal ended. Stopping has since been confirmed.`}
+            </p>
+            {cleanupSummary.cleanupStillHeld ? (
+              isAdministrator ? (
+                <p className="text-fg">
+                  Check{' '}
+                  <Link className="underline text-accent-fg" to="/settings/server-operations">
+                    Cleanup in Server operations
+                  </Link>{' '}
+                  to finish clearing remaining Worker resources.
+                </p>
+              ) : (
+                <p className="text-fg">Ask a deployment administrator to check Cleanup.</p>
+              )
+            ) : null}
           </section>
         ) : null}
         {goal.paused ? <p>Paused: {goal.paused.reason}</p> : null}
@@ -1972,6 +2080,20 @@ function GoalScreenContent({
             const canApprove = isBoardChange
               ? Boolean(parsedBoardChange?.complete)
               : Boolean(parsedCompletion?.complete);
+            const blocksOnUnknownWork = isBoardChange
+              ? Array.isArray(request.exactIntent.operations) &&
+                request.exactIntent.operations.some(
+                  (op) =>
+                    typeof op === 'object' &&
+                    op !== null &&
+                    (op as { op?: unknown }).op === 'card.archive' &&
+                    typeof (op as { cardId?: unknown }).cardId === 'string' &&
+                    (boardCardStates[(op as { cardId: string }).cardId]?.blockedReasons.includes(
+                      'work_state_unknown'
+                    ) ??
+                      false)
+                )
+              : hasAnyUnknownWorkState;
             return (
               <article
                 key={request.requestId}
@@ -2000,10 +2122,17 @@ function GoalScreenContent({
                         : timelineCopy.acceptGoalConsequence}
                     </p>
                     <p id={DENY_CONSEQUENCE}>{timelineCopy.denyConsequence}</p>
+                    {blocksOnUnknownWork ? (
+                      <p className="text-sm text-fg-muted">
+                        {isBoardChange
+                          ? 'This board change cannot be approved while the state of linked work is not known.'
+                          : 'Completion cannot be accepted while the state of linked work is not known.'}
+                      </p>
+                    ) : null}
                     <div className="flex flex-wrap gap-2">
                       <Button
                         aria-describedby={isBoardChange ? APPROVE_CONSEQUENCE : ACCEPT_CONSEQUENCE}
-                        isDisabled={writesDisabled || !canApprove}
+                        isDisabled={writesDisabled || !canApprove || blocksOnUnknownWork}
                         onPress={() =>
                           command.mutate(
                             isBoardChange

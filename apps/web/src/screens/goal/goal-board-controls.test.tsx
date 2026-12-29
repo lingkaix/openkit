@@ -2183,4 +2183,161 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
     expect(intentRevise).not.toHaveBeenCalled();
     expect(settingsUpdate).not.toHaveBeenCalled();
   });
+
+  it('shows failed-after-cancel attribution, Worker count, admin Cleanup link, and drops Cleanup once confirmed stopped', async () => {
+    const failedHeldView = baseView({
+      goal: {
+        ...baseView().goal!,
+        disposition: {
+          kind: 'failed',
+          reason: 'Budget frozen',
+          actorId: OTHER_MEMBER,
+          at: AT,
+        },
+      },
+      cleanupSummary: {
+        unconfirmedWorkerCount: 1,
+        requestedEnd: 'cancelled',
+        requestedByActorId: OTHER_MEMBER,
+        requestedAt: AT,
+        cleanupStillHeld: true,
+      },
+    });
+
+    // Administrator sees who cancelled (display name, never raw user ID), when, Worker count, and Cleanup link.
+    const adminMount = mountGoal(failedHeldView, {
+      callerUserId: OWNER,
+      callerKind: 'session',
+      canManageServerCredentials: true,
+      participants: [{ kind: 'user', id: OTHER_MEMBER, displayName: 'Ada Lovelace' }],
+    });
+    const adminStatus = await screen.findByRole('status', {
+      name: 'Goal ended with unconfirmed Worker stop',
+    });
+    await waitFor(() => {
+      expect(adminStatus).toHaveTextContent(/Cancelled by Ada Lovelace on /);
+      expect(
+        within(adminStatus).getByRole('link', { name: 'Cleanup in Server operations' })
+      ).toHaveAttribute('href', '/settings/server-operations');
+    });
+    expect(adminStatus).toHaveTextContent(
+      '1 Worker could not be confirmed as stopped before this Goal ended.'
+    );
+    expect(adminStatus.textContent).not.toContain(OTHER_MEMBER);
+    expect(adminStatus.textContent).not.toMatch(/hsbx_|host_|part_|vol_/);
+    cleanup();
+    adminMount.queryClient.clear();
+
+    // Non-administrator sees who cancelled ("you" for self), Worker count, and admin guidance without Cleanup link.
+    const memberMount = mountGoal(failedHeldView, {
+      callerUserId: OTHER_MEMBER,
+      callerKind: 'session',
+      canManageServerCredentials: false,
+    });
+    const memberStatus = await screen.findByRole('status', {
+      name: 'Goal ended with unconfirmed Worker stop',
+    });
+    await waitFor(() => {
+      expect(memberStatus).toHaveTextContent(/Cancelled by you on /);
+    });
+    expect(memberStatus).toHaveTextContent('Ask a deployment administrator to check Cleanup.');
+    expect(
+      within(memberStatus).queryByRole('link', { name: 'Cleanup in Server operations' })
+    ).toBeNull();
+    cleanup();
+    memberMount.queryClient.clear();
+
+    // Condition 8: once late Host proof confirms stopping, Goal stays Ended with attribution and no Cleanup link or direction.
+    const clearedView = baseView({
+      goal: failedHeldView.goal,
+      cleanupSummary: {
+        unconfirmedWorkerCount: 1,
+        requestedEnd: 'cancelled',
+        requestedByActorId: OTHER_MEMBER,
+        requestedAt: AT,
+        cleanupStillHeld: false,
+      },
+    });
+    mountGoal(clearedView, {
+      callerUserId: OWNER,
+      callerKind: 'session',
+      canManageServerCredentials: true,
+      participants: [{ kind: 'user', id: OTHER_MEMBER, displayName: 'Ada Lovelace' }],
+    });
+    const clearedStatus = await screen.findByRole('status', {
+      name: 'Goal ended with unconfirmed Worker stop',
+    });
+    await waitFor(() => {
+      expect(clearedStatus).toHaveTextContent(/Cancelled by Ada Lovelace on /);
+    });
+    expect(clearedStatus).toHaveTextContent(
+      '1 Worker could not be confirmed as stopped when this Goal ended. Stopping has since been confirmed.'
+    );
+    expect(
+      within(clearedStatus).queryByRole('link', { name: 'Cleanup in Server operations' })
+    ).toBeNull();
+    expect(clearedStatus.textContent).not.toMatch(/Cleanup/);
+  });
+
+  it('keeps the Goal readable when one card has work_state_unknown, disables actions that depend on it, and leaves unaffected sibling cards actionable', async () => {
+    const user = userEvent.setup();
+    const view = baseView({
+      board: {
+        cardStates: {
+          c_map: {
+            status: 'blocked',
+            blockedReasons: ['work_state_unknown'],
+            returnCount: 0,
+            upstreamChanged: false,
+          },
+          c_index: {
+            status: 'ready',
+            blockedReasons: [],
+            returnCount: 0,
+            upstreamChanged: false,
+          },
+        },
+        issues: [],
+      },
+      requests: [
+        {
+          requestId: 'req_00000000-0000-7000-8000-000000000701',
+          turnId: TURN_1,
+          operation: 'goal.completion.accept',
+          state: 'pending',
+          claim: 'unclaimed',
+          resolution: null,
+          reason: null,
+          disposition: null,
+          decidingActorId: null,
+          exactIntent: {
+            goalId: 'g1',
+            candidate: {
+              summary: 'Ready to accept',
+              acceptedDeliveries: [],
+              unresolvedWork: [],
+            },
+          },
+        },
+      ],
+    });
+    mountGoal(view);
+
+    const affectedCard = await screen.findByRole('listitem', { name: 'Draft trail map sheet' });
+    expect(affectedCard).toHaveTextContent('Blocked: State of the work not known');
+    await user.click(within(affectedCard).getByRole('button', { name: 'Details' }));
+    expect(within(affectedCard).getByRole('button', { name: 'Archive card' })).toBeDisabled();
+
+    // Unaffected sibling card stays actionable (one faulty record must not close the whole board).
+    const healthyCard = screen.getByRole('listitem', { name: 'Proofread the index' });
+    await user.click(within(healthyCard).getByRole('button', { name: 'Details' }));
+    expect(within(healthyCard).getByRole('button', { name: 'Archive card' })).toBeEnabled();
+
+    // Whole-Goal completion acceptance depends on work state and stays disabled, while Decline remains available.
+    expect(screen.getByRole('button', { name: 'Accept completion' })).toBeDisabled();
+    expect(
+      screen.getByText('Completion cannot be accepted while the state of linked work is not known.')
+    ).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Decline' })).toBeEnabled();
+  });
 });
