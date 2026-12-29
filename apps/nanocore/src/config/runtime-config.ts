@@ -22,6 +22,9 @@ import {
   type ModelPresetsConfig,
   NANO_HOST_DEFAULT_MAX_ACTIVE_TURNS,
   type ProviderConfigV2,
+  ProviderConfigV2Schema,
+  type ProviderProfile,
+  ProviderProfileSchema,
   parseWorkspaceDataSourceCatalog,
   parseWorkspacePolicyDocument,
   type ResourceCatalogDocument,
@@ -1674,29 +1677,7 @@ export function createRuntimeConfigManager(
           .list()
           .filter((p) => p.id !== key.instanceId);
         if (!removed && document) {
-          const p = document as ProviderConfigV2;
-          const legacyShape = {
-            schemaVersion: 1 as const,
-            id: p.id,
-            kind: p.kind,
-            vendor: p.vendor,
-            displayName: p.displayName,
-            ...(p.baseUrl !== undefined ? { baseUrl: p.baseUrl } : {}),
-            models: p.models,
-            ...(p.modelMetadata !== undefined ? { modelMetadata: p.modelMetadata } : {}),
-            ...(p.credentialSource.kind === 'vault-key'
-              ? { secretRef: p.credentialSource.secretRef }
-              : {}),
-            ...(p.credentialSource.kind === 'subscription'
-              ? {
-                  subscriptionAccount: {
-                    subscriptionProviderId: p.credentialSource.subscriptionProviderId,
-                    accountSlotId: p.credentialSource.accountSlotId,
-                  },
-                }
-              : {}),
-          };
-          existingProfiles.push(legacyShape as unknown as (typeof existingProfiles)[number]);
+          existingProfiles.push(projectProviderConfigV2ToProfile(document as ProviderConfigV2));
         }
         const nextRegistry = new ProviderRegistry(existingProfiles);
         installSnapshot(
@@ -3197,6 +3178,47 @@ function providerCredentialHandoverRequired(
       );
     }
     return !next.canActivateKeyBinding(profile.id, supply?.providerCredentialConfigured);
+  });
+}
+
+/**
+ * Projects one standing `ProviderConfigV2` document into the single runtime `ProviderProfile`
+ * representation shared by live application, startup hydration, handover, and Gateway routing.
+ *
+ * OpenKit-owned credential bindings (`extensions.openkit.subscriptionAccount` and
+ * `extensions.openkit.localBackend`) are derived exclusively from `credentialSource`, never from
+ * authored `extensions`, so unrelated extensions cannot grant access.
+ */
+export function projectProviderConfigV2ToProfile(document: ProviderConfigV2): ProviderProfile {
+  const provider = ProviderConfigV2Schema.parse(document);
+  const openkitExtensions =
+    provider.credentialSource.kind === 'subscription'
+      ? {
+          subscriptionAccount: {
+            accountSlotId: provider.credentialSource.accountSlotId,
+          },
+        }
+      : provider.credentialSource.kind === 'local-backend'
+        ? {
+            localBackend: {
+              backendId: provider.credentialSource.backendId,
+            },
+          }
+        : undefined;
+  return ProviderProfileSchema.parse({
+    id: provider.id,
+    kind: provider.kind,
+    ...(provider.category !== undefined ? { category: provider.category } : {}),
+    ...(provider.vendor !== undefined ? { vendor: provider.vendor } : {}),
+    displayName: provider.displayName,
+    ...(provider.baseUrl !== undefined ? { baseUrl: provider.baseUrl } : {}),
+    ...(provider.defaultModel !== undefined ? { defaultModel: provider.defaultModel } : {}),
+    models: provider.models,
+    ...(provider.modelMetadata !== undefined ? { modelMetadata: provider.modelMetadata } : {}),
+    ...(provider.credentialSource.kind === 'vault-key'
+      ? { secretRef: provider.credentialSource.secretRef }
+      : {}),
+    ...(openkitExtensions !== undefined ? { extensions: { openkit: openkitExtensions } } : {}),
   });
 }
 
