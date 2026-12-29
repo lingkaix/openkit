@@ -43,6 +43,7 @@ const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const repoRoot = resolve(webRoot, '../..');
 const nanoCoreRoot = join(repoRoot, 'apps', 'nanocore');
 const nanoCoreEntry = join(nanoCoreRoot, 'dist', 'index.js');
+const nanoCoreOperatorEntry = join(nanoCoreRoot, 'dist', 'openkit-operator.js');
 const PORT_START_ATTEMPTS = 3;
 const CORE_DIAGNOSTIC_LOG_CAP = 24_000;
 const useWebProcessGroup = process.platform !== 'win32';
@@ -282,12 +283,12 @@ export async function startIsolatedWebStack(
       ...(mode === 'server'
         ? { BETTER_AUTH_SECRET: 'openkit-web-e2e-server-secret-at-least-32-characters' }
         : {}),
-      BETTER_AUTH_TRUSTED_ORIGINS: webUrls.join(','),
-      BETTER_AUTH_URL: coreUrl,
       OPENKIT_CORE_MODE: mode,
       OPENKIT_DATA_ROOT: dataRoot,
       PORT: String(corePort),
     };
+    delete coreEnv.BETTER_AUTH_URL;
+    delete coreEnv.BETTER_AUTH_TRUSTED_ORIGINS;
     if (options.useSimulator ?? true) {
       coreEnv.OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR = '1';
     } else {
@@ -457,6 +458,12 @@ export async function startIsolatedWebStack(
         web.child = child;
       },
     }));
+    if (mode === 'server' && !prepareWorkers && !options.dataRoot) {
+      await stopProcess(core);
+      await setInitialServerBrowserOrigin(dataRoot, webUrl);
+      core = spawnCore();
+      await waitForHttp(`${coreUrl}/api/health`, core, coreInstanceOwnsPort, () => coreFailureCode);
+    }
   } catch (error) {
     return await teardownAfterFailure(error, stop);
   }
@@ -867,6 +874,35 @@ function buildRetrievalKernel(): Promise<void> {
 }
 
 const execFileAsync = promisify(execFile);
+
+/** Runs the documented stopped-server operator command to configure the initial browser origin. */
+async function setInitialServerBrowserOrigin(dataRoot: string, origin: string): Promise<void> {
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    [
+      nanoCoreOperatorEntry,
+      'bootstrap',
+      'set-browser-origin',
+      '--data-root',
+      dataRoot,
+      '--origin',
+      origin,
+      '--request-id',
+      randomUUID(),
+    ],
+    {
+      cwd: nanoCoreRoot,
+      encoding: 'utf8',
+      env: { ...process.env, OPENKIT_CORE_MODE: 'server' },
+    }
+  );
+  const summary = JSON.parse(stdout.trim()) as { status?: string; origin?: string };
+  if (summary.status !== 'completed' || summary.origin !== origin) {
+    throw new Error(
+      `openkit-operator bootstrap set-browser-origin did not commit ${origin}: ${stdout.trim()}`
+    );
+  }
+}
 
 /** Reads the recorded build provenance commit, or undefined when the build is unidentified. */
 async function readRecordedSourceCommit(identityPath: string): Promise<string | undefined> {
