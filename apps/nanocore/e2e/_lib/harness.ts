@@ -6,12 +6,9 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { Readable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { type ConfigReadSetLike, selectReviewedWriteReadSet } from '@openkit/app-api-schemas';
 import { onTestFailed } from 'vitest';
 import { redactDiagnosticOutput } from '../../../../packages/worker-shim/src/turn.js';
-import {
-  type StandingConfigReadSet,
-  selectReviewedWriteReadSet,
-} from '../../src/test-support/core-process.js';
 import { fetchWhenCaptureAllows } from './capture-fence.js';
 import { cookieHeader, postJson as postJsonResponse } from './http.js';
 
@@ -354,7 +351,7 @@ export interface StandingConfigHead {
   readonly targetGeneration: string;
   readonly currentRevisionId: string | null;
   readonly document: Record<string, unknown> | null;
-  readonly readSet?: StandingConfigReadSet;
+  readonly readSet?: ConfigReadSetLike;
 }
 
 const SERVER_RUNTIME_KEY: StandingConfigKey = {
@@ -431,7 +428,7 @@ export async function applyStandingConfig(
   key: StandingConfigKey,
   document: Readonly<Record<string, unknown>> | null,
   prior: Pick<StandingConfigHead, 'targetGeneration' | 'currentRevisionId'> & {
-    readonly readSet?: StandingConfigReadSet;
+    readonly readSet?: ConfigReadSetLike;
   },
   reason: string,
   authorization?: string,
@@ -458,8 +455,8 @@ export async function applyStandingConfig(
     );
     if (validateResponse.ok) {
       const checked = (await validateResponse.json()) as {
-        readonly currentReadSet?: StandingConfigReadSet;
-        readonly readSet?: StandingConfigReadSet;
+        readonly currentReadSet?: ConfigReadSetLike;
+        readonly readSet?: ConfigReadSetLike;
       };
       expectedReadSet = selectReviewedWriteReadSet(prior.readSet, checked);
     }

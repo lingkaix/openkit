@@ -18,6 +18,7 @@ import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
+import { selectReviewedWriteReadSet } from '../../../packages/app-api-schemas/src/config-read-set.ts';
 
 import {
   assertBuilt,
@@ -359,6 +360,66 @@ function authorRuntimeConfig(dataRoot, keyFilePath) {
 }
 
 /**
+ * Reads, validates, selects the reviewed readSet via the shared selector, applies one standing
+ * configuration document through public `config.apply`, and asserts the response succeeded.
+ *
+ * @param {typeof fetch} fetcher Fetch implementation.
+ * @param {string} base Loopback Core base URL.
+ * @param {Record<string, unknown>} key Standing configuration key.
+ * @param {Record<string, unknown>} document Candidate standing configuration document.
+ * @param {string} reason Operator audit reason.
+ * @returns {Promise<Record<string, unknown>>} Committed config.apply response body.
+ */
+export async function applyStandingConfigUpdate(fetcher, base, key, document, reason) {
+  const current = await fetchJson(fetcher, `${base}/api/app/operations/config.read`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ key }),
+  });
+  assert(
+    current.status === 200,
+    `config.read failed for standing configuration ${key.kind} (status ${current.status}).`
+  );
+  const text = JSON.stringify(document);
+  let expectedReadSet = current.json?.readSet;
+  if (expectedReadSet) {
+    const validated = await fetchJson(fetcher, `${base}/api/app/operations/config.validate`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        key,
+        expectedRevisionId: current.json.currentRevisionId,
+        text,
+        remove: false,
+      }),
+    });
+    if (validated.status === 200 && validated.json) {
+      expectedReadSet = selectReviewedWriteReadSet(current.json.readSet, validated.json);
+    }
+  }
+  const requestId = crypto.randomUUID();
+  const applied = await fetchJson(fetcher, `${base}/api/app/operations/config.apply`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-openkit-request-id': requestId },
+    body: JSON.stringify({
+      key,
+      expectedRevisionId: current.json.currentRevisionId,
+      targetGeneration: current.json.targetGeneration,
+      ...(expectedReadSet ? { expectedReadSet } : {}),
+      text,
+      remove: false,
+      reason,
+      requestId,
+    }),
+  });
+  assert(
+    applied.status === 200 && applied.json?.outcome === 'active',
+    `config.apply failed for standing configuration ${key.kind} (status ${applied.status}, code ${applied.json?.code ?? 'unknown'}).`
+  );
+  return applied.json;
+}
+
+/**
  * Publishes the custom Codex provider and Gateway route through public config.apply.
  *
  * @param {typeof fetch} fetcher Fetch implementation.
@@ -367,30 +428,9 @@ function authorRuntimeConfig(dataRoot, keyFilePath) {
  */
 async function publishStandingProviderAndGateway(fetcher, port) {
   const base = `http://127.0.0.1:${port}`;
-  const read = async (key) =>
-    fetchJson(fetcher, `${base}/api/app/operations/config.read`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ key }),
-    });
-  const apply = async (key, document, reason) => {
-    const current = await read(key);
-    assert(current.status === 200, 'config.read failed for standing configuration.');
-    return fetchJson(fetcher, `${base}/api/app/operations/config.apply`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        key,
-        expectedRevisionId: current.json.currentRevisionId,
-        targetGeneration: current.json.targetGeneration,
-        text: JSON.stringify(document),
-        remove: false,
-        reason,
-        requestId: crypto.randomUUID(),
-      }),
-    });
-  };
-  await apply(
+  await applyStandingConfigUpdate(
+    fetcher,
+    base,
     { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: PROVIDER_PROFILE_ID },
     {
       defaultModel: MODEL_ID,
@@ -404,7 +444,9 @@ async function publishStandingProviderAndGateway(fetcher, port) {
     },
     'Publish the real lifecycle Codex provider.'
   );
-  await apply(
+  await applyStandingConfigUpdate(
+    fetcher,
+    base,
     { scopeKind: 'server', ownerId: 'server', kind: 'gateway', instanceId: 'default' },
     {
       defaultLogicalModelId: MODEL_ID,

@@ -5,7 +5,11 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ConfigurationCandidateArtifactSchema } from '@openkit/app-api-schemas';
+import {
+  type ConfigReadSetLike,
+  ConfigurationCandidateArtifactSchema,
+  selectReviewedWriteReadSet,
+} from '@openkit/app-api-schemas';
 import {
   canonicalPresetModel,
   GATEWAY_PRESET_TIER_IDS,
@@ -54,10 +58,6 @@ import { admitDataRootForBoot } from '../storage/db.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from '../storage/file-reserve.js';
 import { ensureLayout, ensureUserLayout, readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
-import {
-  type StandingConfigReadSet,
-  selectReviewedWriteReadSet,
-} from '../test-support/core-process.js';
 import { subscriptions } from '../test-support/gateway-routing-fixture.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import {
@@ -180,7 +180,7 @@ async function applyStanding(
   const current = (await client.operations['config.read']({ key })) as {
     readonly currentRevisionId: string | null;
     readonly targetGeneration: string;
-    readonly readSet?: StandingConfigReadSet;
+    readonly readSet?: ConfigReadSetLike;
   };
   let expectedReadSet = current.readSet;
   if (current.readSet) {
@@ -190,8 +190,8 @@ async function applyStanding(
       text,
       remove: false,
     })) as {
-      readonly currentReadSet?: StandingConfigReadSet;
-      readonly readSet?: StandingConfigReadSet;
+      readonly currentReadSet?: ConfigReadSetLike;
+      readonly readSet?: ConfigReadSetLike;
     };
     expectedReadSet = selectReviewedWriteReadSet(current.readSet, checked);
   }

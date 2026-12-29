@@ -26,7 +26,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { isDeepStrictEqual } from 'node:util';
+import { type ConfigReadSetLike, selectReviewedWriteReadSet } from '@openkit/app-api-schemas';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { reportEnvironment, reportOfProcess, testBuildDirectory } from './coverage-reports.js';
 import { releaseHostPorts } from './host-port.js';
@@ -477,13 +477,6 @@ export const SERVER_RUNTIME_KEY: StandingConfigKey = {
   instanceId: 'default',
 };
 
-/** Reviewed standing configuration read set returned by `config.read` and `config.validate`. */
-export interface StandingConfigReadSet {
-  readonly expectedRevision: string;
-  readonly targetGeneration: string;
-  readonly dependencies: readonly Readonly<Record<string, unknown>>[];
-}
-
 /** Public standing configuration head returned by `config.read`. */
 export interface StandingConfigHead {
   readonly targetGeneration: string;
@@ -491,34 +484,7 @@ export interface StandingConfigHead {
   // biome-ignore lint/suspicious/noExplicitAny: Standing configuration bodies vary by kind.
   readonly document: any;
   readonly selectedRevision?: { readonly origin?: string } | null;
-  readonly readSet?: StandingConfigReadSet;
-}
-
-/**
- * Selects the `expectedReadSet` for `config.apply` the way the Web settings client does:
- * compare `baseReadSet` against `checked.currentReadSet` before adopting candidate dependencies
- * from `config.validate`; if they differ, preserve `baseReadSet` verbatim so Core refuses drift.
- */
-export function selectReviewedWriteReadSet(
-  baseReadSet: StandingConfigReadSet | undefined,
-  checked: {
-    readonly currentReadSet?: StandingConfigReadSet | undefined;
-    readonly readSet?: StandingConfigReadSet | undefined;
-  }
-): StandingConfigReadSet | undefined {
-  if (!baseReadSet) return undefined;
-  if (
-    checked.currentReadSet &&
-    checked.readSet &&
-    isDeepStrictEqual(baseReadSet, checked.currentReadSet)
-  ) {
-    return {
-      expectedRevision: baseReadSet.expectedRevision,
-      targetGeneration: baseReadSet.targetGeneration,
-      dependencies: checked.readSet.dependencies,
-    };
-  }
-  return baseReadSet;
+  readonly readSet?: ConfigReadSetLike;
 }
 
 /** Reads every TCP port already named in a Data Root's `config/boot.jsonc` (or a refusal test's `config/server.jsonc`), if readable. */
@@ -627,7 +593,7 @@ export async function applyStandingConfig(
   key: StandingConfigKey,
   document: Readonly<Record<string, unknown>>,
   prior: Pick<StandingConfigHead, 'targetGeneration' | 'currentRevisionId'> & {
-    readonly readSet?: StandingConfigReadSet;
+    readonly readSet?: ConfigReadSetLike;
   },
   reason: string
 ): Promise<StandingConfigHead> {
@@ -648,8 +614,8 @@ export async function applyStandingConfig(
       expectedReadSet = selectReviewedWriteReadSet(
         prior.readSet,
         validated.body as {
-          readonly currentReadSet?: StandingConfigReadSet;
-          readonly readSet?: StandingConfigReadSet;
+          readonly currentReadSet?: ConfigReadSetLike;
+          readonly readSet?: ConfigReadSetLike;
         }
       );
     }

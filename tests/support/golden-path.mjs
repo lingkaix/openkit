@@ -8,6 +8,7 @@ import { createServer } from 'node:http';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
+import { selectReviewedWriteReadSet } from '../../packages/app-api-schemas/src/config-read-set.ts';
 import {
   CAPTURE_RETRY_AFTER_HEADER,
   CAPTURE_RETRY_CONTEXT_HEADER,
@@ -659,7 +660,7 @@ async function install(providerPort) {
   await readiness();
 }
 
-/** Publishes one standing configuration document through Core over its current head (standalone .mjs mirror of core-process.ts validate-then-apply). */
+/** Publishes one standing configuration document through Core over its current head using the shared readSet selector. */
 async function applyConfig(key, change, reason, credentials) {
   const current = await operation('config.read', { key }, true, credentials);
   assert.equal(
@@ -685,17 +686,7 @@ async function applyConfig(key, change, reason, credentials) {
       true,
       credentials
     );
-    if (
-      checked.currentReadSet &&
-      checked.readSet &&
-      isDeepStrictEqual(current.readSet, checked.currentReadSet)
-    ) {
-      expectedReadSet = {
-        expectedRevision: current.readSet.expectedRevision,
-        targetGeneration: current.readSet.targetGeneration,
-        dependencies: checked.readSet.dependencies,
-      };
-    }
+    expectedReadSet = selectReviewedWriteReadSet(current.readSet, checked);
   }
   return operation(
     'config.apply',

@@ -7,7 +7,9 @@ import {
   ConfigBundleApplyRequestSchema,
   ConfigListResponseSchema,
   ConfigReadResponseSchema,
+  type ConfigReadSetLike,
   ConfigValidateResponseSchema,
+  selectReviewedWriteReadSet,
 } from '@openkit/app-api-schemas';
 import type { ConfigEntityKey, ConfigKindId, ConfigScopeKind } from '@openkit/config-schema';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
@@ -33,10 +35,6 @@ import {
   type ConfigApplyTextResult,
   configStorageOperations,
 } from '../storage-operations/config.js';
-import {
-  type StandingConfigReadSet,
-  selectReviewedWriteReadSet,
-} from '../test-support/core-process.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { createVaultReferenceOffMain } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
@@ -1866,7 +1864,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     )) as {
       readonly currentRevisionId: string | null;
       readonly targetGeneration: string;
-      readonly readSet?: StandingConfigReadSet;
+      readonly readSet?: ConfigReadSetLike;
     };
     const retainedGwText = gwDocTo('prov_bound', 'gpt-5');
     const validatedRetainedGw = readGwBeforeRetained.readSet
@@ -1879,8 +1877,8 @@ describe('Ordered configuration publication with real authority, reciprocal evid
           },
           h.makeContext({ kind: 'server' })
         )) as {
-          readonly currentReadSet?: StandingConfigReadSet;
-          readonly readSet?: StandingConfigReadSet;
+          readonly currentReadSet?: ConfigReadSetLike;
+          readonly readSet?: ConfigReadSetLike;
         })
       : undefined;
     const expectedRetainedReadSet = validatedRetainedGw
@@ -1907,7 +1905,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     )) as {
       readonly currentRevisionId: string | null;
       readonly targetGeneration: string;
-      readonly readSet?: StandingConfigReadSet;
+      readonly readSet?: ConfigReadSetLike;
     };
     await expect(
       h.ops['config.apply'](
@@ -2484,7 +2482,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     )) as {
       readonly currentRevisionId: string | null;
       readonly targetGeneration: string;
-      readonly readSet?: StandingConfigReadSet;
+      readonly readSet?: ConfigReadSetLike;
     };
     const keepRetainedText = buildGatewayDoc(false, 'Core Retained');
     const validatedKeepRetained = readGwBeforeKeep.readSet
@@ -2497,8 +2495,8 @@ describe('Ordered configuration publication with real authority, reciprocal evid
           },
           h.makeContext({ kind: 'server' })
         )) as {
-          readonly currentReadSet?: StandingConfigReadSet;
-          readonly readSet?: StandingConfigReadSet;
+          readonly currentReadSet?: ConfigReadSetLike;
+          readonly readSet?: ConfigReadSetLike;
         })
       : undefined;
     const expectedKeepReadSet = validatedKeepRetained
@@ -2525,7 +2523,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     )) as {
       readonly currentRevisionId: string | null;
       readonly targetGeneration: string;
-      readonly readSet?: StandingConfigReadSet;
+      readonly readSet?: ConfigReadSetLike;
     };
     const revCountBefore = h.fixture.core.prepare(`SELECT 1 FROM config_revisions`).all().length;
     const decCountBefore = h.fixture.core
