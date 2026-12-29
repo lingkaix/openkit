@@ -2,6 +2,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { connect as connectSocket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -264,24 +265,41 @@ describe('Configuration posture report contract (gh-662; A-SEC-4, A-SEC-12)', ()
     const nanoHostPort = await freePort();
     const tlsDir = await mkdtemp(join(tmpdir(), 'openkit-posture-tls-'));
     const tls = await createSelfSignedTlsPair(tlsDir, 10);
-    await mergeBootConfig(team.dataRoot, {
-      nanohost: {
-        identityId: 'nh_posture',
-        bind: { host: '127.0.0.1', port: nanoHostPort },
-        rendezvousUrl: `https://127.0.0.1:${nanoHostPort}`,
-        credentialRef: 'slot:A',
-        credentialSlots: {
-          A: {
-            secretPath: join(tlsDir, 'slot-a.secret'),
-            companionPath: join(tlsDir, 'slot-a.companion'),
-          },
-          B: {
-            secretPath: join(tlsDir, 'slot-b.secret'),
-            companionPath: join(tlsDir, 'slot-b.companion'),
-          },
+    const nanoHostBoot = {
+      identityId: 'nh_posture',
+      bind: { host: '127.0.0.1', port: nanoHostPort },
+      rendezvousUrl: `https://127.0.0.1:${nanoHostPort}`,
+      credentialRef: 'slot:A',
+      credentialSlots: {
+        A: {
+          secretPath: join(tlsDir, 'slot-a.secret'),
+          companionPath: join(tlsDir, 'slot-a.companion'),
+        },
+        B: {
+          secretPath: join(tlsDir, 'slot-b.secret'),
+          companionPath: join(tlsDir, 'slot-b.companion'),
         },
       },
-    });
+    };
+    const isPortListening = (port: number): Promise<boolean> =>
+      new Promise((resolve) => {
+        const socket = connectSocket({ host: '127.0.0.1', port });
+        socket.setTimeout(2_000);
+        socket.once('connect', () => {
+          socket.destroy();
+          resolve(true);
+        });
+        socket.once('timeout', () => {
+          socket.destroy();
+          resolve(false);
+        });
+        socket.once('error', () => {
+          socket.destroy();
+          resolve(false);
+        });
+      });
+
+    await mergeBootConfig(team.dataRoot, { nanohost: nanoHostBoot });
 
     const core = await startCore({
       dataRoot: team.dataRoot,
@@ -312,10 +330,27 @@ describe('Configuration posture report contract (gh-662; A-SEC-4, A-SEC-12)', ()
         'Enable open sign-up and insecure HTTP CORS origin for posture findings.'
       );
 
-      // Trigger a pending listener restart via an external operator edit to config/boot.jsonc.
-      const nextPort = await freePort(new Set([nanoHostPort]));
+      // Negative control: editing server.bind in config/boot.jsonc while PORT/OPENKIT_BIND_HOST
+      // override it changes only the Boot document digest and must not emit listener_restart_pending.
+      const nextAppPort = await freePort(new Set([nanoHostPort]));
       await mergeBootConfig(team.dataRoot, {
-        server: { bind: { host: '127.0.0.1', port: nextPort } },
+        server: { bind: { host: '127.0.0.1', port: nextAppPort } },
+      });
+      const maskedReport = ok(await core.call('diagnostics.security-posture', {}, admin.session));
+      const maskedCodes = maskedReport.findings.map((finding: { code: string }) => finding.code);
+      expect(maskedCodes).not.toContain('listener_restart_pending');
+      expect(maskedCodes).not.toContain('version_config_restart_pending');
+      expect(maskedReport.listener.restartPending).toBe(false);
+
+      // Positive control: a valid effective NanoHost listener change in config/boot.jsonc
+      // (preserving the rest of nanohost across shallow merge) reports listener_restart_pending
+      // only, keeps all other findings, and keeps serving on the original binding without rebind.
+      const nextNanoHostPort = await freePort(new Set([nanoHostPort, nextAppPort]));
+      await mergeBootConfig(team.dataRoot, {
+        nanohost: {
+          ...nanoHostBoot,
+          bind: { host: '127.0.0.1', port: nextNanoHostPort },
+        },
       });
 
       const report = ok(await core.call('diagnostics.security-posture', {}, admin.session));
@@ -328,7 +363,20 @@ describe('Configuration posture report contract (gh-662; A-SEC-4, A-SEC-12)', ()
       // Rule D: one pending restart on listener gives listener_restart_pending ONLY, not version_config_restart_pending.
       expect(codes).toContain('listener_restart_pending');
       expect(codes).not.toContain('version_config_restart_pending');
+      expect(report.listener.restartPending).toBe(true);
       expect(report.listener.nanoHost?.certificateState).toBe('warning');
+      expect(await isPortListening(nanoHostPort)).toBe(true);
+      expect(await isPortListening(nextNanoHostPort)).toBe(false);
+
+      // Undo control: restoring the original NanoHost listener in config/boot.jsonc clears the warning.
+      await mergeBootConfig(team.dataRoot, { nanohost: nanoHostBoot });
+      const undone = ok(await core.call('diagnostics.security-posture', {}, admin.session));
+      const undoneCodes = undone.findings.map((finding: { code: string }) => finding.code);
+      expect(undoneCodes).not.toContain('listener_restart_pending');
+      expect(undoneCodes).not.toContain('version_config_restart_pending');
+      expect(undone.listener.restartPending).toBe(false);
+      expect(undoneCodes).toContain('signup_open');
+      expect(await isPortListening(nanoHostPort)).toBe(true);
     } finally {
       await core.stop();
       await rm(tlsDir, { recursive: true, force: true }).catch(() => undefined);
