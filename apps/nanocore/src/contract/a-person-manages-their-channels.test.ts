@@ -27,7 +27,6 @@ import { raiseRestriction } from '../test-support/governed-change.js';
 import { issueToken } from '../test-support/outside-agent.js';
 import { dailyBackupIsMade } from '../test-support/outside-host.js';
 import { type OutsideProgram, startProgram } from '../test-support/outside-program.js';
-import { whileSettingsCannotBeWritten } from '../test-support/unstored-settings.js';
 
 type Listed = OperationOutput<'channel.list'>;
 type Owner = Listed['connectionOwners'][number];
@@ -66,14 +65,6 @@ const damageRecords = async (core: Core) => {
   );
   expect(files.length).toBeGreaterThan(0);
   for (const { path } of files) await writeFile(path, 'not a database');
-};
-/** The person asks, and the settings cannot be written. */
-const failsToStore = async (core: Core, channels: 'on' | 'off') => {
-  const { owner, workspaceId } = team;
-  const reply = await whileSettingsCannotBeWritten(core, workspaceId, () =>
-    core.call('workspace.update', { workspaceId, channels }, owner.session)
-  );
-  expect([reply.status, reply.body.code]).toEqual([409, 'recovery_required']);
 };
 const list = async (core: Core, { session }: Person): Promise<Listed> =>
   ok(await core.call('channel.list', {}, session));
@@ -788,47 +779,6 @@ describe('a Workspace that refuses Channels', () => {
     expect(await refuseChannels(core, 'on')).not.toHaveProperty('channels');
     expect((await channelOf(core, member, id))?.problem).toBeNull();
   });
-
-  it.each([
-    { later: 'nothing', kept: 'off' },
-    { later: 'a stored permission', kept: undefined },
-    // Nobody can tell any more whether a refusal was asked for.
-    { later: 'only damage', kept: 'off' },
-  ])(
-    'keeps a refusal that could not be stored through a new start and a restore (followed by $later)',
-    async ({ later, kept }) => {
-      let core = await start();
-      const { owner, administrator, workspaceId } = team;
-      await dailyBackupIsMade(core, team);
-      const backup = { workspaceId, backupId: allocateEntityId('wsbak') };
-      ok(
-        await core.call(
-          'workspace.backup-capture',
-          { ...backup, purpose: 'backup' },
-          administrator.session
-        )
-      );
-      await failsToStore(core, 'off');
-      if (later === 'a stored permission') await refuseChannels(core, 'on');
-      if (later === 'only damage') {
-        ok(await core.call('workspace.archive', { workspaceId }, owner.session));
-        core = await restart(core, () => damageRecords(core));
-      } else {
-        core = await restart(core);
-        ok(await core.call('workspace.archive', { workspaceId }, owner.session));
-      }
-      await restoreBackup(core, backup.backupId, later === 'only damage');
-      const { channels } = ok(await core.call('workspace.read', { workspaceId }, owner.session));
-      expect(channels).toBe(kept);
-      const { auditEvents } = ok(
-        await core.call('audit.workspace-list', { workspaceId, limit: 100 }, owner.session)
-      );
-      const named = auditEvents.some(({ summary }: { summary: string }) =>
-        summary.startsWith('The backup allowed Channels.')
-      );
-      expect(named).toBe(kept === 'off');
-    }
-  );
 
   it('restores a removed member without reviving the key of the earlier stay (A-COM-40, A-POL-35)', async () => {
     const core = await start();

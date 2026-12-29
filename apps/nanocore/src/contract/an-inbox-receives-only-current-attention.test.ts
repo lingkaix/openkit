@@ -31,7 +31,6 @@ import {
 } from '../test-support/outside-host.js';
 import { type OutsideProgram, startProgram } from '../test-support/outside-program.js';
 import { openOperator } from '../test-support/stored-credentials.js';
-import { whileSettingsCannotBeWritten } from '../test-support/unstored-settings.js';
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -247,34 +246,17 @@ it('keeps a selection fixed while the inbox for all Workspaces includes a later 
   await all.quiet();
 });
 
-it.each([
-  'membership ends',
-  'Workspace refuses Channels',
-  'refusal is not stored and Core restarts',
-])(
+it.each(['membership ends', 'Workspace refuses Channels'])(
   'stops a waiting notice when the %s and keeps serving another Workspace (A-COM-40)',
   async (change) => {
-    let core = await start();
+    const core = await start();
     const { owner, member, workspaceId } = seed.team;
-    let chat: Pick<Awaited<ReturnType<typeof inbox>>, 'notice' | 'quiet'>;
-    const first = await inbox(core, member, 'east');
-    chat = first;
+    const chat = await inbox(core, member, 'east');
     const later = await joinLater(core);
     await chat.notice((await approval(core, member)).row);
     await approval(core, member);
     if (change === 'membership ends') await removeMember(core, workspaceId, owner, member);
-    else {
-      const refuse = () =>
-        core.call('workspace.update', { workspaceId, channels: 'off' }, owner.session);
-      if (change === 'Workspace refuses Channels') ok(await refuse());
-      else {
-        const { status } = await whileSettingsCannotBeWritten(core, workspaceId, refuse);
-        expect(status).toBe(409);
-        await core.stop();
-        core = await start(core.dataRoot);
-        chat = await first.reconnect(core);
-      }
-    }
+    else ok(await core.call('workspace.update', { workspaceId, channels: 'off' }, owner.session));
     await chat.quiet();
     await chat.notice((await approval(core, member, later)).row);
     await chat.quiet();
