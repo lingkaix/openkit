@@ -40,8 +40,10 @@ async function prepareWorkspace(stack: IsolatedWebStack, page: Page, name: 'Gard
   const main = page.getByRole('main', { name: 'Workspace' });
   await expect(main).toBeVisible();
   const operation = async (id: OperationId, input: object, caller = page.request) => {
+    const requestId =
+      'requestId' in input && typeof input.requestId === 'string' ? input.requestId : randomUUID();
     const response = await caller.post(`${stack.coreUrl}/api/app/operations/${id}`, {
-      headers: { 'x-openkit-request-id': randomUUID() },
+      headers: { 'x-openkit-request-id': requestId },
       data: input,
     });
     expect(response.status(), id).toBe(OPERATION_DEFINITIONS[id].successStatus);
@@ -136,23 +138,36 @@ async function prepareWorkspace(stack: IsolatedWebStack, page: Page, name: 'Gard
   const collected = name === 'Garden' ? await collect('Seed list', 'Peas and carrots') : null;
   let conversation: string | undefined;
   if (name === 'Garden') {
-    await stack.restartCore(async () => {
-      // Only the link is saved; this fixture has no remote service or checked-out files.
-      const source = {
-        id: 'seed-catalog',
+    // Only the link is saved; this fixture has no remote service or checked-out files.
+    const dataSourcesKey = {
+      scopeKind: 'workspace' as const,
+      ownerId: workspaceId,
+      kind: 'workspace.data-sources' as const,
+      instanceId: 'default',
+    };
+    const dataSourcesPrior = await operation('config.read', { key: dataSourcesKey });
+    const source = {
+      id: 'seed-catalog',
+      kind: 'git',
+      displayName: 'Seed catalog',
+      status: 'active',
+      access: 'read-only',
+      sensitivity: 'internal',
+      allowedSlotKinds: ['data'],
+      locator: {
         kind: 'git',
-        displayName: 'Seed catalog',
-        status: 'active',
-        access: 'read-only',
-        sensitivity: 'internal',
-        allowedSlotKinds: ['data'],
-        locator: { url: 'https://example.test/garden/catalog.git', commit: 'a'.repeat(40) },
-      };
-      await writeFile(
-        join(stack.dataRoot, 'workspaces', workspaceId, 'config', 'data-sources.jsonc'),
-        JSON.stringify({ schemaVersion: 1, sources: [source] }),
-        { flag: 'wx' }
-      );
+        url: 'https://example.test/garden/catalog.git',
+        commit: 'a'.repeat(40),
+      },
+    };
+    await operation('config.apply', {
+      key: dataSourcesKey,
+      expectedRevisionId: dataSourcesPrior.currentRevisionId,
+      targetGeneration: dataSourcesPrior.targetGeneration,
+      text: JSON.stringify({ schemaVersion: 2, sources: [source] }),
+      remove: false,
+      reason: 'Save Workspace data source link for restore fixture.',
+      requestId: randomUUID(),
     });
     conversation = (
       await operation('thread.create', { workspaceId, name: 'Seed plan', visibility: 'workspace' })
