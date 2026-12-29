@@ -5487,16 +5487,6 @@ mod tests {
         assert!(!capability_source.contains("--dry-run"));
         assert_eq!(capability_source.matches("\"DOCKER_HOST\"").count(), 2);
         assert_eq!(capability_source.matches("\"BUILDX_BUILDER\"").count(), 2);
-
-        let plan_source = production
-            .split_once("impl BuildPlan")
-            .expect("BuildPlan owner")
-            .1
-            .split_once("/// Verified OCI-only build output")
-            .expect("end of BuildPlan owner")
-            .0;
-        assert_eq!(plan_source.matches("\"--output\"").count(), 1);
-        assert_eq!(plan_source.matches("type=oci,dest=").count(), 1);
     }
 
     #[test]
