@@ -341,16 +341,16 @@ it('keeps a populated conversation visible while the first dashboard read is sti
 
 it('paints a timeline run after the dashboard answers with no turns', async () => {
   const cache = ownedCache();
-  const readDashboard = vi.fn(async () => ({ ...dashboard(), turns: [] }));
   renderChat(
     {
       'thread.timeline': async () => page([run([note('Boundary note B')])]),
-      'thread.dashboard': readDashboard,
+      'thread.dashboard': async () => emptyDashboard(),
     },
     cache
   );
-  await waitFor(() => expect(readDashboard.mock.calls.length).toBeGreaterThan(1));
-  await waitFor(() => expect(screen.getByText('Boundary note B')).toBeVisible());
+  await screen.findByText('All replies read');
+  expect(screen.getByText('Boundary note B')).toBeVisible();
+  expect(document.querySelector('[aria-busy="true"]')).toBeNull();
   expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
 });
 
@@ -372,17 +372,13 @@ function setOnline(online: boolean) {
 it('shows loading instead of an empty state while a stale empty dashboard catches up, and recovers if that read fails', async () => {
   const cache = ownedCache();
   let timelineData = emptyPage();
-  let dashboardCall = 0;
   let releaseCatchUp = () => {};
   const catchUpPending = new Promise<ReturnType<typeof dashboard>>((resolve) => {
     releaseCatchUp = () => resolve(dashboard());
   });
   releases.push(() => releaseCatchUp());
-  const readDashboard = vi.fn(() => {
-    dashboardCall += 1;
-    if (dashboardCall === 1) return Promise.resolve(emptyDashboard());
-    return catchUpPending;
-  });
+  const readDashboard = () =>
+    timelineData.runs.length ? catchUpPending : Promise.resolve(emptyDashboard());
   renderChat(
     {
       'thread.timeline': async () => timelineData,
@@ -396,9 +392,8 @@ it('shows loading instead of an empty state while a stale empty dashboard catche
   await act(async () => {
     await cache.invalidateQueries({ queryKey: ['thread-timeline'] });
   });
-  await waitFor(() => expect(readDashboard).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(document.querySelector('[aria-busy="true"]')).not.toBeNull());
   expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
-  expect(document.querySelector('[aria-busy="true"]')).not.toBeNull();
 
   await act(async () => {
     releaseCatchUp();
@@ -410,12 +405,10 @@ it('shows loading instead of an empty state while a stale empty dashboard catche
 
   cleanup();
   const failCache = ownedCache();
-  let failCall = 0;
-  const failDashboard = vi.fn(() => {
-    failCall += 1;
-    if (failCall === 1) return Promise.resolve(emptyDashboard());
-    return Promise.reject(new ApiCallError(503, 'busy'));
-  });
+  const failDashboard = vi
+    .fn(async () => dashboard())
+    .mockResolvedValueOnce(emptyDashboard())
+    .mockRejectedValue(new ApiCallError(503, 'busy'));
   renderChat(
     {
       'thread.timeline': async () => page([run([note('Boundary note B')])]),
@@ -423,26 +416,27 @@ it('shows loading instead of an empty state while a stale empty dashboard catche
     },
     failCache
   );
-  await waitFor(() => expect(failDashboard).toHaveBeenCalledTimes(2));
+  await screen.findByText(/state of this thread cannot be read/i);
   expect(await screen.findByText('Boundary note B')).toBeVisible();
   expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
   expect(document.querySelector('[aria-busy="true"]')).toBeNull();
+  failDashboard.mockResolvedValue(dashboard());
+  await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
+  expect(await screen.findByText('What started this run · Worker')).toBeVisible();
+  expect(screen.getByText('Boundary note B')).toBeVisible();
+  expect(screen.queryByText(/state of this thread cannot be read/i)).toBeNull();
 });
 
-it('refreshes a stale empty timeline once when the dashboard reports runs, without showing an empty state', async () => {
+it('shows loading until the timeline contains the newly reported run', async () => {
   const cache = ownedCache();
   let dashboardData = emptyDashboard();
-  let timelineCall = 0;
   let releaseCatchUp = () => {};
   const catchUpPending = new Promise<ReturnType<typeof page>>((resolve) => {
     releaseCatchUp = () => resolve(page([run([note('Boundary note B')])]));
   });
   releases.push(() => releaseCatchUp());
-  const readTimeline = vi.fn(() => {
-    timelineCall += 1;
-    if (timelineCall === 1) return Promise.resolve(emptyPage());
-    return catchUpPending;
-  });
+  const readTimeline = () =>
+    dashboardData.turns.length ? catchUpPending : Promise.resolve(emptyPage());
   renderChat(
     {
       'thread.timeline': readTimeline,
@@ -456,9 +450,8 @@ it('refreshes a stale empty timeline once when the dashboard reports runs, witho
   await act(async () => {
     await cache.invalidateQueries({ queryKey: ['thread-dashboard'] });
   });
-  await waitFor(() => expect(readTimeline).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(document.querySelector('[aria-busy="true"]')).not.toBeNull());
   expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
-  expect(document.querySelector('[aria-busy="true"]')).not.toBeNull();
 
   await act(async () => {
     releaseCatchUp();
@@ -468,16 +461,21 @@ it('refreshes a stale empty timeline once when the dashboard reports runs, witho
   expect(document.querySelector('[aria-busy="true"]')).toBeNull();
 });
 
-it('stops loading without an empty state when a timeline catch-up fails, stays empty, or is offline', async () => {
+it('recovers a missing timeline through retry or reconnection without claiming the Thread is empty', async () => {
+  const retry = async () => {
+    await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('Boundary note B')).toBeVisible();
+    expect(screen.queryByText("Couldn't load this thread.")).toBeNull();
+    expect(screen.queryByText("This conversation hasn't started yet.")).toBeNull();
+    expect(document.querySelector('[aria-busy="true"]')).toBeNull();
+  };
   try {
     const failedCache = ownedCache();
     let dashboardData = emptyDashboard();
-    let timelineCall = 0;
-    const failTimeline = vi.fn(() => {
-      timelineCall += 1;
-      if (timelineCall === 1) return Promise.resolve(emptyPage());
-      return Promise.reject(new ApiCallError(503, 'busy'));
-    });
+    const failTimeline = vi
+      .fn(async () => page())
+      .mockResolvedValueOnce(emptyPage())
+      .mockRejectedValue(new ApiCallError(503, 'busy'));
     renderChat(
       {
         'thread.timeline': failTimeline,
@@ -491,10 +489,11 @@ it('stops loading without an empty state when a timeline catch-up fails, stays e
     await act(async () => {
       await failedCache.invalidateQueries({ queryKey: ['thread-dashboard'] });
     });
-    await waitFor(() => expect(failTimeline).toHaveBeenCalledTimes(2));
     expect(await screen.findByText("Couldn't load this thread.")).toBeVisible();
     expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
     expect(document.querySelector('[aria-busy="true"]')).toBeNull();
+    failTimeline.mockResolvedValue(page());
+    await retry();
 
     cleanup();
     const stillEmptyCache = ownedCache();
@@ -506,10 +505,11 @@ it('stops loading without an empty state when a timeline catch-up fails, stays e
       },
       stillEmptyCache
     );
-    await waitFor(() => expect(emptyTimeline).toHaveBeenCalledTimes(2));
     expect(await screen.findByText("Couldn't load this thread.")).toBeVisible();
     expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
     expect(document.querySelector('[aria-busy="true"]')).toBeNull();
+    emptyTimeline.mockResolvedValue(page());
+    await retry();
 
     cleanup();
     const offlineCache = ownedCache();
@@ -523,15 +523,23 @@ it('stops loading without an empty state when a timeline catch-up fails, stays e
       offlineCache
     );
     expect(await screen.findByText("This conversation hasn't started yet.")).toBeVisible();
-    setOnline(false);
+    offlineTimeline.mockClear();
     offlineDashboard = dashboard();
     await act(async () => {
-      offlineCache.setQueryData(['thread-dashboard', WS, THREAD], offlineDashboard);
+      const refresh = offlineCache.invalidateQueries({ queryKey: ['thread-dashboard'] });
+      setOnline(false);
+      await refresh;
     });
     expect(await screen.findByText("Couldn't load this thread.")).toBeVisible();
     expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
     expect(document.querySelector('[aria-busy="true"]')).toBeNull();
-    expect(offlineTimeline).toHaveBeenCalledTimes(1);
+    expect(offlineTimeline).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+    offlineTimeline.mockResolvedValue(page());
+    setOnline(true);
+    expect(await screen.findByText('Boundary note B')).toBeVisible();
+    expect(screen.queryByText("Couldn't load this thread.")).toBeNull();
+    expect(screen.queryByText("This conversation hasn't started yet.")).toBeNull();
   } finally {
     setOnline(true);
   }
@@ -560,11 +568,12 @@ function SendTestMessageButton() {
   );
 }
 
-it('invalidates the thread timeline when sending a message', async () => {
+it('shows an accepted answer while the dashboard lags without resending the message', async () => {
   const user = userEvent.setup();
   const cache = ownedCache();
   let runs: ReturnType<typeof run>[] = [];
-  const readTimeline = vi.fn(async () => (runs.length > 0 ? page(runs) : emptyPage()));
+  let dashboardData = emptyDashboard();
+  const readTimeline = async () => (runs.length > 0 ? page(runs) : emptyPage());
   const submit = vi.fn(async () => {
     runs = [run([note('Boundary note B')])];
     return {
@@ -576,24 +585,29 @@ it('invalidates the thread timeline when sending a message', async () => {
   renderChat(
     {
       'thread.timeline': readTimeline,
-      'thread.dashboard': async () => (runs.length > 0 ? dashboard() : emptyDashboard()),
+      'thread.dashboard': async () => dashboardData,
       'conversation.submit': submit,
     },
     cache,
     <SendTestMessageButton />
   );
   expect(await screen.findByText("This conversation hasn't started yet.")).toBeVisible();
-  expect(readTimeline).toHaveBeenCalledTimes(1);
   await user.click(screen.getByRole('button', { name: 'Send test message' }));
-  await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
   expect(await screen.findByText('Boundary note B')).toBeVisible();
-  expect(readTimeline.mock.calls.length).toBeGreaterThanOrEqual(2);
+  expect(screen.queryByText("This conversation hasn't started yet.")).toBeNull();
+  dashboardData = dashboard();
+  await act(async () => {
+    await cache.invalidateQueries({ queryKey: ['thread-dashboard'] });
+  });
+  expect(await screen.findByText('What started this run · Worker')).toBeVisible();
+  expect(screen.getByText('Boundary note B')).toBeVisible();
+  // A projection refresh must never repeat an accepted command.
+  expect(submit).toHaveBeenCalledTimes(1);
 });
 
-it('replaces an in-flight stale empty timeline read instead of joining it when the dashboard reports a turn', async () => {
+it.each(['stale', 'fresh'])('keeps the new run when the %s read settles first', async (first) => {
   const cache = ownedCache();
   let dashboardData = emptyDashboard();
-  let timelineCall = 0;
   let releaseStaleRead = () => {};
   const staleReadPending = new Promise<ReturnType<typeof page>>((resolve) => {
     releaseStaleRead = () => resolve(emptyPage());
@@ -606,15 +620,12 @@ it('replaces an in-flight stale empty timeline read instead of joining it when t
     () => releaseStaleRead(),
     () => releaseFreshRead()
   );
-  const readTimeline = vi.fn(() => {
-    timelineCall += 1;
-    if (timelineCall === 1) return Promise.resolve(emptyPage());
-    if (timelineCall === 2) return staleReadPending;
-    return freshReadPending;
-  });
+  const stale = vi.fn(() => staleReadPending);
+  const fresh = vi.fn(() => freshReadPending);
+  let readTimeline = () => Promise.resolve(emptyPage());
   renderChat(
     {
-      'thread.timeline': readTimeline,
+      'thread.timeline': () => readTimeline(),
       'thread.dashboard': async () => dashboardData,
     },
     cache
@@ -622,26 +633,38 @@ it('replaces an in-flight stale empty timeline read instead of joining it when t
   expect(await screen.findByText("This conversation hasn't started yet.")).toBeVisible();
 
   // Start a timeline read before the Turn exists; keep it in flight while the dashboard learns the Turn.
+  readTimeline = stale;
   void cache.invalidateQueries({ queryKey: ['thread-timeline'] });
-  await waitFor(() => expect(readTimeline).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(stale).toHaveBeenCalled());
 
+  readTimeline = fresh;
   dashboardData = dashboard();
   await act(async () => {
     await cache.invalidateQueries({ queryKey: ['thread-dashboard'] });
   });
 
-  // The catch-up read must cancel the stale in-flight read and start a fresh one.
-  await waitFor(() => expect(readTimeline).toHaveBeenCalledTimes(3));
+  // Establish the overlap before choosing the order of the two replies.
+  await waitFor(() => expect(fresh).toHaveBeenCalled());
+  if (first === 'fresh') {
+    await act(async () => {
+      releaseFreshRead();
+      await freshReadPending;
+    });
+    expect(await screen.findByText('Boundary note B')).toBeVisible();
+  }
   await act(async () => {
     releaseStaleRead();
+    await staleReadPending;
   });
   expect(screen.queryByText("Couldn't load this thread.")).not.toBeInTheDocument();
   expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
-  expect(document.querySelector('[aria-busy="true"]')).not.toBeNull();
-
-  await act(async () => {
-    releaseFreshRead();
-  });
+  if (first === 'stale') {
+    expect(document.querySelector('[aria-busy="true"]')).not.toBeNull();
+    await act(async () => {
+      releaseFreshRead();
+      await freshReadPending;
+    });
+  }
   expect(await screen.findByText('Boundary note B')).toBeVisible();
   expect(screen.queryByText("Couldn't load this thread.")).not.toBeInTheDocument();
   expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();

@@ -1,5 +1,6 @@
-import { render } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import { readTimelineHistory } from './navigation-state';
 import { TimelineScroll } from './TimelineScroll';
 
 class StubObserver {
@@ -17,7 +18,7 @@ function restoredScroll() {
       <TimelineScroll
         topEntryId={null}
         initiallyFollowing={false}
-        restoreTop={500}
+        restoreTop={readTimelineHistory(window.history.state)?.scrollTop ?? null}
         canEarlier={false}
         canLater={false}
         paging={false}
@@ -37,31 +38,44 @@ function restoredScroll() {
   );
 }
 
+function visit() {
+  const view = render(restoredScroll());
+  const scroller = view.container.querySelector<HTMLElement>('[data-timeline-scroll]');
+  if (!scroller) throw new Error('Missing timeline scroller.');
+  return { scroller, unmount: view.unmount };
+}
+
 describe('restored scroll history', () => {
-  beforeEach(() => {
+  it('returns to the saved position after an intervening visit with too little history', () => {
+    const previous = window.history.state;
     vi.stubGlobal('IntersectionObserver', StubObserver);
     vi.stubGlobal('ResizeObserver', StubObserver);
-    window.history.replaceState({ usr: { timeline: { scrollTop: 500, expandedRunIds: [] } } }, '');
-  });
-
-  it('does not replace the restoration target with a transient locked position', () => {
     const scrollHeight = vi
       .spyOn(HTMLElement.prototype, 'scrollHeight', 'get')
-      .mockReturnValue(598);
+      .mockReturnValue(1200);
     const clientHeight = vi
       .spyOn(HTMLElement.prototype, 'clientHeight', 'get')
       .mockReturnValue(400);
     try {
-      render(restoredScroll());
-      const scroller = document.querySelector<HTMLElement>('[data-timeline-scroll]');
-      expect(scroller).not.toBeNull();
-      scroller!.scrollTop = 198;
-      scroller!.dispatchEvent(new Event('scroll'));
-      expect(
-        (window.history.state as { usr: { timeline: { scrollTop: number } } }).usr.timeline
-          .scrollTop
-      ).toBe(500);
+      window.history.replaceState({}, '');
+      const original = visit();
+      original.scroller.scrollTop = 500;
+      fireEvent.scroll(original.scroller);
+      original.unmount();
+
+      scrollHeight.mockReturnValue(598);
+      const short = visit();
+      expect(short.scroller.scrollTop).toBe(198);
+      fireEvent.scroll(short.scroller);
+      short.unmount();
+
+      scrollHeight.mockReturnValue(1200);
+      const returned = visit();
+      expect(returned.scroller.scrollTop).toBe(500);
+      returned.unmount();
     } finally {
+      window.history.replaceState(previous, '');
+      vi.unstubAllGlobals();
       scrollHeight.mockRestore();
       clientHeight.mockRestore();
     }
