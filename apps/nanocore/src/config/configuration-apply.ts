@@ -9,6 +9,7 @@ import {
 } from '@openkit/app-api-schemas';
 import { type ActorRef, PolicyDocumentV1Schema } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
@@ -516,7 +517,7 @@ async function applyCandidate(
             );
             persisted = true;
             revision = applied.value.revision.revisionId;
-            reload = 'applied';
+            reload = 'failed';
             restartRequired = false;
             runtimeConfig.publishCommittedConfigRevision(
               currentPrepared.s2Target.key,
@@ -527,6 +528,7 @@ async function applyCandidate(
                 documentDigest: applied.value.revision.documentDigest,
               }
             );
+            reload = 'applied';
           } else {
             const written = await files.updateFile({
               id: prepared.current.read.file.id,
@@ -553,6 +555,8 @@ async function applyCandidate(
                 (error.code === 'conflict' || error.code === 'invalid_request'));
             if (!unwritten) fail('configuration_recovery_required', error);
             refusal = error;
+          } else {
+            logRedactedErrorCause('configuration_apply_projection_failed', error);
           }
         }
 

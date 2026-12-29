@@ -1,11 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import type { HumanAttentionRow, ReadKnowledgeProposalResponse } from '@openkit/app-api-schemas';
-import {
-  type KnowledgeMount,
-  KnowledgeMountsSchema,
-  type ServerRuntimeConfigV1,
-} from '@openkit/config-schema';
+import type { KnowledgeMount, ServerRuntimeConfigV1 } from '@openkit/config-schema';
 import {
   allocateEntityId,
   compareCodeUnits,
@@ -16,7 +12,7 @@ import {
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { prepareAuditEvent } from '../audit-events.js';
-import { creationManagedKnowledgeMount } from '../config/knowledge-base.js';
+import { validateStandingKnowledgeMountsOffMain } from '../config/knowledge-base.js';
 import { contextIsExternallyInfluenced } from '../history/context-influence.js';
 import type { HistoryScope } from '../history/work-history.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
@@ -219,6 +215,11 @@ async function start(scope: ServerKnowledgeScope): Promise<NotebookHeadRecord> {
   if (!(await existing.isUnfinishedStart())) {
     throw new NotebookError('recovery_required');
   }
+  await readServerKnowledgeMountsOffMain({
+    dataRoot,
+    existingKnowledgeBaseId: null,
+    signal,
+  });
   const scopeSchemaText = createDefaultScopeKnowledgeSchemaText(new Date().toISOString());
   const requestId = randomUUID();
   const files = { 'index.md': DEFAULT_NOTEBOOK_INDEX };
@@ -301,12 +302,12 @@ async function start(scope: ServerKnowledgeScope): Promise<NotebookHeadRecord> {
   return value.head;
 }
 
-/** Reads committed SQLite `server.runtime/default` mounts off-Main and checks namespaces. */
+/** Reads committed SQLite `server.runtime/default` mounts off-Main and validates them via the shared mount owner. */
 async function readServerKnowledgeMountsOffMain(input: {
   readonly dataRoot: string;
-  readonly knowledgeBaseId: string;
+  readonly existingKnowledgeBaseId: string | null;
   readonly signal?: AbortSignal | undefined;
-}): Promise<readonly KnowledgeMount[]> {
+}): Promise<readonly KnowledgeMount[] | null> {
   const read = await getCoreStorageClient(input.dataRoot)
     .read(
       coreTarget(input.dataRoot),
@@ -333,27 +334,15 @@ async function readServerKnowledgeMountsOffMain(input: {
     read?.selected && !read.selected.removed && read.selected.document !== null
       ? (read.selected.document as ServerRuntimeConfigV1).knowledgeMounts
       : undefined;
-  let effectiveMounts: readonly KnowledgeMount[];
-  try {
-    effectiveMounts =
-      storedMounts === undefined
-        ? [creationManagedKnowledgeMount(input.knowledgeBaseId)]
-        : KnowledgeMountsSchema.parse(storedMounts);
-  } catch (cause) {
-    throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause });
-  }
-  if (effectiveMounts.some((mount) => mount.knowledgeBaseId !== input.knowledgeBaseId)) {
-    throw new NotebookError('recovery_required');
-  }
-  try {
-    await fileWorkerAssertKnowledgeMountNamespaces(
-      { notebookRoot: serverKnowledgeRoot(input.dataRoot), mounts: effectiveMounts },
-      input.signal
-    );
-  } catch (cause) {
-    throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause });
-  }
-  return effectiveMounts;
+  return validateStandingKnowledgeMountsOffMain({
+    storedMounts,
+    existingKnowledgeBaseId: input.existingKnowledgeBaseId,
+    assertNamespaces: (mounts) =>
+      fileWorkerAssertKnowledgeMountNamespaces(
+        { notebookRoot: serverKnowledgeRoot(input.dataRoot), mounts },
+        input.signal
+      ),
+  });
 }
 
 async function openLoadedHead(
@@ -367,7 +356,11 @@ async function openLoadedHead(
   } catch (cause) {
     throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause });
   }
-  await readServerKnowledgeMountsOffMain({ dataRoot, knowledgeBaseId, signal });
+  await readServerKnowledgeMountsOffMain({
+    dataRoot,
+    existingKnowledgeBaseId: knowledgeBaseId,
+    signal,
+  });
   const notebook = new KnowledgeNotebook({
     repositoryPath: repositoryOf(dataRoot),
     selectedRevision: head.notebookCommit,

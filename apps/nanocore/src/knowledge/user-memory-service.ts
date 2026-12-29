@@ -9,11 +9,7 @@ import {
   MemoryProposalDecisionResponseSchema,
   MemoryPublicationSchema,
 } from '@openkit/app-api-schemas';
-import {
-  type KnowledgeMount,
-  KnowledgeMountsSchema,
-  type UserPreferencesConfigV1,
-} from '@openkit/config-schema';
+import type { KnowledgeMount, UserPreferencesConfigV1 } from '@openkit/config-schema';
 import {
   type ActorRef,
   allocateEntityId,
@@ -30,7 +26,7 @@ import { z } from 'zod';
 import { prepareAuditEvent } from '../audit-events.js';
 import { resolveWorkspaceAuthoritySnapshot } from '../auth/identity-port.js';
 import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
-import { creationManagedKnowledgeMount } from '../config/knowledge-base.js';
+import { validateStandingKnowledgeMountsOffMain } from '../config/knowledge-base.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { contextIsExternallyInfluenced } from '../history/context-influence.js';
 import { PendingRequestCommandError } from '../history/pending-request-error.js';
@@ -329,55 +325,47 @@ export function requireSelfUserId(context: AdmittedOperationContext): string {
   return actor.userId;
 }
 
-/** Reads committed SQLite `user.preferences/default` mounts off-Main and checks namespaces. */
+/** Reads committed SQLite `user.preferences/default` mounts off-Main and validates them via the shared mount owner. */
 async function readUserKnowledgeMountsOffMain(input: {
   readonly dataRoot: string;
   readonly userId: string;
-  readonly knowledgeBaseId: string;
+  readonly existingKnowledgeBaseId: string | null;
   readonly signal?: AbortSignal | undefined;
-}): Promise<readonly KnowledgeMount[]> {
-  const read = await getCoreStorageClient(input.dataRoot)
-    .read(
-      userTarget(input.dataRoot, input.userId),
-      configStorageOperations.ops.readHeadOrRevision,
-      {
-        key: {
-          scopeKind: 'user',
-          ownerId: input.userId,
-          kind: 'user.preferences',
-          instanceId: 'default',
+}): Promise<readonly KnowledgeMount[] | null> {
+  const dbExists = await pathExists(userDbPath(input.dataRoot, input.userId), input.signal);
+  let storedMounts: unknown;
+  if (dbExists || input.existingKnowledgeBaseId !== null) {
+    const read = await getCoreStorageClient(input.dataRoot)
+      .read(
+        userTarget(input.dataRoot, input.userId),
+        configStorageOperations.ops.readHeadOrRevision,
+        {
+          key: {
+            scopeKind: 'user',
+            ownerId: input.userId,
+            kind: 'user.preferences',
+            instanceId: 'default',
+          },
         },
-      },
-      { signal: input.signal }
-    )
-    .catch((cause: unknown) => {
-      throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause });
-    });
-  const storedMounts =
-    read.selected && !read.selected.removed && read.selected.document !== null
-      ? (read.selected.document as UserPreferencesConfigV1).knowledgeMounts
-      : undefined;
-  let effectiveMounts: readonly KnowledgeMount[];
-  try {
-    effectiveMounts =
-      storedMounts === undefined
-        ? [creationManagedKnowledgeMount(input.knowledgeBaseId)]
-        : KnowledgeMountsSchema.parse(storedMounts);
-  } catch (cause) {
-    throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause });
+        { signal: input.signal }
+      )
+      .catch((cause: unknown) => {
+        throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause });
+      });
+    storedMounts =
+      read.selected && !read.selected.removed && read.selected.document !== null
+        ? (read.selected.document as UserPreferencesConfigV1).knowledgeMounts
+        : undefined;
   }
-  if (effectiveMounts.some((mount) => mount.knowledgeBaseId !== input.knowledgeBaseId)) {
-    throw new NotebookError('recovery_required');
-  }
-  try {
-    await fileWorkerAssertKnowledgeMountNamespaces(
-      { notebookRoot: userMemoryRoot(input.dataRoot, input.userId), mounts: effectiveMounts },
-      input.signal
-    );
-  } catch (cause) {
-    throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause });
-  }
-  return effectiveMounts;
+  return validateStandingKnowledgeMountsOffMain({
+    storedMounts,
+    existingKnowledgeBaseId: input.existingKnowledgeBaseId,
+    assertNamespaces: (mounts) =>
+      fileWorkerAssertKnowledgeMountNamespaces(
+        { notebookRoot: userMemoryRoot(input.dataRoot, input.userId), mounts },
+        input.signal
+      ),
+  });
 }
 
 async function readUserEvidenceOffMain(
@@ -738,7 +726,12 @@ export async function loadExistingUserMemoryAsync(
   } catch (cause) {
     throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause });
   }
-  await readUserKnowledgeMountsOffMain({ dataRoot, userId, knowledgeBaseId, signal });
+  await readUserKnowledgeMountsOffMain({
+    dataRoot,
+    userId,
+    existingKnowledgeBaseId: knowledgeBaseId,
+    signal,
+  });
   const notebookRevision = evidence.head.notebookCommit;
   const notebook = new KnowledgeNotebook({
     repositoryPath: repoPath,
@@ -771,6 +764,12 @@ async function initializeUserMemoryInsideGate(
   if (evidence.head || evidence.hasPriorAdmissionAudit || evidence.captures.length > 0) {
     throw new NotebookError('recovery_required');
   }
+  await readUserKnowledgeMountsOffMain({
+    dataRoot,
+    userId,
+    existingKnowledgeBaseId: null,
+    signal,
+  });
   const knowledgeBaseId = allocateEntityId('kb');
   const scopeSchemaText = createDefaultScopeKnowledgeSchemaText(new Date().toISOString());
 
@@ -2269,9 +2268,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
         return await withUserMemoryGate(dataRoot, userId, async () => {
           const memoryRoot = userMemoryRoot(dataRoot, userId);
           const dirExists = await pathExists(memoryRoot, context.signal);
-          if (!dirExists) {
-            await assertFreshPreDbStateAsync(dataRoot, userId, true, context.signal);
-          }
+          await assertFreshPreDbStateAsync(dataRoot, userId, true, context.signal);
           const target = userTarget(dataRoot, userId);
           const authority: NotebookCommitMetadata['authority'] = {
             kind: 'direct',
@@ -2357,6 +2354,12 @@ export function createUserMemoryOperationImplementations(dependencies: {
           const notebook = new KnowledgeNotebook({ repositoryPath: repoPath });
           if (!(await notebook.isUnfinishedStart())) throw new NotebookError('recovery_required');
 
+          await readUserKnowledgeMountsOffMain({
+            dataRoot,
+            userId,
+            existingKnowledgeBaseId: null,
+            signal: context.signal,
+          });
           // A fresh User scope has no registered Sources yet; refuse dangling sources before init.
           const scopeSchemaText = createDefaultScopeKnowledgeSchemaText(new Date().toISOString());
           const knowledgeBaseId = allocateEntityId('kb');
@@ -2543,9 +2546,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
         const capture = async (gateAdmission: UserMemoryWriteAdmission) => {
           const memoryRoot = userMemoryRoot(dataRoot, userId);
           const dirExists = await pathExists(memoryRoot, context.signal);
-          if (!dirExists) {
-            await assertFreshPreDbStateAsync(dataRoot, userId, true, context.signal);
-          }
+          await assertFreshPreDbStateAsync(dataRoot, userId, true, context.signal);
           const target = userTarget(dataRoot, userId);
           const authority: NotebookCommitMetadata['authority'] = {
             kind: 'direct',
