@@ -530,10 +530,16 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
         authorCurrent = fn;
       },
       setPauseAgentWork: async (paused) => {
-        const current = await client.operations['config.read']({ key: SERVER_RUNTIME_KEY });
+        const key = {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'server.runtime',
+          instanceId: 'default',
+        } as const;
+        const current = await client.operations['config.read']({ key });
         await client.operations['config.apply']({
           requestId: randomUUID(),
-          key: SERVER_RUNTIME_KEY,
+          key,
           targetGeneration: current.targetGeneration,
           expectedRevisionId: current.currentRevisionId,
           text: JSON.stringify({
