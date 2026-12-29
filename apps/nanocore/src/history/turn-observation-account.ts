@@ -42,8 +42,6 @@ export const TURN_OBSERVATION_LIMITS = {
   /** Bytes in the list of calls without an answer. */
   calls: 61_440,
 } as const;
-/** Bytes reserved for the envelope besides the list of open calls. */
-const LAST_OBSERVATION_ENVELOPE = OBSERVATION_ROW_BYTES - TURN_OBSERVATION_LIMITS.calls;
 
 export const sizeOf = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
@@ -248,12 +246,6 @@ export class ObservationAccount {
 
   /** Which limit the last observation crosses, or null when the Turn has room for it. */
   crossing(last: StoredRecord): ObservationTruncation['reason'] | null {
-    const list = 2 + this.callBytes + Math.max(0, this.calls.size - 1);
-    if (
-      list > TURN_OBSERVATION_LIMITS.calls ||
-      lastObservationEnvelope(this.turnId, last.ts) > LAST_OBSERVATION_ENVELOPE
-    )
-      return 'unresolved-call-bytes';
     // The number of parts is only claimed, so it is checked before anything is done for each of them.
     if (this.unitsPromised() > TURN_OBSERVATION_LIMITS.units) return 'row-count';
     if (this.metadataPromised() > TURN_OBSERVATION_LIMITS.metadata || this.hasWideRow(last))
@@ -271,31 +263,6 @@ export class ObservationAccount {
     return Math.max(part, open.endSize) + digits > OBSERVATION_ROW_BYTES;
   }
 }
-
-/** Core no longer writes this record. Its size still limits the observation timestamp and the list of open calls. */
-const lastObservationEnvelope = (turnId: string, lastObservedTs: string) =>
-  sizeOf({
-    id: `turn.reap:${turnId}`,
-    type: 'turn.reap',
-    v: 1,
-    seq: Number.MAX_SAFE_INTEGER,
-    turnId,
-    ts: new Date(0).toISOString(),
-    obs: 'nanocore',
-    payload: {
-      reason: 'observation_limit_reached',
-      lastObservedTs,
-      unresolvedCalls: [],
-      inferredBy: 'pending-request-publication',
-      truncation: {
-        reason: 'unresolved-call-bytes',
-        omittedCount: Number.MAX_SAFE_INTEGER,
-        firstOmittedSequence: Number.MAX_SAFE_INTEGER,
-        lastOmittedSequence: Number.MAX_SAFE_INTEGER,
-        tail: 'unknown',
-      },
-    },
-  }) - 2;
 
 /** How many Turns keep their account in memory. Another one is counted again from its rows. */
 const ACCOUNTS = 64;
