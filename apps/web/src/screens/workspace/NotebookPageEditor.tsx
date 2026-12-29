@@ -93,11 +93,6 @@ export function NotebookPageEditor(props: NotebookPageEditorProps) {
   const blocked = connection.checking || connection.failed || update.isPending;
   const frozen = intent !== null;
   const unchanged = editedContent === base.content;
-  const unknownResult =
-    update.isError &&
-    (!(update.error instanceof ApiCallError) ||
-      update.error.status >= 500 ||
-      update.error.code === 'recovery_required');
   const cause =
     update.error instanceof ApiCallError
       ? update.error.code === 'recovery_required'

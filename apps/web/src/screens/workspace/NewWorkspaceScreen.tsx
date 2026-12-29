@@ -27,7 +27,6 @@ export function NewWorkspaceScreen() {
     create.mutate(trimmed, {
       onSuccess: (workspace) => {
         setCurrentWorkspaceId(workspace.id);
-        navigate('/');
       },
     });
   }

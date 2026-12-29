@@ -78,20 +78,6 @@ export function ChatStarter() {
   // Retry the read that prevented authorized Workspace resolution, never navigation with a null ID.
   const recentRead = workspaces.isError ? workspaces : navigation;
   const workspaceUnavailable = !workspaceId && workspaces.isSuccess;
-  const assistantTarget = targets.data?.targets.find((target) => target.kind === 'assistant');
-  const assistantUnavailable =
-    !disconnected &&
-    assistantTarget?.availability === 'unavailable' &&
-    Boolean(assistantTarget.unavailableReason);
-  const identity = useAccountIdentity();
-  const caller = identity.isSuccess && identity.fetchStatus === 'idle' ? identity.data : undefined;
-  const { current: credentials } = useAccountCredentials(
-    assistantUnavailable && !!caller && caller.kind !== 'local'
-  );
-  // Only a caller with current server-admin authority can open /settings/gateway.
-  const canManageServerModels =
-    caller?.kind === 'local' || credentials?.canManageServerCredentials === true;
-
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -277,23 +263,6 @@ export function ChatStarter() {
       ) : null}
       {routeFailure?.workspaceId === workspaceId ? (
         <InlineAlert message={routeFailure.message} onRetry={() => void retryClassification()} />
-      ) : null}
-
-      {assistantUnavailable && assistantTarget?.unavailableReason ? (
-        <InlineAlert
-          variant="notice"
-          message={assistantTarget.unavailableReason}
-          action={
-            canManageServerModels ? (
-              <Link
-                to="/settings/gateway"
-                className="inline-flex items-center text-sm font-bold text-accent-content hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
-              >
-                Open Models and providers
-              </Link>
-            ) : undefined
-          }
-        />
       ) : null}
 
       <Composer

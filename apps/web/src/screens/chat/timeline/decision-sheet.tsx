@@ -589,16 +589,6 @@ export function ApprovalActions({
               Deny
             </Button>
           </div>
-          {onWithdraw ? (
-            <Button
-              size={sheet ? 'md' : 'sm'}
-              isDisabled={pending || held}
-              aria-describedby={described(denyId, pendingDecision === 'withdraw')}
-              onPress={onWithdraw}
-            >
-              Withdraw
-            </Button>
-          ) : null}
         </div>
       )}
     </div>

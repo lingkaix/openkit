@@ -334,14 +334,6 @@ function OverviewBody({
         subtitle="Ongoing Tasks and Goals, and anything that needs a decision."
         actions={
           <span className="flex items-center gap-2">
-            {showWelcome ? (
-              <Link
-                to="/first-run"
-                className="inline-flex h-7 items-center rounded-full border border-border bg-card px-3 text-xs font-bold text-fg outline-none hover:bg-sunken focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
-              >
-                Welcome
-              </Link>
-            ) : null}
             <CountBadge count={needsYouCount} label="need you" />
             {discoveryError || attentionErrors.length > 0 || navigationErrors.length > 0 ? (
               <StatusLight tone="notice">Count incomplete</StatusLight>

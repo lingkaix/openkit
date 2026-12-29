@@ -202,28 +202,6 @@ export function createOpenKitKnowledgeClient(input: {
         content: page.content,
         body,
       });
-      try {
-        const published = await core.operations['knowledge.notebook.update']({
-          workspaceId,
-          requestId: createRequestId(),
-          baseRevision: expectedVersion,
-          summary: `Edit ${page.path}`,
-          changes: [{ path: page.path, content }],
-        });
-        // A failed refresh does not reverse a confirmed publication.
-        await refreshRange(workspaceId);
-        return { version: published.notebookRevision };
-      } catch (error) {
-        if (
-          error instanceof ApiCallError &&
-          (error.code === 'conflict' || error.code === 'stale') &&
-          workspaceId
-        ) {
-          const fresh = await core.operations['knowledge.notebook.list']({ workspaceId });
-          throw { kind: 'version-conflict' as const, currentVersion: fresh.notebookRevision };
-        }
-        throw error;
-      }
     },
 
     async importFile(_parentId, file) {
