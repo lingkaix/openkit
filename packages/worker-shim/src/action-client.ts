@@ -71,7 +71,6 @@ async function serve(socket: Socket, maxBytes: number, relay: Relay, signal: Abo
     sent = true;
     const result = await relay(params, signal);
     signal.throwIfAborted();
-    const reply = JSON.stringify({ outcome: 'success', result });
     if (Buffer.byteLength(reply) > maxBytes) throw new Error();
     socket.end(reply);
   } catch {

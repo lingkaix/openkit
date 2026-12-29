@@ -525,7 +525,6 @@ export class SandboxIntegrationClient {
         body.id !== id ||
         'error' in body ||
         !isRecord(body.result) ||
-        body.result.isError ||
         !isRecord(body.result.structuredContent)
       )
         throw new Error('Action outcome unknown.');
@@ -540,7 +539,6 @@ export class SandboxIntegrationClient {
         ])
       )
         throw new Error('Action output refused.');
-      return body.result.structuredContent;
     });
     return turn.actions.then(async (actions) => {
       if (!current()) {

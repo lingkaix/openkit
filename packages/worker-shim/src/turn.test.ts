@@ -979,9 +979,6 @@ it.each([
       })
     );
     const signal = new AbortController().signal;
-    const listener = closeFails
-      ? await openActionClient({ root, signal }, 1024, async () => undefined)
-      : undefined;
     let caught: unknown;
     try {
       await runResidentTurn({
