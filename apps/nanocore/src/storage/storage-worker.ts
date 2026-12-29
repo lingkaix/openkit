@@ -1472,7 +1472,11 @@ export function wireStorageWorker(
         if (owner!.optional) {
           try {
             otherSqlite = openActiveWorkspace(owner!.workspaceId, 'read', deadline)?.sqlite ?? null;
-          } catch {
+          } catch (error) {
+            // A temporary freeze is not missing evidence; let CoreStorageClient wait for thaw.
+            if (error instanceof ControlStoreWorkerError && error.code === 'frozen') {
+              throw error;
+            }
             otherSqlite = null;
           }
         } else {
