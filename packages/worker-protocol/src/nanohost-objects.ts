@@ -187,6 +187,37 @@ export const HostStorageObjectSpecSchema = z
   .strict();
 export type HostStorageObjectSpec = z.infer<typeof HostStorageObjectSpecSchema>;
 
+const TRANSFER_PATH_MAX_BYTES = 4096;
+
+/** Both the final path in the object and its canonical ASCII header must fit NanoHost. */
+export function encodeHostTransferPath(path: string): string | null {
+  if (Buffer.byteLength(path) > TRANSFER_PATH_MAX_BYTES || /[\p{Cc}\p{Cs}\\]/u.test(path))
+    return null;
+  const segments = path.split('/');
+  if (segments.some((part) => !part || part === '.' || part === '..')) return null;
+  const header = segments.map(encodeURIComponent).join('/');
+  return header.length <= TRANSFER_PATH_MAX_BYTES ? header : null;
+}
+
+/** A transfer header must use the exact spelling the sender would produce. */
+export function decodeHostTransferPath(header: string): string | null {
+  if (header.length > TRANSFER_PATH_MAX_BYTES) return null;
+  let path: string;
+  try {
+    path = decodeURIComponent(header);
+  } catch {
+    return null;
+  }
+  return encodeHostTransferPath(path) === header ? path : null;
+}
+
+/** New transfers only. The structural specs below also read retained objects and journals. */
+export const HostTransferPathSchema = z
+  .string()
+  .refine((path) => encodeHostTransferPath(path) !== null, {
+    message: 'Invalid NanoHost transfer path.',
+  });
+
 /** Transfer object spec (import, export, collect). Secrets and raw bytes never appear here (R6). */
 export const HostTransferImportSpecSchema = z
   .object({

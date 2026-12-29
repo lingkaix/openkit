@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+  decodeHostTransferPath,
+  encodeHostTransferPath,
   HostDesiredSetSchema,
   HostObjectInventorySchema,
   NANOHOST_MAX_SANDBOX_SLOTS,
@@ -35,6 +37,41 @@ function makeInventoryObjects(count: number) {
 }
 
 describe('NanoHost object-exchange contract bounds', () => {
+  it('admits transfer paths only when both the object and canonical header fit', () => {
+    const path = `${'界'.repeat(455)}x`;
+    const header = `${'%E7%95%8C'.repeat(455)}x`;
+    expect(encodeHostTransferPath(path)).toBe(header);
+    expect(decodeHostTransferPath(header)).toBe(path);
+    expect(encodeHostTransferPath(`${path}x`)).toBeNull();
+    expect(decodeHostTransferPath(`${header}x`)).toBeNull();
+    expect(encodeHostTransferPath('a'.repeat(4096))).toBe('a'.repeat(4096));
+    expect(encodeHostTransferPath('a'.repeat(4097))).toBeNull();
+  });
+
+  it('preserves literal separators and refuses ambiguous transfer headers', () => {
+    expect(encodeHostTransferPath("a !'()*/b%")).toBe("a%20!'()*/b%25");
+    expect(encodeHostTransferPath('\ud800')).toBeNull();
+    for (const header of [
+      '',
+      '/a',
+      'a/',
+      'a//b',
+      './a',
+      '../a',
+      'a%5Cb',
+      '%00',
+      '%C2%80',
+      '%',
+      '%FF',
+      'a%2Fb',
+      '%61',
+      '%3a',
+      '界',
+    ]) {
+      expect(decodeHostTransferPath(header)).toBeNull();
+    }
+  });
+
   it('derives maximum Sandbox slots from maxObjects and per-Sandbox object budget', () => {
     expect(NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS).toBe(256);
     expect(NANOHOST_OBJECT_EXCHANGE_MAX_BYTES).toBe(1024 * 1024);
