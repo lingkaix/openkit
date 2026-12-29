@@ -171,6 +171,41 @@ it('sends the next Assistant request in preset order on immediate apply and keep
   await ask(restarted, second.model);
 }, 120_000);
 
+// A-VLT-24, A-EVO-87, A-EVO-88
+it('names invalid preset fields and locates warnings without echoing private values to the administrator', async () => {
+  const core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
+  const { session } = team.administrator;
+  const head = await readStandingConfig(core, session, PRESETS_KEY);
+  const privateValue = `sk-FAKE_${randomUUID()}`;
+  neverInReplies(privateValue, 'the private preset value');
+  const validate = async (document: object) =>
+    ok(
+      await core.call(
+        'config.validate',
+        {
+          key: PRESETS_KEY,
+          expectedRevisionId: head.currentRevisionId,
+          text: JSON.stringify(document),
+          remove: false,
+        },
+        session
+      )
+    );
+
+  const accepted = await validate({
+    ...preset(first),
+    extensions: { schemaVersion: 1, futureDisplayHint: privateValue },
+  });
+  expect(accepted).toMatchObject({
+    valid: true,
+    warnings: [{ key: 'futureDisplayHint', path: 'extensions.futureDisplayHint' }],
+  });
+  const invalid = { ...first, endpoint: privateValue };
+  const rejected = await validate(preset(invalid));
+  expect(rejected.valid).toBe(false);
+  expect(rejected.errors).toContainEqual(expect.stringContaining('endpoint'));
+});
+
 it('A-EVO-87/88 refuses ambiguous selection and paid-before-subscription entries without changing the file', async () => {
   const dataRoot = await copyRoot(team.dataRoot);
   const core = await startCore({ dataRoot, mode: 'server' });
