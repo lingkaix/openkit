@@ -505,8 +505,6 @@ export interface RuntimeConfigManager {
     previous: RuntimeConfigSnapshot,
     next: RuntimeConfigSnapshot
   ): RuntimeConfigReloadPlan;
-  /** Publishes a committed Workspace creation or name edit without activating other saved inputs. */
-  publishWorkspaceConfiguration(workspaceId: string, name: string): Promise<void>;
   /**
    * Whether no Channel may act in this Workspace now. That is also so while its settings are not
    * loaded, and after a refusal whose storage or publication failed.
@@ -1331,8 +1329,6 @@ export function createRuntimeConfigManager(
 
   return {
     current: () => current,
-    publishWorkspaceConfiguration: async (workspaceId, name) =>
-      publishWorkspaceField(workspaceId, (workspace) => workspace.name === name, { name }),
     refusesChannels: (workspaceId) => {
       const loaded = findWorkspaceConfig(current, workspaceId);
       return (
@@ -1879,8 +1875,9 @@ export function createRuntimeConfigManager(
             }
           : undefined;
       const defaultKnowledgeBaseId =
-        previous?.config.workspace.defaultKnowledgeBaseId ??
-        ws.knowledgeMounts?.find((mount) => mount.default)?.knowledgeBaseId;
+        ws.knowledgeMounts !== undefined
+          ? ws.knowledgeMounts.find((mount) => mount.default)?.knowledgeBaseId
+          : previous?.config.workspace.defaultKnowledgeBaseId;
       const mergedConfig = WorkspaceConfigSchema.parse({
         schemaVersion: 1,
         workspace: {

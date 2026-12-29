@@ -364,7 +364,7 @@ export async function ensurePersonalWorkspace(
   dataRoot: string,
   userId: string,
   options?: {
-    readonly publishWorkspaceConfiguration?: (workspaceId: string, name: string) => Promise<void>;
+    readonly publishActiveWorkspace?: (workspaceId: string) => Promise<void>;
   }
 ): Promise<string> {
   const key = `${resolve(dataRoot)}\0${userId}`;
@@ -391,10 +391,7 @@ export async function ensurePersonalWorkspace(
         workspaceKind: 'personal',
         bindPersonalForUserId: userId,
       });
-      await options?.publishWorkspaceConfiguration?.(
-        record.workspaceId,
-        DEFAULT_PERSONAL_WORKSPACE_NAME
-      );
+      await options?.publishActiveWorkspace?.(record.workspaceId);
     } else if (record.lifecycleState !== 'active') {
       throw new OperationError(
         'workspace_lifecycle_conflict',
@@ -436,7 +433,7 @@ export async function createWorkspaceOffMain(
     readonly caller: StorageCaller;
     readonly name: string;
     readonly requestId: string;
-    readonly publishWorkspaceConfiguration?: (workspaceId: string, name: string) => Promise<void>;
+    readonly publishActiveWorkspace?: (workspaceId: string) => Promise<void>;
   }
 ): Promise<z.infer<typeof WorkspaceRecordSchema>> {
   const actor = requireActingUser(input.caller);
@@ -479,7 +476,6 @@ export async function createWorkspaceOffMain(
       workspaceKind: 'general',
       auditCreate: { actorUserId: actor.userId, requestId: input.requestId },
     });
-    await input.publishWorkspaceConfiguration?.(record.workspaceId, input.name);
   } else if (record.lifecycleState !== 'active') {
     throw new OperationError(
       'workspace_lifecycle_conflict',
@@ -500,7 +496,7 @@ export async function createWorkspaceOffMain(
   if (projection.kind !== 'ready') {
     throw new StoreRecordNotFoundError(`Workspace not found: ${record.workspaceId}`);
   }
-  await input.publishWorkspaceConfiguration?.(record.workspaceId, projection.metadata.name);
+  await input.publishActiveWorkspace?.(record.workspaceId);
   return WorkspaceRecordSchema.parse({
     ...projection.metadata,
     counts: {
@@ -639,7 +635,7 @@ export async function preflightWorkspaceRestores(
 export async function recoverRestoringWorkspaces(
   dataRoot: string,
   options?: {
-    readonly publishWorkspaceConfiguration?: (workspaceId: string, name: string) => Promise<void>;
+    readonly publishActiveWorkspace?: (workspaceId: string) => Promise<void>;
     readonly reloadRecoveredWorkspace?: ReloadRestoredWorkspace;
   }
 ): Promise<void> {
@@ -721,9 +717,7 @@ export async function recoverRestoringWorkspaces(
                 : {}),
             },
           });
-          if (verified.value.name) {
-            await options?.publishWorkspaceConfiguration?.(row.workspaceId, verified.value.name);
-          }
+          await options?.publishActiveWorkspace?.(row.workspaceId);
           invalidateWorkspaceMembershipSnapshot(dataRoot, row.workspaceId);
           const priorFailure = scopeAuthorityFailure(dataRoot, 'workspace', row.workspaceId);
           if (priorFailure?.check === 'recovery' && priorFailure.stage === undefined) {

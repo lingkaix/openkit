@@ -529,7 +529,8 @@ export async function openRestored(
   }
 }
 
-async function loadConfiguration(
+/** Reads one admitted generation's committed SQLite config off-Main and publishes it via `reload`. */
+export async function loadConfiguration(
   dataRoot: string,
   workspaceId: string,
   reload: ReloadRestoredWorkspace | undefined

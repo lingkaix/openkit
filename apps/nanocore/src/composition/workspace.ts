@@ -1,4 +1,4 @@
-import { publishWorkspaceConfigurationFromS2Storage } from '../config/config-operation-implementations.js';
+import { publishActiveWorkspaceConfigFromS2Storage } from '../config/config-operation-implementations.js';
 import { blockOpenChannelRefusals } from '../workspace/channel-refusal-at-start.js';
 import { createDailyWorkspaceBackups } from '../workspace/daily-backups.js';
 import { createDataRootAdminOperationImplementations } from '../workspace/data-root-admin-operations.js';
@@ -20,14 +20,10 @@ import type { CoreModule, CoreServices } from './core-module.js';
 /** Workspace: personal and shared Workspace lifecycle, projections, membership, sharing, and backups. */
 export function createWorkspaceModule(services: CoreServices): CoreModule {
   const { admission, dataRoot, fileAdmission, runtimeConfig } = services;
-  const publishWorkspaceConfiguration = (workspaceId: string, name: string) =>
-    publishWorkspaceConfigurationFromS2Storage(
-      dataRoot,
-      runtimeConfig,
-      workspaceId,
-      name,
-      services.shutdown
-    );
+  const publishActiveWorkspace = (workspaceId: string) =>
+    publishActiveWorkspaceConfigFromS2Storage(dataRoot, runtimeConfig, workspaceId, {
+      signal: services.shutdown,
+    }).then(() => undefined);
   const dailyBackups = createDailyWorkspaceBackups({
     dataRoot,
     fileAdmission,
@@ -38,13 +34,15 @@ export function createWorkspaceModule(services: CoreServices): CoreModule {
     search: searchWorkspaceName(dataRoot),
     readers: {
       personalWorkspace: (userId) =>
-        ensurePersonalWorkspace(dataRoot, userId, { publishWorkspaceConfiguration }),
+        ensurePersonalWorkspace(dataRoot, userId, { publishActiveWorkspace }),
     },
     recover: async () => {
       await recoverRestoringWorkspaces(dataRoot, {
-        publishWorkspaceConfiguration,
-        reloadRecoveredWorkspace: (workspaceId, loaded) => {
-          runtimeConfig.reloadRecoveredWorkspaceFromSql(workspaceId, loaded, () => undefined);
+        publishActiveWorkspace,
+        reloadRecoveredWorkspace: async (workspaceId, loaded) => {
+          await publishActiveWorkspaceConfigFromS2Storage(dataRoot, runtimeConfig, workspaceId, {
+            preloaded: loaded,
+          });
         },
       });
       await recoverWorkspaceLifecyclesOffMain(dataRoot, services.shutdown, { fileAdmission });

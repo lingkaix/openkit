@@ -10,7 +10,7 @@ import {
   WorkspaceSnapshotReportSchema,
 } from '@openkit/protocol/retained';
 import type { Actor } from '../auth/identity.js';
-import { isScopeAdmitted } from '../bootstrap/readiness.js';
+import { isScopeAdmitted, refuseScope } from '../bootstrap/readiness.js';
 import { gatewayCopy } from '../capability/gateway-copy.js';
 import { FileAdmissionError, type FileStorageAdmission } from '../files/file-admission.js';
 import { OperationError } from '../operation-error.js';
@@ -58,6 +58,7 @@ import {
 import { throwWorkspaceError, withWorkspaceMembershipGate } from './workspace-provisioning.js';
 import {
   admittedServerPolicyWithHead,
+  loadConfiguration,
   openRestored,
   placeRestore,
   type ReloadRestoredWorkspace,
@@ -795,7 +796,32 @@ export async function restoreWorkspaceBackupOffMain(
           );
         }
         if (existingReceipt.status === 'match') {
-          const scopeOpen = isScopeAdmitted(dataRoot, 'workspace', input.workspaceId);
+          let scopeOpen = isScopeAdmitted(dataRoot, 'workspace', input.workspaceId);
+          if (
+            scopeOpen &&
+            existingReceipt.record.lifecycleState === 'active' &&
+            input.reloadRecoveredWorkspace
+          ) {
+            try {
+              await loadConfiguration(dataRoot, input.workspaceId, input.reloadRecoveredWorkspace);
+            } catch (cause) {
+              refuseScope(dataRoot, {
+                scope: 'workspace',
+                id: input.workspaceId,
+                check: 'recovery',
+                cause,
+              });
+              scopeOpen = false;
+              if (!input.replayWithoutSourceBackup) {
+                throw new OperationError(
+                  'recovery_required',
+                  'Workspace was restored, but runtime configuration refresh failed; scope is fenced until recovery.',
+                  409,
+                  { cause }
+                );
+              }
+            }
+          }
           const replayReportWithoutCapture = () =>
             WorkspaceSnapshotReportSchema.parse({
               command: 'restore',

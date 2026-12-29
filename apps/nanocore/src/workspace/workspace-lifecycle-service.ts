@@ -552,16 +552,38 @@ async function reopenUnarchivedChatAgents(
 /** Unarchives one Workspace off-Main through `W9` or `W6` (`workspace.unarchive`). */
 export async function unarchiveWorkspaceOffMain(
   dataRoot: string,
-  input: Omit<LifecycleRequest, 'deleteAfter'>
+  input: Omit<LifecycleRequest, 'deleteAfter'> & {
+    readonly publishActiveWorkspace?: ((workspaceId: string) => Promise<void>) | undefined;
+  }
 ): Promise<{
   readonly workspaceId: string;
   readonly state: 'active' | 'archiving' | 'archived' | 'deleted';
 }> {
+  const publishActivatedWorkspace = async (): Promise<void> => {
+    if (!input.publishActiveWorkspace) return;
+    try {
+      await input.publishActiveWorkspace(input.workspaceId);
+    } catch (cause) {
+      refuseScope(dataRoot, {
+        scope: 'workspace',
+        id: input.workspaceId,
+        check: 'recovery',
+        cause,
+      });
+      throw new OperationError(
+        'recovery_required',
+        'Workspace unarchived, but runtime configuration refresh failed; scope is fenced until recovery.',
+        409,
+        { cause }
+      );
+    }
+  };
   return withWorkspacePublisherGate(dataRoot, input.workspaceId, async () => {
     try {
       const reg = await checkAttempt(dataRoot, input, 'workspace.unarchive');
       if (reg.replayed) {
         if (reg.record.lifecycleState === 'active') {
+          await publishActivatedWorkspace();
           await reopenUnarchivedChatAgents(
             dataRoot,
             input.workspaceId,
@@ -603,6 +625,7 @@ export async function unarchiveWorkspaceOffMain(
         );
       }
       invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
+      await publishActivatedWorkspace();
       await reopenUnarchivedChatAgents(dataRoot, input.workspaceId, input.requestId, input.signal);
       return { workspaceId: input.workspaceId, state: unarchived.value.lifecycleState };
     } catch (error) {

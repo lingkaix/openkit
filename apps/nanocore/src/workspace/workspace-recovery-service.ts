@@ -37,6 +37,7 @@ import {
 import {
   admitReturned,
   keptWorkspaceOf,
+  loadConfiguration,
   openRestored,
   placeRestore,
   type ReloadRestoredWorkspace,
@@ -601,6 +602,23 @@ async function executeFinishRecovery(
             await openAndSettle(dataRoot, input, w7Revision);
           } else if (restore.failure) {
             await openAndSettle(dataRoot, input, restore.w7.toRevision);
+          } else if (restore.record.lifecycleState === 'active' && input.reloadRecoveredWorkspace) {
+            try {
+              await loadConfiguration(dataRoot, workspaceId, input.reloadRecoveredWorkspace);
+            } catch (cause) {
+              refuseScope(dataRoot, {
+                scope: 'workspace',
+                id: workspaceId,
+                check: 'recovery',
+                cause,
+              });
+              throw new OperationError(
+                'recovery_required',
+                'Workspace restored, but runtime configuration refresh failed; scope is fenced until recovery.',
+                409,
+                { cause }
+              );
+            }
           }
           await recheckRestore(dataRoot, input);
           const reportSelection: WorkspaceSnapshotSelection = restore.w7.requestId
@@ -753,6 +771,23 @@ async function executeAbandonRecovery(
               input.reloadRecoveredWorkspace
             );
             await settle(dataRoot, workspaceId, closedBy);
+          } else if (restore.record.lifecycleState === 'active' && input.reloadRecoveredWorkspace) {
+            try {
+              await loadConfiguration(dataRoot, workspaceId, input.reloadRecoveredWorkspace);
+            } catch (cause) {
+              refuseScope(dataRoot, {
+                scope: 'workspace',
+                id: workspaceId,
+                check: 'recovery',
+                cause,
+              });
+              throw new OperationError(
+                'recovery_required',
+                'Workspace recovery finished, but runtime configuration refresh failed; scope is fenced until recovery.',
+                409,
+                { cause }
+              );
+            }
           }
           await recheckRestore(dataRoot, input);
           const reportSelection: WorkspaceSnapshotSelection = restore.w7.requestId

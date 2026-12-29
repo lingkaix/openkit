@@ -46,7 +46,7 @@ import {
 } from '../auth/identity-port.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreModule, CoreServices } from '../composition/core-module.js';
-import { publishWorkspaceConfigurationFromS2Storage } from '../config/config-operation-implementations.js';
+import { publishActiveWorkspaceConfigFromS2Storage } from '../config/config-operation-implementations.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { workspaceResourcePolicy } from '../history/thread-access.js';
 import { mayRead } from '../knowledge/notebook-audience.js';
@@ -439,14 +439,18 @@ export function createWorkspaceOperations(
     }
   };
 
-  const publishConfig = (workspaceId: string, name: string) =>
-    publishWorkspaceConfigurationFromS2Storage(dataRoot, runtimeConfig, workspaceId, name);
+  const publishActiveWorkspace = (workspaceId: string, signal?: AbortSignal) =>
+    publishActiveWorkspaceConfigFromS2Storage(dataRoot, runtimeConfig, workspaceId, {
+      signal,
+    }).then(() => undefined);
 
   const userCaller = (actor: Actor, context: AdmittedOperationContext): UserStorageCaller =>
     makeUserCaller(owner, actor, context);
 
-  const reloadRecoveredWorkspace: ReloadRestoredWorkspace = (workspaceId, loaded) => {
-    runtimeConfig.reloadRecoveredWorkspaceFromSql(workspaceId, loaded, () => undefined);
+  const reloadRecoveredWorkspace: ReloadRestoredWorkspace = async (workspaceId, loaded) => {
+    await publishActiveWorkspaceConfigFromS2Storage(dataRoot, runtimeConfig, workspaceId, {
+      preloaded: loaded,
+    });
   };
 
   const lifecycleRequestId = (context: AdmittedOperationContext) => {
@@ -586,7 +590,8 @@ export function createWorkspaceOperations(
           caller,
           name: input.name,
           requestId: input.requestId,
-          publishWorkspaceConfiguration: publishConfig,
+          publishActiveWorkspace: (workspaceId) =>
+            publishActiveWorkspace(workspaceId, context.signal),
         });
         return WorkspaceRecordSchema.parse({
           ...created,
@@ -960,14 +965,16 @@ export function createWorkspaceOperations(
                   }
                 }
                 if (name !== undefined) {
-                  await publishConfig(workspaceId, name).catch((publishError: unknown) => {
-                    throw new OperationError(
-                      'recovery_required',
-                      'Workspace configuration updated, but the running server did not take it over. Change the setting again.',
-                      409,
-                      { cause: publishError }
-                    );
-                  });
+                  await publishActiveWorkspace(workspaceId, context.signal).catch(
+                    (publishError: unknown) => {
+                      throw new OperationError(
+                        'recovery_required',
+                        'Workspace configuration updated, but the running server did not take it over. Change the setting again.',
+                        409,
+                        { cause: publishError }
+                      );
+                    }
+                  );
                 }
               }
             }
@@ -1815,6 +1822,9 @@ export function createWorkspaceOperations(
           caller: userCaller(actor, context),
           requestId: lifecycleRequestId(context),
           workspaceId: value.workspaceId,
+          signal: context.signal,
+          publishActiveWorkspace: (workspaceId) =>
+            publishActiveWorkspace(workspaceId, context.signal),
         });
       } catch (error) {
         throwWorkspaceError(error);
