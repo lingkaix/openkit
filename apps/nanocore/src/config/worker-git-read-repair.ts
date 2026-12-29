@@ -1,9 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { ProposeAdministrationConfigurationRequest } from '@openkit/app-api-schemas';
-import type { AuthoredAgentConfig } from '@openkit/config-schema';
 import { GitFailureExplanationReaderSchema, type Turn } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
-import { applyEdits, modify } from 'jsonc-parser';
 import { OperationError } from '../operation-error.js';
 import type { WorkerGitReadMaintenanceFacts } from '../policy/workspace-access.js';
 import { findAgentEnvironmentPackageSnapshotOffMain } from '../runtime/aep-snapshot-store.js';
@@ -115,14 +113,9 @@ async function provenFailure(owner: WorkerGitReadRepairOwner, request: WorkerGit
 export async function prepareWorkerGitReadRepair(
   owner: WorkerGitReadRepairOwner,
   request: WorkerGitReadRequest,
-  current: {
-    readonly read: { readonly content: string };
-    readonly value: AuthoredAgentConfig;
-  }
 ) {
   const { repository, evidence } = await provenFailure(owner, request);
   const { networkGrantId, rules } = request.changes;
-  const network = current.value.sandbox?.network ?? [];
   const [grant, ...others] = network.filter(({ id }) => id === networkGrantId);
   if (
     !grant ||
@@ -150,11 +143,6 @@ export async function prepareWorkerGitReadRepair(
   )
     return refuse();
 
-  // Only these rules change in the text of the operator. Comments and unknown fields stay.
-  const place = ['sandbox', 'network', network.indexOf(grant), 'rules'];
-  const formattingOptions = { insertSpaces: true, tabSize: 2 };
-  const { content: text } = current.read;
-  const content = applyEdits(text, modify(text, place, rules, { formattingOptions }));
   const facts: Omit<WorkerGitReadMaintenanceFacts, 'now'> = {
     responsibleUserId: owner.actor.userId,
     agentId: request.targetId,

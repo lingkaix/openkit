@@ -9,7 +9,6 @@ import {
 } from '@openkit/app-api-schemas';
 import {
   AgentConfigV2Schema,
-  AuthoredAgentConfigSchema,
   AuthoredProviderProfileSchema,
   type ConfigEntityKey,
   GatewayConfigSchema,
@@ -201,21 +200,7 @@ export async function findAgentConfiguration(
     }
     const parsedV2 = AgentConfigV2Schema.safeParse(read.selected.document);
     if (!parsedV2.success) fail('configuration_target_not_found');
-    const parsed = AuthoredAgentConfigSchema.safeParse({ ...parsedV2.data, schemaVersion: 1 });
-    if (!parsed.success) fail('configuration_target_not_found');
-    const content = `${JSON.stringify(parsedV2.data, null, 2)}\n`;
     return {
-      read: {
-        file: {
-          id: `agents/${agentId}.agent.jsonc`,
-          kind: 'agent' as const,
-          exists: true,
-          revision: read.selected.revisionId,
-        },
-        content,
-      },
-      authored: parsedV2.data as unknown as Record<string, unknown>,
-      value: parsed.data,
       s2Target: { key, readSet: read.readSet } satisfies S2ReadTarget,
     };
 }
@@ -259,59 +244,9 @@ async function catalogFilesAsync(
           !read.readSet
         )
           return null;
-        const content = `${JSON.stringify(read.selected.document, null, 2)}\n`;
         const s2Target: S2ReadTarget = {
           key,
           readSet: read.readSet,
-        };
-        if (key.kind === 'model-presets') {
-          const parsed = ModelPresetsConfigSchema.parse(read.selected.document);
-          return {
-            targetId: 'model-presets',
-            read: {
-              file: {
-                id: 'model-presets.jsonc',
-                kind: 'model-preset' as const,
-                exists: true,
-                revision: read.selected.revisionId,
-              },
-              content,
-            },
-            value: () => parsed,
-            s2Target,
-          };
-        }
-        if (key.kind === 'gateway') {
-          const parsed = GatewayConfigSchema.parse(read.selected.document);
-          return {
-            targetId: 'gateway',
-            read: {
-              file: {
-                id: 'gateway.jsonc',
-                kind: 'gateway' as const,
-                exists: true,
-                revision: read.selected.revisionId,
-              },
-              content,
-            },
-            value: () => parsed,
-            s2Target,
-          };
-        }
-        const parsed = ProviderConfigV2Schema.parse(read.selected.document);
-        return {
-          targetId: parsed.id,
-          read: {
-            file: {
-              id: `providers/${parsed.id}.provider.jsonc`,
-              kind: 'provider' as const,
-              exists: true,
-              revision: read.selected.revisionId,
-            },
-            content,
-          },
-          value: () => parsed,
-          s2Target,
         };
       })
     );
@@ -331,7 +266,6 @@ async function sourceAsync(
   );
   const [match] = matches;
   if (!match || matches.length > 1) return fail('configuration_target_not_found');
-  return { read: match.read, value: match.value(), s2Target: match.s2Target };
 }
 
 /** Lists the targets of a family off Main, or shows the editable fields of one with its exact revision. */

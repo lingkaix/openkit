@@ -8,7 +8,6 @@ import {
   ProposeAdministrationConfigurationRequestSchema,
   WorkerGitReadConfigurationProposalSchema,
 } from '@openkit/app-api-schemas';
-import { type AuthoredAgentConfig, getConfigSchemaCatalog } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import { z } from 'zod';
 
@@ -267,7 +266,6 @@ export function createAdministrationConfigurationTools(
             return configurationFailure('configuration_schema_unavailable');
           return catalogResult(() => catalogChangeSchema(family, targetId));
         }
-        const entry = getConfigSchemaCatalog().find((candidate) => candidate.kind === 'agent');
         if (!entry) return configurationFailure('configuration_schema_unavailable');
         return configurationResult({
           targetFamily: 'agent',
@@ -395,8 +393,6 @@ async function readAgentConfiguration(
 interface AgentConfigurationSource {
   readonly fileId: string;
   readonly revision: string;
-  readonly readSet?: ConfigReadSet | undefined;
-  readonly manifest: AuthoredAgentConfig;
 }
 
 /** Finds one unambiguous registered Agent identity off Main without accepting caller-selected paths. */
@@ -407,8 +403,6 @@ async function findAgentSource(
   try {
     const source = await findAgentConfiguration(files, agentId, dataRoot, hasActiveS2Config);
     return {
-      fileId: source.read.file.id,
-      revision: source.read.file.revision!,
       ...(source.s2Target ? { readSet: source.s2Target.readSet } : {}),
       manifest: source.value,
     };
