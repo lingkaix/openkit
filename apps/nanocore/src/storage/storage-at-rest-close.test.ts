@@ -14,13 +14,16 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { MessageChannel } from 'node:worker_threads';
 import { allocateEntityId } from '@openkit/protocol';
@@ -29,6 +32,7 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { auditStorageOperations, prepareAuditEvent } from '../audit-events.js';
 import { recordShutdownAuditEvent } from '../bootstrap/audit.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import {
   admitPolicyWriteOffMain,
@@ -44,9 +48,12 @@ import {
   declareShutdownRejection,
   finishDeclaredShutdown,
 } from '../test-support/declared-shutdown.js';
+import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { createDataRootAdminOperationImplementations } from '../workspace/data-root-admin-operations.js';
 import { sealDataRootBackup } from '../workspace/data-root-backup.js';
 import { captureDataRoot } from '../workspace/data-root-capture.js';
+import { prepareDatabases } from './boot-preparation.js';
+import { controlStoreFor } from './control-store.js';
 import {
   getCoreStorageClient,
   shutdownAllCoreStorageClients,
@@ -54,6 +61,7 @@ import {
 } from './core-write-entry.js';
 import { bindCoreSqlite } from './db.js';
 import { coreDbPath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
+import { withReadOnlySqliteInWorker } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { wireStorageWorker } from './storage-worker.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from './test-support/local-user.js';
@@ -721,5 +729,164 @@ describe('at-rest close after a lost storage worker', () => {
     await loseWorker();
     expect(sidecarPresent(coreDbPath(fixture.dataRoot))).toBe(true);
     await expectUnprovedShutdown();
+  });
+
+  it('leaves main bytes unchanged, creates no sidecars, and proves clean shutdown when inspecting a clean stopped database and booting an idle active Workspace', async () => {
+    const ownerUserId = allocateEntityId('usr');
+    const wsFixture = await createWorkspaceFixture([ownerUserId]);
+    extraRoots.push(wsFixture.dataRoot);
+    let testError: unknown;
+    let closeError: unknown;
+    try {
+      const { dataRoot, workspaceId } = wsFixture;
+      await shutdownCoreStorageClient(dataRoot, { drain: true });
+
+      const corePath = coreDbPath(dataRoot);
+      const wsPath = workspaceGenerationPath(
+        join(dataRoot, 'workspaces', workspaceId),
+        workspaceId,
+        1
+      );
+      expect(lstatSync(corePath).isFile()).toBe(true);
+      expect(lstatSync(wsPath).isFile()).toBe(true);
+      expect(sidecarPresent(corePath)).toBe(false);
+      expect(sidecarPresent(wsPath)).toBe(false);
+      const coreBefore = readFileSync(corePath);
+      const wsBefore = readFileSync(wsPath);
+
+      // Stopped inspection of a clean WAL-mode database must leave bytes unchanged and zero sidecars.
+      const rowId = withReadOnlySqliteInWorker(
+        wsPath,
+        (db) =>
+          db
+            .prepare('SELECT id FROM control_workspaces WHERE id = ?')
+            .pluck()
+            .get(workspaceId) as string
+      );
+      expect(rowId).toBe(workspaceId);
+      expect(lstatSync(wsPath).isFile()).toBe(true);
+      expect(readFileSync(wsPath).equals(wsBefore)).toBe(true);
+      expect(sidecarPresent(wsPath)).toBe(false);
+
+      // Booting with one idle active Workspace and shutting down without opening it must prove clean.
+      await prepareDatabases(dataRoot, {
+        freshInitialization: false,
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+      });
+      await expect(shutdownCoreStorageClient(dataRoot, { drain: true })).resolves.toBeUndefined();
+      expect(lstatSync(corePath).isFile()).toBe(true);
+      expect(lstatSync(wsPath).isFile()).toBe(true);
+      expect(readFileSync(corePath).equals(coreBefore)).toBe(true);
+      expect(readFileSync(wsPath).equals(wsBefore)).toBe(true);
+      expect(sidecarPresent(corePath)).toBe(false);
+      expect(sidecarPresent(wsPath)).toBe(false);
+    } catch (error) {
+      testError = error;
+    } finally {
+      try {
+        await wsFixture.close();
+      } catch (error) {
+        closeError = error;
+      }
+    }
+    if (testError !== undefined) throw testError;
+    if (closeError !== undefined) throw closeError;
+  });
+
+  it('names the unsettled Workspace scope in the shutdown refusal while keeping its WAL bytes untouched', async () => {
+    await readWorkspace();
+    await shutdownCoreStorageClient(fixture.dataRoot, { drain: true });
+    const wsPath = workspacePath();
+    const walPath = `${wsPath}-wal`;
+    let mainBytes!: Buffer;
+    let walBytes!: Buffer;
+    const db = new Database(wsPath, { fileMustExist: true });
+    try {
+      expect(db.pragma('journal_mode = WAL', { simple: true })).toBe('wal');
+      db.pragma('wal_autocheckpoint = 0');
+      const version = db.pragma('user_version', { simple: true }) as number;
+      db.pragma(`user_version = ${version}`);
+      mainBytes = readFileSync(wsPath);
+      walBytes = readFileSync(walPath);
+    } finally {
+      controlStoreFor(db).closeClean();
+    }
+    expect(walBytes.length).toBeGreaterThan(32);
+    writeFileSync(wsPath, mainBytes);
+    writeFileSync(walPath, walBytes);
+    declareShutdownRejection(fixture.dataRoot);
+
+    let caught: unknown;
+    try {
+      await shutdownCoreStorageClient(fixture.dataRoot, { drain: true });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toMatchObject(UNPROVED);
+    expect(caught instanceof Error ? caught.message : '').toContain(
+      `workspace:${fixture.workspaceId}`
+    );
+    expect(readFileSync(wsPath).equals(mainBytes)).toBe(true);
+    expect(readFileSync(walPath).equals(walBytes)).toBe(true);
+  });
+
+  it('reads the same User after changing one SHM byte on a stopped database without altering main or WAL bytes during inspection', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-shm-byte-recovery-'));
+    extraRoots.push(dataRoot);
+    await prepareDatabases(dataRoot, {
+      freshInitialization: true,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
+    const corePath = coreDbPath(dataRoot);
+    const walPath = `${corePath}-wal`;
+    const shmPath = `${corePath}-shm`;
+    const walUserId = allocateEntityId('usr');
+    let mainBytes!: Buffer;
+    let walBytes!: Buffer;
+    let shmBytes!: Buffer;
+    const db = new Database(corePath, { fileMustExist: true });
+    try {
+      expect(db.pragma('journal_mode = WAL', { simple: true })).toBe('wal');
+      db.pragma('wal_autocheckpoint = 0');
+      db.prepare(
+        `INSERT INTO users (id, display_name, email, email_verified, kind, status, created_at, updated_at) VALUES (?, 'WalUser', 'wal-user@example.invalid', 1, 'human', 'active', 1734825600000, 1734825600000)`
+      ).run(walUserId); // write-time-exception: plant WAL-only user commit for stopped SHM byte recovery check
+      mainBytes = readFileSync(corePath);
+      walBytes = readFileSync(walPath);
+      shmBytes = Buffer.from(readFileSync(shmPath));
+    } finally {
+      controlStoreFor(db).closeClean();
+    }
+    expect(walBytes.length).toBeGreaterThan(32);
+    expect(shmBytes.length).toBeGreaterThan(0);
+    shmBytes[0] = (shmBytes[0]! ^ 0xff) & 0xff;
+    writeFileSync(corePath, mainBytes);
+    writeFileSync(walPath, walBytes);
+    writeFileSync(shmPath, shmBytes);
+
+    // Stopped inspection with a real WAL and one altered SHM byte must read the User without changing main or WAL bytes.
+    const inspected = withReadOnlySqliteInWorker(
+      corePath,
+      (sqlite) =>
+        sqlite.prepare('SELECT id, display_name FROM users WHERE id = ?').get(walUserId) as
+          | { readonly id: string; readonly display_name: string }
+          | undefined
+    );
+    expect(inspected).toEqual({ id: walUserId, display_name: 'WalUser' });
+    expect(readFileSync(corePath).equals(mainBytes)).toBe(true);
+    expect(readFileSync(walPath).equals(walBytes)).toBe(true);
+
+    // Normal owner restart rebuilds SHM from WAL, reads the same User, and proves clean shutdown.
+    await getCoreStorageClient(dataRoot).openDb(coreTarget(dataRoot));
+    await expect(shutdownCoreStorageClient(dataRoot, { drain: true })).resolves.toBeUndefined();
+    const afterRestart = withReadOnlySqliteInWorker(
+      corePath,
+      (sqlite) =>
+        sqlite.prepare('SELECT id, display_name FROM users WHERE id = ?').get(walUserId) as
+          | { readonly id: string; readonly display_name: string }
+          | undefined
+    );
+    expect(afterRestart).toEqual({ id: walUserId, display_name: 'WalUser' });
+    expect(sidecarPresent(corePath)).toBe(false);
   });
 });

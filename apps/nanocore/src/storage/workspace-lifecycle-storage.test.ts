@@ -1,11 +1,16 @@
+// openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
+  symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -63,8 +68,13 @@ import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-s
 import { prepareDatabases } from './boot-preparation.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
-import { openCoreDb } from './db.js';
 import {
+  invalidateWorkspaceLifecycleProjection,
+  openCoreDb,
+  readWorkspaceLifecycleAtRoot,
+} from './db.js';
+import {
+  coreDbPath,
   ensureLayout,
   ensureWorkspaceLayout,
   serverStoragePath,
@@ -430,11 +440,13 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     const healthyUser = allocateEntityId('usr');
     const unreadableDbUser = allocateEntityId('usr');
     const busyDbUser = allocateEntityId('usr');
+    const journalDbUser = allocateEntityId('usr');
     const newerDbUser = allocateEntityId('usr');
     for (const [id, name] of [
       [healthyUser, 'healthy'],
       [unreadableDbUser, 'unreadable-db'],
       [busyDbUser, 'busy-db'],
+      [journalDbUser, 'journal-db'],
       [newerDbUser, 'newer-db'],
     ] as const) {
       seedUser(id, `${name}@example.invalid`);
@@ -472,7 +484,29 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
 
     const unreadableDb = await stageCandidate(unreadableDbUser);
     const busyDb = await stageCandidate(busyDbUser);
+    const journalDb = await stageCandidate(journalDbUser);
     const newerDb = await stageCandidate(newerDbUser);
+
+    // Plant a real hot rollback -journal beside the DELETE-mode staged candidate.
+    const journalPath = `${journalDb.dbPath}-journal`;
+    let journalMainBefore!: Buffer;
+    let journalSideBefore!: Buffer;
+    const jdb = new Database(journalDb.dbPath, { fileMustExist: true });
+    try {
+      expect(jdb.pragma('journal_mode = DELETE', { simple: true })).toBe('delete');
+      jdb.exec('BEGIN IMMEDIATE');
+      jdb
+        .prepare('UPDATE control_workspaces SET revision = revision + 1 WHERE id = ?')
+        .run(journalDb.workspaceId); // write-time-exception: generate real hot rollback journal for uncommitted staged candidate check
+      journalMainBefore = readFileSync(journalDb.dbPath);
+      journalSideBefore = readFileSync(journalPath);
+      jdb.exec('ROLLBACK');
+    } finally {
+      jdb.close();
+    }
+    expect(journalSideBefore.length).toBeGreaterThan(0);
+    writeFileSync(journalDb.dbPath, journalMainBefore);
+    writeFileSync(journalPath, journalSideBefore);
 
     // Mutate the newer-version candidate to represent a future release.
     const futureDb = new Database(newerDb.dbPath);
@@ -482,7 +516,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     futureDb.close();
 
     const snapshots = new Map<string, { db: Buffer }>();
-    for (const candidate of [unreadableDb, busyDb, newerDb]) {
+    for (const candidate of [unreadableDb, busyDb, journalDb, newerDb]) {
       snapshots.set(candidate.workspaceId, {
         db: readFileSync(candidate.dbPath),
       });
@@ -493,20 +527,84 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     chmodSync(unreadableDb.dbPath, 0o000);
 
     try {
+      try {
+        await recoverRestoringWorkspaces(dataRoot);
+
+        // Healthy sibling Workspace stays open and continues serving reads.
+        expect(isScopeAdmitted(dataRoot, 'workspace', healthyWorkspaceId)).toBe(true);
+        expect(
+          (await readWorkspaceMemberStatusOffMain(dataRoot, healthyWorkspaceId, healthyUser))
+            ?.status
+        ).toBe('active');
+
+        const readiness = withScopeAdmissionReadiness(
+          computeBootReadinessSnapshot({ bootId: createBootId() }),
+          dataRoot
+        );
+        expect(readiness.subsystems.storage.state).toBe('degraded');
+
+        for (const [candidate, expectedCategory] of [
+          [unreadableDb, 'unreadable'],
+          [busyDb, 'unreadable'],
+          [journalDb, 'unreadable'],
+          [newerDb, 'unsupported'],
+        ] as const) {
+          const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+            kind: 'registry',
+            workspaceId: candidate.workspaceId,
+          });
+          expect(reg).toMatchObject({
+            kind: 'registry',
+            record: { lifecycleState: 'restoring', activeDbGeneration: null },
+          });
+          expect(isScopeAdmitted(dataRoot, 'workspace', candidate.workspaceId)).toBe(false);
+          const failure = scopeAuthorityFailure(dataRoot, 'workspace', candidate.workspaceId);
+          expect(failure?.check).toBe('recovery');
+          expect(failure?.reasonCategory).toBe(expectedCategory);
+          const reason = readiness.subsystems.storage.reasons.find(
+            (entry) =>
+              entry.code === 'storage.scope-quarantined' &&
+              entry.blocks.includes(`workspace:${candidate.workspaceId}`)
+          );
+          expect(reason).toBeDefined();
+          expect(reason?.message).toContain('check=recovery');
+          expect(reason?.message).toContain(`reason=${expectedCategory}.`);
+          expect(reason?.message).toMatch(/being created could not be checked.*files are kept/i);
+          expect(reason?.message).not.toContain(dataRoot);
+          expect(reason?.message).not.toContain(candidate.dbPath);
+        }
+      } finally {
+        if (existsSync(unreadableDb.dbPath)) chmodSync(unreadableDb.dbPath, 0o600);
+        if (busyLock.open) {
+          busyLock.exec('ROLLBACK');
+          busyLock.close();
+        }
+      }
+
+      // Every unverifiable candidate kept its database and rollback journal byte for byte.
+      for (const candidate of [unreadableDb, busyDb, journalDb, newerDb]) {
+        const before = snapshots.get(candidate.workspaceId)!;
+        expect(readFileSync(candidate.dbPath).equals(before.db)).toBe(true);
+      }
+      expect(lstatSync(journalPath).isFile()).toBe(true);
+      expect(readFileSync(journalPath).equals(journalSideBefore)).toBe(true);
+
+      // A later start that can read the previously blocked candidates publishes them.
       await recoverRestoringWorkspaces(dataRoot);
-
-      // Healthy sibling Workspace stays open.
-      expect(isScopeAdmitted(dataRoot, 'workspace', healthyWorkspaceId)).toBe(true);
-
-      const readiness = withScopeAdmissionReadiness(
-        computeBootReadinessSnapshot({ bootId: createBootId() }),
-        dataRoot
-      );
-      expect(readiness.subsystems.storage.state).toBe('degraded');
-
+      for (const candidate of [unreadableDb, busyDb]) {
+        const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+          kind: 'registry',
+          workspaceId: candidate.workspaceId,
+        });
+        expect(reg).toMatchObject({
+          kind: 'registry',
+          record: { lifecycleState: 'active', activeDbGeneration: 1 },
+        });
+        expect(isScopeAdmitted(dataRoot, 'workspace', candidate.workspaceId)).toBe(true);
+      }
+      // Hot-journaled and newer-version candidates remain kept and quarantined with exact bytes.
       for (const [candidate, expectedCategory] of [
-        [unreadableDb, 'unreadable'],
-        [busyDb, 'unreadable'],
+        [journalDb, 'unreadable'],
         [newerDb, 'unsupported'],
       ] as const) {
         const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
@@ -517,54 +615,18 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
           kind: 'registry',
           record: { lifecycleState: 'restoring', activeDbGeneration: null },
         });
+        const before = snapshots.get(candidate.workspaceId)!;
+        expect(readFileSync(candidate.dbPath).equals(before.db)).toBe(true);
         expect(isScopeAdmitted(dataRoot, 'workspace', candidate.workspaceId)).toBe(false);
-        const failure = scopeAuthorityFailure(dataRoot, 'workspace', candidate.workspaceId);
-        expect(failure?.check).toBe('recovery');
-        expect(failure?.reasonCategory).toBe(expectedCategory);
-        const reason = readiness.subsystems.storage.reasons.find(
-          (entry) =>
-            entry.code === 'storage.scope-quarantined' &&
-            entry.blocks.includes(`workspace:${candidate.workspaceId}`)
-        );
-        expect(reason).toBeDefined();
-        expect(reason?.message).toContain('check=recovery');
-        expect(reason?.message).toContain(`reason=${expectedCategory}.`);
-        expect(reason?.message).toMatch(/being created could not be checked.*files are kept/i);
-        expect(reason?.message).not.toContain(dataRoot);
-        expect(reason?.message).not.toContain(candidate.dbPath);
+        expect(scopeAuthorityFailure(dataRoot, 'workspace', candidate.workspaceId)).toMatchObject({
+          check: 'recovery',
+          reasonCategory: expectedCategory,
+        });
       }
+      expect(lstatSync(journalPath).isFile()).toBe(true);
+      expect(readFileSync(journalPath).equals(journalSideBefore)).toBe(true);
     } finally {
-      if (existsSync(unreadableDb.dbPath)) chmodSync(unreadableDb.dbPath, 0o600);
-      if (busyLock.open) {
-        busyLock.exec('ROLLBACK');
-        busyLock.close();
-      }
-    }
-
-    // Every unverifiable candidate kept its database and configuration byte for byte.
-    for (const candidate of [unreadableDb, busyDb, newerDb]) {
-      const before = snapshots.get(candidate.workspaceId)!;
-      expect(readFileSync(candidate.dbPath).equals(before.db)).toBe(true);
-    }
-
-    // A later start that can read the previously blocked candidates publishes them.
-    await recoverRestoringWorkspaces(dataRoot);
-    for (const candidate of [unreadableDb, busyDb]) {
-      const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
-        kind: 'registry',
-        workspaceId: candidate.workspaceId,
-      });
-      expect(reg).toMatchObject({
-        kind: 'registry',
-        record: { lifecycleState: 'active', activeDbGeneration: 1 },
-      });
-      expect(isScopeAdmitted(dataRoot, 'workspace', candidate.workspaceId)).toBe(true);
-    }
-    // Newer-version candidates remain kept and quarantined.
-    for (const candidate of [newerDb]) {
-      const before = snapshots.get(candidate.workspaceId)!;
-      expect(readFileSync(candidate.dbPath).equals(before.db)).toBe(true);
-      expect(isScopeAdmitted(dataRoot, 'workspace', candidate.workspaceId)).toBe(false);
+      rmSync(journalPath, { force: true });
     }
   });
 
@@ -2216,5 +2278,192 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         })
       )
     ).rejects.toThrow(LifecycleGateError);
+  });
+
+  it('refuses ownership transfer for a member removed only in the WAL without changing the owner', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    seedServerPolicy(dataRoot);
+    const ownerId = allocateEntityId('usr');
+    const memberId = allocateEntityId('usr');
+    seedUser(ownerId, 'owner-wal@example.invalid');
+    seedUser(memberId, 'member-wal@example.invalid');
+    const ownerCaller = {
+      kind: 'user' as const,
+      userId: ownerId,
+      isDeploymentAdministrator: true,
+    };
+
+    const ws = await createWorkspaceOffMain(dataRoot, {
+      caller: ownerCaller,
+      name: 'WalTransfer',
+      requestId: randomUUID(),
+    });
+    const client = getCoreStorageClient(dataRoot);
+    const wsTarget = await workspaceTarget(dataRoot, ws.id, { access: 'write' });
+    const invId = allocateEntityId('inv');
+    await client.write(wsTarget, workspaceStorageOperations.ops.invitationCreate, {
+      caller: ownerCaller,
+      create: {
+        workspaceId: ws.id,
+        invitationId: invId,
+        requestId: randomUUID(),
+        inviteeUserId: memberId,
+        inviteeActive: true,
+        codeDigest: null,
+        expiresAt: null,
+      },
+    });
+    await client.write(wsTarget, workspaceStorageOperations.ops.invitationAccept, {
+      caller: { kind: 'user', userId: memberId, isDeploymentAdministrator: false },
+      transition: {
+        workspaceId: ws.id,
+        invitationId: invId,
+        requestId: randomUUID(),
+        expectedRevision: 1,
+      },
+    });
+    const regBefore = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: ws.id,
+    });
+    const expectedRegistryRevision =
+      regBefore.kind === 'registry' ? regBefore.record!.registryRevision : 0;
+    await shutdownAllCoreStorageClients({ drain: true });
+
+    // Commit member removal only into the WAL while the main file still holds 'active'.
+    const wsPath = workspaceGenerationPath(join(dataRoot, 'workspaces', ws.id), ws.id, 1);
+    const walPath = `${wsPath}-wal`;
+    let mainBytes!: Buffer;
+    let walBytes!: Buffer;
+    const db = new Database(wsPath, { fileMustExist: true });
+    try {
+      expect(db.pragma('journal_mode = WAL', { simple: true })).toBe('wal');
+      db.pragma('wal_autocheckpoint = 0');
+      db.prepare(
+        `UPDATE workspace_members SET status = 'removed', removed_at = ?, revision = revision + 1 WHERE workspace_id = ? AND user_id = ?`
+      ).run('2026-12-29T00:00:00.000Z', ws.id, memberId); // write-time-exception: commit member removal only into WAL for S1 ownership-transfer control
+      mainBytes = readFileSync(wsPath);
+      walBytes = readFileSync(walPath);
+    } finally {
+      controlStoreFor(db).closeClean();
+    }
+    expect(walBytes.length).toBeGreaterThan(32);
+    writeFileSync(wsPath, mainBytes);
+    writeFileSync(walPath, walBytes);
+
+    await expect(
+      transferWorkspaceOwnershipOffMain(dataRoot, {
+        caller: ownerCaller,
+        workspaceId: ws.id,
+        targetUserId: memberId,
+        requestId: randomUUID(),
+        expectedRegistryRevision,
+      })
+    ).rejects.toMatchObject({ code: 'workspace_access_denied', status: 403 });
+    const regAfter = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: ws.id,
+    });
+    expect(regAfter.kind === 'registry' ? regAfter.record?.ownerUserId : null).toBe(ownerId);
+  });
+
+  it('refuses an in-root database symlink at admission without altering target bytes', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    seedServerPolicy(dataRoot);
+    const ownerId = allocateEntityId('usr');
+    seedUser(ownerId, 'owner-link@example.invalid');
+    const ownerCaller = {
+      kind: 'user' as const,
+      userId: ownerId,
+      isDeploymentAdministrator: true,
+    };
+
+    const linkedWs = await createWorkspaceOffMain(dataRoot, {
+      caller: ownerCaller,
+      name: 'LinkedDb',
+      requestId: randomUUID(),
+    });
+    await shutdownAllCoreStorageClients({ drain: true });
+    const linkedPath = workspaceGenerationPath(
+      join(dataRoot, 'workspaces', linkedWs.id),
+      linkedWs.id,
+      1
+    );
+    const targetPath = `${linkedPath}.target`;
+    renameSync(linkedPath, targetPath);
+    symlinkSync(targetPath, linkedPath);
+    const targetBefore = readFileSync(targetPath);
+    try {
+      expect(lstatSync(linkedPath).isSymbolicLink()).toBe(true);
+      await expect(
+        getCoreStorageClient(dataRoot).openDb(
+          await workspaceTarget(dataRoot, linkedWs.id, { access: 'read' })
+        )
+      ).rejects.toMatchObject({ code: 'precondition', commit: 'not-committed' });
+      expect(readFileSync(targetPath).equals(targetBefore)).toBe(true);
+    } finally {
+      unlinkSync(linkedPath);
+      renameSync(targetPath, linkedPath);
+    }
+  });
+
+  it('keeps the live Core lifecycle row active through repeated Core checkpoints and returns undefined on a live projection miss without opening Core', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    seedServerPolicy(dataRoot);
+    const ownerId = allocateEntityId('usr');
+    seedUser(ownerId, 'checkpoint-s3@example.invalid');
+    const ownerCaller = {
+      kind: 'user' as const,
+      userId: ownerId,
+      isDeploymentAdministrator: true,
+    };
+
+    const created = await createWorkspaceOffMain(dataRoot, {
+      caller: ownerCaller,
+      name: 'CheckpointTarget',
+      requestId: randomUUID(),
+    });
+    const client = getCoreStorageClient(dataRoot);
+    const core = coreTarget(dataRoot);
+
+    expect(readWorkspaceLifecycleAtRoot(dataRoot, created.id)).toMatchObject({
+      state: 'active',
+      generation: 1,
+    });
+
+    // Observe the live Core lifecycle row (active generation) through repeated successful Core checkpoints.
+    for (let i = 0; i < 20; i += 1) {
+      const [checkpointed, reg] = await Promise.all([
+        client.checkpoint(core),
+        readCoreWorkspaceRegistryOffMain(dataRoot, { kind: 'registry', workspaceId: created.id }),
+      ]);
+      expect(checkpointed).toBe(true);
+      expect(reg).toMatchObject({
+        kind: 'registry',
+        record: { lifecycleState: 'active', activeDbGeneration: 1 },
+      });
+      expect(readWorkspaceLifecycleAtRoot(dataRoot, created.id)).toMatchObject({
+        state: 'active',
+        generation: 1,
+      });
+    }
+
+    // Live projection miss before shutdown must answer undefined (unknown) without opening Core.
+    invalidateWorkspaceLifecycleProjection(dataRoot, created.id);
+    expect(readWorkspaceLifecycleAtRoot(dataRoot, created.id)).toBeUndefined();
+
+    // Stopped no-sidecar control: clean shutdown leaves no sidecars and a projection miss creates none.
+    await shutdownAllCoreStorageClients({ drain: true });
+    const corePath = coreDbPath(dataRoot);
+    const coreBefore = readFileSync(corePath);
+    expect(existsSync(`${corePath}-wal`)).toBe(false);
+    expect(existsSync(`${corePath}-shm`)).toBe(false);
+
+    invalidateWorkspaceLifecycleProjection(dataRoot, created.id);
+    expect(readWorkspaceLifecycleAtRoot(dataRoot, created.id)).toBeUndefined();
+    expect(readFileSync(corePath).equals(coreBefore)).toBe(true);
+    expect(existsSync(`${corePath}-wal`)).toBe(false);
+    expect(existsSync(`${corePath}-shm`)).toBe(false);
+    await expect(shutdownAllCoreStorageClients({ drain: true })).resolves.toBeUndefined();
   });
 });

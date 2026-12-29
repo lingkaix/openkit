@@ -1,7 +1,9 @@
+// openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import {
   closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -29,14 +31,19 @@ import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { markItemsSeen, readSeenItemIds } from '../history/thread-read-receipts.js';
 import { isNanoHostStorageAvailableOffMain } from '../hosts/nanohost-transport-native.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
+import { readCoreWorkspaceRegistryOffMain } from '../storage-operations/workspace.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
-import { openCoreDbWithIntegrityCheck } from './db.js';
+import {
+  invalidateWorkspaceLifecycleProjection,
+  openCoreDbWithIntegrityCheck,
+  readWorkspaceLifecycleAtRoot,
+} from './db.js';
 import { coreDbPath, serverStoragePath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { applyMigrations, applyNativeScopeMigrations } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
-import { nanohostTarget, workspaceTarget } from './workspace-target.js';
+import { coreTarget, nanohostTarget, workspaceTarget } from './workspace-target.js';
 
 const roots: string[] = [];
 
@@ -511,5 +518,128 @@ it.each([
     }
 
     await expectHealthyWorkspaceAudit(dataRoot, healthy);
+  }
+);
+
+it.runIf(process.platform === 'linux')(
+  'preserves per-file live database POSIX locks across Core, Workspace, User, and NanoHost read paths',
+  async () => {
+    const { dataRoot, addPerson, addWorkspace, restart } = await deployment();
+    const ws = addWorkspace();
+    const personId = addPerson();
+    await restart();
+
+    // Open all four canonical WAL-mode scopes live in the Storage Worker.
+    await getCoreStorageClient(dataRoot).openDb(coreTarget(dataRoot));
+    await expectHealthyWorkspaceAudit(dataRoot, ws);
+    const seen = reader(personId);
+    await markItemsSeen(dataRoot, seen.caller, seen);
+    expect(await isNanoHostStorageAvailableOffMain(dataRoot)).toBe(true);
+
+    // Observe both the main SQLite file (SHARED lock range) and the -shm file (WAL_DMS/read locks)
+    // for all four live scopes.
+    const linuxDevIno = (filePath: string): string => {
+      const { dev, ino } = lstatSync(filePath, { bigint: true });
+      const major = Number(((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn));
+      const minor = Number((dev & 0xffn) | ((dev >> 12n) & ~0xffn));
+      return `${major.toString(16).padStart(2, '0')}:${minor.toString(16).padStart(2, '0')}:${ino.toString()}`;
+    };
+    const corePath = coreDbPath(dataRoot);
+    const userPath = userDbPath(dataRoot, personId);
+    const nhPath = serverStoragePath(dataRoot, 'nanohost');
+    const targets = [
+      { name: 'core', path: corePath },
+      { name: 'core-shm', path: `${corePath}-shm` },
+      { name: 'workspace', path: ws.path },
+      { name: 'workspace-shm', path: `${ws.path}-shm` },
+      { name: 'user', path: userPath },
+      { name: 'user-shm', path: `${userPath}-shm` },
+      { name: 'nanohost', path: nhPath },
+      { name: 'nanohost-shm', path: `${nhPath}-shm` },
+    ].map((entry) => {
+      expect(existsSync(entry.path), `expected ${entry.name} to exist`).toBe(true);
+      return { ...entry, devIno: linuxDevIno(entry.path) };
+    });
+
+    const readLocksPerTarget = (): Record<string, readonly string[]> => {
+      const pid = String(process.pid);
+      const byDevIno = new Map<string, string[]>();
+      for (const target of targets) byDevIno.set(target.devIno, []);
+      for (const line of readFileSync('/proc/locks', 'utf8').split('\n')) {
+        const parts = line.trim().split(/\s+/);
+        if (parts[1] !== 'POSIX' || parts[4] !== pid) continue;
+        const devIno = parts[5];
+        if (!devIno) continue;
+        const bucket = byDevIno.get(devIno);
+        if (bucket) bucket.push(`${parts[3]}:${devIno}:${parts[6]}-${parts[7]}`);
+      }
+      return Object.fromEntries(
+        targets.map((target) => [target.name, [...(byDevIno.get(target.devIno) ?? [])].sort()])
+      );
+    };
+
+    const before = readLocksPerTarget();
+    for (const target of targets) {
+      expect(
+        before[target.name]!.length,
+        `${target.name} must hold POSIX locks before reads`
+      ).toBeGreaterThan(0);
+    }
+
+    const expectPerFileLocksPreserved = (afterReadPath: string) => {
+      const after = readLocksPerTarget();
+      for (const target of targets) {
+        const expected = before[target.name]!;
+        const observed = after[target.name]!;
+        expect(
+          observed.length,
+          `${target.name} lock set must remain non-empty after ${afterReadPath}`
+        ).toBeGreaterThan(0);
+        for (const lockEntry of expected) {
+          expect(
+            observed,
+            `${target.name} lost POSIX lock ${lockEntry} after ${afterReadPath}`
+          ).toContain(lockEntry);
+        }
+      }
+    };
+
+    // 1. Hydrated Main lifecycle projection lookup.
+    expect(readWorkspaceLifecycleAtRoot(dataRoot, ws.id)).toMatchObject({
+      state: 'active',
+      generation: 1,
+    });
+    expectPerFileLocksPreserved('readWorkspaceLifecycleAtRoot(hydrated)');
+
+    // 2. Live Core off-Main workspace registry read.
+    expect(
+      await readCoreWorkspaceRegistryOffMain(dataRoot, { kind: 'registry', workspaceId: ws.id })
+    ).toMatchObject({
+      kind: 'registry',
+      record: { workspaceId: ws.id, lifecycleState: 'active', activeDbGeneration: 1 },
+    });
+    expectPerFileLocksPreserved('readCoreWorkspaceRegistryOffMain');
+
+    // 3. Main lifecycle projection miss (must return undefined without opening Core or dropping core-shm locks).
+    invalidateWorkspaceLifecycleProjection(dataRoot, ws.id);
+    const missed = readWorkspaceLifecycleAtRoot(dataRoot, ws.id);
+    expectPerFileLocksPreserved('readWorkspaceLifecycleAtRoot(miss)');
+    expect(missed).toBeUndefined();
+
+    // 4. Live Workspace off-Main audit read.
+    const events = await listWorkspaceAuditEvents(dataRoot, ws.id, CORE_CALLER);
+    expect(events).toHaveLength(2);
+    expect(events[0]?.id).toBe(ws.initAuditEventId);
+    expectPerFileLocksPreserved('listWorkspaceAuditEvents');
+
+    // 5. Live User off-Main read-receipt read.
+    expect(await readSeenItemIds(dataRoot, seen.caller, seen)).toEqual(seen.itemIds);
+    expectPerFileLocksPreserved('readSeenItemIds');
+
+    // 6. Live NanoHost off-Main availability read.
+    expect(await isNanoHostStorageAvailableOffMain(dataRoot)).toBe(true);
+    expectPerFileLocksPreserved('isNanoHostStorageAvailableOffMain');
+
+    await expect(shutdownAllCoreStorageClients()).resolves.toBeUndefined();
   }
 );
