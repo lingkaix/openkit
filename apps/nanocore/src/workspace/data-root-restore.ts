@@ -32,7 +32,6 @@ import {
   assertDataRootRestoreRecoveryClear,
   invalidateWorkspaceLifecycleProjection,
   listDataRootEntitiesReadOnly,
-  verifyExistingCoreBaseline,
 } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { measurePeakSqliteFamilyBytes } from '../storage/migrate.js';
@@ -41,6 +40,7 @@ import {
   DATA_ROOT_BACKUP_MANIFEST_FILE,
   prepareStagedDatabases,
   type VerifiedDataRootBackup,
+  verifyBackupCoreBaseline,
   verifyDataRootInventory,
 } from './data-root-backup.js';
 import {
@@ -176,7 +176,7 @@ export async function admitBackupForRestore(
   const verified = await verifyDataRootInventory(backupRoot);
   // Refuse an earlier-release backup on the verified inventory before any destination mutation.
   assertEarlierReleaseRootRefused(backupRoot, 'backup');
-  await verifyExistingCoreBaseline(backupRoot, { requireS2Spine: true, kind: 'backup' });
+  await verifyBackupCoreBaseline(backupRoot);
   return { backupRoot, verified };
 }
 
