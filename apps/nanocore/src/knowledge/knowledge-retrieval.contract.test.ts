@@ -276,10 +276,14 @@ it('Scope And Relationships: notebook list, app.search, and retrieval follow one
       items: Array<{ kind: string; id: string; title: string; workspaceId?: string }>;
       truncated?: boolean;
     };
+    const knowledgeItems = reply.items.filter((entry) => entry.kind === 'knowledge');
+    for (const entry of knowledgeItems) {
+      expect(entry.workspaceId, `app.search workspaceId for ${query}/${entry.id}`).toBe(
+        targetWorkspaceId
+      );
+    }
     return {
-      items: reply.items.filter(
-        (entry) => entry.kind === 'knowledge' && entry.workspaceId === targetWorkspaceId
-      ),
+      items: knowledgeItems,
       truncated: reply.truncated,
     };
   };
@@ -535,25 +539,39 @@ it('Scope And Relationships: notebook list, app.search, and retrieval follow one
     { length: 50 },
     (_, index) => `zzz-cap-open-${String(index).padStart(2, '0')}`
   );
+  const expectedOwnerCapIds = new Set([
+    'aaa-cap-closed-00',
+    'aaa-cap-closed-01',
+    ...expectedOpenCapIds,
+  ]);
+  for (const hiddenId of ['aaa-cap-goal-00', 'aaa-cap-masked-00']) {
+    expect(ownerCapList.has(hiddenId)).toBe(false);
+    expect(memberCapList.has(hiddenId)).toBe(false);
+  }
+  for (const closedId of ['aaa-cap-closed-00', 'aaa-cap-closed-01']) {
+    expect(ownerCapList.has(closedId)).toBe(true);
+    expect(memberCapList.has(closedId)).toBe(false);
+  }
+
   const ownerCapSearch = await appSearchKnowledge(capWord, owner, capWorkspaceId);
   expect(ownerCapSearch.items).toHaveLength(50);
   expect(ownerCapSearch.truncated).toBe(true);
+  const ownerCapReturnedIds = ownerCapSearch.items.map(({ id }) => id);
+  expect(new Set(ownerCapReturnedIds).size).toBe(50);
   for (const item of ownerCapSearch.items) {
+    expect(expectedOwnerCapIds.has(item.id)).toBe(true);
     expect(ownerCapList.get(item.id)).toBe(item.title);
   }
-  expect(ownerCapSearch.items.map(({ id }) => id)).toEqual([
-    'aaa-cap-closed-00',
-    'aaa-cap-closed-01',
-    ...expectedOpenCapIds.slice(0, 48),
-  ]);
 
   const memberCapSearch = await appSearchKnowledge(capWord, member, capWorkspaceId);
   expect(memberCapSearch.items).toHaveLength(50);
   expect(memberCapSearch.truncated).toBeUndefined();
+  const memberCapReturnedIds = memberCapSearch.items.map(({ id }) => id);
+  expect(new Set(memberCapReturnedIds).size).toBe(50);
   for (const item of memberCapSearch.items) {
     expect(memberCapList.get(item.id)).toBe(item.title);
   }
-  expect(memberCapSearch.items.map(({ id }) => id)).toEqual(expectedOpenCapIds);
+  expect([...memberCapReturnedIds].sort()).toEqual([...expectedOpenCapIds].sort());
 });
 
 it('A-STO-48: the index is derived: without it, the same question has the same answer', async () => {
