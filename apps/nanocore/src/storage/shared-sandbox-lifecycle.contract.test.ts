@@ -4021,7 +4021,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       recordNanoHostDatabase(coreDb);
       coreDb.close();
     }
-    const drainedSbxId = `sbx_draining_backup`;
+    const drainedSbxId = allocateEntityId('sbxi');
     const pastDrainedAt = '2026-01-01T10:00:00.000Z';
     const pastCutoffAt = '2026-01-01T10:05:00.000Z';
     const bkpHarnessId = 'hinst_bkp_1';

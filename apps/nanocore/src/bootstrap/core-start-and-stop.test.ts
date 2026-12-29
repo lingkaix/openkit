@@ -19,7 +19,7 @@ describe('one Data Root has one running Core', () => {
     const dataRoot = join(await fixtureRoot(), 'data');
     const first = await startCore({ dataRoot });
 
-    await expect(startCore({ dataRoot })).rejects.toThrow('instance-lock');
+    await expect(startCore({ dataRoot })).rejects.toThrow('already locked');
 
     expect((await first.request('/api/health', { method: 'GET' })).status).toBe(200);
     expect(await first.stop()).toBe(0);

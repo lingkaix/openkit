@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import type { RuntimeConfigFileKind } from '@openkit/app-api-schemas';
 import {
   AuthoredProviderProfileSchema,
+  BootV1Schema,
   GatewayConfigSchema,
   InternalRoleProfilesConfigWriteSchema,
   ModelCatalogSchema,
@@ -35,7 +36,7 @@ interface ExtractedJsoncBlock {
 }
 
 interface ExampleSpec {
-  readonly kind: RuntimeConfigFileKind;
+  readonly kind?: RuntimeConfigFileKind;
   readonly fileId: string;
   readonly schema: z.ZodType;
   readonly retainedV1?: boolean;
@@ -45,6 +46,7 @@ const EXAMPLE_WORKSPACE_ID = 'ws_123e4567-e89b-57d3-a456-426614174000';
 const EXAMPLE_USER_ID = 'usr_reference-example';
 
 const FULL_FILE_EXAMPLES: ReadonlyMap<string, ExampleSpec> = new Map([
+  ['`config/boot.jsonc`', { fileId: 'boot.jsonc', schema: BootV1Schema }],
   [
     '`config/server.jsonc`',
     { kind: 'server', fileId: 'server.jsonc', schema: OpenKitConfigSchema, retainedV1: true },
@@ -182,7 +184,7 @@ describe('nanocore-data-root-config.en.md full-file JSONC examples', () => {
             : result.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')
         }`
       ).toBe(true);
-      if (result.success) {
+      if (result.success && spec!.kind !== undefined) {
         expect(
           unknownConfigKeys(spec!.kind, parsed, result.data),
           `Full-file example under "${block.heading}" (line ${block.startLine}) has unknown keys.`

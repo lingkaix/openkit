@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 
 import { BootV1Schema } from '@openkit/config-schema';
 import { describe, expect, it } from 'vitest';
+import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
+import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import { applyMigrations } from './migrate.js';
 import { ensureLocalUser } from './test-support/local-user.js';
@@ -20,9 +23,11 @@ const smokeScript = join(repoRoot, 'scripts', 'docker', 'app-persistence-smoke.s
  * @param workspaceId Workspace id to create under the canonical Workspace root.
  * @returns Temporary data-root path.
  */
-async function createMountedDataRootFixture(workspaceId: string): Promise<string> {
+async function createMountedDataRootFixture(): Promise<{
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+}> {
   const dataRoot = await mkdtemp(join(tmpdir(), 'openkit-app-smoke-'));
-  const workspaceRoot = join(dataRoot, 'workspaces', workspaceId);
 
   for (const directory of [
     join(dataRoot, 'config', 'providers'),
@@ -37,11 +42,33 @@ async function createMountedDataRootFixture(workspaceId: string): Promise<string
     join(dataRoot, 'server', 'runtime', 'sessions'),
     join(dataRoot, 'server', 'migrations'),
     join(dataRoot, 'server', 'vendor', 'models.dev'),
-    join(dataRoot, 'users', 'usr_00000000-0000-7000-8000-000000000001', 'files'),
-    join(dataRoot, 'users', 'usr_00000000-0000-7000-8000-000000000001', 'data'),
-    join(dataRoot, 'users', 'usr_00000000-0000-7000-8000-000000000001', 'db'),
-    join(dataRoot, 'users', 'usr_00000000-0000-7000-8000-000000000001', 'logs'),
-    join(dataRoot, 'users', 'usr_00000000-0000-7000-8000-000000000001', 'config'),
+  ]) {
+    mkdirSync(directory, { recursive: true });
+  }
+
+  const coreDb = openCoreDb(dataRoot);
+  let localUserId: string;
+  try {
+    applyMigrations(coreDb);
+    localUserId = ensureLocalUser(coreDb);
+  } finally {
+    coreDb.sqlite.close();
+  }
+  const workspace = await createWorkspaceOffMain(dataRoot, {
+    caller: { kind: 'user', userId: localUserId, isDeploymentAdministrator: true },
+    name: 'App Smoke',
+    requestId: randomUUID(),
+  });
+  await shutdownCoreStorageClient(dataRoot, { drain: true });
+
+  const workspaceId = workspace.id;
+  const workspaceRoot = join(dataRoot, 'workspaces', workspaceId);
+  for (const directory of [
+    join(dataRoot, 'users', localUserId, 'files'),
+    join(dataRoot, 'users', localUserId, 'data'),
+    join(dataRoot, 'users', localUserId, 'db'),
+    join(dataRoot, 'users', localUserId, 'logs'),
+    join(dataRoot, 'users', localUserId, 'config'),
     join(workspaceRoot, 'files'),
     join(workspaceRoot, 'data'),
     join(workspaceRoot, 'db'),
@@ -58,14 +85,6 @@ async function createMountedDataRootFixture(workspaceId: string): Promise<string
   ]) {
     mkdirSync(directory, { recursive: true });
   }
-
-  const coreDb = openCoreDb(dataRoot);
-  try {
-    applyMigrations(coreDb);
-    ensureLocalUser(coreDb);
-  } finally {
-    coreDb.sqlite.close();
-  }
   writeFileSync(
     join(dataRoot, 'config', 'boot.jsonc'),
     '{ "schemaVersion": 1, "mode": "local" }\n'
@@ -77,7 +96,7 @@ async function createMountedDataRootFixture(workspaceId: string): Promise<string
   writeFileSync(join(dataRoot, 'server', 'logs', 'app-smoke.log'), 'ok\n');
   writeFileSync(join(workspaceRoot, 'logs', 'app-smoke.log'), 'ok\n');
 
-  return dataRoot;
+  return { dataRoot, workspaceId };
 }
 
 /**
@@ -109,8 +128,7 @@ describe('app persistence smoke script', () => {
   });
 
   it('passes with the canonical layout and no obsolete Workspace record projection', async () => {
-    const workspaceId = 'ws_00000000-0000-73c3-900f-8d310e4ba201';
-    const dataRoot = await createMountedDataRootFixture(workspaceId);
+    const { dataRoot, workspaceId } = await createMountedDataRootFixture();
 
     const result = runAssertOnlySmoke(dataRoot, workspaceId);
 
@@ -128,8 +146,7 @@ describe('app persistence smoke script', () => {
   });
 
   it('fails when a required canonical subtree is missing', async () => {
-    const workspaceId = 'ws_00000000-0000-73c3-900f-8d310e4ba201';
-    const dataRoot = await createMountedDataRootFixture(workspaceId);
+    const { dataRoot, workspaceId } = await createMountedDataRootFixture();
     rmSync(join(dataRoot, 'server', 'runtime'), { recursive: true });
 
     const result = runAssertOnlySmoke(dataRoot, workspaceId);

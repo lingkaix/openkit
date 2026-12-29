@@ -1910,27 +1910,45 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       );
       const reqId = randomUUID();
       const presId = allocateEntityId('wsbak');
+      const restoreCommand = {
+        workspaceId: ws.id,
+        backupId: bakId,
+        acknowledgeLostSafety: true as const,
+      };
       const serverPolicy = await admittedServerPolicyWithHead(dataRoot);
       expect(serverPolicy.headRevisionId).not.toBeNull();
-      const w7 = await freshClient.write(core, workspaceStorageOperations.ops.restoreStartCommit, {
-        caller: admin,
-        actor,
-        start: {
-          dataRoot,
+      const w7 = await freshClient.withWorkspaceFreeze(ws.id, async (withinFreeze) => {
+        const preservation = await captureWorkspaceBackupOffMain(dataRoot, {
+          caller: CORE_CALLER,
           workspaceId: ws.id,
-          expectedRegistryRevision: pre.record.registryRevision,
-          requestId: reqId,
-          backupId: bakId,
-          acknowledgeLostSafety: true,
-          sourceManifestDigest: cap.capture!.manifestDigest,
-          preservationBackupId: presId,
-          preservationManifestDigest: cap.capture!.manifestDigest,
-          expectedServerPolicyHeadRevisionId: serverPolicy.headRevisionId!,
-          serverPolicyNarrowingDigest: workspaceRestoreServerPolicyNarrowingDigest(
-            { finite: [], writes: [] },
-            { removed: [], blocked: [] }
-          ),
-        },
+          backupId: presId,
+          purpose: 'preservation',
+          requestBinding: {
+            command: 'workspace.backup-restore',
+            requestId: reqId,
+            actorId: adminId,
+            inputHash: sha256CanonicalJson(restoreCommand),
+          },
+          withinFreeze,
+        });
+        return freshClient.write(core, workspaceStorageOperations.ops.restoreStartCommit, {
+          caller: admin,
+          actor,
+          start: {
+            ...restoreCommand,
+            dataRoot,
+            expectedRegistryRevision: pre.record.registryRevision,
+            requestId: reqId,
+            sourceManifestDigest: cap.capture!.manifestDigest,
+            preservationBackupId: presId,
+            preservationManifestDigest: preservation.capture!.manifestDigest,
+            expectedServerPolicyHeadRevisionId: serverPolicy.headRevisionId!,
+            serverPolicyNarrowingDigest: workspaceRestoreServerPolicyNarrowingDigest(
+              { finite: [], writes: [] },
+              { removed: [], blocked: [] }
+            ),
+          },
+        });
       });
       const w7Rev = w7.value.registryRevision;
       const { record, serverUsers } = await freshClient.read(

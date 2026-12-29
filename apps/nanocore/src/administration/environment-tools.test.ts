@@ -118,8 +118,8 @@ describe('administration Worker environment Tools', () => {
       mode: 'prepare',
       args: {
         configuration: {
-          fileId: 'agents/codex.agent.jsonc',
           expectedRevision: `sha256:${'a'.repeat(64)}`,
+          targetGeneration: `sha256:${'b'.repeat(64)}`,
         },
         declaration: {
           kind: 'reference',

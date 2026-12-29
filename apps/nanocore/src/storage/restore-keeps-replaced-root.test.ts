@@ -437,7 +437,15 @@ describe('openkit-restore keeps the replaced Data Root (restore-keeps-replaced-r
     const missingTmpDir = join(dirname(dataRoot), 'missing-tmp-dir-for-restore-test');
     let output = '';
 
-    process.env.TMPDIR = missingTmpDir;
+    const realRename = fsSync.renameSync;
+    const renameSpy = vi.spyOn(fsSync, 'renameSync').mockImplementation((from, to) => {
+      realRename(from, to);
+      if (to === dataRoot) {
+        // Inject missing TMPDIR strictly after publication so backup admission succeeds
+        // and only post-publication replaced-root inventory inspection sees the failure.
+        process.env.TMPDIR = missingTmpDir;
+      }
+    });
     try {
       const summary = await runDataRootRestoreCli(
         ['--backup-root', localBackup, '--data-root', dataRoot],
@@ -457,6 +465,7 @@ describe('openkit-restore keeps the replaced Data Root (restore-keeps-replaced-r
       expect(await digestTree(kept.path)).toEqual(beforeSnapshot);
       expect(JSON.parse(output).replacedDataRoot.path).toBe(kept.path);
     } finally {
+      renameSpy.mockRestore();
       if (previousTmpDir === undefined) {
         delete process.env.TMPDIR;
       } else {

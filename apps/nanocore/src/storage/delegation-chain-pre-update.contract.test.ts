@@ -127,8 +127,8 @@ describe('audit delegation chain pre-update and damaged storage fixtures (dg02-a
     expect(legacy?.delegatedBy).toBeUndefined();
     await core.stop();
 
-    // Corrupt delegated_by_json on disk: reading must fail closed, never drop the damaged field.
-    corruptAuditDelegatedBy(dataRoot, workspaceId, legacyAuditId, '[]');
+    // write-time-exception: corrupt delegated_by_json with a non-empty JSON array holding an invalid ActorRef so SQLite CHECK admits the Workspace and audit.workspace-list exercises its read-time fail-closed parser
+    corruptAuditDelegatedBy(dataRoot, workspaceId, legacyAuditId, '[{"kind":"damaged"}]');
 
     const restarted = await startCore({ dataRoot, mode: 'server', identified: true });
     const refused = await unknownErrorOf(restarted, () =>

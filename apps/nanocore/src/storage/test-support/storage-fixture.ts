@@ -124,7 +124,13 @@ function openWorkspace(
     .run(
       workspaceId,
       JSON.stringify(
-        writeRetainedV1({ id: workspaceId, kind: 'general', createdAt: TIME, updatedAt: TIME })
+        writeRetainedV1({
+          id: workspaceId,
+          name: 'Workspace',
+          kind: 'general',
+          createdAt: TIME,
+          updatedAt: TIME,
+        })
       )
     );
   for (const userId of memberIds) {

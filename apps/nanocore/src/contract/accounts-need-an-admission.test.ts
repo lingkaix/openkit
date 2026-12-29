@@ -1,4 +1,8 @@
 // openkit-test-platform: posix
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   type Core,
@@ -13,11 +17,36 @@ import {
   WEB_ORIGIN,
 } from '../test-support/core-process.js';
 
+const execFileAsync = promisify(execFile);
+const OPERATOR_ENTRY = fileURLToPath(new URL('../../dist/openkit-operator.js', import.meta.url));
+
 let core: Core;
 let setupToken: string;
 
 beforeEach(async () => {
-  ({ core, setupToken } = await startEmptyDeployment(false));
+  const initial = await startEmptyDeployment(false);
+  setupToken = initial.setupToken;
+  const { dataRoot } = initial.core;
+  await initial.core.stop();
+  await execFileAsync(
+    process.execPath,
+    [
+      OPERATOR_ENTRY,
+      'bootstrap',
+      'set-browser-origin',
+      '--data-root',
+      dataRoot,
+      '--origin',
+      WEB_ORIGIN,
+      '--request-id',
+      randomUUID(),
+    ],
+    {
+      env: { ...process.env, OPENKIT_CORE_MODE: 'server' },
+      timeout: 30_000,
+    }
+  );
+  core = await startCore({ dataRoot, mode: 'server' });
 });
 
 afterAll(disposeCores);

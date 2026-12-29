@@ -1329,9 +1329,14 @@ describe('The preparation of a Worker environment', () => {
         defaultLogicalModelId: 'smart',
       },
       providerRegistry: subscriptionProviders,
+      modelCatalog: { schemaVersion: 1, providers: {} },
+      modelPresets: { schemaVersion: 1, presets: [] },
       agentManifests: [parsedManifest],
       workspaceConfigs: [],
+      workspaceDataSourceCatalogs: [],
+      workspaceMcpServerCatalogs: [],
       userConfigs: [],
+      committedConfigRefs: new Map(),
     };
     const runtimeConfigMock = {
       current: () => runtimeSnapshot,

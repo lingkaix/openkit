@@ -3,6 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { providerKindDescriptor } from '../config/config-kind-descriptors.js';
+import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
+import { readConfigHeadInTx } from '../config/config-spine-sql.js';
 import { configurationOutcomeArtifactId } from '../history/artifact-storage-operations.js';
 import { recordConfigApplyStartOffMain } from '../policy/policy-storage.js';
 import {
@@ -10,7 +13,6 @@ import {
   copyRoot,
   disposeCores,
   ok,
-  readStandingConfig,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
@@ -57,6 +59,7 @@ beforeAll(async () => {
           arguments: {
             ...target,
             expectedRevision: result.expectedRevision,
+            readSet: result.readSet,
             changes: { displayName },
           },
         },
@@ -89,9 +92,20 @@ function stopped<T>(root: string, run: (db: Database.Database) => T): T {
     db.close();
   }
 }
-async function effects(root: string, id: string) {
-  const counts = stopped(root, (db) =>
-    db
+function readOnlyConfigSql(db: Database.Database): ConfigSqlHandle {
+  return {
+    get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      db.prepare(sql).get(...params) as T | undefined,
+    all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      db.prepare(sql).all(...params) as T[],
+    run: () => {
+      throw new Error('Read-only inspection handle cannot execute writes.');
+    },
+  };
+}
+function effects(root: string, id: string) {
+  const { counts, renamed } = stopped(root, (db) => {
+    const counts = db
       .prepare(`SELECT
     (SELECT count(*) FROM policy_revisions WHERE request_key='policy.publish:server:'||@id) AS revisions,
     (SELECT count(*) FROM permission_decisions WHERE json_extract(context_summary_json,'$.requestKey')='policy.publish:server:'||@id) AS decisions,
@@ -99,8 +113,15 @@ async function effects(root: string, id: string) {
     (SELECT count(*) FROM audit_events WHERE request_id=@id AND action='administration.configuration.apply.start') AS starts,
     (SELECT count(*) FROM audit_events WHERE request_id=@id AND action='administration.configuration.apply') AS finishes,
     (SELECT count(*) FROM idempotency_requests WHERE request_id=@id AND command_name IN ('administration.configuration.apply','config-revision.policy.server.publish')) AS receipts`)
-      .get({ id })
-  );
+      .get({ id });
+    const head = readConfigHeadInTx(readOnlyConfigSql(db), providerKindDescriptor, {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'provider_stand_in',
+    });
+    return { counts, renamed: head?.document?.displayName === displayName };
+  });
   const outcome = configurationOutcomeArtifactId({
     actor: { kind: 'user', id: team.administrator.userId },
     workspaceId,
@@ -117,20 +138,7 @@ async function effects(root: string, id: string) {
         .prepare('SELECT count(*) FROM artifact_version_heads WHERE artifact_id=?')
         .pluck()
         .get(outcome),
-      renamed: await (async () => {
-        const live = await start(root);
-        try {
-          const head = await readStandingConfig(live, team.administrator.session, {
-            scopeKind: 'server',
-            ownerId: 'server',
-            kind: 'provider',
-            instanceId: 'provider_stand_in',
-          });
-          return head.document?.displayName === displayName;
-        } finally {
-          await live.stop();
-        }
-      })(),
+      renamed,
     };
   } finally {
     history.close();
@@ -172,16 +180,13 @@ it.each(['Provider', 'Policy'])(
     expect(opposite.body.code).toBe('idempotency_key_conflict');
     await core.stop();
     const expected = first === 'Policy' ? policyEffects : fileEffects;
-    expect(await effects(root, id)).toEqual(expected);
-    stopped(root, (db) =>
-      expect(
-        db
-          .prepare(
-            `UPDATE idempotency_requests SET created_at='2019-12-25T00:00:00.000Z',expires_at='2020-01-01T00:00:00.000Z' WHERE request_id=?`
-          )
-          .run(id).changes
-      ).toBe(1)
-    );
+    expect(effects(root, id)).toEqual(expected);
+    stopped(root, (db) => {
+      db.prepare(
+        `UPDATE idempotency_requests SET created_at='2019-12-25T00:00:00.000Z',expires_at='2020-01-01T00:00:00.000Z' WHERE request_id=?`
+      ).run(id); // write-time-exception: simulate ordinary 7-day receipt expiry before restart replay
+      expect(db.prepare('SELECT changes()').pluck().get()).toBe(first === 'Policy' ? 1 : 2);
+    });
     const next = await start(root);
     expect((await apply(next, loser, id)).body.code).toBe('idempotency_key_conflict');
     expect(ok(await apply(next, winner, id))).toEqual(original);
@@ -196,7 +201,7 @@ it.each(['Provider', 'Policy'])(
     expect((await apply(next, loser, id)).status).toBe(403);
     await next.stop();
     // Expired receipts are pruned on startup. Replay must not create a replacement.
-    expect(await effects(root, id)).toEqual({ ...expected, receipts: 0 });
+    expect(effects(root, id)).toEqual({ ...expected, receipts: 0 });
   }
 );
 
@@ -215,7 +220,7 @@ it('A-PRT-104: overlapping confirmed requests cannot commit both effects', async
     'idempotency_key_conflict'
   );
   await core.stop();
-  expect(await effects(root, id)).toEqual(wonPolicy ? policyEffects : fileEffects);
+  expect(effects(root, id)).toEqual(wonPolicy ? policyEffects : fileEffects);
 });
 
 it('A-PRT-106: an interrupted Provider start forbids publication under the same command identity', async () => {
@@ -236,7 +241,7 @@ it('A-PRT-106: an interrupted Provider start forbids publication under the same 
   for (const proposal of [policy, file])
     expect((await apply(core, proposal, id)).body.code).toBe('recovery_required');
   await core.stop();
-  expect(await effects(root, id)).toEqual({
+  expect(effects(root, id)).toEqual({
     ...policyEffects,
     starts: 1,
     revisions: 0,
@@ -252,18 +257,15 @@ it('A-PRT-106: a broken Policy decision backlink is not a conflict or permission
   const id = randomUUID();
   ok(await apply(core, policy, id));
   await core.stop();
-  stopped(root, (db) =>
-    expect(
-      db
-        .prepare(
-          `UPDATE audit_events SET permission_decision_id=NULL WHERE audit_event_id=(SELECT audit_event_id FROM policy_revisions WHERE request_key='policy.publish:server:'||?)`
-        )
-        .run(id).changes
-    ).toBe(1)
-  );
+  stopped(root, (db) => {
+    db.prepare(
+      `UPDATE audit_events SET permission_decision_id=NULL WHERE audit_event_id=(SELECT audit_event_id FROM policy_revisions WHERE request_key='policy.publish:server:'||?)`
+    ).run(id); // write-time-exception: break Policy decision backlink to verify A-PRT-106 recovery_required
+    expect(db.prepare('SELECT changes()').pluck().get()).toBe(1);
+  });
   const next = await start(root);
   for (const proposal of [file, policy])
     expect((await apply(next, proposal, id)).body.code).toBe('recovery_required');
   await next.stop();
-  expect(await effects(root, id)).toEqual({ ...policyEffects, links: 0 });
+  expect(effects(root, id)).toEqual({ ...policyEffects, links: 0 });
 });
