@@ -6,8 +6,8 @@ import { disposeCores } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
+  applyOneWorkerPerSandbox,
   endOfTask,
-  oneWorkerPerSandbox,
   openWorkers,
   seedWorkers,
   startTask,
@@ -114,7 +114,8 @@ it('shows an operator each stage of a Turn, how it ended, and nothing of the wor
 
 it('records the wait in the queue until a Host place is free, and when a waiting Turn is stopped', async () => {
   const { workspaceId, owner } = seed.team;
-  const { core, host } = await openWorkers(seed, oneWorkerPerSandbox);
+  const { core, host } = await openWorkers(seed);
+  await applyOneWorkerPerSandbox(core, seed.team.administrator);
   const promptCanary = 'QUEUE_WAIT_PRIVATE_PROMPT_CANARY_4242';
   let holdNextTurn = false;
   let releaseHold = () => {};

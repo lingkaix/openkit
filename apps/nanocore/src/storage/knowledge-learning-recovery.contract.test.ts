@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
@@ -11,19 +11,21 @@ import { createTurn, endTurn, recordTurn } from '../history/work-history-writes.
 import { readMaintenancePriorState } from '../knowledge/knowledge-learning-read.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
+  applyStandingConfig,
   type Core,
   copyRoot,
   disposeCores,
   fixtureRoot,
   ok,
+  readStandingConfig,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { page } from '../test-support/workspace-content.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
@@ -40,7 +42,9 @@ beforeAll(async () => {
   team = await seedTeam();
   seed = team.dataRoot;
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
+  const setup = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+  await configureModelProvider(setup, team.administrator.session, provider);
+  await setup.stop();
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
 });
 beforeEach(async () => {
@@ -243,19 +247,35 @@ it('reconciles a stored Proposal after a stop before completion and still learns
   const run = await latestRun();
   const next = await say('Closed on Sunday.');
   await interrupted.crash();
-  const config = join(team.dataRoot, 'workspaces', team.workspaceId, 'config', 'workspace.jsonc');
-  const workspace = JSON.parse(await readFile(config, 'utf8'));
-  workspace.workspace.knowledgeMaintenance = {
-    enabled: false,
-    schedule: { enabled: true },
-    reviewRequiredPageIds: [],
-  };
-  await writeFile(config, JSON.stringify(workspace));
   const inputs: string[] = [];
   provider.answer = (request) => {
     inputs.push(JSON.stringify(request.body.messages));
     return submit;
   };
+  core = await start();
+  const key = {
+    scopeKind: 'workspace' as const,
+    ownerId: team.workspaceId,
+    kind: 'workspace.settings',
+    instanceId: 'default',
+  };
+  const current = await readStandingConfig(core, team.administrator.session, key);
+  await applyStandingConfig(
+    core,
+    team.administrator.session,
+    key,
+    {
+      ...current.document,
+      knowledgeMaintenance: {
+        enabled: false,
+        schedule: { enabled: true },
+        reviewRequiredPageIds: [],
+      },
+    },
+    current,
+    'Enable the daily knowledge maintenance schedule of this Workspace.'
+  );
+  await core.stop();
   core = await start();
   await expect
     .poll(

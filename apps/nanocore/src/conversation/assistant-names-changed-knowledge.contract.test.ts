@@ -16,12 +16,12 @@ import { arrangeConversationPolicy } from '../test-support/conversation-policy.j
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   type ModelRequest,
   startModelProvider,
   toolNames,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { page } from '../test-support/workspace-content.js';
 
@@ -52,9 +52,9 @@ const start = () => startCore({ dataRoot: team.dataRoot, mode: 'server', identif
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
   core = await start();
+  await configureModelProvider(core, team.administrator.session, provider);
   // The first page of the Memory writes the settings of the person.
   await remember('tea', 'It is green.', 'Tea');
   await core.stop();

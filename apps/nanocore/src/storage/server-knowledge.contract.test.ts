@@ -1,28 +1,30 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
+  applyStandingConfig,
   type Core,
   copyRoot,
   disposeCores,
   ok,
   openSession,
   type Person,
+  readStandingConfig,
   runningCore,
+  SERVER_RUNTIME_KEY,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   type ModelRequest,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { page } from '../test-support/workspace-content.js';
 
@@ -55,9 +57,9 @@ const call = (operation: string, input: object, person?: Person, requestId?: str
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
   core = await start();
+  await configureModelProvider(core, team.administrator.session, provider);
   workspaceId = ok(await call('workspace.list', {})).items[0].workspace.id;
 });
 beforeEach(() => {
@@ -342,11 +344,19 @@ it('Server Knowledge: a run ends when an administrator interrupts it, or when th
 
 it('Server Knowledge: publishes on the authority that the server gave, except protected and removed pages', async () => {
   await core.stop();
-  const path = join(team.dataRoot, 'config', 'server.jsonc');
-  const config = JSON.parse(await readFile(path, 'utf8'));
-  config.knowledgeMaintenance = { enabled: true, reviewRequiredPageIds: ['bread'] };
-  await writeFile(path, JSON.stringify(config));
   core = await start();
+  const current = await readStandingConfig(core, team.administrator.session, SERVER_RUNTIME_KEY);
+  await applyStandingConfig(
+    core,
+    team.administrator.session,
+    SERVER_RUNTIME_KEY,
+    {
+      ...current.document,
+      knowledgeMaintenance: { enabled: true, reviewRequiredPageIds: ['bread'] },
+    },
+    current,
+    'Publish Server knowledge maintenance authority.'
+  );
   expect(await add('plane.md', 'Plane', 'The plane is silver.')).toMatchObject({
     outcome: 'published',
   });

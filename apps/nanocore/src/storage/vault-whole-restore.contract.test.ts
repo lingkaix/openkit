@@ -7,22 +7,27 @@ import Database from 'better-sqlite3';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { runOpenKitOperatorCli } from '../auth/admin-recovery.js';
 import {
+  applyStandingConfig,
   type Caller,
   copyRoot,
   disposeCores,
   fixtureRoot,
   ok,
   openSession,
+  readStandingConfig,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   type ModelProvider,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
+import { createVaultReferenceOffMain } from '../vault/vault-storage.js';
+import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { restoreDataRootBackup } from '../workspace/data-root-restore.js';
+import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { coreDbPath, userDbPath, workspaceDbPath } from './fs-layout.js';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
@@ -52,9 +57,69 @@ beforeAll(async () => {
   team = await seedTeam();
   const { dataRoot, workspaceId, administrator, member } = team;
   provider = await startModelProvider();
-  await useModelProvider(dataRoot, provider, { secretRef: 'env:RESTORE_TEST_PROVIDER' });
-  await placeVaultKey(dataRoot);
+  const vaultKeyFilePath = await placeVaultKey(dataRoot);
   let core = await startCore({ dataRoot, mode: 'server', identified: true });
+  await configureModelProvider(core, administrator.session, provider);
+  await core.stop();
+  const providerReferenceId = allocateEntityId('vault');
+  const secretRef = `vault://${providerReferenceId}`;
+  const apiKey = randomUUID();
+  const masterKey = await readFile(vaultKeyFilePath);
+  const vault = createVaultUnlockState({ dataRoot });
+  try {
+    await vault.unlock({ masterKey });
+    await vault.backend().store(
+      {
+        referenceId: providerReferenceId,
+        metadata: { ownerScope: 'server' },
+        material: Buffer.from(apiKey, 'utf8'),
+      },
+      async (_version, sealed) => {
+        const created = await createVaultReferenceOffMain(dataRoot, {
+          referenceId: providerReferenceId,
+          actor: { kind: 'user', id: administrator.userId },
+          ownerScope: 'server',
+          displayName: 'Provider API key',
+          secretKind: 'provider-api-key',
+          sealed,
+        });
+        return created.reference;
+      }
+    );
+  } finally {
+    vault.lock();
+    await shutdownCoreStorageClient(dataRoot, { drain: true });
+  }
+  core = await startCore({ dataRoot, mode: 'server', identified: true });
+  const providerKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'provider',
+    instanceId: 'provider_stand_in',
+  };
+  const published = await readStandingConfig(core, administrator.session, providerKey);
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    providerKey,
+    {
+      ...published.document,
+      credentialSource: { kind: 'vault-key', secretRef },
+    },
+    published,
+    'Bind the stand-in provider to a Vault API key.'
+  );
+  ok(
+    await core.call(
+      'vault.provider-api-key-set',
+      {
+        providerId: 'provider_stand_in',
+        expectedSecretRef: secretRef,
+        apiKey,
+      },
+      administrator.session
+    )
+  );
   operator = await openOperator(core, administrator);
   const item = () => ({ secretKind: 'api-key', material: randomUUID(), peopleMaySee: true });
   const create = async () =>
@@ -351,7 +416,6 @@ it('requires one administrator confirmation of this restore before using an envi
       dataRoot,
       mode: 'server',
       identified: true,
-      env: { RESTORE_TEST_PROVIDER: randomUUID() },
     });
   let live = await start();
   const ask = () =>

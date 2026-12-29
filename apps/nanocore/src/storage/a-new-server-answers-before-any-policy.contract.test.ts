@@ -15,11 +15,11 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   proposePolicy,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { coreTarget, workspaceTarget } from './workspace-target.js';
 
@@ -38,8 +38,8 @@ beforeAll(async () => {
   provider = await startModelProvider();
   provider.answer = () => ({ text: 'Good morning.' });
   team = await seedTeam();
-  await useModelProvider(team.dataRoot, provider);
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  await configureModelProvider(core, team.administrator.session, provider);
   threads = { private: await talk(team.owner), shared: await talk(team.member) };
   await core.stop();
   // The Assistant starts no shared conversation any more, but it goes on in those of earlier releases.

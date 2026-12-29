@@ -1,6 +1,5 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, expect, it } from 'vitest';
@@ -11,15 +10,16 @@ import {
   copyRoot,
   disposeCores,
   ok,
+  readStandingConfig,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   proposeConversationDefaults,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { workspaceGenerationPath } from './fs-layout.js';
@@ -32,13 +32,13 @@ let provider: ModelProvider;
 let workspaceId: string;
 let policy: Record<string, unknown>;
 let file: Record<string, unknown>;
-const start = (dataRoot: string) => startCore({ dataRoot, mode: 'server' });
+const start = (dataRoot: string) => startCore({ dataRoot, mode: 'server', identified: true });
 
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
   const core = await start(team.dataRoot);
+  await configureModelProvider(core, team.administrator.session, provider);
   policy = await proposeConversationDefaults(core, provider, team.administrator);
   const target = { targetFamily: 'provider', targetId: 'provider_stand_in' };
   provider.answer = (request) => {
@@ -89,7 +89,7 @@ function stopped<T>(root: string, run: (db: Database.Database) => T): T {
     db.close();
   }
 }
-function effects(root: string, id: string) {
+async function effects(root: string, id: string) {
   const counts = stopped(root, (db) =>
     db
       .prepare(`SELECT
@@ -117,10 +117,20 @@ function effects(root: string, id: string) {
         .prepare('SELECT count(*) FROM artifact_version_heads WHERE artifact_id=?')
         .pluck()
         .get(outcome),
-      renamed: readFileSync(
-        join(root, 'config', 'providers', 'stand-in.provider.jsonc'),
-        'utf8'
-      ).includes(displayName),
+      renamed: await (async () => {
+        const live = await start(root);
+        try {
+          const head = await readStandingConfig(live, team.administrator.session, {
+            scopeKind: 'server',
+            ownerId: 'server',
+            kind: 'provider',
+            instanceId: 'provider_stand_in',
+          });
+          return head.document?.displayName === displayName;
+        } finally {
+          await live.stop();
+        }
+      })(),
     };
   } finally {
     history.close();
@@ -162,7 +172,7 @@ it.each(['Provider', 'Policy'])(
     expect(opposite.body.code).toBe('idempotency_key_conflict');
     await core.stop();
     const expected = first === 'Policy' ? policyEffects : fileEffects;
-    expect(effects(root, id)).toEqual(expected);
+    expect(await effects(root, id)).toEqual(expected);
     stopped(root, (db) =>
       expect(
         db
@@ -186,7 +196,7 @@ it.each(['Provider', 'Policy'])(
     expect((await apply(next, loser, id)).status).toBe(403);
     await next.stop();
     // Expired receipts are pruned on startup. Replay must not create a replacement.
-    expect(effects(root, id)).toEqual({ ...expected, receipts: 0 });
+    expect(await effects(root, id)).toEqual({ ...expected, receipts: 0 });
   }
 );
 
@@ -205,7 +215,7 @@ it('A-PRT-104: overlapping confirmed requests cannot commit both effects', async
     'idempotency_key_conflict'
   );
   await core.stop();
-  expect(effects(root, id)).toEqual(wonPolicy ? policyEffects : fileEffects);
+  expect(await effects(root, id)).toEqual(wonPolicy ? policyEffects : fileEffects);
 });
 
 it('A-PRT-106: an interrupted Provider start forbids publication under the same command identity', async () => {
@@ -226,7 +236,7 @@ it('A-PRT-106: an interrupted Provider start forbids publication under the same 
   for (const proposal of [policy, file])
     expect((await apply(core, proposal, id)).body.code).toBe('recovery_required');
   await core.stop();
-  expect(effects(root, id)).toEqual({
+  expect(await effects(root, id)).toEqual({
     ...policyEffects,
     starts: 1,
     revisions: 0,
@@ -255,5 +265,5 @@ it('A-PRT-106: a broken Policy decision backlink is not a conflict or permission
   for (const proposal of [file, policy])
     expect((await apply(next, proposal, id)).body.code).toBe('recovery_required');
   await next.stop();
-  expect(effects(root, id)).toEqual({ ...policyEffects, links: 0 });
+  expect(await effects(root, id)).toEqual({ ...policyEffects, links: 0 });
 });

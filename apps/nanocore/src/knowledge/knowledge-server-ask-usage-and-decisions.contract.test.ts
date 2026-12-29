@@ -15,12 +15,12 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   type ModelRequest,
   startModelProvider,
   toolNames,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { issueToken } from '../test-support/outside-agent.js';
 import { page } from '../test-support/workspace-content.js';
@@ -59,9 +59,9 @@ const handIn = (answer: string, citationIds: string[], uncertainty: string | nul
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
   core = await start();
+  await configureModelProvider(core, team.administrator.session, provider);
   await joinWorkspace(core, team.workspaceId, team.owner, team.administrator);
 
   const workspaces = ok(await core.call('workspace.list', {}, team.owner.session)).items as Array<{

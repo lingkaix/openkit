@@ -1,16 +1,22 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { parse as parseJsonc } from 'jsonc-parser';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
-import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import {
+  applyStandingConfig,
+  type Core,
+  disposeCores,
+  ok,
+  readStandingConfig,
+  SERVER_RUNTIME_KEY,
+  seedTeam,
+  startCore,
+} from '../test-support/core-process.js';
 import { expectPromptToolAgreement } from '../test-support/internal-agent-prompts.js';
 import {
+  configureModelProvider,
   type ModelProvider,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { contentDigest, importFile } from '../test-support/workspace-content.js';
 
@@ -25,9 +31,9 @@ let shared: typeof own;
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  await configureModelProvider(core, team.administrator.session, provider);
   const { workspaceId, owner } = team;
   const open = async (input: object) => ({
     workspaceId,
@@ -163,18 +169,12 @@ it('offers the Assistant in the private conversation, and no new shared one', as
   const { targets: inPrivate, defaultTargetRef } = await targets({ threadId: own.threadId });
   expect(defaultTargetRef).toBe(targetRef);
   expect(inPrivate[0]).toMatchObject({ targetRef, availability: 'available' });
-  // Nothing on this server can run a Worker.
-  expect(inPrivate.at(-1)).toMatchObject({
-    targetRef: 'new-task-worker',
-    availability: 'unavailable',
-  });
   const inShared = await targets({ threadId: shared.threadId });
   expect(inShared.targets[0]).toMatchObject({ targetRef, availability: 'unavailable' });
 
   for (const [input, code] of [
     [{ ...shared, input: 'Hello' }, 'target_unavailable'],
     [{ input: 'Hello', targetRef: 'warm-worker:unknown:' }, 'target_missing'],
-    [{ input: 'Hello', targetRef: 'new-task-worker' }, 'target_unavailable'],
     [{ input: 'Hello', logicalModelId: 'unknown' }, 'model_not_allowed'],
   ] as const)
     expect(await submit(input)).toMatchObject({ status: 409, body: { code } });
@@ -185,26 +185,41 @@ it('offers the Assistant in the private conversation, and no new shared one', as
 
 it('explains why new-task-worker is unavailable when neither Workspace nor server sets a default Agent', async () => {
   const noDefault = await seedTeam();
-  const serverPath = join(noDefault.dataRoot, 'config', 'server.jsonc');
-  const serverConfig = parseJsonc(await readFile(serverPath, 'utf8')) as {
-    defaults?: { defaultAgentId?: string };
-  };
-  if (serverConfig.defaults) delete serverConfig.defaults.defaultAgentId;
-  await writeFile(serverPath, JSON.stringify(serverConfig));
-  const wsPath = join(
-    noDefault.dataRoot,
-    'workspaces',
-    noDefault.workspaceId,
-    'config',
-    'workspace.jsonc'
-  );
-  const wsConfig = parseJsonc(await readFile(wsPath, 'utf8')) as {
-    workspace?: { defaultAgentId?: string | null };
-  };
-  if (wsConfig.workspace) delete wsConfig.workspace.defaultAgentId;
-  await writeFile(wsPath, JSON.stringify(wsConfig));
-
   const isolated = await startCore({ dataRoot: noDefault.dataRoot, mode: 'server' });
+  const serverCurrent = await readStandingConfig(
+    isolated,
+    noDefault.administrator.session,
+    SERVER_RUNTIME_KEY
+  );
+  const defaults = { ...(serverCurrent.document?.defaults ?? {}) };
+  delete defaults.defaultAgentId;
+  await applyStandingConfig(
+    isolated,
+    noDefault.administrator.session,
+    SERVER_RUNTIME_KEY,
+    { ...serverCurrent.document, defaults },
+    serverCurrent,
+    'Clear the Server default Worker Agent.'
+  );
+  const workspaceKey = {
+    scopeKind: 'workspace' as const,
+    ownerId: noDefault.workspaceId,
+    kind: 'workspace.settings',
+    instanceId: 'default',
+  };
+  const workspaceCurrent = await readStandingConfig(
+    isolated,
+    noDefault.administrator.session,
+    workspaceKey
+  );
+  await applyStandingConfig(
+    isolated,
+    noDefault.administrator.session,
+    workspaceKey,
+    { ...workspaceCurrent.document, defaultAgentId: null },
+    workspaceCurrent,
+    'Clear the Workspace default Worker Agent.'
+  );
   const catalog = ok(
     await isolated.call(
       'conversation.targets',
@@ -224,4 +239,23 @@ it('explains why new-task-worker is unavailable when neither Workspace nor serve
   });
   expect(newTask.unavailableReason).toContain('workspace.defaultAgentId');
   expect(newTask.unavailableReason).toContain('defaults.defaultAgentId');
+  const privateThread = ok(
+    await isolated.call(
+      'thread.create',
+      { workspaceId: noDefault.workspaceId, name: 'Mine' },
+      noDefault.owner.session
+    )
+  );
+  expect(
+    await isolated.call(
+      'conversation.submit',
+      {
+        workspaceId: noDefault.workspaceId,
+        threadId: privateThread.id,
+        input: 'Hello',
+        targetRef: 'new-task-worker',
+      },
+      noDefault.owner.session
+    )
+  ).toMatchObject({ status: 409, body: { code: 'target_unavailable' } });
 });

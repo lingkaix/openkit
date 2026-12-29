@@ -11,9 +11,9 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   type ModelProvider,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import {
   endOfTask,
@@ -36,7 +36,9 @@ beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
   provider.answer = () => ({ text: 'Forty-two.' });
-  await useModelProvider(team.dataRoot, provider);
+  const setup = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  await configureModelProvider(setup, team.administrator.session, provider);
+  await setup.stop();
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
   workers = await seedWorkers(provider);
 });

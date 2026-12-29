@@ -1,24 +1,24 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import {
+  applyStandingConfig,
   type Core,
   disposeCores,
   ok,
   type Person,
+  readStandingConfig,
   runningCore,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
 import { expectPromptToolAgreement } from '../test-support/internal-agent-prompts.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   type ModelRequest,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { page } from '../test-support/workspace-content.js';
 
@@ -36,8 +36,8 @@ const start = () => startCore({ dataRoot: team.dataRoot, mode: 'server', identif
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
   core = await start();
+  await configureModelProvider(core, team.administrator.session, provider);
   await write('ferry', 'Ferry timetable', 'The ferry to the island leaves at nine.');
   await write('bread', 'Bread', 'Knead the dough for ten minutes.');
 });
@@ -301,20 +301,12 @@ it('Knowledge Manager: a question that a crash cut off ends, and its model is no
 
 it('Knowledge Manager: a question that takes too long fails with its own reason', async () => {
   await core.stop();
-  const gateway = JSON.parse(
-    await readFile(join(team.dataRoot, 'config', 'gateway.jsonc'), 'utf8')
-  ) as { defaultLogicalModelId?: string };
-  const profile = {
-    id: 'quick',
-    roleId: 'knowledge-manager',
-    preferredLogicalModelId: gateway.defaultLogicalModelId ?? 'core',
-    limits: { maxModelTurns: 8, maxToolCalls: 24, deadlineMs: 2_000 },
-  };
-  await writeFile(
-    join(team.dataRoot, 'config', 'internal-role-profiles.jsonc'),
-    JSON.stringify({ schemaVersion: 1, profiles: [profile] })
-  );
-  core = await start();
+  core = await startCore({
+    dataRoot: team.dataRoot,
+    mode: 'server',
+    identified: true,
+    shorterWaits: { overMs: 240_000, by: 30 },
+  });
   provider.answer = () => ({ text: 'Thinking', hold: true });
   const failed = await call('knowledge.ask', { question: 'When does the ferry leave?' });
   expect(failed).toMatchObject({ status: 422, body: { code: 'knowledge_query_failed' } });
@@ -323,6 +315,8 @@ it('Knowledge Manager: a question that takes too long fails with its own reason'
     status: 'failed',
     error: { code: 'knowledge_manager_timeout' },
   });
+  await core.stop();
+  core = await start();
 });
 
 it.each([30_720, 40_960, undefined])(
@@ -336,25 +330,47 @@ it.each([30_720, 40_960, undefined])(
     provider.answer = reader('It leaves at nine.', 'island ferry');
     for (const order of [...models.map((model) => [model]), models, models.toReversed()]) {
       await core.stop();
-      await useModelProvider(team.dataRoot, provider, {
-        models,
-        defaultModel: models[0],
-        modelMetadata: Object.fromEntries(
-          Object.entries(limits).map(([model, limit]) => [model, { limit, tool_call: true }])
-        ),
-      });
-      const path = join(team.dataRoot, 'config', 'gateway.jsonc');
-      const gateway = JSON.parse(await readFile(path, 'utf8'));
-      const targetId = gateway.defaultLogicalModelId ?? 'core';
-      const targetModel = gateway.logicalModels.find(({ id }: { id: string }) => id === targetId);
-      targetModel.contextManagement = [{ type: 'compaction', compactThreshold: 16_384 }];
-      targetModel.routes = order.map((model) => ({
-        id: `${targetId}-${model}`,
-        providerProfileId: 'provider_stand_in',
-        providerModel: model,
-      }));
-      await writeFile(path, JSON.stringify(gateway));
       core = await start();
+      await configureModelProvider(core, team.administrator.session, provider, {
+        models: ['stand-in-model', ...models],
+        defaultModel: models[0],
+        modelMetadata: {
+          'stand-in-model': { limit: { context: 200_000 }, tool_call: true },
+          ...Object.fromEntries(
+            Object.entries(limits).map(([model, limit]) => [model, { limit, tool_call: true }])
+          ),
+        },
+      });
+      const gatewayKey = {
+        scopeKind: 'server' as const,
+        ownerId: 'server',
+        kind: 'gateway',
+        instanceId: 'default',
+      };
+      const gateway = await readStandingConfig(core, team.administrator.session, gatewayKey);
+      const targetId = gateway.document.defaultLogicalModelId ?? 'core';
+      const logicalModels = gateway.document.logicalModels.map(
+        (model: { id: string; contextManagement?: unknown; routes?: unknown }) =>
+          model.id === targetId
+            ? {
+                ...model,
+                contextManagement: [{ type: 'compaction', compactThreshold: 16_384 }],
+                routes: order.map((providerModel) => ({
+                  id: `${targetId}-${providerModel}`,
+                  providerProfileId: 'provider_stand_in',
+                  providerModel,
+                })),
+              }
+            : model
+      );
+      await applyStandingConfig(
+        core,
+        team.administrator.session,
+        gatewayKey,
+        { ...gateway.document, logicalModels },
+        gateway,
+        'Route the Knowledge Manager model window for this case.'
+      );
       const answer = ok(await call('knowledge.ask', { question: 'When does the ferry leave?' }));
       expect(answer.answer).toBe('It leaves at nine.');
     }

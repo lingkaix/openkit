@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import { workspaceGenerationPath } from '../storage/fs-layout.js';
@@ -9,22 +9,25 @@ import {
   arrangePersonRestriction,
 } from '../test-support/conversation-policy.js';
 import {
+  applyStandingConfig,
   type Core,
   copyRoot,
   disposeCores,
   ok,
+  openSession,
   type Person,
+  readStandingConfig,
   runningCore,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   type ModelRequest,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { page } from '../test-support/workspace-content.js';
 
@@ -46,9 +49,9 @@ const start = () => startCore({ dataRoot: team.dataRoot, mode: 'server', identif
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
   core = await start();
+  await configureModelProvider(core, team.administrator.session, provider);
 });
 beforeEach(() => {
   provider.requests.length = 0;
@@ -276,11 +279,26 @@ it('A-POL-59: what comes from something that the person forgot is not shown, not
 
 it('Personal Memory: publishes on the authority that the person gave, and an edit of times alone is no change', async () => {
   await core.stop();
-  const path = join(team.dataRoot, 'users', team.owner.userId, 'config', 'user.jsonc');
-  const config = JSON.parse(await readFile(path, 'utf8'));
-  config.knowledgeMaintenance = { enabled: true, reviewRequiredPageIds: ['bread'] };
-  await writeFile(path, JSON.stringify(config));
   core = await start();
+  const key = {
+    scopeKind: 'user' as const,
+    ownerId: team.owner.userId,
+    kind: 'user.preferences',
+    instanceId: 'default',
+  };
+  const owner = await openSession(core, 'owner');
+  const current = await readStandingConfig(core, team.administrator.session, key);
+  await applyStandingConfig(
+    core,
+    owner.session,
+    key,
+    {
+      ...(current.document ?? { schemaVersion: 1, workspaces: [] }),
+      knowledgeMaintenance: { enabled: true, reviewRequiredPageIds: ['bread'] },
+    },
+    current,
+    'Publish personal Memory maintenance authority.'
+  );
   const before = await read('tea');
   const readTea = (_: Any, request: ModelRequest) => {
     const { pageId } = given(request).pages.find(({ path }: Any) => path === 'tea.md');

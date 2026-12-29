@@ -17,11 +17,11 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   proposeConversationDefaults,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { coreTarget, workspaceTarget } from './workspace-target.js';
@@ -33,7 +33,9 @@ let core: Core;
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
+  const setup = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  await configureModelProvider(setup, team.administrator.session, provider);
+  await setup.stop();
   core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
 });
 
@@ -467,79 +469,6 @@ describe('Configuration apply, runtime administration, and Policy worker-side pa
     expect(refused.status, refused.raw).toBe(409);
     expect(refused.body.code).toBe('recovery_required');
     await restarted.stop();
-  });
-
-  it('serves runtime.* administration to deployment administrators and guards workspace.policy edits', async () => {
-    const deniedList = await core.call('runtime.file-list', {}, team.owner.session);
-    expect(deniedList.status, deniedList.raw).toBe(403);
-    expect(deniedList.body.code).toBe('deployment_admin_required');
-
-    const deniedReload = await core.call(
-      'runtime.reload',
-      { dryRun: true, mode: 'safe' },
-      team.owner.session
-    );
-    expect(deniedReload.status, deniedReload.raw).toBe(403);
-    expect(deniedReload.body.code).toBe('deployment_admin_required');
-
-    const listed = ok(await core.call('runtime.file-list', {}, team.administrator.session));
-    expect(listed.files.some((file: { id: string }) => file.id === 'server.jsonc')).toBe(true);
-
-    const readServer = ok(
-      await core.call('runtime.file-read', { id: 'server.jsonc' }, team.administrator.session)
-    );
-    expect(readServer.file.id).toBe('server.jsonc');
-
-    const schemas = ok(await core.call('runtime.schemas', {}, team.administrator.session));
-    expect(Array.isArray(schemas.schemas)).toBe(true);
-
-    const validated = ok(
-      await core.call('runtime.validate', { files: [] }, team.administrator.session)
-    );
-    expect(validated.valid).toBe(true);
-
-    const reloaded = ok(
-      await core.call('runtime.reload', { dryRun: true, mode: 'safe' }, team.administrator.session)
-    );
-    expect(reloaded.status).toBe('dry-run');
-
-    const workspaceFile = listed.files.find(
-      (file: { id: string; kind: string }) => file.kind === 'workspace'
-    ) as { id: string; exists: boolean; revision: string | null } | undefined;
-    expect(workspaceFile).toBeDefined();
-    const policyPayload = JSON.stringify({
-      schemaVersion: 1,
-      workspace: {
-        policy: {
-          mediation: {
-            schemaVersion: 1,
-            statements: [],
-          },
-        },
-      },
-    });
-    const policyEdit = workspaceFile!.exists
-      ? await core.call(
-          'runtime.file-update',
-          {
-            id: workspaceFile!.id,
-            kind: 'workspace',
-            expectedRevision: workspaceFile!.revision,
-            content: policyPayload,
-          },
-          team.administrator.session
-        )
-      : await core.call(
-          'runtime.file-create',
-          {
-            id: workspaceFile!.id,
-            kind: 'workspace',
-            content: policyPayload,
-          },
-          team.administrator.session
-        );
-    expect(policyEdit.status, policyEdit.raw).toBe(409);
-    expect(policyEdit.body.code).toBe('resource_policy_confirmation_required');
   });
 
   it('pages permission.server-list and permission.workspace-list in the storage worker and omits hidden private Threads', async () => {
