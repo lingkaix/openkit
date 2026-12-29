@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /** Run the pinned workflow linters without printing credential values. actionlint may include a short workflow snippet. */
 import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -38,6 +39,14 @@ export function checkWorkflows({ repoRoot = process.cwd(), all = false, files } 
   const watches = (file) =>
     file.startsWith('.github/workflows/') || file === '.github/actionlint.yaml';
   if (!all && !(files ?? changedFiles({ repoRoot })).some(watches)) return;
+  const ci = resolve(repoRoot, '.github/workflows/ci.yml');
+  if (
+    existsSync(ci) &&
+    readFileSync(ci, 'utf8')
+      .split('\n')
+      .some((line) => line.trim() === 'run: pnpm -w test:e2e:web')
+  )
+    throw Error('Retired unsharded Web run in ci.yml: pnpm -w test:e2e:web. Allowed jobs: []');
   // Offline lint needs no credentials. In particular, an empty token is not an unset token.
   const env = { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, ZIZMOR_OFFLINE: 'true' };
   requireTool('zizmor', env);

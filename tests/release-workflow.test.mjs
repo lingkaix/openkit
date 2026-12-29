@@ -1710,6 +1710,54 @@ test('Cargo target cache retains the image-owned dictionary build output with it
   assert.ok(cache.with.path.trim().split('\n').includes(dictionary));
 });
 
+test('Web browser jobs keep their siblings and diagnostics and gate one candidate observation', (t) => {
+  const shards = workflow.jobs['web-e2e-shards'];
+  const gate = workflow.jobs['web-e2e'];
+  assert.equal(gate.needs, 'web-e2e-shards');
+  assert.equal(shards.if, gate.if);
+  assert.equal(shards.strategy['fail-fast'], false);
+  assert.ok(!shards['continue-on-error']);
+  assert.equal(shards['timeout-minutes'], 40);
+  const run = step(shards, 'Run Web browser e2e');
+  assert.ok(run['timeout-minutes'] < shards['timeout-minutes']);
+  assert.ok(!run['continue-on-error']);
+  assert.equal(run.env.SHARD, actionExpression('matrix.shard'));
+  assert.equal(run.env.TOTAL, actionExpression('strategy.job-total'));
+  // A successful log writer must not turn a failed shard into a successful job.
+  const cwd = mkdtempSync(join(tmpdir(), 'openkit-web-shard-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const failure = spawnSync(
+    run.shell,
+    [
+      '-ec',
+      `pnpm() { return 0; }
+      sh() { echo "$@"; return 7; }
+      ${run.run}`,
+    ],
+    { cwd, env: { SHARD: '2', TOTAL: '3' }, encoding: 'utf8' }
+  );
+  assert.equal(failure.status, 7, failure.stderr);
+  assert.match(
+    readFileSync(join(cwd, 'web-e2e.log'), 'utf8'),
+    /ci-shard-run\.sh .*ci-l0-l2\.mjs --run web-e2e --shard 2\/3/u
+  );
+  const upload = step(shards, 'Upload Web Playwright artifacts');
+  assert.equal(upload.if, 'failure() || cancelled()');
+  assert.ok(upload.with.name.includes(actionExpression('matrix.shard')));
+  assert.ok(upload.with.name.includes(actionExpression('github.run_attempt')));
+  assert.ok(upload.with.path.includes('apps/web/test-results/'));
+  assert.ok(upload.with.path.includes('web-e2e.log'));
+
+  const check = gate.steps[0];
+  assert.equal(check.env.SHARDS_RESULT, actionExpression('needs.web-e2e-shards.result'));
+  for (const result of ['success', 'skipped', 'failure', 'cancelled', '']) {
+    const { status } = spawnSync('sh', ['-ec', check.run], { env: { SHARDS_RESULT: result } });
+    assert.equal(status === 0, result === 'success', result);
+  }
+  const failed = pushJobResults('refs/heads/main', { enabled: 'true' }, 'web-e2e-shards');
+  assert.equal(failed['candidate-registry'], 'skipped');
+});
+
 test('registry admission runs only after the complete gates, with read-only package authority', () => {
   const job = workflow.jobs['candidate-registry'];
   assert.deepEqual(job.permissions, { contents: 'read', actions: 'read', packages: 'read' });

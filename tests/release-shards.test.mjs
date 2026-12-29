@@ -311,6 +311,38 @@ test('each static group runs every selected task and propagates command failure'
   assert.throws(() => runShard('unknown'), /Unknown/);
 });
 
+test('the Web matrix covers every discovered Playwright file and case exactly once', () => {
+  const { jobs } = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
+  const shards = jobs['web-e2e-shards']?.strategy.matrix.shard;
+  assert.ok(shards?.length > 1, 'L4 needs parallel browser jobs');
+
+  // Compare complete suites, including nested cases, against the same unfiltered Web config.
+  function discover(options) {
+    const list = spawnSync(
+      process.execPath,
+      ['node_modules/@playwright/test/cli.js', 'test', ...options, '--list', '--reporter=json'],
+      { cwd: 'apps/web', encoding: 'utf8' }
+    );
+    assert.equal(list.status, 0, list.stderr);
+    const report = JSON.parse(list.stdout);
+    assert.deepEqual(report.errors, []);
+    assert.ok(report.suites.length > 0);
+    return report.suites;
+  }
+  const scheduled = [];
+  for (const index of shards) {
+    runShard('web-e2e', {
+      webShard: `${index}/${shards.length}`,
+      execute(args) {
+        assert.deepEqual(args.slice(0, 3), ['pnpm', '-w', 'test:e2e:web']);
+        scheduled.push(...discover(args.slice(3)));
+      },
+    });
+  }
+  const byFile = (a, b) => Buffer.compare(Buffer.from(a.file), Buffer.from(b.file));
+  assert.deepEqual(scheduled.sort(byFile), discover([]).sort(byFile));
+});
+
 test('aggregate refuses every missing, duplicate, failed, cancelled and skipped shard', () => {
   const names = shardPlan().map((s) => s.id);
   const results = names.map((id) => ({

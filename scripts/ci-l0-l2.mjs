@@ -142,7 +142,7 @@ export function requireShardResults(
 function command(args, root) {
   const result = spawnSync(args[0], args.slice(1), { cwd: root, stdio: 'inherit' });
   if (result.error || result.signal || result.status !== 0)
-    throw Error(`L0-L2 shard command failed: ${args[0]}`);
+    throw Error(`CI shard command failed: ${args[0]}`);
 }
 
 /** The workflow decides whether its shards and merges collect coverage; an unknown value stops them. */
@@ -159,6 +159,7 @@ export function runShard(
     root = process.cwd(),
     inventoryOnly = false,
     workers = 2,
+    webShard,
     measuresCoverage = true,
     execute = command,
     runPackage = packageSuite,
@@ -166,6 +167,12 @@ export function runShard(
     runCoverage = coveredSuite,
   } = {}
 ) {
+  if (id === 'web-e2e') {
+    // Playwright owns discovery and file grouping. A missing selector would run the whole suite.
+    if (!webShard) throw Error('Web e2e requires --shard INDEX/TOTAL');
+    execute(['pnpm', '-w', 'test:e2e:web', `--shard=${webShard}`, '--reporter=list'], root);
+    return;
+  }
   const shard = shardPlan(root).find((s) => s.id === id);
   if (!shard) throw Error('Unknown L0-L2 shard');
   const nanoCore = shard.owners[0] === '@openkit/nanocore';
@@ -275,6 +282,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       );
       command([process.execPath, 'scripts/check-generated-files.mjs', '--bundle'], process.cwd());
     } else if (
+      args.length === 4 &&
+      args[0] === '--run' &&
+      args[1] === 'web-e2e' &&
+      args[2] === '--shard'
+    ) {
+      runShard(args[1], { webShard: args[3] });
+    } else if (
       args[0] === '--run' &&
       (args.length === 2 || (args.length === 4 && args[2] === '--workers'))
     ) {
@@ -290,7 +304,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       );
     } else {
       throw Error(
-        'Usage: node scripts/ci-l0-l2.mjs --matrix | --coverage-matrix | --prepare | --latency | --run ID [--workers N] | --artifact-ids [COVERAGE_OWNER] | --merge-coverage ID | --join DIRECTORY'
+        'Usage: node scripts/ci-l0-l2.mjs --matrix | --coverage-matrix | --prepare | --latency | --run ID [--workers N] | --run web-e2e --shard INDEX/TOTAL | --artifact-ids [COVERAGE_OWNER] | --merge-coverage ID | --join DIRECTORY'
       );
     }
   } catch (error) {
