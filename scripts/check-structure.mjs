@@ -336,6 +336,29 @@ function main() {
           );
         const byteRoute = 'apps/nanocore/src/hosts/nanohost-transport-objects.ts';
         const routeSource = readFileSync(join(REPO_ROOT, byteRoute), 'utf8');
+        const hostSource = 'apps/nanohost/src';
+        const retiredHostPaths = [
+          [
+            'session/nanocore_session.rs',
+            /\b(?:EFFECT_PATHS|poll_effect_command|submit_effect_result|submit_file_export_result|submit_workspace_collect_result|fetch_image_build_input)\b/u,
+          ],
+          ['exec_core/host_control.rs', /\bcompute_admission_budget\b/u],
+          ['exec_core/kernel.rs', /\b(?:decide_desired_with_budgets|core_remaining_ms)\b/u],
+        ];
+        for (const [file, pattern] of retiredHostPaths) {
+          const match = readFileSync(join(REPO_ROOT, hostSource, file), 'utf8').match(pattern);
+          if (match) throw Error(`${file}: retired ${match[0]}. Allowed modules: []`);
+        }
+        const outsideHost = 'apps/nanocore/src/test-support/outside-host.ts';
+        const literalRoute =
+          /(?:input\.app\.all|this\.forward)\(\s*['"`]\/api\/nanohost\/transport\/objects\//u;
+        if (
+          literalRoute.test(routeSource) ||
+          literalRoute.test(readFileSync(join(REPO_ROOT, outsideHost), 'utf8'))
+        )
+          throw Error(
+            'Use Worker Protocol object routes for registration and replay. Literal calls allowed in these modules: []'
+          );
         const retiredPaths = ['function isNormalizedRelativePath(', 'encoded.length > 1536'].filter(
           (literal) => routeSource.includes(literal)
         );
