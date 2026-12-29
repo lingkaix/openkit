@@ -5,9 +5,7 @@ These are the rules for every agent that works in this repository. Read this fil
 Each rule derives from the engineer's two intent documents: `docs/product-vision.md` (product intent) and `docs/engineering-doctrine.md` (engineering intent). Role details are in `docs/roles/`. Path-only rules are in the local `AGENTS.md` of that path.
 
 Rule row format: `ID | rule | enforced-by | traces to`.
-- enforced-by: `check:<name>` (the check exists), `to-build:<name>` (a check to build at landing), `judgment` (the prose stays; the ablation eval tests it).
 - traces to: doctrine principle IDs `D-P1`..`D-P18`, doctrine sections (`PREM` = Premises of the Method, `RT-n` = ranked trade-off n, `NG` = Non-goals, `WCW` = Who Controls What, `FLOW` = How Intent Flows Down), or a product-vision section (`PV:<section>`). A rule with no trace is a deletion candidate.
-- A `to-build` rule follows P-30 until its check blocks.
 
 ## Terms
 
