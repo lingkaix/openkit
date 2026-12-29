@@ -488,6 +488,7 @@ export interface ConfigValidateTextResult {
   readonly widening: boolean;
   readonly nonLockoutOk: boolean;
   readonly errors: readonly string[];
+  readonly currentReadSet?: ConfigReadSet | undefined;
   readonly readSet?: ConfigReadSet | undefined;
 }
 
@@ -2912,6 +2913,7 @@ function makeValidateTextSpec<TFamily extends 'core' | 'workspace' | 'user'>(
           );
         }
         const documentDigest = descriptor.computeDocumentDigest(parsed.document);
+        let currentReadSet: ConfigReadSet | undefined;
         let readSet: ConfigReadSet | undefined;
         let depUnavailable: readonly string[] = [];
         const singleStaged = new Map<string, StagedResultingEntry>([
@@ -2926,6 +2928,22 @@ function makeValidateTextSpec<TFamily extends 'core' | 'workspace' | 'user'>(
           ],
         ]);
         try {
+          if (current && !current.removed && current.document !== null) {
+            const currentDepCheck = resolveAndValidateDependenciesInTx({
+              sql,
+              coreTx: family === 'core' ? ctx.tx : ctx.coreTx,
+              staged: new Map(),
+              key: input.key,
+              nextDoc: current.document,
+              previousDoc: current.document,
+              remove: false,
+            });
+            currentReadSet = {
+              expectedRevision: current.revisionId,
+              targetGeneration,
+              dependencies: [...currentDepCheck.resolvedDependencies],
+            };
+          }
           const depCheck = resolveAndValidateDependenciesInTx({
             sql,
             coreTx: family === 'core' ? ctx.tx : ctx.coreTx,
@@ -2963,6 +2981,7 @@ function makeValidateTextSpec<TFamily extends 'core' | 'workspace' | 'user'>(
           widening: diff.widening,
           nonLockoutOk: diff.nonLockoutOk,
           errors,
+          ...(currentReadSet ? { currentReadSet } : {}),
           ...(readSet ? { readSet } : {}),
         };
       } catch (error) {

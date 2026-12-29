@@ -1,7 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
   type ConfigReadSet,
-  type ConfigReadSetDependency,
   type ConfigurationCandidateArtifact,
   ConfigurationCandidateArtifactSchema,
   type ProposeAdministrationConfigurationRequest,
@@ -154,10 +153,6 @@ function assertReadSetPresentAndAligned(request: {
   return request.readSet;
 }
 
-function dependencyIdentityKey(dep: ConfigReadSetDependency): string {
-  return JSON.stringify([dep.kind, dep.target]);
-}
-
 async function resolveProposalReadSetThroughCore(
   dataRoot: string,
   key: ConfigEntityKey,
@@ -175,28 +170,15 @@ async function resolveProposalReadSetThroughCore(
       allowChannelRefusalRemoval: true,
     }
   );
-  if (!validation.valid || !validation.readSet) {
+  if (!validation.valid || !validation.readSet || !validation.currentReadSet) {
     fail('configuration_dependency_unavailable');
   }
-  if (validation.readSet.targetGeneration !== reviewedReadSet.targetGeneration) {
+  if (!isDeepStrictEqual(reviewedReadSet, validation.currentReadSet)) {
     throw new RuntimeConfigFileServiceError(
       'config_read_set_conflict',
       'The reviewed configuration revision, installation generation, or dependencies changed. Read the current configuration and propose again.',
       409
     );
-  }
-  const resolvedById = new Map(
-    validation.readSet.dependencies.map((dep) => [dependencyIdentityKey(dep), dep] as const)
-  );
-  for (const reviewedDep of reviewedReadSet.dependencies) {
-    const resolvedDep = resolvedById.get(dependencyIdentityKey(reviewedDep));
-    if (resolvedDep && !isDeepStrictEqual(reviewedDep, resolvedDep)) {
-      throw new RuntimeConfigFileServiceError(
-        'config_read_set_conflict',
-        'A reviewed configuration dependency changed. Read the current configuration and propose again.',
-        409
-      );
-    }
   }
   return {
     expectedRevision: reviewedReadSet.expectedRevision,
