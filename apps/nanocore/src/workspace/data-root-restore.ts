@@ -17,6 +17,7 @@ import {
   type DataRootLock,
   DataRootLockError,
   dataRootLockPath,
+  promoteAdmissionDataRootLock,
   rebindDataRootLock,
   releaseReplacedDataRootLock,
   retainDataRootLock,
@@ -95,6 +96,10 @@ export interface RestoreDataRootBackupInput {
   stagingRoot?: string;
   /** Exclusive target lock whose ownership restore extends to the staged publication inode. */
   targetLock?: DataRootLock;
+  /** Admission lock held before backup admission and promoted under same-process replacement exclusion. */
+  admissionLock?: DataRootLock;
+  /** When true, promotes `admissionLock` (or acquires a new runtime lock) under replacement exclusion. */
+  promoteTargetLock?: boolean;
   /** Whether the target held existing deployment data before the CLI created its lock directory. */
   replaceExistingTarget?: boolean;
   /** Explicit replaced Data Root path or `'none'` when the target does not identify the same deployment. */
@@ -118,6 +123,11 @@ interface RestoreInProgressMarker {
  * an existing deployment.
  */
 export function hasExistingDataRootContent(dataRoot: string): boolean {
+  return hasDataRootContentExceptLock(dataRoot, false);
+}
+
+/** True when `dataRoot` holds any file/non-directory entry (optionally ignoring only `server/runtime/nanocore.lock`). */
+function hasDataRootContentExceptLock(dataRoot: string, ignoreRuntimeLock: boolean): boolean {
   let entry: fsSync.Stats | undefined;
   try {
     entry = fsSync.lstatSync(dataRoot, { throwIfNoEntry: false });
@@ -126,6 +136,7 @@ export function hasExistingDataRootContent(dataRoot: string): boolean {
   }
   if (!entry) return false;
   if (!entry.isDirectory()) return true;
+  const runtimeLockPath = ignoreRuntimeLock ? dataRootLockPath(dataRoot) : null;
   const pending = [dataRoot];
   while (pending.length > 0) {
     const current = pending.pop()!;
@@ -135,7 +146,7 @@ export function hasExistingDataRootContent(dataRoot: string): boolean {
         const stat = fsSync.lstatSync(childPath);
         if (stat.isDirectory()) {
           pending.push(childPath);
-        } else {
+        } else if (!(runtimeLockPath !== null && childPath === runtimeLockPath && stat.isFile())) {
           return true;
         }
       }
@@ -211,30 +222,30 @@ export async function restoreAdmittedDataRootBackup(
   );
   assertDataRootRestoreRecoveryClear(input.dataRoot);
 
-  const replaceExistingTarget =
-    input.replaceExistingTarget ?? hasExistingDataRootContent(input.dataRoot);
-
   const swapState: {
+    replaceExistingTarget: boolean;
     predecessor: 'original' | 'unacknowledged' | 'moved';
     published: boolean;
   } = {
+    replaceExistingTarget: false,
     predecessor: 'original',
     published: false,
   };
+  let activeTargetLock: DataRootLock | undefined = input.targetLock;
+  let promotedTargetLock: DataRootLock | undefined;
   let directTargetLock: DataRootLock | undefined;
   let publicationLock: DataRootLock | undefined;
   let replacesLock: DataRootLock | undefined;
   let releaseTargetLockRetention: (() => void) | undefined;
   let targetLockReleased = false;
-  let reconciliation: RestoreReconciliationReport;
-  const moveAsidePath = replaceExistingTarget ? replacedRoot : emptyLockShell;
+  let reconciliation!: RestoreReconciliationReport;
 
   try {
-    if (input.targetLock) {
-      const retention = retainDataRootLock(input.targetLock, input.dataRoot);
-      if (!retention) throw new Error('Restore target lock does not match the target data root.');
-      releaseTargetLockRetention = retention;
-    } else if (fsSync.lstatSync(input.dataRoot, { throwIfNoEntry: false })?.isDirectory()) {
+    if (
+      !activeTargetLock &&
+      !input.admissionLock &&
+      fsSync.lstatSync(input.dataRoot, { throwIfNoEntry: false })?.isDirectory()
+    ) {
       try {
         directTargetLock = acquireAdmissionDataRootLock(input.dataRoot);
       } catch (lockError) {
@@ -248,77 +259,123 @@ export async function restoreAdmittedDataRootBackup(
       }
     }
 
-    ensureCanonicalDirectory(targetParent, 0o777, 'retry-creation');
-    if (stagingParent !== targetParent)
-      ensureCanonicalDirectory(stagingParent, 0o777, 'retry-creation');
+    await withDataRootReplacementExclusion(input.dataRoot, async () => {
+      swapState.replaceExistingTarget =
+        input.replaceExistingTarget ?? hasExistingDataRootContent(input.dataRoot);
 
-    // Resolve --replaces before copying so bad sources fail fast and free-space checks include private inspection copies.
-    const replacesSource = resolveReplacesSource({
-      backupRoot,
-      dataRoot: input.dataRoot,
-      stagingRoot,
-      replaceExistingTarget,
-      sourceDeploymentId: verified.manifest.sourceDeploymentId,
-      replaces: input.replaces,
-    });
-
-    // Remove any leftover staging tree from an interrupted copy before measuring free disk space.
-    fsSync.rmSync(stagingRoot, { recursive: true, force: true });
-    await assertRestoreFreeSpace(stagingParent, backupRoot, verified, replacesSource.replacedPath);
-    copyBackupTree(backupRoot, stagingRoot);
-
-    try {
-      if (
-        readDataRootLayoutMarker(stagingRoot).deploymentId !== verified.manifest.sourceDeploymentId
-      )
-        throw new Error('Backup manifest deployment does not match the staged Data Root.');
-      await prepareStagedDatabases(stagingRoot, verified.manifest.contentInventory);
-      if (replacesSource.mode === 'target') {
-        await assertTargetOwnersCovered(verified.manifest.contentInventory, input.dataRoot);
-      }
-      if (replacesSource.lockDistinctPath) {
-        assertPathOutsideRoot(
-          replacesSource.lockDistinctPath,
-          stagingRoot,
-          'Replaced data root must be outside the restore staging root.'
-        );
-        assertPathOutsideRoot(
-          replacesSource.lockDistinctPath,
-          backupRoot,
-          'Replaced data root must be outside the backup root.'
-        );
-        assertPathOutsideRoot(
-          replacesSource.lockDistinctPath,
-          replacedRoot,
-          'Replaced data root must be separate from the newly kept replaced data root.'
-        );
+      if (input.promoteTargetLock && !activeTargetLock) {
+        const lockPath = dataRootLockPath(input.dataRoot);
         try {
-          replacesLock = acquireReadOnlyDataRootLock(replacesSource.lockDistinctPath);
+          if (input.admissionLock) {
+            promotedTargetLock = promoteAdmissionDataRootLock(input.admissionLock, input.dataRoot, {
+              bootId: randomUUID(),
+            });
+          } else {
+            ensureCanonicalDirectory(dirname(lockPath), 0o777, 'retry-creation');
+            promotedTargetLock = acquireDataRootLock(input.dataRoot, { bootId: randomUUID() });
+            if (
+              !swapState.replaceExistingTarget &&
+              hasDataRootContentExceptLock(input.dataRoot, true)
+            ) {
+              swapState.replaceExistingTarget = true;
+            }
+          }
+          activeTargetLock = promotedTargetLock;
         } catch (lockError) {
           if (lockError instanceof DataRootLockError) {
             throw new Error(
-              `Refusing to restore because the replaced Data Root appears to be in use by NanoCore: ${replacesSource.lockDistinctPath}`,
+              `Refusing to restore while NanoCore appears to be running: ${lockPath}`,
               { cause: lockError }
             );
           }
           throw lockError;
         }
       }
-      const backupCreatedAt = verified.manifest.backupCompletedAt ?? verified.manifest.createdAt;
-      reconciliation = await reconcileStagedRestoreEndings({
-        stagingRoot,
-        replacesSource,
-        backupId: verified.manifest.id,
-        backupCreatedAt,
-        backupStartedAt: verified.manifest.backupStartedAt ?? verified.manifest.createdAt,
-        allowBackupAccessFor: input.allowBackupAccessFor,
-      });
-      if (input.targetLock) {
-        const publicationLockPath = dataRootLockPath(stagingRoot);
-        ensureCanonicalDirectory(dirname(publicationLockPath), 0o777, 'retry-creation');
-        publicationLock = acquireDataRootLock(stagingRoot, { bootId: randomUUID() });
+
+      if (activeTargetLock) {
+        const retention = retainDataRootLock(activeTargetLock, input.dataRoot);
+        if (!retention) throw new Error('Restore target lock does not match the target data root.');
+        releaseTargetLockRetention = retention;
       }
-      await withDataRootReplacementExclusion(input.dataRoot, async () => {
+
+      const moveAsidePath = swapState.replaceExistingTarget ? replacedRoot : emptyLockShell;
+
+      ensureCanonicalDirectory(targetParent, 0o777, 'retry-creation');
+      if (stagingParent !== targetParent)
+        ensureCanonicalDirectory(stagingParent, 0o777, 'retry-creation');
+
+      // Resolve --replaces under exclusion before copying so bad sources fail fast and free-space checks include private inspection copies.
+      const replacesSource = resolveReplacesSource({
+        backupRoot,
+        dataRoot: input.dataRoot,
+        stagingRoot,
+        replaceExistingTarget: swapState.replaceExistingTarget,
+        sourceDeploymentId: verified.manifest.sourceDeploymentId,
+        replaces: input.replaces,
+      });
+
+      // Remove any leftover staging tree from an interrupted copy before measuring free disk space.
+      fsSync.rmSync(stagingRoot, { recursive: true, force: true });
+      await assertRestoreFreeSpace(
+        stagingParent,
+        backupRoot,
+        verified,
+        replacesSource.replacedPath
+      );
+      copyBackupTree(backupRoot, stagingRoot);
+
+      try {
+        if (
+          readDataRootLayoutMarker(stagingRoot).deploymentId !==
+          verified.manifest.sourceDeploymentId
+        )
+          throw new Error('Backup manifest deployment does not match the staged Data Root.');
+        await prepareStagedDatabases(stagingRoot, verified.manifest.contentInventory);
+        if (replacesSource.mode === 'target') {
+          await assertTargetOwnersCovered(verified.manifest.contentInventory, input.dataRoot);
+        }
+        if (replacesSource.lockDistinctPath) {
+          assertPathOutsideRoot(
+            replacesSource.lockDistinctPath,
+            stagingRoot,
+            'Replaced data root must be outside the restore staging root.'
+          );
+          assertPathOutsideRoot(
+            replacesSource.lockDistinctPath,
+            backupRoot,
+            'Replaced data root must be outside the backup root.'
+          );
+          assertPathOutsideRoot(
+            replacesSource.lockDistinctPath,
+            replacedRoot,
+            'Replaced data root must be separate from the newly kept replaced data root.'
+          );
+          try {
+            replacesLock = acquireReadOnlyDataRootLock(replacesSource.lockDistinctPath);
+          } catch (lockError) {
+            if (lockError instanceof DataRootLockError) {
+              throw new Error(
+                `Refusing to restore because the replaced Data Root appears to be in use by NanoCore: ${replacesSource.lockDistinctPath}`,
+                { cause: lockError }
+              );
+            }
+            throw lockError;
+          }
+        }
+        const backupCreatedAt = verified.manifest.backupCompletedAt ?? verified.manifest.createdAt;
+        reconciliation = await reconcileStagedRestoreEndings({
+          stagingRoot,
+          replacesSource,
+          backupId: verified.manifest.id,
+          backupCreatedAt,
+          backupStartedAt: verified.manifest.backupStartedAt ?? verified.manifest.createdAt,
+          allowBackupAccessFor: input.allowBackupAccessFor,
+        });
+        if (activeTargetLock) {
+          const publicationLockPath = dataRootLockPath(stagingRoot);
+          ensureCanonicalDirectory(dirname(publicationLockPath), 0o777, 'retry-creation');
+          publicationLock = acquireDataRootLock(stagingRoot, { bootId: randomUUID() });
+        }
         try {
           invalidateWorkspaceLifecycleProjection(input.dataRoot);
           if (!(await canonicalDatabasesAreAtRest(stagingRoot))) {
@@ -334,7 +391,7 @@ export async function restoreAdmittedDataRootBackup(
 
           writeRestoreInProgressMarker(inProgressPath, {
             dataRoot: resolve(input.dataRoot),
-            replacedRoot: replaceExistingTarget ? resolve(replacedRoot) : null,
+            replacedRoot: swapState.replaceExistingTarget ? resolve(replacedRoot) : null,
             stagingRoot: resolve(stagingRoot),
             backupId: verified.manifest.id,
           });
@@ -343,8 +400,8 @@ export async function restoreAdmittedDataRootBackup(
           if (fsSync.existsSync(input.dataRoot)) {
             fsSync.renameSync(input.dataRoot, moveAsidePath);
             swapState.predecessor = 'unacknowledged';
-            if (input.targetLock) rebindDataRootLock(input.targetLock, moveAsidePath);
-            if (replaceExistingTarget) enforcePrivateDirectoryMode(replacedRoot);
+            if (activeTargetLock) rebindDataRootLock(activeTargetLock, moveAsidePath);
+            if (swapState.replaceExistingTarget) enforcePrivateDirectoryMode(replacedRoot);
             syncCanonicalDirectory(targetParent);
             swapState.predecessor = 'moved';
           }
@@ -354,7 +411,7 @@ export async function restoreAdmittedDataRootBackup(
         } catch (error) {
           if (swapState.published) {
             const keptDetail =
-              replaceExistingTarget && swapState.predecessor === 'moved'
+              swapState.replaceExistingTarget && swapState.predecessor === 'moved'
                 ? ` and kept the replaced Data Root complete at ${resolve(replacedRoot)}`
                 : '';
             throw new Error(
@@ -372,7 +429,7 @@ export async function restoreAdmittedDataRootBackup(
           if (swapState.predecessor === 'moved' && !swapState.published) {
             try {
               fsSync.renameSync(moveAsidePath, input.dataRoot);
-              if (input.targetLock) rebindDataRootLock(input.targetLock, input.dataRoot);
+              if (activeTargetLock) rebindDataRootLock(activeTargetLock, input.dataRoot);
               syncCanonicalDirectory(targetParent);
               fsSync.rmSync(stagingRoot, { recursive: true, force: true });
               removeRestoreInProgressMarker(inProgressPath, targetParent);
@@ -394,7 +451,7 @@ export async function restoreAdmittedDataRootBackup(
           if (stagingParent !== targetParent) syncCanonicalDirectory(stagingParent);
         } catch (syncError) {
           const keptDetail =
-            replaceExistingTarget && swapState.predecessor === 'moved'
+            swapState.replaceExistingTarget && swapState.predecessor === 'moved'
               ? ` and kept the replaced Data Root complete at ${resolve(replacedRoot)}`
               : '';
           throw new Error(
@@ -404,10 +461,10 @@ export async function restoreAdmittedDataRootBackup(
         }
 
         // Release the lock on the moved-aside root before removing the empty shell or measuring the kept root.
-        if (input.targetLock && !targetLockReleased) {
+        if (activeTargetLock && !targetLockReleased) {
           releaseTargetLockRetention?.();
           releaseTargetLockRetention = undefined;
-          releaseReplacedDataRootLock(input.targetLock);
+          releaseReplacedDataRootLock(activeTargetLock);
           targetLockReleased = true;
         }
         if (directTargetLock) {
@@ -415,21 +472,32 @@ export async function restoreAdmittedDataRootBackup(
           directTargetLock = undefined;
         }
 
-        if (!replaceExistingTarget && swapState.predecessor === 'moved') {
-          fsSync.rmSync(emptyLockShell, { recursive: true, force: true });
+        if (!swapState.replaceExistingTarget && swapState.predecessor === 'moved') {
+          const shellHasContent = hasDataRootContentExceptLock(
+            emptyLockShell,
+            Boolean(activeTargetLock)
+          );
+          if (shellHasContent) {
+            fsSync.renameSync(emptyLockShell, replacedRoot);
+            enforcePrivateDirectoryMode(replacedRoot);
+            syncCanonicalDirectory(targetParent);
+            swapState.replaceExistingTarget = true;
+          } else {
+            fsSync.rmSync(emptyLockShell, { recursive: true, force: true });
+          }
         }
         removeRestoreInProgressMarker(inProgressPath, targetParent);
-      });
-    } catch (error) {
-      if (!swapState.published && swapState.predecessor === 'original') {
-        fsSync.rmSync(stagingRoot, { recursive: true, force: true });
-        removeRestoreInProgressMarker(inProgressPath, targetParent);
+      } catch (error) {
+        if (!swapState.published && swapState.predecessor === 'original') {
+          fsSync.rmSync(stagingRoot, { recursive: true, force: true });
+          removeRestoreInProgressMarker(inProgressPath, targetParent);
+        }
+        throw error;
       }
-      throw error;
-    }
+    });
 
     const replacedDataRoot =
-      replaceExistingTarget && swapState.predecessor === 'moved'
+      swapState.replaceExistingTarget && swapState.predecessor === 'moved'
         ? await buildReplacedDataRootInfo(resolve(replacedRoot), resolve(input.dataRoot))
         : null;
 
@@ -442,9 +510,15 @@ export async function restoreAdmittedDataRootBackup(
         if (publicationLock) releaseReplacedDataRootLock(publicationLock);
       } finally {
         try {
-          if (directTargetLock) directTargetLock.release();
+          if (promotedTargetLock && !targetLockReleased) {
+            releaseReplacedDataRootLock(promotedTargetLock);
+          }
         } finally {
-          releaseTargetLockRetention?.();
+          try {
+            if (directTargetLock) directTargetLock.release();
+          } finally {
+            releaseTargetLockRetention?.();
+          }
         }
       }
     }

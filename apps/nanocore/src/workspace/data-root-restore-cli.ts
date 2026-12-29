@@ -1,20 +1,14 @@
-import { randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
-import { dirname } from 'node:path';
-import { ensureCanonicalDirectory } from '@openkit/storage';
 import {
   acquireAdmissionDataRootLock,
-  acquireDataRootLock,
   type DataRootLock,
   DataRootLockError,
   dataRootLockPath,
-  promoteAdmissionDataRootLock,
   releaseReplacedDataRootLock,
 } from '../bootstrap/lock.js';
 import {
   admitBackupForRestore,
   assertDataRootRestoreRecoveryClear,
-  hasExistingDataRootContent,
   type ReplacedDataRootInfo,
   restoreAdmittedDataRootBackup,
 } from './data-root-restore.js';
@@ -87,13 +81,11 @@ export async function runDataRootRestoreCli(
   assertDataRootRestoreRecoveryClear(args.dataRoot);
   const lockPath = dataRootLockPath(args.dataRoot);
   let admissionLock: DataRootLock | undefined;
-  let lock: DataRootLock | undefined;
 
   try {
     if (lstatSync(args.dataRoot, { throwIfNoEntry: false })?.isDirectory()) {
       try {
         admissionLock = acquireAdmissionDataRootLock(args.dataRoot);
-        lock = admissionLock;
       } catch (error) {
         if (error instanceof DataRootLockError) {
           throw new Error(`Refusing to restore while NanoCore appears to be running: ${lockPath}`, {
@@ -105,31 +97,12 @@ export async function runDataRootRestoreCli(
     }
 
     const admitted = await admitBackupForRestore(args.backupRoot);
-    const replaceExistingTarget = hasExistingDataRootContent(args.dataRoot);
-
-    try {
-      if (admissionLock) {
-        lock = promoteAdmissionDataRootLock(admissionLock, args.dataRoot, {
-          bootId: randomUUID(),
-        });
-      } else {
-        ensureCanonicalDirectory(dirname(lockPath), 0o777, 'retry-creation');
-        lock = acquireDataRootLock(args.dataRoot, { bootId: randomUUID() });
-      }
-    } catch (error) {
-      if (error instanceof DataRootLockError) {
-        throw new Error(`Refusing to restore while NanoCore appears to be running: ${lockPath}`, {
-          cause: error,
-        });
-      }
-      throw error;
-    }
 
     const restored = await restoreAdmittedDataRootBackup(
       {
         ...args,
-        targetLock: lock,
-        replaceExistingTarget,
+        ...(admissionLock ? { admissionLock } : {}),
+        promoteTargetLock: true,
       },
       admitted
     );
@@ -153,7 +126,7 @@ export async function runDataRootRestoreCli(
     write(`${JSON.stringify(summary, null, 2)}\n`);
     return summary;
   } finally {
-    if (lock) releaseReplacedDataRootLock(lock);
+    if (admissionLock) releaseReplacedDataRootLock(admissionLock);
   }
 }
 

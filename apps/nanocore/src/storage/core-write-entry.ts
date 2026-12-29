@@ -357,12 +357,14 @@ export class CoreStorageClient {
    * runs. A Workspace needs `withWorkspaceFreeze`, which covers its Light Apps as well.
    */
   async withDatabaseHold<T>(dbKey: string, fn: () => Promise<T>): Promise<T> {
-    if (this.excludedForReplacement) {
-      throw new ControlStoreWorkerError('unavailable', 'not-committed');
-    }
+    this.assertOpenForAdmission();
     if (workspaceIdOf(dbKey) !== null) throw new Error('A Workspace is held by a freeze.');
     const deadline = this.resolveSubmissionDeadline(undefined);
-    while (this.isHeld(dbKey)) await this.waitForHold(dbKey, deadline, undefined);
+    while (this.isHeld(dbKey)) {
+      await this.waitForHold(dbKey, deadline, undefined);
+      this.assertOpenForAdmission();
+    }
+    this.assertOpenForAdmission();
     const release = this.hold(dbKey);
     try {
       await this.closeDb(dbKey);
@@ -387,9 +389,7 @@ export class CoreStorageClient {
     fn: (freeze: WorkspaceFreeze) => Promise<T>,
     options: WorkspaceFreezeOptions = {}
   ): Promise<T> {
-    if (this.excludedForReplacement) {
-      throw new ControlStoreWorkerError('unavailable', 'not-committed');
-    }
+    this.assertOpenForAdmission();
     if (options.within) {
       if (this.freezes.get(workspaceId) !== options.within)
         throw new Error('This freeze does not cover the Workspace.');
@@ -403,7 +403,9 @@ export class CoreStorageClient {
       while (inside.entries > 0 || this.isHeld(key)) {
         if (this.isHeld(key)) await this.waitForHold(key, deadline, options.signal);
         else await this.waitUntil(() => inside.entries === 0, deadline, options.signal);
+        this.assertOpenForAdmission();
       }
+      this.assertOpenForAdmission();
       const release = this.hold(key);
       try {
         this.frozen.add(workspaceId);
@@ -445,6 +447,7 @@ export class CoreStorageClient {
     } finally {
       inside.freezes -= 1;
       this.dropInside(workspaceId, inside);
+      this.releaseClosedClientIfIdle();
     }
   }
 
@@ -456,9 +459,7 @@ export class CoreStorageClient {
    * after it entered, never before; the worker compares it with Core at each use.
    */
   enterWorkspace(workspaceId: string): () => void {
-    if (this.excludedForReplacement) {
-      throw new ControlStoreWorkerError('unavailable', 'not-committed');
-    }
+    this.assertOpenForAdmission();
     if (!this.isWorkspaceOpen(workspaceId))
       throw new OperationError('workspace_frozen', 'Workspace is temporarily frozen.', 409);
     return this.enter(workspaceId);
@@ -474,6 +475,7 @@ export class CoreStorageClient {
     change: () => Promise<T>,
     options: { readonly signal?: AbortSignal | undefined } = {}
   ): Promise<T> {
+    this.assertOpenForAdmission();
     const deadline = this.resolveSubmissionDeadline(undefined);
     const mayEnter = () => this.isWorkspaceOpen(workspaceId) || !hasRemainingTime(deadline);
     // The last look and the entry are one step, so no freeze can begin between them.
@@ -492,13 +494,14 @@ export class CoreStorageClient {
    * is made. Work that is part of counted work does not wait, because the copy waits for it.
    */
   async asFileWriter<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-    if (this.excludedForReplacement) {
-      throw new ControlStoreWorkerError('unavailable', 'not-committed');
-    }
+    this.assertOpenForAdmission();
     const deadline = this.resolveSubmissionDeadline(undefined);
     // The last look at the pauses and the entry are one step, so no copy can begin between them.
-    while (this.pauses > 0 && !this.isInFileWriter())
+    while (this.pauses > 0 && !this.isInFileWriter()) {
       await this.waitUntil(() => this.pauses === 0, deadline, signal);
+      this.assertOpenForAdmission();
+    }
+    this.assertOpenForAdmission();
     return this.runCounted(this.enter(FILE_WRITERS), fn);
   }
 
@@ -523,18 +526,18 @@ export class CoreStorageClient {
    * `fn` may hold them. It refuses when the work does not end in time.
    */
   async withoutFileWriters<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.excludedForReplacement) {
-      throw new ControlStoreWorkerError('unavailable', 'not-committed');
-    }
+    this.assertOpenForAdmission();
     const deadline = this.resolveSubmissionDeadline(FILE_WRITERS_END_MS);
     this.pauses += 1;
     try {
       const isQuiet = () =>
         [...this.inside.values()].every(({ entries }) => entries === 0) && !this.holdsOccupancy();
       await this.waitUntil(isQuiet, deadline, undefined);
+      this.assertOpenForAdmission();
       return await fn();
     } finally {
       this.pauses -= 1;
+      this.releaseClosedClientIfIdle();
     }
   }
 
@@ -547,6 +550,7 @@ export class CoreStorageClient {
       left = true;
       inside.entries -= 1;
       this.dropInside(key, inside);
+      this.releaseClosedClientIfIdle();
     };
   }
 
@@ -592,42 +596,57 @@ export class CoreStorageClient {
   }
 
   private async runShutdown(options: CoreStorageShutdownOptions): Promise<void> {
-    const slots = [...this.liveSlots];
-    if (slots.length === 0) {
-      // A missing worker handle is not settlement while occupancy remains.
-      if (this.keepsRoot()) {
-        this.atRestProofPending = false;
-        throw new ControlStoreWorkerError('unavailable', 'unknown');
-      }
-      try {
-        await this.proveRootAtRest();
-      } finally {
-        this.releaseClosedClientIfIdle();
-      }
-      return;
-    }
-
     const drainTimeoutMs = options.drainTimeoutMs ?? 5_000;
-    let shutdownError: unknown;
+    if (options.drain === true && this.hasCountedActivity()) {
+      await this.waitForCountedActivityDrain(deadlineFromTimeoutMs(drainTimeoutMs));
+    }
+    let shutdownError: unknown = this.hasCountedActivity()
+      ? new ControlStoreWorkerError('busy', 'unknown')
+      : undefined;
+    const slots = [...this.liveSlots];
+    if (slots.length > 0) {
+      shutdownError ??= await this.closeAndTerminateWorkers(slots, {
+        drain: options.drain === true,
+        drainTimeoutMs,
+      });
+    }
+    if (this.keepsRoot()) {
+      this.atRestProofPending = false;
+      throw shutdownError ?? new ControlStoreWorkerError('unavailable', 'unknown');
+    }
+    // Confirmed exit ends occupancy. Clean close is proved only from the databases on disk.
+    try {
+      await this.proveRootAtRest();
+    } finally {
+      this.releaseClosedClientIfIdle();
+    }
+  }
+
+  /** Shared worker close and confirmed-exit settlement used by both shutdown and replacement exclusion. */
+  private async closeAndTerminateWorkers(
+    slots: readonly WorkerSlot[],
+    options: { readonly drain: boolean; readonly drainTimeoutMs: number }
+  ): Promise<unknown> {
+    let closeError: unknown;
     for (const slot of slots) {
-      if (options.drain === true && slot.pending.size > 0) {
-        await this.waitForPendingDrain(slot, drainTimeoutMs);
+      if (options.drain && slot.pending.size > 0) {
+        await this.waitForPendingDrain(slot, options.drainTimeoutMs);
       }
       if (slot.pending.size > 0) {
-        shutdownError ??= new ControlStoreWorkerError('busy', 'unknown');
+        closeError ??= new ControlStoreWorkerError('busy', 'unknown');
       } else if (this.activeWorker === slot && !slot.failed) {
         try {
-          await this.closeDb('*', { checkpoint: true, timeoutMs: drainTimeoutMs });
+          await this.closeDb('*', { checkpoint: true, timeoutMs: options.drainTimeoutMs });
         } catch (error) {
-          shutdownError ??= error;
+          closeError ??= error;
         }
       }
       let terminateConfirmed = false;
       try {
-        terminateConfirmed = await this.waitForTerminate(slot, drainTimeoutMs);
+        terminateConfirmed = await this.waitForTerminate(slot, options.drainTimeoutMs);
       } catch (error) {
-        if (!slot.exited && shutdownError === undefined) {
-          shutdownError = new ControlStoreWorkerError(
+        if (!slot.exited && closeError === undefined) {
+          closeError = new ControlStoreWorkerError(
             'unavailable',
             'unknown',
             undefined,
@@ -641,16 +660,7 @@ export class CoreStorageClient {
       this.settleWorkerPending(slot.pending, { confirmedExit });
       if (confirmedExit) this.observeWorkerExit(slot);
     }
-    if (this.keepsRoot()) {
-      this.atRestProofPending = false;
-      throw shutdownError ?? new ControlStoreWorkerError('unavailable', 'unknown');
-    }
-    // Confirmed exit ends occupancy. Clean close is proved only from the databases on disk.
-    try {
-      await this.proveRootAtRest();
-    } finally {
-      this.releaseClosedClientIfIdle();
-    }
+    return closeError;
   }
 
   /** Verify-only: a sidecar or an inspection error leaves the root unproved. */
@@ -810,6 +820,7 @@ export class CoreStorageClient {
     return () => {
       this.holds.delete(dbKey);
       settle();
+      this.releaseClosedClientIfIdle();
     };
   }
 
@@ -826,6 +837,12 @@ export class CoreStorageClient {
     if (inside.entries === 0 && inside.freezes === 0) this.inside.delete(workspaceId);
   }
 
+  private assertOpenForAdmission(): void {
+    if (this.closed || this.excludedForReplacement || this.atRestProofPending) {
+      throw new ControlStoreWorkerError('unavailable', 'not-committed');
+    }
+  }
+
   private async waitUntil(
     isDone: () => boolean,
     deadline: AbsoluteMonotonicDeadline,
@@ -835,6 +852,21 @@ export class CoreStorageClient {
       this.assertPreSendAvailable(signal, deadline);
       await new Promise<void>((resolveWait) => scheduleMonotonicTimer(resolveWait, 5));
     }
+    this.assertPreSendAvailable(signal, deadline);
+  }
+
+  private waitForCountedActivityDrain(deadline: AbsoluteMonotonicDeadline): Promise<void> {
+    if (!this.hasCountedActivity()) return Promise.resolve();
+    return new Promise((resolveDrain) => {
+      const check = () => {
+        if (!this.hasCountedActivity() || !hasRemainingTime(deadline)) {
+          resolveDrain();
+          return;
+        }
+        scheduleMonotonicTimer(check, Math.min(10, Math.ceil(remainingTimeMs(deadline))));
+      };
+      check();
+    });
   }
 
   private waitForPendingDrain(slot: WorkerSlot, timeoutMs: number): Promise<void> {
@@ -1145,15 +1177,27 @@ export class CoreStorageClient {
     return false;
   }
 
+  /** True while counted file/Workspace work, holds, freezes, or backup pauses remain active on this root. */
+  private hasCountedActivity(): boolean {
+    if (this.holds.size > 0 || this.pauses > 0 || this.frozen.size > 0 || this.freezes.size > 0) {
+      return true;
+    }
+    for (const entry of this.inside.values()) {
+      if (entry.entries > 0 || entry.freezes > 0) return true;
+    }
+    return false;
+  }
+
   /** True after shutdown closed admission on this client. */
   isClosed(): boolean {
     return this.closed;
   }
 
-  /** The registry keeps this client while occupancy remains, replacement holds it, or a worker has not exited. */
+  /** The registry keeps this client while occupancy, counted activity, replacement exclusion, or an unexited worker remains. */
   keepsRoot(): boolean {
     if (this.excludedForReplacement) return true;
     if (this.holdsOccupancy()) return true;
+    if (this.hasCountedActivity()) return true;
     for (const slot of this.liveSlots) {
       if (!slot.exited) return true;
     }
@@ -1182,14 +1226,7 @@ export class CoreStorageClient {
     if (this.shutdownInFlight || this.atRestProofPending) {
       throw new ControlStoreWorkerError('unavailable', 'unknown');
     }
-    if (
-      this.holdsOccupancy() ||
-      this.holds.size > 0 ||
-      this.pauses > 0 ||
-      this.inside.size > 0 ||
-      this.frozen.size > 0 ||
-      this.freezes.size > 0
-    ) {
+    if (this.holdsOccupancy() || this.hasCountedActivity()) {
       throw new ControlStoreWorkerError('busy', 'not-committed');
     }
     const slots = [...this.liveSlots];
@@ -1206,38 +1243,12 @@ export class CoreStorageClient {
     if (slots.length === 0) return;
 
     const drainTimeoutMs = options.drainTimeoutMs ?? 5_000;
-    let closeError: unknown;
     try {
-      for (const slot of slots) {
-        if (slot.pending.size > 0) {
-          closeError ??= new ControlStoreWorkerError('busy', 'unknown');
-        } else if (this.activeWorker === slot && !slot.failed) {
-          try {
-            await this.closeDb('*', { checkpoint: true, timeoutMs: drainTimeoutMs });
-          } catch (error) {
-            closeError ??= error;
-          }
-        }
-        let terminateConfirmed = false;
-        try {
-          terminateConfirmed = await this.waitForTerminate(slot, drainTimeoutMs);
-        } catch (error) {
-          if (!slot.exited && closeError === undefined) {
-            closeError = new ControlStoreWorkerError(
-              'unavailable',
-              'unknown',
-              undefined,
-              undefined,
-              null,
-              { cause: error }
-            );
-          }
-        }
-        const confirmedExit = slot.exited || terminateConfirmed;
-        this.settleWorkerPending(slot.pending, { confirmedExit });
-        if (confirmedExit) this.observeWorkerExit(slot);
-      }
-      if (this.liveSlots.size > 0 || this.holdsOccupancy()) {
+      const closeError = await this.closeAndTerminateWorkers(slots, {
+        drain: false,
+        drainTimeoutMs,
+      });
+      if (this.liveSlots.size > 0 || this.holdsOccupancy() || this.hasCountedActivity()) {
         throw closeError ?? new ControlStoreWorkerError('unavailable', 'unknown');
       }
       if (closeError !== undefined) {
