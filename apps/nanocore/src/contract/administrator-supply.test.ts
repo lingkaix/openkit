@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { selectReviewedWriteReadSet } from '@openkit/app-api-schemas';
 import { formatSubscriptionInstanceId } from '@openkit/config-schema';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { arrangePolicy, restrictionOf } from '../test-support/conversation-policy.js';
@@ -2029,4 +2030,1149 @@ it('enforces technical config.list parity when a current administrator has a Ser
     expect(unfiltered.status).toBe(403);
   }
   await core.stop();
+}, 120_000);
+
+async function snapshotScopeHeads(
+  core: Core,
+  caller: Caller,
+  scopeKind: 'server' | 'workspace',
+  ownerId: string
+): Promise<Map<string, string | null>> {
+  const { items } = ok(await core.call('config.list', { scopeKind, ownerId }, caller)) as {
+    items: Array<{
+      key: { kind: string; instanceId: string };
+      revisionId: string;
+    }>;
+  };
+  return new Map(items.map((item) => [`${item.key.kind}/${item.key.instanceId}`, item.revisionId]));
+}
+
+function assertOnlyHeadChanged(
+  before: ReadonlyMap<string, string | null>,
+  after: ReadonlyMap<string, string | null>,
+  changedSlot: string
+): string {
+  const nextRevision = after.get(changedSlot);
+  expect(nextRevision, `${changedSlot} must have a currentRevisionId`).toBeTruthy();
+  expect(nextRevision, `${changedSlot} head must advance`).not.toBe(before.get(changedSlot));
+  for (const [slot, priorRevision] of before.entries()) {
+    if (slot === changedSlot) continue;
+    expect(after.get(slot), `sibling head ${slot} must remain unchanged`).toBe(priorRevision);
+  }
+  for (const [slot, afterRevision] of after.entries()) {
+    if (slot === changedSlot) continue;
+    expect(before.has(slot), `unexpected new sibling head ${slot}`).toBe(true);
+    expect(afterRevision, `sibling head ${slot} must remain unchanged`).toBe(before.get(slot));
+  }
+  return nextRevision!;
+}
+
+async function listServerConfigApplyAuditIds(
+  core: Core,
+  caller: Caller,
+  action: 'config.apply' | 'config.bundle-apply'
+): Promise<string[]> {
+  const { auditEvents } = ok(await core.call('audit.server-list', { limit: 100 }, caller)) as {
+    auditEvents: Array<{ id: string; action: string; outcome: string }>;
+  };
+  return auditEvents
+    .filter((event) => event.action === action && event.outcome === 'succeeded')
+    .map((event) => event.id);
+}
+
+it('round-trips preset extensions, empty requiredFeatures, and empty gateway chat routing through read, restart, and export while advancing only the addressed head', async () => {
+  const { administrator } = team;
+  const presetsKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'model-presets',
+    instanceId: 'default',
+  };
+  const catalogKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'model-catalog',
+    instanceId: 'default',
+  };
+  const gatewayKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'gateway',
+    instanceId: 'default',
+  };
+
+  // --- Copy A: single writes (preset with extensions, then preset/catalog empty requiredFeatures & gateway empty chat routing + controls) ---
+  const singleRoot = await copyRoot(team.dataRoot);
+  let core = await startCore({ dataRoot: singleRoot, mode: 'server' });
+  let presetExtRevision = '';
+  let presetExtDigest = '';
+  try {
+    // 1. Single model-presets/default with non-empty descriptive extensions.
+    const headsBeforeExt = await snapshotScopeHeads(
+      core,
+      administrator.session,
+      'server',
+      'server'
+    );
+    const presetPrior = await readStandingConfig(core, administrator.session, presetsKey);
+    const presetWithExtDoc = {
+      ...structuredClone(
+        presetPrior.document ?? {
+          schemaVersion: 1,
+          tiers: { pro: [], core: [], flash: [], lite: [] },
+        }
+      ),
+      extensions: { schemaVersion: 1, teamTag: 'fixture' },
+    };
+    const presetWithExtText = JSON.stringify(presetWithExtDoc);
+    const valExt = ok(
+      await core.call(
+        'config.validate',
+        {
+          key: presetsKey,
+          expectedRevisionId: presetPrior.currentRevisionId,
+          text: presetWithExtText,
+          remove: false,
+        },
+        administrator.session
+      )
+    );
+    expect(valExt.valid).toBe(true);
+    const applyExt = await callBound(
+      core,
+      'config.apply',
+      {
+        requestId: randomUUID(),
+        key: presetsKey,
+        targetGeneration: presetPrior.targetGeneration,
+        expectedRevisionId: presetPrior.currentRevisionId,
+        expectedReadSet: presetPrior.readSet
+          ? selectReviewedWriteReadSet(presetPrior.readSet, valExt)
+          : undefined,
+        text: presetWithExtText,
+        remove: false,
+        reason: 'Round-trip preset extensions.',
+      },
+      administrator.session
+    );
+    expect(applyExt.status, applyExt.raw).toBe(200);
+    const headsAfterExt = await snapshotScopeHeads(core, administrator.session, 'server', 'server');
+    presetExtRevision = assertOnlyHeadChanged(
+      headsBeforeExt,
+      headsAfterExt,
+      'model-presets/default'
+    );
+
+    const readExt = await readStandingConfig(core, administrator.session, presetsKey);
+    expect(readExt.currentRevisionId).toBe(presetExtRevision);
+    expect(readExt.document.extensions).toEqual({ schemaVersion: 1, teamTag: 'fixture' });
+    const exportExt = ok(
+      await core.call('config.export', { key: presetsKey }, administrator.session)
+    );
+    expect(exportExt.currentRevisionId).toBe(presetExtRevision);
+    expect(JSON.parse(exportExt.text)).toEqual(readExt.document);
+    presetExtDigest = exportExt.documentDigest;
+  } finally {
+    await core.stop();
+  }
+
+  // Restart after single preset-with-extensions write and verify read + export durability.
+  core = await startCore({ dataRoot: singleRoot, mode: 'server' });
+  let presetFeaturesRevision = '';
+  let presetFeaturesDigest = '';
+  let catalogFeaturesRevision = '';
+  let catalogFeaturesDigest = '';
+  let gatewayEmptyRevision = '';
+  let gatewayEmptyDigest = '';
+  let expectedPresetAfterFeatures: Record<string, unknown> = {};
+  let expectedCatalogAfterFeatures: Record<string, unknown> = {};
+  let expectedGatewayAfterEmpty: Record<string, unknown> = {};
+  try {
+    const readExtAfterRestart = await readStandingConfig(core, administrator.session, presetsKey);
+    expect(readExtAfterRestart.currentRevisionId).toBe(presetExtRevision);
+    expect(readExtAfterRestart.document.extensions).toEqual({
+      schemaVersion: 1,
+      teamTag: 'fixture',
+    });
+    const exportExtAfterRestart = ok(
+      await core.call('config.export', { key: presetsKey }, administrator.session)
+    );
+    expect(exportExtAfterRestart.documentDigest).toBe(presetExtDigest);
+    expect(JSON.parse(exportExtAfterRestart.text)).toEqual(readExtAfterRestart.document);
+
+    // 2. Single model-presets/default with explicit empty requiredFeatures + changed tier control.
+    const headsBeforePresetFeat = await snapshotScopeHeads(
+      core,
+      administrator.session,
+      'server',
+      'server'
+    );
+    const presetFeatDoc = structuredClone(readExtAfterRestart.document);
+    presetFeatDoc.requiredFeatures = [];
+    presetFeatDoc.tiers.core = [{ provider: 'openrouter', model: 'sample/probe' }];
+    const presetFeatText = JSON.stringify(presetFeatDoc);
+    const valPresetFeat = ok(
+      await core.call(
+        'config.validate',
+        {
+          key: presetsKey,
+          expectedRevisionId: readExtAfterRestart.currentRevisionId,
+          text: presetFeatText,
+          remove: false,
+        },
+        administrator.session
+      )
+    );
+    expect(valPresetFeat.valid).toBe(true);
+    const applyPresetFeat = await callBound(
+      core,
+      'config.apply',
+      {
+        requestId: randomUUID(),
+        key: presetsKey,
+        targetGeneration: readExtAfterRestart.targetGeneration,
+        expectedRevisionId: readExtAfterRestart.currentRevisionId,
+        expectedReadSet: readExtAfterRestart.readSet
+          ? selectReviewedWriteReadSet(readExtAfterRestart.readSet, valPresetFeat)
+          : undefined,
+        text: presetFeatText,
+        remove: false,
+        reason: 'Round-trip preset empty requiredFeatures and changed tier.',
+      },
+      administrator.session
+    );
+    expect(applyPresetFeat.status, applyPresetFeat.raw).toBe(200);
+    presetFeaturesRevision = assertOnlyHeadChanged(
+      headsBeforePresetFeat,
+      await snapshotScopeHeads(core, administrator.session, 'server', 'server'),
+      'model-presets/default'
+    );
+    const readPresetFeat = await readStandingConfig(core, administrator.session, presetsKey);
+    expect(readPresetFeat.document.requiredFeatures).toBeUndefined();
+    expect(readPresetFeat.document.tiers.core).toEqual([
+      { provider: 'openrouter', model: 'sample/probe' },
+    ]);
+    expect(readPresetFeat.document.extensions).toEqual({ schemaVersion: 1, teamTag: 'fixture' });
+    const exportPresetFeat = ok(
+      await core.call('config.export', { key: presetsKey }, administrator.session)
+    );
+    expect(JSON.parse(exportPresetFeat.text)).toEqual(readPresetFeat.document);
+    presetFeaturesDigest = exportPresetFeat.documentDigest;
+    expectedPresetAfterFeatures = readPresetFeat.document;
+
+    // 3. Single model-catalog/default with explicit empty requiredFeatures + nonempty provider control.
+    const headsBeforeCatalog = await snapshotScopeHeads(
+      core,
+      administrator.session,
+      'server',
+      'server'
+    );
+    const catalogPrior = await readStandingConfig(core, administrator.session, catalogKey);
+    const catalogDoc = {
+      schemaVersion: 1,
+      requiredFeatures: [] as string[],
+      providers: {
+        ...(catalogPrior.document?.providers ?? {}),
+        fixture: { models: { probe: {} } },
+      },
+    };
+    const catalogText = JSON.stringify(catalogDoc);
+    const valCatalog = ok(
+      await core.call(
+        'config.validate',
+        {
+          key: catalogKey,
+          expectedRevisionId: catalogPrior.currentRevisionId,
+          text: catalogText,
+          remove: false,
+        },
+        administrator.session
+      )
+    );
+    expect(valCatalog.valid).toBe(true);
+    const applyCatalog = await callBound(
+      core,
+      'config.apply',
+      {
+        requestId: randomUUID(),
+        key: catalogKey,
+        targetGeneration: catalogPrior.targetGeneration,
+        expectedRevisionId: catalogPrior.currentRevisionId,
+        expectedReadSet: catalogPrior.readSet
+          ? selectReviewedWriteReadSet(catalogPrior.readSet, valCatalog)
+          : undefined,
+        text: catalogText,
+        remove: false,
+        reason: 'Round-trip catalog empty requiredFeatures and nonempty provider.',
+      },
+      administrator.session
+    );
+    expect(applyCatalog.status, applyCatalog.raw).toBe(200);
+    catalogFeaturesRevision = assertOnlyHeadChanged(
+      headsBeforeCatalog,
+      await snapshotScopeHeads(core, administrator.session, 'server', 'server'),
+      'model-catalog/default'
+    );
+    const readCatalog = await readStandingConfig(core, administrator.session, catalogKey);
+    expect(readCatalog.document.requiredFeatures).toBeUndefined();
+    expect(readCatalog.document.providers.fixture).toEqual({ models: { probe: {} } });
+    const exportCatalog = ok(
+      await core.call('config.export', { key: catalogKey }, administrator.session)
+    );
+    expect(JSON.parse(exportCatalog.text)).toEqual(readCatalog.document);
+    catalogFeaturesDigest = exportCatalog.documentDigest;
+    expectedCatalogAfterFeatures = readCatalog.document;
+
+    // 4. Single gateway/default with empty chat routing on first logical chat model, display-name change, and providerAccessShapes: [].
+    const headsBeforeGateway = await snapshotScopeHeads(
+      core,
+      administrator.session,
+      'server',
+      'server'
+    );
+    const gatewayPrior = await readStandingConfig(core, administrator.session, gatewayKey);
+    const gatewayDoc = structuredClone(gatewayPrior.document);
+    const firstChatIdx = (
+      gatewayDoc.logicalModels as Array<{ kind?: string; displayName: string; routing?: unknown }>
+    ).findIndex((entry) => entry.kind === 'chat' || entry.kind === undefined);
+    const targetIdx = Math.max(firstChatIdx, 0);
+    const expectedDisplayName = `${gatewayDoc.logicalModels[targetIdx].displayName} sample`;
+    gatewayDoc.logicalModels[targetIdx].displayName = expectedDisplayName;
+    gatewayDoc.logicalModels[targetIdx].routing = {};
+    gatewayDoc.providerAccessShapes = [];
+    const gatewayText = JSON.stringify(gatewayDoc);
+    const valGateway = ok(
+      await core.call(
+        'config.validate',
+        {
+          key: gatewayKey,
+          expectedRevisionId: gatewayPrior.currentRevisionId,
+          text: gatewayText,
+          remove: false,
+        },
+        administrator.session
+      )
+    );
+    expect(valGateway.valid).toBe(true);
+    const applyGateway = await callBound(
+      core,
+      'config.apply',
+      {
+        requestId: randomUUID(),
+        key: gatewayKey,
+        targetGeneration: gatewayPrior.targetGeneration,
+        expectedRevisionId: gatewayPrior.currentRevisionId,
+        expectedReadSet: gatewayPrior.readSet
+          ? selectReviewedWriteReadSet(gatewayPrior.readSet, valGateway)
+          : undefined,
+        text: gatewayText,
+        remove: false,
+        reason:
+          'Round-trip gateway empty chat routing, display name, and empty providerAccessShapes.',
+      },
+      administrator.session
+    );
+    expect(applyGateway.status, applyGateway.raw).toBe(200);
+    gatewayEmptyRevision = assertOnlyHeadChanged(
+      headsBeforeGateway,
+      await snapshotScopeHeads(core, administrator.session, 'server', 'server'),
+      'gateway/default'
+    );
+    const readGateway = await readStandingConfig(core, administrator.session, gatewayKey);
+    expect(readGateway.document.logicalModels[targetIdx].displayName).toBe(expectedDisplayName);
+    expect(readGateway.document.logicalModels[targetIdx].routing).toBeUndefined();
+    expect(readGateway.document.providerAccessShapes).toBeUndefined();
+    const exportGateway = ok(
+      await core.call('config.export', { key: gatewayKey }, administrator.session)
+    );
+    expect(JSON.parse(exportGateway.text)).toEqual(readGateway.document);
+    gatewayEmptyDigest = exportGateway.documentDigest;
+    expectedGatewayAfterEmpty = readGateway.document;
+
+    // Unsupported requiredFeatures control must stay rejected with zero head change.
+    const headsBeforeUnsupported = await snapshotScopeHeads(
+      core,
+      administrator.session,
+      'server',
+      'server'
+    );
+    const unsupportedText = JSON.stringify({
+      ...structuredClone(expectedPresetAfterFeatures),
+      requiredFeatures: ['unsupported-standing-feature'],
+    });
+    const valUnsupported = ok(
+      await core.call(
+        'config.validate',
+        {
+          key: presetsKey,
+          expectedRevisionId: presetFeaturesRevision,
+          text: unsupportedText,
+          remove: false,
+        },
+        administrator.session
+      )
+    );
+    expect(valUnsupported.valid).toBe(false);
+    const applyUnsupported = await callBound(
+      core,
+      'config.apply',
+      {
+        requestId: randomUUID(),
+        key: presetsKey,
+        targetGeneration: readPresetFeat.targetGeneration,
+        expectedRevisionId: presetFeaturesRevision,
+        text: unsupportedText,
+        remove: false,
+        reason: 'Unsupported feature must be refused.',
+      },
+      administrator.session
+    );
+    expect(applyUnsupported.status, applyUnsupported.raw).toBe(400);
+    expect(await snapshotScopeHeads(core, administrator.session, 'server', 'server')).toEqual(
+      headsBeforeUnsupported
+    );
+  } finally {
+    await core.stop();
+  }
+
+  // Restart Copy A and prove all three heads read back and export identically.
+  core = await startCore({ dataRoot: singleRoot, mode: 'server' });
+  try {
+    for (const [key, expectedRev, expectedDigest, expectedDoc] of [
+      [presetsKey, presetFeaturesRevision, presetFeaturesDigest, expectedPresetAfterFeatures],
+      [catalogKey, catalogFeaturesRevision, catalogFeaturesDigest, expectedCatalogAfterFeatures],
+      [gatewayKey, gatewayEmptyRevision, gatewayEmptyDigest, expectedGatewayAfterEmpty],
+    ] as const) {
+      const afterRead = await readStandingConfig(core, administrator.session, key);
+      expect(afterRead.currentRevisionId).toBe(expectedRev);
+      expect(afterRead.document).toEqual(expectedDoc);
+      const afterExport = ok(await core.call('config.export', { key }, administrator.session));
+      expect(afterExport.currentRevisionId).toBe(expectedRev);
+      expect(afterExport.documentDigest).toBe(expectedDigest);
+      expect(JSON.parse(afterExport.text)).toEqual(expectedDoc);
+    }
+  } finally {
+    await core.stop();
+  }
+
+  // --- Copy B: one-document Server bundle with preset extensions + restart + export + bundle controls ---
+  const bundleRoot = await copyRoot(team.dataRoot);
+  core = await startCore({ dataRoot: bundleRoot, mode: 'server' });
+  let bundleExtRevision = '';
+  let bundleExtDigest = '';
+  try {
+    const headsBeforeBundle = await snapshotScopeHeads(
+      core,
+      administrator.session,
+      'server',
+      'server'
+    );
+    const prior = await readStandingConfig(core, administrator.session, presetsKey);
+    const extDoc = {
+      ...structuredClone(
+        prior.document ?? { schemaVersion: 1, tiers: { pro: [], core: [], flash: [], lite: [] } }
+      ),
+      extensions: { schemaVersion: 1, teamTag: 'fixture' },
+    };
+    const extText = JSON.stringify(extDoc);
+    const docPath = 'documents/model-presets/default.json';
+    const digest = `sha256:${createHash('sha256').update(extText).digest('hex')}`;
+
+    // Damaged digest control must refuse 400 and leave every head unchanged.
+    const damagedBundle = await callBound(
+      core,
+      'config.bundle-apply',
+      {
+        requestId: randomUUID(),
+        scopeKind: 'server',
+        ownerId: 'server',
+        targetGeneration: prior.targetGeneration,
+        expectedRevisions: { 'model-presets/default': prior.currentRevisionId },
+        manifest: {
+          schemaVersion: 1,
+          scopeKind: 'server',
+          requiredFeatures: [],
+          documents: [
+            {
+              kind: 'model-presets',
+              instanceId: 'default',
+              path: docPath,
+              documentVersion: 1,
+              byteLength: Buffer.byteLength(extText),
+              digest: `sha256:${'0'.repeat(64)}`,
+            },
+          ],
+        },
+        files: { [docPath]: extText },
+        bindings: { credentials: {}, principals: {}, resources: {} },
+        reason: 'Damaged bundle digest must be refused.',
+        dryRun: false,
+      },
+      administrator.session
+    );
+    expect(damagedBundle.status, damagedBundle.raw).toBe(400);
+    expect(await snapshotScopeHeads(core, administrator.session, 'server', 'server')).toEqual(
+      headsBeforeBundle
+    );
+
+    // Valid one-document Server bundle with preset extensions succeeds and advances only model-presets/default.
+    const validBundle = await callBound(
+      core,
+      'config.bundle-apply',
+      {
+        requestId: randomUUID(),
+        scopeKind: 'server',
+        ownerId: 'server',
+        targetGeneration: prior.targetGeneration,
+        expectedRevisions: { 'model-presets/default': prior.currentRevisionId },
+        manifest: {
+          schemaVersion: 1,
+          scopeKind: 'server',
+          requiredFeatures: [],
+          documents: [
+            {
+              kind: 'model-presets',
+              instanceId: 'default',
+              path: docPath,
+              documentVersion: 1,
+              byteLength: Buffer.byteLength(extText),
+              digest,
+            },
+          ],
+        },
+        files: { [docPath]: extText },
+        bindings: { credentials: {}, principals: {}, resources: {} },
+        reason: 'Round-trip preset extensions through one-document Server bundle.',
+        dryRun: false,
+      },
+      administrator.session
+    );
+    expect(validBundle.status, validBundle.raw).toBe(200);
+    bundleExtRevision = assertOnlyHeadChanged(
+      headsBeforeBundle,
+      await snapshotScopeHeads(core, administrator.session, 'server', 'server'),
+      'model-presets/default'
+    );
+    const readBundle = await readStandingConfig(core, administrator.session, presetsKey);
+    expect(readBundle.document.extensions).toEqual({ schemaVersion: 1, teamTag: 'fixture' });
+    const exportBundle = ok(
+      await core.call('config.export', { key: presetsKey }, administrator.session)
+    );
+    expect(JSON.parse(exportBundle.text)).toEqual(readBundle.document);
+    bundleExtDigest = exportBundle.documentDigest;
+  } finally {
+    await core.stop();
+  }
+
+  core = await startCore({ dataRoot: bundleRoot, mode: 'server' });
+  try {
+    const readAfterRestart = await readStandingConfig(core, administrator.session, presetsKey);
+    expect(readAfterRestart.currentRevisionId).toBe(bundleExtRevision);
+    expect(readAfterRestart.document.extensions).toEqual({ schemaVersion: 1, teamTag: 'fixture' });
+    const exportAfterRestart = ok(
+      await core.call('config.export', { key: presetsKey }, administrator.session)
+    );
+    expect(exportAfterRestart.documentDigest).toBe(bundleExtDigest);
+    expect(JSON.parse(exportAfterRestart.text)).toEqual(readAfterRestart.document);
+
+    // Preset bundle control without extensions (changed tier) still publishes cleanly.
+    const controlDoc = structuredClone(readAfterRestart.document);
+    delete controlDoc.extensions;
+    controlDoc.tiers.core = [{ provider: 'openrouter', model: 'sample/bundle-control' }];
+    const controlText = JSON.stringify(controlDoc);
+    const docPath = 'documents/model-presets/default.json';
+    const controlBundle = await callBound(
+      core,
+      'config.bundle-apply',
+      {
+        requestId: randomUUID(),
+        scopeKind: 'server',
+        ownerId: 'server',
+        targetGeneration: readAfterRestart.targetGeneration,
+        expectedRevisions: { 'model-presets/default': readAfterRestart.currentRevisionId },
+        manifest: {
+          schemaVersion: 1,
+          scopeKind: 'server',
+          requiredFeatures: [],
+          documents: [
+            {
+              kind: 'model-presets',
+              instanceId: 'default',
+              path: docPath,
+              documentVersion: 1,
+              byteLength: Buffer.byteLength(controlText),
+              digest: `sha256:${createHash('sha256').update(controlText).digest('hex')}`,
+            },
+          ],
+        },
+        files: { [docPath]: controlText },
+        bindings: { credentials: {}, principals: {}, resources: {} },
+        reason: 'Preset bundle control without extensions.',
+        dryRun: false,
+      },
+      administrator.session
+    );
+    expect(controlBundle.status, controlBundle.raw).toBe(200);
+  } finally {
+    await core.stop();
+  }
+}, 180_000);
+
+it('round-trips explicit empty requiredFeatures on workspace.data-sources and supply.catalog through read, restart, and export', async () => {
+  const { administrator, workspaceId } = team;
+  const dataRoot = await copyRoot(team.dataRoot);
+  const wsDataSourcesKey = {
+    scopeKind: 'workspace' as const,
+    ownerId: workspaceId,
+    kind: 'workspace.data-sources',
+    instanceId: 'default',
+  };
+  const serverSupplyKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'supply.catalog',
+    instanceId: 'default',
+  };
+  const wsSupplyKey = {
+    scopeKind: 'workspace' as const,
+    ownerId: workspaceId,
+    kind: 'supply.catalog',
+    instanceId: 'default',
+  };
+
+  let core = await startCore({ dataRoot, mode: 'server' });
+  let wsDataSourcesRev = '';
+  let wsDataSourcesDigest = '';
+  let wsDataSourcesDoc: Record<string, unknown> = {};
+  let serverSupplyRev = '';
+  let serverSupplyDigest = '';
+  let serverSupplyDoc: Record<string, unknown> = {};
+  let wsSupplyRev = '';
+  let wsSupplyDigest = '';
+  let wsSupplyDoc: Record<string, unknown> = {};
+  try {
+    // 1. workspace.data-sources/default with explicit requiredFeatures: [].
+    const wsHeadsBefore = await snapshotScopeHeads(
+      core,
+      administrator.session,
+      'workspace',
+      workspaceId
+    );
+    const serverHeadsBefore = await snapshotScopeHeads(
+      core,
+      administrator.session,
+      'server',
+      'server'
+    );
+    const dsPrior = await readStandingConfig(core, administrator.session, wsDataSourcesKey);
+    const dsText = JSON.stringify({ schemaVersion: 2, requiredFeatures: [], sources: [] });
+    const valDs = ok(
+      await core.call(
+        'config.validate',
+        {
+          key: wsDataSourcesKey,
+          expectedRevisionId: dsPrior.currentRevisionId,
+          text: dsText,
+          remove: false,
+        },
+        administrator.session
+      )
+    );
+    expect(valDs.valid).toBe(true);
+    const applyDs = await callBound(
+      core,
+      'config.apply',
+      {
+        requestId: randomUUID(),
+        key: wsDataSourcesKey,
+        targetGeneration: dsPrior.targetGeneration,
+        expectedRevisionId: dsPrior.currentRevisionId,
+        expectedReadSet: dsPrior.readSet
+          ? selectReviewedWriteReadSet(dsPrior.readSet, valDs)
+          : undefined,
+        text: dsText,
+        remove: false,
+        reason: 'Round-trip empty requiredFeatures on workspace.data-sources.',
+      },
+      administrator.session
+    );
+    expect(applyDs.status, applyDs.raw).toBe(200);
+    wsDataSourcesRev = assertOnlyHeadChanged(
+      wsHeadsBefore,
+      await snapshotScopeHeads(core, administrator.session, 'workspace', workspaceId),
+      'workspace.data-sources/default'
+    );
+    expect(await snapshotScopeHeads(core, administrator.session, 'server', 'server')).toEqual(
+      serverHeadsBefore
+    );
+    const readDs = await readStandingConfig(core, administrator.session, wsDataSourcesKey);
+    expect(readDs.document.requiredFeatures).toBeUndefined();
+    expect(readDs.document.sources).toEqual([]);
+    const exportDs = ok(
+      await core.call('config.export', { key: wsDataSourcesKey }, administrator.session)
+    );
+    expect(JSON.parse(exportDs.text)).toEqual(readDs.document);
+    wsDataSourcesDigest = exportDs.documentDigest;
+    wsDataSourcesDoc = readDs.document;
+
+    // 2. Server supply.catalog/default with explicit requiredFeatures: [].
+    const serverHeadsBeforeSupply = await snapshotScopeHeads(
+      core,
+      administrator.session,
+      'server',
+      'server'
+    );
+    const serverSupplyPrior = await readStandingConfig(
+      core,
+      administrator.session,
+      serverSupplyKey
+    );
+    const serverSupplyText = JSON.stringify({
+      schemaVersion: 2,
+      scope: 'server',
+      requiredFeatures: [],
+    });
+    const valServerSupply = ok(
+      await core.call(
+        'config.validate',
+        {
+          key: serverSupplyKey,
+          expectedRevisionId: serverSupplyPrior.currentRevisionId,
+          text: serverSupplyText,
+          remove: false,
+        },
+        administrator.session
+      )
+    );
+    expect(valServerSupply.valid).toBe(true);
+    const applyServerSupply = await callBound(
+      core,
+      'config.apply',
+      {
+        requestId: randomUUID(),
+        key: serverSupplyKey,
+        targetGeneration: serverSupplyPrior.targetGeneration,
+        expectedRevisionId: serverSupplyPrior.currentRevisionId,
+        expectedReadSet: serverSupplyPrior.readSet
+          ? selectReviewedWriteReadSet(serverSupplyPrior.readSet, valServerSupply)
+          : undefined,
+        text: serverSupplyText,
+        remove: false,
+        reason: 'Round-trip empty requiredFeatures on server supply.catalog.',
+      },
+      administrator.session
+    );
+    expect(applyServerSupply.status, applyServerSupply.raw).toBe(200);
+    serverSupplyRev = assertOnlyHeadChanged(
+      serverHeadsBeforeSupply,
+      await snapshotScopeHeads(core, administrator.session, 'server', 'server'),
+      'supply.catalog/default'
+    );
+    const readServerSupply = await readStandingConfig(core, administrator.session, serverSupplyKey);
+    expect(readServerSupply.document.requiredFeatures).toBeUndefined();
+    const exportServerSupply = ok(
+      await core.call('config.export', { key: serverSupplyKey }, administrator.session)
+    );
+    expect(JSON.parse(exportServerSupply.text)).toEqual(readServerSupply.document);
+    serverSupplyDigest = exportServerSupply.documentDigest;
+    serverSupplyDoc = readServerSupply.document;
+
+    // 3. Workspace supply.catalog/default with explicit requiredFeatures: [].
+    const wsHeadsBeforeSupply = await snapshotScopeHeads(
+      core,
+      administrator.session,
+      'workspace',
+      workspaceId
+    );
+    const wsSupplyPrior = await readStandingConfig(core, administrator.session, wsSupplyKey);
+    const wsSupplyText = JSON.stringify({
+      schemaVersion: 2,
+      scope: 'workspace',
+      requiredFeatures: [],
+    });
+    const valWsSupply = ok(
+      await core.call(
+        'config.validate',
+        {
+          key: wsSupplyKey,
+          expectedRevisionId: wsSupplyPrior.currentRevisionId,
+          text: wsSupplyText,
+          remove: false,
+        },
+        administrator.session
+      )
+    );
+    expect(valWsSupply.valid).toBe(true);
+    const applyWsSupply = await callBound(
+      core,
+      'config.apply',
+      {
+        requestId: randomUUID(),
+        key: wsSupplyKey,
+        targetGeneration: wsSupplyPrior.targetGeneration,
+        expectedRevisionId: wsSupplyPrior.currentRevisionId,
+        expectedReadSet: wsSupplyPrior.readSet
+          ? selectReviewedWriteReadSet(wsSupplyPrior.readSet, valWsSupply)
+          : undefined,
+        text: wsSupplyText,
+        remove: false,
+        reason: 'Round-trip empty requiredFeatures on workspace supply.catalog.',
+      },
+      administrator.session
+    );
+    expect(applyWsSupply.status, applyWsSupply.raw).toBe(200);
+    wsSupplyRev = assertOnlyHeadChanged(
+      wsHeadsBeforeSupply,
+      await snapshotScopeHeads(core, administrator.session, 'workspace', workspaceId),
+      'supply.catalog/default'
+    );
+    const readWsSupply = await readStandingConfig(core, administrator.session, wsSupplyKey);
+    expect(readWsSupply.document.requiredFeatures).toBeUndefined();
+    const exportWsSupply = ok(
+      await core.call('config.export', { key: wsSupplyKey }, administrator.session)
+    );
+    expect(JSON.parse(exportWsSupply.text)).toEqual(readWsSupply.document);
+    wsSupplyDigest = exportWsSupply.documentDigest;
+    wsSupplyDoc = readWsSupply.document;
+  } finally {
+    await core.stop();
+  }
+
+  core = await startCore({ dataRoot, mode: 'server' });
+  try {
+    for (const [key, expectedRev, expectedDigest, expectedDoc] of [
+      [wsDataSourcesKey, wsDataSourcesRev, wsDataSourcesDigest, wsDataSourcesDoc],
+      [serverSupplyKey, serverSupplyRev, serverSupplyDigest, serverSupplyDoc],
+      [wsSupplyKey, wsSupplyRev, wsSupplyDigest, wsSupplyDoc],
+    ] as const) {
+      const afterRead = await readStandingConfig(core, administrator.session, key);
+      expect(afterRead.currentRevisionId).toBe(expectedRev);
+      expect(afterRead.document).toEqual(expectedDoc);
+      const afterExport = ok(await core.call('config.export', { key }, administrator.session));
+      expect(afterExport.currentRevisionId).toBe(expectedRev);
+      expect(afterExport.documentDigest).toBe(expectedDigest);
+      expect(JSON.parse(afterExport.text)).toEqual(expectedDoc);
+    }
+  } finally {
+    await core.stop();
+  }
+}, 120_000);
+
+it('refuses a model catalog provider with zero models by field path in validate, single apply, and bundle apply without changing any head or recording success while keeping empty catalog and nonempty providers valid', async () => {
+  const { administrator } = team;
+  const dataRoot = await copyRoot(team.dataRoot);
+  const catalogKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'model-catalog',
+    instanceId: 'default',
+  };
+  const presetsKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'model-presets',
+    instanceId: 'default',
+  };
+
+  let core = await startCore({ dataRoot, mode: 'server' });
+  let emptyCatalogRevision = '';
+  let emptyCatalogDigest = '';
+  let nonemptyCatalogRevision = '';
+  let nonemptyCatalogDigest = '';
+  try {
+    // Seed a nonempty baseline head on model-catalog/default so refusal leaves a non-trivial prior head intact.
+    const initialCatalog = await readStandingConfig(core, administrator.session, catalogKey);
+    const seededDoc = { schemaVersion: 1, providers: { existing: { models: { baseline: {} } } } };
+    const seededText = JSON.stringify(seededDoc);
+    const valSeed = ok(
+      await core.call(
+        'config.validate',
+        {
+          key: catalogKey,
+          expectedRevisionId: initialCatalog.currentRevisionId,
+          text: seededText,
+          remove: false,
+        },
+        administrator.session
+      )
+    );
+    expect(valSeed.valid).toBe(true);
+    expect(
+      (
+        await callBound(
+          core,
+          'config.apply',
+          {
+            requestId: randomUUID(),
+            key: catalogKey,
+            targetGeneration: initialCatalog.targetGeneration,
+            expectedRevisionId: initialCatalog.currentRevisionId,
+            expectedReadSet: initialCatalog.readSet
+              ? selectReviewedWriteReadSet(initialCatalog.readSet, valSeed)
+              : undefined,
+            text: seededText,
+            remove: false,
+            reason: 'Seed nonempty baseline model catalog.',
+          },
+          administrator.session
+        )
+      ).status
+    ).toBe(200);
+
+    const catalogBeforeRefusal = await readStandingConfig(core, administrator.session, catalogKey);
+    const presetsBeforeRefusal = await readStandingConfig(core, administrator.session, presetsKey);
+    const headsBeforeRefusal = await snapshotScopeHeads(
+      core,
+      administrator.session,
+      'server',
+      'server'
+    );
+    const applyAuditsBefore = await listServerConfigApplyAuditIds(
+      core,
+      administrator.session,
+      'config.apply'
+    );
+    const bundleAuditsBefore = await listServerConfigApplyAuditIds(
+      core,
+      administrator.session,
+      'config.bundle-apply'
+    );
+
+    const mixedInvalidDoc = {
+      schemaVersion: 1,
+      providers: {
+        validProvider: { models: { keep: {} } },
+        emptyProvider: { models: {} },
+      },
+    };
+    const mixedInvalidText = JSON.stringify(mixedInvalidDoc);
+
+    // 1. config.validate gives its normal invalid result naming providers.emptyProvider.models.
+    const valInvalid = await core.call(
+      'config.validate',
+      {
+        key: catalogKey,
+        expectedRevisionId: catalogBeforeRefusal.currentRevisionId,
+        text: mixedInvalidText,
+        remove: false,
+      },
+      administrator.session
+    );
+    expect(valInvalid.status, valInvalid.raw).toBe(200);
+    expect(valInvalid.body.valid).toBe(false);
+    expect(JSON.stringify(valInvalid.body.errors)).toContain('providers.emptyProvider.models');
+
+    // 2. Single config.apply refuses 400 invalid_request with zero head change and zero success Audit.
+    const singleRefused = await callBound(
+      core,
+      'config.apply',
+      {
+        requestId: randomUUID(),
+        key: catalogKey,
+        targetGeneration: catalogBeforeRefusal.targetGeneration,
+        expectedRevisionId: catalogBeforeRefusal.currentRevisionId,
+        text: mixedInvalidText,
+        remove: false,
+        reason: 'Empty catalog provider must refuse 400.',
+      },
+      administrator.session
+    );
+    expect(singleRefused, singleRefused.raw).toMatchObject({
+      status: 400,
+      body: { code: 'invalid_request' },
+    });
+    expect(await snapshotScopeHeads(core, administrator.session, 'server', 'server')).toEqual(
+      headsBeforeRefusal
+    );
+    expect((await readStandingConfig(core, administrator.session, catalogKey)).document).toEqual(
+      seededDoc
+    );
+    expect(
+      await listServerConfigApplyAuditIds(core, administrator.session, 'config.apply')
+    ).toEqual(applyAuditsBefore);
+
+    // 3. Multi-document Server bundle with a valid sibling change + invalid mixed catalog refuses 400 atomically.
+    const validSiblingDoc = structuredClone(presetsBeforeRefusal.document);
+    validSiblingDoc.tiers.core = [{ provider: 'openrouter', model: 'sample/must-not-commit' }];
+    const validSiblingText = JSON.stringify(validSiblingDoc);
+    const presetsPath = 'documents/model-presets/default.json';
+    const catalogPath = 'documents/model-catalog/default.json';
+    const bundleRefused = await callBound(
+      core,
+      'config.bundle-apply',
+      {
+        requestId: randomUUID(),
+        scopeKind: 'server',
+        ownerId: 'server',
+        targetGeneration: catalogBeforeRefusal.targetGeneration,
+        expectedRevisions: {
+          'model-presets/default': presetsBeforeRefusal.currentRevisionId,
+          'model-catalog/default': catalogBeforeRefusal.currentRevisionId,
+        },
+        manifest: {
+          schemaVersion: 1,
+          scopeKind: 'server',
+          requiredFeatures: [],
+          documents: [
+            {
+              kind: 'model-presets',
+              instanceId: 'default',
+              path: presetsPath,
+              documentVersion: 1,
+              byteLength: Buffer.byteLength(validSiblingText),
+              digest: `sha256:${createHash('sha256').update(validSiblingText).digest('hex')}`,
+            },
+            {
+              kind: 'model-catalog',
+              instanceId: 'default',
+              path: catalogPath,
+              documentVersion: 1,
+              byteLength: Buffer.byteLength(mixedInvalidText),
+              digest: `sha256:${createHash('sha256').update(mixedInvalidText).digest('hex')}`,
+            },
+          ],
+        },
+        files: {
+          [presetsPath]: validSiblingText,
+          [catalogPath]: mixedInvalidText,
+        },
+        bindings: { credentials: {}, principals: {}, resources: {} },
+        reason: 'Bundle with empty catalog provider must refuse 400 atomically.',
+        dryRun: false,
+      },
+      administrator.session
+    );
+    expect(bundleRefused, bundleRefused.raw).toMatchObject({
+      status: 400,
+      body: { code: 'invalid_request' },
+    });
+    expect(await snapshotScopeHeads(core, administrator.session, 'server', 'server')).toEqual(
+      headsBeforeRefusal
+    );
+    expect((await readStandingConfig(core, administrator.session, catalogKey)).document).toEqual(
+      seededDoc
+    );
+    expect((await readStandingConfig(core, administrator.session, presetsKey)).document).toEqual(
+      presetsBeforeRefusal.document
+    );
+    expect(
+      await listServerConfigApplyAuditIds(core, administrator.session, 'config.bundle-apply')
+    ).toEqual(bundleAuditsBefore);
+
+    // 4. Control: empty catalog providers: {} stays valid and round-trips through read and export.
+    const emptyCatalogText = JSON.stringify({ schemaVersion: 1, providers: {} });
+    const valEmpty = ok(
+      await core.call(
+        'config.validate',
+        {
+          key: catalogKey,
+          expectedRevisionId: catalogBeforeRefusal.currentRevisionId,
+          text: emptyCatalogText,
+          remove: false,
+        },
+        administrator.session
+      )
+    );
+    expect(valEmpty.valid).toBe(true);
+    const applyEmpty = await callBound(
+      core,
+      'config.apply',
+      {
+        requestId: randomUUID(),
+        key: catalogKey,
+        targetGeneration: catalogBeforeRefusal.targetGeneration,
+        expectedRevisionId: catalogBeforeRefusal.currentRevisionId,
+        expectedReadSet: catalogBeforeRefusal.readSet
+          ? selectReviewedWriteReadSet(catalogBeforeRefusal.readSet, valEmpty)
+          : undefined,
+        text: emptyCatalogText,
+        remove: false,
+        reason: 'Empty catalog providers map stays valid.',
+      },
+      administrator.session
+    );
+    expect(applyEmpty.status, applyEmpty.raw).toBe(200);
+    const readEmpty = await readStandingConfig(core, administrator.session, catalogKey);
+    expect(readEmpty.document).toEqual({ schemaVersion: 1, providers: {} });
+    const exportEmpty = ok(
+      await core.call('config.export', { key: catalogKey }, administrator.session)
+    );
+    expect(JSON.parse(exportEmpty.text)).toEqual({ schemaVersion: 1, providers: {} });
+    emptyCatalogRevision = readEmpty.currentRevisionId!;
+    emptyCatalogDigest = exportEmpty.documentDigest;
+  } finally {
+    await core.stop();
+  }
+
+  // Restart, confirm empty catalog persisted, then apply nonempty provider control and verify restart + export.
+  core = await startCore({ dataRoot, mode: 'server' });
+  try {
+    const readEmptyAfterRestart = await readStandingConfig(core, administrator.session, catalogKey);
+    expect(readEmptyAfterRestart.currentRevisionId).toBe(emptyCatalogRevision);
+    expect(readEmptyAfterRestart.document).toEqual({ schemaVersion: 1, providers: {} });
+    const exportEmptyAfterRestart = ok(
+      await core.call('config.export', { key: catalogKey }, administrator.session)
+    );
+    expect(exportEmptyAfterRestart.documentDigest).toBe(emptyCatalogDigest);
+
+    const nonemptyDoc = { schemaVersion: 1, providers: { fixture: { models: { probe: {} } } } };
+    const nonemptyText = JSON.stringify(nonemptyDoc);
+    const valNonempty = ok(
+      await core.call(
+        'config.validate',
+        {
+          key: catalogKey,
+          expectedRevisionId: readEmptyAfterRestart.currentRevisionId,
+          text: nonemptyText,
+          remove: false,
+        },
+        administrator.session
+      )
+    );
+    expect(valNonempty.valid).toBe(true);
+    const applyNonempty = await callBound(
+      core,
+      'config.apply',
+      {
+        requestId: randomUUID(),
+        key: catalogKey,
+        targetGeneration: readEmptyAfterRestart.targetGeneration,
+        expectedRevisionId: readEmptyAfterRestart.currentRevisionId,
+        expectedReadSet: readEmptyAfterRestart.readSet
+          ? selectReviewedWriteReadSet(readEmptyAfterRestart.readSet, valNonempty)
+          : undefined,
+        text: nonemptyText,
+        remove: false,
+        reason: 'Nonempty catalog provider stays valid.',
+      },
+      administrator.session
+    );
+    expect(applyNonempty.status, applyNonempty.raw).toBe(200);
+    const readNonempty = await readStandingConfig(core, administrator.session, catalogKey);
+    expect(readNonempty.document).toEqual(nonemptyDoc);
+    const exportNonempty = ok(
+      await core.call('config.export', { key: catalogKey }, administrator.session)
+    );
+    expect(JSON.parse(exportNonempty.text)).toEqual(nonemptyDoc);
+    nonemptyCatalogRevision = readNonempty.currentRevisionId!;
+    nonemptyCatalogDigest = exportNonempty.documentDigest;
+  } finally {
+    await core.stop();
+  }
+
+  core = await startCore({ dataRoot, mode: 'server' });
+  try {
+    const afterRestart = await readStandingConfig(core, administrator.session, catalogKey);
+    expect(afterRestart.currentRevisionId).toBe(nonemptyCatalogRevision);
+    expect(afterRestart.document).toEqual({
+      schemaVersion: 1,
+      providers: { fixture: { models: { probe: {} } } },
+    });
+    const exportAfterRestart = ok(
+      await core.call('config.export', { key: catalogKey }, administrator.session)
+    );
+    expect(exportAfterRestart.documentDigest).toBe(nonemptyCatalogDigest);
+  } finally {
+    await core.stop();
+  }
 }, 120_000);
