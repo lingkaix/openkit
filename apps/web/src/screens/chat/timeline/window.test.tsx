@@ -38,6 +38,7 @@ import {
   shouldPageEdge,
   showCatchUpDivider,
   showJumpToLatest,
+  type TimelineAnchorRequest,
   timelineJump,
   wantsMeasuredOpening,
   windowPollMs,
@@ -218,10 +219,14 @@ describe('timeline scroll and follow', () => {
     expect(showJumpToLatest({ kind: 'latest' }, 'later')).toBe(true);
   });
 
-  it('coalesces 100 text deltas to at most 10 frames in one second', () => {
+  it('stops hidden polling and refreshes visible idle and active windows on their cadence', () => {
+    // The timeline window polls idle reads every 15s and active reads every 5s.
+    expect(windowPollMs({ hidden: true, running: false, pending: false })).toBe(false);
     expect(windowPollMs({ hidden: true, running: true, pending: false })).toBe(false);
+    expect(windowPollMs({ hidden: true, running: false, pending: true })).toBe(false);
     expect(windowPollMs({ hidden: false, running: false, pending: false })).toBe(15_000);
     expect(windowPollMs({ hidden: false, running: true, pending: false })).toBe(5_000);
+    expect(windowPollMs({ hidden: false, running: false, pending: true })).toBe(5_000);
   });
 });
 
@@ -267,21 +272,25 @@ const profiles: readonly AgentProfileId[] = [
 const measured: readonly AgentProfileId[] = ['task', 'goal', 'knowledge', 'default'];
 
 describe('catch-up opening', () => {
-  it('lets an explicit anchor win for every profile', () => {
-    const explicit = [
-      { kind: 'item' as const, itemId },
-      { kind: 'turn' as const, turnId },
-      { kind: 'attention' as const, rowId: 'row-1' },
-      { kind: 'catch-up' as const },
+  it('preserves an explicit opening anchor for every profile', () => {
+    const explicit: TimelineAnchorRequest[] = [
+      { kind: 'item', itemId },
+      { kind: 'turn', turnId },
+      { kind: 'attention', rowId: 'row-1' },
+      { kind: 'approval-request', approvalRequestId: 'apr_1' },
+      { kind: 'user-input-request', userInputRequestId: 'uir_1' },
+      { kind: 'catch-up' },
     ];
     for (const profile of profiles) {
       for (const anchor of explicit) {
-        expect(provisionalOpeningAnchor(profile, anchor)).toEqual(anchor);
+        const selected = provisionalOpeningAnchor(profile, anchor);
+        expect(selected).toEqual(anchor);
+        expect(openingInput(workspaceId, threadId, selected).anchor).toEqual(anchor);
       }
     }
   });
 
-  it('opens a long tail at the divider and a short tail at the end, following', () => {
+  it('selects the initial window and measures the new content for the applicable profiles', () => {
     for (const profile of measured) {
       expect(wantsMeasuredOpening(profile)).toBe(true);
       expect(provisionalOpeningAnchor(profile, { kind: 'latest' })).toEqual({ kind: 'catch-up' });
@@ -333,7 +342,7 @@ describe('catch-up opening', () => {
     ).toBeNull();
   });
 
-  it('keeps an unread mark before B and names the oldest jump', () => {
+  it('shows the catch-up divider for profiles with unread answers or automatic catch-up', () => {
     expect(
       showCatchUpDivider({ profile: 'assistant', catchUp: { turnId }, hasUnreadAnswer: false })
     ).toBe(false);
