@@ -1,13 +1,17 @@
+import type { GatewayConfig } from '@openkit/config-schema';
 import type {
   ProviderProfileDiagnostic,
   ProviderProfileLoadResult,
 } from '../config/providers-loader.js';
+import { findConfiguredModelsMissingKnownContext } from '../llm/logical-models.js';
 import { ProviderRegistry, type ProviderRegistrySummary } from './registry.js';
 
 /**
- * Provider diagnostics code produced after loading provider profiles.
+ * Provider diagnostics code produced after loading provider profiles or projecting active models.
  */
-export type ProviderDiagnosticCode = ProviderProfileDiagnostic['code'];
+export type ProviderDiagnosticCode =
+  | ProviderProfileDiagnostic['code']
+  | 'provider.unknown_model_context';
 
 /**
  * Provider diagnostics status.
@@ -64,6 +68,32 @@ export function createProviderDiagnostics(
     redactedSnapshot: registry.summarize(),
     summaries,
   };
+}
+
+/**
+ * Projects non-blocking degraded diagnostics for configured chat models lacking a sourced positive
+ * context limit.
+ *
+ * Uses the single `findConfiguredModelsMissingKnownContext` rule so transcription-only and
+ * sherpa-onnx-asr models stay exempt and live projections never go stale across standing updates.
+ *
+ * @param providerRegistry Active provider registry.
+ * @param gatewayConfig Active Gateway configuration used to exempt transcription-only models.
+ * @returns Model-specific degraded provider diagnostics.
+ */
+export function createMissingModelContextDiagnostics(
+  providerRegistry: ProviderRegistry,
+  gatewayConfig?: Pick<GatewayConfig, 'logicalModels' | 'transcription'>
+): ProviderDiagnosticSummary[] {
+  return findConfiguredModelsMissingKnownContext(providerRegistry, gatewayConfig).map(
+    (missing) => ({
+      code: 'provider.unknown_model_context',
+      message: missing.message,
+      profileId: missing.providerProfileId,
+      source: `provider/${missing.providerProfileId}/${missing.providerModel}`,
+      status: 'degraded',
+    })
+  );
 }
 
 /**

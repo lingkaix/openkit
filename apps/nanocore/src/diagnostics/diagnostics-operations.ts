@@ -17,6 +17,7 @@ import {
   resolveTranscriptionRoute,
 } from '../llm/logical-models.js';
 import type { FamilyImplementations } from '../operation-contract.js';
+import { createMissingModelContextDiagnostics } from '../providers/diagnostics.js';
 import { createProcessDiagnosticsSample } from './process-sample.js';
 import { type OperationalReadinessPorts, observeOperationalReadiness } from './readiness.js';
 import type { ReleaseWorkerImageResolution } from './release-worker-image.js';
@@ -181,7 +182,10 @@ export function createDiagnosticsOperationImplementations(services: DiagnosticsO
             : {}),
         },
         providers: {
-          diagnostics: config.providerDiagnostics.summaries,
+          diagnostics: [
+            ...config.providerDiagnostics.summaries,
+            ...createMissingModelContextDiagnostics(config.providerRegistry, config.gatewayConfig),
+          ],
           registry: config.providerRegistry.summarize(),
         },
         capabilities: [...CORE_CAPABILITIES],

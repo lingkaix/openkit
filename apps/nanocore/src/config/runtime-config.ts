@@ -96,7 +96,7 @@ import type {
 } from './config-turn-continuity.js';
 import { parseJsoncObject } from './jsonc.js';
 import { BootConfigError, type CoreMode } from './mode.js';
-import { parseModelCatalogFromText } from './model-catalog.js';
+import { extendProviderModelMetadata, parseModelCatalogFromText } from './model-catalog.js';
 import {
   formatFirstZodIssueJsonPath,
   ModelPresetsJsoncError,
@@ -1156,6 +1156,7 @@ export function createRuntimeConfigManager(
   let lastFailedReload: RuntimeConfigReloadSummary | null = null;
   let pendingRestart: RuntimeConfigChange[] = [];
   const s2ConfigActive = Boolean(options.s2ConfigActive);
+  const authoredS2Providers = new Map<string, ProviderProfile>();
   const capturedBootLaunchView: BootLaunchView | null =
     options.bootLaunchView ?? current.bootLaunchView ?? null;
   const authUrlOverridden = Boolean(process.env.BETTER_AUTH_URL);
@@ -1622,14 +1623,30 @@ export function createRuntimeConfigManager(
         return;
       }
 
-      if (key.kind === 'model-catalog' && !removed && document) {
+      if (key.kind === 'model-catalog') {
+        const nextModelCatalog: ModelCatalog =
+          !removed && document ? (document as ModelCatalog) : { schemaVersion: 1, providers: {} };
+        const nextProfiles = current.providerRegistry
+          .list()
+          .map((profile) =>
+            extendProviderModelMetadata(
+              authoredS2Providers.get(profile.id) ?? profile,
+              nextModelCatalog
+            )
+          );
+        const nextRegistry = new ProviderRegistry(nextProfiles);
         installSnapshot(
           createRuntimeConfigSnapshot({
             ...current,
             dataRoot,
             version: current.version + 1,
             loadedAt: now,
-            modelCatalog: document as ModelCatalog,
+            modelCatalog: nextModelCatalog,
+            providerRegistry: nextRegistry,
+            providerDiagnostics: {
+              redactedSnapshot: nextRegistry.summarize(),
+              summaries: current.providerDiagnostics.summaries,
+            },
             committedConfigRefs: nextRefs,
           })
         );
@@ -1677,7 +1694,11 @@ export function createRuntimeConfigManager(
           .list()
           .filter((p) => p.id !== key.instanceId);
         if (!removed && document) {
-          existingProfiles.push(projectProviderConfigV2ToProfile(document as ProviderConfigV2));
+          const rawProfile = projectProviderConfigV2ToProfile(document as ProviderConfigV2);
+          authoredS2Providers.set(key.instanceId, rawProfile);
+          existingProfiles.push(extendProviderModelMetadata(rawProfile, current.modelCatalog));
+        } else {
+          authoredS2Providers.delete(key.instanceId);
         }
         const nextRegistry = new ProviderRegistry(existingProfiles);
         installSnapshot(
