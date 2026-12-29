@@ -2,7 +2,18 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, renameSync } from 'node:fs';
-import { appendFile, cp, mkdir, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import {
+  appendFile,
+  cp,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -774,6 +785,254 @@ describe('a backup of the whole deployment', () => {
       ok(await call(core, 'backup.verify', { backupId: created.backupId }));
     } finally {
       await core.stop();
+    }
+  });
+
+  it('refuses a copied backup whose manifest sourceDeploymentId was changed during backup.verify and restore without altering the target or intact backup', async () => {
+    const dataRoot = await copyRoot(made.dataRoot);
+    const core = await start(dataRoot);
+    const backupsDir = `${dataRoot}.backups`;
+    let intactBackupId = '';
+    let tamperedBackupId = '';
+    let tamperedManifestPath = '';
+    let tamperedManifestBytes = Buffer.alloc(0);
+    let refusedTarget = '';
+    let restoredTarget = '';
+    try {
+      intactBackupId = ok(await call(core, 'backup.create', {})).backupId;
+      ok(await call(core, 'backup.verify', { backupId: intactBackupId }));
+
+      tamperedBackupId = `${intactBackupId}-wrong-deployment`;
+      const intactBackupRoot = join(backupsDir, intactBackupId);
+      const tamperedBackupRoot = join(backupsDir, tamperedBackupId);
+      await cp(intactBackupRoot, tamperedBackupRoot, { recursive: true });
+
+      tamperedManifestPath = join(tamperedBackupRoot, 'openkit-data-root-backup.json');
+      const manifest = JSON.parse(await readFile(tamperedManifestPath, 'utf8')) as {
+        sourceDeploymentId: string;
+      };
+      const differentDeploymentId =
+        manifest.sourceDeploymentId === 'dep_01960000-0000-7000-8000-000000000000'
+          ? 'dep_01960000-0000-7000-8000-000000000001'
+          : 'dep_01960000-0000-7000-8000-000000000000';
+      manifest.sourceDeploymentId = differentDeploymentId;
+      await writeFile(tamperedManifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+      tamperedManifestBytes = await readFile(tamperedManifestPath);
+
+      const verifyRefused = await call(core, 'backup.verify', { backupId: tamperedBackupId });
+      expect(verifyRefused.status).toBe(400);
+      expect(verifyRefused.body.code).toBe('data_root_backup_verify_failed');
+      expect((await readFile(tamperedManifestPath)).equals(tamperedManifestBytes)).toBe(true);
+
+      // The original intact backup still verifies cleanly.
+      ok(await call(core, 'backup.verify', { backupId: intactBackupId }));
+    } finally {
+      await core.stop();
+    }
+
+    const intactBackupRoot = join(backupsDir, intactBackupId);
+    const tamperedBackupRoot = join(backupsDir, tamperedBackupId);
+    const restoreSandbox = await mkdtemp(join(tmpdir(), 'openkit-backup-deploy-id-restore-'));
+    try {
+      refusedTarget = join(restoreSandbox, 'restored-wrong-deployment');
+      restoredTarget = join(restoreSandbox, 'restored-intact-deployment');
+
+      const refusedRestore = await restore({
+        backupRoot: tamperedBackupRoot,
+        dataRoot: refusedTarget,
+        replaces: dataRoot,
+      });
+      expect(refusedRestore.code, refusedRestore.output).not.toBe(0);
+      expect(refusedRestore.output).toMatch(/deployment/i);
+      expect(await filesIn(refusedTarget)).toEqual([]);
+      expect((await readFile(tamperedManifestPath)).equals(tamperedManifestBytes)).toBe(true);
+
+      const intactRestore = await restore({
+        backupRoot: intactBackupRoot,
+        dataRoot: restoredTarget,
+        replaces: dataRoot,
+      });
+      expect(intactRestore.code, intactRestore.output).toBe(0);
+      const restoredCore = await start(restoredTarget);
+      try {
+        const restoredAdmin = await openSession(restoredCore, 'administrator', 'sign-in');
+        expect(await readContent(restoredCore, content, restoredAdmin.session)).toEqual(original);
+      } finally {
+        await restoredCore.stop();
+      }
+    } finally {
+      await rm(restoreSandbox, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses whole-deployment backup creation, verification, and restore when a registered active or archived Workspace is missing, while keeping siblings, earlier backups, intact archived Workspaces, and deleted Workspaces working', async () => {
+    const dataRoot = await copyRoot(made.dataRoot);
+    const backupsDir = `${dataRoot}.backups`;
+    const cleanupDirs: string[] = [];
+    let activeMissingId = '';
+    let archivedId = '';
+    let deletedId = '';
+    let intactBackupId = '';
+    let missingWsBackupId = '';
+
+    const core = await start(dataRoot);
+    try {
+      activeMissingId = ok(await call(core, 'workspace.create', { name: 'Active Missing' })).id;
+      archivedId = ok(await call(core, 'workspace.create', { name: 'Archived Control' })).id;
+      deletedId = ok(await call(core, 'workspace.create', { name: 'Deleted Control' })).id;
+
+      ok(await call(core, 'workspace.archive', { workspaceId: archivedId }));
+      ok(await call(core, 'workspace.archive', { workspaceId: deletedId }));
+      const listed = ok(await call(core, 'workspace.list', {})) as {
+        items: Array<{ workspace: { id: string }; registryRevision: number }>;
+      };
+      const deletedEntry = listed.items.find((entry) => entry.workspace.id === deletedId);
+      expect(deletedEntry).toBeDefined();
+      ok(
+        await call(core, 'workspace.delete', {
+          workspaceId: deletedId,
+          expectedRegistryRevision: deletedEntry!.registryRevision,
+          confirmation: `permanently-delete-workspace:${deletedId}:${deletedEntry!.registryRevision}`,
+        })
+      );
+
+      // Intact control with active sibling, intact archived Workspace, and legitimately deleted Workspace.
+      intactBackupId = ok(await call(core, 'backup.create', {})).backupId;
+      ok(await call(core, 'backup.verify', { backupId: intactBackupId }));
+
+      // A copied backup whose inventory omits a registered active Workspace (with recomputed digest) is refused by backup.verify.
+      missingWsBackupId = `${intactBackupId}-missing-workspace`;
+      const missingWsBackupRoot = join(backupsDir, missingWsBackupId);
+      await cp(join(backupsDir, intactBackupId), missingWsBackupRoot, { recursive: true });
+      const missingWsManifestPath = join(missingWsBackupRoot, 'openkit-data-root-backup.json');
+      const missingWsManifest = JSON.parse(await readFile(missingWsManifestPath, 'utf8')) as {
+        contentInventory: Array<{ path: string; bytes: number; digest: string }>;
+        contentDigest: string;
+      };
+      const dropped = missingWsManifest.contentInventory.filter((entry) =>
+        entry.path.startsWith(`workspaces/${activeMissingId}/`)
+      );
+      expect(dropped.length).toBeGreaterThan(0);
+      for (const entry of dropped) {
+        await unlink(join(missingWsBackupRoot, entry.path));
+      }
+      missingWsManifest.contentInventory = missingWsManifest.contentInventory.filter(
+        (entry) => !entry.path.startsWith(`workspaces/${activeMissingId}/`)
+      );
+      missingWsManifest.contentDigest = `sha256:${createHash('sha256')
+        .update(JSON.stringify(missingWsManifest.contentInventory))
+        .digest('hex')}`;
+      await writeFile(
+        missingWsManifestPath,
+        `${JSON.stringify(missingWsManifest, null, 2)}\n`,
+        'utf8'
+      );
+
+      const verifyMissing = await call(core, 'backup.verify', { backupId: missingWsBackupId });
+      expect(verifyMissing.status).toBe(400);
+      expect(verifyMissing.body.code).toBe('data_root_backup_verify_failed');
+      ok(await call(core, 'backup.verify', { backupId: intactBackupId }));
+    } finally {
+      await core.stop();
+    }
+
+    try {
+      const restoreSandbox = await mkdtemp(join(tmpdir(), 'openkit-backup-ws-coverage-restore-'));
+      cleanupDirs.push(restoreSandbox);
+
+      // Stopped restore refuses the backup missing the registered Workspace without modifying target.
+      const refusedTarget = join(restoreSandbox, 'restored-missing-ws');
+      const refusedRestore = await restore({
+        backupRoot: join(backupsDir, missingWsBackupId),
+        dataRoot: refusedTarget,
+        replaces: dataRoot,
+      });
+      expect(refusedRestore.code, refusedRestore.output).not.toBe(0);
+      expect(refusedRestore.output).toContain(activeMissingId);
+      expect(await filesIn(refusedTarget)).toEqual([]);
+
+      // Intact control restores cleanly through stopped restore with intact archived and deleted Workspaces.
+      const intactTarget = join(restoreSandbox, 'restored-intact-ws-states');
+      const intactRestore = await restore({
+        backupRoot: join(backupsDir, intactBackupId),
+        dataRoot: intactTarget,
+        replaces: dataRoot,
+      });
+      expect(intactRestore.code, intactRestore.output).toBe(0);
+      const restoredCore = await start(intactTarget);
+      try {
+        const restoredAdmin = await openSession(restoredCore, 'administrator', 'sign-in');
+        expect(
+          (
+            await call(
+              restoredCore,
+              'workspace.read',
+              { workspaceId: team.workspaceId },
+              restoredAdmin.session
+            )
+          ).status
+        ).toBe(200);
+        expect(
+          (
+            await call(
+              restoredCore,
+              'workspace.read',
+              { workspaceId: archivedId },
+              restoredAdmin.session
+            )
+          ).status
+        ).toBe(200);
+      } finally {
+        await restoredCore.stop();
+      }
+
+      // Moving a registered active Workspace directory aside on a stopped copy makes backup.create refuse while sibling and earlier backup stay healthy.
+      const missingActiveRoot = await copyRoot(dataRoot);
+      const missingActiveBackupsDir = `${missingActiveRoot}.backups`;
+      await mkdir(missingActiveBackupsDir, { recursive: true });
+      await cp(join(backupsDir, intactBackupId), join(missingActiveBackupsDir, intactBackupId), {
+        recursive: true,
+      });
+      const movedActiveDir = join(dirname(missingActiveRoot), 'moved-active-workspace');
+      cleanupDirs.push(movedActiveDir);
+      renameSync(join(missingActiveRoot, 'workspaces', activeMissingId), movedActiveDir);
+
+      const missingActiveCore = await start(missingActiveRoot);
+      try {
+        expect(
+          (await call(missingActiveCore, 'workspace.read', { workspaceId: team.workspaceId }))
+            .status
+        ).toBe(200);
+        ok(await call(missingActiveCore, 'backup.verify', { backupId: intactBackupId }));
+
+        const createRefused = await call(missingActiveCore, 'backup.create', {});
+        expect(createRefused.status).toBe(400);
+        expect(createRefused.body.code).toBe('data_root_backup_failed');
+        expect((await readdir(missingActiveBackupsDir)).sort()).toEqual([intactBackupId]);
+        ok(await call(missingActiveCore, 'backup.verify', { backupId: intactBackupId }));
+      } finally {
+        await missingActiveCore.stop();
+      }
+
+      // Moving a registered archived Workspace directory aside on a stopped copy also makes backup.create refuse.
+      const missingArchivedRoot = await copyRoot(dataRoot);
+      const movedArchivedDir = join(dirname(missingArchivedRoot), 'moved-archived-workspace');
+      cleanupDirs.push(movedArchivedDir);
+      renameSync(join(missingArchivedRoot, 'workspaces', archivedId), movedArchivedDir);
+
+      const missingArchivedCore = await start(missingArchivedRoot);
+      try {
+        const createArchivedRefused = await call(missingArchivedCore, 'backup.create', {});
+        expect(createArchivedRefused.status).toBe(400);
+        expect(createArchivedRefused.body.code).toBe('data_root_backup_failed');
+        expect(await filesIn(`${missingArchivedRoot}.backups`)).toEqual([]);
+      } finally {
+        await missingArchivedCore.stop();
+      }
+    } finally {
+      for (const dir of cleanupDirs) {
+        await rm(dir, { recursive: true, force: true });
+      }
     }
   });
 });
