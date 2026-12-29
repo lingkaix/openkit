@@ -787,6 +787,20 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+async function awaitWithin(
+  work: Promise<unknown>,
+  deadline: AbsoluteMonotonicDeadline
+): Promise<void> {
+  const remaining = remainingTimeMs(deadline);
+  if (remaining <= 0) return;
+  const done = new AbortController();
+  try {
+    await Promise.race([work, delay(remaining, done.signal)]);
+  } finally {
+    done.abort();
+  }
+}
+
 /** A late read cannot authorize placement. Never race a publication against cancellation. */
 async function waitForRead<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   let abort!: () => void;
@@ -1106,6 +1120,18 @@ export function createWorkerTurnRunner(deps: {
   let turnsBeforeClaim = 0;
   /** All jobs launched by runPump so shutdown awaits them cleanly. */
   const placingJobs = new Set<Promise<void>>();
+  /** Admitted counted/mutating context work that shutdown awaits within the existing stop budget. */
+  const admittedContextWork = new Set<Promise<void>>();
+  function trackAdmittedContextWork(work: Promise<unknown>): void {
+    const settled = work.then(
+      () => undefined,
+      () => undefined
+    );
+    const tracked = settled.finally(() => {
+      admittedContextWork.delete(tracked);
+    });
+    admittedContextWork.add(tracked);
+  }
   /** Serializes ONLY the fast Host-slot check + SQLite Sandbox reservation commit in Step 5b. */
   let sandboxReserveLock: Promise<void> = Promise.resolve();
   async function withSandboxReserveLock<T>(signal: AbortSignal, fn: () => Promise<T>): Promise<T> {
@@ -4623,7 +4649,12 @@ export function createWorkerTurnRunner(deps: {
         timed('preparation', () =>
           waitForRead(
             prepareWorkerContext(
-              { dataRoot, serverId: slot.deploymentId, runtimeConfig },
+              {
+                dataRoot,
+                serverId: slot.deploymentId,
+                runtimeConfig,
+                trackWork: trackAdmittedContextWork,
+              },
               { ...run, input: workerInput, agentId: agent.id },
               preparationSignal
             ),
@@ -8833,6 +8864,9 @@ export function createWorkerTurnRunner(deps: {
       ]);
       resultsOver.abort();
       await Promise.race([ended, delay(remainingTimeMs(deadline))]);
+      while (admittedContextWork.size > 0 && remainingTimeMs(deadline) > 0) {
+        await awaitWithin(Promise.all([...admittedContextWork]), deadline);
+      }
       const endings = [...waitingEndings.values()].map(({ stored }) => stored);
       await Promise.race([Promise.all(endings), delay(remainingTimeMs(deadline))]);
       for (const waiting of queue) waiting.queueWait.finish('unknown');

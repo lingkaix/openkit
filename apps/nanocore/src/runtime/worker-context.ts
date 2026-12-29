@@ -143,6 +143,8 @@ interface ContextOwner {
   readonly dataRoot: string;
   readonly serverId: string;
   readonly runtimeConfig: Pick<RuntimeConfigManager, 'current'>;
+  /** Retains admitted counted/mutating context steps so runner shutdown awaits them within budget. */
+  readonly trackWork?: ((work: Promise<unknown>) => void) | undefined;
 }
 
 const tooLarge = (what: string) =>
@@ -192,6 +194,7 @@ export async function prepareWorkerContext(
   run: ContextRun,
   signal: AbortSignal
 ): Promise<WorkerContext> {
+  signal.throwIfAborted();
   const { dataRoot } = owner;
   const { workspaceId, turn, input, launchId, packageSnapshotId, requestId } = run;
   const { id: turnId, threadId } = turn;
@@ -288,6 +291,7 @@ export async function prepareWorkerContext(
     }
   }
 
+  signal.throwIfAborted();
   const knowledge = await selectKnowledge(owner, run, scope, goalCtx?.goalId ?? null);
   files.set('knowledge-overview.md', knowledge.overview);
   used += knowledge.overview.byteLength;
@@ -446,7 +450,9 @@ export async function prepareWorkerContext(
         await fileWorkerWriteAtomic(join(directory, path), bytes, { createDirs: true, signal });
     },
     assertReadable: async () => {
+      scope.signal?.throwIfAborted();
       const { caller, isOwnOpen } = await readerOf(owner, run);
+      scope.signal?.throwIfAborted();
       if (hasMaterial && !isOwnOpen)
         throw unavailable('The Material of this Thread is not open for this Worker any more.');
       const now = { ...scope, caller };
@@ -472,6 +478,7 @@ export async function prepareWorkerContext(
       for (const { entry } of sources)
         if (entry.source.kind === 'artifact')
           await readArtifact(now, entry.source.reference.objectId, entry.source.artifactVersion);
+      now.signal?.throwIfAborted();
       await knowledge.assertReadable(now);
     },
     record: async (environmentPackage, place) => {
@@ -962,20 +969,26 @@ const UNTRUSTED_NAVIGATION =
  * at one revision of the notebook.
  */
 async function selectKnowledge(
-  { dataRoot, serverId }: ContextOwner,
+  { dataRoot, serverId, trackWork }: ContextOwner,
   { workspaceId, turn, input }: ContextRun,
   scope: WorkspaceHistoryScope,
   allowedGoalId: string | null = null
 ): Promise<SelectedKnowledge> {
   const { id: turnId, threadId, triggerActor } = turn;
+  const track = <T>(work: Promise<T>): Promise<T> => {
+    trackWork?.(work);
+    return work;
+  };
   const missing = (what: string) => (error: unknown) => {
     scope.signal?.throwIfAborted();
     logRedactedErrorCause(what, error, { workspaceId, turnId });
     return null;
   };
-  const notebook = await readNotebookPages(scope, threadId, { allowedGoalId }).catch(
+  scope.signal?.throwIfAborted();
+  const notebook = await track(readNotebookPages(scope, threadId, { allowedGoalId })).catch(
     missing('worker_context_notebook_unavailable')
   );
+  scope.signal?.throwIfAborted();
   if (allowedGoalId && !notebook) throw unavailable('The required Goal rules could not be read.');
   const overview = notebook?.overview;
   const asker: WorkspaceKnowledgeAsker = {
@@ -1019,37 +1032,41 @@ async function selectKnowledge(
   }
 
   // The result of the Worker can rest on the overview and Active Rules, so its Turn records them.
-  const isShown =
-    notebook !== null &&
-    overview?.isOpen === true &&
-    !overview.isSensitive &&
-    (await getCoreStorageClient(dataRoot)
-      .asFileWriter(() =>
-        recordGivenPages(
-          asker,
-          objectiveOf(input.text),
-          givenPagesOf(notebook, [
-            overview,
-            ...requiredRules.flatMap(({ entry }) => {
-              const page = notebook.pages.get(entry.knowledgePageId);
-              return page ? [page] : [];
-            }),
-          ])
+  let isShown = false;
+  if (notebook !== null && overview?.isOpen === true && !overview.isSensitive) {
+    scope.signal?.throwIfAborted();
+    isShown =
+      (await track(
+        getCoreStorageClient(dataRoot).asFileWriter(() =>
+          recordGivenPages(
+            asker,
+            objectiveOf(input.text),
+            givenPagesOf(notebook, [
+              overview,
+              ...requiredRules.flatMap(({ entry }) => {
+                const page = notebook.pages.get(entry.knowledgePageId);
+                return page ? [page] : [];
+              }),
+            ])
+          )
         )
-      )
-      .then(() => true, missing('worker_context_overview_unavailable'))) === true;
-  const found =
-    notebook &&
-    (await getCoreStorageClient(dataRoot)
-      .asFileWriter(() =>
+      ).then(() => true, missing('worker_context_overview_unavailable'))) === true;
+  }
+  scope.signal?.throwIfAborted();
+  let found: Awaited<ReturnType<typeof retrieveKnowledge>> | null = null;
+  if (notebook) {
+    found = await track(
+      getCoreStorageClient(dataRoot).asFileWriter(() =>
         retrieveKnowledge(
           asker,
           { query: objectiveOf(input.text), limit: SELECTED_PAGES },
           notebook
         )
       )
-      .catch(missing('worker_context_search_unavailable')));
-  if (notebook && isShown) await receiveNotebookInfluence(scope, turnId, notebook);
+    ).catch(missing('worker_context_search_unavailable'));
+  }
+  scope.signal?.throwIfAborted();
+  if (notebook && isShown) await track(receiveNotebookInfluence(scope, turnId, notebook));
 
   const pages = (found?.selected ?? []).map(({ reference, revision }) => {
     const { pages: all, knowledgeBaseId } = notebook as NotebookPages;
@@ -1076,7 +1093,7 @@ async function selectKnowledge(
     compareCodeUnits(left.entry.knowledgePageId, right.entry.knowledgePageId)
   );
   const given = [
-    ...(isShown ? [overview] : []),
+    ...(isShown && overview ? [overview] : []),
     ...requiredRules.map(({ entry }) => ({ id: entry.knowledgePageId })),
     ...pages.map(({ entry }) => ({ id: entry.knowledgePageId })),
   ];
@@ -1087,7 +1104,9 @@ async function selectKnowledge(
     trace: found?.retrievalTraceRef ? await traceOf(scope, found.retrievalTraceRef) : null,
     assertReadable: async (now) => {
       if (given.length === 0 && !allowedGoalId) return;
-      const current = await readNotebookPages(now, threadId, { allowedGoalId });
+      now.signal?.throwIfAborted();
+      const current = await track(readNotebookPages(now, threadId, { allowedGoalId }));
+      now.signal?.throwIfAborted();
       if (allowedGoalId) {
         const rules = await activeGoalRules(current, allowedGoalId);
         const byId = new Map(rules.map((rule) => [rule.id, rule.contentDigest]));
