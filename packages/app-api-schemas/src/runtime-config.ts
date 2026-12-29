@@ -250,11 +250,49 @@ const AgentNativeEnvironmentOverridesSchema = AuthoredNativeEnvironmentSchema;
 const AgentNativeEnvironmentValuesSchema = NativeEnvironmentValuesSchema;
 const AgentNativeEnvironmentIdentitySchema = NativeEnvironmentRecordSchema;
 
-/** Exact configuration revision and current verified defaults bound to an ordinary public edit. */
+/** One reviewed dependency head returned by the Core configuration dependency resolver (identity and revision/digest only; never raw values or secrets). */
+export const ConfigReadSetDependencySchema = z
+  .object({
+    kind: z.string().min(1),
+    target: z.string().min(1),
+    status: z.enum([
+      'resolved',
+      'retained-unavailable',
+      'dependent-unavailable',
+      'initial-provision',
+    ]),
+    revisionId: z
+      .string()
+      .regex(/^sha256:[0-9a-f]{64}$/)
+      .nullable()
+      .optional(),
+    digest: z
+      .string()
+      .regex(/^sha256:[0-9a-f]{64}$/)
+      .nullable()
+      .optional(),
+    detail: z.string().min(1).optional(),
+  })
+  .strict();
+
+/** Shared reviewed read set binding target revision, read-time installation generation, and exact resolved dependency heads. */
+export const ConfigReadSetSchema = z
+  .object({
+    expectedRevision: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+    targetGeneration: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+    dependencies: z.array(ConfigReadSetDependencySchema),
+  })
+  .strict();
+
+export type ConfigReadSetDependency = z.infer<typeof ConfigReadSetDependencySchema>;
+export type ConfigReadSet = z.infer<typeof ConfigReadSetSchema>;
+
+/** Exact configuration revision, reviewed read set, and current verified defaults bound to an ordinary public edit. */
 export const UpdateAgentNativeEnvironmentRequestSchema = z
   .object({
     fileId: z.string().min(1),
     expectedRevision: z.string().min(1),
+    readSet: ConfigReadSetSchema.optional(),
     imageDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
     defaultsDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
     environment: AgentNativeEnvironmentOverridesSchema,
@@ -267,6 +305,7 @@ export const AgentNativeEnvironmentResponseSchema = z
     agentId: z.string().min(1),
     fileId: z.string().min(1),
     persistedRevision: z.string().min(1),
+    readSet: ConfigReadSetSchema.optional(),
     defaults: AgentNativeEnvironmentValuesSchema,
     overrides: AgentNativeEnvironmentOverridesSchema,
     managedNames: z.array(z.string()),

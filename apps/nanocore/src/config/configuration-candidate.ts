@@ -1,4 +1,7 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
+  type ConfigReadSet,
+  type ConfigReadSetDependency,
   type ConfigurationCandidateArtifact,
   ConfigurationCandidateArtifactSchema,
   type ProposeAdministrationConfigurationRequest,
@@ -121,10 +124,85 @@ function project(family: CatalogFamily, value: object, targetId?: string): Recor
   );
 }
 
-/** Standing Core SQLite write target carried by S2 candidates (key + read-time generation for proposal capture only). */
+/** Standing Core SQLite read target carried by S2 configuration reads (never synthesized at submit time). */
 interface S2ReadTarget {
   readonly key: ConfigEntityKey;
-  readonly readGeneration: string;
+  readonly readSet: ConfigReadSet;
+}
+
+function assertReadSetPresentAndAligned(request: {
+  readonly expectedRevision: string;
+  readonly readSet?: ConfigReadSet | undefined;
+  readonly kind?: string | undefined;
+}): ConfigReadSet {
+  if (!request.readSet) {
+    throw new RuntimeConfigFileServiceError(
+      'config_read_set_required',
+      'kind' in request
+        ? 'This configuration candidate does not carry a reviewed readSet. Read the current configuration and approve a new candidate.'
+        : 'A reviewed readSet is required. Read the current configuration and propose again.',
+      409
+    );
+  }
+  if (request.readSet.expectedRevision !== request.expectedRevision) {
+    throw new RuntimeConfigFileServiceError(
+      'config_read_set_conflict',
+      'The reviewed readSet expectedRevision does not match expectedRevision. Read the current configuration and propose again.',
+      409
+    );
+  }
+  return request.readSet;
+}
+
+function dependencyIdentityKey(dep: ConfigReadSetDependency): string {
+  return JSON.stringify([dep.kind, dep.target]);
+}
+
+async function resolveProposalReadSetThroughCore(
+  dataRoot: string,
+  key: ConfigEntityKey,
+  reviewedReadSet: ConfigReadSet,
+  content: string
+): Promise<ConfigReadSet> {
+  const validation = await getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    configStorageOperations.ops.validateTextCore,
+    {
+      key,
+      expectedRevisionId: reviewedReadSet.expectedRevision,
+      text: content,
+      remove: false,
+      allowChannelRefusalRemoval: true,
+    }
+  );
+  if (!validation.valid || !validation.readSet) {
+    fail('configuration_dependency_unavailable');
+  }
+  if (validation.readSet.targetGeneration !== reviewedReadSet.targetGeneration) {
+    throw new RuntimeConfigFileServiceError(
+      'config_read_set_conflict',
+      'The reviewed configuration revision, installation generation, or dependencies changed. Read the current configuration and propose again.',
+      409
+    );
+  }
+  const resolvedById = new Map(
+    validation.readSet.dependencies.map((dep) => [dependencyIdentityKey(dep), dep] as const)
+  );
+  for (const reviewedDep of reviewedReadSet.dependencies) {
+    const resolvedDep = resolvedById.get(dependencyIdentityKey(reviewedDep));
+    if (resolvedDep && !isDeepStrictEqual(reviewedDep, resolvedDep)) {
+      throw new RuntimeConfigFileServiceError(
+        'config_read_set_conflict',
+        'A reviewed configuration dependency changed. Read the current configuration and propose again.',
+        409
+      );
+    }
+  }
+  return {
+    expectedRevision: reviewedReadSet.expectedRevision,
+    targetGeneration: reviewedReadSet.targetGeneration,
+    dependencies: validation.readSet.dependencies,
+  };
 }
 
 interface S2AuthorityHint {
@@ -156,7 +234,12 @@ export async function findAgentConfiguration(
       configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
       { key }
     );
-    if (!read.selected || read.selected.removed || read.selected.document === null) {
+    if (
+      !read.selected ||
+      read.selected.removed ||
+      read.selected.document === null ||
+      !read.readSet
+    ) {
       fail('configuration_target_not_found');
     }
     const parsedV2 = AgentConfigV2Schema.safeParse(read.selected.document);
@@ -176,7 +259,7 @@ export async function findAgentConfiguration(
       },
       authored: parsedV2.data as unknown as Record<string, unknown>,
       value: parsed.data,
-      s2Target: { key, readGeneration: read.targetGeneration } satisfies S2ReadTarget,
+      s2Target: { key, readSet: read.readSet } satisfies S2ReadTarget,
     };
   }
   const listed = await files.listFiles();
@@ -230,11 +313,17 @@ async function catalogFilesAsync(
           configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
           { key }
         );
-        if (!read.selected || read.selected.removed || read.selected.document === null) return null;
+        if (
+          !read.selected ||
+          read.selected.removed ||
+          read.selected.document === null ||
+          !read.readSet
+        )
+          return null;
         const content = `${JSON.stringify(read.selected.document, null, 2)}\n`;
         const s2Target: S2ReadTarget = {
           key,
-          readGeneration: read.targetGeneration,
+          readSet: read.readSet,
         };
         if (key.kind === 'model-presets') {
           const parsed = ModelPresetsConfigSchema.parse(read.selected.document);
@@ -375,23 +464,43 @@ export async function readCatalogConfiguration(
     };
   }
   if (targetId) {
-    const { read, value } = await sourceAsync(owner, targetFamily, targetId);
+    const { read, value, s2Target } = await sourceAsync(owner, targetFamily, targetId);
+    const configuration = project(targetFamily, value, targetId);
+    if (s2Target) {
+      return {
+        targetFamily,
+        targetId,
+        fileId: read.file.id,
+        expectedRevision: read.file.revision,
+        readSet: s2Target.readSet,
+        configuration,
+      };
+    }
     return {
       targetFamily,
       targetId,
       fileId: read.file.id,
       expectedRevision: read.file.revision,
-      configuration: project(targetFamily, value, targetId),
+      configuration,
     };
   }
   const targets = await catalogFilesAsync(owner, targetFamily);
   return {
     targetFamily,
-    targets: targets.map((target) => ({
-      targetId: target.targetId,
-      fileId: target.read.file.id,
-      expectedRevision: target.read.file.revision,
-    })),
+    targets: targets.map((target) =>
+      target.s2Target
+        ? {
+            targetId: target.targetId,
+            fileId: target.read.file.id,
+            expectedRevision: target.read.file.revision,
+            readSet: target.s2Target.readSet,
+          }
+        : {
+            targetId: target.targetId,
+            fileId: target.read.file.id,
+            expectedRevision: target.read.file.revision,
+          }
+    ),
   };
 }
 
@@ -473,19 +582,30 @@ export async function prepareConfigurationCandidate(
       owner.dataRoot,
       hasActiveS2ConfigForOwner(owner)
     );
+    const reviewedReadSet = current.s2Target ? assertReadSetPresentAndAligned(request) : undefined;
     if (current.read.file.revision !== expectedRevision) fail('config_revision_conflict');
     const repair = await prepareWorkerGitReadRepair(owner, request, current);
-    if (current.s2Target) {
+    if (current.s2Target && reviewedReadSet) {
       const parsedRepair = AgentConfigV2Schema.safeParse(JSON.parse(repair.content));
       if (!parsedRepair.success) fail('configuration_validation_failed');
-      return { current, ...repair, restartRequired: false, s2Target: current.s2Target };
+      const readSet =
+        'kind' in request
+          ? reviewedReadSet
+          : await resolveProposalReadSetThroughCore(
+              owner.dataRoot,
+              current.s2Target.key,
+              reviewedReadSet,
+              repair.content
+            );
+      return { current, ...repair, restartRequired: false, s2Target: current.s2Target, readSet };
     }
     const restartRequired = await validated(files, current.read.file.id, repair.content);
-    return { current, ...repair, restartRequired, s2Target: undefined };
+    return { current, ...repair, restartRequired, s2Target: undefined, readSet: undefined };
   }
 
   const { targetFamily, targetId } = request;
   const current = await sourceAsync(owner, targetFamily, targetId);
+  const reviewedReadSet = current.s2Target ? assertReadSetPresentAndAligned(request) : undefined;
   if (current.read.file.revision !== request.expectedRevision) fail('config_revision_conflict');
   if (targetFamily === 'gateway' && targetId === 'model-presets') {
     if (current.read.file.id !== 'model-presets.jsonc') fail('configuration_target_not_found');
@@ -499,9 +619,28 @@ export async function prepareConfigurationCandidate(
             formattingOptions: { insertSpaces: true, tabSize: 2 },
           })
         );
-    const restartRequired = current.s2Target
-      ? false
-      : await validated(files, current.read.file.id, content);
+    if (current.s2Target && reviewedReadSet) {
+      const readSet =
+        'kind' in request
+          ? reviewedReadSet
+          : await resolveProposalReadSetThroughCore(
+              owner.dataRoot,
+              current.s2Target.key,
+              reviewedReadSet,
+              content
+            );
+      return {
+        current,
+        changes,
+        content,
+        before: project(targetFamily, current.value, targetId),
+        after: project(targetFamily, merged, targetId),
+        restartRequired: false,
+        s2Target: current.s2Target,
+        readSet,
+      };
+    }
+    const restartRequired = await validated(files, current.read.file.id, content);
     return {
       current,
       changes,
@@ -509,7 +648,8 @@ export async function prepareConfigurationCandidate(
       before: project(targetFamily, current.value, targetId),
       after: project(targetFamily, merged, targetId),
       restartRequired,
-      s2Target: current.s2Target,
+      s2Target: undefined,
+      readSet: undefined,
     };
   }
   const changes: Record<string, unknown> = changeSchemas[targetFamily].parse(request.changes);
@@ -521,38 +661,61 @@ export async function prepareConfigurationCandidate(
         ? ProviderConfigV2Schema.parse(merged)
         : ProviderProfileSchema.parse(merged)
       : null;
-  const gateway = GatewayConfigSchema.parse(
-    provider ? (await sourceAsync(owner, 'gateway', 'gateway')).value : merged
-  );
-  // The loader accepts a route without its provider and reports it; a candidate may not make one.
-  for (const member of gateway.logicalModels.flatMap(({ routes }) =>
-    Array.isArray(routes) ? routes : []
-  )) {
-    if (!isGatewayConcreteRouteMember(member)) continue;
-    const { providerProfileId, providerModel } = member;
-    const resolvedProvider =
-      provider && providerProfileId === targetId
-        ? provider
-        : (await sourceAsync(owner, 'provider', providerProfileId)).value;
-    const models = current.s2Target
-      ? ProviderConfigV2Schema.parse(resolvedProvider).models
-      : ProviderProfileSchema.parse(resolvedProvider).models;
-    if (!models.includes(providerModel)) fail('configuration_dependency_unavailable');
+  const gateway =
+    targetFamily === 'gateway'
+      ? GatewayConfigSchema.parse(merged)
+      : current.s2Target
+        ? null
+        : GatewayConfigSchema.parse((await sourceAsync(owner, 'gateway', 'gateway')).value);
+  if (!current.s2Target && gateway) {
+    // Legacy file-mode loader accepts a route without its provider and reports it; a candidate may not make one.
+    for (const member of gateway.logicalModels.flatMap(({ routes }) =>
+      Array.isArray(routes) ? routes : []
+    )) {
+      if (!isGatewayConcreteRouteMember(member)) continue;
+      const { providerProfileId, providerModel } = member;
+      const resolvedProvider =
+        provider && providerProfileId === targetId
+          ? provider
+          : (await sourceAsync(owner, 'provider', providerProfileId)).value;
+      const models = ProviderProfileSchema.parse(resolvedProvider).models;
+      if (!models.includes(providerModel)) fail('configuration_dependency_unavailable');
+    }
   }
   const content = current.s2Target
     ? `${JSON.stringify(provider ?? gateway, null, 2)}\n`
     : `${JSON.stringify(provider ? writeRetainedV1(provider) : gateway, null, 2)}\n`;
-  const restartRequired = current.s2Target
-    ? false
-    : await validated(files, current.read.file.id, content);
+  if (current.s2Target && reviewedReadSet) {
+    const readSet =
+      'kind' in request
+        ? reviewedReadSet
+        : await resolveProposalReadSetThroughCore(
+            owner.dataRoot,
+            current.s2Target.key,
+            reviewedReadSet,
+            content
+          );
+    return {
+      current,
+      changes,
+      content,
+      before: project(targetFamily, current.value, targetId),
+      after: project(targetFamily, (provider ?? gateway) as object, targetId),
+      restartRequired: false,
+      s2Target: current.s2Target,
+      readSet,
+    };
+  }
+  const restartRequired = await validated(files, current.read.file.id, content);
   return {
     current,
     changes,
     content,
     before: project(targetFamily, current.value, targetId),
-    after: project(targetFamily, provider ?? gateway, targetId),
+    after: project(targetFamily, (provider ?? gateway) as object, targetId),
     restartRequired,
-    s2Target: current.s2Target,
+    s2Target: undefined,
+    readSet: undefined,
   };
 }
 
@@ -647,6 +810,7 @@ export async function proposeConfiguration(
     restartRequired: prepared.restartRequired,
     command: APPLY_COMMAND,
     operation: 'update',
+    ...('readSet' in prepared && prepared.readSet ? { readSet: prepared.readSet } : {}),
     ...('failureEvidence' in prepared ? { failureEvidence: prepared.failureEvidence } : {}),
   });
   const candidate = await publish(JSON.stringify(preview));

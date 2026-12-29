@@ -495,12 +495,49 @@ async function applyCandidate(
           requireAdmin();
           writing = true;
           if (currentPrepared.s2Target) {
-            // Submit-time generation substitution deleted per SUP-LIVE-CONFIG-READ-GENERATION-1229.
-            throw new OperationError(
-              'config_generation_required',
-              'This configuration candidate does not carry a reviewed targetGeneration. Read the current configuration and approve a new candidate.',
-              409
+            const reviewedReadSet = body.readSet;
+            if (!reviewedReadSet) {
+              throw new OperationError(
+                'config_read_set_required',
+                'This configuration candidate does not carry a reviewed readSet. Read the current configuration and approve a new candidate.',
+                409
+              );
+            }
+            const applied = await getCoreStorageClient(dataRoot).write(
+              coreTarget(dataRoot),
+              configStorageOperations.ops.applyTextCore,
+              {
+                key: currentPrepared.s2Target.key,
+                expectedRevisionId: reviewedReadSet.expectedRevision,
+                targetGeneration: reviewedReadSet.targetGeneration,
+                expectedReadSet: reviewedReadSet,
+                text: currentPrepared.content,
+                remove: false,
+                rollbackSourceRevisionId: null,
+                approvedCandidateId: null,
+                requestId: request.requestId,
+                reason: `Apply administration configuration candidate ${request.candidate.contentDigest}`,
+                actor: toStoragePolicyActor(actor),
+                actorRef,
+                caller,
+                serverMode: services.mode === 'server',
+              },
+              { signal }
             );
+            persisted = true;
+            revision = applied.value.revision.revisionId;
+            reload = 'failed';
+            restartRequired = false;
+            runtimeConfig.publishCommittedConfigRevision(
+              currentPrepared.s2Target.key,
+              applied.value.revision.document,
+              false,
+              {
+                revisionId: applied.value.revision.revisionId,
+                documentDigest: applied.value.revision.documentDigest,
+              }
+            );
+            reload = 'applied';
           } else {
             const written = await files.updateFile({
               id: prepared.current.read.file.id,
@@ -522,11 +559,47 @@ async function applyCandidate(
               !writing ||
               (error instanceof RuntimeConfigFileServiceError &&
                 error.code === 'config_revision_conflict') ||
-              (error instanceof OperationError && error.code === 'config_revision_conflict') ||
+              (error instanceof OperationError &&
+                (error.code === 'config_revision_conflict' ||
+                  error.code === 'config_read_set_required' ||
+                  error.code === 'config_read_set_conflict' ||
+                  error.code === 'conflict' ||
+                  error.code === 'invalid_request')) ||
               (error instanceof StorageOperationRefusalError &&
                 (error.code === 'conflict' || error.code === 'invalid_request'));
             if (!unwritten) fail('configuration_recovery_required', error);
-            refusal = error;
+            const storageCheck =
+              error instanceof OperationError
+                ? error.storageCheck
+                : error instanceof StorageOperationRefusalError
+                  ? error.diagnostic?.check
+                  : undefined;
+            if (
+              (error instanceof OperationError || error instanceof StorageOperationRefusalError) &&
+              error.code === 'conflict' &&
+              (storageCheck === 'config-read-set-stale' ||
+                storageCheck === 'config-target-generation-stale')
+            ) {
+              refusal = new OperationError(
+                'config_read_set_conflict',
+                'The reviewed configuration revision, installation generation, or dependencies changed. Read the current configuration and approve a new candidate.',
+                409,
+                { cause: error }
+              );
+            } else if (
+              (error instanceof OperationError || error instanceof StorageOperationRefusalError) &&
+              error.code === 'conflict' &&
+              storageCheck === 'config-expected-revision-stale'
+            ) {
+              refusal = new OperationError(
+                'config_revision_conflict',
+                'The target configuration revision changed. Read the current configuration and approve a new candidate.',
+                409,
+                { cause: error }
+              );
+            } else {
+              refusal = error;
+            }
           } else {
             logRedactedErrorCause('configuration_apply_projection_failed', error);
           }

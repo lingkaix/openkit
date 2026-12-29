@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   AgentNativeEnvironmentResponseSchema,
   UpdateAgentNativeEnvironmentRequestSchema,
@@ -107,13 +108,19 @@ export function createAgentNativeEnvironmentService(input: {
           'Agent configuration is invalid.',
           400
         );
+      if (!read.readSet)
+        throw new RuntimeConfigFileServiceError(
+          'config_read_set_required',
+          'Agent configuration readSet is unavailable.',
+          409
+        );
       return {
         source: {
           file: { id: fileId, kind: 'agent' as const, revision: read.selected.revisionId },
           content: JSON.stringify(parsedV2.data, null, 2),
         },
         manifest: parsed.data,
-        s2: { key, document: parsedV2.data, targetGeneration: read.targetGeneration },
+        s2: { key, document: parsedV2.data, readSet: read.readSet },
       };
     }
     const source = await input.filesForActor(actor).readFile(fileId);
@@ -169,10 +176,13 @@ export function createAgentNativeEnvironmentService(input: {
   };
 
   const view = async (actor: Actor, fileId: string) => {
-    const { source, manifest } = await readAgent(actor, fileId);
+    const { source, manifest, s2 } = await readAgent(actor, fileId);
     const { defaults, rows } = await readImage(manifest, 'audience');
     const current = await readAgent(actor, fileId);
-    if (current.source.file.revision !== source.file.revision)
+    if (
+      current.source.file.revision !== source.file.revision ||
+      !isDeepStrictEqual(current.s2?.readSet, s2?.readSet)
+    )
       throw new RuntimeConfigFileServiceError(
         'revision_conflict',
         'Agent configuration changed.',
@@ -257,6 +267,7 @@ export function createAgentNativeEnvironmentService(input: {
       agentId: manifest.id,
       fileId,
       persistedRevision: source.file.revision,
+      ...(s2 ? { readSet: s2.readSet } : {}),
       defaults: defaults.values,
       overrides: manifest.runtime.environment ?? {},
       managedNames: Object.keys(defaults.values)
@@ -288,10 +299,22 @@ export function createAgentNativeEnvironmentService(input: {
         );
       const request = parsedRequest.data;
       const { source, manifest, s2 } = await readAgent(actor, request.fileId);
+      if (s2 && !request.readSet)
+        throw new RuntimeConfigFileServiceError(
+          'config_read_set_required',
+          'A reviewed readSet is required. Read the current Agent environment and approve the change again.',
+          409
+        );
+      if (s2 && request.readSet && request.readSet.expectedRevision !== request.expectedRevision)
+        throw new RuntimeConfigFileServiceError(
+          'revision_conflict',
+          'Agent configuration readSet does not match expectedRevision. Read the current Agent environment and approve the change again.',
+          409
+        );
       const { defaults } = await readImage(manifest, 'defaults');
       const desired = resolveNativeEnvironment(manifest, defaults);
       if (
-        source.file.revision !== request.expectedRevision ||
+        (!s2 && source.file.revision !== request.expectedRevision) ||
         desired.imageDigest !== request.imageDigest ||
         desired.defaultsDigest !== request.defaultsDigest
       )
@@ -327,12 +350,73 @@ export function createAgentNativeEnvironmentService(input: {
       resolveNativeEnvironment(next.data, defaults);
       requireAdmin(actor);
       if (s2) {
-        // Submit-time generation substitution deleted per SUP-LIVE-CONFIG-READ-GENERATION-1229.
-        throw new RuntimeConfigFileServiceError(
-          'config_generation_required',
-          'A reviewed targetGeneration is required. Read the current Agent environment and approve the change again.',
-          409
+        const reviewedReadSet = request.readSet;
+        if (!reviewedReadSet)
+          throw new RuntimeConfigFileServiceError(
+            'config_read_set_required',
+            'A reviewed readSet is required. Read the current Agent environment and approve the change again.',
+            409
+          );
+        const nextV2 = AgentConfigV2Schema.safeParse({
+          ...s2.document,
+          runtime: { ...s2.document.runtime, environment: request.environment },
+        });
+        if (!nextV2.success)
+          throw new RuntimeConfigFileServiceError(
+            'invalid_request',
+            'Agent environment update is invalid.',
+            400
+          );
+        const applied = await getCoreStorageClient(input.dataRoot)
+          .write(coreTarget(input.dataRoot), configStorageOperations.ops.applyTextCore, {
+            key: s2.key,
+            expectedRevisionId: reviewedReadSet.expectedRevision,
+            targetGeneration: reviewedReadSet.targetGeneration,
+            expectedReadSet: reviewedReadSet,
+            text: JSON.stringify(nextV2.data),
+            remove: false,
+            rollbackSourceRevisionId: null,
+            approvedCandidateId: null,
+            requestId: randomUUID(),
+            reason: `Update native environment for Agent ${manifest.id}`,
+            actor: toStoragePolicyActor(actor),
+            actorRef: { kind: 'user', id: actor.userId },
+            caller: {
+              kind: 'user',
+              userId: actor.userId,
+              isDeploymentAdministrator: true,
+              closed: EMPTY_CLOSED_THREADS,
+            },
+            serverMode: input.mode === 'server',
+          })
+          .catch((error: unknown) => {
+            if (
+              (error instanceof StorageOperationRefusalError && error.code === 'conflict') ||
+              (error instanceof OperationError &&
+                (error.code === 'conflict' || error.code === 'config_revision_conflict'))
+            ) {
+              throw new RuntimeConfigFileServiceError(
+                'revision_conflict',
+                'Agent configuration, installation generation, or dependencies changed. Read the current Agent environment and approve the change again.',
+                409,
+                { cause: error }
+              );
+            }
+            if (error instanceof StorageOperationRefusalError) {
+              throw new OperationError(error.code, error.message, error.status, { cause: error });
+            }
+            throw error;
+          });
+        input.manager.publishCommittedConfigRevision(
+          s2.key,
+          applied.value.revision.document,
+          false,
+          {
+            revisionId: applied.value.revision.revisionId,
+            documentDigest: applied.value.revision.documentDigest,
+          }
         );
+        return view(actor, request.fileId);
       }
       const content = applyEdits(
         source.content,

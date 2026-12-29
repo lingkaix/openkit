@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import type { ConfigProviderKeyBinding } from '@openkit/app-api-schemas';
+import type { ConfigProviderKeyBinding, ConfigReadSet } from '@openkit/app-api-schemas';
 import {
   type AgentConfigV2,
   CONFIG_KIND_METADATA,
@@ -111,6 +111,33 @@ const ActorRefPayloadSchema = z
   .strict();
 
 const SERVER_PROVIDER_KEY_SECRET_REF_RE = /^vault:\/\/[A-Za-z0-9_-]{1,128}$/;
+const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+
+/** Worker-safe runtime validator matching `@openkit/app-api-schemas` `ConfigReadSetSchema`. */
+const ConfigReadSetDependencyPayloadSchema = z
+  .object({
+    kind: z.string().min(1),
+    target: z.string().min(1),
+    status: z.enum([
+      'resolved',
+      'retained-unavailable',
+      'dependent-unavailable',
+      'initial-provision',
+    ]),
+    revisionId: z.string().regex(SHA256_DIGEST_RE).nullable().optional(),
+    digest: z.string().regex(SHA256_DIGEST_RE).nullable().optional(),
+    detail: z.string().min(1).optional(),
+  })
+  .strict();
+
+/** Worker-safe runtime validator matching `@openkit/app-api-schemas` `ConfigReadSetSchema`. */
+const ConfigReadSetPayloadSchema = z
+  .object({
+    expectedRevision: z.string().regex(SHA256_DIGEST_RE),
+    targetGeneration: z.string().regex(SHA256_DIGEST_RE),
+    dependencies: z.array(ConfigReadSetDependencyPayloadSchema),
+  })
+  .strict();
 
 /** Worker-safe runtime validator matching `@openkit/app-api-schemas` `ConfigProviderKeyBindingSchema`. */
 const ServerProviderKeyBindingPayloadSchema = z.discriminatedUnion('state', [
@@ -318,6 +345,7 @@ const ApplyPayloadRawSchema = z
     approvedCandidateId: z.string().min(1).nullable().optional(),
     expectedWorkerStorage: z.array(ExpectedWorkerStorageBindingSchema).optional(),
     expectedProviderKey: ServerProviderKeyBindingPayloadSchema.optional(),
+    expectedReadSet: ConfigReadSetPayloadSchema.optional(),
     initialProviderKeyRequested: z.boolean().optional(),
     initialProviderKey: z
       .object({
@@ -427,6 +455,7 @@ export interface ConfigReadHeadResult {
 export interface ConfigReadHeadWithGenerationResult extends ConfigReadHeadResult {
   readonly targetGeneration: string;
   readonly providerKeyBinding?: ConfigProviderKeyBinding | undefined;
+  readonly readSet?: ConfigReadSet | undefined;
 }
 
 export interface ConfigListHeadsWithGenerationResult {
@@ -459,6 +488,7 @@ export interface ConfigValidateTextResult {
   readonly widening: boolean;
   readonly nonLockoutOk: boolean;
   readonly errors: readonly string[];
+  readonly readSet?: ConfigReadSet | undefined;
 }
 
 export interface ConfigGenerationContextResult {
@@ -653,6 +683,7 @@ function canonicalSingleSemanticInput(input: OrderedSingleApplyInput) {
     ...(input.expectedProviderKey !== undefined
       ? { expectedProviderKey: input.expectedProviderKey }
       : {}),
+    ...(input.expectedReadSet !== undefined ? { expectedReadSet: input.expectedReadSet } : {}),
     ...(input.initialProviderKeyRequested === true || input.initialProviderKey !== undefined
       ? { initialProviderKeyRequested: true }
       : {}),
@@ -1772,6 +1803,20 @@ function executeOrderedSingleApply(
       : null;
 
   const resolvedDependencies = [...depCheck.resolvedDependencies];
+  if (input.expectedReadSet !== undefined) {
+    if (
+      input.expectedReadSet.expectedRevision !== input.expectedRevisionId ||
+      input.expectedReadSet.targetGeneration !== input.targetGeneration ||
+      input.expectedReadSet.targetGeneration !== trustedGeneration ||
+      !isDeepStrictEqual(input.expectedReadSet.dependencies, resolvedDependencies)
+    ) {
+      throw new StorageOperationRefusalError('conflict', {
+        owner: 'Entry',
+        check: 'config-read-set-stale',
+        stage: 'validate',
+      });
+    }
+  }
   if (removingVaultKeySecretRef !== null) {
     if (!input.expectedProviderKey) {
       throw new StorageOperationRefusalError('invalid_request', {
@@ -2676,20 +2721,36 @@ function makeReadHeadWithGenerationSpec<TFamily extends 'core' | 'workspace' | '
         ? readConfigRevisionInTx(sql, descriptor, input.key, input.revisionId)
         : head;
       let providerKeyBinding: ConfigProviderKeyBinding | undefined;
+      let readSet: ConfigReadSet | undefined;
       if (
         family === 'core' &&
         !input.revisionId &&
         selected &&
         !selected.removed &&
-        input.key.scopeKind === 'server' &&
-        input.key.kind === 'provider'
+        selected.document !== null
       ) {
-        const providerDoc = selected.document as ProviderConfigV2 | null;
-        if (providerDoc?.credentialSource.kind === 'vault-key') {
-          providerKeyBinding = inspectServerProviderKeyBindingInTx(
-            ctx.tx,
-            providerDoc.credentialSource.secretRef
-          );
+        const depCheck = resolveAndValidateDependenciesInTx({
+          sql,
+          coreTx: ctx.tx,
+          staged: new Map(),
+          key: input.key,
+          nextDoc: selected.document,
+          previousDoc: selected.document,
+          remove: false,
+        });
+        readSet = {
+          expectedRevision: selected.revisionId,
+          targetGeneration,
+          dependencies: [...depCheck.resolvedDependencies],
+        };
+        if (input.key.scopeKind === 'server' && input.key.kind === 'provider') {
+          const providerDoc = selected.document as ProviderConfigV2 | null;
+          if (providerDoc?.credentialSource.kind === 'vault-key') {
+            providerKeyBinding = inspectServerProviderKeyBindingInTx(
+              ctx.tx,
+              providerDoc.credentialSource.secretRef
+            );
+          }
         }
       }
       return {
@@ -2697,6 +2758,7 @@ function makeReadHeadWithGenerationSpec<TFamily extends 'core' | 'workspace' | '
         currentRevisionId: head?.revisionId ?? null,
         selected,
         ...(providerKeyBinding ? { providerKeyBinding } : {}),
+        ...(readSet ? { readSet } : {}),
       };
     },
   };
@@ -2849,17 +2911,59 @@ function makeValidateTextSpec<TFamily extends 'core' | 'workspace' | 'user'>(
             'Removing a Workspace Channel refusal requires explicit configure authority.'
           );
         }
+        const documentDigest = descriptor.computeDocumentDigest(parsed.document);
+        let readSet: ConfigReadSet | undefined;
+        let depUnavailable: readonly string[] = [];
+        const singleStaged = new Map<string, StagedResultingEntry>([
+          [
+            `${input.key.kind}/${input.key.instanceId}`,
+            {
+              key: input.key,
+              document: parsed.document,
+              documentDigest,
+              removed: false,
+            },
+          ],
+        ]);
+        try {
+          const depCheck = resolveAndValidateDependenciesInTx({
+            sql,
+            coreTx: family === 'core' ? ctx.tx : ctx.coreTx,
+            staged: singleStaged,
+            key: input.key,
+            nextDoc: parsed.document,
+            previousDoc: current?.document ?? null,
+            remove: false,
+          });
+          depUnavailable = depCheck.unavailableDependents;
+          if (current && !current.removed) {
+            readSet = {
+              expectedRevision: current.revisionId,
+              targetGeneration,
+              dependencies: [...depCheck.resolvedDependencies],
+            };
+          }
+        } catch (depError) {
+          errors.push(
+            depError instanceof StorageOperationRefusalError
+              ? `Dependency validation failed (${depError.diagnostic?.check ?? depError.code}).`
+              : depError instanceof Error
+                ? depError.message
+                : String(depError)
+          );
+        }
         return {
           valid: errors.length === 0 && diff.nonLockoutOk,
           key: input.key,
           targetGeneration,
-          documentDigest: descriptor.computeDocumentDigest(parsed.document),
+          documentDigest,
           warnings: parsed.warnings,
           horizons: diff.horizons,
-          unavailableDependents: diff.unavailableDependents,
+          unavailableDependents: [...new Set([...diff.unavailableDependents, ...depUnavailable])],
           widening: diff.widening,
           nonLockoutOk: diff.nonLockoutOk,
           errors,
+          ...(readSet ? { readSet } : {}),
         };
       } catch (error) {
         return {

@@ -1,6 +1,8 @@
 import {
   type ApplyAdministrationConfigurationResponse,
   ApplyDelegatedAdministrationConfigurationRequestSchema,
+  type ConfigReadSet,
+  ConfigReadSetSchema,
   ConfigurationGitFailureRefSchema,
   type PolicyConfigurationProposalSchema,
   ProposeAdministrationConfigurationRequestSchema,
@@ -86,6 +88,7 @@ const PROPOSE_INPUT = z
     targetFamily: CONFIGURATION_FAMILY,
     targetId: z.string().min(1),
     expectedRevision: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+    readSet: ConfigReadSetSchema.optional(),
     failure: ConfigurationGitFailureRefSchema.optional(),
     scope: z.record(z.string(), z.unknown()).optional(),
     reviewContextDigest: z.string().optional(),
@@ -234,7 +237,7 @@ export function createAdministrationConfigurationTools(
     {
       name: 'administration.configuration.read',
       description:
-        'List or read current Agent, Provider, Gateway or Policy configuration. Agent detail includes its current network rules and exact source revision. Provider/Gateway reads return editable catalog fields and the exact revision; use targetId gateway for gateway.jsonc, model-presets for model-presets.jsonc, and server for Policy. A Policy read with shippedDefaults names the defaults that decide where OpenKit answers until a first Policy is applied.',
+        'List or read current Agent, Provider, Gateway or Policy configuration. Agent detail includes its current network rules, exact source revision, and current readSet (revision, generation, and resolved dependency heads) when backed by SQLite configuration storage. Provider/Gateway reads return editable catalog fields, the exact revision, and current readSet; use targetId gateway for gateway.jsonc, model-presets for model-presets.jsonc, and server for Policy. A Policy read with shippedDefaults names the defaults that decide where OpenKit answers until a first Policy is applied.',
       input: CONFIGURATION_READ_INPUT,
       execute: async (value) => {
         const args = value as { targetFamily: string; targetId?: string };
@@ -339,6 +342,7 @@ async function readAgentConfiguration(
           ? {
               configuration: {
                 expectedRevision: source.revision,
+                ...(source.readSet ? { readSet: source.readSet } : {}),
                 fileId: source.fileId,
               },
               displayName: manifest.displayName,
@@ -364,6 +368,7 @@ async function readAgentConfiguration(
     target: { kind: 'agent', agentId: manifest.id },
     configuration: {
       expectedRevision: source.revision,
+      ...(source.readSet ? { readSet: source.readSet } : {}),
       fileId: source.fileId,
     },
     runtimeConfig: {
@@ -389,10 +394,11 @@ async function readAgentConfiguration(
   });
 }
 
-/** One validated registered source, with revision and fields from the same read. */
+/** One validated registered source, with revision, readSet, and fields from the same read. */
 interface AgentConfigurationSource {
   readonly fileId: string;
   readonly revision: string;
+  readonly readSet?: ConfigReadSet | undefined;
   readonly manifest: AuthoredAgentConfig;
 }
 
@@ -408,6 +414,7 @@ async function findAgentSource(
     return {
       fileId: source.read.file.id,
       revision: source.read.file.revision!,
+      ...(source.s2Target ? { readSet: source.s2Target.readSet } : {}),
       manifest: source.value,
     };
   } catch {
@@ -456,8 +463,12 @@ function configurationFailure(code: string, publicRefusal: string | null = null)
           ? 'The requested Server Agent configuration is unavailable.'
           : code === 'configuration_schema_unavailable'
             ? 'The registered Agent schema is unavailable.'
-            : code === 'policy_mcp_tool_unobserved'
-              ? 'An MCP Tool permission that requires an observed name has no admitted schema observation. Restrictive prohibit and require_approval statements may name future Tools with a warning; they grant no access.'
-              : 'Configuration request was rejected. Read the current target and allowed schema before proposing again.');
+            : code === 'config_read_set_required'
+              ? 'The configuration request or candidate does not carry a reviewed readSet. Read the current target and propose again.'
+              : code === 'config_read_set_conflict'
+                ? 'The reviewed configuration revision, installation generation, or dependencies changed. Read the current target and propose again.'
+                : code === 'policy_mcp_tool_unobserved'
+                  ? 'An MCP Tool permission that requires an observed name has no admitted schema observation. Restrictive prohibit and require_approval statements may name future Tools with a warning; they grant no access.'
+                  : 'Configuration request was rejected. Read the current target and allowed schema before proposing again.');
   return { content: [{ type: 'text', text: JSON.stringify({ code, message }) }], isError: true };
 }

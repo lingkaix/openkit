@@ -47,6 +47,8 @@ In `diagnostics.app`, `gateway.modelNotice` carries the message for Models and p
 
 `src/administration.ts` uses the [retained Policy candidate](../protocol/src/models/policy-proposal.ts) to separate the submitted `ValidatedPolicyEdit` from the prepared edit and its review digest. Only [Policy](../../apps/nanocore/src/policy/README.md) verifies that History accepted this exact proposal. A candidate schema is not authorization.
 
+`src/runtime-config.ts` exports `ConfigReadSetSchema` (`expectedRevision`, `targetGeneration`, and `dependencies` carrying only resolver identity and revision or digest metadata, never raw values or secrets). `runtime.agent-environment-read` and `runtime.agent-environment-update` in `src/runtime-config.ts`, together with non-Policy proposals and retained `ConfigurationCandidateArtifact`s in `src/administration.ts`, carry optional `readSet` so earlier revision-only retained candidates remain readable while active SQLite roots require `readSet` and refuse missing proof (`409 config_read_set_required`) or drifted read sets (`409 revision_conflict` / `409 config_read_set_conflict`) inside ordered publication. Policy publication stays independent.
+
 [Policy revision records](src/policy-revisions.ts) use `restore-authority-narrowing` only for a Server successor. Read its `restore` provenance and `auditEventId`. Both `initial` and `publication` are null. Any decision on the restore request is linked through the Audit event.
 
 ## Add or change an operation
