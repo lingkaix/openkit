@@ -103,6 +103,7 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
   const [receipt, setReceipt] = useState<string | null>(null);
   const [selected, setSelected] = useState<KnowledgeRead | null>(null);
   const [requested, setRequested] = useState<KnowledgeNode | null>(null);
+  const [showList, setShowList] = useState(false);
   const [query, setQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [draft, setDraft] = useState<string | null>(null);
@@ -171,6 +172,7 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
       () => client.read(requested.id),
       (opened) => {
         setRequested(null);
+        setShowList(false);
         setSelected(opened);
         setDraft(null);
       },
@@ -184,7 +186,10 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
 
   function openNode(node: KnowledgeNode) {
     if (node.kind === 'folder') openFolder(node.id);
-    else if (saving === null || draft === saving) setRequested(node);
+    else if (node.id === selected?.node.id && draft !== null) {
+      setRequested(null);
+      setShowList(false);
+    } else if (saving === null || draft === saving) setRequested(node);
   }
 
   function submitSearch() {
@@ -241,7 +246,7 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
   }
 
   const showSearch = !phone || searchOpen;
-  const reading = phone && selected !== null;
+  const reading = phone && selected !== null && !showList;
   const layoutClass = [
     'knowledge-ui',
     phone ? 'knowledge-ui-phone' : '',
@@ -254,6 +259,11 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
     <div className={layoutClass}>
       <div className="knowledge-ui-list">
         {extensions?.header}
+        {phone && showList && selected && draft !== null ? (
+          <Button onPress={() => openNode(selected.node)}>
+            Continue editing {selected.node.title}
+          </Button>
+        ) : null}
         {phone ? <Button onPress={() => setSearchOpen((open) => !open)}>Search</Button> : null}
         {showSearch ? (
           <form
@@ -322,18 +332,15 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
       <div className="knowledge-ui-preview">
         {reading ? (
           <Button
-            isDisabled={saving !== null}
             onPress={() => {
               setRequested(null);
-              setSelected(null);
-              setDraft(null);
-              setStatus(null);
+              setShowList(true);
             }}
           >
             Back
           </Button>
         ) : null}
-        {selected ? (
+        {selected && (!phone || reading) ? (
           <article aria-label="Preview">
             <h2>{selected.node.title}</h2>
             {isImage(selected.node.mediaType) && selected.contentUrl ? (

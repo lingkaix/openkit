@@ -427,6 +427,30 @@ describe('KnowledgeBrowser phone preview', () => {
     }
   });
 
+  it('returns to the list and resumes the draft while a save is still waiting', async () => {
+    const restore = installPhoneMatchMedia();
+    try {
+      const user = userEvent.setup();
+      const page = knowledgeNode({ id: 'one', title: 'Trail' });
+      const client = knowledgeClient({
+        list: async () => ({ nodes: [page], nextCursor: null }),
+        read: async () => ({ node: page, body: 'Map', version: 'v1' }),
+        saveText: () => new Promise<never>(() => {}),
+      });
+      render(<KnowledgeBrowser client={client} parentId={null} />);
+      await user.click(await screen.findByRole('button', { name: page.title }));
+      await user.click(await screen.findByRole('button', { name: 'Edit' }));
+      await user.type(screen.getByRole('textbox', { name: 'Page body' }), ' notes');
+      await user.click(screen.getByRole('button', { name: 'Save' }));
+      await user.click(screen.getByRole('button', { name: 'Back' }));
+      expect(screen.queryByRole('article', { name: 'Preview' })).not.toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: page.title }));
+      expect(screen.getByRole('textbox', { name: 'Page body' })).toHaveValue('Map notes');
+    } finally {
+      restore();
+    }
+  });
+
   it('returns from the phone reading pane with Back', async () => {
     const user = userEvent.setup();
     const restore = installPhoneMatchMedia();
