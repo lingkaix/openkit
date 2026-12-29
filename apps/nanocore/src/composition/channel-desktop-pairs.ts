@@ -14,9 +14,13 @@ import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { evaluateOpenKitAccessTokenUsability } from '../auth/access-token.js';
 import type { OpenKitAccessTokenRecord } from '../auth/access-token-store.js';
+import { activeUserDisplayName } from '../auth/canonical-user-records.js';
 import { grantChannelToken, readChannelTokens } from '../auth/channel-token-storage.js';
 import type { Actor } from '../auth/identity.js';
-import { resolveWorkspaceAuthoritySnapshot } from '../auth/identity-port.js';
+import {
+  lookupCanonicalUserOffMain,
+  resolveWorkspaceAuthoritySnapshot,
+} from '../auth/identity-port.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
@@ -113,18 +117,53 @@ function unwrapDesktop<T>(result: T | DesktopProblem): T {
   return result;
 }
 
-const projectOffer = (offer: PendingDesktopOffer): DesktopOfferView => ({
-  id: offer.id,
-  binding: offer.binding,
-  owner: offer.owner,
-  workspaceId: offer.workspace,
-  first: { user: offer.first.user, grant: offer.first.grant },
-  peerUser: offer.peerUser,
-  second: offer.second ? { user: offer.second.user, grant: offer.second.grant } : null,
-  sendLimit: offer.sendLimit,
-  replacesId: offer.replacesId,
-  expiresAt: offer.expiresAt,
-});
+async function lookupActiveDisplayNames(
+  dataRoot: string,
+  userIds: Iterable<string>
+): Promise<ReadonlyMap<string, string | null>> {
+  const unique = [...new Set(userIds)];
+  const entries = await Promise.all(
+    unique.map(async (userId) => {
+      const user = await lookupCanonicalUserOffMain(dataRoot, { targetUserId: userId });
+      return [userId, activeUserDisplayName(user, userId)] as const;
+    })
+  );
+  return new Map(entries);
+}
+
+async function projectOffer(
+  dataRoot: string,
+  offer: PendingDesktopOffer
+): Promise<DesktopOfferView> {
+  const names = await lookupActiveDisplayNames(dataRoot, [
+    offer.first.user,
+    offer.peerUser,
+    ...(offer.second ? [offer.second.user] : []),
+  ]);
+  return {
+    id: offer.id,
+    binding: offer.binding,
+    owner: offer.owner,
+    workspaceId: offer.workspace,
+    first: {
+      user: offer.first.user,
+      displayName: names.get(offer.first.user) ?? null,
+      grant: offer.first.grant,
+    },
+    peerUser: offer.peerUser,
+    peerDisplayName: names.get(offer.peerUser) ?? null,
+    second: offer.second
+      ? {
+          user: offer.second.user,
+          displayName: names.get(offer.second.user) ?? null,
+          grant: offer.second.grant,
+        }
+      : null,
+    sendLimit: offer.sendLimit,
+    replacesId: offer.replacesId,
+    expiresAt: offer.expiresAt,
+  };
+}
 
 function desktopTokenAuthority(
   pair: DesktopPair,
@@ -486,7 +525,7 @@ export function createDesktopPairOperations({
     const usage = unwrapDesktop(usageRaw);
     const now = new Date();
     const tokenAuth = desktopTokenAuthority(pair, tokens, now, pair.owner === actor.userId);
-    const endProblem = await withWorkerWorkspaceMembership(
+    const { endProblem, visibleUserIds } = await withWorkerWorkspaceMembership(
       admission,
       {
         ...workspaceAuthority(admission, actor),
@@ -497,14 +536,27 @@ export function createDesktopPairOperations({
         extraTokenIds: [end0.grant, end1.grant],
       },
       () => {
-        if (runtimeConfig.refusesChannels(workspaceId)) return REFUSED_WORKSPACE;
+        const visible: string[] = [];
+        for (const end of [end0, end1]) {
+          if (
+            end.user === actor.userId ||
+            (isCanonicalUserActive(admission, end.user) &&
+              currentMembershipId(admission, workspaceId, end.user) !== null)
+          ) {
+            visible.push(end.user);
+          }
+        }
+        if (runtimeConfig.refusesChannels(workspaceId)) {
+          return { endProblem: REFUSED_WORKSPACE, visibleUserIds: visible };
+        }
         const c0 = evaluateDesktopEnd(end0, 'read', now);
-        if (!c0.ok) return c0.message;
+        if (!c0.ok) return { endProblem: c0.message, visibleUserIds: visible };
         const c1 = evaluateDesktopEnd(end1, 'read', now);
-        if (!c1.ok) return c1.message;
-        return null;
+        if (!c1.ok) return { endProblem: c1.message, visibleUserIds: visible };
+        return { endProblem: null, visibleUserIds: visible };
       }
     );
+    const names = await lookupActiveDisplayNames(dataRoot, visibleUserIds);
     const problem = tokenAuth.problem ?? endProblem;
     const mine = pair.owner === actor.userId ? 'first' : 'second';
     const pausedBy: DesktopPairView['pausedBy'] =
@@ -520,8 +572,8 @@ export function createDesktopPairOperations({
       owner: pair.owner,
       workspaceId,
       ends: [
-        { user: end0.user, grant: end0.grant },
-        { user: end1.user, grant: end1.grant },
+        { user: end0.user, displayName: names.get(end0.user) ?? null, grant: end0.grant },
+        { user: end1.user, displayName: names.get(end1.user) ?? null, grant: end1.grant },
       ],
       state,
       pausedBy,
@@ -632,15 +684,20 @@ export function createDesktopPairOperations({
         findUserPairs(actor.userId),
         currentOffers(actor),
       ]);
-      return {
-        pairs: (
-          await Promise.all(
-            pairs.map(async (pair) =>
-              (await memberEnd(pair, actor)) ? projectPair(pair, actor) : null
-            )
+      const projectedPairs = (
+        await Promise.all(
+          pairs.map(async (pair) =>
+            (await memberEnd(pair, actor)) ? projectPair(pair, actor) : null
           )
-        ).filter((pair): pair is DesktopPairView => pair !== null),
-        offers: offers.map(projectOffer),
+        )
+      ).filter((pair): pair is DesktopPairView => pair !== null);
+      const projectedOffers = await Promise.all(
+        offers.map((offer) => projectOffer(dataRoot, offer))
+      );
+      await context.recheckAdmission?.();
+      return {
+        pairs: projectedPairs,
+        offers: projectedOffers,
       };
     },
 
@@ -663,7 +720,7 @@ export function createDesktopPairOperations({
             replacesId: input.replacesId,
           })
         );
-        return { offer: projectOffer(offer) };
+        return { offer: await projectOffer(dataRoot, offer) };
       }),
 
     'channel.pair-accept': (
@@ -689,7 +746,7 @@ export function createDesktopPairOperations({
             sendLimit: input.sendLimit,
           })
         );
-        return { offer: projectOffer(offer) };
+        return { offer: await projectOffer(dataRoot, offer) };
       }),
 
     'channel.pair-confirm': (

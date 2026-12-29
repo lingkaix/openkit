@@ -34,6 +34,7 @@ import {
 } from '@openkit/protocol/retained';
 import { projectAgentCatalogEntries } from '../agents/catalog-projection.js';
 import { asOperationError } from '../api-errors.js';
+import { activeUserDisplayName, safeDisplayLabel } from '../auth/canonical-user-records.js';
 import type { Actor } from '../auth/identity.js';
 import {
   invalidateWorkspaceMembershipSnapshot,
@@ -226,9 +227,18 @@ function parseWorkspaceInvitationCode(request: {
   return code;
 }
 
-function invitationName(name: string | null | undefined, id: string): string | null {
-  const text = name?.trim();
-  return text && text !== id && !text.includes('@') ? text : null;
+async function lookupActiveDisplayNames(
+  dataRoot: string,
+  userIds: Iterable<string>
+): Promise<ReadonlyMap<string, string | null>> {
+  const unique = [...new Set(userIds)];
+  const entries = await Promise.all(
+    unique.map(async (userId) => {
+      const user = await lookupCanonicalUserOffMain(dataRoot, { targetUserId: userId });
+      return [userId, activeUserDisplayName(user, userId)] as const;
+    })
+  );
+  return new Map(entries);
 }
 
 function findLoadedInvitation(
@@ -1117,7 +1127,17 @@ export function createWorkspaceOperations(
           },
           { signal: context.signal }
         );
-        return ListWorkspaceMembersResponseSchema.parse({ items });
+        const names = await lookupActiveDisplayNames(
+          dataRoot,
+          items.filter((item) => item.status === 'active').map((item) => item.userId)
+        );
+        await context.recheckAdmission?.();
+        return ListWorkspaceMembersResponseSchema.parse({
+          items: items.map((item) => ({
+            ...item,
+            displayName: item.status === 'active' ? (names.get(item.userId) ?? null) : null,
+          })),
+        });
       } catch (error) {
         throwWorkspaceError(error);
       }
@@ -1126,20 +1146,95 @@ export function createWorkspaceOperations(
     'workspace.invitation-list': async (value, context) => {
       try {
         const actor = publicOperationActor(context);
+        const caller = userCaller(actor, context);
+        const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+          kind: 'registry',
+          workspaceId: value.workspaceId,
+        });
         const target = await workspaceTarget(dataRoot, value.workspaceId, {
           access: 'read',
           signal: context.signal,
         });
-        const items = await getCoreStorageClient(dataRoot).read(
-          target,
-          workspaceStorageOperations.ops.invitationList,
-          {
-            workspaceId: value.workspaceId,
-            caller: userCaller(actor, context),
-          },
-          { signal: context.signal }
+        const client = getCoreStorageClient(dataRoot);
+        const [items, members, projection] = await Promise.all([
+          client.read(
+            target,
+            workspaceStorageOperations.ops.invitationList,
+            { workspaceId: value.workspaceId, caller },
+            { signal: context.signal }
+          ),
+          client.read(
+            target,
+            workspaceStorageOperations.ops.memberList,
+            { workspaceId: value.workspaceId, caller },
+            { signal: context.signal }
+          ),
+          reg.kind === 'registry' &&
+          reg.record?.status === 'active' &&
+          reg.record.lifecycleState === 'active'
+            ? client
+                .read(
+                  target,
+                  workspaceStorageOperations.ops.productProjection,
+                  {
+                    dataRoot,
+                    caller: CORE_CALLER,
+                    projection: {
+                      workspaceId: value.workspaceId,
+                      mode: 'metadata',
+                      lifecycleState: 'active',
+                    },
+                  },
+                  { signal: context.signal }
+                )
+                .catch((error: unknown) => {
+                  if (
+                    context.signal?.aborted ||
+                    (error instanceof Error && error.name === 'AbortError')
+                  ) {
+                    throw error;
+                  }
+                  return null;
+                })
+            : Promise.resolve(null),
+        ]);
+        const workspaceName =
+          projection?.kind === 'ready' && projection.metadata.status === 'active'
+            ? safeDisplayLabel(projection.metadata.name, value.workspaceId)
+            : null;
+        const activeMemberIds = new Set(
+          members.filter((member) => member.status === 'active').map((member) => member.userId)
         );
-        return ListWorkspaceInvitationsResponseSchema.parse({ items });
+        const canSeeUser = (userId: string) =>
+          userId === actor.userId || activeMemberIds.has(userId);
+        const visibleUserIds = new Set<string>();
+        for (const item of items) {
+          if (item.effectiveStatus !== 'pending' && item.effectiveStatus !== 'accepted') continue;
+          if (canSeeUser(item.inviterUserId)) visibleUserIds.add(item.inviterUserId);
+          if (item.inviteeUserId && canSeeUser(item.inviteeUserId)) {
+            visibleUserIds.add(item.inviteeUserId);
+          }
+        }
+        const names = await lookupActiveDisplayNames(dataRoot, visibleUserIds);
+        await context.recheckAdmission?.();
+        return ListWorkspaceInvitationsResponseSchema.parse({
+          items: items.map((item) => {
+            if (item.effectiveStatus !== 'pending' && item.effectiveStatus !== 'accepted') {
+              return { ...item, workspaceName: null, inviterName: null, inviteeName: null };
+            }
+            return {
+              ...item,
+              workspaceName,
+              inviterName: canSeeUser(item.inviterUserId)
+                ? (names.get(item.inviterUserId) ?? null)
+                : null,
+              inviteeName:
+                item.inviteeUserId !== null && canSeeUser(item.inviteeUserId)
+                  ? (names.get(item.inviteeUserId) ?? null)
+                  : null,
+            };
+          }),
+        });
       } catch (error) {
         throwWorkspaceError(error);
       }
@@ -1313,8 +1408,8 @@ export function createWorkspaceOperations(
             });
             const member = readLoadedMember(dataRoot, workspaceId, userId);
             return {
-              workspaceName: invitationName(projection.metadata.name, workspaceId),
-              inviterName: invitationName(inviter?.displayName, currentOffer.inviterUserId),
+              workspaceName: safeDisplayLabel(projection.metadata.name, workspaceId),
+              inviterName: activeUserDisplayName(inviter, currentOffer.inviterUserId),
               membershipStatus: member?.status ?? null,
               ...(currentOffer.inviteeUserId === userId
                 ? {
@@ -1409,6 +1504,7 @@ export function createWorkspaceOperations(
 
     'workspace.my-invitation-list': async (_value, context) => {
       try {
+        const actor = publicOperationActor(context);
         const activeList = await readCoreWorkspaceRegistryOffMain(dataRoot, {
           kind: 'active-list',
         });
@@ -1419,10 +1515,158 @@ export function createWorkspaceOperations(
                 .map((row) => row.workspaceId)
             : []
         );
+        const invitations = listLoadedMyInvitations(dataRoot, actor.userId).filter((invitation) =>
+          activeIds.has(invitation.workspaceId)
+        );
+        const byWorkspace = new Map<string, WorkspaceInvitation[]>();
+        for (const invitation of invitations) {
+          if (invitation.effectiveStatus !== 'pending' && invitation.effectiveStatus !== 'accepted')
+            continue;
+          const group = byWorkspace.get(invitation.workspaceId);
+          if (group) group.push(invitation);
+          else byWorkspace.set(invitation.workspaceId, [invitation]);
+        }
+
+        const resolvedById = new Map<
+          string,
+          {
+            readonly invitation: WorkspaceInvitation;
+            readonly workspaceName: string | null;
+            readonly inviterUserId: string | null;
+          }
+        >();
+        const visibleInviterIds = new Set<string>();
+        const workspaceEntries = [...byWorkspace.entries()];
+        for (let offset = 0; offset < workspaceEntries.length; offset += 4) {
+          await Promise.all(
+            workspaceEntries.slice(offset, offset + 4).map(async ([workspaceId, group]) => {
+              try {
+                const target = await workspaceTarget(dataRoot, workspaceId, {
+                  access: 'read',
+                  signal: context.signal,
+                });
+                const projection = await getCoreStorageClient(dataRoot).read(
+                  target,
+                  workspaceStorageOperations.ops.productProjection,
+                  {
+                    dataRoot,
+                    caller: CORE_CALLER,
+                    projection: { workspaceId, mode: 'metadata', lifecycleState: 'active' },
+                  },
+                  { signal: context.signal }
+                );
+                if (
+                  projection.kind !== 'ready' ||
+                  projection.metadata.kind === 'personal' ||
+                  projection.metadata.status !== 'active'
+                ) {
+                  return;
+                }
+                const workspaceName = safeDisplayLabel(projection.metadata.name, workspaceId);
+                const inviterIds = [...new Set(group.map((entry) => entry.inviterUserId))];
+                await withWorkerWorkspaceMembership(
+                  owner,
+                  {
+                    mode: 'workspace',
+                    workspaceId,
+                    actor,
+                    inviteeUserId: actor.userId,
+                    memberUserIds: [actor.userId, ...inviterIds],
+                    extraUserIds: inviterIds,
+                    includeAdminTokensForUserIds: inviterIds,
+                  },
+                  () => {
+                    if (context.isCurrentUserAuthorized && !context.isCurrentUserAuthorized()) {
+                      throw accessDenied();
+                    }
+                    const now = new Date();
+                    const callerActive =
+                      readLoadedMember(dataRoot, workspaceId, actor.userId)?.status === 'active';
+                    for (const entry of group) {
+                      const fresh = findLoadedInvitation(
+                        dataRoot,
+                        (candidate) =>
+                          candidate.invitationId === entry.invitationId &&
+                          candidate.workspaceId === workspaceId &&
+                          candidate.inviteeUserId === actor.userId,
+                        now
+                      );
+                      if (!fresh) continue;
+                      if (fresh.effectiveStatus === 'pending') {
+                        if (inviterCanManage(dataRoot, fresh)) {
+                          visibleInviterIds.add(fresh.inviterUserId);
+                          resolvedById.set(entry.invitationId, {
+                            invitation: fresh,
+                            workspaceName,
+                            inviterUserId: fresh.inviterUserId,
+                          });
+                        } else {
+                          resolvedById.set(entry.invitationId, {
+                            invitation: fresh,
+                            workspaceName: null,
+                            inviterUserId: null,
+                          });
+                        }
+                      } else if (fresh.effectiveStatus === 'accepted') {
+                        if (callerActive) {
+                          const inviterActiveMember =
+                            fresh.inviterUserId === actor.userId ||
+                            readLoadedMember(dataRoot, workspaceId, fresh.inviterUserId)?.status ===
+                              'active';
+                          if (inviterActiveMember) visibleInviterIds.add(fresh.inviterUserId);
+                          resolvedById.set(entry.invitationId, {
+                            invitation: fresh,
+                            workspaceName,
+                            inviterUserId: inviterActiveMember ? fresh.inviterUserId : null,
+                          });
+                        } else {
+                          resolvedById.set(entry.invitationId, {
+                            invitation: fresh,
+                            workspaceName: null,
+                            inviterUserId: null,
+                          });
+                        }
+                      } else {
+                        resolvedById.set(entry.invitationId, {
+                          invitation: fresh,
+                          workspaceName: null,
+                          inviterUserId: null,
+                        });
+                      }
+                    }
+                  }
+                );
+              } catch (error) {
+                if (
+                  context.signal?.aborted ||
+                  (error instanceof Error && error.name === 'AbortError') ||
+                  (error instanceof OperationError && error.code === WORKSPACE_ACCESS_DENIED.code)
+                ) {
+                  throw error;
+                }
+                // Fail closed on any unreadable Workspace: its invitation labels stay null.
+              }
+            })
+          );
+        }
+
+        const inviterNames = await lookupActiveDisplayNames(dataRoot, visibleInviterIds);
+        await context.recheckAdmission?.();
         return ListWorkspaceInvitationsResponseSchema.parse({
-          items: listLoadedMyInvitations(dataRoot, publicOperationActor(context).userId).filter(
-            (invitation) => activeIds.has(invitation.workspaceId)
-          ),
+          items: invitations.map((entry) => {
+            const resolved = resolvedById.get(entry.invitationId);
+            const current = resolved?.invitation ?? entry;
+            if (current.effectiveStatus !== 'pending' && current.effectiveStatus !== 'accepted') {
+              return { ...current, workspaceName: null, inviterName: null };
+            }
+            return {
+              ...current,
+              workspaceName: resolved?.workspaceName ?? null,
+              inviterName: resolved?.inviterUserId
+                ? (inviterNames.get(resolved.inviterUserId) ?? null)
+                : null,
+            };
+          }),
         });
       } catch (error) {
         throwWorkspaceError(error);

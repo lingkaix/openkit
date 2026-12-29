@@ -9,6 +9,24 @@ export interface CanonicalUserLookupRow {
   readonly status: 'active' | 'disabled';
 }
 
+/** Returns a trimmed non-empty label that never falls back to an ID or discloses an email address. */
+export function safeDisplayLabel(
+  name: string | null | undefined,
+  fallbackId: string
+): string | null {
+  const text = name?.trim();
+  return text && text !== fallbackId && !text.includes('@') ? text : null;
+}
+
+/** Returns the safe display label of a canonical human user only while that account is active. */
+export function activeUserDisplayName(
+  user: CanonicalUserLookupRow | null | undefined,
+  userId: string
+): string | null {
+  if (!user || user.status !== 'active') return null;
+  return safeDisplayLabel(user.displayName, userId);
+}
+
 /** Looks up one unambiguous human user inside a read-only storage transaction. */
 export function lookupCanonicalUserInTx(
   tx: StorageReadTx,
