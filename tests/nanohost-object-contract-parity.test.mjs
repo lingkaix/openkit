@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
+import {
+  NANOHOST_OBJECT_BYTE_PATHS,
+  NANOHOST_OBJECT_EXCHANGE_MAX_BYTES,
+  NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS,
+  NANOHOST_OBJECT_EXCHANGE_PATH,
+  NANOHOST_OBJECTS_PER_SANDBOX_BUDGET,
+} from '../packages/worker-protocol/dist/index.js';
 
 const ROOT = new URL('..', import.meta.url);
 const readText = (relPath) => readFileSync(new URL(relPath, ROOT), 'utf8');
@@ -11,8 +18,8 @@ function extractRustUsize(source, name) {
   return Number(match[1].replaceAll('_', ''));
 }
 
-describe('NanoHost object-exchange contract bounds parity', () => {
-  it('keeps maxObjects, maxSnapshotBytes, objectsPerSandboxBudget, and transportRevision aligned across JSON, TypeScript, and Rust', () => {
+describe('NanoHost object-exchange contract parity', () => {
+  it('keeps bounds, transportRevision, and TypeScript routes aligned with the JSON contract', () => {
     const contract = JSON.parse(readText('docs/core/nanohost-object-contract.json'));
     const revisionFile = Number(
       readText('apps/nanocore/src/hosts/nanohost-transport-revision.json').trim()
@@ -34,6 +41,11 @@ describe('NanoHost object-exchange contract bounds parity', () => {
     assert.equal(contractBudget, 4);
     assert.equal(expectedMaxSlots, 64);
 
+    assert.equal(NANOHOST_OBJECT_EXCHANGE_PATH, contract.exchangePath);
+    assert.deepEqual(NANOHOST_OBJECT_BYTE_PATHS, contract.byteTransferPaths);
+    assert.equal(NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS, contractObjects);
+    assert.equal(NANOHOST_OBJECT_EXCHANGE_MAX_BYTES, contractBytes);
+    assert.equal(NANOHOST_OBJECTS_PER_SANDBOX_BUDGET, contractBudget);
     assert.equal(extractRustUsize(rustSource, 'MAX_OBJECTS'), contractObjects);
     assert.equal(extractRustUsize(rustSource, 'MAX_SNAPSHOT_BYTES'), contractBytes);
     assert.equal(extractRustUsize(rustSource, 'OBJECTS_PER_SANDBOX_BUDGET'), contractBudget);

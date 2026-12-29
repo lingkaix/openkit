@@ -19,6 +19,7 @@ import {
   type HostObjectStatus,
   isHarnessResultBodyValid,
   NANOHOST_OBJECT_BYTE_PATHS,
+  NANOHOST_OBJECT_EXCHANGE_PATH,
 } from '@openkit/worker-protocol';
 import { z } from 'zod';
 import transportRevision from '../hosts/nanohost-transport-revision.json' with { type: 'json' };
@@ -886,7 +887,7 @@ export class OutsideHost {
 
   /** Sends the latest report once more, with the same bytes. */
   reportAgain(): Promise<HostReply> {
-    return this.forward(this.#latestReport, {});
+    return this.forward(NANOHOST_OBJECT_EXCHANGE_PATH, this.#latestReport, {});
   }
 
   /** Sends the complete inventory of the Host and returns what Core wants from it. */

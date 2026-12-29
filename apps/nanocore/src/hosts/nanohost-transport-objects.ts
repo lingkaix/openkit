@@ -22,7 +22,9 @@ import {
   decodeHostTransferPath,
   encodeHostTransferPath,
   type HostTransferObjectSpec,
+  NANOHOST_OBJECT_BYTE_PATHS,
   NANOHOST_OBJECT_EXCHANGE_MAX_BYTES,
+  NANOHOST_OBJECT_EXCHANGE_PATH,
 } from '@openkit/worker-protocol';
 import type { Hono } from 'hono';
 import { asApiError } from '../api-errors.js';
@@ -881,7 +883,7 @@ export function registerNanoHostTransportObjectRoutes(input: {
     return physicalConnection;
   };
 
-  input.app.all(async (c) => {
+  input.app.all(NANOHOST_OBJECT_EXCHANGE_PATH, async (c) => {
     if (c.req.method !== 'POST') return c.body(null, 405, { allow: 'POST' });
     const startedAt = performance.now();
     const outgoing = (c.env as { readonly outgoing?: Http2ServerResponse } | undefined)?.outgoing;
@@ -905,7 +907,7 @@ export function registerNanoHostTransportObjectRoutes(input: {
     }
   });
 
-  input.app.all(async (c) => {
+  input.app.all(NANOHOST_OBJECT_BYTE_PATHS.buildInput, async (c) => {
     if (c.req.method !== 'POST') return c.body(null, 405, { allow: 'POST' });
     let outgoing: Http2ServerResponse | undefined;
     let release: (() => void) | undefined;
@@ -952,7 +954,7 @@ export function registerNanoHostTransportObjectRoutes(input: {
     }
   });
 
-  input.app.all(async (c) => {
+  input.app.all(NANOHOST_OBJECT_BYTE_PATHS.importSource, async (c) => {
     if (c.req.method !== 'POST') return c.body(null, 405, { allow: 'POST' });
     let outgoing: Http2ServerResponse | undefined;
     let release: (() => void) | undefined;
@@ -986,7 +988,7 @@ export function registerNanoHostTransportObjectRoutes(input: {
     }
   });
 
-  input.app.all(async (c) => {
+  input.app.all(NANOHOST_OBJECT_BYTE_PATHS.exportUpload, async (c) => {
     if (c.req.method !== 'POST') return c.body(null, 405, { allow: 'POST' });
     const outgoing = (c.env as { readonly outgoing?: Http2ServerResponse } | undefined)?.outgoing;
     let release: (() => void) | undefined;
@@ -1002,7 +1004,7 @@ export function registerNanoHostTransportObjectRoutes(input: {
     }
   });
 
-  input.app.all(async (c) => {
+  input.app.all(NANOHOST_OBJECT_BYTE_PATHS.collectChecks, async (c) => {
     if (c.req.method !== 'POST') return c.body(null, 405, { allow: 'POST' });
     const outgoing = (c.env as { readonly outgoing?: Http2ServerResponse } | undefined)?.outgoing;
     try {
@@ -1031,7 +1033,7 @@ export function registerNanoHostTransportObjectRoutes(input: {
     }
   });
 
-  input.app.all(async (c) => {
+  input.app.all(NANOHOST_OBJECT_BYTE_PATHS.collectUpload, async (c) => {
     if (c.req.method !== 'POST') return c.body(null, 405, { allow: 'POST' });
     const outgoing = (c.env as { readonly outgoing?: Http2ServerResponse } | undefined)?.outgoing;
     let release: (() => void) | undefined;
