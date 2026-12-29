@@ -96,6 +96,19 @@ export function createOpenKitKnowledgeClient(input: {
   type Notebook = Awaited<ReturnType<CoreClient['operations']['knowledge.notebook.list']>>;
   const current = () => queryClient?.getQueryData<Notebook>(key);
 
+  // Read one generation of the loaded range. A pre-publication fetch cannot serve a later save.
+  async function refreshRange(id: string, more = 0) {
+    if (!queryClient) return;
+    const limit =
+      Math.max(KNOWLEDGE_NOTEBOOK_PAGE_LIMIT, pages.length, current()?.pages.length ?? 0) + more;
+    await queryClient.cancelQueries({ queryKey: key, exact: true });
+    await queryClient.prefetchQuery({
+      queryKey: key,
+      staleTime: 0,
+      queryFn: () => core.operations['knowledge.notebook.list']({ workspaceId: id, limit }),
+    });
+  }
+
   return {
     async list(parentId, cursor) {
       const visible = (source: readonly KnowledgeNotebookPage[]) =>
@@ -107,6 +120,17 @@ export function createOpenKitKnowledgeClient(input: {
         limit: KNOWLEDGE_NOTEBOOK_PAGE_LIMIT,
         cursor,
       });
+      if (page.notebookRevision !== revision) {
+        if (current()?.notebookRevision === revision)
+          await refreshRange(workspaceId, KNOWLEDGE_NOTEBOOK_PAGE_LIMIT);
+        const fresh = current();
+        if (!fresh || fresh.notebookRevision === revision) throw new Error('Reload the notebook.');
+        const seen = new Set(pages.map((item) => item.id));
+        return {
+          nodes: visible(fresh.pages.filter((item) => !seen.has(item.id))),
+          nextCursor: fresh.nextCursor ?? null,
+        };
+      }
       const continued = continuedCursor(page.nextCursor, cursor);
       queryClient?.setQueryData(
         workspaceKeys.knowledge(workspaceId),
@@ -116,7 +140,6 @@ export function createOpenKitKnowledgeClient(input: {
           const seen = new Set(current.pages.map((item) => item.id));
           return {
             ...current,
-            notebookRevision: page.notebookRevision,
             pages: [...current.pages, ...page.pages.filter((item) => !seen.has(item.id))],
             nextCursor: continued,
           };
@@ -146,8 +169,9 @@ export function createOpenKitKnowledgeClient(input: {
         query,
         ...(cursor ? { cursor } : {}),
       });
+      const loaded = current()?.pages ?? pages;
       const nodes = result.selected.map((candidate) => {
-        const page = pages.find(
+        const page = loaded.find(
           (item) =>
             item.id === candidate.reference.objectId ||
             item.path.replace(/\.md$/, '') === candidate.reference.objectId
@@ -186,19 +210,8 @@ export function createOpenKitKnowledgeClient(input: {
           summary: `Edit ${page.path}`,
           changes: [{ path: page.path, content }],
         });
-        // Core stamps the published bytes. Refresh all loaded rows without changing a confirmed outcome.
-        await queryClient?.prefetchQuery({
-          queryKey: key,
-          staleTime: 0,
-          queryFn: () =>
-            core.operations['knowledge.notebook.list']({
-              workspaceId,
-              limit: Math.max(
-                KNOWLEDGE_NOTEBOOK_PAGE_LIMIT,
-                current()?.pages.length ?? pages.length
-              ),
-            }),
-        });
+        // A failed refresh does not reverse a confirmed publication.
+        await refreshRange(workspaceId);
         return { version: published.notebookRevision };
       } catch (error) {
         if (
