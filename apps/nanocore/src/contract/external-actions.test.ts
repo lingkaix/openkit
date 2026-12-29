@@ -784,7 +784,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     expect(received).toEqual(['still-requires-confirmation']);
   }, 120_000);
 
-  it('enforces read-only Token, Policy write prohibition, outsider refusal, effect boundaries, and unknown-effect catalog fault isolation', async () => {
+  it('enforces read-only Token, Policy write prohibition, outsider refusal, and effect boundaries', async () => {
     const stub = await createMcpHttpStub({ toolNames: ['read_note', 'write_note'] });
     const dataRoot = await copyRoot(team.dataRoot);
     await arrangeActionRules(dataRoot, team.administrator.userId, [
@@ -2234,7 +2234,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     }
   });
 
-  it('hides and refuses a shared Server MCP tool switched off in the Workspace, and fails closed with 503 when the Workspace catalog is unreadable', async () => {
+  it('hides and refuses a shared Server MCP tool switched off in the Workspace', async () => {
     const received: string[] = [];
     const stub = await createMcpHttpStub({
       toolNames: ['read_note', 'write_note'],

@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { CONFIG_KIND_IDS, type ConfigScopeKind } from '@openkit/config-schema';
 import { createCoreClient } from '@openkit/core-client';
-import { allocateEntityId, deriveEntityId, writeRetainedV1 } from '@openkit/protocol';
+import { allocateEntityId, deriveEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
@@ -40,7 +40,6 @@ import {
 } from '../diagnostics/release-identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { startedTurnIdForCommand } from '../history/history-tx.js';
-import { StoredWorkspaceV1Schema } from '../history/retained-work-metadata-v1.js';
 import { workspaceUserCaller } from '../history/thread-access.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createAutomationTurn } from '../history/work-history-writes.js';
@@ -50,6 +49,7 @@ import { enqueueSchedulerAdmissionOffMain } from '../runtime/scheduler-storage-o
 import { readWorkerConnectorSupply } from '../runtime/worker-supply.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { configStorageOperations } from '../storage-operations/config.js';
+import { seedTeam } from '../test-support/core-process.js';
 import { createTurnAdmission, pinTurnConfigRefs } from '../turns/turn-admission.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import {
@@ -59,12 +59,18 @@ import {
   WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
 } from '../workspace/channel-refusal.js';
 import { prepareDatabases } from './boot-preparation.js';
-import type { StorageStatementRunResult, StorageWriteTx } from './control-store.js';
+import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
 import { admitDataRootForBoot, type CoreDb } from './db.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from './file-reserve.js';
 import { shutdownFileWorker } from './file-worker-client.js';
-import { coreDbPath, ensureLayout, ensureUserLayout, userDbPath } from './fs-layout.js';
+import {
+  coreDbPath,
+  ensureLayout,
+  ensureUserLayout,
+  userDbPath,
+  workspaceGenerationPath,
+} from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 import { workspaceTarget } from './workspace-target.js';
 
@@ -746,55 +752,15 @@ describe('S2 real client end-to-end configuration publication, activation bounda
     }
   });
 
-  it('keeps Channel refusal in SQL across single-Workspace restore when replaced state had channels on with an open refusal', () => {
-    const wsId = allocateEntityId('ws');
-    const stagedDb = new Database(':memory:');
-    try {
-      applyNativeScopeMigrations(stagedDb, 'workspace');
-      const stagedWsRow = StoredWorkspaceV1Schema.parse(
-        writeRetainedV1({
-          id: wsId,
-          kind: 'general',
-          name: 'Fenced WS',
-          createdAt: '2026-12-27T00:00:00.000Z',
-          updatedAt: '2026-12-27T00:00:00.000Z',
-        })
-      );
-      stagedDb
-        .prepare(
-          'INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, ?, 1, ?)'
-        )
-        .run(wsId, stagedWsRow.schemaVersion, JSON.stringify(stagedWsRow));
-      const stagedTx: ConfigSqlHandle & Pick<StorageWriteTx, 'run'> = {
-        get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
-          stagedDb.prepare(sql).get(...params) as T | undefined,
-        all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
-          stagedDb.prepare(sql).all(...params) as T[],
-        run: (sql: string, ...params: unknown[]): StorageStatementRunResult => {
-          const result = stagedDb.prepare(sql).run(...params);
-          return { changes: result.changes, lastInsertRowid: result.lastInsertRowid };
-        },
-      };
-      initializeConfigRevisionInTx(stagedTx, workspaceSettingsKindDescriptor, {
-        key: {
-          scopeKind: 'workspace',
-          ownerId: wsId,
-          kind: 'workspace.settings',
-          instanceId: 'default',
-        },
-        origin: 'shipped-defaults',
-        document: {
-          schemaVersion: 2,
-          agents: [],
-          internalRoles: [],
-          assistant: { repositoryInspection: { enabled: true, excludedPaths: [] } },
-          roots: [],
-        },
-        auditEventId: 'aud_init',
-        publishedAt: '2026-12-27T00:00:00.000Z',
-        targetGeneration: '1',
-      });
+  it('keeps Channel refusal in SQL across single-Workspace restore when replaced state had channels on with an open refusal', async () => {
+    const team = await seedTeam();
+    tempRoots.push(team.dataRoot);
+    const wsId = team.workspaceId;
+    const actorUserId = team.administrator.userId;
 
+    const wsDbPath = workspaceGenerationPath(join(team.dataRoot, 'workspaces', wsId), wsId, 1);
+    const stagedDb = new Database(wsDbPath);
+    try {
       const restoreRequestId = randomUUID();
       const keepRefusalAudit = prepareAuditEvent({
         workspaceId: wsId,
@@ -808,28 +774,39 @@ describe('S2 real client end-to-end configuration publication, activation bounda
         now: new Date('2026-12-28T05:00:00.000Z'),
         summary: 'Preserved Channel refusal during single-Workspace restore.',
       });
-      const keepRes = keepChannelRefusalInSql({
-        stagedTx,
-        workspaceId: wsId,
-        targetGeneration: '2',
-        actor: { kind: 'user', id: 'usr_admin' },
-        requestId: restoreRequestId,
-        decisionId: null,
-        auditEventId: keepRefusalAudit.id,
-        publishedAt: '2026-12-28T05:00:00.000Z',
-        replacedState: { channels: 'on', hasOpenRefusal: true, liveBlocked: false },
-        onRecordKeepRefusalAudit: () => {
-          appendAuditEvent(stagedTx, keepRefusalAudit);
-        },
-      });
-      expect(keepRes.addedRefusal).toBe(true);
-      expect(
-        isChannelReleaseBlockedInSql({
-          tx: stagedTx,
+      controlStoreFor(stagedDb).write((tx) => {
+        const stagedTx: ConfigSqlHandle = {
+          get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+            tx.get<T>(sql, ...params),
+          all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+            tx.all<T>(sql, ...params),
+          run: (sql: string, ...params: unknown[]) => ({
+            changes: tx.run(sql, ...params).changes,
+          }),
+        };
+        const keepRes = keepChannelRefusalInSql({
+          stagedTx,
           workspaceId: wsId,
-          liveBlocked: false,
-        })
-      ).toEqual({ blocked: true, reason: 'workspace_settings_channels_off' });
+          targetGeneration: '2',
+          actor: { kind: 'user', id: actorUserId },
+          requestId: restoreRequestId,
+          decisionId: null,
+          auditEventId: keepRefusalAudit.id,
+          publishedAt: '2026-12-28T05:00:00.000Z',
+          replacedState: { channels: 'on', hasOpenRefusal: true, liveBlocked: false },
+          onRecordKeepRefusalAudit: () => {
+            appendAuditEvent(tx, keepRefusalAudit);
+          },
+        });
+        expect(keepRes.addedRefusal).toBe(true);
+        expect(
+          isChannelReleaseBlockedInSql({
+            tx: stagedTx,
+            workspaceId: wsId,
+            liveBlocked: false,
+          })
+        ).toEqual({ blocked: true, reason: 'workspace_settings_channels_off' });
+      });
     } finally {
       stagedDb.close();
     }

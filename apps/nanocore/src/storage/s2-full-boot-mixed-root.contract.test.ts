@@ -253,8 +253,7 @@ describe('S2 full-boot mixed-root startup refusal (A-STO-43 / S2 §§4.6, 5.4)',
     }
   });
 
-  it('refuses any root with config/server.jsonc before opening a database, keeping every byte identical across server.jsonc alone, beside boot.jsonc, symlink, non-regular entry, and unreadable config parent (consensus 3)', async () => {
-    // 3a. Rollback-journal Core DB + config/server.jsonc alone: refused before any DB open or WAL creation.
+  it('refuses a root carrying config/server.jsonc alone before opening a database and leaves every byte unchanged', async () => {
     const aloneRoot = join(await fixtureRoot(), 'alone');
     const aloneDbPath = seedRollbackJournalCore(aloneRoot);
     mkdirSync(join(aloneRoot, 'config'), { recursive: true });
@@ -273,8 +272,9 @@ describe('S2 full-boot mixed-root startup refusal (A-STO-43 / S2 §§4.6, 5.4)',
     expect(existsSync(`${aloneDbPath}-wal`)).toBe(false);
     expect(existsSync(`${aloneDbPath}-shm`)).toBe(false);
     expect(treeDigests(aloneRoot)).toEqual(aloneBefore);
+  });
 
-    // 3b. config/server.jsonc beside config/boot.jsonc: refused before any DB open, digests identical.
+  it('refuses a root carrying config/server.jsonc beside config/boot.jsonc before opening a database and leaves every byte unchanged', async () => {
     const besideRoot = join(await fixtureRoot(), 'beside-boot');
     const besideDbPath = seedRollbackJournalCore(besideRoot);
     mkdirSync(join(besideRoot, 'config'), { recursive: true });
@@ -297,8 +297,9 @@ describe('S2 full-boot mixed-root startup refusal (A-STO-43 / S2 §§4.6, 5.4)',
     expect(existsSync(`${besideDbPath}-wal`)).toBe(false);
     expect(existsSync(`${besideDbPath}-shm`)).toBe(false);
     expect(treeDigests(besideRoot)).toEqual(besideBefore);
+  });
 
-    // 3c. Linked (symlink) config/server.jsonc: lstat refuses before DB open, root and link target unchanged.
+  it('refuses a root carrying a symlinked config/server.jsonc before opening a database and leaves the root and link target unchanged', async () => {
     const linkParent = await fixtureRoot();
     const linkRoot = join(linkParent, 'symlink');
     const linkDbPath = seedRollbackJournalCore(linkRoot);
@@ -319,8 +320,9 @@ describe('S2 full-boot mixed-root startup refusal (A-STO-43 / S2 §§4.6, 5.4)',
     expect(existsSync(`${linkDbPath}-shm`)).toBe(false);
     expect(treeDigests(linkRoot)).toEqual(linkBefore);
     expect(readFileSync(linkTarget, 'utf8')).toBe(linkTargetBytes);
+  });
 
-    // 3d. Non-regular (directory) config/server.jsonc: refuses closed before DB open, digests identical.
+  it('refuses a root carrying a non-regular config/server.jsonc directory before opening a database and leaves every byte unchanged', async () => {
     const dirRoot = join(await fixtureRoot(), 'dir-entry');
     const dirDbPath = seedRollbackJournalCore(dirRoot);
     mkdirSync(legacyMixedServerConfigPath(dirRoot), { recursive: true });
@@ -335,8 +337,9 @@ describe('S2 full-boot mixed-root startup refusal (A-STO-43 / S2 §§4.6, 5.4)',
     expect(existsSync(`${dirDbPath}-wal`)).toBe(false);
     expect(existsSync(`${dirDbPath}-shm`)).toBe(false);
     expect(treeDigests(dirRoot)).toEqual(dirBefore);
+  });
 
-    // 3e. Unreadable parent config/ directory: fails closed before DB open, entire root tree unchanged.
+  it('refuses a root whose config directory is unreadable before opening a database and leaves every byte unchanged', async () => {
     const unreadableRoot = join(await fixtureRoot(), 'unreadable-parent');
     const unreadableDbPath = seedRollbackJournalCore(unreadableRoot);
     const configDir = join(unreadableRoot, 'config');
@@ -357,7 +360,7 @@ describe('S2 full-boot mixed-root startup refusal (A-STO-43 / S2 §§4.6, 5.4)',
     expect(treeDigests(unreadableRoot)).toEqual(unreadableBefore);
   });
 
-  it('refuses restore holds (.restore-in-progress and .restore-previous) before acquiring a contested Data Root lock (consensus 7)', async () => {
+  it('refuses restore holds (.restore-in-progress and .restore-previous) before acquiring a contested Data Root lock', async () => {
     for (const variant of [
       {
         name: 'in-progress',
@@ -401,7 +404,7 @@ describe('S2 full-boot mixed-root startup refusal (A-STO-43 / S2 §§4.6, 5.4)',
     }
   });
 
-  it('reports the Data Root lock error first when a second Core starts on a locked root (consensus 8)', async () => {
+  it('reports the Data Root lock error first when a second Core starts on a locked root', async () => {
     const dataRoot = join(await fixtureRoot(), 'locked-root');
     const first = await startCore({ dataRoot });
     try {

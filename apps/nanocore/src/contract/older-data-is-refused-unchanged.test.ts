@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { assertEarlierReleaseRootRefused } from '../config/boot-config.js';
 import { disposeCores, ok, runRestoreCommand, startCore } from '../test-support/core-process.js';
 
 /**
@@ -159,6 +160,18 @@ describe('a Data Root that an older release wrote', () => {
       expect(await live.stop()).toBe(0);
     }
     const destinationBefore = await digests(destinationRoot);
+
+    let ownerRefusal: unknown;
+    try {
+      assertEarlierReleaseRootRefused(backupRoot, 'backup');
+    } catch (error) {
+      ownerRefusal = error;
+    }
+    expect(ownerRefusal).toMatchObject({
+      status: 409,
+      code: 'unconverted_root_requires_stopped_conversion',
+    });
+    assertEarlierReleaseBackupRefusal((ownerRefusal as Error).message);
 
     const refused = await runRestoreCommand(
       '--backup-root',
