@@ -7,6 +7,7 @@ import {
   type Caller,
   type Core,
   disposeCores,
+  neverInReplies,
   ok,
   seedTeam,
   startCore,
@@ -64,6 +65,39 @@ afterAll(async () => {
 });
 
 describe('multi-field items, limits, and 512 KiB HTTP body cap (A-VLT-32)', () => {
+  it.each(['declared', 'streamed'])(
+    'accepts a %s secret request at 512 KiB and rejects the next byte',
+    async (transfer) => {
+      const material = `fixture-limit-${randomUUID()}`;
+      neverInReplies(material, 'a stored secret');
+      const input = JSON.stringify({
+        workspaceId: team.workspaceId,
+        secretKind: 'api-key',
+        material,
+      });
+      // JSON whitespace reaches the transport limit without inflating the secret field.
+      for (const size of [524_288, 524_289]) {
+        const body = input + ' '.repeat(size - Buffer.byteLength(input));
+        const reply = await core.request(
+          '/api/app/operations/vault.secret-create',
+          {
+            headers: { 'content-type': 'application/json', 'x-openkit-request-id': randomUUID() },
+            ...(transfer === 'declared'
+              ? { body }
+              : { body: new Blob([body]).stream(), duplex: 'half' }),
+          },
+          team.administrator.session
+        );
+        if (size === 524_288) {
+          expect(ok(reply)).toMatchObject({ status: 'active' });
+        } else {
+          expect(reply.status).toBe(413);
+          expect(reply.body).toMatchObject({ code: 'payload_too_large' });
+        }
+      }
+    }
+  );
+
   it('stores and replaces multi-field items with limits and rejects oversize HTTP bodies with 413', async () => {
     const { workspaceId, administrator } = team;
     const originA = new URL(upstreamA.url).origin;

@@ -5,6 +5,7 @@ import {
   OPERATION_DEFINITIONS,
   type OperationDefinition,
   operationUsesBootstrapSecret,
+  VAULT_SECRET_REQUEST_MAX_BYTES,
 } from '@openkit/app-api-schemas';
 import { RequestIdSchema } from '@openkit/protocol';
 import type { Context, Hono } from 'hono';
@@ -180,7 +181,7 @@ async function readOperationBody(
     id === 'composer.transcribe'
       ? COMPOSER_TRANSCRIBE_MAX_BODY_BYTES
       : VAULT_SECRET_BODY_LIMITED_OPERATIONS.has(id)
-        ? VAULT_SECRET_MAX_BODY_BYTES
+        ? VAULT_SECRET_REQUEST_MAX_BYTES
         : null;
   if (maxBodyBytes === null) {
     return c.req.json().catch((error: unknown) => {
