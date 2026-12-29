@@ -2,7 +2,7 @@ import { ApiCallError, createRequestId } from '@openkit/core-client';
 import { KnowledgeBrowser } from '@openkit/knowledge-ui';
 import { type QueryClient, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
-import { Link } from 'react-aria-components';
+import { TextField as AriaTextField, Label, Link, TextArea } from 'react-aria-components';
 import { useConnection } from '../../app/core-client';
 import {
   ActionButton,
@@ -317,7 +317,7 @@ export function KnowledgeScreen() {
                 workspaceId,
                 path: addDraft.pagePath,
                 title: addDraft.title.trim(),
-                body: addDraft.content.trim(),
+                body: addDraft.content,
                 state: addDraft.state,
                 ...(addDraft.sourceReference ? { sourceRefs: [addDraft.sourceReference] } : {}),
               }),
@@ -353,7 +353,7 @@ export function KnowledgeScreen() {
     settleEdit(workspaceId);
   }
 
-  /** Submit only changed, non-empty trimmed fields, or replay the exact failed command. */
+  /** Submit only changed, non-empty fields without stripping meaningful content whitespace, or replay the exact failed command. */
   function saveEdit(command?: UpdateKnowledgeCommand) {
     let next = command;
     if (!next) {
@@ -363,11 +363,11 @@ export function KnowledgeScreen() {
       const contentChanged = editDraft.content !== baseline.body;
       const stateChanged = editDraft.state !== null && editDraft.state !== baseline.state;
       const nextTitle = editDraft.title.trim();
-      const nextContent = editDraft.content.trim();
+      const nextContent = editDraft.content;
       if (
         (!titleChanged && !contentChanged && !stateChanged) ||
         (titleChanged && !nextTitle) ||
-        (contentChanged && !nextContent)
+        (contentChanged && !nextContent.trim())
       )
         return;
       const nextPageContent = patchKnowledgePageTitleBody({
@@ -512,13 +512,19 @@ export function KnowledgeScreen() {
               isDisabled={entryWriteBlocked}
               placeholder="Short name for this knowledge"
             />
-            <TextField
-              label="Content"
+            <AriaTextField
               value={addDraft.content}
               onChange={(content) => setAddDraft((current) => ({ ...current, content }))}
               isDisabled={entryWriteBlocked}
-              placeholder="What should agents remember?"
-            />
+              className="flex flex-col gap-1"
+            >
+              <Label className="ok-field-label text-fg-muted">Content</Label>
+              <TextArea
+                rows={6}
+                placeholder="What should agents remember?"
+                className="min-h-32 rounded-ok border border-border bg-card px-3 py-2 font-mono text-sm text-fg outline-none transition-colors placeholder:text-fg-muted hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
+              />
+            </AriaTextField>
             <Picker
               label="Registered source"
               items={[{ id: 'none', label: 'No registered source' }, ...sourceOptions]}
@@ -735,14 +741,20 @@ export function KnowledgeScreen() {
                             onChange={(title) => setEditDraft((current) => ({ ...current, title }))}
                             isDisabled={entryWriteBlocked}
                           />
-                          <TextField
-                            label="Content"
+                          <AriaTextField
                             value={editDraft.content}
                             onChange={(content) =>
                               setEditDraft((current) => ({ ...current, content }))
                             }
                             isDisabled={entryWriteBlocked}
-                          />
+                            className="flex flex-col gap-1"
+                          >
+                            <Label className="ok-field-label text-fg-muted">Content</Label>
+                            <TextArea
+                              rows={8}
+                              className="min-h-32 rounded-ok border border-border bg-card px-3 py-2 font-mono text-sm text-fg outline-none transition-colors placeholder:text-fg-muted hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
+                            />
+                          </AriaTextField>
                           <Picker
                             label="Page state"
                             items={PAGE_STATE_OPTIONS}
@@ -948,7 +960,7 @@ function KnowledgeSourcesPanel({
               requestId: createRequestId(),
               kind: draft.kind,
               title: draft.title.trim(),
-              content: draft.content.trim(),
+              content: draft.content,
             },
           }
         : undefined);
@@ -1036,12 +1048,18 @@ function KnowledgeSourcesPanel({
           onChange={(title) => setDraft((current) => ({ ...current, title }))}
           isDisabled={fieldBlocked}
         />
-        <TextField
-          label="Source content"
+        <AriaTextField
           value={draft.content}
           onChange={(content) => setDraft((current) => ({ ...current, content }))}
           isDisabled={fieldBlocked}
-        />
+          className="flex flex-col gap-1"
+        >
+          <Label className="ok-field-label text-fg-muted">Source content</Label>
+          <TextArea
+            rows={6}
+            className="min-h-32 rounded-ok border border-border bg-card px-3 py-2 font-mono text-sm text-fg outline-none transition-colors placeholder:text-fg-muted hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
+          />
+        </AriaTextField>
         {failedRegister ? (
           <fieldset disabled={fieldBlocked || register.isPending} className="contents">
             <InlineAlert
@@ -1351,12 +1369,18 @@ function KnowledgeManagerPanel({
     >
       <Eyebrow>Manager</Eyebrow>
       <Card className="flex flex-col gap-3">
-        <TextField
-          label="Question"
+        <AriaTextField
           value={question}
           onChange={setQuestion}
           isDisabled={connectionBlocked}
-        />
+          className="flex flex-col gap-1"
+        >
+          <Label className="ok-field-label text-fg-muted">Question</Label>
+          <TextArea
+            rows={3}
+            className="min-h-20 rounded-ok border border-border bg-card px-3 py-2 text-sm text-fg outline-none transition-colors placeholder:text-fg-muted hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
+          />
+        </AriaTextField>
         {failedAnswer ? (
           <fieldset disabled={answerBlocked} className="contents">
             <InlineAlert

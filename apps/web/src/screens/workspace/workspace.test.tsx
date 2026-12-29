@@ -5382,6 +5382,79 @@ describe('Knowledge (board 14)', () => {
     );
   });
 
+  it('keeps line breaks, lists, fenced code, indented code blocks, trailing blank lines, and untouched YAML byte-identical when editing one word of a Knowledge page', async () => {
+    const user = userEvent.setup();
+    const initialBody = [
+      '    indented-code --check',
+      '',
+      '# Release checklist',
+      '',
+      '1. Run build',
+      '2. Run tests',
+      '',
+      '```sh',
+      'make',
+      'make test',
+      '```',
+      '',
+      '',
+    ].join('\n');
+    const entryPage = knowledgeNotebookPageFixture({
+      id: KNOWLEDGE_LIST_PAGE.id,
+      title: 'Release checklist',
+      body: initialBody,
+      workspaceId: WORKSPACE_A.id,
+      timestamp: TIMESTAMP_OLD,
+      path: KNOWLEDGE_LIST_PAGE.path,
+      extraFrontmatterLine: 'custom: {preserved: [one, two]}',
+    });
+    const expectedContent = entryPage.content.replace(
+      '# Release checklist',
+      '# New Release checklist'
+    );
+    const updateKnowledge = vi.fn().mockResolvedValue({ outcome: 'published' });
+    renderApp(
+      '/knowledge',
+      makeClient({
+        core: {
+          'knowledge.notebook.list': vi.fn().mockResolvedValue({
+            knowledgeBaseId: WORKSPACE_A_KNOWLEDGE_BASE_ID,
+            notebookRevision: 'notebook-fixture-revision',
+            pages: [entryPage],
+          }),
+          'knowledge.notebook.update': updateKnowledge,
+        },
+      })
+    );
+
+    await user.click(await screen.findByRole('button', { name: 'Edit Release checklist' }));
+    const content = screen.getByRole('textbox', { name: 'Content' });
+    expect(content).toBeInstanceOf(HTMLTextAreaElement);
+
+    const textarea = content as HTMLTextAreaElement;
+    const insertAt = textarea.value.indexOf('Release checklist');
+    textarea.focus();
+    textarea.setSelectionRange(insertAt, insertAt);
+    await user.keyboard('New ');
+
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+
+    await waitFor(() =>
+      expect(updateKnowledge).toHaveBeenCalledWith({
+        workspaceId: WORKSPACE_A.id,
+        requestId: expect.any(String),
+        baseRevision: 'notebook-fixture-revision',
+        summary: `Edit ${entryPage.path}`,
+        changes: [
+          {
+            path: entryPage.path,
+            content: expectedContent,
+          },
+        ],
+      })
+    );
+  });
+
   it('lets an authorized user archive a page by selecting its state', async () => {
     const user = userEvent.setup();
     const listKnowledge = vi.fn().mockResolvedValue({
@@ -5659,7 +5732,7 @@ describe('Knowledge (board 14)', () => {
       expect(alert).toHaveTextContent(/couldn't|failed/i);
       expect(within(alert).getByRole('button', { name: 'Try again' })).toBeEnabled();
       expect(screen.getByText(KNOWLEDGE_ENTRY.title)).toBeInTheDocument();
-      expect(screen.getByText(KNOWLEDGE_ENTRY.content)).toBeInTheDocument();
+      expect(screen.getByText(KNOWLEDGE_ENTRY.content, { selector: 'p' })).toBeInTheDocument();
       expect(mutation).toHaveBeenCalledTimes(1);
       await user.click(within(alert).getByRole('button', { name: 'Try again' }));
       await waitFor(() => expect(mutation).toHaveBeenCalledTimes(2));

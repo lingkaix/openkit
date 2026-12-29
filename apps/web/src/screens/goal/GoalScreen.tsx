@@ -7,6 +7,7 @@ import {
   type GoalView,
 } from '@openkit/protocol/retained';
 import { useCallback, useEffect, useState } from 'react';
+import { TextField as AriaTextField, Label, TextArea } from 'react-aria-components';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useConnection, useOptionalCoreClient } from '../../app/core-client';
 import { useSurfaceParams } from '../../app/route-params';
@@ -316,12 +317,18 @@ function CardEditor({
         <div className="space-y-3 border-t border-separator pt-3">
           {isResponsible && !closed && !archived ? (
             <>
-              <TextField
-                label="Card description"
+              <AriaTextField
                 value={description}
                 onChange={setDescription}
                 isDisabled={disabled}
-              />
+                className="flex flex-col gap-1"
+              >
+                <Label className="ok-field-label text-fg-muted">Card description</Label>
+                <TextArea
+                  rows={3}
+                  className="min-h-20 rounded-ok border border-border bg-card px-3 py-2 text-sm text-fg outline-none transition-colors placeholder:text-fg-muted hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
+                />
+              </AriaTextField>
               <TextField
                 label="Board order"
                 value={boardOrder}
@@ -418,15 +425,21 @@ function CardEditor({
                 ) : null}
               </select>
             </label>
-            <TextField
-              label="Card entry"
+            <AriaTextField
               value={entryBody}
               onChange={(value) => {
                 setEntryError(null);
                 setEntryBody(value);
               }}
               isDisabled={disabled || sendingEntry}
-            />
+              className="flex flex-col gap-1"
+            >
+              <Label className="ok-field-label text-fg-muted">Card entry</Label>
+              <TextArea
+                rows={3}
+                className="min-h-20 rounded-ok border border-border bg-card px-3 py-2 text-sm text-fg outline-none transition-colors placeholder:text-fg-muted hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
+              />
+            </AriaTextField>
             {entryError ? <InlineAlert message={entryError} /> : null}
             <Button
               variant="secondary"
@@ -811,7 +824,18 @@ export function GoalScreen() {
     return (
       <main className="mx-auto max-w-3xl space-y-4 px-6 py-8">
         <h1>Create Goal</h1>
-        <TextField label="Goal intent" value={intent} onChange={setIntent} isDisabled={disabled} />
+        <AriaTextField
+          value={intent}
+          onChange={setIntent}
+          isDisabled={disabled}
+          className="flex flex-col gap-1"
+        >
+          <Label className="ok-field-label text-fg-muted">Goal intent</Label>
+          <TextArea
+            rows={3}
+            className="min-h-20 rounded-ok border border-border bg-card px-3 py-2 text-sm text-fg outline-none transition-colors placeholder:text-fg-muted hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
+          />
+        </AriaTextField>
         <GoalCreatePermissionPicker
           workspaceId={workspaceId}
           agents={workspaceAgents.agents}
@@ -1022,12 +1046,18 @@ export function GoalScreen() {
           {isResponsible ? (
             <>
               <p id={EDIT_CONSEQUENCE}>{timelineCopy.goalEditConsequence}</p>
-              <TextField
-                label="Revised intent"
+              <AriaTextField
                 value={intent}
                 onChange={setIntent}
                 isDisabled={writesDisabled}
-              />
+                className="flex flex-col gap-1"
+              >
+                <Label className="ok-field-label text-fg-muted">Revised intent</Label>
+                <TextArea
+                  rows={3}
+                  className="min-h-20 rounded-ok border border-border bg-card px-3 py-2 text-sm text-fg outline-none transition-colors placeholder:text-fg-muted hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
+                />
+              </AriaTextField>
               <div className="flex flex-wrap gap-2">
                 <Button
                   aria-describedby={EDIT_CONSEQUENCE}
@@ -1328,12 +1358,18 @@ export function GoalScreen() {
           {data.tasks.length === 0 ? <p>No Tasks yet.</p> : null}
           <div className="space-y-2 rounded-ok border border-border p-4">
             <h3>{isResponsible ? 'Add card' : 'Propose card'}</h3>
-            <TextField
-              label="New card description"
+            <AriaTextField
               value={description}
               onChange={setDescription}
               isDisabled={writesDisabled}
-            />
+              className="flex flex-col gap-1"
+            >
+              <Label className="ok-field-label text-fg-muted">New card description</Label>
+              <TextArea
+                rows={3}
+                className="min-h-20 rounded-ok border border-border bg-card px-3 py-2 text-sm text-fg outline-none transition-colors placeholder:text-fg-muted hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
+              />
+            </AriaTextField>
             <TextField
               label="Line (optional)"
               value={newLine}
