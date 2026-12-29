@@ -14,7 +14,6 @@ import type { OperationDefinition } from './operation-contract.js';
 
 const revision = z.int().nonnegative();
 const target = z.strictObject({ catalogScope: CatalogScopeSchema, entryId: ConnectorIdSchema });
-const command = target.extend({ requestId: RequestIdSchema, expectedRevision: revision });
 const result = z.strictObject({ revision });
 const workerSetup = z.strictObject({ workspaceId: WorkspaceIdSchema, agentId: AgentIdSchema });
 const administration = {
@@ -37,7 +36,6 @@ export const CONNECTOR_OPERATION_DEFINITIONS = {
       declaration: ConnectorDeclarationSchema,
       expectedProposalDigest: ConnectorDigestSchema.optional(),
       proposedEndpoint: ConnectorEndpointSchema.optional(),
-      expectedPolicyWrites: revision.optional(),
     }),
     outputSchema: result.extend({ versionDigest: ConnectorDigestSchema }),
   },
@@ -80,7 +78,6 @@ export const CONNECTOR_OPERATION_DEFINITIONS = {
       versionDigest: ConnectorDigestSchema,
       connection: ConnectorConnectionSchema,
       expectedProposalDigest: ConnectorDigestSchema.optional(),
-      expectedPolicyWrites: revision.optional(),
       confirmedVersionHeaders: z
         .array(z.strictObject({ name: z.string(), value: z.string() }))
         .optional(),

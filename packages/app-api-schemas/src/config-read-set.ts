@@ -1,23 +1,3 @@
-/** One reviewed dependency head returned by the Core configuration dependency resolver (identity and revision/digest only; never raw values or secrets). */
-export interface ConfigReadSetDependencyLike {
-  readonly kind: string;
-  readonly target: string;
-  readonly status:
-    | 'resolved'
-    | 'retained-unavailable'
-    | 'dependent-unavailable'
-    | 'initial-provision';
-  readonly revisionId?: string | null | undefined;
-  readonly digest?: string | null | undefined;
-  readonly detail?: string | undefined;
-}
-
-/** Shared reviewed read set shape binding target revision, read-time installation generation, and exact resolved dependency heads. */
-export interface ConfigReadSetLike {
-  readonly expectedRevision: string;
-  readonly targetGeneration: string;
-  readonly dependencies: readonly ConfigReadSetDependencyLike[];
-}
 
 /** Exact equality check for two server-returned configuration read sets (no raw values or secrets). */
 export function sameConfigReadSet(
@@ -63,7 +43,6 @@ export function selectReviewedWriteReadSet<TReadSet extends ConfigReadSetLike>(
     readonly readSet?: TReadSet | undefined;
   }
 ): TReadSet | undefined {
-  if (!baseReadSet) return undefined;
   if (
     checked.currentReadSet &&
     checked.readSet &&

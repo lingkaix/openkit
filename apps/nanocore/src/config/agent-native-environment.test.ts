@@ -53,8 +53,6 @@ describe('the environment of an Agent', () => {
 
     const change = {
       agentId: WORKER_AGENT,
-      expectedRevision: shown.persistedRevision,
-      ...(shown.readSet !== undefined ? { readSet: shown.readSet } : {}),
       imageDigest: shown.desired.imageDigest,
       defaultsDigest: shown.desired.defaultsDigest,
       environment: { TEAM_STAGE: 'review' },
@@ -101,8 +99,6 @@ describe('the environment of an Agent', () => {
         'runtime.agent-environment-update',
         {
           agentId: WORKER_AGENT,
-          expectedRevision: shown.persistedRevision,
-          ...(shown.readSet !== undefined ? { readSet: shown.readSet } : {}),
           imageDigest: shown.desired.imageDigest,
           defaultsDigest: shown.desired.defaultsDigest,
           environment: { TEAM_STAGE: 'review' },
@@ -152,8 +148,6 @@ describe('the environment of an Agent', () => {
         'runtime.agent-environment-update',
         {
           agentId: WORKER_AGENT,
-          expectedRevision: shown.persistedRevision,
-          ...(shown.readSet !== undefined ? { readSet: shown.readSet } : {}),
           imageDigest: shown.desired.imageDigest,
           defaultsDigest: shown.desired.defaultsDigest,
           environment,
@@ -301,8 +295,6 @@ describe('the environment of an Agent', () => {
         'runtime.agent-environment-update',
         {
           agentId: WORKER_AGENT,
-          expectedRevision: shownG1.persistedRevision,
-          readSet: shownG1.readSet,
           imageDigest: (shownG1.desired as { imageDigest: string }).imageDigest,
           defaultsDigest: (shownG1.desired as { defaultsDigest: string }).defaultsDigest,
           environment: { DRIFT_STAGE: 'stale-g1' },
@@ -356,8 +348,6 @@ describe('the environment of an Agent', () => {
           'runtime.agent-environment-update',
           {
             agentId: WORKER_AGENT,
-            expectedRevision: shownG2.persistedRevision,
-            readSet: shownG2.readSet,
             imageDigest: shownG2.desired.imageDigest,
             defaultsDigest: shownG2.desired.defaultsDigest,
             environment: { DRIFT_STAGE: 'fresh-g2' },

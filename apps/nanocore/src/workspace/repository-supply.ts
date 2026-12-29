@@ -51,10 +51,6 @@ const configureAccess = { policyOperation: 'workspace.configure', mutating: true
 
 interface WorkspaceDataSourcesHeadState {
   readonly missingAuthority: boolean;
-  readonly rawRevisionId: string | null;
-  readonly revision: string | null;
-  readonly targetGeneration: string;
-  readonly isUntouchedEmptySeed: boolean;
   readonly catalog: WorkspaceDataSourceCatalog | null;
 }
 
@@ -83,22 +79,13 @@ async function readWorkspaceDataSourcesHeadOffMain(
   if (!selected || selected.removed || selected.document === null) {
     return {
       missingAuthority: true,
-      rawRevisionId: null,
-      revision: null,
-      targetGeneration: read.targetGeneration,
-      isUntouchedEmptySeed: false,
       catalog: null,
     };
   }
   const doc = selected.document as WorkspaceDataSourcesConfigV2;
-  const isUntouchedEmptySeed = selected.origin === 'shipped-defaults' && doc.sources.length === 0;
   try {
     return {
       missingAuthority: false,
-      rawRevisionId: selected.revisionId,
-      revision: isUntouchedEmptySeed ? null : selected.revisionId,
-      targetGeneration: read.targetGeneration,
-      isUntouchedEmptySeed,
       catalog: projectWorkspaceDataSourcesV2ToCatalog(doc),
     };
   } catch (cause) {
@@ -223,16 +210,6 @@ export function createWorkspaceRepositoryOperations(dependencies: {
             409
           );
         }
-        if (
-          initial.revision !== expectedRevision &&
-          !(initial.isUntouchedEmptySeed && expectedRevision === initial.rawRevisionId)
-        )
-          throw new OperationError(
-            'config_revision_conflict',
-            'The repository configuration changed. Reload it before saving.',
-            409
-          );
-
         const initialExisting = workspaceRepositorySource(initial.catalog ?? undefined);
         const initialLocator = initialExisting ? readRepositoryLocator(initialExisting) : undefined;
         if (
@@ -286,16 +263,6 @@ export function createWorkspaceRepositoryOperations(dependencies: {
               409
             );
           }
-          if (
-            current.revision !== expectedRevision &&
-            !(current.isUntouchedEmptySeed && expectedRevision === current.rawRevisionId)
-          )
-            throw new OperationError(
-              'config_revision_conflict',
-              'The repository configuration changed. Reload it before saving.',
-              409
-            );
-
           const existing = workspaceRepositorySource(current.catalog ?? undefined);
           const existingLocator = existing ? readRepositoryLocator(existing) : undefined;
           if (
@@ -333,8 +300,6 @@ export function createWorkspaceRepositoryOperations(dependencies: {
               workspaceId,
               url: repository,
               commit,
-              expectedRevision,
-              expectedTargetGeneration: current.targetGeneration,
               ...(authentication ? { authentication } : {}),
               dataRoot,
             },

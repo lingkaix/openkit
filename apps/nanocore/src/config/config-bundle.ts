@@ -16,13 +16,11 @@ import { sha256Hex } from '@openkit/protocol/digest';
 import { OperationError } from '../operation-error-core.js';
 import {
   type AnyConfigKindDescriptor,
-  applyTextConfigChangeInTx,
   STANDARD_CONFIG_KIND_DESCRIPTORS,
 } from './config-kind-descriptors.js';
 import {
   type ConfigExtensionWarning,
   type ConfigFieldHorizon,
-  type ConfigPolicyAuthorizer,
   type ConfigSqlHandle,
   parseStrictConfigJsonc,
 } from './config-spine-contract.js';
@@ -277,21 +275,13 @@ export function applyConfigBundleInTx(args: {
   readonly tx: ConfigSqlHandle;
   readonly scopeKind: ConfigScopeKind;
   readonly ownerId: string;
-  readonly targetGeneration: string;
-  readonly expectedRevisions: Readonly<Record<string, string | null>>;
   readonly manifest: unknown;
   readonly files: Readonly<Record<string, string>>;
   readonly bindings?: Partial<ConfigBundleTargetBindings> | undefined;
   readonly dryRun: boolean;
   readonly proposer: ActorRef;
   readonly reason: string;
-  readonly requestId: string;
-  readonly requestKeyPrefix?: string | undefined;
-  readonly commandInputHash?: string | undefined;
-  readonly decisionIdPrefix: string;
-  readonly auditEventIdPrefix: string;
   readonly publishedAt: string;
-  readonly authorizer: ConfigPolicyAuthorizer;
   readonly validateResultingSet?:
     | ((allMembers: readonly ConfigBundlePreparedCheckMember[]) => void)
     | undefined;
@@ -364,7 +354,6 @@ export function applyConfigBundleInTx(args: {
     readonly action: 'create' | 'replace';
     readonly expectedRevisionId: string | null;
     readonly previousDoc: unknown | null;
-    readonly reboundText: string;
     readonly parsedDoc: unknown;
     readonly documentDigest: string;
     readonly widening: boolean;
@@ -466,38 +455,6 @@ export function applyConfigBundleInTx(args: {
       key.kind === 'workspace.settings' &&
       (currentHead?.document as { channels?: string } | null)?.channels === 'off' &&
       (parsed.document as { channels?: string }).channels !== 'off';
-    const auth = args.authorizer({
-      actor: args.proposer,
-      action,
-      key,
-      widening: diff.widening,
-      removesChannelRefusal,
-    });
-    if (!auth.allowed) {
-      throw new OperationError(
-        'forbidden',
-        auth.reason ?? `Not authorized to apply bundle member ${keyString}.`,
-        403
-      );
-    }
-
-    if (!Object.hasOwn(args.expectedRevisions, keyString)) {
-      throw new OperationError(
-        'config_revision_conflict',
-        `Bundle apply requires explicit expectedRevisionId (or null for first creation) for ${keyString}.`,
-        409
-      );
-    }
-    const expectedRevisionId = args.expectedRevisions[keyString] ?? null;
-    const currentId = currentHead?.revisionId ?? null;
-    if (currentId !== expectedRevisionId) {
-      throw new OperationError(
-        'config_revision_conflict',
-        `Stale base for bundle member ${keyString}: expected ${expectedRevisionId ?? 'absent'}, current head is ${currentId ?? 'absent'}.`,
-        409
-      );
-    }
-
     prepared.push({
       key,
       keyString,
@@ -505,7 +462,6 @@ export function applyConfigBundleInTx(args: {
       action,
       expectedRevisionId,
       previousDoc: currentHead?.document ?? null,
-      reboundText: `${JSON.stringify(rebound, null, 2)}\n`,
       parsedDoc: parsed.document,
       documentDigest: descriptor.computeDocumentDigest(parsed.document),
       widening: diff.widening,
@@ -564,21 +520,11 @@ export function applyConfigBundleInTx(args: {
 
   // Phase 2: All checks passed on the entire bundle — record real evidence and commit every member
   // inside the caller's single transaction.
-  const requestKeyPrefix = args.requestKeyPrefix ?? args.requestId;
   const results: ConfigBundleMemberResult[] = [];
   for (const [idx, member] of prepared.entries()) {
     const checkInput = preparedChecks[idx]!;
-    const recordedIds = args.recordMember
-      ? args.recordMember(checkInput, preparedChecks)
-      : {
-          decisionId: `${args.decisionIdPrefix}:${idx}`,
-          auditEventId: `${args.auditEventIdPrefix}:${idx}`,
-        };
-    const memberRequestKey = `${requestKeyPrefix}:${member.keyString}`;
-    if (args.commandInputHash) {
       const published = publishConfigRevisionInTx(args.tx, member.descriptor, {
         key: member.key,
-        expectedRevisionId: member.expectedRevisionId,
         document: member.parsedDoc,
         proposer: args.proposer,
         reason: args.reason,
@@ -596,31 +542,6 @@ export function applyConfigBundleInTx(args: {
         horizons: member.horizons,
         warnings: member.warnings,
       });
-    } else {
-      const applied = applyTextConfigChangeInTx({
-        tx: args.tx,
-        descriptor: member.descriptor,
-        key: member.key,
-        expectedRevisionId: member.expectedRevisionId,
-        text: member.reboundText,
-        remove: false,
-        proposer: args.proposer,
-        reason: args.reason,
-        decisionId: recordedIds.decisionId,
-        auditEventId: recordedIds.auditEventId,
-        publishedAt: args.publishedAt,
-        targetGeneration: args.targetGeneration,
-        requestKey: memberRequestKey,
-        authorizer: args.authorizer,
-      });
-      results.push({
-        key: member.key,
-        revisionId: applied.revision.revisionId,
-        documentDigest: applied.revision.documentDigest,
-        horizons: applied.diff.horizons,
-        warnings: applied.warnings,
-      });
-    }
   }
 
   return {

@@ -49,7 +49,6 @@ describe('outside-systems-model safety invariants', () => {
 
     const unknownSelect = {
       ...initial,
-      observedCatalogRevision: 3,
       stagedVersionDigest: DECLARATION_DIGEST,
       steps: {
         ...initial.steps,
@@ -78,7 +77,6 @@ describe('outside-systems-model safety invariants', () => {
     const initial = createInitialActivationState(preview);
     const unknownSelect = {
       ...initial,
-      observedCatalogRevision: 3,
       stagedVersionDigest: DECLARATION_DIGEST,
       steps: {
         ...initial.steps,
@@ -135,16 +133,12 @@ describe('outside-systems-model safety invariants', () => {
     const preview1 = projectConnectorPreview(
       samplePreview({
         authentication: { kind: 'none' },
-        catalogRevision: 1,
-        policyWrites: 10,
       }) as never
     );
     const state = createInitialActivationState(preview1);
     const preview2 = projectConnectorPreview(
       samplePreview({
         authentication: { kind: 'none' },
-        catalogRevision: 2,
-        policyWrites: 11,
       }) as never
     );
     const firstRead = reconcileActivationFromLiveState(state, {
@@ -159,8 +153,6 @@ describe('outside-systems-model safety invariants', () => {
       connectionCheckedByCore: false,
     });
     expect(firstRead.staleReason).toBeTruthy();
-    expect(firstRead.observedCatalogRevision).toBe(1);
-    expect(firstRead.observedPolicyWrites).toBe(10);
 
     const secondRead = reconcileActivationFromLiveState(firstRead, {
       preview: preview2,
@@ -174,8 +166,6 @@ describe('outside-systems-model safety invariants', () => {
       connectionCheckedByCore: false,
     });
     expect(secondRead.staleReason).toBe(firstRead.staleReason);
-    expect(secondRead.observedCatalogRevision).toBe(1);
-    expect(secondRead.observedPolicyWrites).toBe(10);
   });
 
   it('never reuses a grant issued for secret r1 when r2 is selected', () => {
@@ -356,7 +346,6 @@ describe('OutsideSystemsScreen', () => {
   });
 
   it('sends reviewed stage/select fields, real connectorTarget grant, clears secret from DOM, and runs one person read', async () => {
-    const list = vi.fn().mockResolvedValue({ revision: 2, entries: [] });
     const { operations } = setup({
       'administration.connector-list': list,
       'administration.connector-select': vi.fn(async () => {
@@ -384,7 +373,6 @@ describe('OutsideSystemsScreen', () => {
             },
           ],
         });
-        return { revision: 4 };
       }),
     });
     await pasteAndCheck();
@@ -411,10 +399,8 @@ describe('OutsideSystemsScreen', () => {
     expect(operations['administration.connector-stage']).toHaveBeenCalledWith(
       expect.objectContaining({
         entryId: 'issue-tracker',
-        expectedRevision: 2,
         expectedProposalDigest: PROPOSAL_DIGEST,
         proposedEndpoint: 'https://api.example.test',
-        expectedPolicyWrites: 5,
       })
     );
     expect(operations['vault.server-mcp-secret-create']).toHaveBeenCalledTimes(1);
@@ -444,9 +430,7 @@ describe('OutsideSystemsScreen', () => {
     expect(operations['administration.connector-select']).toHaveBeenCalledWith(
       expect.objectContaining({
         entryId: 'issue-tracker',
-        expectedRevision: 3,
         expectedProposalDigest: PROPOSAL_DIGEST,
-        expectedPolicyWrites: 5,
         confirmedVersionHeaders: [{ name: 'X-Api-Version', value: '2026-01' }],
         versionDigest: DECLARATION_DIGEST,
         connection: expect.objectContaining({
@@ -532,7 +516,6 @@ describe('OutsideSystemsScreen', () => {
     const selectMock = vi
       .fn()
       .mockRejectedValueOnce(new TypeError('network connection dropped'))
-      .mockResolvedValueOnce({ revision: 4 });
     const { operations } = setup({
       'action.connector-check': vi
         .fn()

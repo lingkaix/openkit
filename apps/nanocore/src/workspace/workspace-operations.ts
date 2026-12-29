@@ -887,9 +887,6 @@ export function createWorkspaceOperations(
                   ...(name !== undefined ? { name } : {}),
                   ...(kind !== undefined ? { kind } : {}),
                   ...(channels !== undefined ? { channels } : {}),
-                  ...(target.generation !== undefined
-                    ? { targetGeneration: String(target.generation) }
-                    : {}),
                 },
               },
               { signal: context.signal }

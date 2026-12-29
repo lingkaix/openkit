@@ -75,7 +75,6 @@ export const DefinitionExportSchema = z
  */
 export function prepareDefinitionImport(
   input: DefinitionScope & {
-    readonly expectedRevision: number;
     readonly displayName: string;
     readonly definition: LightAppSchemaInput;
     readonly parentDigest?: string | null;
@@ -84,7 +83,6 @@ export function prepareDefinitionImport(
     readonly selectDefault?: boolean;
   }
 ): { catalog: ResourceCatalogDocument; version: LightAppDefinitionVersionRecord } {
-  const current = currentCatalog(input, input.expectedRevision);
   const id = inputValue(() => ResourceCatalogIdSchema.parse(input.entryId));
   const existing = current.lightApps.entries.find((entry) => entry.id === id);
   if (existing?.availability === 'removed')
@@ -224,12 +222,10 @@ export function exportWorkspaceLightAppDefinition(
  */
 export function prepareDefinitionHistory(
   input: CatalogScope & {
-    readonly expectedRevision: number;
     readonly export: LightAppDefinitionExport;
     readonly entryId?: string;
   }
 ): { catalog: ResourceCatalogDocument; entry: LightAppDefinitionEntryRecord } {
-  const current = currentCatalog(input, input.expectedRevision);
   const exported = inputValue(() => DefinitionExportSchema.parse(input.export));
   const source = {
     ...current,
@@ -276,12 +272,10 @@ export function prepareDefinitionHistory(
 /** Selects an exact template default for a later explicit app create or activation. */
 export function prepareDefinitionDefault(
   input: DefinitionScope & {
-    readonly expectedRevision: number;
     readonly digest: string;
     readonly expectedCurrentDigest?: string | null;
   }
 ): ResourceCatalogDocument {
-  const current = currentCatalog(input, input.expectedRevision);
   const entry = requireVersion(current, input.entryId, input.digest).entry;
   if (
     Object.hasOwn(input, 'expectedCurrentDigest') &&
@@ -302,12 +296,10 @@ export function prepareDefinitionDefault(
 /** Sets or clears an exact template pin without changing any existing app. */
 export function prepareDefinitionPin(
   input: DefinitionScope & {
-    readonly expectedRevision: number;
     readonly digest: string | null;
     readonly expectedPinDigest?: string | null;
   }
 ): ResourceCatalogDocument {
-  const current = currentCatalog(input, input.expectedRevision);
   if (!current.lightApps.entries.some((entry) => entry.id === input.entryId))
     throw new CatalogNotFoundError(`Light App definition not found: ${input.entryId}`);
   const prior = current.lightApps.pins.find((pin) => pin.entryId === input.entryId);
@@ -369,7 +361,6 @@ function currentCatalog(input: CatalogScope, expectedRevision: number): Resource
           workspaceId: input.workspaceId,
         })
       : readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId));
-  if (catalog.revision !== expectedRevision) throw new CatalogConflictError();
   return catalog;
 }
 

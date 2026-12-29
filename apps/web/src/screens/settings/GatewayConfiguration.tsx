@@ -438,11 +438,9 @@ export function ProfileRemoval({
           kind: 'config-write',
           scopeKind: 'server',
           ownerId: 'server',
-          targetGeneration: selected.targetGeneration,
           entries: [
             {
               key,
-              expectedRevisionId: selected.currentRevisionId,
               remove: true,
               text: null,
               ...(selected.providerKeyBinding
@@ -862,11 +860,9 @@ export function GuidedSubscriptionSetup({
               kind: 'config-write',
               scopeKind: 'server',
               ownerId: 'server',
-              targetGeneration: base.targetGeneration,
               entries: [
                 {
                   key: providerKey,
-                  expectedRevisionId: base.currentRevisionId,
                   remove: false,
                   text: formatConfigDocument(buildSubscriptionProviderDocument(input)),
                   source: base,

@@ -4,8 +4,6 @@ import { isDeepStrictEqual } from 'node:util';
 import type {
   ActivateWorkerEnvironmentRequest,
   ActivateWorkerEnvironmentResponse,
-  RetainedWorkerEnvironmentAuthoredCandidateArtifact,
-  RetainedWorkerEnvironmentResolvedCandidateArtifact,
   WorkerEnvironmentAccepted,
   WorkerEnvironmentAffectedStorage,
   WorkerEnvironmentAuthoredCandidateArtifact,
@@ -166,32 +164,6 @@ export type RawObservedWorkerEnvironmentPreparation = { readonly turn: Turn } & 
 
 const directorySchema = z.string().refine(isAbsolute);
 const sha256DigestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
-const retainedCurrentWorkerEnvConfigSchema = z
-  .object({
-    expectedRevision: sha256DigestSchema,
-    targetGeneration: sha256DigestSchema,
-  })
-  .strict();
-const retainedLegacyWorkerEnvConfigSchema = z
-  .object({
-    expectedRevision: sha256DigestSchema,
-    fileId: z
-      .string()
-      .regex(/^agents\/[A-Za-z0-9._-]+\.agent\.jsonc$/)
-      .refine((value) => !value.includes('..')),
-  })
-  .strict();
-const retainedWorkerEnvConfigSchema = z.union([
-  retainedCurrentWorkerEnvConfigSchema,
-  retainedLegacyWorkerEnvConfigSchema,
-]);
-function isLegacyWorkerEnvConfigShape(
-  value: z.infer<typeof retainedWorkerEnvConfigSchema>
-): boolean {
-  return 'fileId' in value || !('targetGeneration' in value);
-}
-
-/** Rejects legacy `fileId` or missing-`targetGeneration` candidate bodies on all new writes (9007 R2). */
 function assertCurrentCandidateBodyJson(
   bodyJson: string,
   expectedKind: 'worker-environment-authored-candidate' | 'worker-environment-resolved-candidate',
@@ -218,9 +190,6 @@ function assertCurrentCandidateBodyJson(
     target.kind !== 'agent' ||
     target.agentId !== expectedTargetAgentId
   ) {
-    refuseWorkerEnv('invalid_request', check, 'validate');
-  }
-  if (!retainedCurrentWorkerEnvConfigSchema.safeParse(candidate.configuration).success) {
     refuseWorkerEnv('invalid_request', check, 'validate');
   }
 }
@@ -327,12 +296,6 @@ export function sameWorkerEnvCandidateBaseline(
   authored: RetainedWorkerEnvironmentAuthoredCandidateArtifact,
   resolved: RetainedWorkerEnvironmentResolvedCandidateArtifact
 ): boolean {
-  if (
-    isLegacyWorkerEnvConfigShape(authored.configuration) !==
-    isLegacyWorkerEnvConfigShape(resolved.configuration)
-  ) {
-    return false;
-  }
   return (
     JSON.stringify({
       affectedStorage: resolved.affectedStorage,
@@ -669,7 +632,6 @@ function readDirectPreparationAcceptanceInTx(
   } catch {
     return null;
   }
-  const parsedConfiguration = retainedWorkerEnvConfigSchema.safeParse(body.configuration);
   if (!parsedConfiguration.success || body.declaration === undefined || body.target === undefined) {
     return null;
   }
@@ -1204,17 +1166,6 @@ function classifyEarlierPrepare(
     refuseWorkerEnv('recovery_required', 'prepare-earlier-lineage', 'load');
   }
   const stored = parseJsonObject(authored.artifact.content.body, 'prepare-earlier-body');
-  const storedConfig = retainedWorkerEnvConfigSchema.safeParse(stored.configuration);
-  const incomingConfig = retainedWorkerEnvConfigSchema.safeParse(input.semanticInput.configuration);
-  if (!storedConfig.success || !incomingConfig.success) {
-    refuseWorkerEnv('recovery_required', 'prepare-earlier-config-shape', 'load');
-  }
-  if (
-    isLegacyWorkerEnvConfigShape(storedConfig.data) !==
-    isLegacyWorkerEnvConfigShape(incomingConfig.data)
-  ) {
-    return 'key-used';
-  }
   const storedComparison = sha256CanonicalJson({
     configuration: storedConfig.data,
     declaration: stored.declaration,

@@ -3,7 +3,6 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   type PrepareWorkerEnvironmentRequest,
-  RetainedWorkerEnvironmentAuthoredCandidateArtifactSchema,
   type WorkerEnvironmentAuthoredCandidateArtifact,
   WorkerEnvironmentAuthoredCandidateArtifactSchema,
   workerEnvironmentActivationConfirmation,
@@ -66,7 +65,6 @@ import { createTurnAdmission } from '../turns/turn-admission.js';
 import { admitStartedTurn, recordTurnInterruption } from '../turns/turn-commands.js';
 import {
   createWorkerEnvironmentActivation,
-  parseRetainedActivationResultBody,
   planWorkerImageSelection,
   publishSelectedAgentConfigurationOffMain,
 } from '../worker-environments/worker-environment-activation.js';
@@ -74,7 +72,6 @@ import {
   type CreateWorkerEnvironmentPreparationInput,
   createWorkerEnvironmentPreparation,
   materializeRuntimeImage,
-  parseRetainedWorkerEnvironmentCandidatePair,
   readSelectedAgentConfigurationOffMain,
   readWorkerEnvironmentTargetManifest,
   type SelectedAgentConfigurationSnapshot,
@@ -263,169 +260,6 @@ async function recordSettledImageViaHostOwner(input: {
       outcome: { kind: 'success', imageDigest },
     },
   });
-}
-
-/** Seeds a genuine historical pre-9007 completed Turn + Artifact pair directly in Workspace SQLite for read-only inspection proof. */
-function seedHistoricLegacyPreparationInSqlite(input: {
-  readonly dataRoot: string;
-  readonly workspaceDb: Database.Database;
-  readonly workspaceId: string;
-  readonly threadId: string;
-  readonly userId: string;
-  readonly caller: StorageCaller;
-  readonly requestId: string;
-  readonly authoredBody: Record<string, unknown>;
-  readonly image: Record<string, unknown>;
-}): {
-  readonly turnId: string;
-  readonly authoredCandidate: {
-    readonly artifactId: string;
-    readonly artifactVersion: 1;
-    readonly contentDigest: string;
-  };
-  readonly resolvedCandidate: {
-    readonly artifactId: string;
-    readonly artifactVersion: 1;
-    readonly contentDigest: string;
-  };
-} {
-  const workspaceRoot = resolveDataRootPath(input.dataRoot, 'workspaces', input.workspaceId);
-  const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
-  const contentRoot = contentMount(input.dataRoot, owner).root;
-  const turnId = workerEnvPreparationTurnId(input.userId, input.threadId, input.requestId);
-  const authoredId = workerEnvAuthoredArtifactId(
-    input.workspaceId,
-    input.threadId,
-    input.requestId
-  );
-  const authoredBodyJson = JSON.stringify(input.authoredBody);
-  const nowIso = new Date().toISOString();
-  let authoredCandidate!: {
-    readonly artifactId: string;
-    readonly artifactVersion: 1;
-    readonly contentDigest: string;
-  };
-  let resolvedCandidate!: {
-    readonly artifactId: string;
-    readonly artifactVersion: 1;
-    readonly contentDigest: string;
-  };
-  controlStoreFor(input.workspaceDb).write((tx) => {
-    const threadRow = readThreadRow(tx, owner, input.threadId);
-    if (!threadRow) throw new Error('Expected administration thread row.');
-    const actor = { kind: 'user' as const, id: input.userId };
-    const writer: HistoryWriter = {
-      tx,
-      owner,
-      contentRoot,
-      requestId: input.requestId,
-      now: nowIso,
-    };
-    createTurnInTx(writer, threadRow, {
-      turn: {
-        id: turnId,
-        owner,
-        threadId: input.threadId,
-        triggerActor: actor,
-        triggerSource: { kind: 'user-input', summary: null },
-        error: null,
-        agentId: null,
-        agentProfileId: null,
-        configVersion: null,
-        startedAt: nowIso,
-        completedAt: null,
-        durationMs: null,
-      },
-      preview: 'Prepare Worker environment',
-      start: true,
-      captureCoverage: null,
-    });
-    const authoredArtifact = createArtifact(
-      tx,
-      { workspaceId: input.workspaceId, caller: input.caller, workspaceRoot },
-      {
-        artifactId: authoredId,
-        kind: 'report',
-        title: 'Authored environment for agent_codex_host',
-        content: { format: 'json', body: authoredBodyJson },
-        contentDigest: contentDigestOf(authoredBodyJson),
-        origin: {
-          kind: 'turn-output',
-          threadId: input.threadId,
-          turnId,
-          requestId: input.requestId,
-        },
-        producer: actor,
-      },
-      nowIso
-    );
-    authoredCandidate = workerEnvCandidateRef(authoredArtifact);
-    const statusItem: Item = {
-      id: workerEnvPreparationStatusItemId(turnId),
-      causationId: input.requestId,
-      owner,
-      threadId: input.threadId,
-      turnId,
-      type: 'status',
-      status: 'completed',
-      level: 'info',
-      title: 'Preparing Worker environment',
-      summary: 'Worker environment preparation request received.',
-      createdAt: nowIso,
-      completedAt: nowIso,
-    };
-    const authoredRefItem = artifactReference(authoredArtifact, {
-      owner,
-      threadId: input.threadId,
-      turnId,
-      at: nowIso,
-    });
-    putItems(writer, turnId, [statusItem, authoredRefItem]);
-
-    const resolvedId = workerEnvResolvedArtifactId(authoredCandidate);
-    const resolvedBodyJson = JSON.stringify({
-      affectedStorage: [],
-      authoredCandidate,
-      configuration: input.authoredBody.configuration,
-      image: input.image,
-      kind: 'worker-environment-resolved-candidate',
-      replaceNow: null,
-      schemaVersion: 1,
-      target: input.authoredBody.target,
-    });
-    const resolvedArtifact = createArtifact(
-      tx,
-      { workspaceId: input.workspaceId, caller: CORE_CALLER, workspaceRoot },
-      {
-        artifactId: resolvedId,
-        kind: 'report',
-        title: 'Resolved environment for agent_codex_host',
-        content: { format: 'json', body: resolvedBodyJson },
-        contentDigest: contentDigestOf(resolvedBodyJson),
-        origin: {
-          kind: 'turn-output',
-          threadId: input.threadId,
-          turnId,
-          requestId: input.requestId,
-        },
-        producer: actor,
-      },
-      nowIso
-    );
-    resolvedCandidate = workerEnvCandidateRef(resolvedArtifact);
-    const resolvedRefItem = artifactReference(resolvedArtifact, {
-      owner,
-      threadId: input.threadId,
-      turnId,
-      at: nowIso,
-    });
-    endTurnInTx(writer, turnId, {
-      outcome: 'completed',
-      completedAt: nowIso,
-      items: [resolvedRefItem],
-    });
-  });
-  return { turnId, authoredCandidate, resolvedCandidate };
 }
 
 function seedCoreAgentInSqlite(
@@ -3076,15 +2910,6 @@ describe('The preparation of a Worker environment', () => {
     expect((await readSelectedAgentConfig('agent_codex_host'))?.revisionId).toBe(revA2);
 
     // New-write storage operations refuse legacy fileId and missing targetGeneration candidates outright.
-    const historicAuthored = RetainedWorkerEnvironmentAuthoredCandidateArtifactSchema.parse({
-      affectedStorage: [],
-      configuration: { expectedRevision: revA2, fileId: 'agents/codex.agent.jsonc' },
-      declaration: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit/codex:v3' },
-      kind: 'worker-environment-authored-candidate',
-      replaceNow: null,
-      schemaVersion: 1,
-      target: { kind: 'agent', agentId: 'agent_codex_host' },
-    });
     await expect(
       acceptWorkerEnvironmentPrepareOffMain(fixture.dataRoot, {
         workspaceId: fixture.workspaceId,
@@ -3124,90 +2949,6 @@ describe('The preparation of a Worker environment', () => {
         } as never,
       })
     ).rejects.toMatchObject({ code: 'invalid_request' });
-
-    // Genuine pre-9007 historical Turn/Artifact pair stays readable as immutable evidence,
-    // never authorizes current recovery/activation, and never replays for a current-shape prepare.
-    const historicRequestId = randomUUID();
-    const historicSeeded = seedHistoricLegacyPreparationInSqlite({
-      dataRoot: fixture.dataRoot,
-      workspaceDb: fixture.workspace,
-      workspaceId: fixture.workspaceId,
-      threadId: adminThreadId,
-      userId: env.adminUserId,
-      caller,
-      requestId: historicRequestId,
-      authoredBody: historicAuthored as unknown as Record<string, unknown>,
-      image: staleResult.image as unknown as Record<string, unknown>,
-    });
-    const historicTurn = await getTurn(
-      workspaceHistory(fixture.dataRoot, fixture.workspaceId, caller),
-      historicSeeded.turnId
-    );
-    expect(historicTurn.status).toBe('completed');
-    const rawHistoric = await readWorkerEnvironmentPreparationOffMain(fixture.dataRoot, {
-      workspaceId: fixture.workspaceId,
-      caller,
-      threadId: adminThreadId,
-      turnId: historicSeeded.turnId,
-    });
-    expect(rawHistoric?.state).toBe('resolved');
-    if (rawHistoric?.state !== 'resolved') throw new Error('expected raw historic resolved pair');
-    const decodedHistoric = parseRetainedWorkerEnvironmentCandidatePair(rawHistoric.pair);
-    expect(decodedHistoric.isLegacy).toBe(true);
-    expect(decodedHistoric.authored.configuration).toEqual({
-      expectedRevision: revA2,
-      fileId: 'agents/codex.agent.jsonc',
-    });
-    const historicResultJson = JSON.stringify({
-      affected: [],
-      configuration: { fileId: 'agents/codex.agent.jsonc', revision: revA2 },
-      replaceNow: null,
-      requestId: randomUUID(),
-      resolvedCandidate: rawHistoric.pair.resolvedCandidate,
-      target: { agentId: 'agent_codex_host', kind: 'agent' },
-    });
-    expect(parseRetainedActivationResultBody(historicResultJson).configuration).toEqual({
-      fileId: 'agents/codex.agent.jsonc',
-      revision: revA2,
-    });
-    expect(
-      await preparation.observe(
-        { actor, caller },
-        {
-          workspaceId: fixture.workspaceId,
-          threadId: adminThreadId,
-          turnId: historicSeeded.turnId,
-        }
-      )
-    ).toBeUndefined();
-    await expect(
-      preparation.readResolved({ actor, caller }, rawHistoric.pair.resolvedCandidate)
-    ).rejects.toMatchObject({ code: 'candidate_conflict' });
-    await expect(
-      preparation.recover(
-        { actor, caller },
-        {
-          mode: 'recover',
-          administrationThreadId: adminThreadId,
-          recoverFrom: historicSeeded.authoredCandidate,
-          requestId: randomUUID(),
-        }
-      )
-    ).rejects.toMatchObject({ code: 'candidate_conflict' });
-    await expect(
-      preparation.accept(
-        { actor, caller },
-        {
-          mode: 'prepare',
-          administrationThreadId: adminThreadId,
-          configuration: { expectedRevision: revA2, targetGeneration: gen2 },
-          declaration: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit/codex:v3' },
-          replaceNow: null,
-          requestId: historicRequestId,
-          target: { kind: 'agent', agentId: 'agent_codex_host' },
-        }
-      )
-    ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
 
     // Fresh candidate bound to current (revA2, gen2) activates cleanly through ordered applyTextCore and survives real restart.
     const freshPrepAccepted = await preparation.accept(

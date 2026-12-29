@@ -2087,10 +2087,8 @@ describe('General settings (board 10)', () => {
   it('attaches and refreshes a public repository using the Workspace revision', async () => {
     const user = userEvent.setup();
     const url = 'https://github.com/example/project.git';
-    const configured = { state: 'configured', url, revision: 'exact-revision', active: true };
     const readWorkspace = vi
       .fn()
-      .mockResolvedValueOnce({ ...WORKSPACE, repositorySupply: { state: 'empty', revision: null } })
       .mockResolvedValue({ ...WORKSPACE, repositorySupply: configured });
     const supply = vi.fn().mockResolvedValue(configured);
     const client = makeClient({

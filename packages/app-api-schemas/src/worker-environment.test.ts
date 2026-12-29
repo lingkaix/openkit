@@ -5,14 +5,10 @@ import {
   ActivateWorkerEnvironmentRequestSchema,
   ActivateWorkerEnvironmentResponseSchema,
   GetWorkerEnvironmentStatusResponseSchema,
-  isLegacyWorkerEnvironmentConfiguration,
   ListWorkerEnvironmentsResponseSchema,
   PrepareWorkerEnvironmentRequestSchema,
   PrepareWorkerEnvironmentResponseSchema,
   PurgeWorkerEnvironmentRequestSchema,
-  RetainedActivateWorkerEnvironmentResponseSchema,
-  RetainedWorkerEnvironmentAuthoredCandidateArtifactSchema,
-  RetainedWorkerEnvironmentResolvedCandidateArtifactSchema,
   SelectWorkerEnvironmentRequestSchema,
   WorkerEnvironmentAuthoredCandidateArtifactSchema,
   WorkerEnvironmentImageDeclarationSchema,
@@ -213,10 +209,6 @@ describe('Worker environment App API schemas', () => {
   it('uses an immutable Artifact version as the preparation owner', () => {
     const prepared = PrepareWorkerEnvironmentRequestSchema.parse({
       administrationThreadId: 'th_00000000-0000-79b7-9009-e76cfeceddee',
-      configuration: {
-        expectedRevision: CONFIG_REVISION,
-        targetGeneration: TARGET_GENERATION,
-      },
       declaration: { kind: 'reference', pullPolicy: 'never', ref: DIGEST },
       mode: 'prepare',
       requestId: REQUEST_ID,
@@ -342,10 +334,6 @@ describe('Worker environment App API schemas', () => {
   it('binds activation to the resolved candidate, target, and every affected revision', () => {
     const exact = {
       affectedStorage: [{ expectedRevision: 4, storageRef: STORAGE_REF }],
-      configuration: {
-        expectedRevision: CONFIG_REVISION,
-        targetGeneration: TARGET_GENERATION,
-      },
       replaceNow: {
         prompt: 'Continue the implementation with the prepared image.',
         threadId: 'th_00000000-0000-7f61-b900-3f424d23686a',
@@ -466,10 +454,6 @@ describe('Worker environment App API schemas', () => {
           },
         },
         affectedStorage: [{ storageRef: STORAGE_REF, expectedRevision: 4 }],
-        configuration: {
-          targetGeneration: exact.configuration.targetGeneration,
-          expectedRevision: exact.configuration.expectedRevision,
-        },
         replaceNow: {
           workspaceId: exact.replaceNow.workspaceId,
           threadId: exact.replaceNow.threadId,
@@ -514,7 +498,6 @@ describe('Worker environment App API schemas', () => {
       WorkerEnvironmentResolvedCandidateArtifactSchema.parse(resolvedArtifact).authoredCandidate
         .artifactId
     ).toBe('ar_00000000-0000-7fd1-9bc1-cf5509dbe80c');
-    // Historic file-based resolved Artifacts stay readable ONLY through the retained evidence reader.
     const historicResolvedArtifact = {
       ...resolvedArtifact,
       configuration: { expectedRevision: CONFIG_REVISION, fileId: 'agents/codex.agent.jsonc' },
@@ -522,9 +505,6 @@ describe('Worker environment App API schemas', () => {
     expect(
       WorkerEnvironmentResolvedCandidateArtifactSchema.safeParse(historicResolvedArtifact).success
     ).toBe(false);
-    const retainedResolved =
-      RetainedWorkerEnvironmentResolvedCandidateArtifactSchema.parse(historicResolvedArtifact);
-    expect(isLegacyWorkerEnvironmentConfiguration(retainedResolved.configuration)).toBe(true);
 
     expect(
       ActivateWorkerEnvironmentResponseSchema.parse({
@@ -557,10 +537,6 @@ describe('Worker environment App API schemas', () => {
     expect(
       ActivateWorkerEnvironmentResponseSchema.safeParse(historicActivationResult).success
     ).toBe(false);
-    expect(
-      RetainedActivateWorkerEnvironmentResponseSchema.parse(historicActivationResult).configuration
-    ).toEqual({ fileId: 'agents/codex.agent.jsonc', revision: CONFIG_REVISION });
-
     const response = {
       ...exact,
       activationConfirmation: workerEnvironmentActivationConfirmation({
@@ -606,10 +582,6 @@ describe('Worker environment App API schemas', () => {
     };
     const exact = {
       affectedStorage: [],
-      configuration: {
-        expectedRevision: CONFIG_REVISION,
-        targetGeneration: TARGET_GENERATION,
-      },
       replaceNow: null,
       resolvedCandidate,
       target: { agentId: 'codex', kind: 'agent' as const },
@@ -689,10 +661,6 @@ describe('Worker environment App API schemas', () => {
     });
     const basePrepare = (content: string) => ({
       administrationThreadId: 'th_00000000-0000-79b7-9009-e76cfeceddee',
-      configuration: {
-        expectedRevision: CONFIG_REVISION,
-        targetGeneration: TARGET_GENERATION,
-      },
       declaration: baseDeclaration(content),
       requestId: REQUEST_ID,
       target: { agentId: 'codex', kind: 'agent' as const },
@@ -727,14 +695,9 @@ describe('Worker environment App API schemas', () => {
     }
 
     // DA-1 / DA-2: Already-stored authored candidates larger than 262,144 bytes remain readable
-    // (both current shape and pre-9007 historic file-based shape via retained evidence reader).
     expect(
       WorkerEnvironmentAuthoredCandidateArtifactSchema.safeParse({
         affectedStorage: [],
-        configuration: {
-          expectedRevision: CONFIG_REVISION,
-          targetGeneration: TARGET_GENERATION,
-        },
         declaration: baseDeclaration('a'.repeat(300_000)),
         kind: 'worker-environment-authored-candidate',
         replaceNow: null,
@@ -757,8 +720,5 @@ describe('Worker environment App API schemas', () => {
     expect(
       WorkerEnvironmentAuthoredCandidateArtifactSchema.safeParse(historicOversized).success
     ).toBe(false);
-    const retainedOversized =
-      RetainedWorkerEnvironmentAuthoredCandidateArtifactSchema.parse(historicOversized);
-    expect(isLegacyWorkerEnvironmentConfiguration(retainedOversized.configuration)).toBe(true);
   });
 });

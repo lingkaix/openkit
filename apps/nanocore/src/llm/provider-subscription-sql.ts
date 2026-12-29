@@ -193,14 +193,6 @@ function subscriptionConfigKey(pair: ProviderSubscriptionAccountPair): ConfigEnt
   };
 }
 
-function readServerTargetGenerationInTx(tx: ConfigSqlHandle): string {
-  if (!hasTable(tx, 'server_settings')) return 'server';
-  const row = tx.get<{ readonly value: string }>(
-    `SELECT value FROM server_settings WHERE key = 'deployment_id'`
-  );
-  return row?.value && row.value.length > 0 ? row.value : 'server';
-}
-
 function composeRuntimeRecord(
   observation: SubscriptionAccountObservationRow,
   standing: SubscriptionAccountConfigV1 | null
@@ -502,12 +494,6 @@ function publishStandingDocumentInTx(
     return;
   }
   const key = subscriptionConfigKey(args.pair);
-  const currentHeadId = readConfigHeadIdInTx(tx, key);
-  if (args.remove) {
-    if (currentHeadId === null) return;
-    const head = readConfigHeadInTx(tx, subscriptionKindDescriptor, key);
-    if (!head || head.removed) return;
-  }
   const parsedDoc = args.remove
     ? null
     : subscriptionKindDescriptor.parseDocument(args.document, key).document;
@@ -522,7 +508,6 @@ function publishStandingDocumentInTx(
   ]);
   publishConfigRevisionInTx(tx, subscriptionKindDescriptor, {
     key,
-    expectedRevisionId: currentHeadId,
     document: parsedDoc,
     remove: args.remove,
     proposer: args.actor,
@@ -530,7 +515,6 @@ function publishStandingDocumentInTx(
     decisionId,
     auditEventId,
     publishedAt: args.nowIso,
-    targetGeneration: readServerTargetGenerationInTx(tx),
     requestKey,
     inputHash,
   });

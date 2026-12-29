@@ -541,17 +541,14 @@ export function createConfigOperationImplementations(
         serverMode: services.mode === 'server',
         requestId: input.requestId,
         key: input.key,
-        expectedRevisionId: input.expectedRevisionId,
         text: input.text,
         remove: input.remove,
         reason: input.reason,
-        targetGeneration: input.targetGeneration,
         rollbackSourceRevisionId: input.rollbackSourceRevisionId ?? null,
         approvedCandidateId: input.approvedCandidateId ?? null,
         ...(input.expectedProviderKey !== undefined
           ? { expectedProviderKey: input.expectedProviderKey }
           : {}),
-        ...(input.expectedReadSet !== undefined ? { expectedReadSet: input.expectedReadSet } : {}),
         ...(initialProviderApiKey !== undefined ? { initialProviderKeyRequested: true } : {}),
       };
 
@@ -798,14 +795,6 @@ export function createConfigOperationImplementations(
           }
         } catch (error) {
           if (error instanceof OperationError && error.code === 'conflict') {
-            if (error.storageCheck === 'config-read-set-required') {
-              throw new OperationError(
-                'config_read_set_required',
-                'Editing an existing Gateway configuration requires the reviewed readSet from config.read. Read the current configuration and approve the change again.',
-                409,
-                { cause: error }
-              );
-            }
             if (input.expectedReadSet !== undefined) {
               if (error.storageCheck === 'config-expected-revision-stale') {
                 throw new OperationError(
@@ -958,8 +947,6 @@ export function createConfigOperationImplementations(
           {
             scopeKind: input.scopeKind,
             ownerId: input.ownerId,
-            targetGeneration: input.targetGeneration,
-            expectedRevisions: input.expectedRevisions,
             manifest: input.manifest,
             files: input.files,
             bindings: input.bindings,
@@ -991,8 +978,6 @@ export function createConfigOperationImplementations(
         serverMode: services.mode === 'server',
         scopeKind: input.scopeKind,
         ownerId: input.ownerId,
-        targetGeneration: input.targetGeneration,
-        expectedRevisions: input.expectedRevisions,
         manifest: input.manifest,
         files: input.files,
         bindings: input.bindings,

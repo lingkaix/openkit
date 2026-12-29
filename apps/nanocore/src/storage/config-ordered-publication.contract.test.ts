@@ -317,12 +317,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const serverApplied = await h.ops['config.apply'](
       {
         key: agentKey,
-        expectedRevisionId: null,
         text: sampleAgentText('agent_ordered', 'Ordered Agent'),
         remove: false,
         reason: 'Create ordered server agent',
         requestId: serverReqId,
-        targetGeneration: serverGen,
       },
       h.makeContext({ kind: 'server' })
     );
@@ -376,12 +374,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const wsApplied = await h.ops['config.apply'](
       {
         key: wsKey,
-        expectedRevisionId: null,
         text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent_ordered' }),
         remove: false,
         reason: 'Seed workspace settings',
         requestId: wsReqId,
-        targetGeneration: wsGen,
       },
       h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
     );
@@ -416,12 +412,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const userApplied = await h.ops['config.apply'](
       {
         key: userKey,
-        expectedRevisionId: null,
         text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
         remove: false,
         reason: 'Save user preferences',
         requestId: userReqId,
-        targetGeneration: userGen,
       },
       h.makeContext({ kind: 'user' })
     );
@@ -484,11 +478,6 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       {
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: serverGen,
-        expectedRevisions: {
-          'gateway/default': null,
-          'agent/agent_bundle_a': null,
-        },
         manifest: bundle.manifest,
         files: bundle.files,
         bindings: { credentials: {}, principals: {}, resources: {} },
@@ -547,11 +536,6 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       {
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: serverGen,
-        expectedRevisions: {
-          'gateway/default': null,
-          'agent/agent_bundle_a': null,
-        },
         manifest: bundle.manifest,
         files: bundle.files,
         bindings: { credentials: {}, principals: {}, resources: {} },
@@ -594,11 +578,6 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       {
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: serverGen,
-        expectedRevisions: {
-          'gateway/default': null,
-          'agent/agent_bundle_a': null,
-        },
         manifest: bundle.manifest,
         files: bundle.files,
         bindings: { credentials: {}, principals: {}, resources: {} },
@@ -631,12 +610,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const req1 = randomUUID();
     const r1Input = {
       key: wsKey,
-      expectedRevisionId: null as string | null,
       text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-r1' }),
       remove: false,
       reason: 'Publish R1',
       requestId: req1,
-      targetGeneration: wsGen,
     };
     const r1 = await h.ops['config.apply'](
       r1Input,
@@ -648,12 +625,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const r2 = await h.ops['config.apply'](
       {
         key: wsKey,
-        expectedRevisionId: r1.revisionId,
         text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-r2', channels: 'off' }),
         remove: false,
         reason: 'Publish R2 with channels off',
         requestId: req2,
-        targetGeneration: wsGen,
       },
       h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
     );
@@ -1075,12 +1050,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const r1 = await h.ops['config.apply'](
       {
         key: agentKey,
-        expectedRevisionId: null,
         text: r1Text,
         remove: false,
         reason: 'Create v1',
         requestId: r1ReqId,
-        targetGeneration: serverGen,
       },
       h.makeContext({ kind: 'server' })
     );
@@ -1104,12 +1077,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const r2 = await h.ops['config.apply'](
       {
         key: agentKey,
-        expectedRevisionId: r1.revisionId,
         text: sampleAgentText('agent_ctrl', 'Version Two'),
         remove: false,
         reason: 'Update to v2',
         requestId: randomUUID(),
-        targetGeneration: serverGen,
       },
       h.makeContext({ kind: 'server' })
     );
@@ -1135,12 +1106,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const r3 = await h.ops['config.apply'](
       {
         key: agentKey,
-        expectedRevisionId: r2.revisionId,
         text: r1Text,
         remove: false,
         reason: 'Rollback to v1',
         requestId: randomUUID(),
-        targetGeneration: serverGen,
         rollbackSourceRevisionId: r1.revisionId,
       },
       h.makeContext({ kind: 'server' })
@@ -1214,12 +1183,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const applied = await h.ops['config.apply'](
       {
         key: agentKey,
-        expectedRevisionId: null,
         text: sampleAgentText('agent_local', 'Local Agent'),
         remove: false,
         reason: 'Local mode agent create',
         requestId: reqId,
-        targetGeneration: serverGen,
       },
       h.makeContext({ kind: 'server' })
     );
@@ -1391,14 +1358,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     );
     expect(userReadEmpty.targetGeneration).toBe(serverReadEmpty.targetGeneration);
 
-    // 3. Apply request schemas preserve nonempty-string targetGeneration (8440 validation order),
-    // while live Storage Worker comparison refuses non-matching generation with 409 conflict.
     expect(
       ConfigApplyRequestSchema.safeParse({
         requestId: randomUUID(),
         key: serverKey,
-        targetGeneration: 'gen_1',
-        expectedRevisionId: null,
         text: sampleAgentText('agent_gen_surface', 'Non-Digest Gen'),
         remove: false,
         reason: 'Preserved nonempty string request shape',
@@ -1416,8 +1379,6 @@ describe('Ordered configuration publication with real authority, reciprocal evid
         requestId: randomUUID(),
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: 'gen_1',
-        expectedRevisions: { 'agent/agent_gen_surface': null },
         manifest: sampleNonDigestBundle.manifest,
         files: sampleNonDigestBundle.files,
         reason: 'Preserved nonempty string bundle request shape',
@@ -1427,12 +1388,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       h.ops['config.apply'](
         {
           key: serverKey,
-          expectedRevisionId: null,
           text: sampleAgentText('agent_gen_surface', 'Non-Digest Gen'),
           remove: false,
           reason: 'Non-digest generation refused at live comparison',
           requestId: randomUUID(),
-          targetGeneration: 'gen_1',
         },
         h.makeContext({ kind: 'server' })
       )
@@ -1445,12 +1404,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const wsR1 = await h.ops['config.apply'](
       {
         key: wsKey,
-        expectedRevisionId: null,
         text: wsTextV1,
         remove: false,
         reason: 'WS edit R1',
         requestId: wsReq1,
-        targetGeneration: wsGen1,
       },
       h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
     );
@@ -1516,12 +1473,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const wsR1ReplayAfterReplacement = await h.ops['config.apply'](
       {
         key: wsKey,
-        expectedRevisionId: null,
         text: wsTextV1,
         remove: false,
         reason: 'WS edit R1',
         requestId: wsReq1,
-        targetGeneration: wsGen1,
       },
       h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
     );
@@ -1532,12 +1487,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const wsR2OnGen2 = await h.ops['config.apply'](
       {
         key: wsKey,
-        expectedRevisionId: wsR1.revisionId,
         text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-gen-2' }),
         remove: false,
         reason: 'WS edit on generation 2',
         requestId: randomUUID(),
-        targetGeneration: wsReadGen2.targetGeneration,
       },
       h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
     );
@@ -1551,12 +1504,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const serverR1 = await h.ops['config.apply'](
       {
         key: serverKey,
-        expectedRevisionId: null,
         text: serverTextV1,
         remove: false,
         reason: 'Server R1',
         requestId: serverReq1,
-        targetGeneration: serverGen1,
       },
       h.makeContext({ kind: 'server' })
     );
@@ -1611,12 +1562,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const serverR1Replay = await h.ops['config.apply'](
       {
         key: serverKey,
-        expectedRevisionId: null,
         text: serverTextV1,
         remove: false,
         reason: 'Server R1',
         requestId: serverReq1,
-        targetGeneration: serverGen1,
       },
       h.makeContext({ kind: 'server' })
     );
@@ -1704,12 +1653,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       h.ops['config.apply'](
         {
           key: gwKey,
-          expectedRevisionId: null,
           text: gwDocTo('prov_absent', 'gpt-5'),
           remove: false,
           reason: 'Unresolved gateway route',
           requestId: randomUUID(),
-          targetGeneration: serverGen,
         },
         h.makeContext({ kind: 'server' })
       )
@@ -1779,8 +1726,6 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       {
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: serverGen,
-        expectedRevisions: { 'provider/prov_bound': null, 'gateway/default': null },
         manifest: intactBundle.manifest,
         files: intactBundle.files,
         bindings: {
@@ -1840,12 +1785,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const removedProv = await h.ops['config.apply'](
       {
         key: provKey,
-        expectedRevisionId: readProvBeforeRemove.currentRevisionId,
         text: null,
         remove: true,
         reason: 'Remove bound provider',
         requestId: randomUUID(),
-        targetGeneration: readProvBeforeRemove.targetGeneration,
         expectedProviderKey: readProvBeforeRemove.providerKeyBinding,
       },
       h.makeContext({ kind: 'server' })
@@ -1887,13 +1830,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const gwKeptRetained = await h.ops['config.apply'](
       {
         key: gwKey,
-        expectedRevisionId: gwRevId,
-        ...(expectedRetainedReadSet ? { expectedReadSet: expectedRetainedReadSet } : {}),
         text: retainedGwText,
         remove: false,
         reason: 'Keep retained broken route after removal',
         requestId: randomUUID(),
-        targetGeneration: serverGen,
       } as Parameters<(typeof h.ops)['config.apply']>[0],
       h.makeContext({ kind: 'server' })
     );
@@ -1945,12 +1885,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const r1 = await h.ops['config.apply'](
       {
         key: agentKey,
-        expectedRevisionId: null,
         text: r1Text,
         remove: false,
         reason: 'Publish canonical v1',
         requestId: r1ReqId,
-        targetGeneration: serverGen,
       },
       h.makeContext({ kind: 'server' })
     );
@@ -1960,12 +1898,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const r1CommentReplay = await h.ops['config.apply'](
       {
         key: agentKey,
-        expectedRevisionId: null,
         text: commentedRetryText,
         remove: false,
         reason: 'Publish canonical v1',
         requestId: r1ReqId,
-        targetGeneration: serverGen,
       },
       h.makeContext({ kind: 'server' })
     );
@@ -1993,24 +1929,20 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const r2 = await h.ops['config.apply'](
       {
         key: agentKey,
-        expectedRevisionId: r1.revisionId,
         text: sampleAgentText('agent_sem', 'Canonical Two'),
         remove: false,
         reason: 'Publish v2',
         requestId: randomUUID(),
-        targetGeneration: serverGen,
       },
       h.makeContext({ kind: 'server' })
     );
     const r3ReqId = randomUUID();
     const r3Input = {
       key: agentKey,
-      expectedRevisionId: r2.revisionId,
       text: r1Text,
       remove: false,
       reason: 'Rollback to v1',
       requestId: r3ReqId,
-      targetGeneration: serverGen,
       rollbackSourceRevisionId: r1.revisionId,
     };
     const r3 = await h.ops['config.apply'](r3Input, h.makeContext({ kind: 'server' }));
@@ -2136,8 +2068,6 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const boomBundleInput = {
       scopeKind: 'server' as const,
       ownerId: 'server',
-      targetGeneration: serverGen,
-      expectedRevisions: { 'gateway/default': null, 'agent/agent_bundle_boom': null },
       manifest: boomBundle.manifest,
       files: boomBundle.files,
       bindings: { credentials: {}, principals: {}, resources: {} },
@@ -2193,12 +2123,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const lostAckText = sampleAgentText('agent_lost_ack', 'Lost Ack Agent');
     const lostAckInput = {
       key: lostAckKey,
-      expectedRevisionId: null as string | null,
       text: lostAckText,
       remove: false,
       reason: 'Commit before lost reply',
       requestId: lostAckReqId,
-      targetGeneration: serverGen,
     };
     const storageClient = getCoreStorageClient(h.dataRoot);
     const originalClientWrite = storageClient.write.bind(storageClient);
@@ -2272,11 +2200,6 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const b1Input = {
       scopeKind: 'workspace' as const,
       ownerId: h.workspaceId,
-      targetGeneration: wsGen,
-      expectedRevisions: {
-        'workspace.settings/default': null,
-        'workspace.data-sources/default': null,
-      },
       manifest: wsBundle1.manifest,
       files: wsBundle1.files,
       bindings: { credentials: {}, principals: {}, resources: {} },
@@ -2299,12 +2222,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
           kind: 'workspace.settings',
           instanceId: 'default',
         },
-        expectedRevisionId: b1SettingsRev,
         text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-b2', channels: 'off' }),
         remove: false,
         reason: 'Advance workspace settings to R2',
         requestId: randomUUID(),
-        targetGeneration: wsGen,
       },
       h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
     );
@@ -2383,7 +2304,6 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const provCreated = await h.ops['config.apply'](
       {
         key: provKey,
-        expectedRevisionId: null,
         text: JSON.stringify(
           {
             schemaVersion: 2,
@@ -2400,7 +2320,6 @@ describe('Ordered configuration publication with real authority, reciprocal evid
         remove: false,
         reason: 'Create provider for route occurrence check',
         requestId: randomUUID(),
-        targetGeneration: serverGen,
       },
       h.makeContext({ kind: 'server' })
     );
@@ -2450,12 +2369,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const gwCreated = await h.ops['config.apply'](
       {
         key: gwKey,
-        expectedRevisionId: null,
         text: buildGatewayDoc(false, 'Core Initial'),
         remove: false,
         reason: 'Create initial gateway route r1',
         requestId: randomUUID(),
-        targetGeneration: serverGen,
       },
       h.makeContext({ kind: 'server' })
     );
@@ -2464,12 +2381,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const provRemoved = await h.ops['config.apply'](
       {
         key: provKey,
-        expectedRevisionId: provCreated.revisionId,
         text: null,
         remove: true,
         reason: 'Remove provider leaving retained unavailable route r1',
         requestId: randomUUID(),
-        targetGeneration: serverGen,
       },
       h.makeContext({ kind: 'server' })
     );
@@ -2505,13 +2420,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const gwRetainedOnly = await h.ops['config.apply'](
       {
         key: gwKey,
-        expectedRevisionId: gwCreated.revisionId,
-        ...(expectedKeepReadSet ? { expectedReadSet: expectedKeepReadSet } : {}),
         text: keepRetainedText,
         remove: false,
         reason: 'Keep unchanged retained route r1 after provider removal',
         requestId: randomUUID(),
-        targetGeneration: serverGen,
       } as Parameters<(typeof h.ops)['config.apply']>[0],
       h.makeContext({ kind: 'server' })
     );
@@ -2585,11 +2497,6 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const bundleInput = {
       scopeKind: 'workspace' as const,
       ownerId: h.workspaceId,
-      targetGeneration: wsGen,
-      expectedRevisions: {
-        'workspace.settings/default': null,
-        'workspace.data-sources/default': null,
-      },
       manifest: bundle.manifest,
       files: bundle.files,
       bindings: { credentials: {}, principals: {}, resources: {} },
@@ -2712,11 +2619,6 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const bundleInput = {
       scopeKind: 'workspace' as const,
       ownerId: h.workspaceId,
-      targetGeneration: wsGen,
-      expectedRevisions: {
-        'workspace.settings/default': null,
-        'workspace.data-sources/default': null,
-      },
       manifest: bundle.manifest,
       files: bundle.files,
       bindings: { credentials: {}, principals: {}, resources: {} },
@@ -2830,12 +2732,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const reqId = randomUUID();
     const applyInput = {
       key,
-      expectedRevisionId: null,
       text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-live-proof' }, null, 2),
       remove: false,
       reason: 'Original single apply reason',
       requestId: reqId,
-      targetGeneration: wsGen,
     };
 
     const committed = await h.ops['config.apply'](
@@ -2923,11 +2823,6 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const bundleInput = {
       scopeKind: 'workspace' as const,
       ownerId: h.workspaceId,
-      targetGeneration: wsGen,
-      expectedRevisions: {
-        'workspace.settings/default': null,
-        'workspace.data-sources/default': null,
-      },
       manifest: bundle.manifest,
       files: bundle.files,
       bindings: { credentials: {}, principals: {}, resources: {} },

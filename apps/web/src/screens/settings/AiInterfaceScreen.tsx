@@ -2319,18 +2319,15 @@ function ProviderProfileForm({
           kind: 'config-write',
           scopeKind: 'server',
           ownerId: 'server',
-          targetGeneration: gatewaySource.targetGeneration,
           entries: [
             {
               key: providerKey,
-              expectedRevisionId: existingProvider.currentRevisionId,
               remove: false,
               text: providerText,
               source: existingProvider,
             },
             {
               key: gatewayKey,
-              expectedRevisionId: gatewaySource.currentRevisionId,
               remove: false,
               text:
                 gatewayPlan.kind === 'preset-confirmation-needed'
@@ -2366,11 +2363,9 @@ function ProviderProfileForm({
         kind: 'config-write',
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: existingProvider.targetGeneration,
         entries: [
           {
             key: providerKey,
-            expectedRevisionId: existingProvider.currentRevisionId,
             remove: false,
             text: providerText,
             source: existingProvider,

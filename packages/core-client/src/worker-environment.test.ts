@@ -47,10 +47,6 @@ describe('Worker environment App API client', () => {
       artifactVersion: 1 as const,
       contentDigest: DIGEST,
     };
-    const configuration = {
-      expectedRevision: CONFIG_REVISION,
-      targetGeneration: TARGET_GENERATION,
-    };
     const replaceNow = {
       prompt: 'Continue the implementation with the prepared image.',
       threadId: 'th_00000000-0000-7f61-b900-3f424d23686a',

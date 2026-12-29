@@ -427,9 +427,6 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
                   ],
                 }
           );
-          if (currentCatalog.revision !== input.expectedRevision) {
-            throw new CatalogConflictError();
-          }
           const acquired = await acquireRemoteEcosystemSkill({
             source: input.source,
             sourceSubpath: input.sourceSubpath,

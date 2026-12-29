@@ -94,7 +94,6 @@ export const ConfigReadResponseSchema = z
     selectedRevision: ConfigRevisionSummarySchema.nullable(),
     document: z.record(z.string(), z.unknown()).nullable(),
     providerKeyBinding: ConfigProviderKeyBindingSchema.optional(),
-    readSet: ConfigReadSetSchema.optional(),
   })
   .strict();
 
@@ -171,8 +170,6 @@ export const ConfigValidateResponseSchema = z
     widening: z.boolean(),
     nonLockoutOk: z.boolean(),
     errors: z.array(z.string().min(1)),
-    currentReadSet: ConfigReadSetSchema.optional(),
-    readSet: ConfigReadSetSchema.optional(),
   })
   .strict();
 
@@ -180,9 +177,6 @@ export const ConfigApplyRequestSchema = z
   .object({
     requestId: z.string().min(1),
     key: ConfigEntityKeySchema,
-    targetGeneration: z.string().min(1),
-    expectedRevisionId: ResourceDigestSchema.nullable(),
-    expectedReadSet: ConfigReadSetSchema.optional(),
     text: z.string().nullable(),
     remove: z.boolean().default(false),
     reason: z.string().trim().min(1),
@@ -242,8 +236,6 @@ export const ConfigBundleApplyRequestSchema = z
     requestId: z.string().min(1),
     scopeKind: ConfigScopeKindSchema,
     ownerId: z.string().min(1),
-    targetGeneration: z.string().min(1),
-    expectedRevisions: z.record(z.string().min(1), ResourceDigestSchema.nullable()),
     manifest: ConfigBundleManifestV1Schema,
     files: z.record(z.string().min(1), z.string()),
     bindings: ConfigBundleTargetBindingsSchema.default({

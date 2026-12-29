@@ -188,8 +188,6 @@ export interface ActivationStepRecord {
 export interface ActivationRunState {
   readonly proposalDigest: string;
   readonly declarationDigest: string;
-  readonly observedCatalogRevision: number | null;
-  readonly observedPolicyWrites: number | null;
   readonly stagedVersionDigest: string | null;
   readonly secretReferenceId: string | null;
   readonly secretVersion: number | null;
@@ -887,8 +885,6 @@ export function createInitialActivationState(
     proposalDigest: preview.proposalDigest,
     declarationDigest: preview.declarationDigest,
     inspection: null,
-    observedCatalogRevision: reviewedCatalogRevision,
-    observedPolicyWrites: preview.policyWrites,
     stagedVersionDigest: alreadyStaged ? preview.declarationDigest : null,
     secretReferenceId: selectedRef ?? existingSecretSource?.referenceId ?? null,
     secretVersion: selectedRef
@@ -1069,13 +1065,6 @@ export function reconcileActivationFromLiveState(
     peopleGrantMatches &&
     workersGrantMatches;
 
-  // One publication could be the outstanding request. It still needs an answer and blocks all dependent writes.
-  const awaitingPublication =
-    coherent &&
-    state.observedCatalogRevision !== null &&
-    revision === state.observedCatalogRevision + 1 &&
-    ((state.steps.stage.status === 'unknown' && alreadyStaged) ||
-      (state.steps.select.status === 'unknown' && selectionMatches));
   let computedStaleReason: string | null = null;
   if (
     preview.proposalDigest !== state.proposalDigest ||
@@ -1085,16 +1074,6 @@ export function reconcileActivationFromLiveState(
   } else if (preview.selectionHeld) {
     computedStaleReason =
       'Policy restrictions now hold this change. Review the holding rules before trying again.';
-  } else if (preview.policyWrites !== state.observedPolicyWrites || preview.policyWrites === null) {
-    computedStaleReason =
-      'Policy changed since this proposal was checked. Run Check proposal again before turning it on.';
-  } else if (
-    !awaitingPublication &&
-    (preview.catalogRevision !== state.observedCatalogRevision ||
-      (revision !== null && revision !== state.observedCatalogRevision))
-  ) {
-    computedStaleReason =
-      'Another Server catalog change finished while you were reviewing. Run Check proposal again before continuing.';
   }
 
   if (

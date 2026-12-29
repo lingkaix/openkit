@@ -334,7 +334,6 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
     resolveSpy.mockResolvedValueOnce(COMMIT_1);
     const attached = await runWithMembership(() =>
       supply.operations['workspace.repository-supply'](
-        { workspaceId: fixture.workspaceId, url: REPO_URL, expectedRevision: null },
         ctx
       )
     );
@@ -363,7 +362,6 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
         {
           workspaceId: fixture.workspaceId,
           url: REPO_URL,
-          expectedRevision: attached.revision,
         },
         ctx
       )
@@ -379,7 +377,6 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
         {
           workspaceId: fixture.workspaceId,
           url: REPO_URL,
-          expectedRevision: attached.revision,
         },
         ctx
       )
@@ -414,7 +411,6 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
             {
               workspaceId: fixture.workspaceId,
               url: REPO_URL,
-              expectedRevision: updated.revision,
             },
             ctx
           )

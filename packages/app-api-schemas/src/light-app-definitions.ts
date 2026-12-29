@@ -18,7 +18,6 @@ const digest = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const revision = z.number().int().nonnegative();
 const workspace = { workspaceId: WorkspaceIdSchema };
 const entry = { ...workspace, entryId };
-const command = { ...workspace, requestId: RequestIdSchema, expectedRevision: revision };
 const app = { ...workspace, appId: z.string().uuid() };
 const appCommand = {
   ...app,

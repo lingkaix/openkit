@@ -1033,14 +1033,6 @@ export class ProviderSubscriptionAccountManager {
     });
   }
 
-  /**
-   * Cancels pending login and deletes metadata after exact credential revocation.
-   *
-   * @param pair Provider-slot identity; configured references do not prevent removal.
-   * @param audit Current admitted command attribution, when available.
-   * @returns Promise settled after account metadata is absent.
-   * @throws ProviderSubscriptionAccountError when the pair is absent or inconsistent.
-   */
   public async deleteAccount(
     pair: ProviderSubscriptionAccountPair,
     audit?: ProviderSubscriptionAuditContext
@@ -1050,39 +1042,6 @@ export class ProviderSubscriptionAccountManager {
       'provider_subscription.account.delete',
       exactPair,
       async () => {
-        // Settlement must run outside the mutation fence because login completion also takes it.
-        let settledLogin: PairLoginState | null = null;
-        for (;;) {
-          const pendingLogin = await this.withPairFence(exactPair, async () => {
-            let inspection = await this.inspectPair(exactPair, true);
-            if (inspection.kind === 'absent') throw accountNotFoundError();
-            const state = this.handles.get(pairKey(exactPair));
-            if (state?.login) {
-              if (state.login !== settledLogin) {
-                state.login.settling = true;
-                return state.login;
-              }
-              state.login = null;
-              state.loginError = null;
-            }
-            if (inspection.kind !== 'unbound') {
-              await this.removeCredential(exactPair, inspection, true);
-              inspection = await this.inspectPair(exactPair);
-            }
-            if (inspection.kind !== 'unbound') throw persistenceError();
-            await this.accounts.remove({
-              pair: exactPair,
-              nowIso: this.canonicalNow(),
-              actor: this.currentActor(),
-            });
-            this.invalidateHandle(exactPair);
-            return null;
-          });
-          if (pendingLogin === null) return;
-          pendingLogin.controller.abort();
-          await pendingLogin.task;
-          settledLogin = pendingLogin;
-        }
       },
       audit
     );

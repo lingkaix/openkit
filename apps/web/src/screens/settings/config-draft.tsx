@@ -290,8 +290,6 @@ export async function readConfigSources(
 
 export interface ReviewedConfigEntry {
   readonly key: ConfigEntityKey;
-  readonly expectedRevisionId: string | null;
-  readonly expectedReadSet?: ConfigReadSet;
   readonly remove: boolean;
   readonly text: string | null;
   readonly expectedProviderKey?: ConfigProviderKeyBinding;
@@ -301,7 +299,6 @@ export interface ReviewedConfigEntry {
 interface ReviewedConfigWrite {
   readonly scopeKind: ConfigScopeKind;
   readonly ownerId: string;
-  readonly targetGeneration: string;
   readonly entries: readonly ReviewedConfigEntry[];
   readonly reason: string;
 }
@@ -327,15 +324,9 @@ async function commitReviewedWrite(
   }
   if (write.entries.length === 1) {
     const entry = write.entries[0]!;
-    const expectedReadSet = entry.remove
-      ? undefined
-      : (entry.expectedReadSet ?? entry.source.readSet);
     const applied = await client.operations['config.apply']({
       requestId: options?.requestId ?? createConfigRequestId(),
       key: entry.key,
-      targetGeneration: write.targetGeneration,
-      expectedRevisionId: entry.expectedRevisionId,
-      ...(expectedReadSet ? { expectedReadSet } : {}),
       text: entry.remove ? null : entry.text,
       remove: entry.remove,
       reason: write.reason,
@@ -354,14 +345,12 @@ async function commitReviewedWrite(
     }
     return {
       key: entry.key,
-      expectedRevisionId: entry.expectedRevisionId,
       text: entry.text,
     };
   });
   const applied = await applyConfigBundle(client, {
     scopeKind: write.scopeKind,
     ownerId: write.ownerId,
-    targetGeneration: write.targetGeneration,
     members,
     reason: write.reason,
     ...(options?.requestId ? { requestId: options.requestId } : {}),
@@ -1697,7 +1686,6 @@ async function sha256DigestOfUtf8(text: string): Promise<{
 
 interface BundleMemberDraft {
   readonly key: ConfigEntityKey;
-  readonly expectedRevisionId: string | null;
   readonly text: string;
 }
 
@@ -1710,7 +1698,6 @@ async function applyConfigBundle(
   input: {
     readonly scopeKind: ConfigScopeKind;
     readonly ownerId: string;
-    readonly targetGeneration: string;
     readonly members: readonly BundleMemberDraft[];
     readonly reason: string;
     readonly requestId?: string;
@@ -1719,7 +1706,6 @@ async function applyConfigBundle(
 ): Promise<ConfigBundleApplyResult> {
   const documents = [];
   const files: Record<string, string> = {};
-  const expectedRevisions: Record<string, string | null> = {};
   for (const member of input.members) {
     const { digest, byteLength } = await sha256DigestOfUtf8(member.text);
     const path = `${member.key.kind}/${member.key.instanceId}.json`;
@@ -1732,14 +1718,11 @@ async function applyConfigBundle(
       digest,
     });
     files[path] = member.text;
-    expectedRevisions[configBundleMemberKey(member.key)] = member.expectedRevisionId;
   }
   return client.operations['config.bundle-apply']({
     requestId: input.requestId ?? createConfigRequestId(),
     scopeKind: input.scopeKind,
     ownerId: input.ownerId,
-    targetGeneration: input.targetGeneration,
-    expectedRevisions,
     manifest: {
       schemaVersion: 1,
       requiredFeatures: [],
@@ -1944,12 +1927,9 @@ export function useConfigDraft<T>(
           kind: 'config-write',
           scopeKind: base.key.scopeKind,
           ownerId: base.key.ownerId,
-          targetGeneration: base.targetGeneration,
           entries: [
             {
               key: base.key,
-              expectedRevisionId: base.currentRevisionId,
-              ...(expectedReadSet ? { expectedReadSet } : {}),
               remove: false,
               text,
               source: base,

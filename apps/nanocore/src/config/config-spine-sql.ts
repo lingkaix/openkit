@@ -676,7 +676,6 @@ export function publishConfigRevisionInTx<TDoc>(
   descriptor: ConfigKindDescriptor<ConfigKindId, TDoc>,
   args: {
     readonly key: ConfigEntityKey;
-    readonly expectedRevisionId: string | null;
     readonly document: TDoc | null;
     readonly remove?: boolean | undefined;
     readonly proposer: ActorRef;
@@ -739,29 +738,6 @@ export function publishConfigRevisionInTx<TDoc>(
   }
 
   const currentHeadId = readConfigHeadIdInTx(tx, key);
-  if (args.expectedRevisionId === null) {
-    if (currentHeadId !== null) {
-      throw new OperationError(
-        'config_revision_conflict',
-        `Configuration key ${key.kind}/${key.instanceId} already exists at revision ${currentHeadId}; explicit absence is only allowed for first creation.`,
-        409
-      );
-    }
-    if (remove) {
-      throw new OperationError(
-        'config_revision_conflict',
-        `Cannot remove ${key.kind}/${key.instanceId} before it exists.`,
-        409
-      );
-    }
-  } else if (currentHeadId !== args.expectedRevisionId) {
-    throw new OperationError(
-      'config_revision_conflict',
-      `Expected revision ${args.expectedRevisionId} for ${key.kind}/${key.instanceId}, but current head is ${currentHeadId ?? 'absent'}.`,
-      409
-    );
-  }
-
   const documentDigest = remove
     ? deriveRemovedDocumentDigest(key)
     : descriptor.computeDocumentDigest(args.document as TDoc);
@@ -1217,7 +1193,6 @@ export function publishAutomaticRestoreNarrowingInTx<TDoc>(
   args: {
     readonly key: ConfigEntityKey;
     readonly restoreEffect: AutomaticRestoreConfigEffect;
-    readonly expectedRevisionId: string;
     readonly document: TDoc;
     readonly systemActor: AutomaticRestoreSystemActor;
     readonly restoreCause: string;
@@ -1247,13 +1222,6 @@ export function publishAutomaticRestoreNarrowingInTx<TDoc>(
       'invalid_request',
       'Automatic restore publication requires non-empty restoreCause and restoreRequestId.',
       400
-    );
-  }
-  if (args.expectedRevisionId.trim().length === 0) {
-    throw new OperationError(
-      'config_revision_conflict',
-      'Automatic restore narrowing publication requires a non-null predecessor expectedRevisionId.',
-      409
     );
   }
   const initiatingDecisionId = args.initiatingDecisionId ?? null;
@@ -1300,14 +1268,6 @@ export function publishAutomaticRestoreNarrowingInTx<TDoc>(
       409
     );
   }
-  if (currentHead.revisionId !== args.expectedRevisionId) {
-    throw new OperationError(
-      'config_revision_conflict',
-      `Expected revision ${args.expectedRevisionId} for ${key.kind}/${key.instanceId}, but current head is ${currentHead.revisionId}.`,
-      409
-    );
-  }
-
   const documentDigest = descriptor.computeDocumentDigest(args.document);
   if (documentDigest === currentHead.documentDigest) {
     throw new OperationError(

@@ -156,18 +156,6 @@ async function readWorkspaceKnowledgeMountsOffMain(input: {
   }
   const settings = read.selected.document as WorkspaceSettingsConfigV2;
   const storedMounts = settings.knowledgeMounts;
-  let effectiveMounts: readonly KnowledgeMount[];
-  try {
-    effectiveMounts =
-      storedMounts === undefined
-        ? [creationManagedKnowledgeMount(input.knowledgeBaseId)]
-        : KnowledgeMountsSchema.parse(storedMounts);
-  } catch (cause) {
-    throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause });
-  }
-  if (effectiveMounts.some((mount) => mount.knowledgeBaseId !== input.knowledgeBaseId)) {
-    throw new NotebookError('recovery_required');
-  }
   const notebookRoot = join(
     resolveDataRootPath(input.dataRoot, 'workspaces', input.workspaceId),
     'knowledge'
@@ -796,8 +784,6 @@ export async function importKnowledgePackageOffMain(input: {
             actor,
             workspaceId,
             knowledgeBaseId,
-            expectedRevisionId: currentSettingsMounts.revisionId,
-            expectedTargetGeneration: currentSettingsMounts.targetGeneration,
             requestId,
             mode: 'import',
             mounts: replacementMounts,
@@ -983,8 +969,6 @@ export async function importKnowledgePackageOffMain(input: {
               actor,
               workspaceId,
               knowledgeBaseId,
-              expectedRevisionId: publishedMountsRevisionId,
-              expectedTargetGeneration: currentSettingsMounts.targetGeneration,
               requestId,
               mode: 'rollback',
               mounts: currentSettingsMounts.storedMounts

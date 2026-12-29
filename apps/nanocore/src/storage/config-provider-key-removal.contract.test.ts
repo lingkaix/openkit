@@ -460,8 +460,6 @@ describe('Decision 9022 strict wire schema for ConfigProviderKeyBinding', () => 
     const validApply = ConfigApplyRequestSchema.safeParse({
       requestId: randomUUID(),
       key: { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'prov_1' },
-      targetGeneration: `sha256:${'b'.repeat(64)}`,
-      expectedRevisionId: `sha256:${'c'.repeat(64)}`,
       text: null,
       remove: true,
       reason: 'Remove provider with reviewed key binding',
@@ -472,8 +470,6 @@ describe('Decision 9022 strict wire schema for ConfigProviderKeyBinding', () => 
       ConfigApplyRequestSchema.safeParse({
         requestId: randomUUID(),
         key: { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'prov_1' },
-        targetGeneration: `sha256:${'b'.repeat(64)}`,
-        expectedRevisionId: `sha256:${'c'.repeat(64)}`,
         text: null,
         remove: true,
         reason: 'Unknown field on apply',

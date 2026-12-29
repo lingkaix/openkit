@@ -222,7 +222,6 @@ export const ImportSkillRequestSchema = z
         'Skill display names must be at most 256 Unicode characters.'
       )
       .meta({ maxLength: 256 }),
-    expectedRevision: z.number().int().nonnegative(),
     id: z.string().max(255).regex(CATALOG_ID).optional(),
     requestId: RequestIdSchema,
     tree: z.array(CatalogTreeFileSchema).min(1).optional(),
@@ -256,7 +255,6 @@ export const ImportSkillResponseSchema = z
 export const SubmitSkillCandidateRequestSchema = z
   .object({
     baseDigest: z.string().regex(SHA256).nullable(),
-    expectedRevision: z.number().int().nonnegative(),
     requestId: RequestIdSchema,
     summary: z.string().min(1).max(4_096),
     tree: z.array(CatalogTreeFileSchema).min(1),
@@ -276,7 +274,6 @@ export const DecideSkillCandidateRequestSchema = z
   .object({
     decision: z.enum(['promoted', 'rejected', 'withdrawn']),
     expectedCurrentDigest: z.string().regex(SHA256).nullable(),
-    expectedRevision: z.number().int().nonnegative(),
     requestId: RequestIdSchema,
   })
   .strict();
@@ -286,7 +283,6 @@ export const SelectSkillVersionRequestSchema = z
   .object({
     digest: z.string().regex(SHA256).nullable(),
     expectedCurrentDigest: z.string().regex(SHA256).nullable(),
-    expectedRevision: z.number().int().nonnegative(),
     requestId: RequestIdSchema,
   })
   .strict();
@@ -296,7 +292,6 @@ export const SetSkillPinRequestSchema = z
   .object({
     digest: z.string().regex(SHA256).nullable(),
     expectedPinDigest: z.string().regex(SHA256).nullable(),
-    expectedRevision: z.number().int().nonnegative(),
     requestId: RequestIdSchema,
   })
   .strict();
@@ -304,7 +299,6 @@ export const SetSkillPinRequestSchema = z
 /** Revision-protected Skill removal or explicit payload purge. */
 export const RemoveSkillRequestSchema = z
   .object({
-    expectedRevision: z.number().int().nonnegative(),
     requestId: RequestIdSchema,
   })
   .strict();
@@ -352,7 +346,6 @@ export const CreateMcpConfigRequestSchema = z
       })
       .strict(),
     displayName: z.string().min(1),
-    expectedRevision: z.number().int().nonnegative(),
     id: z.string().regex(CATALOG_ID).optional(),
     requestId: RequestIdSchema,
   })
@@ -372,7 +365,6 @@ export const SelectMcpVersionRequestSchema = z
   .object({
     digest: z.string().regex(SHA256),
     expectedCurrentDigest: z.string().regex(SHA256).nullable(),
-    expectedRevision: z.number().int().nonnegative(),
     requestId: RequestIdSchema,
   })
   .strict();
@@ -390,7 +382,6 @@ export const UpdateMcpBindingRequestSchema = z
       )
       .optional(),
     enabled: z.boolean(),
-    expectedRevision: z.number().int().nonnegative(),
     personActions: McpPersonActionsSchema.nullable().optional(),
     requestId: RequestIdSchema,
     schemaPolicy: z.enum(['pinned', 'tracking']),
@@ -404,7 +395,6 @@ export const ImportPluginRequestSchema = z
     /** Explicit scoped ids for original package names that require remapping. */
     pluginId: z.string().regex(CATALOG_ID).optional(),
     memberIds: z.record(z.string().min(1), z.string().regex(CATALOG_ID)).optional(),
-    expectedRevision: z.number().int().nonnegative(),
     install: z.boolean().default(true),
     requestId: RequestIdSchema,
     selectedPackageKeys: z.array(z.string().min(1)).optional(),

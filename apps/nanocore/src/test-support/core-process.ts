@@ -484,7 +484,6 @@ export interface StandingConfigHead {
   // biome-ignore lint/suspicious/noExplicitAny: Standing configuration bodies vary by kind.
   readonly document: any;
   readonly selectedRevision?: { readonly origin?: string } | null;
-  readonly readSet?: ConfigReadSetLike;
 }
 
 /** Returns the ports specified in Boot for this root. */
@@ -590,9 +589,6 @@ export async function applyStandingConfig(
   caller: Caller,
   key: StandingConfigKey,
   document: Readonly<Record<string, unknown>>,
-  prior: Pick<StandingConfigHead, 'targetGeneration' | 'currentRevisionId'> & {
-    readonly readSet?: ConfigReadSetLike;
-  },
   reason: string
 ): Promise<StandingConfigHead> {
   const text = JSON.stringify(document);
@@ -618,18 +614,12 @@ export async function applyStandingConfig(
       `Expected valid config.validate (2xx, valid: true) for ${key.scopeKind}/${key.kind}/${key.instanceId}, got HTTP ${validated.status}: ${validated.raw}`
     );
   }
-  const expectedReadSet = prior.readSet
-    ? selectReviewedWriteReadSet(prior.readSet, validatedBody)
-    : undefined;
   const requestId = randomUUID();
   const applyReply = await core.call(
     'config.apply',
     {
       requestId,
       key,
-      targetGeneration: prior.targetGeneration,
-      expectedRevisionId: prior.currentRevisionId,
-      ...(expectedReadSet ? { expectedReadSet } : {}),
       text,
       remove: false,
       reason,

@@ -1999,10 +1999,6 @@ export async function preparationOfTheImage(
   declarationOverride?: Json
 ): Promise<{
   readonly administrationThreadId: string;
-  readonly configuration: {
-    readonly expectedRevision: string;
-    readonly targetGeneration: string;
-  };
   readonly declaration: Json;
   readonly replaceNow: null;
   readonly target: { readonly agentId: string; readonly kind: 'agent' };
@@ -2030,10 +2026,6 @@ export async function preparationOfTheImage(
   }
   return {
     administrationThreadId,
-    configuration: {
-      expectedRevision: current.currentRevisionId,
-      targetGeneration: current.targetGeneration,
-    },
     declaration,
     replaceNow: null,
     target: { agentId, kind: 'agent' },

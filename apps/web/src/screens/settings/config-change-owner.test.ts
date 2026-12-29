@@ -121,7 +121,6 @@ const SAMPLE_FROZEN: FrozenSettingsChange = {
   entries: [
     {
       key: SAMPLE_KEY,
-      expectedRevisionId: REV_1,
       remove: false,
       text: '{"schemaVersion":1,"changed":true}\n',
       source: SAMPLE_SOURCE,
@@ -465,14 +464,12 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
       entries: [
         {
           key: providerKey,
-          expectedRevisionId: null,
           remove: false,
           text: '{"schemaVersion":2,"id":"denied-p"}\n',
           source: configSourceFromRead(makeRead(providerKey, null, null)),
         },
         {
           key: gatewayKey,
-          expectedRevisionId: REV_1,
           remove: false,
           text: '{"schemaVersion":1,"logicalModels":[]}\n',
           source: configSourceFromRead(makeRead(gatewayKey, REV_1, { schemaVersion: 1 })),
@@ -671,14 +668,12 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         entries: [
           {
             key: providerKey,
-            expectedRevisionId: null,
             remove: false,
             text: '{"id":"p-local"}\n',
             source: providerSource,
           },
           {
             key: gatewayKey,
-            expectedRevisionId: REV_1,
             remove: false,
             text: '{"schemaVersion":1,"enabled":true,"logicalModels":[]}\n',
             source: gatewaySource,
@@ -703,7 +698,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         entries: [
           {
             key: providerKey,
-            expectedRevisionId: null,
             remove: false,
             text: '{"id":"p-local","kind":"oauth"}\n',
             source: providerSource,
@@ -813,14 +807,12 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         entries: [
           {
             key: providerKey,
-            expectedRevisionId: null,
             remove: false,
             text: '{"schemaVersion":2,"id":"local-1"}\n',
             source: configSourceFromRead(makeRead(providerKey, null, null)),
           },
           {
             key: gatewayKey,
-            expectedRevisionId: REV_1,
             remove: false,
             text: '{"schemaVersion":1,"requiredFeatures":["gateway.routing.v1"],"logicalModels":[]}\n',
             source: configSourceFromRead(makeRead(gatewayKey, REV_1, { schemaVersion: 1 })),
@@ -836,10 +828,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
     expect(refused.phase).toBe('refused');
     if (refused.phase === 'refused') expect(refused.refusalKind).toBe('conflict');
     expect(bundleApply).toHaveBeenCalledTimes(1);
-    expect(bundleApply.mock.calls[0]?.[0]?.expectedRevisions).toEqual({
-      'provider/local-1': null,
-      'gateway/default': REV_1,
-    });
   });
 
   it('Sequence 7 & Consensus #8: vault-key create drops key from store; repeat asks for key again; different key refuses with current state', async () => {
@@ -867,7 +855,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         entries: [
           {
             key: providerKey,
-            expectedRevisionId: null,
             remove: false,
             text: `{"schemaVersion":2,"id":"openrouter","credentialSource":{"kind":"vault-key","secretRef":"${SECRET_REF}"}}\n`,
             source: configSourceFromRead(makeRead(providerKey, null, null)),
@@ -928,7 +915,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         entries: [
           {
             key: providerKey,
-            expectedRevisionId: null,
             remove: false,
             text: `{"schemaVersion":2,"id":"openrouter","credentialSource":{"kind":"vault-key","secretRef":"${SECRET_REF}"}}\n`,
             source: configSourceFromRead(makeRead(providerKey, null, null)),
@@ -995,7 +981,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         entries: [
           {
             key: providerKey,
-            expectedRevisionId: REV_1,
             remove: true,
             text: null,
             expectedProviderKey: binding,
@@ -1055,7 +1040,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         entries: [
           {
             key: providerKey,
-            expectedRevisionId: null,
             remove: false,
             text: '{"schemaVersion":2,"id":"reborn"}\n',
             source: configSourceFromRead(makeRead(providerKey, null, null)),
@@ -1069,7 +1053,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
       'absent-create'
     );
     expect(refused.phase).toBe('refused');
-    expect(apply.mock.calls[0]?.[0]?.expectedRevisionId).toBeNull();
 
     // Review sees removed head REV_REMOVED; Sequence 10 recreate names REV_REMOVED (not null).
     const reviewed = await store.reviewCurrentStateForRefusal('provider:create', client);
@@ -1090,7 +1073,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         entries: [
           {
             key: providerKey,
-            expectedRevisionId: removedSource!.currentRevisionId,
             remove: false,
             text: '{"schemaVersion":2,"id":"reborn"}\n',
             source: removedSource!,
@@ -1104,7 +1086,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
       'recreate'
     );
     expect(committed.phase).toBe('committed');
-    expect(apply.mock.calls[1]?.[0]?.expectedRevisionId).toBe(REV_REMOVED);
   });
 
   it('Sequence 11: while unknown, editing draft text does not alter frozen repeat payload or requestId', async () => {
@@ -1304,14 +1285,12 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         entries: [
           {
             key: providerKey,
-            expectedRevisionId: null,
             remove: false,
             text: '{"schemaVersion":2,"id":"local-2"}\n',
             source: configSourceFromRead(makeRead(providerKey, null, null)),
           },
           {
             key: gatewayKey,
-            expectedRevisionId: REV_1,
             remove: false,
             text: '{"schemaVersion":1,"requiredFeatures":["gateway.routing.v1"],"logicalModels":[]}\n',
             source: configSourceFromRead(makeRead(gatewayKey, REV_1, { schemaVersion: 1 })),
@@ -1380,14 +1359,12 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         entries: [
           {
             key: providerKey,
-            expectedRevisionId: null,
             remove: false,
             text: '{"schemaVersion":2,"id":"local-2"}\n',
             source: configSourceFromRead(makeRead(providerKey, null, null)),
           },
           {
             key: gatewayKey,
-            expectedRevisionId: REV_1,
             remove: false,
             text: '{"schemaVersion":1,"requiredFeatures":["gateway.routing.v1"],"logicalModels":[]}\n',
             source: configSourceFromRead(makeRead(gatewayKey, REV_1, { schemaVersion: 1 })),
@@ -1550,7 +1527,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         entries: [
           {
             key: gatewayKey,
-            expectedRevisionId: REV_1,
             expectedReadSet: reviewedReadSet,
             remove: false,
             text: '{"schemaVersion":1,"models":[]}\n',
@@ -1603,7 +1579,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         entries: [
           {
             key: gatewayKey,
-            expectedRevisionId: REV_1,
             expectedReadSet: reviewedReadSet,
             remove: false,
             text: '{"schemaVersion":1,"models":[]}\n',
@@ -1652,7 +1627,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         entries: [
           {
             key: gatewayKey,
-            expectedRevisionId: REV_1,
             expectedReadSet: newRouteReadSet,
             remove: false,
             text: '{"schemaVersion":1,"models":[]}\n',
@@ -1697,7 +1671,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         entries: [
           {
             key: gatewayKey,
-            expectedRevisionId: REV_1,
             remove: false,
             text: '{"schemaVersion":1,"models":[]}\n',
             source: gatewaySource,

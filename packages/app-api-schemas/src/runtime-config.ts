@@ -81,42 +81,6 @@ const AgentNativeEnvironmentOverridesSchema = AuthoredNativeEnvironmentSchema;
 const AgentNativeEnvironmentValuesSchema = NativeEnvironmentValuesSchema;
 const AgentNativeEnvironmentIdentitySchema = NativeEnvironmentRecordSchema;
 
-/** One reviewed dependency head returned by the Core configuration dependency resolver (identity and revision/digest only; never raw values or secrets). */
-export const ConfigReadSetDependencySchema = z
-  .object({
-    kind: z.string().min(1),
-    target: z.string().min(1),
-    status: z.enum([
-      'resolved',
-      'retained-unavailable',
-      'dependent-unavailable',
-      'initial-provision',
-    ]),
-    revisionId: z
-      .string()
-      .regex(/^sha256:[0-9a-f]{64}$/)
-      .nullable()
-      .optional(),
-    digest: z
-      .string()
-      .regex(/^sha256:[0-9a-f]{64}$/)
-      .nullable()
-      .optional(),
-    detail: z.string().min(1).optional(),
-  })
-  .strict();
-
-/** Shared reviewed read set binding target revision, read-time installation generation, and exact resolved dependency heads. */
-export const ConfigReadSetSchema = z
-  .object({
-    expectedRevision: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-    targetGeneration: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-    dependencies: z.array(ConfigReadSetDependencySchema),
-  })
-  .strict();
-
-export type ConfigReadSetDependency = z.infer<typeof ConfigReadSetDependencySchema>;
-export type ConfigReadSet = z.infer<typeof ConfigReadSetSchema>;
 export {
   type ConfigReadSetDependencyLike,
   type ConfigReadSetLike,
@@ -128,8 +92,6 @@ export {
 export const UpdateAgentNativeEnvironmentRequestSchema = z
   .object({
     agentId: z.string().min(1),
-    expectedRevision: z.string().min(1),
-    readSet: ConfigReadSetSchema.optional(),
     imageDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
     defaultsDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
     environment: AgentNativeEnvironmentOverridesSchema,

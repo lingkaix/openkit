@@ -29,7 +29,6 @@ export const WORKSPACE_REPOSITORY_OPERATION_DEFINITIONS = {
         workspaceId: WorkspaceIdSchema,
         url: z.string().trim().min(1).max(280),
         branch: z.string().trim().min(1).max(255).optional(),
-        expectedRevision: z.string().min(1).max(128).nullable(),
       })
       .strict(),
     outputSchema: workspaceRepositoryConfiguredSchema,

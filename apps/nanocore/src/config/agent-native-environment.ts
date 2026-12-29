@@ -225,18 +225,6 @@ export function createAgentNativeEnvironmentService(input: {
       const request = parsedRequest.data;
       const { key, manifest } = await readAgent(actor, request.agentId);
       const reviewedReadSet = request.readSet;
-      if (!reviewedReadSet)
-        throw new OperationError(
-          'config_read_set_required',
-          'A reviewed readSet is required. Read the current Agent environment and approve the change again.',
-          409
-        );
-      if (reviewedReadSet.expectedRevision !== request.expectedRevision)
-        throw new OperationError(
-          'revision_conflict',
-          'Agent configuration readSet does not match expectedRevision. Read the current Agent environment and approve the change again.',
-          409
-        );
       const { defaults } = await readImage(manifest, 'defaults');
       const desired = resolveNativeEnvironment(manifest, defaults);
       if (
@@ -273,8 +261,6 @@ export function createAgentNativeEnvironmentService(input: {
       const applied = await getCoreStorageClient(input.dataRoot)
         .write(coreTarget(input.dataRoot), configStorageOperations.ops.applyTextCore, {
           key,
-          expectedRevisionId: reviewedReadSet.expectedRevision,
-          targetGeneration: reviewedReadSet.targetGeneration,
           expectedReadSet: reviewedReadSet,
           text: JSON.stringify(next.data),
           remove: false,

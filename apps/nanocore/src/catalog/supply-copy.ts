@@ -310,7 +310,6 @@ export function disableSupplyToolsOnRestoreInTx(input: {
   appendAuditEvent(tx, completion);
   const published = publishAutomaticRestoreSupplyDeactivationInTx(tx, {
     owner,
-    expectedRevision: current.revision,
     document: nextDocument,
     systemActor,
     restoreCause:

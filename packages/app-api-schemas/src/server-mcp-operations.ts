@@ -131,7 +131,6 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
         ]),
         mcpId,
         versionDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-        expectedRevision: z.number().int().nonnegative(),
         expectedBindingRevision: z.number().int().positive().nullable(),
         credentialBindings: UpdateMcpBindingRequestSchema.shape.credentialBindings
           .unwrap()
@@ -219,7 +218,6 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
   ),
   'administration.server-mcp-remove': serverOperation(
     'Remove Server MCP supply while retaining its history.',
-    request.safeExtend({ mcpId, expectedRevision: z.number().int().nonnegative() }),
     CatalogMutationResponseSchema,
     true
   ),
@@ -360,7 +358,6 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
       workspaceId: WorkspaceIdSchema,
       mcpId,
       disabled: z.boolean(),
-      expectedRevision: z.number().int().nonnegative(),
     }),
     outputSchema: CatalogMutationResponseSchema,
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],

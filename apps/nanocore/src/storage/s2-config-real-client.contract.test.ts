@@ -291,8 +291,6 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const rev1 = await client.operations['config.apply']({
         requestId: randomUUID(),
         key: wsSettingsKey,
-        targetGeneration: seededWsSettings.targetGeneration,
-        expectedRevisionId: seededWsSettings.currentRevisionId,
         text: JSON.stringify({
           schemaVersion: 2,
           channels: 'off',
@@ -319,8 +317,6 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const rev2 = await client.operations['config.apply']({
         requestId: randomUUID(),
         key: wsSettingsKey,
-        targetGeneration: readBack.targetGeneration,
-        expectedRevisionId: rev1.revisionId,
         text: JSON.stringify({
           schemaVersion: 2,
           agents: [],
@@ -335,8 +331,6 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const rev3 = await client.operations['config.apply']({
         requestId: randomUUID(),
         key: wsSettingsKey,
-        targetGeneration: readBack.targetGeneration,
-        expectedRevisionId: rev2.revisionId,
         text: exportedRev1.text,
         remove: false,
         reason: 'Roll back to rev1 Channel refusal',
@@ -361,8 +355,6 @@ describe('S2 real client end-to-end configuration publication, activation bounda
         requestId: randomUUID(),
         scopeKind: 'workspace',
         ownerId: createdWorkspace.id,
-        targetGeneration: readBack.targetGeneration,
-        expectedRevisions: { 'workspace.settings/default': rev3.revisionId },
         manifest: wsBundle.manifest,
         files: wsBundle.files,
         bindings: { credentials: {}, principals: {}, resources: {} },
@@ -401,8 +393,6 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const userApplied = await client.operations['config.apply']({
         requestId: randomUUID(),
         key: ownUserKey,
-        targetGeneration: ownUserInitial.targetGeneration,
-        expectedRevisionId: ownUserInitial.currentRevisionId,
         text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
         remove: false,
         reason: 'Set personal preferences via S2 SQLite',
@@ -533,8 +523,6 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const appliedWs = await boot1.client.operations['config.apply']({
         requestId: randomUUID(),
         key: wsSettingsKey,
-        targetGeneration: initialWsHead.targetGeneration,
-        expectedRevisionId: initialWsHead.currentRevisionId,
         text: JSON.stringify({
           schemaVersion: 2,
           channels: 'off',
@@ -558,8 +546,6 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const appliedUser = await boot1.client.operations['config.apply']({
         requestId: randomUUID(),
         key: userPrefKey,
-        targetGeneration: initialUserHead.targetGeneration,
-        expectedRevisionId: initialUserHead.currentRevisionId,
         text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
         remove: false,
         reason: 'Persist fresh S2 user preferences across restart',
@@ -674,8 +660,6 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const applied = await client.operations['config.apply']({
         requestId: randomUUID(),
         key: wsSettingsKey,
-        targetGeneration: initialWsHead.targetGeneration,
-        expectedRevisionId: initialWsHead.currentRevisionId,
         text: JSON.stringify({
           schemaVersion: 2,
           channels: 'off',

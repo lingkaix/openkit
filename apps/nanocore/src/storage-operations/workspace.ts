@@ -1568,7 +1568,6 @@ const WorkspaceRecordUpdatePayloadSchema = z.strictObject({
   name: z.string().min(1).optional(),
   kind: WorkspaceKindSchema.optional(),
   channels: z.enum(['on', 'off']).optional(),
-  targetGeneration: z.string().min(1).optional(),
 });
 
 const WorkspaceRecordUpdateConfirmPayloadSchema = z.strictObject({
@@ -5812,13 +5811,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             changes: ctx.tx.run(sql, ...params).changes,
           }),
         };
-        const targetGeneration =
-          input.update.targetGeneration ??
-          ctx.tx.get<{ readonly targetGeneration: string }>(
-            'SELECT target_generation AS targetGeneration FROM config_revisions WHERE revision_id = ?',
-            identity.settingsHead.revisionId
-          )?.targetGeneration ??
-          '1';
         const policySnapshotId =
           readPolicyHeadIdInTx(ctx.tx, {
             kind: 'workspace',
@@ -5853,7 +5845,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         });
         publishConfigRevisionInTx(wsSql, workspaceSettingsKindDescriptor, {
           key: settingsKey,
-          expectedRevisionId: identity.settingsHead.revisionId,
           document: nextSettingsDoc,
           proposer: { kind: 'user', id: input.caller.userId },
           reason: channelsRequested(input.update.channels),
@@ -5865,7 +5856,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           inputHash: sha256CanonicalJson({
             workspaceId: input.update.workspaceId,
             channels: input.update.channels,
-            expectedRevisionId: identity.settingsHead.revisionId,
           }),
         });
       }
@@ -9480,7 +9470,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       if (requiresServerPolicyNarrowing) {
         if (
           !activate.serverPolicyNarrowing ||
-          activate.serverPolicyNarrowing.expectedHeadRevisionId !== currentServerPolicyHeadId ||
           activate.serverPolicyNarrowing.plan.blocked.length > 0 ||
           !isDeepStrictEqual(activate.serverPolicyNarrowing.loss, expectedPolicyLoss) ||
           !isDeepStrictEqual(activate.serverPolicyNarrowing.plan, currentPolicyPlan)
@@ -10429,8 +10418,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         readonly workspaceId?: unknown;
         readonly url?: unknown;
         readonly commit?: unknown;
-        readonly expectedRevision?: unknown;
-        readonly expectedTargetGeneration?: unknown;
         readonly authentication?: unknown;
         readonly dataRoot?: unknown;
       } | null;
@@ -10444,8 +10431,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           workspaceId: WorkspaceIdSchema,
           url: z.string().min(1),
           commit: z.string().regex(/^[0-9a-f]{40}$/),
-          expectedRevision: z.string().min(1).nullable(),
-          expectedTargetGeneration: z.string().min(1).optional(),
           authentication: z.unknown().optional(),
           dataRoot: z.string().min(1).optional(),
         })
@@ -10454,10 +10439,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           workspaceId: record?.workspaceId,
           url: record?.url,
           commit: record?.commit,
-          expectedRevision: record?.expectedRevision,
-          ...(record?.expectedTargetGeneration !== undefined
-            ? { expectedTargetGeneration: record.expectedTargetGeneration }
-            : {}),
           ...(record?.authentication !== undefined
             ? { authentication: record.authentication }
             : {}),
@@ -10475,7 +10456,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         readonly caller: UserStorageCaller;
         readonly actor?: StoragePolicyActor | undefined;
         readonly workspaceId: string;
-        readonly expectedTargetGeneration?: string | undefined;
       }
     ) => {
       const authority = authorizeWorkspaceMutationInTx(ctx, {
@@ -10483,9 +10463,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         caller: input.caller,
         action: 'workspace.configure',
         ...(input.actor !== undefined ? { actor: input.actor } : {}),
-        ...(input.expectedTargetGeneration !== undefined
-          ? { expectedTargetGeneration: input.expectedTargetGeneration }
-          : {}),
       });
       return { allowed: true as const, grant: authority };
     },
@@ -10536,8 +10513,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         readonly workspaceId: string;
         readonly url: string;
         readonly commit: string;
-        readonly expectedRevision: string | null;
-        readonly expectedTargetGeneration?: string | undefined;
         readonly authentication?: unknown;
         readonly dataRoot?: string | undefined;
       },
@@ -10572,16 +10547,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       if (!currentHead || currentHead.removed || !currentHead.document) {
         throw refusal('recovery_required', 'workspace-repository-supply-head-missing', 'execute');
       }
-      const isUntouchedEmptySeed =
-        currentHead.origin === 'shipped-defaults' && currentHead.document.sources.length === 0;
-      const effectiveCurrentRevision = isUntouchedEmptySeed ? null : currentHead.revisionId;
-      if (
-        input.expectedRevision !== effectiveCurrentRevision &&
-        !(isUntouchedEmptySeed && input.expectedRevision === currentHead.revisionId)
-      ) {
-        throw refusal('revision_conflict', 'workspace-repository-supply-revision', 'execute');
-      }
-
       const existingSources = currentHead.document.sources;
       let existingAttached: WorkspaceDataSourcesConfigV2['sources'][number] | undefined;
       if (existingSources.length > 0) {
@@ -10694,7 +10659,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       });
       publishConfigRevisionInTx(wsSql, workspaceDataSourcesKindDescriptor, {
         key: dsKey,
-        expectedRevisionId: currentHead.revisionId,
         document: nextDoc,
         proposer: { kind: 'user', id: input.caller.userId },
         reason: existingAttached
@@ -10709,7 +10673,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           workspaceId: input.workspaceId,
           url: input.url,
           commit: input.commit,
-          expectedRevisionId: currentHead.revisionId,
         }),
       });
     },
@@ -10727,8 +10690,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         readonly actor?: unknown;
         readonly workspaceId?: unknown;
         readonly knowledgeBaseId?: unknown;
-        readonly expectedRevisionId?: unknown;
-        readonly expectedTargetGeneration?: unknown;
         readonly requestId?: unknown;
         readonly mode?: unknown;
         readonly mounts?: unknown;
@@ -10747,8 +10708,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             .optional(),
           workspaceId: WorkspaceIdSchema,
           knowledgeBaseId: KnowledgeBaseIdSchema,
-          expectedRevisionId: z.string().min(1),
-          expectedTargetGeneration: z.string().min(1).optional(),
           requestId: RequestIdSchema,
           mode: z.enum(['import', 'rollback']),
           mounts: KnowledgeMountsSchema.nullable(),
@@ -10759,10 +10718,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           ...(record?.actor !== undefined ? { actor: record.actor } : {}),
           workspaceId: record?.workspaceId,
           knowledgeBaseId: record?.knowledgeBaseId,
-          expectedRevisionId: record?.expectedRevisionId,
-          ...(record?.expectedTargetGeneration !== undefined
-            ? { expectedTargetGeneration: record.expectedTargetGeneration }
-            : {}),
           requestId: record?.requestId,
           mode: record?.mode,
           mounts: record?.mounts,
@@ -10780,7 +10735,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         readonly caller: StorageCaller;
         readonly policyActor?: StoragePolicyActor | undefined;
         readonly workspaceId: string;
-        readonly expectedTargetGeneration?: string | undefined;
       }
     ) => {
       const authority = authorizeWorkspaceMutationInTx(ctx, {
@@ -10788,9 +10742,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         caller: input.caller,
         action: 'knowledge.write',
         ...(input.policyActor !== undefined ? { actor: input.policyActor } : {}),
-        ...(input.expectedTargetGeneration !== undefined
-          ? { expectedTargetGeneration: input.expectedTargetGeneration }
-          : {}),
       });
       return { allowed: true as const, grant: authority };
     },
@@ -10841,8 +10792,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         readonly actor?: ActorRef | undefined;
         readonly workspaceId: string;
         readonly knowledgeBaseId: string;
-        readonly expectedRevisionId: string;
-        readonly expectedTargetGeneration?: string | undefined;
         readonly requestId: string;
         readonly mode: 'import' | 'rollback';
         readonly mounts: z.output<typeof KnowledgeMountsSchema> | null;
@@ -10877,9 +10826,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       const currentHead = readConfigHeadInTx(wsSql, workspaceSettingsKindDescriptor, settingsKey);
       if (!currentHead || currentHead.removed || !currentHead.document) {
         throw refusal('recovery_required', 'workspace-knowledge-mounts-head', 'execute');
-      }
-      if (currentHead.revisionId !== input.expectedRevisionId) {
-        throw refusal('revision_conflict', 'workspace-knowledge-mounts-revision', 'execute');
       }
       if (input.mode === 'import') {
         const expectedCreation = creationManagedKnowledgeMount(input.knowledgeBaseId);
@@ -10963,7 +10909,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       });
       publishConfigRevisionInTx(wsSql, workspaceSettingsKindDescriptor, {
         key: settingsKey,
-        expectedRevisionId: currentHead.revisionId,
         document: nextSettingsDoc,
         proposer: actorRef,
         reason:
@@ -10979,7 +10924,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           workspaceId: input.workspaceId,
           mode: input.mode,
           mounts: input.mounts,
-          expectedRevisionId: currentHead.revisionId,
         }),
       });
     },

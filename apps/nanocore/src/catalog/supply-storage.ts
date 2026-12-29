@@ -209,7 +209,6 @@ const treeSchema = z.array(SupplyTreeFileSchema).min(1);
 const SupplyBaseCommandFields = {
   workspaceId: WorkspaceIdSchema,
   requestId: RequestIdSchema,
-  expectedRevision: revisionSchema,
 };
 
 const SupplyCatalogReadPayloadSchema = z.strictObject({
@@ -429,7 +428,6 @@ const ServerCatalogScopeSchema = z.strictObject({
 const SupplyWorkspaceConnectorStageInputSchema = z.strictObject({
   catalogScope: WorkspaceCatalogScopeSchema,
   entryId: ConnectorIdSchema,
-  expectedRevision: revisionSchema,
   requestId: RequestIdSchema,
   declaration: ConnectorDeclarationSchema,
 });
@@ -437,7 +435,6 @@ const SupplyWorkspaceConnectorStageInputSchema = z.strictObject({
 const SupplyWorkspaceConnectorSelectInputSchema = z.strictObject({
   catalogScope: WorkspaceCatalogScopeSchema,
   entryId: ConnectorIdSchema,
-  expectedRevision: revisionSchema,
   requestId: RequestIdSchema,
   versionDigest: digestSchema,
   connection: ConnectorConnectionSchema,
@@ -446,30 +443,25 @@ const SupplyWorkspaceConnectorSelectInputSchema = z.strictObject({
 const SupplyWorkspaceConnectorSimpleInputSchema = z.strictObject({
   catalogScope: WorkspaceCatalogScopeSchema,
   entryId: ConnectorIdSchema,
-  expectedRevision: revisionSchema,
   requestId: RequestIdSchema,
 });
 
 const SupplyServerConnectorStageInputSchema = z.strictObject({
   expectedProposalDigest: digestSchema.optional(),
   proposedEndpoint: ConnectorEndpointSchema.optional(),
-  expectedPolicyWrites: revisionSchema.optional(),
   catalogScope: ServerCatalogScopeSchema,
   entryId: ConnectorIdSchema,
-  expectedRevision: revisionSchema,
   requestId: RequestIdSchema,
   declaration: ConnectorDeclarationSchema,
 });
 
 const SupplyServerConnectorSelectInputSchema = z.strictObject({
   expectedProposalDigest: digestSchema.optional(),
-  expectedPolicyWrites: revisionSchema.optional(),
   confirmedVersionHeaders: z
     .array(z.strictObject({ name: z.string(), value: z.string() }))
     .optional(),
   catalogScope: ServerCatalogScopeSchema,
   entryId: ConnectorIdSchema,
-  expectedRevision: revisionSchema,
   requestId: RequestIdSchema,
   versionDigest: digestSchema,
   connection: ConnectorConnectionSchema,
@@ -478,12 +470,10 @@ const SupplyServerConnectorSelectInputSchema = z.strictObject({
 const SupplyServerConnectorSimpleInputSchema = z.strictObject({
   catalogScope: ServerCatalogScopeSchema,
   entryId: ConnectorIdSchema,
-  expectedRevision: revisionSchema,
   requestId: RequestIdSchema,
 });
 
 const SupplyServerBaseFields = {
-  expectedRevision: revisionSchema,
   requestId: RequestIdSchema,
 };
 
@@ -1841,12 +1831,6 @@ function admitRequestId(payload: CommandAdmitPayload): string {
     : payload.input.requestId;
 }
 
-function admitExpectedRevision(payload: CommandAdmitPayload): number {
-  return payload.commandName === 'catalog.skill-import'
-    ? payload.publicInput.expectedRevision
-    : payload.input.expectedRevision;
-}
-
 function admitInputHash(payload: CommandAdmitPayload): string {
   switch (payload.commandName) {
     case 'catalog.skill-import':
@@ -2287,7 +2271,6 @@ function publicationRestrictions(
       check: 'missing-policy-review',
       stage: 'handler',
     });
-  checkReviewedPolicy(tx, payload.reviewedPolicy.writes);
   return payload.reviewedPolicy.restrictions;
 }
 
@@ -2309,15 +2292,6 @@ function serverSelectionGrantsCurrent(tx: StorageReadTx, selection: ConnectorSel
   return true;
 }
 
-function checkReviewedPolicy(tx: StorageReadTx, expected: number | undefined) {
-  if (expected !== undefined && expected !== policyWritesInTx(tx))
-    throw new StorageOperationRefusalError('conflict', {
-      owner: 'Supply',
-      check: 'connector-reviewed-policy',
-      stage: 'handler',
-    });
-}
-
 function inspectServerSupplyAdmission(
   ctx: StorageWriteContext,
   dataRoot: string,
@@ -2329,7 +2303,6 @@ function inspectServerSupplyAdmission(
   );
   switch (payload.commandName) {
     case 'administration.connector-stage': {
-      checkReviewedPolicy(ctx.readTx, payload.input.expectedPolicyWrites);
       const checked = runSupplyCatalog('server-connector-stage-admit', () =>
         connectorCatalog.inspectConnectorPublish({
           baseCatalog: current,
@@ -2346,7 +2319,6 @@ function inspectServerSupplyAdmission(
       return { resource: `catalog_connector:${payload.input.entryId}@${checked.versionDigest}` };
     }
     case 'administration.connector-select': {
-      checkReviewedPolicy(ctx.readTx, payload.input.expectedPolicyWrites);
       runSupplyCatalog('server-connector-select-admit', () =>
         connectorCatalog.inspectConnectorPublish({
           baseCatalog: current,
@@ -2591,7 +2563,6 @@ function commitStandingSupplyPublicationInTx(
     readonly sender: SupplyCommandSender;
     readonly requestId: string;
     readonly commandName: string;
-    readonly expectedRevision: number;
     readonly expectedInputHash: string;
     readonly nextCatalog: ResourceCatalogDocument;
     readonly resource: string;
@@ -2632,7 +2603,6 @@ function commitStandingSupplyPublicationInTx(
     category: 'command',
     action: input.commandName,
     resource: input.resource,
-    resourceRevision: input.expectedRevision + 1,
     outcome: 'succeeded',
     summary: withSupplyInputMarker(input.summary, input.expectedInputHash),
     now: new Date(ctx.now),
@@ -2640,7 +2610,6 @@ function commitStandingSupplyPublicationInTx(
   const published = runSupplyCatalog(input.commandName, () =>
     publishSupplyCatalogDocumentInTx(ctx.tx, {
       owner: input.owner,
-      expectedRevision: input.expectedRevision,
       document: input.nextCatalog,
       proposer: input.sender.actor,
       reason: input.commandName,
@@ -3186,9 +3155,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           category: 'command',
           action: `${payload.commandName}.admit`,
           resource: preflight.resource,
-          resourceRevision: isOperationalOnlyWorkspaceAdmit(payload)
-            ? admitExpectedRevision(payload)
-            : admitExpectedRevision(payload) + 1,
           outcome: 'succeeded',
           summary: withSupplyInputMarker(`Admitted ${payload.commandName}.`, expectedInputHash),
           now: new Date(ctx.now),
@@ -4241,7 +4207,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         promoteSkillCandidateInTx(ctx.tx, {
           workspaceId: input.workspaceId,
           candidateId: input.candidateId,
-          expectedCatalogRevisionId: headState.revisionId!,
           expectedBaseDigest: candidate.baseDigest,
           candidatePayloadVerified: true,
           actor: sender.actor,
@@ -4379,13 +4344,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
       const current = runSupplyCatalog('skill-candidate-withdraw-read', () =>
         readSupplyCatalogDocumentInTx(ctx.readTx, owner)
       );
-      if (current.revision !== input.expectedRevision) {
-        throw new StorageOperationRefusalError('revision_conflict', {
-          owner: 'Supply',
-          check: 'skill-candidate-withdraw-revision',
-          stage: 'handler',
-        });
-      }
       // Operational-only withdrawal: updates skill_candidates without creating a new config_revisions row.
       const completion = prepareAuditEvent({
         ...supplyAuditFields(sender),
@@ -6039,7 +5997,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         admissionAuditEventId: payload.admissionAuditEventId,
         expectedInputHash,
       });
-      checkReviewedPolicy(ctx.readTx, input.expectedPolicyWrites);
       const current = runSupplyCatalog('server-connector-stage-read', () =>
         readSupplyCatalogDocumentInTx(ctx.readTx, owner)
       );
@@ -6151,7 +6108,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         admissionAuditEventId: payload.admissionAuditEventId,
         expectedInputHash,
       });
-      checkReviewedPolicy(ctx.readTx, input.expectedPolicyWrites);
       const current = runSupplyCatalog('server-connector-select-read', () =>
         readSupplyCatalogDocumentInTx(ctx.readTx, owner)
       );

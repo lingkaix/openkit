@@ -307,7 +307,6 @@ export function keepChannelRefusalInSql(args: {
         instanceId: 'default',
       },
       restoreEffect: 'workspace-channel-refusal',
-      expectedRevisionId: stagedHead.revisionId,
       document: nextDoc,
       systemActor: WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
       restoreCause: `Automatic single-Workspace restore preserved Channel refusal (A-STO-124, requested by ${args.actor.kind}:${args.actor.id}, request ${args.requestId}).`,

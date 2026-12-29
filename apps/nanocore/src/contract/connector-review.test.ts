@@ -85,8 +85,6 @@ it('A-MED-12, A-POL-124: the Server publishes only the exact checked proposal an
       catalogScope,
       entryId,
       declaration,
-      expectedRevision: review.catalogRevision,
-      expectedPolicyWrites: review.policyWrites,
       expectedProposalDigest: review.proposalDigest,
       proposedEndpoint: endpoint,
       requestId: randomUUID(),
@@ -130,8 +128,6 @@ it('A-MED-12, A-POL-124: the Server publishes only the exact checked proposal an
     const select = {
       catalogScope,
       entryId,
-      expectedRevision: staged.revision,
-      expectedPolicyWrites: review.policyWrites,
       expectedProposalDigest: review.proposalDigest,
       confirmedVersionHeaders: [{ name: 'X-Api-Version', value: '2026-01' }],
       connection,
@@ -232,22 +228,18 @@ it('A-MED-12, A-POL-124: the Server publishes only the exact checked proposal an
     );
     const change = {
       declaration: renamed,
-      expectedRevision: held.catalogRevision,
       expectedProposalDigest: held.proposalDigest,
     };
     expect(
       (await stageWith({ ...change, expectedPolicyWrites: beforePolicy.policyWrites })).status
     ).toBe(409);
-    const candidate = ok(await stageWith({ ...change, expectedPolicyWrites: held.policyWrites }));
     const requestId = randomUUID();
     const denied = await core.call(
       'administration.connector-select',
       {
         ...select,
         requestId,
-        expectedRevision: candidate.revision,
         versionDigest: candidate.versionDigest,
-        expectedPolicyWrites: held.policyWrites,
         expectedProposalDigest: held.proposalDigest,
       },
       admin,

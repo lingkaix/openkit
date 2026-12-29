@@ -86,7 +86,6 @@ export function WorkspaceRepositoryCard({
                   mutation.mutate({
                     workspaceId,
                     url,
-                    expectedRevision: repository.revision,
                     ...(branch.trim() ? { branch: branch.trim() } : {}),
                   })
                 }

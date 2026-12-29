@@ -1,14 +1,9 @@
 import { createHash } from 'node:crypto';
 import {
-  isLegacyWorkerEnvironmentConfiguration,
   type PrepareWorkerEnvironmentRequest,
   PrepareWorkerEnvironmentRequestSchema,
   type PrepareWorkerEnvironmentResponse,
   PrepareWorkerEnvironmentResponseSchema,
-  type RetainedWorkerEnvironmentAuthoredCandidateArtifact,
-  RetainedWorkerEnvironmentAuthoredCandidateArtifactSchema,
-  type RetainedWorkerEnvironmentResolvedCandidateArtifact,
-  RetainedWorkerEnvironmentResolvedCandidateArtifactSchema,
   type WorkerEnvironmentAccepted,
   type WorkerEnvironmentAuthoredCandidateArtifact,
   WorkerEnvironmentAuthoredCandidateArtifactSchema,
@@ -88,18 +83,6 @@ export interface ReadWorkerEnvironmentResolvedCandidate {
   readonly workspaceId: string;
 }
 
-/** Parsed immutable candidate pair for read-only evidence inspection (current or pre-9007 legacy). */
-export interface RetainedWorkerEnvironmentCandidatePair {
-  readonly authored: RetainedWorkerEnvironmentAuthoredCandidateArtifact;
-  readonly authoredCandidate: WorkerEnvironmentCandidateRef;
-  readonly resolved: RetainedWorkerEnvironmentResolvedCandidateArtifact;
-  readonly resolvedCandidate: WorkerEnvironmentCandidateRef;
-  readonly resolvedCreatedAt: string;
-  readonly threadId: string;
-  readonly workspaceId: string;
-  readonly isLegacy: boolean;
-}
-
 /** Decodes one stored immutable authored candidate Artifact for read-only evidence inspection. */
 export function parseRetainedWorkerEnvironmentAuthoredBody(
   bodyJson: string
@@ -161,55 +144,12 @@ export function parseRetainedWorkerEnvironmentCandidatePair(
     resolvedCreatedAt: stored.resolvedCreatedAt,
     threadId: stored.threadId,
     workspaceId: stored.workspaceId,
-    isLegacy: isLegacyWorkerEnvironmentConfiguration(authored.configuration),
   };
-}
-
-function parseStoredAuthoredBody(bodyJson: string): WorkerEnvironmentAuthoredCandidateArtifact {
-  const retained = parseRetainedWorkerEnvironmentAuthoredBody(bodyJson);
-  if (isLegacyWorkerEnvironmentConfiguration(retained.configuration)) {
-    throw new WorkerEnvironmentOperationError(
-      'candidate_conflict',
-      'Historic file-based Worker environment candidate cannot authorize current preparation.'
-    );
-  }
-  const parsed = WorkerEnvironmentAuthoredCandidateArtifactSchema.safeParse(retained);
-  if (!parsed.success || JSON.stringify(parsed.data) !== bodyJson) {
-    throw new WorkerEnvironmentOperationError(
-      'candidate_conflict',
-      'Authored candidate is invalid.'
-    );
-  }
-  return parsed.data;
 }
 
 function parseStoredCandidatePair(
   stored: StoredWorkerEnvironmentCandidatePair
 ): ReadWorkerEnvironmentResolvedCandidate & { readonly resolvedCreatedAt: string } {
-  const retained = parseRetainedWorkerEnvironmentCandidatePair(stored);
-  if (retained.isLegacy) {
-    throw new WorkerEnvironmentOperationError(
-      'candidate_conflict',
-      'Historic file-based Worker environment candidate cannot authorize current activation or recovery.'
-    );
-  }
-  const authoredParsed = WorkerEnvironmentAuthoredCandidateArtifactSchema.safeParse(
-    retained.authored
-  );
-  const resolvedParsed = WorkerEnvironmentResolvedCandidateArtifactSchema.safeParse(
-    retained.resolved
-  );
-  if (
-    !authoredParsed.success ||
-    !resolvedParsed.success ||
-    JSON.stringify(authoredParsed.data) !== stored.authoredBody ||
-    JSON.stringify(resolvedParsed.data) !== stored.resolvedBody
-  ) {
-    throw new WorkerEnvironmentOperationError(
-      'candidate_conflict',
-      'Resolved candidate is invalid.'
-    );
-  }
   return {
     authored: authoredParsed.data,
     authoredCandidate: stored.authoredCandidate,
@@ -996,12 +936,6 @@ export function createWorkerEnvironmentPreparation(
         return { turn, preparation: { state: 'pending' } };
       }
       if (observed.state === 'resolved') {
-        const retainedPair = parseRetainedWorkerEnvironmentCandidatePair(observed.pair);
-        if (retainedPair.isLegacy) {
-          // Historic pre-9007 candidate evidence stays readable via Turn/Artifact records without
-          // minting a current activation confirmation or reporting the completed Turn as failed.
-          return undefined;
-        }
         const pair = parseStoredCandidatePair(observed.pair);
         return {
           turn,

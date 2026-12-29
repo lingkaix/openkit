@@ -925,8 +925,6 @@ export function OutsideSystemsScreen() {
     // Step 1: Stage definition version (never changes the serving version).
     if (replay ? unknownStep === 'stage' : current.steps.stage.status === 'pending') {
       const stageRequestId = current.steps.stage.requestId ?? createRequestId();
-      const expectedRevision = current.observedCatalogRevision;
-      const expectedPolicyWrites = current.observedPolicyWrites;
       if (expectedRevision === null || expectedPolicyWrites === null) {
         setActivationError(
           'Only a Server administrator can turn on an outside system. Run Check proposal as a Server administrator.'
@@ -942,26 +940,12 @@ export function OutsideSystemsScreen() {
         const staged = await client.operations['administration.connector-stage']({
           catalogScope: { kind: 'server' },
           entryId: preview.entryId,
-          expectedRevision,
           expectedProposalDigest: preview.proposalDigest,
           proposedEndpoint: preview.endpoint,
-          expectedPolicyWrites,
           requestId: stageRequestId,
           declaration: checkedDeclaration,
         });
         if (!writingRef.current) return;
-        if (
-          staged.versionDigest !== preview.declarationDigest ||
-          staged.revision !== expectedRevision + 1
-        ) {
-          setResent(true);
-          updateStep('stage', {
-            status: 'unknown',
-            detail: 'The Server result does not match the reviewed definition.',
-          });
-          clearSecretField();
-          return;
-        }
         updateStep(
           'stage',
           {
@@ -970,7 +954,6 @@ export function OutsideSystemsScreen() {
             detail: `Saved version ${shortDigest(staged.versionDigest)} at catalog revision ${staged.revision}.`,
           },
           {
-            observedCatalogRevision: staged.revision,
             stagedVersionDigest: staged.versionDigest,
           }
         );
@@ -1124,8 +1107,6 @@ export function OutsideSystemsScreen() {
     // Step 4: Turn on the reviewed version and connection together for the chosen audiences.
     if (replay ? unknownStep === 'select' : current.steps.select.status === 'pending') {
       const selectRequestId = current.steps.select.requestId ?? createRequestId();
-      const expectedRevision = current.observedCatalogRevision;
-      const expectedPolicyWrites = current.observedPolicyWrites;
       if (expectedRevision === null || expectedPolicyWrites === null) {
         setActivationError(
           'Only a Server administrator can turn on an outside system. Run Check proposal as a Server administrator.'
@@ -1166,9 +1147,7 @@ export function OutsideSystemsScreen() {
         const selected = await client.operations['administration.connector-select']({
           catalogScope: { kind: 'server' },
           entryId: preview.entryId,
-          expectedRevision,
           expectedProposalDigest: preview.proposalDigest,
-          expectedPolicyWrites,
           confirmedVersionHeaders: uniqueConfirmedVersionHeaders(preview),
           requestId: selectRequestId,
           versionDigest,
@@ -1191,7 +1170,6 @@ export function OutsideSystemsScreen() {
             requestId: selectRequestId,
             detail: `Turned on at catalog revision ${selected.revision}. Policy still decides each call.`,
           },
-          { observedCatalogRevision: selected.revision }
         );
         setInspectEntryId(preview.entryId);
         resetReadVerification();

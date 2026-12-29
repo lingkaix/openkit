@@ -1067,13 +1067,6 @@ export function createKindRevisionStorageOperations<
     handler: (ctx: StorageWriteContext, payload: PublishWritePayload): RevisionPublishResult => {
       const canonical = kind.compare.canonicalPublishInput(payload.scope, payload.input);
       const head = requireHeadRevisionInTx(kind, ctx.readTx, payload.scope);
-      if (canonical.expectedHeadRevisionId !== head.revisionId) {
-        throw new StorageOperationRefusalError('conflict', {
-          owner: kind.ownerModule,
-          check: 'revision-publish-stale-head',
-          stage: 'apply',
-        });
-      }
       const generation = readRevisionGenerationContextInTx(
         coreTxOf(ctx, payload.scope),
         kind.authority.relevantWorkspaceIdsForPublish(payload.scope, payload.input),
@@ -1086,13 +1079,6 @@ export function createKindRevisionStorageOperations<
         canonicalInput: canonical.canonicalInput,
         generationDigest: generation.generationDigest,
       });
-      if (canonical.reviewContextDigest !== reviewContextDigest) {
-        throw new StorageOperationRefusalError('conflict', {
-          owner: kind.ownerModule,
-          check: 'revision-review-context-stale',
-          stage: 'apply',
-        });
-      }
       const nowMs = Date.now();
       const auth = kind.authority.evaluatePublishInTx(
         {

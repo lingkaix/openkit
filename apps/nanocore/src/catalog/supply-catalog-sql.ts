@@ -714,7 +714,6 @@ export function promoteSkillCandidateInTx(
   args: {
     readonly workspaceId: string;
     readonly candidateId: string;
-    readonly expectedCatalogRevisionId: string;
     readonly expectedBaseDigest: string | null;
     readonly candidatePayloadVerified: boolean;
     readonly actor: ActorRef;
@@ -758,13 +757,6 @@ export function promoteSkillCandidateInTx(
     instanceId: 'default',
   };
   const head = readConfigHeadInTx(tx, supplyCatalogKindDescriptor, key);
-  if (!head || !head.document || head.revisionId !== args.expectedCatalogRevisionId) {
-    throw new OperationError(
-      'config_revision_conflict',
-      `Stale catalog revision ${args.expectedCatalogRevisionId}; current head is ${head?.revisionId ?? 'absent'}.`,
-      409
-    );
-  }
   const entry = head.document.skills.entries.find((e) => e.id === candidate.entryId);
   if (!entry || entry.availability !== 'available') {
     throw new OperationError(
@@ -794,7 +786,6 @@ export function promoteSkillCandidateInTx(
   });
   const published = publishConfigRevisionInTx(tx, supplyCatalogKindDescriptor, {
     key,
-    expectedRevisionId: args.expectedCatalogRevisionId,
     document: updatedDoc,
     proposer: args.actor,
     reason: `Promote Skill candidate ${candidate.id} for ${candidate.entryId}`,
@@ -2016,7 +2007,6 @@ export function publishSupplyCatalogDocumentInTx(
   tx: ConfigSqlHandle,
   input: {
     readonly owner: ResourceCatalogOwner;
-    readonly expectedRevision: number;
     readonly document: ResourceCatalogDocument;
     readonly proposer: ActorRef;
     readonly reason: string;
@@ -2037,17 +2027,9 @@ export function publishSupplyCatalogDocumentInTx(
   readonly revision: number;
 } {
   const current = readSupplyCatalogHeadStateInTx(tx, input.owner);
-  if (current.revisionCount !== input.expectedRevision) {
-    throw new OperationError(
-      'config_revision_conflict',
-      `Stale supply.catalog revision ${input.expectedRevision}; current revision is ${current.revisionCount}.`,
-      409
-    );
-  }
   const standingDoc = convertLegacyCatalogDocumentToSupplyV2(input.document);
   const published = publishConfigRevisionInTx(tx, supplyCatalogKindDescriptor, {
     key: current.key,
-    expectedRevisionId: current.revisionId,
     document: standingDoc,
     proposer: input.proposer,
     reason: input.reason,
@@ -2091,7 +2073,6 @@ export function publishAutomaticRestoreSupplyDeactivationInTx(
   tx: ConfigSqlHandle,
   input: {
     readonly owner: ResourceCatalogOwner;
-    readonly expectedRevision: number;
     readonly document: ResourceCatalogDocument;
     readonly systemActor: AutomaticRestoreSystemActor;
     readonly restoreCause: string;
@@ -2111,13 +2092,6 @@ export function publishAutomaticRestoreSupplyDeactivationInTx(
   readonly replayed: boolean;
 } {
   const current = readSupplyCatalogHeadStateInTx(tx, input.owner);
-  if (current.revisionCount !== input.expectedRevision) {
-    throw new OperationError(
-      'config_revision_conflict',
-      `Stale supply.catalog revision ${input.expectedRevision}; current revision is ${current.revisionCount}.`,
-      409
-    );
-  }
   if (current.revisionId === null || current.document === null) {
     throw new OperationError(
       'config_revision_conflict',
@@ -2129,7 +2103,6 @@ export function publishAutomaticRestoreSupplyDeactivationInTx(
   const published = publishAutomaticRestoreNarrowingInTx(tx, supplyCatalogKindDescriptor, {
     key: current.key,
     restoreEffect: 'supply-deactivation',
-    expectedRevisionId: current.revisionId,
     document: standingDoc,
     systemActor: input.systemActor,
     restoreCause: input.restoreCause,

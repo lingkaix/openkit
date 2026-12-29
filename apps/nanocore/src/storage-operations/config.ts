@@ -113,32 +113,6 @@ const ActorRefPayloadSchema = z
 const SERVER_PROVIDER_KEY_SECRET_REF_RE = /^vault:\/\/[A-Za-z0-9_-]{1,128}$/;
 const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 
-/** Worker-safe runtime validator matching `@openkit/app-api-schemas` `ConfigReadSetSchema`. */
-const ConfigReadSetDependencyPayloadSchema = z
-  .object({
-    kind: z.string().min(1),
-    target: z.string().min(1),
-    status: z.enum([
-      'resolved',
-      'retained-unavailable',
-      'dependent-unavailable',
-      'initial-provision',
-    ]),
-    revisionId: z.string().regex(SHA256_DIGEST_RE).nullable().optional(),
-    digest: z.string().regex(SHA256_DIGEST_RE).nullable().optional(),
-    detail: z.string().min(1).optional(),
-  })
-  .strict();
-
-/** Worker-safe runtime validator matching `@openkit/app-api-schemas` `ConfigReadSetSchema`. */
-const ConfigReadSetPayloadSchema = z
-  .object({
-    expectedRevision: z.string().regex(SHA256_DIGEST_RE),
-    targetGeneration: z.string().regex(SHA256_DIGEST_RE),
-    dependencies: z.array(ConfigReadSetDependencyPayloadSchema),
-  })
-  .strict();
-
 /** Worker-safe runtime validator matching `@openkit/app-api-schemas` `ConfigProviderKeyBindingSchema`. */
 const ServerProviderKeyBindingPayloadSchema = z.discriminatedUnion('state', [
   z
@@ -336,16 +310,13 @@ const ApplyPayloadRawSchema = z
     serverMode: z.boolean(),
     requestId: RequestIdSchema,
     key: ConfigEntityKeySchema,
-    expectedRevisionId: z.string().min(1).nullable(),
     text: z.string().nullable(),
     remove: z.boolean().default(false),
     reason: z.string().trim().min(1),
-    targetGeneration: z.string().min(1),
     rollbackSourceRevisionId: z.string().min(1).nullable().optional(),
     approvedCandidateId: z.string().min(1).nullable().optional(),
     expectedWorkerStorage: z.array(ExpectedWorkerStorageBindingSchema).optional(),
     expectedProviderKey: ServerProviderKeyBindingPayloadSchema.optional(),
-    expectedReadSet: ConfigReadSetPayloadSchema.optional(),
     initialProviderKeyRequested: z.boolean().optional(),
     initialProviderKey: z
       .object({
@@ -371,8 +342,6 @@ const BundleDryRunPayloadSchema = z
   .object({
     scopeKind: ConfigScopeKindSchema,
     ownerId: z.string().min(1),
-    targetGeneration: z.string().min(1),
-    expectedRevisions: z.record(z.string().min(1), z.string().min(1).nullable()),
     manifest: z.unknown(),
     files: z.record(z.string().min(1), z.string()),
     bindings: z
@@ -396,8 +365,6 @@ const BundleApplyPayloadRawSchema = z
     serverMode: z.boolean(),
     scopeKind: ConfigScopeKindSchema,
     ownerId: z.string().min(1),
-    targetGeneration: z.string().min(1),
-    expectedRevisions: z.record(z.string().min(1), z.string().min(1).nullable()),
     manifest: z.unknown(),
     files: z.record(z.string().min(1), z.string()),
     bindings: z
@@ -538,8 +505,6 @@ const ApplyWorkerMaintenanceAgentPayloadSchema = z
   .object({
     requestId: RequestIdSchema,
     agentId: z.string().min(1),
-    expectedRevisionId: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-    targetGeneration: z.string().regex(/^sha256:[a-f0-9]{64}$/),
     targetImageDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
     text: z.string().min(1),
     reason: z.string().trim().min(1),
@@ -561,11 +526,9 @@ function workerMaintenanceToOrderedInput(
       kind: 'agent',
       instanceId: input.agentId,
     },
-    expectedRevisionId: input.expectedRevisionId,
     text: input.text,
     remove: false,
     reason: input.reason,
-    targetGeneration: input.targetGeneration,
     rollbackSourceRevisionId: null,
     approvedCandidateId: null,
   };
@@ -578,8 +541,6 @@ const ApplyInitialBrowserOriginPayloadSchema = z
   .object({
     requestId: RequestIdSchema,
     origin: z.string().min(1),
-    expectedRevisionId: z.string().min(1).optional(),
-    targetGeneration: z.string().min(1).optional(),
     text: z.string().min(1).optional(),
   })
   .strict();
@@ -596,10 +557,6 @@ function canonicalInitialBrowserOriginSemanticInput(input: ApplyInitialBrowserOr
     actor: INITIAL_BROWSER_ORIGIN_OPERATOR_ACTOR,
     key: INITIAL_BROWSER_ORIGIN_KEY,
     origin: input.origin,
-    ...(input.expectedRevisionId !== undefined
-      ? { expectedRevisionId: input.expectedRevisionId }
-      : {}),
-    ...(input.targetGeneration !== undefined ? { targetGeneration: input.targetGeneration } : {}),
     ...(input.text !== undefined ? { text: input.text } : {}),
   };
 }
@@ -618,11 +575,9 @@ function initialBrowserOriginPlaceholderOrderedInput(
     actorRef: INITIAL_BROWSER_ORIGIN_OPERATOR_ACTOR,
     requestId: input.requestId,
     key: INITIAL_BROWSER_ORIGIN_KEY,
-    expectedRevisionId: input.expectedRevisionId ?? null,
     text: input.text ?? null,
     remove: false,
     reason: INITIAL_BROWSER_ORIGIN_REASON,
-    targetGeneration: input.targetGeneration ?? '',
     rollbackSourceRevisionId: null,
     approvedCandidateId: null,
   };
@@ -665,11 +620,9 @@ function canonicalSingleSemanticInput(input: OrderedSingleApplyInput) {
     scopeKind: input.key.scopeKind,
     ownerId: input.key.ownerId,
     key: input.key,
-    expectedRevisionId: input.expectedRevisionId,
     remove: input.remove,
     candidate: canonicalSingleCandidateValue(input),
     reason: input.reason,
-    targetGeneration: input.targetGeneration,
     rollbackSourceRevisionId: input.rollbackSourceRevisionId ?? null,
     approvedCandidateId: input.approvedCandidateId ?? null,
     ...(input.expectedWorkerStorage && input.expectedWorkerStorage.length > 0
@@ -684,7 +637,6 @@ function canonicalSingleSemanticInput(input: OrderedSingleApplyInput) {
     ...(input.expectedProviderKey !== undefined
       ? { expectedProviderKey: input.expectedProviderKey }
       : {}),
-    ...(input.expectedReadSet !== undefined ? { expectedReadSet: input.expectedReadSet } : {}),
     ...(input.initialProviderKeyRequested === true || input.initialProviderKey !== undefined
       ? { initialProviderKeyRequested: true }
       : {}),
@@ -767,10 +719,6 @@ function canonicalBundleSemanticInput(input: BundleApplyPayload) {
     actor: input.actorRef,
     scopeKind: input.scopeKind,
     ownerId: input.ownerId,
-    targetGeneration: input.targetGeneration,
-    expectedRevisions: Object.fromEntries(
-      Object.entries(input.expectedRevisions).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    ),
     requiredFeatures: parsedManifest.success ? parsedManifest.data.requiredFeatures : [],
     content: parsedManifest.success ? (parsedManifest.data.content ?? []) : [],
     members: normalizedMembers,
@@ -883,9 +831,6 @@ function readResultingEntityInTx<K extends ConfigKindId, T>(
 } | null {
   const stagedEntry = staged.get(`${key.kind}/${key.instanceId}`);
   if (stagedEntry) {
-    if (stagedEntry.removed || stagedEntry.document === null || !stagedEntry.documentDigest) {
-      return null;
-    }
     return {
       revisionId: null,
       documentDigest: stagedEntry.documentDigest,
@@ -893,7 +838,6 @@ function readResultingEntityInTx<K extends ConfigKindId, T>(
     };
   }
   const head = readConfigHeadInTx(sql, descriptor, key);
-  if (!head || head.removed || head.document === null) return null;
   return {
     revisionId: head.revisionId,
     documentDigest: head.documentDigest,
@@ -1625,14 +1569,6 @@ function executeOrderedSingleApply(
     input.key.scopeKind,
     input.key.ownerId
   );
-  if (input.targetGeneration !== trustedGeneration) {
-    throw new StorageOperationRefusalError('conflict', {
-      owner: 'Entry',
-      check: 'config-target-generation-stale',
-      stage: 'validate',
-    });
-  }
-
   const sql = wrapWriteTx(ctx.tx);
   const descriptor = requireDescriptor(input.key.kind);
   const meta = CONFIG_KIND_METADATA[input.key.kind];
@@ -1666,30 +1602,7 @@ function executeOrderedSingleApply(
     }
   }
 
-  if (
-    input.key.scopeKind === 'server' &&
-    input.key.kind === 'gateway' &&
-    !input.remove &&
-    input.expectedRevisionId !== null &&
-    input.expectedReadSet === undefined
-  ) {
-    throw new StorageOperationRefusalError('conflict', {
-      owner: 'Entry',
-      check: 'config-read-set-required',
-      stage: 'validate',
-    });
-  }
-
   const currentHead = readConfigHeadInTx(sql, descriptor, input.key);
-  const currentHeadId = currentHead?.revisionId ?? null;
-  if (input.expectedRevisionId !== currentHeadId) {
-    throw new StorageOperationRefusalError('conflict', {
-      owner: 'Entry',
-      check: 'config-expected-revision-stale',
-      stage: 'validate',
-    });
-  }
-
   if (input.expectedWorkerStorage && input.expectedWorkerStorage.length > 0) {
     assertExpectedWorkerStorageInTx(ctx.ownerTx, input.expectedWorkerStorage);
   }
@@ -1841,20 +1754,6 @@ function executeOrderedSingleApply(
       : null;
 
   const resolvedDependencies = [...depCheck.resolvedDependencies];
-  if (input.expectedReadSet !== undefined) {
-    if (
-      input.expectedReadSet.expectedRevision !== input.expectedRevisionId ||
-      input.expectedReadSet.targetGeneration !== input.targetGeneration ||
-      input.expectedReadSet.targetGeneration !== trustedGeneration ||
-      !isDeepStrictEqual(input.expectedReadSet.dependencies, resolvedDependencies)
-    ) {
-      throw new StorageOperationRefusalError('conflict', {
-        owner: 'Entry',
-        check: 'config-read-set-stale',
-        stage: 'validate',
-      });
-    }
-  }
   if (removingVaultKeySecretRef !== null) {
     if (!input.expectedProviderKey) {
       throw new StorageOperationRefusalError('invalid_request', {
@@ -1932,7 +1831,6 @@ function executeOrderedSingleApply(
   try {
     const published = publishConfigRevisionInTx(sql, descriptor, {
       key: input.key,
-      expectedRevisionId: input.expectedRevisionId,
       document: parsedDoc,
       remove: input.remove,
       proposer: input.actorRef as ActorRef,
@@ -2203,13 +2101,6 @@ function executeOrderedBundleApply(
 ): ConfigBundleApplyResult {
   requireConfigTablesInWriteTx(ctx.readTx);
   const trustedGeneration = readTrustedGenerationDigestInTx(ctx, input.scopeKind, input.ownerId);
-  if (input.targetGeneration !== trustedGeneration) {
-    throw new StorageOperationRefusalError('conflict', {
-      owner: 'Entry',
-      check: 'config-bundle-target-generation-stale',
-      stage: 'validate',
-    });
-  }
   const expectedKeys = expectedBundleKeyStrings(input.manifest);
   if (!expectedKeys || expectedKeys.length === 0) {
     throw new StorageOperationRefusalError('invalid_request', {
@@ -2291,8 +2182,6 @@ function executeOrderedBundleApply(
       tx: writeSql,
       scopeKind: input.scopeKind,
       ownerId: input.ownerId,
-      targetGeneration: trustedGeneration,
-      expectedRevisions: input.expectedRevisions,
       manifest: input.manifest,
       files: input.files,
       bindings: input.bindings
@@ -2308,10 +2197,7 @@ function executeOrderedBundleApply(
       requestId: input.requestId,
       requestKeyPrefix: commandRequestKey,
       commandInputHash,
-      decisionIdPrefix: 'unused',
-      auditEventIdPrefix: 'unused',
       publishedAt: ctx.now,
-      authorizer: () => ({ allowed: true }),
       validateResultingSet: validateAndBindResultingSet,
       checkMember: (m) => grant.check(toPolicyMember(m)),
       recordMember: (m) => grant.record(ctx, toPolicyMember(m)),
@@ -2820,11 +2706,6 @@ function makeReadHeadWithGenerationSpec<TFamily extends 'core' | 'workspace' | '
           previousDoc: selected.document,
           remove: false,
         });
-        readSet = {
-          expectedRevision: selected.revisionId,
-          targetGeneration,
-          dependencies: [...depCheck.resolvedDependencies],
-        };
         if (
           family === 'core' &&
           input.key.scopeKind === 'server' &&
@@ -3023,11 +2904,6 @@ function makeValidateTextSpec<TFamily extends 'core' | 'workspace' | 'user'>(
               previousDoc: current.document,
               remove: false,
             });
-            currentReadSet = {
-              expectedRevision: current.revisionId,
-              targetGeneration,
-              dependencies: [...currentDepCheck.resolvedDependencies],
-            };
           }
           const depCheck = resolveAndValidateDependenciesInTx({
             sql,
@@ -3039,13 +2915,6 @@ function makeValidateTextSpec<TFamily extends 'core' | 'workspace' | 'user'>(
             remove: false,
           });
           depUnavailable = depCheck.unavailableDependents;
-          if (current && !current.removed) {
-            readSet = {
-              expectedRevision: current.revisionId,
-              targetGeneration,
-              dependencies: [...depCheck.resolvedDependencies],
-            };
-          }
         } catch (depError) {
           errors.push(
             depError instanceof StorageOperationRefusalError
@@ -3405,13 +3274,6 @@ export const configStorageOperations = defineOwnerStorageOperations('Entry', {
       const ordered = workerMaintenanceToOrderedInput(input);
       const sql = wrapReadTx(ctx.readTx);
       const head = readConfigHeadInTx(sql, agentKindDescriptor, ordered.key);
-      if (!head || head.removed || !head.document || head.revisionId !== input.expectedRevisionId) {
-        throw new StorageOperationRefusalError('conflict', {
-          owner: 'Entry',
-          check: 'worker-maintenance-agent-head-stale',
-          stage: 'validate',
-        });
-      }
       let nextAgent: AgentConfigV2;
       try {
         const raw = parseStrictConfigJsonc(
@@ -3612,11 +3474,9 @@ export const configStorageOperations = defineOwnerStorageOperations('Entry', {
         actorRef: INITIAL_BROWSER_ORIGIN_OPERATOR_ACTOR,
         requestId: input.requestId,
         key: INITIAL_BROWSER_ORIGIN_KEY,
-        expectedRevisionId: input.expectedRevisionId ?? currentHead.revisionId,
         text: nextText,
         remove: false,
         reason: INITIAL_BROWSER_ORIGIN_REASON,
-        targetGeneration: input.targetGeneration ?? trustedGeneration,
         rollbackSourceRevisionId: null,
         approvedCandidateId: null,
       };
@@ -3687,8 +3547,6 @@ export const configStorageOperations = defineOwnerStorageOperations('Entry', {
           tx: effectiveTx,
           scopeKind: input.scopeKind,
           ownerId: input.ownerId,
-          targetGeneration: input.targetGeneration,
-          expectedRevisions: input.expectedRevisions,
           manifest: input.manifest,
           files: input.files,
           bindings: input.bindings
@@ -3702,10 +3560,7 @@ export const configStorageOperations = defineOwnerStorageOperations('Entry', {
           proposer: input.proposer as ActorRef,
           reason: input.reason,
           requestId: input.requestId,
-          decisionIdPrefix: 'dry-run',
-          auditEventIdPrefix: 'dry-run',
           publishedAt: new Date().toISOString(),
-          authorizer: () => ({ allowed: true }),
           descriptors: CONFIG_KIND_DESCRIPTORS,
         });
       } catch (error) {

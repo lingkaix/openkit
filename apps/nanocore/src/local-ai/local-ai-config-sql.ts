@@ -44,7 +44,6 @@ export function updateLocalAiBackendConfigInTx(
   tx: ConfigSqlHandle,
   args: {
     readonly backendId: LocalBackendId;
-    readonly expectedRevisionId: string | null;
     readonly candidate: LocalAiBackendConfigV1;
     readonly explicitConsentConfirmed: boolean;
     readonly proposer: ActorRef;
@@ -98,7 +97,6 @@ export function updateLocalAiBackendConfigInTx(
 
   return publishConfigRevisionInTx(tx, localAiKindDescriptor, {
     key,
-    expectedRevisionId: args.expectedRevisionId,
     document: validated,
     proposer: args.proposer,
     reason: args.reason,

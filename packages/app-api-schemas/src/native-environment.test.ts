@@ -9,7 +9,6 @@ const digest = `sha256:${'a'.repeat(64)}`;
 const identity = { imageDigest: digest, defaultsDigest: digest, values: { PUBLIC: '' } };
 const request = {
   agentId: 'agent',
-  expectedRevision: digest,
   imageDigest: digest,
   defaultsDigest: digest,
   environment: { PUBLIC: null },

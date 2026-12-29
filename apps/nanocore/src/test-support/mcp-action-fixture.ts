@@ -89,7 +89,6 @@ export function workspaceMcpSetup(team: Awaited<ReturnType<typeof seedTeam>>) {
           displayName: `MCP ${options.mcpId}`,
           allowedTools: [],
           declaration: { kind: 'http', endpoint: options.endpoint },
-          expectedRevision: rev0,
         },
         operator
       )
@@ -139,7 +138,6 @@ export function workspaceMcpSetup(team: Awaited<ReturnType<typeof seedTeam>>) {
     const bindingInput: Record<string, unknown> = {
       workspaceId,
       mcpId: options.mcpId,
-      expectedRevision: created.revision,
       bindingRevision: 0,
       allowedTools: [...options.allowedTools],
       enabled: true,

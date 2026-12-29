@@ -51,7 +51,6 @@ import {
 const workspace = { workspaceId: WorkspaceIdSchema };
 const entry = { ...workspace, entryId: ResourceCatalogIdSchema };
 const revision = z.int().nonnegative();
-const command = { ...workspace, expectedRevision: revision, requestId: RequestIdSchema };
 const digest = ResourceDigestSchema;
 const published = z.strictObject({
   entryId: ResourceCatalogIdSchema,
@@ -59,7 +58,6 @@ const published = z.strictObject({
   digest: digest.nullable(),
 });
 type Scope = { workspaceId: string };
-type Command = Scope & { requestId: string; expectedRevision: number };
 
 function root(ctx: StorageReadContext | StorageWriteContext) {
   if (!ctx.dataRoot) throw new StorageOperationRefusalError('unavailable');
@@ -199,7 +197,6 @@ function mutation<I extends Command>(
         const prefix = `light-app-definition:${id(input)}`;
         if (
           !row ||
-          row.revision !== input.expectedRevision + 1 ||
           !(row.resource === prefix || row.resource.startsWith(`${prefix}:sha256:`))
         )
           throw new StorageOperationRefusalError('recovery_required');
@@ -213,7 +210,6 @@ function mutation<I extends Command>(
     handler: (ctx: StorageWriteContext, { input, sender }: Write<I>) => {
       const dataRoot = root(ctx);
       assertLightAppRootWriteAdmitted(ctx.readTx, dataRoot, `${op}-root-authority`, 'handler');
-      const { workspaceId, requestId, expectedRevision } = input;
       const owner = { kind: 'workspace' as const, workspaceId };
       const current = catalogCall(() => readSupplyCatalogDocumentInTx(ctx.readTx, owner));
       const candidate = catalogCall(() =>
@@ -227,7 +223,6 @@ function mutation<I extends Command>(
         category: 'command',
         action: op,
         resource,
-        resourceRevision: expectedRevision + 1,
         outcome: 'succeeded',
         summary: 'Changed the Light App definition catalog.',
         now: new Date(ctx.now),
@@ -235,14 +230,12 @@ function mutation<I extends Command>(
       catalogCall(() =>
         publishSupplyCatalogDocumentInTx(ctx.tx, {
           owner,
-          expectedRevision,
           document: candidate.catalog,
           proposer: sender.actor,
           reason: op,
           decisionId: auditEvent.id,
           auditEventId: auditEvent.id,
           publishedAt: ctx.now,
-          targetGeneration: String(ctx.generation ?? 0),
           requestKey: `${op}:${requestId}`,
           inputHash: sha256CanonicalJson({ input, execution: executionIdentity(sender) }),
         })

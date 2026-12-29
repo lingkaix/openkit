@@ -1372,8 +1372,6 @@ describe('Gateway deployment-admin workflow', () => {
     const created = vi.mocked(client.operations['config.apply']).mock.calls[0]?.[0];
     expect(created).toMatchObject({
       key: { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'codex-work' },
-      targetGeneration: TARGET_GEN,
-      expectedRevisionId: null,
       remove: false,
     });
     const doc = JSON.parse(created!.text!);
@@ -1463,7 +1461,6 @@ describe('Gateway deployment-admin workflow', () => {
     const created = vi.mocked(client.operations['config.apply']).mock.calls[0]?.[0];
     expect(created).toMatchObject({
       key: { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'openrouter' },
-      expectedRevisionId: null,
       remove: false,
       initialProviderApiKey: API_KEY,
     });
@@ -1671,10 +1668,6 @@ describe('Gateway deployment-admin workflow', () => {
     await waitFor(() => expect(client.operations['config.bundle-apply']).toHaveBeenCalledTimes(1));
     expect(client.operations['config.apply']).not.toHaveBeenCalled();
     const presetReplaceReq = vi.mocked(client.operations['config.bundle-apply']).mock.calls[0]![0];
-    expect(presetReplaceReq.expectedRevisions).toEqual({
-      'provider/bundled-local': null,
-      'gateway/default': REV_GATEWAY,
-    });
     const replacedGatewayDoc = JSON.parse(presetReplaceReq.files['gateway/default.json']!);
     expect(replacedGatewayDoc.logicalModels[0]).toMatchObject({
       id: 'core',
@@ -1703,10 +1696,6 @@ describe('Gateway deployment-admin workflow', () => {
 
     await waitFor(() => expect(client.operations['config.bundle-apply']).toHaveBeenCalledTimes(2));
     const absentGwReq = vi.mocked(client.operations['config.bundle-apply']).mock.calls[1]![0];
-    expect(absentGwReq.expectedRevisions).toEqual({
-      'provider/absent-gw-local': null,
-      'gateway/default': null,
-    });
     const absentGwDoc = JSON.parse(absentGwReq.files['gateway/default.json']!);
     expect(absentGwDoc.requiredFeatures).toEqual(['gateway.routing.v1']);
     expect(absentGwDoc.logicalModels).toContainEqual(
@@ -1732,10 +1721,6 @@ describe('Gateway deployment-admin workflow', () => {
 
     await waitFor(() => expect(client.operations['config.bundle-apply']).toHaveBeenCalledTimes(3));
     const removedGwReq = vi.mocked(client.operations['config.bundle-apply']).mock.calls[2]![0];
-    expect(removedGwReq.expectedRevisions).toEqual({
-      'provider/removed-gw-local': null,
-      'gateway/default': removedRev,
-    });
     expect(JSON.parse(removedGwReq.files['gateway/default.json']!).requiredFeatures).toEqual([
       'gateway.routing.v1',
     ]);
@@ -1802,10 +1787,6 @@ describe('Gateway deployment-admin workflow', () => {
     await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
 
     await waitFor(() => expect(staleBundleApply).toHaveBeenCalledTimes(4));
-    expect(staleBundleApply.mock.calls[3]![0].expectedRevisions).toEqual({
-      'provider/stale-preset-local': null,
-      'gateway/default': REV_GATEWAY,
-    });
     // First reply lost -> repeat from the above-list notice returns 409 conflict.
     await user.click(await screen.findByRole('button', { name: 'Try the same change again' }));
     await waitFor(() => expect(staleBundleApply).toHaveBeenCalledTimes(5));
@@ -1855,10 +1836,6 @@ describe('Gateway deployment-admin workflow', () => {
     gatewayReadMode = 'absent';
     await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
     await waitFor(() => expect(staleBundleApply).toHaveBeenCalledTimes(6));
-    expect(staleBundleApply.mock.calls[5]![0].expectedRevisions).toEqual({
-      'provider/stale-preset-local': null,
-      'gateway/default': afterCoreRemovalRev,
-    });
   });
 
   it('rejects provider ids that cannot form a writable redacted API-key profile', async () => {
@@ -3113,7 +3090,6 @@ describe('Unified Gateway acceptance', () => {
     expect(screen.getByText(`Profile saved revision: ${REV_2}`)).toBeInTheDocument();
     expect(screen.getByText('Device login: not started')).toBeInTheDocument();
     expect(screen.getByText(/account card.*sign in if needed/i)).toBeVisible();
-    expect(apply.mock.calls[1]?.[0]?.expectedRevisionId).toBe(removedRev);
     expect(client.operations['provider-subscription.login-start']).not.toHaveBeenCalled();
     expect(client.operations['provider-subscription.account-status']).not.toHaveBeenCalledWith(
       expect.objectContaining({ accountSlotId: 'secondary' })
@@ -3405,8 +3381,6 @@ describe('Unified Gateway acceptance', () => {
         expect(apply).toHaveBeenCalledWith(
           expect.objectContaining({
             key: providerKey,
-            targetGeneration: TARGET_GEN,
-            expectedRevisionId: REV_PROVIDER,
             text: null,
             remove: true,
             expectedProviderKey: {
@@ -3476,7 +3450,6 @@ describe('Unified Gateway acceptance', () => {
     await waitFor(() => expect(apply).toHaveBeenCalled());
     const request = apply.mock.calls[0]![0];
     expect(request.key).toEqual(catalogKey);
-    expect(request.expectedRevisionId).toBeNull();
     expect(request.text).toContain('"gpt-demo"');
     expect(request.text).toContain('"input": 0');
     expect(client.operations['config.validate']).toHaveBeenCalledBefore(apply);
@@ -3723,7 +3696,6 @@ describe('Gateway save feedback during verification', () => {
     expect(save).toBeEnabled();
     await user.click(save);
     await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
-    expect(apply.mock.calls[1]?.[0].expectedRevisionId).toBe(REV_2);
     expect(JSON.parse(apply.mock.calls[1]?.[0].text)).not.toHaveProperty('titleLogicalModelId');
   });
 
@@ -3849,7 +3821,6 @@ describe('Authored Gateway settings (A-STO-43, DESIGN §9.12)', () => {
       const request = apply.mock.calls[0]![0];
       expect(request).toMatchObject({
         key: gatewayKey,
-        expectedRevisionId: REV_1,
       });
       expect(JSON.parse(request.text)).toEqual(expected);
     }
@@ -3947,7 +3918,6 @@ describe('Authored Gateway settings (A-STO-43, DESIGN §9.12)', () => {
       await user.click(save);
       await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
       const request = apply.mock.calls[0]![0];
-      expect(request.expectedRevisionId).toBe(REV_1);
       expect(JSON.parse(request.text)).toEqual(
         authored ? original : { ...original, titleLogicalModelId: 'off' }
       );
@@ -4026,8 +3996,6 @@ describe('Gateway dependency and routing completion', () => {
       const request = apply.mock.calls[0]![0];
       expect(request).toMatchObject({
         key: gatewayKey,
-        expectedRevisionId: REV_1,
-        targetGeneration: TARGET_GEN,
       });
       expect(JSON.parse(request.text).logicalModels[0]).toMatchObject({
         routes: edited,
@@ -4174,7 +4142,6 @@ describe('Gateway dependency and routing completion', () => {
     await waitFor(() => expect(apply).toHaveBeenCalled());
     expect(apply.mock.calls[0]![0]).toMatchObject({
       key: presetKey,
-      expectedRevisionId: REV_1,
     });
     const savedPreset = JSON.parse(apply.mock.calls[0]![0].text);
     expect(savedPreset.tiers.core).toEqual([
@@ -4255,8 +4222,6 @@ describe('Gateway dependency and routing completion', () => {
       await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
       expect(apply.mock.calls[0]![0]).toMatchObject({
         key: presetKey,
-        targetGeneration: TARGET_GEN,
-        expectedRevisionId: headRevisionId,
         remove: false,
       });
       expect(JSON.parse(apply.mock.calls[0]![0].text).tiers.core).toEqual([
@@ -4450,11 +4415,9 @@ describe('Gateway dependency and routing completion', () => {
         expect(readPreset).toHaveBeenCalledTimes(observation === 'automatic read' ? 2 : 3)
       );
       expect(apply).toHaveBeenCalledTimes(1);
-      expect(apply.mock.calls[0]![0].expectedRevisionId).toBe(revA);
       expect(JSON.parse(apply.mock.calls[0]![0].text).tiers.core).toEqual([backup, first]);
       await waitFor(() => expect(screen.getByRole('dialog')).toHaveTextContent(revC));
       await user.click(save());
-      expect(apply.mock.calls.map(([request]) => request.expectedRevisionId)).toEqual([revA]);
       expect(save()).toBeDisabled();
       expect(screen.getByLabelText('Provider, Primary')).toHaveValue(backup.provider);
       expect(screen.getByLabelText('Model, Primary')).toHaveValue(backup.model);
@@ -4473,7 +4436,6 @@ describe('Gateway dependency and routing completion', () => {
       await user.click(save());
       await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
       const saved = apply.mock.calls[1]![0];
-      expect(saved.expectedRevisionId).toBe(revC);
       expect(JSON.parse(saved.text).tiers).toEqual({
         core: [{ ...other, model: 'gemini-4-neon' }],
         pro: [backup],
@@ -4525,7 +4487,6 @@ describe('Gateway dependency and routing completion', () => {
     readCatalog.mockResolvedValue(source(readRev2, 350000));
     await user.click(save());
     await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
-    expect(apply.mock.calls[0]![0].expectedRevisionId).toBe(readRev1);
     expect(JSON.parse(apply.mock.calls[0]![0].text).providers).toEqual({
       openai: { models: { 'gpt-demo': JSON.parse(draft) } },
       other: { models: { 'other-model': { limit: { context: 150000 } } } },
@@ -4548,7 +4509,6 @@ describe('Gateway dependency and routing completion', () => {
     await user.paste('{"reasoning":false}');
     await user.click(save());
     await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
-    expect(apply.mock.calls[1]![0].expectedRevisionId).toBe(readRev2);
     expect(JSON.parse(apply.mock.calls[1]![0].text).providers).toEqual({
       openai: { models: { 'gpt-demo': { reasoning: false } } },
       other: { models: { 'other-model': { limit: { context: 350000 } } } },
@@ -4617,7 +4577,6 @@ describe('Gateway dependency and routing completion', () => {
     await user.click(save);
     await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
     const submitted = apply.mock.calls[0]![0];
-    expect(submitted.expectedRevisionId).toBe(REV_1);
     expect(JSON.parse(submitted.text)).toEqual({
       schemaVersion: 1,
       requiredFeatures: ['openkit.gateway-routing.v1'],
@@ -4703,7 +4662,6 @@ describe('Gateway dependency and routing completion', () => {
       await user.click(save());
       await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
       const saved = apply.mock.calls[0]![0];
-      expect(saved.expectedRevisionId).toBe(REV_2);
       const expected = structuredClone(source(REV_2, 'replacement').document!);
       (routing
         ? (expected.logicalModels as Array<{ routes: unknown }>)[0]!

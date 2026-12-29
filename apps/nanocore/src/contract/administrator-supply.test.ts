@@ -1310,21 +1310,10 @@ it('enforces administrator and workspace.configure authority on a Workspace bund
   ) as {
     items: Array<{ key: { kind: string; instanceId: string }; revisionId: string | null }>;
   };
-  const expectedRevisions = Object.fromEntries(
-    exported.manifest.documents.map((doc) => {
-      const slot = `${doc.kind}/${doc.instanceId}`;
-      const found = currentList.items.find(
-        (item) => item.key.kind === doc.kind && item.key.instanceId === doc.instanceId
-      );
-      return [slot, found?.revisionId ?? null];
-    })
-  );
   const bundleReqId = randomUUID();
   const bundlePayload = {
     scopeKind: 'workspace' as const,
     ownerId: workspaceId,
-    targetGeneration: offHead.targetGeneration,
-    expectedRevisions,
     manifest: exported.manifest,
     files: exported.files,
     dryRun: false,
@@ -1453,15 +1442,6 @@ it('enforces administrator and workspace.configure authority on a Workspace bund
   ) as {
     items: Array<{ key: { kind: string; instanceId: string }; revisionId: string | null }>;
   };
-  const restrictedExpectedRevisions = Object.fromEntries(
-    exported.manifest.documents.map((doc) => {
-      const slot = `${doc.kind}/${doc.instanceId}`;
-      const found = restrictedList.items.find(
-        (item) => item.key.kind === doc.kind && item.key.instanceId === doc.instanceId
-      );
-      return [slot, found?.revisionId ?? null];
-    })
-  );
   await setupCore.stop();
 
   await arrangePolicy(restrictedRoot, administrator.userId, prohibitAdminConfigure);
@@ -1487,8 +1467,6 @@ it('enforces administrator and workspace.configure authority on a Workspace bund
     {
       scopeKind: 'workspace',
       ownerId: workspaceId,
-      targetGeneration: restrictedOffHead.targetGeneration,
-      expectedRevisions: restrictedExpectedRevisions,
       manifest: exported.manifest,
       files: exported.files,
       dryRun: false,
@@ -1649,8 +1627,6 @@ it('requires human administrator identity for subscription single and bundle pub
   const subBundlePayload = {
     scopeKind: 'server' as const,
     ownerId: 'server',
-    targetGeneration: beforeBundle.targetGeneration,
-    expectedRevisions: { [`subscription/${subInstanceId}`]: beforeBundle.currentRevisionId },
     manifest: subManifest,
     files: subFiles,
     dryRun: false,
@@ -1859,8 +1835,6 @@ it('requires supply credential class for supply.catalog single and bundle public
   const serverBundlePayload = {
     scopeKind: 'server' as const,
     ownerId: 'server',
-    targetGeneration: serverHeadBeforeBundle.targetGeneration,
-    expectedRevisions: { 'supply.catalog/default': serverHeadBeforeBundle.currentRevisionId },
     manifest: serverSupplyManifest,
     files: serverSupplyFiles,
     dryRun: false,
@@ -1974,8 +1948,6 @@ it('requires supply credential class for supply.catalog single and bundle public
   const wsBundlePayload = {
     scopeKind: 'workspace' as const,
     ownerId: workspaceId,
-    targetGeneration: wsHeadBeforeBundle.targetGeneration,
-    expectedRevisions: { 'supply.catalog/default': wsHeadBeforeBundle.currentRevisionId },
     manifest: wsSupplyManifest,
     files: wsSupplyFiles,
     dryRun: false,
@@ -2162,8 +2134,6 @@ async function assertExportMatches(
 }
 
 function buildServerBundle(
-  targetGeneration: string,
-  expectedRevisions: Record<string, string | null>,
   entries: ReadonlyArray<{
     readonly kind: string;
     readonly instanceId: string;
@@ -2188,8 +2158,6 @@ function buildServerBundle(
     requestId: randomUUID(),
     scopeKind: 'server' as const,
     ownerId: 'server',
-    targetGeneration,
-    expectedRevisions,
     manifest: { schemaVersion: 1, scopeKind: 'server' as const, requiredFeatures: [], documents },
     files,
     bindings: { credentials: {}, principals: {}, resources: {} },

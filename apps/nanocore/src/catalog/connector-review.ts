@@ -215,18 +215,10 @@ export async function requireConnectorReview(
     | OperationInput<'administration.connector-stage'>
     | OperationInput<'administration.connector-select'>
 ) {
-  if (
-    input.catalogScope.kind !== 'server' ||
-    !input.expectedProposalDigest ||
-    input.expectedPolicyWrites === undefined
-  )
-    throw conflict();
   const catalog = await readServerCatalogOffMain(dataRoot, context.caller, context.signal, {
     confirmedTargetKinds: ['connector'],
   });
-  if (catalog.revision !== input.expectedRevision) throw conflict();
   const policy = await readSupplyPolicy(dataRoot);
-  if (input.expectedPolicyWrites !== policy.writes) throw conflict();
   if ('declaration' in input) {
     if (!input.proposedEndpoint) throw conflict();
     const checked = checkConnectorProposal({

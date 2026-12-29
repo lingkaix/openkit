@@ -4,8 +4,6 @@ import {
   ActivateWorkerEnvironmentRequestSchema,
   type ActivateWorkerEnvironmentResponse,
   ActivateWorkerEnvironmentResponseSchema,
-  type RetainedActivateWorkerEnvironmentResponse,
-  RetainedActivateWorkerEnvironmentResponseSchema,
   type WorkerEnvironmentAffectedStorage,
   type WorkerEnvironmentCandidateRef,
   type WorkerEnvironmentConfiguration,
@@ -78,8 +76,6 @@ export interface PublishSelectedAgentConfigInput {
   readonly caller: StorageCaller;
   readonly requestId: string;
   readonly agentId: string;
-  readonly expectedRevisionId: string;
-  readonly targetGeneration: string;
   readonly text: string;
   readonly reason: string;
   readonly expectedWorkerStorage?: readonly WorkerEnvironmentAffectedStorage[] | undefined;
@@ -133,11 +129,9 @@ export async function publishSelectedAgentConfigurationOffMain(
       serverMode: mode === 'server',
       requestId: input.requestId,
       key,
-      expectedRevisionId: input.expectedRevisionId,
       text: input.text,
       remove: false,
       reason: input.reason,
-      targetGeneration: input.targetGeneration,
       rollbackSourceRevisionId: null,
       approvedCandidateId: null,
       ...(input.expectedWorkerStorage && input.expectedWorkerStorage.length > 0
@@ -422,8 +416,6 @@ export function createWorkerEnvironmentActivation(
             caller: context.caller,
             requestId: deterministicActivationConfigRequestId(request.requestId),
             agentId: request.target.agentId,
-            expectedRevisionId: request.configuration.expectedRevision,
-            targetGeneration: request.configuration.targetGeneration,
             text: recheckedUpdate.text,
             reason: `Activate Worker environment image ${inspection.imageDigest} for Agent ${request.target.agentId}`,
             ...(request.replaceNow && request.affectedStorage.length > 0
@@ -557,30 +549,6 @@ export function createWorkerEnvironmentActivation(
       return parseActivationResultBody(recorded.responseBodyJson, request);
     },
   };
-}
-
-/** Decodes one stored immutable activation result Artifact for read-only evidence inspection (preserving pre-9007 Artifacts). */
-export function parseRetainedActivationResultBody(
-  bodyJson: string
-): RetainedActivateWorkerEnvironmentResponse {
-  let value: unknown;
-  try {
-    value = JSON.parse(bodyJson);
-  } catch (cause) {
-    throw new WorkerEnvironmentOperationError(
-      'recovery_required',
-      'Activation result Artifact is invalid.',
-      { cause }
-    );
-  }
-  const parsed = RetainedActivateWorkerEnvironmentResponseSchema.safeParse(value);
-  if (!parsed.success || JSON.stringify(parsed.data) !== bodyJson) {
-    throw new WorkerEnvironmentOperationError(
-      'recovery_required',
-      'Activation result Artifact is inconsistent.'
-    );
-  }
-  return parsed.data;
 }
 
 function parseActivationResultBody(
@@ -862,10 +830,6 @@ function canonicalCandidateFacts(input: {
 }) {
   return {
     affectedStorage: canonicalWorkerEnvAffectedStorage(input.affectedStorage),
-    configuration: {
-      expectedRevision: input.configuration.expectedRevision,
-      targetGeneration: input.configuration.targetGeneration,
-    },
     replaceNow: input.replaceNow
       ? {
           prompt: input.replaceNow.prompt,
@@ -1044,7 +1008,6 @@ export async function planWorkerImageSelection(input: {
   }
   const { text } = await prepareAgentConfigurationUpdate(
     readSelectedAgentConfig,
-    { expectedRevision: selected.revisionId, targetGeneration: selected.targetGeneration },
     { kind: 'agent', agentId: agent.id },
     { digest },
     signal
@@ -1059,8 +1022,6 @@ export async function planWorkerImageSelection(input: {
         {
           requestId,
           agentId: agent.id,
-          expectedRevisionId: selected.revisionId,
-          targetGeneration: selected.targetGeneration,
           targetImageDigest: digest,
           text,
           reason: `Automatic Worker image selection ${digest} for Agent ${agent.id} under standing grant ${permission.statementId}`,
