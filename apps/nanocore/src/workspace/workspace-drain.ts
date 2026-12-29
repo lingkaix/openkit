@@ -98,8 +98,7 @@ function unfinishedTasks(tx: StorageReadTx, workspaceId: string) {
     for (const [id, task] of Object.entries(tasks)) {
       if (task.taskId !== id || task.threadId !== threadId || task.workspaceId !== workspaceId)
         unreadable();
-      if (task.cleanup_unresolved || !['Completed', 'Cancelled', 'Failed'].includes(task.state))
-        count++;
+      if (!['Completed', 'Cancelled', 'Failed'].includes(task.state)) count++;
     }
   }
   return count;
