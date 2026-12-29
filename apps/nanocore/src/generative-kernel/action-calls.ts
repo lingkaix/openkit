@@ -761,27 +761,36 @@ export function createActionCalls(
     let writeRecorded = false;
     // An adapter may reduce an admission refusal to a generic denial. Keep only our own stop.
     let loginStopped = false;
+    const checkCurrent = async () => {
+      context.signal?.throwIfAborted();
+      const live = await proposal(runtime, input, operation, context);
+      if (
+        !isDeepStrictEqual(live.decision.invalidatingFacts, decision.invalidatingFacts) ||
+        !isDeepStrictEqual(
+          live.decision.decisionEvidence.subject,
+          decision.decisionEvidence.subject
+        ) ||
+        !isDeepStrictEqual(live.requirement, requirement) ||
+        !isDeepStrictEqual(live.binding, binding) ||
+        live.decision.decisionEvidence.matchedExceptionStatementId !==
+          decision.decisionEvidence.matchedExceptionStatementId
+      )
+        throw stale();
+      if (live.resolved.loginRequired) {
+        if (context.kind === 'worker') await reviewWorker(true);
+        loginStopped = true;
+        throw new ActionLoginRequiredError(writeRecorded ? 'unknown' : 'failed');
+      }
+    };
     const current = {
       ...context,
       recheckAdmission: async () => {
-        context.signal?.throwIfAborted();
-        const live = await proposal(runtime, input, operation, context);
-        if (
-          !isDeepStrictEqual(live.decision.invalidatingFacts, decision.invalidatingFacts) ||
-          !isDeepStrictEqual(
-            live.decision.decisionEvidence.subject,
-            decision.decisionEvidence.subject
-          ) ||
-          !isDeepStrictEqual(live.requirement, requirement) ||
-          !isDeepStrictEqual(live.binding, binding) ||
-          live.decision.decisionEvidence.matchedExceptionStatementId !==
-            decision.decisionEvidence.matchedExceptionStatementId
-        )
-          throw stale();
-        if (live.resolved.loginRequired) {
-          if (context.kind === 'worker') await reviewWorker(true);
-          loginStopped = true;
-          throw new ActionLoginRequiredError(writeRecorded ? 'unknown' : 'failed');
+        try {
+          await checkCurrent();
+        } catch (error) {
+          // Withholding a recorded write cannot turn its winning receipt into a failed call.
+          if (writeRecorded && !(error instanceof ActionLoginRequiredError)) throw recovery();
+          throw error;
         }
       },
     };
@@ -858,12 +867,13 @@ export function createActionCalls(
           )
     ).catch(async (error: unknown) => {
       if (!loginStopped && !(error instanceof ActionLoginRequiredError)) throw error;
+      // A wrapped refusal during discovery still precedes the write. Only the Action's
+      // dispatch decision can establish an uncertain effect after a local stop.
       const unknown =
         operation === 'action.call' &&
         (writeRecorded ||
-          !(error instanceof OperationError) ||
-          error.code === 'outcome_unknown' ||
-          error.code === 'recovery_required');
+          (error instanceof OperationError &&
+            (error.code === 'outcome_unknown' || error.code === 'recovery_required')));
       try {
         await current.recheckAdmission();
       } catch (refusal) {
