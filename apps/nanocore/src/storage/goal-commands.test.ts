@@ -279,7 +279,8 @@ it('A-PRT-59: editing an affected card invalidates the entire change, not only t
   expect(recorded(await read())).toEqual(recorded(before));
 });
 
-it('A-PRT-59: revising the Goal intent invalidates a proposed card creation', async () => {
+// A-PRT-59
+it('revising the Goal intent invalidates a proposed card creation', async () => {
   const { call, address, read, propose } = await goalTeam();
   const change = await propose([add('Draw maps')]);
   expect(change.request.exactIntent.intentRevision).toBe(change.view.goal.intentRevision);
@@ -298,7 +299,8 @@ it('A-PRT-59: revising the Goal intent invalidates a proposed card creation', as
   expect(recorded(await read())).toEqual(recorded(before));
 });
 
-it('A-PRT-59: editing the parent invalidates a proposed child card creation', async () => {
+// A-PRT-59
+it('editing the parent invalidates a proposed child card creation', async () => {
   const { call, address, read, propose } = await goalTeam();
   const {
     cards: [{ cardId, revision }],
