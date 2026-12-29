@@ -563,6 +563,18 @@ test('Shrink-only baseline evaluation and --update cover sandbox-delete-effect a
   });
 });
 
+// Workspace exports no longer carry host Git configuration or push records.
+for (const [file, source] of [
+  ['workspace-archive-history.ts', 'export {};'],
+  ['index.ts', 'export const ArchivedGitPushRecordSchema = {};'],
+]) {
+  test(`production rejects the retired Git archive schema in ${file}`, () => {
+    withTree({ [`packages/app-api-schemas/src/${file}`]: source }, (root) => {
+      assert.throws(() => analyzeStructure(root), /retired Git archive schema/);
+    });
+  });
+}
+
 test('missing docs/core/module-map.json fails closed and names the file and owner', () => {
   withTree(
     {

@@ -462,6 +462,12 @@ function isProduction(name) {
 }
 
 function inspectFile(source, rel, ctx) {
+  if (
+    rel === 'packages/app-api-schemas/src/workspace-archive-history.ts' ||
+    /\bArchivedGitPushRecordSchema\b/u.test(source.text)
+  ) {
+    throw Error(`${rel}: retired Git archive schema. Allowed modules: []`);
+  }
   const anons = new Map();
   const isMultiModule = ctx.bridgeFiles.has(rel);
   const file = {
