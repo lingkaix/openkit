@@ -200,6 +200,32 @@ test('private additions check each introduced commit and never reflect the path 
   assert.deepEqual(additions(r, { before: after, after: head }), blocked);
 });
 
+test('private additions skip generated content but check source lines and generated names', (t) => {
+  const r = repository(t);
+  r.git('update-ref', 'refs/remotes/origin/main', r.base);
+  const cli = join(r.dir, 'skills/openkit-ops/scripts');
+  const schemas = join(r.dir, 'packages/protocol/generated/json-schema');
+  mkdirSync(cli, { recursive: true });
+  mkdirSync(schemas, { recursive: true });
+  writeFileSync(join(cli, 'openkit'), 'dummy.value\n');
+  writeFileSync(join(schemas, 'turn.schema.json'), '"dummy.value"\n');
+  const generated = r.commit('generated outputs');
+  const branch = {
+    before: '0'.repeat(40),
+    after: generated,
+    repository: { default_branch: 'main' },
+  };
+  assert.deepEqual(additions(r, branch), { status: 0, outcome: '' });
+
+  const blocked = { status: 1, outcome: 'Private addition detected' };
+  writeFileSync(join(r.dir, 'skills/openkit-cli.mjs'), 'dummy.value\n');
+  const source = r.commit('source');
+  assert.deepEqual(additions(r, { before: generated, after: source }), blocked);
+  writeFileSync(join(schemas, 'dummy.value.json'), '{}\n');
+  const named = r.commit('named schema');
+  assert.deepEqual(additions(r, { before: source, after: named }), blocked);
+});
+
 test('missing configuration blocks every branch and missing history never passes', (t) => {
   const r = repository(t);
   const push = { before: r.base, after: r.base, ref: 'refs/heads/main' };

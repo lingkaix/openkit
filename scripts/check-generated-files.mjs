@@ -3,16 +3,22 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
 
 const defaultRoot = fileURLToPath(new URL('../', import.meta.url));
 const cliBundle = 'skills/openkit-ops/scripts/openkit';
 const schemaDirectory = 'packages/protocol/generated/json-schema';
+const isSchema = (name) => name.endsWith('.json');
+
+/** The private additions workflow reads these Git paths without installing build dependencies. */
+export function isGeneratedFile(path) {
+  return path === cliBundle || (posix.dirname(path) === schemaDirectory && isSchema(path));
+}
 
 /** Builds the administrator CLI in memory and reports drift of its checked-in bytes. */
 export async function administratorCliFailure(root) {
+  const { build } = await import('esbuild');
   const inspected = readFileSync(join(root, cliBundle));
   const generated = await build({
     absWorkingDir: root,
@@ -53,14 +59,10 @@ export function protocolJsonSchemaFailures(root) {
       ];
     }
 
-    const generatedNames = readdirSync(temporary)
-      .filter((name) => name.endsWith('.json'))
-      .sort();
+    const generatedNames = readdirSync(temporary).filter(isSchema).sort();
     const checkedInDirectory = join(root, schemaDirectory);
     const checkedInNames = existsSync(checkedInDirectory)
-      ? readdirSync(checkedInDirectory)
-          .filter((name) => name.endsWith('.json'))
-          .sort()
+      ? readdirSync(checkedInDirectory).filter(isSchema).sort()
       : [];
     const generatedSet = new Set(generatedNames);
     const checkedInSet = new Set(checkedInNames);

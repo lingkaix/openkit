@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /** Read submitted Git objects as data. Neither paths, terms nor Git errors belong in the log. */
 import { comparison } from './changed-lines.mjs';
-import { gitNames, readGit } from './check-secrets.mjs';
+import { isGeneratedFile } from './check-generated-files.mjs';
+import { readGit } from './check-secrets.mjs';
 
 /** An addition removed later in a push is still present in its history. */
 function containsAddition(root, terms) {
@@ -22,9 +23,19 @@ function containsAddition(root, terms) {
       `${revision}^`,
       revision,
     ];
-    const paths = readGit(root, [...diff, '--name-only', '--diff-filter=AR', '-z']);
-    if (gitNames(paths).some(matches)) return true;
-    const patch = readGit(root, [...diff, '-U0']);
+    const entries = readGit(root, [...diff, '--name-status', '--diff-filter=AMRT', '-z']).split(
+      '\0'
+    );
+    const exclusions = [];
+    for (let i = 0; entries[i]; ) {
+      const status = entries[i++];
+      const renamed = status.startsWith('R');
+      if (renamed) i++; // Skip the old name.
+      const path = entries[i++];
+      if ((renamed || status === 'A') && matches(path)) return true;
+      if (isGeneratedFile(path)) exclusions.push(`:(exclude,literal)${path}`);
+    }
+    const patch = readGit(root, [...diff, '-U0', '--', ...exclusions]);
     let inHunk = false;
     for (const line of patch.split('\n')) {
       if (line.startsWith('diff --git ')) inHunk = false;
