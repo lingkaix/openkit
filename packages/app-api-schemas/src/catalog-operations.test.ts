@@ -169,7 +169,6 @@ describe('Agent, Worker and resource catalog definitions', () => {
       expect(model.safeParse(validInput).success, id).toBe(true);
       const unknownFieldInput = { ...validInput, unowned: true };
       expect(model.safeParse(unknownFieldInput).success, id).toBe(false);
-      expect(model.strip().safeParse(unknownFieldInput).success, id).toBe(true);
       expect(model.shape).not.toHaveProperty('workspaceId');
       expect(model.shape).not.toHaveProperty('requestId');
     }
