@@ -342,6 +342,10 @@ function main() {
             'session/nanocore_session.rs',
             /\b(?:EFFECT_PATHS|poll_effect_command|submit_effect_result|submit_file_export_result|submit_workspace_collect_result|fetch_image_build_input)\b/u,
           ],
+          [
+            'session/nanocore_session.rs',
+            /Desired\(Box<crate::contract::HostDesiredSet>, String\)/u,
+          ],
           ['exec_core/host_control.rs', /\bcompute_admission_budget\b/u],
           ['exec_core/kernel.rs', /\b(?:decide_desired_with_budgets|core_remaining_ms)\b/u],
         ];
