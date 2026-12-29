@@ -53,6 +53,7 @@ import { createDataRootAdminOperationImplementations } from '../workspace/data-r
 import { sealDataRootBackup } from '../workspace/data-root-backup.js';
 import { captureDataRoot } from '../workspace/data-root-capture.js';
 import { prepareDatabases } from './boot-preparation.js';
+import { databasePathIsAtRest } from './cold-databases.js';
 import { controlStoreFor } from './control-store.js';
 import {
   getCoreStorageClient,
@@ -888,5 +889,113 @@ describe('at-rest close after a lost storage worker', () => {
     );
     expect(afterRestart).toEqual({ id: walUserId, display_name: 'WalUser' });
     expect(sidecarPresent(corePath)).toBe(false);
+  });
+
+  it('keeps core.sqlite closed and free of WAL and SHM sidecars across pending Workspace prune batches, Workspace opens, and Workspace reads while core is held, waiting until release or refusing on abort', async () => {
+    const corePath = coreDbPath(fixture.dataRoot);
+    const wsWriteTarget = await workspaceTarget(fixture.dataRoot, fixture.workspaceId, {
+      access: 'write',
+    });
+    const wsReadTarget = await workspaceTarget(fixture.dataRoot, fixture.workspaceId, {
+      access: 'read',
+    });
+
+    // Warm Core and the Workspace so both are open, then enqueue a real Workspace write
+    // (which schedules a setImmediate prune batch on the worker) immediately followed by
+    // holding core in the same worker queue turn so the prune pass runs while core is held.
+    await root().openDb(wsWriteTarget);
+    expect(sidecarPresent(corePath)).toBe(true);
+
+    const writePromise = root().write(wsWriteTarget, auditStorageOperations.ops.record, {
+      dbKey: wsWriteTarget.dbKey,
+      event: prepareAuditEvent({
+        workspaceId: fixture.workspaceId,
+        action: 'probe',
+        outcome: 'succeeded',
+        summary: 'Schedule Workspace prune pass before Core hold.',
+      }),
+    });
+    let pruneBarrierRan = false;
+    await root().withDatabaseHold('core', async () => {
+      // Flush the worker event loop (including any setImmediate prune pass) via an independent
+      // non-held queue round-trip rather than a timer sleep.
+      await root().closeDb('server-knowledge');
+      await settle();
+      expect(sidecarPresent(corePath)).toBe(false);
+      expect(await databasePathIsAtRest(corePath)).toBe(true);
+      pruneBarrierRan = true;
+    });
+    await writePromise;
+    expect(pruneBarrierRan).toBe(true);
+
+    // Close the Workspace handle so the next open/read must consult Core selection, then hold core
+    // and overlap a waiting Workspace open, a waiting Workspace read, and an aborted Workspace read.
+    await root().closeDb(wsWriteTarget.dbKey);
+    expect(sidecarPresent(workspacePath())).toBe(false);
+
+    let openSettled = false;
+    let readSettled = false;
+    let openPromise!: Promise<void>;
+    let readPromise!: Promise<unknown>;
+
+    await root().withDatabaseHold('core', async () => {
+      expect(sidecarPresent(corePath)).toBe(false);
+      expect(await databasePathIsAtRest(corePath)).toBe(true);
+
+      const abortController = new AbortController();
+      openPromise = root()
+        .openDb(wsReadTarget)
+        .then(() => {
+          openSettled = true;
+        });
+      readPromise = root()
+        .read(wsReadTarget, configStorageOperations.ops.listHeads, {
+          scopeKind: 'workspace',
+          ownerId: fixture.workspaceId,
+          includeRemoved: true,
+        })
+        .then((heads) => {
+          readSettled = true;
+          return heads;
+        });
+      const abortedRead = root().read(
+        wsReadTarget,
+        configStorageOperations.ops.listHeads,
+        {
+          scopeKind: 'workspace',
+          ownerId: fixture.workspaceId,
+          includeRemoved: true,
+        },
+        { signal: abortController.signal }
+      );
+
+      // Independent worker queue barrier proves the worker already processed the concurrent
+      // Workspace open and read messages while core stayed held and closed at rest.
+      await root().closeDb('server-knowledge');
+      await settle();
+      expect(openSettled).toBe(false);
+      expect(readSettled).toBe(false);
+      expect(sidecarPresent(corePath)).toBe(false);
+      expect(await databasePathIsAtRest(corePath)).toBe(true);
+
+      abortController.abort();
+      await expect(abortedRead).rejects.toMatchObject(ADMISSION_REFUSED);
+      await root().closeDb('server-knowledge');
+      await settle();
+      expect(sidecarPresent(corePath)).toBe(false);
+      expect(await databasePathIsAtRest(corePath)).toBe(true);
+    });
+
+    // Once core is released, both waiting Workspace operations complete normally and shutdown proves clean.
+    await openPromise;
+    const heads = await readPromise;
+    expect(openSettled).toBe(true);
+    expect(readSettled).toBe(true);
+    expect(Array.isArray(heads)).toBe(true);
+    await expect(
+      shutdownCoreStorageClient(fixture.dataRoot, { drain: true })
+    ).resolves.toBeUndefined();
+    expect(sidecarPresent(corePath)).toBe(false);
+    expect(sidecarPresent(workspacePath())).toBe(false);
   });
 });
