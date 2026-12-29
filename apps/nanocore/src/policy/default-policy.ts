@@ -593,6 +593,24 @@ export const UNRESTRICTED_MUTATING_OPERATIONS: ReadonlySet<MutatingApiOperationI
   UNRESTRICTED_MUTATING_OPERATION_IDS
 );
 
+function configBundleMemberKinds(input: Readonly<Record<string, unknown>>): readonly string[] {
+  const manifest = input.manifest;
+  if (typeof manifest !== 'object' || manifest === null) return [];
+  const documents = (manifest as { documents?: unknown }).documents;
+  if (!Array.isArray(documents)) return [];
+  const kinds: string[] = [];
+  for (const doc of documents) {
+    if (
+      typeof doc === 'object' &&
+      doc !== null &&
+      typeof (doc as { kind?: unknown }).kind === 'string'
+    ) {
+      kinds.push((doc as { kind: string }).kind);
+    }
+  }
+  return kinds;
+}
+
 /** Independent associations for client, role, and credential ceilings. Resource authority is still required. */
 export function entryClasses({
   operationId,
@@ -620,18 +638,25 @@ export function entryClasses({
   };
   const classes: [string, boolean][] = [];
   if (operationId !== null) {
+    const applyKind =
+      operationId === 'config.apply' && typeof input.key === 'object' && input.key !== null
+        ? (input.key as { kind?: unknown }).kind
+        : undefined;
+    const bundleMemberKinds =
+      operationId === 'config.bundle-apply' ? configBundleMemberKinds(input) : [];
     const runtimeSupply =
       (RUNTIME_FILE_SUPPLY_BY_KIND.some((id) => id === operationId) &&
         (input.kind === 'gateway' || input.kind === 'provider')) ||
       (operationId === 'config.apply' &&
-        typeof input.key === 'object' &&
-        input.key !== null &&
-        ((input.key as { kind?: unknown }).kind === 'gateway' ||
-          (input.key as { kind?: unknown }).kind === 'provider')) ||
-      (operationId === 'config.bundle-apply' && input.scopeKind === 'server');
+        (applyKind === 'gateway' || applyKind === 'provider' || applyKind === 'supply.catalog')) ||
+      (operationId === 'config.bundle-apply' &&
+        (input.scopeKind === 'server' || bundleMemberKinds.includes('supply.catalog')));
+    const runtimeIdentity =
+      (operationId === 'config.apply' && applyKind === 'subscription') ||
+      (operationId === 'config.bundle-apply' && bundleMemberKinds.includes('subscription'));
     if (SUPPLY_OPERATIONS.has(operationId) || runtimeSupply)
       classes.push(['administrator', administrator], ['supply', human || delegatedAdmin]);
-    if (IDENTITY_ENTRY_OPERATIONS.has(operationId)) {
+    if (IDENTITY_ENTRY_OPERATIONS.has(operationId) || runtimeIdentity) {
       const bootstrapEnrollment =
         operationId === 'nanohost.enroll' &&
         serverAdmin &&

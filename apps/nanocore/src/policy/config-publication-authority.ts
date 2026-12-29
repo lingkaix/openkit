@@ -401,6 +401,7 @@ export interface ConfigPublicationAuthorityInput {
   readonly scopeKind: ConfigScopeKind;
   readonly ownerId: string;
   readonly key: ConfigEntityKey | null;
+  readonly memberKeys?: readonly ConfigEntityKey[] | undefined;
   readonly requestId: string;
 }
 
@@ -537,7 +538,15 @@ function currentAuthority(ctx: StorageReadContext, input: ConfigPublicationAutho
         ? readAccessTokenActor(reader, actor)
         : { kind: 'user', id: actor.userId }
     ) ||
-    !permitsNativeEntryInTx(core, actor, operation, key ? { key } : { scopeKind })
+    !permitsNativeEntryInTx(core, actor, operation, key ? { key } : { scopeKind }) ||
+    (input.memberKeys !== undefined &&
+      input.memberKeys.some(
+        (memberKey) =>
+          !ConfigEntityKeySchema.safeParse(memberKey).success ||
+          memberKey.scopeKind !== scopeKind ||
+          memberKey.ownerId !== ownerId ||
+          !permitsNativeEntryInTx(core, actor, 'config.apply', { key: memberKey })
+      ))
   )
     refuse('config-publication-caller');
   const entry = evaluateWithClientAuthority(
@@ -575,7 +584,10 @@ export function authorizeConfigPublicationInTx(
   input: ConfigPublicationAuthorityInput
 ): ConfigPublicationGrant {
   const authority = currentAuthority(ctx, input);
+  const core = ctx.scope === 'core' ? ctx.tx : ctx.coreTx;
+  const actor = toRuntimeActor(input.actor);
   const checked = new Map<string, string>();
+  const checkedKeys: ConfigEntityKey[] = [];
   const { actorRef, operation, requestId, scopeKind } = input;
   let writing = false;
   let commandHash: string | undefined;
@@ -601,8 +613,12 @@ export function authorizeConfigPublicationInTx(
         (member.removesChannelRefusal && key.kind !== 'workspace.settings')
       )
         refuse('config-publication-member');
+      if (!core || !permitsNativeEntryInTx(core, actor, 'config.apply', { key })) {
+        refuse('config-publication-caller');
+      }
       commandHash = member.inputHash;
       checked.set(id, policyDigest(member));
+      checkedKeys.push(key);
     },
     record(write, member) {
       const id = policyDigest(member.key);
@@ -682,7 +698,17 @@ export function authorizeConfigPublicationInTx(
       return { decisionId, auditEventId };
     },
     beforeCommit() {
-      if (checked.size || !isDeepStrictEqual(authority, currentAuthority(ctx, input)))
+      const finalInput =
+        checkedKeys.length > 0
+          ? {
+              ...input,
+              memberKeys:
+                input.memberKeys && input.memberKeys.length > 0
+                  ? [...input.memberKeys, ...checkedKeys]
+                  : checkedKeys,
+            }
+          : input;
+      if (checked.size || !isDeepStrictEqual(authority, currentAuthority(ctx, finalInput)))
         refuse('config-publication-changed');
     },
   };

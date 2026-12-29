@@ -934,6 +934,7 @@ async function permitsCaller(
       confirmCascadeDigest: input.confirmCascadeDigest,
       ...(input.key !== undefined ? { key: input.key } : {}),
       ...(input.scopeKind !== undefined ? { scopeKind: input.scopeKind } : {}),
+      ...(input.manifest !== undefined ? { manifest: input.manifest } : {}),
     },
     actor: entry.kind === 'public' ? entry.actor : null,
     modelRole: modelRoleOf(entry),

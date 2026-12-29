@@ -2557,6 +2557,51 @@ function makeOrderedSingleApplySpec<TFamily extends 'core' | 'workspace' | 'user
   };
 }
 
+function extractBundleMemberKeys(input: BundleApplyPayload): readonly ConfigEntityKey[] {
+  const parsed = ConfigBundleManifestV1Schema.safeParse(input.manifest);
+  if (!parsed.success) return [];
+  return parsed.data.documents.map((doc) => ({
+    scopeKind: input.scopeKind,
+    ownerId: input.ownerId,
+    kind: doc.kind,
+    instanceId: doc.instanceId,
+  }));
+}
+
+function collectBundleReplayMemberKeysInTx(
+  tx: StorageReadTx,
+  input: BundleApplyPayload
+): readonly ConfigEntityKey[] {
+  const keys = new Map<string, ConfigEntityKey>();
+  for (const key of extractBundleMemberKeys(input)) {
+    keys.set(`${key.kind}/${key.instanceId}`, key);
+  }
+  if (hasConfigTables(tx)) {
+    const prefix = `${bundleCommandRequestKey(input)}:`;
+    const rows = tx.all<{ readonly kind: string; readonly instance_id: string }>(
+      `SELECT DISTINCT kind, instance_id
+       FROM config_revisions
+       WHERE scope_kind = ? AND owner_id = ? AND substr(request_key, 1, ?) = ?`,
+      input.scopeKind,
+      input.ownerId,
+      prefix.length,
+      prefix
+    );
+    for (const row of rows) {
+      const parsed = ConfigEntityKeySchema.safeParse({
+        scopeKind: input.scopeKind,
+        ownerId: input.ownerId,
+        kind: row.kind,
+        instanceId: row.instance_id,
+      });
+      if (parsed.success) {
+        keys.set(`${parsed.data.kind}/${parsed.data.instanceId}`, parsed.data);
+      }
+    }
+  }
+  return [...keys.values()];
+}
+
 function makeOrderedBundleApplySpec<TFamily extends 'core' | 'workspace' | 'user'>(
   family: TFamily,
   expectedScope: ConfigScopeKind
@@ -2592,6 +2637,7 @@ function makeOrderedBundleApplySpec<TFamily extends 'core' | 'workspace' | 'user
         scopeKind: input.scopeKind,
         ownerId: input.ownerId,
         key: null,
+        memberKeys: extractBundleMemberKeys(input),
         requestId: input.requestId,
       });
       return { allowed: true as const, grant };
@@ -2625,6 +2671,7 @@ function makeOrderedBundleApplySpec<TFamily extends 'core' | 'workspace' | 'user
           scopeKind: input.scopeKind,
           ownerId: input.ownerId,
           key: null,
+          memberKeys: collectBundleReplayMemberKeysInTx(ctx.tx, input),
           requestId: input.requestId,
         });
         // On a live receipt, verify complete durable proof AFTER current authorization and BEFORE
