@@ -984,7 +984,7 @@ test.describe('isolated Web stack teardown safety (inert spies)', () => {
   });
 
   test('setInitialServerBrowserOrigin bounds a stalled SIGTERM-ignoring operator and confirms process exit before returning', async () => {
-    let spawnedPid: number | undefined;
+    let spawnedChild: ReturnType<typeof spawn> | undefined;
     let stopConfirmed = 0;
     let uncertainStop = 0;
 
@@ -1002,7 +1002,7 @@ test.describe('isolated Web stack teardown safety (inert spies)', () => {
               stdio: options.stdio,
             }
           );
-          spawnedPid = child.pid;
+          spawnedChild = child;
           return child;
         },
         onStopConfirmed: () => {
@@ -1014,11 +1014,11 @@ test.describe('isolated Web stack teardown safety (inert spies)', () => {
       })
     ).rejects.toThrow(/timed out after 150ms/);
 
-    expect(spawnedPid).toBeGreaterThan(0);
+    expect(spawnedChild?.pid).toBeGreaterThan(0);
     expect(stopConfirmed).toBe(1);
     expect(uncertainStop).toBe(0);
-    // Positively confirm the stalled operator process is gone after rejection.
-    expect(() => process.kill(spawnedPid!, 0)).toThrow(/ESRCH/);
+    // Positively confirm the stalled operator process has exited (reaped after SIGKILL on POSIX).
+    expect(spawnedChild?.exitCode !== null || spawnedChild?.signalCode !== null).toBe(true);
   });
 
   test('setInitialServerBrowserOrigin uncertain exit retains data roots while teardown still stops Web', async () => {
