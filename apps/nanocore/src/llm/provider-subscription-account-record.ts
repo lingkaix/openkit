@@ -53,10 +53,7 @@ export function sameSubscriptionAccountPair(
  * (S2 §4.7); a missing observation row never grants access and a conflicting pair fails closed.
  */
 export function classifyProviderSubscriptionAccountPair(
-  record: Pick<
-    ProviderSubscriptionAccountRecord,
-    'subscriptionProviderId' | 'accountSlotId'
-  > | null,
+  record: ProviderSubscriptionAccountPair | null,
   known: ReadonlyMap<string, KnownServerSecret>,
   pair: ProviderSubscriptionAccountPair
 ):

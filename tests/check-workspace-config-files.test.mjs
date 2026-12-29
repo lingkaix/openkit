@@ -146,8 +146,12 @@ test('repository production sources satisfy the config file single-owner guard',
 });
 
 test('blocks retired file configuration operations, services and loaders in production', () => {
+  const account = 'apps/nanocore/src/llm/provider-subscription-account-record.ts';
   const config = 'apps/nanocore/src/config';
   for (const [path, text] of [
+    [account, 'readProviderSubscriptionAccountRecordFromDisk(root, pair)'],
+    [account, 'requireProviderSubscriptionAccountRecordFromDisk(root, pair)'],
+    [account, 'parseProviderSubscriptionAccountRecord(document)'],
     [`${config}/runtime-config-files.ts`, ''],
     [`${config}/configuration-candidate.ts`, 'AuthoredAgentConfigSchema.safeParse(document)'],
     [`${config}/configuration-apply.ts`, 'prepared.current.read.file.id'],
