@@ -255,6 +255,22 @@ function main() {
         checkLifecycleRepository();
         checkCoreBuild();
         const coreSource = 'apps/nanocore/src';
+        const retiredAppBindings = [
+          [
+            `${coreSource}/openapi.ts`,
+            "definition.mutating && 'requestId' in definition.inputSchema.shape",
+          ],
+          [
+            'packages/app-api-schemas/src/thread-operations.ts',
+            'inputSchema: UpdateThreadRequestSchema,',
+          ],
+        ].filter(([file, binding]) =>
+          readFileSync(join(REPO_ROOT, file), 'utf8').includes(binding)
+        );
+        if (retiredAppBindings.length)
+          throw Error(
+            `Retired App API bindings: ${retiredAppBindings.map(([file, binding]) => `${file}: ${binding}`).join(', ')}. Allowed modules: []`
+          );
         const retiredDefinitionLookups = [
           ['runtime/tool-definition-review.ts', 'definitionSnapshotId(serverId, acceptedDigest)'],
           ['runtime/team-tools.ts', "sha256CanonicalJson(tools).slice('sha256:'.length)"],

@@ -98,6 +98,20 @@ function disclosing(replies: ReadonlyMap<string, Reply>): string[] {
     .sort();
 }
 
+it('refuses a rename with an undeclared visibility change and leaves the shared Thread intact', async () => {
+  const { workspaceId, owner, member } = team;
+  const original = { name: 'Shared plan', visibility: 'workspace' };
+  const thread = ok(await core.call('thread.create', { workspaceId, ...original }, owner.session));
+  const target = { workspaceId, threadId: thread.id };
+  const update = await core.call(
+    'thread.update',
+    { ...target, name: 'Private plan', visibility: 'private' },
+    owner.session
+  );
+  expect(update).toMatchObject({ status: 400, body: { code: 'invalid_request' } });
+  expect(ok(await core.call('thread.read', target, member.session))).toMatchObject(original);
+});
+
 describe('a private Thread in a shared Workspace', () => {
   it('shows its name and text to its owner, and to no other member through any read', async () => {
     // A-POL-52, A-POL-54, A-STO-8

@@ -355,6 +355,7 @@ function operationPaths() {
                   ),
                 }
               : {}),
+            ...(definition.mutating ? { parameters: [REQUEST_ID_HEADER] } : {}),
           }),
         },
       ])

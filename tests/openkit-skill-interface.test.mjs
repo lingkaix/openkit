@@ -1900,6 +1900,34 @@ test('catalog search is concise and describe returns one machine-readable input 
   assert.ok(!('handler' in description));
 });
 
+test('inline import advertises a UUID and refuses opaque request IDs before sending bytes', async () => {
+  const id = 'artifact.import-inline';
+  const described = await runCli(['ops', 'describe', id, '--schema']);
+  assert.equal(described.code, 0, described.stdout + described.stderr);
+  assert.equal(JSON.parse(described.stdout).data.inputSchema.properties.requestId.format, 'uuid');
+  const input = {
+    workspaceId: protocol.allocateEntityId('ws'),
+    requestId: randomUUID(),
+    title: 'File',
+    mediaType: 'text/plain',
+    byteLength: 1,
+    contentDigest: `sha256:${createHash('sha256').update('a').digest('hex')}`,
+    contentBase64: 'YQ==',
+  };
+  const schema = appSchemas.OPERATION_DEFINITIONS[id].inputSchema;
+  assert.deepEqual(schema.parse(input), input);
+  const invalid = { ...input, requestId: 'manual-import' };
+  assert.equal(schema.safeParse(invalid).success, false);
+  const rejected = await runCli(['ops', 'call', id, '--input', '-'], {}, JSON.stringify(invalid), [
+    dataModule(
+      "globalThis.fetch = async () => { process.stderr.write('inline-import-sent\\n'); throw new Error('Unexpected inline import'); };"
+    ),
+  ]);
+  assert.equal(rejected.code, 2);
+  assert.equal(JSON.parse(rejected.stdout).error.code, 'invalid_input');
+  assert.doesNotMatch(rejected.stderr, /inline-import-sent/);
+});
+
 for (const [label, executable] of [
   ['source', sourceCliPath],
   ['bundled', cliPath],

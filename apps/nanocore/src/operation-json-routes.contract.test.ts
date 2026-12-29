@@ -2,8 +2,37 @@
 import { ApiErrorSchema } from '@openkit/protocol';
 import { afterAll, describe, expect, it } from 'vitest';
 import { disposeCores, fixtureRoot, ok, seedTeam, startCore } from './test-support/core-process.js';
+import { contentDigest } from './test-support/workspace-content.js';
 
 afterAll(disposeCores);
+
+it('publishes the UUID header for Workspace export and accepts it for export and inline import', async () => {
+  const core = await startCore({ dataRoot: await fixtureRoot(), mode: 'local' });
+  const workspaceId = ok(await core.call('workspace.create', { name: 'Transfer' })).id;
+  const path = '/api/app/operations/workspace.export';
+  const document = await core.send('/api/openapi.json', { method: 'GET' });
+  expect((await document.json()).paths[path].post.parameters).toContainEqual({
+    name: 'x-openkit-request-id',
+    in: 'header',
+    required: true,
+    schema: { type: 'string', format: 'uuid' },
+  });
+  const missing = await core.request(path, {
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ workspaceId }),
+  });
+  expect(missing).toMatchObject({ status: 400, body: { code: 'invalid_request' } });
+  expect((await core.call('workspace.export', { workspaceId })).status).toBe(200);
+  const imported = await core.call('artifact.import-inline', {
+    workspaceId,
+    title: 'File',
+    mediaType: 'text/plain',
+    byteLength: 1,
+    contentDigest: contentDigest('a'),
+    contentBase64: 'YQ==',
+  });
+  expect(imported.status).toBe(201);
+});
 
 describe('A-EVO-44 retired and unknown operation HTTP boundary', () => {
   it('omits retired operations from OpenAPI and returns typed ApiError JSON for unmatched operation POSTs while keeping live and non-operation routes intact', async () => {
