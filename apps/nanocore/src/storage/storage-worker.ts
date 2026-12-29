@@ -515,7 +515,7 @@ function admitExistingFileReadOnly(
       );
     }
     if (deadline && !hasRemainingTime(deadline)) {
-      throw new ControlStoreBusyError();
+      throw new ControlStoreBusyError({ cause: error });
     }
     rethrowWithLocalTargetDbAttribution(error, scope, 'open');
   }
@@ -1095,7 +1095,7 @@ export function wireStorageWorker(
     } catch (error) {
       if (sqlite?.open) sqlite.close();
       if (deadline && !hasRemainingTime(deadline)) {
-        throw new ControlStoreBusyError();
+        throw new ControlStoreBusyError({ cause: error });
       }
       rethrowWithLocalTargetDbAttribution(error, scope, 'open');
     }
@@ -1198,7 +1198,7 @@ export function wireStorageWorker(
     } catch (error) {
       if (sqlite.open) sqlite.close();
       if (deadline && !hasRemainingTime(deadline)) {
-        throw new ControlStoreBusyError();
+        throw new ControlStoreBusyError({ cause: error });
       }
       throw error;
     }
