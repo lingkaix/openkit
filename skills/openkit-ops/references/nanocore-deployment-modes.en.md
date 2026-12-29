@@ -57,7 +57,6 @@ export OPENKIT_DATA_ROOT="$HOME/nano-data/openkit"
 mkdir -p "$OPENKIT_DATA_ROOT"
 ```
 
-Use `OPENKIT_DATA_ROOT/config/server.jsonc` for durable server and NanoHost transport configuration; Providers and Agents have their own files under `config/providers/` and `config/agents/`. See [NanoCore DATA_ROOT Config](nanocore-data-root-config.en.md).
 
 Use `PORT` to select the NanoCore HTTP port. Use `OPENKIT_BIND_HOST` only when the selected Core mode and deployment intentionally expose NanoCore beyond loopback.
 

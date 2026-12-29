@@ -15,7 +15,6 @@ NanoHost startup and Worker-image availability are separate checks. The stock Op
 
 The conversation target catalog offers Workspace-pinned Agents or the Workspace default. General Agent inventory is broader; direct Task selection can still name any currently eligible Agent. A pin grants no permission, readiness, credential, runtime, or Task.
 
-A currently authorized technical administrator uses `runtime.file-list` and `runtime.file-read` operations to identify the registered Workspace source and current revision. Preserve unrelated Agent bindings. Add the stable Agent identity and optional declared profile to the existing authored bindings, validate with `runtime.validate`, and submit through `runtime.file-update` against that exact revision. Use `runtime.reload` where supported. Report the persisted revision and reload outcome separately, then read the catalog again. Failed reload, stale revision, removed authority, and unavailable supply retain their existing refusal; never claim the pin is available from persistence alone. A member without configuration authority requests this administrator action. Web has no control for a pin.
 
 ## Inspect A Running Deployment
 
@@ -110,7 +109,6 @@ openssl x509 -in new-leaf.crt -noout -enddate -ext subjectAltName,basicConstrain
 ```
 
 5. Build the replacement file with the same certificate composition as the protected file it replaces. If the existing configured file is leaf-only, install leaf-only. If it contains a chain, keep the leaf first followed by the unchanged issuer certificate, in the existing order. Install atomically at the same configured paths with the existing ownership and permissions, using a same-directory temporary file and rename. A direct single-file bind mount can hide a renamed file from the container; that layout requires the separately authorized container replacement path rather than a claim of in-place visibility.
-6. Use the authorized administrator connection to validate the saved configuration. Check that the plan lists `server.tlsMaterial` under applied and review all other pending changes. Run `runtime.reload` only for approved changes. Confirm the applied result and check the certificate on a fresh connection. If the expired certificate blocks verified administrator access or the plan requires restart, use the authorized service or update path. Do not disable TLS verification or restart NanoHost only to test the certificate.
 7. Read authenticated `diagnostics.app` again. Accept the renewal as repaired when all three checks pass. The new `notAfter` equals the expected value. The expired admission block `nanohost.transport.admission` is gone. NanoHost readiness is back through its existing public owner. When the replacement lifetime is inside the 14-day warning window, accept the warning reason `config.nanohost_listener_certificate_warning`. When the lifetime is outside that window, accept `config.nanohost_listener_certificate_valid`. A verification failure leaves the renewal incomplete. Do not erase evidence. Do not repeat restarts as proof.
 
 ### Dokploy Service Label Exception
@@ -754,7 +752,6 @@ Delegated application needs an administrator-authored finite permission statemen
 
 Apply only the exact immutable candidate reference with one command request identity through the fixed private apply Tool. Other candidates require human confirmation. The correction permits GET `info/refs*` and POST `git-upload-pack` for the one repository of the failed Turn, and replaces only earlier Git-read rules for exactly this repository. Every other rule of the grant stays, also the Git read of other repositories, and so does every other source field. The boundary does not verify query values. It cannot enable push, change TLS, inject credentials or broaden an endpoint. Inspect the command outcome, current authored revision and loaded configuration separately. After a lost response or interruption, read the start event in the Server Audit list and the outcome that the administration conversation shows; do not generate another request to replay an unknown effect. A new correction is a new revision-protected operation.
 
-A persisted correction with failed reload is saved but not loaded. Correct the validation problem through its owner, then explicitly reload. Verify the loaded Agent configuration before requesting a fresh authorized Task after cleanup and storage admission permit it. Only that Task's own in-Sandbox materialization can prove working access. Preserve the old failed Turn and retained evidence.
 
 ### Handle Retries Conservatively
 

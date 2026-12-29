@@ -29,33 +29,11 @@ A fresh Data Root does not receive `config/server.jsonc`. Core seeds shipped Pro
 
 OpenKit configuration has three composition scopes.
 
-| Scope | Role | Canonical files |
-| --- | --- | --- |
-| Server | Supplies deployment resources, catalogs, and defaults available to Workspaces | SQLite standing configuration after start. Fresh roots do not author `config/server.jsonc`. |
-| Workspace | Composes shared resources and defaults for one collaborative Workspace | `workspaces/<workspaceId>/config/workspace.jsonc`, `workspaces/<workspaceId>/config/data-sources.jsonc` |
-| User | Stores lightweight personal preferences inside Workspaces | `users/<userId>/config/user.jsonc` |
 
 Server supply is not a blanket restriction on Workspace composition. A Workspace may select, extend, or override Server-supplied Agent resources through its binding, and a User may select their own preference from the composed Workspace surface. Resolution priority is an explicit request or current Coordinator choice when admitted by the owning command, then User preference, then Workspace configuration, then Server fallback.
 
 ## Directory Layout
 
-```text
-DATA_ROOT/
-  config/
-    boot.jsonc
-  users/
-    <userId>/
-      config/
-        user.jsonc
-  workspaces/
-    <workspaceId>/
-      workspace-record.json (projection)
-      config/
-        workspace.jsonc
-        data-sources.jsonc
-```
-
-The Workspace product row is authoritative for Workspace metadata. The kernel registry owns the owner relationship and lifecycle revision (`docs/core/storage.md`). Editable settings live in `workspace.jsonc`.
 
 ### Database Owners
 
@@ -63,61 +41,41 @@ The Control Kernel uses `server/db/core.sqlite` for identity and revocation, ker
 
 Each owner validates its file and journal. An unavailable service or extension blocks its dependent routes. Kernel sign-in and Token revocation can still work when kernel authority is usable. Distinguish disabled, missing, unsupported, corrupt, full and migration-failed status. Preserve the expected file and report the exact owner and check. Serving opens existing authority. Creation requires fresh provisioning, explicit first enable or authorized rebuild. See [Backup And Restore](nanocore-operations.en.md#backup-and-restore) for currentness checks and paired cutover recovery.
 
-## `config/server.jsonc`
-
-On this release, `config/server.jsonc` marks an earlier-release Data Root. Fresh installs do not write it, and a root that still has it is refused unchanged. The field list below is the earlier-release file shape, not a current Boot or SQLite publication path. Do not restore this file onto a current root.
-
-`server.jsonc` owned deployment settings and the last-resort default Agent. It does not contain Provider definitions, Gateway model routes, internal-role model defaults, or Workspace and User preferences.
 
 ```jsonc
 {
   "schemaVersion": 1,
-  "mode": "server",
   "defaults": {
     "defaultAgentId": "agent_pi"
   },
   "server": {
-    "bind": { "host": "0.0.0.0", "port": 3000 },
     "publicBaseUrl": "https://openkit.example.com",
     "cors": { "origins": ["https://openkit.example.com"] }
   },
   "auth": {
     "signup": { "enabled": false }
-  },
-  "vault": {
-    "encryptedFile": { "keyFilePath": "/run/secrets/openkit-vault.key" }
-  }
 }
 ```
 
 | Field | Purpose |
 | --- | --- |
 | `schemaVersion` | Schema marker; the current value is `1`. |
-| `mode` | `local` or `server`; `OPENKIT_CORE_MODE` overrides it. |
 | `defaults.defaultAgentId` | Server fallback used only when no explicit, User, or Workspace Agent choice exists. |
-| `server.bind` | App listener host and port. Changes require restart. `OPENKIT_BIND_HOST` and `PORT` override them. |
 | `server.fileReserveBytes` | Free bytes to keep on the Data Root filesystem. Reload applies the new reserve without releasing outstanding writes. Publication checks the current reserve again. |
 | `server.publicBaseUrl` | Reload changes the public App origin for new requests and links. `BETTER_AUTH_URL` overrides only the authentication URL. |
 | `server.cors.origins` | Reload changes the additional exact browser origins accepted by both the App and authentication service. |
 | `auth.signup.enabled` | Open registration is off by default. Set this to true and reload to allow registration. Removing the setting and reloading closes registration again. |
 | `auth.trustedProxyHops` | Reload changes how many proxy hops to trust from the right for authentication rate limits (sign-in, password change, sign-up, registration completion, and session checks). Zero uses the socket peer, so behind a reverse proxy without this setting every user shares one source bucket. Existing rate limits remain in effect. |
-| `vault.encryptedFile.keyFilePath` | Absolute path to the exact 32-byte `0600` Vault key file. To move it, keep the same key, validate the new path and reload. This does not unlock a locked Vault. |
-| `nanohost` | Optional private NanoHost HTTP/2 identity, bind, rendezvous, credential reference, and two file-backed rotation slots. |
-| `nanohost.deploymentId` | Optional assertion of `deploymentId` from `DATA_ROOT/server/layout.json`. Omit it to use the Data Root identity directly. Enrollment refuses a conflicting assertion before writing any enrollment state. |
 | `nanohost.maxSandboxes` | Optional positive integer limit on concurrent Sandboxes on the configured NanoHost. Omit it to use the Host's machine-size default. Values above the Host machine ceiling are capped at the machine limit. Reload takes effect on the next NanoHost connection without restarting NanoCore. |
 | `nanohost.maxActiveTurnsPerSandbox` | Positive integer limit on concurrent Worker Turns that may share one accepting Sandbox (`NANO_HOST_DEFAULT_MAX_ACTIVE_TURNS` = `20` in `packages/config-schema/src/server.ts` when omitted; setting `1` uses the same path to place one Worker in each Sandbox). On a 4-core, 24 GiB Linux host (18.4 GiB usable after host reserve), each active Worker in a shared Sandbox uses about 260 MiB RSS (~179 MiB PSS), measured up to 50 concurrent Workers in one Sandbox with a memory ceiling near 64. Reload applies changes without restart. Only Workers of the same Workspace, the same person, the same credential, and identical live rights share a Sandbox; a Worker whose Agent declares a secret handed out as a file, environment variable, or credential program runs in its own Sandbox, while a Worker that uses a key only through the SSH agent can share with compatible Workers. `work.peer.list` and `work.peer.read` expose only co-resident Threads that the calling Worker may read. |
 
 Server mode requires a `BETTER_AUTH_SECRET` of at least 32 characters. The Vault keeps each encrypted value in the database of the Server, User or Workspace that owns it. Keep the key file outside `DATA_ROOT` and never regenerate it for an existing Vault.
 
-## `config/providers/*.provider.jsonc`
-
-Each Provider file declares one Server-supplied Provider profile. `server.jsonc.providers` is invalid, and defining the same Provider `id` in more than one Provider file rejects every duplicate instance from the runtime registry.
 
 This example shows a catalog model and a placeholder for a text-only model outside the catalog. Replace both occurrences of `example/model` with the exact ID your Provider serves and use its actual limits. If you use only the catalog model, remove the placeholder from `models` and omit `modelMetadata`.
 
 ```jsonc
 {
-  "schemaVersion": 1,
   "id": "openai-primary",
   "displayName": "OpenAI Primary",
   "kind": "direct",
@@ -131,13 +89,11 @@ This example shows a catalog model and a placeholder for a text-only model outsi
     }
   },
   "defaultModel": "gpt-5.1",
-  "secretRef": "vault://provider_openai_primary"
 }
 ```
 
 | Field | Purpose |
 | --- | --- |
-| `schemaVersion` | Required format version (`1`). |
 | `id` | Stable private Provider profile ID. |
 | `displayName` | Operator-facing label. |
 | `kind` | `direct`, `llm-gateway`, `local`, `oauth`, or `custom`. Historical `gateway` is supported only when reading retained v1 profiles. |
@@ -146,7 +102,6 @@ This example shows a catalog model and a placeholder for a text-only model outsi
 | `models` | Non-empty list of private upstream model IDs. |
 | `modelMetadata` | Map of models.dev fields keyed by the exact IDs in `models`. Supply any required values missing from the catalog. |
 | `defaultModel` | Optional private default for this Provider. |
-| `secretRef` | Optional `vault://<referenceId>` credential reference. |
 | `readiness` | Optional `ready`, `degraded`, `blocked`, `disabled`, or `unknown` projection. |
 | `extensions` | Typed OpenKit extensions plus open vendor namespaces. |
 
@@ -156,11 +111,9 @@ Other metadata for a single route is optional, including `reasoning`, `tool_call
 
 Provider IDs, upstream model IDs, routes, and credential references are private control-plane data. Workers and product model selectors receive logical model IDs from `gateway.jsonc` instead.
 
-Supported OpenAI Codex and xAI subscription profiles use `kind: "oauth"`, omit `baseUrl` and `secretRef`, and bind an account slot through `extensions.openkit.subscriptionAccount.accountSlotId`.
 
 Both subscription providers expose on-demand quota through the public account-quota operation and the Settings Gateway destination. The result separates observation time from optional reset times; missing values remain absent, and a temporary quota-read failure does not block inference. Use the existing account slot and pi-ai authentication rather than copying credentials or reading a vendor billing page. See the [subscription quota workflow](nanocore-operations.en.md#inspect-subscription-quota-and-costs).
 
-## `config/gateway.jsonc`
 
 The Gateway maps stable logical model IDs to layered private Provider routes. A worker requests a logical model; the Gateway selects its current concrete route without exposing Provider, nested route group, or upstream model identity.
 
@@ -194,7 +147,6 @@ The Gateway maps stable logical model IDs to layered private Provider routes. A 
 
 `defaultLogicalModelId` is the final model fallback after an explicit request, User preference, Workspace preference, Agent preference, or internal-role preference fails to choose one. Each logical model declares `routes` containing concrete `(providerProfileId, providerModel)` members, nested `logicalModelId` references, an empty array `[]` when a declared name has no supply yet, or `"preset"` on the four preset tiers (`pro`, `core`, `flash`, `lite`) to expand on read from `config/model-presets.jsonc` and connected official Provider Profiles, and selects among members with per-layer `routing.strategy` (`order` default, `manual` with optional direct-member `routing.pick`, `rotate`, or `smart`). Include `"gateway.routing.v1"` in `requiredFeatures`. NanoCore rejects a file without it (and rejects the removed `"routes": "shipped"` value) at startup and on reload.
 
-## `config/model-presets.jsonc`
 
 This Server file holds the ordered candidate model lists used whenever `gateway.jsonc` declares `"routes": "preset"` on `pro`, `core`, `flash`, or `lite`. OpenKit supplies it once when initializing a new Data Root and never embeds a fallback model list in code.
 
@@ -224,7 +176,6 @@ This Server file holds the ordered candidate model lists used whenever `gateway.
 
 All four tiers (`pro`, `core`, `flash`, `lite`) are required; any tier may be an empty list `[]`. Only connected official Provider Profiles match preset entries; custom and local endpoints require explicit route members in `gateway.jsonc`. Duplicate JSONC control keys at the root, tier, or entry level, unknown keys inside `tiers` or entries, and placing a paid API key provider ahead of its subscription provider for the same model (`openai` ahead of `openai-codex`) are rejected. Unknown descriptive keys at the root warn with their key and location, are ignored for model selection, and are preserved on edit. If `config/model-presets.jsonc` is absent at startup, NanoCore starts with empty preset tiers and reports the missing file; if it is damaged, startup stops. Removing a loaded `config/model-presets.jsonc` while NanoCore is running fails reload and keeps the live snapshot active. Whole-deployment backups store and restore `config/model-presets.jsonc` byte-for-byte; restoring a backup taken without it leaves it absent in the named missing state without recreating a supplied list.
 
-## `config/internal-role-profiles.jsonc`
 
 This Server catalog configures NanoCore roles such as Assistant, Coordinator, Knowledge Manager, and future internal roles without placing model choices in `server.jsonc`.
 
@@ -246,13 +197,11 @@ This Server catalog configures NanoCore roles such as Assistant, Coordinator, Kn
 
 A profile declares only model-selection preferences currently consumed by the internal-role resolver. Workspace and User files may choose a profile or logical model for a role; they do not redefine the Server profile catalog. Prompt, Tool, context-limit, fuse, and fallback-profile fields are not accepted until a runtime owner consumes them.
 
-## `config/agents/*.agent.jsonc`
 
 Each Agent Manifest declares one reusable Worker Agent and its Harness configuration. Multiple Agent Manifests may be materialized as multiple compatible Harness Instances in one Sandbox; each active AgentSession still belongs to exactly one Thread.
 
 ```jsonc
 {
-  "schemaVersion": 1,
   "id": "codex",
   "displayName": "Codex",
   "defaultProfileId": "default",
@@ -348,15 +297,9 @@ Count the archive step only when its current-run HTTP log shows a successful `GE
 
 A direct credential declaration with `vaultGrantId` is Server-specific and therefore must reference a Server-scoped grant. A reusable manifest should instead declare `requirementId`; each Workspace binds that requirement to its own Workspace-scoped VaultGrant.
 
-## `workspaces/<workspaceId>/config/workspace.jsonc`
-
-The Workspace file owns shared editable composition.
 
 ```jsonc
 {
-  "schemaVersion": 1,
-  "workspace": {
-    "name": "Product",
     "defaultAgentId": "agent_pi",
     "agents": [
       {
@@ -376,8 +319,6 @@ The Workspace file owns shared editable composition.
         "preferredLogicalModelId": "core"
       }
     ],
-    "roots": []
-  }
 }
 ```
 
@@ -409,7 +350,6 @@ For an Agent assignment, keep `scope.subjects: [{"kind":"human","id":"RESPONSIBL
 
 Export retains current effective boundaries and refuses saved/effective disagreement and a managed entry without its included canonical shared Thread. Source principals in that document do not grant target membership. Ordinary import does not publish those bindings.
 
-## `users/<userId>/config/user.jsonc`
 
 User configuration stores personal preferences and never modifies shared Workspace state.
 
@@ -486,17 +426,9 @@ Every supplied constraint must retain or reduce authority, and at least one must
 
 If a response is lost, inspect `vault.grant-list` and `audit.server-list` before a new request. The narrowing Audit event identifies the original grant resource and the replacement grant. Do not retry a mutation to discover whether it happened. A retry against the revoked original returns conflict. To end future use without stopping running Workers, call `vault.grant-revoke` or `vault.secret-revoke` with the exact Workspace and target identities; ordinary revocation and narrowing stop no Worker and return `keptByTurns` (`{ turns, hiddenCount, complete }`) naming visible Turns whose Worker already has a handed-out value, counting unreadable Threads, and indicating whether inspection was complete. `vault.secret-revoke` also accepts `unbound` references and reports `storedValueErased` and any known `providerRevocationUrl`. When a secret may have leaked and running holders must be stopped, call `vault.secret-emergency-revoke` from a signed-in human session or with an administrator Token that has the operations delegation (or `vault.login-quarantine` for a personal Login, or `vault.binding-revoke` for one Worker binding): OpenKit stores the withdrawal and a durable stop wish, waits up to 60 seconds for stop proofs, and returns HTTP 200 with `stoppedTurns` and `stillMayHave` (`{ turns, hiddenCount, complete }`). If any holder remains in `stillMayHave`, Core keeps stopping them across Host reconnects and restarts; read `vault.withdrawal-preview` to see who still holds the value, and rotate or revoke the secret at its external provider. User/Agent grant requests, approval workflow and cross-scope review remain governed through `vault.grant-request` and `vault.grant-issue`.
 
-## Reload Behavior
-
-Runtime config reload validates a complete next snapshot and publishes it only when valid. New requests use the new snapshot; existing turns are not interrupted. Gateway route changes take effect without restarting workers because workers address logical model IDs. Policy and replacement secret values follow their backend's natural live behavior. When a newly added credential requires a process restart, the Sandbox Integration terminates the process after its current turn and resumes the same Thread in a replacement AgentSession.
-
-## Validation and Editing
-
-The Settings configuration surface can list, read, validate, create, and revision-protect supported files. `server.jsonc` may be updated but is not created through the file endpoint. Validation checks both the individual schema and the composed runtime snapshot, including missing references, duplicate IDs, and invalid logical-model bindings. The last-known-good runtime snapshot remains active when a reload candidate is invalid.
 
 ## Model Not In models.dev
 
-A deployment admin can register metadata in `DATA_ROOT/config/model-catalog.jsonc` without changing the vendored snapshot or NanoCore code. Open Settings → Configuration, select `model-catalog.jsonc`, and use its generic JSONC editor and schema reference. Startup seeds an empty file when absent. An authorized host operator may also create the file directly; the generic runtime-config API accepts `POST /api/app/operations/runtime.file-create` with `id: "model-catalog.jsonc"`, `kind: "model-catalog"` and source `content` when the file does not yet exist. Reads and writes require deployment-admin authority, such as a server-admin Token or a session with an active admin Token.
 
 For example, with a Provider whose `vendor` is `openai`, add the exact native model ID under that vendor:
 
@@ -525,7 +457,6 @@ The outer key is exactly the profile's `vendor`, or its `id` when `vendor` is ab
 
 1. Save the catalog metadata, then add the same native ID to the intended Provider's `models` array. No profile `modelMetadata` patch is needed unless that profile needs a more specific override. Existing entries may remain alongside the new model.
 2. In `gateway.jsonc`, add or select a logical model whose route names that Provider's `id` and exact `providerModel`. Set its required compaction threshold so threshold plus output reserve fits the effective context; the threshold plus the output reserve must fit the effective context owned by that catalog entry.
-3. Validate the composed configuration, save with the editor's current revision, and use the existing runtime reload workflow. If changing a Provider credential reference, stage its replacement against the saved profile first. Validate again and check the reload plan. Safe reload keeps the active Provider, catalog and routes together if the replacement supply is not ready. Correct the supply and reload before selecting the logical model.
 
 Precedence is vendored snapshot → extension catalog → profile `modelMetadata`, leaf by leaf. Explicit `false`, zero costs and empty modality arrays override inherited values; omitted leaves inherit, and arrays replace. Costs are optional USD-per-million-token hints, not invoices. `family` is optional; a logical model without a known family can have only one route. The schema refuses invalid limits and negative costs, and ignores an unknown field with a warning. An unused catalog entry does not expose a model, grant credentials, or add a route.
 
@@ -533,7 +464,6 @@ Invalid composed configuration leaves the last-known-good runtime snapshot activ
 
 ## Governed Policy Changes
 
-The shared Policy collection is `policy.mediation` in `config/server.jsonc`. It carries `schemaVersion: 1` and a `statements` array. The version marker identifies the retained format. Core derives exact content revisions; do not supply a mutable revision label.
 
 A new installation has no statements. While nobody has written a Policy, the shipped defaults let the Assistant answer in private Threads and in Threads that the whole Workspace sees. The first Policy that takes effect ends them, and keeps only those whose statement it contains. [Where The Assistant Answers](getting-started.en.md#where-the-assistant-answers) explains how to keep them. Do not insert statements into `server.jsonc` by hand.
 
@@ -543,7 +473,6 @@ Use the existing configuration proposal operation with `targetFamily: "policy"` 
 
 The candidate labels only the same author's supported passive observation reduction or withdrawal as narrowing. A changed participant, withdrawn gate, longer lifetime or unproved change is widening. The classification does not bypass explicit human application.
 
-Inspect the saved revision and reload outcome separately. A saved file does not prove that its Policy is active. If reload or evidence fails, inspect the existing candidate and outcome before a new request. Core does not automatically repeat an uncertain effect.
 
 This slice supports human-authored I16 gates and completed observations with exact Workspace Tool scopes. Shadow gates retain evidence and cannot change the result. Advice and transform cannot activate until safe output has a retained reference. Finite-use observations cannot activate. The additive agent subset supports only an explicitly human-approved deciding gate for I16; it grants no general Agent authority. Goal and ordinary Tool permission activation remain with their native owners. New Goal-domain and agent-principal declarations arrive additively with their consumers. A software update does not replace explicit human activation. The v1 contract fixes inputs and outputs by mode; do not supply point, inputContract or outputContract selectors. Candidate diff and classification are computed from the pinned candidate and base, not saved as independent fields.
 
