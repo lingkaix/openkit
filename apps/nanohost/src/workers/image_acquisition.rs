@@ -2944,6 +2944,7 @@ pub async fn run_image_build_attempt(
             egress: egress_grants,
             layer_limit,
             output_limit_bytes,
+            ..
         }) => (
             context_ref,
             context_digest,
@@ -3034,7 +3035,7 @@ pub async fn run_image_build_attempt(
             .into_iter()
             .map(|g| format!("{}:{}", g.host, g.port))
             .collect(),
-        time_limit,
+        time_limit: grant.ctx.remaining(),
         output_limit_bytes,
         layer_limit,
     };
