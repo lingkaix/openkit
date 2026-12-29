@@ -551,7 +551,8 @@ export async function inspectConnectorGrant(
   vault: VaultUnlockState | undefined,
   pin: ConnectorGrantPin,
   audience: 'people' | 'workers',
-  expectedVersion?: number
+  expectedVersion?: number,
+  projection: 'availability' | 'action' = 'availability'
 ): Promise<ConnectorGrantStatus> {
   const audienceEnabled =
     audience === 'people' ? pin.connection.audiences.people : pin.connection.audiences.workers;
@@ -603,7 +604,20 @@ export async function inspectConnectorGrant(
       secretVersion: null,
     };
   }
-  return inspectConnectorGrantMetadata(dataRoot, pin.key.scope, { ...check, expectedVersion });
+  const status = await inspectConnectorGrantMetadata(dataRoot, pin.key.scope, {
+    ...check,
+    expectedVersion,
+  });
+  // Setup treats a known version as proof that the secret step is complete.
+  if (projection === 'availability' && status.reason === 'login-required')
+    return {
+      usable: false,
+      reason: 'reference_inactive',
+      grantId,
+      referenceId: status.referenceId,
+      secretVersion: null,
+    };
+  return status;
 }
 
 /** Approval checks the same grant restrictions without opening a Vault backend. */

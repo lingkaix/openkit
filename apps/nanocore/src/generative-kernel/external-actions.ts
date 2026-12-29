@@ -587,7 +587,9 @@ async function resolveConnector(
     runtime.dataRoot,
     runtime.vault,
     pin,
-    worker ? 'workers' : 'people'
+    worker ? 'workers' : 'people',
+    undefined,
+    'action'
   );
   if (!grant.usable && grant.reason !== 'login-required') return null;
   const credentials: CredentialPin[] = [];
