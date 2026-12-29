@@ -495,7 +495,6 @@ export function entryFromRun(run: TimelineRunEntry): TimelineEntry {
   return {
     turnId: run.id,
     status: run.status,
-    header: { copyKey: 'run-trigger' },
     narrative: run.narrative.map((item) => ({ kind: item.type, itemId: item.id })),
     notes: run.noteItemIds.map((itemId) => ({
       kind: 'assistant-message-earlier' as const,

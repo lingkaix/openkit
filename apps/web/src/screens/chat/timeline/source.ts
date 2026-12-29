@@ -114,7 +114,6 @@ export function projectTimeline(input: {
     const otherOutcome = failed || !turn ? null : outcomeLine(turn.status, turn.error?.message);
     return {
       turnId: group.turnId,
-      header: turn ? { copyKey: 'run-trigger' as const } : null,
       narrative: group.items
         .filter((item) => !isStepItem(item))
         .map((item) => ({ kind: kindOf(item), itemId: item.id })),
