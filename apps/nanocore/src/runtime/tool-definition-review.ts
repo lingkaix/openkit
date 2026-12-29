@@ -4,8 +4,8 @@ import {
   approveMcpDefinitionInTx,
   canonicalMcpToolSchemas,
   type McpToolDefinitionAdmission,
+  readLiveMcpSchemaByDigestInTx,
   readMcpToolDefinitionAdmissionInTx,
-  readRetainedMcpSchemaInTx,
 } from '../capability/gateway-storage.js';
 import { SELECT_GATE_COLUMNS } from '../history/gate-records.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
@@ -112,6 +112,10 @@ export function readServerToolDefinitions(
   const review = replaced && definitionReviewOf(replaced);
   if (!review) return { ...latest, firstTools: latest.approvedTools };
   const { acceptedDigest } = review;
+  const first =
+    acceptedDigest === null
+      ? null
+      : readLiveMcpSchemaByDigestInTx(tx, workspaceId, serverId, acceptedDigest);
   return { ...latest, firstTools: first?.tools ?? null };
 }
 

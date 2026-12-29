@@ -274,7 +274,7 @@ export function createTeamToolServers(
         await recordMcpToolSchemaSnapshotOffMain(dataRoot, {
           workspaceId,
           serverId,
-          schemaSnapshotId: definitionSnapshotId(serverId, digest),
+          schemaSnapshotId: definitionSnapshotId(serverId, sha256CanonicalJson(tools)),
           serverVersion: live.serverVersion,
           source: 'live',
           capabilityCallId: callId,

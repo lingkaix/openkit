@@ -255,6 +255,16 @@ function main() {
         checkLifecycleRepository();
         checkCoreBuild();
         const coreSource = 'apps/nanocore/src';
+        const retiredDefinitionLookups = [
+          ['runtime/tool-definition-review.ts', 'definitionSnapshotId(serverId, acceptedDigest)'],
+          ['runtime/team-tools.ts', "sha256CanonicalJson(tools).slice('sha256:'.length)"],
+        ].filter(([file, call]) =>
+          readFileSync(join(REPO_ROOT, coreSource, file), 'utf8').includes(call)
+        );
+        if (retiredDefinitionLookups.length)
+          throw Error(
+            `Retired MCP snapshot calls: ${retiredDefinitionLookups.map(([file, call]) => `${file}: ${call}`).join(', ')}. Allowed modules: []`
+          );
         const modeAttribution = "agentId || mode === 'task' ? 'worker' : 'agent'";
         for (const file of ['ThreadStream.tsx', 'timeline/present.ts', 'timeline/RunEntry.tsx']) {
           if (

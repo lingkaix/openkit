@@ -26,8 +26,10 @@ import {
 } from '../test-support/model-provider-stub.js';
 import {
   accepted,
+  applyOneWorkerPerSandbox,
   endOfTask,
   eventually,
+  openBeforeTheHost,
   openWorkers,
   readTask,
   seedWorkers,
@@ -55,6 +57,7 @@ const received: string[] = [];
 let whenReceived: ((message: string) => void) | undefined;
 
 let upstream: McpHttpStub;
+const toolNames = ['echo', 'erase'];
 let listFails = false;
 let whenListing: (() => Promise<void>) | undefined;
 let provider: ModelProvider;
@@ -131,7 +134,7 @@ async function attachServerMcpToAgent(core: Core, administrator: Person): Promis
 /** Registers one server for all Workspaces, with a credential, and gives it to the Agent. */
 beforeAll(async () => {
   upstream = await createMcpHttpStub({
-    toolNames: ['echo', 'erase'],
+    toolNames,
     onCall: (message) => {
       received.push(message);
       whenReceived?.(message);
@@ -909,6 +912,43 @@ async function respond(
     requestId
   );
 }
+
+it('keeps an unchanged Tool on existing Turns after approval of an unrelated addition', async () => {
+  const { workspaceId, owner, administrator } = seed.team;
+  const { core, host } = await openBeforeTheHost(seed);
+  await applyOneWorkerPerSandbox(core, administrator);
+  await bind(core, {
+    allowedTools: ['echo', 'other'],
+    personActions: echoRead(serverPersonGrantId),
+  });
+  host.capacity = 2;
+  host.worker = (turn) => turn.start();
+  await host.connect();
+  const start = async () => {
+    const task = await startTask(core, workspaceId, owner);
+    return { task, worker: await workerTurn(host, task) };
+  };
+  const first = await start();
+  expect(await namesOf(first.worker)).toEqual(['echo']);
+  toolNames.push('other');
+  try {
+    const second = await start();
+    expect(await namesOf(second.worker)).toEqual(['echo']);
+    const [review] = await reviewsOf(core, administrator.session);
+    ok(await respond(core, review, administrator.session));
+    expect(await namesOf(first.worker)).toEqual(['echo']);
+    expect(await namesOf(second.worker)).toEqual(['echo']);
+    const before = received.length;
+    expect(await call(first.worker, 'hello')).toMatchObject({ content: [{ text: 'hello' }] });
+    expect(received.slice(before)).toEqual(['hello']);
+    accepted(await second.worker.finish());
+    await endOfTask(core, host, second.task, owner);
+    const fresh = await start();
+    expect(await namesOf(fresh.worker)).toEqual(['echo', 'other']);
+  } finally {
+    toolNames.pop();
+  }
+});
 
 it('holds a Tool whose definition changed until an administrator accepts exactly that definition', async () => {
   const { core, host, task, worker, start } = await running();

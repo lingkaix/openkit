@@ -4066,6 +4066,29 @@ function readStoredMcpToolsV1(row: {
   });
 }
 
+/** Find live definitions by their content. A retained snapshot's ID is opaque. */
+export function readLiveMcpSchemaByDigestInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  catalogEntryId: string,
+  contentDigest: string
+): Pick<ExportableMcpToolSchemaSnapshot, 'schemaSnapshotId' | 'tools'> | null {
+  const row = tx.get<{
+    schemaVersion: unknown;
+    snapshot_id: string;
+    content_digest: string;
+    tools_json: string;
+  }>(
+    `SELECT schema_version AS schemaVersion, snapshot_id, content_digest, tools_json
+     FROM mcp_tool_schema_snapshots
+     WHERE workspace_id = ? AND catalog_entry_id = ? AND source = 'live' AND content_digest = ?`,
+    workspaceId,
+    catalogEntryId,
+    contentDigest
+  );
+  return row ? { schemaSnapshotId: row.snapshot_id, tools: readStoredMcpToolsV1(row) } : null;
+}
+
 /** Reads one kept list of definitions, or null when it is not kept any more. */
 export function readRetainedMcpSchemaInTx(
   tx: StorageReadTx,
@@ -4264,6 +4287,7 @@ export function recordMcpToolSchemaSnapshotInTx(
   const capturedAt = new Date(
     Number.isFinite(previousAt) ? Math.max(Date.now(), previousAt + 1) : Date.now()
   );
+  const existing = readLiveMcpSchemaByDigestInTx(tx, input.workspaceId, server.id, contentDigest);
   const inserted = tx.run(
     `INSERT OR IGNORE INTO mcp_tool_schema_snapshots (
        schema_version,
@@ -4334,7 +4358,7 @@ export function recordMcpToolSchemaSnapshotInTx(
   const schemaSnapshotId =
     server.schemaPolicy === 'pinned' && snapshotId === server.pinnedSchemaSnapshotId
       ? snapshotId
-      : (existing?.snapshot_id ?? collision?.snapshot_id ?? snapshotId);
+      : (existing?.schemaSnapshotId ?? collision?.snapshot_id ?? snapshotId);
 
   if (existing || collision) {
     writeMcpSnapshotAdmissionInTx(tx, {

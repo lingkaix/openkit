@@ -125,6 +125,8 @@ function makeToolApprovalDoc(
 }
 
 const echo = { name: 'echo', inputSchema: { type: 'object' as const } };
+const schemaSnapshotId = definitionSnapshotId(SERVER_ID, sha256CanonicalJson([echo]));
+
 async function arrangeEcho(
   dataRoot: string,
   workspaceId: string,
