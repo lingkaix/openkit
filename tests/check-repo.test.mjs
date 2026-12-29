@@ -15,6 +15,50 @@ test('package.json check:repo delegates to scripts/check-repo.mjs with a valid d
     'bash scripts/test-env.sh any node scripts/check-repo.mjs'
   );
   assert.doesNotThrow(() => validateCheckGraph(REPO_CHECKS));
+  const checks = new Map(REPO_CHECKS.map((check) => [check.name, check]));
+  for (const name of [
+    'validate-story-schema',
+    'validate-doc-model',
+    'generate-doc-index',
+    'generate-truth-index',
+    'check-named-core-tests',
+    'validate-agent-interface-reachability',
+    'validate-agent-session-terminology',
+    'validate-locale-ordering',
+    'validate-openapi-codegen-imports',
+    'check-replaced-error-cause',
+    'check-package-boundaries',
+    'check-structure',
+    'check-storage-path',
+    'check-workspace-config-files',
+    'check-migration-journals',
+    'build-nanocore-deps',
+    'build-nanocore',
+    'check-generated-files',
+    'check-test-types',
+    'validate-test-governance',
+    'check-workflows',
+    'security-supply-chain',
+    'lifecycle-contract',
+    'check-biome',
+    'models-dev-catalog-test',
+    'validate-operation-stability',
+    'operation-definitions-test',
+  ])
+    assert.ok(checks.has(name), `missing required check ${name}`);
+  const build = checks.get('build-nanocore-deps');
+  const summary = runRepoChecks({
+    execute: (command) =>
+      command === build.command
+        ? { ok: false, reason: 'prerequisite failed' }
+        : { ok: true, reason: null },
+    write() {},
+  });
+  assert.equal(summary.exitCode, 1);
+  for (const name of ['validate-operation-stability', 'operation-definitions-test']) {
+    assert.deepEqual(checks.get(name).deps, [build.name], name);
+    assert.deepEqual(summary.notRun.find((entry) => entry.name === name)?.blockedBy, [build.name]);
+  }
 });
 
 test('two planted faults both run and both appear in the failed list', () => {
