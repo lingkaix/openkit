@@ -87,6 +87,7 @@ export function createConfigModule(
     manager: runtimeConfig,
     nativeEnvironment: createAgentNativeEnvironmentService({
       dataRoot,
+      mode: services.mode,
       manager: runtimeConfig,
       filesForActor,
     }),

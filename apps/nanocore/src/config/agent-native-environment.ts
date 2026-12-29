@@ -1,7 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import {
   AgentNativeEnvironmentResponseSchema,
   UpdateAgentNativeEnvironmentRequestSchema,
 } from '@openkit/app-api-schemas';
+import { AgentConfigV2Schema } from '@openkit/config-schema';
 import { canonicalJsonText } from '@openkit/protocol';
 import {
   canonicalNativeEnvironment,
@@ -21,10 +23,17 @@ import {
   DeploymentAdminRequiredError,
   requireCurrentDeploymentAdmin,
 } from '../policy/operation-authorizer.js';
+import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import { resolveNativeEnvironment } from '../runtime/native-environment.js';
 import { commandInputHash } from '../storage/control-store-input.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
+import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
+import { coreTarget } from '../storage/workspace-target.js';
+import { configStorageOperations } from '../storage-operations/config.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
+import { isActiveS2ConfigRoot } from './boot-config.js';
+import type { CoreMode } from './mode.js';
 import type { RuntimeConfigManager } from './runtime-config.js';
 import {
   type AsyncRuntimeConfigFileService,
@@ -32,10 +41,12 @@ import {
 } from './runtime-config-files.js';
 
 const IMAGE_DIGEST = /^sha256:[0-9a-f]{64}$/;
+const AGENT_FILE_ID_RE = /^agents\/([A-Za-z0-9][A-Za-z0-9._-]*)\.agent\.jsonc$/;
 
 /** Administrator read and write of the Agent file environment that the next Worker start uses. */
 export function createAgentNativeEnvironmentService(input: {
   readonly dataRoot: string;
+  readonly mode?: CoreMode | undefined;
   readonly manager: RuntimeConfigManager;
   readonly filesForActor: (actor: Actor) => AsyncRuntimeConfigFileService;
 }) {
@@ -56,6 +67,55 @@ export function createAgentNativeEnvironmentService(input: {
 
   const readAgent = async (actor: Actor, fileId: string) => {
     requireAdmin(actor);
+    if (isActiveS2ConfigRoot(input.dataRoot, input.manager.hasActiveS2Config())) {
+      const match = AGENT_FILE_ID_RE.exec(fileId);
+      if (!match?.[1])
+        throw new RuntimeConfigFileServiceError(
+          'invalid_request',
+          'An Agent configuration is required.',
+          400
+        );
+      const agentId = match[1];
+      const key = {
+        scopeKind: 'server' as const,
+        ownerId: 'server',
+        kind: 'agent' as const,
+        instanceId: agentId,
+      };
+      const read = await getCoreStorageClient(input.dataRoot).read(
+        coreTarget(input.dataRoot),
+        configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
+        { key }
+      );
+      if (!read.selected || read.selected.removed || read.selected.document === null)
+        throw new RuntimeConfigFileServiceError(
+          'config_file_not_found',
+          `${fileId} was not found.`,
+          404
+        );
+      const parsedV2 = AgentConfigV2Schema.safeParse(read.selected.document);
+      if (!parsedV2.success)
+        throw new RuntimeConfigFileServiceError(
+          'invalid_request',
+          'Agent configuration is invalid.',
+          400
+        );
+      const parsed = AuthoredAgentConfigSchema.safeParse({ ...parsedV2.data, schemaVersion: 1 });
+      if (!parsed.success)
+        throw new RuntimeConfigFileServiceError(
+          'invalid_request',
+          'Agent configuration is invalid.',
+          400
+        );
+      return {
+        source: {
+          file: { id: fileId, kind: 'agent' as const, revision: read.selected.revisionId },
+          content: JSON.stringify(parsedV2.data, null, 2),
+        },
+        manifest: parsed.data,
+        s2: { key, document: parsedV2.data, targetGeneration: read.targetGeneration },
+      };
+    }
     const source = await input.filesForActor(actor).readFile(fileId);
     if (source.file.kind !== 'agent')
       throw new RuntimeConfigFileServiceError(
@@ -84,7 +144,7 @@ export function createAgentNativeEnvironmentService(input: {
         'Agent configuration is invalid.',
         400
       );
-    return { source, manifest: parsed.data };
+    return { source, manifest: parsed.data, s2: null };
   };
 
   const readImage = async (
@@ -227,7 +287,7 @@ export function createAgentNativeEnvironmentService(input: {
           400
         );
       const request = parsedRequest.data;
-      const { source, manifest } = await readAgent(actor, request.fileId);
+      const { source, manifest, s2 } = await readAgent(actor, request.fileId);
       const { defaults } = await readImage(manifest, 'defaults');
       const desired = resolveNativeEnvironment(manifest, defaults);
       if (
@@ -265,13 +325,73 @@ export function createAgentNativeEnvironmentService(input: {
           400
         );
       resolveNativeEnvironment(next.data, defaults);
+      requireAdmin(actor);
+      if (s2) {
+        const nextV2 = AgentConfigV2Schema.safeParse({
+          ...s2.document,
+          runtime: { ...s2.document.runtime, environment: request.environment },
+        });
+        if (!nextV2.success)
+          throw new RuntimeConfigFileServiceError(
+            'invalid_request',
+            'Agent environment update is invalid.',
+            400
+          );
+        const applied = await getCoreStorageClient(input.dataRoot)
+          .write(coreTarget(input.dataRoot), configStorageOperations.ops.applyTextCore, {
+            key: s2.key,
+            expectedRevisionId: request.expectedRevision,
+            targetGeneration: s2.targetGeneration,
+            text: JSON.stringify(nextV2.data),
+            remove: false,
+            rollbackSourceRevisionId: null,
+            approvedCandidateId: null,
+            requestId: randomUUID(),
+            reason: `Update native environment for Agent ${manifest.id}`,
+            actor: toStoragePolicyActor(actor),
+            actorRef: { kind: 'user', id: actor.userId },
+            caller: {
+              kind: 'user',
+              userId: actor.userId,
+              isDeploymentAdministrator: true,
+              closed: EMPTY_CLOSED_THREADS,
+            },
+            serverMode: input.mode === 'server',
+          })
+          .catch((error: unknown) => {
+            if (
+              (error instanceof StorageOperationRefusalError && error.code === 'conflict') ||
+              (error instanceof OperationError && error.code === 'config_revision_conflict')
+            ) {
+              throw new RuntimeConfigFileServiceError(
+                'revision_conflict',
+                'Agent configuration changed.',
+                409,
+                { cause: error }
+              );
+            }
+            if (error instanceof StorageOperationRefusalError) {
+              throw new OperationError(error.code, error.message, error.status, { cause: error });
+            }
+            throw error;
+          });
+        input.manager.publishCommittedConfigRevision(
+          s2.key,
+          applied.value.revision.document,
+          false,
+          {
+            revisionId: applied.value.revision.revisionId,
+            documentDigest: applied.value.revision.documentDigest,
+          }
+        );
+        return view(actor, request.fileId);
+      }
       const content = applyEdits(
         source.content,
         modify(source.content, ['runtime', 'environment'], request.environment, {
           formattingOptions: { insertSpaces: true, tabSize: 2 },
         })
       );
-      requireAdmin(actor);
       await input.filesForActor(actor).updateFile({
         id: request.fileId,
         kind: 'agent',

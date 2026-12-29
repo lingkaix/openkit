@@ -3,6 +3,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   ALLOWED_MODULES,
+  ALLOWED_SERVER_USER_CONFIG_MODULES,
+  checkServerUserConfigFileText,
   checkWorkspaceConfigFiles,
   checkWorkspaceConfigFileText,
 } from '../scripts/check-workspace-config-files.mjs';
@@ -29,7 +31,25 @@ test('refuses data-sources.jsonc in an unlisted production module', () => {
   assert.match(failures[0], /ALLOWED_MODULES/u);
 });
 
-test('permits the explicit retired-file refusal module and ignores unit test paths', () => {
+test('refuses live server.jsonc and user.jsonc reintroduction in unlisted production modules', () => {
+  const userFailures = checkServerUserConfigFileText(
+    'apps/nanocore/src/knowledge/user-memory-service.ts',
+    `const path = join(dataRoot, 'users', userId, 'config', 'user.jsonc');\n`
+  );
+  assert.equal(userFailures.length, 1);
+  assert.match(userFailures[0], /user\.jsonc/u);
+  assert.match(userFailures[0], /ALLOWED_SERVER_USER_CONFIG_MODULES/u);
+
+  const serverFailures = checkServerUserConfigFileText(
+    'apps/nanocore/src/knowledge/server-knowledge-service.ts',
+    `const path = join(dataRoot, 'config', 'server.jsonc');\n`
+  );
+  assert.equal(serverFailures.length, 1);
+  assert.match(serverFailures[0], /server\.jsonc/u);
+  assert.match(serverFailures[0], /ALLOWED_SERVER_USER_CONFIG_MODULES/u);
+});
+
+test('permits the explicit retired-file refusal and marker/template modules and ignores unit tests', () => {
   assert.deepEqual(
     checkWorkspaceConfigFileText(
       'apps/nanocore/src/config/runtime-config-file-ops.ts',
@@ -38,9 +58,30 @@ test('permits the explicit retired-file refusal module and ignores unit test pat
     []
   );
   assert.deepEqual(
+    checkServerUserConfigFileText(
+      'apps/nanocore/src/config/boot-config.ts',
+      `return join(dataRoot, 'config', 'server.jsonc');\n`
+    ),
+    []
+  );
+  assert.deepEqual(
+    checkServerUserConfigFileText(
+      'apps/nanocore/src/config/fresh-core-defaults.ts',
+      `const serverTemplatePath = findConfigTemplateFile('server.jsonc');\n`
+    ),
+    []
+  );
+  assert.deepEqual(
     checkWorkspaceConfigFileText(
       'apps/nanocore/src/workspace/example.test.ts',
       `const path = 'workspaces/ws_1/config/workspace.jsonc';\n`
+    ),
+    []
+  );
+  assert.deepEqual(
+    checkServerUserConfigFileText(
+      'apps/nanocore/src/knowledge/example.test.ts',
+      `const path = 'users/u1/config/user.jsonc';\n`
     ),
     []
   );
@@ -53,6 +94,14 @@ test('fails when an allowlist entry is stale or has no reason', () => {
   });
   assert.ok(stale.failures.some((line) => line.includes('no longer references retired filenames')));
 
+  const staleServerUser = checkWorkspaceConfigFiles(REPO_ROOT, ALLOWED_MODULES, {
+    ...ALLOWED_SERVER_USER_CONFIG_MODULES,
+    'apps/nanocore/src/knowledge/user-memory-service.ts': 'stale allowance',
+  });
+  assert.ok(
+    staleServerUser.failures.some((line) => line.includes('no longer references retired filenames'))
+  );
+
   const missingReason = checkWorkspaceConfigFileText(
     'apps/nanocore/src/config/runtime-config-file-ops.ts',
     `const x = 'workspace.jsonc';`,
@@ -61,8 +110,12 @@ test('fails when an allowlist entry is stale or has no reason', () => {
   assert.equal(missingReason.length, 1);
 });
 
-test('repository production sources satisfy the workspace config single-owner guard', () => {
+test('repository production sources satisfy the config file single-owner guard', () => {
   const result = checkWorkspaceConfigFiles(REPO_ROOT);
   assert.deepEqual(result.failures, []);
   assert.equal(result.allowedCount, Object.keys(ALLOWED_MODULES).length);
+  assert.equal(
+    result.allowedServerUserCount,
+    Object.keys(ALLOWED_SERVER_USER_CONFIG_MODULES).length
+  );
 });

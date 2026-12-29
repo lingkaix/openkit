@@ -37,8 +37,11 @@ import {
   recordConfigApplyStartOffMain,
   toStoragePolicyActor,
 } from '../policy/policy-storage.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
+import { coreTarget } from '../storage/workspace-target.js';
+import { configStorageOperations } from '../storage-operations/config.js';
 import { prepareConfigurationCandidate } from './configuration-candidate.js';
 import {
   type ConfigurationRevisionService,
@@ -453,6 +456,7 @@ async function applyCandidate(
         let permissionDecisionId: string | null = null;
         await requireHome(threadId, turnId);
         const currentPrepared = await prepareConfigurationCandidate(candidateOwner, body);
+        if ('policyProposal' in currentPrepared) fail('configuration_candidate_conflict');
         if (JSON.stringify(currentPrepared.after) !== JSON.stringify(prepared.after)) {
           fail('configuration_candidate_conflict');
         }
@@ -489,25 +493,64 @@ async function applyCandidate(
         try {
           requireAdmin();
           writing = true;
-          const written = await files.updateFile({
-            id: prepared.current.read.file.id,
-            kind: prepared.current.read.file.kind,
-            content: prepared.content,
-            expectedRevision: body.expectedRevision,
-          });
-          persisted = true;
-          revision = written.file.revision;
-          reload = 'failed';
-          const reloadResult = await runtimeConfig.reload({ dryRun: false, mode: 'safe' });
-          reload = reloadResult.status === 'dry-run' ? 'failed' : reloadResult.status;
-          restartRequired = runtimeConfigCandidateRequiresRestart(reloadResult.plan);
+          if (currentPrepared.s2Target) {
+            const applied = await getCoreStorageClient(dataRoot).write(
+              coreTarget(dataRoot),
+              configStorageOperations.ops.applyTextCore,
+              {
+                key: currentPrepared.s2Target.key,
+                expectedRevisionId: body.expectedRevision,
+                targetGeneration: currentPrepared.s2Target.targetGeneration,
+                text: currentPrepared.content,
+                remove: false,
+                rollbackSourceRevisionId: null,
+                approvedCandidateId: null,
+                requestId: request.requestId,
+                reason: `Apply administration configuration candidate ${request.candidate.contentDigest}`,
+                actor: toStoragePolicyActor(actor),
+                actorRef,
+                caller,
+                serverMode: services.mode === 'server',
+              },
+              { signal }
+            );
+            persisted = true;
+            revision = applied.value.revision.revisionId;
+            reload = 'applied';
+            restartRequired = false;
+            runtimeConfig.publishCommittedConfigRevision(
+              currentPrepared.s2Target.key,
+              applied.value.revision.document,
+              false,
+              {
+                revisionId: applied.value.revision.revisionId,
+                documentDigest: applied.value.revision.documentDigest,
+              }
+            );
+          } else {
+            const written = await files.updateFile({
+              id: prepared.current.read.file.id,
+              kind: prepared.current.read.file.kind,
+              content: prepared.content,
+              expectedRevision: body.expectedRevision,
+            });
+            persisted = true;
+            revision = written.file.revision;
+            reload = 'failed';
+            const reloadResult = await runtimeConfig.reload({ dryRun: false, mode: 'safe' });
+            reload = reloadResult.status === 'dry-run' ? 'failed' : reloadResult.status;
+            restartRequired = runtimeConfigCandidateRequiresRestart(reloadResult.plan);
+          }
         } catch (error) {
           if (!persisted) {
             // Only these ends come surely before the write. After any other one the file can be new.
             const unwritten =
               !writing ||
               (error instanceof RuntimeConfigFileServiceError &&
-                error.code === 'config_revision_conflict');
+                error.code === 'config_revision_conflict') ||
+              (error instanceof OperationError && error.code === 'config_revision_conflict') ||
+              (error instanceof StorageOperationRefusalError &&
+                (error.code === 'conflict' || error.code === 'invalid_request'));
             if (!unwritten) fail('configuration_recovery_required', error);
             refusal = error;
           }

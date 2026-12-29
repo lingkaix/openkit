@@ -322,14 +322,19 @@ export function createAdministrationConfigurationTools(
 }
 
 async function readAgentConfiguration(
-  { snapshot, files }: Pick<AdministrationConfigurationOwner, 'snapshot' | 'files'>,
+  {
+    dataRoot,
+    snapshot,
+    files,
+  }: Pick<AdministrationConfigurationOwner, 'dataRoot' | 'snapshot' | 'files'>,
   value: unknown
 ): Promise<AgentToolResult> {
   const args = value as { agentId?: string };
+  const hasActiveS2Config = snapshot.committedConfigRefs.size > 0;
   if (!args.agentId) {
     const resolved = await Promise.all(
       snapshot.agentManifests.map(async (manifest) => {
-        const source = await findAgentSource(files, manifest.id);
+        const source = await findAgentSource(files, manifest.id, dataRoot, hasActiveS2Config);
         return source
           ? {
               configuration: {
@@ -349,7 +354,7 @@ async function readAgentConfiguration(
   }
   if (!snapshot.agentManifests.some((candidate) => candidate.id === args.agentId))
     return configurationFailure('configuration_target_not_found');
-  const source = await findAgentSource(files, args.agentId);
+  const source = await findAgentSource(files, args.agentId, dataRoot, hasActiveS2Config);
   if (!source) return configurationFailure('configuration_target_not_found');
   // Inspection describes authored bytes at this revision, not the last loaded snapshot.
   const manifest = source.manifest;
@@ -394,10 +399,12 @@ interface AgentConfigurationSource {
 /** Finds one unambiguous registered Agent identity off Main without accepting caller-selected paths. */
 async function findAgentSource(
   files: ConfigurationCandidateOwner['files'],
-  agentId: string
+  agentId: string,
+  dataRoot?: string,
+  hasActiveS2Config = false
 ): Promise<AgentConfigurationSource | null> {
   try {
-    const source = await findAgentConfiguration(files, agentId);
+    const source = await findAgentConfiguration(files, agentId, dataRoot, hasActiveS2Config);
     return {
       fileId: source.read.file.id,
       revision: source.read.file.revision!,

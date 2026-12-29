@@ -175,19 +175,35 @@ export function assertS2ConfigWriteAdmitted(dataRoot: string, hasActiveS2Config 
 }
 
 /**
- * Fails closed on legacy file configuration reads or validation when a Data Root is in an
- * unconverted mixed state (`config/server.jsonc` alongside `config/boot.jsonc` or active S2 SQLite
- * configuration authority), keeping one exclusive authority before any legacy read.
+ * Classifies whether a Data Root uses active S2 SQLite configuration authority, refusing any
+ * unconverted mixed root (`config/server.jsonc` alongside `config/boot.jsonc` or SQLite config
+ * authority) before any caller decides between S2 SQLite and legacy file paths.
  */
-export function assertLegacyFileConfigReadAdmitted(
-  dataRoot: string,
-  hasActiveS2Config: boolean
-): void {
+export function isActiveS2ConfigRoot(dataRoot: string, hasActiveS2Config: boolean): boolean {
   const authority = classifyDataRootConfigAuthority(dataRoot, { hasActiveS2Config });
   if (authority === 'unconverted-mixed') {
     throw new OperationError(
       'unconverted_mixed_root',
       'Refusing legacy file configuration read or validation: legacy config/server.jsonc coexists with S2 Boot or SQLite configuration authority.',
+      409
+    );
+  }
+  return authority === 's2-sqlite' && (existsSync(bootConfigPath(dataRoot)) || hasActiveS2Config);
+}
+
+/**
+ * Fails closed on legacy file configuration reads, listing, or validation when a Data Root is in
+ * an unconverted mixed state (`409 unconverted_mixed_root`) or is an active S2 SQLite
+ * configuration root (`409 legacy_config_retired_on_s2_root`), keeping one exclusive authority.
+ */
+export function assertLegacyFileConfigReadAdmitted(
+  dataRoot: string,
+  hasActiveS2Config: boolean
+): void {
+  if (isActiveS2ConfigRoot(dataRoot, hasActiveS2Config)) {
+    throw new OperationError(
+      'legacy_config_retired_on_s2_root',
+      'Legacy configuration file listing, reading, and validation are retired on S2 SQLite configuration roots. Use config.* operations or runtime.schemas instead.',
       409
     );
   }
