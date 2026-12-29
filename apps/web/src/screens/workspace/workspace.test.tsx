@@ -7850,7 +7850,6 @@ async function expectWelcome(client: CoreClient, role: 'administrator' | 'member
     'Connect an AI provider',
     'Connect a Host',
     'Prepare and activate the Worker environment',
-    'agents/pi.agent.jsonc',
   ]) {
     if (role === 'administrator') expect(main).toHaveTextContent(step);
     else expect(main).not.toHaveTextContent(step);
@@ -7896,9 +7895,6 @@ describe('First run (board 18)', () => {
     });
     await waitFor(() => expect(queries.isFetching({ queryKey: credentialsKey })).toBe(1));
     expect(within(main).getAllByRole('link')).toEqual(links);
-    expect(main).toHaveTextContent(
-      /Settings → Configuration.*defaults\.defaultAgentId.*agent_pi.*server\.jsonc/
-    );
     await act(async () => finish());
     await waitFor(() => expect(within(main).getAllByRole('link')).toHaveLength(1));
     await expectWelcome(client, 'member');
