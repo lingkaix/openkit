@@ -4,7 +4,7 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import type { OperationInvocationContext } from '../operation-contract.js';
 import { createOperationEngine } from '../operation-invocation.js';
 import { PolicyInterception } from '../policy/interception.js';
@@ -21,7 +21,7 @@ import {
 } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { shutdownFileWorker } from './file-worker-client.js';
-import { coreDbPath, ensureConfigTemplateSurface, workspaceGenerationPath } from './fs-layout.js';
+import { coreDbPath, ensureLayout, workspaceGenerationPath } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
 
 vi.mock('../runtime/execution-turn-storage-ops.js', { spy: true });
@@ -51,7 +51,7 @@ function inServer(sql: string, ...values: readonly string[]): void {
 beforeEach(async () => {
   fixture = await createLocalWorkspaceFixture();
   const { dataRoot, workspaceId, memberIds } = fixture;
-  ensureConfigTemplateSurface(dataRoot);
+  ensureLayout(dataRoot);
   vault = createVaultUnlockState({ dataRoot });
   await vault.unlock({ masterKey: Buffer.alloc(32, 7) });
   tokenId = allocateEntityId('tok');
@@ -97,9 +97,14 @@ const administratorToken = (): Actor => ({
 
 function withdraw(entry: OperationInvocationContext) {
   const { dataRoot, workspaceId } = fixture;
+  const startup = loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } });
   const invoke = createOperationEngine(
     createVaultOperationImplementations({
-      runtimeConfigManager: createRuntimeConfigManager({ dataRoot }),
+      runtimeConfigManager: createRuntimeConfigManager({
+        dataRoot,
+        initialSnapshot: startup.initialSnapshot,
+        s2ConfigActive: startup.s2ConfigActive,
+      }),
       coreDb: { dataRoot },
       dataRoot,
       vaultUnlockState: vault,

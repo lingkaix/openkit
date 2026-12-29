@@ -1,21 +1,29 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync } from 'node:fs';
+import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
-import { parse } from 'jsonc-parser';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { createApp } from '../app.js';
 import {
   auditStorageOperations,
   listServerAuditEvents,
   listWorkspaceAuditEvents,
 } from '../audit-events.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
 import { createAppUpdateModule } from '../composition/app-update.js';
+import { composeCore } from '../composition/compose.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createDiagnosticsModule } from '../composition/diagnostics.js';
 import { createGatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
+import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
+import {
+  readBootReleaseIdentity,
+  SOURCE_BUILD_WORKER_IMAGE,
+} from '../diagnostics/release-identity.js';
+import { FileStorageAdmission } from '../files/file-admission.js';
 import { getGate, respondGate } from '../history/gate.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createThread } from '../history/work-history-writes.js';
@@ -27,8 +35,9 @@ import {
 } from '../providers/vault-credential-resolver.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
+import { DEFAULT_FILE_RESERVE_BYTES } from '../storage/file-reserve.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
-import { ensureConfigTemplateSurface, userDbPath } from '../storage/fs-layout.js';
+import { ensureLayout, readDataRootLayoutMarker, userDbPath } from '../storage/fs-layout.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { userTarget, workspaceTarget } from '../storage/workspace-target.js';
 import { fixtureMaterial, installWorkspaceMoveCopy } from '../test-support/vault-values.js';
@@ -52,6 +61,7 @@ import {
   createVaultReferenceOffMain,
   listVaultGrantsOffMain,
   listVaultReferencesOffMain,
+  readServerProviderKeyHeadOffMain,
   vaultStorageOperations,
 } from './vault-storage.js';
 import { createVaultUnlockState } from './vault-unlock-state.js';
@@ -65,6 +75,29 @@ vi.mock('./vault-admin-audit-events.js', { spy: true });
  * docs/core/evidence.md. The storage, its worker threads, the files and the operations are real. Only the
  * answers of the threads are lost here, as they are when a thread ends.
  */
+
+function providerApplyText(
+  document: Record<string, unknown>,
+  credentialSource: Record<string, unknown>
+): string {
+  return JSON.stringify({
+    schemaVersion: document.schemaVersion,
+    id: document.id,
+    kind: document.kind,
+    displayName: document.displayName,
+    models: document.models,
+    credentialSource,
+    ...(document.vendor !== undefined ? { vendor: document.vendor } : {}),
+    ...(document.category !== undefined ? { category: document.category } : {}),
+    ...(document.baseUrl !== undefined ? { baseUrl: document.baseUrl } : {}),
+    ...(document.defaultModel !== undefined ? { defaultModel: document.defaultModel } : {}),
+    ...(document.modelMetadata !== undefined ? { modelMetadata: document.modelMetadata } : {}),
+    ...(document.requiredFeatures !== undefined
+      ? { requiredFeatures: document.requiredFeatures }
+      : {}),
+    ...(document.extensions !== undefined ? { extensions: document.extensions } : {}),
+  });
+}
 
 const FIRST = 'FAKE-first';
 const SECOND = 'FAKE-second';
@@ -88,7 +121,7 @@ beforeEach(async () => {
   fixture = await createLocalWorkspaceFixture();
   userId = fixture.memberIds[0]!;
   const { dataRoot, workspaceId } = fixture;
-  ensureConfigTemplateSurface(dataRoot);
+  ensureLayout(dataRoot);
   vault = createVaultUnlockState({ dataRoot });
   await vault.unlock({ masterKey: MASTER_KEY });
   context = {
@@ -107,10 +140,32 @@ afterEach(async () => {
   await fixture.close();
 });
 
+async function currentRuntimeConfig(
+  providerCredentialConfigured?: Parameters<
+    typeof createRuntimeConfigManager
+  >[0]['providerCredentialConfigured']
+) {
+  const { dataRoot } = fixture;
+  const startup = loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } });
+  const runtimeConfig = createRuntimeConfigManager({
+    dataRoot,
+    initialSnapshot: startup.initialSnapshot,
+    s2ConfigActive: startup.s2ConfigActive,
+    ...(providerCredentialConfigured ? { providerCredentialConfigured } : {}),
+  });
+  await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
+  return runtimeConfig;
+}
+
 const operations = () => {
   const { dataRoot } = fixture;
+  const startup = loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } });
   return createVaultOperationImplementations({
-    runtimeConfigManager: createRuntimeConfigManager({ dataRoot }),
+    runtimeConfigManager: createRuntimeConfigManager({
+      dataRoot,
+      initialSnapshot: startup.initialSnapshot,
+      s2ConfigActive: startup.s2ConfigActive,
+    }),
     coreDb: { dataRoot },
     dataRoot,
     vaultUnlockState: vault,
@@ -512,9 +567,9 @@ async function prepareChange(operation: VaultChangeCase): Promise<{
     { ...asked, destination: 'https://tool.example.test' },
     { ...context, publicRequestId: randomUUID() }
   );
-  const setKey = (apiKey: string) =>
+  const setKey = async (apiKey: string) =>
     vaultOps['vault.provider-api-key-set'](
-      { providerId: 'openai', expectedSecretRef: openaiSecretRef(), apiKey },
+      { providerId: 'openai', expectedSecretRef: await openaiSecretRef(), apiKey },
       context
     );
   let target = referenceId;
@@ -887,16 +942,70 @@ it('keeps both causes for the operator when an unknown change cannot be recorded
     expect(errors[1]).toBe(unrecorded);
   }));
 
-function openaiSecretRef(): string {
-  return parse(
-    readFileSync(join(fixture.dataRoot, 'config/providers/openai-default.provider.jsonc'), 'utf8')
-  ).secretRef;
+async function openaiSecretRef(): Promise<string> {
+  const head = await readServerProviderKeyHeadOffMain(fixture.dataRoot, 'openai');
+  if (!head?.secretRef) throw new Error('Expected shipped openai provider vault-key head.');
+  return head.secretRef;
+}
+
+const OPENAI_PROVIDER_KEY = {
+  scopeKind: 'server' as const,
+  ownerId: 'server',
+  kind: 'provider' as const,
+  instanceId: 'openai',
+};
+
+async function standingCore() {
+  const { dataRoot } = fixture;
+  const bootId = createBootId();
+  const stopping = new AbortController();
+  const runtimeConfig = await currentRuntimeConfig();
+  const composition = composeCore(
+    {
+      dataRoot,
+      deploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
+      mode: 'local',
+      bootId,
+      releaseIdentity: readBootReleaseIdentity().build,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+      runtimeConfig,
+      vault,
+      fileAdmission: new FileStorageAdmission(dataRoot, () => BigInt(DEFAULT_FILE_RESERVE_BYTES)),
+      readiness: () => computeBootReadinessSnapshot({ bootId }),
+      listenerPosture: () => ({
+        app: {
+          bindHost: '127.0.0.1',
+          port: 0,
+          loopback: true,
+          tlsEnabled: false,
+          certificateNotAfter: null,
+        },
+        nanoHost: null,
+      }),
+      shutdown: stopping.signal,
+    },
+    {}
+  );
+  for (const mod of composition.modules) await mod.recover?.();
+  const app = createApp({ composition, localUserId: userId });
+  const client = createCoreClient({
+    baseUrl: 'http://localhost',
+    fetch: async (input, init) => app.fetch(new Request(input, init)),
+  });
+  return {
+    client,
+    runtimeConfig,
+    stop: async () => {
+      stopping.abort();
+      for (const mod of [...composition.modules].reverse()) await mod.stop?.();
+    },
+  };
 }
 
 describe('the key of a provider', () => {
-  const setKey = (apiKey: string) =>
+  const setKey = async (apiKey: string) =>
     operations()['vault.provider-api-key-set'](
-      { providerId: 'openai', expectedSecretRef: openaiSecretRef(), apiKey },
+      { providerId: 'openai', expectedSecretRef: await openaiSecretRef(), apiKey },
       context
     );
   const key = async () =>
@@ -953,34 +1062,17 @@ describe('the key of a provider', () => {
   );
 
   /** A Core that runs: its configuration, its Gateway and what it tells an administrator. */
-  const runningCore = () => {
+  const runningCore = async () => {
     const { dataRoot } = fixture;
-    writeFileSync(
-      join(dataRoot, 'config', 'gateway.jsonc'),
-      JSON.stringify({
-        schemaVersion: 1,
-        enabled: true,
-        requiredFeatures: ['gateway.routing.v1'],
-        defaultLogicalModelId: 'core',
-        logicalModels: [
-          {
-            id: 'core',
-            displayName: 'Core',
-            contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
-            routes: [{ id: 'primary', providerProfileId: 'openai', providerModel: 'gpt-6-luna' }],
-          },
-        ],
-      })
+    const runtimeConfig = await currentRuntimeConfig((...asked) =>
+      gateway.providerCredentialConfigured(...asked)
     );
     const services = {
       dataRoot,
       mode: 'server',
       vault,
       releaseIdentity: { releaseTag: null, sourceCommit: 'a'.repeat(40) },
-      runtimeConfig: createRuntimeConfigManager({
-        dataRoot,
-        providerCredentialConfigured: (...asked) => gateway.providerCredentialConfigured(...asked),
-      }),
+      runtimeConfig,
       readInFlightCommandCount: () => 0,
       readiness: () => ({ overall: 'ready', subsystems: {} }),
     } as unknown as CoreServices;
@@ -994,31 +1086,63 @@ describe('the key of a provider', () => {
     return {
       /** What the diagnostics say of the first model that needs the key. */
       shown: async () => {
+        await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
         const { gateway } = await ask!['diagnostics.app']!({}, context);
         const route = gateway.models
           .flatMap(({ routes }) => routes ?? [])
-          .find((route) => 'providerProfileId' in route && route.providerProfileId === 'openai')!;
+          .find((route) => 'providerProfileId' in route && route.providerProfileId === 'openai');
+        if (!route) return 'unavailable';
         return route.available ? 'available' : route.unavailableReason;
-      },
-      /** What an administrator reads about the configuration that is on the disk now. */
-      planned: async () => {
-        const { plan } = await services.runtimeConfig.reload({ dryRun: true, mode: 'safe' });
-        const providers = [...plan.applied, ...plan.requiresRestart].find(
-          ({ path }) => path === 'providers'
-        );
-        return providers?.action;
       },
     };
   };
-  const profile = () => {
-    const file = join(fixture.dataRoot, 'config/providers/openai-default.provider.jsonc');
-    const authored = readFileSync(file, 'utf8');
+  const profile = async () => {
+    const standing = await standingCore();
+    const read = () => standing.client.operations['config.read']({ key: OPENAI_PROVIDER_KEY });
     return {
-      write: (id?: string) =>
-        writeFileSync(file, id ? authored.replace(/vault:\/\/[^"]+/, `vault://${id}`) : authored),
-      writeWithoutVault: () =>
-        writeFileSync(file, authored.replace(/vault:\/\/[^"]+/, 'env:OPENKIT_TEST_NO_KEY')),
-      remove: () => rmSync(file),
+      write: async (id?: string) => {
+        const current = await read();
+        const document = { ...(current.document as Record<string, unknown>) };
+        const secretRef = id ? `vault://${id}` : await openaiSecretRef();
+        await standing.client.operations['config.apply']({
+          key: OPENAI_PROVIDER_KEY,
+          expectedRevisionId: current.currentRevisionId,
+          text: providerApplyText(document, { kind: 'vault-key', secretRef }),
+          remove: false,
+          reason: 'Point openai at the reviewed vault key.',
+          requestId: randomUUID(),
+          targetGeneration: current.targetGeneration,
+        });
+      },
+      writeWithoutVault: async () => {
+        const current = await read();
+        const document = { ...(current.document as Record<string, unknown>) };
+        await standing.client.operations['config.apply']({
+          key: OPENAI_PROVIDER_KEY,
+          expectedRevisionId: current.currentRevisionId,
+          text: providerApplyText(document, { kind: 'none' }),
+          remove: false,
+          reason: 'Clear the openai vault key.',
+          requestId: randomUUID(),
+          targetGeneration: current.targetGeneration,
+        });
+      },
+      remove: async () => {
+        const current = await read();
+        await standing.client.operations['config.apply']({
+          key: OPENAI_PROVIDER_KEY,
+          expectedRevisionId: current.currentRevisionId,
+          text: null,
+          remove: true,
+          reason: 'Remove the openai provider.',
+          requestId: randomUUID(),
+          targetGeneration: current.targetGeneration,
+          ...(current.providerKeyBinding
+            ? { expectedProviderKey: current.providerKeyBinding }
+            : {}),
+        });
+      },
+      stop: standing.stop,
     };
   };
 
@@ -1026,7 +1150,7 @@ describe('the key of a provider', () => {
     asAdministrator(async () => {
       await setKey(FIRST);
       const { referenceId } = await key();
-      const core = runningCore();
+      const core = await runningCore();
       expect(await core.shown()).toBe('available');
       await setKey(SECOND);
       expect(await core.shown()).toBe('available');
@@ -1036,35 +1160,40 @@ describe('the key of a provider', () => {
   it('takes over from another credential only when it can be used', () =>
     asAdministrator(async () => {
       await setKey(FIRST);
-      const openai = profile();
-      openai.writeWithoutVault();
-      const core = runningCore();
-      openai.write();
-      expect(await core.planned()).toBe('applied');
-      vault.lock();
-      expect(await core.planned()).toBe('requires-restart');
-      await vault.unlock({ masterKey: MASTER_KEY });
-      expect(await core.planned()).toBe('applied');
+      const openai = await profile();
+      const secretRef = await openaiSecretRef();
+      const referenceId = secretRef.replace(/^vault:\/\//, '');
+      try {
+        await openai.writeWithoutVault();
+        const core = await runningCore();
+        expect(await core.shown()).not.toBe('available');
+        await openai.write(referenceId);
+        expect(await core.shown()).toBe('available');
+        vault.lock();
+        expect(await core.shown()).not.toBe('available');
+        await vault.unlock({ masterKey: MASTER_KEY });
+        expect(await core.shown()).toBe('available');
+      } finally {
+        await openai.stop();
+      }
     }));
 
-  it.each<[when: string, disturb: (core: ReturnType<typeof runningCore>) => Promise<unknown>]>([
+  it.each<[when: string, disturb: () => Promise<unknown>]>([
     ['the Vault is locked', async () => vault.lock()],
-  ])('has to be withdrawn before its profile is removed, also while %s', (_when, disturb) =>
+  ])('withdraws its bound key when its profile is removed, also while %s', (_when, disturb) =>
     asAdministrator(async () => {
       await setKey(FIRST);
       const { referenceId } = await key();
-      const core = runningCore();
-      await disturb(core);
-      profile().remove();
-      expect(await core.planned()).toBe('requires-restart');
-      await vault.unlock({ masterKey: MASTER_KEY });
-      expect(await core.planned()).toBe('requires-restart');
-      await revokeVaultProviderCredential(
-        { coreDb: { dataRoot: fixture.dataRoot }, vaultBackend: () => vault.backend() },
-        `vault://${referenceId}`,
-        context.actorRef
-      );
-      expect(await core.planned()).toBe('applied');
+      const openai = await profile();
+      try {
+        await disturb();
+        await openai.remove();
+        expect(await readServerProviderKeyHeadOffMain(fixture.dataRoot, 'openai')).toBeNull();
+        await vault.unlock({ masterKey: MASTER_KEY });
+        expect(await use(referenceId)).toBe('reference-revoked');
+      } finally {
+        await openai.stop();
+      }
     })
   );
 });

@@ -104,7 +104,7 @@ function stored<T>(path: string, read: (db: Database.Database) => T): T {
 async function fixture() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-restore-proof-'));
   roots.push(dataRoot);
-  ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
+  ensureLayout(dataRoot);
   const userId = allocateEntityId('usr');
   const db = openCoreDb(dataRoot);
   try {

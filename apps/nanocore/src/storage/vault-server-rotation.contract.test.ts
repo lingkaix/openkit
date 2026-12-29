@@ -30,7 +30,7 @@ import {
   type StoredIdempotencyReceipt,
   storageIdempotencyKey,
 } from './core-write-operation-table.js';
-import { coreDbPath, ensureConfigTemplateSurface } from './fs-layout.js';
+import { coreDbPath, ensureLayout } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 
@@ -51,7 +51,7 @@ async function setup() {
   const home = await createLocalWorkspaceFixture();
   const userId = home.memberIds[0]!;
   const { dataRoot, workspaceId } = home;
-  ensureConfigTemplateSurface(dataRoot);
+  ensureLayout(dataRoot);
   let core = new Database(coreDbPath(dataRoot));
   const actor = { kind: 'local', userId } as const;
   const caller = { kind: 'user', userId, isDeploymentAdministrator: true } as const;

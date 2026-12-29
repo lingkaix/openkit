@@ -22,10 +22,7 @@ import { acquireDataRootLock, DataRootLockError } from '../bootstrap/lock.js';
 import { listUsageRecordsOffMain } from '../capability/gateway-storage.js';
 import { recordUsage, startCapabilityCall } from '../capability/usage-ledger.js';
 import { BootConfigError } from '../config/mode.js';
-import { loadRuntimeConfig } from '../config/runtime-config.js';
-import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
-import { openCoreDb } from './db.js';
 import { shutdownFileWorker } from './file-worker-client.js';
 import { ensureLayout } from './fs-layout.js';
 import {
@@ -537,32 +534,6 @@ describe('M1 Six-journal populated upgrade, additive proof, admission, and integ
   it('loads populated Data Root and Workspace configuration through actual configuration readers, enforces exclusive lock across symlink aliases, and verifies damaged state & usage/turn integrity reads', async () => {
     const dataRoot = makeTempDir('openkit-m1-config-lock-');
     ensureLayout(dataRoot);
-
-    const adminId = allocateEntityId('usr');
-    const core = openCoreDb(dataRoot);
-    applyNativeScopeMigrations(core.sqlite, 'core');
-    core.sqlite
-      .prepare(
-        `INSERT INTO users (id, display_name, email, email_verified, kind, status, created_at, updated_at)
-         VALUES (?, 'Admin', 'admin@example.test', 1, 'human', 'active', 1798200000000, 1798200000000)`
-      )
-      .run(adminId);
-    core.sqlite.close();
-
-    const { id: workspaceId } = await createWorkspaceOffMain(dataRoot, {
-      caller: { kind: 'user', userId: adminId, isDeploymentAdministrator: true },
-      requestId: randomUUID(),
-      name: 'Config Reader Workspace',
-    });
-
-    // Actual configuration readers parse both Server and Workspace authored config files cleanly.
-    const configSnapshot = loadRuntimeConfig(dataRoot);
-    expect(configSnapshot.openKitConfig.schemaVersion).toBe(1);
-    const wsConfig = configSnapshot.workspaceConfigs.find(
-      (entry) => entry.workspaceId === workspaceId
-    );
-    expect(wsConfig).toBeDefined();
-    expect(wsConfig?.config.workspace.name).toBe('Config Reader Workspace');
 
     // Exclusive admission across aliases: symlink alias to dataRoot must be refused while canonical root is locked.
     const aliasParent = makeTempDir('openkit-m1-alias-');

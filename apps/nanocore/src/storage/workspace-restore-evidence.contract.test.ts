@@ -127,7 +127,7 @@ function toConfigSqlHandle(db: Database.Database): ConfigSqlHandle {
 async function createRestoreFixture() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-m1-evidence-'));
   roots.push(dataRoot);
-  ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
+  ensureLayout(dataRoot);
 
   const admin1 = allocateEntityId('usr');
   const admin2 = allocateEntityId('usr');
@@ -2036,9 +2036,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
   });
 
   it('A-POL-75 per-side Thread disclosure: evaluates each side Policy independently and fails closed when settings are unreadable', async () => {
-    const fx = await createScopedPolicyRestoreFixture(roots, {
-      seedLegacyConfigTemplates: false,
-    });
+    const fx = await createScopedPolicyRestoreFixture(roots);
     const { dataRoot, workspaceId, admin1, member1, threadId } = fx;
     const backupId = await fx.backupNow();
     const restricted = managedBoundaryDocument(

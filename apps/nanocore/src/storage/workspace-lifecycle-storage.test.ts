@@ -136,15 +136,13 @@ async function withPhysicalBlocker(
   }
 }
 
-function createTestRoot(options?: { readonly seedLegacyConfigTemplates?: boolean }): {
+function createTestRoot(): {
   readonly dataRoot: string;
   readonly seedUser: (userId: string, email: string) => void;
 } {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-ws-lifecycle-'));
   tempRoots.push(dataRoot);
-  ensureLayout(dataRoot, {
-    seedLegacyConfigTemplates: options?.seedLegacyConfigTemplates ?? false,
-  });
+  ensureLayout(dataRoot);
   const core = openCoreDb(dataRoot);
   applyMigrations(core);
   core.sqlite.close();
@@ -428,20 +426,16 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
   });
 
   it('keeps an unpublished candidate that Core cannot check, closes only that Workspace, and publishes it once readable', async () => {
-    const { dataRoot, seedUser } = createTestRoot({ seedLegacyConfigTemplates: true });
+    const { dataRoot, seedUser } = createTestRoot();
     const healthyUser = allocateEntityId('usr');
     const unreadableDbUser = allocateEntityId('usr');
-    const unreadableCfgUser = allocateEntityId('usr');
     const busyDbUser = allocateEntityId('usr');
     const newerDbUser = allocateEntityId('usr');
-    const newerCfgUser = allocateEntityId('usr');
     for (const [id, name] of [
       [healthyUser, 'healthy'],
       [unreadableDbUser, 'unreadable-db'],
-      [unreadableCfgUser, 'unreadable-cfg'],
       [busyDbUser, 'busy-db'],
       [newerDbUser, 'newer-db'],
-      [newerCfgUser, 'newer-cfg'],
     ] as const) {
       seedUser(id, `${name}@example.invalid`);
     }
@@ -473,39 +467,30 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         workspaceId,
         1
       );
-      const configPath = join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc');
-      return { workspaceId, dbPath, configPath };
+      return { workspaceId, dbPath };
     };
 
     const unreadableDb = await stageCandidate(unreadableDbUser);
-    const unreadableCfg = await stageCandidate(unreadableCfgUser);
     const busyDb = await stageCandidate(busyDbUser);
     const newerDb = await stageCandidate(newerDbUser);
-    const newerCfg = await stageCandidate(newerCfgUser);
 
-    // Mutate the two newer-version candidates to represent a future release.
+    // Mutate the newer-version candidate to represent a future release.
     const futureDb = new Database(newerDb.dbPath);
     futureDb
       .prepare('INSERT INTO __drizzle_migrations (hash, created_at) VALUES (?, ?)')
       .run('future_migration_hash', 9_999_999_999_999);
     futureDb.close();
-    writeFileSync(
-      newerCfg.configPath,
-      JSON.stringify({ schemaVersion: 2, workspace: { name: 'Personal' } })
-    );
 
-    const snapshots = new Map<string, { db: Buffer; cfg: Buffer }>();
-    for (const candidate of [unreadableDb, unreadableCfg, busyDb, newerDb, newerCfg]) {
+    const snapshots = new Map<string, { db: Buffer }>();
+    for (const candidate of [unreadableDb, busyDb, newerDb]) {
       snapshots.set(candidate.workspaceId, {
         db: readFileSync(candidate.dbPath),
-        cfg: readFileSync(candidate.configPath),
       });
     }
 
     const busyLock = new Database(busyDb.dbPath);
     busyLock.exec('BEGIN EXCLUSIVE');
     chmodSync(unreadableDb.dbPath, 0o000);
-    chmodSync(unreadableCfg.configPath, 0o000);
 
     try {
       await recoverRestoringWorkspaces(dataRoot);
@@ -521,10 +506,8 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
 
       for (const [candidate, expectedCategory] of [
         [unreadableDb, 'unreadable'],
-        [unreadableCfg, 'unreadable'],
         [busyDb, 'unreadable'],
         [newerDb, 'unsupported'],
-        [newerCfg, 'unsupported'],
       ] as const) {
         const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
           kind: 'registry',
@@ -549,11 +532,9 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         expect(reason?.message).toMatch(/being created could not be checked.*files are kept/i);
         expect(reason?.message).not.toContain(dataRoot);
         expect(reason?.message).not.toContain(candidate.dbPath);
-        expect(reason?.message).not.toContain(candidate.configPath);
       }
     } finally {
       if (existsSync(unreadableDb.dbPath)) chmodSync(unreadableDb.dbPath, 0o600);
-      if (existsSync(unreadableCfg.configPath)) chmodSync(unreadableCfg.configPath, 0o600);
       if (busyLock.open) {
         busyLock.exec('ROLLBACK');
         busyLock.close();
@@ -561,15 +542,14 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     }
 
     // Every unverifiable candidate kept its database and configuration byte for byte.
-    for (const candidate of [unreadableDb, unreadableCfg, busyDb, newerDb, newerCfg]) {
+    for (const candidate of [unreadableDb, busyDb, newerDb]) {
       const before = snapshots.get(candidate.workspaceId)!;
       expect(readFileSync(candidate.dbPath).equals(before.db)).toBe(true);
-      expect(readFileSync(candidate.configPath).equals(before.cfg)).toBe(true);
     }
 
     // A later start that can read the previously blocked candidates publishes them.
     await recoverRestoringWorkspaces(dataRoot);
-    for (const candidate of [unreadableDb, unreadableCfg, busyDb]) {
+    for (const candidate of [unreadableDb, busyDb]) {
       const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
         kind: 'registry',
         workspaceId: candidate.workspaceId,
@@ -581,16 +561,15 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       expect(isScopeAdmitted(dataRoot, 'workspace', candidate.workspaceId)).toBe(true);
     }
     // Newer-version candidates remain kept and quarantined.
-    for (const candidate of [newerDb, newerCfg]) {
+    for (const candidate of [newerDb]) {
       const before = snapshots.get(candidate.workspaceId)!;
       expect(readFileSync(candidate.dbPath).equals(before.db)).toBe(true);
-      expect(readFileSync(candidate.configPath).equals(before.cfg)).toBe(true);
       expect(isScopeAdmitted(dataRoot, 'workspace', candidate.workspaceId)).toBe(false);
     }
   });
 
   it('keeps an unverifiable candidate across next sign-in and repeated workspace.create, leaves other Workspaces usable, and publishes once readable', async () => {
-    const { dataRoot, seedUser } = createTestRoot({ seedLegacyConfigTemplates: true });
+    const { dataRoot, seedUser } = createTestRoot();
     const personalUser = allocateEntityId('usr');
     const repeatUser = allocateEntityId('usr');
     const lateUser = allocateEntityId('usr');
@@ -624,8 +603,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         workspaceId,
         1
       );
-      const configPath = join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc');
-      return { workspaceId, dbPath, configPath };
+      return { workspaceId, dbPath };
     };
 
     // 1. Kept personal candidate: next sign-in / opening personal Workspace in the same Core
@@ -633,7 +611,6 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     // and a new start after the obstacle is gone publishes it.
     const personal = await stagePersonal(personalUser);
     const personalDbBytes = readFileSync(personal.dbPath);
-    const personalCfgBytes = readFileSync(personal.configPath);
     chmodSync(personal.dbPath, 0o000);
     try {
       await recoverRestoringWorkspaces(dataRoot);
@@ -667,7 +644,6 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       if (existsSync(personal.dbPath)) chmodSync(personal.dbPath, 0o600);
     }
     expect(readFileSync(personal.dbPath).equals(personalDbBytes)).toBe(true);
-    expect(readFileSync(personal.configPath).equals(personalCfgBytes)).toBe(true);
     await recoverRestoringWorkspaces(dataRoot);
     expect(await ensurePersonalWorkspace(dataRoot, personalUser)).toBe(personal.workspaceId);
 
@@ -705,9 +681,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       ordinaryId,
       1
     );
-    const ordinaryCfgPath = join(dataRoot, 'workspaces', ordinaryId, 'config', 'workspace.jsonc');
     const ordinaryDbBytes = readFileSync(ordinaryDbPath);
-    const ordinaryCfgBytes = readFileSync(ordinaryCfgPath);
 
     chmodSync(ordinaryDbPath, 0o000);
     try {
@@ -744,7 +718,6 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       if (existsSync(ordinaryDbPath)) chmodSync(ordinaryDbPath, 0o600);
     }
     expect(readFileSync(ordinaryDbPath).equals(ordinaryDbBytes)).toBe(true);
-    expect(readFileSync(ordinaryCfgPath).equals(ordinaryCfgBytes)).toBe(true);
 
     await recoverRestoringWorkspaces(dataRoot);
     const publishedOrdinary = await createWorkspaceOffMain(dataRoot, {
@@ -758,7 +731,6 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     // 3. Even without a prior boot refusal, a late unreadable candidate is never discarded on retry.
     const lateCandidate = await stagePersonal(lateUser);
     const lateDbBytes = readFileSync(lateCandidate.dbPath);
-    const lateCfgBytes = readFileSync(lateCandidate.configPath);
     chmodSync(lateCandidate.dbPath, 0o000);
     try {
       const lateRefusal = await ensurePersonalWorkspace(dataRoot, lateUser).catch(
@@ -786,7 +758,6 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       if (existsSync(lateCandidate.dbPath)) chmodSync(lateCandidate.dbPath, 0o600);
     }
     expect(readFileSync(lateCandidate.dbPath).equals(lateDbBytes)).toBe(true);
-    expect(readFileSync(lateCandidate.configPath).equals(lateCfgBytes)).toBe(true);
     await recoverRestoringWorkspaces(dataRoot);
     expect(await ensurePersonalWorkspace(dataRoot, lateUser)).toBe(lateCandidate.workspaceId);
   });

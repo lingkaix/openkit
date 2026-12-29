@@ -88,7 +88,7 @@ async function openWorkspace() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-restored-catalog-'));
   roots.push(dataRoot);
   cleanups.push(registerLoadedServerPolicy(dataRoot, () => EMPTY_COMPILED_SERVER_POLICY));
-  ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
+  ensureLayout(dataRoot);
   const core = openCoreDb(dataRoot);
   applyMigrations(core);
   const userId = allocateEntityId('usr');

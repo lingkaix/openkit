@@ -172,10 +172,7 @@ export function managedBoundaryDocument(
   };
 }
 
-export async function createScopedPolicyRestoreFixture(
-  roots: string[],
-  _options?: { readonly seedLegacyConfigTemplates?: boolean }
-) {
+export async function createScopedPolicyRestoreFixture(roots: string[]) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-scoped-policy-restore-'));
   roots.push(dataRoot);
   ensureLayout(dataRoot);

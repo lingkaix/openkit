@@ -51,6 +51,7 @@ import {
 import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import {
   readCoreWorkspaceRegistryOffMain,
+  workspaceRestoreServerPolicyNarrowingDigest,
   workspaceRestoreW7OriginalKey,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
@@ -82,7 +83,10 @@ import {
   inspectWorkspaceRestoreComparison,
   restoreWorkspaceWithChoice,
 } from '../workspace/workspace-restore-evidence.js';
-import { readRestoreServerAuthority } from '../workspace/workspace-restore-steps.js';
+import {
+  admittedServerPolicyWithHead,
+  readRestoreServerAuthority,
+} from '../workspace/workspace-restore-steps.js';
 import {
   captureWorkspaceBackupOffMain,
   downloadWorkspaceBackupOffMain,
@@ -112,15 +116,13 @@ import { coreTarget, nanohostTarget, workspaceTarget } from './workspace-target.
 
 const tempRoots: string[] = [];
 
-function createTestRoot(options?: { readonly currentRoot?: boolean }): {
+function createTestRoot(_options?: { readonly currentRoot?: boolean }): {
   readonly dataRoot: string;
   readonly seedUser: (userId: string, email: string) => void;
 } {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-w3-reg-'));
   tempRoots.push(dataRoot, `${dataRoot}.backups`);
-  ensureLayout(dataRoot, {
-    seedLegacyConfigTemplates: options?.currentRoot !== true,
-  });
+  ensureLayout(dataRoot);
   const core = openCoreDb(dataRoot);
   applyMigrations(core);
   controlStoreFor(core.sqlite).write((tx) =>
@@ -717,6 +719,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       })
     ).rejects.toMatchObject({ code: 'workspace_deletion_blocked', status: 409 });
 
+    const heldServerPolicy = await admittedServerPolicyWithHead(dataRoot);
+    expect(heldServerPolicy.headRevisionId).not.toBeNull();
     await expect(
       client.write(core, workspaceStorageOperations.ops.restoreStartCommit, {
         caller: admin,
@@ -731,6 +735,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
           sourceManifestDigest: heldBackup.capture!.manifestDigest,
           preservationBackupId: allocateEntityId('wsbak'),
           preservationManifestDigest: heldBackup.capture!.manifestDigest,
+          expectedServerPolicyHeadRevisionId: heldServerPolicy.headRevisionId!,
+          serverPolicyNarrowingDigest: workspaceRestoreServerPolicyNarrowingDigest(
+            { finite: [], writes: [] },
+            { removed: [], blocked: [] }
+          ),
         },
       })
     ).rejects.toMatchObject({ code: 'workspace_deletion_blocked' });
@@ -1901,6 +1910,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       );
       const reqId = randomUUID();
       const presId = allocateEntityId('wsbak');
+      const serverPolicy = await admittedServerPolicyWithHead(dataRoot);
+      expect(serverPolicy.headRevisionId).not.toBeNull();
       const w7 = await freshClient.write(core, workspaceStorageOperations.ops.restoreStartCommit, {
         caller: admin,
         actor,
@@ -1914,6 +1925,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
           sourceManifestDigest: cap.capture!.manifestDigest,
           preservationBackupId: presId,
           preservationManifestDigest: cap.capture!.manifestDigest,
+          expectedServerPolicyHeadRevisionId: serverPolicy.headRevisionId!,
+          serverPolicyNarrowingDigest: workspaceRestoreServerPolicyNarrowingDigest(
+            { finite: [], writes: [] },
+            { removed: [], blocked: [] }
+          ),
         },
       });
       const w7Rev = w7.value.registryRevision;
