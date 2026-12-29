@@ -13,7 +13,7 @@ import type { WorkerMcpGatewayCredentials } from '../capability/worker-mcp-gatew
 import { type ConnectorGrantPin, connectorGrantCheck } from '../catalog/connector-grant.js';
 import { OperationError } from '../operation-error.js';
 import { normalizeExactOrigin, originOfEndpoint } from '../vault/destination.js';
-import { allowsGrantUse } from '../vault/grant-use.js';
+import { allowsGrantUse, grantUseRefusal, referenceRefusal } from '../vault/grant-use.js';
 import {
   actionMcpCapability,
   isActionMcpCapabilityId,
@@ -110,7 +110,10 @@ export function isPersonActionGrantEligible(
     endpoint: use.endpoint,
     slot: use.slot,
   });
+  const now = use.nowMs ?? Date.now();
   if (
+    grantUseRefusal(grant, now) ||
+    referenceRefusal(reference, now) ||
     grant.targetAgentId !== null ||
     grant.targetLaunchId !== null ||
     grant.targetCapabilityId !== expectedCapability ||
@@ -560,15 +563,11 @@ export async function inspectConnectorGrantMetadata(
       ? ({ ownerScope: 'server' } as const)
       : ({ ownerScope: 'workspace', workspaceId: scope.workspaceId } as const);
   const grant = await getVaultGrantOffMain(dataRoot, owner, grantId);
-  if (
-    !grant ||
-    grant.issuance !== 'target' ||
-    grant.targetAgentId !== null ||
-    grant.targetLaunchId !== null
-  ) {
+  const refusal = grant && grantUseRefusal(grant, Date.now());
+  if (!grant || refusal || grant.targetAgentId !== null || grant.targetLaunchId !== null) {
     return {
       usable: false,
-      reason: 'grant_inactive_or_missing',
+      reason: refusal ?? 'grant_inactive_or_missing',
       grantId,
       referenceId: grant?.vaultReferenceId ?? null,
       secretVersion: null,
@@ -901,7 +900,9 @@ export function mayUseToolServerCredentialGrant(
     reference.userId === null &&
     reference.secretKind === 'mcp-credential';
   return (
+    !referenceRefusal(reference, use.nowMs ?? Date.now()) &&
     allowsGrantUse(grant, {
+      nowMs: use.nowMs,
       injectionPath: 'gateway-only',
       agentId: use.agentId,
       launchId: use.launchId,

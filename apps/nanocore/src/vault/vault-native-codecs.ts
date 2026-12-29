@@ -1273,6 +1273,37 @@ export const HarnessLoginIdentitySchema = z
 export const HarnessLoginMetadataSchema = HarnessLoginIdentitySchema.extend({
   observations: HarnessLoginObservationsSchema.nullable().optional(),
 }).strict();
+
+/** Current material validity. A definite rejection can also end a holder-supplied version. */
+export const VaultSessionSchema = z
+  .strictObject({
+    verifiedAccount: boundedLoginIdentity(256).nullable(),
+    expiresAt: canonicalLoginTime.nullable(),
+    invalidatedAt: canonicalLoginTime.nullable(),
+  })
+  .refine(
+    (value) =>
+      value.verifiedAccount !== null || (value.expiresAt === null && value.invalidatedAt !== null)
+  );
+
+export type VaultSession = z.infer<typeof VaultSessionSchema>;
+
+export interface VaultSessionRow {
+  readonly verified_account: string | null;
+  readonly session_expires_at: string | null;
+  readonly session_invalidated_at: string | null;
+}
+
+export function mapVaultSessionRow(row: VaultSessionRow): VaultSession | null {
+  const {
+    verified_account: verifiedAccount,
+    session_expires_at: expiresAt,
+    session_invalidated_at: invalidatedAt,
+  } = row;
+  if (verifiedAccount === null && expiresAt === null && invalidatedAt === null) return null;
+  return VaultSessionSchema.parse({ verifiedAccount, expiresAt, invalidatedAt });
+}
+
 export const SealedValueSchema = z
   .object({
     formatVersion: z.literal(1),

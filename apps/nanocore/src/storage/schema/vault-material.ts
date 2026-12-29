@@ -13,6 +13,9 @@ export const vaultMaterial = sqliteTable(
   {
     referenceId: text('reference_id').primaryKey().notNull(),
     materialVersion: integer('material_version').notNull(),
+    verifiedAccount: text('verified_account'),
+    sessionExpiresAt: text('session_expires_at'),
+    sessionInvalidatedAt: text('session_invalidated_at'),
     ...sealed(),
   },
   (table) => [check('positive_material_version', sql`${table.materialVersion} > 0`)]

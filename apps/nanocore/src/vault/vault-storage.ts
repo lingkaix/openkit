@@ -66,6 +66,7 @@ import {
   normalizeExactOrigin,
   normalizeItemDestinations,
 } from './destination.js';
+import { canonicalIsoOrNull, grantUseRefusal, liveExpiry, materialRefusal } from './grant-use.js';
 import { type NativeThreadLogin, NativeThreadLoginSchema } from './native-thread-login.js';
 import {
   encodeHolderEndProof,
@@ -109,6 +110,7 @@ import {
   isKnownVaultFieldType,
   mapVaultGrantRow,
   mapVaultReferenceRow,
+  mapVaultSessionRow,
   mapVaultUseRow,
   type NarrowVaultGrantConstraints,
   type RebindWorkspaceVaultReferenceInput,
@@ -131,6 +133,8 @@ import {
   type VaultGrantRow,
   type VaultReferenceRecord,
   type VaultReferenceRow,
+  type VaultSession,
+  type VaultSessionRow,
   type VaultUseRecord,
   type VaultUseRow,
   validateAuthoredVaultFieldDeclarations,
@@ -140,7 +144,12 @@ import {
   vaultReferenceWorkersMayHold,
   vaultUseSelectSql,
 } from './vault-native-codecs.js';
-import { deleteVaultValue, writeVaultValue } from './vault-value-rows.js';
+import {
+  deleteVaultValue,
+  SESSION_COLUMNS,
+  VALID_SEALED_VALUE,
+  writeVaultValue,
+} from './vault-value-rows.js';
 
 /** Scope identity of a Vault home database (server=core, workspace, or user). */
 export interface VaultOwnerScopeTarget {
@@ -519,6 +528,7 @@ export type VaultClaimRefusalCode =
   | 'reference-not-found'
   | 'reference-revoked'
   | 'reference-expired'
+  | 'login-required'
   | 'version-expired'
   | 'backend-unavailable'
   | 'owner-disabled'
@@ -1893,16 +1903,24 @@ function connectorItem(
   destination: string,
   field: string | null,
   nowMs: number,
-  expectedVersion?: number
+  expectedVersion?: number,
+  purpose: 'use' | 'confirm-account' = 'use'
 ) {
+  const [item] = storedItems(
+    { tx, scope: 'core' },
+    { ownerScope: 'server', referenceId, metadataOnly: true }
+  );
+  if (!item || !isServerMcpReference(item.reference)) return null;
+  const { reference } = item;
+  const refusal = materialRefusal(item, nowMs);
   if (
-    !Number.isFinite(nowMs) ||
-    !isServerMcpReference(reference) ||
+    (refusal && !(purpose === 'confirm-account' && refusal === 'login-required')) ||
     (expectedVersion !== undefined && reference.currentVersion !== expectedVersion) ||
     !isDestinationAllowedByItem(reference.destinations ?? null, destination)
   )
     return null;
   const selection = selectUnderstandableVaultField(reference, field);
+  if (!selection.ok) return null;
   const restore = tx.get<{ confirmed_at: string | null }>(
     "SELECT confirmed_at FROM vault_restores WHERE kind='whole' ORDER BY restored_at DESC,rowid DESC LIMIT 1"
   );
@@ -1916,6 +1934,15 @@ export function inspectServerConnectorGrantInTx(
   input: ServerConnectorGrantCheck,
   nowMs: number
 ): ServerConnectorGrantEligibility | null {
+  return serverConnectorGrantInTx(tx, input, nowMs, 'use');
+}
+
+function serverConnectorGrantInTx(
+  tx: StorageReadTx,
+  input: ServerConnectorGrantCheck,
+  nowMs: number,
+  purpose: 'use' | 'confirm-account'
+) {
   const grant = readVaultGrantInTx(tx, { ownerScope: 'server' }, input.grantId);
   if (
     !grant ||
@@ -1926,7 +1953,7 @@ export function inspectServerConnectorGrantInTx(
     grant.shareId != null ||
     grant.targetCapabilityId !== input.targetCapabilityId ||
     grant.destination !== input.destination ||
-    (grant.expiresAt != null && !(Date.parse(grant.expiresAt) > nowMs))
+    grantUseRefusal(grant, nowMs)
   )
     return null;
   return connectorItem(
@@ -1935,7 +1962,8 @@ export function inspectServerConnectorGrantInTx(
     input.destination,
     grant.field ?? null,
     nowMs,
-    input.expectedVersion
+    input.expectedVersion,
+    purpose
   );
 }
 
@@ -2095,12 +2123,18 @@ function executeVaultClaimInTx(
   if (!item || item.reference.status === 'unbound') {
     return refuseClaim('reference-not-found', 'Vault reference was not found.');
   }
-  const { reference, materialVersion, pair, sealed } = item;
+  const { reference, pair, sealed } = item;
+  const refusal = materialRefusal(item, nowMs);
+  if (refusal === 'reference-revoked') return refuseClaim(refusal, 'Vault reference is revoked.');
+  if (refusal === 'reference-expired') return refuseClaim(refusal, 'Vault item has expired.');
   if (
     payload.expectedVersion !== undefined &&
     reference.currentVersion !== payload.expectedVersion
   ) {
     return refuseClaim('version-expired', 'Vault material generation changed.');
+  }
+  if (!sealed || refusal === 'backend-unavailable') {
+    return refuseClaim('backend-unavailable', 'Vault material is unavailable.');
   }
   if (
     payload.expectedSubscriptionAccount &&
@@ -2164,6 +2198,7 @@ function executeVaultClaimInTx(
           ? payload.userId
           : 'server';
     if (
+      grantUseRefusal(grant, nowMs) ||
       grant.vaultReferenceId !== reference.referenceId ||
       grantOriginRow?.reference_scope !== payload.ownerScope ||
       grantOriginRow?.reference_owner_id !== expectedOwnerId ||
@@ -2267,13 +2302,12 @@ function executeVaultClaimInTx(
           });
         }
         if (share.expires_at !== null) {
-          const shareExp = canonicalIsoOrNull(share.expires_at);
-          if (!shareExp || Date.parse(shareExp) <= nowMs) {
+          if (!liveExpiry(share.expires_at, nowMs)) {
             return refuseClaim('share-inactive', 'Vault share has expired.', {
               shareId: grant.shareId,
             });
           }
-          shareExpiresAt = shareExp;
+          shareExpiresAt = share.expires_at;
         }
         if (
           membershipId(consumerWsDb, share.workspace_id, payload.userId!) !== share.membership_id
@@ -2416,9 +2450,23 @@ function executeVaultClaimInTx(
     return refuseClaim('holder-mismatch', 'The holder must match the delivery path.');
   }
 
+  // Only a caller entitled to this field and destination may learn that a login has ended.
+  if (!payload.checkOnlyFileLeak) {
+    if (refusal === 'login-required') {
+      return refuseClaim(refusal, 'This connection requires a new login.', {
+        shareId: grant?.shareId ?? null,
+        field: resolvedField.id,
+      });
+    }
+    if (!liveExpiry(payload.valueExpiresAt, nowMs)) {
+      return refuseClaim('version-expired', 'Vault delivery has expired.');
+    }
+  }
+
   // 8. Record succeeded use + linked Audit event atomically and return sealed material.
   const valueExpiresAt = earliestIso([
     reference.expiresAt,
+    item.session?.expiresAt,
     grant?.expiresAt,
     shareExpiresAt,
     payload.valueExpiresAt,
@@ -2467,8 +2515,12 @@ function executeVaultClaimInTx(
 
 /** Sealed Vault storage operations registered in the storage worker (`storage-operations/vault.ts`). */
 const HomesSchema = z.strictObject({ existingUsersOnly: z.boolean().optional() });
-const FindMaterial = VaultOwnerTargetSchema.extend({ referenceId: z.string().min(1).optional() });
+const FindMaterial = VaultOwnerTargetSchema.extend({
+  referenceId: z.string().min(1).optional(),
+  metadataOnly: z.literal(true).optional(),
+});
 export interface VaultStoredItem {
+  session: VaultSession | null;
   reference: VaultReferenceRecord;
   materialVersion: number | null;
   pair: StoredMaterial['providerSubscriptionAccount'];
@@ -2567,17 +2619,22 @@ function storedItems(
   const pair =
     ctx.scope === 'core' ? ', subscription_provider_id, subscription_account_slot_id' : '';
   const one = input.referenceId !== undefined;
+  const includeValue = one && !input.metadataOnly;
+  const version = input.metadataOnly
+    ? `CASE WHEN ${VALID_SEALED_VALUE} THEN m.material_version END AS material_version`
+    : 'm.material_version';
   const rows = ctx.tx.all<
-    VaultReferenceRow & {
-      material_version: number | null;
-      subscription_provider_id?: string | null;
-      subscription_account_slot_id?: string | null;
-      format_version: number;
-      nonce: Uint8Array;
-      ciphertext: Uint8Array;
-    }
+    VaultReferenceRow &
+      VaultSessionRow & {
+        material_version: number | null;
+        subscription_provider_id?: string | null;
+        subscription_account_slot_id?: string | null;
+        format_version: number;
+        nonce: Uint8Array;
+        ciphertext: Uint8Array;
+      }
   >(
-    `SELECT r.*, m.material_version ${pair} ${one ? ', m.format_version, m.nonce, m.ciphertext' : ''}
+    `SELECT r.*, ${version}, ${SESSION_COLUMNS} ${pair} ${includeValue ? ', m.format_version, m.nonce, m.ciphertext' : ''}
     FROM vault_references r LEFT JOIN vault_material m USING(reference_id)
     ${one ? 'WHERE r.reference_id=?' : ''}`,
     ...(one ? [input.referenceId] : [])
@@ -2585,6 +2642,7 @@ function storedItems(
   return rows.map((row) => ({
     reference: mapVaultReferenceRow(stampOwner(row, input)),
     materialVersion: row.material_version,
+    session: mapVaultSessionRow(row),
     pair:
       row.subscription_provider_id == null
         ? undefined
@@ -2592,7 +2650,7 @@ function storedItems(
             subscriptionProviderId: row.subscription_provider_id,
             accountSlotId: row.subscription_account_slot_id,
           }),
-    ...(one && row.material_version !== null
+    ...(includeValue && row.material_version !== null
       ? {
           sealed: SealedValueSchema.parse({
             formatVersion: row.format_version,
@@ -2795,7 +2853,11 @@ const vaultOperations = {
       if (wholeRestore && wholeRestore.confirmed_at === null) {
         return { authorized: false, code: 'restore-confirmation-required' };
       }
-      const [item] = storedItems(ctx, { ownerScope: 'server', referenceId: input.referenceId });
+      const [item] = storedItems(ctx, {
+        ownerScope: 'server',
+        referenceId: input.referenceId,
+        metadataOnly: true,
+      });
       const reference = item?.reference;
       if (
         !reference ||
@@ -2810,6 +2872,12 @@ const vaultOperations = {
       if (!Number.isFinite(nowMs)) {
         refuse('invalid_request', 'provider-check-now-invalid', 'validate');
       }
+      const refusal = materialRefusal(item, nowMs);
+      if (refusal)
+        return {
+          authorized: false,
+          code: refusal === 'login-required' ? 'reference-expired' : refusal,
+        };
       const fieldSelection = selectUnderstandableVaultField(reference, null);
       if (!fieldSelection.ok) {
         return { authorized: false, code: fieldSelection.code };
@@ -3113,7 +3181,7 @@ const vaultOperations = {
       for (const check of replacement?.confirmedAccounts ?? []) {
         if (
           confirmed.has(check.grantId) ||
-          inspectServerConnectorGrantInTx(ctx.tx, check, nowMs)?.referenceId !==
+          serverConnectorGrantInTx(ctx.tx, check, nowMs, 'confirm-account')?.referenceId !==
             reference.referenceId ||
           !isDestinationAllowedByItem(
             payload.destinations === undefined
@@ -6753,7 +6821,36 @@ export async function getGrantedReferenceOffMain(
   grant: VaultGrantRecord,
   responsibleUserId?: string | null
 ): Promise<VaultReferenceRecord | null> {
-  if (!(await isGrantShareCurrentOffMain(dataRoot, grant, responsibleUserId))) return null;
+  const result = await inspectSession(dataRoot, grant, responsibleUserId);
+  return result?.status === 'usable' ? result.reference : null;
+}
+
+/** Internal selection only. The caller checks its exact use and audience before disclosing a reason. */
+export async function inspectSession(
+  dataRoot: string,
+  selected: VaultGrantRecord,
+  responsibleUserId?: string | null
+) {
+  const grant = await getVaultGrantOffMain(dataRoot, selected, selected.grantId);
+  if (
+    !grant ||
+    !isDeepStrictEqual(grant, selected) ||
+    grantUseRefusal(grant, Date.now()) ||
+    !(await isGrantShareCurrentOffMain(dataRoot, grant, responsibleUserId))
+  )
+    return null;
+  const owner = grantedItemOwner(grant);
+  const target = await resolveVaultTarget(dataRoot, owner, 'read');
+  const [item] = await getCoreStorageClient(dataRoot).read(target, vaultOps.materialRead, {
+    ...owner,
+    referenceId: grant.vaultReferenceId,
+    metadataOnly: true,
+  });
+  const now = Date.now();
+  if (!item || grantUseRefusal(grant, now)) return null;
+  const refusal = materialRefusal(item, now);
+  if (refusal && refusal !== 'login-required') return null;
+  return { status: refusal ?? ('usable' as const), reference: item.reference };
 }
 
 export async function createVaultGrantOffMain(

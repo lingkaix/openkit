@@ -120,6 +120,13 @@
       "when": 1798500002000,
       "tag": "0016_policy_restore_narrowing",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1798583029385,
+      "tag": "0017_vault_session",
+      "breakpoints": true
     }
   ]
 }

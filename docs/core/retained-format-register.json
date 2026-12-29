@@ -178,8 +178,8 @@
       "predecessorLocation": "Core/User/Workspace SQLite: `vault_material`",
       "predecessorOwner": "docs/core/vault.md",
       "class": "canonical encrypted secret",
-      "versionMarkerOrIdentity": "J(owner), format_version 1. One reference_id and material_version, a 12-byte nonce and AES-256-GCM ciphertext with its tag, both binary, and created_at. The ciphertext carries JSON {v:1, fields:[{id, value or base64}]}, with one field \"value\" until several fields are supported.",
-      "readerBoundary": "C/storage/schema/vault-material.ts defines the stored form. Restore keeps the identity, owner, version, ending and encrypted bytes unchanged. Only Vault opens a value.",
+      "versionMarkerOrIdentity": "J(owner), format_version 1. One reference_id and material_version, a 12-byte nonce and AES-256-GCM ciphertext with its tag, both binary, and created_at. The ciphertext carries JSON {v:1, fields:[{id, value or base64}]}, with a single implicit field \"value\" for an item without explicit declarations. Core and Workspace journal 0017_vault_session and User journal 0011_vault_session bind verified_account, session_expires_at and session_invalidated_at to that same material version.",
+      "readerBoundary": "C/storage/schema/vault-material.ts defines the stored form. C/vault/vault-native-codecs.ts validates the account and times. Same-deployment restore preserves the selected material and any confirmed rejection of that version. Different accounts or validity ends for one version prevent recovery. Only Vault opens a value.",
       "fixtureSources": "C/storage/vault-owner-upgrade.contract.test.ts; C/storage/vault-one-transaction-per-secret.contract.test.ts",
       "gapOrLimit": "Workspace and deployment backups retain encrypted values, never the master key. Exports, moves, copies for another Workspace, last copies and derived indexes omit values. Withdrawal or owner deletion removes the value."
     },

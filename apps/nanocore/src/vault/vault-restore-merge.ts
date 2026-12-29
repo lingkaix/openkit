@@ -1,8 +1,14 @@
 import { ActorRefSchema } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { StorageReadTx, StorageWriteTx } from '../storage/control-store.js';
+import { mapVaultSessionRow, type VaultSessionRow } from './vault-native-codecs.js';
 import { endRestoredGrants, endRestoredShares, writeRestoredVaultRow } from './vault-storage.js';
-import { deleteVaultValue, writeVaultValue } from './vault-value-rows.js';
+import {
+  deleteVaultValue,
+  restoredSession,
+  SESSION_COLUMNS,
+  writeVaultValue,
+} from './vault-value-rows.js';
 
 export { endRestoredShares };
 
@@ -27,7 +33,7 @@ type Item = Ending & {
   expires_at: string | null;
   destinations_json: string | null;
 };
-type Value = {
+type Value = VaultSessionRow & {
   material_version: number;
   format_version: 1;
   nonce: Buffer<ArrayBuffer>;
@@ -404,7 +410,7 @@ export function projectWorkspaceSavedSecrets(input: {
 
 function value(tx: StorageReadTx, id: string) {
   return tx.get<Value>(
-    'SELECT material_version,format_version,nonce,ciphertext,created_at FROM vault_material WHERE reference_id=?',
+    `SELECT material_version,format_version,nonce,ciphertext,created_at, ${SESSION_COLUMNS} FROM vault_material WHERE reference_id=?`,
     id
   );
 }
@@ -610,7 +616,15 @@ export function keepCurrentVault(
       writeRestoredVaultRow(copy, 'vault_references', winner);
       if (winner !== live) continue;
       const current = !ended(live) && live.status === 'active' ? value(replaced, id) : undefined;
-      if (current)
+      if (current) {
+        const previous =
+          saved?.current_version === current.material_version ? value(copy, id) : undefined;
+        if (
+          current.material_version !== live.current_version ||
+          (previous && previous.material_version !== current.material_version)
+        )
+          throw new Error('Vault value version does not match its item.');
+        const session = mapVaultSessionRow(current);
         writeVaultValue(
           copy,
           id,
@@ -620,9 +634,10 @@ export function keepCurrentVault(
             nonce: current.nonce,
             ciphertext: current.ciphertext,
           },
-          current.created_at
+          current.created_at,
+          previous ? restoredSession(session, mapVaultSessionRow(previous)) : session
         );
-      else deleteVaultValue(copy, id);
+      } else deleteVaultValue(copy, id);
     }
     for (const live of rows<Ending>(replaced, 'vault_grants', 'grant_id')) {
       const saved = copy.get<Ending>('SELECT * FROM vault_grants WHERE grant_id=?', live.grant_id);
