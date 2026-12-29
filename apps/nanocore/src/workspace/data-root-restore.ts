@@ -96,9 +96,9 @@ export interface RestoreDataRootBackupInput {
   stagingRoot?: string;
   /** Exclusive target lock whose ownership restore extends to the staged publication inode. */
   targetLock?: DataRootLock;
-  /** Admission lock held before backup admission and promoted under same-process replacement exclusion. */
+  /** Admission lock held before backup admission; always validated, promoted, and retained under replacement exclusion. */
   admissionLock?: DataRootLock;
-  /** When true, promotes `admissionLock` (or acquires a new runtime lock) under replacement exclusion. */
+  /** When true, acquires a new runtime lock under replacement exclusion when no target directory existed yet. */
   promoteTargetLock?: boolean;
   /** Whether the target held existing deployment data before the CLI created its lock directory. */
   replaceExistingTarget?: boolean;
@@ -241,6 +241,9 @@ export async function restoreAdmittedDataRootBackup(
   let reconciliation!: RestoreReconciliationReport;
 
   try {
+    if (activeTargetLock && input.admissionLock) {
+      throw new Error('Restore accepts either targetLock or admissionLock, not both.');
+    }
     if (
       !activeTargetLock &&
       !input.admissionLock &&
@@ -263,7 +266,7 @@ export async function restoreAdmittedDataRootBackup(
       swapState.replaceExistingTarget =
         input.replaceExistingTarget ?? hasExistingDataRootContent(input.dataRoot);
 
-      if (input.promoteTargetLock && !activeTargetLock) {
+      if ((input.promoteTargetLock || input.admissionLock) && !activeTargetLock) {
         const lockPath = dataRootLockPath(input.dataRoot);
         try {
           if (input.admissionLock) {
