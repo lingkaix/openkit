@@ -5603,6 +5603,16 @@ mod tests {
         let layer = vec![0x5a; super::OCI_DOCUMENT_MAX_BYTES + 65_537];
         let archive = super::test_oci_archive(&layer);
         assert!(super::oci_manifest_digest(&archive).is_ok());
+        let mut input = Cursor::new(&layer);
+        let mut received = 0;
+        super::read_member_stream(&mut input, layer.len() as u64, |chunk| {
+            assert!(chunk.len() <= 64 * 1024);
+            assert_eq!(chunk, &layer[received..received + chunk.len()]);
+            received += chunk.len();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(received, layer.len());
         let production = include_str!("../durable_store/oci_archive.rs");
         assert!(production.contains("ARCHIVE_CHUNK_BYTES: usize = 64 * 1024"));
         assert!(!production.contains("vec![0_u8; size as usize]"));
