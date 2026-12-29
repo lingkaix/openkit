@@ -148,12 +148,14 @@ function capturedWorkspaceGenerationInventoryPath(
 class MissingRecordedWorkspaceError extends Error {
   constructor(
     readonly workspaceId: string,
-    readonly databasePath: string | null
+    readonly databasePath: string | null,
+    options?: ErrorOptions
   ) {
     super(
       databasePath
         ? `Restore backup is missing its recorded Workspace database: ${databasePath}.`
-        : `Restore backup Workspace ${workspaceId} has no selected database generation.`
+        : `Restore backup Workspace ${workspaceId} has no selected database generation.`,
+      options
     );
   }
 }
@@ -590,8 +592,8 @@ async function assertDatabasesAdmitted(
               workspaceId,
               activeDbGeneration
             );
-          } catch {
-            throw new MissingRecordedWorkspaceError(workspaceId, null);
+          } catch (error) {
+            throw new MissingRecordedWorkspaceError(workspaceId, null, { cause: error });
           }
           if (!entries.has(workspacePath)) {
             throw new MissingRecordedWorkspaceError(workspaceId, workspacePath);
