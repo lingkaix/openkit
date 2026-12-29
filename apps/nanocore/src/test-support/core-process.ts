@@ -584,7 +584,7 @@ export async function readStandingConfig(
   return current;
 }
 
-/** Publishes one standing configuration document through public `config.apply` bound to the reviewed generation, revision, and readSet. */
+/** Publishes one standing configuration document through public `config.validate` and `config.apply` bound to the reviewed generation, revision, and readSet. */
 export async function applyStandingConfig(
   core: Core,
   caller: Caller,
@@ -596,46 +596,53 @@ export async function applyStandingConfig(
   reason: string
 ): Promise<StandingConfigHead> {
   const text = JSON.stringify(document);
-  let expectedReadSet = prior.readSet;
-  if (prior.readSet) {
-    const validated = await core.call(
-      'config.validate',
-      {
-        key,
-        expectedRevisionId: prior.currentRevisionId,
-        text,
-        remove: false,
-      },
-      caller
-    );
-    if (validated.status >= 200 && validated.status < 300) {
-      expectedReadSet = selectReviewedWriteReadSet(
-        prior.readSet,
-        validated.body as {
-          readonly currentReadSet?: ConfigReadSetLike;
-          readonly readSet?: ConfigReadSetLike;
-        }
-      );
-    }
-  }
-  const requestId = randomUUID();
-  const applied = ok(
-    await core.call(
-      'config.apply',
-      {
-        requestId,
-        key,
-        targetGeneration: prior.targetGeneration,
-        expectedRevisionId: prior.currentRevisionId,
-        ...(expectedReadSet ? { expectedReadSet } : {}),
-        text,
-        remove: false,
-        reason,
-      },
-      caller,
-      requestId
-    )
+  const validated = await core.call(
+    'config.validate',
+    {
+      key,
+      expectedRevisionId: prior.currentRevisionId,
+      text,
+      remove: false,
+    },
+    caller
   );
+  const validatedBody = validated.body as
+    | {
+        readonly valid?: boolean;
+        readonly currentReadSet?: ConfigReadSetLike;
+        readonly readSet?: ConfigReadSetLike;
+      }
+    | undefined;
+  if (validated.status < 200 || validated.status >= 300 || validatedBody?.valid !== true) {
+    throw new Error(
+      `Expected valid config.validate (2xx, valid: true) for ${key.scopeKind}/${key.kind}/${key.instanceId}, got HTTP ${validated.status}: ${validated.raw}`
+    );
+  }
+  const expectedReadSet = prior.readSet
+    ? selectReviewedWriteReadSet(prior.readSet, validatedBody)
+    : undefined;
+  const requestId = randomUUID();
+  const applyReply = await core.call(
+    'config.apply',
+    {
+      requestId,
+      key,
+      targetGeneration: prior.targetGeneration,
+      expectedRevisionId: prior.currentRevisionId,
+      ...(expectedReadSet ? { expectedReadSet } : {}),
+      text,
+      remove: false,
+      reason,
+    },
+    caller,
+    requestId
+  );
+  if (applyReply.status !== 200) {
+    throw new Error(
+      `Expected HTTP 200 from config.apply for ${key.scopeKind}/${key.kind}/${key.instanceId}, got HTTP ${applyReply.status}: ${applyReply.raw}`
+    );
+  }
+  const applied = applyReply.body as { readonly outcome?: string; readonly revisionId?: string };
   const selected = await readStandingConfig(core, caller, key);
   if (applied.outcome !== 'active' || selected.currentRevisionId !== applied.revisionId) {
     throw new Error(
