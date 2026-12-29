@@ -1055,6 +1055,7 @@ describe('fresh server defaults (Standard 9)', () => {
         })
         .toBe('no_host_connected');
       const task = await startTask(core, memberWorkspaceId, member);
+      const lockedMember = await startTask(core, memberWorkspaceId, member);
       const gatewayKey = {
         scopeKind: 'server' as const,
         ownerId: 'server',
@@ -1089,16 +1090,35 @@ describe('fresh server defaults (Standard 9)', () => {
       expect((await readTask(core, task, member)).completedAt).toBeNull();
       expect((await readTask(core, first, admin)).startWait?.reason).toBe('no_host_connected');
 
-      // Negative witness: lock the Vault so the admitted xAI key is unusable, without removing the provider.
-      ok(await core.call('vault.lock', {}, admin.session));
-      await checkSupply(member, memberWorkspaceId);
-      expect((await readTask(core, task, member)).completedAt).toBeNull();
-
+      // Edit-only control: supply stays intact, the predecessor ends, and the same member waits.
       ok(await core.call('turn.interrupt', { ...first }, admin.session));
       await expect
         .poll(async () => (await readTask(core, first, admin)).completedAt, { timeout: 20_000 })
         .toBeTruthy();
-      const ended = await endOfTask(core, host, task, member);
+      await expect
+        .poll(async () => (await readTask(core, task, member)).startWait?.reason, {
+          timeout: 20_000,
+        })
+        .toBe('no_host_connected');
+      const waiting = await readTask(core, task, member);
+      expect(waiting.completedAt).toBeNull();
+      expect(waiting.status).not.toBe('failed');
+      await checkSupply(member, memberWorkspaceId);
+      expect(ok(await core.call('diagnostics.app', {}, admin.session)).gateway.modelNotice).toBe(
+        'Model "core" has no usable provider now.'
+      );
+      expect(host.turns).toHaveLength(0);
+
+      // Negative witness: lock the Vault before the later admitted member reaches the front.
+      ok(await core.call('vault.lock', {}, admin.session));
+      await checkSupply(member, memberWorkspaceId);
+      expect((await readTask(core, lockedMember, member)).completedAt).toBeNull();
+
+      ok(await core.call('turn.interrupt', { ...task }, member.session));
+      await expect
+        .poll(async () => (await readTask(core, task, member)).completedAt, { timeout: 20_000 })
+        .toBeTruthy();
+      const ended = await endOfTask(core, host, lockedMember, member);
       expect(ended).toMatchObject({
         status: 'failed',
         error: { code: 'agent_not_ready', message: NO_CORE_SUPPLY },

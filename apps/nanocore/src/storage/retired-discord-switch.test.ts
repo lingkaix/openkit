@@ -197,43 +197,30 @@ describe('stored retired discord and notification route-group switches', () => {
   // Evaluates every literal v0.2.0-rc.7 route-group switch without short-circuiting so any
   // forgotten retired switch is reported immediately. Only `channel` fails before CONNECT-CHANNELS
   // joins `channel.*`.
-  it('accepts every v0.2.0-rc.7 switch group when reading a stored Policy and allows editing elsewhere', async () => {
-    const failures: { readonly group: string; readonly error: string }[] = [];
-    const check = async (group: (typeof V0_2_0_RC7_ROUTE_SWITCH_GROUPS)[number]) => {
+  it.each(V0_2_0_RC7_ROUTE_SWITCH_GROUPS)(
+    'accepts stored v0.2.0-rc.7 switch group %s when reading a stored Policy and allows editing elsewhere',
+    async (group) => {
       const stored = policyWith(group);
       const unrelatedGroup = group === 'thread' ? 'usage' : 'thread';
       const proposed: PolicyDocumentV1 = {
         schemaVersion: 1,
         statements: [...stored.statements, switchOf(ADMIN_ID, unrelatedGroup)],
       };
-      try {
-        await withStoredPolicy(stored, async (coreOwner, expectedRevision) => {
-          expect(validatePolicyDocument(stored)).toEqual(stored);
-          const prepared = await preparePolicyConfiguration({
-            request: {
-              targetFamily: 'policy',
-              targetId: 'server',
-              expectedRevision,
-              changes: { proposed, rationale: `Edit unrelated switch alongside ${group}` },
-            },
-            actor: localActor,
-            mode: 'local',
-            coreDb: coreOwner,
-          });
-          expect(prepared.policyProposal.validation).toBe('valid');
+      await withStoredPolicy(stored, async (coreOwner, expectedRevision) => {
+        expect(validatePolicyDocument(stored)).toEqual(stored);
+        const prepared = await preparePolicyConfiguration({
+          request: {
+            targetFamily: 'policy',
+            targetId: 'server',
+            expectedRevision,
+            changes: { proposed, rationale: `Edit unrelated switch alongside ${group}` },
+          },
+          actor: localActor,
+          mode: 'local',
+          coreDb: coreOwner,
         });
-      } catch (error) {
-        failures.push({
-          group,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    };
-    // Each imported document owns a fresh installation and closes its own Storage Worker.
-    for (let start = 0; start < V0_2_0_RC7_ROUTE_SWITCH_GROUPS.length; start += 3) {
-      await Promise.all(V0_2_0_RC7_ROUTE_SWITCH_GROUPS.slice(start, start + 3).map(check));
+        expect(prepared.policyProposal.validation).toBe('valid');
+      });
     }
-
-    expect(failures).toEqual([]);
-  });
+  );
 });
