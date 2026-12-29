@@ -26,6 +26,7 @@ import {
 } from '@openkit/worker-protocol';
 import { selectAgent } from '../agents/selector.js';
 import { resolveAgentSetup } from '../agents/setup-resolver.js';
+import { scopeAuthorityFailure } from '../bootstrap/readiness.js';
 import { recoverWorkspaces } from '../bootstrap/workspace-recovery-walk.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
@@ -3318,7 +3319,11 @@ export function createWorkerTurnRunner(deps: {
     endTurn: safeEndTurn,
   });
   async function triggerReconcileUnreleasedSandboxes(): Promise<void> {
-    if (shutdown.aborted) return;
+    if (
+      shutdown.aborted ||
+      scopeAuthorityFailure(dataRoot, 'extension', 'nanohost')?.check === 'database'
+    )
+      return;
     if (reconcileAllInFlight) return reconcileAllInFlight;
     const run = (async () => {
       let hasPending = false;
@@ -8418,7 +8423,79 @@ export function createWorkerTurnRunner(deps: {
     },
 
     async recover() {
-      // Never swallow storage inventory failures as empty (A4).
+      const nanoHostHeld =
+        scopeAuthorityFailure(dataRoot, 'extension', 'nanohost')?.check === 'database';
+      // Never swallow storage inventory failures as empty (A4). Only a boot-proved database hold on
+      // extension:nanohost skips Host sandbox scans, and unfinished Turns still settle as unknown.
+      if (nanoHostHeld) {
+        const openAttempts = await listOpenWorkerAttemptsOffMain(dataRoot, shutdown);
+        const attemptByTurnId = new Map<string, (typeof openAttempts)[number]>();
+        for (const openAttempt of openAttempts) {
+          if (isBusyRefusalAttemptRow(openAttempt)) continue;
+          attemptByTurnId.set(openAttempt.turnId, openAttempt);
+        }
+        await recoverWorkspaces(
+          dataRoot,
+          'worker-turn-recovery',
+          shutdown,
+          async (workspaceId, target) => {
+            const unfinished = await listUnfinishedWorkerTurnsOffMain(
+              dataRoot,
+              workspaceId,
+              shutdown
+            );
+            for (const { threadId, turnId } of unfinished.damaged)
+              console.error('turn_record_damaged', { workspaceId, threadId, turnId });
+            for (const row of unfinished.turns) {
+              const attempt = attemptByTurnId.get(row.turnId);
+              // Without the Host store Core cannot prove whether a Worker or Sandbox ran, so never
+              // infer empty inventory or resume queued work; settle the Turn fail-closed as unknown.
+              const launch = attempt ?? (await readEffectiveLaunchOffMain(dataRoot, row, shutdown));
+              const { launchId, inputRef: packageSnapshotId } = launch ?? {};
+              if (attempt && attempt.phase === 'open') {
+                await updateWorkerAttemptOffMain(
+                  dataRoot,
+                  {
+                    kind: 'closing',
+                    attemptId: attempt.attemptId,
+                    disposition: 'unknown',
+                    terminalCause: 'core_restarted_during_execution',
+                  },
+                  shutdown
+                ).catch(() => {});
+              }
+              const error = {
+                code: 'worker_outcome_unknown',
+                message:
+                  'Core restarted while the Host store was unavailable; the Worker outcome is unknown.',
+              };
+              await safeEndTurn(row.workspaceId, row.turnId, {
+                outcome: 'interrupted',
+                completedAt: new Date().toISOString(),
+                error,
+                ...(launchId && packageSnapshotId
+                  ? {
+                      transcript: {
+                        launchId,
+                        packageSnapshotId,
+                        policyDigest: await readAdmittedPolicyDigest(
+                          { workspaceId, databasePath: target.dbPath },
+                          { launchId, snapshotId: packageSnapshotId }
+                        ),
+                        files: uncollectedTranscript('unknown', 'core_restarted'),
+                        problem: error,
+                      },
+                    }
+                  : {}),
+              });
+            }
+          }
+        );
+        preparingBeforePlacementTurns.clear();
+        rebuildWorkspaceRing();
+        return;
+      }
+
       const [openAttempts, openSandboxes, stoppedSandboxes] = await Promise.all([
         listOpenWorkerAttemptsOffMain(dataRoot, shutdown),
         listOpenExecutionSandboxesOffMain(dataRoot, shutdown),

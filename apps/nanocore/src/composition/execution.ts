@@ -11,6 +11,7 @@ import { auditAuthenticationFromActor, resolveDelegatedBy } from '../auth/audit-
 import { type Actor, isDeploymentAdminActor } from '../auth/identity.js';
 import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import { scopeAuthorityFailure } from '../bootstrap/readiness.js';
 import {
   captureCoverageOf,
   resolveDefaultAgentId,
@@ -387,7 +388,11 @@ export function createExecutionModule(
     readonly storageRef?: string | undefined;
     readonly settleTimelyBeforeDeadline?: boolean | undefined;
   }): Promise<void> => {
-    if (shutdown.aborted) return Promise.resolve();
+    if (
+      shutdown.aborted ||
+      scopeAuthorityFailure(dataRoot, 'extension', 'nanohost')?.check === 'database'
+    )
+      return Promise.resolve();
     if (volumePurgeSweepInFlight) {
       volumePurgeSweepPending = true;
       if (options?.settleTimelyBeforeDeadline) volumePurgeSweepPendingTimely = true;
@@ -1574,14 +1579,18 @@ export function createExecutionModule(
     },
     attention: createExecutionAttentionSource(dataRoot, turnRunner.attemptDeadlines),
     recover: async () => {
-      // No decision about a Host can run now, so the state of each Host tells what came of its request.
-      await settleHostFencesOffMain(dataRoot, {
-        hostId: null,
-        notDoneBecause: 'nanohost_fence_interrupted',
-      }).catch((error: unknown) => {
-        logRedactedErrorCause('nanohost_fence_outcome_not_recorded', error, {});
-      });
-      await runVolumePurgeSettlementSweep();
+      const nanoHostHeld =
+        scopeAuthorityFailure(dataRoot, 'extension', 'nanohost')?.check === 'database';
+      if (!nanoHostHeld) {
+        // No decision about a Host can run now, so the state of each Host tells what came of its request.
+        await settleHostFencesOffMain(dataRoot, {
+          hostId: null,
+          notDoneBecause: 'nanohost_fence_interrupted',
+        }).catch((error: unknown) => {
+          logRedactedErrorCause('nanohost_fence_outcome_not_recorded', error, {});
+        });
+        await runVolumePurgeSettlementSweep();
+      }
       await imageUpkeep.recordActive();
       await turnRunner.recover();
       const targets = await activeWorkspaceTargets(dataRoot).catch(() => []);
