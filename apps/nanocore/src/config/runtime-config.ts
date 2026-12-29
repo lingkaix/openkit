@@ -1,4 +1,4 @@
-import type { RuntimeConfigChangeSchema, SetupDiagnosticsResponse } from '@openkit/app-api-schemas';
+import type { SetupDiagnosticsResponse } from '@openkit/app-api-schemas';
 import {
   BLOCKED_DELEGATED_REFRESH_STRATEGIES,
   type ConfigEntityKey,
@@ -1568,10 +1568,9 @@ export function createRuntimeConfigManager(
     return { desired, effective: resident === null ? null : Math.min(desired, resident) };
   }
 
-  function createRuntimeConfigStatus(
-    residentTurnLimit = readResidentTurnLimit(),
-    sandboxCapacity = readSandboxCapacity()
-  ): SetupDiagnosticsResponse['runtimeConfig'] {
+  function createRuntimeConfigStatus(): SetupDiagnosticsResponse['runtimeConfig'] {
+    const residentTurnLimit = options.readNanoHostResidentTurnLimit?.() ?? null;
+    const sandboxCapacity = options.readNanoHostSandboxCapacity?.();
     const desired = configuredNanoHostTurnLimit(current);
     const host = current.openKitConfig.nanohost;
     return {
@@ -1579,7 +1578,7 @@ export function createRuntimeConfigManager(
       loadedAt: current.loadedAt,
       lastReload: null,
       lastFailedReload: null,
-      pendingRestart: currentRestartReasons([]),
+      pendingRestart: [],
       ...(desired === undefined
         ? {}
         : { nanoHostTurnCapacity: observeNanoHostTurnCapacity(desired, residentTurnLimit) }),

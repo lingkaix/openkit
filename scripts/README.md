@@ -33,7 +33,7 @@ Two directories have their own guide: [`docker/`](docker/README.md) for the imag
 | `quality-trend.mjs` | Nothing. It prints one non-blocking quality trend line for PR and L0-L2 CI runs and exits non-zero on unreadable or malformed inputs; [the toolchain guide](../docs/toolchain.md#structural-fitness-check) defines each number. |
 | `check-lifecycle-contract.mjs` | Invalid lifecycle tables and differences between the frozen graph and Protocol registration. The runtime gate checks each transition and writer. |
 | `check-storage-path.mjs` | See [Storage Path](#storage-path) |
-| `check-workspace-config-files.mjs` | Retired `workspace.jsonc`, `data-sources.jsonc`, `server.jsonc`, and `user.jsonc` filenames in production sources outside the explicit minimal allowed-module lists (export/apply round trips, explicit retired-file refusal, and deferred Sprint-11 dormant loaders only, with no grandfathered counts) |
+| `check-workspace-config-files.mjs` | Blocks retired configuration file names, operations and loaders in production. Only marker detection, template input and refusals may name `server.jsonc`. |
 | `check-generated-files.mjs` | Rejects stale protocol schemas and administrator CLI bytes. With `--bundle` it first builds the ignored executable from the compiled inputs. |
 | `check-test-types.mjs` | An omitted TypeScript unit test or an error in a test project |
 | `check-migration-journals.mjs` | A migration journal whose entries are out of order or wrongly numbered, in any journal folder under `apps/nanocore/drizzle`; the rule is shared with the release preflight |

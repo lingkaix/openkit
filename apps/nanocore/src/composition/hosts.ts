@@ -140,8 +140,7 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
     !!configured &&
     configured.identities.has(identityId) &&
     deploymentId === services.deploymentId &&
-    deploymentId === configured.deploymentId &&
-    !nanoHostRestartRequired();
+    deploymentId === configured.deploymentId;
   sessionAuthority.bindPublicationBarrier?.(publicationBarrier);
 
   const owner: AdmittedNanoHostTransportStorage['owner'] = {
