@@ -28,7 +28,6 @@ import {
 import { canonicalJsonText, compareCodeUnits, WorkspaceIdSchema } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { CaptureCoverageBinding } from '@openkit/worker-protocol';
-import type { z } from 'zod';
 import type { AgentManifest } from '../agents/manifest.js';
 import { projectEffectiveWorkspaceMcpCatalog } from '../catalog/resource-catalog.js';
 import { projectCommittedSupplyMcpSnapshot } from '../catalog/supply-catalog-sql.js';
@@ -114,11 +113,6 @@ export function projectWorkspaceDataSourcesV2ToCatalog(
     }),
   });
 }
-
-type RuntimeConfigChange = z.infer<typeof RuntimeConfigChangeSchema>;
-
-/** Runtime plan path for the current NanoHost transport fence. */
-export const NANO_HOST_TRANSPORT_RESTART_PATH = 'nanohost.transport';
 
 interface RuntimeConfigSnapshotConstructionInput {
   dataRoot: string | null;
@@ -438,8 +432,6 @@ export interface RuntimeConfigManager {
   markS2ConfigActive(): void;
   /** Returns the active runtime config snapshot. */
   current(): RuntimeConfigSnapshot;
-  /** Binds the App's transport fence and returns a reader for the lifetime admission latch. */
-  bindNanoHostTransportFence(fence: () => Promise<void>): () => boolean;
   /** Calls `listener` each time that an administrator ends the pause of agent work. Returns its removal. */
   onAgentWorkResumed(listener: () => void): () => void;
   /** Confirms the installed identity and effect of just the saved entry. Null means no proof. */
@@ -771,8 +763,6 @@ export function createRuntimeConfigManager(
   const authoredS2Providers = new Map<string, ProviderProfile>();
   const capturedBootLaunchView: BootLaunchView | null =
     options.bootLaunchView ?? current.bootLaunchView ?? null;
-  let _fenceNanoHostTransport: (() => Promise<void>) | undefined;
-  const nanoHostTransportFenced = false;
 
   const resumeListeners = new Set<() => void>();
   const workspacePublicationSeqs = new Map<string, number>();
@@ -1551,10 +1541,6 @@ export function createRuntimeConfigManager(
       );
       return current;
     },
-    bindNanoHostTransportFence: (fence) => {
-      _fenceNanoHostTransport = fence;
-      return () => nanoHostTransportFenced;
-    },
     onAgentWorkResumed: (listener) => {
       resumeListeners.add(listener);
       return () => {
@@ -1577,39 +1563,11 @@ export function createRuntimeConfigManager(
     status: createRuntimeConfigStatus,
   };
 
-  /** A latched fence is a current process condition. It must stay outside candidate decisions. */
-  function currentRestartReasons(restartChanges: RuntimeConfigChange[]): RuntimeConfigChange[] {
-    if (!nanoHostTransportFenced) return restartChanges;
-    return [
-      ...restartChanges,
-      change(
-        NANO_HOST_TRANSPORT_RESTART_PATH,
-        'restart-required',
-        'requires-restart',
-        'NanoHost transport admission is fenced until NanoCore restarts.'
-      ),
-    ];
-  }
-
-  /** Reads the live aggregate ceiling only while the process can admit through the resident. */
-  function readResidentTurnLimit(): number | null {
-    return nanoHostTransportFenced ? null : (options.readNanoHostResidentTurnLimit?.() ?? null);
-  }
-
-  /** Reads the live Host Sandbox capacity only while transport admission stays open. */
-  function readSandboxCapacity(): {
-    readonly effective: number;
-    readonly machineMax: number;
-  } | null {
-    return nanoHostTransportFenced ? null : (options.readNanoHostSandboxCapacity?.() ?? null);
-  }
-
   /** Combines the observed resident bound with the supplied admission setting. */
   function observeNanoHostTurnCapacity(desired: number, resident: number | null) {
     return { desired, effective: resident === null ? null : Math.min(desired, resident) };
   }
 
-  /** Creates status from the active snapshot, reload outcomes, and current restart reasons. */
   function createRuntimeConfigStatus(
     residentTurnLimit = readResidentTurnLimit(),
     sandboxCapacity = readSandboxCapacity()
@@ -1740,18 +1698,6 @@ function createRuntimeConfigSnapshot(
     ...snapshot,
     contentHash: sha256CanonicalJson(snapshotSemanticSummary(snapshot)),
   };
-}
-
-/**
- * Creates one redacted runtime config change.
- */
-function change(
-  path: string,
-  category: RuntimeConfigChange['category'],
-  action: RuntimeConfigChange['action'],
-  summary: string
-): RuntimeConfigChange {
-  return { path, category, action, summary };
 }
 
 /**

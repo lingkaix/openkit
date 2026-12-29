@@ -29,7 +29,6 @@ import {
 import type { NanoHostRuntimeTargetReadResult } from '../hosts/nanohost-runtime-target-status.js';
 import { registerNanoHostTransportAdmissionRoutes } from '../hosts/nanohost-transport-admission.js';
 import { nanoHostTransportAdminFacts } from '../hosts/nanohost-transport-codecs.js';
-import { fenceNanoHostTransportAuthority } from '../hosts/nanohost-transport-lifecycle.js';
 import {
   mutateNanoHostTransportOffMain,
   recordNanoHostTransportAuditOffMain,
@@ -235,34 +234,6 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
       kernel: {},
     },
   };
-
-  const nanoHostRestartRequired = runtimeConfig.bindNanoHostTransportFence(async () => {
-    if (!configured) return;
-    // Fence every live connection before waiting for any durable close acknowledgement.
-    const observedAt = new Date().toISOString();
-    const outcomes = await Promise.allSettled(
-      Array.from(configured.identities, (identityId) =>
-        fenceNanoHostTransportAuthority(
-          nativeStorage.value,
-          sessionAuthority,
-          identityId,
-          observedAt
-        )
-      )
-    );
-    for (const outcome of outcomes) {
-      if (outcome.status === 'rejected') throw outcome.reason;
-    }
-  });
-  const admitNanoHostSession = sessionAuthority.admit.bind(sessionAuthority);
-  sessionAuthority.admit = (input) =>
-    nanoHostRestartRequired()
-      ? {
-          connectionGeneration: input.connectionGeneration,
-          identityId: input.identityId,
-          role: 'rejected',
-        }
-      : admitNanoHostSession(input);
 
   const readNanoHostTargetAsync = async (
     targetId: string,

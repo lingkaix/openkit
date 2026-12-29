@@ -660,7 +660,6 @@ describe('The deletion of a Worker storage', () => {
             },
           },
         }),
-        bindNanoHostTransportFence: () => () => false,
       },
       fileAdmission: {
         admitRead: async () => {

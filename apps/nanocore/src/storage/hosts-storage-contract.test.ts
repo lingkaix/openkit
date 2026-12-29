@@ -649,7 +649,6 @@ describe('Hosts shared off-Main storage contract', () => {
             },
           },
         }),
-        bindNanoHostTransportFence: () => () => false,
       },
     } as unknown as CoreServices;
 
@@ -1736,7 +1735,6 @@ describe('Hosts shared off-Main storage contract', () => {
             },
           },
         }),
-        bindNanoHostTransportFence: () => () => false,
       },
     } as unknown as CoreServices;
     const hosts = createHostsModule(services);
