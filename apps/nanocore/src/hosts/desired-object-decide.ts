@@ -6,6 +6,7 @@ import {
   type HostObjectInventorySchema,
   type HostObjectStatus,
   HostObjectStatusSchema,
+  hasValidTransferPath,
   NANOHOST_OBJECT_EXCHANGE_MAX_BYTES,
   NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS,
   NANOHOST_OBJECTS_PER_SANDBOX_BUDGET,
@@ -1699,6 +1700,15 @@ function decideAdmit(
   }
 
   // New row admission.
+  // NanoHost parses every unfamiliar object, even if its first requested state is absent.
+  if (object.kind === 'transfer' && !hasValidTransferPath(object.spec)) {
+    return refusedOutput(
+      state,
+      'invalid_event_input',
+      'nanohost_object_protocol_fault',
+      'Invalid NanoHost transfer path.'
+    );
+  }
   const nextRevision = state.targetRevision.revision + 1;
   const resolvedOriginEpochId =
     event.resolvedOriginEpochId !== null

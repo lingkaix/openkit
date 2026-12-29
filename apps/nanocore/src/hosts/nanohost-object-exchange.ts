@@ -17,7 +17,7 @@ import {
   HostStorageObjectSpecSchema,
   type HostTransferObjectSpec,
   HostTransferObjectSpecSchema,
-  HostTransferPathSchema,
+  hasValidTransferPath,
   NANOHOST_OBJECT_EXCHANGE_MAX_BYTES,
 } from '@openkit/worker-protocol';
 import { OperationError } from '../operation-error.js';
@@ -130,13 +130,6 @@ export function validatePreparedImageAdmission(
       `Image object ${objectId} has invalid prepared image settlement metadata.`
     );
   }
-}
-
-/** Collect has no file-data path. Only new import and export runs require a wire path. */
-function hasValidTransferPath(spec: HostTransferObjectSpec): boolean {
-  return (
-    spec.operation === 'collect' || HostTransferPathSchema.safeParse(spec.relativePath).success
-  );
 }
 
 /**

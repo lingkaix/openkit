@@ -283,6 +283,13 @@ export const HostTransferObjectSpecSchema = z.discriminatedUnion('operation', [
 ]);
 export type HostTransferObjectSpec = z.infer<typeof HostTransferObjectSpecSchema>;
 
+/** Collect has no byte-route path. Every new import or export must have a usable one. */
+export function hasValidTransferPath(spec: HostTransferObjectSpec): boolean {
+  return (
+    spec.operation === 'collect' || HostTransferPathSchema.safeParse(spec.relativePath).success
+  );
+}
+
 /** One immutable object in Core's desired set for a Host (derivation.md (a)). */
 export const HostDesiredObjectSchema = z.discriminatedUnion('kind', [
   z

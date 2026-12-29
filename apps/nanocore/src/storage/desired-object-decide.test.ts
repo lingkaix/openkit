@@ -456,6 +456,33 @@ function complete(
 }
 
 describe('admission', () => {
+  it('checks the first absent transfer path without blocking withdrawal of a retained export', () => {
+    const event = admitKind('transfer', ready);
+    if (event.kind !== 'admit' || event.object.kind !== 'transfer')
+      throw new Error('Expected transfer admission.');
+    const object = { ...event.object, want: 'absent' as const };
+    expect(written(decide(target(null), { ...event, object })).want).toBe('absent');
+
+    const directories = Array(18).fill('界'.repeat(80)).join('/');
+    const spec = {
+      ...transferExportSpec,
+      relativePath: `launch_00000000-0000-7000-8000-000000000001/outputs/${directories}/report.md`,
+    };
+    const request = { ...event, object: { ...object, spec } };
+    const retained = row({
+      kind: 'transfer',
+      objectId: transferId,
+      spec,
+      specDigest: event.specDigest,
+      meta: transferMeta(),
+      contactLevel: 1,
+    });
+    expect(written(decide(target(retained), request)).want).toBe('absent');
+    const fresh = decide(target(null), request);
+    expect(fresh.disposition).toBe('refused');
+    expect(fresh.refusalError?.wireCode).toBe('nanohost_object_protocol_fault');
+  });
+
   it('does not infer Run from a missing or non-run want', () => {
     const absent = decide(target(null), admit('absent'));
     expect(written(absent).want).toBe('absent');
