@@ -115,23 +115,54 @@ function formatCardMeta(fields: {
 }
 
 /** Shows both the current saved state and the person's kept draft when a concurrent change occurs. */
+type ConflictPhase = 'none' | 'loading' | 'refresh-failed';
+type DraftConflictStatus = 'ready' | 'loading' | 'refresh-failed';
+
+interface CardDraft {
+  readonly baseRevision: number;
+  readonly description: string;
+  readonly boardOrder: string;
+  readonly line: string;
+  readonly labelsText: string;
+  readonly disposition: 'proposed' | 'backlog' | 'selected' | 'parked';
+  readonly dispositionReason: string;
+  readonly conflict: ConflictPhase;
+}
+
+function cardDraftFromCard(card: GoalCard): CardDraft {
+  return {
+    baseRevision: card.revision,
+    description: card.description,
+    boardOrder: String(card.boardOrder),
+    line: card.line ?? '',
+    labelsText: card.labels.join(', '),
+    disposition: card.disposition === 'cut' ? 'parked' : card.disposition,
+    dispositionReason: card.dispositionReason ?? '',
+    conflict: 'none',
+  };
+}
+
 function DraftConflictNotice({
   label,
+  status,
   currentText,
   currentDetail,
   draftText,
   draftDetail,
   onUseNewer,
   onKeepDraft,
+  onRefresh,
   onCancel,
 }: {
   readonly label: string;
+  readonly status: DraftConflictStatus;
   readonly currentText: string;
   readonly currentDetail?: string;
   readonly draftText: string;
   readonly draftDetail?: string;
   readonly onUseNewer: () => void;
   readonly onKeepDraft: () => void;
+  readonly onRefresh: () => void;
   readonly onCancel: () => void;
 }) {
   return (
@@ -139,32 +170,56 @@ function DraftConflictNotice({
       aria-label={label}
       className="space-y-3 rounded-ok border border-notice-fg/40 bg-sunken/40 p-3 text-sm"
     >
-      <p className="font-medium text-fg-strong">
-        This changed while you were editing. Nothing was overwritten and your draft is kept below.
-      </p>
-      <div className="grid gap-3 md:grid-cols-2">
-        <div className="space-y-1 rounded-ok border border-separator bg-card p-2.5">
-          <p className="text-xs font-bold text-fg-muted">Current saved version</p>
-          <p className="whitespace-pre-wrap text-fg">{currentText}</p>
-          {currentDetail ? <p className="text-xs text-fg-muted">{currentDetail}</p> : null}
-        </div>
-        <div className="space-y-1 rounded-ok border border-separator bg-card p-2.5">
-          <p className="text-xs font-bold text-fg-muted">Your unsaved draft</p>
-          <p className="whitespace-pre-wrap text-fg">{draftText}</p>
-          {draftDetail ? <p className="text-xs text-fg-muted">{draftDetail}</p> : null}
-        </div>
-      </div>
-      <div className="flex flex-wrap gap-2">
-        <Button size="sm" variant="secondary" onPress={onUseNewer}>
-          Use newer version
-        </Button>
-        <Button size="sm" variant="secondary" onPress={onKeepDraft}>
-          Keep my draft on newer version
-        </Button>
-        <ActionButton isQuiet onPress={onCancel}>
-          Cancel
-        </ActionButton>
-      </div>
+      {status === 'loading' ? (
+        <p role="status" className="font-medium text-fg-strong">
+          This changed while you were editing. Loading the newer version — your draft is kept below.
+        </p>
+      ) : status === 'refresh-failed' ? (
+        <>
+          <p role="alert" className="font-medium text-fg-strong">
+            This changed while you were editing, but the newer version couldn&apos;t be loaded. Your
+            draft is kept below.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" variant="secondary" onPress={onRefresh}>
+              Refresh
+            </Button>
+            <ActionButton isQuiet onPress={onCancel}>
+              Cancel
+            </ActionButton>
+          </div>
+        </>
+      ) : (
+        <>
+          <p className="font-medium text-fg-strong">
+            This changed while you were editing. Nothing was overwritten and your draft is kept
+            below.
+          </p>
+          <div className="grid gap-3 md:grid-cols-2">
+            <div className="space-y-1 rounded-ok border border-separator bg-card p-2.5">
+              <p className="text-xs font-bold text-fg-muted">Current saved version</p>
+              <p className="whitespace-pre-wrap text-fg">{currentText}</p>
+              {currentDetail ? <p className="text-xs text-fg-muted">{currentDetail}</p> : null}
+            </div>
+            <div className="space-y-1 rounded-ok border border-separator bg-card p-2.5">
+              <p className="text-xs font-bold text-fg-muted">Your unsaved draft</p>
+              <p className="whitespace-pre-wrap text-fg">{draftText}</p>
+              {draftDetail ? <p className="text-xs text-fg-muted">{draftDetail}</p> : null}
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" variant="secondary" onPress={onUseNewer}>
+              Use newer version
+            </Button>
+            <Button size="sm" variant="secondary" onPress={onKeepDraft}>
+              Keep my draft on newer version
+            </Button>
+            <ActionButton isQuiet onPress={onCancel}>
+              Cancel
+            </ActionButton>
+          </div>
+        </>
+      )}
     </section>
   );
 }
@@ -228,10 +283,7 @@ function isCascadeConfirmationError(error: unknown): boolean {
 }
 
 function isRevisionConflictError(error: unknown): boolean {
-  return (
-    error instanceof ApiCallError &&
-    (error.status === 409 || error.code === 'revision_conflict' || error.code === 'conflict')
-  );
+  return error instanceof ApiCallError && error.code === 'revision_conflict';
 }
 
 function formatBlockedReason(reason: string): string {
@@ -241,6 +293,8 @@ function formatBlockedReason(reason: string): string {
 /** One living-board card: disposition, derived execution status, entries, Tasks, and controls. */
 function CardEditor({
   card,
+  draft,
+  expanded,
   boardStatus,
   childProgress,
   goal,
@@ -249,10 +303,14 @@ function CardEditor({
   isResponsible,
   tasks,
   workspaceId,
-  onRefresh,
-  onConflictChange,
+  onToggleExpanded,
+  onUpdateDraft,
+  onClearDraft,
+  onConflictRefresh,
 }: {
   card: GoalCard;
+  draft: CardDraft | undefined;
+  expanded: boolean;
   boardStatus: GoalBoardCardStatus | undefined;
   childProgress: string | null;
   goal: GoalRecord;
@@ -261,21 +319,11 @@ function CardEditor({
   isResponsible: boolean;
   tasks: readonly GoalTask[];
   workspaceId: string;
-  onRefresh: () => void;
-  onConflictChange: (cardId: string, active: boolean) => void;
+  onToggleExpanded: () => void;
+  onUpdateDraft: (updater: (current: CardDraft) => CardDraft) => void;
+  onClearDraft: () => void;
+  onConflictRefresh: (cardId: string, expectedRevision: number) => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
-  const [cardBaseRevision, setCardBaseRevision] = useState(card.revision);
-  const [cardDirty, setCardDirty] = useState(false);
-  const [cardConflict, setCardConflict] = useState(false);
-  const [description, setDescription] = useState(card.description);
-  const [boardOrder, setBoardOrder] = useState(String(card.boardOrder));
-  const [line, setLine] = useState(card.line ?? '');
-  const [labelsText, setLabelsText] = useState(card.labels.join(', '));
-  const [disposition, setDisposition] = useState<'proposed' | 'backlog' | 'selected' | 'parked'>(
-    card.disposition === 'cut' ? 'parked' : card.disposition
-  );
-  const [dispositionReason, setDispositionReason] = useState(card.dispositionReason ?? '');
   const [reason, setReason] = useState('');
   const [cancelBaseRevision, setCancelBaseRevision] = useState<number | null>(null);
   const [cancelOpen, setCancelOpen] = useState(false);
@@ -286,47 +334,26 @@ function CardEditor({
   const [entryError, setEntryError] = useState<string | null>(null);
   const [reviewTarget, setReviewTarget] = useState<GoalTask['turns'][number]['delivery']>();
   const sendingEntry = command.isPending;
-  const labelsKey = card.labels.join(', ');
-  const cardDisposition: 'proposed' | 'backlog' | 'selected' | 'parked' =
-    card.disposition === 'cut' ? 'parked' : card.disposition;
-  useEffect(() => {
-    if (cardDirty) return;
-    setCardBaseRevision(card.revision);
-    setDescription(card.description);
-    setBoardOrder(String(card.boardOrder));
-    setLine(card.line ?? '');
-    setLabelsText(labelsKey);
-    setDisposition(cardDisposition);
-    setDispositionReason(card.dispositionReason ?? '');
-  }, [
-    card.revision,
-    card.description,
-    card.boardOrder,
-    card.line,
-    labelsKey,
-    cardDisposition,
-    card.dispositionReason,
-    cardDirty,
-  ]);
-  const cardHasConflict = cardConflict || (cardDirty && cardBaseRevision !== card.revision);
-  function resetCardDraft() {
-    setCardDirty(false);
-    setCardConflict(false);
-    onConflictChange(card.cardId, false);
-    setCardBaseRevision(card.revision);
-    setDescription(card.description);
-    setBoardOrder(String(card.boardOrder));
-    setLine(card.line ?? '');
-    setLabelsText(card.labels.join(', '));
-    setDisposition(cardDisposition);
-    setDispositionReason(card.dispositionReason ?? '');
-  }
-  function editCardField<T>(setter: (value: T) => void, value: T) {
-    if (!cardDirty) {
-      setCardBaseRevision(card.revision);
-      setCardDirty(true);
-    }
-    setter(value);
+  const activeDraft = draft ?? cardDraftFromCard(card);
+  const {
+    baseRevision: cardBaseRevision,
+    description,
+    boardOrder,
+    line,
+    labelsText,
+    disposition,
+    dispositionReason,
+  } = activeDraft;
+  const cardConflictStatus: DraftConflictStatus | null =
+    draft && draft.baseRevision !== card.revision
+      ? 'ready'
+      : draft?.conflict === 'loading'
+        ? 'loading'
+        : draft?.conflict === 'refresh-failed'
+          ? 'refresh-failed'
+          : null;
+  function editCardField<K extends keyof CardDraft>(field: K, value: CardDraft[K]) {
+    onUpdateDraft((current) => ({ ...current, [field]: value }));
   }
   const scope = { workspaceId: goal.workspaceId, threadId: goal.threadId, goalId: goal.goalId };
   const client = useOptionalCoreClient();
@@ -381,7 +408,7 @@ function CardEditor({
             {derivedStatusLabel(boardStatus?.status)}
           </StatusLight>
           {archived ? <StatusLight tone="neutral">Archived</StatusLight> : null}
-          <ActionButton isQuiet onPress={() => setExpanded((open) => !open)}>
+          <ActionButton isQuiet onPress={onToggleExpanded}>
             {expanded ? 'Hide details' : 'Details'}
           </ActionButton>
         </div>
@@ -454,9 +481,10 @@ function CardEditor({
         <div className="space-y-3 border-t border-separator pt-3">
           {isResponsible && !closed && !archived ? (
             <>
-              {cardHasConflict ? (
+              {cardConflictStatus ? (
                 <DraftConflictNotice
                   label="Card edit conflict"
+                  status={cardConflictStatus}
                   currentText={card.description}
                   currentDetail={formatCardMeta(card)}
                   draftText={description}
@@ -470,40 +498,43 @@ function CardEditor({
                     disposition,
                     dispositionReason: disposition === 'parked' ? dispositionReason.trim() : null,
                   })}
-                  onUseNewer={resetCardDraft}
+                  onUseNewer={onClearDraft}
                   onKeepDraft={() => {
-                    setCardBaseRevision(card.revision);
-                    setCardConflict(false);
-                    onConflictChange(card.cardId, false);
+                    onUpdateDraft((current) => ({
+                      ...current,
+                      baseRevision: card.revision,
+                      conflict: 'none',
+                    }));
                   }}
+                  onRefresh={() => onConflictRefresh(card.cardId, cardBaseRevision)}
                   onCancel={() => {
-                    resetCardDraft();
-                    setExpanded(false);
+                    onClearDraft();
+                    if (expanded) onToggleExpanded();
                   }}
                 />
               ) : null}
               <TextAreaField
                 label="Card description"
                 value={description}
-                onChange={(value) => editCardField(setDescription, value)}
+                onChange={(value) => editCardField('description', value)}
                 isDisabled={disabled}
               />
               <TextField
                 label="Board order"
                 value={boardOrder}
-                onChange={(value) => editCardField(setBoardOrder, value)}
+                onChange={(value) => editCardField('boardOrder', value)}
                 isDisabled={disabled}
               />
               <TextField
                 label="Line"
                 value={line}
-                onChange={(value) => editCardField(setLine, value)}
+                onChange={(value) => editCardField('line', value)}
                 isDisabled={disabled}
               />
               <TextField
                 label="Labels (comma-separated)"
                 value={labelsText}
-                onChange={(value) => editCardField(setLabelsText, value)}
+                onChange={(value) => editCardField('labelsText', value)}
                 isDisabled={disabled}
               />
               <label className="block space-y-1 text-sm">
@@ -514,7 +545,7 @@ function CardEditor({
                   disabled={disabled}
                   onChange={(event) =>
                     editCardField(
-                      setDisposition,
+                      'disposition',
                       event.target.value as 'proposed' | 'backlog' | 'selected' | 'parked'
                     )
                   }
@@ -529,7 +560,7 @@ function CardEditor({
                 <TextField
                   label="Park reason"
                   value={dispositionReason}
-                  onChange={(value) => editCardField(setDispositionReason, value)}
+                  onChange={(value) => editCardField('dispositionReason', value)}
                   isDisabled={disabled}
                 />
               ) : null}
@@ -537,6 +568,7 @@ function CardEditor({
                 aria-describedby={EDIT_CONSEQUENCE}
                 isDisabled={
                   disabled ||
+                  cardConflictStatus !== null ||
                   !description.trim() ||
                   !Number.isSafeInteger(Number(boardOrder)) ||
                   (disposition === 'parked' && !dispositionReason.trim())
@@ -564,15 +596,11 @@ function CardEditor({
                     },
                     {
                       onSuccess: () => {
-                        setCardDirty(false);
-                        setCardConflict(false);
-                        onConflictChange(card.cardId, false);
+                        onClearDraft();
                       },
                       onError: (err) => {
                         if (isRevisionConflictError(err)) {
-                          setCardConflict(true);
-                          onConflictChange(card.cardId, true);
-                          onRefresh();
+                          onConflictRefresh(card.cardId, cardBaseRevision);
                         }
                       },
                     }
@@ -883,6 +911,22 @@ function CardEditor({
 export function GoalScreen() {
   const { workspaceId: routeWorkspaceId = '', threadId = '' } = useSurfaceParams('thread');
   const workspaceId = useCurrentWorkspaceId(routeWorkspaceId);
+  return (
+    <GoalScreenContent
+      key={`${workspaceId ?? ''}/${threadId}`}
+      workspaceId={workspaceId}
+      threadId={threadId}
+    />
+  );
+}
+
+function GoalScreenContent({
+  workspaceId,
+  threadId,
+}: {
+  readonly workspaceId: string | null;
+  readonly threadId: string;
+}) {
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -892,7 +936,7 @@ export function GoalScreen() {
   const connection = useConnection();
   const [intent, setIntent] = useState('');
   const [intentBaseRevision, setIntentBaseRevision] = useState<number | null>(null);
-  const [intentConflict, setIntentConflict] = useState(false);
+  const [intentConflict, setIntentConflict] = useState<ConflictPhase>('none');
   const [description, setDescription] = useState('');
   const [newLine, setNewLine] = useState('');
   const [newLabels, setNewLabels] = useState('');
@@ -912,18 +956,25 @@ export function GoalScreen() {
   }>({ enabled: false, delegation: undefined, valid: true });
   const [permissionFeedback, setPermissionFeedback] = useState<string | null>(null);
   const [permissionConflict, setPermissionConflict] = useState<string | null>(null);
-  const [conflictedCardIds, setConflictedCardIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [cardDrafts, setCardDrafts] = useState<Readonly<Record<string, CardDraft>>>({});
+  const [expandedCardIds, setExpandedCardIds] = useState<ReadonlySet<string>>(() => new Set());
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsDirty, setSettingsDirty] = useState(false);
   const [settingsBaseRevision, setSettingsBaseRevision] = useState<number | null>(null);
-  const [settingsConflict, setSettingsConflict] = useState(false);
+  const [settingsConflict, setSettingsConflict] = useState<ConflictPhase>('none');
   const [maxConcurrent, setMaxConcurrent] = useState('');
   const [boardChangesMode, setBoardChangesMode] =
     useState<GoalSettings['approvalPolicy']['boardChanges']>('structural-only');
   const [maxReturns, setMaxReturns] = useState('');
   const [reviewCadence, setReviewCadence] = useState('');
   const sheets = useTimelineSheets();
-  const currentGoal = view.data?.goal ?? null;
+  const matchedData =
+    view.data &&
+    (!view.data.goal ||
+      (view.data.goal.workspaceId === workspaceId && view.data.goal.threadId === threadId))
+      ? view.data
+      : undefined;
+  const currentGoal = matchedData?.goal ?? null;
   const { userId: viewerUserId, isAdministrator } = useGoalViewerAuthority(
     Boolean(workspaceId),
     Boolean(currentGoal?.stopping || currentGoal?.disposition?.kind === 'failed')
@@ -944,15 +995,56 @@ export function GoalScreen() {
     },
     []
   );
-  const handleCardConflictChange = useCallback((cardId: string, active: boolean) => {
-    setConflictedCardIds((prev) => {
-      if (active ? prev.has(cardId) : !prev.has(cardId)) return prev;
+  const toggleCardExpanded = useCallback((cardId: string) => {
+    setExpandedCardIds((prev) => {
       const next = new Set(prev);
-      if (active) next.add(cardId);
-      else next.delete(cardId);
+      if (next.has(cardId)) next.delete(cardId);
+      else next.add(cardId);
       return next;
     });
   }, []);
+  const updateCardDraft = useCallback(
+    (card: GoalCard, updater: (current: CardDraft) => CardDraft) => {
+      setCardDrafts((prev) => ({
+        ...prev,
+        [card.cardId]: updater(prev[card.cardId] ?? cardDraftFromCard(card)),
+      }));
+    },
+    []
+  );
+  const clearCardDraft = useCallback((cardId: string) => {
+    setCardDrafts((prev) => {
+      if (!(cardId in prev)) return prev;
+      const { [cardId]: _removed, ...rest } = prev;
+      return rest;
+    });
+  }, []);
+  const refreshCardConflict = useCallback(
+    (card: GoalCard, expectedRevision: number) => {
+      setCardDrafts((prev) => ({
+        ...prev,
+        [card.cardId]: {
+          ...(prev[card.cardId] ?? cardDraftFromCard(card)),
+          baseRevision: prev[card.cardId]?.baseRevision ?? expectedRevision,
+          conflict: 'loading',
+        },
+      }));
+      void view.refetch().then((result) => {
+        const latestCard = result.data?.cards.find((entry) => entry.cardId === card.cardId);
+        const hasNewer =
+          result.isSuccess && latestCard !== undefined && latestCard.revision !== expectedRevision;
+        setCardDrafts((prev) => {
+          const existing = prev[card.cardId];
+          if (!existing || existing.conflict !== 'loading') return prev;
+          return {
+            ...prev,
+            [card.cardId]: { ...existing, conflict: hasNewer ? 'none' : 'refresh-failed' },
+          };
+        });
+      });
+    },
+    [view]
+  );
   useEffect(() => {
     if (!currentGoal || settingsDirty) return;
     setSettingsBaseRevision(currentGoal.changeRevision);
@@ -975,36 +1067,70 @@ export function GoalScreen() {
   }, [currentGoal, settingsDirty]);
 
   const goalCancelPreview = useCascadePreview(
-    workspaceId && view.data?.goal
+    workspaceId && currentGoal
       ? {
           workspaceId,
           action: 'goal.cancel',
-          threadId: view.data.goal.threadId,
-          goalId: view.data.goal.goalId,
+          threadId: currentGoal.threadId,
+          goalId: currentGoal.goalId,
         }
       : null,
     cancelGoalOpen
   );
   const cardAnchor = searchParams.get('card');
   useEffect(() => {
-    if (!cardAnchor || !view.data?.cards.some((card) => card.cardId === cardAnchor)) return;
+    if (!cardAnchor || !matchedData?.cards.some((card) => card.cardId === cardAnchor)) return;
     focusGoalCard(cardAnchor);
-  }, [cardAnchor, view.data]);
+  }, [cardAnchor, matchedData]);
 
   const disabled =
     connection.checking || connection.failed || command.isPending || createGoal.isPending;
-  if (!workspaceId || view.isLoading)
+  if (!workspaceId || (!matchedData && (view.isLoading || !view.isError)))
     return (
       <div aria-busy="true">
         <Skeleton lines={5} />
       </div>
     );
-  if (view.isError)
+  if (view.isError && !matchedData)
     return <InlineAlert message="Couldn't load this Goal." onRetry={() => void view.refetch()} />;
-  const data = view.data!;
+  const data = matchedData!;
   const goal = data.goal;
+  const closed = Boolean(goal?.disposition);
+  const stopping = Boolean(goal?.stopping);
+  const writesDisabled = disabled || closed || stopping;
+  const intentConflictStatus: DraftConflictStatus | null =
+    goal && intentBaseRevision !== null && intentBaseRevision !== goal.intentRevision
+      ? 'ready'
+      : intentConflict !== 'none'
+        ? intentConflict
+        : null;
+  const settingsConflictStatus: DraftConflictStatus | null =
+    goal &&
+    settingsDirty &&
+    settingsBaseRevision !== null &&
+    settingsBaseRevision !== goal.changeRevision
+      ? 'ready'
+      : settingsConflict !== 'none'
+        ? settingsConflict
+        : null;
+  const hasCardConflict = Object.entries(cardDrafts).some(([cardId, draft]) => {
+    const liveCard = data.cards.find((entry) => entry.cardId === cardId);
+    return (
+      draft.conflict !== 'none' ||
+      (liveCard !== undefined && draft.baseRevision !== liveCard.revision)
+    );
+  });
   const handledConflict =
-    Boolean(permissionConflict) || intentConflict || settingsConflict || conflictedCardIds.size > 0;
+    Boolean(permissionConflict) ||
+    intentConflictStatus !== null ||
+    settingsConflictStatus !== null ||
+    hasCardConflict;
+  const refreshError = view.isError ? (
+    <InlineAlert
+      message="Couldn't refresh this Goal. Your unsaved changes are still kept below."
+      onRetry={disabled ? undefined : () => void view.refetch()}
+    />
+  ) : null;
   const error =
     command.error && !(handledConflict && isRevisionConflictError(command.error)) ? (
       <InlineAlert
@@ -1016,10 +1142,12 @@ export function GoalScreen() {
               : "Couldn't update this Goal."
         }
         onRetry={
-          disabled || !command.variables
-            ? undefined
-            : isRevisionConflictError(command.error)
-              ? () => void view.refetch()
+          isRevisionConflictError(command.error)
+            ? disabled
+              ? undefined
+              : () => void view.refetch()
+            : writesDisabled || !command.variables
+              ? undefined
               : () => command.mutate(command.variables!)
         }
       />
@@ -1090,23 +1218,41 @@ export function GoalScreen() {
 
   const activeGoal = goal;
   const scope = { workspaceId, threadId: activeGoal.threadId, goalId: activeGoal.goalId };
-  const closed = Boolean(activeGoal.disposition);
-  const stopping = Boolean(activeGoal.stopping);
-  const writesDisabled = disabled || closed || stopping;
-  const intentHasConflict =
-    intentConflict ||
-    (intentBaseRevision !== null && intentBaseRevision !== activeGoal.intentRevision);
-  const settingsHasConflict =
-    settingsConflict ||
-    (settingsDirty &&
-      settingsBaseRevision !== null &&
-      settingsBaseRevision !== activeGoal.changeRevision);
   const draftSettings: GoalSettings = {
     maxConcurrentTasks: parseNullablePosInt(maxConcurrent),
     approvalPolicy: { boardChanges: boardChangesMode },
     maxReturnsBeforeStop: parseNullablePosInt(maxReturns),
     reviewCadenceSeconds: parseNullablePosInt(reviewCadence),
   };
+  function refreshIntentConflict(expectedRevision: number) {
+    setIntentBaseRevision((prev) => prev ?? expectedRevision);
+    setIntentConflict('loading');
+    void view.refetch().then((result) => {
+      const hasNewer =
+        result.isSuccess &&
+        result.data?.goal !== null &&
+        result.data?.goal !== undefined &&
+        result.data.goal.intentRevision !== expectedRevision;
+      setIntentConflict((prev) =>
+        prev === 'loading' ? (hasNewer ? 'none' : 'refresh-failed') : prev
+      );
+    });
+  }
+  function refreshSettingsConflict(expectedRevision: number) {
+    setSettingsDirty(true);
+    setSettingsBaseRevision((prev) => prev ?? expectedRevision);
+    setSettingsConflict('loading');
+    void view.refetch().then((result) => {
+      const hasNewer =
+        result.isSuccess &&
+        result.data?.goal !== null &&
+        result.data?.goal !== undefined &&
+        result.data.goal.changeRevision !== expectedRevision;
+      setSettingsConflict((prev) =>
+        prev === 'loading' ? (hasNewer ? 'none' : 'refresh-failed') : prev
+      );
+    });
+  }
   function editSettingField<T>(setter: (value: T) => void, value: T) {
     if (!settingsDirty) {
       setSettingsBaseRevision(activeGoal.changeRevision);
@@ -1116,7 +1262,7 @@ export function GoalScreen() {
   }
   function resetSettingsDraft() {
     setSettingsDirty(false);
-    setSettingsConflict(false);
+    setSettingsConflict('none');
     setSettingsBaseRevision(activeGoal.changeRevision);
     setMaxConcurrent(
       activeGoal.settings.maxConcurrentTasks === null
@@ -1309,6 +1455,7 @@ export function GoalScreen() {
         </aside>
       ) : null}
 
+      {refreshError}
       {error}
 
       {data.board && data.board.issues.length > 0 ? (
@@ -1331,24 +1478,26 @@ export function GoalScreen() {
           {isResponsible ? (
             <>
               <p id={EDIT_CONSEQUENCE}>{timelineCopy.goalEditConsequence}</p>
-              {intentHasConflict ? (
+              {intentConflictStatus ? (
                 <DraftConflictNotice
                   label="Goal intent conflict"
+                  status={intentConflictStatus}
                   currentText={goal.intent}
                   draftText={intent}
                   onUseNewer={() => {
                     setIntent(goal.intent);
                     setIntentBaseRevision(goal.intentRevision);
-                    setIntentConflict(false);
+                    setIntentConflict('none');
                   }}
                   onKeepDraft={() => {
                     setIntentBaseRevision(goal.intentRevision);
-                    setIntentConflict(false);
+                    setIntentConflict('none');
                   }}
+                  onRefresh={() => refreshIntentConflict(intentBaseRevision ?? goal.intentRevision)}
                   onCancel={() => {
                     setIntent('');
                     setIntentBaseRevision(null);
-                    setIntentConflict(false);
+                    setIntentConflict('none');
                   }}
                 />
               ) : null}
@@ -1359,7 +1508,7 @@ export function GoalScreen() {
                   if (!value) {
                     setIntent('');
                     setIntentBaseRevision(null);
-                    setIntentConflict(false);
+                    setIntentConflict('none');
                     return;
                   }
                   if (intentBaseRevision === null) setIntentBaseRevision(goal.intentRevision);
@@ -1370,14 +1519,15 @@ export function GoalScreen() {
               <div className="flex flex-wrap gap-2">
                 <Button
                   aria-describedby={EDIT_CONSEQUENCE}
-                  isDisabled={writesDisabled || !intent.trim()}
-                  onPress={() =>
+                  isDisabled={writesDisabled || !intent.trim() || intentConflictStatus !== null}
+                  onPress={() => {
+                    const expectedRevision = intentBaseRevision ?? goal.intentRevision;
                     command.mutate(
                       {
                         operation: 'goal.intent.revise',
                         input: {
                           ...scope,
-                          expectedRevision: intentBaseRevision ?? goal.intentRevision,
+                          expectedRevision,
                           intent,
                         },
                       },
@@ -1385,17 +1535,16 @@ export function GoalScreen() {
                         onSuccess: () => {
                           setIntent('');
                           setIntentBaseRevision(null);
-                          setIntentConflict(false);
+                          setIntentConflict('none');
                         },
                         onError: (err) => {
                           if (isRevisionConflictError(err)) {
-                            setIntentConflict(true);
-                            void view.refetch();
+                            refreshIntentConflict(expectedRevision);
                           }
                         },
                       }
-                    )
-                  }
+                    );
+                  }}
                 >
                   Save intent
                 </Button>
@@ -1463,16 +1612,20 @@ export function GoalScreen() {
             className="space-y-3 rounded-ok border border-border p-4"
           >
             <h2>Goal settings</h2>
-            {settingsHasConflict ? (
+            {settingsConflictStatus ? (
               <DraftConflictNotice
                 label="Goal settings conflict"
+                status={settingsConflictStatus}
                 currentText={formatSettingsSummary(goal.settings)}
                 draftText={formatSettingsSummary(draftSettings)}
                 onUseNewer={resetSettingsDraft}
                 onKeepDraft={() => {
                   setSettingsBaseRevision(goal.changeRevision);
-                  setSettingsConflict(false);
+                  setSettingsConflict('none');
                 }}
+                onRefresh={() =>
+                  refreshSettingsConflict(settingsBaseRevision ?? goal.changeRevision)
+                }
                 onCancel={() => {
                   resetSettingsDraft();
                   setSettingsOpen(false);
@@ -1516,14 +1669,15 @@ export function GoalScreen() {
               isDisabled={writesDisabled}
             />
             <Button
-              isDisabled={writesDisabled}
+              isDisabled={writesDisabled || settingsConflictStatus !== null}
               onPress={() => {
+                const expectedRevision = settingsBaseRevision ?? goal.changeRevision;
                 command.mutate(
                   {
                     operation: 'goal.settings.update',
                     input: {
                       ...scope,
-                      expectedRevision: settingsBaseRevision ?? goal.changeRevision,
+                      expectedRevision,
                       settings: draftSettings,
                     },
                   },
@@ -1531,12 +1685,11 @@ export function GoalScreen() {
                     onSuccess: () => {
                       setSettingsDirty(false);
                       setSettingsBaseRevision(null);
-                      setSettingsConflict(false);
+                      setSettingsConflict('none');
                     },
                     onError: (err) => {
                       if (isRevisionConflictError(err)) {
-                        setSettingsConflict(true);
-                        void view.refetch();
+                        refreshSettingsConflict(expectedRevision);
                       }
                     },
                   }
@@ -1698,6 +1851,8 @@ export function GoalScreen() {
                         <CardEditor
                           key={card.cardId}
                           card={card}
+                          draft={cardDrafts[card.cardId]}
+                          expanded={expandedCardIds.has(card.cardId)}
                           boardStatus={boardCardStates[card.cardId]}
                           childProgress={childProgress}
                           goal={goal}
@@ -1706,8 +1861,12 @@ export function GoalScreen() {
                           isResponsible={isResponsible}
                           tasks={data.tasks}
                           workspaceId={workspaceId}
-                          onRefresh={() => void view.refetch()}
-                          onConflictChange={handleCardConflictChange}
+                          onToggleExpanded={() => toggleCardExpanded(card.cardId)}
+                          onUpdateDraft={(updater) => updateCardDraft(card, updater)}
+                          onClearDraft={() => clearCardDraft(card.cardId)}
+                          onConflictRefresh={(_cardId, expectedRevision) =>
+                            refreshCardConflict(card, expectedRevision)
+                          }
                         />
                       );
                     })}

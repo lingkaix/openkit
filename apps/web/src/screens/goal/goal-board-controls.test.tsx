@@ -9,7 +9,7 @@ import {
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 import { CoreClientProvider } from '../../app/core-client';
@@ -27,6 +27,18 @@ vi.mock('../chat/data', async (original) => ({
   ...(await original<typeof import('../chat/data')>()),
   useCurrentWorkspaceId: (id: string) => id,
 }));
+
+function GoalRouteNavWrapper({ targetPath }: { readonly targetPath: string }) {
+  const navigate = useNavigate();
+  return (
+    <>
+      <button type="button" onClick={() => void navigate(targetPath)}>
+        Go to Goal B
+      </button>
+      <GoalScreen key="goal" />
+    </>
+  );
+}
 
 const AT = '2026-12-27T12:00:00.000Z';
 const WS = 'ws_00000000-0000-7b10-9af8-12fd37a880e0';
@@ -1577,8 +1589,10 @@ describe('Goal Web — Role mention delivery states in Goal feed (#5)', () => {
 });
 
 describe('Goal Web — Stopping state and concurrent draft revisions', () => {
-  it('shows Stopping with waiting guidance, role-aware next step, and no enabled write controls', async () => {
-    const view = baseView({
+  it('shows Stopping with waiting guidance, role-aware next step, and blocks write retry while keeping read refresh', async () => {
+    const user = userEvent.setup();
+    const openView = baseView();
+    const stoppingView = baseView({
       goal: {
         ...baseView().goal!,
         stopping: {
@@ -1589,7 +1603,20 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
         },
       },
     });
-    mountGoal(view, { callerKind: 'local' });
+    const { operations, queryClient, setView } = mountGoal(openView, { callerKind: 'local' });
+
+    // A non-409 failed Start conversation while open offers Try again; transitioning to Stopping
+    // must remove the mutating retry while keeping read-only refresh available.
+    operations['goal.conversation.link'].mockRejectedValueOnce(
+      new ApiCallError(500, 'Server error', { code: 'internal_error' })
+    );
+    await user.click(await screen.findByRole('button', { name: 'Start conversation' }));
+    const writeAlert = await screen.findByRole('alert');
+    expect(within(writeAlert).getByText(/Goal command rejected: internal_error/)).toBeVisible();
+    expect(within(writeAlert).getByRole('button', { name: 'Try again' })).toBeEnabled();
+    expect(operations['goal.conversation.link']).toHaveBeenCalledTimes(1);
+
+    await setView(stoppingView);
 
     expect(await screen.findByText('Stopping')).toBeVisible();
     expect(screen.queryByText('Active')).toBeNull();
@@ -1603,10 +1630,25 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
     expect(screen.getByRole('button', { name: 'Save intent' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Add card' })).toBeDisabled();
     expect(screen.queryByRole('button', { name: 'Cancel Goal' })).toBeNull();
+    // The stale failed write alert no longer offers a mutating Try again button.
+    expect(
+      within(screen.getByRole('alert')).queryByRole('button', { name: 'Try again' })
+    ).toBeNull();
+    expect(operations['goal.conversation.link']).toHaveBeenCalledTimes(1);
+
+    // Read-only refresh failure still allows retrying the read while Stopping.
+    operations['goal.read'].mockRejectedValueOnce(new ApiCallError(503, 'Unavailable'));
+    await act(async () => {
+      await queryClient.refetchQueries({ queryKey: ['goal', WS, GOAL_THREAD] });
+    });
+    const refreshAlert = await screen.findByText(/Couldn't refresh this Goal/);
+    const refreshBanner = refreshAlert.closest('[role="alert"]') as HTMLElement;
+    expect(within(refreshBanner).getByRole('button', { name: 'Try again' })).toBeEnabled();
+    expect(operations['goal.conversation.link']).toHaveBeenCalledTimes(1);
 
     cleanup();
 
-    mountGoal(view, {
+    mountGoal(stoppingView, {
       callerUserId: OTHER_MEMBER,
       callerKind: 'session',
       canManageServerCredentials: false,
@@ -1620,7 +1662,7 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
     expect(screen.getByRole('button', { name: 'Start conversation' })).toBeDisabled();
   });
 
-  it('keeps the starting revision of a drafted Goal intent across refreshes and offers all three conflict choices', async () => {
+  it('keeps the starting revision of a drafted Goal intent, waits for a distinct refresh on revision_conflict, retains draft on read failure, and keeps goal_closed distinct', async () => {
     const user = userEvent.setup();
     const initial = baseView();
     const refreshed: GoalView = {
@@ -1642,15 +1684,19 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
         ],
       },
     };
-    const { operations, setView } = mountGoal(initial);
+    const { operations, setView, setServerView } = mountGoal(initial);
 
     const intentField = await screen.findByRole('textbox', { name: 'Revised intent' });
     await user.type(intentField, 'Publish the alpine field guide');
 
-    // Background refresh advances the server revision while the person still holds their draft.
-    await setView(refreshed);
-    expect(intentField).toHaveValue('Publish the alpine field guide');
-
+    // Reject-first with a delayed goal.read: no false "Use newer version" choice against cached rev 0.
+    let rejectRead!: (err: unknown) => void;
+    operations['goal.read'].mockImplementationOnce(
+      () =>
+        new Promise<GoalView>((_resolve, reject) => {
+          rejectRead = reject;
+        })
+    );
     operations['goal.intent.revise'].mockRejectedValueOnce(
       new ApiCallError(409, 'Revision conflict', { code: 'revision_conflict' })
     );
@@ -1664,9 +1710,37 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
         })
       )
     );
+    const loadingConflict = await screen.findByRole('region', { name: 'Goal intent conflict' });
+    expect(within(loadingConflict).getByText(/Loading the newer version/)).toBeVisible();
+    expect(within(loadingConflict).queryByRole('button', { name: 'Use newer version' })).toBeNull();
+    expect(
+      within(loadingConflict).queryByRole('button', { name: 'Keep my draft on newer version' })
+    ).toBeNull();
+    expect(intentField).toHaveValue('Publish the alpine field guide');
+
+    // If the refresh read fails, retain the draft and still offer no false newer-version choice.
+    await act(async () => {
+      rejectRead(new ApiCallError(503, 'Temporarily unavailable'));
+    });
+    expect(
+      await within(screen.getByRole('region', { name: 'Goal intent conflict' })).findByText(
+        /newer version couldn't be loaded/
+      )
+    ).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Use newer version' })).toBeNull();
+    expect(intentField).toHaveValue('Publish the alpine field guide');
+
+    // Retry the read-only refresh with a distinct server revision (1): now show all three choices.
+    setServerView(refreshed);
+    operations['goal.read'].mockResolvedValueOnce(refreshed);
+    await user.click(
+      within(screen.getByRole('region', { name: 'Goal intent conflict' })).getByRole('button', {
+        name: 'Refresh',
+      })
+    );
 
     const conflict = await screen.findByRole('region', { name: 'Goal intent conflict' });
-    expect(within(conflict).getByText('Publish the coastal field guide')).toBeVisible();
+    expect(await within(conflict).findByText('Publish the coastal field guide')).toBeVisible();
     expect(within(conflict).getByText('Publish the alpine field guide')).toBeVisible();
     expect(within(conflict).getByRole('button', { name: 'Use newer version' })).toBeVisible();
     expect(
@@ -1690,6 +1764,7 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
         intentRevision: 2,
       },
     };
+    setServerView(merged);
     operations['goal.intent.revise'].mockResolvedValueOnce(merged);
     await user.click(screen.getByRole('button', { name: 'Save intent' }));
 
@@ -1702,8 +1777,17 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
       )
     );
 
+    // Non-revision 409 (goal_closed) stays a distinct refusal and never opens the conflict chooser.
+    await user.type(intentField, 'Late edit after close');
+    operations['goal.intent.revise'].mockRejectedValueOnce(
+      new ApiCallError(409, 'Goal closed', { code: 'goal_closed' })
+    );
+    await user.click(screen.getByRole('button', { name: 'Save intent' }));
+    expect(await screen.findByText(/Goal command rejected: goal_closed/)).toBeVisible();
+    expect(screen.queryByRole('region', { name: 'Goal intent conflict' })).toBeNull();
+    expect(intentField).toHaveValue('Late edit after close');
+
     // Taking over the newer version loads the newer text into the editor; Cancel clears without saving.
-    await user.type(intentField, 'Draft on rev 2');
     await setView({
       ...merged,
       goal: {
@@ -1729,43 +1813,68 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
     expect(screen.queryByRole('region', { name: 'Goal intent conflict' })).toBeNull();
   });
 
-  it('preserves card edit and Goal settings drafts and starting revisions across refreshes and conflicts', async () => {
+  it('preserves card edit and Goal settings drafts across regrouping, filtering, failed refresh, and delayed conflict reads', async () => {
     const user = userEvent.setup();
     const initial = baseView();
-    const { operations, setView } = mountGoal(initial);
+    const { operations, queryClient, setServerView } = mountGoal(initial);
 
-    // 1. Expand card c_map (revision 1), edit its description and labels, then advance server revision to 2.
+    // 1. Expand card c_map (Maps, revision 1) and draft changes.
     const mapCard = await screen.findByRole('listitem', { name: 'Draft trail map sheet' });
     await user.click(within(mapCard).getByRole('button', { name: 'Details' }));
     const cardDesc = within(mapCard).getByRole('textbox', { name: 'Card description' });
     await user.clear(cardDesc);
     await user.type(cardDesc, 'Draft trail map sheet with contours');
 
+    // Filter hides c_map (unmounting CardEditor); clearing filter restores the dirty draft.
+    const filterInput = screen.getByRole('textbox', { name: 'Filter board' });
+    await user.type(filterInput, 'Proofread');
+    expect(screen.queryByRole('listitem', { name: 'Draft trail map sheet' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Clear filter' }));
+    const restoredCard = await screen.findByRole('listitem', { name: 'Draft trail map sheet' });
+    expect(within(restoredCard).getByRole('textbox', { name: 'Card description' })).toHaveValue(
+      'Draft trail map sheet with contours'
+    );
+
+    // Failed background refresh preserves the dirty card draft.
+    operations['goal.read'].mockRejectedValueOnce(new ApiCallError(503, 'Refresh failed'));
+    await act(async () => {
+      await queryClient.refetchQueries({ queryKey: ['goal', WS, GOAL_THREAD] });
+    });
+    expect(await screen.findByText(/Couldn't refresh this Goal/)).toBeVisible();
+    expect(
+      within(screen.getByRole('listitem', { name: 'Draft trail map sheet' })).getByRole('textbox', {
+        name: 'Card description',
+      })
+    ).toHaveValue('Draft trail map sheet with contours');
+
+    // Reject-first on Save card with delayed refresh that regroups c_map from Maps -> Editing (rev 2).
     const cardRefreshed: GoalView = {
       ...initial,
       goal: { ...initial.goal!, changeRevision: 2 },
       cards: [
         cardFixture('c_map', 'Draft trail map sheet with rivers', {
           revision: 2,
-          line: 'Maps',
+          line: 'Editing',
           labels: ['print', 'rivers'],
         }),
         initial.cards[1]!,
       ],
     };
-    await setView(cardRefreshed);
-
-    // CardEditor stayed mounted and kept the user's draft intact.
-    const updatedCard = await screen.findByRole('listitem', {
-      name: 'Draft trail map sheet with rivers',
-    });
-    const keptCardDesc = within(updatedCard).getByRole('textbox', { name: 'Card description' });
-    expect(keptCardDesc).toHaveValue('Draft trail map sheet with contours');
-
+    let resolveCardRead!: (value: GoalView) => void;
+    operations['goal.read'].mockImplementationOnce(
+      () =>
+        new Promise<GoalView>((resolve) => {
+          resolveCardRead = resolve;
+        })
+    );
     operations['goal.card.edit'].mockRejectedValueOnce(
       new ApiCallError(409, 'Revision conflict', { code: 'revision_conflict' })
     );
-    await user.click(within(updatedCard).getByRole('button', { name: 'Save card' }));
+    await user.click(
+      within(screen.getByRole('listitem', { name: 'Draft trail map sheet' })).getByRole('button', {
+        name: 'Save card',
+      })
+    );
 
     await waitFor(() =>
       expect(operations['goal.card.edit']).toHaveBeenCalledWith(
@@ -1776,18 +1885,43 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
         })
       )
     );
-    const cardConflict = await within(updatedCard).findByRole('region', {
+    // Before delayed refresh finishes, no false "Use newer version" choice against rev 1.
+    const loadingCardConflict = await within(
+      screen.getByRole('listitem', { name: 'Draft trail map sheet' })
+    ).findByRole('region', { name: 'Card edit conflict' });
+    expect(
+      within(loadingCardConflict).queryByRole('button', { name: 'Use newer version' })
+    ).toBeNull();
+
+    // Delayed read resolves with c_map regrouped from Maps -> Editing at revision 2.
+    setServerView(cardRefreshed);
+    await act(async () => {
+      resolveCardRead(cardRefreshed);
+    });
+    const movedCard = await screen.findByRole('listitem', {
+      name: 'Draft trail map sheet with rivers',
+    });
+    // Verify c_map moved into the Editing line group, close/reopen Details, and keep both versions.
+    expect(
+      within(movedCard.closest('div')!).getByRole('heading', { name: 'Editing' })
+    ).toBeVisible();
+    await user.click(within(movedCard).getByRole('button', { name: 'Hide details' }));
+    await user.click(within(movedCard).getByRole('button', { name: 'Details' }));
+
+    const cardConflict = await within(movedCard).findByRole('region', {
       name: 'Card edit conflict',
     });
     expect(within(cardConflict).getByText('Draft trail map sheet with rivers')).toBeVisible();
     expect(within(cardConflict).getByText('Draft trail map sheet with contours')).toBeVisible();
-    expect(keptCardDesc).toHaveValue('Draft trail map sheet with contours');
+    expect(within(movedCard).getByRole('textbox', { name: 'Card description' })).toHaveValue(
+      'Draft trail map sheet with contours'
+    );
 
     await user.click(
       within(cardConflict).getByRole('button', { name: 'Keep my draft on newer version' })
     );
     operations['goal.card.edit'].mockResolvedValueOnce(cardRefreshed);
-    await user.click(within(updatedCard).getByRole('button', { name: 'Save card' }));
+    await user.click(within(movedCard).getByRole('button', { name: 'Save card' }));
     await waitFor(() =>
       expect(operations['goal.card.edit']).toHaveBeenLastCalledWith(
         expect.objectContaining({
@@ -1798,7 +1932,7 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
       )
     );
 
-    // 2. Open Goal settings at changeRevision 2, edit maxConcurrentTasks, then advance server changeRevision to 3.
+    // 2. Goal settings reject-first with delayed refresh (changeRevision 2 -> 3).
     await user.click(screen.getByRole('button', { name: 'Goal settings' }));
     const maxTasksInput = screen.getByRole('textbox', {
       name: 'Max concurrent Tasks (blank for unlimited)',
@@ -1816,9 +1950,13 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
         },
       },
     };
-    await setView(settingsRefreshed);
-    expect(maxTasksInput).toHaveValue('4');
-
+    let resolveSettingsRead!: (value: GoalView) => void;
+    operations['goal.read'].mockImplementationOnce(
+      () =>
+        new Promise<GoalView>((resolve) => {
+          resolveSettingsRead = resolve;
+        })
+    );
     operations['goal.settings.update'].mockRejectedValueOnce(
       new ApiCallError(409, 'Revision conflict', { code: 'revision_conflict' })
     );
@@ -1831,10 +1969,21 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
         })
       )
     );
+    const loadingSettingsConflict = await screen.findByRole('region', {
+      name: 'Goal settings conflict',
+    });
+    expect(
+      within(loadingSettingsConflict).queryByRole('button', { name: 'Use newer version' })
+    ).toBeNull();
+
+    setServerView(settingsRefreshed);
+    await act(async () => {
+      resolveSettingsRead(settingsRefreshed);
+    });
     const settingsConflict = await screen.findByRole('region', {
       name: 'Goal settings conflict',
     });
-    expect(within(settingsConflict).getByText(/Max concurrent Tasks: 2/)).toBeVisible();
+    expect(await within(settingsConflict).findByText(/Max concurrent Tasks: 2/)).toBeVisible();
     expect(within(settingsConflict).getByText(/Max concurrent Tasks: 4/)).toBeVisible();
     expect(maxTasksInput).toHaveValue('4');
 
@@ -1853,5 +2002,146 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
         })
       )
     );
+  });
+
+  it('binds Goal edit drafts to the active Goal thread so navigating A -> B cannot send A drafts to B', async () => {
+    const user = userEvent.setup();
+    const THREAD_B = 'th_00000000-0000-70a0-9cde-4561f64881c7';
+    const goalA = baseView();
+    const goalB = baseView({
+      goal: {
+        ...goalA.goal!,
+        goalId: 'g2',
+        threadId: THREAD_B,
+        intent: 'Publish the winter catalog',
+        intentRevision: 0,
+        changeRevision: 1,
+        settings: { ...goalA.goal!.settings, maxConcurrentTasks: 2 },
+      },
+      cards: [
+        cardFixture('c_map', 'Design winter catalog cover', {
+          goalId: 'g2',
+          revision: 1,
+          line: 'Maps',
+        }),
+      ],
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const intentRevise = vi.fn(async () => goalB);
+    const settingsUpdate = vi.fn(async () => goalB);
+    const client = {
+      operations: {
+        'goal.read': vi.fn(async (payload?: { threadId?: string }) =>
+          payload?.threadId === THREAD_B ? goalB : goalA
+        ),
+        'goal.intent.revise': intentRevise,
+        'goal.settings.update': settingsUpdate,
+        'goal.card.edit': vi.fn(async () => goalB),
+        'workspace.resources': vi.fn(async () => ({ agents: WORKSPACE_AGENTS })),
+        'caller.read': vi.fn(async () => ({
+          userId: OWNER,
+          credential: { kind: 'local' as const, scope: null },
+        })),
+        'credential.list': vi.fn(async () => ({ canManageServerCredentials: true, tokens: [] })),
+        'thread.items': vi.fn(async () => ({ items: [], nextCursor: null })),
+        'thread.timeline': vi.fn(async (payload?: { threadId?: string }) =>
+          ThreadTimelineResponseSchema.parse({
+            workspaceId: WS,
+            threadId: payload?.threadId ?? GOAL_THREAD,
+            view: 'runs',
+            runs: [],
+            items: [],
+            beforeCursor: null,
+            afterCursor: null,
+            itemWindow: null,
+            anchor: null,
+            catchUpAnchor: null,
+            digest: { lines: [], coverage: 'complete' },
+            restrictedReferences: false,
+          })
+        ),
+        'thread.dashboard': vi.fn(async (payload?: { threadId?: string }) => ({
+          turns: [],
+          pendingRequests: [],
+          artifacts: [],
+          taskInputs: [],
+          participants: [],
+          thread: {
+            id: payload?.threadId ?? GOAL_THREAD,
+            owner: { kind: 'workspace', workspaceId: WS },
+            name:
+              payload?.threadId === THREAD_B
+                ? 'Publish the winter catalog'
+                : 'Publish the field guide',
+            preview: '',
+            status: 'active',
+            visibility: 'workspace',
+            entryPath: 'conversation',
+            createdAt: AT,
+            updatedAt: AT,
+          },
+          viewerUserId: OWNER,
+          workStatus: null,
+          composer: { disabled: true, defaultAgentId: null },
+          itemLog: { href: '/' },
+        })),
+        'attention.list': vi.fn(async () => ({ items: [] })),
+        'thread.read-state': vi.fn(async () => ({
+          scope: 'window',
+          readItemIds: [],
+          unreadItemIds: [],
+        })),
+      },
+    } as unknown as CoreClient;
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <CoreClientProvider client={client}>
+          <MemoryRouter initialEntries={[`/w/${WS}/t/${GOAL_THREAD}`]}>
+            <Routes>
+              <Route
+                path="/w/:workspaceId/t/:threadId"
+                element={<GoalRouteNavWrapper targetPath={`/w/${WS}/t/${THREAD_B}`} />}
+              />
+            </Routes>
+          </MemoryRouter>
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+
+    // Draft intent, settings, and card edits on Goal A (intentRevision 0, changeRevision 1).
+    const intentA = await screen.findByRole('textbox', { name: 'Revised intent' });
+    await user.type(intentA, 'Goal A unsaved intent');
+    await user.click(screen.getByRole('button', { name: 'Goal settings' }));
+    const maxTasksA = screen.getByRole('textbox', {
+      name: 'Max concurrent Tasks (blank for unlimited)',
+    });
+    await user.type(maxTasksA, '9');
+    const cardA = screen.getByRole('listitem', { name: 'Draft trail map sheet' });
+    await user.click(within(cardA).getByRole('button', { name: 'Details' }));
+    await user.type(within(cardA).getByRole('textbox', { name: 'Card description' }), ' (Goal A)');
+
+    // Navigate directly to Goal B (same responsible user and equal revisions, constant key="goal").
+    await user.click(screen.getByRole('button', { name: 'Go to Goal B' }));
+    expect(
+      await screen.findByRole('heading', { name: 'Publish the winter catalog' })
+    ).toBeVisible();
+
+    expect(screen.getByRole('textbox', { name: 'Revised intent' })).toHaveValue('');
+    expect(screen.getByRole('button', { name: 'Save intent' })).toBeDisabled();
+    expect(
+      screen.queryByRole('textbox', { name: 'Max concurrent Tasks (blank for unlimited)' })
+    ).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Goal settings' }));
+    expect(
+      screen.getByRole('textbox', { name: 'Max concurrent Tasks (blank for unlimited)' })
+    ).toHaveValue('2');
+    const cardB = screen.getByRole('listitem', { name: 'Design winter catalog cover' });
+    await user.click(within(cardB).getByRole('button', { name: 'Details' }));
+    expect(within(cardB).getByRole('textbox', { name: 'Card description' })).toHaveValue(
+      'Design winter catalog cover'
+    );
+    expect(intentRevise).not.toHaveBeenCalled();
+    expect(settingsUpdate).not.toHaveBeenCalled();
   });
 });
