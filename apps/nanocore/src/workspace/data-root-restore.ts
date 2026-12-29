@@ -22,7 +22,6 @@ import {
   releaseReplacedDataRootLock,
   retainDataRootLock,
 } from '../bootstrap/lock.js';
-import { assertEarlierReleaseRootRefused } from '../config/boot-config.js';
 import {
   canonicalDatabasesAreAtRest,
   findUncleanDatabaseScopes,
@@ -40,8 +39,7 @@ import {
   DATA_ROOT_BACKUP_MANIFEST_FILE,
   prepareStagedDatabases,
   type VerifiedDataRootBackup,
-  verifyBackupCoreBaseline,
-  verifyDataRootInventory,
+  verifyDataRootBackup,
 } from './data-root-backup.js';
 import {
   type RestoreReconciliationReport,
@@ -166,17 +164,14 @@ export interface AdmittedDataRootBackup {
 }
 
 /**
- * Resolves a backup root, verifies its inventory, and refuses earlier-release backups before
- * touching any destination directory or lock file.
+ * Resolves a backup root and runs the shared backup verification owner before touching any
+ * destination directory or lock file.
  */
 export async function admitBackupForRestore(
   backupRootInput: string
 ): Promise<AdmittedDataRootBackup> {
   const backupRoot = await fsPromises.realpath(backupRootInput);
-  const verified = await verifyDataRootInventory(backupRoot);
-  // Refuse an earlier-release backup on the verified inventory before any destination mutation.
-  assertEarlierReleaseRootRefused(backupRoot, 'backup');
-  await verifyBackupCoreBaseline(backupRoot);
+  const verified = await verifyDataRootBackup(backupRoot);
   return { backupRoot, verified };
 }
 

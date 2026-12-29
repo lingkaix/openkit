@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { lstat, readdir, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, sep } from 'node:path';
 import {
   DATA_ROOT_BACKUP_FORMAT_VERSION,
@@ -96,6 +97,20 @@ class MissingRecordedServerOwnerError extends Error {
   }
 }
 
+/** A non-deleted Workspace recorded in `core.sqlite` is missing its selected generation database in the backup inventory. */
+class MissingRecordedWorkspaceError extends Error {
+  constructor(
+    readonly workspaceId: string,
+    readonly databasePath: string | null
+  ) {
+    super(
+      databasePath
+        ? `Restore backup is missing its recorded Workspace database: ${databasePath}.`
+        : `Restore backup Workspace ${workspaceId} has no selected database generation.`
+    );
+  }
+}
+
 const digestText = (text: string) => `sha256:${createHash('sha256').update(text).digest('hex')}`;
 
 /** Finishes a captured copy: it checks that a restore would admit it, and writes the manifest last. */
@@ -125,6 +140,15 @@ export async function sealDataRootBackup({
       throw new WorkerTaskError(
         'recovery_required',
         `Backup copy is missing its recorded Server database ${cause.ownerPath}.`,
+        { cause }
+      );
+    }
+    if (cause instanceof MissingRecordedWorkspaceError) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        cause.databasePath
+          ? `Backup copy is missing its recorded Workspace database ${cause.databasePath}.`
+          : `Backup copy Workspace ${cause.workspaceId} has no selected database generation.`,
         { cause }
       );
     }
@@ -246,6 +270,9 @@ export async function verifyDataRootInventory(backupRoot: string): Promise<Verif
     if (found.byteLength !== bytes) throw new Error(`Size mismatch for backup file ${path}`);
     if (found.contentDigest !== digest) throw new Error(`Digest mismatch for backup file ${path}`);
   }
+  if (readDataRootLayoutMarker(backupRoot).deploymentId !== manifest.sourceDeploymentId) {
+    throw new Error('Backup manifest deployment does not match the backup Data Root.');
+  }
   return { manifest, checkedFiles: [...expected].sort() };
 }
 
@@ -363,6 +390,7 @@ export async function summarizeDataRootBackups(
       if (
         manifest.contentDigest !== digestText(JSON.stringify(original.contentInventory)) ||
         manifest.sourceDeploymentId !== deploymentId ||
+        readDataRootLayoutMarker(backupRoot).deploymentId !== manifest.sourceDeploymentId ||
         includesChannelState(manifest.contentInventory) ||
         !entries.has(CORE_DB_BACKUP_PATH)
       ) {
@@ -443,7 +471,10 @@ async function assertDatabasesAdmitted(
         throw new Error(`Restore backup has a SQLite sidecar without its database: ${basePath}.`);
       continue;
     }
-    const inspectionRoot = await createPrivateTree(dirname(root), '.ledger-admission-');
+    const inspectionRoot = await createPrivateTree(
+      purpose === 'verify' ? tmpdir() : dirname(root),
+      '.ledger-admission-'
+    );
     const dbPath = join(inspectionRoot, basename(path));
     let sqlite: Database.Database | undefined;
     try {
@@ -494,6 +525,31 @@ async function assertDatabasesAdmitted(
             throw new MissingRecordedServerOwnerError(ownerPath);
           }
         }
+        // Match the exact non-deleted Workspace registry selection required by stopped restore.
+        const requiredWorkspaces = sqlite
+          .prepare(
+            `SELECT workspace_id AS workspaceId, active_db_generation AS activeDbGeneration
+             FROM workspace_registry
+             WHERE status <> 'deleted' AND lifecycle_state <> 'deleted'
+             ORDER BY workspace_id`
+          )
+          .all() as Array<{
+          readonly workspaceId: string;
+          readonly activeDbGeneration: number | null;
+        }>;
+        for (const { workspaceId, activeDbGeneration } of requiredWorkspaces) {
+          if (
+            activeDbGeneration === null ||
+            !Number.isSafeInteger(activeDbGeneration) ||
+            activeDbGeneration < 1
+          ) {
+            throw new MissingRecordedWorkspaceError(workspaceId, null);
+          }
+          const workspacePath = `workspaces/${workspaceId}/db/ws_${workspaceId}.gen_${activeDbGeneration}.sqlite`;
+          if (!entries.has(workspacePath)) {
+            throw new MissingRecordedWorkspaceError(workspaceId, workspacePath);
+          }
+        }
         continue;
       }
       assertNativeBaseline(sqlite, binding.scope);
@@ -504,7 +560,12 @@ async function assertDatabasesAdmitted(
         .get() as { schemaDigest: string } | undefined;
       assertCapturedAppDefinition(root, appPath, row);
     } catch (error) {
-      if (error instanceof MissingRecordedServerOwnerError) throw error;
+      if (
+        error instanceof MissingRecordedServerOwnerError ||
+        error instanceof MissingRecordedWorkspaceError
+      ) {
+        throw error;
+      }
       throw new DatabaseNotAdmittedError(path, { cause: error });
     } finally {
       try {
