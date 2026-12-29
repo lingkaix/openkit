@@ -12,6 +12,7 @@ import {
   publishedWorkspaceDatabasePath,
   removeDataRoot,
   startNanoCoreHarness,
+  writeBootConfig,
 } from './_lib/harness.js';
 import { cookieHeader, postJson } from './_lib/http.js';
 
@@ -79,22 +80,18 @@ describe('nanocore e2e server boot', () => {
       const port = await findOpenPort();
       onTestFinished(releaseHostPorts);
       const nanoHostPort = await reserveHostPort(new Set([port]));
-      await mkdir(join(dataRoot, 'config'));
       await mkdir(slots, { mode: 0o700 });
-      await writeFile(
-        join(dataRoot, 'config', 'server.jsonc'),
-        JSON.stringify({
-          schemaVersion: 1,
-          mode: 'server',
-          nanohost: {
-            bind: { host: '127.0.0.1', port: nanoHostPort },
-            credentialRef: 'nanohost-transport:fresh-enrollment',
-            credentialSlots: { A: slot('A'), B: slot('B') },
-            identityId,
-            rendezvousUrl: `http://127.0.0.1:${nanoHostPort}`,
-          },
-        })
-      );
+      await writeBootConfig(dataRoot, {
+        schemaVersion: 1,
+        mode: 'server',
+        nanohost: {
+          bind: { host: '127.0.0.1', port: nanoHostPort },
+          credentialRef: 'nanohost-transport:fresh-enrollment',
+          credentialSlots: { A: slot('A'), B: slot('B') },
+          identityId,
+          rendezvousUrl: `http://127.0.0.1:${nanoHostPort}`,
+        },
+      });
       harness = await startNanoCoreHarness({
         coreMode: 'server',
         dataRoot,

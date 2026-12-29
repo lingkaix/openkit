@@ -240,9 +240,10 @@ async function writeNanoHostConfig(dataRoot, nanoHostPort) {
   await mkdir(configRoot, { recursive: true });
   await mkdir(join(dataRoot, 'host-slots'), { recursive: true });
   await writeFile(
-    join(configRoot, 'server.jsonc'),
+    join(configRoot, 'boot.jsonc'),
     `${JSON.stringify(
       {
+        schemaVersion: 1,
         nanohost: {
           bind: { host: '127.0.0.1', port: nanoHostPort },
           credentialRef: 'nanohost-transport:smoke',
@@ -256,11 +257,9 @@ async function writeNanoHostConfig(dataRoot, nanoHostPort) {
               secretPath: join(dataRoot, 'host-slots', 'B.token'),
             },
           },
-          deploymentId: 'dep_0190f4c8-0000-7000-8000-000000000601',
           identityId: 'nanohost-smoke',
           rendezvousUrl: `http://127.0.0.1:${nanoHostPort}`,
         },
-        schemaVersion: 1,
       },
       null,
       2

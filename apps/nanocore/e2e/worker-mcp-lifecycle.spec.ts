@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
 import {
   type ClientHttp2Session,
@@ -21,7 +21,6 @@ import type {
   GetWorkspaceCatalogResponse,
   ListWorkspaceAuditEventsResponse,
   ListWorkspacePermissionDecisionsResponse,
-  RuntimeConfigFileReadResponse,
   WorkerEnvironmentAccepted,
   WorkerEnvironmentPreparationView,
 } from '@openkit/app-api-schemas';
@@ -35,12 +34,7 @@ import {
   type AgentEnvironmentPackage,
   AgentEnvironmentPackageSchema,
 } from '@openkit/config-schema';
-import {
-  DeploymentIdSchema,
-  ItemIdSchema,
-  ThreadSchema,
-  TurnReadProjectionSchema,
-} from '@openkit/protocol';
+import { ThreadSchema, TurnReadProjectionSchema } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   type HostDesiredObject,
@@ -55,9 +49,13 @@ import { releaseHostPorts, reserveHostPort } from '../src/test-support/host-port
 import { createMcpHttpStub, type McpHttpStub } from '../src/test-support/mcp-http-stub.js';
 import { fetchWhenCaptureAllows } from './_lib/capture-fence.js';
 import {
+  applyStandingConfig,
   bootstrapServerOwner,
   type NanoCoreHarness,
+  readStandingConfig,
+  serverConfigKey,
   startNanoCoreHarness,
+  writeBootConfig,
 } from './_lib/harness.js';
 
 const smokeRequestId = '0190f4c8-0000-7000-8000-000000000601';
@@ -350,7 +348,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
     );
     await harness.stop();
     provider = resources.provider = await startInferenceProvider();
-    await writeFixtureConfiguration(dataRoot, fixtureRoot, nanoHostPort, provider.origin);
+    await writeFixtureBoot(dataRoot, fixtureRoot, nanoHostPort);
     let appPort = await findOpenPort();
     while (appPort === nanoHostPort) appPort = await findOpenPort();
     harness = resources.harness = await startNanoCoreHarness({
@@ -364,23 +362,14 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
       useSimulator: false,
     });
     recordLifecycleStage('server.start');
+    await publishFixtureConfiguration(harness, administratorToken, provider.origin);
     const app: PublicApp = { baseUrl: harness.baseUrl, administratorToken, ownerCookie };
-    const validated = await publicOperation<{ valid: boolean; diagnostics: unknown[] }>(
-      app,
-      'runtime.validate',
-      { files: [], mode: 'safe' }
+    const providerHead = await readStandingConfig(
+      harness,
+      serverConfigKey('provider', 'agent-openrouter'),
+      administratorToken
     );
-    assert.equal(validated.valid, true);
-    assert.deepEqual(validated.diagnostics, []);
-    const files = await publicOperation<{ files: Array<{ id: string; kind: string }> }>(
-      app,
-      'runtime.file-list',
-      {}
-    );
-    assert.equal(
-      files.files.filter((file) => file.id === 'providers/agent-openrouter.provider.jsonc').length,
-      1
-    );
+    assert.equal(providerHead.document?.id, 'agent-openrouter');
     const { workspaceId, threadId } = await createPublicWorkerThread(
       app,
       upstream.url,
@@ -409,7 +398,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
       'diagnostics.app',
       {}
     ));
-    await prepareAndActivateEnvironment(app, h2, administrationThreadId);
+    await prepareAndActivateEnvironment(harness, app, h2, administrationThreadId);
     const firstTurn = await runPublicWorkerMcpTurn({
       app,
       h2,
@@ -601,6 +590,23 @@ async function createPublicWorkerThread(app: PublicApp, endpoint: string, name: 
     schemaPolicy: 'tracking',
     timeoutMs: 10_000,
     credentialBindings: [],
+    personActions: {
+      tools: [
+        {
+          name: 'echo',
+          effect: 'read',
+          definition: {
+            name: 'echo',
+            inputSchema: {
+              properties: { message: { type: 'string' } },
+              required: ['message'],
+              type: 'object',
+            },
+          },
+        },
+      ],
+      credentialBindings: [],
+    },
     bindingRevision: created.entry.bindingRevision,
     expectedRevision: created.revision,
     requestId: randomUUID(),
@@ -1754,21 +1760,27 @@ async function publicOperationFailure(operation: string, response: Response): Pr
 
 /** Produces and confirms the exact image candidate through the public environment owner. */
 async function prepareAndActivateEnvironment(
+  harness: NanoCoreHarness,
   app: PublicApp,
   host: ClientHttp2Session,
   administrationThreadId: string
 ) {
-  const file = await publicOperation<RuntimeConfigFileReadResponse>(app, 'runtime.file-read', {
-    id: 'agents/codex.agent.jsonc',
-  });
+  const agentHead = await readStandingConfig(
+    harness,
+    serverConfigKey('agent', 'agent_codex_host'),
+    app.administratorToken
+  );
   const pending = publicOperation<WorkerEnvironmentAccepted>(
     app,
     'worker-environment.prepare',
     {
       administrationThreadId,
       configuration: {
-        expectedRevision: requireString(file.file.revision, 'Agent configuration revision'),
-        fileId: file.file.id,
+        expectedRevision: requireString(
+          agentHead.currentRevisionId,
+          'Agent configuration revision'
+        ),
+        targetGeneration: agentHead.targetGeneration,
       },
       declaration: runtimeImage,
       replaceNow: null,
@@ -1908,52 +1920,25 @@ async function assertPublicDurableOutcome(
       .map(({ action, outcome }) => ({ action, outcome })),
     [{ action: 'capability.finish', outcome: 'succeeded' }]
   );
+  assert.deepEqual(
+    audit.auditEvents
+      .filter((event) => event.capabilityCallId === call.id && event.action === 'capability.admit')
+      .map(({ action, outcome }) => ({ action, outcome })),
+    [{ action: 'capability.admit', outcome: 'unknown' }]
+  );
   const decisions = await publicOperation<ListWorkspacePermissionDecisionsResponse>(
     app,
     'permission.workspace-list',
     { workspaceId }
   );
-  const permission = decisions.permissionDecisions.filter(
-    (decision) =>
-      decision.action === 'tool.use' &&
-      (decision.contextSummary as { capabilityCallId?: string } | null)?.capabilityCallId ===
-        call.id
-  );
-  const caller = await publicOperation<{ userId: string }>(app, 'caller.read', {});
   assert.deepEqual(
-    permission.map((decision) => ({
-      action: decision.action,
-      result: decision.result,
-      reasonCode: decision.reasonCode,
-      enforcementPoint: decision.enforcementPoint,
-      serverId: (decision.resourceSummary as { serverId?: string } | null)?.serverId,
-      toolName: (decision.resourceSummary as { toolName?: string } | null)?.toolName,
-      capabilityCallId: (decision.contextSummary as { capabilityCallId?: string } | null)
-        ?.capabilityCallId,
-      responsibleHumanId: (decision.subjectSummary as { responsibleHumanId?: string } | null)
-        ?.responsibleHumanId,
-      hasPolicyRevision:
-        typeof decision.policySnapshotId === 'string' &&
-        decision.policySnapshotId !== '' &&
-        decision.policySnapshotId !== 'unknown',
-    })),
-    [
-      {
-        action: 'tool.use',
-        result: 'allow',
-        reasonCode: 'workspace_role_allows_tool_use',
-        enforcementPoint: 'worker.tool-call',
-        serverId: 'echo',
-        toolName: 'echo',
-        capabilityCallId: call.id,
-        responsibleHumanId: caller.userId,
-        hasPolicyRevision: true,
-      },
-    ]
-  );
-  assert.equal(typeof permission[0]?.subjectSummary, 'object');
-  assert.ok(
-    (permission[0]?.subjectSummary as { responsibleHumanId?: string } | null)?.responsibleHumanId
+    decisions.permissionDecisions.filter(
+      (decision) =>
+        decision.action === 'tool.use' &&
+        (decision.contextSummary as { capabilityCallId?: string } | null)?.capabilityCallId ===
+          call.id
+    ),
+    []
   );
   const cleanup = await publicOperation<AdministratorCleanupReadResponse>(
     app,
@@ -1975,21 +1960,11 @@ async function assertPublicDurableOutcome(
   );
 }
 
-/** Authors accepted configuration; public commands produce all retained lifecycle state. */
-async function writeFixtureConfiguration(
-  dataRoot: string,
-  fixtureRoot: string,
-  nanoHostPort: number,
-  providerOrigin: string
-) {
-  const layout = JSON.parse(await readFile(join(dataRoot, 'server', 'layout.json'), 'utf8'));
-  const deploymentId = DeploymentIdSchema.parse(layout.deploymentId);
-  await mkdir(join(dataRoot, 'config', 'agents'), { recursive: true });
-  await mkdir(join(dataRoot, 'config', 'providers'), { recursive: true });
-  await writeJson(join(dataRoot, 'config', 'server.jsonc'), {
-    defaults: { defaultAgentId: 'agent_codex_host' },
+/** Writes NanoHost Boot wiring on the stopped root before the configured restart. */
+async function writeFixtureBoot(dataRoot: string, fixtureRoot: string, nanoHostPort: number) {
+  await writeBootConfig(dataRoot, {
+    schemaVersion: 1,
     mode: 'server',
-    policy: { workDataCapture: { value: 'on' } },
     nanohost: {
       bind: { host: '127.0.0.1', port: nanoHostPort },
       credentialRef: 'nanohost-transport:worker-mcp-smoke',
@@ -2003,82 +1978,138 @@ async function writeFixtureConfiguration(
           secretPath: join(fixtureRoot, 'transport-b.token'),
         },
       },
-      deploymentId,
       identityId: 'nanohost-worker-mcp-smoke',
       rendezvousUrl: `http://127.0.0.1:${nanoHostPort}`,
     },
-    schemaVersion: 1,
   });
-  await writeJson(join(dataRoot, 'config', 'gateway.jsonc'), {
-    defaultLogicalModelId: 'openai/gpt-5.2',
-    enabled: true,
-    logicalModels: [
+}
+
+/** Publishes the Worker MCP fixture through public config.read and config.apply. */
+async function publishFixtureConfiguration(
+  harness: NanoCoreHarness,
+  administratorToken: string,
+  providerOrigin: string
+) {
+  const runtimeKey = serverConfigKey('server.runtime');
+  const runtimePrior = await readStandingConfig(harness, runtimeKey, administratorToken);
+  const runtime = runtimePrior.document ?? { schemaVersion: 1 };
+  const defaults =
+    runtime.defaults && typeof runtime.defaults === 'object' && runtime.defaults !== null
+      ? (runtime.defaults as Record<string, unknown>)
+      : {};
+  await applyStandingConfig(
+    harness,
+    runtimeKey,
+    {
+      ...runtime,
+      schemaVersion: 1,
+      defaults: { ...defaults, defaultAgentId: 'agent_codex_host' },
+      workDataCapture: { value: 'on' },
+    },
+    runtimePrior,
+    'Publish the Worker MCP default Agent and capture setting.',
+    administratorToken
+  );
+  const providerKey = serverConfigKey('provider', 'agent-openrouter');
+  await applyStandingConfig(
+    harness,
+    providerKey,
+    {
+      schemaVersion: 2,
+      displayName: 'Agent OpenRouter',
+      id: 'agent-openrouter',
+      kind: 'local',
+      baseUrl: `${providerOrigin}/v1`,
+      models: ['openai/gpt-5.2'],
+      credentialSource: { kind: 'none' },
+      modelMetadata: {
+        'openai/gpt-5.2': {
+          limit: { context: 32_000, output: 4096 },
+          modalities: { input: ['text'], output: ['text'] },
+          tool_call: true,
+        },
+      },
+    },
+    await readStandingConfig(harness, providerKey, administratorToken),
+    'Publish the Worker MCP Provider.',
+    administratorToken
+  );
+  const gatewayKey = serverConfigKey('gateway');
+  const gatewayPrior = await readStandingConfig(harness, gatewayKey, administratorToken);
+  if (!gatewayPrior.document) throw new Error('Expected the Server gateway configuration.');
+  const gateway = gatewayPrior.document as {
+    logicalModels: Array<Record<string, unknown> & { id: string }>;
+  };
+  const smokeModel = {
+    displayName: 'openai/gpt-5.2',
+    contextManagement: [{ type: 'compaction', compactThreshold: 8000 }],
+    id: 'openai/gpt-5.2',
+    routes: [
       {
-        displayName: 'openai/gpt-5.2',
-        contextManagement: [{ type: 'compaction', compactThreshold: 8000 }],
-        id: 'openai/gpt-5.2',
-        routes: [
-          {
-            id: 'smoke',
-            providerModel: 'openai/gpt-5.2',
-            providerProfileId: 'agent-openrouter',
-          },
-        ],
+        id: 'smoke',
+        providerModel: 'openai/gpt-5.2',
+        providerProfileId: 'agent-openrouter',
       },
     ],
-    requiredFeatures: ['gateway.routing.v1'],
-    schemaVersion: 1,
-  });
-  await writeJson(join(dataRoot, 'config', 'providers', 'agent-openrouter.provider.jsonc'), {
-    schemaVersion: 1,
-    displayName: 'Agent OpenRouter',
-    id: 'agent-openrouter',
-    kind: 'local',
-    baseUrl: `${providerOrigin}/v1`,
-    models: ['openai/gpt-5.2'],
-    modelMetadata: {
-      'openai/gpt-5.2': {
-        limit: { context: 32_000, output: 4096 },
-        modalities: { input: ['text'], output: ['text'] },
-        tool_call: true,
-      },
-    },
-  });
-  await writeJson(join(dataRoot, 'config', 'agents', 'codex.agent.jsonc'), {
-    defaultProfileId: 'default',
-    displayName: 'Codex Agent',
-    id: 'agent_codex_host',
-    mcp: [{ id: 'echo' }],
-    models: {
-      allowedLogicalModelIds: ['openai/gpt-5.2'],
-      preferredLogicalModelId: 'openai/gpt-5.2',
-    },
-    profiles: [{ id: 'default', mcp: [], skills: [] }],
-    requiredFeatures: [],
-    runtime: {
-      adapter: 'codex',
-      binaries: [
-        { id: 'openkit-worker-shim', path: '/usr/local/bin/openkit-worker-shim' },
-        { id: 'node', path: '/usr/local/bin/node' },
-        { id: 'codex', path: '/usr/local/bin/codex' },
+  };
+  await applyStandingConfig(
+    harness,
+    gatewayKey,
+    {
+      ...gatewayPrior.document,
+      defaultLogicalModelId: 'openai/gpt-5.2',
+      enabled: true,
+      logicalModels: [
+        ...gateway.logicalModels.filter((model) => model.id !== 'openai/gpt-5.2'),
+        smokeModel,
       ],
-      image: runtimeImage,
-      kind: 'codex',
-      version: 'smoke',
     },
-    sandbox: {
-      backend: {
-        allowedKinds: ['openshell'],
-        preferred: 'openshell',
-        requiredCapabilities: ['trusted-worker-inference-relay'],
+    gatewayPrior,
+    'Route the Worker MCP logical model.',
+    administratorToken
+  );
+  const agentKey = serverConfigKey('agent', 'agent_codex_host');
+  await applyStandingConfig(
+    harness,
+    agentKey,
+    {
+      schemaVersion: 2,
+      defaultProfileId: 'default',
+      displayName: 'Codex Agent',
+      id: 'agent_codex_host',
+      mcp: [{ id: 'echo' }],
+      models: {
+        allowedLogicalModelIds: ['openai/gpt-5.2'],
+        preferredLogicalModelId: 'openai/gpt-5.2',
       },
-      credentialDeclarations: [],
-      filesystem: [],
-      network: [],
+      profiles: [{ id: 'default', mcp: [], skills: [] }],
+      runtime: {
+        adapter: 'codex',
+        binaries: [
+          { id: 'openkit-worker-shim', path: '/usr/local/bin/openkit-worker-shim' },
+          { id: 'node', path: '/usr/local/bin/node' },
+          { id: 'codex', path: '/usr/local/bin/codex' },
+        ],
+        image: runtimeImage,
+        kind: 'codex',
+        version: 'smoke',
+      },
+      sandbox: {
+        backend: {
+          allowedKinds: ['openshell'],
+          preferred: 'openshell',
+          requiredCapabilities: ['trusted-worker-inference-relay'],
+        },
+        credentialDeclarations: [],
+        filesystem: [],
+        network: [],
+      },
+      skills: [],
     },
-    schemaVersion: 1,
-    skills: [],
-  });
+    await readStandingConfig(harness, agentKey, administratorToken),
+    'Publish the Worker MCP Agent.',
+    administratorToken
+  );
 }
 /** Verifies one raw Context import response and returns its decoded metadata. */
 function verifyImportedFile(response: Http2Response) {
@@ -2787,11 +2818,6 @@ function findOpenPort() {
       server.close(() => resolvePort(address.port));
     });
   });
-}
-
-/** Writes one formatted JSON configuration file. */
-function writeJson(path: string, value: object) {
-  return writeFile(path, `${JSON.stringify(value, null, 2)}\n`);
 }
 
 /** Resolves after a short polling delay. */

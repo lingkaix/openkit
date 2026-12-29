@@ -124,8 +124,6 @@ it.each(['corrupt', 'missing'] as const)(
       .filter((entry) => entry !== '.staging')
       .sort();
     const personalRoot = join(workspaceRoot, personalId);
-    const configPath = join(personalRoot, 'config', 'workspace.jsonc');
-    const configBefore = await readFile(configPath);
     const databaseDirectory = join(personalRoot, 'db');
     const databasePath = publishedWorkspaceDatabasePath(dataRoot, personalId);
     expect((await readFile(databasePath)).length).toBeGreaterThan(0);
@@ -179,7 +177,6 @@ it.each(['corrupt', 'missing'] as const)(
         },
       });
       await harness.stop();
-      expect(await readFile(configPath)).toEqual(configBefore);
       expect((await readdir(workspaceRoot)).filter((entry) => entry !== '.staging').sort()).toEqual(
         rootsBefore
       );

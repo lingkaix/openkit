@@ -3,10 +3,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  applyStandingConfig,
   type NanoCoreHarness,
+  readStandingConfig,
   removeDataRoot,
   seedLocalSmartSupply,
+  serverConfigKey,
   startNanoCoreHarness,
+  writeBootConfig,
 } from './_lib/harness.js';
 
 let harness: NanoCoreHarness | null = null;
@@ -26,36 +30,23 @@ afterEach(async () => {
 describe('nanocore e2e config loading', () => {
   it('loads seeded provider and agent files through diagnostics', async () => {
     harness = await startNanoCoreHarness();
-    const agentRoot = join(harness.dataRoot, 'config', 'agents');
 
     // Seeds provider_e2e and routes the configured default logical model (`core`) to it.
-    await seedLocalSmartSupply(harness.dataRoot);
-    writeFileSync(
-      join(agentRoot, 'e2e.agent.jsonc'),
-      JSON.stringify({
-        schemaVersion: 1,
+    await seedLocalSmartSupply(harness);
+    const shipped = await readStandingConfig(harness, serverConfigKey('agent', 'agent_codex_host'));
+    if (!shipped.document) throw new Error('Expected the shipped Codex Agent configuration.');
+    await applyStandingConfig(
+      harness,
+      serverConfigKey('agent', 'agent_e2e'),
+      {
+        ...shipped.document,
+        schemaVersion: 2,
         id: 'agent_e2e',
         displayName: 'E2E Agent',
-        models: {
-          preferredLogicalModelId: 'core',
-          allowedLogicalModelIds: ['core'],
-        },
-        runtime: {
-          kind: 'custom',
-          adapter: 'custom-http',
-          version: '0.0.2',
-          image: { kind: 'reference', ref: 'openkit/worker-e2e:dev', pullPolicy: 'never' },
-          binaries: [
-            { id: 'node', path: '/usr/local/bin/node' },
-            { id: 'openkit-worker-shim', path: '/usr/local/bin/openkit-worker-shim' },
-          ],
-        },
-        readiness: { status: 'ready' },
-      })
+      },
+      await readStandingConfig(harness, serverConfigKey('agent', 'agent_e2e')),
+      'Publish the e2e Agent.'
     );
-
-    await harness.stop();
-    harness = await startNanoCoreHarness({ dataRoot: harness.dataRoot });
 
     const setupResponse = await fetch(`${harness.baseUrl}/api/app/operations/diagnostics.setup`, {
       method: 'POST',
@@ -83,15 +74,12 @@ describe('nanocore e2e config loading', () => {
 
     await harness.stop();
     writeFileSync(vaultKeyFilePath, Buffer.alloc(32, 7), { mode: 0o600 });
-    writeFileSync(
-      join(dataRoot, 'config', 'server.jsonc'),
-      JSON.stringify({
-        schemaVersion: 1,
-        vault: {
-          encryptedFile: { keyFilePath: vaultKeyFilePath },
-        },
-      })
-    );
+    await writeBootConfig(dataRoot, {
+      schemaVersion: 1,
+      vault: {
+        encryptedFile: { keyFilePath: vaultKeyFilePath },
+      },
+    });
 
     harness = await startNanoCoreHarness({ dataRoot });
     const available = await fetch(`${harness.baseUrl}/api/app/operations/vault.status`, {

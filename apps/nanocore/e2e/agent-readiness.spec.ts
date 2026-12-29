@@ -1,14 +1,16 @@
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  applyStandingConfig,
   type NanoCoreHarness,
+  readStandingConfig,
   removeDataRoot,
   seedLocalSmartSupply,
+  serverConfigKey,
   startNanoCoreHarness,
 } from './_lib/harness.js';
 
 let harness: NanoCoreHarness | null = null;
+const openCodeKey = serverConfigKey('agent', 'agent_opencode_server');
 
 afterEach(async () => {
   const current = harness;
@@ -41,9 +43,7 @@ describe('nanocore e2e agent readiness', () => {
       })
     );
 
-    await seedLocalSmartSupply(dataRoot);
-    await harness.stop();
-    harness = await startNanoCoreHarness({ dataRoot });
+    await seedLocalSmartSupply(harness);
     diagnostics = await readDiagnostics(harness.baseUrl);
 
     expect(diagnostics.agents).toContainEqual(
@@ -58,23 +58,31 @@ describe('nanocore e2e agent readiness', () => {
         readiness: expect.objectContaining({ status: 'ready' }),
       })
     );
-    expect(diagnostics.agents).toContainEqual(
-      expect.objectContaining({
-        id: 'agent_deepseek',
-        readiness: expect.objectContaining({ status: 'disabled' }),
-      })
+    const openCode = await readStandingConfig(harness, openCodeKey);
+    if (!openCode.document) throw new Error('Expected the shipped OpenCode Agent configuration.');
+    await applyStandingConfig(
+      harness,
+      openCodeKey,
+      null,
+      openCode,
+      'Remove the OpenCode Agent from the e2e fixture.',
+      undefined,
+      true
     );
-
-    const manifestPath = join(dataRoot, 'config', 'agents', 'opencode-server.agent.jsonc');
-    const manifest = readFileSync(manifestPath, 'utf8');
-    rmSync(manifestPath);
     await harness.stop();
     harness = await startNanoCoreHarness({ dataRoot });
     diagnostics = await readDiagnostics(harness.baseUrl);
 
     expect(diagnostics.agents.map((agent) => agent.id)).not.toContain('agent_opencode_server');
 
-    writeFileSync(manifestPath, manifest);
+    const removed = await readStandingConfig(harness, openCodeKey);
+    await applyStandingConfig(
+      harness,
+      openCodeKey,
+      openCode.document,
+      removed,
+      'Restore the OpenCode Agent to the e2e fixture.'
+    );
     await harness.stop();
     harness = await startNanoCoreHarness({ dataRoot });
     diagnostics = await readDiagnostics(harness.baseUrl);

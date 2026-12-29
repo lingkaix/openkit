@@ -8,6 +8,7 @@ import type { Readable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { onTestFailed } from 'vitest';
 import { redactDiagnosticOutput } from '../../../../packages/worker-shim/src/turn.js';
+import { fetchWhenCaptureAllows } from './capture-fence.js';
 import { cookieHeader, postJson as postJsonResponse } from './http.js';
 
 /** Identifies the published SQLite file before a stopped-server fixture injects a fault. */
@@ -25,6 +26,8 @@ export interface NanoCoreHarness {
   /** Positive process id recorded when this fixture spawned NanoCore. */
   corePid: number;
   dataRoot: string;
+  /** True when this fixture asked to open public signup after the first administrator exists. */
+  openRegistration: boolean;
   /** Marks the start of a child stderr window and returns its safe fingerprint reader. */
   startStderrFingerprint(): () => string;
   /** Immediately kills the child process and waits for exit. */
@@ -187,14 +190,8 @@ export async function startNanoCoreHarness(
     PORT: String(port),
   };
 
-  if (options.openRegistration) {
-    if (!createdDataRoot) throw new Error('Signup fixtures require a new Data Root.');
-    await mkdir(join(dataRoot, 'config'), { recursive: true });
-    await writeFile(
-      join(dataRoot, 'config', 'server.jsonc'),
-      JSON.stringify({ schemaVersion: 1, auth: { signup: { enabled: true } } }),
-      { flag: 'wx' }
-    );
+  if (options.openRegistration && !createdDataRoot) {
+    throw new Error('Signup fixtures require a new Data Root.');
   }
   if (options.useSimulator ?? true) {
     env.OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR = '1';
@@ -249,6 +246,7 @@ export async function startNanoCoreHarness(
     baseUrl,
     corePid: child.pid,
     dataRoot,
+    openRegistration: options.openRegistration === true,
     startStderrFingerprint: output.startStderrFingerprint,
     kill: async () => {
       await killProcess(child);
@@ -333,7 +331,143 @@ export async function bootstrapServerOwner(harness: NanoCoreHarness) {
     await signedIn.body?.cancel();
     return cookieHeader(signedIn);
   };
+  if (harness.openRegistration) {
+    await enablePublicSignup(harness, body.token);
+  }
   return { token: body.token, tokenId: body.record.tokenId, signIn };
+}
+
+/** Public standing configuration key used with `config.read` and `config.apply`. */
+export interface StandingConfigKey {
+  readonly scopeKind: 'server' | 'workspace' | 'user';
+  readonly ownerId: string;
+  readonly kind: string;
+  readonly instanceId: string;
+}
+
+/** Public standing configuration head returned by `config.read`. */
+export interface StandingConfigHead {
+  readonly targetGeneration: string;
+  readonly currentRevisionId: string | null;
+  readonly document: Record<string, unknown> | null;
+}
+
+const SERVER_RUNTIME_KEY: StandingConfigKey = {
+  scopeKind: 'server',
+  ownerId: 'server',
+  kind: 'server.runtime',
+  instanceId: 'default',
+};
+
+/** Builds one Server-scoped standing configuration key. */
+export function serverConfigKey(kind: string, instanceId = 'default'): StandingConfigKey {
+  return { scopeKind: 'server', ownerId: 'server', kind, instanceId };
+}
+
+/** Writes `config/boot.jsonc` on a stopped root. Boot is the only file Core reads before SQLite. */
+export async function writeBootConfig(
+  dataRoot: string,
+  document: Readonly<Record<string, unknown>>
+): Promise<void> {
+  await mkdir(join(dataRoot, 'config'), { recursive: true });
+  await writeFile(join(dataRoot, 'config', 'boot.jsonc'), `${JSON.stringify(document)}\n`);
+}
+
+/** Posts one public operation and returns the JSON body, waiting out a startup capture fence. */
+export async function postHarnessOperation(
+  harness: Pick<NanoCoreHarness, 'baseUrl'>,
+  operation: string,
+  body: Record<string, unknown>,
+  authorization?: string
+): Promise<unknown> {
+  const requestId = typeof body.requestId === 'string' ? body.requestId : undefined;
+  const response = await fetchWhenCaptureAllows(
+    `${harness.baseUrl}/api/app/operations/${operation}`,
+    {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...(requestId ? { 'x-openkit-request-id': requestId } : {}),
+        ...(authorization ? { authorization: `Bearer ${authorization}` } : {}),
+      },
+      body: JSON.stringify(body),
+    }
+  );
+  const payload: unknown = await response.json();
+  if (!response.ok) {
+    throw new Error(`${operation} returned ${response.status}: ${JSON.stringify(payload)}`);
+  }
+  return payload;
+}
+
+/** Reads one standing configuration head through public `config.read`. */
+export async function readStandingConfig(
+  harness: Pick<NanoCoreHarness, 'baseUrl'>,
+  key: StandingConfigKey,
+  authorization?: string
+): Promise<StandingConfigHead> {
+  const current = (await postHarnessOperation(
+    harness,
+    'config.read',
+    { key },
+    authorization
+  )) as StandingConfigHead;
+  if (typeof current.targetGeneration !== 'string' || current.targetGeneration.length === 0) {
+    throw new Error(
+      `Expected targetGeneration from config.read for ${key.scopeKind}/${key.kind}/${key.instanceId}.`
+    );
+  }
+  return current;
+}
+
+/** Publishes one standing configuration document through public `config.apply`. */
+export async function applyStandingConfig(
+  harness: Pick<NanoCoreHarness, 'baseUrl'>,
+  key: StandingConfigKey,
+  document: Readonly<Record<string, unknown>> | null,
+  prior: Pick<StandingConfigHead, 'targetGeneration' | 'currentRevisionId'>,
+  reason: string,
+  authorization?: string,
+  remove = false
+): Promise<StandingConfigHead> {
+  const requestId = randomUUID();
+  await postHarnessOperation(
+    harness,
+    'config.apply',
+    {
+      requestId,
+      key,
+      targetGeneration: prior.targetGeneration,
+      expectedRevisionId: prior.currentRevisionId,
+      text: document === null ? null : JSON.stringify(document),
+      remove,
+      reason,
+    },
+    authorization
+  );
+  return await readStandingConfig(harness, key, authorization);
+}
+
+/** Opens public signup on `server.runtime` after the first administrator exists. */
+async function enablePublicSignup(harness: NanoCoreHarness, authorization: string): Promise<void> {
+  const current = await readStandingConfig(harness, SERVER_RUNTIME_KEY, authorization);
+  const document = current.document ?? { schemaVersion: 1 };
+  const auth =
+    document.auth && typeof document.auth === 'object' && document.auth !== null
+      ? (document.auth as Record<string, unknown>)
+      : {};
+  await applyStandingConfig(
+    harness,
+    SERVER_RUNTIME_KEY,
+    {
+      ...document,
+      schemaVersion: 1,
+      auth: { ...auth, signup: { enabled: true } },
+    },
+    current,
+    'Enable public signup for the e2e fixture.',
+    authorization
+  );
 }
 
 /** Reads a directory incarnation without following a caller's replacement symlink. */
@@ -366,13 +500,16 @@ export async function removeDataRoot(dataRoot: string): Promise<void> {
  *
  * Diagnostics publish `ready` only after setup supply accepts an Agent, and the
  * shipped routes need Provider credentials that a disposable root lacks.
- * Takes effect at the next NanoCore start.
+ * Takes effect on the running Core through public configuration operations.
  */
-export async function seedLocalSmartSupply(dataRoot: string): Promise<void> {
-  await writeFile(
-    join(dataRoot, 'config', 'providers', 'e2e.provider.jsonc'),
-    JSON.stringify({
-      schemaVersion: 1,
+export async function seedLocalSmartSupply(harness: NanoCoreHarness): Promise<void> {
+  const providerKey = serverConfigKey('provider', 'provider_e2e');
+  const providerPrior = await readStandingConfig(harness, providerKey);
+  await applyStandingConfig(
+    harness,
+    providerKey,
+    {
+      schemaVersion: 2,
       id: 'provider_e2e',
       displayName: 'E2E Provider',
       kind: 'local',
@@ -381,31 +518,45 @@ export async function seedLocalSmartSupply(dataRoot: string): Promise<void> {
       defaultModel: 'model-e2e',
       // The synthetic uncatalogued model still obeys boot's known-context contract.
       modelMetadata: { 'model-e2e': { limit: { context: 16_000 } } },
-      readiness: { status: 'ready' },
-    })
+      credentialSource: { kind: 'none' },
+    },
+    providerPrior,
+    'Publish the e2e local Provider.'
   );
-  const gatewayPath = join(dataRoot, 'config', 'gateway.jsonc');
-  const gateway = JSON.parse(await readFile(gatewayPath, 'utf8')) as {
+  const gatewayKey = serverConfigKey('gateway');
+  const gatewayPrior = await readStandingConfig(harness, gatewayKey);
+  if (!gatewayPrior.document) {
+    throw new Error('Expected selected Server gateway configuration before e2e routing.');
+  }
+  const gateway = gatewayPrior.document as {
     defaultLogicalModelId?: string;
     logicalModels: Array<{ id: string }>;
   };
   const targetId = gateway.defaultLogicalModelId ?? 'core';
-  gateway.logicalModels = gateway.logicalModels.map((logicalModel) =>
-    logicalModel.id === targetId
-      ? {
-          ...logicalModel,
-          contextManagement: [{ type: 'compaction', compactThreshold: 12_000 }],
-          routes: [
-            {
-              id: `${targetId}-e2e`,
-              providerProfileId: 'provider_e2e',
-              providerModel: 'model-e2e',
-            },
-          ],
-        }
-      : logicalModel
+  await applyStandingConfig(
+    harness,
+    gatewayKey,
+    {
+      ...gateway,
+      logicalModels: gateway.logicalModels.map((logicalModel) =>
+        logicalModel.id === targetId
+          ? {
+              ...logicalModel,
+              contextManagement: [{ type: 'compaction', compactThreshold: 12_000 }],
+              routes: [
+                {
+                  id: `${targetId}-e2e`,
+                  providerProfileId: 'provider_e2e',
+                  providerModel: 'model-e2e',
+                },
+              ],
+            }
+          : logicalModel
+      ),
+    },
+    gatewayPrior,
+    'Route the default logical model to the e2e Provider.'
   );
-  await writeFile(gatewayPath, JSON.stringify(gateway));
 }
 
 /**
