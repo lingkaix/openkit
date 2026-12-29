@@ -10,6 +10,47 @@ const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
 const userId = 'usr_00000000-0000-7e68-8ab1-8dcac1be1b5b';
 const requestId = '11111111-1111-4111-8111-111111111111';
 
+it('validates each health field on the dashboard and health refresh', () => {
+  const checkedAt = '2026-10-01T10:00:00.000Z';
+  const agentId = 'agent_demo';
+  const health = { status: 'ready', message: null, checkedAt };
+  const counts = { threadCount: 0, artifactCount: 0, knowledgeEntryCount: 0 };
+  const dashboard = (row: unknown) => ({
+    workspace: {
+      id: workspaceId,
+      name: 'Demo',
+      kind: 'code',
+      status: 'active',
+      counts,
+      createdAt: checkedAt,
+      updatedAt: checkedAt,
+    },
+    counts: { ...counts, providerCount: 0 },
+    defaultContext: { agentId: null },
+    agentHealth: [row],
+    recentThreads: [],
+  });
+  const accepted = { agentId, ...health };
+  expect(AgentIdSchema.parse(agentId)).toBe(agentId);
+  expect(AgentHealthSchema.parse(health)).toEqual(health);
+  expect(WorkspaceDashboardResponseSchema.parse(dashboard(accepted)).agentHealth).toEqual([
+    accepted,
+  ]);
+  expect(AgentHealthRefreshResponseSchema.parse({ items: [accepted] }).items).toEqual([accepted]);
+
+  for (const invalid of [
+    { ...health, status: 'bogus' },
+    { ...health, message: '' },
+    { ...health, checkedAt: '' },
+    { status: 'bogus', message: '', checkedAt: '' },
+  ]) {
+    const row = { agentId, ...invalid };
+    expect(AgentHealthSchema.safeParse(invalid).success).toBe(false);
+    expect(WorkspaceDashboardResponseSchema.safeParse(dashboard(row)).success).toBe(false);
+    expect(AgentHealthRefreshResponseSchema.safeParse({ items: [row] }).success).toBe(false);
+  }
+});
+
 describe('GB-DUP1-02 agent health', () => {
   it('refuses a bogus status and empty health strings on both copies', () => {
     const drifted = { status: 'bogus', message: '', checkedAt: '' };
