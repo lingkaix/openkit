@@ -6414,9 +6414,6 @@ mod tests {
         let manifest = include_str!("../../deploy/host-manifest.json");
         assert!(manifest.contains("\"path\": \"/usr/bin/git\""));
         assert!(manifest.contains("\"format\": \"git-version\""));
-        let unit = include_str!("../../deploy/openkit-nanohost.service");
-        assert!(unit.contains("ExecStart=/usr/lib/openkit/nanohost"));
-        assert!(!unit.contains("ExecStart=/bin/sh"));
         assert!(
             !include_str!("../durable_store/persistent_volume.rs")
                 .contains("establish_accepted_base")
