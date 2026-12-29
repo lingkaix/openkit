@@ -370,10 +370,13 @@ fn memory_original(material: &[u8]) -> VerifiedFile {
         stage.write_all(chunk).unwrap();
     }
     stage
-        .complete(Some((
-            material.len() as u64,
-            &format!("sha256:{:x}", Sha256::digest(material)),
-        )))
+        .complete(
+            Some((
+                material.len() as u64,
+                &format!("sha256:{:x}", Sha256::digest(material)),
+            )),
+            true,
+        )
         .unwrap()
 }
 
@@ -418,7 +421,7 @@ fn credential_carrier_import_refuses_short_long_and_wrong_digest_bodies() {
         let mut stage = FileStage::create_memory(material.len() as u64).unwrap();
         stage.write_all(&material).unwrap();
         assert!(
-            stage.complete(Some((length, &hash))).is_err(),
+            stage.complete(Some((length, &hash)), true).is_err(),
             "unverified import admitted"
         );
     }

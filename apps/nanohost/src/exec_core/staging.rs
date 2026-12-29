@@ -1498,8 +1498,31 @@ impl FileStage {
         })
     }
 
-    /// Verifies a complete source before a helper or a retained result can use it.
-    pub fn complete(mut self, expected: Option<(u64, &str)>) -> io::Result<VerifiedFile> {
+    fn seal_memory(&mut self) -> io::Result<()> {
+        if self.directory.is_some() || self.sealed {
+            return Ok(());
+        }
+        if unsafe {
+            libc::fcntl(
+                self.file.as_raw_fd(),
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL,
+            )
+        } != 0
+        {
+            return Err(file_stage_invalid());
+        }
+        self.sealed = true;
+        Ok(())
+    }
+
+    /// Verifies the source and publishes retained files. Anonymous imports may defer sealing
+    /// until the delivery gate.
+    pub fn complete(
+        mut self,
+        expected: Option<(u64, &str)>,
+        seal_on_complete: bool,
+    ) -> io::Result<VerifiedFile> {
         self.file.sync_all()?;
         if let Some(directory) = &self.directory {
             require_file_stage_capacity(
@@ -1517,6 +1540,9 @@ impl FileStage {
         if let Some(directory) = &self.directory {
             fs::rename(directory.join("partial"), directory.join("payload"))?;
             File::open(directory)?.sync_all()?;
+        }
+        if seal_on_complete {
+            self.seal_memory()?;
         }
         Ok(VerifiedFile {
             backing: VerifiedBacking::File(self),
@@ -1699,21 +1725,7 @@ impl VerifiedFile {
         let VerifiedBacking::File(stage) = &mut self.backing else {
             return Ok(());
         };
-        if stage.directory.is_some() || stage.sealed {
-            return Ok(());
-        }
-        if unsafe {
-            libc::fcntl(
-                stage.file.as_raw_fd(),
-                libc::F_ADD_SEALS,
-                libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL,
-            )
-        } != 0
-        {
-            return Err(file_stage_invalid());
-        }
-        stage.sealed = true;
-        Ok(())
+        stage.seal_memory()
     }
 }
 

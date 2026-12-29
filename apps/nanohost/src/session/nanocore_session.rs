@@ -3999,12 +3999,9 @@ pub(super) async fn fetch_transfer_import_bytes_inner(
                         .map_err(|_| "transfer.import provider intent invalid")?;
                     provider_binding = Some(metadata);
                 }
-                if seal_on_complete {
-                    stage.complete(Some((byte_length, &sha256)))
-                } else {
-                    stage.complete_unsealed(Some((byte_length, &sha256)))
-                }
-                .map_err(|_| "transfer.import body digest or length mismatch")?
+                stage
+                    .complete(Some((byte_length, &sha256)), seal_on_complete)
+                    .map_err(|_| "transfer.import body digest or length mismatch")?
             };
             crate::exec_core::ImportEntry::File { executable, file }
         }

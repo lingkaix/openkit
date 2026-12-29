@@ -936,7 +936,7 @@ pub fn stage_export(
         return Err("file export terminal barrier or size invalid");
     }
     let file = stage
-        .complete(None)
+        .complete(None, true)
         .map_err(|_| "export staging unavailable")?;
     Ok(RetainedExportResult {
         request_id: request.request_id.clone(),

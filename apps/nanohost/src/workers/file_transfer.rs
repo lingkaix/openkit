@@ -2271,7 +2271,7 @@ mod tests {
             let length = bytes.len() as u64;
             let mut stage = FileStage::create(&root.0, length, length).unwrap();
             stage.write_all(bytes).unwrap();
-            let mut file = stage.complete_unsealed(Some((length, digest))).unwrap();
+            let mut file = stage.complete(Some((length, digest)), false).unwrap();
             file.seal_for_delivery().unwrap();
             for _ in 0..2 {
                 let mut result = Vec::new();
@@ -2304,10 +2304,13 @@ mod tests {
         let mut stage = FileStage::create(&root.0, 3, 3).unwrap();
         stage.write_all(b"abc").unwrap();
         let mut file = stage
-            .complete_unsealed(Some((
-                3,
-                "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-            )))
+            .complete(
+                Some((
+                    3,
+                    "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                )),
+                false,
+            )
             .unwrap();
         file.seal_for_delivery().unwrap();
         let path = file.stage_directory_for_test().unwrap().join("payload");
@@ -2336,10 +2339,13 @@ mod tests {
         assert!(stage.write_all(&[0]).is_err());
         // Python hashlib independently hashed the fixture's fixed zero-byte recipe.
         let file = stage
-            .complete(Some((
-                FILE_BYTES,
-                "sha256:bc17f06f9d9b5f6f79ca189a1772b1a3a38d6e40c45bec50f9c4f28144efddca",
-            )))
+            .complete(
+                Some((
+                    FILE_BYTES,
+                    "sha256:bc17f06f9d9b5f6f79ca189a1772b1a3a38d6e40c45bec50f9c4f28144efddca",
+                )),
+                true,
+            )
             .unwrap();
         let mut reader = file.reader().unwrap();
         let mut counted = 0_u64;
@@ -2535,7 +2541,7 @@ mod tests {
                 let mut stage = FileStage::create(staging_root, payload.len() as u64, 0)
                     .map_err(|_| "stage failed")?;
                 stage.write_all(&payload).map_err(|_| "write failed")?;
-                let file = stage.complete(None).map_err(|_| "complete failed")?;
+                let file = stage.complete(None, true).map_err(|_| "complete failed")?;
                 Ok((
                     RawImportEntry {
                         incarnation_id: inc,
