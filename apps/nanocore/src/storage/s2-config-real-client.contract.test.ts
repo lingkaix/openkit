@@ -914,10 +914,6 @@ describe('S2 real client end-to-end configuration publication, activation bounda
             },
             nanoHost: null,
           }),
-          renewListenerTls: async () => ({
-            status: 'renewed',
-            certificateNotAfter: '2027-12-28T00:00:00.000Z',
-          }),
           shutdown: stopping.signal,
         },
         {}

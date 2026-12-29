@@ -942,6 +942,11 @@ describe('lifecycle, recovery, backup/restore, history, and administration targe
     expect(readPresetTarget.configuration).toHaveProperty('tiers');
     expect(readPresetTarget.configuration).not.toHaveProperty('logicalModels');
 
+    const presetReadSet =
+      'readSet' in readPresetTarget && readPresetTarget.readSet !== undefined
+        ? { readSet: readPresetTarget.readSet }
+        : {};
+
     // Sending logicalModels changes to targetId 'model-presets' is refused (cannot alter gateway.jsonc).
     await expect(
       proposeConfiguration(
@@ -950,6 +955,7 @@ describe('lifecycle, recovery, backup/restore, history, and administration targe
           targetFamily: 'gateway',
           targetId: 'model-presets',
           expectedRevision: readPresetTarget.expectedRevision,
+          ...presetReadSet,
           changes: { logicalModels: [] },
         },
         async () => ({
@@ -968,6 +974,7 @@ describe('lifecycle, recovery, backup/restore, history, and administration targe
         targetFamily: 'gateway',
         targetId: 'model-presets',
         expectedRevision: readPresetTarget.expectedRevision,
+        ...presetReadSet,
         changes: {
           tiers: {
             pro: [{ provider: 'openai', model: 'gpt-6.3-astra' }],
@@ -1017,12 +1024,17 @@ describe('lifecycle, recovery, backup/restore, history, and administration targe
     if (!('configuration' in readGatewayTarget)) {
       throw new Error('Expected single target read result for gateway/gateway.');
     }
+    const gatewayReadSet =
+      'readSet' in readGatewayTarget && readGatewayTarget.readSet !== undefined
+        ? { readSet: readGatewayTarget.readSet }
+        : {};
     const gatewayProposal = await proposeConfiguration(
       owner,
       {
         targetFamily: 'gateway',
         targetId: 'gateway',
         expectedRevision: readGatewayTarget.expectedRevision,
+        ...gatewayReadSet,
         changes: { defaultLogicalModelId: 'pro' },
       },
       async () => ({

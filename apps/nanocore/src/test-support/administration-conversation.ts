@@ -55,12 +55,13 @@ export const renameProvider = (displayName: string): readonly ModelStep[] => [
     name: 'administration_configuration_read',
     arguments: { targetFamily: 'provider', targetId: 'provider_stand_in' },
   }),
-  ([{ expectedRevision }]) => ({
+  ([{ expectedRevision, readSet }]) => ({
     name: 'administration_configuration_propose',
     arguments: {
       targetFamily: 'provider',
       targetId: 'provider_stand_in',
       expectedRevision,
+      ...(readSet !== undefined ? { readSet } : {}),
       changes: { displayName },
     },
   }),

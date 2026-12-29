@@ -1,8 +1,16 @@
 // openkit-test-platform: posix
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { disposeCores, ok, readStandingConfig } from '../test-support/core-process.js';
+import {
+  copyRoot,
+  disposeCores,
+  ok,
+  openSession,
+  readStandingConfig,
+  runRestoreCommand,
+  startCore,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   endOfTask,
@@ -46,6 +54,7 @@ describe('the environment of an Agent', () => {
     const change = {
       fileId: AGENT_FILE,
       expectedRevision: shown.persistedRevision,
+      ...(shown.readSet !== undefined ? { readSet: shown.readSet } : {}),
       imageDigest: shown.desired.imageDigest,
       defaultsDigest: shown.desired.defaultsDigest,
       environment: { TEAM_STAGE: 'review' },
@@ -90,6 +99,7 @@ describe('the environment of an Agent', () => {
         {
           fileId: AGENT_FILE,
           expectedRevision: shown.persistedRevision,
+          ...(shown.readSet !== undefined ? { readSet: shown.readSet } : {}),
           imageDigest: shown.desired.imageDigest,
           defaultsDigest: shown.desired.defaultsDigest,
           environment: { TEAM_STAGE: 'review' },
@@ -140,6 +150,7 @@ describe('the environment of an Agent', () => {
         {
           fileId: AGENT_FILE,
           expectedRevision: shown.persistedRevision,
+          ...(shown.readSet !== undefined ? { readSet: shown.readSet } : {}),
           imageDigest: shown.desired.imageDigest,
           defaultsDigest: shown.desired.defaultsDigest,
           environment,
@@ -193,4 +204,167 @@ describe('the environment of an Agent', () => {
         .status
     ).toBe(403);
   });
+
+  it('refuses a stale-generation or revision-only Agent environment update without writing, auditing success, or deciding allow, and succeeds after a fresh read', async () => {
+    const { administrator } = seed.team;
+    const sourceRoot = await copyRoot(seed.team.dataRoot);
+    const agentKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'agent' as const,
+      instanceId: WORKER_AGENT,
+    };
+
+    const g1Core = await startCore({ dataRoot: sourceRoot, mode: 'server' });
+    let shownG1: Record<string, unknown>;
+    let backupId: string;
+    try {
+      shownG1 = ok(
+        await g1Core.call(
+          'runtime.agent-environment-read',
+          { fileId: AGENT_FILE },
+          administrator.session
+        )
+      );
+      expect(shownG1.readSet).toMatchObject({
+        expectedRevision: shownG1.persistedRevision,
+        targetGeneration: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
+        dependencies: expect.any(Array),
+      });
+      backupId = ok(await g1Core.call('backup.create', {}, administrator.session)).backupId;
+    } finally {
+      await g1Core.stop();
+    }
+
+    const backupCopy = await copyRoot(join(`${sourceRoot}.backups`, backupId));
+    const restoredRoot = join(dirname(backupCopy), 'restored');
+    const restoreResult = await runRestoreCommand(
+      '--backup-root',
+      backupCopy,
+      '--data-root',
+      restoredRoot,
+      '--replaces',
+      sourceRoot
+    );
+    expect(restoreResult.code, restoreResult.output).toBe(0);
+
+    const g2Core = await startCore({ dataRoot: restoredRoot, mode: 'server' });
+    try {
+      const g2Admin = (await openSession(g2Core, 'administrator')).session;
+      const shownG2 = ok(
+        await g2Core.call('runtime.agent-environment-read', { fileId: AGENT_FILE }, g2Admin)
+      );
+      expect(shownG2.persistedRevision).toBe(shownG1.persistedRevision);
+      expect(shownG2.readSet?.targetGeneration).toMatch(/^sha256:[0-9a-f]{64}$/);
+      expect(shownG2.readSet?.targetGeneration).not.toBe(
+        (shownG1.readSet as { targetGeneration?: string } | undefined)?.targetGeneration
+      );
+
+      const headBefore = await readStandingConfig(g2Core, g2Admin, agentKey);
+      const auditsBefore = ok(await g2Core.call('audit.server-list', { limit: 100 }, g2Admin))
+        .auditEvents as Array<{ id: string; action: string; outcome: string }>;
+      const decisionsBefore = ok(
+        await g2Core.call('permission.server-list', { limit: 100 }, g2Admin)
+      ).permissionDecisions as Array<{ decisionId: string; action: string; result: string }>;
+      const seenAuditIds = new Set(auditsBefore.map((event) => event.id));
+      const seenDecisionIds = new Set(decisionsBefore.map((decision) => decision.decisionId));
+
+      // 1. Stale generation (G1 -> G2) with the exact same target revision must fail closed.
+      const staleGen = await g2Core.call(
+        'runtime.agent-environment-update',
+        {
+          fileId: AGENT_FILE,
+          expectedRevision: shownG1.persistedRevision,
+          readSet: shownG1.readSet,
+          imageDigest: (shownG1.desired as { imageDigest: string }).imageDigest,
+          defaultsDigest: (shownG1.desired as { defaultsDigest: string }).defaultsDigest,
+          environment: { DRIFT_STAGE: 'stale-g1' },
+        },
+        g2Admin
+      );
+      expect(staleGen.status, staleGen.raw).toBe(409);
+      expect(staleGen.body.code).toBe('revision_conflict');
+      expect(String(staleGen.body.message)).toMatch(/read|approve/i);
+
+      // 2. Legacy revision-only submission without readSet must also fail closed.
+      const missingReadSet = await g2Core.call(
+        'runtime.agent-environment-update',
+        {
+          fileId: AGENT_FILE,
+          expectedRevision: shownG2.persistedRevision,
+          imageDigest: shownG2.desired.imageDigest,
+          defaultsDigest: shownG2.desired.defaultsDigest,
+          environment: { DRIFT_STAGE: 'revision-only' },
+        },
+        g2Admin
+      );
+      expect(missingReadSet.status, missingReadSet.raw).toBe(409);
+      expect(missingReadSet.body.code).toBe('config_read_set_required');
+      expect(String(missingReadSet.body.message)).toMatch(/read|approve/i);
+
+      // Verify zero target write, zero success permission decision, and zero success Audit on both refusals.
+      const headAfterRefusals = await readStandingConfig(g2Core, g2Admin, agentKey);
+      expect(headAfterRefusals.currentRevisionId).toBe(headBefore.currentRevisionId);
+      expect(headAfterRefusals.document).toEqual(headBefore.document);
+
+      const auditsAfterRefusals = (
+        ok(await g2Core.call('audit.server-list', { limit: 100 }, g2Admin)).auditEvents as Array<{
+          id: string;
+          action: string;
+          outcome: string;
+        }>
+      ).filter((event) => !seenAuditIds.has(event.id));
+      expect(
+        auditsAfterRefusals.filter(
+          (event) => event.action === 'config.apply' && event.outcome === 'succeeded'
+        )
+      ).toEqual([]);
+
+      const decisionsAfterRefusals = (
+        ok(await g2Core.call('permission.server-list', { limit: 100 }, g2Admin))
+          .permissionDecisions as Array<{ decisionId: string; action: string; result: string }>
+      ).filter((decision) => !seenDecisionIds.has(decision.decisionId));
+      expect(
+        decisionsAfterRefusals.filter(
+          (decision) => decision.action === 'config.apply' && decision.result === 'allow'
+        )
+      ).toEqual([]);
+
+      // 3. Control: fresh readSet under G2 succeeds once and writes the updated environment.
+      const freshApplied = ok(
+        await g2Core.call(
+          'runtime.agent-environment-update',
+          {
+            fileId: AGENT_FILE,
+            expectedRevision: shownG2.persistedRevision,
+            readSet: shownG2.readSet,
+            imageDigest: shownG2.desired.imageDigest,
+            defaultsDigest: shownG2.desired.defaultsDigest,
+            environment: { DRIFT_STAGE: 'fresh-g2' },
+          },
+          g2Admin
+        )
+      );
+      expect(freshApplied.desired.values).toEqual({
+        ...IMAGE_ENVIRONMENT,
+        DRIFT_STAGE: 'fresh-g2',
+      });
+      const headAfterFresh = await readStandingConfig(g2Core, g2Admin, agentKey);
+      expect(headAfterFresh.currentRevisionId).not.toBe(headBefore.currentRevisionId);
+      const auditsAfterFresh = (
+        ok(await g2Core.call('audit.server-list', { limit: 100 }, g2Admin)).auditEvents as Array<{
+          id: string;
+          action: string;
+          outcome: string;
+        }>
+      ).filter((event) => !seenAuditIds.has(event.id));
+      expect(
+        auditsAfterFresh.filter(
+          (event) => event.action === 'config.apply' && event.outcome === 'succeeded'
+        )
+      ).toHaveLength(1);
+    } finally {
+      await g2Core.stop();
+    }
+  }, 120_000);
 });

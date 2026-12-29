@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
@@ -438,13 +439,28 @@ it('Server Knowledge: a busy Server Knowledge Audit store answers unavailable ra
   expect(Array.isArray(recovered.auditEvents)).toBe(true);
 });
 
-it('Server Knowledge: works on a fresh root without server.jsonc, keeps one identity across restart, and fails closed without minting a second identity on missing head evidence', async () => {
+it('Server Knowledge: works on a fresh root without server.jsonc, keeps one Server and User identity across real Core restart, and fails closed without minting a second identity on missing head evidence', async () => {
   const freshTeam = await seedTeam();
   await arrangeConversationPolicy(freshTeam.dataRoot, freshTeam.administrator.userId);
   const legacyServerConfigPath = join(freshTeam.dataRoot, 'config', 'server.jsonc');
+  const legacyUserConfigPath = join(
+    freshTeam.dataRoot,
+    'users',
+    freshTeam.owner.userId,
+    'config',
+    'user.jsonc'
+  );
   const serverKnowledgeDir = join(freshTeam.dataRoot, 'server', 'knowledge');
   const serverDbPath = join(serverKnowledgeDir, 'knowledge.sqlite');
+  const ownerUserDbPath = join(
+    freshTeam.dataRoot,
+    'users',
+    freshTeam.owner.userId,
+    'db',
+    'user.sqlite'
+  );
   expect(existsSync(legacyServerConfigPath)).toBe(false);
+  expect(existsSync(legacyUserConfigPath)).toBe(false);
 
   let freshCore: Core | null = await startCore({
     dataRoot: freshTeam.dataRoot,
@@ -459,16 +475,23 @@ it('Server Knowledge: works on a fresh root without server.jsonc, keeps one iden
     notebook_commit: string;
     schema_version: number;
   };
-  const readHeads = (): HeadRow[] => {
-    const db = new Database(serverDbPath, { readonly: true });
+  const readHeads = (dbPath = serverDbPath): HeadRow[] => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'openkit-head-read-'));
     try {
-      return db
-        .prepare(
-          'SELECT knowledge_base_id, notebook_commit, schema_version FROM notebook_heads ORDER BY knowledge_base_id'
-        )
-        .all() as HeadRow[];
+      const copyPath = join(tempDir, 'copy.sqlite');
+      copyFileSync(dbPath, copyPath);
+      const db = new Database(copyPath, { readonly: true });
+      try {
+        return db
+          .prepare(
+            'SELECT knowledge_base_id, notebook_commit, schema_version FROM notebook_heads ORDER BY knowledge_base_id'
+          )
+          .all() as HeadRow[];
+      } finally {
+        db.close();
+      }
     } finally {
-      db.close();
+      rmSync(tempDir, { recursive: true, force: true });
     }
   };
 
@@ -489,6 +512,29 @@ it('Server Knowledge: works on a fresh root without server.jsonc, keeps one iden
     expect(existsSync(serverKnowledgeDir)).toBe(false);
     expect(existsSync(legacyServerConfigPath)).toBe(false);
 
+    // User Memory through real Core HTTP operations on the same fresh root: list twice + first write without user.jsonc.
+    const firstMemoryList = ok(await callFresh('memory.list', {}, freshTeam.owner));
+    const secondMemoryList = ok(await callFresh('memory.list', {}, freshTeam.owner));
+    expect(firstMemoryList.pages).toEqual([]);
+    expect(secondMemoryList).toEqual(firstMemoryList);
+    expect(existsSync(legacyUserConfigPath)).toBe(false);
+    const createdMemory = ok(
+      await callFresh(
+        'memory.create',
+        {
+          baseRevision: firstMemoryList.notebookRevision,
+          pageId: 'morning-tea',
+          summary: 'Add morning tea note.',
+          content: page('Morning Tea', 'Sencha in the morning.', {
+            kind: 'user',
+            userId: freshTeam.owner.userId,
+          }),
+        },
+        freshTeam.owner
+      )
+    );
+    expect(existsSync(legacyUserConfigPath)).toBe(false);
+
     // First Server write succeeds without config/server.jsonc and creates no Server config file.
     play(
       () => edit({ path: 'harbor.md', content: text('Harbor', 'The harbor bell rings at six.') }),
@@ -507,13 +553,19 @@ it('Server Knowledge: works on a fresh root without server.jsonc, keeps one iden
     );
     expect(existsSync(legacyServerConfigPath)).toBe(false);
 
-    // Restart Core and prove the same single knowledgeBaseId persists with no config/server.jsonc.
+    // Restart Core on the same root and prove both the single Server Knowledge ID and single User Knowledge ID persist with no legacy files.
     await freshCore.stop();
     freshCore = null;
-    const initialHeads = readHeads();
+    const initialHeads = readHeads(serverDbPath);
     expect(initialHeads).toHaveLength(1);
     const originalHead = initialHeads[0]!;
     expect(originalHead.knowledge_base_id).toMatch(/^kb_/);
+
+    const initialUserHeads = readHeads(ownerUserDbPath);
+    expect(initialUserHeads).toHaveLength(1);
+    const originalUserHead = initialUserHeads[0]!;
+    expect(originalUserHead.knowledge_base_id).toMatch(/^kb_/);
+    expect(originalUserHead.notebook_commit).toBe(createdMemory.notebookRevision);
 
     freshCore = await startCore({
       dataRoot: freshTeam.dataRoot,
@@ -532,10 +584,20 @@ it('Server Knowledge: works on a fresh root without server.jsonc, keeps one iden
     ]);
     expect(existsSync(legacyServerConfigPath)).toBe(false);
 
+    const memoryListAfterRestart = ok(await callFresh('memory.list', {}, freshTeam.owner));
+    expect(memoryListAfterRestart.notebookRevision).toBe(createdMemory.notebookRevision);
+    expect(memoryListAfterRestart.pages.map((entry: Any) => entry.id)).toEqual(['morning-tea']);
+    const memoryReadAfterRestart = ok(
+      await callFresh('memory.read', { pageId: 'morning-tea' }, freshTeam.owner)
+    );
+    expect(memoryReadAfterRestart.page?.content).toContain('Sencha in the morning.');
+    expect(existsSync(legacyUserConfigPath)).toBe(false);
+
     // Damage-class setup: remove committed head while Core is stopped; read and write must fail closed without minting a second ID.
     await freshCore.stop();
     freshCore = null;
-    expect(readHeads()).toEqual([originalHead]);
+    expect(readHeads(serverDbPath)).toEqual([originalHead]);
+    expect(readHeads(ownerUserDbPath)).toEqual([originalUserHead]);
 
     const damageDb = new Database(serverDbPath);
     try {
