@@ -91,6 +91,28 @@ function scriptedFetcher(script) {
     const [suffix, status, body] = script[index];
     index += 1;
     assert.ok(String(url).endsWith(suffix), `expected ${suffix}, received ${url}`);
+    if (String(url).includes('/operations/config.apply')) {
+      assert.equal(init.method, 'POST');
+      assert.equal(init.headers['content-type'], 'application/json');
+      assert.ok(typeof init.headers['x-openkit-request-id'] === 'string');
+      const input = JSON.parse(init.body);
+      assert.equal(input.requestId, init.headers['x-openkit-request-id']);
+      if (input.key?.kind === 'provider') {
+        const doc = JSON.parse(input.text);
+        assert.equal(doc.schemaVersion, 2);
+        assert.deepEqual(doc.credentialSource, {
+          accountSlotId: SLOT,
+          kind: 'subscription',
+          subscriptionProviderId: PROVIDER,
+        });
+        assert.equal('extensions' in doc, false);
+      } else if (input.key?.kind === 'gateway') {
+        const doc = JSON.parse(input.text);
+        assert.equal(doc.schemaVersion, 1);
+        assert.equal(doc.logicalModels[0]?.contextManagement?.length, 1);
+        assert.ok(input.expectedReadSet?.expectedRevision);
+      }
+    }
     if (String(url).includes('/operations/provider-subscription.')) {
       assert.equal(init.method, 'POST');
       assert.equal(init.headers['content-type'], 'application/json');
@@ -107,6 +129,81 @@ function scriptedFetcher(script) {
   };
   return { fetcher, remaining: () => script.length - index };
 }
+
+const PUBLISH_SCRIPT = () => [
+  [
+    '/api/app/operations/config.read',
+    200,
+    {
+      currentRevisionId: null,
+      document: null,
+      key: {
+        instanceId: PROFILE,
+        kind: 'provider',
+        ownerId: 'server',
+        scopeKind: 'server',
+      },
+      selectedRevision: null,
+      targetGeneration: 'sha256:gen1',
+    },
+  ],
+  [
+    '/api/app/operations/config.apply',
+    200,
+    {
+      outcome: 'active',
+      revisionId: 'sha256:prov1',
+    },
+  ],
+  [
+    '/api/app/operations/config.read',
+    200,
+    {
+      currentRevisionId: 'sha256:gw0',
+      document: { schemaVersion: 1 },
+      key: {
+        instanceId: 'default',
+        kind: 'gateway',
+        ownerId: 'server',
+        scopeKind: 'server',
+      },
+      readSet: {
+        dependencies: [],
+        expectedRevision: 'sha256:gw0',
+        targetGeneration: 'sha256:gen1',
+      },
+      targetGeneration: 'sha256:gen1',
+    },
+  ],
+  [
+    '/api/app/operations/config.validate',
+    200,
+    {
+      readSet: {
+        dependencies: [
+          {
+            digest: 'sha256:provdig1',
+            kind: 'gateway-provider-route',
+            revisionId: 'sha256:prov1',
+            status: 'resolved',
+            target: `["logicalModels","${MODEL}","primary","${PROFILE}","${MODEL}"]`,
+          },
+        ],
+        expectedRevision: 'sha256:gw0',
+        targetGeneration: 'sha256:gen1',
+      },
+      valid: true,
+    },
+  ],
+  [
+    '/api/app/operations/config.apply',
+    200,
+    {
+      outcome: 'active',
+      revisionId: 'sha256:gw1',
+    },
+  ],
+];
 
 const HAPPY_SCRIPT = () => [
   [
@@ -153,6 +250,8 @@ const HAPPY_SCRIPT = () => [
     accountDescriptor('logged_out'),
   ],
 ];
+
+const LIFECYCLE_SCRIPT = () => [...PUBLISH_SCRIPT(), ...HAPPY_SCRIPT()];
 
 test('keeps the fake real-use provider inventory Codex-only', () => {
   assert.deepEqual(
@@ -334,7 +433,10 @@ test('C05 response-text rejection retains the observed HTTP status and null term
   const testRoot = mkdtempSync(join(tmpdir(), 'openkit-c05-response-text-rejection-'));
   const authPlaceholderPath = join(testRoot, 'auth-placeholder');
   const evidenceDir = join(testRoot, 'evidence');
-  const { fetcher, remaining } = scriptedFetcher(HAPPY_SCRIPT().slice(0, 4));
+  const { fetcher, remaining } = scriptedFetcher([
+    ...PUBLISH_SCRIPT(),
+    ...HAPPY_SCRIPT().slice(0, 4),
+  ]);
   let inferenceRequestCount = 0;
   let runRoot;
 
@@ -406,14 +508,14 @@ test('C05 response-text rejection retains the observed HTTP status and null term
 test('C05 evidence contract: defaults to two runs and permits only the exact single-run override', async () => {
   for (const [runCount, expectedRunCount, expectedRemainingRequests] of [
     [undefined, 2, 0],
-    ['1', 1, HAPPY_SCRIPT().length],
+    ['1', 1, LIFECYCLE_SCRIPT().length],
   ]) {
     const source = writeAuthSource();
     const testRoot = mkdtempSync(join(tmpdir(), 'openkit-c05-run-count-'));
     const evidenceDir = join(testRoot, 'evidence');
     const { options, remaining, runRoots } = passingLifecycleSeams([
-      ...HAPPY_SCRIPT(),
-      ...HAPPY_SCRIPT(),
+      ...LIFECYCLE_SCRIPT(),
+      ...LIFECYCLE_SCRIPT(),
     ]);
     let prepareCredentialCount = 0;
     const env = enabledRunnerEnv(source.path, evidenceDir);
@@ -523,7 +625,7 @@ test('C05 evidence contract: preserves the first lifecycle failure after cleanup
     '',
   ].join('\n');
   script[5][2].rawProviderResponse = rawResponseCanary;
-  const { fetcher } = scriptedFetcher(script);
+  const { fetcher } = scriptedFetcher([...PUBLISH_SCRIPT(), ...script]);
   let runRoot;
   let statusReads = 0;
 
@@ -610,7 +712,7 @@ test('C05 evidence contract: reports credential and cleanup-first phase semantic
   const cleanupEvidenceDir = join(cleanupRoot, 'evidence');
   const cleanupErrorCanary = 'cleanup-first-error-canary';
   const cleanupFailure = new Error(cleanupErrorCanary);
-  const { options } = passingLifecycleSeams(HAPPY_SCRIPT());
+  const { options } = passingLifecycleSeams(LIFECYCLE_SCRIPT());
   let cleanupRunRoot;
 
   try {
@@ -750,7 +852,7 @@ test('C05 evidence contract: reports setup, runtime, and negative-stream facts',
       options: streamOptions,
       remaining: remainingStreamRequests,
       runRoots: streamRunRoots,
-    } = passingLifecycleSeams(streamScript);
+    } = passingLifecycleSeams([...PUBLISH_SCRIPT(), ...streamScript]);
     const streamOutcome = await runProviderSubscriptionRealLifecycleTest({
       ...streamOptions,
       env: {
@@ -834,7 +936,10 @@ test('C05 evidence contract: reports deterministic temporary-root removal failur
   const testRoot = mkdtempSync(join(tmpdir(), 'openkit-c05-root-removal-'));
   const evidenceDir = join(testRoot, 'evidence');
   const removalFailure = new Error('temporary-root-removal-failure-canary');
-  const { options, runRoots } = passingLifecycleSeams([...HAPPY_SCRIPT(), ...HAPPY_SCRIPT()]);
+  const { options, runRoots } = passingLifecycleSeams([
+    ...LIFECYCLE_SCRIPT(),
+    ...LIFECYCLE_SCRIPT(),
+  ]);
   let removalAttemptCount = 0;
   let removalTarget;
 
@@ -989,7 +1094,7 @@ test('reports unchanged auth-source metadata after a completed fake run', async 
   const evidenceDir = join(testRoot, 'evidence');
   const resultPath = join(evidenceDir, 'provider-subscription-real-lifecycle-result.json');
   const before = sourceMetadata(source.path);
-  const { fetcher, remaining } = scriptedFetcher([...HAPPY_SCRIPT(), ...HAPPY_SCRIPT()]);
+  const { fetcher, remaining } = scriptedFetcher([...LIFECYCLE_SCRIPT(), ...LIFECYCLE_SCRIPT()]);
   let nextPid = 9300;
 
   try {
@@ -1070,7 +1175,7 @@ test('fails closed with redacted evidence when fake auth metadata changes after 
   const evidenceDir = join(testRoot, 'evidence');
   const resultPath = join(evidenceDir, 'provider-subscription-real-lifecycle-result.json');
   const before = sourceMetadata(source.path);
-  const { fetcher, remaining } = scriptedFetcher([...HAPPY_SCRIPT(), ...HAPPY_SCRIPT()]);
+  const { fetcher, remaining } = scriptedFetcher([...LIFECYCLE_SCRIPT(), ...LIFECYCLE_SCRIPT()]);
   let metadataMutated = false;
   let nextPid = 9400;
 
@@ -1139,6 +1244,7 @@ test('writes exclusive redacted failure evidence when the build artifact is miss
   const runnerPath = join(mirrorE2eRoot, 'provider-subscription-real-lifecycle-runner.mjs');
   const resultPath = join(evidenceDir, 'provider-subscription-real-lifecycle-result.json');
   mkdirSync(join(mirrorE2eRoot, '_lib'), { recursive: true });
+  mkdirSync(join(testRoot, 'packages/app-api-schemas/src'), { recursive: true });
   mkdirSync(evidenceDir, { mode: 0o700 });
   copyFileSync(
     fileURLToPath(new URL('./provider-subscription-real-lifecycle-runner.mjs', import.meta.url)),
@@ -1147,6 +1253,12 @@ test('writes exclusive redacted failure evidence when the build artifact is miss
   symlinkSync(
     fileURLToPath(new URL('./_lib/real-codex-support.mjs', import.meta.url)),
     join(mirrorE2eRoot, '_lib/real-codex-support.mjs')
+  );
+  symlinkSync(
+    fileURLToPath(
+      new URL('../../../packages/app-api-schemas/src/config-read-set.ts', import.meta.url)
+    ),
+    join(testRoot, 'packages/app-api-schemas/src/config-read-set.ts')
   );
 
   try {
@@ -1199,7 +1311,7 @@ test('bounds macOS EPERM to the first post-TERM liveness probe', async () => {
       expected: {
         activeProcessGroupCount: 1,
         errorCode: 'EPERM',
-        remainingRequests: 9,
+        remainingRequests: LIFECYCLE_SCRIPT().length,
         runCount: undefined,
         runRootsExist: [false],
         signalCalls: [
@@ -1217,7 +1329,7 @@ test('bounds macOS EPERM to the first post-TERM liveness probe', async () => {
     const source = writeAuthSource();
     const testRoot = mkdtempSync(join(tmpdir(), 'openkit-c05-eperm-cleanup-'));
     const evidenceDir = join(testRoot, 'evidence');
-    const { fetcher, remaining } = scriptedFetcher([...HAPPY_SCRIPT(), ...HAPPY_SCRIPT()]);
+    const { fetcher, remaining } = scriptedFetcher([...LIFECYCLE_SCRIPT(), ...LIFECYCLE_SCRIPT()]);
     const activeProcessGroups = new Set();
     const probeCounts = new Map();
     const runRoots = [];
