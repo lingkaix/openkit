@@ -39,7 +39,7 @@ Engineering Doctrine D-P4, D-P6, and D-P8; Core anchors A-STO-43 and A-EVO-13/14
 
 - `packages/config-schema/src/config-kinds.ts` enforces non-empty `models` on every provider entry in `ModelCatalogConfigV1Schema` (leaving `providers: {}` valid) and canonicalizes equivalent empty `requiredFeatures: []` to omitted before digesting.
 - `apps/nanocore/src/config/config-kind-descriptors.ts` formats standing `model-catalog` and `gateway` Zod validation errors with their JSONPath and kind so callers always see `providers.<key>.models` and `$.logicalModels[0].routes`.
-- `packages/config-schema/README.md` and `apps/nanocore/src/config/README.md` document the narrowed standing catalog rule and descriptor path formatting, and `skills/openkit-ops/scripts/openkit` is regenerated for the updated `@openkit/config-schema` bundle.
+- `packages/config-schema/README.md` and `apps/nanocore/src/config/README.md` document the narrowed standing catalog rule and descriptor path formatting.
 
 ## Reasoning
 
