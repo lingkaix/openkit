@@ -2723,16 +2723,10 @@ function makeReadHeadWithGenerationSpec<TFamily extends 'core' | 'workspace' | '
         : head;
       let providerKeyBinding: ConfigProviderKeyBinding | undefined;
       let readSet: ConfigReadSet | undefined;
-      if (
-        family === 'core' &&
-        !input.revisionId &&
-        selected &&
-        !selected.removed &&
-        selected.document !== null
-      ) {
+      if (!input.revisionId && selected && !selected.removed && selected.document !== null) {
         const depCheck = resolveAndValidateDependenciesInTx({
           sql,
-          coreTx: ctx.tx,
+          coreTx: family === 'core' ? ctx.tx : ctx.coreTx,
           staged: new Map(),
           key: input.key,
           nextDoc: selected.document,
@@ -2744,7 +2738,11 @@ function makeReadHeadWithGenerationSpec<TFamily extends 'core' | 'workspace' | '
           targetGeneration,
           dependencies: [...depCheck.resolvedDependencies],
         };
-        if (input.key.scopeKind === 'server' && input.key.kind === 'provider') {
+        if (
+          family === 'core' &&
+          input.key.scopeKind === 'server' &&
+          input.key.kind === 'provider'
+        ) {
           const providerDoc = selected.document as ProviderConfigV2 | null;
           if (providerDoc?.credentialSource.kind === 'vault-key') {
             providerKeyBinding = inspectServerProviderKeyBindingInTx(

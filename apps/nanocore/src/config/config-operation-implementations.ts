@@ -330,6 +330,7 @@ export function createConfigOperationImplementations(
             ? (result.selected.document as Record<string, unknown>)
             : null,
         ...(result.providerKeyBinding ? { providerKeyBinding: result.providerKeyBinding } : {}),
+        ...(result.readSet ? { readSet: result.readSet } : {}),
       };
     },
 
@@ -489,6 +490,8 @@ export function createConfigOperationImplementations(
         widening: validated.widening,
         nonLockoutOk: validated.nonLockoutOk,
         errors: [...validated.errors],
+        ...(validated.currentReadSet ? { currentReadSet: validated.currentReadSet } : {}),
+        ...(validated.readSet ? { readSet: validated.readSet } : {}),
       };
     },
 
@@ -514,6 +517,7 @@ export function createConfigOperationImplementations(
         ...(input.expectedProviderKey !== undefined
           ? { expectedProviderKey: input.expectedProviderKey }
           : {}),
+        ...(input.expectedReadSet !== undefined ? { expectedReadSet: input.expectedReadSet } : {}),
         ...(initialProviderApiKey !== undefined ? { initialProviderKeyRequested: true } : {}),
       };
 
@@ -758,6 +762,33 @@ export function createConfigOperationImplementations(
               { signal: context.signal }
             );
           }
+        } catch (error) {
+          if (
+            input.expectedReadSet !== undefined &&
+            error instanceof OperationError &&
+            error.code === 'conflict'
+          ) {
+            if (
+              error.storageCheck === 'config-read-set-stale' ||
+              error.storageCheck === 'config-target-generation-stale'
+            ) {
+              throw new OperationError(
+                'config_read_set_conflict',
+                'The reviewed configuration revision, installation generation, or dependencies changed. Read the current configuration and approve the change again.',
+                409,
+                { cause: error }
+              );
+            }
+            if (error.storageCheck === 'config-dependency-unavailable') {
+              throw new OperationError(
+                'config_dependency_unavailable',
+                'A reviewed configuration dependency is no longer available. Read the current configuration and approve the change again.',
+                409,
+                { cause: error }
+              );
+            }
+          }
+          throw error;
         } finally {
           releaseProviderKey?.();
         }

@@ -11,6 +11,7 @@ import {
 } from '@openkit/config-schema/config-identity';
 import { z } from 'zod';
 import type { OperationDefinition } from './operation-contract.js';
+import { ConfigReadSetSchema } from './runtime-config.js';
 
 /** Located warning emitted when authored descriptive input carries an unknown additive member. */
 export const ConfigExtensionWarningSchema = z
@@ -93,6 +94,7 @@ export const ConfigReadResponseSchema = z
     selectedRevision: ConfigRevisionSummarySchema.nullable(),
     document: z.record(z.string(), z.unknown()).nullable(),
     providerKeyBinding: ConfigProviderKeyBindingSchema.optional(),
+    readSet: ConfigReadSetSchema.optional(),
   })
   .strict();
 
@@ -169,6 +171,8 @@ export const ConfigValidateResponseSchema = z
     widening: z.boolean(),
     nonLockoutOk: z.boolean(),
     errors: z.array(z.string().min(1)),
+    currentReadSet: ConfigReadSetSchema.optional(),
+    readSet: ConfigReadSetSchema.optional(),
   })
   .strict();
 
@@ -178,6 +182,7 @@ export const ConfigApplyRequestSchema = z
     key: ConfigEntityKeySchema,
     targetGeneration: z.string().min(1),
     expectedRevisionId: ResourceDigestSchema.nullable(),
+    expectedReadSet: ConfigReadSetSchema.optional(),
     text: z.string().nullable(),
     remove: z.boolean().default(false),
     reason: z.string().trim().min(1),

@@ -589,6 +589,17 @@ async function applyCandidate(
             } else if (
               (error instanceof OperationError || error instanceof StorageOperationRefusalError) &&
               error.code === 'conflict' &&
+              storageCheck === 'config-dependency-unavailable'
+            ) {
+              refusal = new OperationError(
+                'config_dependency_unavailable',
+                'A reviewed configuration dependency is no longer available. Read the current configuration and approve a new candidate.',
+                409,
+                { cause: error }
+              );
+            } else if (
+              (error instanceof OperationError || error instanceof StorageOperationRefusalError) &&
+              error.code === 'conflict' &&
               storageCheck === 'config-expected-revision-stale'
             ) {
               refusal = new OperationError(
