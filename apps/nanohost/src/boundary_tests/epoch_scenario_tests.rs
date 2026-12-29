@@ -128,6 +128,16 @@ async fn native_trace_context_bounds_execution_and_survives_result_redelivery() 
     );
 }
 
+async fn stop_gateway_peer(peer: tokio::task::JoinHandle<()>) {
+    peer.abort();
+    if let Err(error) = tokio::time::timeout(Duration::from_secs(5), peer)
+        .await
+        .expect("Gateway peer must settle")
+    {
+        assert!(error.is_cancelled(), "Gateway peer assertions: {error}");
+    }
+}
+
 #[test]
 fn accepted_create_timeout_retains_writer_until_renewal() {
     use crate::epoch_runtime::tests::{create_gateway_fixture, on_create_fixture_stack};
@@ -185,6 +195,7 @@ fn accepted_create_timeout_retains_writer_until_renewal() {
                         .iter()
                         .any(|(method, _)| method == "DeleteSandbox")
                 );
+                stop_gateway_peer(fixture.peer).await;
                 drop(original);
 
                 let retained_root = root.join("volumes");
@@ -209,6 +220,7 @@ fn accepted_create_timeout_retains_writer_until_renewal() {
                 let observed = successor.inspect_storage("storage-one", 1);
                 assert_eq!(observed["state"], "attached");
                 assert_eq!(observed["attachment"], held["attachment"]);
+                stop_gateway_peer(peer.peer).await;
 
                 let (empty, peer) = create_gateway_fixture("fresh-empty").await;
                 successor.fixture_gateway(empty);
@@ -245,6 +257,7 @@ fn accepted_create_timeout_retains_writer_until_renewal() {
                     fs::read(worktree.join("retained")).unwrap(),
                     b"original bytes"
                 );
+                stop_gateway_peer(peer.peer).await;
                 fs::remove_dir_all(root).unwrap();
             });
     });
