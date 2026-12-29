@@ -182,7 +182,7 @@ describe('Server audit administration', () => {
     expect(cached).not.toContain(PRIVATE);
   });
 
-  it('publishes a distinct Settings admin destination and loads both server APIs without Workspace arguments', async () => {
+  it('loads both server APIs without Workspace arguments', async () => {
     const client = makeClient();
     renderScreen(client);
     await openRecords();

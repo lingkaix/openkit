@@ -415,20 +415,24 @@ describe('Portability', () => {
 
   it('is a reachable administration surface for export and vault rebind', async () => {
     const user = userEvent.setup();
-    useWorkspaceStore.setState({ currentWorkspaceId: 'ws_00000000-0000-72a2-a815-916a363a02e2' });
+    useWorkspaceStore.getState().setCurrentWorkspaceId('ws_00000000-0000-72a2-a815-916a363a02e2');
+    const discovery = createDeferred<void>();
     const listWorkspaces = vi
       .fn()
       .mockRejectedValueOnce(new Error('ws_00000000-0000-7b14-af76-27f19ffc88fa failure'))
-      .mockResolvedValue({
-        items: [WORKSPACE].map((workspace) => ({
-          membershipStatus: 'active' as const,
-          accessCause: 'membership' as const,
-          workspace,
-          isOwner: true,
-          membershipRevision: 1,
-          ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-          registryRevision: 1,
-        })),
+      .mockImplementation(async () => {
+        await discovery.promise;
+        return {
+          items: [WORKSPACE].map((workspace) => ({
+            membershipStatus: 'active' as const,
+            accessCause: 'membership' as const,
+            workspace,
+            isOwner: true,
+            membershipRevision: 1,
+            ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+            registryRevision: 1,
+          })),
+        };
       });
     const client = makeClient({ core: {}, operations: { 'workspace.list': listWorkspaces } });
     const { queryClient } = renderApp('/settings/portability', client);
@@ -443,7 +447,9 @@ describe('Portability', () => {
     expect(screen.queryByText(/no project workspace selected/i)).not.toBeInTheDocument();
     await user.click(within(loadAlert).getByRole('button', { name: 'Try again' }));
 
-    await waitFor(() => expect(listWorkspaces).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText(/Checking account access/i)).toBeVisible();
+    expect(client.operations['vault.reference-list']).not.toHaveBeenCalled();
+    await act(async () => discovery.resolve());
     expect(
       await screen.findByRole('heading', { level: 1, name: 'Portability' })
     ).toBeInTheDocument();
@@ -481,9 +487,6 @@ describe('Portability', () => {
       ]);
     });
     expect(vaultQueryKeys(queryClient)).toEqual([settingsKeys.vault(WORKSPACE.id)]);
-    expect(
-      vi.mocked(client.operations['vault.reference-list']).mock.invocationCallOrder[0]
-    ).toBeGreaterThan(listWorkspaces.mock.invocationCallOrder[1]);
     expect(client.operations['workspace.export']).not.toHaveBeenCalled();
     expect(client.operations['vault.reference-rebind']).not.toHaveBeenCalled();
   });

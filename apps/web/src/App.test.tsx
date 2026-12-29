@@ -2,13 +2,23 @@ import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
+import { generatePath, MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from './app/core-client';
 import { isSurfaceLive } from './app/flags';
 import { AppRoutes } from './app/routes';
 import { SURFACES } from './app/surfaces';
 import { useThemeStore } from './app/theme-store';
+import {
+  page,
+  THREAD,
+  TURN,
+  thread,
+  client as timelineClient,
+  USER,
+  WS,
+} from './screens/chat/timeline/__fixtures__/tw57fix';
+import { tw8Fixture } from './screens/chat/timeline/tw8-verify-fixture';
 import { useWorkspaceStore } from './screens/workspace-store';
 
 /**
@@ -94,12 +104,17 @@ async function renderAt(
   {
     metaOk = true,
     workspaces,
-  }: { metaOk?: boolean; workspaces?: { id: string; name: string }[] } = {}
+    client = makeClient(metaOk, workspaces),
+  }: {
+    metaOk?: boolean;
+    workspaces?: { id: string; name: string }[];
+    client?: CoreClient;
+  } = {}
 ) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={queryClient}>
-      <CoreClientProvider client={makeClient(metaOk, workspaces)}>
+      <CoreClientProvider client={client}>
         <MemoryRouter initialEntries={[path]}>
           <AppRoutes />
         </MemoryRouter>
@@ -116,18 +131,164 @@ beforeEach(() => {
   useWorkspaceStore.setState({ currentWorkspaceId: null });
 });
 
-describe('app shell — routing', () => {
-  const concretePaths = SURFACES.filter(isSurfaceLive).map((surface) => ({
-    id: surface.id,
-    path: surface.path.replace(/:\w+/g, 'x'),
-  }));
+describe('app shell — published destinations (DESIGN.md §§3.1, 11)', () => {
+  const artifact = tw8Fixture(WS, THREAD).head;
+  const params = {
+    workspaceId: WS,
+    threadId: THREAD,
+    turnId: TURN,
+    artifactId: artifact.id,
+    decisionId: 'pd_1',
+    materialId: 'mat_00000000-0000-7afa-a16b-33440db6a104',
+  };
 
-  it.each(concretePaths)('resolves the $id route under the shell', async ({ path }) => {
-    await renderAt(path);
-    const main = screen.getByRole('main', { name: 'Workspace' });
-    // NotFound stays mounted under the shell, so navigation alone cannot see a missed route.
-    expect(within(main).queryByRole('heading', { name: 'Not found' })).not.toBeInTheDocument();
-    expect(within(main).queryByText(/doesn't exist/i)).not.toBeInTheDocument();
+  type Destination = string | { text: RegExp } | { section: string } | { denied: string };
+
+  // Public addresses and the destination visible in the main panel.
+  const destinations: Record<string, Destination> = {
+    '/needs-you': 'Needs you',
+    '/agents': 'Agents',
+    '/assistant': { text: /no personal Workspace yet/i },
+    '/search': 'Search',
+    '/new': 'What can we get done?',
+    '/knowledge': 'Knowledge',
+    '/artifacts': 'Artifacts',
+    '/settings/general': 'General',
+    '/catalog': 'Catalog',
+    '/workspace-changes': 'Workspace changes',
+    '/recovery': 'Recovery',
+    '/workspace/archived': 'Archived threads',
+    '/w/:workspaceId/t/:threadId': 'Release discussion',
+    '/w/:workspaceId/t/:threadId/runs/:turnId/environment': 'How this run started',
+    '/w/:workspaceId/decisions/:decisionId': 'Permission decision',
+    '/w/:workspaceId/t/:threadId/artifacts/:artifactId': { text: /^No artifact review$/i },
+    '/materials/:workspaceId/:threadId/:materialId?': 'Material',
+    '/first-run': "You're set",
+    '/automations': 'Automations',
+    '/settings/account': 'Account',
+    '/settings/appearance': 'Appearance',
+    '/settings/admin-access': { section: 'My admin access' },
+    '/settings/workspaces/new': 'New workspace',
+    '/settings/portability': 'Portability',
+    '/settings/configuration': { denied: 'Configuration' },
+    '/settings/app-update': { denied: 'App update' },
+    '/settings/gateway': { denied: 'Models and providers' },
+    '/workspace/vault': { section: 'Vault' },
+    '/workspace/usage': 'Usage & audit',
+    '/settings/diagnostics': 'Diagnostics',
+    '/settings/server-operations': 'Server operations',
+    '/settings/hosts': { denied: 'Hosts' },
+    '/settings/administration': { denied: 'Administration' },
+    '/settings/access-tokens': { section: 'Credentials' },
+    '/settings/server-audit': 'Server audit',
+    '/settings/shared-mcp': 'Shared MCP',
+    '/settings/outside-systems': 'Outside systems',
+    '/settings/vault-admin': { section: 'Vault administration' },
+    '/settings/data-root-backup': 'Create and verify backups',
+    '/settings/workspace-access-recovery': { denied: 'Workspace access recovery' },
+    '/settings/workspace-restore': { denied: 'Restore a Workspace' },
+    '/settings/disable-user': { denied: 'Disable user' },
+    '/settings/channels': 'My channels',
+  };
+
+  function destinationClient(pattern: string): CoreClient {
+    const project = { id: WS, name: 'Market research', kind: 'general' };
+    const base = makeClient(true, [project]);
+
+    if (pattern === '/w/:workspaceId/t/:threadId') {
+      const discussion = { ...thread(), name: 'Release discussion' };
+      return timelineClient({
+        ...base.operations,
+        'thread.read': async () => discussion,
+        'thread.timeline': async () => page('Review the release notes'),
+        'conversation.targets': async () => ({
+          workspaceId: WS,
+          threadId: THREAD,
+          targets: [],
+          defaultTargetRef: null,
+        }),
+        'worker-environment.list': async () => ({ items: [] }),
+        'artifact.list': async () => ({ items: [] }),
+      });
+    }
+
+    // Use an eligible session for the two restricted Account disclosures.
+    const admin = pattern === '/settings/admin-access' || pattern === '/settings/vault-admin';
+    const owned = {
+      kind: 'access-token',
+      id: 'owner',
+      record: {
+        ownerUserId: USER,
+        scope: 'server-admin',
+        status: 'active',
+        workspaceIds: [],
+      },
+    };
+
+    return {
+      ...base,
+      auth: {
+        email: {
+          getSession: async () => ({ user: { id: USER, name: 'Route reader' } }),
+        },
+      },
+      operations: {
+        ...base.operations,
+        'caller.read': async () => ({
+          userId: USER,
+          credential: { kind: 'session', scope: null },
+        }),
+        'credential.list': async () => ({
+          items: admin ? [owned] : [],
+          canManageServerCredentials: admin,
+        }),
+        'token.my-admin-list': async () => ({ items: [] }),
+        'workspace.my-invitation-list': async () => ({ items: [] }),
+        'artifact.list': async () => ({ items: [] }),
+        'channel.list': async () => ({
+          channels: [],
+          connections: [],
+          connectionOwners: [{ kind: 'user', id: USER }],
+          programs: [],
+        }),
+        'channel.pair-list': async () => ({ pairs: [], offers: [] }),
+        'artifact.read': async () => artifact,
+        'artifact.review-list': async () => ({ reviews: [] }),
+      },
+    } as unknown as CoreClient;
+  }
+
+  // Keep known public addresses covered even if a catalog entry disappears.
+  // Every newly published address also needs a destination observation.
+  const paths = new Set(Object.keys(destinations));
+  for (const surface of SURFACES) {
+    if (isSurfaceLive(surface)) paths.add(surface.path);
+  }
+
+  it.each([...paths])('opens the published destination at %s', async (pattern) => {
+    const expected = destinations[pattern];
+    if (!expected) throw new Error(`Missing destination observation for ${pattern}`);
+
+    await renderAt(generatePath(pattern, params), {
+      client: destinationClient(pattern),
+    });
+
+    const main = within(screen.getByRole('main', { name: 'Workspace' }));
+
+    if (pattern === '/settings/channels') {
+      expect(await main.findByText('No channels yet')).toBeVisible();
+    }
+    if (typeof expected === 'string') {
+      expect(await main.findByRole('heading', { level: 1, name: expected })).toBeVisible();
+    } else if ('text' in expected) {
+      expect(await main.findByText(expected.text)).toBeVisible();
+    } else if ('section' in expected) {
+      expect(await main.findByRole('heading', { level: 1, name: 'Account' })).toBeVisible();
+      expect(await main.findByRole('heading', { name: expected.section })).toBeVisible();
+    } else {
+      expect(await main.findByRole('heading', { level: 1, name: expected.denied })).toBeVisible();
+      expect(await main.findByText('Access denied')).toBeVisible();
+    }
   });
 
   it('renders a not-found page for an unknown route', async () => {

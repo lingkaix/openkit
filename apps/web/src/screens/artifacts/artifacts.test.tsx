@@ -702,13 +702,15 @@ beforeEach(() => {
 describe('Artifacts', () => {
   it('lists selected-Workspace artifacts, opens one exact artifact, and previews product-safe content', async () => {
     const user = userEvent.setup();
-    const { client } = renderApp('/artifacts', makeClient());
-
-    expect(await screen.findByRole('heading', { level: 1, name: 'Artifacts' })).toBeInTheDocument();
+    const { client } = renderApp('/first-run', makeClient());
+    const nav = within(
+      await screen.findByRole('navigation', { name: 'Primary workspace navigation' })
+    );
+    await user.click(nav.getByRole('button', { name: 'Artifacts' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'Artifacts' })).toBeVisible();
+    expect(nav.getByRole('button', { name: 'Artifacts' })).toHaveAttribute('aria-current', 'page');
     expect(screen.queryByText(/not yet backed by the kernel/i)).not.toBeInTheDocument();
-    const nav = screen.getByRole('navigation', { name: 'Primary workspace navigation' });
-    expect(within(nav).getByRole('button', { name: 'Artifacts' })).toBeInTheDocument();
-    expect(screen.getByText(ARTIFACT.title)).toBeInTheDocument();
+    expect(await screen.findByText(ARTIFACT.title)).toBeInTheDocument();
     expect(screen.getByText('Report · v1')).toBeInTheDocument();
     expect(screen.getByText('File · v1')).toBeInTheDocument();
     expect(screen.queryByText(PREVIEW_BODY)).not.toBeInTheDocument();

@@ -471,7 +471,11 @@ function createDeferred<T>() {
 }
 
 /** Build a fake CoreClient; per-test overrides replace individual methods. */
-function makeClient(operations: OperationOverrides = {}, core: CoreOverrides = {}): CoreClient {
+function makeClient(
+  operations: OperationOverrides = {},
+  core: CoreOverrides = {},
+  workspaces: (typeof WORKSPACE | typeof WORKSPACE_B)[] = [WORKSPACE]
+): CoreClient {
   return {
     core: {
       meta: vi.fn().mockResolvedValue({}),
@@ -506,7 +510,7 @@ function makeClient(operations: OperationOverrides = {}, core: CoreOverrides = {
         core['workspace.list'] ??
         operations['workspace.list'] ??
         vi.fn().mockResolvedValue({
-          items: [WORKSPACE].map((workspace) => ({
+          items: workspaces.map((workspace) => ({
             membershipStatus: 'active' as const,
             accessCause: 'membership' as const,
             workspace,
@@ -689,20 +693,30 @@ beforeEach(() => {
 describe('Workspace changes', () => {
   it('is a reachable selected-Workspace surface that projects every Sync collection as summaries', async () => {
     const user = userEvent.setup();
-    const client = makeClient();
-    renderApp('/workspace-changes', client);
-
+    const client = makeClient(
+      {
+        'conversation.navigation': vi.fn().mockResolvedValue({ items: [] }),
+        'attention.list': vi.fn().mockResolvedValue({ items: [] }),
+      },
+      {},
+      [WORKSPACE_B, WORKSPACE]
+    );
+    let pathname = '';
+    renderApp('/first-run', client, (next) => {
+      pathname = next;
+    });
+    expect(await screen.findByRole('button', { name: WORKSPACE_B.name })).toHaveAttribute(
+      'aria-expanded',
+      'true'
+    );
+    await user.click(screen.getByRole('button', { name: `${WORKSPACE.name} options` }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Workspace changes' }));
     expect(
       await screen.findByRole('heading', { level: 1, name: 'Workspace changes' })
-    ).toBeInTheDocument();
+    ).toBeVisible();
+    expect(pathname).toBe('/workspace-changes');
     expect(screen.queryByText(/not yet backed by the kernel/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/doesn't exist/i)).not.toBeInTheDocument();
-
-    // B2: Workspace changes is a place in the Workspace group's ⋯ menu.
-    const [options] = await screen.findAllByRole('button', { name: / options$/ });
-    await userEvent.click(options!);
-    expect(await screen.findByRole('menuitem', { name: 'Workspace changes' })).toBeInTheDocument();
-    await userEvent.keyboard('{Escape}');
 
     const reviews = await screen.findByRole('region', { name: 'Reviews' });
     expect(within(reviews).getAllByText('docs/spec.md').length).toBeGreaterThan(0);

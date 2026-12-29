@@ -1292,19 +1292,19 @@ describe('Recovery and search', () => {
     const user = userEvent.setup();
     let pathname = '';
     const client = makeClient();
-    renderApp('/recovery', client, (next) => {
+    useWorkspaceStore.getState().setCurrentWorkspaceId(WORKSPACE_B.id);
+    renderApp('/first-run', client, (next) => {
       pathname = next;
     });
-
-    expect(await screen.findByRole('heading', { level: 1, name: 'Recovery' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: WORKSPACE_B.name })).toHaveAttribute(
+      'aria-expanded',
+      'true'
+    );
+    await user.click(screen.getByRole('button', { name: `${WORKSPACE.name} options` }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Recovery' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'Recovery' })).toBeVisible();
     expect(screen.queryByText(/not yet backed by the kernel/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/doesn't exist/i)).not.toBeInTheDocument();
-
-    // B2: Recovery is a place in the Workspace group's ⋯ menu.
-    const [options] = await screen.findAllByRole('button', { name: / options$/ });
-    await user.click(options!);
-    expect(await screen.findByRole('menuitem', { name: 'Recovery' })).toBeInTheDocument();
-    await user.keyboard('{Escape}');
 
     const workers = await screen.findByRole('region', { name: 'Interrupted workers' });
     expect(within(workers).getByText(INTERRUPTED_WORKER.diagnosticsSummary)).toBeInTheDocument();
