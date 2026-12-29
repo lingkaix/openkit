@@ -259,10 +259,19 @@ export function createWorkerProof() {
       instanceId: 'default',
     };
     const settings = await asOwner('config.read', { key });
+    assert.equal(
+      typeof settings.targetGeneration,
+      'string',
+      'config.read must return targetGeneration for workspace.settings'
+    );
+    assert.ok(
+      settings.targetGeneration.length > 0,
+      'workspace.settings targetGeneration must be non-empty'
+    );
     await asOwner('config.apply', {
       requestId: randomUUID(),
       key,
-      targetGeneration: 'golden-path',
+      targetGeneration: settings.targetGeneration,
       expectedRevisionId: settings.currentRevisionId,
       text: JSON.stringify({ ...settings.document, schemaVersion: 2, agents }),
       remove: false,

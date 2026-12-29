@@ -590,6 +590,33 @@ async function install(providerPort) {
   );
   const token = bootstrap.match(/Token: (okt_\S+)/)?.[1];
   assert.ok(token, 'Bootstrap delivered to the operator sink');
+  // Follow the landed stopped-server operator flow to configure the exact initial browser origin
+  // before first administrator bootstrap so owner sign-in succeeds without relaxing origin checks.
+  await command('app-stop-for-origin', 'docker', ['stop', 'golden-path-app']);
+  const originOutput = await command('set-browser-origin', 'docker', [
+    'run',
+    '--rm',
+    '--entrypoint',
+    'openkit-operator',
+    '--env',
+    'OPENKIT_CORE_MODE=server',
+    '--mount',
+    `type=bind,src=${data},dst=/data/openkit`,
+    goldenAppImage(),
+    'bootstrap',
+    'set-browser-origin',
+    '--data-root',
+    '/data/openkit',
+    '--origin',
+    appOrigin,
+    '--request-id',
+    randomUUID(),
+  ]);
+  const originSummary = JSON.parse(originOutput);
+  assert.equal(originSummary.status, 'completed', 'Initial browser origin must commit');
+  assert.equal(originSummary.origin, appOrigin, 'Initial browser origin must match appOrigin');
+  await command('app-start-after-origin', 'docker', ['start', 'golden-path-app']);
+  await health();
   const email = 'golden-path@example.invalid';
   const password = randomBytes(24).toString('hex');
   secrets.push(token, password);
@@ -608,13 +635,13 @@ async function install(providerPort) {
   bearer = admin.token;
   assert.match(bearer ?? '', /^okt_/);
   secrets.push(bearer);
-  await publishSetup(providerPort);
+  ownerCookie = await signInOwner(email, password);
+  await publishSetup(providerPort, { cookie: ownerCookie, origin: appOrigin });
   await operation('nanohost.enroll', {
     hostId: 'golden-path',
     targetSlot: 'A',
     expiresAt: new Date(Date.now() + 3600_000).toISOString(),
   });
-  ownerCookie = await signInOwner(email, password);
   if (process.env.IMAGES === 'build') {
     const archive = path.join(process.env.RUNNER_TEMP, 'golden-worker.oci.tar');
     const index = JSON.parse(await command('worker-index', 'tar', ['-xOf', archive, 'index.json']));
@@ -635,12 +662,21 @@ async function install(providerPort) {
 /** Publishes one standing configuration document through Core over its current head. */
 async function applyConfig(key, change, reason, credentials) {
   const current = await operation('config.read', { key }, true, credentials);
+  assert.equal(
+    typeof current.targetGeneration,
+    'string',
+    `config.read must return targetGeneration for ${key.kind}`
+  );
+  assert.ok(
+    current.targetGeneration.length > 0,
+    `targetGeneration must be non-empty for ${key.kind}`
+  );
   return operation(
     'config.apply',
     {
       requestId: randomUUID(),
       key,
-      targetGeneration: 'golden-path',
+      targetGeneration: current.targetGeneration,
       expectedRevisionId: current.currentRevisionId,
       text: JSON.stringify(change(current.document)),
       remove: false,
@@ -659,7 +695,7 @@ const serverKey = (kind, instanceId = 'default') => ({
 });
 
 /** The App origin, the default Agent and the runner model stub, as an operator publishes them. */
-async function publishSetup(providerPort) {
+async function publishSetup(providerPort, credentials) {
   await applyConfig(
     serverKey('server.runtime'),
     (document) => ({
@@ -668,7 +704,8 @@ async function publishSetup(providerPort) {
       server: { ...document?.server, publicBaseUrl: appServer.publicBaseUrl },
       defaults: { ...document?.defaults, defaultAgentId: 'agent_pi' },
     }),
-    'Golden path App origin and default Agent'
+    'Golden path App origin and default Agent',
+    credentials
   );
   await applyConfig(
     serverKey('provider', 'golden'),
@@ -688,7 +725,8 @@ async function publishSetup(providerPort) {
       },
       credentialSource: { kind: 'none' },
     }),
-    'Golden path runner model stub'
+    'Golden path runner model stub',
+    credentials
   );
   await applyConfig(
     serverKey('gateway'),
@@ -706,7 +744,8 @@ async function publishSetup(providerPort) {
         },
       ],
     }),
-    'Golden path routes the core model to the stub'
+    'Golden path routes the core model to the stub',
+    credentials
   );
 }
 
@@ -1181,13 +1220,26 @@ async function run() {
     const administrationTurn = await endOfTurn('administration', administrationObserved);
     assert.equal(administrationTurn.status, 'completed', 'administration must complete');
     const w1 = await workspace('Golden path W1 before activation');
-    const file = await operation('runtime.file-read', { id: 'agents/pi.agent.jsonc' });
+    const agentConfig = await operation('config.read', { key: serverKey('agent', 'agent_pi') });
+    assert.equal(
+      typeof agentConfig.currentRevisionId,
+      'string',
+      'config.read must return currentRevisionId for agent_pi'
+    );
+    assert.equal(
+      typeof agentConfig.targetGeneration,
+      'string',
+      'config.read must return targetGeneration for agent_pi'
+    );
     const preparationRequestId = randomUUID();
     const accepted = await operation('worker-environment.prepare', {
       administrationThreadId: administration.receivingThreadId,
       requestId: preparationRequestId,
       target: { kind: 'agent', agentId: 'agent_pi' },
-      configuration: { fileId: file.file.id, expectedRevision: file.file.revision },
+      configuration: {
+        targetGeneration: agentConfig.targetGeneration,
+        expectedRevision: agentConfig.currentRevisionId,
+      },
       declaration: {
         kind: 'reference',
         ref: `ghcr.io/lingkaix/openkit-worker-runtimes@${process.env.WORKER_DIGEST}`,
