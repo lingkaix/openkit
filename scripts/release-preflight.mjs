@@ -114,7 +114,7 @@ export function validateReleasePreflight(input, { predecessor = readPublishedPre
       if (facts.forwardMigration) readReleaseNotesInput(repoRoot, sourceTag);
     }
   }
-  validatePortableReleaseInputs(repoRoot);
+  validatePortableReleaseInputs(repoRoot, input.promotionSourceTag);
   validateNanoHostReleaseInputs(repoRoot);
   const releaseImages = validateImageManifest(repoRoot, Boolean(input.requireReleaseImageDigests));
 
@@ -602,24 +602,16 @@ export function validateCandidateQualification(qualification, { tag, source, ass
   }
 }
 
-/**
- * Verifies that the portable release inputs exist and the bundled CLI remains executable.
- *
- * @param {string} repoRoot Repository root.
- */
-function validatePortableReleaseInputs(repoRoot) {
-  for (const path of [
-    'LICENSE',
-    'skills/openkit-ops/scripts/openkit',
-    'skills/openkit-ops/SKILL.md',
-  ]) {
+/** Promotion verifies the downloaded CLI in verifyOperationsSkillArchive without rebuilding it. */
+function validatePortableReleaseInputs(repoRoot, promotionSourceTag) {
+  for (const path of ['LICENSE', 'skills/openkit-ops/SKILL.md']) {
     assertRelativeExistingPath(repoRoot, path, 'Portable release input');
   }
-  if ((statSync(join(repoRoot, 'skills/openkit-ops/scripts/openkit')).mode & 0o111) === 0) {
-    throw new Error(
-      'Bundled administrator CLI must be executable: skills/openkit-ops/scripts/openkit'
-    );
-  }
+  if (promotionSourceTag) return;
+  const cli = 'skills/openkit-ops/scripts/openkit';
+  assertRelativeExistingPath(repoRoot, cli, 'Portable release input');
+  if ((statSync(join(repoRoot, cli)).mode & 0o111) === 0)
+    throw new Error(`Bundled administrator CLI must be executable: ${cli}`);
 }
 
 /** Parses the supported OpenShell release and its external artifact identities. */

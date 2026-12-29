@@ -202,6 +202,21 @@ test('release preflight rejects an unpinned app base image', () => {
   );
 });
 
+test('stable promotion admits the published Skill without a checkout CLI', (t) => {
+  const repoRoot = makeReleaseFixture({ omitCli: true });
+  t.after(() => rmSync(repoRoot, { recursive: true, force: true }));
+  const promotionSourceTag = 'v0.0.1-rc.1';
+  const result = validateReleasePreflight({
+    repoRoot,
+    repository: 'notrucked/openkit',
+    tag: 'v0.0.1',
+    sha: 'a'.repeat(40),
+    requirePrerelease: true,
+    promotionSourceTag,
+  });
+  assert.equal(result.promotionSourceTag, promotionSourceTag);
+});
+
 test('release preflight rejects a missing administrator executable', () => {
   const repoRoot = makeReleaseFixture({ omitCli: true });
   assert.throws(
