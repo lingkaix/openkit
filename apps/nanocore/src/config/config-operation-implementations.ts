@@ -112,37 +112,21 @@ async function resolveAdmittedConfigAuthority(
   services: CoreServices,
   actor: Actor,
   context: AdmittedOperationContext,
-  request:
-    | ConfigScopeAuthorityRequest
-    | {
-        readonly operation:
-          | 'config.export'
-          | 'config.bundle-export'
-          | 'config.bundle-apply'
-          | 'runtime.tls-renew';
-      }
+  request: ConfigScopeAuthorityRequest | { readonly operation: 'runtime.tls-renew' }
 ): Promise<AdmittedConfigAuthority> {
   if (context.configAuthority) return context.configAuthority;
   const owner = { dataRoot: services.dataRoot };
   const actorInput = authorityActorFromActor(actor);
-  let requirement: ResolvedConfigScopeAuthority;
-  switch (request.operation) {
-    case 'config.export':
-    case 'config.bundle-export':
-    case 'config.bundle-apply':
-    case 'runtime.tls-renew':
-      requirement = {
-        effect: 'evaluate',
-        target: { kind: 'server' },
-        policyOperation: 'api.call',
-        mutating:
-          request.operation === 'config.bundle-apply' || request.operation === 'runtime.tls-renew',
-      };
-      break;
-    default:
-      requirement = resolveConfigScopeAuthority(request, actor.userId);
-      break;
-  }
+  const requirement: ResolvedConfigScopeAuthority =
+    request.operation === 'runtime.tls-renew'
+      ? {
+          effect: 'evaluate',
+          requireServerAdmin: true,
+          target: { kind: 'server' },
+          policyOperation: 'api.call',
+          mutating: true,
+        }
+      : resolveConfigScopeAuthority(request, actor.userId);
   const selector =
     requirement.effect === 'evaluate' && requirement.target.kind === 'workspace'
       ? {
@@ -457,6 +441,7 @@ export function createConfigOperationImplementations(
       const actor = publicOperationActor(context);
       await resolveAdmittedConfigAuthority(services, actor, context, {
         operation: 'config.export',
+        key: input.key,
       });
       const target = await resolveScopeTarget(
         dataRoot,
@@ -920,6 +905,8 @@ export function createConfigOperationImplementations(
       const actor = publicOperationActor(context);
       await resolveAdmittedConfigAuthority(services, actor, context, {
         operation: 'config.bundle-export',
+        scopeKind: input.scopeKind,
+        ownerId: input.ownerId,
       });
       const target = await resolveScopeTarget(
         dataRoot,
@@ -953,6 +940,9 @@ export function createConfigOperationImplementations(
       if (input.dryRun) {
         await resolveAdmittedConfigAuthority(services, actor, context, {
           operation: 'config.bundle-apply',
+          scopeKind: input.scopeKind,
+          ownerId: input.ownerId,
+          dryRun: true,
         });
         const target = await resolveScopeTarget(
           dataRoot,

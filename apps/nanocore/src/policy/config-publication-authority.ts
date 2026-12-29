@@ -516,20 +516,21 @@ function currentAuthority(ctx: StorageReadContext, input: ConfigPublicationAutho
   const requirement: ResolvedConfigScopeAuthority =
     operation === 'config.apply'
       ? resolveConfigScopeAuthority({ operation: 'config.apply', key: key! }, actor.userId)
-      : {
-          effect: 'evaluate',
-          target: { kind: 'server' },
-          policyOperation: 'api.call',
-          mutating: true,
-        };
+      : resolveConfigScopeAuthority(
+          { operation: 'config.bundle-apply', scopeKind, ownerId, dryRun: false },
+          actor.userId
+        );
   if (requirement.effect === 'deny') refuse(requirement.check);
-  const { target, policyOperation: action } = requirement;
-  const authInput = readProductAuthInput(reader, actor, target, action, true, now);
+  const { target, policyOperation: action, requireServerAdmin } = requirement;
+  const apiTarget = { kind: 'server' } as const;
+  const entryTarget = requireServerAdmin ? apiTarget : target;
+  const entryAction = requireServerAdmin ? 'api.call' : action;
+  const entryInput = readProductAuthInput(reader, actor, entryTarget, entryAction, true, now);
   if (
-    !authInput.facts.activeUser ||
-    !authInput.facts.credential.current ||
-    authInput.facts.administrator !== caller.isDeploymentAdministrator ||
-    (target.kind === 'server' && !authInput.facts.administrator) ||
+    !entryInput.facts.activeUser ||
+    !entryInput.facts.credential.current ||
+    entryInput.facts.administrator !== caller.isDeploymentAdministrator ||
+    (requireServerAdmin && !entryInput.facts.administrator) ||
     !isDeepStrictEqual(
       actorRef,
       actor.kind === 'token'
@@ -539,11 +540,22 @@ function currentAuthority(ctx: StorageReadContext, input: ConfigPublicationAutho
     !permitsNativeEntryInTx(core, actor, operation, key ? { key } : { scopeKind })
   )
     refuse('config-publication-caller');
-  const kernel = evaluateWithClientAuthority(
-    authInput,
-    readClientAuthorityInputs(reader, actor, target, action, true, now),
+  const entry = evaluateWithClientAuthority(
+    entryInput,
+    readClientAuthorityInputs(reader, actor, entryTarget, entryAction, true, now),
     { serverPolicy }
   );
+  if (entry.effect !== 'allow') {
+    refuse(requireServerAdmin ? 'config-publication-entry' : 'config-publication-authority');
+  }
+  const kernel =
+    requireServerAdmin && target.kind !== 'server'
+      ? evaluateWithClientAuthority(
+          readProductAuthInput(reader, actor, target, action, true, now),
+          readClientAuthorityInputs(reader, actor, target, action, true, now),
+          { serverPolicy }
+        )
+      : entry;
   if (kernel.effect !== 'allow') refuse('config-publication-authority');
   const evaluatedRules = buildEvaluatedRulesOrUndefined(evaluatedRulesOfKernelDecision(kernel));
   return {
