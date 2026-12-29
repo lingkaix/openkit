@@ -759,6 +759,8 @@ export function createActionCalls(
       });
     };
     let writeRecorded = false;
+    // An adapter may reduce an admission refusal to a generic denial. Keep only our own stop.
+    let loginStopped = false;
     const current = {
       ...context,
       recheckAdmission: async () => {
@@ -778,6 +780,7 @@ export function createActionCalls(
           throw stale();
         if (live.resolved.loginRequired) {
           if (context.kind === 'worker') await reviewWorker(true);
+          loginStopped = true;
           throw new ActionLoginRequiredError(writeRecorded ? 'unknown' : 'failed');
         }
       },
@@ -852,7 +855,24 @@ export function createActionCalls(
             audited,
             activeWrites,
             approved?.requestId
-          ));
+          )
+    ).catch(async (error: unknown) => {
+      if (!loginStopped && !(error instanceof ActionLoginRequiredError)) throw error;
+      const unknown =
+        operation === 'action.call' &&
+        (writeRecorded ||
+          !(error instanceof OperationError) ||
+          error.code === 'outcome_unknown' ||
+          error.code === 'recovery_required');
+      try {
+        await current.recheckAdmission();
+      } catch (refusal) {
+        if (refusal instanceof ActionLoginRequiredError)
+          throw new ActionLoginRequiredError(unknown ? 'unknown' : 'failed');
+        if (!unknown) throw refusal;
+      }
+      throw unknown ? recovery() : stale();
+    });
     await current.recheckAdmission();
     return result;
   }

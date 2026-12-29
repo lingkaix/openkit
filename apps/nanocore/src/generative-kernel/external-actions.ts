@@ -29,6 +29,7 @@ import {
 } from '../capability/usage-ledger.js';
 import {
   mcpCallFailure,
+  mcpCredentialRefused,
   mcpDeliveryRecorder,
   type WorkerMcpGateway,
   WorkerMcpGatewayCallError,
@@ -47,7 +48,7 @@ import {
 } from '../catalog/connector-review.js';
 import { hiddenServerMcpIds, mcpTransportFromDeclaration } from '../catalog/resource-catalog.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { OperationError } from '../operation-error.js';
+import { ActionLoginRequiredError, OperationError } from '../operation-error.js';
 import type { ActionAuthorityTarget } from '../policy/policy-port.js';
 import {
   inspectConnectorGrant,
@@ -798,6 +799,15 @@ function buildPersonMcpGatewayServer(
   };
 }
 
+/** A local Vault refusal can race the last admission. Only a fresh authorized decision can explain it. */
+async function credentialRefusal(
+  context: AdmittedOperationContext,
+  error: unknown
+): Promise<never> {
+  await context.recheckAdmission?.();
+  throw error;
+}
+
 /** Verifies the live server still advertises the exact accepted tool definition (10s cache bound). */
 async function verifyLiveToolDefinition(
   gateway: Pick<WorkerMcpGateway, 'listTools'>,
@@ -935,12 +945,12 @@ async function prepareMcpActionCall(
         callId,
         actor: context.actorRef,
         ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
-      });
+      }).catch((error: unknown) => credentialRefusal(context, error));
       const recheckAdmission = async () => {
         await context.recheckAdmission?.();
         const fresh = await findPinnedMcpAction(runtime, input, context);
         if (!fresh || fresh.tool.effect !== effect) throw externalActionNotFound();
-        await credentials.check();
+        await credentials.check().catch((error: unknown) => credentialRefusal(context, error));
       };
       await recheckAdmission();
 
@@ -962,7 +972,12 @@ async function prepareMcpActionCall(
           : {}),
       };
 
-      await verifyLiveToolDefinition(gateway, connection, resolved.tool, recordDelivery);
+      await verifyLiveToolDefinition(gateway, connection, resolved.tool, recordDelivery).catch(
+        (error: unknown) => {
+          if (mcpCredentialRefused(error)) return credentialRefusal(context, error);
+          throw error;
+        }
+      );
 
       return {
         connection,
@@ -1061,6 +1076,7 @@ export async function executeMcpActionRead(
       errorCode,
       ...gatewayFailureDetails(error),
     }).catch(() => undefined);
+    if (mcpCredentialRefused(error)) await context.recheckAdmission?.();
     if (isUnknown) {
       throw new OperationError(
         'outcome_unknown',
@@ -1170,6 +1186,15 @@ export async function executeMcpActionWrite(
       errorCode,
       ...gatewayFailureDetails(error),
     }).catch(() => undefined);
+    if (mcpCredentialRefused(error)) {
+      try {
+        await context.recheckAdmission?.();
+      } catch (refusal) {
+        if (refusal instanceof ActionLoginRequiredError)
+          throw new ActionLoginRequiredError(notContacted ? 'failed' : 'unknown');
+        if (notContacted) throw refusal;
+      }
+    }
     if (notContacted) {
       throw new OperationError(
         'action_not_run',
@@ -1252,7 +1277,7 @@ export async function executeConnectorActionRead(
       actor: context.actorRef,
       ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
       launchId: lineage?.launchId ?? null,
-    });
+    }).catch((error: unknown) => credentialRefusal(context, error));
     const recheckAdmission = async () => {
       await context.recheckAdmission?.();
       const catalog = await readServerCatalogOffMain(
@@ -1264,7 +1289,7 @@ export async function executeConnectorActionRead(
       if (!actionRegistry.connectorStillBound(() => catalog, pin)) {
         throw externalActionNotFound();
       }
-      await credentials.check();
+      await credentials.check().catch((error: unknown) => credentialRefusal(context, error));
     };
     const exchangeFn = runtime.connectorExchange ?? globalThis.fetch;
     let exchangeEntered = false;
@@ -1385,7 +1410,7 @@ export async function executeConnectorActionWrite(
     actor: context.actorRef,
     ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
     launchId: lineage?.launchId ?? null,
-  });
+  }).catch((error: unknown) => credentialRefusal(context, error));
   const recheckAdmission = async () => {
     await context.recheckAdmission?.();
     const catalog = await readServerCatalogOffMain(
@@ -1397,7 +1422,7 @@ export async function executeConnectorActionWrite(
     if (!actionRegistry.connectorStillBound(() => catalog, pin)) {
       throw externalActionNotFound();
     }
-    await credentials.check();
+    await credentials.check().catch((error: unknown) => credentialRefusal(context, error));
   };
   await recheckAdmission();
 

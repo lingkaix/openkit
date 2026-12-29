@@ -36,14 +36,17 @@ export type WorkerMcpServerHealth = 'inactive' | 'starting' | 'ready' | 'degrade
 /** Upstream effect certainty attached to a failed MCP tool call. */
 export type WorkerMcpUpstreamEffect = 'not-contacted' | 'contacted' | 'unknown';
 
-/** Numeric failure facts only; upstream bodies and tool content never enter Audit or logs. */
+/** Only local refusal and size or status evidence. No upstream bodies or Tool content. */
 interface WorkerMcpFailureDiagnostics {
+  readonly credentialRefused?: true;
   readonly upstreamHttpStatus?: number;
   readonly refusedResultBytes?: number;
 }
 
 /** Typed MCP tool failure carrying the upstream effect boundary result. */
 export class WorkerMcpGatewayCallError extends WorkerControlGatewayError {
+  /** A local Vault check stopped this request. No service response can set this. */
+  public readonly credentialRefused?: true;
   /** Whether caller cancellation caused this failure. */
   public readonly cancelled: boolean;
   /** Whether gateway-only credentials definitely reached their configured transport sink. */
@@ -69,6 +72,7 @@ export class WorkerMcpGatewayCallError extends WorkerControlGatewayError {
     super(code, message, status, options);
     this.name = 'WorkerMcpGatewayCallError';
     this.cancelled = cancelled;
+    if (diagnostics.credentialRefused) this.credentialRefused = true;
     this.credentialsMaterialized = credentialsMaterialized;
     this.upstreamEffect = upstreamEffect;
     if (diagnostics.upstreamHttpStatus !== undefined)
@@ -1084,13 +1088,16 @@ class McpExchange {
   }
 
   failure(error: WorkerControlGatewayError | OperationError, cancelled = false) {
-    const diagnostics = error instanceof WorkerMcpGatewayCallError ? error : undefined;
+    const diagnostics =
+      error instanceof WorkerMcpGatewayCallError || error instanceof McpCredentialRefusal
+        ? error
+        : undefined;
     return new WorkerMcpGatewayCallError(
       error.code,
       error.message,
       error.status,
       this.effect,
-      cancelled || diagnostics?.cancelled === true,
+      cancelled || (error instanceof WorkerMcpGatewayCallError && error.cancelled),
       this.delivered,
       diagnostics,
       { cause: error }
@@ -1099,7 +1106,18 @@ class McpExchange {
 }
 
 // The SDK wraps failures of its initial HTTP negotiation. Only unwrap our own local refusal.
-class McpCredentialRefusal extends OperationError {}
+class McpCredentialRefusal extends OperationError {
+  readonly credentialRefused = true;
+}
+
+/** Only a local refusal warrants checking for an authorized login stop. */
+export function mcpCredentialRefused(error: unknown) {
+  return (
+    error instanceof McpCredentialRefusal ||
+    (error instanceof WorkerMcpGatewayCallError && error.credentialRefused === true)
+  );
+}
+
 function credentialCause(error: unknown) {
   return error instanceof Error && error.cause instanceof McpCredentialRefusal
     ? error.cause
@@ -1397,7 +1415,9 @@ function normalizeMcpCallError(
       error.message,
       error.status,
       upstreamEffect,
-      cancelled
+      cancelled,
+      false,
+      error instanceof McpCredentialRefusal ? error : {}
     );
   }
   if (isMcpTimeout(error)) {
