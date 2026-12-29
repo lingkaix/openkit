@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import {
+  type Caller,
   type Core,
   disposeCores,
   mergeBootConfig,
@@ -57,7 +58,7 @@ async function setAdditionalIdentityIds(
   await mergeBootConfig(dataRoot, { nanohost: { ...nanohost, additionalIdentityIds } });
 }
 
-async function postureCodes(core: Core, session: string): Promise<string[]> {
+async function postureCodes(core: Core, session: Caller): Promise<string[]> {
   const report = ok(await core.call('diagnostics.security-posture', {}, session)) as {
     findings: { code: string }[];
   };
