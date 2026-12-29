@@ -277,7 +277,6 @@ it('never expands a custom, local, or non-official baseUrl profile into a preset
   );
   expect(missingPresetCore!.routes).toEqual([]);
   expect(missingPresetCore!.preset?.missingPreset).toBe(true);
-  expect(missingPresetCore!.preset?.emptyReason).toContain('model-presets.jsonc');
 
   // When only custom/non-official profiles exist, a preset tier call fails 503 with zero Provider contact,
   // while an explicit authored route member can still reach the custom profile.

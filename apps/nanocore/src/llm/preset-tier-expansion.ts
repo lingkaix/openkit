@@ -46,7 +46,6 @@ export interface PresetTierExpansion {
   readonly lookedForProviders: readonly string[];
   /** Per-entry active/unused status from the same pass that builds `members`. */
   readonly presetEntries: readonly PresetEntryDiagnostic[];
-  /** True when `DATA_ROOT/config/model-presets.jsonc` is absent. */
   readonly missingPreset: boolean;
   /** Human-readable explanation when `members` is empty. */
   readonly emptyReason?: string | undefined;
@@ -190,7 +189,6 @@ export function expandPresetTierRoutes(input: {
       lookedForProviders: [],
       presetEntries: [],
       missingPreset: true,
-      emptyReason: `Model preset file DATA_ROOT/config/model-presets.jsonc is missing for tier ${input.tierId}. Create DATA_ROOT/config/model-presets.jsonc or configure explicit routes in DATA_ROOT/config/gateway.jsonc.`,
     };
   }
 

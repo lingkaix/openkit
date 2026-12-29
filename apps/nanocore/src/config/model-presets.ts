@@ -1,5 +1,4 @@
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { type ModelPresetsConfig, ModelPresetsConfigSchema } from '@openkit/config-schema';
 import { readRetainedV1 } from '@openkit/protocol';
 import {
@@ -202,11 +201,6 @@ export function parseModelPresetsJsonc(
     );
   }
   return value as Record<string, unknown>;
-}
-
-/** Returns the canonical `model-presets.jsonc` path under one Data Root. */
-export function modelPresetsConfigPath(dataRoot = 'data'): string {
-  return join(dataRoot, 'config', 'model-presets.jsonc');
 }
 
 /**
