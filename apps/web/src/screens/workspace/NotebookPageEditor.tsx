@@ -1,7 +1,6 @@
 import { ApiCallError, type CoreClient, createRequestId } from '@openkit/core-client';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
-import { TextField as AriaTextField, Label, TextArea } from 'react-aria-components';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { ActionButton, Button, DiffView, InlineAlert, Picker, TextField } from '../../primitives';
 import { workspaceKeys } from './data';
@@ -121,19 +120,6 @@ export function NotebookPageEditor(props: NotebookPageEditorProps) {
         Source access and keeps the earlier revision. Archive keeps the page available without
         retrieval.
       </p>
-      <AriaTextField
-        value={content}
-        onChange={setContent}
-        isDisabled={blocked || frozen}
-        isInvalid={pageTooLarge}
-        className="flex flex-col gap-1"
-      >
-        <Label className="ok-field-label text-fg-muted">Page text/Markdown</Label>
-        <TextArea
-          rows={12}
-          className="rounded-ok border border-border bg-card p-3 font-mono text-sm text-fg outline-none focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
-        />
-      </AriaTextField>
       <Picker
         label="Page state"
         items={PAGE_STATE_OPTIONS}

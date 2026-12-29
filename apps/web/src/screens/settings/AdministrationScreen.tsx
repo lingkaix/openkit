@@ -1131,18 +1131,6 @@ function EnvironmentPreparation({
                   onSelectionChange={(key) => setSelectedThreadId(String(key))}
                 />
               )}
-              <label className="flex flex-col gap-1 ok-field-label text-fg-muted">
-                Successor Turn prompt
-                <textarea
-                  aria-label="Successor Turn prompt"
-                  value={prompt}
-                  disabled={preparing}
-                  onChange={(event) => setPrompt(event.target.value)}
-                  placeholder="Write the exact prompt for the ordinary successor Turn"
-                  rows={3}
-                  className="w-full resize-y rounded-ok border border-border bg-card px-3 py-2 text-sm font-normal text-fg outline-none placeholder:text-fg-muted focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed"
-                />
-              </label>
             </div>
           ) : null}
           {!administrationThreadId ? (

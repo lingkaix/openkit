@@ -14,7 +14,6 @@ import {
   useRef,
   useState,
 } from 'react';
-import { TextField as AriaTextField, Label, TextArea } from 'react-aria-components';
 import { useSearchParams } from 'react-router-dom';
 import {
   ActionButton,
@@ -1181,34 +1180,6 @@ function parseObject(content: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-/** Accessible technical draft editor, using the existing token and React Aria grammar. */
-function JsonDraft({
-  label,
-  value,
-  onChange,
-  disabled,
-}: {
-  label: string;
-  value: string;
-  onChange: (value: string) => void;
-  disabled: boolean;
-}) {
-  return (
-    <AriaTextField
-      value={value}
-      onChange={onChange}
-      isDisabled={disabled}
-      className="flex min-w-0 flex-col gap-1"
-    >
-      <Label className="ok-field-label text-fg-muted">{label}</Label>
-      <TextArea
-        spellCheck={false}
-        className="min-h-32 w-full rounded-ok border border-border bg-sunken p-3 font-mono text-xs text-fg outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
-      />
-    </AriaTextField>
-  );
-}
-
 function tryParseRoutes(draft: string): Array<Record<string, unknown>> | null {
   const errors: ParseError[] = [];
   const value: unknown = parse(draft, errors, { allowTrailingComma: true });
@@ -1842,14 +1813,6 @@ function GatewayEditor({
               <summary className="cursor-pointer text-sm text-fg">
                 {target.type === 'metadata' ? 'Extension source' : 'Route source'}
               </summary>
-              <JsonDraft
-                label={
-                  target.type === 'metadata' ? 'Extension metadata JSON' : 'Ordered routes JSON'
-                }
-                value={fields.draft}
-                onChange={(draft) => edit({ draft })}
-                disabled={fields.masked || disconnected || save.isPending}
-              />
             </details>
           ) : null}
           {target.type === 'routing' ? (
