@@ -1,0 +1,8 @@
+[
+  {
+    "scope": "production",
+    "literal": "host-readiness-seq:${targetId}:${physicalEpoch}:",
+    "allowedModules": [],
+    "message": "storeless Host readiness sequence. Include the receipt store."
+  }
+]

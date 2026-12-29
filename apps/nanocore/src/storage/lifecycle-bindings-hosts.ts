@@ -164,7 +164,7 @@ export function maxHostReadinessSequence(
   receiptStoreId: string,
   physicalEpoch: string
 ): number {
-  const scoped = maxSequenceForPrefix(
+  return maxSequenceForPrefix(
     tx,
     `host-readiness-seq:${targetId}:${receiptStoreId}:${physicalEpoch}:`
   );
