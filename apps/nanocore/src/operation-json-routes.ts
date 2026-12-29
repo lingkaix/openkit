@@ -170,7 +170,6 @@ const VAULT_SECRET_BODY_LIMITED_OPERATIONS: ReadonlySet<string> = new Set([
   'vault.server-mcp-secret-create',
   'vault.server-mcp-secret-rotate',
 ]);
-const VAULT_SECRET_MAX_BODY_BYTES = 512 * 1024;
 
 /** Reads JSON, enforcing pre-parse byte limits on bounded operations including bodies without Content-Length. */
 async function readOperationBody(
