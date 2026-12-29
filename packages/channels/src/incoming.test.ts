@@ -65,11 +65,23 @@ function setup() {
 it('shares one pending result, rejects changed input and replays a permanent receipt across sessions', async () => {
   const { dir, incoming, files, submit, start } = setup();
   const first = incoming.receive('bot', message, now);
-  expect(incoming.receive('bot', message, now)).toBe(first);
+  const duplicate = incoming.receive('bot', message, now);
+  expect(duplicate).toBe(first);
   expect(await incoming.receive('bot', { ...message, text: 'changed' }, now)).toMatchObject({
     code: -32005,
   });
   expect(await first).toEqual({});
+  expect(await duplicate).toEqual({});
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(submit).toHaveBeenCalledWith(
+    expect.objectContaining({
+      message: message.id,
+      place: message.place,
+      sender: message.sender,
+      text: message.text,
+      generation: 4,
+    })
+  );
   const later = now + 8 * 86400000;
   files.compact(later, new Set());
   const reopened = start(new ChannelFiles(dir, later));
@@ -81,6 +93,18 @@ it('shares one pending result, rejects changed input and replays a permanent rec
   const history = readFileSync(join(dir, 'messages.jsonl'), 'utf8');
   for (const value of [message.id, message.text, message.sender, message.place])
     expect(history.includes(value)).toBe(false);
+});
+
+it('returns the same retry outcome to concurrent arrivals without submitting twice', async () => {
+  const { incoming, submit } = setup();
+  submit.mockResolvedValueOnce('later');
+  const first = incoming.receive('bot', message, now);
+  const duplicate = incoming.receive('bot', { ...message }, now);
+  expect(await Promise.all([first, duplicate])).toMatchObject([
+    { code: -32004, message: 'later' },
+    { code: -32004, message: 'later' },
+  ]);
+  expect(submit).toHaveBeenCalledTimes(1);
 });
 
 it('reuses the request saved before submission, not a new one after a crash', async () => {
