@@ -14,7 +14,7 @@ import {
   ThreadSchema,
 } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { type ReactNode, useState } from 'react';
 import { MemoryRouter } from 'react-router-dom';
@@ -330,6 +330,35 @@ describe('C1 independent clock witnesses through real SDK transport', () => {
     );
     expect(screen.getByText('Updated 0 s ago')).toBeInTheDocument();
   });
+  // DESIGN.md §9.12. Retained data reports the age of its last successful read.
+  it('shows two minutes of retained history after three missed refreshes despite clock skew', async () => {
+    const loaded = SERVER - 5 * MINUTE;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(loaded);
+    io.run = true;
+    const view = renderStream([new Date(SERVER).toISOString()]);
+    expect(await screen.findByText('Running a command · 40 min')).toBeVisible();
+    await waitFor(() => expect(view.queryClient.isFetching()).toBe(0));
+    io.failTimeline = true;
+
+    for (const [elapsed, age] of [
+      [0, '0 s'],
+      [MINUTE, '1 min'],
+      [2 * MINUTE, '2 min'],
+    ] as const) {
+      clock.mockReturnValue(loaded + elapsed);
+      await act(async () => {
+        await expect(
+          view.queryClient.refetchQueries(
+            { queryKey: ['thread-timeline', WS, THREAD], type: 'active' },
+            { throwOnError: true }
+          )
+        ).rejects.toMatchObject({ status: 503 });
+      });
+      expect(await screen.findByText(`Updated ${age} ago`)).toBeVisible();
+      expect(screen.getByText(/Running a command/)).toBeVisible();
+    }
+  });
+
   it('accepts a fresh admitted sample after the local wall clock moves backwards', async () => {
     let local = SERVER + 5 * MINUTE;
     vi.spyOn(Date, 'now').mockImplementation(() => local);

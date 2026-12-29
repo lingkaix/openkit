@@ -4,12 +4,24 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ComponentProps } from 'react';
-import { MemoryRouter } from 'react-router-dom';
+import { Link, MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../../app/core-client';
 import { chatKeys } from '../data';
 import { ThreadStream } from '../ThreadStream';
+import {
+  approval,
+  client,
+  deferred,
+  Harness,
+  ITEM,
+  queryOwner,
+  THREAD,
+  TURN,
+  WS,
+} from './__fixtures__/tw57fix';
 import { eventPipe, type TimelineRead, timelineFixture } from './tw4fix2-fixture';
+import { anchorFromSearch, type TimelineAnchorRequest } from './window';
 
 // Owner: conversation_timeline, Two-level windows, Opening/Rendering, and Phone.
 // Doubles stop at Core Client operations; production query, stream, and renderer code stays real.
@@ -116,6 +128,16 @@ function mount(
   };
 }
 
+function ApprovalLink() {
+  const { search } = useLocation();
+  return (
+    <>
+      <Link to="?approvalRequest=approval-one">Open approval</Link>
+      <ThreadStream workspaceId={WS} threadId={THREAD} anchor={anchorFromSearch(search)} />
+    </>
+  );
+}
+
 describe('TW4FIX2 independent behavior regressions', () => {
   it.each(['approval-request', 'user-input-request', 'attention'] as const)(
     'focuses the resolved Item of an explicit %s link',
@@ -149,6 +171,49 @@ describe('TW4FIX2 independent behavior regressions', () => {
       await waitFor(() => expect(document.activeElement?.id).toBe(`timeline-item-${item.id}`));
     }
   );
+
+  // DESIGN.md §§3.3, 9.1, 10. The addressed read decides which request receives focus.
+  it('waits for the addressed approval before focusing a matching loaded card', async () => {
+    const f = timelineFixture(WS, THREAD);
+    const runs = [f.run(1, TURN, [f.detail(f.message(TURN, 'Begin')), f.detail(approval())])];
+    const pending = deferred<ReturnType<typeof f.page>>();
+    const read = vi.fn(async ({ anchor }: { anchor?: TimelineAnchorRequest }) => {
+      if (anchor?.kind === 'approval-request' && anchor.approvalRequestId === 'approval-one') {
+        return pending.promise;
+      }
+      return f.page(runs);
+    });
+    const api = client({
+      'thread.timeline': read,
+      'thread.dashboard': async () => f.dashboard(runs),
+    });
+    const cache = queryOwner();
+    clients.push(cache);
+
+    render(
+      <Harness api={api} cache={cache}>
+        <ApprovalLink />
+      </Harness>
+    );
+    expect(await screen.findByText('Publish the summary')).toBeVisible();
+    const link = screen.getByRole('link', { name: 'Open approval' });
+    await userEvent.setup().click(link);
+    await waitFor(() =>
+      expect(read).toHaveBeenCalledWith(
+        expect.objectContaining({
+          anchor: { kind: 'approval-request', approvalRequestId: 'approval-one' },
+        })
+      )
+    );
+    expect(screen.getByText('Publish the summary')).toBeVisible();
+    expect(link).toHaveFocus();
+
+    pending.resolve(f.page(runs, { anchor: { turnId: TURN, itemId: ITEM } }));
+    await waitFor(() => {
+      expect(document.activeElement).toContainElement(screen.getByText('Publish the summary'));
+      expect(document.activeElement).not.toContainElement(screen.getByText('Begin'));
+    });
+  });
 
   it.each([false, true])(
     'keeps the earlier link until the cached answer has a displayed run, displayed=%s',

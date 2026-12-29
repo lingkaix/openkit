@@ -163,13 +163,22 @@ describe('toast policy', () => {
   it('keeps earlier overflow objects when another thread arrives', () => {
     const rows = ['t1', 't2', 't3', 't4'].map((threadId) => decision(threadId, true, threadId));
     const desktop = stepToastPolicy(primed(), input(rows));
-    expect(desktop.visible[2]?.objectIds).toEqual(['t3', 't4']);
+    // DESIGN.md §9.10. Two individual notices and the overflow account for every decision once.
+    function expectOverflow(visible: typeof desktop.visible, hidden: string[]) {
+      const separate = visible.filter((toast) => !toast.overflow);
+      const overflow = visible.filter((toast) => toast.overflow);
+      expect(separate).toHaveLength(2);
+      expect(separate.flatMap((toast) => toast.objectIds).sort()).toEqual(['t1', 't2']);
+      expect(overflow).toHaveLength(1);
+      expect(overflow[0]?.objectIds.slice().sort()).toEqual(hidden);
+      expect(overflow[0]?.href).toBe('/needs-you');
+    }
+    expectOverflow(desktop.visible, ['t3', 't4']);
     const next = stepToastPolicy(
       desktop.session,
       input([...rows, decision('t5', true, 't5')], { now: 2_000 })
     );
-    const overflow = next.visible.find((toast) => toast.message.includes('more'));
-    expect(overflow?.objectIds).toEqual(expect.arrayContaining(['t3', 't4', 't5']));
+    expectOverflow(next.visible, ['t3', 't4', 't5']);
   });
 
   it('removes a visible toast when its source becomes denied and leaves the row', () => {

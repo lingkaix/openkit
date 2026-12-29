@@ -1,26 +1,32 @@
-import { allocateEntityId } from '@openkit/protocol';
 import { expect, it } from 'vitest';
+import { page, THREAD, WS } from './__fixtures__/tw57fix';
 import {
   clearDisplayedTimeline,
   getDisplayedTimeline,
   publishDisplayedTimeline,
   subscribeDisplayedTimeline,
 } from './displayed-timeline';
+import { holdFromResponse } from './window';
 
-// SF3: the React external-store snapshot cannot change silently for an equivalent payload.
-// Tickets still identify distinct stream claims; an old cleanup must not clear a newer claim.
-it('SF3 keeps an equivalent displayed snapshot stable or notifies its replacement', () => {
-  const payload = {
-    workspaceId: allocateEntityId('ws'),
-    threadId: allocateEntityId('th'),
-    data: null,
-  };
+// DESIGN.md §§3.3, 9.12, 10. Receipts follow the window currently on display.
+const windows = [
+  { phase: 'loading', data: null },
+  { phase: 'loaded', data: holdFromResponse(page('Current progress')) },
+];
+
+it.each(windows)('preserves the current $phase window through stale cleanup', ({ data }) => {
+  const payload = { workspaceId: WS, threadId: THREAD, data };
   let notifications = 0;
   const unsubscribe = subscribeDisplayedTimeline(() => {
     notifications += 1;
   });
   const tickets: ReturnType<typeof publishDisplayedTimeline>[] = [];
   try {
+    const previous = publishDisplayedTimeline({
+      ...payload,
+      data: holdFromResponse(page('Earlier progress')),
+    });
+    tickets.push(previous);
     const first = publishDisplayedTimeline(payload);
     tickets.push(first);
     const before = getDisplayedTimeline();
@@ -35,6 +41,8 @@ it('SF3 keeps an equivalent displayed snapshot stable or notifies its replacemen
     expect(after).toMatchObject(payload);
 
     // These controls must not contribute notifications to the earlier replacement decision.
+    clearDisplayedTimeline(previous);
+    expect(getDisplayedTimeline()).toEqual(payload);
     clearDisplayedTimeline(first);
     expect(
       getDisplayedTimeline(),
