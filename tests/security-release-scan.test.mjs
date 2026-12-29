@@ -164,3 +164,53 @@ test('published-source admission scans the exact source tree through the release
   );
   assert.equal(r.status, 0, r.stderr);
 });
+
+// .github/workflows/README.md, Security Checks. The subprocess may emit only fixed verdicts.
+function additions(r, event, terms = 'dummy.value\nsecond+sample') {
+  const input = join(r.dir, '.git/event.json');
+  writeFileSync(input, JSON.stringify(event));
+  const result = spawnSync(process.execPath, [join(root, 'scripts/check-public-added-lines.mjs')], {
+    cwd: r.dir,
+    encoding: 'utf8',
+    env: { PATH: process.env.PATH, GITHUB_EVENT_PATH: input, PUBLIC_ADDED_LINES_TERMS: terms },
+  });
+  assert.equal(result.stdout, '');
+  return { status: result.status, outcome: result.stderr.trim() };
+}
+
+test('private additions check each introduced commit and never reflect the path or text', (t) => {
+  const r = repository(t);
+  const path = join(r.dir, 'notes.md');
+  writeFileSync(path, 'unchanged dummy.value\n');
+  const before = r.commit('old stock');
+  const push = (after) => additions(r, { before, after, ref: 'refs/heads/dev' });
+  writeFileSync(path, 'unchanged dummy.value\ndummyXvalue\n');
+  assert.deepEqual(push(r.commit('clean edit')), { status: 0, outcome: '' });
+  unlinkSync(path);
+  assert.deepEqual(push(r.commit('remove stock')), { status: 0, outcome: '' });
+  writeFileSync(path, '++ SECOND+SAMPLE\n');
+  r.commit('listed addition');
+  unlinkSync(path);
+  const after = r.commit('remove the new line');
+  const blocked = { status: 1, outcome: 'Private addition detected' };
+  assert.deepEqual(push(after), blocked);
+  r.git('mv', 'README.md', 'dummy.value\n::warning::source');
+  const head = r.commit('rename');
+  r.git('checkout', '-q', after);
+  assert.deepEqual(additions(r, { before: after, after: head }), blocked);
+});
+
+test('missing configuration blocks every branch and missing history never passes', (t) => {
+  const r = repository(t);
+  const push = { before: r.base, after: r.base, ref: 'refs/heads/main' };
+  const unconfigured = {
+    status: 1,
+    outcome: 'Private additions check requires PUBLIC_ADDED_LINES_TERMS',
+  };
+  assert.deepEqual(additions(r, push, ''), unconfigured);
+  assert.deepEqual(additions(r, { ...push, ref: 'refs/heads/topic' }, '  '), unconfigured);
+  assert.deepEqual(additions(r, { ...push, before: '1'.repeat(40) }), {
+    status: 1,
+    outcome: 'Private additions check could not read the change',
+  });
+});

@@ -314,3 +314,19 @@ test('scheduled image scan is read-only, diagnostic, and declares digest-bound i
     );
   }
 });
+
+test('private additions use only the trusted checkout and expose the list only to the checker', () => {
+  const workflow = workflows.find(({ name }) => name === 'public-added-lines.yml')?.document;
+  assert.deepEqual(Object.keys(workflow.on).sort(), ['push']);
+  assert.deepEqual(workflow.on.push.branches, ['**']);
+  const [job] = Object.values(workflow.jobs);
+  readonly(workflow, job);
+  const [checkout, check] = steps(job);
+  assert.match(checkout.uses, /^actions\/checkout@[0-9a-f]{40}$/);
+  assert.equal(checkout.with.ref, `\${{ github.sha }}`);
+  assert.equal(checkout.with['persist-credentials'], false);
+  assert.equal(checkout.with['fetch-depth'], 0);
+  assert.equal(check.run, 'node scripts/check-public-added-lines.mjs');
+  assert.equal(check.env.PUBLIC_ADDED_LINES_TERMS, `\${{ secrets.PUBLIC_ADDED_LINES_TERMS }}`);
+  assert.equal(declaration(workflow).split('secrets.').length, 2);
+});

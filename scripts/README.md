@@ -77,6 +77,8 @@ With `--run -- <command>` it runs a test command and fails when a test was skipp
 
 ## Security Checks
 
+The [private additions workflow](../.github/workflows/README.md#security-checks) runs `check-public-added-lines.mjs` on added lines and new names in each introduced commit. It compares literals without regard to case and emits only fixed outcomes.
+
 `check-security.mjs` (`pnpm check:security`) is the entry point.
 
 - `--staged` looks at the staged content before a commit. `--base` and `--head` look at every pushed commit. `--release` looks at every file of one commit, at all lock files and at all workflows.
