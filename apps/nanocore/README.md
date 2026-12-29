@@ -13,6 +13,7 @@ NanoCore is the Core server of OpenKit. It keeps every durable record, decides w
 - [History](src/history/thread-timeline-items.ts) checks current Audit access and matches the Tool Item to its admission evidence before showing a Policy result.
 - NanoCore decides; a client only displays and asks. A NanoHost and a Worker report facts, and NanoCore decides what they mean.
 - A signed-in administrator can manage supply. [Identity](src/auth/README.md) explains when a Token needs the operations delegation.
+- [MCP discovery](src/capability/README.md) lets an administrator inspect a tool list through a temporary connection. Discovery grants no right to run a tool. The [runtime](src/runtime/README.md) opens the credentials for both discovery and ordinary calls.
 - The public schemas belong to [`@openkit/protocol`](../../packages/protocol/README.md) and [`@openkit/app-api-schemas`](../../packages/app-api-schemas/README.md), and the messages between Core and Workers to [`@openkit/worker-protocol`](../../packages/worker-protocol/README.md). NanoCore implements them and defines no shape of its own.
 - NanoCore starts no container. [NanoHost](../nanohost/README.md) runs the Sandboxes, and the [Worker Shim](../../packages/worker-shim/README.md) runs inside them.
 - The records of the Data Root are the source of truth. An index, a dashboard or a log is not.

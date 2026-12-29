@@ -57,6 +57,7 @@ import {
   type ProviderCredentialAuthorityChecker,
 } from '../providers/vault-credential-resolver.js';
 import { isRouteOn } from '../route-exposure.js';
+import { openBoundMcpCredentials } from '../runtime/team-tool-credentials.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { activeWorkspaceTargets } from '../storage/workspace-target.js';
 import type { ServerConnectorTarget } from '../vault/server-mcp-authority.js';
@@ -389,6 +390,7 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
         runtimeConfig,
         coreDb: { dataRoot },
         vaultUnlockState: vault,
+        openBoundMcpCredentials,
         closeServerMcpSessions,
       }),
       ...createProviderSubscriptionOperationImplementations({

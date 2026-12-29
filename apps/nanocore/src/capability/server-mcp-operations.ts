@@ -71,8 +71,10 @@ import {
 } from '../vault/server-mcp-authority.js';
 import { VaultGrantNarrowingError } from '../vault/vault-grants.js';
 import { getVaultGrantOffMain, getVaultReferenceOffMain } from '../vault/vault-storage.js';
-import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
-import { previewMcpDiscovery } from './mcp-discovery-preview.js';
+import {
+  type McpDiscoveryPreviewDependencies,
+  previewMcpDiscovery,
+} from './mcp-discovery-preview.js';
 
 type ServerMcpAdminOperationDefinitions = Omit<
   typeof SERVER_MCP_OPERATION_DEFINITIONS,
@@ -87,10 +89,7 @@ type ServerMcpAdminOperationDefinitions = Omit<
 >;
 
 /** Dependencies for off-Main Server MCP administration and connector catalog operations. */
-export interface ServerMcpOperationDependencies {
-  readonly dataRoot?: string | undefined;
-  readonly coreDb?: AuthorityDataRoot | undefined;
-  readonly vaultUnlockState?: VaultUnlockState | undefined;
+export interface ServerMcpOperationDependencies extends McpDiscoveryPreviewDependencies {
   readonly runtimeConfig?: Pick<RuntimeConfigManager, 'current'>;
   readonly closeServerMcpSessions?:
     | ((workspaceId?: string, serverId?: string) => Promise<void>)

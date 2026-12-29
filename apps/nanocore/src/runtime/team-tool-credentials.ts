@@ -229,76 +229,78 @@ export interface ConnectorCredentials {
   readonly delivered: () => Promise<void>;
 }
 
-/** Opened planned Vault grant values shared across Worker MCP, person MCP, and Connector callers. */
-interface OpenedPlannedVaultGrants {
-  readonly values: Readonly<Record<string, string>>;
-  readonly grantIds: readonly string[];
-  readonly credentialVersions: readonly {
-    readonly grantId: string;
-    readonly secretVersion: number;
-  }[];
-  readonly check: () => Promise<void>;
-  readonly delivered: () => Promise<void>;
+type CredentialOpening = {
+  readonly actor: ActorRef;
+  readonly delegatedBy?: AuditEvent['delegatedBy'];
+  readonly requireCurrent: (
+    slot: string,
+    grantId: string
+  ) => Promise<{
+    readonly grant: VaultGrantRecord;
+    readonly reference: VaultReferenceRecord;
+    readonly backend: ReturnType<VaultUnlockState['backend']>;
+  }>;
+} & (
+  | {
+      readonly callId: string;
+      readonly workspaceId: string;
+      readonly isShared: boolean;
+      readonly agentId: string | null;
+      readonly launchId: string | null;
+      readonly logEvent: string;
+      readonly refusalCode: string;
+      readonly refusalStatus: 403 | 404;
+      readonly refusalMessage: string;
+    }
+  | {
+      // Temporary discovery has neither a capability call nor a Worker.
+      readonly callId: null;
+      readonly workspaceId: string | null;
+      readonly isShared: false;
+      readonly agentId: null;
+      readonly launchId: null;
+      readonly operation: 'mcp.list-tools';
+      readonly responsibleUserId: string;
+      readonly recheckAdmission: () => Promise<void>;
+      readonly claimRefusal: (cause: unknown, destination: string) => OperationError;
+      readonly auditDelivery: (grantId: string, useId: string) => Promise<void>;
+    }
+);
+
+function credentialFailure(input: CredentialOpening, cause: unknown): never {
+  if (input.callId === null) throw cause;
+  logRedactedErrorCause(input.logEvent, cause, {});
+  throw new OperationError(input.refusalCode, input.refusalMessage, input.refusalStatus, { cause });
 }
 
-/**
- * Single Vault claim/delivery opener shared by Workers, person MCP Actions, and Connector reads.
- * Every secret leaves storage exclusively through `claimVaultValue` (`A-VLT-9`, `A-VLT-33`).
- */
+/** Gateway openings share one claim, current-set check and delivery path (A-VLT-9, A-VLT-33). */
 async function openClaimedVaultGrants(
   dataRoot: string,
-  input: {
+  input: CredentialOpening & {
     readonly slots: readonly {
       readonly slot: string;
       readonly grantId: string;
       readonly capabilityId: (grant: VaultGrantRecord) => string;
       readonly deliverySummary: string;
     }[];
-    readonly isShared: boolean;
-    readonly workspaceId: string;
-    readonly callId: string;
-    readonly actor: ActorRef;
-    readonly delegatedBy?: AuditEvent['delegatedBy'];
-    readonly agentId: string | null;
-    readonly launchId: string | null;
-    readonly destination?: string | undefined;
-    readonly requireCurrent: (
-      slot: string,
-      grantId: string
-    ) => Promise<{
-      readonly grant: VaultGrantRecord;
-      readonly reference: VaultReferenceRecord;
-      readonly backend: ReturnType<VaultUnlockState['backend']>;
-    }>;
-    readonly logEvent: string;
-    readonly refusalCode: string;
-    readonly refusalStatus: 403 | 404;
-    readonly refusalMessage: string;
+    readonly destination: string;
   }
-): Promise<OpenedPlannedVaultGrants> {
-  if (input.slots.length === 0) {
-    return {
-      values: {},
-      grantIds: [],
-      credentialVersions: [],
-      check: async () => {},
-      delivered: async () => {},
-    };
-  }
+) {
   const values: Record<string, string> = {};
   const opened: {
     readonly slot: string;
     readonly grant: VaultGrantRecord;
+    readonly referenceId: string;
     readonly version: number;
     readonly useId: string;
     readonly summary: string;
   }[] = [];
-  const responsibleUserId = responsibleUserIdForActor(input.actor);
-  try {
-    if (input.isShared && !responsibleUserId) {
-      throw new Error('Nobody is responsible for this use of a shared credential.');
-    }
-    if (
+  let expiresAt = Number.POSITIVE_INFINITY;
+
+  const checkAdmission = async () => {
+    if (input.callId === null) {
+      await input.recheckAdmission();
+    } else if (
       input.launchId !== null &&
       (await hasOpenStopRequestForLaunchOffMain(dataRoot, {
         workspaceId: input.workspaceId,
@@ -307,7 +309,38 @@ async function openClaimedVaultGrants(
     ) {
       throw new Error('This Worker was asked to stop and can no longer use credentials.');
     }
+  };
+
+  const changed = () =>
+    input.callId === null
+      ? new OperationError('forbidden', 'MCP preview material changed.', 403)
+      : new Error('A credential changed while it was used.');
+  const check = async () => {
+    try {
+      await checkAdmission();
+      for (const { slot, grant, referenceId, version } of opened) {
+        const { reference } = await input.requireCurrent(slot, grant.grantId);
+        if (reference.referenceId !== referenceId || reference.currentVersion !== version) {
+          throw changed();
+        }
+      }
+      // A first field or its share can expire while the last field is being checked.
+      if (!(Date.now() < expiresAt)) {
+        throw changed();
+      }
+    } catch (error) {
+      credentialFailure(input, error);
+    }
+  };
+
+  try {
+    const responsibleUserId =
+      input.callId === null ? input.responsibleUserId : responsibleUserIdForActor(input.actor);
+    if (input.isShared && !responsibleUserId) {
+      throw new Error('Nobody is responsible for this use of a shared credential.');
+    }
     for (const entry of input.slots) {
+      await checkAdmission();
       const { grant, reference, backend } = await input.requireCurrent(entry.slot, entry.grantId);
       const claimed = await claimVaultValue({
         dataRoot,
@@ -322,31 +355,39 @@ async function openClaimedVaultGrants(
         resolvingPath: 'grant',
         grantId: grant.grantId,
         injectionPath: 'gateway-only',
-        ...(input.destination !== undefined ? { destination: input.destination } : {}),
+        destination: input.destination,
         ...(input.agentId !== null ? { agentId: input.agentId } : {}),
         ...(input.launchId !== null ? { launchId: input.launchId } : {}),
         capabilityId: entry.capabilityId(grant),
-        capabilityCallId: input.callId,
-        ...(responsibleUserId ? { responsibleUserId } : {}),
+        ...(input.callId !== null ? { capabilityCallId: input.callId } : {}),
+        ...(responsibleUserId && (input.callId !== null || grant.referenceUserId)
+          ? { responsibleUserId }
+          : {}),
         actor: input.actor,
         ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
+      }).catch((error: unknown) => {
+        if (input.callId === null) throw input.claimRefusal(error, input.destination);
+        throw error;
       });
-      const value = claimed.value.toString('utf8');
-      claimed.value.fill(0);
-      values[entry.slot] = value;
+      try {
+        values[entry.slot] = claimed.value.toString('utf8');
+      } finally {
+        claimed.value.fill(0);
+      }
+      if (claimed.valueExpiresAt !== null) {
+        expiresAt = Math.min(expiresAt, Date.parse(claimed.valueExpiresAt));
+      }
       opened.push({
         slot: entry.slot,
         grant,
+        referenceId: claimed.reference.referenceId,
         version: claimed.reference.currentVersion,
         useId: claimed.use.useId,
         summary: entry.deliverySummary,
       });
     }
   } catch (error) {
-    logRedactedErrorCause(input.logEvent, error, {});
-    throw new OperationError(input.refusalCode, input.refusalMessage, input.refusalStatus, {
-      cause: error,
-    });
+    credentialFailure(input, error);
   }
 
   return {
@@ -356,113 +397,66 @@ async function openClaimedVaultGrants(
       grantId: grant.grantId,
       secretVersion: version,
     })),
-    check: async () => {
-      try {
-        if (
-          input.launchId !== null &&
-          (await hasOpenStopRequestForLaunchOffMain(dataRoot, {
-            workspaceId: input.workspaceId,
-            launchId: input.launchId,
-          }))
-        ) {
-          throw new Error('This Worker was asked to stop and can no longer use credentials.');
-        }
-        for (const { slot, grant, version } of opened) {
-          const { reference } = await input.requireCurrent(slot, grant.grantId);
-          if (reference.currentVersion !== version) {
-            throw new Error('A credential changed while it was used.');
-          }
-        }
-      } catch (error) {
-        logRedactedErrorCause(input.logEvent, error, {});
-        throw new OperationError(input.refusalCode, input.refusalMessage, input.refusalStatus, {
-          cause: error,
-        });
-      }
-    },
+    check,
     delivered: async () => {
       const deliveredAt = new Date().toISOString();
       for (const { grant, useId, summary } of opened) {
-        await recordVaultUseDeliveredOffMain(dataRoot, grantedItemOwner(grant), {
-          useIds: [useId],
-          deliveredAt,
-          deliveryProof: { summary },
-        });
+        const { updatedCount } = await recordVaultUseDeliveredOffMain(
+          dataRoot,
+          grantedItemOwner(grant),
+          {
+            useIds: [useId],
+            deliveredAt,
+            deliveryProof:
+              input.callId === null ? { transport: 'mcp-gateway:http:preview' } : { summary },
+          }
+        );
+        if (updatedCount !== 1) throw new Error('Vault could not confirm credential delivery.');
+      }
+      if (input.callId === null) {
+        for (const { grant, useId } of opened) await input.auditDelivery(grant.grantId, useId);
       }
     },
   };
 }
 
-/** Shared credential opener used by both Workers and person Actions against the single Vault owner. */
-async function openBoundMcpCredentials(
+/** Binds MCP credentials to the exact HTTP sinks for Workers, person Actions and temporary discovery. */
+export async function openBoundMcpCredentials(
   dataRoot: string,
-  input: {
+  input: CredentialOpening & {
     readonly bindings: readonly {
       readonly slot: string;
       readonly vaultGrantId: string;
       readonly sink: { readonly kind: string; readonly name: string };
       readonly presentation?: 'raw' | 'bearer' | undefined;
     }[];
-    readonly isShared: boolean;
-    readonly workspaceId: string;
     readonly endpoint: string;
     readonly operation: string;
-    readonly callId: string;
-    readonly actor: ActorRef;
-    readonly delegatedBy?: AuditEvent['delegatedBy'];
-    readonly agentId: string | null;
-    readonly launchId: string | null;
-    readonly requireCurrent: (
-      slot: string,
-      grantId: string
-    ) => Promise<{
-      readonly grant: VaultGrantRecord;
-      readonly reference: VaultReferenceRecord;
-      readonly backend: ReturnType<VaultUnlockState['backend']>;
-    }>;
-    readonly logEvent: string;
-    readonly refusalCode: string;
-    readonly refusalStatus: 403 | 404;
-    readonly refusalMessage: string;
   }
 ): Promise<ToolCredentials> {
   if (input.bindings.length === 0) {
     return {
       grantIds: [],
       credentialVersions: [],
-      check: async () => {},
+      check: input.callId === null ? input.recheckAdmission : async () => {},
       delivered: async () => {},
     };
   }
-  let destinationOrigin: string;
+  let destination: string;
   try {
-    destinationOrigin = originOfEndpoint(input.endpoint);
+    destination = originOfEndpoint(input.endpoint);
   } catch (error) {
-    logRedactedErrorCause(input.logEvent, error, {});
-    throw new OperationError(input.refusalCode, input.refusalMessage, input.refusalStatus, {
-      cause: error,
-    });
+    credentialFailure(input, error);
   }
   const claimed = await openClaimedVaultGrants(dataRoot, {
+    ...input,
     slots: input.bindings.map((binding) => ({
       slot: binding.slot,
       grantId: binding.vaultGrantId,
       capabilityId: (grant) => grant.targetCapabilityId ?? input.operation,
       deliverySummary: `mcp-gateway:http:${binding.sink.kind}`,
     })),
-    isShared: input.isShared,
-    workspaceId: input.workspaceId,
-    callId: input.callId,
-    actor: input.actor,
-    ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
-    agentId: input.agentId,
-    launchId: input.launchId,
-    destination: destinationOrigin,
-    requireCurrent: input.requireCurrent,
-    logEvent: input.logEvent,
-    refusalCode: input.refusalCode,
-    refusalStatus: input.refusalStatus,
-    refusalMessage: input.refusalMessage,
+    destination,
   });
 
   const headers: Record<string, string> = {};
@@ -471,6 +465,13 @@ async function openBoundMcpCredentials(
   try {
     for (const { slot, sink, presentation } of input.bindings) {
       const value = claimed.values[slot] ?? '';
+      if (!value && input.callId === null) {
+        throw new OperationError(
+          'forbidden',
+          'MCP preview credential material is unavailable.',
+          403
+        );
+      }
       if (presentation === 'bearer') {
         if (!value) throw new Error('A credential of a tool server is empty.');
         bearer = value;
@@ -479,10 +480,7 @@ async function openBoundMcpCredentials(
       else throw new Error('A tool server over HTTP has no environment.');
     }
   } catch (error) {
-    logRedactedErrorCause(input.logEvent, error, {});
-    throw new OperationError(input.refusalCode, input.refusalMessage, input.refusalStatus, {
-      cause: error,
-    });
+    credentialFailure(input, error);
   }
 
   return {
