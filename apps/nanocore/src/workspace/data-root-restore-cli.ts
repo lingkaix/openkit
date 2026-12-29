@@ -1,17 +1,22 @@
 import { randomUUID } from 'node:crypto';
+import { lstatSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { ensureCanonicalDirectory } from '@openkit/storage';
 import {
+  acquireAdmissionDataRootLock,
   acquireDataRootLock,
+  type DataRootLock,
   DataRootLockError,
   dataRootLockPath,
+  promoteAdmissionDataRootLock,
   releaseReplacedDataRootLock,
 } from '../bootstrap/lock.js';
 import {
+  admitBackupForRestore,
   assertDataRootRestoreRecoveryClear,
   hasExistingDataRootContent,
   type ReplacedDataRootInfo,
-  restoreDataRootBackup,
+  restoreAdmittedDataRootBackup,
 } from './data-root-restore.js';
 import type { RestoreReconciliationReport } from './data-root-restore-endings.js';
 
@@ -80,27 +85,54 @@ export async function runDataRootRestoreCli(
 ): Promise<DataRootRestoreCliSummary> {
   const args = parseDataRootRestoreArgs(argv);
   assertDataRootRestoreRecoveryClear(args.dataRoot);
-  const replaceExistingTarget = hasExistingDataRootContent(args.dataRoot);
   const lockPath = dataRootLockPath(args.dataRoot);
-  ensureCanonicalDirectory(dirname(lockPath), 0o777, 'retry-creation');
-  let lock: ReturnType<typeof acquireDataRootLock>;
-  try {
-    lock = acquireDataRootLock(args.dataRoot, { bootId: randomUUID() });
-  } catch (error) {
-    if (error instanceof DataRootLockError) {
-      throw new Error(`Refusing to restore while NanoCore appears to be running: ${lockPath}`, {
-        cause: error,
-      });
-    }
-    throw error;
-  }
+  let admissionLock: DataRootLock | undefined;
+  let lock: DataRootLock | undefined;
 
   try {
-    const restored = await restoreDataRootBackup({
-      ...args,
-      targetLock: lock,
-      replaceExistingTarget,
-    });
+    if (lstatSync(args.dataRoot, { throwIfNoEntry: false })?.isDirectory()) {
+      try {
+        admissionLock = acquireAdmissionDataRootLock(args.dataRoot);
+        lock = admissionLock;
+      } catch (error) {
+        if (error instanceof DataRootLockError) {
+          throw new Error(`Refusing to restore while NanoCore appears to be running: ${lockPath}`, {
+            cause: error,
+          });
+        }
+        throw error;
+      }
+    }
+
+    const admitted = await admitBackupForRestore(args.backupRoot);
+    const replaceExistingTarget = hasExistingDataRootContent(args.dataRoot);
+
+    try {
+      if (admissionLock) {
+        lock = promoteAdmissionDataRootLock(admissionLock, args.dataRoot, {
+          bootId: randomUUID(),
+        });
+      } else {
+        ensureCanonicalDirectory(dirname(lockPath), 0o777, 'retry-creation');
+        lock = acquireDataRootLock(args.dataRoot, { bootId: randomUUID() });
+      }
+    } catch (error) {
+      if (error instanceof DataRootLockError) {
+        throw new Error(`Refusing to restore while NanoCore appears to be running: ${lockPath}`, {
+          cause: error,
+        });
+      }
+      throw error;
+    }
+
+    const restored = await restoreAdmittedDataRootBackup(
+      {
+        ...args,
+        targetLock: lock,
+        replaceExistingTarget,
+      },
+      admitted
+    );
     const backupCreatedAt = restored.manifest.backupCompletedAt ?? restored.manifest.createdAt;
     const hasUnknownSuppressions = restored.reconciliation.unknownSuppressionOwners.length > 0;
     const summary: DataRootRestoreCliSummary = {
@@ -121,7 +153,7 @@ export async function runDataRootRestoreCli(
     write(`${JSON.stringify(summary, null, 2)}\n`);
     return summary;
   } finally {
-    releaseReplacedDataRootLock(lock);
+    if (lock) releaseReplacedDataRootLock(lock);
   }
 }
 

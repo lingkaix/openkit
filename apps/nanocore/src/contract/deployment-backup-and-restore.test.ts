@@ -2,7 +2,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, renameSync } from 'node:fs';
-import { appendFile, cp, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, cp, mkdir, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -740,5 +740,40 @@ describe('a backup of the whole deployment', () => {
     expect(await filesIn(target.dataRoot)).toEqual([]);
     expect((await readFile(manifestPath)).equals(manifestBefore)).toBe(true);
     expect((await readFile(coreDbFile)).equals(earlierCoreBytes)).toBe(true);
+  });
+
+  it('is refused before sealing when config/server.jsonc appears after boot, leaving no backup behind', async () => {
+    // A-STO-43, A-STO-31
+    const dataRoot = await copyRoot(made.dataRoot);
+    const core = await start(dataRoot);
+    try {
+      await mkdir(join(dataRoot, 'config'), { recursive: true });
+      await writeFile(join(dataRoot, 'config', 'server.jsonc'), '{}\n', 'utf8'); // write-time-exception: inject post-boot earlier-release marker fault
+
+      const refused = await call(core, 'backup.create', {});
+      expect(refused.status).toBe(400);
+      expect(refused.body.code).toBe('data_root_backup_failed');
+      expect(refused.body.message).toMatch(/Core made no backup\./);
+      expect(refused.body.message).toMatch(/This Data Root comes from an earlier release/i);
+      expect(refused.body.message).toMatch(/Nothing was changed/i);
+      expect(await filesIn(`${dataRoot}.backups`)).toEqual([]);
+
+      const failureAudit = ok(await call(core, 'audit.server-list', { limit: 100 }));
+      expect(failureAudit.auditEvents).toContainEqual(
+        expect.objectContaining({
+          action: 'backup.create',
+          outcome: 'failed',
+          errorCode: 'data_root_backup_failed',
+          summary: 'Data-root backup failed.',
+        })
+      );
+
+      // Removing the marker restores backup creation and verification.
+      await unlink(join(dataRoot, 'config', 'server.jsonc'));
+      const created = ok(await call(core, 'backup.create', {}));
+      ok(await call(core, 'backup.verify', { backupId: created.backupId }));
+    } finally {
+      await core.stop();
+    }
   });
 });

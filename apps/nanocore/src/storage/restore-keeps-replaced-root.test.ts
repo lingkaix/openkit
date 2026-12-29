@@ -468,13 +468,15 @@ describe('openkit-restore keeps the replaced Data Root (restore-keeps-replaced-r
   it('treats an empty lock shell left by a failed run as empty and an unreadable directory as non-empty', async () => {
     const localBackup = await copyRoot(backupRoot);
     const freshTarget = join(dirname(localBackup), 'fresh-after-failed-run');
-    const missingBackup = join(dirname(localBackup), 'does-not-exist-backup');
+    const missingReplaces = join(dirname(localBackup), 'does-not-exist-replaces');
 
     const failedRun = await runRestoreCommand(
       '--backup-root',
-      missingBackup,
+      localBackup,
       '--data-root',
-      freshTarget
+      freshTarget,
+      '--replaces',
+      missingReplaces
     );
     expect(failedRun.code).not.toBe(0);
     expect(existsSync(join(freshTarget, 'server', 'runtime'))).toBe(true);

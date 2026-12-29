@@ -1,7 +1,8 @@
 // openkit-test-platform: posix
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cp, mkdir, mkdtemp, readdir, readFile, readlink, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { cp, mkdir, mkdtemp, readdir, readFile, readlink, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -194,5 +195,76 @@ describe('a Data Root that an older release wrote', () => {
     } finally {
       expect(await reopened.stop()).toBe(0);
     }
+  });
+
+  it('refuses an earlier-release whole-Server backup without creating server/runtime or replacing a stale lock', async () => {
+    const backupRoot = join(parent, 'rc8-backup-unchanged-lock');
+    await mkdir(backupRoot);
+    await promisify(execFile)('tar', [
+      '-xzf',
+      join(ARCHIVES, 'restore-rc8.tar.gz'),
+      '-C',
+      backupRoot,
+    ]);
+    const backupBefore = await digests(backupRoot);
+
+    // 1. Existing target root without server/runtime stays empty (no server/runtime created).
+    const emptyTarget = join(parent, 'empty-destination-no-runtime');
+    await mkdir(emptyTarget);
+    const emptyBefore = await digests(emptyTarget);
+    const refusedEmpty = await runRestoreCommand(
+      '--backup-root',
+      backupRoot,
+      '--data-root',
+      emptyTarget
+    );
+    expect(refusedEmpty.code).not.toBe(0);
+    assertEarlierReleaseBackupRefusal(refusedEmpty.output);
+    expect(await digests(emptyTarget)).toEqual(emptyBefore);
+
+    // 2. Nonexistent target root is not created.
+    const missingTarget = join(parent, 'missing-destination-no-runtime');
+    const refusedMissing = await runRestoreCommand(
+      '--backup-root',
+      backupRoot,
+      '--data-root',
+      missingTarget
+    );
+    expect(refusedMissing.code).not.toBe(0);
+    assertEarlierReleaseBackupRefusal(refusedMissing.output);
+    expect(existsSync(missingTarget)).toBe(false);
+
+    // 3. Stopped target root with a stale nanocore.lock keeps the stale lock bytes untouched.
+    const staleTarget = join(parent, 'stale-lock-destination');
+    const live = await startCore({ dataRoot: staleTarget });
+    expect(await live.stop()).toBe(0);
+    const staleLockPath = join(staleTarget, 'server', 'runtime', 'nanocore.lock');
+    await writeFile(
+      staleLockPath,
+      `${JSON.stringify(
+        {
+          schemaVersion: 1,
+          bootId: 'stale-boot-id',
+          pid: 999_999,
+          hostname: 'stale-host',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+        null,
+        2
+      )}\n`,
+      'utf8'
+    );
+    const staleBefore = await digests(staleTarget);
+    const refusedStale = await runRestoreCommand(
+      '--backup-root',
+      backupRoot,
+      '--data-root',
+      staleTarget
+    );
+    expect(refusedStale.code).not.toBe(0);
+    assertEarlierReleaseBackupRefusal(refusedStale.output);
+    expect(await digests(staleTarget)).toEqual(staleBefore);
+    expect(await digests(backupRoot)).toEqual(backupBefore);
   });
 });

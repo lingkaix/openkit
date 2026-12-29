@@ -143,6 +143,27 @@ export function hasExistingDataRootContent(dataRoot: string): boolean {
 
 export { assertDataRootRestoreRecoveryClear };
 
+/** Backup root and verified inventory admitted for restore before touching the destination. */
+export interface AdmittedDataRootBackup {
+  readonly backupRoot: string;
+  readonly verified: VerifiedDataRootBackup;
+}
+
+/**
+ * Resolves a backup root, verifies its inventory, and refuses earlier-release backups before
+ * touching any destination directory or lock file.
+ */
+export async function admitBackupForRestore(
+  backupRootInput: string
+): Promise<AdmittedDataRootBackup> {
+  const backupRoot = await fsPromises.realpath(backupRootInput);
+  const verified = await verifyDataRootInventory(backupRoot);
+  // Refuse an earlier-release backup on the verified inventory before any destination mutation.
+  assertEarlierReleaseRootRefused(backupRoot, 'backup');
+  await verifyExistingCoreBaseline(backupRoot, { requireS2Spine: true, kind: 'backup' });
+  return { backupRoot, verified };
+}
+
 /**
  * Restores one verified backup by replacing the target data root and keeping any replaced root.
  *
@@ -153,11 +174,16 @@ export { assertDataRootRestoreRecoveryClear };
 export async function restoreDataRootBackup(
   input: RestoreDataRootBackupInput
 ): Promise<RestoreDataRootBackupResult> {
-  const backupRoot = await fsPromises.realpath(input.backupRoot);
-  const verified = await verifyDataRootInventory(backupRoot);
-  // Refuse an earlier-release backup on the verified inventory before any destination replacement.
-  assertEarlierReleaseRootRefused(backupRoot, 'backup');
-  await verifyExistingCoreBaseline(backupRoot, { requireS2Spine: true, kind: 'backup' });
+  const admitted = await admitBackupForRestore(input.backupRoot);
+  return restoreAdmittedDataRootBackup(input, admitted);
+}
+
+/** Restores an already admitted backup without repeating inventory or baseline verification. */
+export async function restoreAdmittedDataRootBackup(
+  input: RestoreDataRootBackupInput,
+  admitted: AdmittedDataRootBackup
+): Promise<RestoreDataRootBackupResult> {
+  const { backupRoot, verified } = admitted;
   const stagingInput = input.stagingRoot ?? `${input.dataRoot}.restore-staging`;
   // Resolve the parent while keeping the leaf entry that removal will act on.
   const stagingRoot = join(await resolveRestorePath(dirname(stagingInput)), basename(stagingInput));

@@ -21,6 +21,7 @@ import {
 } from '@openkit/storage';
 import type Database from 'better-sqlite3';
 import { assertEarlierReleaseRootRefused } from '../config/boot-config.js';
+import { OperationError } from '../operation-error-core.js';
 import { writeFileAtomic } from '../storage/atomic-file-write.js';
 import { canonicalDatabasesAreAtRest } from '../storage/cold-databases.js';
 import {
@@ -114,8 +115,12 @@ export async function sealDataRootBackup({
         'databases not proved closed at rest; the next start recovers them'
       );
     }
+    assertEarlierReleaseRootRefused(backupRoot);
     await assertDatabasesAdmitted(backupRoot, contentInventory, 'seal');
   } catch (cause) {
+    if (cause instanceof OperationError) {
+      throw new WorkerTaskError('recovery_required', cause.message, { cause });
+    }
     if (cause instanceof MissingRecordedServerOwnerError) {
       throw new WorkerTaskError(
         'recovery_required',
