@@ -1,6 +1,5 @@
 import {
   isSealedTurnTerminal,
-  ProductSseEventEnvelopeSchema,
   ProductTurnSchema,
   type TurnOutcomeStreamEvent,
   TurnOutcomeStreamEventSchema,
@@ -17,49 +16,6 @@ type FetchLike = typeof globalThis.fetch;
  * Validated SSE event envelope delivered by the core event stream.
  */
 export type SseEventEnvelope = z.infer<typeof ProductSseEventEnvelopeSchema>;
-
-interface DecodedSseFrame {
-  readonly envelope: SseEventEnvelope | null;
-  readonly sequence: number;
-}
-
-/**
- * Parses one ordinary SSE frame.
- *
- * @param data JSON SSE frame data.
- * @returns Product envelope.
- */
-function decodeSseFrame(data: string): DecodedSseFrame {
-  let payload: unknown;
-
-  try {
-    payload = JSON.parse(data) as unknown;
-  } catch (error) {
-    throw new ProtocolValidationError(
-      {
-        path: [],
-        code: 'invalid_payload',
-        message: 'SSE event failed protocol validation.',
-      },
-      { cause: error }
-    );
-  }
-
-  const product = ProductSseEventEnvelopeSchema.safeParse(payload);
-
-  if (product.success) {
-    return { envelope: product.data, sequence: product.data.sequence };
-  }
-
-  throw new ProtocolValidationError(
-    product.error.issues[0] ?? {
-      path: [],
-      code: 'invalid_payload',
-      message: 'SSE event failed protocol validation.',
-    },
-    { cause: product.error }
-  );
-}
 
 /**
  * Options for subscribing to one turn's event stream.
@@ -120,25 +76,6 @@ function classifyTurnEventDelivery(
 }
 
 /**
- * Subscribes to validated turn events with sequence-aware reconnects.
- */
-export function subscribeTurnEvents(
-  options: SubscribeTurnEventsOptions
-): AsyncIterable<SseEventEnvelope> {
-  if (options.fetch !== undefined || options.eventSource === undefined) {
-    const fetcher = options.fetch ?? globalThis.fetch;
-
-    if (fetcher === undefined) {
-      throw new Error('fetch or EventSource is required to subscribe to turn events');
-    }
-
-    return subscribeTurnEventsWithFetch(options, fetcher);
-  }
-
-  return subscribeTurnEventsWithEventSource(options, options.eventSource);
-}
-
-/**
  * Builds an event URL from the subscription's normalized base and current cursor.
  *
  * @param normalizedBaseUrl Base URL normalized once when the subscription starts.
@@ -169,121 +106,6 @@ function buildTurnEventsUrl(
 }
 
 /**
- * Subscribes to turn events through a status-aware fetch SSE stream.
- */
-function subscribeTurnEventsWithFetch(
-  options: SubscribeTurnEventsOptions,
-  fetcher: FetchLike
-): AsyncIterable<SseEventEnvelope> {
-  const normalizedBaseUrl = options.baseUrl.replace(/\/$/, '');
-  const queue: QueueState = { values: [], errors: [], resolvers: [] };
-  let activeController: AbortController | null = null;
-  let stopped = false;
-  let lastSeen = options.since ?? 0;
-
-  const wake = (): void => {
-    const resolvers = queue.resolvers.splice(0);
-
-    for (const resolve of resolvers) {
-      resolve();
-    }
-  };
-
-  const pushError = (error: unknown): void => {
-    queue.errors.push(error);
-    stopped = true;
-    activeController?.abort();
-    wake();
-  };
-
-  const pushEvent = (data: string): void => {
-    try {
-      const decoded = decodeSseFrame(data);
-
-      if (decoded.sequence <= lastSeen) {
-        return;
-      }
-
-      lastSeen = decoded.sequence;
-
-      if (decoded.envelope === null) {
-        return;
-      }
-
-      const delivery = classifyTurnEventDelivery(decoded.envelope, options);
-
-      if (delivery === 'withhold') {
-        return;
-      }
-
-      queue.values.push(decoded.envelope);
-
-      if (delivery === 'terminal') {
-        stopped = true;
-        activeController?.abort();
-      }
-
-      wake();
-    } catch (error) {
-      pushError(error);
-    }
-  };
-
-  const run = async (): Promise<void> => {
-    while (!stopped) {
-      const controller = new AbortController();
-      activeController = controller;
-
-      try {
-        const response = await fetcher(buildTurnEventsUrl(normalizedBaseUrl, options, lastSeen), {
-          credentials: 'include',
-          headers: mergeHeaders(options.headers, { accept: 'text/event-stream' }),
-          signal: controller.signal,
-        });
-
-        if (response.status === 204) {
-          stopped = true;
-          wake();
-          return;
-        }
-
-        if (!response.ok) {
-          try {
-            await parseJsonResponse(response, z.never());
-          } catch (error) {
-            pushError(error);
-          }
-          return;
-        }
-
-        await readSseBody(response, pushEvent, () => stopped);
-      } catch (error) {
-        if (!stopped && !isAbortError(error)) {
-          pushError(error);
-          return;
-        }
-      } finally {
-        if (activeController === controller) {
-          activeController = null;
-        }
-      }
-    }
-  };
-
-  void run();
-
-  return createIterator(
-    queue,
-    () => stopped,
-    () => {
-      stopped = true;
-      activeController?.abort();
-      wake();
-    }
-  );
-}
-
-/**
  * Merges static request headers with per-request headers.
  */
 function mergeHeaders(base: HeadersInit | undefined, headers: HeadersInit): Headers {
@@ -294,110 +116,6 @@ function mergeHeaders(base: HeadersInit | undefined, headers: HeadersInit): Head
   });
 
   return merged;
-}
-
-/**
- * Subscribes to turn events through an EventSource fallback.
- */
-function subscribeTurnEventsWithEventSource(
-  options: SubscribeTurnEventsOptions,
-  eventSourceFactory: EventSourceConstructor
-): AsyncIterable<SseEventEnvelope> {
-  const normalizedBaseUrl = options.baseUrl.replace(/\/$/, '');
-  const queue: QueueState = { values: [], errors: [], resolvers: [] };
-  let source: EventSourceLike | null = null;
-  let stopped = false;
-  let terminalSeen = false;
-  let lastSeen = options.since ?? 0;
-
-  const wake = (): void => {
-    const resolvers = queue.resolvers.splice(0);
-
-    for (const resolve of resolvers) {
-      resolve();
-    }
-  };
-
-  const reopen = (): void => {
-    if (stopped) {
-      return;
-    }
-
-    const previousSource = source;
-    source = null;
-    previousSource?.close();
-    source = new eventSourceFactory(buildTurnEventsUrl(normalizedBaseUrl, options, lastSeen));
-    const openedSource = source;
-
-    source.addEventListener('message', (event) => {
-      if (stopped || source !== openedSource) return;
-
-      try {
-        const decoded = decodeSseFrame((event as MessageEvent<string>).data);
-
-        if (decoded.sequence <= lastSeen) {
-          return;
-        }
-
-        lastSeen = decoded.sequence;
-
-        if (decoded.envelope === null) {
-          return;
-        }
-
-        const delivery = classifyTurnEventDelivery(decoded.envelope, options);
-
-        if (delivery === 'withhold') {
-          return;
-        }
-
-        queue.values.push(decoded.envelope);
-
-        if (delivery === 'terminal') {
-          terminalSeen = true;
-          stopped = true;
-          source?.close();
-        }
-
-        wake();
-      } catch (error) {
-        queue.errors.push(error);
-        stopped = true;
-        source?.close();
-        wake();
-      }
-    });
-
-    source.addEventListener('error', () => {
-      if (source !== openedSource) return;
-
-      if (terminalSeen) {
-        source?.close();
-        wake();
-        return;
-      }
-
-      try {
-        reopen();
-      } catch (error) {
-        queue.errors.push(error);
-        stopped = true;
-        wake();
-      }
-    });
-  };
-
-  reopen();
-
-  return createIterator(
-    queue,
-    () => stopped,
-    () => {
-      stopped = true;
-      source?.close();
-      wake();
-    }
-  );
 }
 
 /**
