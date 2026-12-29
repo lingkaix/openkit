@@ -1062,7 +1062,6 @@ pub enum ControlEvent {
     },
     DesiredReceived {
         desired: HostDesiredSet,
-        canonical_bytes: String,
     },
     ExchangeFailed,
     Tick,
@@ -1534,7 +1533,6 @@ impl HostControl {
             }
             ControlEvent::DesiredReceived {
                 desired,
-                canonical_bytes: _,
             } => {
                 // H-P1 / U2: HostKernel validates session, connection_generation, revision,
                 // immutability, and wants FIRST. A refused snapshot has ZERO side effects.
@@ -2390,7 +2388,7 @@ mod fixtures;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::{HostDesiredObject, HostSessionRef, canonical_json_string};
+    use crate::contract::{HostDesiredObject, HostSessionRef};
 
     fn make_control() -> (HostControl, Arc<ManualClock>) {
         let clock = Arc::new(ManualClock::new(1_000));
@@ -2498,11 +2496,9 @@ mod tests {
         for (time_limit_secs, expected_ms) in [(2, 2_000), (1_800, 1_800_000)] {
             let (mut ctrl, clock) = make_control();
             let desired = desired_image_build("obj-1", 1, time_limit_secs, HostObjectWant::Run);
-            let canonical_bytes = canonical_json_string(&serde_json::to_value(&desired).unwrap());
             let actions = ctrl.step(
                 ControlEvent::DesiredReceived {
                     desired,
-                    canonical_bytes,
                 },
                 clock.now(),
             );
@@ -2527,11 +2523,9 @@ mod tests {
     fn publication_gate_truth_table_and_late_physical_evidence() {
         let (mut ctrl, clock) = make_control();
         let desired = desired_image_build("obj-1", 1, 5, HostObjectWant::Run);
-        let canonical = canonical_json_string(&serde_json::to_value(&desired).unwrap());
         let actions = ctrl.step(
             ControlEvent::DesiredReceived {
                 desired,
-                canonical_bytes: canonical,
             },
             clock.now(),
         );
@@ -2637,10 +2631,7 @@ mod tests {
         );
         let sbx_actions = ctrl.step(
             ControlEvent::DesiredReceived {
-                desired: sbx_desired.clone(),
-                canonical_bytes: canonical_json_string(
-                    &serde_json::to_value(&sbx_desired).unwrap(),
-                ),
+                desired: sbx_desired,
             },
             clock.now(),
         );
@@ -2672,11 +2663,9 @@ mod tests {
 
         // 6. Want == Absent / cancelling -> ObjectCancelling or WantNotRun.
         let withdraw = desired_image_build("obj-1", 3, 5, HostObjectWant::Absent);
-        let withdraw_canonical = canonical_json_string(&serde_json::to_value(&withdraw).unwrap());
         ctrl.step(
             ControlEvent::DesiredReceived {
                 desired: withdraw,
-                canonical_bytes: withdraw_canonical,
             },
             clock.origin() + std::time::Duration::from_millis(1_100),
         );
@@ -2718,11 +2707,9 @@ mod tests {
                     .unwrap(),
             ],
         };
-        let canonical = canonical_json_string(&serde_json::to_value(&desired).unwrap());
         let actions = ctrl.step(
             ControlEvent::DesiredReceived {
                 desired,
-                canonical_bytes: canonical,
             },
             clock.now(),
         );
@@ -2815,11 +2802,9 @@ mod tests {
                     .unwrap(),
             ],
         };
-        let canonical = canonical_json_string(&serde_json::to_value(&desired).unwrap());
         ctrl.step(
             ControlEvent::DesiredReceived {
                 desired,
-                canonical_bytes: canonical,
             },
             clock.now(),
         );
@@ -2854,11 +2839,9 @@ mod tests {
     fn l1_t25_untracked_census_sorted_and_reported_in_inventory() {
         let (mut ctrl, clock) = make_control();
         let desired = desired_image_build("obj-z", 1, 10, HostObjectWant::Run);
-        let canonical = canonical_json_string(&serde_json::to_value(&desired).unwrap());
         ctrl.step(
             ControlEvent::DesiredReceived {
                 desired,
-                canonical_bytes: canonical,
             },
             clock.now(),
         );
@@ -2925,11 +2908,9 @@ mod tests {
                 spec: sbx_spec,
             }],
         };
-        let canonical = canonical_json_string(&serde_json::to_value(&desired).unwrap());
         let actions = ctrl.step(
             ControlEvent::DesiredReceived {
                 desired,
-                canonical_bytes: canonical,
             },
             clock.now(),
         );
@@ -3024,11 +3005,9 @@ mod tests {
                 spec: sbx_spec.clone(),
             }],
         };
-        let canonical = canonical_json_string(&serde_json::to_value(&desired).unwrap());
         let actions = ctrl.step(
             ControlEvent::DesiredReceived {
                 desired,
-                canonical_bytes: canonical,
             },
             clock.now(),
         );
@@ -3076,11 +3055,9 @@ mod tests {
                 spec: sbx_spec,
             }],
         };
-        let withdraw_canonical = canonical_json_string(&serde_json::to_value(&withdraw).unwrap());
         let stop_actions = ctrl.step(
             ControlEvent::DesiredReceived {
                 desired: withdraw,
-                canonical_bytes: withdraw_canonical,
             },
             clock.now(),
         );

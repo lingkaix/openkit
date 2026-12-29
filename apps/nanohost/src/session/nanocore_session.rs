@@ -2246,8 +2246,7 @@ mod session_publish_gate {
 /// What Core answered to one complete inventory.
 #[derive(Debug)]
 pub enum ExchangeAnswer {
-    /// The full desired set, and its canonical bytes.
-    Desired(Box<crate::contract::HostDesiredSet>, String),
+    Desired(Box<crate::contract::HostDesiredSet>),
     /// Core could not say in time that it stored the inventory (`503`). The session goes on, and the
     /// next exchange carries the full inventory again.
     NotStored,
@@ -3541,7 +3540,6 @@ async fn exchange_objects_unbounded(
             "object exchange desired JSON invalid",
         )
     })?;
-    let canonical_bytes = crate::contract::Contract::canonical_json_string(&raw_value);
     let desired: crate::contract::HostDesiredSet =
         serde_json::from_value(raw_value).map_err(|_| {
             OuterSessionFailure::terminal(
@@ -3565,7 +3563,7 @@ async fn exchange_objects_unbounded(
             ));
         }
     }
-    Ok(ExchangeAnswer::Desired(Box::new(desired), canonical_bytes))
+    Ok(ExchangeAnswer::Desired(Box::new(desired)))
 }
 
 /// Fetches and completely verifies one active `image.build` object's Dockerfile bytes under `ExecCtx` (D5 / R2-4 C2).
@@ -6116,19 +6114,13 @@ mod tests {
                         &snapshot,
                     )
                     .await?;
-                    let ExchangeAnswer::Desired(desired, canonical) = answer else {
+                    let ExchangeAnswer::Desired(desired) = answer else {
                         continue;
                     };
                     assert_eq!(desired.session.connection_generation, generation);
                     assert_eq!(desired.session.physical_epoch, TEST_PHYSICAL_EPOCH);
                     assert_eq!(desired.revision, 1);
                     assert!(desired.objects.is_empty());
-                    assert_eq!(
-                        canonical,
-                        crate::contract::canonical_json_string(
-                            &serde_json::to_value(desired).unwrap()
-                        )
-                    );
                 }
                 Ok(())
             },

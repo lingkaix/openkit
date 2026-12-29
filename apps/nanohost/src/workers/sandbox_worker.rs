@@ -3409,7 +3409,6 @@ mod tests {
     use super::*;
     use crate::contract::{
         HostDesiredObject, HostDesiredSet, HostObjectKind, HostObjectWant, HostSessionRef,
-        canonical_json_string,
     };
     use crate::exec_core::CredentialSelectionContext;
     use crate::exec_core::ReceiptStore;
@@ -3544,11 +3543,9 @@ mod tests {
                 spec,
             }],
         };
-        let canonical = canonical_json_string(&serde_json::to_value(&desired).unwrap());
         let actions = control.step(
             ControlEvent::DesiredReceived {
                 desired,
-                canonical_bytes: canonical,
             },
             clock.now(),
         );
@@ -3743,11 +3740,9 @@ mod tests {
                 spec: valid_sandbox_spec(epoch, inc),
             }],
         };
-        let canonical = canonical_json_string(&serde_json::to_value(&desired).unwrap());
         let actions = control.step(
             ControlEvent::DesiredReceived {
                 desired,
-                canonical_bytes: canonical,
             },
             clock.now(),
         );
@@ -3811,11 +3806,9 @@ mod tests {
                 spec: valid_sandbox_spec(epoch, inc),
             }],
         };
-        let canonical_w = canonical_json_string(&serde_json::to_value(&withdraw).unwrap());
         let _ = control.step(
             ControlEvent::DesiredReceived {
                 desired: withdraw,
-                canonical_bytes: canonical_w,
             },
             clock.now(),
         );

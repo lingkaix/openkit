@@ -2468,7 +2468,7 @@ async fn run_object_exchange(
         }
     };
     match exchanged {
-        Ok(session::ExchangeAnswer::Desired(desired, canonical_bytes)) => {
+        Ok(session::ExchangeAnswer::Desired(desired)) => {
             should_exchange |= session_loop
                 .sync_gateway_health(Some(authority), Some(connected.sender()))
                 .map_err(|failure| {
@@ -2479,7 +2479,6 @@ async fn run_object_exchange(
                     generation: result_gen,
                     event: Box::new(ControlEvent::DesiredReceived {
                         desired: *desired,
-                        canonical_bytes,
                     }),
                 },
                 session_loop.clock.now(),
@@ -6762,12 +6761,9 @@ mod tests {
                 ),
             ],
         };
-        let canonical_bytes =
-            crate::contract::canonical_json_string(&serde_json::json!(desired_set));
         let actions = session.control.step(
             crate::exec_core::ControlEvent::DesiredReceived {
                 desired: desired_set,
-                canonical_bytes,
             },
             crate::exec_core::Clock::now(&*session.clock),
         );

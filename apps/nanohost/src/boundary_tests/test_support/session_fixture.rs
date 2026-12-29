@@ -22,7 +22,7 @@ use crate::contract::{
     HostObjectWant::{self, Absent, Forget, Run},
     HostSessionRef, IncarnationRow, NANOHOST_TRANSPORT_REVISION,
     NANOHOST_TRANSPORT_REVISION_HEADER, OBJECT_SCHEMA_VERSION, ProviderScope,
-    StorageAttachmentRequest, StorageTargetBinding, canonical_json_string,
+    StorageAttachmentRequest, StorageTargetBinding,
 };
 use crate::durable_store::tests::{stored_association, stored_layout, test_store};
 use crate::epoch_runtime::EpochCoordinator;
@@ -243,7 +243,6 @@ pub(crate) enum Dispatch {
 pub(crate) enum Observation {
     DesiredReceived {
         desired: HostDesiredSet,
-        canonical_bytes: String,
     },
     ExecutorFinished {
         id: String,
@@ -693,11 +692,9 @@ pub(crate) fn desired(
         revision,
         objects: vec![object],
     };
-    let canonical_bytes = crate::contract::canonical_json_string(&json!(desired));
     session.control.step(
         ControlEvent::DesiredReceived {
             desired,
-            canonical_bytes,
         },
         now,
     )

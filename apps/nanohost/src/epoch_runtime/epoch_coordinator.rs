@@ -7679,7 +7679,6 @@ mod tests {
     fn c6_cas_commits_refuse_mismatched_exec_id_generation_or_native_id() {
         use crate::contract::{
             HostDesiredObject, HostDesiredSet, HostObjectKind, HostObjectWant, HostSessionRef,
-            canonical_json_string,
         };
         use crate::exec_core::ExecutorOutcome;
         use crate::exec_core::SecretBuf;
@@ -7739,11 +7738,9 @@ mod tests {
                 }),
             }],
         };
-        let canonical = canonical_json_string(&serde_json::to_value(&desired).unwrap());
         let actions = control.step(
             ControlEvent::DesiredReceived {
                 desired,
-                canonical_bytes: canonical,
             },
             clock.now(),
         );

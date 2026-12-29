@@ -7,7 +7,6 @@
 #[cfg(test)]
 use crate::contract::{
     CANCEL_JOIN_GRACE_MS, EXCHANGE_INTERVAL_MS, MAX_OBJECTS, OBJECT_SCHEMA_VERSION,
-    canonical_json_string,
 };
 use crate::contract::{
     FailureResidue, HostDesiredSet, HostHealth, HostHealthStatus, HostInventorySession,
@@ -315,7 +314,6 @@ pub(super) enum KernelEvent {
     #[cfg_attr(not(test), allow(dead_code))]
     DesiredReceived {
         desired: HostDesiredSet,
-        canonical_bytes: String,
     },
     ExchangeFailed,
     Tick,
@@ -1142,7 +1140,7 @@ impl HostKernel {
             KernelEvent::ExchangeFailed => {
                 self.exchange_in_flight = false;
             }
-            KernelEvent::DesiredReceived { desired, .. } => {
+            KernelEvent::DesiredReceived { desired } => {
                 return self.decide_desired(desired, now_ms, receipt_index).0;
             }
             KernelEvent::Tick => {
@@ -3475,10 +3473,8 @@ mod tests {
             revision,
             objects,
         };
-        let canonical = canonical_json_string(&serde_json::to_value(&desired).unwrap());
         KernelEvent::DesiredReceived {
             desired,
-            canonical_bytes: canonical,
         }
     }
 
@@ -4033,7 +4029,6 @@ mod tests {
             objects,
         };
         KernelEvent::DesiredReceived {
-            canonical_bytes: canonical_json_string(&serde_json::to_value(&desired).unwrap()),
             desired,
         }
     }
@@ -4655,11 +4650,9 @@ mod tests {
                 image_acquire_obj("pull-2", HostObjectWant::Run),
             ],
         };
-        let canonical = canonical_json_string(&serde_json::to_value(&desired).unwrap());
         let after_desired = kernel.decide(
             KernelEvent::DesiredReceived {
                 desired,
-                canonical_bytes: canonical,
             },
             300,
         );
@@ -6193,11 +6186,8 @@ mod tests {
                         revision: rev,
                         objects: objs,
                     };
-                    let canonical_bytes =
-                        canonical_json_string(&serde_json::to_value(&desired).unwrap());
                     KernelEvent::DesiredReceived {
                         desired,
-                        canonical_bytes,
                     }
                 };
 
