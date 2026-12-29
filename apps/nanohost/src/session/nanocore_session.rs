@@ -4718,6 +4718,13 @@ mod tests {
             for header in ["x-openkit-object-id", REQUEST_ID_HEADER] {
                 assert_eq!(request.headers()[header], "e".repeat(64));
             }
+            assert_eq!(request.headers()["content-length"], bytes.len().to_string());
+            assert_eq!(
+                request.headers()[BYTE_LENGTH_HEADER],
+                bytes.len().to_string()
+            );
+            assert_eq!(request.headers()[SLOT_HEADER], "main-worktree");
+            assert_eq!(request.headers()[RELATIVE_PATH_HEADER], "slot-a/report.md");
             assert_eq!(
                 request.headers()[SHA256_HEADER],
                 format!("sha256:{:x}", Sha256::digest(bytes))
