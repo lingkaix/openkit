@@ -52,6 +52,27 @@ export {
   stampRestoredPrograms,
 } from './vault-storage.js';
 
+/**
+ * Compare the field selected by the current grant inspection with its captured version.
+ * Ordinary MCP and HTTP connector grants prove no interactive association. Only the
+ * exact observed version can contribute to consent on those routes.
+ */
+export function sessionApprovalBinding(
+  selection: { readonly grantId: string; readonly field: string },
+  currentPin: number,
+  reviewedPin?: { readonly grantId: string; readonly field: string; readonly secretVersion: number }
+) {
+  const { grantId, field } = selection;
+  if (
+    reviewedPin &&
+    (reviewedPin.grantId !== grantId ||
+      reviewedPin.field !== field ||
+      reviewedPin.secretVersion !== currentPin)
+  )
+    return null;
+  return { grantId, field, secretVersion: currentPin };
+}
+
 /** Redacted holder and release input supplied by M2 to M4/M5 (contains no secret values or private places). */
 export interface VaultHolderReleaseInput {
   readonly withValueLaunchIds: readonly string[];

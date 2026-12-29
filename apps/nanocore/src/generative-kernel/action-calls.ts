@@ -32,6 +32,7 @@ import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import { sessionApprovalBinding } from '../vault/vault-port.js';
 import { decideAction } from './action-decision.js';
 import { type ActionDescription, describeAction } from './action-descriptions.js';
 import { lightAppRoot, readVerifiedAppDefinitionSchema } from './app-db.js';
@@ -492,7 +493,8 @@ async function proposal(
   runtime: ExternalActionRuntime,
   input: CallInput,
   operation: Operation,
-  context: AdmittedOperationContext
+  context: AdmittedOperationContext,
+  reviewed?: Intent['binding']
 ) {
   const { key, workspaceId, version, bindingRevision } = input;
   const resolved =
@@ -514,17 +516,30 @@ async function proposal(
     conditions: decision.approvalRequirement.conditions,
   };
   const endpoint = 'pin' in resolved ? resolved.pin.connection.endpoint : resolved.endpoint;
+  const identity = { version, bindingRevision, endpoint, accountId: target.accountId ?? null };
+  if (reviewed) {
+    const { credentialVersions, ...original } = reviewed;
+    if (
+      !isDeepStrictEqual(original, identity) ||
+      credentialVersions.length !== resolved.credentials.length
+    )
+      throw stale();
+  }
   const binding = {
-    version,
-    bindingRevision,
-    endpoint,
-    accountId: target.accountId ?? null,
-    credentialVersions: resolved.credentials.map(({ grantId, field, secretVersion }) => ({
-      grantId,
-      field,
-      secretVersion,
-    })),
+    ...identity,
+    credentialVersions: resolved.credentials.map((slot, index) => {
+      const pin = sessionApprovalBinding(
+        slot,
+        slot.secretVersion,
+        reviewed?.credentialVersions[index]
+      );
+      if (!pin) throw stale();
+      return pin;
+    }),
   };
+  // Neither supported binding supplies an interactive selection. The connection hash and
+  // single-credential fact therefore retain the exact inspected versions used by Policy.
+  const facts = decision.invalidatingFacts;
   const words =
     'pin' in resolved
       ? connectorActionApprovalWords({
@@ -539,7 +554,7 @@ async function proposal(
             description: 'Policy requires approval before contacting this external system.',
           }
         : mcpActionApprovalWords(resolved.serverId, target.actionId, resolved.description.purpose);
-  return { resolved, requirement, binding, words, decision };
+  return { resolved, requirement, binding, words, decision, facts };
 }
 function validateArguments({ resolved }: Awaited<ReturnType<typeof proposal>>, input: CallInput) {
   try {
@@ -833,11 +848,13 @@ export function createActionCalls(
     // A refused or failed request stays terminal even if its target no longer exists.
     if (gate && gate.state !== 'pending' && gate.disposition !== 'approved-executed')
       throw withoutResult(gate);
-    const first = await proposal(runtime, input, operation, context);
-    const { binding, requirement, decision, words } = first;
+    const first = await proposal(runtime, input, operation, context, previous?.binding);
+    const { binding, requirement, decision, words, facts } = first;
+    const catalogRevision = `sha256:${sha256CanonicalJson({ operation, input, subject: decision.decisionEvidence.subject, facts, requirement })}`;
     if (
       previous &&
-      (captured?.catalogRevision !== catalogRevision ||
+      (!previous.binding ||
+        captured?.catalogRevision !== catalogRevision ||
         !isDeepStrictEqual(previous.requirement, requirement))
     )
       throw stale();
@@ -862,7 +879,9 @@ export function createActionCalls(
           effect,
           actor: context.actorRef,
           lineage: context.lineage,
+          binding,
           requirement,
+          facts,
           subject: decision.decisionEvidence.subject,
         }),
         required: !!requirement,
@@ -875,8 +894,9 @@ export function createActionCalls(
     let loginStopped = false;
     const checkCurrent = async () => {
       context.signal?.throwIfAborted();
-      const live = await proposal(runtime, input, operation, context);
+      const live = await proposal(runtime, input, operation, context, binding);
       if (
+        !isDeepStrictEqual(live.facts, facts) ||
         !isDeepStrictEqual(
           live.decision.decisionEvidence.subject,
           decision.decisionEvidence.subject
