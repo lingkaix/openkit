@@ -16,7 +16,7 @@ import { CONFIG_KIND_IDS, type ConfigScopeKind } from '@openkit/config-schema';
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId, deriveEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../app.js';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { ensureLocalUserOffMain } from '../auth/identity-storage.js';
@@ -2511,6 +2511,291 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       expect(await siblingNotebook.ids()).toContain('healthy-sibling-note');
     } finally {
       await disposeCores();
+    }
+  });
+
+  it('refuses live Workspace activation with 409 recovery_required when four consecutive completed settings writes land after readWorkspaceIdentity without losing committed state, and succeeds after three interruptions or on uncontested replay', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-ws-activation-order-'));
+    tempRoots.push(dataRoot);
+    const freshInit = await admitDataRootForBoot(dataRoot);
+    ensureLayout(dataRoot);
+    await prepareDatabases(dataRoot, {
+      freshInitialization: freshInit,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
+    const localUserId = await ensureLocalUserOffMain(dataRoot, { freshInitialization: freshInit });
+    ensureUserLayout(dataRoot, localUserId);
+
+    const startup = loadStartupBootAndConfig({
+      dataRoot,
+      env: { OPENKIT_CORE_MODE: 'local' },
+    });
+    const stopping = new AbortController();
+    const vault = createVaultUnlockState({ dataRoot });
+
+    const openClientForRuntime = (runtimeConfig: ReturnType<typeof createRuntimeConfigManager>) => {
+      const bootId = createBootId();
+      const composition = composeCore(
+        {
+          dataRoot,
+          deploymentId: 'dep_0195f000-0000-7000-8000-000000000188',
+          mode: startup.mode,
+          bootId,
+          releaseIdentity: readBootReleaseIdentity().build,
+          releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+          runtimeConfig,
+          vault,
+          fileAdmission: new FileStorageAdmission(dataRoot, () =>
+            BigInt(DEFAULT_FILE_RESERVE_BYTES)
+          ),
+          readiness: () => computeBootReadinessSnapshot({ bootId }),
+          listenerPosture: () => ({
+            app: {
+              bindHost: '127.0.0.1',
+              port: 0,
+              loopback: true,
+              tlsEnabled: false,
+              certificateNotAfter: null,
+            },
+            nanoHost: null,
+          }),
+          shutdown: stopping.signal,
+        },
+        {}
+      );
+      const app = createApp({ composition, localUserId });
+      const client = createCoreClient({
+        baseUrl: 'http://localhost',
+        fetch: (input, init) => Promise.resolve(app.fetch(new Request(input, init))),
+      });
+      return { composition, client };
+    };
+
+    try {
+      const seedRuntime = createRuntimeConfigManager({
+        dataRoot,
+        initialSnapshot: startup.initialSnapshot,
+        s2ConfigActive: startup.s2ConfigActive,
+      });
+      const seeded = openClientForRuntime(seedRuntime);
+      for (const module of seeded.composition.modules) await module.recover?.();
+
+      const ws = await seeded.client.operations['workspace.create']({
+        name: 'Ordered Activation WS',
+        requestId: randomUUID(),
+      });
+      const wsSettingsKey = {
+        scopeKind: 'workspace' as const,
+        ownerId: ws.id,
+        kind: 'workspace.settings' as const,
+        instanceId: 'default',
+      };
+      const wsDataSourcesKey = {
+        scopeKind: 'workspace' as const,
+        ownerId: ws.id,
+        kind: 'workspace.data-sources' as const,
+        instanceId: 'default',
+      };
+
+      const initialDataSources = await seeded.client.operations['config.read']({
+        key: wsDataSourcesKey,
+      });
+      const authoredDataSources = await seeded.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: wsDataSourcesKey,
+        targetGeneration: initialDataSources.targetGeneration,
+        expectedRevisionId: initialDataSources.currentRevisionId,
+        text: JSON.stringify({
+          schemaVersion: 2,
+          sources: [
+            {
+              id: 'docs-source',
+              kind: 'workspace-dir',
+              displayName: 'Docs Source',
+              locator: { kind: 'workspace-dir', relativePath: 'docs' },
+              access: 'read-only',
+              sensitivity: 'internal',
+              allowedSlotKinds: ['input'],
+              status: 'active',
+            },
+          ],
+        }),
+        remove: false,
+        reason: 'Author nonempty Workspace data source before live activation order checks',
+      });
+      expect(authoredDataSources.revisionId).toBeTruthy();
+      expect(authoredDataSources.documentDigest).toBeTruthy();
+
+      const applyNextSettings = async (
+        client: ReturnType<typeof createCoreClient>,
+        pageId: string
+      ) => {
+        const current = await client.operations['config.read']({ key: wsSettingsKey });
+        return client.operations['config.apply']({
+          requestId: randomUUID(),
+          key: wsSettingsKey,
+          targetGeneration: current.targetGeneration,
+          expectedRevisionId: current.currentRevisionId,
+          text: JSON.stringify({
+            schemaVersion: 2,
+            agents: [],
+            internalRoles: [],
+            roots: [],
+            knowledgeMaintenance: { enabled: false, reviewRequiredPageIds: [pageId] },
+          }),
+          remove: false,
+          reason: `Completed settings write ${pageId}`,
+        });
+      };
+
+      // Fresh runtime manager without hydrated Workspace data sources; settings writes land through
+      // the composed client on this exact runtime manager right after each readWorkspaceIdentity.
+      const exhaustedRuntime = createRuntimeConfigManager({
+        dataRoot,
+        initialSnapshot: startup.initialSnapshot,
+        s2ConfigActive: true,
+      });
+      const exhaustedApp = openClientForRuntime(exhaustedRuntime);
+
+      const storageClient = getCoreStorageClient(dataRoot);
+      const originalRead = storageClient.read.bind(storageClient);
+      let activeWriter = exhaustedApp.client;
+      let remainingInterruptions = 4;
+      let identityReadCount = 0;
+      let writeIndex = 0;
+      let inInterruptingWrite = false;
+      let committedSettingsRevs: string[] = [];
+
+      const readSpy = vi.spyOn(storageClient, 'read').mockImplementation((async (
+        ...args: Parameters<typeof storageClient.read>
+      ) => {
+        const [, op, payload] = args;
+        const result = await originalRead(...args);
+        if (
+          !inInterruptingWrite &&
+          op === configStorageOperations.ops.readWorkspaceIdentity &&
+          (payload as { workspaceId?: string } | undefined)?.workspaceId === ws.id
+        ) {
+          identityReadCount += 1;
+          if (remainingInterruptions > 0) {
+            remainingInterruptions -= 1;
+            writeIndex += 1;
+            inInterruptingWrite = true;
+            try {
+              const applied = await applyNextSettings(activeWriter, `interruption-${writeIndex}`);
+              committedSettingsRevs.push(applied.revisionId!);
+            } finally {
+              inInterruptingWrite = false;
+            }
+          }
+        }
+        return result;
+      }) as typeof storageClient.read);
+
+      try {
+        // 1. Four consecutive completed settings writes after readWorkspaceIdentity exhaust retries
+        //    and fail closed with 409 recovery_required without losing committed state.
+        await expect(
+          publishActiveWorkspaceConfigFromS2Storage(dataRoot, exhaustedRuntime, ws.id)
+        ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+        expect(identityReadCount).toBe(4);
+        expect(committedSettingsRevs).toHaveLength(4);
+        expect(
+          exhaustedRuntime
+            .current()
+            .workspaceDataSourceCatalogs.find((entry) => entry.workspaceId === ws.id)
+        ).toBeUndefined();
+
+        const storedSettingsAfterExhaustion = await exhaustedApp.client.operations['config.read']({
+          key: wsSettingsKey,
+        });
+        expect(storedSettingsAfterExhaustion.currentRevisionId).toBe(committedSettingsRevs[3]);
+        expect(
+          (
+            storedSettingsAfterExhaustion.document as {
+              knowledgeMaintenance?: { reviewRequiredPageIds?: string[] };
+            }
+          ).knowledgeMaintenance?.reviewRequiredPageIds
+        ).toEqual(['interruption-4']);
+        const storedSourcesAfterExhaustion = await exhaustedApp.client.operations['config.read']({
+          key: wsDataSourcesKey,
+        });
+        expect(storedSourcesAfterExhaustion.currentRevisionId).toBe(authoredDataSources.revisionId);
+        expect(
+          (
+            storedSourcesAfterExhaustion.document as {
+              sources?: Array<{ id: string }>;
+            }
+          ).sources?.map((s) => s.id)
+        ).toEqual(['docs-source']);
+
+        // 2. Control: uncontested replay succeeds and installs the actual authored source and ref.
+        remainingInterruptions = 0;
+        identityReadCount = 0;
+        const replayed = await publishActiveWorkspaceConfigFromS2Storage(
+          dataRoot,
+          exhaustedRuntime,
+          ws.id
+        );
+        expect(identityReadCount).toBe(1);
+        expect(
+          replayed.workspaceDataSourceCatalogs
+            .find((entry) => entry.workspaceId === ws.id)
+            ?.catalog.sources.map((s) => s.id)
+        ).toEqual(['docs-source']);
+        expect(
+          replayed.committedConfigRefs.get(`workspace:${ws.id}:workspace.data-sources:default`)
+        ).toEqual({
+          key: wsDataSourcesKey,
+          revisionId: authoredDataSources.revisionId,
+          documentDigest: authoredDataSources.documentDigest,
+        });
+        expect(
+          replayed.committedConfigRefs.get(`workspace:${ws.id}:workspace.settings:default`)
+            ?.revisionId
+        ).toBe(committedSettingsRevs[3]);
+
+        // 3. Control: three consecutive interruptions then a clean fourth attempt succeeds and
+        //    installs the latest settings plus the actual authored data source and matching ref.
+        const settledRuntime = createRuntimeConfigManager({
+          dataRoot,
+          initialSnapshot: startup.initialSnapshot,
+          s2ConfigActive: true,
+        });
+        const settledApp = openClientForRuntime(settledRuntime);
+        activeWriter = settledApp.client;
+        remainingInterruptions = 3;
+        identityReadCount = 0;
+        committedSettingsRevs = [];
+
+        const settled = await publishActiveWorkspaceConfigFromS2Storage(
+          dataRoot,
+          settledRuntime,
+          ws.id
+        );
+        expect(identityReadCount).toBe(4);
+        expect(committedSettingsRevs).toHaveLength(3);
+        expect(
+          settled.workspaceDataSourceCatalogs
+            .find((entry) => entry.workspaceId === ws.id)
+            ?.catalog.sources.map((s) => s.id)
+        ).toEqual(['docs-source']);
+        expect(
+          settled.committedConfigRefs.get(`workspace:${ws.id}:workspace.data-sources:default`)
+        ).toEqual({
+          key: wsDataSourcesKey,
+          revisionId: authoredDataSources.revisionId,
+          documentDigest: authoredDataSources.documentDigest,
+        });
+        expect(
+          settled.committedConfigRefs.get(`workspace:${ws.id}:workspace.settings:default`)
+            ?.revisionId
+        ).toBe(committedSettingsRevs[2]);
+      } finally {
+        readSpy.mockRestore();
+      }
+    } finally {
+      vault.lock();
     }
   });
 });
