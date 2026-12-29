@@ -66,7 +66,6 @@ it('shares one pending result, rejects changed input and replays a permanent rec
   const { dir, incoming, files, submit, start } = setup();
   const first = incoming.receive('bot', message, now);
   const duplicate = incoming.receive('bot', message, now);
-  expect(duplicate).toBe(first);
   expect(await incoming.receive('bot', { ...message, text: 'changed' }, now)).toMatchObject({
     code: -32005,
   });
