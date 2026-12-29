@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
@@ -19,9 +19,21 @@ it('refuses Channels until the whole choice is stored, whether its publication f
   await expect(manager.publishWorkspaceChannels(workspaceId, 'on')).rejects.toThrow();
   expect(manager.isBlockingChannels(workspaceId)).toBe(true);
 
-  const config = join(dataRoot, 'workspaces', workspaceId, 'config');
-  mkdirSync(config, { recursive: true });
-  writeFileSync(join(config, 'workspace.jsonc'), '{"schemaVersion":1,"workspace":{"name":"Work"}}');
+  manager.publishCommittedConfigRevision(
+    {
+      scopeKind: 'workspace',
+      ownerId: workspaceId,
+      kind: 'workspace.settings',
+      instanceId: 'default',
+    },
+    { schemaVersion: 2, agents: [], internalRoles: [], roots: [] },
+    false,
+    {
+      revisionId: `sha256:${'a'.repeat(64)}`,
+      documentDigest: `sha256:${'b'.repeat(64)}`,
+      workspaceName: 'Work',
+    }
+  );
   await manager.publishWorkspaceChannels(workspaceId, 'on');
   expect(manager.refusesChannels(workspaceId)).toBe(true);
   manager.unblockChannels(workspaceId);

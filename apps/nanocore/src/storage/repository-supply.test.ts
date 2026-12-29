@@ -1,22 +1,41 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import {
+  AgentConfigV2Schema,
+  WorkspaceDataSourcesConfigV2Schema,
+  WorkspaceSettingsConfigV2Schema,
+} from '@openkit/config-schema';
 import { allocateEntityId, type PolicyDocumentV1, PolicyDocumentV1Schema } from '@openkit/protocol';
-import { policyDigest } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import * as auditEvents from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import {
+  agentKindDescriptor,
+  workspaceDataSourcesKindDescriptor,
+  workspaceSettingsKindDescriptor,
+} from '../config/config-kind-descriptors.js';
+import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
+import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
+import {
+  createBootRuntimeConfigSnapshot,
+  createRuntimeConfigManager,
+  type RuntimeConfigManager,
+} from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import { configStorageOperations } from '../storage-operations/config.js';
+import {
+  setControlWorkspaceNameForConversionInTx,
+  workspaceStorageOperations,
+} from '../storage-operations/workspace.js';
 import { publishServerPolicy } from '../test-support/conversation-policy.js';
 import * as repositoryRef from '../workspace/repository-ref.js';
 import { hasUnprovedWorkspaceSourcePolicy } from '../workspace/repository-source.js';
 import { createWorkspaceRepositoryOperations } from '../workspace/repository-supply.js';
+import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import * as fileWorkerClient from './file-worker-client.js';
 import { workspaceGenerationPath } from './fs-layout.js';
@@ -26,6 +45,7 @@ import {
   initializeFixturePolicy,
   type StorageFixture,
 } from './test-support/storage-fixture.js';
+import { workspaceTarget } from './workspace-target.js';
 
 const REPO_URL = 'https://github.com/openkit-example/demo-repo.git';
 const COMMIT_1 = '1'.repeat(40);
@@ -58,7 +78,7 @@ async function seedSupplyConfig(
   fixture: StorageFixture,
   ownerId: string,
   options?: { readonly serverPolicy?: PolicyDocumentV1 }
-): Promise<void> {
+): Promise<RuntimeConfigManager> {
   const { dataRoot, workspaceId } = fixture;
   fixture.core
     .prepare(
@@ -92,85 +112,170 @@ async function seedSupplyConfig(
     }
     await publishServerPolicy(dataRoot, ownerId, options.serverPolicy);
   }
-  mkdirSync(join(dataRoot, 'config', 'agents'), { recursive: true });
-  mkdirSync(join(dataRoot, 'workspaces', workspaceId, 'config'), { recursive: true });
-  writeFileSync(
-    join(dataRoot, 'config', 'server.jsonc'),
-    `${JSON.stringify(
-      {
-        schemaVersion: 1,
-      },
-      null,
-      2
-    )}\n`
-  );
-  writeFileSync(
-    join(dataRoot, 'config', 'agents', 'default.agent.jsonc'),
-    `${JSON.stringify(
-      {
-        schemaVersion: 1,
-        id: 'default',
-        displayName: 'Default Worker',
-        requiredFeatures: [],
-        runtime: {
-          kind: 'codex',
-          adapter: 'codex',
-          version: '0.180.0',
-          image: {
-            kind: 'reference',
-            ref: 'openkit/worker-runtimes:dev',
-            pullPolicy: 'if-not-present',
-          },
-          binaries: [
-            { id: 'openkit-worker-shim', path: '/usr/local/bin/openkit-worker-shim' },
-            { id: 'git', path: '/usr/bin/git' },
-          ],
-        },
-        models: {
-          preferredLogicalModelId: 'smart',
-          allowedLogicalModelIds: 'all',
-        },
-        profiles: [{ id: 'default' }],
-        defaultProfileId: 'default',
-        skills: [],
-        mcp: [],
-        workspace: { root: '.' },
-        sandbox: {
-          filesystem: [],
-          network: [
-            {
-              id: 'github-git-read',
-              host: 'github.com',
-              port: 443,
-              protocol: 'rest',
-              rules: [
-                { method: 'GET', path: '/**/info/refs*' },
-                { method: 'POST', path: '/**/git-upload-pack' },
+  const coreDb = new Database(fixture.core.name, { fileMustExist: true });
+  try {
+    controlStoreFor(coreDb).write((tx) => {
+      const sql = {
+        get: <T = Record<string, unknown>>(q: string, ...p: unknown[]) => tx.get<T>(q, ...p),
+        all: <T = Record<string, unknown>>(q: string, ...p: unknown[]) => tx.all<T>(q, ...p),
+        run: (q: string, ...p: unknown[]) => ({ changes: tx.run(q, ...p).changes }),
+      };
+      const agentKey = {
+        scopeKind: 'server' as const,
+        ownerId: 'server',
+        kind: 'agent' as const,
+        instanceId: 'default',
+      };
+      initializeConfigRevisionInTx(sql, agentKindDescriptor, {
+        key: agentKey,
+        origin: 'shipped-defaults',
+        document: agentKindDescriptor.parseDocument(
+          AgentConfigV2Schema.parse({
+            schemaVersion: 2,
+            id: 'default',
+            displayName: 'Default Worker',
+            requiredFeatures: [],
+            runtime: {
+              kind: 'codex',
+              adapter: 'codex',
+              version: '0.180.0',
+              image: {
+                kind: 'reference',
+                ref: 'openkit/worker-runtimes:dev',
+                pullPolicy: 'if-not-present',
+              },
+              binaries: [
+                { id: 'openkit-worker-shim', path: '/usr/local/bin/openkit-worker-shim' },
+                { id: 'git', path: '/usr/bin/git' },
               ],
-              purpose: 'Clone and fetch GitHub repositories without push authority.',
-              binaries: ['/usr/bin/git'],
             },
-          ],
-        },
-      },
-      null,
-      2
-    )}\n`
-  );
-  writeFileSync(
-    join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc'),
-    `${JSON.stringify(
-      {
-        schemaVersion: 1,
-        workspace: {
-          name: 'Supply Workspace',
-          roots: [],
-        },
-      },
-      null,
-      2
-    )}\n`
-  );
+            models: {
+              preferredLogicalModelId: 'smart',
+              allowedLogicalModelIds: 'all',
+            },
+            profiles: [{ id: 'default' }],
+            defaultProfileId: 'default',
+            skills: [],
+            mcp: [],
+            workspace: { root: '.' },
+            sandbox: {
+              filesystem: [],
+              network: [
+                {
+                  id: 'github-git-read',
+                  host: 'github.com',
+                  port: 443,
+                  protocol: 'rest',
+                  rules: [
+                    { method: 'GET', path: '/**/info/refs*' },
+                    { method: 'POST', path: '/**/git-upload-pack' },
+                  ],
+                  purpose: 'Clone and fetch GitHub repositories without push authority.',
+                  binaries: ['/usr/bin/git'],
+                },
+              ],
+            },
+          }),
+          agentKey
+        ).document,
+        auditEventId: allocateEntityId('aud'),
+        publishedAt: '2026-12-22T00:00:00.000Z',
+        targetGeneration: 'gen_1',
+      });
+    });
+  } finally {
+    coreDb.close();
+  }
+  const allWorkspaceIds = (
+    fixture.core.prepare('SELECT workspace_id FROM workspace_registry').all() as Array<{
+      readonly workspace_id: string;
+    }>
+  ).map((row) => row.workspace_id);
+  for (const wsId of allWorkspaceIds) {
+    const wsDbPath = workspaceGenerationPath(join(dataRoot, 'workspaces', wsId), wsId, 1);
+    const wsDb = new Database(wsDbPath, { fileMustExist: true });
+    try {
+      controlStoreFor(wsDb).write((tx) => {
+        const sql = {
+          get: <T = Record<string, unknown>>(q: string, ...p: unknown[]) => tx.get<T>(q, ...p),
+          all: <T = Record<string, unknown>>(q: string, ...p: unknown[]) => tx.all<T>(q, ...p),
+          run: (q: string, ...p: unknown[]) => ({ changes: tx.run(q, ...p).changes }),
+        };
+        setControlWorkspaceNameForConversionInTx(
+          sql,
+          wsId,
+          wsId === workspaceId ? 'Demo' : `Workspace ${wsId.slice(-6)}`
+        );
+        const seedAuditId = allocateEntityId('aud');
+        const wsSettingsKey = {
+          scopeKind: 'workspace' as const,
+          ownerId: wsId,
+          kind: 'workspace.settings' as const,
+          instanceId: 'default',
+        };
+        const wsDataSourcesKey = {
+          scopeKind: 'workspace' as const,
+          ownerId: wsId,
+          kind: 'workspace.data-sources' as const,
+          instanceId: 'default',
+        };
+        initializeConfigRevisionInTx(sql, workspaceSettingsKindDescriptor, {
+          key: wsSettingsKey,
+          origin: 'shipped-defaults',
+          document: workspaceSettingsKindDescriptor.parseDocument(
+            WorkspaceSettingsConfigV2Schema.parse({
+              schemaVersion: 2,
+              agents: [],
+              internalRoles: [],
+              roots: [],
+            }),
+            wsSettingsKey
+          ).document,
+          auditEventId: seedAuditId,
+          publishedAt: '2026-12-22T00:00:00.000Z',
+          targetGeneration: 'gen_1',
+        });
+        initializeConfigRevisionInTx(sql, workspaceDataSourcesKindDescriptor, {
+          key: wsDataSourcesKey,
+          origin: 'shipped-defaults',
+          document: workspaceDataSourcesKindDescriptor.parseDocument(
+            WorkspaceDataSourcesConfigV2Schema.parse({
+              schemaVersion: 2,
+              sources: [],
+            }),
+            wsDataSourcesKey
+          ).document,
+          auditEventId: seedAuditId,
+          publishedAt: '2026-12-22T00:00:00.000Z',
+          targetGeneration: 'gen_1',
+        });
+      });
+    } finally {
+      wsDb.close();
+    }
+  }
+  const bootSnapshot = createBootRuntimeConfigSnapshot(dataRoot, {
+    document: null,
+    launchView: {
+      mode: 'local',
+      bindHost: '127.0.0.1',
+      bindPort: 4000,
+      tlsEnabled: false,
+      tlsCertFile: null,
+      tlsKeyFile: null,
+      vaultKeyFilePath: null,
+      nanohost: null,
+      authUrlOverride: null,
+      bootFilePresent: false,
+      bootDocumentDigest: null,
+    },
+  });
+  const runtimeConfig = createRuntimeConfigManager({
+    dataRoot,
+    initialSnapshot: bootSnapshot,
+  });
+  await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
+  return runtimeConfig;
 }
 
 function readWorkspaceAuditRows(fixture: StorageFixture) {
@@ -219,18 +324,18 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
     const ownerId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId]);
     fixtures.push(fixture);
-    await seedSupplyConfig(fixture, ownerId);
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
+    const runtimeConfig = await seedSupplyConfig(fixture, ownerId);
     const supply = createWorkspaceRepositoryOperations({
       dataRoot: fixture.dataRoot,
       runtimeConfig,
       releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     });
     const ctx = makeContext(ownerId);
+    const client = getCoreStorageClient(fixture.dataRoot);
 
     const syncReadSpy = vi.spyOn(RuntimeConfigFileService.prototype, 'readFile');
-    const workerReadSpy = vi.spyOn(fileWorkerClient, 'fileWorkerReadConfigFile');
-    const workerSaveSpy = vi.spyOn(fileWorkerClient, 'fileWorkerSaveConfigFile');
+    const storageReadSpy = vi.spyOn(client, 'read');
+    const storageWriteSpy = vi.spyOn(client, 'write');
     const resolveSpy = vi.spyOn(repositoryRef, 'resolveRepositoryCommit');
 
     const runWithMembership = <T>(fn: () => Promise<T>) =>
@@ -244,13 +349,13 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
         fn
       );
 
-    // 1. Absent catalog reads as empty off Main (distinct from corrupt/unreadable).
+    // 1. Untouched seeded empty catalog reads as empty off Main (distinct from corrupt/unreadable).
     const emptyView = await runWithMembership(() => supply.read(fixture.workspaceId, ctx));
     expect(emptyView).toEqual({ state: 'empty', revision: null });
     expect(syncReadSpy).not.toHaveBeenCalled();
-    expect(workerReadSpy).toHaveBeenCalled();
+    expect(storageReadSpy).toHaveBeenCalled();
 
-    // 2. First attachment -> creates catalog, records redacted Audit, activates snapshot.
+    // 2. First attachment -> commits SQLite workspace.data-sources/default + redacted Audit, activates snapshot + committedConfigRefs.
     resolveSpy.mockResolvedValueOnce(COMMIT_1);
     const attached = await runWithMembership(() =>
       supply.operations['workspace.repository-supply'](
@@ -261,7 +366,13 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
     expect(attached.state).toBe('configured');
     expect(attached.url).toBe(REPO_URL);
     expect(attached.active).toBe(true);
-    expect(workerSaveSpy).toHaveBeenCalledTimes(1);
+    expect(storageWriteSpy).toHaveBeenCalledTimes(1);
+    expect(
+      runtimeConfig
+        .current()
+        .committedConfigRefs.get(`workspace:${fixture.workspaceId}:workspace.data-sources:default`)
+        ?.revisionId
+    ).toBe(attached.revision);
 
     const auditsAfterFirst = readWorkspaceAuditRows(fixture);
     expect(auditsAfterFirst).toHaveLength(1);
@@ -270,7 +381,7 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
     expect(auditsAfterFirst[0]?.summary).toContain(COMMIT_1);
     expect(auditsAfterFirst[0]?.summary).not.toContain('token');
 
-    // 3. Unchanged pin -> NO file save, NO revision change, NO new Audit row.
+    // 3. Unchanged pin -> NO SQLite write, NO revision change, NO new Audit row.
     resolveSpy.mockResolvedValueOnce(COMMIT_1);
     const unchanged = await runWithMembership(() =>
       supply.operations['workspace.repository-supply'](
@@ -283,10 +394,10 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
       )
     );
     expect(unchanged).toEqual(attached);
-    expect(workerSaveSpy).toHaveBeenCalledTimes(1);
+    expect(storageWriteSpy).toHaveBeenCalledTimes(1);
     expect(readWorkspaceAuditRows(fixture)).toHaveLength(1);
 
-    // 4. Changed commit pin -> updates catalog, records second Audit with COMMIT_2, activates.
+    // 4. Changed commit pin -> advances SQLite revision, records second Audit with COMMIT_2, activates.
     resolveSpy.mockResolvedValueOnce(COMMIT_2);
     const updated = await runWithMembership(() =>
       supply.operations['workspace.repository-supply'](
@@ -300,15 +411,24 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
     );
     expect(updated.active).toBe(true);
     expect(updated.revision).not.toBe(attached.revision);
+    expect(
+      runtimeConfig
+        .current()
+        .committedConfigRefs.get(`workspace:${fixture.workspaceId}:workspace.data-sources:default`)
+        ?.revisionId
+    ).toBe(updated.revision);
     const auditsAfterUpdate = readWorkspaceAuditRows(fixture);
     expect(auditsAfterUpdate).toHaveLength(2);
     expect(auditsAfterUpdate[1]?.summary).toContain(COMMIT_2);
 
-    // 5. Failed Audit after save -> reports 503 config_file_saved_audit_unknown, NO activation, NO retry!
+    // 5. Failed atomic publication/Audit -> refuses without activation or retry, leaving COMMIT_2 intact.
     resolveSpy.mockResolvedValueOnce(COMMIT_3);
-    const auditSpy = vi
-      .spyOn(auditEvents, 'recordWorkspaceAuditEvent')
-      .mockRejectedValueOnce(new Error('Simulated Workspace Audit failure'));
+    const origWrite = client.write.bind(client);
+    const failWriteSpy = vi.spyOn(client, 'write');
+    failWriteSpy.mockClear();
+    failWriteSpy.mockImplementationOnce(async () => {
+      throw new Error('Simulated Workspace SQLite Audit/publication failure');
+    });
     await expect(
       runWithMembership(() =>
         supply.operations['workspace.repository-supply'](
@@ -320,28 +440,23 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
           ctx
         )
       )
-    ).rejects.toMatchObject({ code: 'config_file_saved_audit_unknown', status: 503 });
-    expect(auditSpy).toHaveBeenCalledTimes(1);
-    auditSpy.mockRestore();
+    ).rejects.toThrow('Simulated Workspace SQLite Audit/publication failure');
+    expect(failWriteSpy).toHaveBeenCalledTimes(1);
+    failWriteSpy.mockImplementation(origWrite);
 
-    // Active snapshot MUST still hold COMMIT_2 (not COMMIT_3), so read reports active: false.
-    const afterFailedAudit = await runWithMembership(() => supply.read(fixture.workspaceId, ctx));
-    expect(afterFailedAudit).toMatchObject({
+    const afterFailedWrite = await runWithMembership(() => supply.read(fixture.workspaceId, ctx));
+    expect(afterFailedWrite).toEqual({
       state: 'configured',
       url: REPO_URL,
-      active: false,
+      revision: updated.revision,
+      active: true,
     });
     expect(syncReadSpy).not.toHaveBeenCalled();
 
-    // 6. Corrupt/unreadable catalog stays distinct from absent ('unavailable', never 'empty').
-    const catalogPath = join(
-      fixture.dataRoot,
-      'workspaces',
-      fixture.workspaceId,
-      'config',
-      'data-sources.jsonc'
-    );
-    writeFileSync(catalogPath, '{corrupt jsonc!!!', 'utf8');
+    // 6. Corrupt/unreadable SQLite head stays distinct from absent ('unavailable', never 'empty').
+    fixture.workspace
+      .prepare('UPDATE config_workspace_data_sources SET locator_json = ? WHERE revision_id = ?')
+      .run('{corrupt-json', updated.revision); // write-time-exception: deliberate damage to prove corrupt SQLite data-sources head reads as unavailable rather than empty
     const corruptView = await runWithMembership(() => supply.read(fixture.workspaceId, ctx));
     expect(corruptView).toEqual({ state: 'unavailable' });
   });
@@ -350,24 +465,16 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
     const ownerId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId]);
     fixtures.push(fixture);
-    await seedSupplyConfig(fixture, ownerId);
+    const runtimeConfig = await seedSupplyConfig(fixture, ownerId);
     // Close direct workspace SQLite handle so real withWorkspaceFreeze can acquire clean hold.
     fixture.workspace.close();
 
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
     const supply = createWorkspaceRepositoryOperations({
       dataRoot: fixture.dataRoot,
       runtimeConfig,
       releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     });
     const client = getCoreStorageClient(fixture.dataRoot);
-    const catalogPath = join(
-      fixture.dataRoot,
-      'workspaces',
-      fixture.workspaceId,
-      'config',
-      'data-sources.jsonc'
-    );
 
     const runWithMembership = <T>(fn: () => Promise<T>) =>
       withWorkerWorkspaceMembership(
@@ -380,8 +487,7 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
         fn
       );
 
-    // 1. Held freeze refuses writer with 409 workspace_frozen and leaves catalog untouched.
-    // Populate membership context BEFORE holding the freeze (mirroring an admitted request).
+    // 1. Held freeze refuses writer with 409 workspace_frozen and leaves SQLite catalog empty.
     vi.spyOn(repositoryRef, 'resolveRepositoryCommit').mockResolvedValue(COMMIT_1);
     await runWithMembership(async () => {
       await client.withWorkspaceFreeze(fixture.workspaceId, async () => {
@@ -393,23 +499,45 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
         ).rejects.toMatchObject({ code: 'workspace_frozen', status: 409 });
       });
     });
-    expect(existsSync(catalogPath)).toBe(false);
+    const wsTarget = await workspaceTarget(fixture.dataRoot, fixture.workspaceId, {
+      access: 'read',
+    });
+    const headAfterFrozen = await client.read(
+      wsTarget,
+      configStorageOperations.ops.readHeadOrRevision,
+      {
+        key: {
+          scopeKind: 'workspace',
+          ownerId: fixture.workspaceId,
+          kind: 'workspace.data-sources',
+          instanceId: 'default',
+        },
+      }
+    );
+    expect(
+      (headAfterFrozen.selected?.document as { readonly sources?: readonly unknown[] } | null)
+        ?.sources ?? []
+    ).toHaveLength(0);
 
     // 2. Freeze started while writer is admitted inside enterWorkspace waits until publication finishes!
     let freezeEnteredEarly = false;
     let saveFinished = false;
     let freezePromise: Promise<void> | undefined;
-    const origAudit = auditEvents.recordWorkspaceAuditEvent;
-    const auditSpy = vi
-      .spyOn(auditEvents, 'recordWorkspaceAuditEvent')
-      .mockImplementation(async (root, input) => {
-        // Trigger freeze AFTER file write and BEFORE Audit + activation complete.
+    const origWrite = client.write.bind(client);
+    const writeSpy = vi.spyOn(client, 'write').mockImplementation((async (
+      target,
+      op,
+      payload,
+      opts
+    ) => {
+      if (op.op === workspaceStorageOperations.ops.publishRepositorySupply.op) {
         freezePromise = client.withWorkspaceFreeze(fixture.workspaceId, async () => {
           if (!saveFinished) freezeEnteredEarly = true;
         });
         await new Promise((res) => setTimeout(res, 40));
-        return origAudit(root, input);
-      });
+      }
+      return origWrite(target, op, payload, opts);
+    }) as typeof client.write);
 
     const saved = await runWithMembership(() =>
       supply.operations['workspace.repository-supply'](
@@ -418,12 +546,24 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
       )
     );
     saveFinished = true;
-    auditSpy.mockRestore();
+    writeSpy.mockRestore();
     expect(saved.active).toBe(true);
     expect(freezePromise).toBeDefined();
     await freezePromise;
     expect(freezeEnteredEarly).toBe(false);
-    expect(readFileSync(catalogPath, 'utf8')).toContain(COMMIT_1);
+    const headAfterSave = await client.read(
+      wsTarget,
+      configStorageOperations.ops.readHeadOrRevision,
+      {
+        key: {
+          scopeKind: 'workspace',
+          ownerId: fixture.workspaceId,
+          kind: 'workspace.data-sources',
+          instanceId: 'default',
+        },
+      }
+    );
+    expect(JSON.stringify(headAfterSave.selected?.document)).toContain(COMMIT_1);
   });
 
   it('B1: shares one pure source Policy decision between attachment and Worker admission for unrelated Workspaces and future Threads', async () => {
@@ -472,8 +612,9 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
       ],
     });
 
-    await seedSupplyConfig(fixtureAllowed, ownerId, { serverPolicy: unrelatedWorkspacePolicy });
-    const configAllowed = createRuntimeConfigManager({ dataRoot: fixtureAllowed.dataRoot });
+    const configAllowed = await seedSupplyConfig(fixtureAllowed, ownerId, {
+      serverPolicy: unrelatedWorkspacePolicy,
+    });
     expect(
       hasUnprovedWorkspaceSourcePolicy(unrelatedWorkspacePolicy, fixtureAllowed.workspaceId)
     ).toBe(false);
@@ -599,8 +740,9 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
         },
       ],
     });
-    await seedSupplyConfig(fixtureBlocked, ownerId, { serverPolicy: sameWorkspaceAdmittedPolicy });
-    const configBlocked = createRuntimeConfigManager({ dataRoot: fixtureBlocked.dataRoot });
+    const configBlocked = await seedSupplyConfig(fixtureBlocked, ownerId, {
+      serverPolicy: sameWorkspaceAdmittedPolicy,
+    });
 
     const supplyBlocked = createWorkspaceRepositoryOperations({
       dataRoot: fixtureBlocked.dataRoot,

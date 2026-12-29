@@ -1,7 +1,5 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import {
   type Core,
@@ -35,13 +33,36 @@ beforeEach(async () => {
 afterAll(disposeCores);
 
 async function protect(workspaceId: string, ...reviewRequiredPageIds: string[]) {
-  await core.stop();
-  const path = join(team.dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc');
-  const config = JSON.parse(await readFile(path, 'utf8'));
+  const key = {
+    scopeKind: 'workspace' as const,
+    ownerId: workspaceId,
+    kind: 'workspace.settings' as const,
+    instanceId: 'default',
+  };
+  const current = ok(await core.call('config.read', { key }, team.administrator.session));
   // The protection holds for people also while the Knowledge Manager may not publish.
-  config.workspace.knowledgeMaintenance = { enabled: false, reviewRequiredPageIds };
-  await writeFile(path, JSON.stringify(config));
-  core = await start();
+  const nextDocument = {
+    ...current.document,
+    schemaVersion: 2,
+    knowledgeMaintenance: { enabled: false, reviewRequiredPageIds },
+  };
+  const requestId = randomUUID();
+  ok(
+    await core.call(
+      'config.apply',
+      {
+        requestId,
+        key,
+        targetGeneration: current.targetGeneration,
+        expectedRevisionId: current.currentRevisionId,
+        text: JSON.stringify(nextDocument),
+        remove: false,
+        reason: 'Configure review-required notebook pages',
+      },
+      team.administrator.session,
+      requestId
+    )
+  );
 }
 
 const refusal = ({ status, body }: Reply) => ({ status, code: body?.error?.code ?? body?.code });

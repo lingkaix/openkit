@@ -1,12 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { WorkspaceSettingsConfigV2Schema } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Actor } from '../auth/identity.js';
+import { workspaceSettingsKindDescriptor } from '../config/config-kind-descriptors.js';
+import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { createThread } from '../history/work-history-writes.js';
 import {
@@ -28,19 +31,60 @@ import {
 } from '../knowledge/workspace-knowledge-service.js';
 import { getAppApiRouteDefinition } from '../openapi.js';
 import { OperationError } from '../operation-error.js';
+import { configStorageOperations } from '../storage-operations/config.js';
+import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { copyRoot, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
+import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import * as fileWorkerClient from './file-worker-client.js';
 import { installPackageFilesSync } from './file-worker-entry.js';
 import { workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
 import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import {
-  createStorageFixture,
+  createStorageFixture as createBaseStorageFixture,
   initializeFixturePolicy,
   type StorageFixture,
 } from './test-support/storage-fixture.js';
+import { workspaceTarget } from './workspace-target.js';
+
+function createStorageFixture(memberIds: readonly string[]): StorageFixture {
+  const fixture = createBaseStorageFixture(memberIds);
+  const ws = new Database(fixture.workspace.name, { fileMustExist: true });
+  try {
+    controlStoreFor(ws).write((tx) => {
+      const wsSql = {
+        get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+          tx.get<T>(sql, ...params),
+        all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+          tx.all<T>(sql, ...params),
+        run: (sql: string, ...params: unknown[]) => ({ changes: tx.run(sql, ...params).changes }),
+      };
+      initializeConfigRevisionInTx(wsSql, workspaceSettingsKindDescriptor, {
+        key: {
+          scopeKind: 'workspace',
+          ownerId: fixture.workspaceId,
+          kind: 'workspace.settings',
+          instanceId: 'default',
+        },
+        origin: 'shipped-defaults',
+        document: WorkspaceSettingsConfigV2Schema.parse({
+          schemaVersion: 2,
+          agents: [],
+          internalRoles: [],
+          roots: [],
+        }),
+        auditEventId: allocateEntityId('aud'),
+        publishedAt: '2026-12-22T00:00:00.000Z',
+        targetGeneration: 'gen_1',
+      });
+    });
+  } finally {
+    ws.close();
+  }
+  return fixture;
+}
 
 // A check of a whole notebook parses every page. It belongs to the file worker, which this mock does not reach.
 vi.mock('../knowledge/notebook-validation.js', async (original) => ({
@@ -590,31 +634,37 @@ describe('knowledge package off-Main export and import', () => {
     const rawDirB = join(fixtureB.dataRoot, 'workspaces', fixtureB.workspaceId, 'knowledge', 'raw');
     expect(!existsSync(rawDirB) || readdirSync(rawDirB).length === 0).toBe(true);
 
-    // 2. Also fail on workspace.jsonc projection write -> restores config + removes originals (no disk scope-schema.yaml written).
-    const origWriteAtomic = fileWorkerClient.fileWorkerWriteAtomic;
-    let failedSecondProjection = false;
-    const writeSpy = vi
-      .spyOn(fileWorkerClient, 'fileWorkerWriteAtomic')
-      .mockImplementation((path, bytes, options) => {
-        if (!failedSecondProjection && path.endsWith('workspace.jsonc')) {
-          failedSecondProjection = true;
-          return Promise.reject(
-            new fileWorkerClient.FileWorkerError(
-              'io_error',
-              'Simulated failure on config projection'
-            )
-          );
-        }
-        return origWriteAtomic(path, bytes, options);
-      });
-    const configPathB = join(
-      fixtureB.dataRoot,
-      'workspaces',
-      fixtureB.workspaceId,
-      'config',
-      'workspace.jsonc'
+    // 2. Also fail on SQLite knowledgeMounts publication -> leaves settings head unchanged + removes originals.
+    const clientB = getCoreStorageClient(fixtureB.dataRoot);
+    const wsTargetB = await workspaceTarget(fixtureB.dataRoot, fixtureB.workspaceId, {
+      access: 'read',
+    });
+    const settingsBefore = await clientB.read(
+      wsTargetB,
+      configStorageOperations.ops.readHeadOrRevision,
+      {
+        key: {
+          scopeKind: 'workspace',
+          ownerId: fixtureB.workspaceId,
+          kind: 'workspace.settings',
+          instanceId: 'default',
+        },
+      }
     );
-    const configBefore = readFileSync(configPathB, 'utf8');
+    const origWrite = clientB.write.bind(clientB);
+    let failedSecondProjection = false;
+    const writeSpy = vi.spyOn(clientB, 'write').mockImplementation(((target, op, payload, opts) => {
+      if (
+        !failedSecondProjection &&
+        op.op === workspaceStorageOperations.ops.publishKnowledgeMounts.op
+      ) {
+        failedSecondProjection = true;
+        return Promise.reject(
+          new fileWorkerClient.FileWorkerError('io_error', 'Simulated failure on mount publication')
+        );
+      }
+      return origWrite(target, op, payload, opts);
+    }) as typeof clientB.write);
     await expect(
       importKnowledgePackageOffMain({
         reviewRequiredPageIds: () => [],
@@ -629,7 +679,19 @@ describe('knowledge package off-Main export and import', () => {
     ).rejects.toThrow();
     writeSpy.mockRestore();
     expect(failedSecondProjection).toBe(true);
-    expect(readFileSync(configPathB, 'utf8')).toBe(configBefore);
+    const settingsAfter = await clientB.read(
+      wsTargetB,
+      configStorageOperations.ops.readHeadOrRevision,
+      {
+        key: {
+          scopeKind: 'workspace',
+          ownerId: fixtureB.workspaceId,
+          kind: 'workspace.settings',
+          instanceId: 'default',
+        },
+      }
+    );
+    expect(settingsAfter.currentRevisionId).toBe(settingsBefore.currentRevisionId);
     expect(!existsSync(rawDirB) || readdirSync(rawDirB).length === 0).toBe(true);
 
     // 3. Clean retry with the SAME requestId and a fresh signal MUST succeed cleanly!
@@ -1160,17 +1222,21 @@ describe('knowledge package off-Main export and import', () => {
     const rawDirB = join(fixtureB.dataRoot, 'workspaces', fixtureB.workspaceId, 'knowledge', 'raw');
     expect(!existsSync(rawDirB) || readdirSync(rawDirB).length === 0).toBe(true);
 
-    // 5. R2-A3 (case 1): Failed workspace.jsonc projection write after reserve leaves ZERO stranded reservation on tightAdmission.
-    const realWriteAtomic = fileWorkerClient.fileWorkerWriteAtomic;
-    const writeAtomicSpy = vi
-      .spyOn(fileWorkerClient, 'fileWorkerWriteAtomic')
-      .mockImplementation(async (path, bytes, opts) => {
-        if (path.endsWith('workspace.jsonc') && path.includes(fixtureB.workspaceId)) {
-          writeAtomicSpy.mockRestore();
-          throw new fileWorkerClient.FileWorkerError('io_error', 'Simulated config write failure');
-        }
-        return realWriteAtomic(path, bytes, opts);
-      });
+    // 5. Failed SQLite knowledgeMounts publication after reserve leaves ZERO stranded reservation on tightAdmission.
+    const clientTight = getCoreStorageClient(fixtureB.dataRoot);
+    const realClientWrite = clientTight.write.bind(clientTight);
+    const writeMountsSpy = vi.spyOn(clientTight, 'write').mockImplementation((async (
+      target,
+      op,
+      payload,
+      opts
+    ) => {
+      if (op.op === workspaceStorageOperations.ops.publishKnowledgeMounts.op) {
+        writeMountsSpy.mockRestore();
+        throw new fileWorkerClient.FileWorkerError('io_error', 'Simulated config write failure');
+      }
+      return realClientWrite(target, op, payload, opts);
+    }) as typeof clientTight.write);
     await expect(
       importKnowledgePackageOffMain({
         reviewRequiredPageIds: () => [],
@@ -1183,7 +1249,7 @@ describe('knowledge package off-Main export and import', () => {
         fileAdmission: tightAdmission,
       })
     ).rejects.toThrow('Simulated config write failure');
-    writeAtomicSpy.mockRestore();
+    writeMountsSpy.mockRestore();
 
     // 6. R2-A3 (case 2, exact reviewer probe): Abort immediately upon return from real reserveAsync.
     const abortController = new AbortController();
