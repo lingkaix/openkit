@@ -1,6 +1,6 @@
 import { ApiCallError, type WorkspaceRecord } from '@openkit/core-client';
 import { useEffect, useRef, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useConnection } from '../../app/core-client';
 import { ConversationLoadMore } from '../../app/Sidebar';
 import {
@@ -198,6 +198,7 @@ function OverviewBody({
     !discoveryError &&
     !workspaces.some((workspace) => workspace.kind !== 'personal');
   const workspaceById = new Map(workspaces.map((workspace) => [workspace.id, workspace] as const));
+  const created = workspaceById.get(useLocation().state?.createdWorkspaceId);
   const attentionReadByWorkspace = new Map(
     reads.map((read) => [read.workspace.id, read.attention] as const)
   );
@@ -334,6 +335,14 @@ function OverviewBody({
         subtitle="Ongoing Tasks and Goals, and anything that needs a decision."
         actions={
           <span className="flex items-center gap-2">
+            {showWelcome ? (
+              <Link
+                to="/first-run"
+                className="inline-flex h-7 items-center rounded-full border border-border bg-card px-3 text-xs font-bold text-fg outline-none hover:bg-sunken focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
+              >
+                Set up OpenKit
+              </Link>
+            ) : null}
             <CountBadge count={needsYouCount} label="need you" />
             {discoveryError || attentionErrors.length > 0 || navigationErrors.length > 0 ? (
               <StatusLight tone="notice">Count incomplete</StatusLight>
@@ -349,6 +358,13 @@ function OverviewBody({
         aria-label="Waiting for you"
         className="flex flex-col gap-2"
       >
+        {created ? (
+          <p role="status" className="wrap-anywhere">
+            Created <bdi>{created.name}</bdi>.{' '}
+            {phone ? 'Open More, then choose' : 'In the sidebar, choose'} the options next to its
+            name to start a Task or Goal.
+          </p>
+        ) : null}
         {outcome && workspaceById.has(outcome.workspaceId) ? (
           outcome.kind === 'recorded' ? (
             <p role="status">{outcome.message}</p>

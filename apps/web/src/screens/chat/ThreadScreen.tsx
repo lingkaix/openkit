@@ -32,6 +32,7 @@ import {
   hasCascadePreviewSupport,
   useCascadePreview,
 } from './CascadeImpactList';
+import { AssistantGuidance } from './ChatStarter';
 import {
   chatKeys,
   threadPath,
@@ -847,6 +848,9 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                   message="The selected candidate is unavailable or has changed. Return to its review and select an available candidate."
                   onRetry={candidateContextMatches ? () => void candidate.refetch() : undefined}
                 />
+              ) : null}
+              {mode === 'chat' && !isGoalConversation ? (
+                <AssistantGuidance catalog={targets.data} />
               ) : null}
               {candidateLoading ? (
                 <p role="status" className="text-sm text-fg-muted">

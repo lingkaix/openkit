@@ -1,3 +1,4 @@
+import type { ConversationTargetCatalog } from '@openkit/app-api-schemas';
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useConnection, useCoreClient } from '../../app/core-client';
@@ -265,6 +266,7 @@ export function ChatStarter() {
         <InlineAlert message={routeFailure.message} onRetry={() => void retryClassification()} />
       ) : null}
 
+      <AssistantGuidance catalog={targets.data} />
       <Composer
         draftKey={composerDraftKey(workspaceId ?? '', 'starter')}
         variant="assistant"
@@ -355,4 +357,39 @@ export function ChatStarter() {
       </section>
     </div>
   );
+}
+
+/** Explain why the Assistant cannot reply and offer setup to current server administrators. */
+export function AssistantGuidance({ catalog }: { catalog?: ConversationTargetCatalog }) {
+  const { failed: disconnected } = useConnection();
+  const assistantTarget = catalog?.targets.find((target) => target.kind === 'assistant');
+  const assistantUnavailable =
+    !disconnected &&
+    assistantTarget?.availability === 'unavailable' &&
+    Boolean(assistantTarget.unavailableReason);
+  const identity = useAccountIdentity();
+  const caller = identity.isSuccess && identity.fetchStatus === 'idle' ? identity.data : undefined;
+  const { current: credentials } = useAccountCredentials(
+    assistantUnavailable && !!caller && caller.kind !== 'local'
+  );
+  // Only a caller with current server-admin authority can open /settings/gateway.
+  const canManageServerModels =
+    caller?.kind === 'local' || credentials?.canManageServerCredentials === true;
+
+  return assistantUnavailable && assistantTarget?.unavailableReason ? (
+    <InlineAlert
+      variant="notice"
+      message={assistantTarget.unavailableReason}
+      action={
+        canManageServerModels ? (
+          <Link
+            to="/settings/gateway"
+            className="inline-flex items-center text-sm font-bold text-accent-content hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
+          >
+            Open Models and providers
+          </Link>
+        ) : undefined
+      }
+    />
+  ) : null;
 }

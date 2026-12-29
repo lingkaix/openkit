@@ -3129,7 +3129,7 @@ describe('Needs you (board 07)', () => {
           const user = userEvent.setup();
           const client = welcomeClient(role, admissions([personal]));
           renderApp('/', client);
-          const welcome = await screen.findByRole('link', { name: 'Welcome' });
+          const welcome = await screen.findByRole('link', { name: /set up openkit/i });
           await user.click(welcome);
           await expectWelcome(client, role);
         } finally {
