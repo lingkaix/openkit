@@ -762,9 +762,7 @@ async function initializeUserMemoryInsideGate(
 ) {
   const memoryRoot = userMemoryRoot(dataRoot, userId);
   const existingDir = await pathExists(memoryRoot, signal);
-  if (!existingDir) {
-    await assertFreshPreDbStateAsync(dataRoot, userId, true, signal);
-  }
+  await assertFreshPreDbStateAsync(dataRoot, userId, true, signal);
   const evidence = await readUserEvidenceOffMain(dataRoot, userId, caller, { signal });
   if (existingDir) {
     const loaded = await loadExistingUserMemoryAsync(dataRoot, userId, caller, signal);
