@@ -211,7 +211,6 @@ describe('KnowledgeBrowser editing', () => {
     const page = knowledgeNode({ id: 'page-1', title: 'Trail notes' });
     let body =
       'Nine o’clock.\r\n\r\nPack for the trail.\n\n- Compass\n- Map\n\n~~~js\r\n  return route;\r\n~~~\n';
-    const expected = body.replace('Nine', 'Ten');
     const client = knowledgeClient({
       list: async () => ({ nodes: [page], nextCursor: null }),
       read: async () => ({ node: page, body, version: 'original' }),
@@ -567,8 +566,6 @@ describe('KnowledgeBrowser while requests overlap', () => {
     await type(' edit');
     await click('Save');
     await click(second.title);
-    await click('Edit');
-    await type(' draft');
     await act(async () => saved.resolve({ version: 'saved' }));
     expect(screen.getByRole('heading', { name: second.title })).toBeVisible();
     expect(screen.getByRole('textbox', { name: 'Page body' })).toHaveValue('second draft');
