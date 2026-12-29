@@ -85,8 +85,10 @@ async function assertNonPublicDraftRefused(
     operator,
     requestId
   );
-  expect(refused).toMatchObject({ status: 400, body: { code: 'invalid_request' } });
-  expect(refused.raw).toContain('cannot target private or non-public network hosts');
+  expect(refused).toMatchObject({
+    status: 400,
+    body: { code: 'invalid_request', message: 'Invalid request.' },
+  });
 }
 
 describe('Sandbox network endpoint contract (A-SBX-5, A-SBX-7, DA-1)', () => {

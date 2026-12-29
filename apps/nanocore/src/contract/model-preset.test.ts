@@ -41,6 +41,12 @@ function preset(...core: (typeof first)[]) {
   return {
     schemaVersion: 1,
     tiers: { pro: [], core, flash: [], lite: [] },
+  };
+}
+
+function presetWithPreferred(...core: (typeof first)[]) {
+  return {
+    ...preset(...core),
     extensions: { schemaVersion: 1, preferred: unlisted },
   };
 }
@@ -106,7 +112,11 @@ it('A-MED-41 sends the next Assistant request in preset order on immediate apply
     });
   const core = await start();
   await connect(core);
-  await applyPresets(core, preset(unlisted, first, second), 'Plant the core preset order.');
+  await applyPresets(
+    core,
+    presetWithPreferred(unlisted, first, second),
+    'Plant the core preset order.'
+  );
   const { workspaceId, owner, administrator } = team;
   const ask = async (server: Core, expected: string) => {
     const { id: threadId } = ok(
@@ -142,7 +152,7 @@ it('A-MED-41 sends the next Assistant request in preset order on immediate apply
   const head = await readStandingConfig(core, administrator.session, PRESETS_KEY);
   expect(head.document.schemaVersion).toBe(1);
   expect(head.document.extensions).toEqual({ schemaVersion: 1, preferred: unlisted });
-  const content = preset(second, first);
+  const content = presetWithPreferred(second, first);
   await applyStandingConfig(
     core,
     administrator.session,
@@ -165,7 +175,7 @@ it('A-EVO-87/88 refuses ambiguous selection and paid-before-subscription entries
   const core = await startCore({ dataRoot, mode: 'server' });
   const { session } = team.administrator;
   await applyPresets(core, preset(first), 'Plant the original core preset.');
-  const original = (await readStandingConfig(core, session, PRESETS_KEY)).document;
+  const original = await readStandingConfig(core, session, PRESETS_KEY);
   const paid = { provider: 'openai', model: 'openai/example' };
   const included = { provider: 'openai-codex', model: 'openai-codex/example' };
   const valid = JSON.stringify(preset(included, paid));
@@ -188,7 +198,6 @@ it('A-EVO-87/88 refuses ambiguous selection and paid-before-subscription entries
   const originalText = JSON.stringify({
     schemaVersion: 1,
     tiers: { pro: [], core: [first], flash: [], lite: [] },
-    extensions: { schemaVersion: 1, preferred: unlisted },
   });
   for (const [content, named] of [
     [originalText.replace('"core":', '"c\\u006fre":[],"core":'), 'Duplicate JSONC key'],
@@ -213,10 +222,14 @@ it('A-EVO-87/88 refuses ambiguous selection and paid-before-subscription entries
       session,
       requestId
     );
-    expect(refused.status).toBe(400);
+    expect(refused).toMatchObject({
+      status: 400,
+      body: { code: 'invalid_request', message: 'Invalid request.' },
+    });
     expect(JSON.stringify(checked.errors)).toContain(named);
-    expect(refused.raw).toContain(named);
-    expect((await readStandingConfig(core, session, PRESETS_KEY)).document).toEqual(original);
+    const after = await readStandingConfig(core, session, PRESETS_KEY);
+    expect(after.document).toEqual(original.document);
+    expect(after.currentRevisionId).toBe(original.currentRevisionId);
   }
 }, 120_000);
 
