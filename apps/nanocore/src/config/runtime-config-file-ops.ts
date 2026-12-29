@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
 import {
   AuthoredProviderProfileSchema,
   ProviderKindSchema,
@@ -254,16 +253,13 @@ export function parseConfigFileId(id: string): Omit<RuntimeConfigFileSpec, 'abso
   if (
     parts.length === 3 &&
     parts[0] === 'workspaces' &&
-    (parts[2] === 'workspace.jsonc' || parts[2] === 'data-sources.jsonc') &&
-    parts[1] &&
-    VALID_FILE_NAME.test(parts[1]) &&
-    !parts[1].includes('..')
+    (parts[2] === 'workspace.jsonc' || parts[2] === 'data-sources.jsonc')
   ) {
-    return {
-      kind: parts[2] === 'data-sources.jsonc' ? 'data-source' : 'workspace',
-      relativePath: id,
-      workspaceId: parts[1],
-    };
+    throw new ConfigFileOpRefusalError(
+      'config_file_retired',
+      'Workspace configuration files (workspace.jsonc and data-sources.jsonc) are retired; use SQLite standing configuration operations.',
+      409
+    );
   }
 
   if (
@@ -416,7 +412,7 @@ function assertSpecPathInsideOwner(
 export function resolveConfigFileSpec(
   dataRoot: string,
   userId: string,
-  workspaceIds: readonly string[],
+  _workspaceIds: readonly string[],
   id: string,
   expectedKind?: RuntimeConfigFileKind
 ): RuntimeConfigFileSpec {
@@ -428,22 +424,19 @@ export function resolveConfigFileSpec(
       400
     );
   }
-  const absolutePath = isWorkspaceScopedKind(spec.kind)
-    ? join(
-        dataRoot,
-        'workspaces',
-        spec.workspaceId ?? '',
-        'config',
-        spec.kind === 'data-source' ? 'data-sources.jsonc' : 'workspace.jsonc'
-      )
-    : spec.kind === 'user'
+  if (isWorkspaceScopedKind(spec.kind)) {
+    throw new ConfigFileOpRefusalError(
+      'config_file_retired',
+      'Workspace configuration files are retired; use SQLite standing configuration operations.',
+      409
+    );
+  }
+  const absolutePath =
+    spec.kind === 'user'
       ? join(dataRoot, 'users', spec.userId ?? '', 'config', 'user.jsonc')
       : resolve(join(dataRoot, CONFIG_ROOT), spec.relativePath);
 
-  if (isWorkspaceScopedKind(spec.kind)) {
-    if (!workspaceIds.includes(spec.workspaceId ?? '')) throw invalidPathOpError(id);
-    assertInsideWorkspaceConfigSourceRoot(dataRoot, spec.workspaceId ?? '', absolutePath, true);
-  } else if (spec.kind === 'user') {
+  if (spec.kind === 'user') {
     if (spec.userId !== userId) throw invalidPathOpError(id);
     assertInsideUserConfigSourceRoot(dataRoot, spec.userId ?? '', absolutePath, true);
   } else {
@@ -565,10 +558,6 @@ export function listConfigFilesSync(input: ConfigListInput): ConfigListResult {
         .sort()
         .map((fileName) => summaryFor(`${directory}/${fileName}`, kind));
     };
-    const workspaceFiles = workspaceIds.flatMap((workspaceId) => [
-      summaryFor(`workspaces/${workspaceId}/workspace.jsonc`),
-      summaryFor(`workspaces/${workspaceId}/data-sources.jsonc`),
-    ]);
     const files = [
       summaryFor('server.jsonc'),
       summaryFor('gateway.jsonc'),
@@ -578,7 +567,6 @@ export function listConfigFilesSync(input: ConfigListInput): ConfigListResult {
       ...listDir('providers', '.provider.jsonc', 'provider'),
       ...listDir('agents', '.agent.jsonc', 'agent'),
       summaryFor(`users/${userId}/user.jsonc`),
-      ...workspaceFiles,
     ].filter((file) => file.exists);
     return { kind: 'ok', files };
   } catch (error) {
@@ -698,12 +686,6 @@ export function readConfigTreeSync(input: ConfigReadTreeInput): ConfigFileTreeSn
   const workspaceSkillIds: Record<string, readonly string[] | null> = {};
   const workspaces: RawWorkspaceConfigFiles[] = [];
   for (const workspaceId of workspaceIds) {
-    const workspaceConfig = readOptionalRawFile(
-      join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc')
-    );
-    const dataSources = readOptionalRawFile(
-      join(dataRoot, 'workspaces', workspaceId, 'config', 'data-sources.jsonc')
-    );
     const resourceCatalog =
       input.scope === 'all'
         ? readOptionalRawFile(join(dataRoot, 'workspaces', workspaceId, 'catalog', 'catalog.json'))
@@ -711,11 +693,11 @@ export function readConfigTreeSync(input: ConfigReadTreeInput): ConfigFileTreeSn
     if (input.scope === 'scoped' && input.includeSkillCatalogs) {
       workspaceSkillIds[workspaceId] = readCanonicalWorkspaceSkillIds(dataRoot, workspaceId);
     }
-    if (workspaceConfig || dataSources || resourceCatalog) {
+    if (resourceCatalog) {
       workspaces.push({
         workspaceId,
-        workspaceConfig,
-        dataSources,
+        workspaceConfig: null,
+        dataSources: null,
         resourceCatalog,
       });
     }
@@ -794,21 +776,6 @@ export function saveConfigFileSync(input: ConfigSaveInput): ConfigSaveResult {
           'policy_write_required',
           'Policy statements are managed through scoped Policy revision publication, not config/server.jsonc.',
           403
-        );
-      }
-    }
-
-    if (spec.kind === 'workspace') {
-      if (
-        !isDeepStrictEqual(
-          authoredResourcePolicy(previousContent),
-          authoredResourcePolicy(input.content)
-        )
-      ) {
-        throw new ConfigFileOpRefusalError(
-          'resource_policy_confirmation_required',
-          'Workspace Policy is managed through scoped Policy revision publication, not config/workspace.jsonc.',
-          409
         );
       }
     }

@@ -1,4 +1,3 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 
 import type {
@@ -51,7 +50,6 @@ import type { AgentManifest } from '../agents/manifest.js';
 import { assertAppUpdateSecretPath } from '../app-update/host-transport.js';
 import { refuseScope } from '../bootstrap/readiness.js';
 import {
-  loadWorkspaceResourceCatalog,
   parseLoadedResourceCatalogText,
   projectEffectiveWorkspaceMcpCatalog,
 } from '../catalog/resource-catalog.js';
@@ -75,6 +73,10 @@ import type { ProviderDiagnosticsSnapshot } from '../providers/diagnostics.js';
 import { createProviderDiagnostics } from '../providers/diagnostics.js';
 import { type ProviderCredentialConfigured, ProviderRegistry } from '../providers/registry.js';
 import { fileWorkerReadConfigTree } from '../storage/file-worker-client.js';
+import {
+  WORKSPACE_REPOSITORY_EXTENSION,
+  WORKSPACE_REPOSITORY_SOURCE,
+} from '../workspace/repository-source.js';
 import { parseAgentManifestsFromEntries } from './agents-loader.js';
 import {
   assertEarlierReleaseRootRefused,
@@ -110,6 +112,50 @@ import { findWorkspaceConfig, type LoadedWorkspaceConfig } from './workspace-con
 /** Shared truthful refusal for source kinds outside the release's work-slot importer. */
 export const WORKSPACE_MATERIALIZATION_UNSUPPORTED_MESSAGE =
   'Only credential-free remote Git sources can be materialized into a work slot in this release. Folder and other source kinds are not supported yet. Work without a source input still runs.';
+
+/**
+ * Projects a committed SQLite `workspace.data-sources/default` (v2) document into the runtime
+ * `WorkspaceDataSourceCatalog` (v1) representation used by Worker source selection and setup
+ * resolution. Strips the v2 locator discriminant (`kind`) so remote Git locators carry exact
+ * `{ url, commit }` fields and maps the typed core `repository` designation
+ * (`role: 'primary', worktreeMode: 'public-readonly'` on `workspace-repository`) onto
+ * `WORKSPACE_REPOSITORY_EXTENSION` so live publication, restart hydration, restore reload, and
+ * Turn pinned replay agree identically.
+ */
+export function projectWorkspaceDataSourcesV2ToCatalog(
+  document: WorkspaceDataSourcesConfigV2
+): WorkspaceDataSourceCatalog {
+  return parseWorkspaceDataSourceCatalog({
+    schemaVersion: 1,
+    ...(document.requiredFeatures ? { requiredFeatures: document.requiredFeatures } : {}),
+    ...(document.extensions ? { extensions: document.extensions } : {}),
+    sources: document.sources.map((source) => {
+      const { kind: _locatorKind, ...locatorFields } = source.locator;
+      const isAttachedWorkspaceRepository =
+        source.id === WORKSPACE_REPOSITORY_SOURCE &&
+        source.kind === 'git' &&
+        source.repository?.role === 'primary' &&
+        source.repository.worktreeMode === 'public-readonly';
+      const extensions = isAttachedWorkspaceRepository
+        ? { ...(source.extensions ?? {}), [WORKSPACE_REPOSITORY_EXTENSION]: 1 }
+        : source.extensions;
+      return {
+        id: source.id,
+        kind: source.kind,
+        displayName: source.displayName,
+        locator: locatorFields,
+        access: source.access,
+        sensitivity: source.sensitivity,
+        ...(source.vaultGrantRef !== undefined ? { vaultGrantRef: source.vaultGrantRef } : {}),
+        allowedSlotKinds: source.allowedSlotKinds,
+        status: source.status,
+        ...(source.syncOptions !== undefined ? { syncHints: source.syncOptions } : {}),
+        requiredFeatures: source.requiredFeatures,
+        ...(extensions !== undefined ? { extensions } : {}),
+      };
+    }),
+  });
+}
 
 type RuntimeConfigChange = z.infer<typeof RuntimeConfigChangeSchema>;
 type RuntimeConfigReloadPlan = z.infer<typeof RuntimeConfigReloadPlanSchema>;
@@ -492,12 +538,6 @@ export interface RuntimeConfigManager {
     validate: () => void
   ): Promise<void>;
   /**
-   * Installs the configuration of one restored Workspace and leaves every other scope as it is.
-   * `assertCurrent` belongs to the Workspace owner and throws when the restore no longer holds the
-   * Workspace; it runs immediately before the swap.
-   */
-  reloadRecoveredWorkspace(workspaceId: string, assertCurrent: () => void): RuntimeConfigSnapshot;
-  /**
    * Installs the configuration of one restored Workspace from pre-read off-Main S2 SQLite heads
    * without touching any legacy file on disk. `assertCurrent` runs immediately before the swap.
    */
@@ -505,15 +545,6 @@ export interface RuntimeConfigManager {
     workspaceId: string,
     loaded: RecoveredWorkspaceSqlConfig,
     assertCurrent?: () => void
-  ): RuntimeConfigSnapshot;
-  /**
-   * Installs the configuration of one restored Workspace from pre-read off-Main files without any
-   * Main-thread filesystem I/O.
-   */
-  reloadRecoveredWorkspaceFromFiles(
-    workspaceId: string,
-    files: ConfigFileTreeSnapshot['workspaces'][number],
-    assertCurrent: () => void
   ): RuntimeConfigSnapshot;
   /** Plans the draft or saved candidate with the same checks and live supply predicates. */
   prepareReloadCandidate(
@@ -795,11 +826,6 @@ export function loadRuntimeConfigFromTree(
       { kind: 'gateway-config', path: 'DATA_ROOT/config/gateway.jsonc' },
       { kind: 'internal-role-profiles', path: 'DATA_ROOT/config/internal-role-profiles.jsonc' },
       { kind: 'user-configs', path: 'DATA_ROOT/users/*/config/user.jsonc' },
-      { kind: 'workspace-configs', path: 'DATA_ROOT/workspaces/*/config/workspace.jsonc' },
-      {
-        kind: 'workspace-data-source-catalogs',
-        path: 'DATA_ROOT/workspaces/*/config/data-sources.jsonc',
-      },
       {
         kind: 'workspace-mcp-server-catalogs',
         path: 'DATA_ROOT/workspaces/*/catalog/catalog.json',
@@ -1254,7 +1280,7 @@ export function createRuntimeConfigManager(
 
   type AuthoredWorkspace = RuntimeConfigSnapshot['workspaceConfigs'][number]['config']['workspace'];
 
-  /** Installs one edited field. Saved Policy and preference edits still require an explicit reload. */
+  /** Installs one edited field on an already-hydrated Workspace snapshot. */
   function publishWorkspaceField(
     workspaceId: string,
     isPublished: (workspace: AuthoredWorkspace) => boolean,
@@ -1263,14 +1289,10 @@ export function createRuntimeConfigManager(
     WorkspaceIdSchema.parse(workspaceId);
     const previous = findWorkspaceConfig(current, workspaceId);
     if (previous && isPublished(previous.config.workspace)) return;
-    const diagnostics: RuntimeConfigDiagnostic[] = [];
-    const loaded =
-      previous ??
-      loadWorkspaceConfigs(requireDataRoot(options.dataRoot), diagnostics, workspaceId)[0];
-    if (!loaded) throw new Error('Committed Workspace configuration is unavailable.');
+    if (!previous) throw new Error('Committed Workspace configuration is unavailable.');
     const config = WorkspaceConfigSchema.parse({
-      ...loaded.config,
-      workspace: { ...loaded.config.workspace, ...edit },
+      ...previous.config,
+      workspace: { ...previous.config.workspace, ...edit },
     });
     installSnapshot(
       createRuntimeConfigSnapshot({
@@ -1280,10 +1302,10 @@ export function createRuntimeConfigManager(
         loadedAt: new Date().toISOString(),
         workspaceConfigs: replaceWorkspaceConfigEntries(
           current.workspaceConfigs,
-          [{ ...loaded, config }],
+          [{ ...previous, config }],
           workspaceId
         ),
-        diagnostics: [...current.diagnostics, ...diagnostics],
+        diagnostics: current.diagnostics,
       })
     );
   }
@@ -1706,10 +1728,9 @@ export function createRuntimeConfigManager(
                 {
                   workspaceId: key.ownerId,
                   path: `sqlite://workspaces/${key.ownerId}/workspace.data-sources/default`,
-                  catalog: parseWorkspaceDataSourceCatalog({
-                    schemaVersion: 1,
-                    sources: (document as WorkspaceDataSourcesConfigV2).sources,
-                  }),
+                  catalog: projectWorkspaceDataSourcesV2ToCatalog(
+                    document as WorkspaceDataSourcesConfigV2
+                  ),
                 },
               ]
             : [];
@@ -1804,7 +1825,7 @@ export function createRuntimeConfigManager(
               {
                 workspaceId,
                 catalog,
-                path: join(dataRoot, 'workspaces', workspaceId, 'config', 'data-sources.jsonc'),
+                path: `sqlite://workspaces/${workspaceId}/workspace.data-sources/default`,
               },
             ],
             workspaceId
@@ -1817,92 +1838,6 @@ export function createRuntimeConfigManager(
     hasActiveS2Config: () => s2ConfigActive,
     markS2ConfigActive: () => {
       // Authority is the boot decision. A later call cannot change it.
-    },
-    reloadRecoveredWorkspace: (workspaceId, assertCurrent) => {
-      WorkspaceIdSchema.parse(workspaceId);
-      const dataRoot = requireDataRoot(options.dataRoot);
-      const diagnostics: RuntimeConfigDiagnostic[] = [];
-      const configs = loadWorkspaceConfigs(dataRoot, diagnostics, workspaceId);
-      if (configs.length !== 1) throw new Error('Restored Workspace configuration is unavailable.');
-      const dataSources = loadWorkspaceDataSourceCatalogs(dataRoot, diagnostics, workspaceId);
-      const mcpServers = loadWorkspaceMcpServerCatalogs(dataRoot, workspaceId);
-      const sources = new Set([
-        `DATA_ROOT/workspaces/${workspaceId}/config/workspace.jsonc`,
-        `DATA_ROOT/workspaces/${workspaceId}/config/data-sources.jsonc`,
-        `DATA_ROOT/workspaces/${workspaceId}/catalog/catalog.json`,
-      ]);
-      const next = createRuntimeConfigSnapshot({
-        ...current,
-        dataRoot,
-        version: current.version + 1,
-        loadedAt: new Date().toISOString(),
-        workspaceConfigs: replaceWorkspaceConfigEntries(
-          current.workspaceConfigs,
-          configs,
-          workspaceId
-        ),
-        workspaceDataSourceCatalogs: replaceWorkspaceConfigEntries(
-          current.workspaceDataSourceCatalogs,
-          dataSources,
-          workspaceId
-        ),
-        workspaceMcpServerCatalogs: replaceWorkspaceConfigEntries(
-          current.workspaceMcpServerCatalogs,
-          mcpServers,
-          workspaceId
-        ),
-        diagnostics: [
-          ...current.diagnostics.filter((entry) => !sources.has(entry.source)),
-          ...diagnostics,
-        ],
-      });
-      installSnapshot(next, assertCurrent);
-      return current;
-    },
-    reloadRecoveredWorkspaceFromFiles: (workspaceId, files, assertCurrent) => {
-      WorkspaceIdSchema.parse(workspaceId);
-      if (files.workspaceId !== workspaceId) {
-        throw new Error('Recovered Workspace configuration files do not match target Workspace.');
-      }
-      const dataRoot = requireDataRoot(options.dataRoot);
-      const diagnostics: RuntimeConfigDiagnostic[] = [];
-      const entries = [files];
-      const configs = parseWorkspaceConfigsFromTree(dataRoot, entries, diagnostics);
-      if (configs.length !== 1) throw new Error('Restored Workspace configuration is unavailable.');
-      const dataSources = parseWorkspaceDataSourceCatalogsFromTree(dataRoot, entries, diagnostics);
-      const mcpServers = parseWorkspaceMcpServerCatalogsFromTree(entries);
-      const sources = new Set([
-        `DATA_ROOT/workspaces/${workspaceId}/config/workspace.jsonc`,
-        `DATA_ROOT/workspaces/${workspaceId}/config/data-sources.jsonc`,
-        `DATA_ROOT/workspaces/${workspaceId}/catalog/catalog.json`,
-      ]);
-      const next = createRuntimeConfigSnapshot({
-        ...current,
-        dataRoot,
-        version: current.version + 1,
-        loadedAt: new Date().toISOString(),
-        workspaceConfigs: replaceWorkspaceConfigEntries(
-          current.workspaceConfigs,
-          configs,
-          workspaceId
-        ),
-        workspaceDataSourceCatalogs: replaceWorkspaceConfigEntries(
-          current.workspaceDataSourceCatalogs,
-          dataSources,
-          workspaceId
-        ),
-        workspaceMcpServerCatalogs: replaceWorkspaceConfigEntries(
-          current.workspaceMcpServerCatalogs,
-          mcpServers,
-          workspaceId
-        ),
-        diagnostics: [
-          ...current.diagnostics.filter((entry) => !sources.has(entry.source)),
-          ...diagnostics,
-        ],
-      });
-      installSnapshot(next, assertCurrent);
-      return current;
     },
     reloadRecoveredWorkspaceFromSql: (workspaceId, loaded, assertCurrent) => {
       WorkspaceIdSchema.parse(workspaceId);
@@ -1952,10 +1887,7 @@ export function createRuntimeConfigManager(
             {
               workspaceId,
               path: `sqlite://workspaces/${workspaceId}/workspace.data-sources/default`,
-              catalog: parseWorkspaceDataSourceCatalog({
-                schemaVersion: 1,
-                sources: loaded.workspaceDataSources.document.sources,
-              }),
+              catalog: projectWorkspaceDataSourcesV2ToCatalog(loaded.workspaceDataSources.document),
             },
           ]
         : [];
@@ -2016,8 +1948,8 @@ export function createRuntimeConfigManager(
       }
 
       const sources = new Set([
-        `DATA_ROOT/workspaces/${workspaceId}/config/workspace.jsonc`,
-        `DATA_ROOT/workspaces/${workspaceId}/config/data-sources.jsonc`,
+        `sqlite://workspaces/${workspaceId}/workspace.settings/default`,
+        `sqlite://workspaces/${workspaceId}/workspace.data-sources/default`,
         `DATA_ROOT/workspaces/${workspaceId}/catalog/catalog.json`,
       ]);
       const next = createRuntimeConfigSnapshot({
@@ -3392,15 +3324,6 @@ function parseWorkspaceMcpServerCatalogsFromTree(
   return catalogs;
 }
 
-/** Selects one admitted recovery target or the normal sorted Workspace directory census. */
-function workspaceConfigDirectories(root: string, workspaceId?: string): string[] {
-  if (workspaceId !== undefined) return [workspaceId];
-  return readdirSync(root, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
-    .map((entry) => entry.name)
-    .sort(compareCodeUnits);
-}
-
 /** Replaces the target entry without changing sibling values or their order. */
 function replaceWorkspaceConfigEntries<T extends { workspaceId: string }>(
   previous: readonly T[],
@@ -3416,92 +3339,6 @@ function replaceWorkspaceConfigEntries<T extends { workspaceId: string }>(
   return replaced ? result : [...result, ...replacement];
 }
 
-/**
- * Loads every workspace config under DATA_ROOT/workspaces.
- *
- * @param dataRoot Data root to scan.
- * @returns Parsed workspace configs.
- */
-function loadWorkspaceConfigs(
-  dataRoot: string,
-  diagnostics: RuntimeConfigDiagnostic[],
-  workspaceId?: string,
-  quarantinedWorkspaceIds?: Set<string>
-): LoadedWorkspaceConfig[] {
-  const workspacesRoot = join(dataRoot, 'workspaces');
-
-  if (!existsSync(workspacesRoot)) {
-    return [];
-  }
-
-  const configs: LoadedWorkspaceConfig[] = [];
-
-  for (const id of workspaceConfigDirectories(workspacesRoot, workspaceId)) {
-    const configPath = join(workspacesRoot, id, 'config', 'workspace.jsonc');
-
-    if (!existsSync(configPath)) {
-      continue;
-    }
-
-    if (quarantinedWorkspaceIds) {
-      try {
-        const parsed = parseJsoncObject(readFileSync(configPath, 'utf8'), configPath);
-        const result = readRetainedV1(parsed, (record) => WorkspaceConfigSchema.safeParse(record));
-        if (!result.success) {
-          quarantineMalformedWorkspaceConfig(dataRoot, id, quarantinedWorkspaceIds);
-          continue;
-        }
-        addUnknownConfigDiagnostics(
-          diagnostics,
-          'workspace',
-          parsed,
-          result.data,
-          dataRoot,
-          configPath
-        );
-        configs.push({
-          workspaceId: id,
-          path: configPath,
-          config: result.data,
-        });
-      } catch {
-        // Keep the original bytes. One Workspace cannot refuse the server load.
-        quarantineMalformedWorkspaceConfig(dataRoot, id, quarantinedWorkspaceIds);
-      }
-      continue;
-    }
-
-    const parsed = parseJsoncObject(readFileSync(configPath, 'utf8'), configPath);
-    let result: ReturnType<typeof WorkspaceConfigSchema.safeParse>;
-    try {
-      result = readRetainedV1(parsed, (record) => WorkspaceConfigSchema.safeParse(record));
-    } catch (cause) {
-      throw new Error(
-        `Invalid workspace config ${configPath}: Unsupported retained record format.`,
-        { cause }
-      );
-    }
-    if (!result.success) {
-      throw new Error(`Invalid workspace config ${configPath}: ${z.prettifyError(result.error)}`);
-    }
-    addUnknownConfigDiagnostics(
-      diagnostics,
-      'workspace',
-      parsed,
-      result.data,
-      dataRoot,
-      configPath
-    );
-    configs.push({
-      workspaceId: id,
-      path: configPath,
-      config: result.data,
-    });
-  }
-
-  return configs;
-}
-
 /** Records the existing scope quarantine and excludes this Workspace from the current load. */
 function quarantineMalformedWorkspaceConfig(
   dataRoot: string,
@@ -3510,72 +3347,6 @@ function quarantineMalformedWorkspaceConfig(
 ): void {
   quarantinedWorkspaceIds.add(workspaceId);
   refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'records' });
-}
-
-/**
- * Loads every workspace data source catalog under DATA_ROOT/workspaces.
- *
- * @param dataRoot Data root to scan.
- * @returns Parsed workspace data source catalogs.
- */
-function loadWorkspaceDataSourceCatalogs(
-  dataRoot: string,
-  diagnostics: RuntimeConfigDiagnostic[],
-  workspaceId?: string,
-  quarantinedWorkspaceIds?: ReadonlySet<string>
-): LoadedWorkspaceDataSourceCatalog[] {
-  const workspacesRoot = join(dataRoot, 'workspaces');
-
-  if (!existsSync(workspacesRoot)) {
-    return [];
-  }
-
-  const catalogs: LoadedWorkspaceDataSourceCatalog[] = [];
-
-  for (const id of workspaceConfigDirectories(workspacesRoot, workspaceId)) {
-    if (quarantinedWorkspaceIds?.has(id)) continue;
-    const catalogPath = join(workspacesRoot, id, 'config', 'data-sources.jsonc');
-
-    if (!existsSync(catalogPath)) {
-      continue;
-    }
-
-    const parsed = parseJsoncObject(readFileSync(catalogPath, 'utf8'), catalogPath);
-    const catalog = parseWorkspaceDataSourceCatalog(parsed);
-    addUnknownConfigDiagnostics(diagnostics, 'data-source', parsed, catalog, dataRoot, catalogPath);
-
-    catalogs.push({
-      workspaceId: id,
-      path: catalogPath,
-      catalog,
-    });
-  }
-
-  return catalogs;
-}
-
-/** Loads every Workspace MCP server catalog under DATA_ROOT/workspaces. */
-function loadWorkspaceMcpServerCatalogs(
-  dataRoot: string,
-  workspaceId?: string,
-  quarantinedWorkspaceIds?: ReadonlySet<string>
-): LoadedWorkspaceMcpServerCatalog[] {
-  const workspacesRoot = join(dataRoot, 'workspaces');
-  if (!existsSync(workspacesRoot)) return [];
-  const catalogs: LoadedWorkspaceMcpServerCatalog[] = [];
-  for (const id of workspaceConfigDirectories(workspacesRoot, workspaceId)) {
-    if (quarantinedWorkspaceIds?.has(id)) continue;
-    const catalogPath = join(workspacesRoot, id, 'catalog', 'catalog.json');
-    if (!existsSync(catalogPath)) continue;
-    const document = loadWorkspaceResourceCatalog(dataRoot, id);
-    catalogs.push({
-      workspaceId: id,
-      path: catalogPath,
-      catalog: projectEffectiveWorkspaceMcpCatalog(document),
-      entryIdentities: projectWorkspaceMcpEntryIdentities(document),
-    });
-  }
-  return catalogs;
 }
 
 /** Identifies entries from the same catalog document used for the Gateway projection. */

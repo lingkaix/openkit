@@ -5,15 +5,17 @@ import {
   KnowledgePackageImportResponseSchema,
   OPERATION_DEFINITIONS,
 } from '@openkit/app-api-schemas';
-import type { KnowledgeMount } from '@openkit/config-schema';
+import {
+  type KnowledgeMount,
+  KnowledgeMountsSchema,
+  type WorkspaceSettingsConfigV2,
+} from '@openkit/config-schema';
 import type { KnowledgeNotebookAdmission } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { createPrivateMetadataDirectory } from '@openkit/storage';
-import { applyEdits, type Node as JsoncNode, modify, parseTree } from 'jsonc-parser';
 import { asOperationError } from '../api-errors.js';
 import { prepareAuditEvent } from '../audit-events.js';
 import type { CoreModule, CoreServices } from '../composition/core-module.js';
-import { parseJsoncObject } from '../config/jsonc.js';
 import { creationManagedKnowledgeMount } from '../config/knowledge-base.js';
 import { FileAdmissionError, type FileStorageAdmission } from '../files/file-admission.js';
 import type { WorkSources } from '../history/source-lineage-read.js';
@@ -31,22 +33,23 @@ import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   FileWorkerError,
   fileWorkerAssertCanonicalDirs,
+  fileWorkerAssertKnowledgeMountNamespaces,
   fileWorkerDirIsEmpty,
   fileWorkerInstallPackageFiles,
   fileWorkerMeasureFiles,
   fileWorkerReadText,
-  fileWorkerReadWorkspaceKnowledgeMounts,
   fileWorkerRemintKnowledgePackage,
   fileWorkerRemovePackageFiles,
   fileWorkerSyncTree,
   fileWorkerVerifyKnowledgePackageFormat,
-  fileWorkerWriteAtomic,
   fileWorkerWriteKnowledgePackageFormat,
 } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import { configStorageOperations } from '../storage-operations/config.js';
 import { workspaceNotebookStorageOperations } from '../storage-operations/knowledge.js';
+import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import {
   createKnowledgePackageStaging,
   KNOWLEDGE_PACKAGE_LIMITS,
@@ -117,97 +120,78 @@ async function readRequiredTextOffMain(path: string, signal?: AbortSignal): Prom
   return result.text;
 }
 
-function jsoncObjectPropertyValues(node: JsoncNode, key: string): JsoncNode[] {
-  if (node.type !== 'object' || !node.children) return [];
-  return node.children.flatMap((property) => {
-    const children = property.children;
-    if (property.type !== 'property' || children?.length !== 2) return [];
-    const [keyNode, valueNode] = children;
-    if (!keyNode || !valueNode) return [];
-    return keyNode.value === key ? [valueNode] : [];
+/** Reads committed SQLite `workspace.settings/default` mounts off-Main and checks namespaces. */
+async function readWorkspaceKnowledgeMountsOffMain(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly knowledgeBaseId: string;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<{
+  readonly revisionId: string;
+  readonly storedMounts: readonly KnowledgeMount[] | undefined;
+  readonly effectiveMounts: readonly KnowledgeMount[];
+}> {
+  const wsTarget = await workspaceTarget(input.dataRoot, input.workspaceId, {
+    access: 'read',
+    signal: input.signal,
   });
-}
-
-function requireUnambiguousPathValue(node: JsoncNode, key: string): JsoncNode | undefined {
-  const matches = jsoncObjectPropertyValues(node, key);
-  if (matches.length > 1) {
-    throw new OperationError(
-      'conflict',
-      'Knowledge package import requires an unambiguous config/workspace.jsonc workspace.knowledgeMounts declaration.',
-      409
-    );
+  const read = await getCoreStorageClient(input.dataRoot).read(
+    wsTarget,
+    configStorageOperations.ops.readHeadOrRevision,
+    {
+      key: {
+        scopeKind: 'workspace',
+        ownerId: input.workspaceId,
+        kind: 'workspace.settings',
+        instanceId: 'default',
+      },
+    },
+    { signal: input.signal }
+  );
+  if (!read.selected || read.selected.removed || read.selected.document === null) {
+    throw new NotebookError('recovery_required');
   }
-  return matches[0];
-}
-
-function jsoncValue(node: JsoncNode): unknown {
-  if (node.type === 'array') return (node.children ?? []).map(jsoncValue);
-  if (node.type === 'object') {
-    const value: Record<string, unknown> = {};
-    for (const property of node.children ?? []) {
-      const children = property.children;
-      if (property.type !== 'property' || children?.length !== 2) {
-        throw new NotebookError('recovery_required');
-      }
-      const [keyNode, valueNode] = children;
-      if (!keyNode || !valueNode) throw new NotebookError('recovery_required');
-      value[keyNode.value] = jsoncValue(valueNode);
-    }
-    return value;
+  const settings = read.selected.document as WorkspaceSettingsConfigV2;
+  const storedMounts = settings.knowledgeMounts;
+  let effectiveMounts: readonly KnowledgeMount[];
+  try {
+    effectiveMounts =
+      storedMounts === undefined
+        ? [creationManagedKnowledgeMount(input.knowledgeBaseId)]
+        : KnowledgeMountsSchema.parse(storedMounts);
+  } catch (cause) {
+    throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause });
   }
-  return node.value;
-}
-
-function requireUnambiguousKnowledgeMounts(source: string): JsoncNode | undefined {
-  parseJsoncObject(source, 'config/workspace.jsonc');
-  const tree = parseTree(source, [], { allowTrailingComma: true, disallowComments: false });
-  if (!tree) throw new NotebookError('recovery_required');
-  const workspace = requireUnambiguousPathValue(tree, 'workspace');
-  if (!workspace) return undefined;
-  return requireUnambiguousPathValue(workspace, 'knowledgeMounts');
-}
-
-function matchesExactPrimitiveObject(node: JsoncNode, expected: Record<string, unknown>): boolean {
-  if (node.type !== 'object' || !node.children) return false;
-  const expectedEntries = new Map(Object.entries(expected));
-  if (node.children.length !== expectedEntries.size) return false;
-  const seen = new Set<string>();
-  for (const property of node.children) {
-    const children = property.children;
-    if (property.type !== 'property' || children?.length !== 2) return false;
-    const [keyNode, valueNode] = children;
-    if (!keyNode || !valueNode) return false;
-    if (
-      typeof keyNode.value !== 'string' ||
-      seen.has(keyNode.value) ||
-      !expectedEntries.has(keyNode.value) ||
-      !['string', 'number', 'boolean', 'null'].includes(valueNode.type) ||
-      valueNode.value !== expectedEntries.get(keyNode.value)
-    ) {
-      return false;
-    }
-    seen.add(keyNode.value);
+  if (effectiveMounts.some((mount) => mount.knowledgeBaseId !== input.knowledgeBaseId)) {
+    throw new NotebookError('recovery_required');
   }
-  return seen.size === expectedEntries.size;
+  const notebookRoot = join(
+    resolveDataRootPath(input.dataRoot, 'workspaces', input.workspaceId),
+    'knowledge'
+  );
+  await fileWorkerAssertKnowledgeMountNamespaces(
+    { notebookRoot, mounts: effectiveMounts },
+    input.signal
+  );
+  return {
+    revisionId: read.selected.revisionId,
+    storedMounts,
+    effectiveMounts,
+  };
 }
 
-function requireCreationManagedMount(source: string, knowledgeBaseId: string): JsoncNode {
-  const mountsNode = requireUnambiguousKnowledgeMounts(source);
+function requireCreationManagedMountsInSettings(
+  storedMounts: readonly KnowledgeMount[] | undefined,
+  knowledgeBaseId: string
+): void {
   const creationMount = creationManagedKnowledgeMount(knowledgeBaseId);
-  const firstMount = mountsNode?.children?.[0];
-  const matches =
-    mountsNode?.type === 'array' &&
-    mountsNode.children?.length === 1 &&
-    firstMount !== undefined &&
-    matchesExactPrimitiveObject(firstMount, creationMount);
-  if (!matches) {
+  if (storedMounts !== undefined && !isDeepStrictEqual(storedMounts, [creationMount])) {
     throw new OperationError(
       'conflict',
       'Knowledge package import requires the target Knowledge Base to retain its creation-owned default managed mount.',
       409
     );
   }
-  return mountsNode;
 }
 
 /** Refuses a package whose staged originals are not the bytes that its Source records promise. */
@@ -245,13 +229,16 @@ async function verifyExportDisclosureOffMain(input: {
   readonly signal?: AbortSignal | undefined;
 }): Promise<void> {
   await input.recheckAdmission?.();
-  const [current, currentMounts] = await Promise.all([
+  const [current, currentMountsState] = await Promise.all([
     readHeadOffMain(input.dataRoot, input.workspaceId, input.caller, { signal: input.signal }),
-    fileWorkerReadWorkspaceKnowledgeMounts(
-      { dataRoot: input.dataRoot, workspaceId: input.workspaceId },
-      input.signal
-    ),
+    readWorkspaceKnowledgeMountsOffMain({
+      dataRoot: input.dataRoot,
+      workspaceId: input.workspaceId,
+      knowledgeBaseId: input.expectedHead.knowledgeBaseId,
+      signal: input.signal,
+    }),
   ]);
+  const currentMounts = currentMountsState.effectiveMounts;
   if (
     !current.head ||
     !isDeepStrictEqual(current.head, input.expectedHead) ||
@@ -320,7 +307,12 @@ export async function exportKnowledgePackageOffMain(input: {
   await fileWorkerAssertCanonicalDirs([knowledgeRoot], signal);
   const loaded = await loadNotebookForHead(workspaceId, workspaceRoot, head, signal);
   const ownerScope = { kind: 'workspace' as const, workspaceId };
-  const mounts = await fileWorkerReadWorkspaceKnowledgeMounts({ dataRoot, workspaceId }, signal);
+  const { effectiveMounts: mounts } = await readWorkspaceKnowledgeMountsOffMain({
+    dataRoot,
+    workspaceId,
+    knowledgeBaseId: loaded.head.knowledgeBaseId,
+    signal,
+  });
   const revision = loaded.head.notebookCommit;
   const snapshot = await loaded.notebook.readRevisionAsync(revision);
   const rawPointers = await loaded.notebook.readSourcePointersAsync(revision);
@@ -639,9 +631,13 @@ export async function importKnowledgePackageOffMain(input: {
       signal,
     });
 
-    const configPath = join(workspaceRoot, 'config', 'workspace.jsonc');
-    const currentConfig = await readRequiredTextOffMain(configPath, signal);
-    const checkedMountNode = requireCreationManagedMount(currentConfig, knowledgeBaseId);
+    const currentSettingsMounts = await readWorkspaceKnowledgeMountsOffMain({
+      dataRoot,
+      workspaceId,
+      knowledgeBaseId,
+      signal,
+    });
+    requireCreationManagedMountsInSettings(currentSettingsMounts.storedMounts, knowledgeBaseId);
 
     const textEntries = manifest.contentInventory.filter((entry) => !entry.path.startsWith('raw/'));
     if (
@@ -737,31 +733,10 @@ export async function importKnowledgePackageOffMain(input: {
       root: mount.default ? 'raw' : mount.root,
       knowledgeBaseId,
     }));
-    const mountEdits = modify(currentConfig, ['workspace', 'knowledgeMounts'], replacementMounts, {
-      formattingOptions: { insertSpaces: true, tabSize: 2 },
-    });
-    const mountEdit = mountEdits[0];
-    if (
-      mountEdits.length !== 1 ||
-      !mountEdit ||
-      mountEdit.offset !== checkedMountNode.offset ||
-      mountEdit.length !== checkedMountNode.length
-    ) {
-      throw new NotebookError('recovery_required');
-    }
-    const nextConfig = applyEdits(currentConfig, mountEdits);
-    const rewrittenMountsNode = requireUnambiguousKnowledgeMounts(nextConfig);
-    if (
-      !rewrittenMountsNode ||
-      !isDeepStrictEqual(jsoncValue(rewrittenMountsNode), replacementMounts)
-    ) {
-      throw new NotebookError('recovery_required');
-    }
-    parseJsoncObject(nextConfig);
 
     const copied: string[] = [];
     const createdDirectories: string[] = [];
-    let configWritten = false;
+    let publishedMountsRevisionId: string | null = null;
     let commitSubmitted = false;
 
     const publicationBytes = manifest.contentInventory.reduce(
@@ -794,8 +769,25 @@ export async function importKnowledgePackageOffMain(input: {
         }
         signal?.throwIfAborted();
       }
-      configWritten = true;
-      await fileWorkerWriteAtomic(configPath, nextConfig, { signal });
+      if (!isDeepStrictEqual(currentSettingsMounts.storedMounts, replacementMounts)) {
+        const publishedMounts = await getCoreStorageClient(dataRoot).write(
+          writeTarget,
+          workspaceStorageOperations.ops.publishKnowledgeMounts,
+          {
+            caller,
+            actor,
+            workspaceId,
+            knowledgeBaseId,
+            expectedRevisionId: currentSettingsMounts.revisionId,
+            requestId,
+            mode: 'import',
+            mounts: replacementMounts,
+            dataRoot,
+          },
+          { signal }
+        );
+        publishedMountsRevisionId = publishedMounts.value.revisionId;
+      }
 
       const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
       // Imported packages carry no trusted source context proving clear ancestry (A-KNW-23).
@@ -915,8 +907,25 @@ export async function importKnowledgePackageOffMain(input: {
       }
       const cleanupSignal = AbortSignal.timeout(5_000);
       try {
-        if (configWritten) {
-          await fileWorkerWriteAtomic(configPath, currentConfig, { signal: cleanupSignal });
+        if (publishedMountsRevisionId !== null) {
+          await getCoreStorageClient(dataRoot).write(
+            writeTarget,
+            workspaceStorageOperations.ops.publishKnowledgeMounts,
+            {
+              caller,
+              actor,
+              workspaceId,
+              knowledgeBaseId,
+              expectedRevisionId: publishedMountsRevisionId,
+              requestId,
+              mode: 'rollback',
+              mounts: currentSettingsMounts.storedMounts
+                ? [...currentSettingsMounts.storedMounts]
+                : null,
+              dataRoot,
+            },
+            { signal: cleanupSignal }
+          );
         }
         if (copied.length > 0 || createdDirectories.length > 0) {
           await fileWorkerRemovePackageFiles({ copied, createdDirectories }, cleanupSignal);

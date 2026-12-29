@@ -19,7 +19,6 @@ import type {
   ConfigReadTreeInput,
   ConfigSaveInput,
   ConfigSaveResult,
-  RawWorkspaceConfigFiles,
 } from '../config/runtime-config-file-ops.js';
 import type { FileBackedEntry } from '../history/history-records.js';
 import type {
@@ -96,7 +95,6 @@ import type {
   FileWorkerStoredNotebook,
   FileWorkerSuppressionImpact,
   FileWorkerSwapWorkspaceRestoreResult,
-  FileWorkerSyncWorkspaceConfigResult,
   FileWorkerVerifyPlacedRestoreResult,
   FileWorkerWorkspaceBackupEstimateResult,
   FileWorkerWorkspaceBackupVerifyResult,
@@ -109,7 +107,6 @@ import type {
   SerializedAepSnapshotRecord,
 } from './file-worker-protocol.js';
 import type { UnsupportedRecord } from './fs-layout.js';
-import type { WorkspaceSettingsEdit } from './workspace-settings-file.js';
 
 /** Typed error raised by the shared off-Main file worker. */
 export class FileWorkerError extends Error {
@@ -151,7 +148,7 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'append-text-durable' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-jsonl-dir' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'user-kb-config' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'read-workspace-knowledge-mounts' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'assert-knowledge-mount-namespaces' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'dir-is-empty' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'assert-canonical-dirs' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'measure-files' }>, 'id'>
@@ -197,7 +194,6 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'scan-workspace-restore-slots' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'verify-placed-workspace-restore' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'find-unsupported-workspace-record' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'read-workspace-config-files' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-restored-workspace-sql-config' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'prepare-backup-download-stream' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-backup-download-chunk' }>, 'id'>
@@ -206,7 +202,6 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'find-aep-snapshot' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'list-aep-snapshots' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-aep-snapshot-by-id' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'sync-workspace-config' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'remove-unused-deletion-copies' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'seal-workspace-deletion-closure' }>, 'id'>
   | ({ readonly kind: 'remove-deleted-workspace' } & FileWorkerDeletedWorkspace)
@@ -257,7 +252,6 @@ function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
     request.kind === 'verify-kept-workspace' ||
     request.kind === 'retire-workspace-restore-slot' ||
     request.kind === 'record-aep-snapshot' ||
-    request.kind === 'sync-workspace-config' ||
     request.kind === 'remove-unused-deletion-copies' ||
     request.kind === 'seal-workspace-deletion-closure' ||
     request.kind === 'remove-deleted-workspace'
@@ -903,16 +897,13 @@ export function fileWorkerUserKnowledgeConfig(
     .then((res) => res.knowledgeBaseId);
 }
 
-export function fileWorkerReadWorkspaceKnowledgeMounts(
-  input: { readonly dataRoot: string; readonly workspaceId: string },
+export function fileWorkerAssertKnowledgeMountNamespaces(
+  input: { readonly notebookRoot: string; readonly mounts: readonly KnowledgeMount[] },
   signal?: AbortSignal
-): Promise<readonly KnowledgeMount[]> {
+): Promise<void> {
   return sharedFileWorker
-    .call<{ readonly mounts: readonly KnowledgeMount[] }>(
-      { kind: 'read-workspace-knowledge-mounts', ...input },
-      signal
-    )
-    .then((res) => res.mounts);
+    .call<{ readonly ok: true }>({ kind: 'assert-knowledge-mount-namespaces', ...input }, signal)
+    .then(() => undefined);
 }
 
 export function fileWorkerDirIsEmpty(path: string, signal?: AbortSignal): Promise<boolean> {
@@ -1420,20 +1411,6 @@ export function fileWorkerFindUnsupportedWorkspaceRecord(input: {
   });
 }
 
-export function fileWorkerReadWorkspaceConfigFiles(
-  input: {
-    readonly dataRoot: string;
-    readonly workspaceId: string;
-    readonly rootDir?: string | undefined;
-  },
-  signal?: AbortSignal
-): Promise<RawWorkspaceConfigFiles> {
-  return sharedFileWorker.call<RawWorkspaceConfigFiles>(
-    { kind: 'read-workspace-config-files', ...input },
-    signal
-  );
-}
-
 export function fileWorkerReadRestoredWorkspaceSqlConfig(
   input: {
     readonly dataRoot: string;
@@ -1549,21 +1526,6 @@ export function fileWorkerCloseBackupDownloadStream(
   return sharedFileWorker
     .call<{ readonly ok: true }>({ kind: 'close-backup-download-stream', ...input }, signal)
     .then(() => undefined);
-}
-
-export function fileWorkerSyncWorkspaceConfig(
-  input: {
-    readonly dataRoot: string;
-    readonly workspaceId: string;
-    readonly edit: WorkspaceSettingsEdit;
-    readonly expectedBaseDigest: string;
-  },
-  signal?: AbortSignal
-): Promise<FileWorkerSyncWorkspaceConfigResult> {
-  return sharedFileWorker.call<FileWorkerSyncWorkspaceConfigResult>(
-    { kind: 'sync-workspace-config', ...input },
-    signal
-  );
 }
 
 /** Removes what an earlier attempt to delete a Workspace of this revision sealed and never used. */

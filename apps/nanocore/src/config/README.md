@@ -6,7 +6,7 @@ This directory reads the authored configuration, checks it, keeps the current sn
 
 - `runtime-config.ts` keeps the snapshot that the server uses, and reloads it. A reload that fails changes nothing.
 - Startup, reload and draft validation check `gateway.jsonc` and `model-presets.jsonc` against their schemas. `model-presets.ts` rejects duplicate decoded JSONC control keys at the root, tier, and entry levels before object decoding. An invalid file stays unchanged; removing a loaded `model-presets.jsonc` fails reload and retains the live snapshot.
-- `runtime-config-files.ts` and `runtime-config-file-ops.ts` list, read, check and write the files. The operations are in `runtime-config-operation-implementations.ts`.
+- `runtime-config-files.ts` and `runtime-config-file-ops.ts` list, read, check and write the files. `parseConfigFileId` explicitly refuses retired Workspace configuration files (`workspace.jsonc` and `data-sources.jsonc`), which live exclusively in the SQLite standing configuration owner (`workspace.settings/default` and `workspace.data-sources/default`). The operations are in `runtime-config-operation-implementations.ts`.
 - `openkit-config.ts`, `providers-loader.ts`, `agents-loader.ts`, `model-catalog.ts`, and `model-presets.ts` load one kind of file each.
 - `mode.ts`, `bind-host.ts` and `data-root.ts` read what must be known before the server starts.
 - Startup refuses a Data Root or whole-Server backup that still carries `config/server.jsonc`, and a Core journal that stops before migration `0015_s2_runtime_config_spine`. This release admits a fresh install or a backup made by this release.

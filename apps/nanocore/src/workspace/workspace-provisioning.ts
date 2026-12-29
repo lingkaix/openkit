@@ -391,9 +391,10 @@ export async function ensurePersonalWorkspace(
         workspaceKind: 'personal',
         bindPersonalForUserId: userId,
       });
-      await options
-        ?.publishWorkspaceConfiguration?.(record.workspaceId, DEFAULT_PERSONAL_WORKSPACE_NAME)
-        .catch(() => undefined);
+      await options?.publishWorkspaceConfiguration?.(
+        record.workspaceId,
+        DEFAULT_PERSONAL_WORKSPACE_NAME
+      );
     } else if (record.lifecycleState !== 'active') {
       throw new OperationError(
         'workspace_lifecycle_conflict',
@@ -478,9 +479,7 @@ export async function createWorkspaceOffMain(
       workspaceKind: 'general',
       auditCreate: { actorUserId: actor.userId, requestId: input.requestId },
     });
-    await input
-      .publishWorkspaceConfiguration?.(record.workspaceId, input.name)
-      .catch(() => undefined);
+    await input.publishWorkspaceConfiguration?.(record.workspaceId, input.name);
   } else if (record.lifecycleState !== 'active') {
     throw new OperationError(
       'workspace_lifecycle_conflict',
@@ -501,6 +500,7 @@ export async function createWorkspaceOffMain(
   if (projection.kind !== 'ready') {
     throw new StoreRecordNotFoundError(`Workspace not found: ${record.workspaceId}`);
   }
+  await input.publishWorkspaceConfiguration?.(record.workspaceId, projection.metadata.name);
   return WorkspaceRecordSchema.parse({
     ...projection.metadata,
     counts: {
@@ -722,9 +722,7 @@ export async function recoverRestoringWorkspaces(
             },
           });
           if (verified.value.name) {
-            await options
-              ?.publishWorkspaceConfiguration?.(row.workspaceId, verified.value.name)
-              .catch(() => undefined);
+            await options?.publishWorkspaceConfiguration?.(row.workspaceId, verified.value.name);
           }
           invalidateWorkspaceMembershipSnapshot(dataRoot, row.workspaceId);
           const priorFailure = scopeAuthorityFailure(dataRoot, 'workspace', row.workspaceId);

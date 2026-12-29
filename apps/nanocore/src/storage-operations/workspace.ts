@@ -3,7 +3,8 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { CascadeAffectedSummary } from '@openkit/app-api-schemas';
 import {
-  WorkspaceConfigSchema,
+  KnowledgeMountsSchema,
+  type WorkspaceDataSourcesConfigV2,
   WorkspaceDataSourcesConfigV2Schema,
   type WorkspaceSettingsConfigV2,
   WorkspaceSettingsConfigV2Schema,
@@ -34,7 +35,7 @@ import {
   workspaceIdForOwner,
   writeRetainedV1,
 } from '@openkit/protocol';
-import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import {
   RetireQuarantinedWorkspaceRequestSchema,
@@ -50,7 +51,6 @@ import {
   WorkspaceRestoreVaultSchema,
   WorkspaceSnapshotSelectionSchema,
 } from '@openkit/protocol/retained';
-import { readCanonicalTextFile, writeCanonicalFileAtomic } from '@openkit/storage';
 import { z } from 'zod';
 import { appendAuditEvent, auditEventFromRow, prepareAuditEvent } from '../audit-events.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
@@ -80,8 +80,9 @@ import {
 import {
   initializeConfigRevisionInTx,
   publishConfigRevisionInTx,
+  readConfigHeadInTx,
 } from '../config/config-spine-sql.js';
-import { parseJsoncObject } from '../config/jsonc.js';
+import { creationManagedKnowledgeMount } from '../config/knowledge-base.js';
 import { BootConfigError } from '../config/mode.js';
 import { listCurrentArtifacts, readArtifactVersion } from '../history/artifact-version-records.js';
 import { endRequestsOfMember, memberRequestEffects } from '../history/gate-membership.js';
@@ -807,19 +808,6 @@ function hasPriorUserCommandAuditInTx(
       ? [workspaceId, ...actions, requestId, resource, actorUserId]
       : [workspaceId, ...actions, requestId, actorUserId];
   return tx.get<{ readonly present: number }>(sqlText, ...params) !== undefined;
-}
-
-function writeWorkspaceConfigFile(configPath: string, config: unknown): void {
-  const validated = WorkspaceConfigSchema.parse(config);
-  const text = `${JSON.stringify(validated, null, 2)}\n`;
-  writeCanonicalFileAtomic(
-    configPath,
-    text,
-    Buffer.byteLength(text),
-    undefined,
-    undefined,
-    'replace'
-  );
 }
 
 function insertBoundedTop<T>(
@@ -1571,13 +1559,6 @@ const WorkspaceRecordUpdatePayloadSchema = z.strictObject({
   channels: z.enum(['on', 'off']).optional(),
   targetGeneration: z.string().min(1).optional(),
 });
-
-/** The name and the choice about Channels are stored in the settings file, after the commit. */
-const changesSettings = ({
-  name,
-  channels,
-}: z.infer<typeof WorkspaceRecordUpdatePayloadSchema>): boolean =>
-  name !== undefined || channels !== undefined;
 
 const WorkspaceRecordUpdateConfirmPayloadSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,
@@ -5642,38 +5623,15 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             'project'
           );
         }
-        let baseConfigDigest: string | null = null;
-        let settingsRevision: {
-          readonly revisionId: string;
-          readonly documentDigest: string;
-          readonly document: WorkspaceSettingsConfigV2;
-        } | null = null;
-        if (authority === 's2-sqlite') {
-          const identity = readWorkspaceIdentityInTx(tx, row.id);
-          settingsRevision = identity?.settingsHead ?? null;
-        } else if (changesSettings(input.update) && !configSyncCompleted && dataRoot) {
-          const configPath = resolveDataRootPath(
-            dataRoot,
-            'workspaces',
-            row.id,
-            'config',
-            'workspace.jsonc'
-          );
-          try {
-            const rawConfigText = readCanonicalTextFile(configPath);
-            WorkspaceConfigSchema.parse(parseJsoncObject(rawConfigText, configPath));
-            baseConfigDigest = sha256Hex(rawConfigText);
-          } catch {
-            baseConfigDigest = null;
-          }
-        }
+        const identity = readWorkspaceIdentityInTx(tx, row.id);
+        const settingsRevision = identity?.settingsHead ?? null;
         return {
           workspaceId: row.id,
           revision: row.revision,
           updatedAt:
             typeof parsed.updatedAt === 'string' ? parsed.updatedAt : input.update.updatedAt,
           configSyncCompleted,
-          baseConfigDigest,
+          baseConfigDigest: null,
           settingsRevision,
         };
       },
@@ -5771,169 +5729,19 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           'execute'
         );
       }
-      const isS2Root = true;
 
-      if (isS2Root) {
-        const workspaceRoot = dataRoot
-          ? resolveDataRootPath(dataRoot, 'workspaces', input.update.workspaceId)
-          : undefined;
-        const identity = readWorkspaceIdentityInTx(ctx.tx, input.update.workspaceId, {
-          ...(dataRoot ? { dataRoot, workspaceRoot } : {}),
-        });
-        if (!identity || !identity.settingsHead) {
-          throw refusal('recovery_required', 'workspace-update-s2-identity', 'execute');
-        }
-        const trimmedName = input.update.name !== undefined ? input.update.name.trim() : undefined;
-        if (input.update.name !== undefined && !trimmedName) {
-          throw refusal('invalid_request', 'workspace-name-empty', 'execute');
-        }
-        const {
-          status: _droppedStatus,
-          nameConfigProjection: _droppedNameProjection,
-          ...rest
-        } = retained;
-        const next = writeRetainedV1({
-          ...rest,
-          name: trimmedName ?? identity.name,
-          ...(input.update.kind !== undefined ? { kind: input.update.kind } : {}),
-          updatedAt: input.update.updatedAt,
-        });
-        ctx.tx.run(
-          `UPDATE control_workspaces
-           SET revision = revision + 1, record_json = ?
-           WHERE id = ? AND revision = ?`,
-          JSON.stringify(next),
-          input.update.workspaceId,
-          row.revision
-        );
-        const channelsDecisionId =
-          input.update.channels !== undefined ? allocateEntityId('pd') : null;
-        const updateAudit = prepareAuditEvent({
-          workspaceId: input.update.workspaceId,
-          action: 'workspace.update',
-          category: 'command',
-          actor: { kind: 'user', id: input.caller.userId },
-          requestId: input.update.requestId,
-          outcome: 'succeeded',
-          resource: `workspace:${input.update.workspaceId}`,
-          resourceRevision: row.revision + 1,
-          severity: 'info',
-          ...(channelsDecisionId ? { permissionDecisionId: channelsDecisionId } : {}),
-          summary: input.update.channels
-            ? channelsRequested(input.update.channels)
-            : 'Workspace metadata updated.',
-        });
-        appendAuditEvent(ctx.tx, updateAudit);
-        if (input.update.channels !== undefined && channelsDecisionId !== null) {
-          const { channels: _prevChannels, ...baseSettings } = identity.settingsHead.document;
-          const nextSettingsDoc: WorkspaceSettingsConfigV2 = WorkspaceSettingsConfigV2Schema.parse({
-            ...baseSettings,
-            ...(input.update.channels === 'off' ? { channels: 'off' } : {}),
-          });
-          const settingsKey = {
-            scopeKind: 'workspace' as const,
-            ownerId: input.update.workspaceId,
-            kind: 'workspace.settings' as const,
-            instanceId: 'default',
-          };
-          const wsSql = {
-            get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
-              ctx.tx.get<T>(sql, ...params),
-            all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
-              ctx.tx.all<T>(sql, ...params),
-            run: (sql: string, ...params: unknown[]) => ({
-              changes: ctx.tx.run(sql, ...params).changes,
-            }),
-          };
-          const targetGeneration =
-            input.update.targetGeneration ??
-            ctx.tx.get<{ readonly targetGeneration: string }>(
-              'SELECT target_generation AS targetGeneration FROM config_revisions WHERE revision_id = ?',
-              identity.settingsHead.revisionId
-            )?.targetGeneration ??
-            '1';
-          const policySnapshotId =
-            readPolicyHeadIdInTx(ctx.tx, {
-              kind: 'workspace',
-              workspaceId: input.update.workspaceId,
-            }) ?? 'initial';
-          recordProductPermissionDecisionInTx(ctx.tx, {
-            ownerScope: 'workspace',
-            workspaceId: input.update.workspaceId,
-            decision: {
-              decisionId: channelsDecisionId,
-              action: 'workspace.configure',
-              result: 'allow',
-              reasonCode: 'granted',
-              policyEngineVersion: 'nanocore-policy:v1',
-              policySnapshotId,
-              subjectSummary: { principal: { kind: 'human', id: input.caller.userId } },
-              resourceSummary: {
-                kind: 'config',
-                scope: 'workspace',
-                workspaceId: input.update.workspaceId,
-                configKind: 'workspace.settings',
-              },
-              contextSummary: {
-                operation: 'workspace.update',
-                requestId: input.update.requestId,
-                channels: input.update.channels,
-              },
-              enforcementPoint: 'workspace.update@decide',
-              auditEventId: updateAudit.id,
-              now: input.update.updatedAt,
-            },
-          });
-          publishConfigRevisionInTx(wsSql, workspaceSettingsKindDescriptor, {
-            key: settingsKey,
-            expectedRevisionId: identity.settingsHead.revisionId,
-            document: nextSettingsDoc,
-            proposer: { kind: 'user', id: input.caller.userId },
-            reason: channelsRequested(input.update.channels),
-            decisionId: channelsDecisionId,
-            auditEventId: updateAudit.id,
-            publishedAt: input.update.updatedAt,
-            targetGeneration,
-            requestKey: `workspace.update:${input.update.workspaceId}:${input.update.requestId}`,
-            inputHash: sha256CanonicalJson({
-              workspaceId: input.update.workspaceId,
-              channels: input.update.channels,
-              expectedRevisionId: identity.settingsHead.revisionId,
-            }),
-          });
-        }
-        appendAuditEvent(
-          ctx.tx,
-          prepareAuditEvent({
-            workspaceId: input.update.workspaceId,
-            action: 'workspace.update.completed',
-            category: 'command',
-            actor: { kind: 'user', id: input.caller.userId },
-            requestId: input.update.requestId,
-            outcome: 'succeeded',
-            resource: `workspace:${input.update.workspaceId}`,
-            resourceRevision: row.revision + 1,
-            severity: 'info',
-            summary: 'Workspace update completed.',
-          })
-        );
-        return;
+      const workspaceRoot = dataRoot
+        ? resolveDataRootPath(dataRoot, 'workspaces', input.update.workspaceId)
+        : undefined;
+      const identity = readWorkspaceIdentityInTx(ctx.tx, input.update.workspaceId, {
+        ...(dataRoot ? { dataRoot, workspaceRoot } : {}),
+      });
+      if (!identity || !identity.settingsHead) {
+        throw refusal('recovery_required', 'workspace-update-s2-identity', 'execute');
       }
-
-      // Unconverted legacy root: keep workspace.jsonc check and off-Main CAS sync flow.
-      if (changesSettings(input.update)) {
-        if (!dataRoot) {
-          throw refusal('invalid_request', 'workspace-update-root', 'execute');
-        }
-        const configPath = resolveDataRootPath(
-          dataRoot,
-          'workspaces',
-          input.update.workspaceId,
-          'config',
-          'workspace.jsonc'
-        );
-        const currentText = readCanonicalTextFile(configPath);
-        WorkspaceConfigSchema.parse(parseJsoncObject(currentText, configPath));
+      const trimmedName = input.update.name !== undefined ? input.update.name.trim() : undefined;
+      if (input.update.name !== undefined && !trimmedName) {
+        throw refusal('invalid_request', 'workspace-name-empty', 'execute');
       }
       const {
         status: _droppedStatus,
@@ -5942,6 +5750,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       } = retained;
       const next = writeRetainedV1({
         ...rest,
+        name: trimmedName ?? identity.name,
         ...(input.update.kind !== undefined ? { kind: input.update.kind } : {}),
         updatedAt: input.update.updatedAt,
       });
@@ -5953,11 +5762,107 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         input.update.workspaceId,
         row.revision
       );
+      const channelsDecisionId =
+        input.update.channels !== undefined ? allocateEntityId('pd') : null;
+      const updateAudit = prepareAuditEvent({
+        workspaceId: input.update.workspaceId,
+        action: 'workspace.update',
+        category: 'command',
+        actor: { kind: 'user', id: input.caller.userId },
+        requestId: input.update.requestId,
+        outcome: 'succeeded',
+        resource: `workspace:${input.update.workspaceId}`,
+        resourceRevision: row.revision + 1,
+        severity: 'info',
+        ...(channelsDecisionId ? { permissionDecisionId: channelsDecisionId } : {}),
+        summary: input.update.channels
+          ? channelsRequested(input.update.channels)
+          : 'Workspace metadata updated.',
+      });
+      appendAuditEvent(ctx.tx, updateAudit);
+      if (input.update.channels !== undefined && channelsDecisionId !== null) {
+        const { channels: _prevChannels, ...baseSettings } = identity.settingsHead.document;
+        const nextSettingsDoc: WorkspaceSettingsConfigV2 = WorkspaceSettingsConfigV2Schema.parse({
+          ...baseSettings,
+          ...(input.update.channels === 'off' ? { channels: 'off' } : {}),
+        });
+        const settingsKey = {
+          scopeKind: 'workspace' as const,
+          ownerId: input.update.workspaceId,
+          kind: 'workspace.settings' as const,
+          instanceId: 'default',
+        };
+        const wsSql = {
+          get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+            ctx.tx.get<T>(sql, ...params),
+          all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+            ctx.tx.all<T>(sql, ...params),
+          run: (sql: string, ...params: unknown[]) => ({
+            changes: ctx.tx.run(sql, ...params).changes,
+          }),
+        };
+        const targetGeneration =
+          input.update.targetGeneration ??
+          ctx.tx.get<{ readonly targetGeneration: string }>(
+            'SELECT target_generation AS targetGeneration FROM config_revisions WHERE revision_id = ?',
+            identity.settingsHead.revisionId
+          )?.targetGeneration ??
+          '1';
+        const policySnapshotId =
+          readPolicyHeadIdInTx(ctx.tx, {
+            kind: 'workspace',
+            workspaceId: input.update.workspaceId,
+          }) ?? 'initial';
+        recordProductPermissionDecisionInTx(ctx.tx, {
+          ownerScope: 'workspace',
+          workspaceId: input.update.workspaceId,
+          decision: {
+            decisionId: channelsDecisionId,
+            action: 'workspace.configure',
+            result: 'allow',
+            reasonCode: 'granted',
+            policyEngineVersion: 'nanocore-policy:v1',
+            policySnapshotId,
+            subjectSummary: { principal: { kind: 'human', id: input.caller.userId } },
+            resourceSummary: {
+              kind: 'config',
+              scope: 'workspace',
+              workspaceId: input.update.workspaceId,
+              configKind: 'workspace.settings',
+            },
+            contextSummary: {
+              operation: 'workspace.update',
+              requestId: input.update.requestId,
+              channels: input.update.channels,
+            },
+            enforcementPoint: 'workspace.update@decide',
+            auditEventId: updateAudit.id,
+            now: input.update.updatedAt,
+          },
+        });
+        publishConfigRevisionInTx(wsSql, workspaceSettingsKindDescriptor, {
+          key: settingsKey,
+          expectedRevisionId: identity.settingsHead.revisionId,
+          document: nextSettingsDoc,
+          proposer: { kind: 'user', id: input.caller.userId },
+          reason: channelsRequested(input.update.channels),
+          decisionId: channelsDecisionId,
+          auditEventId: updateAudit.id,
+          publishedAt: input.update.updatedAt,
+          targetGeneration,
+          requestKey: `workspace.update:${input.update.workspaceId}:${input.update.requestId}`,
+          inputHash: sha256CanonicalJson({
+            workspaceId: input.update.workspaceId,
+            channels: input.update.channels,
+            expectedRevisionId: identity.settingsHead.revisionId,
+          }),
+        });
+      }
       appendAuditEvent(
         ctx.tx,
         prepareAuditEvent({
           workspaceId: input.update.workspaceId,
-          action: 'workspace.update',
+          action: 'workspace.update.completed',
           category: 'command',
           actor: { kind: 'user', id: input.caller.userId },
           requestId: input.update.requestId,
@@ -5965,29 +5870,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           resource: `workspace:${input.update.workspaceId}`,
           resourceRevision: row.revision + 1,
           severity: 'info',
-          summary: input.update.channels
-            ? channelsRequested(input.update.channels)
-            : 'Workspace metadata updated.',
+          summary: 'Workspace update completed.',
         })
       );
-      // Without a change of the settings there is no file work, so this commit completes the update.
-      if (!changesSettings(input.update)) {
-        appendAuditEvent(
-          ctx.tx,
-          prepareAuditEvent({
-            workspaceId: input.update.workspaceId,
-            action: 'workspace.update.completed',
-            category: 'command',
-            actor: { kind: 'user', id: input.caller.userId },
-            requestId: input.update.requestId,
-            outcome: 'succeeded',
-            resource: `workspace:${input.update.workspaceId}`,
-            resourceRevision: row.revision + 1,
-            severity: 'info',
-            summary: 'Workspace update completed.',
-          })
-        );
-      }
     },
   },
 
@@ -6488,14 +6373,11 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           'execute'
         );
       }
-      const isS2Root = true;
-
       const targetPath = workspaceGenerationPath(
         workspaceRoot,
         stage.workspaceId,
         stage.generation
       );
-      const configPath = join(workspaceRoot, 'config', 'workspace.jsonc');
 
       const verifySeededRows = (
         wsReadTx: StorageReadTx,
@@ -6564,7 +6446,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             'Staged Workspace generation is missing active owner membership.'
           );
         }
-        if (isS2Root && !context?.prePolicyLedger) {
+        if (!context?.prePolicyLedger) {
           let identity: ReturnType<typeof readWorkspaceIdentityInTx>;
           try {
             identity = readWorkspaceIdentityInTx(wsReadTx, stage.workspaceId);
@@ -6584,95 +6466,14 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         return { kind: parsedWsResult.data.kind, name: parsedWsResult.data.name };
       };
 
-      const inspectConfig = ():
-        | { readonly status: 'absent' }
-        | { readonly status: 'valid'; readonly name: string }
-        | { readonly status: 'incomplete' }
-        | {
-            readonly status: 'unverifiable';
-            readonly reasonCategory: 'unreadable' | 'unsupported';
-            readonly cause: unknown;
-          } => {
-        let stats: ReturnType<typeof statSync>;
-        try {
-          stats = statSync(configPath);
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException | null)?.code;
-          if (code === 'ENOENT' || code === 'ENOTDIR') return { status: 'absent' };
-          return { status: 'unverifiable', reasonCategory: 'unreadable', cause: error };
-        }
-        if (!stats.isFile()) {
-          return {
-            status: 'unverifiable',
-            reasonCategory: 'unreadable',
-            cause: new Error('Staged Workspace configuration path is not a regular file.'),
-          };
-        }
-        if (stats.size === 0) return { status: 'incomplete' };
-        let rawText: string;
-        try {
-          rawText = readCanonicalTextFile(configPath);
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException | null)?.code;
-          if (code === 'ENOENT' || code === 'ENOTDIR') return { status: 'absent' };
-          return { status: 'unverifiable', reasonCategory: 'unreadable', cause: error };
-        }
-        let parsedObject: Record<string, unknown>;
-        try {
-          parsedObject = parseJsoncObject(rawText, configPath);
-        } catch (error) {
-          if (
-            error instanceof BootConfigError &&
-            (error.code === 'invalid_jsonc' || error.code === 'invalid_jsonc_object')
-          ) {
-            return { status: 'incomplete' };
-          }
-          return { status: 'unverifiable', reasonCategory: 'unreadable', cause: error };
-        }
-        const version = parsedObject.schemaVersion;
-        if (
-          typeof version === 'number' &&
-          Number.isInteger(version) &&
-          version > RETAINED_FORMAT_VERSION
-        ) {
-          return {
-            status: 'unverifiable',
-            reasonCategory: 'unsupported',
-            cause: new BootConfigError(
-              'migration_unsupported_workspace_config',
-              'Staged Workspace configuration uses a newer schemaVersion.'
-            ),
-          };
-        }
-        const parsedConfig = WorkspaceConfigSchema.safeParse(parsedObject);
-        if (!parsedConfig.success) return { status: 'incomplete' };
-        return { status: 'valid', name: parsedConfig.data.workspace.name };
-      };
-
       const recordUnverifiable = (
-        configInspection: ReturnType<typeof inspectConfig>,
-        dbInspection: ReturnType<typeof inspectExistingWorkspaceGeneration> | null
+        dbInspection: ReturnType<typeof inspectExistingWorkspaceGeneration>
       ) => {
-        const configCategory =
-          configInspection.status === 'unverifiable' ? configInspection.reasonCategory : undefined;
-        const dbCategory =
-          dbInspection?.status === 'unverifiable' ? dbInspection.reasonCategory : undefined;
         const reasonCategory: 'unreadable' | 'unsupported' =
-          configCategory === 'unsupported' || dbCategory === 'unsupported'
+          dbInspection.status === 'unverifiable' && dbInspection.reasonCategory === 'unsupported'
             ? 'unsupported'
             : 'unreadable';
-        if (configInspection.status === 'unverifiable') {
-          logRedactedErrorCause(
-            'workspace-unpublished-candidate-unverifiable',
-            configInspection.cause,
-            {
-              workspaceId: stage.workspaceId,
-              part: 'config',
-              reasonCategory: configInspection.reasonCategory,
-            }
-          );
-        }
-        if (dbInspection?.status === 'unverifiable') {
+        if (dbInspection.status === 'unverifiable') {
           logRedactedErrorCause(
             'workspace-unpublished-candidate-unverifiable',
             dbInspection.cause,
@@ -6692,7 +6493,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       };
 
       if (stage.verifyOnly) {
-        const configInspection = isS2Root ? ({ status: 'absent' } as const) : inspectConfig();
         let discovered:
           | {
               readonly kind: z.infer<typeof WorkspaceKindSchema>;
@@ -6702,17 +6502,12 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         const dbInspection = inspectExistingWorkspaceGeneration(targetPath, (wsReadTx, context) => {
           discovered = verifySeededRows(wsReadTx, context);
         });
-        if (configInspection.status === 'unverifiable' || dbInspection.status === 'unverifiable') {
-          return recordUnverifiable(configInspection, dbInspection);
+        if (dbInspection.status === 'unverifiable') {
+          return recordUnverifiable(dbInspection);
         }
         // review2-n1-3b9ed6e8e A2: recovery verification must match the original reservation kind.
-        const resolvedName = isS2Root
-          ? discovered?.name
-          : configInspection.status === 'valid'
-            ? configInspection.name
-            : undefined;
+        const resolvedName = discovered?.name;
         if (
-          (!isS2Root && configInspection.status !== 'valid') ||
           dbInspection.status !== 'verified' ||
           !discovered ||
           !resolvedName ||
@@ -6736,7 +6531,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
 
       // A-STO-58: inspect any pre-existing candidate read-only before creating or modifying files so
       // an unreadable or newer-version candidate is never overwritten or discarded.
-      const configInspection = isS2Root ? ({ status: 'absent' } as const) : inspectConfig();
       let dbAbsent = false;
       try {
         statSync(targetPath);
@@ -6754,22 +6548,15 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         : inspectExistingWorkspaceGeneration(targetPath, (wsReadTx, context) => {
             discovered = verifySeededRows(wsReadTx, context);
           });
-      if (configInspection.status === 'unverifiable' || dbInspection?.status === 'unverifiable') {
-        return recordUnverifiable(configInspection, dbInspection);
+      if (dbInspection?.status === 'unverifiable') {
+        return recordUnverifiable(dbInspection);
       }
-      if (configInspection.status === 'incomplete' || dbInspection?.status === 'incomplete') {
+      if (dbInspection?.status === 'incomplete') {
         return { workspaceId: stage.workspaceId, verified: false, outcome: 'incomplete' };
       }
       if (dbInspection?.status === 'verified') {
         if (!discovered || (discovered.kind === 'personal') !== reservedPersonal) {
           return { workspaceId: stage.workspaceId, verified: false, outcome: 'incomplete' };
-        }
-        if (!isS2Root && configInspection.status === 'absent') {
-          ensureWorkspaceLayout(dataRoot, stage.workspaceId);
-          writeWorkspaceConfigFile(configPath, {
-            schemaVersion: 1,
-            workspace: { name: stage.name },
-          });
         }
         return {
           workspaceId: stage.workspaceId,
@@ -6777,28 +6564,18 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           outcome: 'staged',
           reused: true,
           workspaceKind: stageKind,
-          name: isS2Root
-            ? (discovered.name ?? stage.name)
-            : configInspection.status === 'valid'
-              ? configInspection.name
-              : stage.name,
+          name: discovered.name ?? stage.name,
         };
       }
 
       ensureWorkspaceLayout(dataRoot, stage.workspaceId);
-      if (!isS2Root && configInspection.status === 'absent') {
-        writeWorkspaceConfigFile(configPath, {
-          schemaVersion: 1,
-          workspace: { name: stage.name },
-        });
-      }
       const staged = stageNewWorkspaceGeneration(
         targetPath,
         (wsTx) => {
           const retained = writeRetainedV1({
             id: stage.workspaceId,
             kind: stageKind,
-            ...(isS2Root ? { name: stage.name } : {}),
+            name: stage.name,
             createdAt: ctx.now,
             updatedAt: ctx.now,
           });
@@ -6973,19 +6750,13 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           'execute'
         );
       }
-      const isS2Root = true;
       const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', activate.workspaceId);
       const genPath = workspaceGenerationPath(
         workspaceRoot,
         activate.workspaceId,
         activate.generation
       );
-      const configPath = join(workspaceRoot, 'config', 'workspace.jsonc');
-      if (
-        !existsSync(genPath) ||
-        statSync(genPath).size === 0 ||
-        (!isS2Root && !existsSync(configPath))
-      ) {
+      if (!existsSync(genPath) || statSync(genPath).size === 0) {
         throw refusal('recovery_required', 'workspace-activate-staged-missing', 'execute');
       }
       // Verify staged generation integrity, control_workspaces kind, and active owner membership (A3).
@@ -7015,11 +6786,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         if (ownerMember?.status !== 'active') {
           throw new Error('Staged Workspace generation is missing active owner membership.');
         }
-        if (isS2Root) {
-          const identity = readWorkspaceIdentityInTx(wsReadTx, activate.workspaceId);
-          if (!identity) {
-            throw new Error('Staged S2 Workspace generation is missing identity.');
-          }
+        const identity = readWorkspaceIdentityInTx(wsReadTx, activate.workspaceId);
+        if (!identity) {
+          throw new Error('Staged S2 Workspace generation is missing identity.');
         }
         stagedKind = parsedWs.kind;
       });
@@ -10634,7 +10403,565 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       );
     },
   },
+
+  publishRepositorySupply: {
+    kind: 'write',
+    op: 'workspace.repository-supply.publish',
+    families: ['workspace'],
+    validateInput: (payload: unknown) => {
+      const record = payload as {
+        readonly caller?: unknown;
+        readonly workspaceId?: unknown;
+        readonly url?: unknown;
+        readonly commit?: unknown;
+        readonly expectedRevision?: unknown;
+        readonly authentication?: unknown;
+        readonly dataRoot?: unknown;
+      } | null;
+      const caller = requireUserCaller(
+        parseStorageCaller(record?.caller),
+        'workspace-repository-supply-caller'
+      );
+      const parsed = z
+        .strictObject({
+          workspaceId: WorkspaceIdSchema,
+          url: z.string().min(1),
+          commit: z.string().regex(/^[0-9a-f]{40}$/),
+          expectedRevision: z.string().min(1).nullable(),
+          authentication: z.unknown().optional(),
+          dataRoot: z.string().min(1).optional(),
+        })
+        .safeParse({
+          workspaceId: record?.workspaceId,
+          url: record?.url,
+          commit: record?.commit,
+          expectedRevision: record?.expectedRevision,
+          ...(record?.authentication !== undefined
+            ? { authentication: record.authentication }
+            : {}),
+          ...(record?.dataRoot !== undefined ? { dataRoot: record.dataRoot } : {}),
+        });
+      if (!parsed.success || !isPublicGitHubRepositoryUrl(parsed.data.url)) {
+        throw refusal('invalid_request', 'workspace-repository-supply-input', 'validate');
+      }
+      return { caller, ...parsed.data };
+    },
+    bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
+    authorize: (ctx, input: { readonly caller: UserStorageCaller; readonly workspaceId: string }) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    effects: () => [],
+    validateOutput: (value: unknown) =>
+      z
+        .strictObject({
+          revisionId: z.string().min(1),
+          documentDigest: z.string().min(1),
+          document: WorkspaceDataSourcesConfigV2Schema,
+        })
+        .parse(value),
+    answer: {
+      requested: (_ctx, input: { readonly workspaceId: string }) => input.workspaceId,
+      key: (_result, input: { readonly workspaceId: string }) => input.workspaceId,
+      project: (tx, input: { readonly workspaceId: string }) => {
+        const wsSql = {
+          get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+            tx.get<T>(sql, ...params),
+          all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+            tx.all<T>(sql, ...params),
+          run: () => {
+            throw new Error('Read-only transaction.');
+          },
+        };
+        const head = readConfigHeadInTx(wsSql, workspaceDataSourcesKindDescriptor, {
+          scopeKind: 'workspace',
+          ownerId: input.workspaceId,
+          kind: 'workspace.data-sources',
+          instanceId: 'default',
+        });
+        if (!head || head.removed || !head.document) {
+          throw refusal('recovery_required', 'workspace-repository-supply-project', 'project');
+        }
+        return {
+          revisionId: head.revisionId,
+          documentDigest: head.documentDigest,
+          document: head.document,
+        };
+      },
+    },
+    receipt: { mode: 'none' },
+    handler: (
+      ctx,
+      input: {
+        readonly caller: UserStorageCaller;
+        readonly workspaceId: string;
+        readonly url: string;
+        readonly commit: string;
+        readonly expectedRevision: string | null;
+        readonly authentication?: unknown;
+        readonly dataRoot?: string | undefined;
+      }
+    ): void => {
+      const dataRoot = ctx.dataRoot ?? input.dataRoot;
+      const rootAuthority = dataRoot ? classifyDataRootConfigAuthority(dataRoot) : 's2-sqlite';
+      if (rootAuthority !== 's2-sqlite') {
+        throw refusal(
+          'unconverted_root_requires_stopped_conversion',
+          'workspace-repository-supply-earlier-release',
+          'execute'
+        );
+      }
+      const wsSql = {
+        get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+          ctx.tx.get<T>(sql, ...params),
+        all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+          ctx.tx.all<T>(sql, ...params),
+        run: (sql: string, ...params: unknown[]) => ({
+          changes: ctx.tx.run(sql, ...params).changes,
+        }),
+      };
+      const dsKey = {
+        scopeKind: 'workspace' as const,
+        ownerId: input.workspaceId,
+        kind: 'workspace.data-sources' as const,
+        instanceId: 'default',
+      };
+      const currentHead = readConfigHeadInTx(wsSql, workspaceDataSourcesKindDescriptor, dsKey);
+      const isUntouchedEmptySeed =
+        currentHead !== null &&
+        !currentHead.removed &&
+        currentHead.origin === 'shipped-defaults' &&
+        currentHead.document !== null &&
+        currentHead.document.sources.length === 0;
+      const effectiveCurrentRevision =
+        currentHead === null || currentHead.removed || isUntouchedEmptySeed
+          ? null
+          : currentHead.revisionId;
+      if (
+        input.expectedRevision !== effectiveCurrentRevision &&
+        !(isUntouchedEmptySeed && input.expectedRevision === currentHead.revisionId)
+      ) {
+        throw refusal('revision_conflict', 'workspace-repository-supply-revision', 'execute');
+      }
+
+      const existingSources =
+        currentHead && !currentHead.removed && currentHead.document
+          ? currentHead.document.sources
+          : [];
+      let existingAttached: WorkspaceDataSourcesConfigV2['sources'][number] | undefined;
+      if (existingSources.length > 0) {
+        const only = existingSources[0];
+        const isManagedAttachment =
+          existingSources.length === 1 &&
+          only !== undefined &&
+          only.id === WORKSPACE_REPOSITORY_SOURCE_ID &&
+          only.kind === 'git' &&
+          only.status === 'active' &&
+          only.access === 'read-write' &&
+          only.sensitivity === 'public' &&
+          !only.vaultGrantRef &&
+          only.allowedSlotKinds.includes('worktree') &&
+          only.repository?.role === 'primary' &&
+          only.repository.worktreeMode === 'public-readonly' &&
+          only.locator.kind === 'git' &&
+          isPublicGitHubRepositoryUrl(only.locator.url) &&
+          only.locator.commit.length === 40;
+        if (!isManagedAttachment || only.locator.kind !== 'git' || only.locator.url !== input.url) {
+          throw refusal('conflict', 'workspace-repository-supply-unavailable', 'execute');
+        }
+        if (only.locator.commit === input.commit) {
+          return;
+        }
+        existingAttached = only;
+      }
+
+      const displayName = input.url.split('/').at(-1)!.slice(0, -4);
+      const nextSource: WorkspaceDataSourcesConfigV2['sources'][number] = existingAttached
+        ? {
+            ...existingAttached,
+            locator: { kind: 'git', url: input.url, commit: input.commit },
+          }
+        : {
+            id: WORKSPACE_REPOSITORY_SOURCE_ID,
+            kind: 'git',
+            displayName,
+            locator: { kind: 'git', url: input.url, commit: input.commit },
+            access: 'read-write',
+            sensitivity: 'public',
+            allowedSlotKinds: ['worktree'],
+            status: 'active',
+            repository: {
+              role: 'primary',
+              worktreeMode: 'public-readonly',
+            },
+            requiredFeatures: [],
+          };
+      const nextDoc = WorkspaceDataSourcesConfigV2Schema.parse({
+        schemaVersion: 2,
+        ...(currentHead?.document?.requiredFeatures
+          ? { requiredFeatures: currentHead.document.requiredFeatures }
+          : {}),
+        ...(currentHead?.document?.extensions
+          ? { extensions: currentHead.document.extensions }
+          : {}),
+        sources: [nextSource],
+      });
+
+      const targetGeneration =
+        (currentHead
+          ? ctx.tx.get<{ readonly targetGeneration: string }>(
+              'SELECT target_generation AS targetGeneration FROM config_revisions WHERE revision_id = ?',
+              currentHead.revisionId
+            )?.targetGeneration
+          : undefined) ??
+        ctx.tx.get<{ readonly targetGeneration: string }>(
+          `SELECT r.target_generation AS targetGeneration
+           FROM config_heads h
+           JOIN config_revisions r
+             ON r.scope_kind = h.scope_kind AND r.owner_id = h.owner_id
+            AND r.kind = h.kind AND r.instance_id = h.instance_id AND r.revision_id = h.revision_id
+           WHERE h.scope_kind = 'workspace' AND h.owner_id = ? AND h.kind = 'workspace.settings' AND h.instance_id = 'default'`,
+          input.workspaceId
+        )?.targetGeneration ??
+        'gen_1';
+      const decisionId = allocateEntityId('pd');
+      const changedFields = existingAttached
+        ? ['locator']
+        : ['id', 'kind', 'locator', 'access', 'sensitivity', 'allowedSlotKinds', 'status'];
+      const audit = prepareAuditEvent({
+        workspaceId: input.workspaceId,
+        category: 'system',
+        action: 'data_source_catalog.authority.update',
+        actor: { kind: 'user', id: input.caller.userId },
+        ...(input.authentication
+          ? {
+              authentication: input.authentication as Parameters<
+                typeof prepareAuditEvent
+              >[0]['authentication'],
+            }
+          : {}),
+        resource: `data-source-catalog:${WORKSPACE_REPOSITORY_SOURCE_ID}`,
+        outcome: 'succeeded',
+        severity: 'info',
+        permissionDecisionId: decisionId,
+        summary: `Workspace data source catalog authority changed for ${WORKSPACE_REPOSITORY_SOURCE_ID}: ${changedFields.join(', ')}. Public commit: ${input.commit}.`,
+      });
+      appendAuditEvent(ctx.tx, audit);
+      const policySnapshotId =
+        readPolicyHeadIdInTx(ctx.tx, {
+          kind: 'workspace',
+          workspaceId: input.workspaceId,
+        }) ?? 'initial';
+      recordProductPermissionDecisionInTx(ctx.tx, {
+        ownerScope: 'workspace',
+        workspaceId: input.workspaceId,
+        decision: {
+          decisionId,
+          action: 'workspace.configure',
+          result: 'allow',
+          reasonCode: 'granted',
+          policyEngineVersion: 'nanocore-policy:v1',
+          policySnapshotId,
+          subjectSummary: { principal: { kind: 'human', id: input.caller.userId } },
+          resourceSummary: {
+            kind: 'config',
+            scope: 'workspace',
+            workspaceId: input.workspaceId,
+            configKind: 'workspace.data-sources',
+          },
+          contextSummary: {
+            operation: 'workspace.repository-supply',
+            repositoryUrl: input.url,
+            commit: input.commit,
+          },
+          enforcementPoint: 'workspace.repository-supply@decide',
+          auditEventId: audit.id,
+          now: ctx.now,
+        },
+      });
+      publishConfigRevisionInTx(wsSql, workspaceDataSourcesKindDescriptor, {
+        key: dsKey,
+        expectedRevisionId: currentHead?.revisionId ?? null,
+        document: nextDoc,
+        proposer: { kind: 'user', id: input.caller.userId },
+        reason: existingAttached
+          ? `Refresh Workspace repository commit to ${input.commit}`
+          : `Attach Workspace repository at ${input.commit}`,
+        decisionId,
+        auditEventId: audit.id,
+        publishedAt: ctx.now,
+        targetGeneration,
+        requestKey: `workspace.repository-supply:${input.workspaceId}:${decisionId}`,
+        inputHash: sha256CanonicalJson({
+          workspaceId: input.workspaceId,
+          url: input.url,
+          commit: input.commit,
+          expectedRevisionId: currentHead?.revisionId ?? null,
+        }),
+      });
+    },
+  },
+
+  publishKnowledgeMounts: {
+    kind: 'write',
+    op: 'workspace.knowledge-mounts.publish',
+    families: ['workspace'],
+    validateInput: (payload: unknown) => {
+      const record = payload as {
+        readonly caller?: unknown;
+        readonly actor?: unknown;
+        readonly workspaceId?: unknown;
+        readonly knowledgeBaseId?: unknown;
+        readonly expectedRevisionId?: unknown;
+        readonly requestId?: unknown;
+        readonly mode?: unknown;
+        readonly mounts?: unknown;
+        readonly dataRoot?: unknown;
+      } | null;
+      const caller = parseStorageCaller(record?.caller);
+      const parsed = z
+        .strictObject({
+          actor: z
+            .strictObject({
+              kind: z.enum(['user', 'agent', 'system', 'integration', 'automation']),
+              id: z.string().min(1),
+              responsibleUserId: z.string().nullable().optional(),
+            })
+            .optional(),
+          workspaceId: WorkspaceIdSchema,
+          knowledgeBaseId: KnowledgeBaseIdSchema,
+          expectedRevisionId: z.string().min(1),
+          requestId: RequestIdSchema,
+          mode: z.enum(['import', 'rollback']),
+          mounts: KnowledgeMountsSchema.nullable(),
+          dataRoot: z.string().min(1).optional(),
+        })
+        .safeParse({
+          ...(record?.actor !== undefined ? { actor: record.actor } : {}),
+          workspaceId: record?.workspaceId,
+          knowledgeBaseId: record?.knowledgeBaseId,
+          expectedRevisionId: record?.expectedRevisionId,
+          requestId: record?.requestId,
+          mode: record?.mode,
+          mounts: record?.mounts,
+          ...(record?.dataRoot !== undefined ? { dataRoot: record.dataRoot } : {}),
+        });
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'workspace-knowledge-mounts-input', 'validate');
+      }
+      return { caller, ...parsed.data };
+    },
+    bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
+    authorize: (ctx, input: { readonly caller: StorageCaller; readonly workspaceId: string }) =>
+      input.caller.kind === 'core'
+        ? { allowed: true as const, grant: { caller: input.caller } }
+        : authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    effects: () => [],
+    validateOutput: (value: unknown) =>
+      z
+        .strictObject({
+          revisionId: z.string().min(1),
+          documentDigest: z.string().min(1),
+          document: WorkspaceSettingsConfigV2Schema,
+        })
+        .parse(value),
+    answer: {
+      requested: (_ctx, input: { readonly workspaceId: string }) => input.workspaceId,
+      key: (_result, input: { readonly workspaceId: string }) => input.workspaceId,
+      project: (tx, input: { readonly workspaceId: string }) => {
+        const wsSql = {
+          get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+            tx.get<T>(sql, ...params),
+          all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+            tx.all<T>(sql, ...params),
+          run: () => {
+            throw new Error('Read-only transaction.');
+          },
+        };
+        const head = readConfigHeadInTx(wsSql, workspaceSettingsKindDescriptor, {
+          scopeKind: 'workspace',
+          ownerId: input.workspaceId,
+          kind: 'workspace.settings',
+          instanceId: 'default',
+        });
+        if (!head || head.removed || !head.document) {
+          throw refusal('recovery_required', 'workspace-knowledge-mounts-project', 'project');
+        }
+        return {
+          revisionId: head.revisionId,
+          documentDigest: head.documentDigest,
+          document: head.document,
+        };
+      },
+    },
+    receipt: { mode: 'none' },
+    handler: (
+      ctx,
+      input: {
+        readonly caller: StorageCaller;
+        readonly actor?: ActorRef | undefined;
+        readonly workspaceId: string;
+        readonly knowledgeBaseId: string;
+        readonly expectedRevisionId: string;
+        readonly requestId: string;
+        readonly mode: 'import' | 'rollback';
+        readonly mounts: z.output<typeof KnowledgeMountsSchema> | null;
+        readonly dataRoot?: string | undefined;
+      }
+    ): void => {
+      const dataRoot = ctx.dataRoot ?? input.dataRoot;
+      const rootAuthority = dataRoot ? classifyDataRootConfigAuthority(dataRoot) : 's2-sqlite';
+      if (rootAuthority !== 's2-sqlite') {
+        throw refusal(
+          'unconverted_root_requires_stopped_conversion',
+          'workspace-knowledge-mounts-earlier-release',
+          'execute'
+        );
+      }
+      const wsSql = {
+        get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+          ctx.tx.get<T>(sql, ...params),
+        all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+          ctx.tx.all<T>(sql, ...params),
+        run: (sql: string, ...params: unknown[]) => ({
+          changes: ctx.tx.run(sql, ...params).changes,
+        }),
+      };
+      const settingsKey = {
+        scopeKind: 'workspace' as const,
+        ownerId: input.workspaceId,
+        kind: 'workspace.settings' as const,
+        instanceId: 'default',
+      };
+      const currentHead = readConfigHeadInTx(wsSql, workspaceSettingsKindDescriptor, settingsKey);
+      if (!currentHead || currentHead.removed || !currentHead.document) {
+        throw refusal('recovery_required', 'workspace-knowledge-mounts-head', 'execute');
+      }
+      if (currentHead.revisionId !== input.expectedRevisionId) {
+        throw refusal('revision_conflict', 'workspace-knowledge-mounts-revision', 'execute');
+      }
+      if (input.mode === 'import') {
+        const expectedCreation = creationManagedKnowledgeMount(input.knowledgeBaseId);
+        const existingMounts = currentHead.document.knowledgeMounts;
+        if (
+          existingMounts !== undefined &&
+          !isDeepStrictEqual(existingMounts, [expectedCreation])
+        ) {
+          throw refusal('conflict', 'workspace-knowledge-mounts-custom', 'execute');
+        }
+        if (
+          !input.mounts ||
+          input.mounts.some((mount) => mount.knowledgeBaseId !== input.knowledgeBaseId)
+        ) {
+          throw refusal('invalid_request', 'workspace-knowledge-mounts-kb', 'execute');
+        }
+      }
+      const { knowledgeMounts: _prevMounts, ...baseSettings } = currentHead.document;
+      const nextSettingsDoc = WorkspaceSettingsConfigV2Schema.parse({
+        ...baseSettings,
+        ...(input.mounts !== null ? { knowledgeMounts: input.mounts } : {}),
+      });
+      const targetGeneration =
+        ctx.tx.get<{ readonly targetGeneration: string }>(
+          'SELECT target_generation AS targetGeneration FROM config_revisions WHERE revision_id = ?',
+          currentHead.revisionId
+        )?.targetGeneration ?? 'gen_1';
+      const actorRef: ActorRef =
+        input.actor ??
+        (input.caller.kind === 'user'
+          ? { kind: 'user', id: input.caller.userId }
+          : { kind: 'system', id: 'nanocore', responsibleUserId: null });
+      const decisionId = allocateEntityId('pd');
+      const audit = prepareAuditEvent({
+        workspaceId: input.workspaceId,
+        category: 'knowledge',
+        action:
+          input.mode === 'import'
+            ? 'workspace.knowledge-mounts.import'
+            : 'workspace.knowledge-mounts.rollback',
+        actor: actorRef,
+        requestId: input.requestId,
+        outcome: 'succeeded',
+        resource: `workspace:${input.workspaceId}`,
+        severity: 'info',
+        permissionDecisionId: decisionId,
+        summary:
+          input.mode === 'import'
+            ? 'Updated Workspace Knowledge mounts for package import.'
+            : 'Restored prior Workspace Knowledge mounts after aborted package import.',
+      });
+      appendAuditEvent(ctx.tx, audit);
+      const policySnapshotId =
+        readPolicyHeadIdInTx(ctx.tx, {
+          kind: 'workspace',
+          workspaceId: input.workspaceId,
+        }) ?? 'initial';
+      recordProductPermissionDecisionInTx(ctx.tx, {
+        ownerScope: 'workspace',
+        workspaceId: input.workspaceId,
+        decision: {
+          decisionId,
+          action: 'workspace.configure',
+          result: 'allow',
+          reasonCode: 'granted',
+          policyEngineVersion: 'nanocore-policy:v1',
+          policySnapshotId,
+          subjectSummary: {
+            principal:
+              actorRef.kind === 'user'
+                ? { kind: 'human', id: actorRef.id }
+                : { kind: actorRef.kind, id: actorRef.id },
+          },
+          resourceSummary: {
+            kind: 'config',
+            scope: 'workspace',
+            workspaceId: input.workspaceId,
+            configKind: 'workspace.settings',
+          },
+          contextSummary: {
+            operation: 'knowledge.package.import',
+            requestId: input.requestId,
+            mode: input.mode,
+          },
+          enforcementPoint: 'knowledge.package.import@decide',
+          auditEventId: audit.id,
+          now: ctx.now,
+        },
+      });
+      publishConfigRevisionInTx(wsSql, workspaceSettingsKindDescriptor, {
+        key: settingsKey,
+        expectedRevisionId: currentHead.revisionId,
+        document: nextSettingsDoc,
+        proposer: actorRef,
+        reason:
+          input.mode === 'import'
+            ? 'Update Workspace Knowledge mounts during package import'
+            : 'Restore Workspace Knowledge mounts after aborted package import',
+        decisionId,
+        auditEventId: audit.id,
+        publishedAt: ctx.now,
+        targetGeneration,
+        requestKey: `knowledge.package.import:${input.workspaceId}:${input.requestId}:${input.mode}:${decisionId}`,
+        inputHash: sha256CanonicalJson({
+          workspaceId: input.workspaceId,
+          mode: input.mode,
+          mounts: input.mounts,
+          expectedRevisionId: currentHead.revisionId,
+        }),
+      });
+    },
+  },
 });
+
+const WORKSPACE_REPOSITORY_SOURCE_ID = 'workspace-repository';
+
+function isPublicGitHubRepositoryUrl(value: string): boolean {
+  const match = /^https:\/\/github\.com\/([a-z0-9-]{1,39})\/([a-z0-9_.-]{1,100})\.git$/i.exec(
+    value
+  );
+  if (!match) return false;
+  const [, owner, repository] = match;
+  if (!owner || !repository || repository === '.' || repository === '..') return false;
+  return value === `https://github.com/${owner.toLowerCase()}/${repository.toLowerCase()}.git`;
+}
 
 /** Off-Main Core Workspace registry read helper. */
 export async function readCoreWorkspaceRegistryOffMain(

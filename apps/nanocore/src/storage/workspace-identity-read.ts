@@ -44,7 +44,7 @@ function toConfigReadHandle(tx: StorageReadTx | ConfigSqlHandle): ConfigSqlHandl
  * Single-owner Workspace identity reader inside the caller's SQLite transaction (`One Workspace name`,
  * `workspace-name-read-1228.md` d4b4506a38982330).
  *
- * Reads Workspace identity only from SQLite. Retired `config/workspace.jsonc` stays inert and is
+ * Reads Workspace identity only from SQLite. Retired Workspace settings files stay inert and are
  * never a fallback. Absence of `config_heads`/`config_revisions` or a missing/blank
  * `control_workspaces.record_json.name` fails closed with `409 recovery_required`.
  */

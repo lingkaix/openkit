@@ -20,11 +20,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { Readable } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
 import { parentPort } from 'node:worker_threads';
-import {
-  parseWorkspaceDataSourceCatalog,
-  UserConfigSchema,
-  WorkspaceConfigSchema,
-} from '@openkit/config-schema';
+import { type KnowledgeMount, UserConfigSchema } from '@openkit/config-schema';
 import {
   allocateEntityId,
   compareCodeUnits,
@@ -53,10 +49,7 @@ import {
 } from '@openkit/storage';
 import { applyEdits, modify } from 'jsonc-parser';
 import { ZodError } from 'zod';
-import {
-  parseLoadedResourceCatalogText,
-  projectEffectiveWorkspaceMcpCatalog,
-} from '../catalog/resource-catalog.js';
+import { projectEffectiveWorkspaceMcpCatalog } from '../catalog/resource-catalog.js';
 import {
   readSupplyCatalogDocumentInTx,
   supplyCatalogKindDescriptor,
@@ -67,7 +60,10 @@ import { workspaceDataSourcesKindDescriptor } from '../config/config-kind-descri
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { readConfigHeadInTx } from '../config/config-spine-sql.js';
 import { parseJsoncObject } from '../config/jsonc.js';
-import { creationManagedKnowledgeMount, readKnowledgeMounts } from '../config/knowledge-base.js';
+import {
+  assertKnowledgeMountNamespaces,
+  creationManagedKnowledgeMount,
+} from '../config/knowledge-base.js';
 import {
   deleteConfigFileSync,
   listConfigFilesSync,
@@ -195,8 +191,6 @@ import type {
   FileWorkerRestoredWorkspaceSqlConfigResult,
   FileWorkerStoredNotebook,
   FileWorkerStoredNotebookPage,
-  FileWorkerSyncWorkspaceConfigResult,
-  RawWorkspaceConfigFiles,
 } from './file-worker-protocol.js';
 import {
   findUnsupportedWorkspaceRecord,
@@ -208,11 +202,6 @@ import { readImmutableContentBytes } from './immutable-content-read.js';
 import { withPrivateReadOnlyDatabase } from './migrate.js';
 import { atomicWrite, syncInstalledFile } from './stored-trees.js';
 import { readWorkspaceIdentityInTx } from './workspace-identity-read.js';
-import {
-  editWorkspaceSettings,
-  readWorkspaceSettings,
-  type WorkspaceSettingsEdit,
-} from './workspace-settings-file.js';
 
 const WORKER_STORAGE_ERRNO_CODES = new Set([
   'EACCES',
@@ -553,98 +542,6 @@ function readBackupDownloadChunkSync(input: {
 }
 
 /**
- * Reads and validates one Workspace's configuration and catalog files strictly off-Main
- * (review2-n1-b3b95754f A1) so Main-thread restore refresh performs zero filesystem I/O.
- */
-function readWorkspaceConfigFilesSync(input: {
-  readonly dataRoot: string;
-  readonly workspaceId: string;
-  readonly rootDir?: string | undefined;
-}): RawWorkspaceConfigFiles {
-  const workspaceId = WorkspaceIdSchema.parse(input.workspaceId);
-  const sourceRoot = input.rootDir ?? workspaceLiveDir(input.dataRoot, workspaceId);
-  const liveRoot = workspaceLiveDir(input.dataRoot, workspaceId);
-  assertCanonicalDirectory(sourceRoot);
-
-  const configDir = join(sourceRoot, 'config');
-  assertCanonicalDirectory(configDir);
-  const wsConfigAbs = join(configDir, 'workspace.jsonc');
-  const wsConfigStat = lstatSync(wsConfigAbs, { throwIfNoEntry: false });
-  if (!wsConfigStat || !wsConfigStat.isFile() || wsConfigStat.isSymbolicLink()) {
-    throw new WorkerTaskError(
-      'recovery_required',
-      'Restored Workspace configuration file is missing or unsafe.'
-    );
-  }
-  const wsConfigText = readCanonicalTextFile(wsConfigAbs);
-  const parsedWs = parseJsoncObject(wsConfigText, wsConfigAbs);
-  const validatedWs = readRetainedV1(parsedWs, (record) => WorkspaceConfigSchema.safeParse(record));
-  if (!validatedWs.success) {
-    throw new WorkerTaskError(
-      'recovery_required',
-      'Restored Workspace configuration failed schema validation.'
-    );
-  }
-
-  let dataSources: RawWorkspaceConfigFiles['dataSources'] = null;
-  const dsAbs = join(configDir, 'data-sources.jsonc');
-  const dsStat = lstatSync(dsAbs, { throwIfNoEntry: false });
-  if (dsStat) {
-    if (!dsStat.isFile() || dsStat.isSymbolicLink()) {
-      throw new WorkerTaskError(
-        'recovery_required',
-        'Restored Workspace data-sources configuration is unsafe.'
-      );
-    }
-    const dsText = readCanonicalTextFile(dsAbs);
-    parseWorkspaceDataSourceCatalog(parseJsoncObject(dsText, dsAbs));
-    dataSources = {
-      path: join(liveRoot, 'config', 'data-sources.jsonc'),
-      content: dsText,
-    };
-  }
-
-  let resourceCatalog: RawWorkspaceConfigFiles['resourceCatalog'] = null;
-  const catalogDir = join(sourceRoot, 'catalog');
-  const catalogDirStat = lstatSync(catalogDir, { throwIfNoEntry: false });
-  if (catalogDirStat) {
-    if (!catalogDirStat.isDirectory() || catalogDirStat.isSymbolicLink()) {
-      throw new WorkerTaskError(
-        'recovery_required',
-        'Restored Workspace catalog directory is unsafe.'
-      );
-    }
-    assertCanonicalDirectory(catalogDir);
-    const catalogAbs = join(catalogDir, 'catalog.json');
-    const catalogStat = lstatSync(catalogAbs, { throwIfNoEntry: false });
-    if (catalogStat) {
-      if (!catalogStat.isFile() || catalogStat.isSymbolicLink()) {
-        throw new WorkerTaskError(
-          'recovery_required',
-          'Restored Workspace catalog document is unsafe.'
-        );
-      }
-      const catalogText = readCanonicalTextFile(catalogAbs);
-      parseLoadedResourceCatalogText(catalogText, { kind: 'workspace', workspaceId });
-      resourceCatalog = {
-        path: join(liveRoot, 'catalog', 'catalog.json'),
-        content: catalogText,
-      };
-    }
-  }
-
-  return {
-    workspaceId,
-    workspaceConfig: {
-      path: join(liveRoot, 'config', 'workspace.jsonc'),
-      content: wsConfigText,
-    },
-    dataSources,
-    resourceCatalog,
-  };
-}
-
-/**
  * Reads the restored Workspace's active SQLite `workspace.settings/default`,
  * `workspace.data-sources/default`, and validates `supply.catalog/default` off-Main from the exact
  * placed generation database while the Storage Worker holds `withWorkspaceFreeze` (`537b87c3`).
@@ -774,27 +671,6 @@ async function readRestoredWorkspaceSqlConfigAsync(input: {
       { cause: error }
     );
   }
-}
-
-/**
- * Projects the settings that a committed `workspace.update` changed into `config/workspace.jsonc` strictly AFTER
- * SQLite commits the Workspace row and receipt (review2-primary-509540216 A1, S-5). Uses a
- * compare-and-swap check on `expectedBaseDigest` so a stale caller can never overwrite a later
- * update or direct authored configuration edit.
- */
-function syncWorkspaceConfigSync(input: {
-  readonly dataRoot: string;
-  readonly workspaceId: string;
-  readonly edit: WorkspaceSettingsEdit;
-  readonly expectedBaseDigest: string;
-}): FileWorkerSyncWorkspaceConfigResult {
-  const workspaceId = WorkspaceIdSchema.parse(input.workspaceId);
-  const wsRoot = workspaceLiveDir(input.dataRoot, workspaceId);
-  assertCanonicalDirectory(wsRoot);
-  const settings = readWorkspaceSettings(wsRoot);
-  if (sha256Hex(settings.text) !== input.expectedBaseDigest)
-    return { synced: false, reason: 'base-changed' };
-  return { synced: true, changed: editWorkspaceSettings(settings, input.edit) };
 }
 
 /** Makes a directory, and makes each new entry on the way to it durable. */
@@ -1646,13 +1522,13 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
       return { knowledgeBaseId };
     }
 
-    case 'read-workspace-knowledge-mounts': {
+    case 'assert-knowledge-mount-namespaces': {
       try {
-        const mounts = readKnowledgeMounts({
-          dataRoot: request.dataRoot,
-          scope: { kind: 'workspace', workspaceId: request.workspaceId },
-        });
-        return { mounts };
+        assertKnowledgeMountNamespaces(
+          request.notebookRoot,
+          request.mounts as readonly KnowledgeMount[]
+        );
+        return { ok: true };
       } catch (error) {
         logRedactedErrorCause('workspace_knowledge_mounts_unreadable', error);
         throw new WorkerTaskError(
@@ -2031,10 +1907,6 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
       return findUnsupportedWorkspaceRecord(request.dataRoot, request.workspaceId);
     }
 
-    case 'read-workspace-config-files': {
-      return readWorkspaceConfigFilesSync(request);
-    }
-
     case 'read-restored-workspace-sql-config': {
       return await readRestoredWorkspaceSqlConfigAsync(request);
     }
@@ -2121,10 +1993,6 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
         }
         throw error;
       }
-    }
-
-    case 'sync-workspace-config': {
-      return syncWorkspaceConfigSync(request);
     }
 
     case 'remove-unused-deletion-copies': {

@@ -7,7 +7,7 @@ import {
   type ConfigScopeKind,
   type WorkspaceDataSourcesConfigV2,
 } from '@openkit/config-schema';
-import { allocateEntityId } from '@openkit/protocol';
+import { allocateEntityId, WorkspaceIdSchema } from '@openkit/protocol';
 import type { Actor } from '../auth/identity.js';
 import {
   authorityActorFromActor,
@@ -56,6 +56,7 @@ import { providerKindDescriptor } from './config-kind-descriptors.js';
 import { type ConfigStoredRevision, parseStrictConfigJsonc } from './config-spine-contract.js';
 import type { RawRevisionRow } from './config-spine-sql.js';
 import type { RuntimeConfigManager, RuntimeConfigSnapshot } from './runtime-config.js';
+import { findWorkspaceConfig } from './workspace-config-lookup.js';
 
 function toRevisionSummary(record: ConfigStoredRevision<unknown>) {
   return {
@@ -1027,6 +1028,109 @@ function classifyScopedInspectionDatabaseFailure(
     default:
       return null;
   }
+}
+
+/**
+ * Hydrates one admitted Workspace's committed SQLite standing configuration heads
+ * (`workspace.settings`, `workspace.data-sources`, `supply.catalog`, etc.) and authoritative
+ * `control_workspaces` name into `RuntimeConfigManager`. Fails closed (`409 recovery_required`)
+ * when the Workspace database, identity record, or `workspace.settings/default` head is missing
+ * or unreadable; never falls back to disk or invents settings.
+ */
+export async function hydrateWorkspaceConfigFromS2Storage(
+  dataRoot: string,
+  runtimeConfig: RuntimeConfigManager,
+  workspaceId: string,
+  signal?: AbortSignal
+): Promise<void> {
+  WorkspaceIdSchema.parse(workspaceId);
+  assertEarlierReleaseRootRefused(dataRoot);
+  if (!existsSync(coreDbPath(dataRoot))) {
+    throw new OperationError(
+      'recovery_required',
+      `Core database is unavailable while hydrating Workspace ${workspaceId} configuration.`,
+      409
+    );
+  }
+  const client = getCoreStorageClient(dataRoot);
+  const wsTarget = await workspaceTarget(dataRoot, workspaceId, {
+    access: 'read',
+    signal,
+  });
+  if (!existsSync(wsTarget.dbPath)) {
+    throw new OperationError(
+      'recovery_required',
+      `Workspace ${workspaceId} database is missing.`,
+      409
+    );
+  }
+  const identity = await client.read(
+    wsTarget,
+    configStorageOperations.ops.readWorkspaceIdentity,
+    { workspaceId },
+    { signal }
+  );
+  if (!identity) {
+    throw new OperationError(
+      'recovery_required',
+      `Workspace ${workspaceId} is missing its authoritative control_workspaces record.`,
+      409
+    );
+  }
+  const heads = await client.read(
+    wsTarget,
+    configStorageOperations.ops.listHeads,
+    { scopeKind: 'workspace', ownerId: workspaceId, includeRemoved: false },
+    { signal }
+  );
+  let hydratedSettings = false;
+  for (const head of heads) {
+    const key = rowToRevisionSummary(head).key;
+    const read = await client.read(
+      wsTarget,
+      configStorageOperations.ops.readHeadOrRevision,
+      { key },
+      { signal }
+    );
+    if (read.selected && !read.selected.removed && read.selected.document !== null) {
+      runtimeConfig.publishCommittedConfigRevision(key, read.selected.document, false, {
+        revisionId: read.selected.revisionId,
+        documentDigest: read.selected.documentDigest,
+        ...(key.kind === 'workspace.settings' ? { workspaceName: identity.name } : {}),
+      });
+      if (key.kind === 'workspace.settings' && key.instanceId === 'default') {
+        hydratedSettings = true;
+      }
+    }
+  }
+  if (!hydratedSettings) {
+    throw new OperationError(
+      'recovery_required',
+      `Workspace ${workspaceId} is missing its authoritative workspace.settings/default head.`,
+      409
+    );
+  }
+}
+
+/**
+ * Installs one admitted Workspace's standing settings into `RuntimeConfigManager`: on an S2 SQLite
+ * Data Root (`core.sqlite` present), hydrates from committed SQLite heads via
+ * `hydrateWorkspaceConfigFromS2Storage` instead of scanning retired Workspace settings files.
+ */
+export async function publishWorkspaceConfigurationFromS2Storage(
+  dataRoot: string,
+  runtimeConfig: RuntimeConfigManager,
+  workspaceId: string,
+  name: string,
+  signal?: AbortSignal
+): Promise<void> {
+  if (existsSync(coreDbPath(dataRoot))) {
+    const existing = findWorkspaceConfig(runtimeConfig.current(), workspaceId);
+    if (existing && existing.config.workspace.name === name) return;
+    await hydrateWorkspaceConfigFromS2Storage(dataRoot, runtimeConfig, workspaceId, signal);
+    return;
+  }
+  await runtimeConfig.publishWorkspaceConfiguration(workspaceId, name);
 }
 
 /**

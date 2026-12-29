@@ -2,7 +2,6 @@ import { isDeepStrictEqual } from 'node:util';
 import type { WorkspaceSettingsConfigV2 } from '@openkit/config-schema';
 import type { AuditEvent } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
-import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { workspaceSettingsKindDescriptor } from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import {
@@ -10,12 +9,7 @@ import {
   readConfigHeadInTx,
 } from '../config/config-spine-sql.js';
 import { OperationError } from '../operation-error-core.js';
-import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
-import {
-  editWorkspaceSettings,
-  readWorkspaceSettings,
-  storedChannels,
-} from '../storage/workspace-settings-file.js';
+import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 
 type Choice = 'on' | 'off';
 
@@ -191,52 +185,6 @@ export function isChannelReleaseBlockedInSql(args: {
   } catch {
     return { blocked: true, reason: 'unreadable_channel_refusal_proof' };
   }
-}
-
-/**
- * Restoring one Workspace leaves its connections in place, so a present refusal stays (A-STO-124).
- * Legacy file-backed signature preserved for callers until Wave 2 cutover.
- */
-export function keepChannelRefusal(
-  restored: {
-    readonly tx: StorageWriteTx;
-    /** The private copy of the Workspace that the restore builds. */
-    readonly root: string;
-    readonly workspaceId: string;
-    readonly actor: NonNullable<AuditEvent['actor']>;
-    readonly requestId: string;
-    readonly now: Date;
-  },
-  replaced: {
-    /** The present Workspace. */
-    readonly root: string;
-    /** Whether an attempt to refuse Channels there has no known end, or nobody can tell. */
-    readonly hasOpenRefusal: boolean;
-  }
-): void {
-  const { tx, root, workspaceId, actor, requestId, now } = restored;
-  const isRefused =
-    replaced.hasOpenRefusal ||
-    storedChannels(replaced.root) !== 'on' ||
-    hasOpenChannelRefusal(tx, workspaceId);
-  if (!isRefused) return;
-  if (!editWorkspaceSettings(readWorkspaceSettings(root), { channels: 'off' })) return;
-  appendAuditEvent(
-    tx,
-    prepareAuditEvent({
-      workspaceId,
-      action: 'workspace.channels.keep-refusal',
-      category: 'command',
-      actor,
-      requestId,
-      outcome: 'succeeded',
-      resource: `workspace:${workspaceId}`,
-      severity: 'info',
-      now,
-      summary:
-        'The backup allowed Channels. The restored Workspace refuses them, because the replaced one or the backup held a refusal or an unfinished request for one, or the replaced one could not be read.',
-    })
-  );
 }
 
 /**

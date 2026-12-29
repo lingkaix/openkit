@@ -341,7 +341,6 @@ export class RuntimeConfigFileService {
       ...this.listDirectoryFiles('providers', '.provider.jsonc', 'provider'),
       ...this.listDirectoryFiles('agents', '.agent.jsonc', 'agent'),
       this.summaryForSpec(this.resolveFileSpec(`users/${this.userId}/user.jsonc`)),
-      ...this.listWorkspaceFiles(),
     ].filter((file) => file.exists);
 
     return RuntimeConfigFileListResponseSchema.parse({ files });
@@ -860,20 +859,6 @@ export class RuntimeConfigFileService {
   }
 
   /**
-   * Lists workspace-scoped config files addressable by the current user.
-   *
-   * @returns Existing workspace config file summaries.
-   */
-  private listWorkspaceFiles(): RuntimeConfigFileSummary[] {
-    return this.workspaceIds
-      .flatMap((workspaceId) => [
-        this.summaryForSpec(this.resolveFileSpec(`workspaces/${workspaceId}/workspace.jsonc`)),
-        this.summaryForSpec(this.resolveFileSpec(`workspaces/${workspaceId}/data-sources.jsonc`)),
-      ])
-      .filter((file) => file.exists);
-  }
-
-  /**
    * Lists config files in one supported subdirectory.
    *
    * @param directory Directory below DATA_ROOT/config.
@@ -916,14 +901,18 @@ export class RuntimeConfigFileService {
         400
       );
     }
-    const absolutePath = isWorkspaceScopedKind(spec.kind)
-      ? this.workspaceConfigPath(spec.workspaceId ?? '', spec.kind)
-      : spec.kind === 'user'
+    if (isWorkspaceScopedKind(spec.kind)) {
+      throw new RuntimeConfigFileServiceError(
+        'config_file_retired',
+        'Workspace configuration files are retired; use SQLite standing configuration operations.',
+        409
+      );
+    }
+    const absolutePath =
+      spec.kind === 'user'
         ? this.userConfigPath(spec.userId ?? '')
         : resolve(this.configRoot(), spec.relativePath);
-    if (isWorkspaceScopedKind(spec.kind)) {
-      if (!this.workspaceIds.includes(spec.workspaceId ?? '')) throw invalidPathError(id);
-    } else if (spec.kind === 'user') {
+    if (spec.kind === 'user') {
       if (spec.userId !== this.userId) throw invalidPathError(id);
     }
     return { ...spec, absolutePath };
@@ -1313,14 +1302,11 @@ export class RuntimeConfigFileService {
             });
     const catalogs = preloaded
       ? preloaded.workspaces.flatMap((entry) =>
-          entry.dataSources &&
-          `workspaces/${entry.workspaceId}/data-sources.jsonc` !== spec.relativePath
+          entry.dataSources
             ? [parseWorkspaceDataSourceCatalog(parse(entry.dataSources.content))]
             : []
         )
-      : this.listWorkspaceFiles()
-          .filter((file) => file.kind === 'data-source' && file.id !== spec.relativePath)
-          .map((file) => parseWorkspaceDataSourceCatalog(parse(this.readFile(file.id).content)));
+      : [];
     if (spec.kind === 'data-source') catalogs.push(parseWorkspaceDataSourceCatalog(parse(content)));
     for (const manifest of manifests) {
       for (const input of manifest.workspace?.inputs ?? []) {
@@ -1357,31 +1343,23 @@ export class RuntimeConfigFileService {
     const sourceConfigRoot = this.configRoot();
     const tempConfigRoot = join(tempRoot, CONFIG_ROOT);
 
-    const copies = this.workspaceIds.flatMap((workspaceId) => [
+    const copies = [
       {
-        sourcePath: this.workspaceConfigPath(workspaceId, 'workspace'),
-        targetPath: join(tempRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc'),
+        sourcePath: this.userConfigPath(this.userId),
+        targetPath: join(tempRoot, 'users', this.userId, 'config', 'user.jsonc'),
       },
-      {
-        sourcePath: this.workspaceConfigPath(workspaceId, 'data-source'),
-        targetPath: join(tempRoot, 'workspaces', workspaceId, 'config', 'data-sources.jsonc'),
-      },
-    ]);
-    copies.push({
-      sourcePath: this.userConfigPath(this.userId),
-      targetPath: join(tempRoot, 'users', this.userId, 'config', 'user.jsonc'),
-    });
+    ];
     const drafts = input.files.map((file) => {
       const spec = parseFileIdOrThrow(file.id);
-      const targetPath = isWorkspaceScopedKind(spec.kind)
-        ? join(
-            tempRoot,
-            'workspaces',
-            spec.workspaceId ?? '',
-            'config',
-            spec.kind === 'data-source' ? 'data-sources.jsonc' : 'workspace.jsonc'
-          )
-        : spec.kind === 'user'
+      if (isWorkspaceScopedKind(spec.kind)) {
+        throw new RuntimeConfigFileServiceError(
+          'config_file_retired',
+          'Workspace configuration files are retired; use SQLite standing configuration operations.',
+          409
+        );
+      }
+      const targetPath =
+        spec.kind === 'user'
           ? join(tempRoot, 'users', spec.userId ?? '', 'config', 'user.jsonc')
           : join(tempConfigRoot, spec.relativePath);
       return { targetPath, content: file.content };
@@ -1705,22 +1683,6 @@ export class RuntimeConfigFileService {
     return join(this.dataRoot, CONFIG_ROOT);
   }
 
-  /**
-   * Returns the canonical workspace config path.
-   *
-   * @param workspaceId Workspace id to resolve.
-   * @returns Workspace config path.
-   */
-  private workspaceConfigPath(workspaceId: string, kind: 'workspace' | 'data-source'): string {
-    return join(
-      this.dataRoot,
-      'workspaces',
-      workspaceId,
-      'config',
-      kind === 'data-source' ? 'data-sources.jsonc' : 'workspace.jsonc'
-    );
-  }
-
   /** Returns the canonical personal User config path. */
   private userConfigPath(userId: string): string {
     return join(this.dataRoot, 'users', userId, 'config', 'user.jsonc');
@@ -1826,7 +1788,7 @@ function readContentFromTree(
 
 /** Overlays draft texts onto a pre-read off-Main config tree without writing temporary files. */
 function applyDraftsToConfigTree(
-  dataRoot: string,
+  _dataRoot: string,
   base: ConfigFileTreeSnapshot,
   drafts: readonly {
     readonly file: { readonly id: string; readonly content: string };
@@ -1894,32 +1856,12 @@ function applyDraftsToConfigTree(
         break;
       }
       case 'workspace':
-      case 'data-source': {
-        const workspaceId = spec.workspaceId ?? '';
-        let target = workspaces.find((item) => item.workspaceId === workspaceId);
-        if (!target) {
-          target = {
-            workspaceId,
-            workspaceConfig: null,
-            dataSources: null,
-            resourceCatalog: null,
-          };
-          workspaces.push(target);
-          workspaces.sort((a, b) => compareCodeUnits(a.workspaceId, b.workspaceId));
-        }
-        if (spec.kind === 'workspace') {
-          target.workspaceConfig = {
-            path: join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc'),
-            content: file.content,
-          };
-        } else {
-          target.dataSources = {
-            path: join(dataRoot, 'workspaces', workspaceId, 'config', 'data-sources.jsonc'),
-            content: file.content,
-          };
-        }
-        break;
-      }
+      case 'data-source':
+        throw new RuntimeConfigFileServiceError(
+          'config_file_retired',
+          'Workspace configuration files are retired; use SQLite standing configuration operations.',
+          409
+        );
     }
   }
 

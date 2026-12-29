@@ -46,6 +46,7 @@ import {
 } from '../auth/identity-port.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreModule, CoreServices } from '../composition/core-module.js';
+import { publishWorkspaceConfigurationFromS2Storage } from '../config/config-operation-implementations.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { workspaceResourcePolicy } from '../history/thread-access.js';
 import { mayRead } from '../knowledge/notebook-audience.js';
@@ -75,11 +76,7 @@ import {
 } from '../policy/operation-authorizer.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
-import {
-  fileWorkerListNotebookPageOrigins,
-  fileWorkerSyncWorkspaceConfig,
-  withTrackedFileWork,
-} from '../storage/file-worker-client.js';
+import { fileWorkerListNotebookPageOrigins } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { CORE_CALLER, type UserStorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
@@ -443,7 +440,7 @@ export function createWorkspaceOperations(
   };
 
   const publishConfig = (workspaceId: string, name: string) =>
-    runtimeConfig.publishWorkspaceConfiguration(workspaceId, name);
+    publishWorkspaceConfigurationFromS2Storage(dataRoot, runtimeConfig, workspaceId, name);
 
   const userCaller = (actor: Actor, context: AdmittedOperationContext): UserStorageCaller =>
     makeUserCaller(owner, actor, context);
@@ -918,19 +915,18 @@ export function createWorkspaceOperations(
               // retaining the runtime block until final settings settlement.
               shutdownFence.markDurableRefusalRecorded(workspaceId);
             }
-            // On S2 roots, `recordUpdate` already committed `name`, `channels` (`workspace.settings/default`),
-            // and both Audit entries atomically in SQLite (`configSyncCompleted: true`, zero file sync).
-            // On unconverted legacy roots, `workspace.jsonc` stays the file owner with off-Main CAS sync.
+            // `recordUpdate` already committed `name`, `channels` (`workspace.settings/default`),
+            // and both Audit entries atomically in SQLite (`configSyncCompleted: true`).
             if (name !== undefined || channels !== undefined) {
-              if (committed.replayed) {
-                if (!committed.value.configSyncCompleted) {
-                  throw new OperationError(
-                    'recovery_required',
-                    'Workspace update cannot prove whether configuration file synchronization completed.',
-                    409
-                  );
-                }
-              } else if (committed.value.configSyncCompleted) {
+              if (!committed.value.configSyncCompleted) {
+                block();
+                throw new OperationError(
+                  'recovery_required',
+                  'Workspace update cannot prove whether SQLite configuration publication completed.',
+                  409
+                );
+              }
+              if (!committed.replayed) {
                 if (committed.value.settingsRevision) {
                   runtimeConfig.publishCommittedConfigRevision(
                     {
@@ -944,6 +940,7 @@ export function createWorkspaceOperations(
                     {
                       revisionId: committed.value.settingsRevision.revisionId,
                       documentDigest: committed.value.settingsRevision.documentDigest,
+                      ...(name !== undefined ? { workspaceName: name } : {}),
                     }
                   );
                 }
@@ -962,87 +959,16 @@ export function createWorkspaceOperations(
                     runtimeConfig.unblockChannels(workspaceId);
                   }
                 }
-                if (name !== undefined)
-                  await publishConfig(workspaceId, name).catch(() => undefined);
-              } else {
-                // A refusal holds from here on, also when one of the next steps fails.
-                block();
-                const expectedBaseDigest = committed.value.baseConfigDigest;
-                if (!expectedBaseDigest) {
-                  throw new OperationError(
-                    'recovery_required',
-                    'Workspace update committed, but workspace configuration base digest is unavailable.',
-                    409
-                  );
+                if (name !== undefined) {
+                  await publishConfig(workspaceId, name).catch((publishError: unknown) => {
+                    throw new OperationError(
+                      'recovery_required',
+                      'Workspace configuration updated, but the running server did not take it over. Change the setting again.',
+                      409,
+                      { cause: publishError }
+                    );
+                  });
                 }
-                let synced: Awaited<ReturnType<typeof fileWorkerSyncWorkspaceConfig>>;
-                try {
-                  synced = await withTrackedFileWork(() =>
-                    fileWorkerSyncWorkspaceConfig(
-                      {
-                        dataRoot,
-                        workspaceId,
-                        edit: { name, channels },
-                        expectedBaseDigest,
-                      },
-                      context.signal
-                    )
-                  );
-                } catch (syncError) {
-                  throw new OperationError(
-                    'recovery_required',
-                    'Workspace update committed, but workspace configuration file synchronization failed.',
-                    409,
-                    { cause: syncError }
-                  );
-                }
-                if (!synced.synced) {
-                  throw new OperationError(
-                    'recovery_required',
-                    'Workspace update committed, but workspace.jsonc changed before configuration synchronization could apply.',
-                    409
-                  );
-                }
-                if (channels !== undefined)
-                  await runtimeConfig
-                    .publishWorkspaceChannels(workspaceId, channels)
-                    .catch((publishError: unknown) => {
-                      throw new OperationError(
-                        'recovery_required',
-                        'Workspace configuration updated, but the running server did not take it over. Change the setting again.',
-                        409,
-                        { cause: publishError }
-                      );
-                    });
-                try {
-                  await client.write(
-                    target,
-                    workspaceStorageOperations.ops.confirmUpdateConfigSync,
-                    {
-                      caller,
-                      confirm: {
-                        workspaceId,
-                        requestId,
-                        ...(channels !== undefined ? { channels } : {}),
-                      },
-                    },
-                    { signal: context.signal }
-                  );
-                } catch (confirmError) {
-                  throw new OperationError(
-                    'recovery_required',
-                    'Workspace configuration updated, but completion confirmation did not commit.',
-                    409,
-                    { cause: confirmError }
-                  );
-                }
-                // The whole choice is stored now; clear transient block only when no newer
-                // live-only refusal arrived in the meantime.
-                if (channels !== undefined && !shutdownFence.hasLiveOnlyRefusal(workspaceId)) {
-                  runtimeConfig.unblockChannels(workspaceId);
-                }
-                if (name !== undefined)
-                  await publishConfig(workspaceId, name).catch(() => undefined);
               }
             }
             const administratorEligible = isCurrentDeploymentAdministrator(owner, actor);

@@ -1,3 +1,4 @@
+import { publishWorkspaceConfigurationFromS2Storage } from '../config/config-operation-implementations.js';
 import { blockOpenChannelRefusals } from '../workspace/channel-refusal-at-start.js';
 import { createDailyWorkspaceBackups } from '../workspace/daily-backups.js';
 import { createDataRootAdminOperationImplementations } from '../workspace/data-root-admin-operations.js';
@@ -20,7 +21,13 @@ import type { CoreModule, CoreServices } from './core-module.js';
 export function createWorkspaceModule(services: CoreServices): CoreModule {
   const { admission, dataRoot, fileAdmission, runtimeConfig } = services;
   const publishWorkspaceConfiguration = (workspaceId: string, name: string) =>
-    runtimeConfig.publishWorkspaceConfiguration(workspaceId, name);
+    publishWorkspaceConfigurationFromS2Storage(
+      dataRoot,
+      runtimeConfig,
+      workspaceId,
+      name,
+      services.shutdown
+    );
   const dailyBackups = createDailyWorkspaceBackups({
     dataRoot,
     fileAdmission,

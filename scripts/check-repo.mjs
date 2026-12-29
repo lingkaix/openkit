@@ -74,6 +74,11 @@ export const REPO_CHECKS = Object.freeze([
   { name: 'check-structure', command: ['node', 'scripts/check-structure.mjs'], deps: [] },
   { name: 'check-storage-path', command: ['node', 'scripts/check-storage-path.mjs'], deps: [] },
   {
+    name: 'check-workspace-config-files',
+    command: ['node', 'scripts/check-workspace-config-files.mjs'],
+    deps: [],
+  },
+  {
     name: 'check-migration-journals',
     command: ['node', 'scripts/check-migration-journals.mjs'],
     deps: [],

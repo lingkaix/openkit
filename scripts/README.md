@@ -33,6 +33,7 @@ Two directories have their own guide: [`docker/`](docker/README.md) for the imag
 | `quality-trend.mjs` | Nothing. It prints one non-blocking quality trend line for PR and L0-L2 CI runs and exits non-zero on unreadable or malformed inputs; [the toolchain guide](../docs/toolchain.md#structural-fitness-check) defines each number. |
 | `check-lifecycle-contract.mjs` | A state change in the code that the lifecycle contract does not have, or by a writer that it does not name |
 | `check-storage-path.mjs` | See [Storage Path](#storage-path) |
+| `check-workspace-config-files.mjs` | Retired `workspace.jsonc` and `data-sources.jsonc` filenames in production sources outside the explicit minimal allowed-module list (export/apply round trips and explicit retired-file refusal only, with no grandfathered counts) |
 | `check-generated-files.mjs` | A committed generated file that differs from what its generator writes now. It writes nothing. |
 | `check-test-types.mjs` | An omitted TypeScript unit test or an error in a test project |
 | `check-migration-journals.mjs` | A migration journal whose entries are out of order or wrongly numbered, in any journal folder under `apps/nanocore/drizzle`; the rule is shared with the release preflight |

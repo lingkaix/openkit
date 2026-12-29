@@ -6,7 +6,6 @@ import {
   KnowledgeMountsSchema,
   OpenKitConfigSchema,
   UserConfigSchema,
-  WorkspaceConfigSchema,
 } from '@openkit/config-schema';
 import {
   KnowledgeBaseIdSchema,
@@ -31,14 +30,8 @@ interface KnowledgeBaseOwner {
 function configurationOwner(input: KnowledgeBaseOwner) {
   const scope = KnowledgeOwnerScopeSchema.parse(input.scope);
   if (scope.kind === 'workspace') {
-    const root = join(input.dataRoot, 'workspaces', scope.workspaceId);
-    return {
-      path: join(root, 'config', 'workspace.jsonc'),
-      notebookRoot: join(root, 'knowledge'),
-      member: ['workspace', 'defaultKnowledgeBaseId'],
-      mountsMember: ['workspace', 'knowledgeMounts'],
-      schema: WorkspaceConfigSchema,
-    };
+    // Workspace Knowledge mounts live in SQLite `workspace.settings/default`, never on disk.
+    throw new NotebookError('recovery_required');
   }
   const notebookRoot =
     scope.kind === 'user'

@@ -42,7 +42,7 @@ function toConfigWriteHandle(tx: StorageWriteTx): ConfigSqlHandle {
 /**
  * Preserves Channel refusal across single-Workspace restore (`A-STO-124`, S2 R1 #1,
  * `SUP-RESTORE-NO-DECISION-1228`) directly in SQLite `workspace.settings/default` with a
- * same-transaction system Audit event and zero legacy `workspace.jsonc` reads.
+ * same-transaction system Audit event and zero legacy settings file reads.
  */
 function keepPresentRefusal(restore: WorkspaceRestore): void {
   const { copy, replaced, channelsBlocked, now, restoredBy, targetGeneration } = restore;

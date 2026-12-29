@@ -1,5 +1,6 @@
 import type {
   AgentEnvironmentPackage,
+  KnowledgeMount,
   ResourceCatalogDocument,
   WorkspaceDataSourcesConfigV2,
   WorkspaceExportManifest,
@@ -58,7 +59,6 @@ import type {
   RestoreServerAuthority,
 } from '../workspace/workspace-restore-inventory.js';
 import type { ContentOwner } from './content-body.js';
-import type { WorkspaceSettingsEdit } from './workspace-settings-file.js';
 
 /** The copy that a restore kept of the Workspace that it replaced, as the restore recorded it. */
 export interface FileWorkerKeptWorkspace {
@@ -285,9 +285,9 @@ export type FileWorkerRequest =
     }
   | {
       readonly id: number;
-      readonly kind: 'read-workspace-knowledge-mounts';
-      readonly dataRoot: string;
-      readonly workspaceId: string;
+      readonly kind: 'assert-knowledge-mount-namespaces';
+      readonly notebookRoot: string;
+      readonly mounts: readonly KnowledgeMount[];
     }
   | {
       readonly id: number;
@@ -572,13 +572,6 @@ export type FileWorkerRequest =
     }
   | {
       readonly id: number;
-      readonly kind: 'read-workspace-config-files';
-      readonly dataRoot: string;
-      readonly workspaceId: string;
-      readonly rootDir?: string | undefined;
-    }
-  | {
-      readonly id: number;
       readonly kind: 'read-restored-workspace-sql-config';
       readonly dataRoot: string;
       readonly workspaceId: string;
@@ -635,14 +628,6 @@ export type FileWorkerRequest =
       readonly databasePath: string;
       readonly threadIds?: readonly string[] | undefined;
       readonly snapshotId: string;
-    }
-  | {
-      readonly id: number;
-      readonly kind: 'sync-workspace-config';
-      readonly dataRoot: string;
-      readonly workspaceId: string;
-      readonly edit: WorkspaceSettingsEdit;
-      readonly expectedBaseDigest: string;
     }
   | {
       readonly id: number;
@@ -853,11 +838,6 @@ export interface FileWorkerBackupDownloadChunkResult {
   readonly chunk: Uint8Array;
   readonly done: boolean;
 }
-
-/** Result of post-commit CAS projection of a Workspace rename into `workspace.jsonc`. */
-export type FileWorkerSyncWorkspaceConfigResult =
-  | { readonly synced: true; readonly changed: boolean }
-  | { readonly synced: false; readonly reason: 'base-changed' };
 
 /**
  * Typed restored Workspace S2 SQLite configuration read strictly off-Main under restore freeze
