@@ -1612,7 +1612,8 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
     );
     await user.click(await screen.findByRole('button', { name: 'Start conversation' }));
     const writeAlert = await screen.findByRole('alert');
-    expect(within(writeAlert).getByText(/Goal command rejected: internal_error/)).toBeVisible();
+    expect(within(writeAlert).getByText(/The change was not saved\./)).toBeVisible();
+    expect(writeAlert).not.toHaveTextContent(/internal_error|Goal command rejected/);
     expect(within(writeAlert).getByRole('button', { name: 'Try again' })).toBeEnabled();
     expect(operations['goal.conversation.link']).toHaveBeenCalledTimes(1);
 
@@ -1820,7 +1821,10 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
     );
     await user.click(screen.getByRole('button', { name: 'Save intent' }));
     const closedAlert = await screen.findByRole('alert');
-    expect(closedAlert).toHaveTextContent(/goal_closed/);
+    expect(closedAlert).toHaveTextContent(
+      'This Goal is stopping or has ended, so nothing was changed. Refresh to see where it stands.'
+    );
+    expect(closedAlert).not.toHaveTextContent(/goal_closed|Goal command rejected/);
     expect(screen.queryByRole('region', { name: 'Goal intent conflict' })).toBeNull();
     expect(intentField).toHaveValue('Late edit after close');
     expect(screen.getByRole('button', { name: 'Save intent' })).toBeDisabled();
@@ -2339,5 +2343,69 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
       screen.getByText('Completion cannot be accepted while the state of linked work is not known.')
     ).toBeVisible();
     expect(screen.getByRole('button', { name: 'Decline' })).toBeEnabled();
+
+    // Accepted ('done') card with work_state_unknown keeps its done status while disabling both
+    // direct Archive card and approval of a proposed card.archive board change.
+    cleanup();
+    const doneUnknownView = baseView({
+      board: {
+        cardStates: {
+          c_map: {
+            status: 'done',
+            blockedReasons: ['work_state_unknown'],
+            returnCount: 0,
+            upstreamChanged: false,
+          },
+          c_index: {
+            status: 'done',
+            blockedReasons: [],
+            returnCount: 0,
+            upstreamChanged: false,
+          },
+        },
+        issues: [],
+      },
+      requests: [
+        {
+          requestId: 'req_00000000-0000-7000-8000-000000000702',
+          turnId: TURN_1,
+          operation: 'goal.change.propose',
+          state: 'pending',
+          claim: 'unclaimed',
+          resolution: null,
+          reason: null,
+          disposition: null,
+          decidingActorId: null,
+          exactIntent: {
+            goalId: 'g1',
+            summary: 'Archive accepted card with unknown work state',
+            operations: [
+              {
+                op: 'card.archive',
+                cardId: 'c_map',
+                expectedRevision: 1,
+                reason: 'Proposed archive',
+              },
+            ],
+            affectedCardRevisions: [{ cardId: 'c_map', revision: 1 }],
+          },
+        },
+      ],
+    });
+    mountGoal(doneUnknownView);
+    const doneUnknownCard = await screen.findByRole('listitem', { name: 'Draft trail map sheet' });
+    expect(doneUnknownCard).toHaveTextContent('Blocked: State of the work not known');
+    await user.click(within(doneUnknownCard).getByRole('button', { name: 'Details' }));
+    expect(within(doneUnknownCard).getByRole('button', { name: 'Archive card' })).toBeDisabled();
+    const doneHealthyCard = screen.getByRole('listitem', { name: 'Proofread the index' });
+    await user.click(within(doneHealthyCard).getByRole('button', { name: 'Details' }));
+    expect(within(doneHealthyCard).getByRole('button', { name: 'Archive card' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+    expect(
+      screen.getByText(
+        'This board change cannot be approved while the state of linked work is not known.'
+      )
+    ).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Reject' })).toBeEnabled();
   });
 });

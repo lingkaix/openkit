@@ -455,7 +455,7 @@ it('ends open Goals with the closed openkit-restore system actor on offline whol
   await wsRestoreCore.stop();
 }, 180_000);
 
-it('T4: whole-deployment restore of a backup captured with a running Worker preserves staged Execution claims into K6/G6_ Failed with cleanupSummary and no Host IDs, and fails closed without installing when staged NanoHost is missing', async () => {
+it('whole-deployment restore of a backup captured with a running Worker preserves staged Execution claims into K6/G6_ Failed with cleanupSummary and no Host IDs, and fails closed without installing when staged NanoHost is missing', async () => {
   const workerProvider = await startModelProvider();
   try {
     const seed = await seedWorkers(workerProvider);

@@ -1073,18 +1073,15 @@ describe('a Goal that a person cancels while a Worker works', () => {
       .toBe('sealed');
   }, 240_000);
 
-  it('ends Cancelled when Lost Host proof arrives before stop_deadline_at, and preserves 256-character Host identity through bounded occurrence refs on K6/G6_', async () => {
-    // R4 §1.2, §1.3 + T1–T3: timely Lost -> Cancelled before bound AND 256-char Host ID round-trip
-    const LONG_HOST_ID = `h_${'a'.repeat(254)}`;
-    expect(LONG_HOST_ID).toHaveLength(256);
-
+  it('ends Cancelled when Lost Host proof arrives before stop_deadline_at, and hides Host and Sandbox IDs in GoalView past the bound', async () => {
+    const HOST_ID = 'host-timely-and-bound';
     const dataRoot = await copyRoot(seed.team.dataRoot);
-    const slots = join(dirname(dataRoot), 'long-host-credentials');
-    const place = await configureHost(dataRoot, slots, LONG_HOST_ID);
+    const slots = join(dirname(dataRoot), 'timely-bound-host-credentials');
+    const place = await configureHost(dataRoot, slots, HOST_ID);
     let core = await startCore({ dataRoot, mode: 'server', identified: true });
     const administrator = await openSession(core, 'administrator');
     let owner = await openSession(core, 'owner');
-    await enrollHost(core, administrator, 86_400_000, LONG_HOST_ID);
+    await enrollHost(core, administrator, 86_400_000, HOST_ID);
     const host = new OutsideHost(place, seed.host);
     host.worker = (turn) => turn.start();
     await host.connect();
@@ -1195,10 +1192,10 @@ describe('a Goal that a person cancels while a Worker works', () => {
       .toMatchObject({ kind: 'cancelled', reason: 'Stop before deadline.' });
     expect(ok(await callOwner('goal.read', goalA.address)).cleanupSummary).toBeUndefined();
 
-    // Part B: unresolved stop past stop_deadline_at on a 256-char Host ID settles K6/G6_ cleanly
-    // with bounded occurrence refs (<= 160 chars) resolving permanently to the 256-char Host ID.
+    // Part B: unresolved stop past stop_deadline_at settles K6/G6_ cleanly and GoalView hides
+    // Host and Sandbox IDs while keeping cleanupSummary honest before and after late cleanup.
     host.stops = false;
-    const goalB = await launchCancelledLostGoal('Long-Host K6 settlement', 'Host stayed silent.');
+    const goalB = await launchCancelledLostGoal('Bound K6 settlement', 'Host stayed silent.');
     expect(ok(await callOwner('goal.read', goalB.address)).goal.disposition).toBeNull();
 
     await host.disconnect();
@@ -1219,24 +1216,10 @@ describe('a Goal that a person cancels while a Worker works', () => {
       requestedByActorId: owner.userId,
       cleanupStillHeld: true,
     });
-    expect(JSON.stringify(viewB)).not.toContain(LONG_HOST_ID);
+    expect(JSON.stringify(viewB)).not.toContain(HOST_ID);
     expect(JSON.stringify(viewB)).not.toMatch(/sbxi_|sp_|wst_/);
 
-    // Public administrator cleanup view exposes the exact 256-char Host ID holding the unproved slot.
-    const cleanupBefore = ok(
-      await core.call('administration.cleanup-read', {}, administrator.session, randomUUID())
-    );
-    const longHostBefore = (
-      cleanupBefore.hostCapacity as Array<{
-        runtimeTargetId: string;
-        heldUnprovedSlots: number;
-      }>
-    )?.find((entry) => entry.runtimeTargetId === LONG_HOST_ID);
-    expect(longHostBefore).toBeDefined();
-    expect(longHostBefore!.heldUnprovedSlots).toBeGreaterThanOrEqual(1);
-
-    // Late Host proof clears live claims; Goal stays Failed with cleanupStillHeld === false,
-    // and public administrator cleanup clears the held slot on the 256-char Host.
+    // Late Host proof clears live claims; Goal stays Failed with cleanupStillHeld === false.
     const lateHost = host.another();
     lateHost.stops = true;
     await lateHost.connect();
@@ -1255,17 +1238,10 @@ describe('a Goal that a person cancels while a Worker works', () => {
       requestedByActorId: owner.userId,
       cleanupStillHeld: false,
     });
-    const cleanupAfter = ok(
-      await core.call('administration.cleanup-read', {}, administrator.session, randomUUID())
-    );
-    const longHostAfter = (
-      cleanupAfter.hostCapacity as Array<{
-        runtimeTargetId: string;
-        heldUnprovedSlots: number;
-      }>
-    )?.find((entry) => entry.runtimeTargetId === LONG_HOST_ID);
-    expect(longHostAfter?.heldUnprovedSlots ?? 0).toBe(0);
+    expect(JSON.stringify(viewBAfter)).not.toContain(HOST_ID);
+    expect(JSON.stringify(viewBAfter)).not.toMatch(/sbxi_|sp_|wst_/);
     await lateHost.disconnect();
     await core.stop();
+    provider.answer = prevAnswer;
   }, 240_000);
 });

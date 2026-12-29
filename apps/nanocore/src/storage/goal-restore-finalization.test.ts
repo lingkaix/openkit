@@ -1362,7 +1362,7 @@ it('restores a backup whose terminal Failed Task carries historical cleanup_unre
   }
 });
 
-it('Condition 7: single-workspace-restore refuses contradictory non-terminal Task, unfinished Turn, or pending Gate with recovery_required before sanitizing', async () => {
+it('single-workspace-restore refuses contradictory non-terminal Task, unfinished Turn, or pending Gate with recovery_required before sanitizing', async () => {
   const caller = {
     kind: 'user' as const,
     userId: ownerId,

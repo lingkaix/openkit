@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { rmSync } from 'node:fs';
-import { allocateEntityId, LifecycleGateError } from '@openkit/protocol';
+import { allocateEntityId, type Item, LifecycleGateError } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { goalOperations } from '../goals/goal-commands.js';
@@ -10,7 +11,12 @@ import { goalSettleOperations } from '../goals/goal-settle-operations.js';
 import { settleGoal, stopGoal } from '../goals/goal-stop.js';
 import { createTask } from '../goals/goal-tasks.js';
 import { stopAgent } from '../history/agent-stop.js';
+import { gateStorageOperations } from '../history/gate.js';
+import { selectGateRow } from '../history/gate-records.js';
+import { readThreadRow } from '../history/history-records.js';
+import { createTurn, endTurn } from '../history/history-turns.js';
 import { threadCommandOperations } from '../history/thread-command-operations.js';
+import { previewCascadeImpact } from '../history/work-lineage.js';
 import { hostsRuntimeTargetStorageOps } from '../hosts/nanohost-lifecycle.js';
 import {
   countUnclosedWorkspaceAttemptsInTx,
@@ -20,12 +26,17 @@ import {
   executionTurnStorageOperations,
   mutateExecutionSandboxLifecycleOffMain,
 } from '../runtime/execution-turn-storage-ops.js';
+import { stoppedWorkStorageOperations } from '../runtime/stopped-work-storage.js';
 import { workerBackendSessionStorageOps } from '../runtime/worker-backend-session-storage-ops.js';
 import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,
 } from '../runtime/worker-storage-binding-records.js';
-import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
+import {
+  mutateWorkerStorageBindingOffMain,
+  readWorkerStorageBindingOffMain,
+} from '../runtime/worker-storage-binding-storage-ops.js';
+import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
 import { type GoalFact, goalState, readGoal } from './lifecycle-bindings-agents.js';
@@ -36,7 +47,14 @@ import {
 } from './lifecycle-bindings-tasks.js';
 import { runLifecycleTransition } from './lifecycle-commit-p03.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import { fenceHost } from './test-support/fenced-host.js';
+import {
+  addWorkspace,
+  createStorageFixture,
+  type StorageFixture,
+  seedFixtureUsers,
+} from './test-support/storage-fixture.js';
+import { seedMaterializedIdleVolume } from './test-support/worker-environment-fixture.js';
 import { createNanoHostDatabase } from './user-database.js';
 import { coreTarget, nanohostTarget, workspaceTarget } from './workspace-target.js';
 
@@ -525,7 +543,7 @@ it('counts unclosed attempts before NanoHost exists and keeps an uncleaned backe
   expect(cardId).toBeTruthy();
 });
 
-it('Condition 6: unreadable NanoHost store projects work_state_unknown on authorized goal.read while settle and card.archive fail closed with recovery_required', async () => {
+it('unreadable NanoHost store projects work_state_unknown on authorized goal.read while settle and card.archive fail closed with recovery_required', async () => {
   const { dataRoot, workspaceId, workspace, core } = fixture;
   const { goalId, threadId, client, target, at } = await setup();
   const card1 = (
@@ -719,7 +737,7 @@ it('Condition 6: unreadable NanoHost store projects work_state_unknown on author
   ).rejects.toMatchObject({ code: 'recovery_required' });
 });
 
-it('R4 §1.3: preserves 256-character Host identity and origin_physical_epoch across two distinct participant occurrence refs before and after late J2/S13 cleanup', async () => {
+it('preserves 256-character Host identity and origin_physical_epoch across two distinct participant occurrence refs before and after late J2/S13 cleanup', async () => {
   const LONG_HOST_ID = `h_${'a'.repeat(254)}`;
   expect(LONG_HOST_ID).toHaveLength(256);
 
@@ -1156,6 +1174,1982 @@ it('R4 §1.3: preserves 256-character Host identity and origin_physical_epoch ac
         });
       });
     });
+  } finally {
+    hostDb.close();
+  }
+});
+
+const TEST_STORAGE_LAYOUT: WorkerStorageLayout = {
+  family: null,
+  version: null,
+  platform: { os: 'linux', architecture: 'x86_64' },
+  uid: 1000,
+  gid: 1000,
+  workingDirectory: '/workspace',
+  targets: [{ target: '/workspace' }],
+};
+
+it('terminal Lost Volume does not block W5 archive, idle backup capture, or cleanupStillHeld while still-held Volume still blocks', async () => {
+  seedFixtureUsers(fixture);
+  const { dataRoot, workspaceId, core, workspace } = fixture;
+  const adminCaller = {
+    kind: 'user' as const,
+    userId,
+    isDeploymentAdministrator: true,
+    closed: EMPTY_CLOSED_THREADS,
+  };
+  const client = getCoreStorageClient(dataRoot);
+  const at = '2026-12-29T12:00:00.000Z';
+  const later = '2026-12-29T12:15:00.000Z';
+  const targetId = 'host-v4-loss';
+  const originEpoch = allocateEntityId('hepoch');
+  const receiptStoreId = '4'.repeat(64);
+  const imageDigest = `sha256:${'4'.repeat(64)}`;
+  const layout = TEST_STORAGE_LAYOUT;
+
+  createNanoHostDatabase(core, dataRoot);
+  const allocated = (
+    await client.write(nanohostTarget(dataRoot), hostsRuntimeTargetStorageOps.mutate, {
+      kind: 'allocate',
+      targetId,
+      identityId: targetId,
+      deploymentId: 'dep_v4_loss',
+      observedAt: at,
+    })
+  ).value!;
+  await client.write(nanohostTarget(dataRoot), hostsRuntimeTargetStorageOps.mutate, {
+    kind: 'ready',
+    targetId,
+    identityId: targetId,
+    deploymentId: 'dep_v4_loss',
+    connectionGeneration: allocated.connectionGeneration,
+    predecessorFenced: true,
+    ready: true,
+    freshEmpty: true,
+    physicalEpoch: originEpoch,
+    receiptStoreId,
+    hostSequence: 1,
+    slotCount: 4,
+    observedAt: at,
+  });
+
+  // Workspace 1: create, use, release a pinned Volume to idle, then fence Host (V4 -> terminal unknown).
+  const thread1 = allocateEntityId('th');
+  const turn1 = allocateEntityId('tu');
+  const attempt1 = `att_${randomUUID()}`;
+  const launch1 = allocateEntityId('launch');
+  const storageRef1 = allocateEntityId('wst');
+  const sbxi1 = allocateEntityId('sbxi');
+  const sbind1 = `sbind_${sbxi1}`;
+  const part1 = allocateEntityId('sp');
+  await client.write(coreTarget(dataRoot), executionTurnStorageOperations.ops.claimTurn, {
+    caller: CORE_CALLER,
+    queueEntryId: `qe_${randomUUID()}`,
+    backendId: 'nanohost',
+    requestId: randomUUID(),
+    workspaceId,
+    threadId: thread1,
+    turnId: turn1,
+    inputId: `in_${randomUUID()}`,
+    inputDigest: 'a'.repeat(64),
+    triggerActor: { kind: 'user', id: userId },
+    requestedAgentId: 'worker-default',
+    attemptId: attempt1,
+    launchId: launch1,
+    packageSnapshotId: `pkg_${randomUUID()}`,
+    workspaceRoots: [],
+    othersWaiting: null,
+  });
+  const contrib1 = prepareWorkerStorageContributor(
+    { storageRef: storageRef1, workspaceId, contributors: [] },
+    { workspaceId, threadId: thread1, responsibleUserId: userId, layout, purpose: 'work' },
+    at,
+    1
+  );
+  const res1 = await mutateWorkerStorageBindingOffMain(dataRoot, {
+    kind: 'create-and-reserve',
+    storageRef: storageRef1,
+    expectedRevision: 1,
+    deploymentId: 'dep_v4_loss',
+    runtimeTargetId: targetId,
+    workspaceId,
+    layout,
+    responsibleUserId: userId,
+    threadId: thread1,
+    purpose: 'work',
+    launchId: launch1,
+    sandboxBindingRef: sbind1,
+    authorizedContributorRefs: [contrib1.contributorRef],
+    hostStoreId: receiptStoreId,
+    sandboxAllocation: {
+      sandboxRuntimeId: sbxi1,
+      originPhysicalEpoch: originEpoch,
+      sandboxBindingRef: sbind1,
+      sandboxIntegrationBindingRef: `sibind_${sbxi1}`,
+      sandboxCompatibilityKey: `compat-v4:${'1'.repeat(64)}`,
+      imageDigest,
+      environmentClass: 'default',
+      maxOpenSessions: 4,
+      maxHarnesses: 2,
+      maxActiveTurns: 1,
+      createRequestId: `creq_${sbxi1}`,
+      allocDeadlineAt: '2099-01-01T00:05:00.000Z',
+    },
+  });
+  // Seed a real materialized idle pinned Volume on the same Host so fenceHost applies V4 (idle -> unknown)
+  // alongside V3 (attached -> unknown) on storageRef1 after Sandbox stop completion.
+  const idleV4Thread = allocateEntityId('th');
+  const v4Idle = await seedMaterializedIdleVolume({
+    fixture,
+    dataRoot,
+    workspaceId,
+    threadId: idleV4Thread,
+    userId,
+    targetId,
+    deploymentId: 'dep_v4_loss',
+    physicalEpoch: originEpoch,
+    receiptStoreId,
+  });
+  await mutateWorkerStorageBindingOffMain(dataRoot, {
+    kind: 'activate',
+    storageRef: storageRef1,
+    expectedRevision: res1.revision,
+    attachmentGeneration: res1.attachmentGeneration,
+    sandboxBindingRef: sbind1,
+    targets: res1.targets.map((target) => ({ ...target, initialized: true })),
+    createOriginPhysicalEpoch: originEpoch,
+  });
+  await mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+    kind: 'sandbox-ready',
+    sandboxRuntimeId: sbxi1,
+    physicalEpoch: originEpoch,
+    receiptStoreId,
+    createRequestId: `creq_${sbxi1}`,
+  });
+  await mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+    kind: 'join-participant',
+    sandboxRuntimeId: sbxi1,
+    sandboxBindingRef: sbind1,
+    workspaceId,
+    threadId: thread1,
+    turnId: turn1,
+    attemptId: attempt1,
+    launchId: launch1,
+    agentId: 'worker-default',
+    principalId: userId,
+    adapterId: 'codex',
+    adapterVersion: '0.180.0',
+    runtimeFamily: 'codex',
+    imageDigest,
+    storageRef: storageRef1,
+    attachmentGeneration: res1.attachmentGeneration,
+    workSlotRef: contrib1.workSlotRef,
+    harnessInstanceId: `hinst_${randomUUID()}`,
+    harnessHandleId: `hnd_${randomUUID()}`,
+    participantId: part1,
+  });
+  await mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+    kind: 'begin-stop',
+    sandboxRuntimeId: sbxi1,
+    stopRequestId: `sreq_${sbxi1}`,
+    stopDeadlineAt: later,
+  });
+  await mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+    kind: 'dispose-participant',
+    sandboxRuntimeId: sbxi1,
+    participantId: part1,
+    closeRef: `sreq_${sbxi1}`,
+    proof: { kind: 'member-stopped', physicalEpoch: originEpoch, receiptStoreId },
+  });
+  await client.write(coreTarget(dataRoot), executionTurnStorageOperations.ops.updateAttempt, {
+    caller: CORE_CALLER,
+    kind: 'close',
+    attemptId: attempt1,
+    terminalCause: 'completed',
+  });
+
+  // Fence the Host, complete Sandbox stop, and mark the pinned Volume terminal unknown (Lost) with no occupant.
+  await fenceHost(dataRoot, targetId, userId);
+  await mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+    kind: 'complete-stop',
+    sandboxRuntimeId: sbxi1,
+    physicalEpoch: originEpoch,
+    receiptStoreId,
+    stopProof: { kind: 'host-fenced' },
+  });
+  const vol1AfterStop = await readWorkerStorageBindingOffMain(dataRoot, storageRef1);
+  if (vol1AfterStop && vol1AfterStop.state !== 'unknown') {
+    await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'mark-unknown',
+      storageRef: storageRef1,
+      expectedRevision: vol1AfterStop.revision,
+      attachmentGeneration: vol1AfterStop.attachmentGeneration,
+      clearOccupant: true,
+      hostLost: true,
+      sandboxBindingRef: sbind1,
+      deleteLossReason: 'host_fenced',
+    });
+  }
+
+  // Execution barrier reports clean (cleanupStillHeld cannot stay true solely for a retired V4 Volume).
+  const hostDb = new Database(nanohostTarget(dataRoot).dbPath, { fileMustExist: true });
+  try {
+    const v4Row = hostDb
+      .prepare(
+        'SELECT state, delete_loss_reason, writer_hold, current_sandbox_binding_ref, current_work_slot_ref FROM worker_storage_bindings WHERE storage_ref = ?'
+      )
+      .get(v4Idle.storageRef) as {
+      state: string;
+      delete_loss_reason: string | null;
+      writer_hold: number;
+      current_sandbox_binding_ref: string | null;
+      current_work_slot_ref: string | null;
+    };
+    expect(v4Row).toEqual({
+      state: 'unknown',
+      delete_loss_reason: 'host_fenced',
+      writer_hold: 0,
+      current_sandbox_binding_ref: null,
+      current_work_slot_ref: null,
+    });
+    const volRow = hostDb
+      .prepare(
+        'SELECT state, delete_loss_reason, writer_hold, current_sandbox_binding_ref FROM worker_storage_bindings WHERE storage_ref = ?'
+      )
+      .get(storageRef1) as {
+      state: string;
+      delete_loss_reason: string | null;
+      writer_hold: number;
+      current_sandbox_binding_ref: string | null;
+    };
+    expect(volRow).toEqual({
+      state: 'unknown',
+      delete_loss_reason: 'host_fenced',
+      writer_hold: 0,
+      current_sandbox_binding_ref: null,
+    });
+    controlStoreFor(core).read((coreTx) => {
+      controlStoreFor(hostDb).read((nanohostTx) => {
+        expect(
+          readThreadExecutionBarrierInTx(
+            { coreTx, nanohostTx, dataRoot },
+            { workspaceId, dbGeneration: 1, threadId: thread1, now: later, mode: 'live' }
+          )
+        ).toEqual({ status: 'clean', hasLiveWork: false, hasHeldClaims: false, unresolvedIds: [] });
+      });
+    });
+  } finally {
+    hostDb.close();
+  }
+
+  // Hosting census, idle backup capture preflight, and W5 archive all succeed with terminal V4 Lost Volume.
+  const census1 = await client.read(
+    nanohostTarget(dataRoot),
+    workspaceStorageOperations.ops.drainHostingCensusRead,
+    { caller: CORE_CALLER, workspaceId, generation: 1 }
+  );
+  expect(census1.unfinishedHosting).toBe(0);
+  const preflight1 = await client.read(
+    coreTarget(dataRoot),
+    workspaceStorageOperations.ops.backupCapturePreflight,
+    { caller: adminCaller, preflight: { dataRoot, workspaceId, purpose: 'backup' } }
+  );
+  expect(preflight1.omittedVolumes).toContain(v4Idle.storageRef);
+  expect(preflight1.omittedVolumes).toContain(storageRef1);
+
+  if (workspace.open) workspace.close();
+  const archiveReqId = randomUUID();
+  const preview1 = await previewCascadeImpact(
+    dataRoot,
+    { workspaceId, action: 'workspace.archive' },
+    adminCaller
+  );
+  const w4 = await client.withWorkspaceFreeze(workspaceId, () =>
+    client.write(coreTarget(dataRoot), workspaceStorageOperations.ops.lifecycleArchiveCommit, {
+      caller: adminCaller,
+      modelRole: null,
+      confirmCascadeDigest: preview1.confirmationDigest,
+      commit: {
+        dataRoot,
+        workspaceId,
+        edgeId: 'W4',
+        expectedRegistryRevision: preflight1.registryRevision,
+        requestId: archiveReqId,
+      },
+    })
+  );
+  const w5 = await client.withWorkspaceFreeze(workspaceId, () =>
+    client.write(coreTarget(dataRoot), workspaceStorageOperations.ops.lifecycleArchiveFinish, {
+      caller: adminCaller,
+      commit: {
+        dataRoot,
+        workspaceId,
+        edgeId: 'W5',
+        expectedRegistryRevision: w4.value.registryRevision,
+        requestId: archiveReqId,
+        evidence: {
+          kind: 'drained',
+          workspaceId,
+          registryRevision: w4.value.registryRevision,
+          generation: 1,
+          unfinishedWork: 0,
+          unfinishedHosting: 0,
+          databaseClosed: true,
+        },
+      },
+    })
+  );
+  expect(w5.value.lifecycleState).toBe('archived');
+
+  // Control: Workspace 2 with a still-held purge-pending Volume MUST block census, idle backup, and W5.
+  const ws2 = addWorkspace(fixture, [userId]);
+  const target2 = 'host-v4-control';
+  const epoch2 = allocateEntityId('hepoch');
+  const rstore2 = '9'.repeat(64);
+  const alloc2 = (
+    await client.write(nanohostTarget(dataRoot), hostsRuntimeTargetStorageOps.mutate, {
+      kind: 'allocate',
+      targetId: target2,
+      identityId: target2,
+      deploymentId: 'dep_v4_loss',
+      observedAt: later,
+    })
+  ).value!;
+  await client.write(nanohostTarget(dataRoot), hostsRuntimeTargetStorageOps.mutate, {
+    kind: 'ready',
+    targetId: target2,
+    identityId: target2,
+    deploymentId: 'dep_v4_loss',
+    connectionGeneration: alloc2.connectionGeneration,
+    predecessorFenced: true,
+    ready: true,
+    freshEmpty: true,
+    physicalEpoch: epoch2,
+    receiptStoreId: rstore2,
+    hostSequence: 1,
+    slotCount: 4,
+    observedAt: later,
+  });
+  const thread2 = allocateEntityId('th');
+  const launch2 = allocateEntityId('launch');
+  const storageRef2 = allocateEntityId('wst');
+  const sbxi2 = allocateEntityId('sbxi');
+  const sbind2 = `sbind_${sbxi2}`;
+  const contrib2 = prepareWorkerStorageContributor(
+    { storageRef: storageRef2, workspaceId: ws2, contributors: [] },
+    { workspaceId: ws2, threadId: thread2, responsibleUserId: userId, layout, purpose: 'work' },
+    later,
+    1
+  );
+  await mutateWorkerStorageBindingOffMain(dataRoot, {
+    kind: 'create-and-reserve',
+    storageRef: storageRef2,
+    expectedRevision: 1,
+    deploymentId: 'dep_v4_loss',
+    runtimeTargetId: target2,
+    workspaceId: ws2,
+    layout,
+    responsibleUserId: userId,
+    threadId: thread2,
+    purpose: 'work',
+    launchId: launch2,
+    sandboxBindingRef: sbind2,
+    authorizedContributorRefs: [contrib2.contributorRef],
+    hostStoreId: rstore2,
+    sandboxAllocation: {
+      sandboxRuntimeId: sbxi2,
+      originPhysicalEpoch: epoch2,
+      sandboxBindingRef: sbind2,
+      sandboxIntegrationBindingRef: `sibind_${sbxi2}`,
+      sandboxCompatibilityKey: `compat-v4:${'2'.repeat(64)}`,
+      imageDigest,
+      environmentClass: 'default',
+      maxOpenSessions: 4,
+      maxHarnesses: 2,
+      maxActiveTurns: 1,
+      createRequestId: `creq_${sbxi2}`,
+      allocDeadlineAt: '2099-01-01T00:05:00.000Z',
+    },
+  });
+  const census2 = await client.read(
+    nanohostTarget(dataRoot),
+    workspaceStorageOperations.ops.drainHostingCensusRead,
+    { caller: CORE_CALLER, workspaceId: ws2, generation: 1 }
+  );
+  expect(census2.unfinishedHosting).toBeGreaterThan(0);
+  await expect(
+    client.read(coreTarget(dataRoot), workspaceStorageOperations.ops.backupCapturePreflight, {
+      caller: adminCaller,
+      preflight: { dataRoot, workspaceId: ws2, purpose: 'backup' },
+    })
+  ).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
+  const preview2 = await previewCascadeImpact(
+    dataRoot,
+    { workspaceId: ws2, action: 'workspace.archive' },
+    adminCaller
+  );
+  const ws2ArchiveId = randomUUID();
+  const ws2W4 = await client.withWorkspaceFreeze(ws2, () =>
+    client.write(coreTarget(dataRoot), workspaceStorageOperations.ops.lifecycleArchiveCommit, {
+      caller: adminCaller,
+      modelRole: null,
+      confirmCascadeDigest: preview2.confirmationDigest,
+      commit: {
+        dataRoot,
+        workspaceId: ws2,
+        edgeId: 'W4',
+        expectedRegistryRevision: 1,
+        requestId: ws2ArchiveId,
+      },
+    })
+  );
+  await expect(
+    client.withWorkspaceFreeze(ws2, () =>
+      client.write(coreTarget(dataRoot), workspaceStorageOperations.ops.lifecycleArchiveFinish, {
+        caller: adminCaller,
+        commit: {
+          dataRoot,
+          workspaceId: ws2,
+          edgeId: 'W5',
+          expectedRegistryRevision: ws2W4.value.registryRevision,
+          requestId: ws2ArchiveId,
+          evidence: {
+            kind: 'drained',
+            workspaceId: ws2,
+            registryRevision: ws2W4.value.registryRevision,
+            generation: 1,
+            unfinishedWork: 0,
+            unfinishedHosting: 0,
+            databaseClosed: true,
+          },
+        },
+      })
+    )
+  ).rejects.toThrow(LifecycleGateError);
+});
+
+it('disposed Worker does not wait on a live sibling regardless of Volume creator while pre-join reservation and writer hold still block', async () => {
+  seedFixtureUsers(fixture);
+  const { dataRoot, workspaceId, core } = fixture;
+  const client = getCoreStorageClient(dataRoot);
+  const at = '2026-12-29T13:00:00.000Z';
+  const targetId = 'host-sibling-iso';
+  const originEpoch = allocateEntityId('hepoch');
+  const receiptStoreId = '5'.repeat(64);
+  const imageDigest = `sha256:${'5'.repeat(64)}`;
+  const layout = TEST_STORAGE_LAYOUT;
+
+  createNanoHostDatabase(core, dataRoot);
+  const alloc = (
+    await client.write(nanohostTarget(dataRoot), hostsRuntimeTargetStorageOps.mutate, {
+      kind: 'allocate',
+      targetId,
+      identityId: targetId,
+      deploymentId: 'dep_sib',
+      observedAt: at,
+    })
+  ).value!;
+  await client.write(nanohostTarget(dataRoot), hostsRuntimeTargetStorageOps.mutate, {
+    kind: 'ready',
+    targetId,
+    identityId: targetId,
+    deploymentId: 'dep_sib',
+    connectionGeneration: alloc.connectionGeneration,
+    predecessorFenced: true,
+    ready: true,
+    freshEmpty: true,
+    physicalEpoch: originEpoch,
+    receiptStoreId,
+    hostSequence: 1,
+    slotCount: 6,
+    observedAt: at,
+  });
+
+  const runOrdering = async (disposedIsCreator: boolean) => {
+    const threadDisposed = allocateEntityId('th');
+    const threadLive = allocateEntityId('th');
+    const turnDisposed = allocateEntityId('tu');
+    const turnLive = allocateEntityId('tu');
+    const attDisposed = `att_${randomUUID()}`;
+    const attLive = `att_${randomUUID()}`;
+    const launchDisposed = allocateEntityId('launch');
+    const launchLive = allocateEntityId('launch');
+    const storageRef = allocateEntityId('wst');
+    const sbxi = allocateEntityId('sbxi');
+    const sbind = `sbind_${sbxi}`;
+
+    for (const [th, tu, att, ln] of [
+      [threadDisposed, turnDisposed, attDisposed, launchDisposed],
+      [threadLive, turnLive, attLive, launchLive],
+    ] as const) {
+      await client.write(coreTarget(dataRoot), executionTurnStorageOperations.ops.claimTurn, {
+        caller: CORE_CALLER,
+        queueEntryId: `qe_${randomUUID()}`,
+        backendId: 'nanohost',
+        requestId: randomUUID(),
+        workspaceId,
+        threadId: th,
+        turnId: tu,
+        inputId: `in_${randomUUID()}`,
+        inputDigest: 'b'.repeat(64),
+        triggerActor: { kind: 'user', id: userId },
+        requestedAgentId: 'worker-default',
+        attemptId: att,
+        launchId: ln,
+        packageSnapshotId: `pkg_${randomUUID()}`,
+        workspaceRoots: [],
+        othersWaiting: null,
+      });
+    }
+
+    const creatorThread = disposedIsCreator ? threadDisposed : threadLive;
+    const creatorLaunch = disposedIsCreator ? launchDisposed : launchLive;
+    const secondThread = disposedIsCreator ? threadLive : threadDisposed;
+
+    const creatorContrib = prepareWorkerStorageContributor(
+      { storageRef, workspaceId, contributors: [] },
+      { workspaceId, threadId: creatorThread, responsibleUserId: userId, layout, purpose: 'work' },
+      at,
+      1
+    );
+    const compatKey = `compat-v2:${(disposedIsCreator ? '3' : '8').repeat(64)}`;
+    const reserved = await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'create-and-reserve',
+      storageRef,
+      expectedRevision: 1,
+      deploymentId: 'dep_sib',
+      runtimeTargetId: targetId,
+      workspaceId,
+      layout,
+      responsibleUserId: userId,
+      threadId: creatorThread,
+      purpose: 'work',
+      launchId: creatorLaunch,
+      sandboxBindingRef: sbind,
+      authorizedContributorRefs: [creatorContrib.contributorRef],
+      hostStoreId: receiptStoreId,
+      sandboxAllocation: {
+        sandboxRuntimeId: sbxi,
+        originPhysicalEpoch: originEpoch,
+        sandboxBindingRef: sbind,
+        sandboxIntegrationBindingRef: `sibind_${sbxi}`,
+        sandboxCompatibilityKey: compatKey,
+        imageDigest,
+        environmentClass: 'default',
+        maxOpenSessions: 4,
+        maxHarnesses: 2,
+        maxActiveTurns: 2,
+        createRequestId: `creq_${sbxi}`,
+        allocDeadlineAt: '2099-01-01T00:05:00.000Z',
+      },
+    });
+    const activated = await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'activate',
+      storageRef,
+      expectedRevision: reserved.revision,
+      attachmentGeneration: reserved.attachmentGeneration,
+      sandboxBindingRef: sbind,
+      targets: reserved.targets.map((t) => ({ ...t, initialized: true })),
+      createOriginPhysicalEpoch: originEpoch,
+    });
+    const secondContrib = prepareWorkerStorageContributor(
+      { storageRef, workspaceId, contributors: activated.contributors },
+      { workspaceId, threadId: secondThread, responsibleUserId: userId, layout, purpose: 'work' },
+      at,
+      activated.attachmentGeneration
+    );
+    await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'admit-contributor',
+      storageRef,
+      expectedRevision: activated.revision,
+      workspaceId,
+      layout,
+      responsibleUserId: userId,
+      threadId: secondThread,
+      purpose: 'work',
+      authorizedContributorRefs: [creatorContrib.contributorRef, secondContrib.contributorRef],
+    });
+    await mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+      kind: 'sandbox-ready',
+      sandboxRuntimeId: sbxi,
+      physicalEpoch: originEpoch,
+      receiptStoreId,
+      createRequestId: `creq_${sbxi}`,
+    });
+
+    const revReadDb = new Database(nanohostTarget(dataRoot).dbPath, { fileMustExist: true });
+    let startMembershipRevision = 0;
+    try {
+      startMembershipRevision = (
+        revReadDb
+          .prepare(
+            'SELECT membership_revision FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?'
+          )
+          .get(sbxi) as { membership_revision: number }
+      ).membership_revision;
+    } finally {
+      revReadDb.close();
+    }
+
+    const partDisposed = allocateEntityId('sp');
+    const partLive = allocateEntityId('sp');
+    const workSlotDisposed = disposedIsCreator
+      ? creatorContrib.workSlotRef
+      : secondContrib.workSlotRef;
+    const workSlotLive = disposedIsCreator ? secondContrib.workSlotRef : creatorContrib.workSlotRef;
+
+    for (const [idx, [partId, th, tu, att, ln, slot]] of (
+      [
+        [partDisposed, threadDisposed, turnDisposed, attDisposed, launchDisposed, workSlotDisposed],
+        [partLive, threadLive, turnLive, attLive, launchLive, workSlotLive],
+      ] as const
+    ).entries()) {
+      await mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+        kind: 'join-participant',
+        sandboxRuntimeId: sbxi,
+        sandboxBindingRef: sbind,
+        workspaceId,
+        threadId: th,
+        turnId: tu,
+        attemptId: att,
+        launchId: ln,
+        agentId: 'worker-default',
+        principalId: userId,
+        adapterId: 'codex',
+        adapterVersion: '0.180.0',
+        runtimeFamily: 'codex',
+        imageDigest,
+        storageRef,
+        attachmentGeneration: activated.attachmentGeneration,
+        workSlotRef: slot,
+        harnessInstanceId: `hinst_${randomUUID()}`,
+        harnessHandleId: `hnd_${randomUUID()}`,
+        participantId: partId,
+        sharing: {
+          expectedMembershipRevision: startMembershipRevision + idx,
+          expectedCompatibilityKey: compatKey,
+          sharingGroup: `sharing-v1:session:${userId}`,
+          exposureDigest: `sha256:${'a'.repeat(64)}`,
+          exposureVersion: '2',
+          launchSpecDigest: `sha256:${'b'.repeat(64)}`,
+        },
+      });
+    }
+
+    // Exact J1 -> J2 disposal of one member while sibling remains claimed and running.
+    await mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+      kind: 'close-participant',
+      sandboxRuntimeId: sbxi,
+      participantId: partDisposed,
+      closeRef: `close_${partDisposed}`,
+      closeDeadlineAt: '2099-01-01T00:10:00.000Z',
+    });
+    await mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+      kind: 'dispose-participant',
+      sandboxRuntimeId: sbxi,
+      participantId: partDisposed,
+      closeRef: `close_${partDisposed}`,
+      proof: { kind: 'member-stopped', physicalEpoch: originEpoch, receiptStoreId },
+    });
+    await client.write(coreTarget(dataRoot), executionTurnStorageOperations.ops.updateAttempt, {
+      caller: CORE_CALLER,
+      kind: 'close',
+      attemptId: attDisposed,
+      terminalCause: 'completed',
+    });
+
+    const hostDb = new Database(nanohostTarget(dataRoot).dbPath, { fileMustExist: true });
+    try {
+      controlStoreFor(core).read((coreTx) => {
+        controlStoreFor(hostDb).read((nanohostTx) => {
+          expect(
+            readThreadExecutionBarrierInTx(
+              { coreTx, nanohostTx, dataRoot },
+              { workspaceId, dbGeneration: 1, threadId: threadDisposed, now: at, mode: 'live' }
+            )
+          ).toEqual({
+            status: 'clean',
+            hasLiveWork: false,
+            hasHeldClaims: false,
+            unresolvedIds: [],
+          });
+          expect(
+            readThreadExecutionBarrierInTx(
+              { coreTx, nanohostTx, dataRoot },
+              { workspaceId, dbGeneration: 1, threadId: threadLive, now: at, mode: 'live' }
+            ).status
+          ).toBe('waiting');
+        });
+      });
+    } finally {
+      hostDb.close();
+    }
+    return { threadDisposed, storageRef, sbxi, partLive };
+  };
+
+  const creatorRun = await runOrdering(true);
+  await runOrdering(false);
+
+  // Genuine writer_hold and whole-retirement exclusions still block once no sibling remains open.
+  await mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+    kind: 'begin-stop',
+    sandboxRuntimeId: creatorRun.sbxi,
+    stopRequestId: `sreq_${creatorRun.sbxi}`,
+    stopDeadlineAt: '2099-01-01T00:10:00.000Z',
+  });
+  await mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+    kind: 'dispose-participant',
+    sandboxRuntimeId: creatorRun.sbxi,
+    participantId: creatorRun.partLive,
+    closeRef: `sreq_${creatorRun.sbxi}`,
+    proof: { kind: 'member-stopped', physicalEpoch: originEpoch, receiptStoreId },
+  });
+  const exclusionDb = new Database(nanohostTarget(dataRoot).dbPath, { fileMustExist: true });
+  try {
+    exclusionDb
+      .prepare('UPDATE worker_storage_bindings SET writer_hold = 1 WHERE storage_ref = ?')
+      .run(creatorRun.storageRef); // write-time-exception: set writer_hold to verify genuine writer exclusion after disposal
+    controlStoreFor(core).read((coreTx) => {
+      controlStoreFor(exclusionDb).read((nanohostTx) => {
+        expect(
+          readThreadExecutionBarrierInTx(
+            { coreTx, nanohostTx, dataRoot },
+            {
+              workspaceId,
+              dbGeneration: 1,
+              threadId: creatorRun.threadDisposed,
+              now: at,
+              mode: 'live',
+            }
+          ).status
+        ).toBe('waiting');
+      });
+    });
+    exclusionDb
+      .prepare('UPDATE worker_storage_bindings SET writer_hold = 0 WHERE storage_ref = ?')
+      .run(creatorRun.storageRef); // write-time-exception: clear writer_hold before testing whole_retirement_pinned exclusion
+    exclusionDb
+      .prepare(
+        'UPDATE sandbox_runtime_records SET whole_retirement_pinned = 1 WHERE sandbox_runtime_id = ?'
+      )
+      .run(creatorRun.sbxi); // write-time-exception: set whole_retirement_pinned to verify whole-retirement exclusion after disposal
+    controlStoreFor(core).read((coreTx) => {
+      controlStoreFor(exclusionDb).read((nanohostTx) => {
+        expect(
+          readThreadExecutionBarrierInTx(
+            { coreTx, nanohostTx, dataRoot },
+            {
+              workspaceId,
+              dbGeneration: 1,
+              threadId: creatorRun.threadDisposed,
+              now: at,
+              mode: 'live',
+            }
+          ).status
+        ).toBe('waiting');
+      });
+    });
+  } finally {
+    exclusionDb.close();
+  }
+
+  // Pre-join reservation control: Volume reserved before any participant joins MUST still block.
+  const preThread = allocateEntityId('th');
+  const preTurn = allocateEntityId('tu');
+  const preAtt = `att_${randomUUID()}`;
+  const preLaunch = allocateEntityId('launch');
+  const preVol = allocateEntityId('wst');
+  const preSbxi = allocateEntityId('sbxi');
+  const preSbind = `sbind_${preSbxi}`;
+  await client.write(coreTarget(dataRoot), executionTurnStorageOperations.ops.claimTurn, {
+    caller: CORE_CALLER,
+    queueEntryId: `qe_${randomUUID()}`,
+    backendId: 'nanohost',
+    requestId: randomUUID(),
+    workspaceId,
+    threadId: preThread,
+    turnId: preTurn,
+    inputId: `in_${randomUUID()}`,
+    inputDigest: 'c'.repeat(64),
+    triggerActor: { kind: 'user', id: userId },
+    requestedAgentId: 'worker-default',
+    attemptId: preAtt,
+    launchId: preLaunch,
+    packageSnapshotId: `pkg_${randomUUID()}`,
+    workspaceRoots: [],
+    othersWaiting: null,
+  });
+  const preContrib = prepareWorkerStorageContributor(
+    { storageRef: preVol, workspaceId, contributors: [] },
+    { workspaceId, threadId: preThread, responsibleUserId: userId, layout, purpose: 'work' },
+    at,
+    1
+  );
+  await mutateWorkerStorageBindingOffMain(dataRoot, {
+    kind: 'create-and-reserve',
+    storageRef: preVol,
+    expectedRevision: 1,
+    deploymentId: 'dep_sib',
+    runtimeTargetId: targetId,
+    workspaceId,
+    layout,
+    responsibleUserId: userId,
+    threadId: preThread,
+    purpose: 'work',
+    launchId: preLaunch,
+    sandboxBindingRef: preSbind,
+    authorizedContributorRefs: [preContrib.contributorRef],
+    hostStoreId: receiptStoreId,
+    sandboxAllocation: {
+      sandboxRuntimeId: preSbxi,
+      originPhysicalEpoch: originEpoch,
+      sandboxBindingRef: preSbind,
+      sandboxIntegrationBindingRef: `sibind_${preSbxi}`,
+      sandboxCompatibilityKey: `compat-prejoin:${'4'.repeat(64)}`,
+      imageDigest,
+      environmentClass: 'default',
+      maxOpenSessions: 4,
+      maxHarnesses: 2,
+      maxActiveTurns: 1,
+      createRequestId: `creq_${preSbxi}`,
+      allocDeadlineAt: '2099-01-01T00:05:00.000Z',
+    },
+  });
+  await client.write(coreTarget(dataRoot), executionTurnStorageOperations.ops.updateAttempt, {
+    caller: CORE_CALLER,
+    kind: 'close',
+    attemptId: preAtt,
+    terminalCause: 'failed',
+  });
+  const hostDb = new Database(nanohostTarget(dataRoot).dbPath, { fileMustExist: true });
+  try {
+    controlStoreFor(core).read((coreTx) => {
+      controlStoreFor(hostDb).read((nanohostTx) => {
+        expect(
+          readThreadExecutionBarrierInTx(
+            { coreTx, nanohostTx, dataRoot },
+            { workspaceId, dbGeneration: 1, threadId: preThread, now: at, mode: 'live' }
+          )
+        ).toEqual({
+          status: 'waiting',
+          hasLiveWork: true,
+          hasHeldClaims: true,
+          unresolvedIds: [],
+        });
+      });
+    });
+  } finally {
+    hostDb.close();
+  }
+});
+
+it('preserves accepted card delivery with work_state_unknown when Host or Task proof is unavailable while refusing direct and proposed archive', async () => {
+  seedFixtureUsers(fixture);
+  const { dataRoot, workspaceId, workspace, core } = fixture;
+  const { goalId, threadId, client, target, at } = await setup();
+  const owner = { kind: 'workspace' as const, workspaceId };
+
+  const mkCard = async (description: string) =>
+    (
+      await client.write(target, goalOperations.ops['goal.card.create'], {
+        workspaceId,
+        threadId,
+        goalId,
+        caller,
+        actor,
+        operation: 'goal.card.create',
+        requestId: randomUUID(),
+        description,
+        disposition: 'selected',
+      })
+    ).value.cards.find((c) => c.description === description)!;
+
+  const cardAcceptedActive = await mkCard('Accepted card with Active Task');
+  const cardAcceptedHealthy = await mkCard('Healthy accepted control card');
+  const cardUnaffected = await mkCard('Unaffected sibling card');
+
+  const attachAcceptedTask = async (
+    card: { cardId: string; revision: number },
+    name: string,
+    endTask: boolean
+  ) => {
+    const taskThread = (
+      await client.write(target, threadCommandOperations.ops.open, {
+        owner,
+        contentRoot: dataRoot,
+        caller,
+        actor: { kind: 'user', id: userId },
+        authentication: null,
+        userId,
+        requestId: randomUUID(),
+        name,
+        visibility: 'workspace',
+        conversationId: null,
+      })
+    ).value;
+    const turnId = allocateEntityId('tu');
+    const deliveryItem: Item = {
+      id: allocateEntityId('it'),
+      owner,
+      threadId: taskThread.id,
+      turnId,
+      createdAt: at,
+      completedAt: at,
+      type: 'assistant-message',
+      status: 'completed',
+      text: `Delivery for ${name}`,
+    };
+    controlStoreFor(workspace).write((tx) => {
+      const writer = { tx, owner, contentRoot: null, now: at, requestId: null, generation: 1 };
+      createTask(writer, workspaceId, {
+        goalId,
+        cardId: card.cardId,
+        threadId: taskThread.id,
+        turnId,
+        continuesTurnId: null,
+        dependencies: [],
+        taskSequence: 1,
+        cardRevision: card.revision,
+        intentRevision: 0,
+        role: 'worker',
+        deliveryItemId: null,
+        requirementRevision: 0,
+        cadenceTickAt: null,
+        attempts: [
+          {
+            turnId,
+            continuesTurnId: null,
+            dependencies: [],
+            taskSequence: 1,
+            cardRevision: card.revision,
+            intentRevision: 0,
+            role: 'worker',
+            deliveryItemId: null,
+            requirementRevision: 0,
+            cadenceTickAt: null,
+          },
+        ],
+      });
+      const threadRow = readThreadRow(tx, owner, taskThread.id)!;
+      createTurn(writer, threadRow, {
+        turn: {
+          id: turnId,
+          threadId: taskThread.id,
+          owner,
+          triggerActor: { kind: 'user', id: userId },
+          agentId: 'worker-default',
+          error: null,
+          configVersion: null,
+          startedAt: at,
+          completedAt: null,
+          durationMs: null,
+        },
+        preview: name,
+        start: true,
+        captureCoverage: null,
+      });
+      endTurn(writer, turnId, { outcome: 'completed', items: [deliveryItem] });
+      if (endTask) {
+        const subject = { workspaceId, threadId: taskThread.id, taskId: taskThread.id };
+        const before = readTask(tx, subject)!.fact;
+        runLifecycleTransition(tx, {
+          object: 'Task',
+          ownerModule: 'History',
+          edgeId: 'K3',
+          subjectKey: subject,
+          originalKey: randomUUID(),
+          expectedVersion: before.revision,
+          committedAt: at,
+          decide: () => ({ authorized: true, patch: { target_terminal: 'Completed' } }),
+        });
+        stopAgent(writer, { threadId: taskThread.id, scopeKey: before.agentScopeKey }, at);
+        const stopping = readTask(tx, subject)!.fact;
+        runLifecycleTransition(tx, {
+          object: 'Task',
+          ownerModule: 'History',
+          edgeId: 'K5',
+          subjectKey: subject,
+          originalKey: randomUUID(),
+          expectedVersion: stopping.revision,
+          committedAt: at,
+          evidence: { kind: 'live', status: 'clean', unresolvedIds: [] },
+          decide: () => ({
+            authorized: true,
+            patch: {
+              terminalReason: 'completed',
+              cleanup_unresolved: false,
+              unresolvedIds: [],
+              terminalReceiptKey: `rcpt:${taskThread.id}`,
+            },
+          }),
+        });
+      }
+    });
+    const deliveryDigest = `sha256:${sha256CanonicalJson(deliveryItem)}`;
+    await client.write(target, goalOperations.ops['goal.entry.add'], {
+      workspaceId,
+      threadId,
+      goalId,
+      caller,
+      actor,
+      operation: 'goal.entry.add',
+      requestId: randomUUID(),
+      contentRoot: dataRoot,
+      entry: {
+        goalId,
+        kind: 'review',
+        cardId: card.cardId,
+        cardRevision: card.revision,
+        category: null,
+        deliveryItemId: deliveryItem.id,
+        deliveryDigest,
+        outcome: 'accept',
+        body: `Accepted ${name}`,
+      },
+    });
+    return taskThread.id;
+  };
+
+  const activeTaskThreadId = await attachAcceptedTask(
+    cardAcceptedActive,
+    'Active accepted Task',
+    false
+  );
+  await attachAcceptedTask(cardAcceptedHealthy, 'Terminal accepted Task', true);
+
+  // Create a pending board-change proposal requesting card.archive on cardAcceptedActive.
+  const proposedView = (
+    await client.write(target, goalOperations.ops['goal.change.propose'], {
+      workspaceId,
+      threadId,
+      goalId,
+      caller,
+      actor,
+      operation: 'goal.change.propose',
+      requestId: randomUUID(),
+      summary: 'Propose archive of accepted card',
+      applyDirectly: false,
+      operations: [
+        {
+          op: 'card.archive',
+          cardId: cardAcceptedActive.cardId,
+          expectedRevision: cardAcceptedActive.revision,
+          reason: 'Proposed archive',
+        },
+      ],
+    })
+  ).value;
+  const pendingArchiveReq = proposedView.requests.find(
+    (r) => r.operation === 'goal.change.propose' && r.state === 'pending'
+  )!;
+  expect(pendingArchiveReq).toBeDefined();
+
+  // Control 1: Make NanoHost unavailable after owner registration.
+  createNanoHostDatabase(core, dataRoot);
+  if (workspace.open) workspace.close();
+  if (core.open) core.close();
+  await shutdownCoreStorageClient(dataRoot, { drain: true });
+  const hostPath = nanohostTarget(dataRoot).dbPath;
+  // write-time-exception: simulate unavailable NanoHost store after owner registration.
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    rmSync(`${hostPath}${suffix}`, { force: true });
+  }
+
+  const client2 = getCoreStorageClient(dataRoot);
+  const readTarget = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+  const writeTarget = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+  const viewUnavailableHost = await client2.read(readTarget, goalReaderOperations.ops.read, {
+    workspaceId,
+    threadId,
+    goalId,
+    readableKnowledgePages: null,
+    caller,
+  });
+  expect(viewUnavailableHost.board?.cardStates[cardAcceptedActive.cardId]).toMatchObject({
+    status: 'done',
+    blockedReasons: expect.arrayContaining(['work_state_unknown']),
+  });
+  expect(viewUnavailableHost.board?.cardStates[cardAcceptedHealthy.cardId]).toMatchObject({
+    status: 'done',
+    blockedReasons: [],
+  });
+  expect(viewUnavailableHost.board?.cardStates[cardUnaffected.cardId]).toMatchObject({
+    status: 'ready',
+    blockedReasons: [],
+  });
+
+  // Both direct and proposed card.archive refuse while Host proof is unavailable.
+  await expect(
+    client2.write(writeTarget, goalOperations.ops['goal.change.propose'], {
+      workspaceId,
+      threadId,
+      goalId,
+      caller,
+      actor,
+      operation: 'goal.change.propose',
+      requestId: randomUUID(),
+      summary: 'Direct archive under unavailable Host',
+      applyDirectly: true,
+      operations: [
+        {
+          op: 'card.archive',
+          cardId: cardAcceptedActive.cardId,
+          expectedRevision: cardAcceptedActive.revision,
+          reason: 'Must refuse',
+        },
+      ],
+    })
+  ).rejects.toMatchObject({ code: 'recovery_required' });
+
+  const wsDbPath = writeTarget.dbPath;
+  const readGateUpdatedAt = () => {
+    const db = new Database(wsDbPath, { fileMustExist: true });
+    try {
+      return controlStoreFor(db).read(
+        (tx) => selectGateRow(tx, pendingArchiveReq.requestId)!.updated_at
+      );
+    } finally {
+      db.close();
+    }
+  };
+  await expect(
+    client2.write(writeTarget, gateStorageOperations.ops.respond, {
+      approvalRequestId: pendingArchiveReq.requestId,
+      workspaceId,
+      threadId,
+      turnId: pendingArchiveReq.turnId,
+      actorId: userId,
+      actorAuthority: {
+        isDeploymentAdministrator: false,
+        policyPermits: true,
+        policyVersionId: 'pol_1',
+      },
+      reader: caller,
+      decision: 'granted',
+      requestId: randomUUID(),
+      expectedUpdatedAt: readGateUpdatedAt(),
+      expectedGeneration: 1,
+      expectedTurnRevision: 1,
+    })
+  ).rejects.toMatchObject({ code: 'recovery_required' });
+
+  // Restore NanoHost DB cleanly so Controls 2 & 3 isolate missing and malformed Task proof.
+  await shutdownCoreStorageClient(dataRoot, { drain: true });
+  const coreReopen = new Database(coreTarget(dataRoot).dbPath, { fileMustExist: true });
+  try {
+    createNanoHostDatabase(coreReopen, dataRoot);
+  } finally {
+    coreReopen.close();
+  }
+
+  // Control 2: Malformed linked Task record (invalid state) keeps goal.read available and refuses archive.
+  const wsEdit = new Database(wsDbPath, { fileMustExist: true });
+  let originalTasksJson = '';
+  try {
+    const row = wsEdit
+      .prepare(
+        'SELECT task_instances_json AS value FROM control_threads WHERE id = ? AND workspace_id = ?'
+      )
+      .get(activeTaskThreadId, workspaceId) as { value: string };
+    originalTasksJson = row.value;
+    const parsed = JSON.parse(originalTasksJson) as Record<string, Record<string, unknown>>;
+    parsed[activeTaskThreadId] = { ...parsed[activeTaskThreadId], state: 'invalid' };
+    wsEdit
+      .prepare(
+        'UPDATE control_threads SET task_instances_json = ? WHERE id = ? AND workspace_id = ?'
+      )
+      .run(JSON.stringify(parsed), activeTaskThreadId, workspaceId); // write-time-exception: corrupt one linked Task state to verify Condition 6 read isolation vs strict mutation refusal
+  } finally {
+    wsEdit.close();
+  }
+
+  const client3 = getCoreStorageClient(dataRoot);
+  const viewMalformed = await client3.read(readTarget, goalReaderOperations.ops.read, {
+    workspaceId,
+    threadId,
+    goalId,
+    readableKnowledgePages: null,
+    caller,
+  });
+  expect(viewMalformed.board?.cardStates[cardAcceptedActive.cardId]).toMatchObject({
+    status: 'done',
+    blockedReasons: expect.arrayContaining(['work_state_unknown']),
+  });
+  expect(viewMalformed.board?.cardStates[cardAcceptedHealthy.cardId]).toMatchObject({
+    status: 'done',
+    blockedReasons: [],
+  });
+  expect(viewMalformed.board?.cardStates[cardUnaffected.cardId]).toMatchObject({
+    status: 'ready',
+    blockedReasons: [],
+  });
+  await expect(
+    client3.write(writeTarget, goalOperations.ops['goal.change.propose'], {
+      workspaceId,
+      threadId,
+      goalId,
+      caller,
+      actor,
+      operation: 'goal.change.propose',
+      requestId: randomUUID(),
+      summary: 'Direct archive under malformed Task',
+      applyDirectly: true,
+      operations: [
+        {
+          op: 'card.archive',
+          cardId: cardAcceptedActive.cardId,
+          expectedRevision: cardAcceptedActive.revision,
+          reason: 'Must refuse malformed Task',
+        },
+      ],
+    })
+  ).rejects.toThrow();
+  await expect(
+    client3.write(writeTarget, gateStorageOperations.ops.respond, {
+      approvalRequestId: pendingArchiveReq.requestId,
+      workspaceId,
+      threadId,
+      turnId: pendingArchiveReq.turnId,
+      actorId: userId,
+      actorAuthority: {
+        isDeploymentAdministrator: false,
+        policyPermits: true,
+        policyVersionId: 'pol_1',
+      },
+      reader: caller,
+      decision: 'granted',
+      requestId: randomUUID(),
+      expectedUpdatedAt: readGateUpdatedAt(),
+      expectedGeneration: 1,
+      expectedTurnRevision: 1,
+    })
+  ).rejects.toThrow();
+
+  // Control 3: Missing linked Task record keeps goal.read available and refuses direct + proposed archive.
+  await shutdownCoreStorageClient(dataRoot, { drain: true });
+  const wsMissing = new Database(wsDbPath, { fileMustExist: true });
+  try {
+    const parsed = JSON.parse(originalTasksJson) as Record<string, unknown>;
+    delete parsed[activeTaskThreadId];
+    wsMissing
+      .prepare(
+        'UPDATE control_threads SET task_instances_json = ? WHERE id = ? AND workspace_id = ?'
+      )
+      .run(JSON.stringify(parsed), activeTaskThreadId, workspaceId); // write-time-exception: remove one linked Task record to prove missing Task projects work_state_unknown on accepted card
+  } finally {
+    wsMissing.close();
+  }
+  const client4 = getCoreStorageClient(dataRoot);
+  const viewMissing = await client4.read(readTarget, goalReaderOperations.ops.read, {
+    workspaceId,
+    threadId,
+    goalId,
+    readableKnowledgePages: null,
+    caller,
+  });
+  expect(viewMissing.board?.cardStates[cardAcceptedActive.cardId]).toMatchObject({
+    status: 'done',
+    blockedReasons: expect.arrayContaining(['work_state_unknown']),
+  });
+  expect(viewMissing.board?.cardStates[cardAcceptedHealthy.cardId]).toMatchObject({
+    status: 'done',
+    blockedReasons: [],
+  });
+  await expect(
+    client4.write(writeTarget, goalOperations.ops['goal.change.propose'], {
+      workspaceId,
+      threadId,
+      goalId,
+      caller,
+      actor,
+      operation: 'goal.change.propose',
+      requestId: randomUUID(),
+      summary: 'Direct archive under missing Task',
+      applyDirectly: true,
+      operations: [
+        {
+          op: 'card.archive',
+          cardId: cardAcceptedActive.cardId,
+          expectedRevision: cardAcceptedActive.revision,
+          reason: 'Must refuse missing Task',
+        },
+      ],
+    })
+  ).rejects.toMatchObject({ code: 'recovery_required' });
+  await expect(
+    client4.write(writeTarget, gateStorageOperations.ops.respond, {
+      approvalRequestId: pendingArchiveReq.requestId,
+      workspaceId,
+      threadId,
+      turnId: pendingArchiveReq.turnId,
+      actorId: userId,
+      actorAuthority: {
+        isDeploymentAdministrator: false,
+        policyPermits: true,
+        policyVersionId: 'pol_1',
+      },
+      reader: caller,
+      decision: 'granted',
+      requestId: randomUUID(),
+      expectedUpdatedAt: readGateUpdatedAt(),
+      expectedGeneration: 1,
+      expectedTurnRevision: 1,
+    })
+  ).rejects.toMatchObject({ code: 'recovery_required' });
+
+  // Failed Goal with unresolvedIds and a malformed linked Task still renders goal.read with cleanupStillHeld: true.
+  await shutdownCoreStorageClient(dataRoot, { drain: true });
+  const wsFailed = new Database(wsDbPath, { fileMustExist: true });
+  try {
+    const parsedTasks = JSON.parse(originalTasksJson) as Record<string, Record<string, unknown>>;
+    parsedTasks[activeTaskThreadId] = { ...parsedTasks[activeTaskThreadId], state: 'invalid' };
+    wsFailed
+      .prepare(
+        'UPDATE control_threads SET task_instances_json = ? WHERE id = ? AND workspace_id = ?'
+      )
+      .run(JSON.stringify(parsedTasks), activeTaskThreadId, workspaceId); // write-time-exception: corrupt linked Task on failed Goal to verify cleanupSummary read isolation
+    const goalRow = wsFailed
+      .prepare('SELECT payload_json FROM goals WHERE goal_id = ?')
+      .get(goalId) as { payload_json: string };
+    const goalPayload = JSON.parse(goalRow.payload_json) as Record<string, unknown>;
+    goalPayload.disposition = {
+      kind: 'failed',
+      reason: 'Worker cleanup unconfirmed',
+      actorId: userId,
+      at,
+      unresolvedIds: ['sandbox:sbxi_example'],
+    };
+    wsFailed
+      .prepare('UPDATE goals SET payload_json = ? WHERE goal_id = ?')
+      .run(JSON.stringify(goalPayload), goalId); // write-time-exception: place Goal in failed disposition with unresolvedIds alongside malformed linked Task
+  } finally {
+    wsFailed.close();
+  }
+  const client5 = getCoreStorageClient(dataRoot);
+  const failedView = await client5.read(readTarget, goalReaderOperations.ops.read, {
+    workspaceId,
+    threadId,
+    goalId,
+    readableKnowledgePages: null,
+    caller,
+  });
+  expect(failedView.goal?.disposition?.kind).toBe('failed');
+  expect(failedView.cleanupSummary?.cleanupStillHeld).toBe(true);
+  expect(failedView.cleanupSummary?.unconfirmedWorkerCount).toBeGreaterThanOrEqual(1);
+});
+
+it('resolves unlinked backend sessions to real Sandbox occurrences and refuses missing or stopped session proof on restore', async () => {
+  seedFixtureUsers(fixture);
+  const { dataRoot, workspaceId, core } = fixture;
+  const client = getCoreStorageClient(dataRoot);
+  const at = '2026-12-29T14:00:00.000Z';
+  const targetId = 'host-unlinked-session';
+  const originEpoch = allocateEntityId('hepoch');
+  const receiptStoreId = '6'.repeat(64);
+  const imageDigest = `sha256:${'6'.repeat(64)}`;
+  const layout = TEST_STORAGE_LAYOUT;
+
+  createNanoHostDatabase(core, dataRoot);
+  const alloc = (
+    await client.write(nanohostTarget(dataRoot), hostsRuntimeTargetStorageOps.mutate, {
+      kind: 'allocate',
+      targetId,
+      identityId: targetId,
+      deploymentId: 'dep_unlinked',
+      observedAt: at,
+    })
+  ).value!;
+  await client.write(nanohostTarget(dataRoot), hostsRuntimeTargetStorageOps.mutate, {
+    kind: 'ready',
+    targetId,
+    identityId: targetId,
+    deploymentId: 'dep_unlinked',
+    connectionGeneration: alloc.connectionGeneration,
+    predecessorFenced: true,
+    ready: true,
+    freshEmpty: true,
+    physicalEpoch: originEpoch,
+    receiptStoreId,
+    hostSequence: 1,
+    slotCount: 6,
+    observedAt: at,
+  });
+
+  const makeClosedAttemptWithSession = async (
+    sandboxBindingRef: string,
+    sessionState: 'materializing' | 'materialized',
+    backendSessionId = allocateEntityId('sbxi'),
+    runtimeTargetId = targetId
+  ) => {
+    const threadId = allocateEntityId('th');
+    const turnId = allocateEntityId('tu');
+    const attemptId = `att_${randomUUID()}`;
+    const launchId = allocateEntityId('launch');
+    const packageSnapshotId = `pkg_${randomUUID()}`;
+    await client.write(coreTarget(dataRoot), executionTurnStorageOperations.ops.claimTurn, {
+      caller: CORE_CALLER,
+      queueEntryId: `qe_${randomUUID()}`,
+      backendId: 'nanohost',
+      requestId: randomUUID(),
+      workspaceId,
+      threadId,
+      turnId,
+      inputId: `in_${randomUUID()}`,
+      inputDigest: 'd'.repeat(64),
+      triggerActor: { kind: 'user', id: userId },
+      requestedAgentId: 'worker-default',
+      attemptId,
+      launchId,
+      packageSnapshotId,
+      workspaceRoots: [],
+      othersWaiting: null,
+    });
+    await client.write(nanohostTarget(dataRoot), workerBackendSessionStorageOps.mutate, {
+      kind: 'materializing',
+      attemptId,
+      identity: {
+        launchId,
+        backendKind: 'nanohost',
+        backendSessionId,
+        deploymentId: 'dep_unlinked',
+        packageSnapshotId,
+        runtimeTargetId,
+        stagingDirectoryRef: `stage_${randomUUID()}`,
+        transientProviderInstanceId: null,
+      },
+      backendVersion: '0.2.0',
+      backendLineage: { kind: 'reference', imageRef: 'openkit/worker:test' },
+      lineage: { workspaceId, threadId, turnId },
+      sandboxBindingRef,
+      observedAt: at,
+    });
+    if (sessionState === 'materialized') {
+      await client.write(nanohostTarget(dataRoot), workerBackendSessionStorageOps.mutate, {
+        kind: 'transition',
+        attemptId,
+        fromState: 'materializing',
+        toState: 'materialized',
+        observedAt: at,
+      });
+    }
+    await client.write(coreTarget(dataRoot), executionTurnStorageOperations.ops.updateAttempt, {
+      caller: CORE_CALLER,
+      kind: 'close',
+      attemptId,
+      terminalCause: 'host-lost',
+    });
+    return { threadId, attemptId, launchId, turnId };
+  };
+
+  // 1. Pre-join materializing session with no Sandbox row yet: live waits, restore and abandonmentOf refuse.
+  const preJoin = await makeClosedAttemptWithSession(
+    `sbind_${allocateEntityId('sbxi')}`,
+    'materializing'
+  );
+
+  // 2. Materialized (non-materializing) session with missing Sandbox row: live refuses/unknown, restore refuses (never emits sbind ref).
+  const missingSb = await makeClosedAttemptWithSession(
+    `sbind_${allocateEntityId('sbxi')}`,
+    'materialized'
+  );
+
+  // 3. Running session whose matching Sandbox is stopped: live waits, restore refuses.
+  const stoppedTargetId = 'host-unlinked-stopped';
+  const stoppedEpoch = allocateEntityId('hepoch');
+  const stoppedStoreId = '8'.repeat(64);
+  const stoppedAlloc = (
+    await client.write(nanohostTarget(dataRoot), hostsRuntimeTargetStorageOps.mutate, {
+      kind: 'allocate',
+      targetId: stoppedTargetId,
+      identityId: stoppedTargetId,
+      deploymentId: 'dep_unlinked',
+      observedAt: at,
+    })
+  ).value!;
+  await client.write(nanohostTarget(dataRoot), hostsRuntimeTargetStorageOps.mutate, {
+    kind: 'ready',
+    targetId: stoppedTargetId,
+    identityId: stoppedTargetId,
+    deploymentId: 'dep_unlinked',
+    connectionGeneration: stoppedAlloc.connectionGeneration,
+    predecessorFenced: true,
+    ready: true,
+    freshEmpty: true,
+    physicalEpoch: stoppedEpoch,
+    receiptStoreId: stoppedStoreId,
+    hostSequence: 1,
+    slotCount: 4,
+    observedAt: at,
+  });
+  const stoppedSbxi = allocateEntityId('sbxi');
+  const stoppedSbind = `sbind_${stoppedSbxi}`;
+  const stoppedVol = allocateEntityId('wst');
+  const stoppedLaunch = allocateEntityId('launch');
+  const stoppedThreadPlaceholder = allocateEntityId('th');
+  const stoppedContrib = prepareWorkerStorageContributor(
+    { storageRef: stoppedVol, workspaceId, contributors: [] },
+    {
+      workspaceId,
+      threadId: stoppedThreadPlaceholder,
+      responsibleUserId: userId,
+      layout,
+      purpose: 'work',
+    },
+    at,
+    1
+  );
+  await mutateWorkerStorageBindingOffMain(dataRoot, {
+    kind: 'create-and-reserve',
+    storageRef: stoppedVol,
+    expectedRevision: 1,
+    deploymentId: 'dep_unlinked',
+    runtimeTargetId: stoppedTargetId,
+    workspaceId,
+    layout,
+    responsibleUserId: userId,
+    threadId: stoppedThreadPlaceholder,
+    purpose: 'work',
+    launchId: stoppedLaunch,
+    sandboxBindingRef: stoppedSbind,
+    authorizedContributorRefs: [stoppedContrib.contributorRef],
+    hostStoreId: stoppedStoreId,
+    sandboxAllocation: {
+      sandboxRuntimeId: stoppedSbxi,
+      originPhysicalEpoch: stoppedEpoch,
+      sandboxBindingRef: stoppedSbind,
+      sandboxIntegrationBindingRef: `sibind_${stoppedSbxi}`,
+      sandboxCompatibilityKey: `compat-stopped:${'1'.repeat(64)}`,
+      imageDigest,
+      environmentClass: 'default',
+      maxOpenSessions: 4,
+      maxHarnesses: 2,
+      maxActiveTurns: 1,
+      createRequestId: `creq_${stoppedSbxi}`,
+      allocDeadlineAt: '2099-01-01T00:05:00.000Z',
+    },
+  });
+  const stoppedSess = await makeClosedAttemptWithSession(
+    stoppedSbind,
+    'materialized',
+    stoppedSbxi,
+    stoppedTargetId
+  );
+  await mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+    kind: 'sandbox-ready',
+    sandboxRuntimeId: stoppedSbxi,
+    physicalEpoch: stoppedEpoch,
+    receiptStoreId: stoppedStoreId,
+    createRequestId: `creq_${stoppedSbxi}`,
+  });
+  await mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+    kind: 'begin-stop',
+    sandboxRuntimeId: stoppedSbxi,
+    stopRequestId: `sreq_${stoppedSbxi}`,
+    stopDeadlineAt: '2099-01-01T00:10:00.000Z',
+  });
+  await fenceHost(dataRoot, stoppedTargetId, userId);
+  await mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+    kind: 'complete-stop',
+    sandboxRuntimeId: stoppedSbxi,
+    physicalEpoch: stoppedEpoch,
+    receiptStoreId: stoppedStoreId,
+    stopProof: { kind: 'host-fenced' },
+  });
+
+  // 4. Running session matching a live/lost Sandbox: restore emits exact sandbox:<sandbox_runtime_id> resolving in DB.
+  const liveSbxi = allocateEntityId('sbxi');
+  const liveSbind = `sbind_${liveSbxi}`;
+  const liveVol = allocateEntityId('wst');
+  const liveLaunch = allocateEntityId('launch');
+  const liveThreadPlaceholder = allocateEntityId('th');
+  const liveContrib = prepareWorkerStorageContributor(
+    { storageRef: liveVol, workspaceId, contributors: [] },
+    {
+      workspaceId,
+      threadId: liveThreadPlaceholder,
+      responsibleUserId: userId,
+      layout,
+      purpose: 'work',
+    },
+    at,
+    1
+  );
+  await mutateWorkerStorageBindingOffMain(dataRoot, {
+    kind: 'create-and-reserve',
+    storageRef: liveVol,
+    expectedRevision: 1,
+    deploymentId: 'dep_unlinked',
+    runtimeTargetId: targetId,
+    workspaceId,
+    layout,
+    responsibleUserId: userId,
+    threadId: liveThreadPlaceholder,
+    purpose: 'work',
+    launchId: liveLaunch,
+    sandboxBindingRef: liveSbind,
+    authorizedContributorRefs: [liveContrib.contributorRef],
+    hostStoreId: receiptStoreId,
+    sandboxAllocation: {
+      sandboxRuntimeId: liveSbxi,
+      originPhysicalEpoch: originEpoch,
+      sandboxBindingRef: liveSbind,
+      sandboxIntegrationBindingRef: `sibind_${liveSbxi}`,
+      sandboxCompatibilityKey: `compat-live:${'2'.repeat(64)}`,
+      imageDigest,
+      environmentClass: 'default',
+      maxOpenSessions: 4,
+      maxHarnesses: 2,
+      maxActiveTurns: 1,
+      createRequestId: `creq_${liveSbxi}`,
+      allocDeadlineAt: '2099-01-01T00:05:00.000Z',
+    },
+  });
+  const liveSess = await makeClosedAttemptWithSession(liveSbind, 'materialized', liveSbxi);
+
+  const hostDb = new Database(nanohostTarget(dataRoot).dbPath, { fileMustExist: true });
+  try {
+    controlStoreFor(core).read((coreTx) => {
+      controlStoreFor(hostDb).read((nanohostTx) => {
+        // 1. Pre-join materializing session.
+        expect(
+          readThreadExecutionBarrierInTx(
+            { coreTx, nanohostTx, dataRoot },
+            { workspaceId, dbGeneration: 1, threadId: preJoin.threadId, now: at, mode: 'live' }
+          )
+        ).toEqual({ status: 'waiting', hasLiveWork: true, hasHeldClaims: true, unresolvedIds: [] });
+        expect(() =>
+          readThreadExecutionBarrierInTx(
+            { coreTx, nanohostTx, dataRoot },
+            {
+              workspaceId,
+              dbGeneration: 1,
+              threadId: preJoin.threadId,
+              now: at,
+              mode: 'whole-deployment-restore',
+            }
+          )
+        ).toThrow(expect.objectContaining({ code: 'recovery_required' }));
+
+        // 2. Running session with missing Sandbox.
+        expect(() =>
+          readThreadExecutionBarrierInTx(
+            { coreTx, nanohostTx, dataRoot },
+            { workspaceId, dbGeneration: 1, threadId: missingSb.threadId, now: at, mode: 'live' }
+          )
+        ).toThrow(expect.objectContaining({ code: 'recovery_required' }));
+        expect(
+          readThreadExecutionBarrierInTx(
+            { coreTx, nanohostTx, dataRoot },
+            {
+              workspaceId,
+              dbGeneration: 1,
+              threadId: missingSb.threadId,
+              now: at,
+              mode: 'live',
+              onProofUnavailable: 'unknown',
+            }
+          ).status
+        ).toBe('unknown');
+        expect(() =>
+          readThreadExecutionBarrierInTx(
+            { coreTx, nanohostTx, dataRoot },
+            {
+              workspaceId,
+              dbGeneration: 1,
+              threadId: missingSb.threadId,
+              now: at,
+              mode: 'whole-deployment-restore',
+            }
+          )
+        ).toThrow(expect.objectContaining({ code: 'recovery_required' }));
+
+        // 3. Running session matching stopped Sandbox.
+        expect(
+          readThreadExecutionBarrierInTx(
+            { coreTx, nanohostTx, dataRoot },
+            { workspaceId, dbGeneration: 1, threadId: stoppedSess.threadId, now: at, mode: 'live' }
+          )
+        ).toEqual({ status: 'waiting', hasLiveWork: true, hasHeldClaims: true, unresolvedIds: [] });
+        expect(() =>
+          readThreadExecutionBarrierInTx(
+            { coreTx, nanohostTx, dataRoot },
+            {
+              workspaceId,
+              dbGeneration: 1,
+              threadId: stoppedSess.threadId,
+              now: at,
+              mode: 'whole-deployment-restore',
+            }
+          )
+        ).toThrow(expect.objectContaining({ code: 'recovery_required' }));
+
+        // 4. Running session matching live Sandbox emits resolvable sandbox:<sandbox_runtime_id>.
+        const restoredLive = readThreadExecutionBarrierInTx(
+          { coreTx, nanohostTx, dataRoot },
+          {
+            workspaceId,
+            dbGeneration: 1,
+            threadId: liveSess.threadId,
+            now: at,
+            mode: 'whole-deployment-restore',
+          }
+        );
+        expect(restoredLive.status).toBe('quarantined');
+        expect(restoredLive.unresolvedIds).toEqual([`sandbox:${liveSbxi}`]);
+        expect(
+          hostDb
+            .prepare('SELECT 1 FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
+            .get(restoredLive.unresolvedIds[0]!.slice('sandbox:'.length))
+        ).toBeDefined();
+      });
+    });
+  } finally {
+    hostDb.close();
+  }
+  await expect(
+    client.write(coreTarget(dataRoot), stoppedWorkStorageOperations.ops.abandon, {
+      credential: { userId, kind: 'local' },
+      requestId: randomUUID(),
+      actor: { kind: 'user', id: userId },
+      authentication: null,
+      attemptId: preJoin.attemptId,
+      expectedRevision: 1,
+      scopes: [{ scopeRef: `sandbox:${allocateEntityId('sbxi')}`, missingHandoffRefs: [] }],
+      endedTurn: { turnId: preJoin.turnId, status: 'failed', completedAt: at },
+    })
+  ).rejects.toMatchObject({
+    code: 'recovery_required',
+  });
+});
+
+it('reads Task execution barrier claims via indexed lookups without scanning sandbox_participants or sorting with a temp B-tree', async () => {
+  const { dataRoot, workspaceId, core } = fixture;
+  const client = getCoreStorageClient(dataRoot);
+  const at = '2026-12-29T15:00:00.000Z';
+  const targetId = 'host-query-plan';
+  const originEpoch = allocateEntityId('hepoch');
+  const receiptStoreId = '7'.repeat(64);
+  const imageDigest = `sha256:${'7'.repeat(64)}`;
+  const layout = TEST_STORAGE_LAYOUT;
+
+  createNanoHostDatabase(core, dataRoot);
+  const alloc = (
+    await client.write(nanohostTarget(dataRoot), hostsRuntimeTargetStorageOps.mutate, {
+      kind: 'allocate',
+      targetId,
+      identityId: targetId,
+      deploymentId: 'dep_plan',
+      observedAt: at,
+    })
+  ).value!;
+  await client.write(nanohostTarget(dataRoot), hostsRuntimeTargetStorageOps.mutate, {
+    kind: 'ready',
+    targetId,
+    identityId: targetId,
+    deploymentId: 'dep_plan',
+    connectionGeneration: alloc.connectionGeneration,
+    predecessorFenced: true,
+    ready: true,
+    freshEmpty: true,
+    physicalEpoch: originEpoch,
+    receiptStoreId,
+    hostSequence: 1,
+    slotCount: 4,
+    observedAt: at,
+  });
+
+  const threadId = allocateEntityId('th');
+  const planEntries: Array<{
+    readonly sbxi: string;
+    readonly storageRef: string;
+    readonly revision: number;
+    readonly attachmentGeneration: number;
+    readonly sbind: string;
+  }> = [];
+  for (let i = 0; i < 3; i += 1) {
+    const turnId = allocateEntityId('tu');
+    const attemptId = `att_${randomUUID()}`;
+    const launchId = allocateEntityId('launch');
+    const storageRef = allocateEntityId('wst');
+    const sbxi = allocateEntityId('sbxi');
+    const sbind = `sbind_${sbxi}`;
+    const partId = allocateEntityId('sp');
+    await client.write(coreTarget(dataRoot), executionTurnStorageOperations.ops.claimTurn, {
+      caller: CORE_CALLER,
+      queueEntryId: `qe_${randomUUID()}`,
+      backendId: 'nanohost',
+      requestId: randomUUID(),
+      workspaceId,
+      threadId,
+      turnId,
+      inputId: `in_${randomUUID()}`,
+      inputDigest: 'e'.repeat(64),
+      triggerActor: { kind: 'user', id: userId },
+      requestedAgentId: 'worker-default',
+      attemptId,
+      launchId,
+      packageSnapshotId: `pkg_${randomUUID()}`,
+      workspaceRoots: [],
+      othersWaiting: null,
+    });
+    const contrib = prepareWorkerStorageContributor(
+      { storageRef, workspaceId, contributors: [] },
+      { workspaceId, threadId, responsibleUserId: userId, layout, purpose: 'work' },
+      at,
+      1
+    );
+    const res = await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'create-and-reserve',
+      storageRef,
+      expectedRevision: 1,
+      deploymentId: 'dep_plan',
+      runtimeTargetId: targetId,
+      workspaceId,
+      layout,
+      responsibleUserId: userId,
+      threadId,
+      purpose: 'work',
+      launchId,
+      sandboxBindingRef: sbind,
+      authorizedContributorRefs: [contrib.contributorRef],
+      hostStoreId: receiptStoreId,
+      sandboxAllocation: {
+        sandboxRuntimeId: sbxi,
+        originPhysicalEpoch: originEpoch,
+        sandboxBindingRef: sbind,
+        sandboxIntegrationBindingRef: `sibind_${sbxi}`,
+        sandboxCompatibilityKey: `compat-plan-${i}:${'5'.repeat(64)}`,
+        imageDigest,
+        environmentClass: 'default',
+        maxOpenSessions: 4,
+        maxHarnesses: 2,
+        maxActiveTurns: 1,
+        createRequestId: `creq_${sbxi}`,
+        allocDeadlineAt: '2099-01-01T00:05:00.000Z',
+      },
+    });
+    const actPlan = await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'activate',
+      storageRef,
+      expectedRevision: res.revision,
+      attachmentGeneration: res.attachmentGeneration,
+      sandboxBindingRef: sbind,
+      targets: res.targets.map((t) => ({ ...t, initialized: true })),
+      createOriginPhysicalEpoch: originEpoch,
+    });
+    planEntries.push({
+      sbxi,
+      storageRef,
+      revision: actPlan.revision,
+      attachmentGeneration: actPlan.attachmentGeneration,
+      sbind,
+    });
+    await mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+      kind: 'sandbox-ready',
+      sandboxRuntimeId: sbxi,
+      physicalEpoch: originEpoch,
+      receiptStoreId,
+      createRequestId: `creq_${sbxi}`,
+    });
+    await mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+      kind: 'join-participant',
+      sandboxRuntimeId: sbxi,
+      sandboxBindingRef: sbind,
+      workspaceId,
+      threadId,
+      turnId,
+      attemptId,
+      launchId,
+      agentId: 'worker-default',
+      principalId: userId,
+      adapterId: 'codex',
+      adapterVersion: '0.180.0',
+      runtimeFamily: 'codex',
+      imageDigest,
+      storageRef,
+      attachmentGeneration: actPlan.attachmentGeneration,
+      workSlotRef: contrib.workSlotRef,
+      harnessInstanceId: `hinst_${randomUUID()}`,
+      harnessHandleId: `hnd_${randomUUID()}`,
+      participantId: partId,
+    });
+    await mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+      kind: 'begin-stop',
+      sandboxRuntimeId: sbxi,
+      stopRequestId: `sreq_${sbxi}`,
+      stopDeadlineAt: '2099-01-01T00:10:00.000Z',
+    });
+    await mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+      kind: 'dispose-participant',
+      sandboxRuntimeId: sbxi,
+      participantId: partId,
+      closeRef: `sreq_${sbxi}`,
+      proof: { kind: 'member-stopped', physicalEpoch: originEpoch, receiptStoreId },
+    });
+    await client.write(coreTarget(dataRoot), executionTurnStorageOperations.ops.updateAttempt, {
+      caller: CORE_CALLER,
+      kind: 'close',
+      attemptId,
+      terminalCause: 'completed',
+    });
+  }
+  await fenceHost(dataRoot, targetId, userId);
+  for (const entry of planEntries) {
+    await mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+      kind: 'complete-stop',
+      sandboxRuntimeId: entry.sbxi,
+      physicalEpoch: originEpoch,
+      receiptStoreId,
+      stopProof: { kind: 'host-fenced' },
+    });
+    const currentVol = await readWorkerStorageBindingOffMain(dataRoot, entry.storageRef);
+    if (currentVol && currentVol.state !== 'unknown') {
+      await mutateWorkerStorageBindingOffMain(dataRoot, {
+        kind: 'mark-unknown',
+        storageRef: entry.storageRef,
+        expectedRevision: currentVol.revision,
+        attachmentGeneration: currentVol.attachmentGeneration,
+        clearOccupant: true,
+        hostLost: true,
+        sandboxBindingRef: entry.sbind,
+        deleteLossReason: 'host_fenced',
+      });
+    }
+  }
+
+  const hostDb = new Database(nanohostTarget(dataRoot).dbPath, { fileMustExist: true });
+  try {
+    const plans: string[] = [];
+    const inspectingHostTx = {
+      get: <T = unknown>(sql: string, ...params: unknown[]) => {
+        for (const r of hostDb.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as {
+          detail: string;
+        }[]) {
+          plans.push(r.detail);
+        }
+        return hostDb.prepare(sql).get(...params) as T | undefined;
+      },
+      all: <T = unknown>(sql: string, ...params: unknown[]) => {
+        for (const r of hostDb.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as {
+          detail: string;
+        }[]) {
+          plans.push(r.detail);
+        }
+        return hostDb.prepare(sql).all(...params) as T[];
+      },
+    };
+    controlStoreFor(core).read((coreTx) => {
+      const verdict = readThreadExecutionBarrierInTx(
+        { coreTx, nanohostTx: inspectingHostTx, dataRoot },
+        { workspaceId, dbGeneration: 1, threadId, now: at, mode: 'live' }
+      );
+      expect(verdict.status).toBe('clean');
+    });
+    expect(plans.length).toBeGreaterThan(0);
+    expect(plans.filter((line) => line.includes('SCAN sandbox_participants'))).toEqual([]);
+    expect(plans.filter((line) => line.includes('SCAN worker_backend_sessions'))).toEqual([]);
+    expect(plans.filter((line) => line.includes('SCAN sandbox_runtime_records'))).toEqual([]);
+    expect(plans.filter((line) => line.includes('USE TEMP B-TREE'))).toEqual([]);
   } finally {
     hostDb.close();
   }
