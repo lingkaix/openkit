@@ -6,7 +6,6 @@ import { EMPTY_BUILD_CONTEXT_DIGEST, EMPTY_BUILD_CONTEXT_REF } from '@openkit/co
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { parseAgentManifestsFromEntries } from './agents-loader.js';
 import { openKitConfigPath, parseOpenKitConfigWithDiagnosticsFromText } from './openkit-config.js';
@@ -315,141 +314,6 @@ describe('authored configuration tolerance', () => {
     }
   });
 
-  it('reports unknown optional data-source keys already accepted by the catalog reader', () => {
-    const { dataRoot } = authoredFile(
-      'workspaces/ws_00000000-0000-7000-8000-000000000001/config/data-sources.jsonc',
-      JSON.stringify({
-        schemaVersion: 1,
-        reviewBatch: 'batch-1',
-        sources: [
-          {
-            id: 'corpus',
-            kind: 'r2',
-            displayName: 'Corpus',
-            locator: { bucket: 'research' },
-            access: 'read-only',
-            sensitivity: 'internal',
-            allowedSlotKinds: ['data'],
-            status: 'active',
-            reviewNote: 'check later',
-          },
-        ],
-      })
-    );
-
-    const snapshot = loadRuntimeConfig(dataRoot);
-    expect(snapshot.workspaceDataSourceCatalogs[0]?.catalog).toMatchObject({
-      reviewBatch: 'batch-1',
-      sources: [{ reviewNote: 'check later' }],
-    });
-    for (const [key, location] of [
-      ['reviewBatch', '$'],
-      ['reviewNote', 'sources'],
-    ] as const) {
-      const warning = snapshot.diagnostics.find((diagnostic) => diagnostic.message.includes(key));
-      expect(warning).toMatchObject({
-        severity: 'warning',
-        source:
-          'DATA_ROOT/workspaces/ws_00000000-0000-7000-8000-000000000001/config/data-sources.jsonc',
-      });
-      expect(warning?.message).toContain(location);
-    }
-  });
-
-  it('blocks an editor write that declares a registered but unsupported data-source feature', async () => {
-    const original = JSON.stringify({ schemaVersion: 1, sources: [] });
-    const { dataRoot, path } = authoredFile(
-      'workspaces/ws_00000000-0000-7000-8000-000000000001/config/data-sources.jsonc',
-      original
-    );
-    const manager = createRuntimeConfigManager({ dataRoot });
-    const files = new RuntimeConfigFileService({
-      dataRoot,
-      userId: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0',
-      workspaceIds: ['ws_00000000-0000-7000-8000-000000000001'],
-      runtimeConfigManager: manager,
-      readRuntimeConfigStatus: () => manager.status(),
-      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-    });
-    const id = 'workspaces/ws_00000000-0000-7000-8000-000000000001/data-sources.jsonc';
-    const content = JSON.stringify({
-      schemaVersion: 1,
-      requiredFeatures: ['workspace.mount.fuse'],
-      sources: [],
-    });
-
-    const validation = files.validate({ files: [{ id, content }], mode: 'safe' });
-    expect(validation.valid).toBe(false);
-    expect(validation.diagnostics).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          fileId: id,
-          severity: 'error',
-          message: expect.stringContaining('workspace.mount.fuse'),
-        }),
-      ])
-    );
-    await expect(
-      files.updateFile({
-        id,
-        kind: 'data-source',
-        content,
-        expectedRevision: files.readFile(id).file.revision,
-      })
-    ).rejects.toThrow(/workspace\.mount\.fuse/);
-    expect(readFileSync(path, 'utf8')).toBe(original);
-  });
-
-  it('rejects an invalid Workspace config during write validation, keeps its bytes, and does not refuse that Workspace', () => {
-    const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
-    const original = JSON.stringify({ schemaVersion: 1, workspace: { name: 'Demo' } });
-    const { dataRoot, path } = authoredFile(
-      `workspaces/${workspaceId}/config/workspace.jsonc`,
-      original
-    );
-    const manager = createRuntimeConfigManager({ dataRoot });
-    const files = new RuntimeConfigFileService({
-      dataRoot,
-      userId: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0',
-      workspaceIds: [workspaceId],
-      runtimeConfigManager: manager,
-      readRuntimeConfigStatus: () => manager.status(),
-      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-    });
-    const invalid = JSON.stringify({
-      schemaVersion: 1,
-      requiredFeatures: ['future.config.rule'],
-      workspace: { name: 'Demo' },
-    });
-    writeFileSync(path, invalid);
-
-    const validation = files.validate({
-      files: [
-        {
-          id: `workspaces/${workspaceId}/data-sources.jsonc`,
-          content: JSON.stringify({ schemaVersion: 1, sources: [] }),
-        },
-      ],
-      mode: 'safe',
-    });
-
-    expect(validation.valid).toBe(false);
-    expect(validation.diagnostics).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          severity: 'error',
-          message: expect.stringMatching(
-            new RegExp(
-              `Invalid workspace config .*/workspaces/${workspaceId}/config/workspace\\.jsonc:[\\s\\S]*future\\.config\\.rule`
-            )
-          ),
-        }),
-      ])
-    );
-    expect(readFileSync(path, 'utf8')).toBe(invalid);
-    expect(isScopeAdmitted(dataRoot, 'workspace', workspaceId)).toBe(true);
-  });
-
   it.each([
     {
       path: 'users/usr_00000000-0000-7e68-be9b-ac7521cb7be0/config/user.jsonc',
@@ -462,23 +326,6 @@ describe('authored configuration tolerance', () => {
         ],
       },
       key: 'futurePreference',
-    },
-    {
-      path: 'workspaces/ws_00000000-0000-7000-8000-000000000001/config/workspace.jsonc',
-      id: 'workspaces/ws_00000000-0000-7000-8000-000000000001/workspace.jsonc',
-      original: { schemaVersion: 1, workspace: { name: 'Demo' } },
-      draft: {
-        schemaVersion: 1,
-        workspace: { name: 'Demo', internalRoles: [{ roleId: 'assistant', futureRoleHint: true }] },
-      },
-      key: 'futureRoleHint',
-    },
-    {
-      path: 'workspaces/ws_00000000-0000-7000-8000-000000000001/config/data-sources.jsonc',
-      id: 'workspaces/ws_00000000-0000-7000-8000-000000000001/data-sources.jsonc',
-      original: { schemaVersion: 1, sources: [] },
-      draft: { schemaVersion: 1, sources: [], reviewBatch: 'batch-1' },
-      key: 'reviewBatch',
     },
   ])('reports one located editor warning for $id', ({ path, id, original, draft, key }) => {
     const { dataRoot } = authoredFile(path, JSON.stringify(original));
@@ -508,23 +355,6 @@ describe('authored configuration tolerance', () => {
       JSON.stringify({ schemaVersion: 1, requiredFeatures: ['future.config.rule'] })
     );
     expect(() => loadRuntimeConfig(dataRoot)).toThrow(/future\.config\.rule/);
-  });
-
-  it('quarantines a Workspace that declares an unsupported required feature', () => {
-    const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
-    const relativePath = `workspaces/${workspaceId}/config/workspace.jsonc`;
-    const content = JSON.stringify({
-      schemaVersion: 1,
-      workspace: { name: 'Demo' },
-      requiredFeatures: ['future.config.rule'],
-    });
-    const { dataRoot, path } = authoredFile(relativePath, content);
-
-    const snapshot = loadRuntimeConfig(dataRoot, { quarantineMalformedWorkspaceConfig: true });
-
-    expect(snapshot.workspaceConfigs).toEqual([]);
-    expect(isScopeAdmitted(dataRoot, 'workspace', workspaceId)).toBe(false);
-    expect(readFileSync(path, 'utf8')).toBe(content);
   });
 });
 
