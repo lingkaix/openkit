@@ -659,7 +659,7 @@ async function install(providerPort) {
   await readiness();
 }
 
-/** Publishes one standing configuration document through Core over its current head. */
+/** Publishes one standing configuration document through Core over its current head (standalone .mjs mirror of core-process.ts validate-then-apply). */
 async function applyConfig(key, change, reason, credentials) {
   const current = await operation('config.read', { key }, true, credentials);
   assert.equal(
@@ -671,6 +671,32 @@ async function applyConfig(key, change, reason, credentials) {
     current.targetGeneration.length > 0,
     `targetGeneration must be non-empty for ${key.kind}`
   );
+  const text = JSON.stringify(change(current.document));
+  let expectedReadSet = current.readSet;
+  if (current.readSet) {
+    const checked = await operation(
+      'config.validate',
+      {
+        key,
+        expectedRevisionId: current.currentRevisionId,
+        text,
+        remove: false,
+      },
+      true,
+      credentials
+    );
+    if (
+      checked.currentReadSet &&
+      checked.readSet &&
+      isDeepStrictEqual(current.readSet, checked.currentReadSet)
+    ) {
+      expectedReadSet = {
+        expectedRevision: current.readSet.expectedRevision,
+        targetGeneration: current.readSet.targetGeneration,
+        dependencies: checked.readSet.dependencies,
+      };
+    }
+  }
   return operation(
     'config.apply',
     {
@@ -678,7 +704,8 @@ async function applyConfig(key, change, reason, credentials) {
       key,
       targetGeneration: current.targetGeneration,
       expectedRevisionId: current.currentRevisionId,
-      text: JSON.stringify(change(current.document)),
+      ...(expectedReadSet ? { expectedReadSet } : {}),
+      text,
       remove: false,
       reason,
     },
