@@ -2,25 +2,17 @@ import { z } from 'zod';
 import type { OperationDefinition } from './operation-contract.js';
 import {
   AgentNativeEnvironmentResponseSchema,
-  RuntimeConfigFileDeleteRequestSchema,
-  RuntimeConfigFileListResponseSchema,
-  RuntimeConfigFileReadResponseSchema,
-  RuntimeConfigFileWriteRequestSchema,
-  RuntimeConfigFileWriteResponseSchema,
-  RuntimeConfigReloadRequestSchema,
-  RuntimeConfigReloadResponseSchema,
   RuntimeConfigSchemaCatalogResponseSchema,
-  RuntimeConfigValidationRequestSchema,
-  RuntimeConfigValidationResponseSchema,
   UpdateAgentNativeEnvironmentRequestSchema,
 } from './runtime-config.js';
 
-/** Deployment administrator configuration commands retain their native CAS and reload owners. */
+/** Deployment administrator configuration commands retain their native revision and image checks. */
 export const RUNTIME_CONFIG_OPERATION_DEFINITIONS = {
   'runtime.agent-environment-read': {
     stability: 'release-coupled',
     description:
       'Read admitted Agent environment defaults, overrides and native application status.',
+    inputSchema: z.object({ agentId: z.string().min(1) }).strict(),
     outputSchema: AgentNativeEnvironmentResponseSchema,
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
     scope: { kind: 'server' },
@@ -33,7 +25,7 @@ export const RUNTIME_CONFIG_OPERATION_DEFINITIONS = {
   },
   'runtime.agent-environment-update': {
     stability: 'release-coupled',
-    description: 'Edit Agent environment overrides against exact file and image evidence.',
+    description: 'Edit Agent environment overrides against exact revision and image evidence.',
     inputSchema: UpdateAgentNativeEnvironmentRequestSchema,
     outputSchema: AgentNativeEnvironmentResponseSchema,
     credentials: ['local-user', 'user-session', 'deployment-administrator'],

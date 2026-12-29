@@ -56,5 +56,6 @@ export function supplyCommands(workspaceId: string) {
       connection.endpoint = 'https://example.invalid/api';
       connection.grants = {};
     }
+    return [{ id, input: base }];
   });
 }

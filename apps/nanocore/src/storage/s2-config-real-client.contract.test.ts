@@ -489,7 +489,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       return { runtimeConfig, vault, client, startup };
     };
 
-    // Part A: Fresh S2 root writes via config.apply, refuses legacy runtime.reload / file-update,
+    // Part A: Fresh S2 root writes via config.apply
     // and survives a complete Storage Worker + RuntimeConfigManager restart without config/server.jsonc.
     const freshRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-fresh-restart-'));
     tempRoots.push(freshRoot);
@@ -597,7 +597,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
     }
   });
 
-  it('refuses live config.apply, config.bundle-apply, and legacy file operations without mutation when config/server.jsonc appears after startup', async () => {
+  it('refuses live config.apply, and config.bundle-apply without mutation when config/server.jsonc appears after startup', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-live-stray-server-'));
     tempRoots.push(dataRoot);
     const freshInit = await admitDataRootForBoot(dataRoot);

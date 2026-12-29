@@ -11,8 +11,6 @@ import {
   isProtectedNativeEnvironmentName,
   NativeEnvironmentRecordSchema,
 } from '@openkit/worker-protocol';
-import { applyEdits, modify, type ParseError, parse } from 'jsonc-parser';
-import { AuthoredAgentConfigSchema } from '../agents/manifest.js';
 import type { Actor } from '../auth/identity.js';
 import { mayUseThread } from '../history/thread-access.js';
 import { getThreadAudience, workspaceHistory } from '../history/work-history.js';
@@ -33,14 +31,13 @@ import { StorageOperationRefusalError } from '../storage/storage-operation-refus
 import { coreTarget } from '../storage/workspace-target.js';
 import { configStorageOperations } from '../storage-operations/config.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
-import { isActiveS2ConfigRoot } from './boot-config.js';
+import { assertEarlierReleaseRootRefused } from './boot-config.js';
 import type { CoreMode } from './mode.js';
 import type { RuntimeConfigManager } from './runtime-config.js';
 
 const IMAGE_DIGEST = /^sha256:[0-9a-f]{64}$/;
-const AGENT_FILE_ID_RE = /^agents\/([A-Za-z0-9][A-Za-z0-9._-]*)\.agent\.jsonc$/;
 
-/** Administrator read and write of the Agent file environment that the next Worker start uses. */
+/** Administrator read and write of the Agent environment that the next Worker start uses. */
 export function createAgentNativeEnvironmentService(input: {
   readonly dataRoot: string;
   readonly mode?: CoreMode | undefined;
@@ -61,45 +58,41 @@ export function createAgentNativeEnvironmentService(input: {
     }
   };
 
-  const readAgent = async (actor: Actor, fileId: string) => {
+  const readAgent = async (actor: Actor, agentId: string) => {
     requireAdmin(actor);
-      const key = {
-        scopeKind: 'server' as const,
-        ownerId: 'server',
-        kind: 'agent' as const,
-        instanceId: agentId,
-      };
-      const read = await getCoreStorageClient(input.dataRoot).read(
-        coreTarget(input.dataRoot),
-        configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
-        { key }
+    assertEarlierReleaseRootRefused(input.dataRoot);
+    const key = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'agent' as const,
+      instanceId: agentId,
+    };
+    const read = await getCoreStorageClient(input.dataRoot).read(
+      coreTarget(input.dataRoot),
+      configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
+      { key }
+    );
+    if (!read.selected || read.selected.removed || read.selected.document === null)
+      throw new OperationError('agent_not_found', `${agentId} was not found.`, 404);
+    const parsedV2 = AgentConfigV2Schema.safeParse(read.selected.document);
+    if (!parsedV2.success)
+      throw new OperationError('invalid_request', 'Agent configuration is invalid.', 400);
+    if (!read.readSet)
+      throw new OperationError(
+        'config_read_set_required',
+        'Agent configuration readSet is unavailable.',
+        409
       );
-      if (!read.selected || read.selected.removed || read.selected.document === null)
-        throw new RuntimeConfigFileServiceError(
-          'config_file_not_found',
-          `${fileId} was not found.`,
-          404
-        );
-      const parsedV2 = AgentConfigV2Schema.safeParse(read.selected.document);
-      if (!parsedV2.success)
-        throw new RuntimeConfigFileServiceError(
-          'invalid_request',
-          'Agent configuration is invalid.',
-          400
-        );
-      if (!read.readSet)
-        throw new RuntimeConfigFileServiceError(
-          'config_read_set_required',
-          'Agent configuration readSet is unavailable.',
-          409
-        );
-      return {
-        s2: { key, document: parsedV2.data, readSet: read.readSet },
-      };
+    return {
+      key,
+      manifest: parsedV2.data,
+      readSet: read.readSet,
+      revisionId: read.selected.revisionId,
+    };
   };
 
   const readImage = async (
-    manifest: ReturnType<typeof AuthoredAgentConfigSchema.parse>,
+    manifest: ReturnType<typeof AgentConfigV2Schema.parse>,
     mode: 'defaults' | 'audience'
   ) => {
     const image = manifest.runtime.image;
@@ -119,19 +112,12 @@ export function createAgentNativeEnvironmentService(input: {
     return { defaults: result.defaults, rows: result.rows };
   };
 
-  const view = async (actor: Actor, fileId: string) => {
-    const { source, manifest, s2 } = await readAgent(actor, fileId);
+  const view = async (actor: Actor, agentId: string) => {
+    const { revisionId, manifest, readSet } = await readAgent(actor, agentId);
     const { defaults, rows } = await readImage(manifest, 'audience');
-    const current = await readAgent(actor, fileId);
-    if (
-      current.source.file.revision !== source.file.revision ||
-      !isDeepStrictEqual(current.s2?.readSet, s2?.readSet)
-    )
-      throw new RuntimeConfigFileServiceError(
-        'revision_conflict',
-        'Agent configuration changed.',
-        409
-      );
+    const current = await readAgent(actor, agentId);
+    if (current.revisionId !== revisionId || !isDeepStrictEqual(current.readSet, readSet))
+      throw new OperationError('revision_conflict', 'Agent configuration changed.', 409);
     const desired = resolveNativeEnvironment(manifest, defaults);
     const snapshot = input.manager.current();
     const reloaded = snapshot.agentManifests.find((agent) => agent.id === manifest.id);
@@ -209,8 +195,8 @@ export function createAgentNativeEnvironmentService(input: {
     }
     return AgentNativeEnvironmentResponseSchema.parse({
       agentId: manifest.id,
-      persistedRevision: source.file.revision,
-      ...(s2 ? { readSet: s2.readSet } : {}),
+      persistedRevision: revisionId,
+      readSet,
       defaults: defaults.values,
       overrides: manifest.runtime.environment ?? {},
       managedNames: Object.keys(defaults.values)
@@ -235,21 +221,18 @@ export function createAgentNativeEnvironmentService(input: {
     async update(actor: Actor, unsafeRequest: unknown) {
       const parsedRequest = UpdateAgentNativeEnvironmentRequestSchema.safeParse(unsafeRequest);
       if (!parsedRequest.success)
-        throw new RuntimeConfigFileServiceError(
-          'invalid_request',
-          'Agent environment update is invalid.',
-          400
-        );
+        throw new OperationError('invalid_request', 'Agent environment update is invalid.', 400);
       const request = parsedRequest.data;
-      const { source, manifest, s2 } = await readAgent(actor, request.fileId);
-      if (s2 && !request.readSet)
-        throw new RuntimeConfigFileServiceError(
+      const { key, manifest } = await readAgent(actor, request.agentId);
+      const reviewedReadSet = request.readSet;
+      if (!reviewedReadSet)
+        throw new OperationError(
           'config_read_set_required',
           'A reviewed readSet is required. Read the current Agent environment and approve the change again.',
           409
         );
-      if (s2 && request.readSet && request.readSet.expectedRevision !== request.expectedRevision)
-        throw new RuntimeConfigFileServiceError(
+      if (reviewedReadSet.expectedRevision !== request.expectedRevision)
+        throw new OperationError(
           'revision_conflict',
           'Agent configuration readSet does not match expectedRevision. Read the current Agent environment and approve the change again.',
           409
@@ -260,104 +243,78 @@ export function createAgentNativeEnvironmentService(input: {
         desired.imageDigest !== request.imageDigest ||
         desired.defaultsDigest !== request.defaultsDigest
       )
-        throw new RuntimeConfigFileServiceError(
+        throw new OperationError(
           'revision_conflict',
           'Agent configuration or image evidence changed.',
           409
         );
       for (const [name, value] of Object.entries(request.environment)) {
         if (isProtectedNativeEnvironmentName(name, manifest.runtime.adapter))
-          throw new RuntimeConfigFileServiceError(
+          throw new OperationError(
             'invalid_request',
             `The Agent sets the environment name ${name}, which OpenKit manages.`,
             400
           );
         if (typeof value === 'string' && pageBytesContainCredentialPattern(value))
-          throw new RuntimeConfigFileServiceError(
+          throw new OperationError(
             'review_required',
             `The environment name ${name} contains a credential in plain text.`,
             409
           );
       }
-      const next = AuthoredAgentConfigSchema.safeParse({
+      const next = AgentConfigV2Schema.safeParse({
         ...manifest,
         runtime: { ...manifest.runtime, environment: request.environment },
       });
       if (!next.success)
-        throw new RuntimeConfigFileServiceError(
-          'invalid_request',
-          'Agent environment update is invalid.',
-          400
-        );
+        throw new OperationError('invalid_request', 'Agent environment update is invalid.', 400);
       resolveNativeEnvironment(next.data, defaults);
       requireAdmin(actor);
-        const reviewedReadSet = request.readSet;
-        if (!reviewedReadSet)
-          throw new RuntimeConfigFileServiceError(
-            'config_read_set_required',
-            'A reviewed readSet is required. Read the current Agent environment and approve the change again.',
-            409
-          );
-        const nextV2 = AgentConfigV2Schema.safeParse({
-          ...s2.document,
-          runtime: { ...s2.document.runtime, environment: request.environment },
-        });
-        if (!nextV2.success)
-          throw new RuntimeConfigFileServiceError(
-            'invalid_request',
-            'Agent environment update is invalid.',
-            400
-          );
-        const applied = await getCoreStorageClient(input.dataRoot)
-          .write(coreTarget(input.dataRoot), configStorageOperations.ops.applyTextCore, {
-            key: s2.key,
-            expectedRevisionId: reviewedReadSet.expectedRevision,
-            targetGeneration: reviewedReadSet.targetGeneration,
-            expectedReadSet: reviewedReadSet,
-            text: JSON.stringify(nextV2.data),
-            remove: false,
-            rollbackSourceRevisionId: null,
-            approvedCandidateId: null,
-            requestId: randomUUID(),
-            reason: `Update native environment for Agent ${manifest.id}`,
-            actor: toStoragePolicyActor(actor),
-            actorRef: { kind: 'user', id: actor.userId },
-            caller: {
-              kind: 'user',
-              userId: actor.userId,
-              isDeploymentAdministrator: true,
-              closed: EMPTY_CLOSED_THREADS,
-            },
-            serverMode: input.mode === 'server',
-          })
-          .catch((error: unknown) => {
-            if (
-              (error instanceof StorageOperationRefusalError && error.code === 'conflict') ||
-              (error instanceof OperationError &&
-                (error.code === 'conflict' || error.code === 'config_revision_conflict'))
-            ) {
-              throw new RuntimeConfigFileServiceError(
-                'revision_conflict',
-                'Agent configuration, installation generation, or dependencies changed. Read the current Agent environment and approve the change again.',
-                409,
-                { cause: error }
-              );
-            }
-            if (error instanceof StorageOperationRefusalError) {
-              throw new OperationError(error.code, error.message, error.status, { cause: error });
-            }
-            throw error;
-          });
-        input.manager.publishCommittedConfigRevision(
-          s2.key,
-          applied.value.revision.document,
-          false,
-          {
-            revisionId: applied.value.revision.revisionId,
-            documentDigest: applied.value.revision.documentDigest,
+      const applied = await getCoreStorageClient(input.dataRoot)
+        .write(coreTarget(input.dataRoot), configStorageOperations.ops.applyTextCore, {
+          key,
+          expectedRevisionId: reviewedReadSet.expectedRevision,
+          targetGeneration: reviewedReadSet.targetGeneration,
+          expectedReadSet: reviewedReadSet,
+          text: JSON.stringify(next.data),
+          remove: false,
+          rollbackSourceRevisionId: null,
+          approvedCandidateId: null,
+          requestId: randomUUID(),
+          reason: `Update native environment for Agent ${manifest.id}`,
+          actor: toStoragePolicyActor(actor),
+          actorRef: { kind: 'user', id: actor.userId },
+          caller: {
+            kind: 'user',
+            userId: actor.userId,
+            isDeploymentAdministrator: true,
+            closed: EMPTY_CLOSED_THREADS,
+          },
+          serverMode: input.mode === 'server',
+        })
+        .catch((error: unknown) => {
+          if (
+            (error instanceof StorageOperationRefusalError && error.code === 'conflict') ||
+            (error instanceof OperationError &&
+              (error.code === 'conflict' || error.code === 'config_revision_conflict'))
+          ) {
+            throw new OperationError(
+              'revision_conflict',
+              'Agent configuration, installation generation, or dependencies changed. Read the current Agent environment and approve the change again.',
+              409,
+              { cause: error }
+            );
           }
-        );
-      return view(actor, request.fileId);
+          if (error instanceof StorageOperationRefusalError) {
+            throw new OperationError(error.code, error.message, error.status, { cause: error });
+          }
+          throw error;
+        });
+      input.manager.publishCommittedConfigRevision(key, applied.value.revision.document, false, {
+        revisionId: applied.value.revision.revisionId,
+        documentDigest: applied.value.revision.documentDigest,
+      });
+      return view(actor, request.agentId);
     },
   };
 }

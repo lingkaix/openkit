@@ -1,6 +1,6 @@
 import { ConfigEntityKeySchema } from '@openkit/config-schema';
 import type { WorkspaceCopy, WorkspaceRecords } from '../storage/workspace-copy.js';
-import { ALL_S2_CONFIG_KIND_DESCRIPTORS } from './config-service.js';
+import { ALL_S2_CONFIG_KIND_DESCRIPTORS } from './config-kind-registry.js';
 import type { ConfigSqlHandle } from './config-spine-contract.js';
 import { readConfigRevisionInTx } from './config-spine-sql.js';
 

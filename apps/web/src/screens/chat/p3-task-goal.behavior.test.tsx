@@ -1231,7 +1231,7 @@ describe('P3 New Task dialog', () => {
   it('explains why Model and Start Task are disabled when the server has no default Agent', async () => {
     const user = userEvent.setup();
     const reason =
-      'No default Worker is set. Name one as the Workspace default (workspace.defaultAgentId) or the server default (defaults.defaultAgentId in server.jsonc).';
+      'No default Worker is set. Name one as the Workspace default (workspace.defaultAgentId) or the server default (defaults.defaultAgentId in Server settings).';
     renderAt(
       '/needs-you',
       makeClient({

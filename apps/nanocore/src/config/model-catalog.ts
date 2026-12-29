@@ -1,4 +1,4 @@
-import { type ModelCatalog, ModelCatalogSchema } from '@openkit/config-schema';
+import type { ModelCatalog } from '@openkit/config-schema';
 import type { ModelMetadataSource, ProviderProfile } from './providers-loader.js';
 /** Projects exact catalog entries beneath profile leaves without modifying authored inputs. */
 export function extendProviderModelMetadata(

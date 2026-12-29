@@ -84,10 +84,7 @@ export interface LiveFacts
   extends Partial<
     Pick<
       Parameters<typeof createRuntimeConfigManager>[0],
-      | 'providerCredentialConfigured'
-      | 'readNanoHostResidentTurnLimit'
-      | 'readNanoHostSandboxCapacity'
-      | 'subscriptionAccounts'
+      'readNanoHostResidentTurnLimit' | 'readNanoHostSandboxCapacity'
     >
   > {
   /** Tells whether every configured model can answer now. */

@@ -44,6 +44,7 @@ describe('native environment configuration client', () => {
     const client = createOperationClient(
       createClientTransport({ baseUrl: 'http://127.0.0.1:9', fetch })
     );
+    expect(await client['runtime.agent-environment-read']({ agentId: view.agentId })).toEqual({
       ...view,
       applied: [
         {
@@ -65,11 +66,14 @@ describe('native environment configuration client', () => {
     const client = createOperationClient(
       createClientTransport({ baseUrl: 'http://127.0.0.1:9', fetch })
     );
+    expect(await client['runtime.agent-environment-read']({ agentId: view.agentId })).toEqual(view);
     expect(fetch.mock.calls[0]?.[0]).toBe(
       'http://127.0.0.1:9/api/app/operations/runtime.agent-environment-read'
     );
     const request = {
+      agentId: view.agentId,
       expectedRevision: digest,
+      readSet: { expectedRevision: digest, targetGeneration: digest, dependencies: [] },
       imageDigest: digest,
       defaultsDigest: digest,
       environment: { A: null, EMPTY: '' },

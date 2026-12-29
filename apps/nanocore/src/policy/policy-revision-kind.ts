@@ -1,5 +1,3 @@
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { checkWorkspacePolicyDocument } from '@openkit/config-schema';
 import {
   type ActorRef,
@@ -34,6 +32,7 @@ import {
   isCurrentDeploymentAdministratorInTx,
   resolveSessionDeploymentAdminTokenIdInTx,
 } from '../auth/identity-tx.js';
+import { loadBootConfig } from '../config/boot-config.js';
 import {
   type ConfigurationRevisionKind,
   defineConfigurationRevisionKind,
@@ -42,7 +41,6 @@ import {
   type RevisionScope,
   type StoredRevisionRecord,
 } from '../config/index.js';
-import { CoreModeSchema, resolveMode } from '../config/mode.js';
 import { OperationError } from '../operation-error-core.js';
 import type {
   EarlierRequest,
@@ -1740,6 +1738,7 @@ function createPolicyRevisionKindDefinition(
             400
           );
         }
+        const { mode } = loadBootConfig({ dataRoot, isEstablishedRoot: true }).launchView;
         if (
           mode === 'server' &&
           (input.actor.kind === 'local' || input.decidingActor?.kind === 'local')

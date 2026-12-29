@@ -141,8 +141,7 @@ afterEach(async () => {
   await fixture.close();
 });
 
-async function currentRuntimeConfig(
-) {
+async function currentRuntimeConfig() {
   return openRuntimeConfig({
     dataRoot: fixture.dataRoot,
     mode: 'local',
@@ -1056,8 +1055,7 @@ describe('the key of a provider', () => {
   /** A Core that runs: its configuration, its Gateway and what it tells an administrator. */
   const runningCore = async () => {
     const { dataRoot } = fixture;
-    const runtimeConfig = await currentRuntimeConfig((...asked) =>
-    );
+    const runtimeConfig = await currentRuntimeConfig();
     const services = {
       dataRoot,
       mode: 'server',

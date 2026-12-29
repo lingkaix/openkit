@@ -1,11 +1,13 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   AgentEnvironmentPackageSchema,
   AuthoredAgentConfigSchema,
   type GatewayConfig,
+  GatewayConfigV1Schema,
   type ModelPresetsConfig,
+  ProviderConfigV2Schema,
   type UserConfig,
   type WorkspaceConfig,
 } from '@openkit/config-schema';
@@ -20,6 +22,7 @@ import { resolveInternalRoleProfile } from '../internal-agents/profile-resolver.
 import { registerLocalSupplyProbe } from '../local-ai/supply.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { buildWorkerEnvironmentPackage } from '../runtime/worker-package.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import type { AuthoredAgentConfig } from './manifest.js';
 import {
   type AgentSetupResolverDependencies,
@@ -1088,11 +1091,15 @@ describe('explicit Codex Login setup metadata', () => {
     ]);
   });
 
-  it('starts a real Worker configuration for a single custom model without limit.output or modalities.input and reports informational setup diagnostics', () => {
+  it('starts a real Worker configuration for a single custom model without limit.output or modalities.input and reports informational setup diagnostics', async () => {
     const root = mkdtempSync(join(tmpdir(), 'openkit-worker-fields-'));
     try {
-        JSON.stringify({
-          schemaVersion: 1,
+      const manager = await openRuntimeConfig({ dataRoot: root, mode: 'local', hydrate: false });
+      manager.publishCommittedConfigRevision(
+        { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'custom-local' },
+        ProviderConfigV2Schema.parse({
+          schemaVersion: 2,
+          credentialSource: { kind: 'none' },
           id: 'custom-local',
           kind: 'custom',
           displayName: 'Custom Local',
@@ -1103,9 +1110,12 @@ describe('explicit Codex Login setup metadata', () => {
               limit: { context: 64_000 },
             },
           },
-        })
+        }),
+        false
       );
-        JSON.stringify({
+      manager.publishCommittedConfigRevision(
+        { scopeKind: 'server', ownerId: 'server', kind: 'gateway', instanceId: 'default' },
+        GatewayConfigV1Schema.parse({
           schemaVersion: 1,
           enabled: true,
           requiredFeatures: ['gateway.routing.v1'],
@@ -1124,23 +1134,25 @@ describe('explicit Codex Login setup metadata', () => {
               ],
             },
           ],
-        })
+        }),
+        false
       );
 
       // Save / load succeeds with informational notes (not warnings that block a Worker).
+      const snapshot = manager.current();
       expect(snapshot.diagnostics.filter((entry) => entry.severity !== 'info')).toEqual([]);
       const outputInfo = snapshot.diagnostics.find(
         (entry) => entry.code === 'gateway.model_defaulted_output_limit'
       );
       expect(outputInfo).toMatchObject({ severity: 'info' });
       expect(outputInfo?.message).toContain('16000');
-      expect(outputInfo?.message).toContain('DATA_ROOT/config/model-catalog.jsonc');
+      expect(outputInfo?.message).toContain('the model catalog');
       const inputInfo = snapshot.diagnostics.find(
         (entry) => entry.code === 'gateway.model_defaulted_text_only_input'
       );
       expect(inputInfo).toMatchObject({ severity: 'info' });
       expect(inputInfo?.message).toContain('text-only (["text"])');
-      expect(inputInfo?.message).toContain('DATA_ROOT/config/model-catalog.jsonc');
+      expect(inputInfo?.message).toContain('the model catalog');
 
       // Assistant uses the model with the same bounded contract.
       const assistant = resolveInternalRoleProfile({
@@ -1266,12 +1278,16 @@ describe('explicit Codex Login setup metadata', () => {
     }
   });
 
-  it('refuses Worker start when reachable members have no common input kind or lack text (naming members, kinds, and momentarily away state), while keeping Assistant usable and ignoring unreachable or settings-unavailable members', () => {
+  it('refuses Worker start when reachable members have no common input kind or lack text (naming members, kinds, and momentarily away state), while keeping Assistant usable and ignoring unreachable or settings-unavailable members', async () => {
     onTestFinished(() => registerLocalSupplyProbe(undefined));
     const root = mkdtempSync(join(tmpdir(), 'openkit-worker-modalities-'));
     try {
-        JSON.stringify({
-          schemaVersion: 1,
+      const manager = await openRuntimeConfig({ dataRoot: root, mode: 'local', hydrate: false });
+      manager.publishCommittedConfigRevision(
+        { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'custom-local' },
+        ProviderConfigV2Schema.parse({
+          schemaVersion: 2,
+          credentialSource: { kind: 'none' },
           id: 'custom-local',
           kind: 'custom',
           displayName: 'Custom Local',
@@ -1299,15 +1315,19 @@ describe('explicit Codex Login setup metadata', () => {
               modalities: { input: ['audio'] },
             },
           },
-        })
+        }),
+        false
       );
-        JSON.stringify({
-          schemaVersion: 1,
+      manager.publishCommittedConfigRevision(
+        { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'unkeyed-audio' },
+        ProviderConfigV2Schema.parse({
+          schemaVersion: 2,
+          credentialSource: { kind: 'vault-key', secretRef: 'vault://missing' },
           id: 'unkeyed-audio',
           kind: 'direct',
           displayName: 'Unkeyed Audio',
           baseUrl: 'https://audio.example/v1',
-          secretRef: 'vault://missing',
+
           models: ['audio-only'],
           modelMetadata: {
             'audio-only': {
@@ -1315,25 +1335,32 @@ describe('explicit Codex Login setup metadata', () => {
               modalities: { input: ['audio'] },
             },
           },
-        })
+        }),
+        false
       );
-        JSON.stringify({
-          schemaVersion: 1,
+      manager.publishCommittedConfigRevision(
+        { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'away-audio' },
+        ProviderConfigV2Schema.parse({
+          schemaVersion: 2,
+          credentialSource: { kind: 'local-backend', backendId: 'llama-cpp' },
           id: 'away-audio',
           kind: 'local',
           displayName: 'Away Audio',
           baseUrl: 'http://127.0.0.1:11435/v1',
           models: ['local-audio'],
-          extensions: { openkit: { localBackend: { backendId: 'llama-cpp' } } },
+
           modelMetadata: {
             'local-audio': {
               limit: { context: 64_000, output: 8_000 },
               modalities: { input: ['audio'] },
             },
           },
-        })
+        }),
+        false
       );
-        JSON.stringify({
+      manager.publishCommittedConfigRevision(
+        { scopeKind: 'server', ownerId: 'server', kind: 'gateway', instanceId: 'default' },
+        GatewayConfigV1Schema.parse({
           schemaVersion: 1,
           enabled: true,
           requiredFeatures: ['gateway.routing.v1'],
@@ -1442,7 +1469,8 @@ describe('explicit Codex Login setup metadata', () => {
               ],
             },
           ],
-        })
+        }),
+        false
       );
 
       registerLocalSupplyProbe(() => ({
@@ -1450,6 +1478,7 @@ describe('explicit Codex Login setup metadata', () => {
         reason: 'local_backend_unhealthy',
         baseUrl: null,
       }));
+      const snapshot = manager.current();
       expect(snapshot.diagnostics.filter((entry) => entry.severity === 'error')).toEqual([]);
       expect(snapshot.diagnostics).toContainEqual(
         expect.objectContaining({
@@ -1683,11 +1712,15 @@ describe('explicit Codex Login setup metadata', () => {
     }
   });
 
-  it('admits Worker setup for multi-route, nested, and manual models with unstated limit.output using one bounded default rule', () => {
+  it('admits Worker setup for multi-route, nested, and manual models with unstated limit.output using one bounded default rule', async () => {
     const root = mkdtempSync(join(tmpdir(), 'openkit-worker-multi-routes-'));
     try {
-        JSON.stringify({
-          schemaVersion: 1,
+      const manager = await openRuntimeConfig({ dataRoot: root, mode: 'local', hydrate: false });
+      manager.publishCommittedConfigRevision(
+        { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'custom-local' },
+        ProviderConfigV2Schema.parse({
+          schemaVersion: 2,
+          credentialSource: { kind: 'none' },
           id: 'custom-local',
           kind: 'custom',
           displayName: 'Custom Local',
@@ -1704,9 +1737,12 @@ describe('explicit Codex Login setup metadata', () => {
             'uncatalogued/known-8k': { limit: { context: 64_000, output: 8_000 } },
             'uncatalogued/known-4k': { limit: { context: 64_000, output: 4_000 } },
           },
-        })
+        }),
+        false
       );
-        JSON.stringify({
+      manager.publishCommittedConfigRevision(
+        { scopeKind: 'server', ownerId: 'server', kind: 'gateway', instanceId: 'default' },
+        GatewayConfigV1Schema.parse({
           schemaVersion: 1,
           enabled: true,
           requiredFeatures: ['gateway.routing.v1'],
@@ -1800,9 +1836,11 @@ describe('explicit Codex Login setup metadata', () => {
               ],
             },
           ],
-        })
+        }),
+        false
       );
 
+      const snapshot = manager.current();
       const checkWorker = (modelId: string) =>
         resolveAgentSetup(
           agentConfig({

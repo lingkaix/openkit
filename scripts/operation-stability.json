@@ -1252,30 +1252,30 @@
     },
     "runtime.file-create": {
       "stability": "release-coupled",
-      "state": "active"
+      "state": "retired"
     },
     "runtime.file-delete": {
       "stability": "release-coupled",
-      "state": "active"
+      "state": "retired"
     },
     "runtime.file-list": {
       "stability": "settled",
-      "state": "active",
+      "state": "retired",
       "digest": "sha256:1fe0c12ec686800c3fd6e96c7b43c82bee567a1442da8f145371a8b8e7fba12f"
     },
     "runtime.file-read": {
       "stability": "settled",
-      "state": "active",
+      "state": "retired",
       "digest": "sha256:d6677af79432005df2075f279aae566d3cdb29377ab4413b5e702de9c685adf4"
     },
     "runtime.file-update": {
       "stability": "settled",
-      "state": "active",
+      "state": "retired",
       "digest": "sha256:ce43d9c0a0c9ae979c1ee7a3f5aeb7e78a3f830eedadb29bccc6fd6b789af09b"
     },
     "runtime.reload": {
       "stability": "settled",
-      "state": "active",
+      "state": "retired",
       "digest": "sha256:e567b3e24852f954bed57b431fbdc5a628356a0dc0817695a0c573a9bdaa4857"
     },
     "runtime.schemas": {
@@ -1288,7 +1288,7 @@
     },
     "runtime.validate": {
       "stability": "settled",
-      "state": "active",
+      "state": "retired",
       "digest": "sha256:d8adf458c4eddaa6c086a697293656569145da7507d609d049d14838c840e617"
     },
     "scheduler.cancel": {

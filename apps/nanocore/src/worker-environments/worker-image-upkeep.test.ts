@@ -1,14 +1,14 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   type AgentConfigV2,
   AgentConfigV2Schema,
   AuthoredAgentConfigSchema,
+  ServerRuntimeConfigV1Schema,
 } from '@openkit/config-schema';
 import { afterEach, expect, it, vi } from 'vitest';
 import { agentKindDescriptor } from '../config/config-kind-descriptors.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { createDiagnosticsOperationImplementations } from '../diagnostics/diagnostics-operations.js';
 import type { PairedWorkerImage } from '../diagnostics/release-identity.js';
 import { reportWorkerImageNotice } from '../diagnostics/setup.js';
@@ -333,13 +333,18 @@ it.each([true, false])(
   }
 );
 
-it('keeps published notices across reload only for continuous Agent and image selections', async () => {
+it('keeps published notices across publication only for continuous Agent and image selections', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-image-reload-'));
   try {
+    const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
+    const save = (id: string, ref: string, manager = runtimeConfig) =>
+      manager.publishCommittedConfigRevision(
+        { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: id },
+        { ...agentV2Snapshot(ref).document, id },
+        false
+      );
     save('first', old);
     save('second', old);
-    const reload = async () => {
-    };
     const notices = async (root = dataRoot, manager = runtimeConfig) => {
       const setup = createDiagnosticsOperationImplementations({
         dataRoot: root,
@@ -385,21 +390,32 @@ it('keeps published notices across reload only for continuous Agent and image se
     const published = await notices();
     expect(published.map((entry) => entry.agentId).sort()).toEqual(['first', 'second']);
     const otherRoot = join(dataRoot, 'other');
+    const other = await openRuntimeConfig({ dataRoot: otherRoot, mode: 'local', hydrate: false });
+    save('first', old, other);
     expect(other.current().agentManifests.map((agent) => agent.id)).toEqual(['first']);
     expect(await notices(otherRoot, other)).toEqual([]);
 
     const previous = runtimeConfig.current().agentManifests[0];
-    await reload();
+    runtimeConfig.publishCommittedConfigRevision(
+      { scopeKind: 'server', ownerId: 'server', kind: 'server.runtime', instanceId: 'default' },
+      ServerRuntimeConfigV1Schema.parse({ schemaVersion: 1, security: { pauseAgentWork: true } }),
+      false
+    );
+    save('first', old);
+    save('second', old);
     expect(runtimeConfig.current().agentManifests[0]).not.toBe(previous);
     expect(await notices()).toEqual(published);
 
     save('first', target);
-    await reload();
+    runtimeConfig.publishCommittedConfigRevision(
+      { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'second' },
+      null,
+      true
+    );
     expect(runtimeConfig.current().agentManifests.map((agent) => agent.id)).toEqual(['first']);
     expect(await notices()).toEqual([]);
     save('first', old);
     save('second', old);
-    await reload();
     expect(runtimeConfig.current().agentManifests).toHaveLength(2);
     expect(await notices()).toEqual([]);
   } finally {
@@ -522,8 +538,13 @@ it('reports an unavailable Host for older distribution images, not the current i
       old,
       `${repository}@${old}`,
     ];
+    const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
     for (const [i, ref] of refs.entries()) {
-        JSON.stringify({ ...agentWithImage(ref), id: `agent_${i}` })
+      const id = `agent_${i}`;
+      runtimeConfig.publishCommittedConfigRevision(
+        { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: id },
+        { ...agentV2Snapshot(ref).document, id },
+        false
       );
     }
     vi.spyOn(defaults, 'readWorkerImageEnvironmentOffMain').mockResolvedValue(settled(old));

@@ -9,7 +9,7 @@ import {
 } from '@openkit/protocol';
 import { z } from 'zod';
 import type { OperationDefinition } from './operation-contract.js';
-import { RuntimeConfigReloadResponseSchema } from './runtime-config.js';
+import { RuntimeConfigReloadSummarySchema } from './runtime-config.js';
 
 /** Exact replacement, last-revoke empty boundary, or explicit removal captured for human review. */
 export const WorkspaceResourcePolicyTermsSchema = z
@@ -102,7 +102,7 @@ export const RESOURCE_POLICY_OPERATION_DEFINITIONS = {
       workspaceId: WorkspaceIdSchema,
       threadId: ThreadIdSchema,
       savedRevision: z.string().nullable(),
-      reloadStatus: RuntimeConfigReloadResponseSchema.shape.status,
+      reloadStatus: RuntimeConfigReloadSummarySchema.shape.status,
     }),
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
     scope: {

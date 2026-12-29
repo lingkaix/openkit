@@ -56,6 +56,7 @@ import {
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
 import { reviewedStorageRestore } from '../test-support/confirmed-workspace-restore.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { createDataRootAdminOperationImplementations } from '../workspace/data-root-admin-operations.js';
 import {
   ServerWorkspaceBackupManifestSchema,
@@ -2697,6 +2698,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     const catalogOps = createCatalogOperationImplementations({
       dataRoot,
+      runtimeConfig: await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false }),
     });
     const runCatalog = <T>(fn: () => Promise<T>) =>
       withWorkerWorkspaceMembership(

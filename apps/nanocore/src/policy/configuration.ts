@@ -25,7 +25,7 @@ import {
 } from '../auth/identity-storage.js';
 import { readMcpToolSchemaSnapshotOffMain } from '../capability/gateway-storage.js';
 import type { CoreMode } from '../config/mode.js';
-import { RuntimeConfigFileServiceError } from '../config/runtime-config-files.js';
+import { OperationError } from '../operation-error-core.js';
 import {
   OPENKIT_GENERATIVE_MCP_ID,
   OPENKIT_WORK_MCP_ID,
@@ -253,14 +253,10 @@ export async function preparePolicyConfiguration(input: {
   requireAdministratorOperation(input.coreDb, input.actor, 'workspace.configure');
   const active = await readActiveServerPolicyOffMain(input.coreDb.dataRoot, CORE_CALLER);
   if (!active.initialized || !active.headRevisionId || !active.document) {
-    throw new RuntimeConfigFileServiceError(
-      'policy_admission_unavailable',
-      'Server Policy is unavailable.',
-      503
-    );
+    throw new OperationError('policy_admission_unavailable', 'Server Policy is unavailable.', 503);
   }
   if (active.headRevisionId !== input.request.expectedRevision) {
-    throw new RuntimeConfigFileServiceError(
+    throw new OperationError(
       'config_revision_conflict',
       'Policy configuration base revision changed.',
       409
@@ -269,7 +265,7 @@ export async function preparePolicyConfiguration(input: {
   const currentDocument = validatePolicyDocument(active.document);
   const proposed = PolicyDocumentV1Schema.parse(input.request.changes.proposed);
   if (!isStandingPolicyDocument(proposed))
-    throw new RuntimeConfigFileServiceError(
+    throw new OperationError(
       'policy_goal_owner_required',
       'Goal-domain changes require their Goal owner.',
       409
@@ -335,23 +331,19 @@ export async function preparePolicyConfiguration(input: {
   });
   const shippedDefaults = shipped ? endShippedDefaults(prepared.document) : undefined;
   if (prepared.classification === 'unchanged' && !shipped)
-    throw new RuntimeConfigFileServiceError(
-      'configuration_changes_required',
-      'Policy changes are required.',
-      409
-    );
+    throw new OperationError('configuration_changes_required', 'Policy changes are required.', 409);
   const changedIds = new Set([...prepared.diff.added, ...prepared.diff.changed]);
   for (const statement of prepared.document.statements) {
     const group = changedIds.has(statement.id) ? groupWithoutSwitch(statement) : null;
     if (group)
-      throw new RuntimeConfigFileServiceError(
+      throw new OperationError(
         'policy_switch_not_offered',
         `The group "${group}" has no switch, because Core ends and recovers the work of agents through it. Leave the statement "${statement.id}" out.`,
         409
       );
     const retired = changedIds.has(statement.id) ? retiredSwitchGroup(statement) : null;
     if (retired)
-      throw new RuntimeConfigFileServiceError(
+      throw new OperationError(
         'policy_switch_not_offered',
         `The group "${retired.group}" is retired; use "${retired.closes}" instead. Remove the statement "${statement.id}" to clear the old switch.`,
         409
@@ -509,7 +501,7 @@ export async function preparePolicyConfiguration(input: {
             : await readMcpTools(resource.workspaceId, resource.serverId);
       if (!tools?.some((tool) => tool.name === resource.toolName)) {
         if (statement.effect !== 'prohibit' && statement.effect !== 'require_approval')
-          throw new RuntimeConfigFileServiceError(
+          throw new OperationError(
             'policy_mcp_tool_unobserved',
             'MCP Tool has no admitted schema observation.',
             409
@@ -583,14 +575,14 @@ export async function preparePolicyConfiguration(input: {
       effectivePolicyStatementDigest(content(previous), currentDocument) !==
         effectivePolicyStatementDigest(content(binding), prepared.document)
     )
-      throw new RuntimeConfigFileServiceError(
+      throw new OperationError(
         'policy_shadow_evidence_required',
         'Agent activation requires exact prior shadow evidence.',
         409
       );
     const anchor = binding.lifetime.anchor;
     if (anchor.owner.kind !== 'workspace')
-      throw new RuntimeConfigFileServiceError(
+      throw new OperationError(
         'policy_shadow_evidence_required',
         'Agent activation requires exact prior shadow evidence.',
         409
@@ -615,7 +607,7 @@ export async function preparePolicyConfiguration(input: {
         )
     );
     if (!completed)
-      throw new RuntimeConfigFileServiceError(
+      throw new OperationError(
         'policy_shadow_evidence_required',
         'Agent activation requires exact prior shadow evidence.',
         409
@@ -633,11 +625,7 @@ export async function preparePolicyConfiguration(input: {
     });
     const serverPolicy = { document: prepared.document, now: nowMs };
     if (!usableAdmins.some((admin) => canPersonChangePolicy({ ...admin, serverPolicy }))) {
-      throw new RuntimeConfigFileServiceError(
-        'policy_no_administrator_left',
-        POLICY_ADMIN_LOCKOUT_REFUSAL,
-        409
-      );
+      throw new OperationError('policy_no_administrator_left', POLICY_ADMIN_LOCKOUT_REFUSAL, 409);
     }
   }
 
@@ -715,7 +703,7 @@ export async function preparePolicyConfiguration(input: {
     validation: 'valid',
   });
   if (input.candidate && policyDigest(input.candidate) !== policyDigest(proposal))
-    throw new RuntimeConfigFileServiceError(
+    throw new OperationError(
       'configuration_candidate_conflict',
       'Policy candidate changed during revalidation.',
       409

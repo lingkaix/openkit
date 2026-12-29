@@ -186,15 +186,51 @@ function createRelayStandIn(options = {}) {
       turnId: 'turn_opencode',
     },
   ];
-  let configExists = false;
   let revision = 1;
-  let configContent = JSON.stringify({
-    workspace: { name: 'Relay Workspace', roots: [] },
-    extensions: { sentinel: 'preserve' },
-  });
+  let document = { schemaVersion: 2, agents: [], extensions: { sentinel: 'preserve' } };
   let defaultAgentId = null;
   const configCalls = [];
+  const key = {
+    scopeKind: 'workspace',
+    ownerId: workspaceId,
+    kind: 'workspace.settings',
+    instanceId: 'default',
+  };
   const configuration = {
+    'config.read': async (input) => {
+      assert.deepEqual(input.key, key);
+      configCalls.push({ operation: 'read' });
+      return {
+        document,
+        currentRevisionId: String(revision),
+        targetGeneration: 'generation',
+        readSet: {
+          expectedRevision: String(revision),
+          targetGeneration: 'generation',
+          dependencies: [],
+        },
+      };
+    },
+    'config.validate': async (input) => {
+      assert.deepEqual(input.key, key);
+      configCalls.push({ operation: 'validate' });
+      return { valid: true };
+    },
+    'config.apply': async (input) => {
+      assert.deepEqual(input.key, key);
+      assert.equal(input.expectedRevisionId, String(revision));
+      assert.equal(input.expectedReadSet.expectedRevision, String(revision));
+      document = JSON.parse(input.text);
+      assert.deepEqual(document.extensions, { sentinel: 'preserve' });
+      assert.deepEqual(document.agents, []);
+      configCalls.push({ operation: 'apply', expectedRevision: input.expectedRevisionId });
+      defaultAgentId = document.defaultAgentId;
+      selectedTurn = turns.find((turn) => turn.agentId === defaultAgentId) ?? selectedTurn;
+      return {
+        outcome: options.failActivation ? 'rejected' : 'active',
+        revisionId: String(++revision),
+      };
+    },
   };
   let selectedTurn = turns[0];
 
@@ -853,21 +889,11 @@ describe('worker Responses relay real-provider L3 test policy', () => {
       ]);
       assert.deepEqual(
         standIn.configCalls.map((call) => call.operation),
-        [
-          'createFile',
-          'getFile',
-          'updateFile',
-          'reload',
-          'getFile',
-          'getFile',
-          'updateFile',
-          'reload',
-          'getFile',
-        ]
+        ['read', 'validate', 'apply', 'read', 'read', 'validate', 'apply', 'read']
       );
       assert.deepEqual(
         standIn.configCalls
-          .filter((call) => call.operation === 'updateFile')
+          .filter((call) => call.operation === 'apply')
           .map((call) => call.expectedRevision),
         ['1', '2']
       );
@@ -997,21 +1023,11 @@ describe('worker Responses relay real-provider L3 test policy', () => {
       assert.equal(result.status, 'passed');
       assert.deepEqual(
         standIn.configCalls.map((call) => call.operation),
-        [
-          'createFile',
-          'getFile',
-          'updateFile',
-          'reload',
-          'getFile',
-          'getFile',
-          'updateFile',
-          'reload',
-          'getFile',
-        ]
+        ['read', 'validate', 'apply', 'read', 'read', 'validate', 'apply', 'read']
       );
       assert.deepEqual(
         standIn.configCalls
-          .filter((call) => call.operation === 'updateFile')
+          .filter((call) => call.operation === 'apply')
           .map((call) => call.expectedRevision),
         ['1', '2']
       );

@@ -2298,42 +2298,30 @@ export function createVaultOperationImplementations(dependencies: {
         );
       }
 
-      let currentSecretRef: string | null;
-      let selectedRevisionId: string | undefined;
-      let providerKeyBinding:
-        | {
-            readonly providerId: string;
-            readonly expectedRevisionId: string;
-            readonly expectedSecretRef: string;
-          }
-        | undefined;
-        let head: Awaited<ReturnType<typeof readServerProviderKeyHeadOffMain>>;
-        try {
-          head = await readServerProviderKeyHeadOffMain(coreDb.dataRoot, providerId);
-        } catch (error) {
-          if (
-            error instanceof OperationError &&
-            (error.storageCheck === 'provider-config-tables-missing' ||
-              error.storageCheck === 'provider-config-body-invalid')
-          ) {
-            return providerApiKeyError(
-              c,
-              'Provider profile configuration is invalid.',
-              'provider_configuration_invalid',
-              409,
-              'failed',
-              error
-            );
-          }
-          throw error;
+      let head: Awaited<ReturnType<typeof readServerProviderKeyHeadOffMain>>;
+      try {
+        head = await readServerProviderKeyHeadOffMain(coreDb.dataRoot, providerId);
+      } catch (error) {
+        if (
+          error instanceof OperationError &&
+          (error.storageCheck === 'provider-config-tables-missing' ||
+            error.storageCheck === 'provider-config-body-invalid')
+        ) {
+          return providerApiKeyError(
+            c,
+            'Provider profile configuration is invalid.',
+            'provider_configuration_invalid',
+            409,
+            'failed',
+            error
+          );
         }
-        if (!head) {
-          return providerApiKeyError(c, 'Provider profile not found.', 'provider_not_found', 404);
-        }
-        selectedRevisionId = head.revisionId;
-        currentSecretRef = head.secretRef ?? null;
-
-      if (currentSecretRef !== expectedSecretRef) {
+        throw error;
+      }
+      if (!head) {
+        return providerApiKeyError(c, 'Provider profile not found.', 'provider_not_found', 404);
+      }
+      if ((head.secretRef ?? null) !== expectedSecretRef) {
         return providerApiKeyError(
           c,
           `The secret reference for provider "${providerId}" changed. Reload the provider before saving the API key.`,
@@ -2356,13 +2344,11 @@ export function createVaultOperationImplementations(dependencies: {
           400
         );
       }
-      if (authority === 's2-sqlite' && selectedRevisionId) {
-        providerKeyBinding = {
-          providerId,
-          expectedRevisionId: selectedRevisionId,
-          expectedSecretRef,
-        };
-      }
+      const providerKeyBinding = {
+        providerId,
+        expectedRevisionId: head.revisionId,
+        expectedSecretRef,
+      };
       const release = reserveProviderKeyWrite(dataRoot, expectedSecretRef);
       if (!release) {
         return providerApiKeyError(
@@ -2440,7 +2426,7 @@ export function createVaultOperationImplementations(dependencies: {
                     ownerScope: 'server',
                     referenceId,
                     secretKind: 'provider-api-key',
-                    ...(providerKeyBinding ? { providerKeyBinding } : {}),
+                    providerKeyBinding,
                   },
                   c
                 );
@@ -2486,7 +2472,7 @@ export function createVaultOperationImplementations(dependencies: {
                   currentVersion,
                   expectedWriterGeneration: vaultCredentialWriterOf(reference).generation,
                   referenceId,
-                  ...(providerKeyBinding ? { providerKeyBinding } : {}),
+                  providerKeyBinding,
                 },
                 c,
                 reference

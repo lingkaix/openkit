@@ -1,21 +1,13 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { GatewayConfigV1Schema, ProviderProfileSchema } from '@openkit/config-schema';
+import { describe, expect, it, vi } from 'vitest';
 import { executeGatewayPlan, planLogicalModel } from '../llm/gateway-execution.js';
 import { resolveLogicalModelCatalog } from '../llm/logical-models.js';
-import { createRuntimeConfigManager, loadRuntimeConfig } from './runtime-config.js';
+import { ProviderRegistry } from '../providers/registry.js';
 
-const roots: string[] = [];
-afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
-});
-
-/** Authored files include one catalogued model and one model whose metadata disappeared. */
-function fixture() {
-  const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-context-isolation-'));
-  roots.push(dataRoot);
-    JSON.stringify({
+/** Keep a healthy sibling when another model has no metadata. */
+function fixture(context?: number) {
+  const providerRegistry = new ProviderRegistry([
+    ProviderProfileSchema.parse({
       schemaVersion: 1,
       id: 'mixed',
       displayName: 'Mixed metadata',
@@ -23,45 +15,36 @@ function fixture() {
       vendor: 'openrouter',
       baseUrl: 'http://127.0.0.1:9/v1',
       models: ['openai/gpt-5.1', 'handwritten/metadata-lost'],
-    })
-  );
-    JSON.stringify({
-      schemaVersion: 1,
-      enabled: true,
-      defaultLogicalModelId: 'healthy',
-      requiredFeatures: ['gateway.routing.v1'],
-      logicalModels: ['healthy', 'metadata-lost'].map((id) => ({
-        id,
-        displayName: id,
-        contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
-        routes: [
-          {
-            id: 'primary',
-            providerProfileId: 'mixed',
-            providerModel: id === 'healthy' ? 'openai/gpt-5.1' : 'handwritten/metadata-lost',
-          },
-        ],
-      })),
-    })
-  );
-  return dataRoot;
+
+      ...(context === undefined
+        ? {}
+        : { modelMetadata: { 'handwritten/metadata-lost': { limit: { context } } } }),
+    }),
+  ]);
+  const gatewayConfig = GatewayConfigV1Schema.parse({
+    schemaVersion: 1,
+    enabled: true,
+    defaultLogicalModelId: 'healthy',
+    requiredFeatures: ['gateway.routing.v1'],
+    logicalModels: ['healthy', 'metadata-lost'].map((id) => ({
+      id,
+      displayName: id,
+      contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+      routes: [
+        {
+          id: 'primary',
+          providerProfileId: 'mixed',
+          providerModel: id === 'healthy' ? 'openai/gpt-5.1' : 'handwritten/metadata-lost',
+        },
+      ],
+    })),
+  });
+  return resolveLogicalModelCatalog(gatewayConfig, providerRegistry);
 }
 
-describe('unknown model context isolation (T5)', () => {
-  it('admits a mixed profile with a warning and refuses only the unroutable model before dispatch', async () => {
-    const dataRoot = fixture();
-    expect(snapshot.diagnostics).toContainEqual(
-      expect.objectContaining({
-        code: 'provider.unknown_model_context',
-        severity: 'warning',
-      })
-    );
-    expect(snapshot.diagnostics.filter((row) => row.severity === 'error')).toEqual([]);
-    const manager = createRuntimeConfigManager({ dataRoot, initialSnapshot: snapshot });
-    const models = resolveLogicalModelCatalog(
-      manager.current().gatewayConfig,
-      manager.current().providerRegistry
-    );
+describe('unknown model context isolation', () => {
+  it('dispatches the healthy route and refuses the model without context before dispatch', async () => {
+    const models = fixture();
     const healthy = models.find((model) => model.id === 'healthy')!;
     const unavailable = models.find((model) => model.id === 'metadata-lost')!;
     expect(healthy.routes[0]).toMatchObject({ available: true, unavailableReason: null });
@@ -92,19 +75,8 @@ describe('unknown model context isolation (T5)', () => {
   });
 
   it('continues rejecting a known context bound that cannot fit its authored compaction policy', () => {
-    const dataRoot = fixture();
-      JSON.stringify({
-        schemaVersion: 1,
-        id: 'mixed',
-        displayName: 'Mixed metadata',
-        kind: 'custom',
-        vendor: 'openrouter',
-        models: ['openai/gpt-5.1', 'handwritten/metadata-lost'],
-        modelMetadata: { 'handwritten/metadata-lost': { limit: { context: 7_000 } } },
-      })
-    );
-    expect(loadRuntimeConfig(dataRoot, { version: 1 }).diagnostics).toContainEqual(
-      expect.objectContaining({ code: 'gateway.invalid_logical_model', severity: 'error' })
+    expect(() => fixture(7_000)).toThrow(
+      'Logical model context management exceeds a route limit: metadata-lost.'
     );
   });
 });

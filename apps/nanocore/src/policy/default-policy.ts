@@ -435,8 +435,7 @@ const ENTRY_CLASS_RULES = [
   entryClassRule('owner-entry', ['token.set-delegation'], ['session-or-admin-bearer']),
 ] as const;
 
-export const RUNTIME_FILE_SUPPLY_BY_KIND = [
-] as const satisfies readonly ApiOperationId[];
+export const RUNTIME_FILE_SUPPLY_BY_KIND = [] as const satisfies readonly ApiOperationId[];
 
 /** Operations whose entry-class rules depend on input fields inside `entryClasses`. */
 const CONDITIONAL_ENTRY_CLASS_OPERATION_IDS = [

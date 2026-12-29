@@ -1,279 +1,22 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { EMPTY_BUILD_CONTEXT_DIGEST, EMPTY_BUILD_CONTEXT_REF } from '@openkit/config-schema';
+import {
+  AgentConfigV2Schema,
+  EMPTY_BUILD_CONTEXT_DIGEST,
+  EMPTY_BUILD_CONTEXT_REF,
+  GatewayConfigV1Schema,
+  InternalRolesConfigV1WriteSchema,
+  ModelCatalogConfigV1Schema,
+  ModelPresetsConfigV1Schema,
+  ProviderConfigV2Schema,
+  ServerRuntimeConfigV1Schema,
+  UserPreferencesConfigV1Schema,
+} from '@openkit/config-schema';
+import { describe, expect, it } from 'vitest';
+import { modelCatalogKindDescriptor } from './config-kind-descriptors.js';
 
-import { afterEach, describe, expect, it } from 'vitest';
-
-import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
-import { parseAgentManifestsFromEntries } from './agents-loader.js';
-import { openKitConfigPath, parseOpenKitConfigWithDiagnosticsFromText } from './openkit-config.js';
-
-const dataRoots: string[] = [];
-
-
-afterEach(() => {
-  for (const root of dataRoots.splice(0)) rmSync(root, { recursive: true, force: true });
-});
-
-function authoredFile(relativePath: string, content: string): { dataRoot: string; path: string } {
-  const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-tolerance-'));
-  dataRoots.push(dataRoot);
-  const path = join(dataRoot, relativePath);
-  return { dataRoot, path };
-}
-
-describe('authored configuration tolerance', () => {
-  it('reports ignored Gateway routing keys through file validation without exposing values', () => {
-    const content = JSON.stringify({
-      schemaVersion: 1,
-      requiredFeatures: ['gateway.routing.v1'],
-      logicalModels: [
-        {
-          id: 'retained',
-          displayName: 'Retained',
-          routing: { strategy: 'order', futureStrategy: 'private-canary' },
-          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
-          routes: [{ id: 'missing-route', providerProfileId: 'missing', providerModel: 'model' }],
-        },
-      ],
-    });
-    const { dataRoot, path } = authoredFile('config/gateway.jsonc', content);
-    const validation = files.validate({ files: [{ id: 'gateway.jsonc', content }], mode: 'safe' });
-    expect(validation.valid).toBe(true);
-    expect(validation.diagnostics).toContainEqual(
-      expect.objectContaining({
-        code: 'authored_config.unknown_key',
-        severity: 'warning',
-        jsonPath: '$.logicalModels[0].routing.futureStrategy',
-      })
-    );
-    expect(JSON.stringify(validation.diagnostics)).not.toContain('private-canary');
-    expect(readFileSync(path, 'utf8')).toBe(content);
-  });
-
-  it.each([
-    'environmnt',
-    'credentials',
-    'credentialRef',
-    'credentialDeclarations',
-    'token',
-    'process',
-  ])(
-    'reports stripped Agent runtime keys through loader, snapshot and file diagnostics for %s without warning about variable names',
-    (key) => {
-      const authored = {
-        schemaVersion: 1,
-        id: 'agent_future',
-        displayName: 'Future',
-        models: { preferredLogicalModelId: 'reasoning', allowedLogicalModelIds: ['reasoning'] },
-        runtime: {
-          kind: 'pi',
-          adapter: 'pi',
-          image: { kind: 'reference', ref: 'test:image', pullPolicy: 'never' },
-          binaries: [{ id: 'shim', path: '/usr/local/bin/shim' }],
-          environment: { PUBLIC: '', environmnt: 'legitimate variable name' },
-          [key]: { SETTING: 'canary-ignored-value' },
-          'future.note': 'canary-ignored-value',
-        },
-      };
-      const content = JSON.stringify(authored);
-      const { dataRoot, path } = authoredFile('config/agents/future.agent.jsonc', content);
-      const loaded = loadAgentManifests(dataRoot);
-      expect(loaded.manifests[0]?.runtime.environment).toEqual(authored.runtime.environment);
-      expect(loaded.manifests[0]?.runtime).not.toHaveProperty(key);
-      expect(loaded.diagnostics).toEqual([
-        expect.objectContaining({
-          severity: 'warning',
-          path,
-          agentId: 'agent_future',
-          message: `Unknown configuration key "${key}" at $.runtime.${key} was ignored.`,
-        }),
-        expect.objectContaining({
-          severity: 'warning',
-          path,
-          message:
-            'Unknown configuration key "future.note" at $.runtime["future.note"] was ignored.',
-        }),
-      ]);
-      const warnings = manager
-        .current()
-        .diagnostics.filter((diagnostic) => diagnostic.severity === 'warning');
-      expect(warnings).toHaveLength(2);
-      expect(warnings).toEqual(
-        loaded.diagnostics.map(({ code, message, severity }) => ({
-          code,
-          message,
-          severity,
-          source: 'config/agents/future.agent.jsonc',
-        }))
-      );
-      const validation = files.validate({
-        files: [{ id: 'agents/future.agent.jsonc', content }],
-        mode: 'safe',
-      });
-      expect(validation.valid).toBe(true);
-      expect(validation.diagnostics).toEqual([
-        expect.objectContaining({
-          severity: 'warning',
-          source: 'agents/future.agent.jsonc',
-          jsonPath: `$.runtime.${key}`,
-        }),
-        expect.objectContaining({
-          severity: 'warning',
-          source: 'agents/future.agent.jsonc',
-          jsonPath: '$.runtime["future.note"]',
-        }),
-      ]);
-      expect(JSON.stringify([...loaded.diagnostics, ...validation.diagnostics])).not.toContain(
-        'canary-ignored-value'
-      );
-    }
-  );
-
-  it('loads an unknown optional Server key, reports its location, and preserves authored bytes on edit', async () => {
-    const content =
-      '{\n  "schemaVersion": 1,\n  "mode": "server",\n  "futureDisplayHint": "compact" // newer release\n}\n';
-    const { dataRoot, path } = authoredFile('config/server.jsonc', content);
-
-    const loaded = loadOpenKitConfigWithDiagnostics(dataRoot);
-    expect(loaded.config).toMatchObject({ schemaVersion: 1, mode: 'server' });
-    expect(loaded.config).not.toHaveProperty('futureDisplayHint');
-    expect(loaded.diagnostics).toEqual([
-      expect.objectContaining({
-        severity: 'warning',
-        message: expect.stringMatching(/futureDisplayHint.*\$|\$.*futureDisplayHint/),
-      }),
-    ]);
-
-    expect(manager.current().diagnostics).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          severity: 'warning',
-          source: 'DATA_ROOT/config/server.jsonc',
-          message: expect.stringContaining('futureDisplayHint'),
-        }),
-      ])
-    );
-    const revision = files.readFile('server.jsonc').file.revision;
-    const validation = files.validate({ files: [{ id: 'server.jsonc', content }], mode: 'safe' });
-    expect(validation.valid).toBe(true);
-    expect(
-      validation.diagnostics.filter((diagnostic) =>
-        diagnostic.message.includes('futureDisplayHint')
-      )
-    ).toEqual([expect.objectContaining({ fileId: 'server.jsonc', severity: 'warning' })]);
-    expect(
-      (
-        await files.updateFile({
-          id: 'server.jsonc',
-          kind: 'server',
-          content,
-          expectedRevision: revision,
-        })
-      ).diagnostics
-    ).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          severity: 'warning',
-          message: expect.stringContaining('futureDisplayHint'),
-        }),
-      ])
-    );
-    expect(readFileSync(path, 'utf8')).toBe(content);
-  });
-
-  it('keeps unknown authority keys and unsupported declared features blocking', () => {
-    const { dataRoot, path } = authoredFile(
-      'config/server.jsonc',
-      JSON.stringify({ schemaVersion: 1, auth: { futureSignupRule: true } })
-    );
-    expect(() => loadOpenKitConfigWithDiagnostics(dataRoot)).toThrow(/futureSignupRule/);
-
-      path,
-      JSON.stringify({ schemaVersion: 1, requiredFeatures: ['future.config.rule'] })
-    );
-    expect(() => loadOpenKitConfigWithDiagnostics(dataRoot)).toThrow(/future\.config\.rule/);
-  });
-
-  it('loads unknown personal preference keys with located warnings', () => {
-    const { dataRoot } = authoredFile(
-      'users/usr_00000000-0000-7e68-be9b-ac7521cb7be0/config/user.jsonc',
-      JSON.stringify({
-        schemaVersion: 1,
-        workspaces: [
-          {
-            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-            futurePreference: 'quiet',
-            internalRoles: [{ roleId: 'assistant', futureRolePreference: 'quiet' }],
-          },
-        ],
-      })
-    );
-
-    expect(snapshot.userConfigs[0]?.config.workspaces[0]?.workspaceId).toBe(
-      'ws_00000000-0000-7000-8000-000000000001'
-    );
-    for (const [source, key, location] of [
-      [
-        'DATA_ROOT/users/usr_00000000-0000-7e68-be9b-ac7521cb7be0/config/user.jsonc',
-        'futurePreference',
-        'workspaces',
-      ],
-      [
-        'DATA_ROOT/users/usr_00000000-0000-7e68-be9b-ac7521cb7be0/config/user.jsonc',
-        'futureRolePreference',
-        'internalRoles',
-      ],
-    ] as const) {
-      const warning = snapshot.diagnostics.find(
-        (diagnostic) => diagnostic.source === source && diagnostic.message.includes(key)
-      );
-      expect(warning?.severity).toBe('warning');
-      expect(warning?.message).toContain(location);
-    }
-  });
-
-  it.each([
-    {
-      path: 'users/usr_00000000-0000-7e68-be9b-ac7521cb7be0/config/user.jsonc',
-      id: 'users/usr_00000000-0000-7e68-be9b-ac7521cb7be0/user.jsonc',
-      original: { schemaVersion: 1 },
-      draft: {
-        schemaVersion: 1,
-        workspaces: [
-          { workspaceId: 'ws_00000000-0000-7000-8000-000000000001', futurePreference: true },
-        ],
-      },
-      key: 'futurePreference',
-    },
-  ])('reports one located editor warning for $id', ({ path, id, original, draft, key }) => {
-    const { dataRoot } = authoredFile(path, JSON.stringify(original));
-
-    const validation = files.validate({
-      files: [{ id, content: JSON.stringify(draft) }],
-      mode: 'safe',
-    });
-    expect(validation.valid).toBe(true);
-    expect(validation.diagnostics.filter((diagnostic) => diagnostic.message.includes(key))).toEqual(
-      [expect.objectContaining({ fileId: id, severity: 'warning' })]
-    );
-  });
-
-  it('rejects unsupported required features in a User config', () => {
-    const { dataRoot } = authoredFile(
-      'users/usr_00000000-0000-7e68-be9b-ac7521cb7be0/config/user.jsonc',
-      JSON.stringify({ schemaVersion: 1, requiredFeatures: ['future.config.rule'] })
-    );
-    expect(() => loadRuntimeConfig(dataRoot)).toThrow(/future\.config\.rule/);
-  });
-});
-
-/** Known authored envelopes used to observe real schema-to-loader-to-snapshot composition. */
 const descriptiveFixtures = {
   gateway: {
-    file: 'gateway.jsonc',
+    schema: GatewayConfigV1Schema,
     value: {
       schemaVersion: 1,
       requiredFeatures: ['gateway.routing.v1'],
@@ -296,9 +39,10 @@ const descriptiveFixtures = {
     ],
   },
   provider: {
-    file: 'providers/future.provider.jsonc',
+    schema: ProviderConfigV2Schema,
     value: {
-      schemaVersion: 1,
+      schemaVersion: 2,
+      credentialSource: { kind: 'none' },
       id: 'future',
       displayName: 'Future',
       kind: 'custom',
@@ -310,7 +54,6 @@ const descriptiveFixtures = {
           modalities: { input: ['text'] },
         },
       },
-      readiness: { status: 'ready' },
     },
     locations: [
       [],
@@ -322,7 +65,7 @@ const descriptiveFixtures = {
     ],
   },
   'model-catalog': {
-    file: 'model-catalog.jsonc',
+    schema: ModelCatalogConfigV1Schema,
     value: {
       schemaVersion: 1,
       providers: {
@@ -347,7 +90,7 @@ const descriptiveFixtures = {
     ],
   },
   'model-preset': {
-    file: 'model-presets.jsonc',
+    schema: ModelPresetsConfigV1Schema,
     value: {
       schemaVersion: 1,
       tiers: {
@@ -360,7 +103,7 @@ const descriptiveFixtures = {
     locations: [[]],
   },
   'internal-role': {
-    file: 'internal-role-profiles.jsonc',
+    schema: InternalRolesConfigV1WriteSchema,
     value: {
       schemaVersion: 1,
       profiles: [
@@ -374,9 +117,9 @@ const descriptiveFixtures = {
     locations: [[], ['profiles', 0]],
   },
   agent: {
-    file: 'agents/future.agent.jsonc',
+    schema: AgentConfigV2Schema,
     value: {
-      schemaVersion: 1,
+      schemaVersion: 2,
       id: 'agent_future',
       displayName: 'Future',
       models: { preferredLogicalModelId: 'tier', allowedLogicalModelIds: ['tier'] },
@@ -387,7 +130,6 @@ const descriptiveFixtures = {
         binaries: [{ id: 'shim', path: '/usr/local/bin/shim' }],
       },
       profiles: [{ id: 'default', skills: [{ id: 'skill' }], mcp: [{ id: 'mcp' }] }],
-      readiness: { status: 'ready' },
       workspace: { root: '.' },
       sandbox: { network: [], backend: { preferred: 'openshell' } },
     },
@@ -407,105 +149,145 @@ function atPath(value: unknown, path: readonly (string | number)[]): Record<stri
   return current as Record<string, unknown>;
 }
 
-/** Selects only the effective authored surface, excluding timestamps and warning diagnostics. */
-function effectiveConfig(snapshot: ReturnType<typeof loadRuntimeConfig>, kind: string): unknown {
-  switch (kind) {
-    case 'gateway':
-      return snapshot.gatewayConfig;
-    case 'provider':
-      return snapshot.providerRegistry.get('future');
-    case 'model-catalog':
-      return snapshot.modelCatalog;
-    case 'model-preset':
-      return snapshot.modelPresets;
-    case 'internal-role':
-      return snapshot.internalRoleProfiles;
-    default:
-      return snapshot.agentManifests;
-  }
-}
+describe('standing configuration keys', () => {
+  it('reports an unknown Gateway routing member at its location without exposing its value', () => {
+    const draft = structuredClone(descriptiveFixtures.gateway.value);
+    atPath(draft, ['logicalModels', 0, 'routing']).futureStrategy = 'private-canary';
+    const result = GatewayConfigV1Schema.safeParse(draft);
+    expect(result.error?.issues).toContainEqual(
+      expect.objectContaining({
+        path: ['logicalModels', 0, 'routing'],
+        message: expect.stringContaining('futureStrategy'),
+      })
+    );
+    expect(JSON.stringify(result.error)).not.toContain('private-canary');
+  });
 
-const descriptiveCases = Object.entries(descriptiveFixtures).flatMap(([kind, fixture]) =>
-  fixture.locations.map((location) => ({
-    kind,
-    file: fixture.file,
-    value: fixture.value,
-    location,
-  }))
-);
-
-/** Independent expected JSON location, including consumed identifiers with punctuation. */
-function jsonLocation(path: readonly (string | number)[]): string {
-  return path.reduce<string>(
-    (parent, key) =>
-      typeof key === 'number'
-        ? `${parent}[${key}]`
-        : /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key)
-          ? `${parent}.${key}`
-          : `${parent}[${JSON.stringify(key)}]`,
-    '$'
-  );
-}
-
-describe('descriptive configuration extension loading', () => {
-  it.each(descriptiveCases)(
-    'strips and warns through snapshot, reload and editing for $kind at $location',
-    async ({ kind, file, value, location }) => {
-      const { dataRoot, path } = authoredFile(`config/${file}`, JSON.stringify(value));
-      const before = manager.current();
-      const draft = structuredClone(value);
-      atPath(draft, location)['future.note'] = { secret: 'ignored-private-canary' };
-      const content = JSON.stringify(draft);
-      expect(effectiveConfig(candidate, kind)).toEqual(effectiveConfig(before, kind));
-      expect(candidate.contentHash).toBe(before.contentHash);
-      const expectedPath = `${jsonLocation(location)}["future.note"]`;
-      expect(
-        candidate.diagnostics.filter(
-          (diagnostic) => diagnostic.code === 'authored_config.unknown_key'
-        )
-      ).toEqual([
-        expect.objectContaining({
-          severity: 'warning',
-          source: expect.stringContaining(file),
-          message: `Unknown configuration key "future.note" at ${expectedPath} was ignored.`,
-        }),
-      ]);
-      expect(reloaded.status).toBe('applied');
-      expect(reloaded.plan.warnings).toContainEqual(
-        expect.objectContaining({ message: expect.stringContaining(expectedPath) })
+  it.each([
+    'environmnt',
+    'credentials',
+    'credentialRef',
+    'credentialDeclarations',
+    'token',
+    'process',
+  ])(
+    'refuses the runtime key %s while allowing an environment variable of the same name',
+    (key) => {
+      const draft = structuredClone(descriptiveFixtures.agent.value);
+      const runtime = atPath(draft, ['runtime']);
+      runtime.environment = { PUBLIC: '', [key]: 'legitimate variable name' };
+      expect(AgentConfigV2Schema.parse(draft).runtime.environment).toEqual(runtime.environment);
+      runtime[key] = { SETTING: 'canary-ignored-value' };
+      const result = AgentConfigV2Schema.safeParse(draft);
+      expect(result.error?.issues).toContainEqual(
+        expect.objectContaining({ path: ['runtime'], message: expect.stringContaining(key) })
       );
-      expect(effectiveConfig(manager.current(), kind)).toEqual(effectiveConfig(before, kind));
-      const validation = files.validate({ files: [{ id: file, content }], mode: 'safe' });
-      expect(validation.valid).toBe(true);
-      expect(
-        validation.diagnostics.filter(
-          (diagnostic) => diagnostic.code === 'authored_config.unknown_key'
-        )
-      ).toEqual([
-        expect.objectContaining({
-          severity: 'warning',
-          code: 'authored_config.unknown_key',
-          jsonPath: expectedPath,
-        }),
-      ]);
-      await files.updateFile({
-        id: file,
-        kind: kind as Parameters<typeof files.updateFile>[0]['kind'],
-        content,
-        expectedRevision: files.readFile(file).file.revision,
-      });
-      expect(readFileSync(path, 'utf8')).toBe(content);
-      expect(
-        JSON.stringify([
-          ...candidate.diagnostics,
-          ...validation.diagnostics,
-          ...reloaded.plan.warnings,
-        ])
-      ).not.toContain('ignored-private-canary');
+      expect(JSON.stringify(result.error)).not.toContain('canary-ignored-value');
     }
   );
 
-  it('strips a descriptive build-image key while retaining exact build inputs', () => {
+  it('loads an unknown optional Server key, reports its location, and preserves authored bytes on edit', () => {
+    const key = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'model-catalog',
+      instanceId: 'default',
+    } as const;
+    const extensions = { schemaVersion: 1, futureDisplayHint: '  private-canary  ' };
+    const parsed = modelCatalogKindDescriptor.parseDocument(
+      { ...descriptiveFixtures['model-catalog'].value, extensions },
+      key
+    );
+    expect(parsed.warnings).toContainEqual(
+      expect.objectContaining({
+        path: 'extensions.futureDisplayHint',
+        message: expect.stringContaining('futureDisplayHint'),
+      })
+    );
+    expect(JSON.stringify(parsed.warnings)).not.toContain('private-canary');
+    const edited = modelCatalogKindDescriptor.parseDocument(
+      { ...parsed.document, providers: {} },
+      key
+    );
+    const text = modelCatalogKindDescriptor.formatExportText(edited.document);
+    expect(JSON.parse(text).extensions).toEqual(extensions);
+  });
+
+  it('keeps unknown authority keys and unsupported declared features blocking', () => {
+    expect(() =>
+      ServerRuntimeConfigV1Schema.parse({ schemaVersion: 1, auth: { futureSignupRule: true } })
+    ).toThrow(/futureSignupRule/);
+    expect(() =>
+      ServerRuntimeConfigV1Schema.parse({
+        schemaVersion: 1,
+        requiredFeatures: ['future.config.rule'],
+      })
+    ).toThrow(/future\.config\.rule/);
+  });
+  const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+  it('locates unknown personal preference keys without exposing their values', () => {
+    const result = UserPreferencesConfigV1Schema.safeParse({
+      schemaVersion: 1,
+      workspaces: [
+        {
+          workspaceId,
+          futurePreference: 'quiet',
+          internalRoles: [{ roleId: 'assistant', futureRolePreference: 'quiet' }],
+        },
+      ],
+    });
+    expect(result.error?.issues.map((issue) => issue.path)).toEqual(
+      expect.arrayContaining([
+        ['workspaces', 0],
+        ['workspaces', 0, 'internalRoles', 0],
+      ])
+    );
+    expect(JSON.stringify(result.error)).not.toContain('quiet');
+  });
+  it('rejects a new unsupported preference on an existing Workspace', () => {
+    const current = UserPreferencesConfigV1Schema.parse({
+      schemaVersion: 1,
+      workspaces: [{ workspaceId }],
+    });
+    expect(() =>
+      UserPreferencesConfigV1Schema.parse({
+        ...current,
+        workspaces: [{ ...current.workspaces[0], futurePreference: true }],
+      })
+    ).toThrow(/futurePreference/);
+  });
+  it('rejects unsupported required features in a User config', () => {
+    expect(() =>
+      UserPreferencesConfigV1Schema.parse({
+        schemaVersion: 1,
+        requiredFeatures: ['future.config.rule'],
+      })
+    ).toThrow(/future\.config\.rule/);
+  });
+
+  const descriptiveCases = Object.entries(descriptiveFixtures).flatMap(([kind, fixture]) =>
+    fixture.locations.map((location) => ({
+      kind,
+      schema: fixture.schema,
+      value: fixture.value,
+      location,
+    }))
+  );
+
+  it.each(descriptiveCases)(
+    'refuses unknown closed members without echoing values in $kind at $location',
+    ({ schema, value, location }) => {
+      expect(schema.safeParse(value).success).toBe(true);
+      const draft = structuredClone(value);
+      if (location[0] === 'readiness') atPath(draft, []).readiness = { status: 'ready' };
+      atPath(draft, location)['future.note'] = 'ignored-private-canary';
+      const result = schema.safeParse(draft);
+      expect(result.success).toBe(false);
+      expect(JSON.stringify(result.error)).not.toContain('ignored-private-canary');
+    }
+  );
+
+  it('keeps exact build inputs and rejects unknown build controls', () => {
     const draft = structuredClone(descriptiveFixtures.agent.value);
     const content = 'FROM scratch';
     atPath(draft, ['runtime']).image = {
@@ -521,21 +303,14 @@ describe('descriptive configuration extension loading', () => {
       layerLimit: 1,
       outputLimitBytes: 1024,
       timeLimitSeconds: 30,
-      futureNote: 'ignored-private-canary',
     };
-    const { dataRoot } = authoredFile('config/agents/future.agent.jsonc', JSON.stringify(draft));
-    const loaded = loadAgentManifests(dataRoot);
-    expect(loaded.manifests).toHaveLength(1);
-    expect(loaded.manifests[0]?.runtime.image).not.toHaveProperty('futureNote');
-    expect(loaded.diagnostics).toEqual([
-      expect.objectContaining({
-        severity: 'warning',
-        message: expect.stringContaining('$.runtime.image.futureNote'),
-      }),
-    ]);
-    expect(loadRuntimeConfig(dataRoot).agentManifests).toEqual(loaded.manifests);
+    const image = atPath(draft, ['runtime', 'image']);
+    expect(AgentConfigV2Schema.parse(draft).runtime.image).toMatchObject(image);
+    image.futureNote = 'ignored-private-canary';
+    const result = AgentConfigV2Schema.safeParse(draft);
+    expect(result.success).toBe(false);
+    expect(JSON.stringify(result.error)).not.toContain('ignored-private-canary');
   });
-
   it.each([
     { kind: 'provider', location: ['extensions', 'openkit'], field: 'futureRule', value: true },
     { kind: 'agent', location: [], field: 'vault', value: { futureRule: true } },
@@ -616,26 +391,16 @@ describe('descriptive configuration extension loading', () => {
     { kind: 'agent', location: ['readiness'], field: 'status', value: 'future' },
     { kind: 'internal-role', location: ['profiles', 0, 'limits'], field: 'deadlineMs', value: -1 },
   ])(
-    'refuses authority additions or invalid core values on reload for $kind at $location for $field',
-    async ({ kind, location, field, value }) => {
+    'refuses authority additions and invalid values in $kind at $location for $field',
+    ({ kind, location, field, value }) => {
       const fixture = descriptiveFixtures[kind as keyof typeof descriptiveFixtures];
-      const { dataRoot, path } = authoredFile(
-        `config/${fixture.file}`,
-        JSON.stringify(fixture.value)
-      );
-      const before = manager.current();
+      expect(fixture.schema.safeParse(fixture.value).success).toBe(true);
       const draft = structuredClone(fixture.value);
       if (kind === 'provider' && field === 'futureRule')
-        atPath(draft, []).extensions = { openkit: {} };
+        atPath(draft, []).extensions = { schemaVersion: 1, openkit: {} };
+      if (location[0] === 'readiness') atPath(draft, []).readiness = {};
       atPath(draft, location)[field] = value;
-      expect(result.status).toBe(kind === 'model-preset' ? 'rejected' : 'failed');
-      expect(manager.current()).toBe(before);
-      expect(
-        files.validate({
-          files: [{ id: fixture.file, content: JSON.stringify(draft) }],
-          mode: 'safe',
-        }).valid
-      ).toBe(false);
+      expect(fixture.schema.safeParse(draft).success).toBe(false);
     }
   );
 });

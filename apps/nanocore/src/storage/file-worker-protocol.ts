@@ -872,7 +872,6 @@ export type DeletedWorkspace =
 /** It is gone when Core has recorded that nothing of it is left at its place. */
 export type FileWorkerDeletedWorkspace = DeletedWorkspace & { readonly isGone: boolean };
 
-
 /** Result of off-Main Workspace export verification before archive streaming. */
 export interface FileWorkerWorkspaceExportVerifyResult {
   readonly manifest: WorkspaceExportManifest;
@@ -1027,3 +1026,4 @@ export type FileWorkerReply =
       readonly code: FileWorkerErrorCode;
       readonly message: string;
     };
+export type { SerializedAepSnapshotRecord };

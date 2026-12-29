@@ -12,6 +12,7 @@ import {
   endsWhenItsCaseEnds,
   fixtureRoot,
   freePort,
+  mergeBootConfig,
   readLiveFile,
   startCore,
   walkLiveTree,
@@ -476,18 +477,20 @@ it('keeps the shared OutsideHost connected and serving the next case', async () 
     const dir = await mkdtemp(join(tmpdir(), 'openkit-core-ports-'));
     try {
       expect(await configuredCorePorts(dir)).toEqual(new Set());
-      await mkdir(join(dir, 'config'), { recursive: true });
-      await writeFile(
-        join(dir, 'config', 'server.jsonc'),
-        `{
-          // JSONC comment should still parse cleanly
-          "server": { "bind": { "host": "127.0.0.1", "port": 41234 } },
-          "nanohost": {
-            "bind": { "host": "127.0.0.1", "port": 41235 },
-            "rendezvousUrl": "http://127.0.0.1:41236"
-          }
-        }`
-      );
+      const slot = (name: string) => ({
+        secretPath: join(dir, `${name}.token`),
+        companionPath: join(dir, `${name}.meta`),
+      });
+      await mergeBootConfig(dir, {
+        server: { bind: { host: '127.0.0.1', port: 41234 } },
+        nanohost: {
+          bind: { host: '127.0.0.1', port: 41235 },
+          credentialRef: 'nanohost-transport:stand-in',
+          credentialSlots: { A: slot('A'), B: slot('B') },
+          identityId: 'stand-in-host',
+          rendezvousUrl: 'http://127.0.0.1:41236',
+        },
+      });
       const excluded = await configuredCorePorts(dir);
       expect(excluded).toEqual(new Set([41234, 41235, 41236]));
 

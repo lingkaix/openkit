@@ -25,6 +25,7 @@ import {
   workerTurn,
 } from '../test-support/outside-host.js';
 
+const AGENT_FILE = `agents/${WORKER_AGENT}.agent.jsonc`;
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -44,12 +45,14 @@ describe('the environment of an Agent', () => {
     const { core, host } = await openWorkers(seed);
     const { workspaceId, administrator, owner } = seed.team;
     const read = (person = administrator) =>
+      core.call('runtime.agent-environment-read', { agentId: WORKER_AGENT }, person.session);
     const shown = ok(await read());
     expect(shown).toMatchObject({ defaults: IMAGE_ENVIRONMENT, overrides: {} });
     expect(shown.desired.values).toEqual(IMAGE_ENVIRONMENT);
     expect((await read(owner)).status).toBe(403);
 
     const change = {
+      agentId: WORKER_AGENT,
       expectedRevision: shown.persistedRevision,
       ...(shown.readSet !== undefined ? { readSet: shown.readSet } : {}),
       imageDigest: shown.desired.imageDigest,
@@ -58,6 +61,9 @@ describe('the environment of an Agent', () => {
     };
     const update = (input: Record<string, unknown>) =>
       core.call('runtime.agent-environment-update', input, administrator.session);
+    const retired = await update({ ...change, fileId: AGENT_FILE });
+    expect(retired.status).toBe(400);
+    expect(ok(await read()).persistedRevision).toBe(shown.persistedRevision);
     const changed = ok(await update(change));
     expect(changed.desired.values).toEqual({ ...IMAGE_ENVIRONMENT, TEAM_STAGE: 'review' });
     expect(changed.reload.matchesDesired).toBe(true);
@@ -72,6 +78,7 @@ describe('the environment of an Agent', () => {
     host.worker = (turn) => turn.start();
     const { workspaceId, administrator, owner } = seed.team;
     const read = () =>
+      core.call('runtime.agent-environment-read', { agentId: WORKER_AGENT }, administrator.session);
     const shown = ok(await read());
     const task = await startTask(core, workspaceId, owner);
     const turn = await workerTurn(host, task);
@@ -93,6 +100,7 @@ describe('the environment of an Agent', () => {
       await core.call(
         'runtime.agent-environment-update',
         {
+          agentId: WORKER_AGENT,
           expectedRevision: shown.persistedRevision,
           ...(shown.readSet !== undefined ? { readSet: shown.readSet } : {}),
           imageDigest: shown.desired.imageDigest,
@@ -135,6 +143,7 @@ describe('the environment of an Agent', () => {
     const shown = ok(
       await core.call(
         'runtime.agent-environment-read',
+        { agentId: WORKER_AGENT },
         administrator.session
       )
     );
@@ -142,6 +151,7 @@ describe('the environment of an Agent', () => {
       core.call(
         'runtime.agent-environment-update',
         {
+          agentId: WORKER_AGENT,
           expectedRevision: shown.persistedRevision,
           ...(shown.readSet !== undefined ? { readSet: shown.readSet } : {}),
           imageDigest: shown.desired.imageDigest,
@@ -166,6 +176,7 @@ describe('the environment of an Agent', () => {
     const after = ok(
       await core.call(
         'runtime.agent-environment-read',
+        { agentId: WORKER_AGENT },
         administrator.session
       )
     );
@@ -181,16 +192,18 @@ describe('the environment of an Agent', () => {
     expect(authored?.runtime?.environment).toBeUndefined();
   });
 
-  it('answers that a missing Agent file was not found, and refuses a person who is not a deployment administrator', async () => {
+  it('answers that a missing Agent was not found, and refuses a person who is not a deployment administrator', async () => {
     const { core } = await openWorkers(seed);
     const { administrator, owner } = seed.team;
     const missing = await core.call(
       'runtime.agent-environment-read',
+      { agentId: 'missing-agent' },
       administrator.session
     );
     expect(missing.status, missing.raw).toBe(404);
-    expect(missing.body.code).toBe('config_file_not_found');
+    expect(missing.body.code).toBe('agent_not_found');
     expect(
+      (await core.call('runtime.agent-environment-read', { agentId: WORKER_AGENT }, owner.session))
         .status
     ).toBe(403);
   });
@@ -212,6 +225,7 @@ describe('the environment of an Agent', () => {
       shownG1 = ok(
         await g1Core.call(
           'runtime.agent-environment-read',
+          { agentId: WORKER_AGENT },
           administrator.session
         )
       );
@@ -241,6 +255,7 @@ describe('the environment of an Agent', () => {
     try {
       const g2Admin = (await openSession(g2Core, 'administrator')).session;
       const shownG2 = ok(
+        await g2Core.call('runtime.agent-environment-read', { agentId: WORKER_AGENT }, g2Admin)
       );
       expect(shownG2.persistedRevision).toBe(shownG1.persistedRevision);
       expect(shownG2.readSet?.targetGeneration).toMatch(/^sha256:[0-9a-f]{64}$/);
@@ -285,6 +300,7 @@ describe('the environment of an Agent', () => {
       const staleGen = await g2Core.call(
         'runtime.agent-environment-update',
         {
+          agentId: WORKER_AGENT,
           expectedRevision: shownG1.persistedRevision,
           readSet: shownG1.readSet,
           imageDigest: (shownG1.desired as { imageDigest: string }).imageDigest,
@@ -301,6 +317,7 @@ describe('the environment of an Agent', () => {
       const missingReadSet = await g2Core.call(
         'runtime.agent-environment-update',
         {
+          agentId: WORKER_AGENT,
           expectedRevision: shownG2.persistedRevision,
           imageDigest: shownG2.desired.imageDigest,
           defaultsDigest: shownG2.desired.defaultsDigest,
@@ -338,6 +355,7 @@ describe('the environment of an Agent', () => {
         await g2Core.call(
           'runtime.agent-environment-update',
           {
+            agentId: WORKER_AGENT,
             expectedRevision: shownG2.persistedRevision,
             readSet: shownG2.readSet,
             imageDigest: shownG2.desired.imageDigest,

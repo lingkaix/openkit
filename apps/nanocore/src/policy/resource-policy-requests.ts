@@ -169,7 +169,7 @@ export interface AppliedResourcePolicyChange {
   readonly workspaceId: string;
   readonly threadId: string;
   readonly savedRevision: string | null;
-  readonly reloadStatus: Awaited<ReturnType<RuntimeConfigManager['reload']>>['status'];
+  readonly reloadStatus: 'applied';
 }
 
 /** Selects only this governed intent; other requests retain their existing command owners. */

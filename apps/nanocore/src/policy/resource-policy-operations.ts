@@ -52,8 +52,8 @@ export interface ResourcePolicyOperationDependencies {
 /** Existing config, revision, and Gate services without opening synchronous SQLite handles on Main. */
 function resourcePolicyDependencies(
   dependencies: ResourcePolicyOperationDependencies,
-  actor: Actor,
-  workspaceId: string
+  _actor: Actor,
+  _workspaceId: string
 ): ResourcePolicyRequestDependencies {
   const dataRoot = dependencies.dataRoot ?? dependencies.coreDb?.dataRoot;
   const services = dependencies.runtimeConfigOperations;
@@ -109,8 +109,7 @@ function mapResourcePolicyError(error: unknown): never {
   if (error instanceof OperationError) throw error;
   if (
     error instanceof PendingRequestCommandError ||
-    error instanceof StorageOperationRefusalError ||
-    error instanceof RuntimeConfigFileServiceError
+    error instanceof StorageOperationRefusalError
   ) {
     throw new OperationError(error.code, error.message, error.status, { cause: error });
   }

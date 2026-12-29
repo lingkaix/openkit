@@ -107,7 +107,7 @@ const administratorSteps = [
   },
   {
     title: 'Prepare and activate the Worker environment',
-    help: 'Start the private conversation in Administration. In Server Agent configuration, choose agents/pi.agent.jsonc and select Prepare candidate. When preparation succeeds, select Review activation. Check the change before you select Activate candidate. If New Task has no default Worker, open Settings → Configuration, set defaults.defaultAgentId to agent_pi in server.jsonc, then save and apply the configuration.',
+    help: 'Start the private conversation in Administration. In Server Agent configuration, choose agent_pi and select Prepare candidate. When preparation succeeds, select Review activation. Check the change before you select Activate candidate. If New Task has no default Worker, open Settings → Configuration, set defaults.defaultAgentId to agent_pi in Server settings, then save and apply the configuration.',
     to: '/settings/administration',
     link: 'Open Administration',
   },

@@ -27,7 +27,7 @@ The Gateway checks the exact model name against the configuration before checkin
 
 When an administrator saves a provider API key, [Vault](src/vault/README.md) checks that the provider still names the intended item. Removing a provider withdraws its stored key, if any, before removing the file.
 
-Core supplies [provider and Agent files](../../skills/openkit-ops/references/nanocore-data-root-config.en.md#scope-model) only while initializing a new Data Root.
+NanoCore uses the supplied Provider and Agent templates to initialize a fresh Data Root. [Configuration](src/config/README.md) reads Boot before storage opens, then projects standing revisions from SQLite. The stopped-Server Policy command reads the same Boot mode.
 
 Light App discovery and calls check the App and exported Action against current Policy. Worker calls use the admitted Agent and the people it represents. Search filters prohibited exports before applying the page limit and checks the page again before returning it. A Tool approval alone cannot satisfy a separate approval requirement on an App Action.
 

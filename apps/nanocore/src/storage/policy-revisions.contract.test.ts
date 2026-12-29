@@ -7,7 +7,7 @@ type PolicyStatementV1 = PolicyDocumentV1['statements'][number];
 
 import { policyDigest } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { hashOpenKitAccessTokenSecret } from '../auth/access-token.js';
 import type { Actor } from '../auth/identity.js';
@@ -23,6 +23,7 @@ import {
 } from '../policy/policy-revision-kind.js';
 import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import { EMPTY_POLICY_DOCUMENT, validatePolicyDocument } from '../policy/statements.js';
+import { mergeBootConfig } from '../test-support/core-process.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
@@ -442,6 +443,7 @@ function insertApprovedWorkspaceGate(
 const cleanups: (() => Promise<void>)[] = [];
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   while (cleanups.length > 0) {
     const close = cleanups.pop()!;
     await close();
@@ -1280,6 +1282,8 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
       }
       await shutdownAllCoreStorageClients();
       if (state === 'live offline') {
+        vi.stubEnv('BETTER_AUTH_SECRET', randomUUID());
+        await mergeBootConfig(h.dataRoot, { mode: 'server' });
         const result = await applyPolicyOffline({
           ...removal,
           dataRoot: h.dataRoot,
@@ -1763,6 +1767,8 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
       workspace: true,
     });
     await shutdownAllCoreStorageClients();
+    vi.stubEnv('BETTER_AUTH_SECRET', randomUUID());
+    await mergeBootConfig(h.dataRoot, { mode: 'server' });
     const approvalRequestId = insertApprovedWorkspaceGate(
       h.sharedWorkspaceDbPath,
       h.sharedWorkspaceId,
@@ -1849,6 +1855,8 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
       statements: [serverProhibition('offline-ban', h.adminUserId, h.memberUserId)],
     };
     const proposedDigest = policyDigest(docRecovery);
+    vi.stubEnv('BETTER_AUTH_SECRET', randomUUID());
+    await mergeBootConfig(h.dataRoot, { mode: 'server' });
     const recoveryReview = await review(
       h,
       head0.headRevisionId,

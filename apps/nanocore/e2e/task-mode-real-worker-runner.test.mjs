@@ -78,10 +78,21 @@ function createPassingTaskModeFixture(options) {
     turnId,
   }));
 
+  let catalog = null;
   return {
     clients: {
       admin: {
         operations: {
+          'config.read': async () => ({
+            document: catalog,
+            currentRevisionId: catalog ? 'applied' : null,
+            targetGeneration: 'generation',
+          }),
+          'config.validate': async () => ({ valid: true }),
+          'config.apply': async (input) => {
+            catalog = JSON.parse(input.text);
+            return { outcome: 'active', revisionId: 'applied' };
+          },
           'diagnostics.app': async () => ({ boot: { acceptingProductWork: true } }),
         },
       },
@@ -237,6 +248,10 @@ function createDistinctTaskModeActorClients(options) {
       'thread.items': refuse('admin client must not list thread items'),
     },
   };
+  for (const id of ['config.read', 'config.validate', 'config.apply']) {
+    admin.operations[id] = track(fixture.clients.admin.operations[id], adminCalls, id);
+    product.operations[id] = refuse('product client must not configure a Workspace');
+  }
   product.operations['diagnostics.app'] = refuse('product client must not serve diagnostics');
   product.operations['usage.read'] = track(
     product.operations['usage.read'],
@@ -278,8 +293,7 @@ function createDistinctTaskModeActorClients(options) {
     productCalls,
     'listThreadItems'
   );
-  Object.assign(product.operations, {
-  });
+  Object.assign(product.operations, {});
   return { admin, adminCalls, core: product, productCalls };
 }
 
@@ -562,7 +576,7 @@ describe('real Task Mode worker L3 test policy', () => {
     }
   });
 
-  it('creates the fixed remote Git catalog before safe reload and product Task start', async () => {
+  it('activates the fixed remote Git source before product Task start', async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), 'openkit-task-remote-git-'));
     const evidenceDir = join(tempRoot, 'evidence');
     const workerImageRef = 'example.invalid/openkit-worker:test';
@@ -581,9 +595,18 @@ describe('real Task Mode worker L3 test policy', () => {
       calls.push('createThread');
       return originalCreateThread(...args);
     };
-      assert.equal(input.kind, 'data-source');
-      assert.deepEqual(JSON.parse(input.content), {
-        schemaVersion: 1,
+    const operations = fixture.clients.admin.operations;
+    const apply = operations['config.apply'];
+    operations['config.apply'] = async (input) => {
+      calls.push('config.apply');
+      assert.deepEqual(input.key, {
+        scopeKind: 'workspace',
+        ownerId: fixture.ids.workspaceId,
+        kind: 'workspace.data-sources',
+        instanceId: 'default',
+      });
+      assert.deepEqual(JSON.parse(input.text), {
+        schemaVersion: 2,
         sources: [
           {
             access: 'read-write',
@@ -591,12 +614,20 @@ describe('real Task Mode worker L3 test policy', () => {
             displayName: 'Task Mode real worker repository',
             id: TASK_MODE_GIT_SOURCE_ID,
             kind: 'git',
-            locator: { commit: TASK_MODE_GIT_COMMIT, url: TASK_MODE_GIT_URL },
+            locator: { kind: 'git', commit: TASK_MODE_GIT_COMMIT, url: TASK_MODE_GIT_URL },
             sensitivity: 'internal',
             status: 'active',
           },
         ],
       });
+      return apply(input);
+    };
+    const read = operations['config.read'];
+    operations['config.read'] = async () => {
+      const result = await read();
+      if (result.document) calls.push('active');
+      return result;
+    };
     const originalStartTaskMode = fixture.clients.core.operations['task.start'];
     fixture.clients.core.operations['task.start'] = async (...args) => {
       calls.push('startTaskMode');
@@ -619,8 +650,8 @@ describe('real Task Mode worker L3 test policy', () => {
       assert.deepEqual(calls.slice(0, 5), [
         'workspace.create',
         'createThread',
-        'createFile',
-        'reload',
+        'config.apply',
+        'active',
         'startTaskMode',
       ]);
     } finally {
@@ -628,41 +659,39 @@ describe('real Task Mode worker L3 test policy', () => {
     }
   });
 
-    {
-      description: 'rejects the workspace data source change',
-    it(`refuses to start Task Mode when safe reload ${description}`, async () => {
-      const tempRoot = await mkdtemp(join(tmpdir(), 'openkit-task-remote-git-reload-'));
-      const fixture = createPassingTaskModeFixture({
-        workerImageRef: 'example.invalid/openkit-worker:test',
-      });
-      let startTaskModeCalls = 0;
-      fixture.clients.core.operations['task.start'] = async () => {
-        startTaskModeCalls += 1;
-        return { evidence: { reviewIds: [] }, state: 'completed', turn: { id: 'turn_acceptance' } };
-      };
-
-      try {
-        const failure = await runTaskModeRealWorkerTest({
-          clients: fixture.clients,
-          configureRuntime: async () => ({ providerId: 'openai_codex' }),
-          env: enabledTaskModeEnv({
-            OPENKIT_L6_EVIDENCE_DIR: join(tempRoot, 'evidence'),
-          }),
-          stdout: () => {},
-        }).then(
-          () => null,
-          (error) => error
-        );
-        assert.equal(startTaskModeCalls, 0);
-        assert.match(
-          failure instanceof Error ? failure.message : '',
-          /reload|workspace data source|restart/i
-        );
-      } finally {
-        rmSync(tempRoot, { force: true, recursive: true });
-      }
+  it('refuses to start Task Mode when the workspace data source apply is rejected', async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), 'openkit-task-remote-git-reload-'));
+    const fixture = createPassingTaskModeFixture({
+      workerImageRef: 'example.invalid/openkit-worker:test',
     });
-  }
+    let startTaskModeCalls = 0;
+    fixture.clients.admin.operations['config.apply'] = async () => ({ outcome: 'rejected' });
+    fixture.clients.core.operations['task.start'] = async () => {
+      startTaskModeCalls += 1;
+      return { evidence: { reviewIds: [] }, state: 'completed', turn: { id: 'turn_acceptance' } };
+    };
+
+    try {
+      const failure = await runTaskModeRealWorkerTest({
+        clients: fixture.clients,
+        configureRuntime: async () => ({ providerId: 'openai_codex' }),
+        env: enabledTaskModeEnv({
+          OPENKIT_L6_EVIDENCE_DIR: join(tempRoot, 'evidence'),
+        }),
+        stdout: () => {},
+      }).then(
+        () => null,
+        (error) => error
+      );
+      assert.equal(startTaskModeCalls, 0);
+      assert.match(
+        failure instanceof Error ? failure.message : '',
+        /reload|workspace data source|restart/i
+      );
+    } finally {
+      rmSync(tempRoot, { force: true, recursive: true });
+    }
+  });
 
   for (const { backendVersion, description } of [
     { backendVersion: '0.0.80', description: 'OpenShell 0.0.80' },
@@ -764,6 +793,7 @@ describe('real Task Mode worker L3 test policy', () => {
         );
         return operation(...args);
       };
+    for (const operationName of ['config.read', 'config.validate', 'config.apply']) {
       admin.operations[operationName] = requireCompletedPreflight(admin.operations[operationName]);
     }
     for (const operationName of [
@@ -791,7 +821,14 @@ describe('real Task Mode worker L3 test policy', () => {
         stdout: () => {},
       });
       assert.equal(result.status, 'ok');
-      assert.deepEqual(adminCalls, ['configureRuntime', 'diagnostics.app', 'createFile', 'reload']);
+      assert.deepEqual(adminCalls, [
+        'configureRuntime',
+        'diagnostics.app',
+        'config.read',
+        'config.validate',
+        'config.apply',
+        'config.read',
+      ]);
       assert.deepEqual(
         new Set(productCalls),
         new Set([
@@ -1078,11 +1115,18 @@ describe('real Task Mode worker L3 test policy', () => {
         workerImageRef: env.OPENKIT_L6_TASK_WORKER_IMAGE_REF,
       });
       let createClientsCalls = 0;
-      let createFileCalls = 0;
+      let applyCalls = 0;
       let configureRuntimeCalls = 0;
-      let reloadCalls = 0;
+      let readCalls = 0;
       let startTaskModeCalls = 0;
       const stdout = [];
+      fixture.clients.admin.operations['config.read'] = async () => {
+        readCalls += 1;
+      };
+      fixture.clients.admin.operations['config.apply'] = async () => {
+        applyCalls += 1;
+      };
+      fixture.clients.core.operations['task.start'] = async () => {
         startTaskModeCalls += 1;
         return {
           evidence: { reviewIds: [] },
@@ -1119,15 +1163,15 @@ describe('real Task Mode worker L3 test policy', () => {
           {
             configureRuntimeCalls,
             createClientsCalls,
-            createFileCalls,
-            reloadCalls,
+            applyCalls,
+            readCalls,
             startTaskModeCalls,
           },
           {
             configureRuntimeCalls: 0,
             createClientsCalls: 0,
-            createFileCalls: 0,
-            reloadCalls: 0,
+            applyCalls: 0,
+            readCalls: 0,
             startTaskModeCalls: 0,
           }
         );

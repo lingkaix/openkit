@@ -160,10 +160,8 @@ function resolveRevisionService(
 /**
  * Applies one stored candidate.
  *
- * For Server Policy, publication runs atomically through the registered Configuration revision
- * owner in Core SQLite (no file mutation, no runtime reload, and no persisted-but-inactive split).
- * For file-backed configuration families, it checks the candidate against the current file,
- * records the start fence on Core, writes the file, reloads configuration, and keeps the outcome.
+ * Server Policy uses the registered revision owner. Other candidates use the ordered
+ * configuration writer with the reviewed revision and dependencies.
  */
 async function applyCandidate(
   services: ApplyServices,
@@ -350,7 +348,7 @@ async function applyCandidate(
           requestId: request.requestId,
         });
 
-        // Both families share this public request. Check the file fence even for a Policy edit.
+        // Both families share this public request. Check for an earlier attempt even for a Policy edit.
         const replay = await findConfigApplyReplayOffMain(dataRoot, {
           caller: caller,
           sender,
@@ -400,8 +398,7 @@ async function applyCandidate(
           (isModelPresetsCandidate &&
             ('fileId' in body ? body.fileId : undefined) !== 'model-presets.jsonc') ||
           (isModelPresetsCandidate &&
-            (!('current' in prepared) ||
-              prepared.current.read.file.id !== 'model-presets.jsonc')) ||
+            (!('s2Target' in prepared) || prepared.s2Target.key.kind !== 'model-presets')) ||
           JSON.stringify(prepared.after) !== JSON.stringify(body.after) ||
           prepared.restartRequired !== body.restartRequired
         ) {
@@ -478,52 +475,52 @@ async function applyCandidate(
         try {
           requireAdmin();
           writing = true;
-            const reviewedReadSet = body.readSet;
-            if (!reviewedReadSet) {
-              throw new OperationError(
-                'config_read_set_required',
-                'This configuration candidate does not carry a reviewed readSet. Read the current configuration and approve a new candidate.',
-                409
-              );
+          const reviewedReadSet = body.readSet;
+          if (!reviewedReadSet) {
+            throw new OperationError(
+              'config_read_set_required',
+              'This configuration candidate does not carry a reviewed readSet. Read the current configuration and approve a new candidate.',
+              409
+            );
+          }
+          const applied = await getCoreStorageClient(dataRoot).write(
+            coreTarget(dataRoot),
+            configStorageOperations.ops.applyTextCore,
+            {
+              key: currentPrepared.s2Target.key,
+              expectedRevisionId: reviewedReadSet.expectedRevision,
+              targetGeneration: reviewedReadSet.targetGeneration,
+              expectedReadSet: reviewedReadSet,
+              text: currentPrepared.content,
+              remove: false,
+              rollbackSourceRevisionId: null,
+              approvedCandidateId: null,
+              requestId: request.requestId,
+              reason: `Apply administration configuration candidate ${request.candidate.contentDigest}`,
+              actor: toStoragePolicyActor(actor),
+              actorRef,
+              caller,
+              serverMode: services.mode === 'server',
+            },
+            { signal }
+          );
+          persisted = true;
+          revision = applied.value.revision.revisionId;
+          reload = 'failed';
+          restartRequired = false;
+          runtimeConfig.publishCommittedConfigRevision(
+            currentPrepared.s2Target.key,
+            applied.value.revision.document,
+            false,
+            {
+              revisionId: applied.value.revision.revisionId,
+              documentDigest: applied.value.revision.documentDigest,
             }
-            const applied = await getCoreStorageClient(dataRoot).write(
-              coreTarget(dataRoot),
-              configStorageOperations.ops.applyTextCore,
-              {
-                key: currentPrepared.s2Target.key,
-                expectedRevisionId: reviewedReadSet.expectedRevision,
-                targetGeneration: reviewedReadSet.targetGeneration,
-                expectedReadSet: reviewedReadSet,
-                text: currentPrepared.content,
-                remove: false,
-                rollbackSourceRevisionId: null,
-                approvedCandidateId: null,
-                requestId: request.requestId,
-                reason: `Apply administration configuration candidate ${request.candidate.contentDigest}`,
-                actor: toStoragePolicyActor(actor),
-                actorRef,
-                caller,
-                serverMode: services.mode === 'server',
-              },
-              { signal }
-            );
-            persisted = true;
-            revision = applied.value.revision.revisionId;
-            reload = 'failed';
-            restartRequired = false;
-            runtimeConfig.publishCommittedConfigRevision(
-              currentPrepared.s2Target.key,
-              applied.value.revision.document,
-              false,
-              {
-                revisionId: applied.value.revision.revisionId,
-                documentDigest: applied.value.revision.documentDigest,
-              }
-            );
-            reload = 'applied';
+          );
+          reload = 'applied';
         } catch (error) {
           if (!persisted) {
-            // Only these ends come surely before the write. After any other one the file can be new.
+            // Only these refusals establish that the write did not commit.
             const unwritten =
               !writing ||
               (error instanceof OperationError &&

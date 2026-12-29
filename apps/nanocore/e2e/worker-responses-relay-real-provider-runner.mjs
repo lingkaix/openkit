@@ -3,11 +3,11 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { applyEdits, modify, parse } from 'jsonc-parser';
 
 import {
   assertBuilt,
   assertNoPublicSecretLeak,
+  editRunnerWorkspace,
   prepareEvidenceDirectory,
   waitForChildOrDeadline,
   writeExclusiveEvidenceFile,
@@ -440,13 +440,22 @@ export async function runWorkerResponsesRelayRealProviderTest(options = {}) {
  * @returns {Promise<{ model: string, providerId: string }>} Observed AEP gateway route identity.
  */
 async function runSelectedAgentRelay(client, configuration, input) {
-  const errors = [];
-  const authored = parse(readback.content, errors);
+  const { defaultAgentId } = await editRunnerWorkspace(
+    (id, body) =>
+      awaitRelayDeadline(
+        configuration[id](body),
+        input.timeoutMs,
+        id === 'config.apply' ? input.effectfulTimeout : undefined
+      ),
+    assert,
+    input.workspaceId,
+    'workspace.settings',
+    (current) => ({ ...current, schemaVersion: 2, defaultAgentId: input.agentId })
+  );
   assert(
-    errors.length === 0 && authored?.workspace?.defaultAgentId === input.agentId,
+    defaultAgentId === input.agentId,
     'Workspace configuration did not retain the selected relay agent.'
   );
-  const defaultAgentId = authored.workspace.defaultAgentId;
 
   const thread = await awaitRelayDeadline(
     client.operations['thread.create']({

@@ -31,3 +31,13 @@ export interface ProviderProfileDiagnostic {
   /** Diagnostic severity. */
   severity: 'error';
 }
+
+/**
+ * Provider profile load result.
+ */
+export interface ProviderProfileLoadResult {
+  /** Loaded provider profiles. */
+  profiles: ProviderProfile[];
+  /** Blocking diagnostics discovered while loading profiles. */
+  diagnostics: ProviderProfileDiagnostic[];
+}

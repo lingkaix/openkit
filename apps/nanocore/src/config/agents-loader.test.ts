@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
 import { agentKindDescriptor } from './config-kind-descriptors.js';
+
 /**
- * Creates one complete opaque runtime declaration for loader fixtures.
+ * Creates one complete opaque runtime declaration for the standing Agent.
  *
  * @param kind Descriptive runtime kind.
  * @param adapter Opaque worker-side adapter id.
@@ -29,7 +30,7 @@ function logicalModels() {
 }
 
 describe('agent manifest MCP entries', () => {
-  it('rejects executable or credential-bearing MCP entries on a standing Agent', () => {
+  it('rejects executable or credential-bearing MCP entries', () => {
     const key = {
       scopeKind: 'server',
       ownerId: 'server',

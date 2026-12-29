@@ -1,186 +1,83 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-
-import { RETAINED_FORMAT_VERSION } from '@openkit/protocol';
+import { BootV1Schema, ServerRuntimeConfigV1Schema } from '@openkit/config-schema';
 import { describe, expect, it } from 'vitest';
+import { loadStartupBootAndConfig } from './runtime-config.js';
 
-import { BootConfigError } from './mode.js';
-
-
-describe('loadOpenKitConfig', () => {
-  it('returns defaults when server.jsonc is absent', () => {
+describe('Server settings', () => {
+  it('starts without a default Agent before standing settings are hydrated', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-'));
-    const config = loadOpenKitConfig(dataRoot);
-
-    expect(config).toEqual({});
-    expect(config.defaults?.defaultAgentId).toBeUndefined();
+    try {
+      const { initialSnapshot } = loadStartupBootAndConfig({ dataRoot, env: {} });
+      expect(initialSnapshot.openKitConfig.defaults?.defaultAgentId).toBeUndefined();
+    } finally {
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
   });
 
   it('treats a config without defaults as having no default Agent', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-'));
-      '{ "schemaVersion": 1, "mode": "local" }'
-    );
-
-    const config = loadOpenKitConfig(dataRoot);
-
-    expect(config).toEqual({ schemaVersion: RETAINED_FORMAT_VERSION, mode: 'local' });
+    const config = ServerRuntimeConfigV1Schema.parse({ schemaVersion: 1 });
+    expect(config).toEqual({ schemaVersion: 1 });
     expect(config.defaults?.defaultAgentId).toBeUndefined();
   });
 
   it('loads defaults.defaultAgentId when it is a valid string', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-'));
-      JSON.stringify({
-        schemaVersion: RETAINED_FORMAT_VERSION,
-        defaults: {
-          defaultAgentId: 'agent_codex',
-        },
-      })
-    );
-
-    const config = loadOpenKitConfig(dataRoot);
-
-    if (!config.defaults?.defaultAgentId) {
-      throw new Error('expected defaultAgentId to be loaded');
-    }
-
-    const agentId: string = config.defaults.defaultAgentId;
-    expect(agentId).toBe('agent_codex');
-  });
-
-  it('rejects non-string defaults.defaultAgentId values with a boot error', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-'));
-      JSON.stringify({
-        schemaVersion: RETAINED_FORMAT_VERSION,
-        defaults: {
-          defaultAgentId: 123,
-        },
-      })
-    );
-
-    try {
-      loadOpenKitConfig(dataRoot);
-      throw new Error('expected defaultAgentId validation to fail');
-    } catch (error) {
-      expect(error).toBeInstanceOf(BootConfigError);
-      expect((error as Error).message).toMatch(/defaults\.defaultAgentId/);
-      expect((error as Error).message).toMatch(/string/);
-    }
-  });
-
-  it('loads and validates server.jsonc from data/config', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-'));
-      `{
-        // Explicit mode from file-backed config.
-        "schemaVersion": 1,
-        "mode": "server",
-        "defaults": {
-          "defaultAgentId": "agent_codex",
-        },
-      }`
-    );
-
-    expect(loadOpenKitConfig(dataRoot)).toEqual({
-      schemaVersion: RETAINED_FORMAT_VERSION,
-      mode: 'server',
-      defaults: {
-        defaultAgentId: 'agent_codex',
-      },
+    const config = ServerRuntimeConfigV1Schema.parse({
+      schemaVersion: 1,
+      defaults: { defaultAgentId: 'agent_codex' },
     });
+    expect(config.defaults?.defaultAgentId).toBe('agent_codex');
   });
 
-  it('loads the canonical server.jsonc shape from data/config', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-'));
-      `{
-        "schemaVersion": 1,
-        "mode": "server",
-        "server": {
-          "publicBaseUrl": "https://openkit.example.com",
-          "bind": {
-            "host": "127.0.0.1",
-            "port": 3000
-          },
-          "cors": {
-            "origins": ["https://console.openkit.example.com"]
-          }
-        },
-        "auth": {
-          "signup": {
-            "enabled": false
-          }
-        },
-        "defaults": {
-          "defaultAgentId": "agent_codex"
-        }
-      }`
-    );
+  it('rejects non-string defaults.defaultAgentId values', () => {
+    expect(() =>
+      ServerRuntimeConfigV1Schema.parse({ schemaVersion: 1, defaults: { defaultAgentId: 7 } })
+    ).toThrow(/defaultAgentId/);
+  });
 
-    const { config, diagnostics, source } = loadOpenKitConfigWithDiagnostics(dataRoot);
+  it('keeps deployment mode in Boot and the default Agent in runtime settings', () => {
+    const boot = { schemaVersion: 1, mode: 'server' };
+    const settings = { schemaVersion: 1, defaults: { defaultAgentId: 'agent_codex' } };
+    expect(BootV1Schema.parse(boot).mode).toBe('server');
+    expect(ServerRuntimeConfigV1Schema.parse(settings)).toEqual(settings);
+    expect(BootV1Schema.safeParse(settings).success).toBe(false);
+    expect(ServerRuntimeConfigV1Schema.safeParse(boot).success).toBe(false);
+  });
 
-    expect(source).toBe('config');
-    expect(diagnostics).toEqual([]);
-    expect(config).toMatchObject({
+  it('keeps listener bind separate from the public URL, CORS and signup', () => {
+    const boot = {
       schemaVersion: 1,
       mode: 'server',
-      defaults: {
-        defaultAgentId: 'agent_codex',
+      server: { bind: { host: '127.0.0.1', port: 3000 } },
+    };
+    const settings = {
+      schemaVersion: 1,
+      server: {
+        publicBaseUrl: 'https://openkit.example.com',
+        cors: { origins: ['https://console.openkit.example.com'] },
       },
+      auth: { signup: { enabled: false } },
+      defaults: { defaultAgentId: 'agent_codex' },
+    };
+    expect(BootV1Schema.parse(boot)).toEqual(boot);
+    expect(ServerRuntimeConfigV1Schema.parse(settings)).toEqual(settings);
+  });
+
+  it('refuses a misplaced Provider without exposing its raw API key', () => {
+    const result = ServerRuntimeConfigV1Schema.safeParse({
+      schemaVersion: 1,
+      providers: [{ apiKey: 'sk-FAKE_43d0' }],
     });
+    expect(result.error?.message).toContain('providers');
+    expect(JSON.stringify(result.error)).not.toContain('sk-FAKE_43d0');
   });
-
-  it('ignores an unowned provider config field without exposing its raw API key', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-'));
-      JSON.stringify({
-        schemaVersion: RETAINED_FORMAT_VERSION,
-        providers: [
-          {
-            apiKey: 'sk-FAKE_43d0',
-            displayName: 'Raw OpenRouter',
-            id: 'openrouter',
-            kind: 'gateway',
-            models: ['openai/gpt-5.1'],
-            vendor: 'openrouter',
-          },
-        ],
-      })
-    );
-
-    const loaded = loadOpenKitConfigWithDiagnostics(dataRoot);
-    expect(loaded.config).toEqual({ schemaVersion: RETAINED_FORMAT_VERSION });
-    expect(loaded.diagnostics[0]?.message).toContain('providers');
-    expect(JSON.stringify(loaded)).not.toContain('sk-FAKE_43d0');
+  it.each(['extraBody', 'extraHeaders'])('refuses the unowned Provider field %s', (field) => {
+    expect(() =>
+      ServerRuntimeConfigV1Schema.parse({ schemaVersion: 1, [field]: { example: true } })
+    ).toThrow(field);
   });
-
-  it.each([
-    ['extraBody', { service_tier: 'auto' }],
-    ['extraHeaders', { 'x-provider-feature': 'enabled' }],
-  ] as const)('ignores unowned top-level provider field %s', (field, value) => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-'));
-      JSON.stringify({
-        schemaVersion: RETAINED_FORMAT_VERSION,
-        providers: [
-          {
-            displayName: 'OpenRouter',
-            id: 'openrouter',
-            kind: 'gateway',
-            models: ['openai/gpt-5.1'],
-            vendor: 'openrouter',
-            [field]: value,
-          },
-        ],
-      })
-    );
-
-    const loaded = loadOpenKitConfigWithDiagnostics(dataRoot);
-    expect(loaded.config).toEqual({ schemaVersion: RETAINED_FORMAT_VERSION });
-    expect(loaded.diagnostics[0]?.message).toContain('providers');
-  });
-
-  it('rejects invalid config values with a boot error', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-'));
-      '{ "schemaVersion": 1, "mode": "desktop" }'
-    );
-
-    expect(() => loadOpenKitConfig(dataRoot)).toThrow(/Invalid OpenKit config/);
+  it('rejects invalid deployment modes', () => {
+    expect(() => BootV1Schema.parse({ schemaVersion: 1, mode: 'desktop' })).toThrow(/mode/);
   });
 });

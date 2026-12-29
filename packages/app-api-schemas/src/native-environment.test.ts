@@ -8,6 +8,7 @@ import { WorkerEnvironmentImageInspectionSchema } from './worker-environment.js'
 const digest = `sha256:${'a'.repeat(64)}`;
 const identity = { imageDigest: digest, defaultsDigest: digest, values: { PUBLIC: '' } };
 const request = {
+  agentId: 'agent',
   expectedRevision: digest,
   imageDigest: digest,
   defaultsDigest: digest,
@@ -64,6 +65,12 @@ const cases = [
 ] as const;
 
 describe('native environment envelope readers', () => {
+  it('rejects unknown members on an Agent environment update', () => {
+    expect(UpdateAgentNativeEnvironmentRequestSchema.parse(request)).toEqual(request);
+    expect(
+      UpdateAgentNativeEnvironmentRequestSchema.safeParse({ ...request, note: 'inert' }).success
+    ).toBe(false);
+  });
   it.each(cases)('strips inert additive metadata in %s', (_name, schema, value, path) => {
     const input = structuredClone(value);
     let envelope: unknown = input;

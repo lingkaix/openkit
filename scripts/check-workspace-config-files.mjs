@@ -1,13 +1,7 @@
 #!/usr/bin/env node
 /**
- * Blocks retired configuration filenames (`workspace.jsonc`, `data-sources.jsonc`, `server.jsonc`,
- * and `user.jsonc`) in production sources outside explicit, minimal allowed-module lists
- * (ENG-POLICY-ONE-TRUTH-1228, docs/decisions/20261229-workspace_config_single_owner.md,
- * rc9-live-config-owners-1229).
- *
- * No grandfathered counts: every allowed module is listed by exact repository path with its narrow
- * permitted purpose (earlier-release marker refusal, shipped template input, export/apply round
- * trips, UI copy, or Sprint-11-deferred dormant loader/offline teardown only).
+ * Blocks the retired configuration file layer. Only earlier-release marker detection, shipped
+ * template input and refusal messages may name server.jsonc.
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
@@ -29,22 +23,16 @@ export const DELETED_SUBMIT_GENERATION_SYMBOLS = Object.freeze([
   'targetGeneration: s2.targetGeneration',
 ]);
 
-/**
- * Explicit, minimal allowed production modules that may name `workspace.jsonc` or
- * `data-sources.jsonc`. Only export/apply round trips and explicit retired-file refusal belong
- * here; live reads, writes, projections, copies, imports, and upgrades are forbidden.
- */
-export const ALLOWED_MODULES = Object.freeze({
-  'apps/nanocore/src/config/runtime-config-file-ops.ts':
-    'Explicit retired-file refusal of workspaces/*/workspace.jsonc and workspaces/*/data-sources.jsonc in parseConfigFileId.',
-});
+const RETIRED_CONFIG_MODULE =
+  /^apps\/nanocore\/src\/config\/(?:runtime-config-files|runtime-config-file-ops|config-service|config-view-cache)\.ts$/u;
+const RETIRED_CONFIG_SYMBOL =
+  /\b(?:runtime\.(?:file-list|file-read|file-create|file-update|file-delete|reload|validate)|RuntimeConfigFileService|S2ConfigService|readConfigTreeSync|fileWorkerReadConfigTree|loadRuntimeConfig|loadRuntimeConfigFromTree|prepareReloadCandidate|openKitConfigPath|loadProviderProfiles|loadModelCatalog|parseOpenKitConfigWithDiagnosticsFromText|providerCredentialHandoverRequired|providerCredentialBinding|agentSummary|redactSourcePath)\b/u;
+const RETIRED_CONFIG_RPC =
+  /['"`](?:config-list|config-read|config-read-tree|config-save|config-delete)['"`]/u;
 
-/**
- * Explicit, minimal allowed production modules that may name `server.jsonc` or `user.jsonc`
- * (rc9-live-config-owners-1229). Live Server and User config/Knowledge reads and writes must use
- * their SQLite standing owners; only earlier-release marker detection, shipped template inputs,
- * UI/error copy, and Sprint-11-deferred dormant loader/offline modules may appear here.
- */
+export const ALLOWED_MODULES = Object.freeze({});
+
+/** Only server.jsonc has exceptions. */
 export const ALLOWED_SERVER_USER_CONFIG_MODULES = Object.freeze({
   'apps/nanocore/src/config/boot-config.ts':
     'Earlier-release config/server.jsonc marker detection and unconverted/mixed root refusal.',
@@ -54,22 +42,6 @@ export const ALLOWED_SERVER_USER_CONFIG_MODULES = Object.freeze({
     'Earlier-release config/server.jsonc marker refusal documentation.',
   'apps/nanocore/src/storage/storage-refusals.ts':
     'Explicit unconverted mixed-root refusal message naming config/server.jsonc.',
-  'apps/nanocore/src/config/openkit-config.ts':
-    'Sprint-11-deferred legacy server.jsonc loader helper.',
-  'apps/nanocore/src/config/runtime-config-file-ops.ts':
-    'Sprint-11-deferred retired file-ops module guarded closed on S2 SQLite roots.',
-  'apps/nanocore/src/config/runtime-config-files.ts':
-    'Sprint-11-deferred retired RuntimeConfigFileService guarded closed on S2 SQLite roots.',
-  'apps/nanocore/src/config/runtime-config-operation-implementations.ts':
-    'Sprint-11-deferred retired runtime.validate diagnostic guarded closed on S2 SQLite roots.',
-  'apps/nanocore/src/config/runtime-config.ts':
-    'Sprint-11-deferred dormant sync loader and earlier-release boot refusal.',
-  'apps/nanocore/src/policy/policy-revision-kind.ts':
-    'Sprint-11-deferred offline Policy file-mode helper (no shipped RC9 caller).',
-  'apps/nanocore/src/conversation/targets.ts':
-    'User-facing guidance text only (no file I/O; Sprint-11 copy cleanup).',
-  'apps/web/src/screens/workspace/FirstRunScreen.tsx':
-    'Web UI first-run help copy only (no file I/O; Sprint-11 copy cleanup).',
 });
 
 /** Returns true when a repository-relative path is a production source file subject to this check. */
@@ -148,17 +120,38 @@ export function findRetiredServerUserConfigMatches(relPath, text) {
   return matches;
 }
 
-/** Validates one production file against the explicit Workspace allowed-module list. */
+/** Reject the retired modules and their public and private entry points. */
 export function checkWorkspaceConfigFileText(relPath, text, allowedModules = ALLOWED_MODULES) {
   if (!isProductionSourcePath(relPath)) return [];
-  const matches = findRetiredWorkspaceConfigMatches(relPath, text);
-  if (matches.length === 0) return [];
-  const reason = allowedModules[relPath];
-  if (typeof reason === 'string' && reason.trim().length > 0) return [];
-  return matches.map(
-    (entry) =>
-      `${entry.path}:${entry.line}: retired Workspace config filename "${entry.name}" is forbidden in production outside ALLOWED_MODULES (use SQLite standing configuration owner)`
-  );
+  if (RETIRED_CONFIG_MODULE.test(relPath)) return [`${relPath}: retired configuration module`];
+  const failures = [];
+  const administration =
+    /^apps\/nanocore\/src\/(?:administration\/configuration-tools|config\/(?:configuration-candidate|configuration-apply|worker-git-read-repair))\.ts$/u.test(
+      relPath
+    );
+  const worker = relPath.startsWith('apps/nanocore/src/storage/file-worker-');
+  const server = relPath === 'apps/nanocore/src/config/openkit-config.ts';
+  for (const [index, line] of text.split('\n').entries()) {
+    const symbol =
+      line.match(RETIRED_CONFIG_SYMBOL) ??
+      (administration
+        ? line.match(
+            /\b(?:AuthoredAgentConfigSchema|getConfigSchemaCatalog|CandidateFileService|catalogFilesAsync|read\.file)\b/u
+          )
+        : null) ??
+      (worker ? line.match(RETIRED_CONFIG_RPC) : null) ??
+      (server ? line.match(/\bparseConfigText\b/u) : null);
+    if (symbol)
+      failures.push(`${relPath}:${index + 1}: retired configuration entry point "${symbol[0]}"`);
+  }
+  if (!allowedModules[relPath]?.trim()) {
+    for (const entry of findRetiredWorkspaceConfigMatches(relPath, text)) {
+      failures.push(
+        `${entry.path}:${entry.line}: retired Workspace config filename "${entry.name}" is forbidden in production outside ALLOWED_MODULES (use SQLite standing configuration owner)`
+      );
+    }
+  }
+  return failures;
 }
 
 /** Validates one production file against the explicit Server/User allowed-module list. */
@@ -168,10 +161,9 @@ export function checkServerUserConfigFileText(
   allowedModules = ALLOWED_SERVER_USER_CONFIG_MODULES
 ) {
   if (!isProductionSourcePath(relPath)) return [];
-  const matches = findRetiredServerUserConfigMatches(relPath, text);
-  if (matches.length === 0) return [];
-  const reason = allowedModules[relPath];
-  if (typeof reason === 'string' && reason.trim().length > 0) return [];
+  const matches = findRetiredServerUserConfigMatches(relPath, text).filter(
+    ({ name }) => name !== 'server.jsonc' || !allowedModules[relPath]?.trim()
+  );
   return matches.map(
     (entry) =>
       `${entry.path}:${entry.line}: retired Server/User config filename "${entry.name}" is forbidden in production outside ALLOWED_SERVER_USER_CONFIG_MODULES (use SQLite standing configuration owner)`
@@ -227,39 +219,18 @@ export function checkWorkspaceConfigFiles(
     if (!existsSync(absPath)) continue;
     const text = readFileSync(absPath, 'utf8');
 
-    const wsMatches = findRetiredWorkspaceConfigMatches(relPath, text);
-    if (wsMatches.length > 0) {
-      const reason = allowedModules[relPath];
-      if (typeof reason === 'string' && reason.trim().length > 0) {
-        matchedAllowed.add(relPath);
-      } else {
-        for (const entry of wsMatches) {
-          failures.push(
-            `${entry.path}:${entry.line}: retired Workspace config filename "${entry.name}" is forbidden in production outside ALLOWED_MODULES (use SQLite standing configuration owner)`
-          );
-        }
-      }
+    if (allowedModules[relPath] && findRetiredWorkspaceConfigMatches(relPath, text).length) {
+      matchedAllowed.add(relPath);
     }
-
-    const suMatches = findRetiredServerUserConfigMatches(relPath, text);
-    if (suMatches.length > 0) {
-      const reason = allowedServerUserModules[relPath];
-      if (typeof reason === 'string' && reason.trim().length > 0) {
-        matchedServerUserAllowed.add(relPath);
-      } else {
-        for (const entry of suMatches) {
-          failures.push(
-            `${entry.path}:${entry.line}: retired Server/User config filename "${entry.name}" is forbidden in production outside ALLOWED_SERVER_USER_CONFIG_MODULES (use SQLite standing configuration owner)`
-          );
-        }
-      }
+    if (
+      allowedServerUserModules[relPath] &&
+      findRetiredServerUserConfigMatches(relPath, text).some(({ name }) => name === 'server.jsonc')
+    ) {
+      matchedServerUserAllowed.add(relPath);
     }
-
-    for (const entry of findDeletedSubmitGenerationMatches(relPath, text)) {
-      failures.push(
-        `${entry.path}:${entry.line}: deleted submit-time generation substitution symbol "${entry.symbol}" is forbidden (SUP-LIVE-CONFIG-READ-GENERATION-1229; pass the caller's reviewed targetGeneration to the ordered writer)`
-      );
-    }
+    failures.push(...checkWorkspaceConfigFileText(relPath, text, allowedModules));
+    failures.push(...checkServerUserConfigFileText(relPath, text, allowedServerUserModules));
+    failures.push(...checkDeletedSubmitGenerationText(relPath, text));
   }
 
   validateAllowlistNotStale(repoRoot, allowedModules, matchedAllowed, 'ALLOWED_MODULES', failures);

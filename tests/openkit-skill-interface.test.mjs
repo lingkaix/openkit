@@ -251,7 +251,7 @@ test('native environment administration maps exact public reads and revision-bou
   assert.equal(update.appOperationId, 'runtime.agent-environment-update');
   assert.equal(read.mutating, false);
   assert.equal(update.mutating, true);
-  const readInput = read.inputSchema.parse({ fileId: 'agents/codex.agent.jsonc' });
+  const readInput = read.inputSchema.parse({ agentId: 'agent_codex' });
   const updateInput = update.inputSchema.parse({
     ...readInput,
     expectedRevision: `sha256:${'a'.repeat(64)}`,
@@ -1971,6 +1971,7 @@ for (const [label, executable] of [
       assert.doesNotMatch(entry.summary, /[\r\n]/);
     }
     const descriptions = new Map();
+    for (const id of ['config.apply', 'knowledge.answer', 'config.validate']) {
       const result = await runCli(['ops', 'describe', id], {}, '{}', [], undefined, executable);
       assert.equal(result.code, 0, result.stdout + result.stderr);
       const envelope = JSON.parse(result.stdout);
@@ -1989,23 +1990,17 @@ for (const [label, executable] of [
       }
       descriptions.set(id, envelope.data.inputSchema);
     }
-    assert.deepEqual([...create.required].sort(), ['id', 'kind']);
-    assert.equal(create.properties.id.type, 'string');
-    assert.equal(create.properties.id.minLength, 1);
-    assert.equal(create.properties.content.type, 'string');
-    assert.equal(create.properties.kind.type, 'string');
-    assert.deepEqual(create.properties.kind.enum, [
-      'server',
-      'gateway',
-      'model-catalog',
-      'model-preset',
-      'internal-role',
-      'provider',
-      'agent',
-      'user',
-      'workspace',
-      'data-source',
+    const apply = descriptions.get('config.apply');
+    assert.deepEqual([...apply.required].sort(), [
+      'expectedRevisionId',
+      'key',
+      'reason',
+      'requestId',
+      'targetGeneration',
+      'text',
     ]);
+    assert.equal(apply.properties.key.type, 'object');
+    assert.equal(apply.properties.reason.minLength, 1);
     const answer = descriptions.get('knowledge.answer');
     assert.deepEqual([...answer.required].sort(), ['query', 'workspaceId']);
     assert.equal(answer.properties.query.minLength, 1);
@@ -2015,11 +2010,13 @@ for (const [label, executable] of [
       answer.properties.limit.minimum === 1 || answer.properties.limit.exclusiveMinimum === 0,
       'The optional integer limit must remain positive.'
     );
-    assert.equal(validation.properties.files.type, 'array');
-    assert.equal(validation.required?.includes('files') ?? false, false);
+    const validation = descriptions.get('config.validate');
+    assert.equal(validation.properties.key.type, 'object');
+    assert.deepEqual([...validation.required].sort(), ['expectedRevisionId', 'key', 'text']);
   });
 
   test(`${label} CLI full-schema opt-in returns shared JSON schemas without Zod state`, async () => {
+    const id = 'config.validate';
     const definition = appSchemas.OPERATION_DEFINITIONS[id];
     const expectedInput = z.toJSONSchema(definition.inputSchema.strict(), {
       target: 'draft-7',
@@ -2037,7 +2034,7 @@ for (const [label, executable] of [
     assert.equal(described.code, 0, described.stdout + described.stderr);
     const description = JSON.parse(described.stdout).data;
     assert.deepEqual(description.inputSchema, expectedInput);
-    assert.ok(description.inputSchema.properties.files.items.properties.content);
+    assert.ok(description.inputSchema.properties.key.properties.kind);
     const searched = await runCli(
       ['ops', 'search', id, '--schema'],
       {},

@@ -9,21 +9,17 @@ import {
 } from '@openkit/app-api-schemas';
 import {
   AgentConfigV2Schema,
-  AuthoredProviderProfileSchema,
   type ConfigEntityKey,
-  GatewayConfigSchema,
-  GatewayLogicalModelSchema,
-  isGatewayConcreteRouteMember,
-  ModelPresetsConfigSchema,
+  GatewayConfigV1Schema,
+  ModelPresetsConfigV1Schema,
   ModelPresetTiersSchema,
   ProviderConfigV2Schema,
   ProviderModelMetadataSchema,
-  ProviderProfileSchema,
 } from '@openkit/config-schema';
-import { PolicyDocumentV1Schema, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
-import { applyEdits, modify } from 'jsonc-parser';
+import { PolicyDocumentV1Schema } from '@openkit/protocol';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
+import { OperationError } from '../operation-error-core.js';
 import { describeShippedDefaults, preparePolicyConfiguration } from '../policy/configuration.js';
 import type { ProposalOrigin } from '../policy/policy-proposal.js';
 import { policyRevisionKind } from '../policy/policy-revision-kind.js';
@@ -32,14 +28,12 @@ import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { coreTarget } from '../storage/workspace-target.js';
 import { configStorageOperations } from '../storage-operations/config.js';
-import { isActiveS2ConfigRoot } from './boot-config.js';
+import { assertEarlierReleaseRootRefused } from './boot-config.js';
 import {
   createConfigurationRevisionRegistry,
   createConfigurationRevisionService,
 } from './configuration-revisions.js';
-import { parseJsoncObject } from './jsonc.js';
 import type { CoreMode } from './mode.js';
-import { parseModelPresetsJsonc } from './model-presets.js';
 import type { RuntimeConfigSnapshot } from './runtime-config.js';
 import {
   prepareWorkerGitReadRepair,
@@ -83,7 +77,7 @@ const changeSchemas = {
     modelMetadata: ProviderModelMetadataSchema.optional(),
   }),
   gateway: z.strictObject({
-    logicalModels: z.array(GatewayLogicalModelSchema).optional(),
+    logicalModels: GatewayConfigV1Schema.shape.logicalModels.unwrap().optional(),
     defaultLogicalModelId: z.string().min(1).optional(),
   }),
   policy: ValidatedPolicyEditSchema,
@@ -91,14 +85,14 @@ const changeSchemas = {
 
 /** The failure never shows a value: a validation message could disclose private configuration. */
 function fail(code: string): never {
-  throw new RuntimeConfigFileServiceError(
+  throw new OperationError(
     code,
     'Configuration request cannot be applied; inspect the current target and candidate.',
     409
   );
 }
 
-/** Shows only the fields that a candidate may change; the others stay private in the file. */
+/** Shows only the fields that a candidate may change; other settings stay private. */
 function project(family: CatalogFamily, value: object, targetId?: string): Record<string, unknown> {
   if (family === 'policy') return { ...PolicyDocumentV1Schema.parse(value) };
   const schema =
@@ -122,7 +116,7 @@ function assertReadSetPresentAndAligned(request: {
   readonly kind?: string | undefined;
 }): ConfigReadSet {
   if (!request.readSet) {
-    throw new RuntimeConfigFileServiceError(
+    throw new OperationError(
       'config_read_set_required',
       'kind' in request
         ? 'This configuration candidate does not carry a reviewed readSet. Read the current configuration and approve a new candidate.'
@@ -131,7 +125,7 @@ function assertReadSetPresentAndAligned(request: {
     );
   }
   if (request.readSet.expectedRevision !== request.expectedRevision) {
-    throw new RuntimeConfigFileServiceError(
+    throw new OperationError(
       'config_read_set_conflict',
       'The reviewed readSet expectedRevision does not match expectedRevision. Read the current configuration and propose again.',
       409
@@ -161,7 +155,7 @@ async function resolveProposalReadSetThroughCore(
     fail('configuration_dependency_unavailable');
   }
   if (!isDeepStrictEqual(reviewedReadSet, validation.currentReadSet)) {
-    throw new RuntimeConfigFileServiceError(
+    throw new OperationError(
       'config_read_set_conflict',
       'The reviewed configuration revision, installation generation, or dependencies changed. Read the current configuration and propose again.',
       409
@@ -174,103 +168,124 @@ async function resolveProposalReadSetThroughCore(
   };
 }
 
-/** Finds one registered Agent by its identity off Main, with the text and revision of the same read. */
-export async function findAgentConfiguration(
-  agentId: string,
-  dataRoot?: string,
-) {
-    const key: ConfigEntityKey = {
-      scopeKind: 'server',
-      ownerId: 'server',
-      kind: 'agent',
-      instanceId: agentId,
-    };
-    const read = await getCoreStorageClient(dataRoot).read(
-      coreTarget(dataRoot),
-      configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
-      { key }
-    );
-    if (
-      !read.selected ||
-      read.selected.removed ||
-      read.selected.document === null ||
-      !read.readSet
-    ) {
-      fail('configuration_target_not_found');
-    }
-    const parsedV2 = AgentConfigV2Schema.safeParse(read.selected.document);
-    if (!parsedV2.success) fail('configuration_target_not_found');
-    return {
-      s2Target: { key, readSet: read.readSet } satisfies S2ReadTarget,
-    };
+/** Finds one registered Agent by its identity off Main, with the revision and read set of that document. */
+export async function findAgentConfiguration(agentId: string, dataRoot: string) {
+  assertEarlierReleaseRootRefused(dataRoot);
+  const key: ConfigEntityKey = {
+    scopeKind: 'server',
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: agentId,
+  };
+  const read = await getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
+    { key }
+  );
+  if (!read.selected || read.selected.removed || read.selected.document === null || !read.readSet) {
+    fail('configuration_target_not_found');
+  }
+  const parsedV2 = AgentConfigV2Schema.safeParse(read.selected.document);
+  if (!parsedV2.success) fail('configuration_target_not_found');
+  return {
+    fileId: `agents/${agentId}.agent.jsonc`,
+    revision: read.selected.revisionId,
+    value: parsedV2.data,
+    s2Target: { key, readSet: read.readSet } satisfies S2ReadTarget,
+  };
 }
 
-/** Lists the files of one catalog family off Main with the identity that a caller may name. */
-async function catalogFilesAsync(
-  owner: S2AuthorityHint & {
-    readonly dataRoot?: string | undefined;
+/** Lists the targets of one catalog family off Main with the identity that a caller may name. */
+async function catalogTargets(
+  owner: {
+    readonly dataRoot: string;
   },
   family: 'provider' | 'gateway'
 ) {
-  const { dataRoot, files } = owner;
-    const client = getCoreStorageClient(dataRoot);
-    const listed = await client.read(
-      coreTarget(dataRoot),
-      configStorageOperations.ops.listHeadsWithGenerationCore,
-      { scopeKind: 'server', ownerId: 'server', includeRemoved: false }
-    );
-    const matchingHeads = listed.items.filter((head) =>
-      family === 'gateway'
-        ? head.kind === 'gateway' || head.kind === 'model-presets'
-        : head.kind === 'provider'
-    );
-    const results = await Promise.all(
-      matchingHeads.map(async (head) => {
-        const key: ConfigEntityKey = {
-          scopeKind: head.scope_kind,
-          ownerId: head.owner_id,
-          kind: head.kind,
-          instanceId: head.instance_id,
+  const { dataRoot } = owner;
+  assertEarlierReleaseRootRefused(dataRoot);
+  const client = getCoreStorageClient(dataRoot);
+  const listed = await client.read(
+    coreTarget(dataRoot),
+    configStorageOperations.ops.listHeadsWithGenerationCore,
+    { scopeKind: 'server', ownerId: 'server', includeRemoved: false }
+  );
+  const matchingHeads = listed.items.filter((head) =>
+    family === 'gateway'
+      ? head.kind === 'gateway' || head.kind === 'model-presets'
+      : head.kind === 'provider'
+  );
+  const results = await Promise.all(
+    matchingHeads.map(async (head) => {
+      const key: ConfigEntityKey = {
+        scopeKind: head.scope_kind,
+        ownerId: head.owner_id,
+        kind: head.kind,
+        instanceId: head.instance_id,
+      };
+      const read = await client.read(
+        coreTarget(dataRoot),
+        configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
+        { key }
+      );
+      if (
+        !read.selected ||
+        read.selected.removed ||
+        read.selected.document === null ||
+        !read.readSet
+      )
+        return null;
+      const selected = {
+        revision: read.selected.revisionId,
+        s2Target: { key, readSet: read.readSet },
+      };
+      if (key.kind === 'model-presets') {
+        return {
+          ...selected,
+          targetId: 'model-presets',
+          fileId: 'model-presets.jsonc',
+          value: ModelPresetsConfigV1Schema.parse(read.selected.document),
         };
-        const read = await client.read(
-          coreTarget(dataRoot),
-          configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
-          { key }
-        );
-        if (
-          !read.selected ||
-          read.selected.removed ||
-          read.selected.document === null ||
-          !read.readSet
-        )
-          return null;
-        const s2Target: S2ReadTarget = {
-          key,
-          readSet: read.readSet,
+      }
+      if (key.kind === 'gateway') {
+        return {
+          ...selected,
+          targetId: 'gateway',
+          fileId: 'gateway.jsonc',
+          value: GatewayConfigV1Schema.parse(read.selected.document),
         };
-      })
-    );
-    return results.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+      }
+      const value = ProviderConfigV2Schema.parse(read.selected.document);
+      return {
+        ...selected,
+        targetId: value.id,
+        fileId: `providers/${value.id}.provider.jsonc`,
+        value,
+      };
+    })
+  );
+  return results.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
 }
 
 /** Resolves an existing target off Main by its registered identity, never by a caller-chosen path. */
 async function sourceAsync(
-  owner: S2AuthorityHint & {
-    readonly dataRoot?: string | undefined;
+  owner: {
+    readonly dataRoot: string;
   },
   family: Exclude<CatalogFamily, 'policy'>,
   targetId: string
 ) {
-  const matches = (await catalogFilesAsync(owner, family)).filter(
-    (file) => file.targetId === targetId
+  const matches = (await catalogTargets(owner, family)).filter(
+    (target) => target.targetId === targetId
   );
   const [match] = matches;
   if (!match || matches.length > 1) return fail('configuration_target_not_found');
+  return match;
 }
 
 /** Lists the targets of a family off Main, or shows the editable fields of one with its exact revision. */
 export async function readCatalogConfiguration(
-  owner: S2AuthorityHint & {
+  owner: {
     readonly dataRoot: string;
     readonly actor: Actor;
   },
@@ -297,29 +312,26 @@ export async function readCatalogConfiguration(
     };
   }
   if (targetId) {
-    const { read, value, s2Target } = await sourceAsync(owner, targetFamily, targetId);
+    const { fileId, revision, value, s2Target } = await sourceAsync(owner, targetFamily, targetId);
     const configuration = project(targetFamily, value, targetId);
-      return {
-        targetFamily,
-        targetId,
-        fileId: read.file.id,
-        expectedRevision: read.file.revision,
-        readSet: s2Target.readSet,
-        configuration,
-      };
+    return {
+      targetFamily,
+      targetId,
+      fileId,
+      expectedRevision: revision,
+      readSet: s2Target.readSet,
+      configuration,
+    };
   }
-  const targets = await catalogFilesAsync(owner, targetFamily);
+  const targets = await catalogTargets(owner, targetFamily);
   return {
     targetFamily,
-    targets: targets.map((target) =>
-      target.s2Target
-        ? {
-            targetId: target.targetId,
-            fileId: target.read.file.id,
-            expectedRevision: target.read.file.revision,
-            readSet: target.s2Target.readSet,
-          }
-    ),
+    targets: targets.map((target) => ({
+      targetId: target.targetId,
+      fileId: target.fileId,
+      expectedRevision: target.revision,
+      readSet: target.s2Target.readSet,
+    })),
   };
 }
 
@@ -371,12 +383,12 @@ export function catalogChangeSchema(targetFamily: CatalogFamily, targetId?: stri
 }
 
 /**
- * Validates one change against the exact current revision with the loader of the whole configuration.
+ * Validates one change against the exact current revision and dependencies.
  *
  * It writes nothing. A proposal stores the result as the candidate; applying it prepares the stored
  * candidate again and compares.
  *
- * @throws RuntimeConfigFileServiceError when the change does not fit the current configuration.
+ * @throws OperationError when the change does not fit the current configuration.
  */
 export async function prepareConfigurationCandidate(
   owner: ConfigurationCandidateOwner,
@@ -394,70 +406,33 @@ export async function prepareConfigurationCandidate(
     const { targetId, expectedRevision } = request;
     if (!owner.runtimeConfig().agentManifests.some(({ id }) => id === targetId))
       fail('configuration_target_not_found');
-    const current = await findAgentConfiguration(
-      targetId,
-      owner.dataRoot,
-    );
-    const reviewedReadSet = current.s2Target ? assertReadSetPresentAndAligned(request) : undefined;
-    if (current.read.file.revision !== expectedRevision) fail('config_revision_conflict');
-    const repair = await prepareWorkerGitReadRepair(owner, request, current);
-      const parsedRepair = AgentConfigV2Schema.safeParse(JSON.parse(repair.content));
-      if (!parsedRepair.success) fail('configuration_validation_failed');
-      const readSet =
-        'kind' in request
-          ? reviewedReadSet
-          : await resolveProposalReadSetThroughCore(
-              owner.dataRoot,
-              current.s2Target.key,
-              reviewedReadSet,
-              repair.content
-            );
-      return { current, ...repair, restartRequired: false, s2Target: current.s2Target, readSet };
+    const current = await findAgentConfiguration(targetId, owner.dataRoot);
+    const reviewedReadSet = assertReadSetPresentAndAligned(request);
+    if (current.revision !== expectedRevision) fail('config_revision_conflict');
+    const repair = await prepareWorkerGitReadRepair(owner, request, current.value);
+    const parsedRepair = AgentConfigV2Schema.safeParse(JSON.parse(repair.content));
+    if (!parsedRepair.success) fail('configuration_validation_failed');
+    const readSet =
+      'kind' in request
+        ? reviewedReadSet
+        : await resolveProposalReadSetThroughCore(
+            owner.dataRoot,
+            current.s2Target.key,
+            reviewedReadSet,
+            repair.content
+          );
+    return { ...repair, restartRequired: false, s2Target: current.s2Target, readSet };
   }
 
   const { targetFamily, targetId } = request;
   const current = await sourceAsync(owner, targetFamily, targetId);
-  const reviewedReadSet = current.s2Target ? assertReadSetPresentAndAligned(request) : undefined;
-  if (current.read.file.revision !== request.expectedRevision) fail('config_revision_conflict');
+  const reviewedReadSet = assertReadSetPresentAndAligned(request);
+  if (current.revision !== request.expectedRevision) fail('config_revision_conflict');
   if (targetFamily === 'gateway' && targetId === 'model-presets') {
-    if (current.read.file.id !== 'model-presets.jsonc') fail('configuration_target_not_found');
+    if (current.s2Target.key.kind !== 'model-presets') fail('configuration_target_not_found');
     const changes = modelPresetsChangeSchema.parse(request.changes);
-    const merged = ModelPresetsConfigSchema.parse({ ...current.value, ...changes });
-    const content = current.s2Target
-      ? `${JSON.stringify(merged, null, 2)}\n`
-      const readSet =
-        'kind' in request
-          ? reviewedReadSet
-          : await resolveProposalReadSetThroughCore(
-              owner.dataRoot,
-              current.s2Target.key,
-              reviewedReadSet,
-              content
-            );
-      return {
-        current,
-        changes,
-        content,
-        before: project(targetFamily, current.value, targetId),
-        after: project(targetFamily, merged, targetId),
-        restartRequired: false,
-        s2Target: current.s2Target,
-        readSet,
-      };
-  }
-  const changes: Record<string, unknown> = changeSchemas[targetFamily].parse(request.changes);
-  if (Object.keys(changes).length === 0) fail('configuration_changes_required');
-  const merged = { ...current.value, ...changes };
-  const provider =
-    targetFamily === 'provider'
-      ? current.s2Target
-        ? ProviderConfigV2Schema.parse(merged)
-      : null;
-  const gateway =
-    targetFamily === 'gateway'
-      ? GatewayConfigSchema.parse(merged)
-  const content = current.s2Target
-    ? `${JSON.stringify(provider ?? gateway, null, 2)}\n`
+    const merged = ModelPresetsConfigV1Schema.parse({ ...current.value, ...changes });
+    const content = `${JSON.stringify(merged, null, 2)}\n`;
     const readSet =
       'kind' in request
         ? reviewedReadSet
@@ -468,15 +443,41 @@ export async function prepareConfigurationCandidate(
             content
           );
     return {
-      current,
       changes,
       content,
       before: project(targetFamily, current.value, targetId),
-      after: project(targetFamily, (provider ?? gateway) as object, targetId),
+      after: project(targetFamily, merged, targetId),
       restartRequired: false,
       s2Target: current.s2Target,
       readSet,
     };
+  }
+  const changes: Record<string, unknown> = changeSchemas[targetFamily].parse(request.changes);
+  if (Object.keys(changes).length === 0) fail('configuration_changes_required');
+  const merged = { ...current.value, ...changes };
+  const validated =
+    targetFamily === 'provider'
+      ? ProviderConfigV2Schema.parse(merged)
+      : GatewayConfigV1Schema.parse(merged);
+  const content = `${JSON.stringify(validated, null, 2)}\n`;
+  const readSet =
+    'kind' in request
+      ? reviewedReadSet
+      : await resolveProposalReadSetThroughCore(
+          owner.dataRoot,
+          current.s2Target.key,
+          reviewedReadSet,
+          content
+        );
+  return {
+    changes,
+    content,
+    before: project(targetFamily, current.value, targetId),
+    after: project(targetFamily, validated, targetId),
+    restartRequired: false,
+    s2Target: current.s2Target,
+    readSet,
+  };
 }
 
 /** History supplies the authenticated proposer and home, and accepts the exact returned candidate. */

@@ -25,6 +25,7 @@ The list and update operations for schedules return the views in [`automation.ts
 
 ## Rules that callers can rely on
 
+- Read the Agent environment with `client.operations['runtime.agent-environment-read']({ agentId })`. Submit that Agent ID and the reviewed revision and read set with the update.
 - A command without a request id gets one. To retry a command whose result is unknown, send the same input with the same request id.
 - The client repeats a request on its own in one case only: NanoCore refused it before any effect because the Workspace is being captured. The repeat keeps the original input and identity and has a time limit (`src/capture-retry.ts`). Network errors, unknown results and other refusals are returned to the caller.
 - A sign-in, sign-up or sign-out cancels every open request on the client, including streamed uploads. Cancellation cannot tell you whether the server applied an upload already sent. The client never repeats a streamed upload.

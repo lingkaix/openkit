@@ -7,7 +7,7 @@ import {
 
 /**
  * Single cycle-free descriptor registry for all 13 non-Policy S2 configuration kinds (including
- * Supply), shared by both `config-service.ts` and `storage-operations/config.ts`.
+ * Supply), used by configuration copy and ordered storage operations.
  */
 export const ALL_S2_CONFIG_KIND_DESCRIPTORS: ReadonlyMap<ConfigKindId, AnyConfigKindDescriptor> =
   new Map<ConfigKindId, AnyConfigKindDescriptor>([

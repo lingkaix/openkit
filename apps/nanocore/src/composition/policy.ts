@@ -1,6 +1,5 @@
 import { PermissionDecisionIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
-import type { Actor } from '../auth/identity.js';
 import type { ConfigurationRevisionService } from '../config/index.js';
 import { decodeContinuation, encodeContinuation } from '../evidence-paging.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';

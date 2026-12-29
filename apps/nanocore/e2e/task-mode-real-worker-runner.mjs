@@ -8,6 +8,7 @@ import { Agent } from 'undici';
 import {
   assertBuilt,
   assertNoPublicSecretLeak,
+  editRunnerWorkspace,
   prepareEvidenceDirectory,
   REAL_CODEX_MODEL_ID,
   verifyRealCodexRuntime,
@@ -520,6 +521,44 @@ async function executeTaskModeRealWorkerTest({
 
   assert(typeof threadId === 'string' && threadId.length > 0, 'Thread id was not returned.');
 
+  const source = {
+    access: 'read-write',
+    allowedSlotKinds: ['worktree'],
+    displayName: 'Task Mode real worker repository',
+    id: TASK_MODE_GIT_SOURCE_ID,
+    kind: 'git',
+    locator: {
+      kind: 'git',
+      commit: prerequisites.config.gitCommit,
+      url: prerequisites.config.gitUrl,
+    },
+    sensitivity: 'internal',
+    status: 'active',
+  };
+  const active = await editRunnerWorkspace(
+    (id, body) => clients.admin.operations[id](body),
+    assert,
+    workspaceId,
+    'workspace.data-sources',
+    (current) => {
+      assert(
+        !current?.sources?.length,
+        'Task Mode workspace data source catalog is already in use.'
+      );
+      return { ...current, schemaVersion: 2, sources: [source] };
+    }
+  );
+  const selected = active.sources?.find((entry) => entry.id === source.id);
+  assert(
+    selected?.status === 'active' &&
+      selected.kind === 'git' &&
+      selected.access === source.access &&
+      selected.allowedSlotKinds?.includes('worktree') &&
+      selected.locator?.kind === 'git' &&
+      selected.locator.commit === source.locator.commit &&
+      selected.locator.url === source.locator.url,
+    'Task Mode workspace data source is not the configured Git repository.'
+  );
   const taskInput = {
     workspaceId,
     threadId,

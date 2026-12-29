@@ -487,30 +487,30 @@ export interface StandingConfigHead {
   readonly readSet?: ConfigReadSetLike;
 }
 
+/** Returns the ports specified in Boot for this root. */
 export async function configuredCorePorts(dataRoot: string): Promise<Set<number>> {
   const ports = new Set<number>();
-    let text: string;
+  let text: string;
+  try {
+    text = await readFile(join(dataRoot, 'config', 'boot.jsonc'), 'utf8');
+  } catch {
+    return ports;
+  }
+  const parsed = parseJsonc(text) as {
+    server?: { bind?: { port?: unknown } };
+    nanohost?: { bind?: { port?: unknown }; rendezvousUrl?: unknown };
+  } | null;
+  for (const candidate of [parsed?.server?.bind?.port, parsed?.nanohost?.bind?.port]) {
+    if (typeof candidate === 'number' && Number.isInteger(candidate) && candidate > 0) {
+      ports.add(candidate);
+    }
+  }
+  if (typeof parsed?.nanohost?.rendezvousUrl === 'string') {
     try {
-      text = await readFile(join(dataRoot, 'config', name), 'utf8');
+      const urlPort = Number(new URL(parsed.nanohost.rendezvousUrl).port);
+      if (Number.isInteger(urlPort) && urlPort > 0) ports.add(urlPort);
     } catch {
-      continue;
-    }
-    const parsed = parseJsonc(text) as {
-      server?: { bind?: { port?: unknown } };
-      nanohost?: { bind?: { port?: unknown }; rendezvousUrl?: unknown };
-    } | null;
-    for (const candidate of [parsed?.server?.bind?.port, parsed?.nanohost?.bind?.port]) {
-      if (typeof candidate === 'number' && Number.isInteger(candidate) && candidate > 0) {
-        ports.add(candidate);
-      }
-    }
-    if (typeof parsed?.nanohost?.rendezvousUrl === 'string') {
-      try {
-        const urlPort = Number(new URL(parsed.nanohost.rendezvousUrl).port);
-        if (Number.isInteger(urlPort) && urlPort > 0) ports.add(urlPort);
-      } catch {
-        // Malformed rendezvousUrl is left for Core's own boot validation.
-      }
+      // Malformed rendezvousUrl is left for Core's own boot validation.
     }
   }
   return ports;

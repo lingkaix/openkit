@@ -1,9 +1,9 @@
-import {
-  type OpenKitConfig as AuthoredOpenKitConfig,
-} from '@openkit/config-schema';
-import { isLoopbackHost } from '../auth/loopback-host.js';
-import { BootConfigError, type CoreMode } from './mode.js';
+import type { OpenKitConfig as AuthoredOpenKitConfig } from '@openkit/config-schema';
 
+import { isLoopbackHost } from '../auth/loopback-host.js';
+import type { CoreMode } from './mode.js';
+
+/** Runtime settings combine Boot and the active Server revision. */
 export type OpenKitConfig = Omit<AuthoredOpenKitConfig, 'schemaVersion'> & { schemaVersion?: 1 };
 
 /**

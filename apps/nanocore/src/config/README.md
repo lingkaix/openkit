@@ -1,19 +1,20 @@
 # Configuration
 
-This directory reads the authored configuration, checks it, keeps the current snapshot, and changes it on request. The schemas are in `@openkit/config-schema`, and [the configuration manual](../../../../skills/openkit-ops/references/nanocore-data-root-config.en.md) explains the files to an operator.
+NanoCore reads Boot before opening storage. The standing configuration for each scope lives in SQLite. Use the [configuration operations](../../../../packages/app-api-schemas/src/config-operations.ts) to read, validate and apply changes.
 
 ## Files
 
-- `runtime-config.ts` keeps the snapshot that the server uses, and reloads it. A reload that fails changes nothing.
-- Startup, reload and draft validation check `gateway.jsonc` and `model-presets.jsonc` against their schemas. `model-presets.ts` rejects duplicate decoded JSONC control keys at the root, tier, and entry levels before object decoding. An invalid file stays unchanged; removing a loaded `model-presets.jsonc` fails reload and retains the live snapshot.
-- `runtime-config-files.ts` and `runtime-config-file-ops.ts` list, read, check and write the files. `parseConfigFileId` explicitly refuses retired Workspace configuration files (`workspace.jsonc` and `data-sources.jsonc`), which live exclusively in the SQLite standing configuration owner (`workspace.settings/default` and `workspace.data-sources/default`). The operations are in `runtime-config-operation-implementations.ts`.
-- `openkit-config.ts`, `providers-loader.ts`, `agents-loader.ts`, `model-catalog.ts`, and `model-presets.ts` load one kind of file each.
-- `boot-config.ts` loads `BootV1` (`DATA_ROOT/config/boot.jsonc`) once at startup, including optional `nanohost.additionalIdentityIds` beside `nanohost.identityId`, and captures a non-secret `BootLaunchView` with the canonicalized additional-identity set; `compareBootLaunchView` compares sets (keeping default `identityId` distinct and treating omission, empty lists, and reordering as equivalent) so adding or removing a Host reports `nanohost.transport` restart required without altering live admission or fencing until restart.
-- `mode.ts`, `bind-host.ts` and `data-root.ts` read what must be known before the server starts.
+- `boot-config.ts` reads `BootV1` from `DATA_ROOT/config/boot.jsonc` at startup. Its non-secret `BootLaunchView` keeps the default `nanohost.identityId` separate from the optional set of `nanohost.additionalIdentityIds`. `compareBootLaunchView` treats omission, an empty list and reordering as equivalent. Adding or removing a Host reports that `nanohost.transport` needs a restart. Live admission and fencing stay unchanged until restart.
+- `openkit-config.ts` resolves the listener host and port.
+- `runtime-config.ts` starts with the Boot snapshot. The configuration module hydrates committed revisions during recovery and publishes later changes through the same manager.
+- `runtime-config-operation-implementations.ts` exposes the schema catalog and Agent environment operations. `config-operation-implementations.ts` handles TLS renewal.
+- `model-catalog.ts` combines metadata for configured models. `model-presets.ts` checks the supplied preset template.
+
 - Startup refuses a Data Root or whole-Server backup that still carries `config/server.jsonc`, and a Core journal that stops before migration `0015_s2_runtime_config_spine`. This release admits a fresh install or a backup made by this release.
 - `index.ts` and `configuration-revisions.ts` own the common scoped revision operations (head read, history, comparison, JSONC export, strict duplicate-key-rejecting JSONC parsing, dry-run preview, atomic CAS publication, request inspection, initialization, and stopped offline apply) behind an internal typed kind registration with zero `../policy/` imports. Policy supplies the sole registered kind; unknown kinds fail closed.
-- `configuration-candidate.ts` and `configuration-apply.ts` prepare a change that an administrator discusses in a conversation, and apply it after the confirmation. Policy candidates read active Server Policy from Core SQLite and publish atomically through `ConfigurationRevisionService`; on S2 SQLite roots, non-Policy candidates (Provider, Gateway, model-presets, and Agent) read, validate, and publish directly through the Core SQLite standing configuration owner (`configStorageOperations`), binding one reviewed `readSet` (`expectedRevision`, `targetGeneration`, and exact resolved dependency heads from `storage-operations/config.ts`) across read, proposal, retained candidate, and ordered publication without editing files or calling `runtimeConfig.reload()`. Earlier revision-only candidates remain readable but refuse apply with `409 config_read_set_required`. `worker-git-read-repair.ts` and `worker-git-read-delegation.ts` do this for the repair of a Git read of an Agent.
-- `agent-native-environment.ts` gives an administrator the environment of an Agent from the Core SQLite standing configuration owner on S2 roots (returning and requiring the same reviewed `readSet`, never substituting current generation at submit time, and falling back to the legacy file service only on legacy roots).
+- `configuration-candidate.ts` and `configuration-apply.ts` prepare and apply an administrator's confirmed change. Policy uses the registered revision service. Provider, Gateway, model presets and Agent edits carry the reviewed `readSet` through ordered publication. The same rule applies to Git read repairs in `worker-git-read-repair.ts` and `worker-git-read-delegation.ts`.
+- `agent-native-environment.ts` selects the standing Agent by `agentId`. The administrator reviews the image, defaults, revision and read set before changing the environment.
+
 - `config-operation-implementations.ts` wires `config.*` and `runtime.tls-renew` onto the off-Main SQLite standing configuration owner (`configStorageOperations`) and live `RuntimeConfigManager` projection; scope authorization comes solely from the shared `../policy/config-scope-authority.ts` owner enforced at public admission and inside ordered publication (`../policy/config-publication-authority.ts`), with non-administrator `config.list` responses filtered strictly to the permitted `(kind, instanceId)` slice. `publishActiveWorkspaceConfigFromS2Storage` is the single Workspace activation publication path for create, unarchive, restore, and recovery (including active replay), reusing preloaded SQLite evidence under a freeze without double publication and never short-circuiting on a matching Workspace name alone.
 - `knowledge-base.ts` owns the single standing Knowledge mount-binding validator (`validateStandingKnowledgeMountsOffMain`) and reserved mount namespace checks (`assertKnowledgeMountNamespaces`); Server Knowledge and User Memory read their Knowledge Base identities from SQLite notebook heads and honor SQLite `server.runtime/default` and `user.preferences/default` mounts.
 
@@ -23,12 +24,11 @@ This directory reads the authored configuration, checks it, keeps the current sn
 
 - Values are chosen in this order: an explicit choice, the person, the Workspace, the server.
 - An unknown descriptive key gives a warning with its place. An unknown key in a section about permission, and an unknown required feature, are refused.
-- A write names the revision that it read, and it keeps every key that it does not change. A saved file and a loaded one are two facts: a failed reload keeps the old snapshot, and the answer says so.
+- A write names the revision the caller read. Check the reported activation separately from the committed revision.
 - The listener and the mode of the server change only at a restart.
 - A change of an Agent applies to later work. A changed credential of a provider applies when the new one is ready.
 - `defaultKnowledgeBaseId` is written once, when the notebook is made. An edit cannot change it, and a read never makes one up.
-- An internal role with a deadline below 120,000 ms cannot be saved. An older file with a shorter one still loads.
-- A new Agent file without content gets the Codex runtime of the release's pinned Worker image captured once at process start from `release-identity.json` (or `openkit/worker-runtimes:dev` in a source build; refused on a tagged release whose Worker image record is missing or malformed; changing `release-identity.json` requires restarting NanoCore), prefers the server's configured Gateway default model (falling back to `core` when none is configured), and allows all models. Programs in it are named by the paths of the image, for example `/opt/openkit/venv`.
+- An internal role with a deadline below 120,000 ms cannot be saved.
 - No secret goes into a snapshot or a diagnostic, and an error does not show the path of the Data Root.
 
 ## Verification

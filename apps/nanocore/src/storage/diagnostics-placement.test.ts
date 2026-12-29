@@ -1,11 +1,14 @@
 // openkit-test-platform: posix
 
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
-import { join } from 'node:path';
 import { isMainThread } from 'node:worker_threads';
 import type { BootReadinessSnapshot } from '@openkit/app-api-schemas';
+import {
+  AgentConfigV2Schema,
+  GatewayConfigV1Schema,
+  ProviderConfigV2Schema,
+} from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -16,7 +19,6 @@ import type { CoreServices } from '../composition/core-module.js';
 import { createDiagnosticsModule } from '../composition/diagnostics.js';
 import { createGatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { createSubscriptionAccountOffMain } from '../llm/provider-subscription-sql.js';
 import { createOperationEngine } from '../operation-invocation.js';
@@ -46,129 +48,119 @@ const READY_BOOT_BASE: BootReadinessSnapshot = {
   },
 };
 
-function writeConfiguredProviderAndAgentTree(
+async function configuredRuntime(
   dataRoot: string,
   options: {
     readonly vaultRefId: string;
     readonly allowedLogicalModelIds?: 'all' | readonly string[];
   }
-): void {
-  mkdirSync(join(dataRoot, 'config', 'providers'), { recursive: true });
-  mkdirSync(join(dataRoot, 'config', 'agents'), { recursive: true });
-
-    `${JSON.stringify(
-      {
-        schemaVersion: 1,
-        id: 'vault-api',
-        displayName: 'Vault API',
-        kind: 'llm-gateway',
-        vendor: 'openai',
-        baseUrl: 'https://api.openai.com/v1',
-        secretRef: `vault://${options.vaultRefId}`,
-        models: ['gpt-5'],
-        modelMetadata: { 'gpt-5': { limit: { context: 128_000, output: 16_000 } } },
-      },
-      null,
-      2
-    )}\n`
+) {
+  const manager = await openRuntimeConfig({ dataRoot, mode: 'server', hydrate: false });
+  manager.publishCommittedConfigRevision(
+    { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'vault-api' },
+    ProviderConfigV2Schema.parse({
+      schemaVersion: 2,
+      id: 'vault-api',
+      displayName: 'Vault API',
+      kind: 'llm-gateway',
+      vendor: 'openai',
+      baseUrl: 'https://api.openai.com/v1',
+      credentialSource: { kind: 'vault-key', secretRef: `vault://${options.vaultRefId}` },
+      models: ['gpt-5'],
+      modelMetadata: { 'gpt-5': { limit: { context: 128_000, output: 16_000 } } },
+    }),
+    false
   );
-
-    `${JSON.stringify(
-      {
-        schemaVersion: 1,
-        id: 'codex-sub',
-        displayName: 'Codex Subscription',
-        kind: 'oauth',
-        vendor: 'openai-codex',
-        models: ['gpt-5-codex'],
-        modelMetadata: { 'gpt-5-codex': { limit: { context: 128_000, output: 16_000 } } },
-        extensions: {
-          openkit: {
-            subscriptionAccount: {
-              accountSlotId: 'primary',
+  manager.publishCommittedConfigRevision(
+    { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'codex-sub' },
+    ProviderConfigV2Schema.parse({
+      schemaVersion: 2,
+      id: 'codex-sub',
+      displayName: 'Codex Subscription',
+      kind: 'oauth',
+      vendor: 'openai-codex',
+      models: ['gpt-5-codex'],
+      modelMetadata: { 'gpt-5-codex': { limit: { context: 128_000, output: 16_000 } } },
+      credentialSource: {
+        kind: 'subscription',
+        subscriptionProviderId: 'openai-codex',
+        accountSlotId: 'primary',
+      },
+    }),
+    false
+  );
+  manager.publishCommittedConfigRevision(
+    { scopeKind: 'server', ownerId: 'server', kind: 'gateway', instanceId: 'default' },
+    GatewayConfigV1Schema.parse({
+      schemaVersion: 1,
+      enabled: true,
+      defaultLogicalModelId: 'vault-smart',
+      requiredFeatures: ['gateway.routing.v1'],
+      logicalModels: [
+        {
+          id: 'vault-smart',
+          displayName: 'Vault Smart',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [
+            {
+              id: 'vault-primary',
+              providerProfileId: 'vault-api',
+              providerModel: 'gpt-5',
             },
-          },
-        },
-      },
-      null,
-      2
-    )}\n`
-  );
-
-    `${JSON.stringify(
-      {
-        schemaVersion: 1,
-        enabled: true,
-        defaultLogicalModelId: 'vault-smart',
-        requiredFeatures: ['gateway.routing.v1'],
-        logicalModels: [
-          {
-            id: 'vault-smart',
-            displayName: 'Vault Smart',
-            contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
-            routes: [
-              {
-                id: 'vault-primary',
-                providerProfileId: 'vault-api',
-                providerModel: 'gpt-5',
-              },
-            ],
-          },
-          {
-            id: 'codex-smart',
-            displayName: 'Codex Smart',
-            contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
-            routes: [
-              {
-                id: 'codex-primary',
-                providerProfileId: 'codex-sub',
-                providerModel: 'gpt-5-codex',
-              },
-            ],
-          },
-        ],
-      },
-      null,
-      2
-    )}\n`
-  );
-
-    `${JSON.stringify(
-      {
-        schemaVersion: 1,
-        id: 'default',
-        displayName: 'Default Worker',
-        requiredFeatures: [],
-        runtime: {
-          kind: 'codex',
-          adapter: 'codex',
-          version: '0.180.0',
-          image: {
-            kind: 'reference',
-            ref: 'openkit/worker-runtimes:dev',
-            pullPolicy: 'if-not-present',
-          },
-          binaries: [
-            { id: 'node', path: '/usr/local/bin/node' },
-            { id: 'openkit-worker-shim', path: '/usr/local/bin/openkit-worker-shim' },
-            { id: 'git', path: '/usr/bin/git' },
           ],
         },
-        models: {
-          preferredLogicalModelId: 'vault-smart',
-          allowedLogicalModelIds: options.allowedLogicalModelIds ?? 'all',
+        {
+          id: 'codex-smart',
+          displayName: 'Codex Smart',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [
+            {
+              id: 'codex-primary',
+              providerProfileId: 'codex-sub',
+              providerModel: 'gpt-5-codex',
+            },
+          ],
         },
-        profiles: [{ id: 'default' }],
-        defaultProfileId: 'default',
-        skills: [],
-        mcp: [],
-        workspace: { root: '.' },
-        sandbox: { filesystem: [], network: [] },
-      },
-      null,
-      2
-    )}\n`
+      ],
+    }),
+    false
   );
+  manager.publishCommittedConfigRevision(
+    { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'default' },
+    AgentConfigV2Schema.parse({
+      schemaVersion: 2,
+      id: 'default',
+      displayName: 'Default Worker',
+      requiredFeatures: [],
+      runtime: {
+        kind: 'codex',
+        adapter: 'codex',
+        version: '0.180.0',
+        image: {
+          kind: 'reference',
+          ref: 'openkit/worker-runtimes:dev',
+          pullPolicy: 'if-not-present',
+        },
+        binaries: [
+          { id: 'node', path: '/usr/local/bin/node' },
+          { id: 'openkit-worker-shim', path: '/usr/local/bin/openkit-worker-shim' },
+          { id: 'git', path: '/usr/bin/git' },
+        ],
+      },
+      models: {
+        preferredLogicalModelId: 'vault-smart',
+        allowedLogicalModelIds: options.allowedLogicalModelIds ?? 'all',
+      },
+      profiles: [{ id: 'default' }],
+      defaultProfileId: 'default',
+      skills: [],
+      mcp: [],
+      workspace: { root: '.' },
+      sandbox: { filesystem: [], network: [] },
+    }),
+    false
+  );
+  return manager;
 }
 
 describe('Diagnostics internal placement and live-count checks', () => {
@@ -193,7 +185,7 @@ describe('Diagnostics internal placement and live-count checks', () => {
       .run(adminId, `${adminId}@example.test`);
 
     const vaultRefId = allocateEntityId('vault');
-    writeConfiguredProviderAndAgentTree(fixture.dataRoot, {
+    const runtimeConfig = await configuredRuntime(fixture.dataRoot, {
       vaultRefId,
       allowedLogicalModelIds: ['vault-smart', 'codex-smart'],
     });

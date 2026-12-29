@@ -33,14 +33,7 @@ export interface OpenRuntimeConfigOptions extends ManagerOptions {
 export async function openRuntimeConfig(
   options: OpenRuntimeConfigOptions
 ): Promise<RuntimeConfigManager> {
-  const {
-    dataRoot,
-    env,
-    mode,
-    hydrate = true,
-    signal,
-    ...managerOptions
-  } = options;
+  const { dataRoot, env, mode, hydrate = true, signal, ...managerOptions } = options;
   const resolvedEnv: BootProcessEnv =
     env !== undefined
       ? mode !== undefined

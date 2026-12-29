@@ -67,12 +67,17 @@ for (const encodedCredentialSurface of [
   });
 }
 
-test('verifies the prepared real Codex account, profiles, and strict no-op reload', async () => {
+test('verifies the prepared real Codex account and unchanged Agent, Gateway and Provider revisions', async () => {
   let accountStatus = 'logged_in';
   const provider = {
     defaultModel: 'openai-codex/gpt-5.6-sol',
     displayName: 'OpenAI Codex',
-    extensions: { openkit: { subscriptionAccount: { accountSlotId: 'a1-codex-slot' } } },
+    credentialSource: {
+      kind: 'subscription',
+      subscriptionProviderId: 'openai-codex',
+      accountSlotId: 'a1-codex-slot',
+    },
+    schemaVersion: 2,
     id: 'a1-openai-codex',
     kind: 'oauth',
     models: ['openai-codex/gpt-5.6-sol'],
@@ -80,27 +85,34 @@ test('verifies the prepared real Codex account, profiles, and strict no-op reloa
   };
   const agent = {
     id: 'agent_codex_host',
-    provider: { model: 'openai-codex/gpt-5.6-sol', ref: 'a1-openai-codex' },
-    schemaVersion: 1,
+    models: { preferredLogicalModelId: 'coding', allowedLogicalModelIds: ['coding'] },
+    schemaVersion: 2,
   };
-  const reload = {
-    plan: {
-      applied: [],
-      deferred: [],
-      nextVersion: 2,
-      previousVersion: 1,
-      rejected: [],
-      requiresRestart: [],
-      warnings: [],
-    },
-    runtimeConfig: { pendingRestart: [] },
-    status: 'dry-run',
+  const gateway = {
+    enabled: true,
+    logicalModels: [
+      {
+        id: 'coding',
+        routes: [
+          { providerModel: 'openai-codex/gpt-5.6-sol', providerProfileId: 'a1-openai-codex' },
+        ],
+      },
+    ],
   };
-  const requestedFiles = [];
+  const requestedKeys = [];
+  let changed = false;
   let listedAccountSlotId = 'a1-codex-slot';
   let reportedAccountSlotId;
   const core = {
     operations: {
+      'config.read': async ({ key }) => {
+        requestedKeys.push(key);
+        return {
+          document: { agent, gateway, provider }[key.kind],
+          currentRevisionId: changed && requestedKeys.length > 3 ? 'new' : 'prepared',
+          targetGeneration: 'generation',
+        };
+      },
       'provider-subscription.account-status': async ({
         subscriptionProviderId,
         accountSlotId,
@@ -121,14 +133,11 @@ test('verifies the prepared real Codex account, profiles, and strict no-op reloa
     },
   };
 
-  assert.equal(Object.hasOwn(reload.runtimeConfig, 'staleSessions'), false);
-  requestedFiles.length = 0;
-  assert.deepEqual(await verifyRealCodexRuntime(core), {
-    providerId: 'a1-openai-codex',
-  });
-  assert.deepEqual(requestedFiles.slice(0, 2), [
-    'agents/codex.agent.jsonc',
-    'providers/a1-openai-codex.provider.jsonc',
+  assert.deepEqual(await verifyRealCodexRuntime(core), { providerId: 'a1-openai-codex' });
+  assert.deepEqual(requestedKeys.slice(0, 3), [
+    { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'agent_codex_host' },
+    { scopeKind: 'server', ownerId: 'server', kind: 'gateway', instanceId: 'default' },
+    { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'a1-openai-codex' },
   ]);
   for (const [mutate, restore, pattern] of [
     [
@@ -223,19 +232,19 @@ test('verifies the prepared real Codex account, profiles, and strict no-op reloa
     ],
     [
       () => {
-        delete provider.extensions.openkit.subscriptionAccount.accountSlotId;
+        delete provider.credentialSource.accountSlotId;
       },
       () => {
-        provider.extensions.openkit.subscriptionAccount.accountSlotId = 'a1-codex-slot';
+        provider.credentialSource.accountSlotId = 'a1-codex-slot';
       },
       /provider/i,
     ],
     [
       () => {
-        provider.extensions.openkit.subscriptionAccount.accountSlotId = 'wrong-slot';
+        provider.credentialSource.accountSlotId = 'wrong-slot';
       },
       () => {
-        provider.extensions.openkit.subscriptionAccount.accountSlotId = 'a1-codex-slot';
+        provider.credentialSource.accountSlotId = 'a1-codex-slot';
       },
       /logged in/i,
     ],
@@ -254,11 +263,12 @@ test('verifies the prepared real Codex account, profiles, and strict no-op reloa
   agent.id = 'agent_wrong';
   await assert.rejects(() => verifyRealCodexRuntime(core), /agent/i);
   agent.id = 'agent_codex_host';
-  agent.provider.model = 'openai-codex/wrong';
+  agent.models.preferredLogicalModelId = 'wrong';
   await assert.rejects(() => verifyRealCodexRuntime(core), /agent|model/i);
-  agent.provider.model = 'openai-codex/gpt-5.6-sol';
-  reload.plan.applied.push({ path: 'providers/a1-openai-codex.provider.jsonc' });
-  await assert.rejects(() => verifyRealCodexRuntime(core), /no-op/i);
+  agent.models.preferredLogicalModelId = 'coding';
+  requestedKeys.length = 0;
+  changed = true;
+  await assert.rejects(() => verifyRealCodexRuntime(core), /changed/i);
 });
 
 test('enforces the shared deadline, redaction, and exclusive owner-only evidence policy', async () => {

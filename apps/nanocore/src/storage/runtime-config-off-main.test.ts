@@ -1,59 +1,37 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
-import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import type { ConfigReadSet } from '@openkit/app-api-schemas';
+import { allocateEntityId } from '@openkit/protocol';
+import { describe, expect, it, vi } from 'vitest';
 import { createAdministrationConfigurationTools } from '../administration/configuration-tools.js';
 import { ADMINISTRATION_AGENT_ID } from '../administration/conversation-identity.js';
-import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createPolicyModule } from '../composition/policy.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
-import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { submitConversationTurn } from '../history/conversation-turns.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createThread } from '../history/work-history-writes.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { requireAdministratorOperation } from '../policy/operation-authorizer.js';
-import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
-import { VaultChangeUnknownError } from '../vault/vault-backend.js';
-import { controlStoreFor } from './control-store.js';
-import * as fileWorkerClient from './file-worker-client.js';
+import { configStorageOperations } from '../storage-operations/config.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
+import { createLocalWorkspaceFixture } from '../test-support/workspace-fixture.js';
+import { ensurePersonalWorkspace } from '../workspace/workspace-provisioning.js';
+import { getCoreStorageClient } from './core-write-entry.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import { coreTarget } from './workspace-target.js';
 
-const fixtures: StorageFixture[] = [];
-
-afterEach(async () => {
-  vi.restoreAllMocks();
-  while (fixtures.length > 0) {
-    await fixtures.pop()!.close();
-  }
-});
-
-describe('Serving configuration file operations execute off Main via the shared file worker', () => {
-  it('serves administration configuration read/propose Tools and Policy resource-access requests off Main without sync RuntimeConfigFileService reads (round 3 A1)', async () => {
-    const adminId = allocateEntityId('usr');
-    const fixture: StorageFixture = createStorageFixture([adminId]);
-    fixtures.push(fixture);
-    fixture.core
-      .prepare(
-        `INSERT INTO users (id, display_name, email, email_verified, kind, status, created_at, updated_at, personal_workspace_id)
-         VALUES (?, 'Admin', 'admin@example.test', 1, 'local', 'active', 1766361600000, 1766361600000, ?)`
-      )
-      .run(adminId, fixture.workspaceId);
-    const { dataRoot, workspaceId } = fixture;
-    fixture.workspace
-      .prepare(`UPDATE control_workspaces SET record_json='{"kind":"personal"}' WHERE id=?`)
-      .run(workspaceId);
-    controlStoreFor(fixture.core).write((tx) =>
-      ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
-    );
-    controlStoreFor(fixture.workspace).write((tx) =>
-      ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId })
-    );
+describe('Configuration read and proposal placement', () => {
+  it('serves administration Tools and Policy resource-access requests off Main', async ({
+    onTestFinished,
+  }) => {
+    const fixture = await createLocalWorkspaceFixture();
+    onTestFinished(async () => {
+      vi.restoreAllMocks();
+      await fixture.close();
+    });
+    const { dataRoot } = fixture;
+    const adminId = fixture.memberIds[0]!;
+    const workspaceId = await ensurePersonalWorkspace(dataRoot, adminId);
     const history = workspaceHistory(dataRoot, workspaceId, {
       kind: 'user',
       userId: adminId,
@@ -75,11 +53,77 @@ describe('Serving configuration file operations execute off Main via the shared 
       captureCoverage: { scope: 'server', value: 'on' },
     });
 
-    const actor: Actor = {
-      kind: 'local',
+    const actor = {
+      kind: 'local' as const,
       userId: adminId,
     };
-    // 1. Administration configuration read and propose Tools execute strictly via asyncView off Main.
+    const client = getCoreStorageClient(dataRoot);
+    const storage = configStorageOperations.ops;
+    const target = coreTarget(dataRoot);
+    for (const [kind, instanceId, document] of [
+      [
+        'provider',
+        'tool-provider',
+        {
+          schemaVersion: 2,
+          id: 'tool-provider',
+          displayName: 'Tool Provider',
+          kind: 'custom',
+          baseUrl: 'https://openrouter.ai/api/v1',
+          models: ['openai/gpt-5.1'],
+          defaultModel: 'openai/gpt-5.1',
+          credentialSource: { kind: 'none' },
+        },
+      ],
+      [
+        'gateway',
+        'default',
+        {
+          schemaVersion: 1,
+          requiredFeatures: ['gateway.routing.v1'],
+          logicalModels: [
+            {
+              id: 'default',
+              displayName: 'Default Model',
+              contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+              routes: [
+                {
+                  id: 'primary',
+                  providerProfileId: 'tool-provider',
+                  providerModel: 'openai/gpt-5.1',
+                },
+              ],
+            },
+          ],
+          defaultLogicalModelId: 'default',
+        },
+      ],
+    ] as const) {
+      const key = { scopeKind: 'server', ownerId: 'server', kind, instanceId } as const;
+      const { currentRevisionId: expectedRevisionId, targetGeneration } = await client.read(
+        target,
+        storage.readHeadOrRevisionWithGenerationCore,
+        { key }
+      );
+      const input = { key, expectedRevisionId, text: JSON.stringify(document), remove: false };
+      const { readSet } = await client.read(target, storage.validateTextCore, {
+        ...input,
+        allowChannelRefusalRemoval: true,
+      });
+      await client.write(target, storage.applyTextCore, {
+        ...input,
+        actor,
+        actorRef: { kind: 'user', id: adminId },
+        caller: { kind: 'user', userId: adminId, isDeploymentAdministrator: true },
+        requestId: randomUUID(),
+        reason: 'Configure the Administration Tools model',
+        serverMode: false,
+        targetGeneration,
+        ...(readSet ? { expectedReadSet: readSet } : {}),
+      });
+    }
+    const manager = await openRuntimeConfig({ dataRoot, mode: 'local' });
+    const reads = vi.spyOn(client, 'read');
     const [readTool, , proposeTool] = createAdministrationConfigurationTools({
       dataRoot,
       history,
@@ -112,8 +156,12 @@ describe('Serving configuration file operations execute off Main via the shared 
       toolCtx
     );
     expect(readRes.isError).toBeFalsy();
+    expect(reads.mock.calls.map(([, op]) => op)).toContain(
+      storage.readHeadOrRevisionWithGenerationCore
+    );
     const parsedRead = JSON.parse((readRes.content[0] as { text: string }).text) as {
       expectedRevision: string;
+      readSet: ConfigReadSet;
     };
     expect(parsedRead.expectedRevision).toBeTruthy();
 
@@ -122,11 +170,13 @@ describe('Serving configuration file operations execute off Main via the shared 
         targetFamily: 'provider',
         targetId: 'tool-provider',
         expectedRevision: parsedRead.expectedRevision,
+        readSet: parsedRead.readSet,
         changes: { displayName: 'Tool Provider Renamed' },
       },
       toolCtx
     );
     expect(proposeRes.isError).toBeFalsy();
+    expect(reads.mock.calls.map(([, op]) => op)).toContain(storage.validateTextCore);
 
     // Also exercise Policy read and proposal through the same administration Tools.
     const policyReadRes = await readTool.execute(
@@ -164,7 +214,7 @@ describe('Serving configuration file operations execute off Main via the shared 
     );
     expect(policyProposeRes.isError).toBeFalsy();
 
-    // 2. Composed Policy module opens workspace.resource-access-request off Main without sync file reads.
+    // Open the request through the composed Policy module.
     const threadId = allocateEntityId('th');
     const now = new Date().toISOString();
     await createThread(workspaceHistory(dataRoot, workspaceId, CORE_CALLER), {
@@ -222,6 +272,5 @@ describe('Serving configuration file operations execute off Main via the shared 
     );
     expect(opened.id).toBeTruthy();
     expect(opened.change.expectedRevision).toBeTruthy();
-
   });
 });

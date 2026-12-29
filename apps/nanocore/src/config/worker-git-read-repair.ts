@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { ProposeAdministrationConfigurationRequest } from '@openkit/app-api-schemas';
+import type { AgentConfigV2 } from '@openkit/config-schema';
 import { GitFailureExplanationReaderSchema, type Turn } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { OperationError } from '../operation-error.js';
@@ -7,12 +8,11 @@ import type { WorkerGitReadMaintenanceFacts } from '../policy/workspace-access.j
 import { findAgentEnvironmentPackageSnapshotOffMain } from '../runtime/aep-snapshot-store.js';
 import { readEffectiveLaunchOffMain } from '../runtime/execution-turn-storage-ops.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { RuntimeConfigFileServiceError } from './runtime-config-files.js';
 
 /*
  * The one change of an Agent that the administration conversation can prepare: its Worker could not
  * fetch a repository, and one network grant of the Agent gets the two rules that a Git read of exactly
- * this repository needs. Everything else in the file of the Agent stays as it is.
+ * this repository needs. Everything else in the Agent document stays as it is.
  */
 
 /** The request for a repair, or the candidate that came of one. */
@@ -22,7 +22,7 @@ export type WorkerGitReadRequest = Extract<
 >;
 type Rule = WorkerGitReadRequest['changes']['rules'][number];
 
-/** What a repair needs to know beside the file of the Agent. */
+/** What a repair needs to know beside the Agent document. */
 export interface WorkerGitReadRepairOwner {
   readonly dataRoot: string;
   readonly actor: { readonly userId: string };
@@ -32,7 +32,7 @@ export interface WorkerGitReadRepairOwner {
 
 /** The failure never shows a value: it could disclose private configuration or a private Turn. */
 function refuse(code = 'configuration_git_read_scope_rejected'): never {
-  throw new RuntimeConfigFileServiceError(
+  throw new OperationError(
     code,
     'This repair of the Git read of a Worker cannot be admitted.',
     409
@@ -106,16 +106,18 @@ async function provenFailure(owner: WorkerGitReadRepairOwner, request: WorkerGit
 }
 
 /**
- * Checks one repair against the current file of the Agent and the failure that it names.
+ * Checks one repair against the current Agent revision and the failure that it names.
  *
  * It writes nothing and grants nothing. Whoever applies the result prepares it again and compares.
  */
 export async function prepareWorkerGitReadRepair(
   owner: WorkerGitReadRepairOwner,
   request: WorkerGitReadRequest,
+  current: AgentConfigV2
 ) {
   const { repository, evidence } = await provenFailure(owner, request);
   const { networkGrantId, rules } = request.changes;
+  const network = current.sandbox?.network ?? [];
   const [grant, ...others] = network.filter(({ id }) => id === networkGrantId);
   if (
     !grant ||
@@ -143,6 +145,13 @@ export async function prepareWorkerGitReadRepair(
   )
     return refuse();
 
+  const content = JSON.stringify({
+    ...current,
+    sandbox: {
+      ...current.sandbox,
+      network: network.map((entry) => (entry === grant ? { ...entry, rules } : entry)),
+    },
+  });
   const facts: Omit<WorkerGitReadMaintenanceFacts, 'now'> = {
     responsibleUserId: owner.actor.userId,
     agentId: request.targetId,

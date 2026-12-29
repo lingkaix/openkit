@@ -1,10 +1,22 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  AgentConfigV2Schema,
+  BootV1Schema,
+  GatewayConfigV1Schema,
+  InternalRolesConfigV1WriteSchema,
+  ModelCatalogConfigV1Schema,
+  ModelPresetsConfigV1Schema,
+  ProviderConfigV2Schema,
+  ServerRuntimeConfigV1Schema,
+  UserPreferencesConfigV1Schema,
+  WorkspaceSettingsConfigV2Schema,
+} from '@openkit/config-schema';
 import { describe, expect, it } from 'vitest';
 import type { z } from 'zod';
 import { parseJsoncObject } from './jsonc.js';
-import { unknownConfigKeys } from './unknown-config-keys.js';
+import { type TolerantConfigKind, unknownConfigKeys } from './unknown-config-keys.js';
 
 const REPOSITORY_ROOT = fileURLToPath(new URL('../../../..', import.meta.url));
 const CONFIG_REFERENCE_PATH = join(
@@ -22,11 +34,36 @@ interface ExtractedJsoncBlock {
 }
 
 interface ExampleSpec {
+  readonly kind?: TolerantConfigKind;
   readonly schema: z.ZodType;
 }
 
-
 const FULL_FILE_EXAMPLES: ReadonlyMap<string, ExampleSpec> = new Map([
+  ['`config/boot.jsonc`', { schema: BootV1Schema }],
+  [
+    'Server settings (`server.runtime/default`)',
+    { kind: 'server', schema: ServerRuntimeConfigV1Schema },
+  ],
+  ['Provider (`provider/<id>`)', { kind: 'provider', schema: ProviderConfigV2Schema }],
+  ['Gateway (`gateway/default`)', { kind: 'gateway', schema: GatewayConfigV1Schema }],
+  [
+    'Model presets (`model-presets/default`)',
+    { kind: 'model-preset', schema: ModelPresetsConfigV1Schema },
+  ],
+  [
+    'Internal roles (`internal-roles/default`)',
+    { kind: 'internal-role', schema: InternalRolesConfigV1WriteSchema },
+  ],
+  ['Agent (`agent/<id>`)', { kind: 'agent', schema: AgentConfigV2Schema }],
+  [
+    'Workspace settings (`workspace.settings/default`)',
+    { kind: 'workspace', schema: WorkspaceSettingsConfigV2Schema },
+  ],
+  [
+    'User preferences (`user.preferences/default`)',
+    { kind: 'user', schema: UserPreferencesConfigV1Schema },
+  ],
+  ['Model Not In models.dev', { kind: 'model-catalog', schema: ModelCatalogConfigV1Schema }],
 ]);
 
 /** Partial fragment sections that intentionally illustrate nested objects rather than full files. */
@@ -98,6 +135,7 @@ describe('nanocore-data-root-config.en.md full-file JSONC examples', () => {
       ).toBeDefined();
       seenHeadings.add(block.heading);
 
+      const result = spec!.schema.safeParse(parsed);
       expect(
         result.success,
         `Full-file example under "${block.heading}" (line ${block.startLine}) failed ${spec!.kind} schema: ${

@@ -683,19 +683,6 @@ function runtimeConfigStatus(): Record<string, unknown> {
   };
 }
 
-function runtimeConfigPlan(): unknown {
-  return {
-    previousVersion: 1,
-    nextVersion: 2,
-    applied: [],
-    deferred: [],
-    requiresRestart: [],
-    rejected: [],
-    warnings: [],
-  };
-}
-
-/** Builds one valid App Diagnostics payload. */
 function appDiagnosticsPayload(): Record<string, unknown> {
   return {
     service: 'nanocore',
@@ -3165,13 +3152,13 @@ describe('app api schemas', () => {
     expect(jsonContainsKey(z.toJSONSchema(RuntimeEvidenceRecordSchema), 'launchId')).toBe(true);
   });
 
-  it('accepts setup diagnostics and runtime config reload responses', () => {
+  it('accepts setup diagnostics with the active configuration version', () => {
     expect(
       SetupDiagnosticsResponseSchema.parse(setupDiagnosticsPayload()).runtimeConfig.currentVersion
     ).toBe(1);
   });
 
-  it('accepts Workspace catalog runtime config file metadata', () => {
+  it('accepts the standing Workspace data source schema kind', () => {
     expect(
       RuntimeConfigSchemaCatalogResponseSchema.parse({
         schemas: [

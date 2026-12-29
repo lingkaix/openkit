@@ -57,6 +57,7 @@ export OPENKIT_DATA_ROOT="$HOME/nano-data/openkit"
 mkdir -p "$OPENKIT_DATA_ROOT"
 ```
 
+Put process startup settings and NanoHost transport settings in `OPENKIT_DATA_ROOT/config/boot.jsonc`. Use [standing configuration](nanocore-data-root-config.en.md#scope-model) for Server settings, Providers and Agents.
 
 Use `PORT` to select the NanoCore HTTP port. Use `OPENKIT_BIND_HOST` only when the selected Core mode and deployment intentionally expose NanoCore beyond loopback.
 

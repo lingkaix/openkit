@@ -40,6 +40,8 @@ Vault operation metadata distinguishes item writes, showing a value, grant admin
 
 `src/models/policy-v1.ts` defines the Action identity domains shared with `@openkit/config-schema`. A Policy permission can restrict a literal member or a whole source. Only an exact version and Connection digest identify an outside-write exception. `PolicyResourceV1Schema` validates the resource, not the rights of its author.
 
+Standing configuration operations use scoped keys. The [operation history](../../scripts/operation-stability.json) retains the identities of retired file operations so callers cannot reuse them.
+
 ## Change a schema
 
 - Use a discriminated union with a stable field such as `type`, `kind`, `status` or `event`. Give a record, its command and its event separate named schemas. Write timestamps as strings.

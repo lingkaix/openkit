@@ -6,7 +6,6 @@ import {
 } from '@openkit/config-schema/native-environment';
 import { ThreadIdSchema, TimestampSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
-import { addRawSecretIssues } from './raw-secrets.js';
 
 /** Runtime config reload mode selected by the caller. */
 export const RuntimeConfigReloadModeSchema = z.enum(['safe', 'strict']);
@@ -128,12 +127,14 @@ export {
 /** Exact configuration revision, reviewed read set, and current verified defaults bound to an ordinary public edit. */
 export const UpdateAgentNativeEnvironmentRequestSchema = z
   .object({
+    agentId: z.string().min(1),
     expectedRevision: z.string().min(1),
     readSet: ConfigReadSetSchema.optional(),
     imageDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
     defaultsDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
     environment: AgentNativeEnvironmentOverridesSchema,
   })
+  .strict();
 
 /** Private administration view; values describe launch configuration rather than process dumps. */
 export const AgentNativeEnvironmentResponseSchema = z

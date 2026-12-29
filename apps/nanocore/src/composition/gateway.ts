@@ -305,8 +305,6 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
     closeServerMcpSessions,
     hasServerConnectorVersion,
     facts: {
-      providerCredentialConfigured,
-      subscriptionAccounts: providerSubscriptionAccountManager,
       modelsAvailable,
       modelsUnavailableReason,
     },

@@ -1,10 +1,8 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
+import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
-import { afterEach, expect, it, vi } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import {
   type AdministrationConfigurationOwner,
   createAdministrationConfigurationTools,
@@ -12,8 +10,6 @@ import {
 } from '../administration/configuration-tools.js';
 import { ADMINISTRATION_AGENT_ID } from '../administration/conversation-identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
-import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { connectArtifacts } from '../files/artifacts.js';
 import { administrationInvocationOperations } from '../history/administration-invocation.js';
 import { submitConversationTurn } from '../history/conversation-turns.js';
@@ -21,22 +17,38 @@ import { workspaceHistory } from '../history/work-history.js';
 import { endTurn } from '../history/work-history-writes.js';
 import { ToolOutcomeUnknown } from '../internal-agents/internal-agent-loop.js';
 import { requireAdministratorOperation } from '../policy/operation-authorizer.js';
+import { readActiveServerPolicyOffMain } from '../policy/policy-storage.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
+import { createLocalWorkspaceFixture } from '../test-support/workspace-fixture.js';
+import { ensurePersonalWorkspace } from '../workspace/workspace-provisioning.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
+import { workspaceTarget } from './workspace-target.js';
 
-const fixtures: StorageFixture[] = [];
-afterEach(async () => {
-  for (const fixture of fixtures.splice(0)) await fixture.close();
-});
-
-async function restart(fixture: StorageFixture) {
+async function restart(fixture: { dataRoot: string; workspace: Database.Database }) {
   fixture.workspace.close();
   await shutdownCoreStorageClient(fixture.dataRoot, { drain: true });
 }
 
 async function setup() {
+  const root = await createLocalWorkspaceFixture();
+  onTestFinished(root.close);
+  const { dataRoot } = root;
+  const userId = root.memberIds[0]!;
+  const workspaceId = await ensurePersonalWorkspace(dataRoot, userId);
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+  const workspace = new Database(target.dbPath, { readonly: true });
+  onTestFinished(() => {
+    if (workspace.open) workspace.close();
+  });
+  const fixture = { dataRoot, workspaceId, workspace };
+  const { headRevisionId: expectedRevision } = await readActiveServerPolicyOffMain(
+    dataRoot,
+    CORE_CALLER
+  );
   const actor = { kind: 'local' as const, userId };
+  const manager = await openRuntimeConfig({ dataRoot, mode: 'local' });
   const history = workspaceHistory(dataRoot, workspaceId, {
     kind: 'user',
     userId,
@@ -60,7 +72,7 @@ async function setup() {
   const request = {
     targetFamily: 'policy' as const,
     targetId: 'server' as const,
-    expectedRevision,
+    expectedRevision: expectedRevision!,
     changes: {
       proposed: { schemaVersion: 1 as const, statements: [] },
       rationale: 'Review the current defaults.',

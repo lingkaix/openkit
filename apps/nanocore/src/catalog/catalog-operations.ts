@@ -86,7 +86,7 @@ export interface SupplyOperationDependencies {
         Partial<
           Pick<
             RuntimeConfigManager,
-            'reload' | 'publishCommittedConfigRevision' | 'invalidateWorkspaceMcpCatalog'
+            'publishCommittedConfigRevision' | 'invalidateWorkspaceMcpCatalog'
           >
         >)
     | undefined;
@@ -114,9 +114,7 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
         { publishCommittedConfigRevision: runtimeConfig.publishCommittedConfigRevision },
         { signal }
       );
-      return;
     }
-    await runtimeConfig?.reload?.({ dryRun: false, mode: 'safe' });
   };
 
   /** Reports actual activation once the revision and its required Audit have settled. */
@@ -126,7 +124,7 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
     saved: ResourceCatalogDocument,
     signal?: AbortSignal
   ) => {
-    let reloadStatus: 'failed' | 'rejected' | 'superseded' | 'unknown' = 'unknown';
+    let reloadStatus: 'superseded' | 'unknown' = 'unknown';
     let cause: unknown;
     if (runtimeConfig?.publishCommittedConfigRevision) {
       try {
@@ -146,19 +144,6 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
       } catch (error) {
         cause = error;
         runtimeConfig.invalidateWorkspaceMcpCatalog?.(workspaceId);
-      }
-    } else {
-      try {
-        const reload = await runtimeConfig?.reload?.({ dryRun: false, mode: 'safe' });
-        if (runtimeConfig && reload?.status === 'applied') {
-          const confirmed = runtimeConfig.matchesWorkspaceMcpEntry(workspaceId, entryId, saved);
-          if (confirmed === true) return;
-          if (confirmed === false) reloadStatus = 'superseded';
-        } else if (reload?.status === 'failed' || reload?.status === 'rejected') {
-          reloadStatus = reload.status;
-        }
-      } catch (error) {
-        cause = error;
       }
     }
     throw new OperationError(

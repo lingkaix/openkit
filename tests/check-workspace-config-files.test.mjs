@@ -97,9 +97,9 @@ test('fails when an allowlist entry is stale or has no reason', () => {
   );
 
   const missingReason = checkWorkspaceConfigFileText(
-    'apps/nanocore/src/config/runtime-config-file-ops.ts',
+    'apps/nanocore/src/workspace/live-reader.ts',
     `const x = 'workspace.jsonc';`,
-    { 'apps/nanocore/src/config/runtime-config-file-ops.ts': '   ' }
+    { 'apps/nanocore/src/workspace/live-reader.ts': '   ' }
   );
   assert.equal(missingReason.length, 1);
 });
@@ -143,4 +143,38 @@ test('repository production sources satisfy the config file single-owner guard',
     result.allowedServerUserCount,
     Object.keys(ALLOWED_SERVER_USER_CONFIG_MODULES).length
   );
+});
+
+test('blocks retired file configuration operations, services and loaders in production', () => {
+  const config = 'apps/nanocore/src/config';
+  for (const [path, text] of [
+    [`${config}/runtime-config-files.ts`, ''],
+    [`${config}/configuration-candidate.ts`, 'AuthoredAgentConfigSchema.safeParse(document)'],
+    [`${config}/configuration-apply.ts`, 'prepared.current.read.file.id'],
+    [`${config}/config-view-cache.ts`, ''],
+    [`${config}/runtime-config.ts`, 'function providerCredentialHandoverRequired() {}'],
+    [`${config}/openkit-config.ts`, 'function parseConfigText(text) {}'],
+    ['apps/nanocore/src/storage/file-worker-entry.ts', "case 'config-read-tree':"],
+    ['packages/protocol/src/operations.ts', "'runtime.file-read'"],
+    ['apps/nanocore/src/policy/configuration.ts', 'new RuntimeConfigFileService()'],
+  ]) {
+    assert.equal(checkWorkspaceConfigFileText(path, text).length, 1, path);
+  }
+  assert.deepEqual(
+    checkWorkspaceConfigFileText(
+      `${config}/runtime-config.ts`,
+      "['runtime.schemas', 'runtime.tls-renew']"
+    ),
+    []
+  );
+  assert.deepEqual(
+    checkWorkspaceConfigFileText(`${config}/runtime-config.test.ts`, "'runtime.reload'"),
+    []
+  );
+});
+
+test('Server marker and template modules cannot read a User file', () => {
+  for (const path of Object.keys(ALLOWED_SERVER_USER_CONFIG_MODULES)) {
+    assert.equal(checkServerUserConfigFileText(path, "join(dir,'user.jsonc')").length, 1, path);
+  }
 });
