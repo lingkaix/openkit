@@ -1777,17 +1777,8 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
       )
     );
 
-    // Non-revision 409 (goal_closed) stays a distinct refusal and never opens the conflict chooser.
-    await user.type(intentField, 'Late edit after close');
-    operations['goal.intent.revise'].mockRejectedValueOnce(
-      new ApiCallError(409, 'Goal closed', { code: 'goal_closed' })
-    );
-    await user.click(screen.getByRole('button', { name: 'Save intent' }));
-    expect(await screen.findByText(/Goal command rejected: goal_closed/)).toBeVisible();
-    expect(screen.queryByRole('region', { name: 'Goal intent conflict' })).toBeNull();
-    expect(intentField).toHaveValue('Late edit after close');
-
     // Taking over the newer version loads the newer text into the editor; Cancel clears without saving.
+    await user.type(intentField, 'Draft awaiting newer text');
     await setView({
       ...merged,
       goal: {
@@ -1811,6 +1802,54 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
     await user.click(within(thirdConflict).getByRole('button', { name: 'Cancel' }));
     expect(intentField).toHaveValue('');
     expect(screen.queryByRole('region', { name: 'Goal intent conflict' })).toBeNull();
+
+    // Typed 409 goal_closed proves the Goal is stopping or ended even before goal.read catches up:
+    // never opens the revision chooser, immediately disables writes, retains the draft, and routes
+    // Try again to a read-only refresh rather than resending the refused mutation.
+    await user.type(intentField, 'Late edit after close');
+    let resolveClosureRead!: (view: GoalView) => void;
+    operations['goal.read'].mockImplementationOnce(
+      () =>
+        new Promise<GoalView>((resolve) => {
+          resolveClosureRead = resolve;
+        })
+    );
+    const readCallsBeforeClosed = operations['goal.read'].mock.calls.length;
+    operations['goal.intent.revise'].mockRejectedValueOnce(
+      new ApiCallError(409, 'Goal closed', { code: 'goal_closed' })
+    );
+    await user.click(screen.getByRole('button', { name: 'Save intent' }));
+    const closedAlert = await screen.findByRole('alert');
+    expect(closedAlert).toHaveTextContent(/goal_closed/);
+    expect(screen.queryByRole('region', { name: 'Goal intent conflict' })).toBeNull();
+    expect(intentField).toHaveValue('Late edit after close');
+    expect(screen.getByRole('button', { name: 'Save intent' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Start conversation' })).toBeDisabled();
+
+    const reviseCallsAtClosed = operations['goal.intent.revise'].mock.calls.length;
+    await user.click(within(closedAlert).getByRole('button', { name: 'Try again' }));
+    expect(operations['goal.intent.revise']).toHaveBeenCalledTimes(reviseCallsAtClosed);
+    expect(operations['goal.read']).toHaveBeenCalledTimes(readCallsBeforeClosed + 1);
+    expect(intentField).toHaveValue('Late edit after close');
+
+    const stoppedAfterClose: GoalView = {
+      ...merged,
+      goal: {
+        ...merged.goal!,
+        intentRevision: 4,
+        stopping: {
+          reason: 'Goal closed while editing.',
+          actorId: OWNER,
+          at: AT,
+          target_terminal: 'Cancelled',
+        },
+      },
+    };
+    setServerView(stoppedAfterClose);
+    resolveClosureRead(stoppedAfterClose);
+    expect(await screen.findByRole('status', { name: 'Goal stopping' })).toBeVisible();
+    expect(operations['goal.intent.revise']).toHaveBeenCalledTimes(reviseCallsAtClosed);
+    expect(intentField).toHaveValue('Late edit after close');
   });
 
   it('preserves card edit and Goal settings drafts across regrouping, filtering, failed refresh, and delayed conflict reads', async () => {

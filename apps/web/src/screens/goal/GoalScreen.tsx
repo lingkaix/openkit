@@ -286,6 +286,10 @@ function isRevisionConflictError(error: unknown): boolean {
   return error instanceof ApiCallError && error.code === 'revision_conflict';
 }
 
+function isGoalClosedError(error: unknown): boolean {
+  return error instanceof ApiCallError && error.code === 'goal_closed';
+}
+
 function formatBlockedReason(reason: string): string {
   return reason === 'attachment_unavailable' ? GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE : reason;
 }
@@ -1097,7 +1101,8 @@ function GoalScreenContent({
   const goal = data.goal;
   const closed = Boolean(goal?.disposition);
   const stopping = Boolean(goal?.stopping);
-  const writesDisabled = disabled || closed || stopping;
+  const goalClosedError = isGoalClosedError(command.error);
+  const writesDisabled = disabled || closed || stopping || goalClosedError;
   const intentConflictStatus: DraftConflictStatus | null =
     goal && intentBaseRevision !== null && intentBaseRevision !== goal.intentRevision
       ? 'ready'
@@ -1137,12 +1142,14 @@ function GoalScreenContent({
         message={
           isRevisionConflictError(command.error)
             ? 'This Goal changed meanwhile. Refresh and review the current state before trying again.'
-            : command.error instanceof ApiCallError
-              ? `Goal command rejected: ${command.error.code ?? command.error.status}.`
-              : "Couldn't update this Goal."
+            : goalClosedError
+              ? 'Goal command rejected: goal_closed. This Goal is stopping or ended; refresh to view its current state.'
+              : command.error instanceof ApiCallError
+                ? `Goal command rejected: ${command.error.code ?? command.error.status}.`
+                : "Couldn't update this Goal."
         }
         onRetry={
-          isRevisionConflictError(command.error)
+          isRevisionConflictError(command.error) || goalClosedError
             ? disabled
               ? undefined
               : () => void view.refetch()
@@ -1708,7 +1715,7 @@ function GoalScreenContent({
           agentsLoading={workspaceAgents.isLoading}
           agentsError={workspaceAgents.isError}
           onRetryAgents={workspaceAgents.refetch}
-          canManage={isResponsible && !closed && !stopping}
+          canManage={isResponsible && !closed && !stopping && !goalClosedError}
           disabled={writesDisabled}
           feedback={permissionFeedback}
           initialNotice={permissionInitialNotice}
