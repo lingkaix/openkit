@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
@@ -665,7 +665,8 @@ type MethodOverrides = Partial<Record<string, unknown>>;
 
 /** Build a fake CoreClient; per-test overrides replace individual methods. */
 function makeClient(
-  overrides: { operations?: MethodOverrides; core?: MethodOverrides; app?: MethodOverrides } = {}
+  overrides: { operations?: MethodOverrides; core?: MethodOverrides; app?: MethodOverrides } = {},
+  workspaces = [WORKSPACE]
 ): CoreClient {
   return {
     core: {
@@ -845,7 +846,7 @@ function makeClient(
       'workspace.list':
         overrides.operations?.['workspace.list'] ??
         vi.fn().mockResolvedValue({
-          items: [WORKSPACE].map((workspace) => ({
+          items: workspaces.map((workspace) => ({
             membershipStatus: 'active' as const,
             accessCause: 'membership' as const,
             workspace,
@@ -869,6 +870,73 @@ function renderApp(path: string, client: CoreClient, content: ReactNode = <AppRo
     </QueryClientProvider>
   );
   render(wrapper(content));
+  return client;
+}
+
+function NavigationRoutes() {
+  const { pathname } = useLocation();
+  return (
+    <>
+      <AppRoutes />
+      <output aria-label="Address">{pathname}</output>
+    </>
+  );
+}
+
+function navigationClient(canManageServerCredentials: boolean, workspaces = [WORKSPACE]) {
+  const userId = 'usr_00000000-0000-7000-8000-000000000001';
+  const client = makeClient(
+    {
+      operations: {
+        'caller.read': vi.fn().mockResolvedValue({
+          userId,
+          credential: { kind: 'session', scope: null },
+        }),
+        'credential.list': vi.fn().mockResolvedValue({ items: [], canManageServerCredentials }),
+        'workspace.my-invitation-list': vi.fn().mockResolvedValue({ items: [] }),
+        'workspace.invitation-list': vi.fn().mockResolvedValue({ items: [] }),
+        'workspace.member-list': vi.fn().mockResolvedValue({ items: [] }),
+        'conversation.navigation': vi.fn().mockResolvedValue({ items: [] }),
+        'channel.list': vi.fn().mockResolvedValue({
+          channels: [],
+          connections: [],
+          connectionOwners: [{ kind: 'user', id: userId }],
+          programs: [],
+        }),
+        'channel.pair-list': vi.fn().mockResolvedValue({ pairs: [], offers: [] }),
+        'administration.server-mcp-list': vi.fn().mockResolvedValue({ entries: [], revision: 1 }),
+        'administration.connector-list': vi.fn().mockResolvedValue({ entries: [] }),
+        'vault.server-mcp-reference-list': vi.fn().mockResolvedValue({ items: [] }),
+        'administration.cleanup-read': vi.fn().mockRejectedValue(new Error('Unavailable')),
+        'audit.server-list': vi.fn().mockResolvedValue({ auditEvents: [] }),
+        'permission.server-list': vi.fn().mockResolvedValue({ permissionDecisions: [] }),
+      },
+    },
+    workspaces
+  );
+  const getSession = vi.fn().mockResolvedValue({ user: { id: userId, name: 'Casey' } });
+  return {
+    ...client,
+    auth: { ...client.auth, email: { ...client.auth.email, getSession } },
+  };
+}
+
+async function openWorkspacePlace(name: string, destination: string) {
+  const other = {
+    ...WORKSPACE,
+    id: 'ws_00000000-0000-7ec6-8e33-a3b1d758efc6',
+    name: 'Second workspace',
+  };
+  const client = navigationClient(false, [other, WORKSPACE]);
+  const user = userEvent.setup();
+  renderApp('/first-run', client, <NavigationRoutes />);
+  expect(await screen.findByRole('button', { name: other.name })).toHaveAttribute(
+    'aria-expanded',
+    'true'
+  );
+  await user.click(screen.getByRole('button', { name: `${WORKSPACE.name} options` }));
+  await user.click(await screen.findByRole('menuitem', { name }));
+  await waitFor(() => expect(screen.getByLabelText('Address').textContent).toBe(destination));
   return client;
 }
 
@@ -1074,12 +1142,21 @@ describe('provider subscription projection', () => {
 });
 
 describe('Vault settings (board 15)', () => {
-  it('is live in normal Settings navigation and renders only bounded secret-safe live metadata', async () => {
-    const client = makeClient();
-    renderApp('/workspace/vault', client);
+  it('opens the selected Workspace Vault in Account and renders bounded metadata', async () => {
+    const client = await openWorkspacePlace('Vault', '/settings/account');
 
     expect(await screen.findByRole('heading', { level: 1, name: 'Vault' })).toBeInTheDocument();
     expect(screen.queryByText(/not yet backed by the kernel/i)).not.toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 1, name: 'Account' })).toBeVisible();
+    for (const operation of [
+      'vault.reference-list',
+      'vault.grant-list',
+      'vault.use-list',
+    ] as const) {
+      expect(vi.mocked(client.operations[operation]).mock.calls).toEqual([
+        [{ workspaceId: WORKSPACE.id }],
+      ]);
+    }
     const references = await screen.findByRole('region', { name: 'References' });
     const grants = screen.getByRole('region', { name: 'Grants' });
     const uses = screen.getByRole('region', { name: 'Recent use' });
@@ -1646,8 +1723,7 @@ describe('Usage and audit settings (board 17)', () => {
   });
 
   it('is a selected-Workspace read-only surface with exact live reads and a bounded DOM', async () => {
-    const client = makeClient();
-    renderApp('/workspace/usage', client);
+    const client = await openWorkspacePlace('Usage & audit', '/workspace/usage');
 
     expect(
       await screen.findByRole('heading', { level: 1, name: 'Usage & audit' })
@@ -2114,23 +2190,106 @@ describe('General settings (board 10)', () => {
   });
 
   it('exposes page landmarks and section headings for a11y', async () => {
-    renderApp('/workspace', makeClient());
+    renderApp('/workspace', makeClient(), <NavigationRoutes />);
     expect(await screen.findByRole('heading', { level: 1, name: 'General' })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByLabelText('Address').textContent).toBe('/settings/general')
+    );
     expect(await screen.findByLabelText(/Display name/i)).toBeInTheDocument();
     expect(screen.getByRole('main')).toBeInTheDocument();
   });
 });
 
+describe('Published Settings navigation (DESIGN.md §§3.1, 11 and 13)', () => {
+  const administratorPages = [
+    ['Models and providers', '/settings/gateway', 'Models and providers'],
+    ['Portability', '/settings/portability', 'Portability'],
+    ['Server audit', '/settings/server-audit', 'Server audit'],
+    ['Server operations', '/settings/server-operations', 'Server operations'],
+    ['Shared MCP', '/settings/shared-mcp', 'Shared MCP'],
+    ['Outside systems', '/settings/outside-systems', 'Outside systems'],
+    ['Deployment backup', '/settings/data-root-backup', 'Create and verify backups'],
+    [
+      'Workspace access recovery',
+      '/settings/workspace-access-recovery',
+      'Workspace access recovery',
+    ],
+    ['Restore a Workspace', '/settings/workspace-restore', 'Restore a Workspace'],
+    ['Disable user', '/settings/disable-user', 'Disable user'],
+  ] as const;
+
+  it.each(administratorPages)(
+    'opens %s at %s for a current administrator',
+    async (label, address, heading) => {
+      const user = userEvent.setup();
+      renderApp('/settings/appearance', navigationClient(true), <NavigationRoutes />);
+      const nav = within(await screen.findByRole('navigation', { name: 'Settings sections' }));
+      await user.click(await nav.findByRole('button', { name: label }));
+      expect(await screen.findByRole('heading', { level: 1, name: heading })).toBeVisible();
+      expect(screen.getByLabelText('Address').textContent).toBe(address);
+      expect(await nav.findByRole('button', { name: label, current: 'page' })).toBeVisible();
+      expect(screen.queryByText(/not yet backed by the kernel/i)).not.toBeInTheDocument();
+      expect(screen.queryByText('Concept demos')).not.toBeInTheDocument();
+      if (label === 'Models and providers') {
+        expect(await screen.findByText('Codex primary')).toBeVisible();
+        expect(screen.queryByText(/status only/i)).not.toBeInTheDocument();
+      }
+    }
+  );
+
+  it('keeps administrator destinations out of a member’s Settings and opens My channels', async () => {
+    const user = userEvent.setup();
+    renderApp('/settings/account', navigationClient(false), <NavigationRoutes />);
+    const nav = within(await screen.findByRole('navigation', { name: 'Settings sections' }));
+    await screen.findByText('Casey');
+    await screen.findByRole('button', { name: 'Access tokens 0 active' });
+    expect(nav.queryByText('Server')).not.toBeInTheDocument();
+    expect(nav.queryByText('Administration')).not.toBeInTheDocument();
+    for (const [name] of administratorPages) {
+      expect(nav.queryByRole('button', { name })).not.toBeInTheDocument();
+    }
+    expect(screen.queryByRole('button', { name: 'Vault administration' })).toBeNull();
+    await user.click(nav.getByRole('button', { name: 'My channels' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'My channels' })).toBeVisible();
+    expect(await screen.findByText('No channels yet')).toBeVisible();
+    expect(screen.getByLabelText('Address').textContent).toBe('/settings/channels');
+  });
+
+  it('opens General for the selected Workspace without deployment authority', async () => {
+    const user = userEvent.setup();
+    const client = navigationClient(false);
+    renderApp('/settings/appearance', client, <NavigationRoutes />);
+    const nav = within(await screen.findByRole('navigation', { name: 'Settings sections' }));
+    await user.click(await nav.findByRole('button', { name: 'General' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'General' })).toBeVisible();
+    expect(screen.getByLabelText('Address').textContent).toBe('/settings/general');
+    expect(await screen.findByDisplayValue(WORKSPACE.name)).toBeVisible();
+    expect(client.operations['workspace.read']).toHaveBeenCalledWith({ workspaceId: WORKSPACE.id });
+    expect(client.operations['config.list']).not.toHaveBeenCalled();
+  });
+
+  it('opens Vault administration inside Account with current administrator authority', async () => {
+    const user = userEvent.setup();
+    const client = navigationClient(true);
+    renderApp('/settings/appearance', client, <NavigationRoutes />);
+    const nav = within(await screen.findByRole('navigation', { name: 'Settings sections' }));
+    await nav.findByRole('button', { name: 'Server operations' });
+    expect(nav.queryByRole('button', { name: 'Vault administration' })).toBeNull();
+    await user.click(nav.getByRole('button', { name: 'Account' }));
+    const main = within(screen.getByRole('main'));
+    await user.click(await main.findByRole('button', { name: 'Vault administration' }));
+    expect(await main.findByRole('heading', { name: 'Vault administration' })).toBeVisible();
+    expect(screen.getByLabelText('Address').textContent).toBe('/settings/account');
+    await waitFor(() => expect(client.operations['vault.status']).toHaveBeenCalledWith({}));
+  });
+});
+
 describe('Gateway (board 20)', () => {
-  it('is a published Tier-A Settings destination', async () => {
-    const client = makeClient({
-      operations: {
-        'credential.list': vi
-          .fn()
-          .mockResolvedValue({ items: [], canManageServerCredentials: true }),
-      },
-    });
-    renderApp('/settings/ai-interface', client);
+  it('opens Models and providers from the previous AI interface address', async () => {
+    renderApp('/settings/ai-interface', navigationClient(true), <NavigationRoutes />);
+    await waitFor(() =>
+      expect(screen.getByLabelText('Address').textContent).toBe('/settings/gateway')
+    );
 
     expect(
       await screen.findByRole('heading', { level: 1, name: 'Models and providers' })

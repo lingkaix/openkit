@@ -536,7 +536,9 @@ describe('Gateway piles', () => {
 
   it('renders a logical model as an ordered member chain with profile, native model, and account label', async () => {
     renderScreen(makeClient());
-    const card = await screen.findByRole('region', { name: 'Notes model' });
+    const inUse = await screen.findByRole('region', { name: 'In use' });
+    expect(inUse).toBeVisible();
+    const card = await within(inUse).findByRole('region', { name: 'Notes model' });
     const rows = within(card).getAllByRole('listitem');
     expect(rows[0]).toHaveTextContent('Primary');
     expect(rows[0]).toHaveTextContent('Anthropic');
@@ -656,7 +658,9 @@ describe('Gateway piles', () => {
 
   it('lists the logical model and member place in a provider region', async () => {
     renderScreen(makeClient());
-    const provider = await screen.findByRole('region', { name: 'Anthropic' });
+    const providers = await screen.findByRole('region', { name: 'Providers' });
+    expect(providers).toBeVisible();
+    const provider = await within(providers).findByRole('region', { name: 'Anthropic' });
     expect(within(provider).getByText(/Used by:/)).toBeVisible();
     expect(within(provider).getByText(/Notes model \(primary\)/)).toBeVisible();
   });
@@ -725,6 +729,7 @@ describe('Gateway piles', () => {
   it('keeps guided setup reachable inside Not set up', async () => {
     renderScreen(makeClient());
     const notSetUp = await screen.findByRole('region', { name: 'Not set up' });
+    expect(notSetUp).toBeVisible();
     expect(await within(notSetUp).findByLabelText('Setup Provider id')).toBeVisible();
     expect(
       within(notSetUp).getByRole('button', { name: 'Add subscription Provider' })
