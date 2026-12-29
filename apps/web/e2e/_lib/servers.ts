@@ -1,4 +1,4 @@
-import { type ChildProcessByStdio, execFile, spawn } from 'node:child_process';
+import { type ChildProcessByStdio, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants, lstatSync, statSync } from 'node:fs';
 import { access, mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
@@ -8,7 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import type { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { promisify, stripVTControlCharacters } from 'node:util';
+import { stripVTControlCharacters } from 'node:util';
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import type { Page } from '@playwright/test';
@@ -45,6 +45,9 @@ const nanoCoreRoot = join(repoRoot, 'apps', 'nanocore');
 const nanoCoreEntry = join(nanoCoreRoot, 'dist', 'index.js');
 const nanoCoreOperatorEntry = join(nanoCoreRoot, 'dist', 'openkit-operator.js');
 const PORT_START_ATTEMPTS = 3;
+const OPERATOR_BOOTSTRAP_TIMEOUT_MS = 15_000;
+const OPERATOR_STDOUT_CAP = 64_000;
+const OPERATOR_STDERR_CAP = 16_000;
 const CORE_DIAGNOSTIC_LOG_CAP = 24_000;
 const useWebProcessGroup = process.platform !== 'win32';
 const gatewaySeedPending = new WeakSet<IsolatedWebStack>();
@@ -327,6 +330,10 @@ export async function startIsolatedWebStack(
   };
   let core = spawnCore();
   const web: { child: HarnessChildProcess | null } = { child: null };
+  const operator: { child: HarnessChildProcess | null; uncertainStopError: unknown } = {
+    child: null,
+    uncertainStopError: null,
+  };
 
   /** Stops and replaces only NanoCore while preserving the stack's port and data-root owners. */
   const restartCore = async (whileStopped?: () => Promise<void>): Promise<void> => {
@@ -345,6 +352,8 @@ export async function startIsolatedWebStack(
   const stop = async (): Promise<void> => {
     const activeWorkers = workers;
     const activeWebChild = web.child;
+    const activeOperatorChild = operator.child;
+    const activeOperatorUncertainStop = operator.uncertainStopError;
     const activePendingWorkerHost = pendingWorkerHost;
     const activeWorkerProvider = workerProvider;
     const activeAssistantProvider = assistantProvider;
@@ -355,6 +364,17 @@ export async function startIsolatedWebStack(
         ...(activeWebChild
           ? [() => stopProcess(activeWebChild, useWebProcessGroup ? activeWebChild.pid : undefined)]
           : []),
+        ...(activeOperatorUncertainStop !== null
+          ? [() => Promise.reject(activeOperatorUncertainStop)]
+          : activeOperatorChild
+            ? [
+                () =>
+                  stopProcess(
+                    activeOperatorChild,
+                    useWebProcessGroup ? activeOperatorChild.pid : undefined
+                  ),
+              ]
+            : []),
       ],
       ...(activePendingWorkerHost
         ? { hostStops: [() => activePendingWorkerHost.disconnect()] }
@@ -460,7 +480,18 @@ export async function startIsolatedWebStack(
     }));
     if (mode === 'server' && !prepareWorkers && !options.dataRoot) {
       await stopProcess(core);
-      await setInitialServerBrowserOrigin(dataRoot, webUrl);
+      await setInitialServerBrowserOrigin(dataRoot, webUrl, {
+        onChild: (child) => {
+          operator.child = child;
+        },
+        onStopConfirmed: () => {
+          operator.child = null;
+          operator.uncertainStopError = null;
+        },
+        onUncertainStop: (stopError) => {
+          operator.uncertainStopError = stopError;
+        },
+      });
       core = spawnCore();
       await waitForHttp(`${coreUrl}/api/health`, core, coreInstanceOwnsPort, () => coreFailureCode);
     }
@@ -873,11 +904,38 @@ function buildRetrievalKernel(): Promise<void> {
   });
 }
 
-const execFileAsync = promisify(execFile);
+/** Optional hooks for deterministic lifecycle testing of the stopped-server operator step. */
+export interface SetInitialServerBrowserOriginOps {
+  readonly timeoutMs?: number;
+  readonly spawnChild?: (
+    command: string,
+    args: readonly string[],
+    options: {
+      readonly cwd: string;
+      readonly env: NodeJS.ProcessEnv;
+      readonly detached: boolean;
+      readonly stdio: ['ignore', 'pipe', 'pipe'];
+    }
+  ) => HarnessChildProcess;
+  readonly stopChild?: (child: StoppableChildProcess, processGroupId?: number) => Promise<void>;
+  readonly onChild?: (child: HarnessChildProcess) => void;
+  readonly onStopConfirmed?: () => void;
+  readonly onUncertainStop?: (error: unknown) => void;
+}
 
-/** Runs the documented stopped-server operator command to configure the initial browser origin. */
-async function setInitialServerBrowserOrigin(dataRoot: string, origin: string): Promise<void> {
-  const { stdout } = await execFileAsync(
+/**
+ * Runs the documented stopped-server operator command to configure the initial browser origin,
+ * bounded inside the startup budget with positive process-exit confirmation before returning.
+ */
+export async function setInitialServerBrowserOrigin(
+  dataRoot: string,
+  origin: string,
+  ops?: SetInitialServerBrowserOriginOps
+): Promise<void> {
+  const timeoutMs = ops?.timeoutMs ?? OPERATOR_BOOTSTRAP_TIMEOUT_MS;
+  const spawnChild = ops?.spawnChild ?? spawn;
+  const stopChild = ops?.stopChild ?? stopProcess;
+  const child = spawnChild(
     process.execPath,
     [
       nanoCoreOperatorEntry,
@@ -892,11 +950,113 @@ async function setInitialServerBrowserOrigin(dataRoot: string, origin: string): 
     ],
     {
       cwd: nanoCoreRoot,
-      encoding: 'utf8',
       env: { ...process.env, OPENKIT_CORE_MODE: 'server' },
+      detached: useWebProcessGroup,
+      stdio: ['ignore', 'pipe', 'pipe'],
     }
   );
-  const summary = JSON.parse(stdout.trim()) as { status?: string; origin?: string };
+  ops?.onChild?.(child);
+  const processGroupId =
+    useWebProcessGroup && child.pid !== undefined && child.pid > 0 ? child.pid : undefined;
+  const confirmStopped = async (): Promise<void> => {
+    try {
+      await stopChild(child, processGroupId);
+      ops?.onStopConfirmed?.();
+    } catch (stopError) {
+      ops?.onUncertainStop?.(stopError);
+      throw stopError;
+    }
+  };
+
+  let stdout = '';
+  let stderr = '';
+  child.stdout?.on('data', (chunk: Buffer | string) => {
+    if (stdout.length < OPERATOR_STDOUT_CAP) {
+      stdout = `${stdout}${chunk.toString()}`.slice(0, OPERATOR_STDOUT_CAP);
+    }
+  });
+  child.stderr?.on('data', (chunk: Buffer | string) => {
+    if (stderr.length < OPERATOR_STDERR_CAP) {
+      stderr = `${stderr}${chunk.toString()}`.slice(0, OPERATOR_STDERR_CAP);
+    }
+  });
+
+  type OperatorOutcome =
+    | {
+        readonly kind: 'closed';
+        readonly code: number | null;
+        readonly signal: NodeJS.Signals | null;
+      }
+    | { readonly kind: 'error'; readonly error: unknown }
+    | { readonly kind: 'timeout' };
+
+  const outcome = await new Promise<OperatorOutcome>((resolveOutcome) => {
+    let settled = false;
+    const finish = (next: OperatorOutcome) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.off?.('error', onError);
+      child.off?.('close', onClose);
+      resolveOutcome(next);
+    };
+    const onError = (error: unknown) => finish({ kind: 'error', error });
+    const onClose = (code: number | null, signal: NodeJS.Signals | null) =>
+      finish({ kind: 'closed', code, signal });
+    const timer = setTimeout(() => finish({ kind: 'timeout' }), timeoutMs);
+    timer.unref?.();
+    child.once('error', onError);
+    child.once('close', onClose);
+  });
+
+  if (outcome.kind === 'error') {
+    if (child.pid !== undefined && child.pid > 0) {
+      try {
+        await confirmStopped();
+      } catch (stopError) {
+        throw combineFailureWithTeardownError(outcome.error, stopError);
+      }
+    } else {
+      ops?.onStopConfirmed?.();
+    }
+    throw outcome.error;
+  }
+
+  if (outcome.kind === 'timeout') {
+    const timeoutError = new Error(
+      `openkit-operator bootstrap set-browser-origin timed out after ${timeoutMs}ms.`
+    );
+    try {
+      await confirmStopped();
+    } catch (stopError) {
+      throw combineFailureWithTeardownError(timeoutError, stopError);
+    }
+    throw timeoutError;
+  }
+
+  if (outcome.code !== 0 || outcome.signal !== null) {
+    const exitDetail = stderr.trim() ? `: ${redactCoreDiagnosticLine(stderr.trim())}` : '';
+    const exitError = new Error(
+      `openkit-operator bootstrap set-browser-origin failed (${outcome.signal ?? `exit ${outcome.code ?? 'unknown'}`})${exitDetail}`
+    );
+    try {
+      await confirmStopped();
+    } catch (stopError) {
+      throw combineFailureWithTeardownError(exitError, stopError);
+    }
+    throw exitError;
+  }
+
+  await confirmStopped();
+  let summary: { status?: string; origin?: string };
+  try {
+    summary = JSON.parse(stdout.trim()) as { status?: string; origin?: string };
+  } catch (error) {
+    throw new Error(
+      `openkit-operator bootstrap set-browser-origin returned invalid JSON: ${stdout.trim()}`,
+      { cause: error }
+    );
+  }
   if (summary.status !== 'completed' || summary.origin !== origin) {
     throw new Error(
       `openkit-operator bootstrap set-browser-origin did not commit ${origin}: ${stdout.trim()}`

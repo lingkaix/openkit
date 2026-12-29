@@ -1,10 +1,13 @@
+import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { expect, test } from '@playwright/test';
 import type { Core, Reply } from '../../../nanocore/src/test-support/core-process.js';
 import type { ModelProvider } from '../../../nanocore/src/test-support/model-provider-stub.js';
 import {
   type StopProcessOps,
   type StoppableChildProcess,
+  setInitialServerBrowserOrigin,
   stopProcess,
   teardownAfterFailure,
   teardownIsolatedWebStack,
@@ -978,5 +981,141 @@ test.describe('isolated Web stack teardown safety (inert spies)', () => {
     expect(writtenPath).toBe('/inert/data-root/config/boot.jsonc');
     expect(released).toBe(0);
     expect(removedSlots).toBe(0);
+  });
+
+  test('setInitialServerBrowserOrigin bounds a stalled SIGTERM-ignoring operator and confirms process exit before returning', async () => {
+    let spawnedPid: number | undefined;
+    let stopConfirmed = 0;
+    let uncertainStop = 0;
+
+    await expect(
+      setInitialServerBrowserOrigin('/inert/data-root', 'http://127.0.0.1:41001', {
+        timeoutMs: 150,
+        spawnChild: (_command, _args, options) => {
+          const child = spawn(
+            process.execPath,
+            ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 10_000);"],
+            {
+              cwd: options.cwd,
+              env: options.env,
+              detached: options.detached,
+              stdio: options.stdio,
+            }
+          );
+          spawnedPid = child.pid;
+          return child;
+        },
+        onStopConfirmed: () => {
+          stopConfirmed += 1;
+        },
+        onUncertainStop: () => {
+          uncertainStop += 1;
+        },
+      })
+    ).rejects.toThrow(/timed out after 150ms/);
+
+    expect(spawnedPid).toBeGreaterThan(0);
+    expect(stopConfirmed).toBe(1);
+    expect(uncertainStop).toBe(0);
+    // Positively confirm the stalled operator process is gone after rejection.
+    expect(() => process.kill(spawnedPid!, 0)).toThrow(/ESRCH/);
+  });
+
+  test('setInitialServerBrowserOrigin uncertain exit retains data roots while teardown still stops Web', async () => {
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const fakeChild = Object.assign(new InertChild({ exitOn: 'never' }), {
+      pid: 42_424,
+      stdout,
+      stderr,
+    });
+    const uncertainError = new Error(
+      'Detached Web process group teardown outcome is UNKNOWN: EPERM while delivering SIGTERM.'
+    );
+    let capturedUncertain: unknown = null;
+    let webStopped = 0;
+    let removedRoots = 0;
+
+    const runWithStackTeardown = async () => {
+      try {
+        await setInitialServerBrowserOrigin('/inert/data-root', 'http://127.0.0.1:41002', {
+          timeoutMs: 25,
+          spawnChild: () => fakeChild as never,
+          stopChild: async () => {
+            throw uncertainError;
+          },
+          onUncertainStop: (error) => {
+            capturedUncertain = error;
+          },
+        });
+      } catch (error) {
+        await teardownAfterFailure(error, async () => {
+          await teardownIsolatedWebStack({
+            processStops: [
+              async () => {
+                webStopped += 1;
+              },
+              ...(capturedUncertain !== null ? [() => Promise.reject(capturedUncertain)] : []),
+            ],
+            removeRoots: [
+              async () => {
+                removedRoots += 1;
+              },
+            ],
+          });
+        });
+      }
+    };
+
+    let caught: unknown;
+    try {
+      await runWithStackTeardown();
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(capturedUncertain).toBe(uncertainError);
+    expect(webStopped).toBe(1);
+    expect(removedRoots).toBe(0);
+    expect(caught).toBeInstanceOf(AggregateError);
+    expect((caught as Error).message).toContain('timed out after 25ms');
+    expect((caught as Error).message).toContain('UNKNOWN: EPERM');
+  });
+
+  test('setInitialServerBrowserOrigin keeps exact completed+origin check and confirms stop before throwing', async () => {
+    for (const payload of [
+      { status: 'completed', origin: 'http://127.0.0.1:49999' },
+      { status: 'pending', origin: 'http://127.0.0.1:41003' },
+    ]) {
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const fakeChild = Object.assign(new InertChild({ exitOn: 'SIGTERM' }), {
+        pid: 42_425,
+        stdout,
+        stderr,
+      });
+      let stopConfirmed = 0;
+
+      await expect(
+        setInitialServerBrowserOrigin('/inert/data-root', 'http://127.0.0.1:41003', {
+          timeoutMs: 1_000,
+          spawnChild: () => {
+            queueMicrotask(() => {
+              stdout.end(JSON.stringify(payload));
+              stderr.end();
+              fakeChild.exitCode = 0;
+              fakeChild.emit('close', 0, null);
+            });
+            return fakeChild as never;
+          },
+          stopChild: async () => undefined,
+          onStopConfirmed: () => {
+            stopConfirmed += 1;
+          },
+        })
+      ).rejects.toThrow(/did not commit http:\/\/127\.0\.0\.1:41003/);
+
+      expect(stopConfirmed).toBe(1);
+    }
   });
 });
