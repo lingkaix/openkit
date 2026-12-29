@@ -1,6 +1,7 @@
 import { type ReactNode, useCallback, useEffect, useState } from 'react';
 import { Button, Input, Label, TextArea, TextField } from 'react-aria-components';
 import {
+  editedKnowledgeText,
   isKnowledgeVersionConflict,
   type KnowledgeClient,
   type KnowledgeNode,
@@ -39,7 +40,7 @@ function requestScope() {
       accept: (value: T) => void,
       fail: (error: unknown) => void
     ) {
-      const started = generation;
+      const started = ++generation;
       let value: T;
       try {
         value = await request();
@@ -83,38 +84,38 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
   const phone = usePhoneLayout();
   const [list] = useState(requestScope);
   const [preview] = useState(requestScope);
-  const [location, setLocation] = useState({ folderId: parentId, search: '' });
-  const { folderId } = location;
-  const [rows, setRows] = useState<Listed[]>([]);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
-  const [paging, setPaging] = useState(false);
+  const [writes] = useState(requestScope);
+  const [imports] = useState(requestScope);
+  const [place, setPlace] = useState<{
+    folderId: string | null;
+    search?: string;
+    searchClient?: KnowledgeClient;
+  }>({ folderId: parentId });
+  const source = place.searchClient ?? client;
+  const [page, setPage] = useState<{
+    folderId: string | null;
+    rows: Listed[];
+    nextCursor: string | null;
+  }>({ folderId: parentId, rows: [], nextCursor: null });
+  const { rows, nextCursor, folderId } = page;
+  const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [receipt, setReceipt] = useState<string | null>(null);
   const [selected, setSelected] = useState<KnowledgeRead | null>(null);
+  const [requested, setRequested] = useState<KnowledgeNode | null>(null);
   const [query, setQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [draft, setDraft] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [conflict, setConflict] = useState<string | null>(null);
+  const [saving, setSaving] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
 
-  const closePreview = useCallback(() => {
-    preview.reset();
-    setSelected(null);
-    setDraft(null);
-    setSaving(false);
-    setConflict(null);
-    setStatus(null);
-  }, [preview]);
-
-  const openFolder = useCallback(
-    (id: string | null) => {
-      closePreview();
-      setLocation((current) =>
-        current.folderId === id && !current.search ? current : { folderId: id, search: '' }
-      );
-    },
-    [closePreview]
-  );
+  const openFolder = useCallback((id: string | null) => {
+    setRequested(null);
+    setQuery('');
+    setPlace((current) =>
+      current.folderId === id && !current.search ? current : { folderId: id }
+    );
+  }, []);
 
   useEffect(() => {
     openFolder(parentId);
@@ -123,36 +124,39 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
   const load = useCallback(
     (cursor?: string) => {
       setLoadError(null);
-      setPaging(Boolean(cursor));
-      if (!cursor) setNextCursor(null);
+      setLoading(true);
       void list.run(
         async () => {
-          if (location.search) {
-            return cursor ? client.search(location.search, cursor) : client.search(location.search);
+          if (place.search) {
+            return cursor ? source.search(place.search, cursor) : source.search(place.search);
           }
-          const page = await (cursor
-            ? client.list(location.folderId, cursor)
-            : client.list(location.folderId));
-          return { nodes: page.nodes.map((node) => ({ node })), nextCursor: page.nextCursor };
+          const result = await (cursor
+            ? source.list(place.folderId, cursor)
+            : source.list(place.folderId));
+          return { nodes: result.nodes.map((node) => ({ node })), nextCursor: result.nextCursor };
         },
-        (page) => {
-          setRows((current) => (cursor ? [...current, ...page.nodes] : page.nodes));
-          setNextCursor(page.nextCursor);
-          setPaging(false);
+        (result) => {
+          setPage((current) => ({
+            folderId: place.folderId,
+            rows: cursor ? [...current.rows, ...result.nodes] : result.nodes,
+            nextCursor: result.nextCursor,
+          }));
+          setLoading(false);
         },
         () => {
-          setPaging(false);
+          if (!cursor) setPage({ folderId: place.folderId, rows: [], nextCursor: null });
+          setLoading(false);
           setLoadError(
             cursor
               ? 'Could not load earlier records.'
-              : location.search
+              : place.search
                 ? 'Could not search.'
                 : 'Could not load this folder.'
           );
         }
       );
     },
-    [client, list, location]
+    [source, list, place]
   );
 
   useEffect(() => {
@@ -160,57 +164,79 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
     return list.reset;
   }, [list, load]);
 
-  function openNode(node: KnowledgeNode) {
-    if (node.kind === 'folder') {
-      openFolder(node.id);
-      return;
-    }
-    closePreview();
+  useEffect(() => {
+    if (!requested || saving !== null) return;
+    setStatus(null);
     void preview.run(
-      () => client.read(node.id),
-      setSelected,
-      () => setStatus('Could not open that page.')
+      () => client.read(requested.id),
+      (opened) => {
+        setRequested(null);
+        setSelected(opened);
+        setDraft(null);
+      },
+      () => {
+        setRequested(null);
+        setStatus('Could not open that page.');
+      }
     );
+    return preview.reset;
+  }, [client, preview, requested, saving]);
+
+  function openNode(node: KnowledgeNode) {
+    if (node.kind === 'folder') openFolder(node.id);
+    else if (saving === null || draft === saving) setRequested(node);
   }
 
   function submitSearch() {
     const text = query.trim();
     if (!text) return;
-    closePreview();
-    setLocation({ folderId, search: text });
+    setRequested(null);
+    setPlace({ folderId, search: text, searchClient: client });
   }
 
   function save() {
     if (!selected || draft === null) return;
-    setConflict(null);
+    setRequested(null);
     setStatus(null);
-    setSaving(true);
-    void preview.run(
-      () => client.saveText(selected.node.id, draft, selected.version),
+    setSaving(draft);
+    const body = editedKnowledgeText(selected.body ?? '', draft);
+    void writes.run(
+      () => client.saveText(selected.node.id, body, selected.version),
       (saved) => {
-        setSaving(false);
-        setSelected({ ...selected, body: draft, version: saved.version });
+        setSaving(null);
+        setSelected({ ...selected, body, version: saved.version });
         setDraft((current) => (current === draft ? null : current));
       },
       (error) => {
-        setSaving(false);
-        if (isKnowledgeVersionConflict(error)) {
-          setConflict(error.currentVersion);
-        } else {
-          setStatus('Could not save this page.');
-        }
+        setSaving(null);
+        setRequested(null);
+        setStatus(
+          isKnowledgeVersionConflict(error)
+            ? `This page changed. Current version ${error.currentVersion}.`
+            : 'Could not save this page.'
+        );
       }
     );
   }
 
   function importChosen(file: File) {
-    void list.run(
+    setReceipt(null);
+    void imports.run(
       () => client.importFile(folderId, file),
       (node) => {
-        setRows((current) => [{ node }, ...current]);
-        setLoadError(null);
+        setReceipt(`Imported ${node.title}.`);
+        if (!place.search && !loading && !loadError) {
+          setPage((current) =>
+            current === page
+              ? {
+                  ...current,
+                  rows: [{ node }, ...current.rows],
+                }
+              : current
+          );
+        }
       },
-      () => setLoadError('Could not import that file.')
+      () => setReceipt('Could not import that file.')
     );
   }
 
@@ -254,7 +280,13 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
             }}
           />
         </label>
-        {loadError ? <p className="knowledge-ui-status">{loadError}</p> : null}
+        {receipt ? <p role="status">{receipt}</p> : null}
+        {loadError ? (
+          <div role="alert">
+            {loadError}
+            {!nextCursor ? <Button onPress={() => load()}>Retry</Button> : null}
+          </div>
+        ) : null}
         <ul aria-label="Pages">
           {rows.map((row) => (
             <li
@@ -281,14 +313,26 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
           ))}
         </ul>
         {nextCursor ? (
-          <Button isDisabled={paging} onPress={() => load(nextCursor)}>
+          <Button isDisabled={loading} onPress={() => load(nextCursor)}>
             Load earlier
           </Button>
         ) : null}
         {folderId !== parentId ? <Button onPress={() => openFolder(parentId)}>Back</Button> : null}
       </div>
       <div className="knowledge-ui-preview">
-        {reading ? <Button onPress={closePreview}>Back</Button> : null}
+        {reading ? (
+          <Button
+            isDisabled={saving !== null}
+            onPress={() => {
+              setRequested(null);
+              setSelected(null);
+              setDraft(null);
+              setStatus(null);
+            }}
+          >
+            Back
+          </Button>
+        ) : null}
         {selected ? (
           <article aria-label="Preview">
             <h2>{selected.node.title}</h2>
@@ -313,22 +357,33 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
               !isPdf(selected.node.mediaType) ? (
               draft !== null ? (
                 <div>
-                  <Button isDisabled={saving} onPress={save}>
+                  <TextField
+                    value={draft}
+                    onChange={(text) => {
+                      setRequested(null);
+                      setDraft(text);
+                    }}
+                  >
+                    <Label>Page body</Label>
+                    <TextArea rows={10} />
+                  </TextField>
+                  <Button isDisabled={saving !== null} onPress={save}>
                     Save
                   </Button>
                 </div>
               ) : (
-                <Button onPress={() => setDraft(selected.body)}>Edit</Button>
+                <Button onPress={() => setDraft(selected.body?.replace(/\r\n?/g, '\n') ?? '')}>
+                  Edit
+                </Button>
               )
-            ) : null}
-            {conflict ? (
-              <p className="knowledge-ui-conflict" role="alert">
-                This page changed. Current version {conflict}.
-              </p>
             ) : null}
           </article>
         ) : null}
-        {status ? <p className="knowledge-ui-status">{status}</p> : null}
+        {status ? (
+          <p role="alert" className="knowledge-ui-status">
+            {status}
+          </p>
+        ) : null}
       </div>
     </div>
   );

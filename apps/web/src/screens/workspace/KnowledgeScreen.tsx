@@ -617,6 +617,7 @@ export function KnowledgeScreen() {
           <section className="flex flex-col gap-2">
             <Eyebrow>Notebook pages</Eyebrow>
             <KnowledgeBrowser
+              key={workspaceId}
               client={knowledgeClient}
               parentId={null}
               extensions={{

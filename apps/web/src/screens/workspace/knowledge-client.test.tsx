@@ -93,4 +93,50 @@ describe('OpenKit knowledge cursor', () => {
     );
     expect(JSON.stringify(queries.getQueryData(key))).not.toContain('cursor-2');
   });
+
+  it('reopens the saved text and revision while keeping a later page available', async () => {
+    const queries = new QueryClient();
+    const prefix = '---\ntitle: First\n---\n';
+    const first = { ...page('one'), content: `${prefix}A\r\nB\r\n` };
+    const snapshot = {
+      knowledgeBaseId: 'kb',
+      notebookRevision: 'v1',
+      pages: [
+        first,
+        ...Array.from({ length: KNOWLEDGE_NOTEBOOK_PAGE_LIMIT - 1 }, (_, i) => page(String(i))),
+        page('later'),
+      ],
+      nextCursor: 'more',
+    };
+    await queries.fetchQuery({
+      queryKey: workspaceKeys.knowledge(WORKSPACE_ID),
+      queryFn: async () => snapshot,
+    });
+    let saved = '';
+    const adapter = createOpenKitKnowledgeClient({
+      core: client({
+        'knowledge.notebook.list': async ({ limit }) => ({
+          ...snapshot,
+          notebookRevision: 'v2',
+          pages: [{ ...first, content: saved }, ...snapshot.pages.slice(1)].slice(0, limit),
+        }),
+        'knowledge.notebook.update': vi
+          .fn()
+          .mockImplementation(async (input: { changes: { content: string }[] }) => {
+            saved = input.changes[0].content;
+            return { notebookRevision: 'v2' };
+          }),
+      }),
+      workspaceId: WORKSPACE_ID,
+      pages: snapshot.pages,
+      revision: 'v1',
+      nextCursor: snapshot.nextCursor,
+      queryClient: queries,
+    });
+    const opened = await adapter.read('one');
+    await adapter.saveText('one', opened.body!.replace('A', 'X'), opened.version);
+    expect(saved).toBe(`${prefix}X\r\nB\r\n`);
+    expect(await adapter.read('later')).toMatchObject({ version: 'v2' });
+    expect(await adapter.read('one')).toMatchObject({ body: 'X\r\nB', version: 'v2' });
+  });
 });

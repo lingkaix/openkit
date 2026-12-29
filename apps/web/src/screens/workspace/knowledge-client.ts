@@ -92,6 +92,10 @@ export function createOpenKitKnowledgeClient(input: {
 }): KnowledgeClient {
   const { core, workspaceId, pages, revision, nextCursor = null, queryClient } = input;
 
+  const key = workspaceKeys.knowledge(workspaceId ?? '');
+  type Notebook = Awaited<ReturnType<CoreClient['operations']['knowledge.notebook.list']>>;
+  const current = () => queryClient?.getQueryData<Notebook>(key);
+
   return {
     async list(parentId, cursor) {
       const visible = (source: readonly KnowledgeNotebookPage[]) =>
@@ -107,7 +111,8 @@ export function createOpenKitKnowledgeClient(input: {
       queryClient?.setQueryData(
         workspaceKeys.knowledge(workspaceId),
         (current: typeof page | undefined) => {
-          if (!current) return current;
+          if (!current || current.nextCursor !== cursor || current.notebookRevision !== revision)
+            return current;
           const seen = new Set(current.pages.map((item) => item.id));
           return {
             ...current,
@@ -121,13 +126,16 @@ export function createOpenKitKnowledgeClient(input: {
     },
 
     async read(id) {
-      const page = pages.find((candidate) => candidate.id === id);
-      if (!page || !revision) throw new Error('That page is not loaded.');
+      const snapshot = current();
+      const page = (snapshot?.pages ?? pages).find((candidate) => candidate.id === id);
+      const version = snapshot?.notebookRevision ?? revision;
+      if (!page || !version || queryClient?.getQueryState(key)?.status === 'error')
+        throw new Error('That page is not loaded.');
       const display = readKnowledgePageDisplay(page.path, page.content);
       return {
         node: nodeFromPage(page),
         body: display.body,
-        version: revision,
+        version,
       };
     },
 
@@ -163,7 +171,7 @@ export function createOpenKitKnowledgeClient(input: {
     },
 
     async saveText(id, body, expectedVersion) {
-      const page = pages.find((candidate) => candidate.id === id);
+      const page = (current()?.pages ?? pages).find((candidate) => candidate.id === id);
       if (!page || !workspaceId) throw new Error('That page is not loaded.');
       const content = patchKnowledgePageTitleBody({
         path: page.path,
@@ -177,6 +185,19 @@ export function createOpenKitKnowledgeClient(input: {
           baseRevision: expectedVersion,
           summary: `Edit ${page.path}`,
           changes: [{ path: page.path, content }],
+        });
+        // Core stamps the published bytes. Refresh all loaded rows without changing a confirmed outcome.
+        await queryClient?.prefetchQuery({
+          queryKey: key,
+          staleTime: 0,
+          queryFn: () =>
+            core.operations['knowledge.notebook.list']({
+              workspaceId,
+              limit: Math.max(
+                KNOWLEDGE_NOTEBOOK_PAGE_LIMIT,
+                current()?.pages.length ?? pages.length
+              ),
+            }),
         });
         return { version: published.notebookRevision };
       } catch (error) {

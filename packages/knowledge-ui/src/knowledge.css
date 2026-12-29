@@ -68,10 +68,6 @@
   font-size: 0.875rem;
 }
 
-.knowledge-ui-conflict {
-  color: var(--text-color-primary);
-}
-
 .knowledge-ui-download {
   display: inline-flex;
   align-items: center;

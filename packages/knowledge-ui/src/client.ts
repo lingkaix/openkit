@@ -52,3 +52,11 @@ export function isKnowledgeVersionConflict(error: unknown): error is KnowledgeVe
   const record = error as { kind?: unknown; currentVersion?: unknown };
   return record.kind === 'version-conflict' && typeof record.currentVersion === 'string';
 }
+
+/** A text area supplies LF. Preserve a uniform CRLF document and normalize mixed input. */
+export function editedKnowledgeText(source: string, text: string): string {
+  const lf = text.replace(/\r\n?/g, '\n');
+  return source.includes('\r\n') && !/[\r\n]/.test(source.replaceAll('\r\n', ''))
+    ? lf.replaceAll('\n', '\r\n')
+    : lf;
+}

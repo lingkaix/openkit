@@ -211,6 +211,7 @@ describe('KnowledgeBrowser editing', () => {
     const page = knowledgeNode({ id: 'page-1', title: 'Trail notes' });
     let body =
       'Nine o’clock.\r\n\r\nPack for the trail.\n\n- Compass\n- Map\n\n~~~js\r\n  return route;\r\n~~~\n';
+    const expected = body.replace('Nine', 'Ten').replaceAll('\r\n', '\n');
     const client = knowledgeClient({
       list: async () => ({ nodes: [page], nextCursor: null }),
       read: async () => ({ node: page, body, version: 'original' }),
@@ -228,6 +229,30 @@ describe('KnowledgeBrowser editing', () => {
     });
     await user.click(screen.getByRole('button', { name: 'Save' }));
     expect(body).toBe(expected);
+  });
+
+  it('keeps uniform Windows line breaks when adding a paragraph', async () => {
+    const user = userEvent.setup();
+    const page = knowledgeNode({ id: 'page-1', title: 'Trail' });
+    let body = 'One\r\nTwo';
+    render(
+      <KnowledgeBrowser
+        parentId={null}
+        client={knowledgeClient({
+          list: async () => ({ nodes: [page], nextCursor: null }),
+          read: async () => ({ node: page, body, version: 'original' }),
+          saveText: async (_, text) => {
+            body = text;
+            return { version: 'edited' };
+          },
+        })}
+      />
+    );
+    await user.click(await screen.findByRole('button', { name: page.title }));
+    await user.click(await screen.findByRole('button', { name: 'Edit' }));
+    await user.type(screen.getByRole('textbox', { name: 'Page body' }), '{Enter}{Enter}Three');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    expect(body).toBe('One\r\nTwo\r\n\r\nThree');
   });
 
   it('shows the current version when save reports a version conflict', async () => {
@@ -560,13 +585,23 @@ describe('KnowledgeBrowser while requests overlap', () => {
 
   it('leaves a new page and its draft open when the previous save finishes', async () => {
     const saved = pending<{ version: string }>();
-    const { click, type } = browse({ saveText: () => saved.promise });
+    const folderPage = knowledgeNode({ id: 'middle', title: 'Another page' });
+    const { click, type } = browse({
+      list: async () => ({ nodes: [first, folderPage, second], nextCursor: null }),
+      read: async (id) =>
+        id === folderPage.id ? { node: folderPage, body: 'other', version: 'old' } : read(id),
+      saveText: () => saved.promise,
+    });
     await click(first.title);
     await click('Edit');
     await type(' edit');
     await click('Save');
+    await click(folderPage.title);
     await click(second.title);
+    expect(screen.getByRole('textbox', { name: 'Page body' })).toHaveValue('first edit');
     await act(async () => saved.resolve({ version: 'saved' }));
+    await click('Edit');
+    await type(' draft');
     expect(screen.getByRole('heading', { name: second.title })).toBeVisible();
     expect(screen.getByRole('textbox', { name: 'Page body' })).toHaveValue('second draft');
   });
@@ -598,10 +633,86 @@ describe('KnowledgeBrowser while requests overlap', () => {
     await click('Edit');
     await type(' edit');
     await click('Save');
+    await click(second.title);
     await type(' continued');
     await act(async () => saved.resolve({ version: 'saved' }));
     expect(screen.getByRole('textbox', { name: 'Page body' })).toHaveValue('first edit continued');
     await click('Save');
     expect(await screen.findByText('first edit continued')).toBeVisible();
+  });
+
+  it('keeps the draft through failed search and read, and retries the requested list', async () => {
+    let available = false;
+    const { click, search, type } = browse({
+      search: async () => {
+        if (!available) throw new Error('Offline');
+        return result;
+      },
+      read: async (id) => {
+        if (id === second.id) throw new Error('Offline');
+        return read(id);
+      },
+    });
+    await click(first.title);
+    await click('Edit');
+    await type(' draft');
+    await search('later');
+    expect(await screen.findByText(/could not search/i)).toBeVisible();
+    expect(screen.queryByRole('button', { name: first.title })).not.toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: 'Page body' })).toHaveValue('first draft');
+    available = true;
+    await click('Retry');
+    await click(second.title);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/could not open/i);
+    expect(screen.getByRole('textbox', { name: 'Page body' })).toHaveValue('first draft');
+  });
+
+  it('keeps a failed search visible when an import completes', async () => {
+    const files = pending<KnowledgeNode>();
+    const lookup = pending<never>();
+    const { search } = browse({ search: () => lookup.promise, importFile: () => files.promise });
+    await search('later');
+    await userEvent.upload(screen.getByLabelText('Import file'), new File(['data'], 'data.txt'));
+    await act(async () => lookup.reject(new Error('Offline')));
+    await act(async () => files.resolve(second));
+    expect(screen.getByText(/could not search/i)).toBeVisible();
+    expect(screen.queryByRole('button', { name: second.title })).not.toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(second.title);
+  });
+
+  it('keeps earlier search hits when the host refreshes its folder snapshot', async () => {
+    const search = async (_text: string, cursor?: string) =>
+      cursor ? result : { nodes: [{ node: first, snippet: 'First result' }], nextCursor: 'more' };
+    const browser = () => (
+      <KnowledgeBrowser client={knowledgeClient({ list, search })} parentId={null} />
+    );
+    const view = render(browser());
+    const user = userEvent.setup();
+    await user.type(screen.getByRole('textbox', { name: 'Search' }), 'trail{Enter}');
+    await user.click(await screen.findByRole('button', { name: 'Load earlier' }));
+    expect(await screen.findByText('Latest result')).toBeVisible();
+    view.rerender(browser());
+    await act(async () => {});
+    expect(screen.getByText('Latest result')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Load earlier' })).not.toBeInTheDocument();
+  });
+
+  it('keeps the draft when a save fails across earlier and later page choices', async () => {
+    const opened = pending<KnowledgeRead>();
+    const saved = pending<never>();
+    const { click, type } = browse({
+      read: (id) => (id === first.id ? read(id) : opened.promise),
+      saveText: () => saved.promise,
+    });
+    await click(first.title);
+    await click('Edit');
+    await type(' edit');
+    await click(second.title);
+    await click('Save');
+    await click(second.title);
+    await act(async () => saved.reject(new Error('Offline')));
+    await act(async () => opened.resolve(await read(second.id)));
+    expect(screen.getByRole('alert')).toHaveTextContent(/could not save/i);
+    expect(screen.getByRole('textbox', { name: 'Page body' })).toHaveValue('first edit');
   });
 });

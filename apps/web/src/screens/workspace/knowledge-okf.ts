@@ -1,3 +1,4 @@
+import { editedKnowledgeText } from '@openkit/knowledge-ui';
 import { Document, isMap, parseDocument } from 'yaml';
 
 const DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION = 'openkit-scope-knowledge-schema-v2';
@@ -33,8 +34,7 @@ function splitOkfDocument(content: string): OkfFraming {
 
 /** Normalizes body text for title/body editors while keeping an empty body empty. */
 function normalizeEditableBody(body: string): string {
-  if (body.length === 0) return body;
-  return body.endsWith('\n') ? body.slice(0, -1) : body;
+  return body.replace(/\r?\n$/, '');
 }
 
 /** Ensures persisted OKF body bytes end with one trailing newline when non-empty. */
@@ -50,7 +50,7 @@ function serializeBody(body: string): string {
 function serializePatchedBody(body: string, originalBody: string): string {
   if (body.length === 0) return body;
   if (originalBody.length === 0) return serializeBody(body);
-  return originalBody.endsWith('\n') ? `${body}\n` : body;
+  return editedKnowledgeText(originalBody, originalBody.endsWith('\n') ? `${body}\n` : body);
 }
 
 /** OKF 0.3 page lifecycle statuses the Notebook UI may select. */

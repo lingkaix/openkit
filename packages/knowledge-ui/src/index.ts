@@ -1,4 +1,5 @@
 export {
+  editedKnowledgeText,
   isKnowledgeVersionConflict,
   type KnowledgeClient,
   type KnowledgeListPage,
