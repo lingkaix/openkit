@@ -524,6 +524,7 @@ fn readiness_member_failure() -> OuterSessionFailure {
 /// that loses to `fail` restores the marker instead of clearing the local guards.
 #[cfg(test)]
 fn commit_acknowledged_readiness(
+    marker: &std::path::Path,
     coordinator: &mut EpochCoordinator,
     fence_started: &mut Option<SystemTime>,
     initial_startup_deadline: &mut Option<tokio::time::Instant>,
@@ -540,7 +541,7 @@ fn commit_acknowledged_readiness(
     if let Some(failure) = member_failure {
         return Err(failure);
     }
-    note_readiness_commit_boundary();
+    tests::run_readiness_commit_hook(marker, tests::ReadinessBoundary::BeforeConsumption);
     let signal = coordinator.member_failure_signal();
     let () = signal
         .begin_consumption()
@@ -1686,7 +1687,7 @@ mod local_work {
     };
     use crate::{
         AttemptExit, DriveInterrupt, SessionControlLoop, attach_member_failure,
-        note_readiness_commit_boundary, readiness_member_failure,
+        readiness_member_failure,
     };
 
     type ReadinessCommitResult =
@@ -1933,7 +1934,11 @@ mod local_work {
                         renewed_proof,
                     ));
                 }
-                note_readiness_commit_boundary();
+                #[cfg(test)]
+                crate::tests::run_readiness_commit_hook(
+                    &rebuild_marker,
+                    crate::tests::ReadinessBoundary::BeforeConsumption,
+                );
                 // R2-4 C5: check the session liveness latch once before the first local
                 // mutation; once past this boundary, commit runs to completion.
                 if liveness.is_closed() {
@@ -1952,6 +1957,11 @@ mod local_work {
                     return Err((readiness_member_failure(), renewed_proof));
                 }
                 let removed = if let Some(started) = fence_snapshot {
+                    #[cfg(test)]
+                    crate::tests::run_readiness_commit_hook(
+                        &rebuild_marker,
+                        crate::tests::ReadinessBoundary::RemovingMarker,
+                    );
                     match EpochCoordinator::clear_fence_started_at(&rebuild_marker) {
                         Ok(()) => Some(started),
                         Err(_) => {
@@ -3335,11 +3345,6 @@ fn note_outer_session_reconnect_delay() {
     }
 }
 
-fn note_readiness_commit_boundary() {
-    #[cfg(test)]
-    tests::run_readiness_commit_hook();
-}
-
 /// Starts the real session loop with isolated receipt files for the local transport fixtures.
 #[cfg(test)]
 async fn run_sessions_fixture(
@@ -3372,7 +3377,15 @@ mod tests {
     }
     /// Stands for an exchange whose answer is lost, so the Host connects again.
     const LOST_ANSWER: u16 = 0;
-    static READINESS_COMMIT_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum ReadinessBoundary {
+        BeforeConsumption,
+        RemovingMarker,
+    }
+
+    type ReadinessHook = (ReadinessBoundary, Box<dyn FnOnce() + Send>);
+    static READINESS_COMMIT_HOOKS: Mutex<BTreeMap<std::path::PathBuf, ReadinessHook>> =
+        Mutex::new(BTreeMap::new());
 
     pub(super) fn note_outer_session_reconnect_delay() {
         OUTER_SESSION_RECONNECT_DELAYS.with(|c| c.set(c.get().saturating_add(1)));
@@ -3382,27 +3395,38 @@ mod tests {
         OUTER_SESSION_RECONNECT_DELAYS.with(|c| c.get())
     }
 
-    pub(super) fn run_readiness_commit_hook() {
-        let hook = READINESS_COMMIT_HOOK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
-        if let Some(hook) = hook {
+    pub(super) fn run_readiness_commit_hook(marker: &std::path::Path, boundary: ReadinessBoundary) {
+        // Each session must pause only its own marker, without holding the hook lock while fenced.
+        let hook = {
+            let mut hooks = READINESS_COMMIT_HOOKS.lock().unwrap();
+            if hooks.get(marker).is_none_or(|(at, _)| *at != boundary) {
+                return;
+            }
+            hooks.remove(marker)
+        };
+        if let Some((_, hook)) = hook {
             hook();
         }
     }
 
-    pub(super) fn install_readiness_commit_hook(hook: impl FnOnce() + Send + 'static) {
-        *READINESS_COMMIT_HOOK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(Box::new(hook));
+    struct ClearHook(std::path::PathBuf);
+
+    impl Drop for ClearHook {
+        fn drop(&mut self) {
+            READINESS_COMMIT_HOOKS.lock().unwrap().remove(&self.0);
+        }
     }
 
-    fn clear_readiness_commit_hook() {
-        READINESS_COMMIT_HOOK
+    fn install_readiness_commit_hook(
+        marker: &std::path::Path,
+        boundary: ReadinessBoundary,
+        hook: impl FnOnce() + Send + 'static,
+    ) -> ClearHook {
+        READINESS_COMMIT_HOOKS
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
+            .unwrap()
+            .insert(marker.to_owned(), (boundary, Box::new(hook)));
+        ClearHook(marker.to_owned())
     }
 
     use super::{
@@ -6241,14 +6265,6 @@ mod tests {
 
     #[tokio::test]
     async fn failure_between_liveness_and_marker_consumption_preserves_marker() {
-        struct ClearHook;
-        impl Drop for ClearHook {
-            fn drop(&mut self) {
-                clear_readiness_commit_hook();
-            }
-        }
-        let _clear_hook = ClearHook;
-
         let root = std::env::temp_dir().join(format!(
             "nanohost-readiness-commit-{}-{}",
             std::process::id(),
@@ -6270,16 +6286,21 @@ mod tests {
             Some(tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT);
         let hook_members = members.clone();
         let hook_signal = signal.clone();
-        install_readiness_commit_hook(move || {
-            hook_members
-                .send(Some(super::EpochFault::MemberExited(None)))
-                .expect("monitor fence request");
-            while !hook_signal.is_failed() {
-                std::thread::yield_now();
-            }
-        });
+        let _hook = install_readiness_commit_hook(
+            &marker,
+            ReadinessBoundary::BeforeConsumption,
+            move || {
+                hook_members
+                    .send(Some(super::EpochFault::MemberExited(None)))
+                    .expect("monitor fence request");
+                while !hook_signal.is_failed() {
+                    std::thread::yield_now();
+                }
+            },
+        );
 
         let committed = super::commit_acknowledged_readiness(
+            &marker,
             &mut coordinator,
             &mut fence_started,
             &mut initial_startup_deadline,
@@ -6336,6 +6357,7 @@ mod tests {
             release_tx.send(()).expect("release marker removal");
         });
         let committed = super::commit_acknowledged_readiness(
+            &marker,
             &mut coordinator,
             &mut fence_started,
             &mut initial_startup_deadline,
@@ -6361,6 +6383,75 @@ mod tests {
         assert!(initial_startup_deadline.is_some());
         drop(coordinator);
         std::fs::remove_dir_all(root).expect("remove temp epoch root");
+    }
+
+    #[tokio::test]
+    async fn session_failure_between_liveness_and_marker_consumption_preserves_marker() {
+        fence_during_readiness(ReadinessBoundary::BeforeConsumption).await;
+    }
+
+    #[tokio::test]
+    async fn session_stalled_marker_removal_does_not_block_monitor_fence() {
+        fence_during_readiness(ReadinessBoundary::RemovingMarker).await;
+    }
+
+    async fn fence_during_readiness(boundary: ReadinessBoundary) {
+        use crate::boundary_tests::test_support::session_fixture::CorePeer;
+
+        let root = b3_root("readiness-commit");
+        let (mut coordinator, _) = super::EpochCoordinator::collection_fixture(&root.0);
+        coordinator.fixture_invalidation_reports(&root.0);
+        let (members, fenced) = coordinator.epoch_fence_pair().expect("Epoch monitor");
+        let marker = root.0.join("fence-started");
+        let started = std::time::SystemTime::now();
+        crate::epoch_runtime::record_fence_started_at(&marker, started).unwrap();
+        let before = std::fs::read(&marker).unwrap();
+        let core = CorePeer::start(|_, _| panic!("fenced Host exchanged objects")).await;
+        let inputs = loopback_session_inputs(&root.0, &core.url);
+        let (done, observed) = std::sync::mpsc::channel();
+        let monitor = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(5), fenced.wait())
+                .await
+                .expect("monitor must finish fencing while readiness is paused");
+            done.send(()).unwrap();
+        });
+        let hook = move || {
+            members
+                .try_send(Some(super::EpochFault::MemberExited(None)))
+                .expect("monitor fence request");
+            observed
+                .recv_timeout(Duration::from_secs(5))
+                .expect("monitor progress during readiness");
+        };
+        let _hook = install_readiness_commit_hook(&marker, boundary, hook);
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            super::run_sessions_fixture(
+                inputs,
+                coordinator,
+                Some(started),
+                tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
+            ),
+        )
+        .await
+        .expect("fenced readiness must settle");
+        monitor.await.expect("monitor observation");
+        let Err(NanoHostRunFailure::OuterSession(failure)) = result else {
+            panic!("expected member failure");
+        };
+        assert_eq!(failure.reason(), "nanohost epoch member failed");
+        let requests = core.seen();
+        assert!(
+            requests
+                .iter()
+                .any(|seen| seen.path.ends_with("/session/readiness"))
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|seen| seen.path.ends_with("/objects/exchange"))
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), before);
     }
 
     #[test]
