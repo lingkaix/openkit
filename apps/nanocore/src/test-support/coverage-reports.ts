@@ -15,7 +15,6 @@ const { mergeScriptCovs } = createRequire(
   createRequire(import.meta.url).resolve('@vitest/coverage-v8/package.json')
 )('@bcoe/v8-coverage') as { mergeScriptCovs(scripts: ScriptCoverage[]): ScriptCoverage };
 
-/** Where the Vitest setup compiles Core once for each run. */
 export const testBuildDirectory = () => join(tmpdir(), 'nanocore-worker', 'dist');
 
 /**

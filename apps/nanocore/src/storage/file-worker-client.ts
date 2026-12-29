@@ -1,6 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -303,16 +302,6 @@ class SharedFileWorkerClient {
 
   private spawn(): Worker {
     if (import.meta.url.endsWith('.ts')) {
-      const vitestBundle = join(
-        tmpdir(),
-        'nanocore-worker',
-        'dist',
-        'storage',
-        'file-worker-entry.mjs'
-      );
-      if (process.env.VITEST === 'true' && existsSync(vitestBundle)) {
-        return new Worker(pathToFileURL(vitestBundle));
-      }
       const require = createRequire(import.meta.url);
       const loader = pathToFileURL(require.resolve('tsx/esm/api')).href;
       const entryUrl = new URL('./file-worker-entry.ts', import.meta.url).href;

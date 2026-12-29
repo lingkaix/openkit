@@ -68,7 +68,6 @@ setInterval(() => {}, 1000);
 `;
 }
 
-/** Compiles the program like the Vitest setup compiles Core. */
 async function compile(): Promise<string> {
   const src = join(root, 'src');
   mkdirSync(src);

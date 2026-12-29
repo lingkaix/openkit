@@ -12,7 +12,6 @@ import {
 } from '@openkit/config-schema';
 import { createPrivateTree, removePrivateTree } from '@openkit/storage';
 import { extract } from 'tar-stream';
-import { Agent, fetch } from 'undici';
 import { fromBufferPromise } from 'yauzl';
 import type { CatalogTreeFile } from './catalog-tree.js';
 import { discoverEcosystemSkills } from './skill-discovery.js';

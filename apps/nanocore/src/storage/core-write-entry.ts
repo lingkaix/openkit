@@ -1,5 +1,4 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -1292,16 +1291,6 @@ export class CoreStorageClient {
 function spawnStorageWorker(dataRoot: string): Worker {
   const workerData = { dataRoot: resolve(dataRoot) };
   if (import.meta.url.endsWith('.ts')) {
-    const vitestBundle = join(
-      tmpdir(),
-      'nanocore-worker',
-      'dist',
-      'storage',
-      'storage-worker-entry.mjs'
-    );
-    if (process.env.VITEST === 'true' && existsSync(vitestBundle)) {
-      return new Worker(pathToFileURL(vitestBundle), { workerData });
-    }
     const require = createRequire(import.meta.url);
     const loader = pathToFileURL(require.resolve('tsx/esm/api')).href;
     const entryUrl = new URL('../storage-worker-entry.ts', import.meta.url).href;

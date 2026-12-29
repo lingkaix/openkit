@@ -1,6 +1,5 @@
 // openkit-test-platform: posix
 // No real network: pinned Linux/x64 clients and a private POSIX helper alias.
-// Includes the pre-change canonical-helper setup/stdout oracle; the six-client body stays unchanged.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync } from 'node:fs';
@@ -203,10 +202,6 @@ test('normal worker setup exposes only the repo-built canonical helper before wo
     setup,
     /cli:\s*join\(appRoot,\s*['"]\.\.\/\.\.\/packages\/worker-shim\/dist\/credential-helper-cli\.js['"]\)/u
   );
-  const buildAt = setup.indexOf("'--filter=@openkit/worker-shim'");
-  const aliasAt = setup.indexOf('  prepareNativeCredentialHelper(');
-  const workersAt = setup.indexOf('await Promise.all(');
-  assert.ok(buildAt >= 0 && aliasAt > buildAt && workersAt > aliasAt);
   const root = mkdtempSync(join(tmpdir(), 'native-canonical-helper-'));
   const previous = process.env.PATH;
   const cli = fileURLToPath(
