@@ -73,17 +73,19 @@ const RECORDS_CONNECTOR_DECLARATION: ConnectorDeclaration = {
   ],
 };
 
+type PreviewCredentialBinding = {
+  readonly slot: string;
+  readonly vaultGrantId: string;
+  readonly sink: { readonly kind: 'header'; readonly name: string };
+  readonly presentation?: 'bearer';
+};
+
 async function previewDiscovery(
   core: Core,
   caller: Caller,
   upstream: McpHttpStub,
   tool: RegisteredTool,
-  credentialBindings: readonly {
-    readonly slot: string;
-    readonly vaultGrantId: string;
-    readonly sink: { readonly kind: 'header'; readonly name: string };
-    readonly presentation?: 'bearer';
-  }[],
+  credentialBindings: readonly PreviewCredentialBinding[],
   overrides: { readonly expectedRevision?: number } = {}
 ): Promise<{ readonly reply: Reply; readonly presented: readonly (string | null)[] }> {
   const before = upstream.observedHeaders.length;
@@ -336,12 +338,12 @@ describe('Workspace-scoped administration MCP preview and connector operations (
           administrator.session
         )
       );
-      const bindings = [
+      const bindings: readonly PreviewCredentialBinding[] = [
         {
           slot: 'token',
           vaultGrantId: tokenGrant.grantId,
           sink: { kind: 'header', name: 'Authorization' },
-          presentation: 'bearer' as const,
+          presentation: 'bearer',
         },
         {
           slot: 'session',
@@ -527,12 +529,12 @@ describe('Workspace-scoped administration MCP preview and connector operations (
           administrator.session
         )
       );
-      const bindings = [
+      const bindings: readonly PreviewCredentialBinding[] = [
         {
           slot: 'token',
           vaultGrantId: tokenGrant.grantId,
           sink: { kind: 'header', name: 'Authorization' },
-          presentation: 'bearer' as const,
+          presentation: 'bearer',
         },
         {
           slot: 'session',
