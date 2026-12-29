@@ -8086,7 +8086,7 @@ export function createWorkerTurnRunner(deps: {
         throw new OperationError('recovery_required', 'Admitted Worker Turn has no input.', 409);
       }
       const workspaceRoots = await admitWorkerSource(
-        start.admittedConfigSnapshot ?? runtimeConfig.current(),
+        runtimeConfig.current(),
         storedTurn.agentId ?? null,
         history,
         turn

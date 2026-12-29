@@ -1,8 +1,4 @@
 import type { TurnStartWait, WorkerEnvironmentStorageChoice } from '@openkit/app-api-schemas';
-import type { WorkspaceDataSourceCatalog } from '@openkit/config-schema';
-import type { AgentManifest } from '../agents/manifest.js';
-import type { OpenKitConfig } from '../config/openkit-config.js';
-import type { LoadedWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import type {
   SteerCommand,
   SteerReport,
@@ -10,18 +6,6 @@ import type {
   SteerText,
 } from '../turns/turn-steer-operations.js';
 import { WAITING_TURN_LIMIT } from './scheduler-storage-ops.js';
-
-/** Minimal immutable configuration slice needed to claim one admitted Turn's Worker source. */
-export interface AdmittedTurnConfigSnapshot {
-  readonly openKitConfig: OpenKitConfig;
-  readonly agentManifests: AgentManifest[];
-  readonly workspaceConfigs: LoadedWorkspaceConfig[];
-  readonly workspaceDataSourceCatalogs: {
-    workspaceId: string;
-    path: string;
-    catalog: WorkspaceDataSourceCatalog;
-  }[];
-}
 
 /** A Turn that History has stored as queued, and that names everything needed to find the rest. */
 export interface AdmittedTurn {
@@ -50,12 +34,6 @@ export interface TurnStart {
   readonly serverAdminTokenId: string | null;
   /** Set for work that nobody asked for just now, and that therefore nobody could ask for again later. */
   readonly mayWaitAlways?: boolean | undefined;
-  /**
-   * Exact standing configuration snapshot from which this Turn's `turn_config_refs` were admitted
-   * (or reconstructed on replay), so queue admission claims the same source snapshot as the pinned
-   * Turn rather than racing a later live refresh.
-   */
-  readonly admittedConfigSnapshot?: AdmittedTurnConfigSnapshot | undefined;
 }
 
 /** Tells a person that no more work can wait now. */

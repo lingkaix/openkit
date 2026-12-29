@@ -16,11 +16,9 @@ import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
-import { readPinnedTurnConfigOffMain } from '../config/config-turn-continuity.js';
 import {
   type CommittedConfigRevisionRef,
   captureCoverageOf,
-  createRuntimeConfigManager,
   type RuntimeConfigSnapshot,
   resolveDefaultAgentId,
   selectAdmittedTurnConfigRefs,
@@ -130,12 +128,6 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
   /** Whether one more Turn can wait for a Worker on this server. */
   const hasRoom = () => requireExecution().canWait();
 
-  const admittedSnapshots = new WeakMap<WorkerTurnFacts, RuntimeConfigSnapshot>();
-
-  /** Exact snapshot from which `facts` (and its `configRefs`) was selected. */
-  const admittedSnapshotOf = (facts: WorkerTurnFacts): RuntimeConfigSnapshot | undefined =>
-    admittedSnapshots.get(facts);
-
   /** What this configuration says about one Worker Turn, without a check. */
   const factsOf = (
     snapshot: RuntimeConfigSnapshot,
@@ -143,19 +135,15 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
     request: WorkerTurnRequest,
     chosen: Pick<WorkerTurnFacts, 'agentId' | 'logicalModelId' | 'reasoningEffort'>,
     configRefs?: readonly CommittedConfigRevisionRef[]
-  ): WorkerTurnFacts => {
-    const facts: WorkerTurnFacts = {
-      ...chosen,
-      text: request.input,
-      agentProfileId: request.profileId ?? null,
-      configVersion: snapshot.version,
-      captureCoverage: captureCoverageOf(snapshot, workspaceId),
-      ...(request.skillSelections ? { skillSelections: request.skillSelections } : {}),
-      ...(configRefs && configRefs.length > 0 ? { configRefs } : {}),
-    };
-    admittedSnapshots.set(facts, snapshot);
-    return facts;
-  };
+  ): WorkerTurnFacts => ({
+    ...chosen,
+    text: request.input,
+    agentProfileId: request.profileId ?? null,
+    configVersion: snapshot.version,
+    captureCoverage: captureCoverageOf(snapshot, workspaceId),
+    ...(request.skillSelections ? { skillSelections: request.skillSelections } : {}),
+    ...(configRefs && configRefs.length > 0 ? { configRefs } : {}),
+  });
 
   /**
    * Checks a request against the current authority, Agents, models and setup.
@@ -331,87 +319,6 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
     );
   }
 
-  /** Reconstructs the pinned snapshot stored in `turn_config_refs` for a replayed pending Turn. */
-  async function resolvePinnedConfigSnapshotForBegin(
-    workspaceId: string,
-    turnId: string,
-    responsibleUserId: string
-  ): Promise<RuntimeConfigSnapshot> {
-    const pinnedResolution = await readPinnedTurnConfigOffMain({
-      dataRoot,
-      workspaceId,
-      turnId,
-    });
-    if (pinnedResolution.kind === 'blocked') {
-      throw new OperationError(pinnedResolution.code, pinnedResolution.message, 409);
-    }
-    const liveSnapshot = runtimeConfig.current();
-    if (pinnedResolution.kind === 'unpinned') {
-      if (runtimeConfig.hasActiveS2Config()) {
-        throw new OperationError(
-          'turn_config_ref_missing',
-          'Turn has no stored configuration references on a current-format Data Root and cannot substitute live settings.',
-          409
-        );
-      }
-      return liveSnapshot;
-    }
-    const overlayManager = createRuntimeConfigManager({
-      dataRoot,
-      initialSnapshot: liveSnapshot,
-      s2ConfigActive: true,
-    });
-    const hasPinnedDataSources = pinnedResolution.refs.some(
-      (ref) =>
-        ref.key.scopeKind === 'workspace' &&
-        ref.key.ownerId === workspaceId &&
-        ref.key.kind === 'workspace.data-sources' &&
-        ref.key.instanceId === 'default'
-    );
-    const hasPinnedUserPreferences = pinnedResolution.refs.some(
-      (ref) =>
-        ref.key.scopeKind === 'user' &&
-        ref.key.ownerId === responsibleUserId &&
-        ref.key.kind === 'user.preferences' &&
-        ref.key.instanceId === 'default'
-    );
-    try {
-      if (!hasPinnedDataSources) {
-        overlayManager.publishCommittedConfigRevision(
-          {
-            scopeKind: 'workspace',
-            ownerId: workspaceId,
-            kind: 'workspace.data-sources',
-            instanceId: 'default',
-          },
-          null,
-          true
-        );
-      }
-      if (!hasPinnedUserPreferences) {
-        overlayManager.publishCommittedConfigRevision(
-          {
-            scopeKind: 'user',
-            ownerId: responsibleUserId,
-            kind: 'user.preferences',
-            instanceId: 'default',
-          },
-          null,
-          true
-        );
-      }
-      pinnedResolution.applyTo(overlayManager);
-    } catch (cause) {
-      throw new OperationError(
-        'turn_config_ref_unreadable',
-        'Pinned configuration revisions could not be projected safely for this Turn.',
-        409,
-        { cause }
-      );
-    }
-    return overlayManager.current();
-  }
-
   /**
    * Hands a stored Turn to Execution. Without that claim no Worker runs, so a failure here fails the
    * command. The Turn stays queued: a repeat of the command hands it over, and a person can stop it.
@@ -424,26 +331,16 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       modelId,
       workerStorageChoice,
       mayWaitAlways,
-      admittedConfigSnapshot,
-      resolvePinnedOnReplay,
-    }: Pick<TurnStart, 'requestId' | 'mayWaitAlways' | 'admittedConfigSnapshot'> &
-      Pick<WorkerTurnRequest, 'modelId' | 'workerStorageChoice'> & {
-        readonly resolvePinnedOnReplay?: boolean | undefined;
-      }
+    }: Pick<TurnStart, 'requestId' | 'mayWaitAlways'> &
+      Pick<WorkerTurnRequest, 'modelId' | 'workerStorageChoice'>
   ): Promise<void> {
     try {
-      const resolvedAdmittedSnapshot =
-        admittedConfigSnapshot ??
-        (resolvePinnedOnReplay
-          ? await resolvePinnedConfigSnapshotForBegin(turn.workspaceId, turn.turnId, actor.userId)
-          : undefined);
       await requireExecution().begin(turn, {
         requestId,
         modelId: modelId ?? null,
         storageChoice: workerStorageChoice ?? null,
         ...credentialOf(actor),
         mayWaitAlways,
-        ...(resolvedAdmittedSnapshot ? { admittedConfigSnapshot: resolvedAdmittedSnapshot } : {}),
       });
     } catch (error) {
       logRedactedErrorCause('turn_not_handed_over', error);
@@ -518,7 +415,6 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
 
   return {
     hasRoom,
-    admittedSnapshotOf,
     checkWorkerTurn,
     checkGoalTaskContinuation,
     checkSetup,
@@ -589,8 +485,6 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
           ...request,
           modelId: turn.logicalModelId ?? request.modelId,
           requestId,
-          admittedConfigSnapshot: replayed ? undefined : admittedSnapshotOf(facts),
-          resolvePinnedOnReplay: replayed,
         });
       return turn;
     },

@@ -981,7 +981,6 @@ export function createExecutionModule(
           modelId: null,
           storageChoice: workerStorageChoice,
           ...credentialOfActor(actor),
-          admittedConfigSnapshot: snapshot,
         }
       );
     } catch {
