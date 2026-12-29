@@ -27,8 +27,4 @@ impl MemberFailureSignal {
     pub(crate) fn new() -> Self {
         Self::with_cancel_token(crate::exec_core::EpochCancelToken::new())
     }
-
-    pub(crate) fn fixture_fail(&self) {
-        self.fail();
-    }
 }
