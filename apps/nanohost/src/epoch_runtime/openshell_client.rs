@@ -223,17 +223,6 @@ unsafe fn setns(fd: i32, namespace_type: i32) -> i32 {
     }
 }
 
-/// The compiled stock OpenShell SDK client used for typed lifecycle calls.
-#[cfg_attr(not(test), allow(dead_code))]
-pub type CompiledOpenShellClient = OpenShellClient;
-
-/// Marks the stock SDK client as NanoHost's typed lifecycle client boundary.
-#[cfg_attr(not(test), allow(dead_code))]
-pub trait TypedOpenShellLifecycleClient {}
-
-/// Selects the stock SDK client as the typed NanoHost lifecycle client.
-impl TypedOpenShellLifecycleClient for OpenShellClient {}
-
 /// Closed OpenShell lifecycle effects admitted from the authoritative session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -2947,8 +2936,8 @@ mod tests {
         create_gateway_fixture, create_gateway_fixture_for, on_create_fixture_stack,
     };
     use super::{
-        AbortOnDropJoin, CompiledOpenShellClient, CreateCertaintyLossPoint, LifecycleEffectKind,
-        LifecycleEffectRequest, ReadinessFailure, StorageMount, TypedOpenShellLifecycleClient,
+        AbortOnDropJoin, CreateCertaintyLossPoint, LifecycleEffectKind,
+        LifecycleEffectRequest, ReadinessFailure, StorageMount,
         WorkerBootstrapMonitor, classify_ready_observation, monitor_worker_bootstrap,
         open_gateway_netns_stream, run_on_gateway_connector_thread, storage_driver_config,
         validate_gateway_connector_uri,
@@ -3214,14 +3203,6 @@ mod tests {
             matches!(result, Err(super::EpochFault::MemberExited(None))),
             "worker monitor accepted {label}"
         );
-    }
-
-    /** Requires the production client to implement the typed lifecycle boundary. */
-    fn require_typed_client<T: TypedOpenShellLifecycleClient>() {}
-
-    #[test]
-    fn wp3a_u3a1_uses_the_compiled_typed_openshell_client_boundary() {
-        require_typed_client::<CompiledOpenShellClient>();
     }
 
     #[test]

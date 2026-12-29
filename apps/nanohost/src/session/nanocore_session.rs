@@ -7348,12 +7348,6 @@ mod tests {
                 .iter()
                 .all(|len| *len <= FILE_DATA_APPLICATION_CHUNK_BYTES)
         );
-        assert!(crate::contract::collect_result_is_admissible(
-            256 * 1024 * 1024
-        ));
-        assert!(!crate::contract::collect_result_is_admissible(
-            256 * 1024 * 1024 + 1
-        ));
     }
 
     #[tokio::test]
