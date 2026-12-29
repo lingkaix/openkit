@@ -33,6 +33,7 @@ import {
 import type { ActorRef } from '@openkit/protocol';
 import { canonicalJsonText } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
+import type { z } from 'zod';
 import { OperationError } from '../operation-error-core.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import {
@@ -49,6 +50,14 @@ import {
   parseStrictConfigJsonc,
 } from './config-spine-contract.js';
 import { publishConfigRevisionInTx, readConfigHeadInTx } from './config-spine-sql.js';
+import { formatZodIssueJsonPath } from './model-presets.js';
+
+function formatDescriptorZodError(kind: ConfigKindId, error: z.ZodError): string {
+  const first = error.issues[0];
+  if (!first) return `Invalid ${kind} configuration.`;
+  const jsonPath = formatZodIssueJsonPath(first);
+  return `Invalid ${kind} configuration at ${jsonPath}: ${first.message}`;
+}
 
 function diffTopLevelKeys(
   base: Record<string, unknown> | null,
@@ -437,16 +446,12 @@ export const gatewayKindDescriptor: ConfigKindDescriptor<'gateway', GatewayConfi
     if (!parsed.success) {
       throw new OperationError(
         'invalid_request',
-        parsed.error.issues[0]?.message ?? 'Invalid gateway document.',
+        formatDescriptorZodError('gateway', parsed.error),
         400
       );
     }
     const warnings = collectExtensionWarnings(parsed.data.extensions, 'authority');
-    const doc = { ...parsed.data };
-    if (doc.providerAccessShapes && doc.providerAccessShapes.length === 0) {
-      delete doc.providerAccessShapes;
-    }
-    return { document: doc, warnings };
+    return { document: parsed.data, warnings };
   },
   formatExportText: formatCanonicalConfigExport,
   computeDocumentDigest: (doc) => computeCanonicalDocumentDigest('gateway', 1, doc),
@@ -798,7 +803,7 @@ export const modelCatalogKindDescriptor: ConfigKindDescriptor<
     if (!parsed.success) {
       throw new OperationError(
         'invalid_request',
-        parsed.error.issues[0]?.message ?? 'Invalid model-catalog document.',
+        formatDescriptorZodError('model-catalog', parsed.error),
         400
       );
     }
@@ -2408,11 +2413,6 @@ export function applyTextConfigChangeInTx<TDoc>(args: {
     args.rollbackSourceRevisionId ?? null,
   ]);
 
-  const extensions =
-    parsedDoc && typeof parsedDoc === 'object' && 'extensions' in parsedDoc
-      ? ((parsedDoc as { extensions?: Record<string, unknown> }).extensions ?? null)
-      : null;
-
   const published = publishConfigRevisionInTx(args.tx, args.descriptor, {
     key: args.key,
     expectedRevisionId: args.expectedRevisionId,
@@ -2427,7 +2427,6 @@ export function applyTextConfigChangeInTx<TDoc>(args: {
     requestKey: args.requestKey,
     inputHash,
     rollbackSourceRevisionId: args.rollbackSourceRevisionId ?? null,
-    extensions,
   });
 
   return {

@@ -297,19 +297,15 @@ export function loadVerifiedShippedCoreDefaults(
     ),
     'Fresh Core initialization with shipped gateway defaults.'
   );
-  const rawModelPresets = stripEmptyExtensions(
-    readStrictTemplateObject(join(configTemplateRoot, 'model-presets.jsonc'), 'model-presets.jsonc')
-  );
-  if (
-    Array.isArray(rawModelPresets.requiredFeatures) &&
-    rawModelPresets.requiredFeatures.length === 0
-  ) {
-    delete rawModelPresets.requiredFeatures;
-  }
   addVerified(
     serverKey('model-presets', 'default'),
     modelPresetsKindDescriptor,
-    rawModelPresets,
+    stripEmptyExtensions(
+      readStrictTemplateObject(
+        join(configTemplateRoot, 'model-presets.jsonc'),
+        'model-presets.jsonc'
+      )
+    ),
     'Fresh Core initialization with shipped model-presets defaults.'
   );
   addVerified(

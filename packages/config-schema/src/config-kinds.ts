@@ -124,6 +124,33 @@ import {
 /** Hard per-extension UTF-8 byte cap before decoding and on serialization (S2/S3 §4.1). */
 export const CONFIG_EXTENSION_MAX_BYTES = 16 * 1024;
 
+function omitEmptyArrayKey(value: unknown, key: string): unknown {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const candidate = (value as Record<string, unknown>)[key];
+  if (Array.isArray(candidate) && candidate.length === 0) {
+    const copy = { ...(value as Record<string, unknown>) };
+    delete copy[key];
+    return copy;
+  }
+  return value;
+}
+
+function omitEmptyObjectKey(value: unknown, key: string): unknown {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const candidate = (value as Record<string, unknown>)[key];
+  if (
+    candidate &&
+    typeof candidate === 'object' &&
+    !Array.isArray(candidate) &&
+    Object.keys(candidate).length === 0
+  ) {
+    const copy = { ...(value as Record<string, unknown>) };
+    delete copy[key];
+    return copy;
+  }
+  return value;
+}
+
 const FORBIDDEN_NESTED_EXTENSION_KEYS = new Set([
   'requiredFeatures',
   'required_features',
@@ -325,60 +352,68 @@ const StrictGatewayTranscriptionRoutingSchema = z
   })
   .strict();
 
-const StrictGatewayLogicalModelSchema = z
-  .object({
-    id: z.string().min(1),
-    displayName: z.string().trim().min(1),
-    routing: StrictGatewayChatRoutingSchema.optional(),
-    contextManagement: z.array(StrictGatewayContextManagementSchema).length(1),
-    routes: z.union([z.literal('preset'), z.array(StrictGatewayRouteMemberSchema)]),
-  })
-  .strict()
-  .superRefine((value, ctx) => {
-    if (value.routes === 'preset') {
-      if (!isGatewayPresetTierId(value.id)) {
-        ctx.addIssue({
-          code: 'custom',
-          message: `Preset routes are only permitted for preset tiers (${GATEWAY_PRESET_TIER_IDS.join(', ')}), not "${value.id}".`,
-          path: ['routes'],
-        });
+const StrictGatewayLogicalModelSchema = z.preprocess(
+  (value) => omitEmptyObjectKey(value, 'routing'),
+  z
+    .object({
+      id: z.string().min(1),
+      displayName: z.string().trim().min(1),
+      routing: StrictGatewayChatRoutingSchema.optional(),
+      contextManagement: z.array(StrictGatewayContextManagementSchema).length(1),
+      routes: z.union([z.literal('preset'), z.array(StrictGatewayRouteMemberSchema)], {
+        error: (issue) =>
+          issue.input === 'shipped'
+            ? 'routes: "shipped" is no longer accepted in gateway configuration. Use "preset" (backed by standing model-presets configuration) or an explicit array of route members.'
+            : undefined,
+      }),
+    })
+    .strict()
+    .superRefine((value, ctx) => {
+      if (value.routes === 'preset') {
+        if (!isGatewayPresetTierId(value.id)) {
+          ctx.addIssue({
+            code: 'custom',
+            message: `Preset routes are only permitted for preset tiers (${GATEWAY_PRESET_TIER_IDS.join(', ')}), not "${value.id}".`,
+            path: ['routes'],
+          });
+        }
+        if (value.routing?.pick !== undefined) {
+          ctx.addIssue({
+            code: 'custom',
+            message: 'routing.pick requires an explicit routes array.',
+            path: ['routing', 'pick'],
+          });
+        }
+        return;
+      }
+      const seen = new Set<string>();
+      for (const [idx, member] of value.routes.entries()) {
+        if (seen.has(member.id)) {
+          ctx.addIssue({
+            code: 'custom',
+            message: `Duplicate route id: ${member.id}.`,
+            path: ['routes', idx, 'id'],
+          });
+        }
+        seen.add(member.id);
       }
       if (value.routing?.pick !== undefined) {
-        ctx.addIssue({
-          code: 'custom',
-          message: 'routing.pick requires an explicit routes array.',
-          path: ['routing', 'pick'],
-        });
+        if (value.routing.strategy !== 'manual') {
+          ctx.addIssue({
+            code: 'custom',
+            message: 'routing.pick is only permitted when routing.strategy is "manual".',
+            path: ['routing', 'pick'],
+          });
+        } else if (!value.routes.some((member) => member.id === value.routing!.pick)) {
+          ctx.addIssue({
+            code: 'custom',
+            message: `routing.pick must name a direct route member: ${value.routing.pick}.`,
+            path: ['routing', 'pick'],
+          });
+        }
       }
-      return;
-    }
-    const seen = new Set<string>();
-    for (const [idx, member] of value.routes.entries()) {
-      if (seen.has(member.id)) {
-        ctx.addIssue({
-          code: 'custom',
-          message: `Duplicate route id: ${member.id}.`,
-          path: ['routes', idx, 'id'],
-        });
-      }
-      seen.add(member.id);
-    }
-    if (value.routing?.pick !== undefined) {
-      if (value.routing.strategy !== 'manual') {
-        ctx.addIssue({
-          code: 'custom',
-          message: 'routing.pick is only permitted when routing.strategy is "manual".',
-          path: ['routing', 'pick'],
-        });
-      } else if (!value.routes.some((member) => member.id === value.routing!.pick)) {
-        ctx.addIssue({
-          code: 'custom',
-          message: `routing.pick must name a direct route member: ${value.routing.pick}.`,
-          path: ['routing', 'pick'],
-        });
-      }
-    }
-  });
+    })
+);
 
 const StrictGatewayTranscriptionSchema = z
   .object({
@@ -401,151 +436,155 @@ const StrictGatewayTranscriptionSchema = z
   });
 
 /** Strict closed-core standing Gateway configuration (`gateway/default`). */
-export const GatewayConfigV1Schema = z
-  .object({
-    schemaVersion: z.literal(RETAINED_FORMAT_VERSION),
-    requiredFeatures: authoredConfigRequiredFeaturesSchema([GATEWAY_ROUTING_FEATURE]).superRefine(
-      (features, ctx) => {
-        if (!features.includes(GATEWAY_ROUTING_FEATURE)) {
-          ctx.addIssue({
-            code: 'custom',
-            message: `Gateway configuration requires requiredFeatures to include "${GATEWAY_ROUTING_FEATURE}".`,
-          });
-        }
-      }
-    ),
-    extensions: ClosedAuthorityExtensionEnvelopeSchema.optional(),
-    enabled: z.boolean().default(true),
-    defaultLogicalModelId: z.string().min(1).optional(),
-    titleLogicalModelId: z.string().min(1).optional(),
-    logicalModels: z.array(StrictGatewayLogicalModelSchema).default([]),
-    providerAccessShapes: z.array(StaticProviderAccessShapeSchema).optional(),
-    transcription: StrictGatewayTranscriptionSchema.optional(),
-  })
-  .strict()
-  .superRefine((value, ctx) => {
-    const ids = new Set<string>();
-    for (const [idx, model] of value.logicalModels.entries()) {
-      if (ids.has(model.id)) {
-        ctx.addIssue({
-          code: 'custom',
-          message: `Duplicate logical model id: ${model.id}.`,
-          path: ['logicalModels', idx, 'id'],
-        });
-      }
-      ids.add(model.id);
-    }
-    if (value.providerAccessShapes) {
-      const shapeIds = new Set<string>();
-      for (const [idx, shape] of value.providerAccessShapes.entries()) {
-        if (shapeIds.has(shape.id)) {
-          ctx.addIssue({
-            code: 'custom',
-            message: `Duplicate provider access shape id: ${shape.id}.`,
-            path: ['providerAccessShapes', idx, 'id'],
-          });
-        }
-        shapeIds.add(shape.id);
-      }
-    }
-    if (value.defaultLogicalModelId && !ids.has(value.defaultLogicalModelId)) {
-      ctx.addIssue({
-        code: 'custom',
-        message: `Default logical model is not declared: ${value.defaultLogicalModelId}.`,
-        path: ['defaultLogicalModelId'],
-      });
-    }
-    if (value.titleLogicalModelId && !ids.has(value.titleLogicalModelId)) {
-      ctx.addIssue({
-        code: 'custom',
-        message: `Title logical model is not declared: ${value.titleLogicalModelId}.`,
-        path: ['titleLogicalModelId'],
-      });
-    }
-    // Check references, cycles, and nested plan bound.
-    const byId = new Map(value.logicalModels.map((model, index) => [model.id, { model, index }]));
-    for (const [mIdx, model] of value.logicalModels.entries()) {
-      if (!Array.isArray(model.routes)) continue;
-      for (const [rIdx, member] of model.routes.entries()) {
-        if (isGatewayLogicalRouteMember(member) && !byId.has(member.logicalModelId)) {
-          ctx.addIssue({
-            code: 'custom',
-            message: `Referenced logical model is not declared: ${member.logicalModelId}.`,
-            path: ['logicalModels', mIdx, 'routes', rIdx, 'logicalModelId'],
-          });
-        }
-      }
-    }
-    const visitState = new Map<string, 0 | 1 | 2>();
-    const visit = (id: string): void => {
-      const entry = byId.get(id);
-      if (!entry || !Array.isArray(entry.model.routes)) {
-        visitState.set(id, 2);
-        return;
-      }
-      visitState.set(id, 1);
-      for (const [rIdx, member] of entry.model.routes.entries()) {
-        if (!isGatewayLogicalRouteMember(member) || !byId.has(member.logicalModelId)) continue;
-        const st = visitState.get(member.logicalModelId) ?? 0;
-        if (st === 1) {
-          ctx.addIssue({
-            code: 'custom',
-            message: `Cyclic logical model reference: ${id} -> ${member.logicalModelId}.`,
-            path: ['logicalModels', entry.index, 'routes', rIdx, 'logicalModelId'],
-          });
-        } else if (st === 0) {
-          visit(member.logicalModelId);
-        }
-      }
-      visitState.set(id, 2);
-    };
-    for (const model of value.logicalModels) {
-      if ((visitState.get(model.id) ?? 0) === 0) visit(model.id);
-    }
-    const overLimit = GATEWAY_MAX_NESTED_PLAN_ENTRIES + 1;
-    const expanded = new Map<string, number>();
-    const countEntries = (id: string, stack: Set<string>): number | null => {
-      const cached = expanded.get(id);
-      if (cached !== undefined) return cached;
-      if (stack.has(id)) return null;
-      const entry = byId.get(id);
-      if (!entry) return 0;
-      if (!Array.isArray(entry.model.routes)) {
-        expanded.set(id, 1);
-        return 1;
-      }
-      stack.add(id);
-      let total = 0;
-      for (const member of entry.model.routes) {
-        if (isGatewayLogicalRouteMember(member)) {
-          if (!byId.has(member.logicalModelId)) continue;
-          const child = countEntries(member.logicalModelId, stack);
-          if (child === null) {
-            stack.delete(id);
-            return null;
+export const GatewayConfigV1Schema = z.preprocess(
+  (value) => omitEmptyArrayKey(value, 'providerAccessShapes'),
+  z
+    .object({
+      schemaVersion: z.literal(RETAINED_FORMAT_VERSION),
+      requiredFeatures: authoredConfigRequiredFeaturesSchema([GATEWAY_ROUTING_FEATURE]).superRefine(
+        (features, ctx) => {
+          if (!features.includes(GATEWAY_ROUTING_FEATURE)) {
+            ctx.addIssue({
+              code: 'custom',
+              message: `Gateway configuration requires requiredFeatures to include "${GATEWAY_ROUTING_FEATURE}".`,
+            });
           }
-          total = Math.min(overLimit, total + Math.max(1, child));
-        } else {
-          total = Math.min(overLimit, total + 1);
         }
-        if (total >= overLimit) break;
+      ),
+      extensions: ClosedAuthorityExtensionEnvelopeSchema.optional(),
+      enabled: z.boolean().default(true),
+      defaultLogicalModelId: z.string().min(1).optional(),
+      titleLogicalModelId: z.string().min(1).optional(),
+      logicalModels: z.array(StrictGatewayLogicalModelSchema).default([]),
+      providerAccessShapes: z.array(StaticProviderAccessShapeSchema).optional(),
+      transcription: StrictGatewayTranscriptionSchema.optional(),
+    })
+    .strict()
+    .superRefine((value, ctx) => {
+      const ids = new Set<string>();
+      for (const [idx, model] of value.logicalModels.entries()) {
+        if (ids.has(model.id)) {
+          ctx.addIssue({
+            code: 'custom',
+            message: `Duplicate logical model id: ${model.id}.`,
+            path: ['logicalModels', idx, 'id'],
+          });
+        }
+        ids.add(model.id);
       }
-      stack.delete(id);
-      expanded.set(id, total);
-      return total;
-    };
-    for (const [mIdx, model] of value.logicalModels.entries()) {
-      if (!Array.isArray(model.routes) || !model.routes.some(isGatewayLogicalRouteMember)) continue;
-      const c = countEntries(model.id, new Set());
-      if (c !== null && c > GATEWAY_MAX_NESTED_PLAN_ENTRIES) {
+      if (value.providerAccessShapes) {
+        const shapeIds = new Set<string>();
+        for (const [idx, shape] of value.providerAccessShapes.entries()) {
+          if (shapeIds.has(shape.id)) {
+            ctx.addIssue({
+              code: 'custom',
+              message: `Duplicate provider access shape id: ${shape.id}.`,
+              path: ['providerAccessShapes', idx, 'id'],
+            });
+          }
+          shapeIds.add(shape.id);
+        }
+      }
+      if (value.defaultLogicalModelId && !ids.has(value.defaultLogicalModelId)) {
         ctx.addIssue({
           code: 'custom',
-          message: `Logical model "${model.id}" expands to more than ${GATEWAY_MAX_NESTED_PLAN_ENTRIES} route entries.`,
-          path: ['logicalModels', mIdx, 'routes'],
+          message: `Default logical model is not declared: ${value.defaultLogicalModelId}.`,
+          path: ['defaultLogicalModelId'],
         });
       }
-    }
-  });
+      if (value.titleLogicalModelId && !ids.has(value.titleLogicalModelId)) {
+        ctx.addIssue({
+          code: 'custom',
+          message: `Title logical model is not declared: ${value.titleLogicalModelId}.`,
+          path: ['titleLogicalModelId'],
+        });
+      }
+      // Check references, cycles, and nested plan bound.
+      const byId = new Map(value.logicalModels.map((model, index) => [model.id, { model, index }]));
+      for (const [mIdx, model] of value.logicalModels.entries()) {
+        if (!Array.isArray(model.routes)) continue;
+        for (const [rIdx, member] of model.routes.entries()) {
+          if (isGatewayLogicalRouteMember(member) && !byId.has(member.logicalModelId)) {
+            ctx.addIssue({
+              code: 'custom',
+              message: `Referenced logical model is not declared: ${member.logicalModelId}.`,
+              path: ['logicalModels', mIdx, 'routes', rIdx, 'logicalModelId'],
+            });
+          }
+        }
+      }
+      const visitState = new Map<string, 0 | 1 | 2>();
+      const visit = (id: string): void => {
+        const entry = byId.get(id);
+        if (!entry || !Array.isArray(entry.model.routes)) {
+          visitState.set(id, 2);
+          return;
+        }
+        visitState.set(id, 1);
+        for (const [rIdx, member] of entry.model.routes.entries()) {
+          if (!isGatewayLogicalRouteMember(member) || !byId.has(member.logicalModelId)) continue;
+          const st = visitState.get(member.logicalModelId) ?? 0;
+          if (st === 1) {
+            ctx.addIssue({
+              code: 'custom',
+              message: `Cyclic logical model reference: ${id} -> ${member.logicalModelId}.`,
+              path: ['logicalModels', entry.index, 'routes', rIdx, 'logicalModelId'],
+            });
+          } else if (st === 0) {
+            visit(member.logicalModelId);
+          }
+        }
+        visitState.set(id, 2);
+      };
+      for (const model of value.logicalModels) {
+        if ((visitState.get(model.id) ?? 0) === 0) visit(model.id);
+      }
+      const overLimit = GATEWAY_MAX_NESTED_PLAN_ENTRIES + 1;
+      const expanded = new Map<string, number>();
+      const countEntries = (id: string, stack: Set<string>): number | null => {
+        const cached = expanded.get(id);
+        if (cached !== undefined) return cached;
+        if (stack.has(id)) return null;
+        const entry = byId.get(id);
+        if (!entry) return 0;
+        if (!Array.isArray(entry.model.routes)) {
+          expanded.set(id, 1);
+          return 1;
+        }
+        stack.add(id);
+        let total = 0;
+        for (const member of entry.model.routes) {
+          if (isGatewayLogicalRouteMember(member)) {
+            if (!byId.has(member.logicalModelId)) continue;
+            const child = countEntries(member.logicalModelId, stack);
+            if (child === null) {
+              stack.delete(id);
+              return null;
+            }
+            total = Math.min(overLimit, total + Math.max(1, child));
+          } else {
+            total = Math.min(overLimit, total + 1);
+          }
+          if (total >= overLimit) break;
+        }
+        stack.delete(id);
+        expanded.set(id, total);
+        return total;
+      };
+      for (const [mIdx, model] of value.logicalModels.entries()) {
+        if (!Array.isArray(model.routes) || !model.routes.some(isGatewayLogicalRouteMember))
+          continue;
+        const c = countEntries(model.id, new Set());
+        if (c !== null && c > GATEWAY_MAX_NESTED_PLAN_ENTRIES) {
+          ctx.addIssue({
+            code: 'custom',
+            message: `Logical model "${model.id}" expands to more than ${GATEWAY_MAX_NESTED_PLAN_ENTRIES} route entries.`,
+            path: ['logicalModels', mIdx, 'routes'],
+          });
+        }
+      }
+    })
+);
 
 export type GatewayConfigV1 = z.infer<typeof GatewayConfigV1Schema>;
 
@@ -554,48 +593,51 @@ export type GatewayConfigV1 = z.infer<typeof GatewayConfigV1Schema>;
 // ---------------------------------------------------------------------------
 
 /** Standing model presets configuration (`model-presets/default`). */
-export const ModelPresetsConfigV1Schema = z
-  .object({
-    schemaVersion: z.literal(RETAINED_FORMAT_VERSION),
-    requiredFeatures: AuthoredConfigRequiredFeaturesSchema.optional(),
-    tiers: ModelPresetTiersSchema,
-    extensions: DescriptiveExtensionEnvelopeSchema.optional(),
-  })
-  .strict()
-  .superRefine((value, ctx) => {
-    for (const tier of GATEWAY_PRESET_TIER_IDS) {
-      const seen = new Set<string>();
-      const paidByKey = new Map<string, number>();
-      for (const [index, entry] of value.tiers[tier].entries()) {
-        const canonical = canonicalPresetModel(entry.provider, entry.model);
-        const key = `${entry.provider}\0${canonical}`;
-        if (seen.has(key)) {
-          ctx.addIssue({
-            code: 'custom',
-            message: `Duplicate preset entry for ${entry.provider}/${canonical} in tier "${tier}".`,
-            path: ['tiers', tier, index],
-          });
-          continue;
-        }
-        seen.add(key);
-        const paidVendor = Object.hasOwn(SUBSCRIPTION_PAID_VENDOR_PAIRS, entry.provider)
-          ? SUBSCRIPTION_PAID_VENDOR_PAIRS[entry.provider]
-          : undefined;
-        if (paidVendor) {
-          if (paidByKey.has(`${paidVendor}\0${canonical}`)) {
+export const ModelPresetsConfigV1Schema = z.preprocess(
+  (value) => omitEmptyArrayKey(value, 'requiredFeatures'),
+  z
+    .object({
+      schemaVersion: z.literal(RETAINED_FORMAT_VERSION),
+      requiredFeatures: AuthoredConfigRequiredFeaturesSchema.optional(),
+      tiers: ModelPresetTiersSchema,
+      extensions: DescriptiveExtensionEnvelopeSchema.optional(),
+    })
+    .strict()
+    .superRefine((value, ctx) => {
+      for (const tier of GATEWAY_PRESET_TIER_IDS) {
+        const seen = new Set<string>();
+        const paidByKey = new Map<string, number>();
+        for (const [index, entry] of value.tiers[tier].entries()) {
+          const canonical = canonicalPresetModel(entry.provider, entry.model);
+          const key = `${entry.provider}\0${canonical}`;
+          if (seen.has(key)) {
             ctx.addIssue({
               code: 'custom',
-              message: `Subscription entry ${entry.provider}/${entry.model} must appear before paid ${paidVendor} entry in tier "${tier}".`,
+              message: `Duplicate preset entry for ${entry.provider}/${canonical} in tier "${tier}".`,
               path: ['tiers', tier, index],
             });
+            continue;
           }
-        } else {
-          const paidKey = `${entry.provider}\0${canonical}`;
-          if (!paidByKey.has(paidKey)) paidByKey.set(paidKey, index);
+          seen.add(key);
+          const paidVendor = Object.hasOwn(SUBSCRIPTION_PAID_VENDOR_PAIRS, entry.provider)
+            ? SUBSCRIPTION_PAID_VENDOR_PAIRS[entry.provider]
+            : undefined;
+          if (paidVendor) {
+            if (paidByKey.has(`${paidVendor}\0${canonical}`)) {
+              ctx.addIssue({
+                code: 'custom',
+                message: `Subscription entry ${entry.provider}/${entry.model} must appear before paid ${paidVendor} entry in tier "${tier}".`,
+                path: ['tiers', tier, index],
+              });
+            }
+          } else {
+            const paidKey = `${entry.provider}\0${canonical}`;
+            if (!paidByKey.has(paidKey)) paidByKey.set(paidKey, index);
+          }
         }
       }
-    }
-  });
+    })
+);
 
 export type ModelPresetsConfigV1 = z.infer<typeof ModelPresetsConfigV1Schema>;
 
@@ -654,21 +696,35 @@ export const StrictModelMetadataEntrySchema = z
 export type StrictModelMetadataEntry = z.infer<typeof StrictModelMetadataEntrySchema>;
 
 /** Standing deployment model catalog (`model-catalog/default`). */
-export const ModelCatalogConfigV1Schema = z
-  .object({
-    schemaVersion: z.literal(RETAINED_FORMAT_VERSION),
-    requiredFeatures: AuthoredConfigRequiredFeaturesSchema.optional(),
-    providers: z.record(
-      CatalogKeySchema,
-      z
-        .object({
-          models: z.record(CatalogKeySchema, StrictModelMetadataEntrySchema),
-        })
-        .strict()
-    ),
-    extensions: DescriptiveExtensionEnvelopeSchema.optional(),
-  })
-  .strict();
+export const ModelCatalogConfigV1Schema = z.preprocess(
+  (value) => omitEmptyArrayKey(value, 'requiredFeatures'),
+  z
+    .object({
+      schemaVersion: z.literal(RETAINED_FORMAT_VERSION),
+      requiredFeatures: AuthoredConfigRequiredFeaturesSchema.optional(),
+      providers: z.record(
+        CatalogKeySchema,
+        z
+          .object({
+            models: z.record(CatalogKeySchema, StrictModelMetadataEntrySchema),
+          })
+          .strict()
+      ),
+      extensions: DescriptiveExtensionEnvelopeSchema.optional(),
+    })
+    .strict()
+    .superRefine((value, ctx) => {
+      for (const [providerKey, entry] of Object.entries(value.providers)) {
+        if (Object.keys(entry.models).length === 0) {
+          ctx.addIssue({
+            code: 'custom',
+            message: `Model catalog provider "${providerKey}" must declare at least one model in providers.${providerKey}.models.`,
+            path: ['providers', providerKey, 'models'],
+          });
+        }
+      }
+    })
+);
 
 export type ModelCatalogConfigV1 = z.infer<typeof ModelCatalogConfigV1Schema>;
 
@@ -1554,27 +1610,30 @@ export const WorkspaceDataSourceV2Schema = z
   });
 
 /** Standing Workspace data sources document (`workspace.data-sources/default`, schemaVersion 2). */
-export const WorkspaceDataSourcesConfigV2Schema = z
-  .object({
-    schemaVersion: z.literal(2),
-    requiredFeatures: AuthoredConfigRequiredFeaturesSchema.optional(),
-    extensions: ClosedAuthorityExtensionEnvelopeSchema.optional(),
-    sources: z.array(WorkspaceDataSourceV2Schema).default([]),
-  })
-  .strict()
-  .superRefine((value, ctx) => {
-    const seen = new Set<string>();
-    for (const [idx, source] of value.sources.entries()) {
-      if (seen.has(source.id)) {
-        ctx.addIssue({
-          code: 'custom',
-          message: `Duplicate workspace data source id: ${source.id}.`,
-          path: ['sources', idx, 'id'],
-        });
+export const WorkspaceDataSourcesConfigV2Schema = z.preprocess(
+  (value) => omitEmptyArrayKey(value, 'requiredFeatures'),
+  z
+    .object({
+      schemaVersion: z.literal(2),
+      requiredFeatures: AuthoredConfigRequiredFeaturesSchema.optional(),
+      extensions: ClosedAuthorityExtensionEnvelopeSchema.optional(),
+      sources: z.array(WorkspaceDataSourceV2Schema).default([]),
+    })
+    .strict()
+    .superRefine((value, ctx) => {
+      const seen = new Set<string>();
+      for (const [idx, source] of value.sources.entries()) {
+        if (seen.has(source.id)) {
+          ctx.addIssue({
+            code: 'custom',
+            message: `Duplicate workspace data source id: ${source.id}.`,
+            path: ['sources', idx, 'id'],
+          });
+        }
+        seen.add(source.id);
       }
-      seen.add(source.id);
-    }
-  });
+    })
+);
 
 export type WorkspaceDataSourcesConfigV2 = z.infer<typeof WorkspaceDataSourcesConfigV2Schema>;
 export type WorkspaceDataSourceV2 = z.infer<typeof WorkspaceDataSourceV2Schema>;
@@ -1669,117 +1728,120 @@ export const SupplySkillVersionV2Schema = z
   .strict();
 
 /** Standing Supply catalog document (`supply.catalog/default`, schemaVersion 2). */
-export const SupplyCatalogConfigV2Schema = z
-  .object({
-    schemaVersion: z.literal(2),
-    requiredFeatures: AuthoredConfigRequiredFeaturesSchema.optional(),
-    extensions: ClosedAuthorityExtensionEnvelopeSchema.optional(),
-    scope: z.enum(['server', 'workspace']),
-    skills: z
-      .object({
-        entries: z.array(SkillEntryRecordSchema).default([]),
-        versions: z.array(SupplySkillVersionV2Schema).default([]),
-        pins: z.array(SkillPinRecordSchema).default([]),
-      })
-      .strict()
-      .default({ entries: [], versions: [], pins: [] }),
-    mcp: withRetiredStdioMcpRefusal(
-      z
+export const SupplyCatalogConfigV2Schema = z.preprocess(
+  (value) => omitEmptyArrayKey(value, 'requiredFeatures'),
+  z
+    .object({
+      schemaVersion: z.literal(2),
+      requiredFeatures: AuthoredConfigRequiredFeaturesSchema.optional(),
+      extensions: ClosedAuthorityExtensionEnvelopeSchema.optional(),
+      scope: z.enum(['server', 'workspace']),
+      skills: z
         .object({
-          entries: z.array(McpEntryRecordSchema).default([]),
-          versions: z.array(McpConfigVersionRecordSchema).default([]),
-          bindings: z.array(McpBindingRecordSchema).default([]),
-          disabledServerIds: z.array(ResourceCatalogIdSchema).default([]),
+          entries: z.array(SkillEntryRecordSchema).default([]),
+          versions: z.array(SupplySkillVersionV2Schema).default([]),
+          pins: z.array(SkillPinRecordSchema).default([]),
         })
         .strict()
-    ).default({ entries: [], versions: [], bindings: [], disabledServerIds: [] }),
-    plugins: z
-      .object({
-        entries: z.array(PluginEntryRecordSchema).default([]),
-        versions: z.array(PluginVersionRecordSchema).default([]),
-        installations: z.array(PluginInstallationRecordSchema).default([]),
-      })
-      .strict()
-      .default({ entries: [], versions: [], installations: [] }),
-    connectors: withRemovedConnectorRefusal(
-      z
+        .default({ entries: [], versions: [], pins: [] }),
+      mcp: withRetiredStdioMcpRefusal(
+        z
+          .object({
+            entries: z.array(McpEntryRecordSchema).default([]),
+            versions: z.array(McpConfigVersionRecordSchema).default([]),
+            bindings: z.array(McpBindingRecordSchema).default([]),
+            disabledServerIds: z.array(ResourceCatalogIdSchema).default([]),
+          })
+          .strict()
+      ).default({ entries: [], versions: [], bindings: [], disabledServerIds: [] }),
+      plugins: z
         .object({
-          entries: z.array(ConnectorEntrySchema).default([]),
-          versions: z.array(ConnectorVersionSchema).default([]),
+          entries: z.array(PluginEntryRecordSchema).default([]),
+          versions: z.array(PluginVersionRecordSchema).default([]),
+          installations: z.array(PluginInstallationRecordSchema).default([]),
         })
         .strict()
-    ).default({ entries: [], versions: [] }),
-    lightApps: z
-      .object({
-        entries: z.array(LightAppDefinitionEntryRecordSchema).default([]),
-        versions: z.array(LightAppDefinitionVersionRecordSchema).default([]),
-        pins: z.array(LightAppDefinitionPinRecordSchema).default([]),
-      })
-      .strict()
-      .default({ entries: [], versions: [], pins: [] }),
-    // Operational fields explicitly excluded from standing revisions (R1 #3).
-    publicationAuditRefs: z.never().optional(),
-  })
-  .strict()
-  .superRefine((doc, ctx) => {
-    // Every selected digest must reference a matching version of the SAME entry.
-    const skillVersionsByEntry = new Map<string, Set<string>>();
-    for (const v of doc.skills.versions) {
-      let set = skillVersionsByEntry.get(v.entryId);
-      if (!set) {
-        set = new Set();
-        skillVersionsByEntry.set(v.entryId, set);
+        .default({ entries: [], versions: [], installations: [] }),
+      connectors: withRemovedConnectorRefusal(
+        z
+          .object({
+            entries: z.array(ConnectorEntrySchema).default([]),
+            versions: z.array(ConnectorVersionSchema).default([]),
+          })
+          .strict()
+      ).default({ entries: [], versions: [] }),
+      lightApps: z
+        .object({
+          entries: z.array(LightAppDefinitionEntryRecordSchema).default([]),
+          versions: z.array(LightAppDefinitionVersionRecordSchema).default([]),
+          pins: z.array(LightAppDefinitionPinRecordSchema).default([]),
+        })
+        .strict()
+        .default({ entries: [], versions: [], pins: [] }),
+      // Operational fields explicitly excluded from standing revisions (R1 #3).
+      publicationAuditRefs: z.never().optional(),
+    })
+    .strict()
+    .superRefine((doc, ctx) => {
+      // Every selected digest must reference a matching version of the SAME entry.
+      const skillVersionsByEntry = new Map<string, Set<string>>();
+      for (const v of doc.skills.versions) {
+        let set = skillVersionsByEntry.get(v.entryId);
+        if (!set) {
+          set = new Set();
+          skillVersionsByEntry.set(v.entryId, set);
+        }
+        set.add(v.digest);
       }
-      set.add(v.digest);
-    }
-    for (const [idx, entry] of doc.skills.entries.entries()) {
-      if (entry.availability === 'removed' && entry.currentDigest !== null) {
-        ctx.addIssue({
-          code: 'custom',
-          message: `Removed skill entry "${entry.id}" must have null currentDigest.`,
-          path: ['skills', 'entries', idx, 'currentDigest'],
-        });
+      for (const [idx, entry] of doc.skills.entries.entries()) {
+        if (entry.availability === 'removed' && entry.currentDigest !== null) {
+          ctx.addIssue({
+            code: 'custom',
+            message: `Removed skill entry "${entry.id}" must have null currentDigest.`,
+            path: ['skills', 'entries', idx, 'currentDigest'],
+          });
+        }
+        if (
+          entry.currentDigest !== null &&
+          !skillVersionsByEntry.get(entry.id)?.has(entry.currentDigest)
+        ) {
+          ctx.addIssue({
+            code: 'custom',
+            message: `Skill entry "${entry.id}" selects unknown version digest "${entry.currentDigest}".`,
+            path: ['skills', 'entries', idx, 'currentDigest'],
+          });
+        }
       }
-      if (
-        entry.currentDigest !== null &&
-        !skillVersionsByEntry.get(entry.id)?.has(entry.currentDigest)
-      ) {
-        ctx.addIssue({
-          code: 'custom',
-          message: `Skill entry "${entry.id}" selects unknown version digest "${entry.currentDigest}".`,
-          path: ['skills', 'entries', idx, 'currentDigest'],
-        });
+      const mcpVersionsByEntry = new Map<string, Set<string>>();
+      for (const v of doc.mcp.versions) {
+        let set = mcpVersionsByEntry.get(v.entryId);
+        if (!set) {
+          set = new Set();
+          mcpVersionsByEntry.set(v.entryId, set);
+        }
+        set.add(v.digest);
       }
-    }
-    const mcpVersionsByEntry = new Map<string, Set<string>>();
-    for (const v of doc.mcp.versions) {
-      let set = mcpVersionsByEntry.get(v.entryId);
-      if (!set) {
-        set = new Set();
-        mcpVersionsByEntry.set(v.entryId, set);
+      for (const [idx, entry] of doc.mcp.entries.entries()) {
+        if (entry.availability === 'removed' && entry.currentVersionDigest !== null) {
+          ctx.addIssue({
+            code: 'custom',
+            message: `Removed MCP entry "${entry.id}" must have null currentVersionDigest.`,
+            path: ['mcp', 'entries', idx, 'currentVersionDigest'],
+          });
+        }
+        if (
+          entry.currentVersionDigest !== null &&
+          !mcpVersionsByEntry.get(entry.id)?.has(entry.currentVersionDigest)
+        ) {
+          ctx.addIssue({
+            code: 'custom',
+            message: `MCP entry "${entry.id}" selects unknown version digest "${entry.currentVersionDigest}".`,
+            path: ['mcp', 'entries', idx, 'currentVersionDigest'],
+          });
+        }
       }
-      set.add(v.digest);
-    }
-    for (const [idx, entry] of doc.mcp.entries.entries()) {
-      if (entry.availability === 'removed' && entry.currentVersionDigest !== null) {
-        ctx.addIssue({
-          code: 'custom',
-          message: `Removed MCP entry "${entry.id}" must have null currentVersionDigest.`,
-          path: ['mcp', 'entries', idx, 'currentVersionDigest'],
-        });
-      }
-      if (
-        entry.currentVersionDigest !== null &&
-        !mcpVersionsByEntry.get(entry.id)?.has(entry.currentVersionDigest)
-      ) {
-        ctx.addIssue({
-          code: 'custom',
-          message: `MCP entry "${entry.id}" selects unknown version digest "${entry.currentVersionDigest}".`,
-          path: ['mcp', 'entries', idx, 'currentVersionDigest'],
-        });
-      }
-    }
-  });
+    })
+);
 
 export type SupplyCatalogConfigV2 = z.infer<typeof SupplyCatalogConfigV2Schema>;
 

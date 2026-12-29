@@ -566,6 +566,16 @@ export function findConfigRevisionByRequestKeyInTx<TDoc>(
   return hydrateRevisionRow(tx, descriptor, row);
 }
 
+function extractDocumentExtensions(document: unknown): Readonly<Record<string, unknown>> | null {
+  if (document && typeof document === 'object' && 'extensions' in document) {
+    const ext = (document as { extensions?: unknown }).extensions;
+    if (ext && typeof ext === 'object' && !Array.isArray(ext)) {
+      return ext as Readonly<Record<string, unknown>>;
+    }
+  }
+  return null;
+}
+
 /** Initializes the first revision and head for a key (shipped defaults or admitted import). */
 export function initializeConfigRevisionInTx<TDoc>(
   tx: ConfigSqlHandle,
@@ -578,7 +588,6 @@ export function initializeConfigRevisionInTx<TDoc>(
     readonly publishedAt: string;
     readonly targetGeneration: string;
     readonly reason?: string | undefined;
-    readonly extensions?: Readonly<Record<string, unknown>> | null | undefined;
   }
 ): ConfigStoredRevision<TDoc> {
   const key = ConfigEntityKeySchema.parse(args.key);
@@ -599,7 +608,8 @@ export function initializeConfigRevisionInTx<TDoc>(
     documentDigest,
     auditEventId: args.auditEventId,
   });
-  const extensionsJson = args.extensions ? canonicalJsonText(args.extensions) : null;
+  const extensions = extractDocumentExtensions(args.document);
+  const extensionsJson = extensions ? canonicalJsonText(extensions) : null;
   tx.run(
     `INSERT INTO config_revisions (
        scope_kind, owner_id, kind, instance_id, revision_id, predecessor_id,
@@ -653,7 +663,7 @@ export function initializeConfigRevisionInTx<TDoc>(
     rollbackSourceRevisionId: null,
     removed: false,
     document: args.document,
-    extensions: args.extensions ?? null,
+    extensions,
   };
 }
 
@@ -679,7 +689,6 @@ export function publishConfigRevisionInTx<TDoc>(
     readonly inputHash: string;
     readonly approvedCandidateId?: string | null | undefined;
     readonly rollbackSourceRevisionId?: string | null | undefined;
-    readonly extensions?: Readonly<Record<string, unknown>> | null | undefined;
   }
 ): { readonly revision: ConfigStoredRevision<TDoc>; readonly replayed: boolean } {
   const key = ConfigEntityKeySchema.parse(args.key);
@@ -767,7 +776,8 @@ export function publishConfigRevisionInTx<TDoc>(
   });
 
   const proposerCols = encodeProposer(args.proposer);
-  const extensionsJson = args.extensions ? canonicalJsonText(args.extensions) : null;
+  const extensions = remove ? null : extractDocumentExtensions(args.document);
+  const extensionsJson = extensions ? canonicalJsonText(extensions) : null;
 
   tx.run(
     `INSERT INTO config_revisions (
@@ -857,7 +867,7 @@ export function publishConfigRevisionInTx<TDoc>(
       rollbackSourceRevisionId: args.rollbackSourceRevisionId ?? null,
       removed: remove,
       document: remove ? null : (args.document as TDoc),
-      extensions: args.extensions ?? null,
+      extensions,
     },
     replayed: false,
   };
@@ -1353,6 +1363,8 @@ export function publishAutomaticRestoreNarrowingInTx<TDoc>(
   });
 
   const proposerCols = encodeProposer(args.systemActor);
+  const extensions = extractDocumentExtensions(args.document);
+  const extensionsJson = extensions ? canonicalJsonText(extensions) : null;
   tx.run(
     `INSERT INTO config_revisions (
        scope_kind, owner_id, kind, instance_id, revision_id, predecessor_id,
@@ -1361,7 +1373,7 @@ export function publishAutomaticRestoreNarrowingInTx<TDoc>(
        decision_id, audit_event_id, published_at, target_generation,
        request_key, input_hash, approved_candidate_id, rollback_source_revision_id,
        removed, extensions_json
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'publication', ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'publication', ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, NULL, 0, ?)`,
     key.scopeKind,
     key.ownerId,
     key.kind,
@@ -1378,7 +1390,8 @@ export function publishAutomaticRestoreNarrowingInTx<TDoc>(
     args.publishedAt,
     targetGeneration,
     args.requestKey,
-    args.inputHash
+    args.inputHash,
+    extensionsJson
   );
 
   descriptor.writeBodyInTx(tx, key, revisionId, args.document);
