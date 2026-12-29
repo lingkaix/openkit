@@ -9,7 +9,7 @@ mod resource_summary;
 mod telemetry;
 
 #[cfg(test)]
-pub(crate) use fixtures::{collector_tests, extract, inject, test_support};
+pub(crate) use fixtures::{collector_tests, test_support};
 #[cfg(test)]
 pub(crate) use live_inspection::Failure;
 pub(crate) use live_inspection::{

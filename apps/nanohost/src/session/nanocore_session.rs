@@ -3376,9 +3376,7 @@ where
     let out = tokio::select! {
         biased;
         result = &mut dispatch_fut => {
-            result.map_err(|mut failure| {
-                failure.with_reconnect_after(Some(generation))
-            })?;
+            result.map_err(|failure| failure.with_reconnect_after(Some(generation)))?;
             Ok(generation)
         }
         closed = established.wait_closed() => Err(closed),

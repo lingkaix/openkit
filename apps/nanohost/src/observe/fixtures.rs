@@ -16,29 +16,10 @@ impl opentelemetry::propagation::Extractor for TraceHeaders<'_> {
     }
 }
 
-struct TraceHeadersMut<'a>(&'a mut http::HeaderMap);
-
-impl opentelemetry::propagation::Injector for TraceHeadersMut<'_> {
-    fn set(&mut self, key: &str, value: String) {
-        if let (Ok(name), Ok(value)) = (
-            http::header::HeaderName::from_bytes(key.as_bytes()),
-            http::HeaderValue::from_str(&value),
-        ) {
-            self.0.insert(name, value);
-        }
-    }
-}
-
 pub(crate) fn extract(headers: &http::HeaderMap) -> opentelemetry::Context {
     use opentelemetry::propagation::TextMapPropagator;
     opentelemetry_sdk::propagation::TraceContextPropagator::new()
         .extract_with_context(&opentelemetry::Context::new(), &TraceHeaders(headers))
-}
-
-pub(crate) fn inject(context: &opentelemetry::Context, headers: &mut http::HeaderMap) {
-    use opentelemetry::propagation::TextMapPropagator;
-    opentelemetry_sdk::propagation::TraceContextPropagator::new()
-        .inject_context(context, &mut TraceHeadersMut(headers));
 }
 
 impl super::live_inspection::InspectionServer {

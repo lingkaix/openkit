@@ -20,10 +20,6 @@ pub const NANOHOST_TRANSPORT_REVISION_HEADER: &str = "x-openkit-nanohost-transpo
 /// Delay between failed successor connection attempts.
 pub const OUTER_SESSION_RECONNECT_DELAY: Duration = Duration::from_millis(250);
 
-/// Idle delay between legacy effect poll retries.
-#[cfg_attr(not(test), allow(dead_code))]
-pub const EFFECT_POLL_IDLE_DELAY: Duration = Duration::from_millis(250);
-
 /// Fixed image-private Sandbox Integration listener reached by stock `ForwardTcp`.
 pub const SANDBOX_INTEGRATION_HTTP_AUTHORITY: &str = "sandbox-integration:80";
 pub const SANDBOX_INTEGRATION_TARGET: &str = "127.0.0.1:17891";
