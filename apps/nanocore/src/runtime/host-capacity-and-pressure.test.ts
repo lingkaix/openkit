@@ -14,12 +14,10 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { readCredentialSnapshotOffMain } from '../auth/identity-storage.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { EMPTY_DIRECTORY } from '../files/workspace-collect-wire.js';
-import { workerInputId } from '../history/turn-command-operations.js';
 import { getTurnMetadata, workspaceHistory } from '../history/work-history.js';
-import { createThread, createTurn, recordTurn } from '../history/work-history-writes.js';
+import { createThread } from '../history/work-history-writes.js';
 import {
   mutateNanoHostDesiredObjectsOffMain,
   readNanoHostCapacityProjectionOffMain,
@@ -47,6 +45,8 @@ import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js'
 import { copyRoot, disposeCores } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import { seedWorkers, WORKER_AGENT, type WorkerSeed } from '../test-support/outside-host.js';
+import { openRuntimeConfig, selectPinnedTurnConfigRefs } from '../test-support/runtime-config.js';
+import { admitStartedTurn } from '../turns/turn-commands.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import { runAutomationScanOnce } from './automation-admission.js';
 import { AutomationStore } from './automation-store.js';
@@ -224,7 +224,7 @@ async function setupCapacityAndPressureRunner(options: {
     if (!session) throw new Error('Missing seeded owner session.');
     credential = { kind: 'session', id: session.id };
   }
-  const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+  const runtimeConfig = await openRuntimeConfig({ dataRoot });
 
   const target = await readNanoHostRuntimeTargetOffMain(dataRoot);
   if (!target) throw new Error('Seeded NanoHost target missing.');
@@ -923,44 +923,31 @@ async function setupCapacityAndPressureRunner(options: {
           updatedAt: ts,
         } as never)
       ).id;
-    const turnId = allocateEntityId('tu');
-    await createTurn(scope, {
-      turn: {
-        id: turnId,
-        owner: threadOwner,
-        threadId,
-        triggerActor: { kind: 'user', id: owner.userId },
+    const requestId = randomUUID();
+    const { turn } = await admitStartedTurn(scope, 'turn.start', {
+      requestId,
+      threadId,
+      actor: { kind: 'user', id: owner.userId },
+      authentication: null,
+      choices: {},
+      facts: {
+        text: label,
         agentId: WORKER_AGENT,
-        error: null,
-        configVersion: null,
-        startedAt: null,
-        completedAt: null,
-        durationMs: null,
+        agentProfileId: null,
+        configVersion: runtimeConfig.current().version,
+        captureCoverage: { scope: 'server', value: 'on' },
+        configRefs: selectPinnedTurnConfigRefs(runtimeConfig, {
+          workspaceId,
+          userId: owner.userId,
+          agentId: WORKER_AGENT,
+        }),
       },
-      preview: label,
-      start: false,
-      captureCoverage: { scope: 'server', value: 'on' },
     });
-    await recordTurn(scope, turnId, {
-      items: [
-        {
-          id: workerInputId(turnId),
-          owner: threadOwner,
-          threadId,
-          turnId,
-          type: 'user-message',
-          status: 'completed',
-          createdAt: ts,
-          completedAt: ts,
-          actor: { kind: 'user', id: owner.userId },
-          text: label,
-        } as never,
-      ],
-    });
+    const turnId = turn.id;
     await runner.turnExecution.begin(
       { workspaceId, threadId, turnId },
       {
-        requestId: randomUUID(),
+        requestId,
         modelId: null,
         storageChoice: turnOptions?.storageChoice ?? null,
         credential,
@@ -1013,6 +1000,11 @@ async function setupCapacityAndPressureRunner(options: {
         profileRef: null,
         modelId: null,
         captureCoverage: { scope: 'server', value: 'on' },
+        configRefs: selectPinnedTurnConfigRefs(runtimeConfig, {
+          workspaceId,
+          userId: owner.userId,
+          agentId: WORKER_AGENT,
+        }),
       }),
     });
     const accepted = results.find((r) => r.status === 'accepted');

@@ -4,11 +4,9 @@ import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
-import { workerInputId } from '../history/turn-command-operations.js';
 import { getTurnMetadata, workspaceHistory } from '../history/work-history.js';
-import { createThread, createTurn, recordTurn } from '../history/work-history-writes.js';
+import { createThread } from '../history/work-history-writes.js';
 import { readWorkerImageEnvironmentOffMain } from '../hosts/nanohost-desired-objects-storage-ops.js';
 import { NanoHostEffectNotEnqueuedError } from '../hosts/nanohost-effect-identity.js';
 import {
@@ -21,6 +19,8 @@ import { CORE_CALLER } from '../storage/storage-caller.js';
 import { copyRoot, disposeCores } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import { seedWorkers, WORKER_AGENT, type WorkerSeed } from '../test-support/outside-host.js';
+import { openRuntimeConfig, selectPinnedTurnConfigRefs } from '../test-support/runtime-config.js';
+import { admitStartedTurn } from '../turns/turn-commands.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import {
   listOpenExecutionSandboxesOffMain,
@@ -69,7 +69,7 @@ async function runCreateFailureCase(mode: 'not-enqueued' | 'uncertain-error'): P
   seed.needHost();
   const dataRoot = await copyRoot(seed.team.dataRoot);
   const { workspaceId, owner } = seed.team;
-  const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+  const runtimeConfig = await openRuntimeConfig({ dataRoot });
 
   const target = await readNanoHostRuntimeTargetOffMain(dataRoot);
   if (!target) throw new Error('Seeded NanoHost target missing.');
@@ -217,45 +217,32 @@ async function runCreateFailureCase(mode: 'not-enqueued' | 'uncertain-error'): P
       createdAt: now,
       updatedAt: now,
     } as never);
-    const turnId = allocateEntityId('tu');
-    await createTurn(scope, {
-      turn: {
-        id: turnId,
-        owner: threadOwner,
-        threadId: thread.id,
-        triggerActor: { kind: 'user', id: owner.userId },
+    const requestId = randomUUID();
+    const { turn } = await admitStartedTurn(scope, 'turn.start', {
+      requestId,
+      threadId: thread.id,
+      actor: { kind: 'user', id: owner.userId },
+      authentication: null,
+      choices: {},
+      facts: {
+        text: 'Run work.',
         agentId: WORKER_AGENT,
-        error: null,
-        configVersion: null,
-        startedAt: null,
-        completedAt: null,
-        durationMs: null,
+        agentProfileId: null,
+        configVersion: runtimeConfig.current().version,
+        captureCoverage: { scope: 'server', value: 'on' },
+        configRefs: selectPinnedTurnConfigRefs(runtimeConfig, {
+          workspaceId,
+          userId: owner.userId,
+          agentId: WORKER_AGENT,
+        }),
       },
-      preview: 'Run work.',
-      start: false,
-      captureCoverage: { scope: 'server', value: 'on' },
     });
-    await recordTurn(scope, turnId, {
-      items: [
-        {
-          id: workerInputId(turnId),
-          owner: threadOwner,
-          threadId: thread.id,
-          turnId,
-          type: 'user-message',
-          status: 'completed',
-          createdAt: now,
-          completedAt: now,
-          actor: { kind: 'user', id: owner.userId },
-          text: 'Run work.',
-        } as never,
-      ],
-    });
+    const turnId = turn.id;
 
     await runner.turnExecution.begin(
       { workspaceId, threadId: thread.id, turnId },
       {
-        requestId: randomUUID(),
+        requestId,
         modelId: null,
         storageChoice: null,
         credential: null,

@@ -4,7 +4,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { listWorkspaceAuditEvents, prepareAuditEvent } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { getGate, respondGate } from '../history/gate.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createThread } from '../history/work-history-writes.js';
@@ -12,6 +11,7 @@ import type { AdmittedOperationContext } from '../operation-contract.js';
 import { PolicyInterception } from '../policy/interception.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
 import {
   createLocalWorkspaceFixture,
@@ -382,7 +382,7 @@ describe('Vault Tier 1 storage contracts', () => {
     });
 
     const vaultOps = createVaultOperationImplementations({
-      runtimeConfigManager: createRuntimeConfigManager({ dataRoot }),
+      runtimeConfigManager: await openRuntimeConfig({ dataRoot, mode: 'local' }),
       coreDb: { dataRoot },
       dataRoot,
       vaultUnlockState: unlockState,

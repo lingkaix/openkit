@@ -18,8 +18,8 @@ import * as resourceCatalog from '../catalog/resource-catalog.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createGatewayModule } from '../composition/gateway.js';
 import { createVaultModule } from '../composition/vault.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { connectorCapability } from '../vault/server-mcp-authority.js';
 import { claimVaultValue } from '../vault/vault-claim.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
@@ -196,7 +196,7 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
         },
       ],
     };
-    createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
+    await openRuntimeConfig({ dataRoot: fixture.dataRoot, mode: 'local', hydrate: false });
     const review = await runVaultServer((ctx) =>
       reviewConnectorProposal(
         fixture.dataRoot,
@@ -562,7 +562,7 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
       fixture,
       adminA
     );
-    createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
+    await openRuntimeConfig({ dataRoot: fixture.dataRoot, mode: 'local', hydrate: false });
     const declA1 = connectorDeclaration('Version 1 of A');
     const stagedA1 = await serverOps['administration.connector-stage'](
       {

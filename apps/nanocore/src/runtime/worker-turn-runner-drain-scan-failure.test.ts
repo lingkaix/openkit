@@ -5,12 +5,10 @@ import type { HostObjectStatus, HostSandboxObjectSpec } from '@openkit/worker-pr
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { EMPTY_DIRECTORY } from '../files/workspace-collect-wire.js';
-import { workerInputId } from '../history/turn-command-operations.js';
 import { getTurnMetadata, workspaceHistory } from '../history/work-history.js';
-import { createThread, createTurn, recordTurn } from '../history/work-history-writes.js';
+import { createThread } from '../history/work-history-writes.js';
 import {
   mutateNanoHostDesiredObjectsOffMain,
   readNanoHostDesiredSetOffMain,
@@ -26,6 +24,8 @@ import { CORE_CALLER } from '../storage/storage-caller.js';
 import { copyRoot, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import { seedWorkers, WORKER_AGENT, type WorkerSeed } from '../test-support/outside-host.js';
+import { openRuntimeConfig, selectPinnedTurnConfigRefs } from '../test-support/runtime-config.js';
+import { admitStartedTurn } from '../turns/turn-commands.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import { listOpenExecutionSandboxesOffMain } from './execution-turn-storage-ops.js';
 import {
@@ -154,7 +154,7 @@ async function setupDrainScanRunner() {
   seed.needHost();
   const dataRoot = await copyRoot(seed.team.dataRoot);
   const { workspaceId, owner } = seed.team;
-  const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+  const runtimeConfig = await openRuntimeConfig({ dataRoot });
 
   const fault: DrainFaultController = {
     failListRemaining: 0,
@@ -568,40 +568,27 @@ async function setupDrainScanRunner() {
       createdAt: ts,
       updatedAt: ts,
     } as never);
-    const turnId = allocateEntityId('tu');
-    await createTurn(scope, {
-      turn: {
-        id: turnId,
-        owner: threadOwner,
-        threadId: thread.id,
-        triggerActor: { kind: 'user', id: owner.userId },
+    const requestId = randomUUID();
+    const { turn } = await admitStartedTurn(scope, 'turn.start', {
+      requestId,
+      threadId: thread.id,
+      actor: { kind: 'user', id: owner.userId },
+      authentication: null,
+      choices: {},
+      facts: {
+        text: label,
         agentId: WORKER_AGENT,
-        error: null,
-        configVersion: null,
-        startedAt: null,
-        completedAt: null,
-        durationMs: null,
+        agentProfileId: null,
+        configVersion: runtimeConfig.current().version,
+        captureCoverage: { scope: 'server', value: 'on' },
+        configRefs: selectPinnedTurnConfigRefs(runtimeConfig, {
+          workspaceId,
+          userId: owner.userId,
+          agentId: WORKER_AGENT,
+        }),
       },
-      preview: label,
-      start: false,
-      captureCoverage: { scope: 'server', value: 'on' },
     });
-    await recordTurn(scope, turnId, {
-      items: [
-        {
-          id: workerInputId(turnId),
-          owner: threadOwner,
-          threadId: thread.id,
-          turnId,
-          type: 'user-message',
-          status: 'completed',
-          createdAt: ts,
-          completedAt: ts,
-          actor: { kind: 'user', id: owner.userId },
-          text: label,
-        } as never,
-      ],
-    });
+    const turnId = turn.id;
     const startedPromise = new Promise<StartedHarnessTurn>((resolve, reject) => {
       const existing = startedByTurn.get(turnId);
       if (existing) {

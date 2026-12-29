@@ -6,7 +6,6 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import * as identity from '../auth/identity-storage.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import { GOAL_COORDINATOR_AGENT_ID } from '../history/core-run-turns.js';
@@ -37,6 +36,7 @@ import {
   WORKER_AGENT,
   type WorkerSeed,
 } from '../test-support/outside-host.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import { commandInputHash } from './control-store-input.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
@@ -218,7 +218,7 @@ async function revokeAdminToken(dataRoot: string): Promise<void> {
 describe('Launch permission authority ordering across Goal task scope reads (A-POL-74, 2bcd5a13)', () => {
   it('returns workspace_access_denied when the initiating server-admin Token is revoked deterministically between Read 1 (authority) and Read 2 (goal task scope)', async () => {
     const dataRoot = await copyRoot(queuedDataRoot);
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    const runtimeConfig = await openRuntimeConfig({ dataRoot });
     const client = getCoreStorageClient(dataRoot);
     const originalRead = client.read.bind(client);
     let revokedBetweenReads = false;
@@ -245,7 +245,7 @@ describe('Launch permission authority ordering across Goal task scope reads (A-P
 
   it('returns workspace_access_denied when the initiating server-admin Token is revoked before Read 1', async () => {
     const dataRoot = await copyRoot(queuedDataRoot);
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    const runtimeConfig = await openRuntimeConfig({ dataRoot });
     await revokeAdminToken(dataRoot);
 
     const permission = await checkLaunchPermission(
@@ -271,7 +271,7 @@ describe('Launch permission authority ordering across Goal task scope reads (A-P
       sqlite.close();
     }
 
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    const runtimeConfig = await openRuntimeConfig({ dataRoot });
     const permission = await checkLaunchPermission(
       { dataRoot, runtimeConfig, automationStore: undefined },
       waitingLaunch()
@@ -285,7 +285,7 @@ describe('Launch permission authority ordering across Goal task scope reads (A-P
 
   it('returns unavailable rather than masking an unavailable authority recheck after lost delegation', async () => {
     const dataRoot = await copyRoot(queuedDataRoot);
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    const runtimeConfig = await openRuntimeConfig({ dataRoot });
     const client = getCoreStorageClient(dataRoot);
     const originalRead = client.read.bind(client);
     const originalMembershipRead = identity.readWorkspaceMembershipOffMain;
@@ -340,7 +340,7 @@ describe('Launch permission authority ordering across Goal task scope reads (A-P
       sqlite.close();
     }
 
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    const runtimeConfig = await openRuntimeConfig({ dataRoot });
     const membershipSpy = vi.spyOn(identity, 'readWorkspaceMembershipOffMain');
     const permission = await checkLaunchPermission(
       { dataRoot, runtimeConfig, automationStore: undefined },
@@ -357,7 +357,7 @@ describe('Launch permission authority ordering across Goal task scope reads (A-P
 
   it('refuses with workspace_access_denied and starts zero Host turns when Token revocation lands after checkLaunchPermission returns allowed and before readerOf reads live authority (A-POL-74, 710f17d5)', async () => {
     const dataRoot = await copyRoot(queuedDataRoot);
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    const runtimeConfig = await openRuntimeConfig({ dataRoot });
 
     const target = await readNanoHostRuntimeTargetOffMain(dataRoot);
     if (!target) throw new Error('Seeded NanoHost target missing.');
@@ -516,7 +516,7 @@ describe('Launch permission authority ordering across Goal task scope reads (A-P
 
   it('preserves authorized intact readerOf and keeps still-authorized missing Thread as source_unavailable (710f17d5)', async () => {
     const dataRoot = await copyRoot(queuedDataRoot);
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    const runtimeConfig = await openRuntimeConfig({ dataRoot });
 
     const runFor = (threadId: string) => ({
       workspaceId: queuedWorkspaceId,

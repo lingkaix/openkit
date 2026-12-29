@@ -9,7 +9,6 @@ import {
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { applyAccessTokenLifecycleOffMain } from '../auth/identity-storage.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { OperationError } from '../operation-error.js';
@@ -30,6 +29,7 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { placeVaultKey } from '../test-support/stored-credentials.js';
 import { page } from '../test-support/workspace-content.js';
 import { createWorkspaceOperations } from './workspace-operations.js';
@@ -53,13 +53,13 @@ async function call(
   }
 }
 
-function administratorOperations(
+async function administratorOperations(
   dataRoot: string,
   userId: string,
   tokenId: string,
   recheckEntry?: () => Promise<void>
 ) {
-  const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+  const runtimeConfig = await openRuntimeConfig({ dataRoot });
   const invoke = createOperationEngine(
     createWorkspaceOperations({
       dataRoot,
@@ -523,7 +523,7 @@ describe('Workspace restore through the App API and administrator command', () =
 
     // A failed inspection proves neither a sound backup nor damage. Keep the verified copy facts.
     const inspect = evidence.inspectWorkspaceRestoreComparison;
-    const { invoke, entry } = administratorOperations(
+    const { invoke, entry } = await administratorOperations(
       dataRoot,
       administrator.userId,
       setup.record.tokenId
@@ -659,7 +659,7 @@ describe('Workspace restore through the App API and administrator command', () =
   // The storage owner tests old hashes. Exercise only the translation of its typed verdict here.
   it('offers a new review for an older stop only if the original can be kept or put back', async () => {
     const { dataRoot, workspaceId, administrator, setup } = await seedTeam();
-    const { invoke, entry } = administratorOperations(
+    const { invoke, entry } = await administratorOperations(
       dataRoot,
       administrator.userId,
       setup.record.tokenId
@@ -754,7 +754,7 @@ describe('Workspace restore through the App API and administrator command', () =
     ok(await call(core, 'workspace.archive', { workspaceId }, owner.session));
     await core.stop();
 
-    const { invoke, entry, runtimeConfig } = administratorOperations(
+    const { invoke, entry, runtimeConfig } = await administratorOperations(
       dataRoot,
       administrator.userId,
       setup.record.tokenId
@@ -842,7 +842,7 @@ describe('Workspace restore through the App API and administrator command', () =
     expect(session?.id).toBeTruthy();
     await core.stop();
 
-    const { invoke, entry } = administratorOperations(
+    const { invoke, entry } = await administratorOperations(
       dataRoot,
       administrator.userId,
       record.tokenId
@@ -909,7 +909,7 @@ describe('Workspace restore through the App API and administrator command', () =
       'Administrator access required.',
       403
     );
-    const { invoke, entry } = administratorOperations(
+    const { invoke, entry } = await administratorOperations(
       dataRoot,
       userId,
       setup.record.tokenId,

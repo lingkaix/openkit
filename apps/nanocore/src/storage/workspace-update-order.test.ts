@@ -7,12 +7,11 @@ import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
-import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
-import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { workspaceStorageOperations } from '../storage-operations/workspace.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { createWorkspaceOperations } from '../workspace/workspace-operations.js';
 import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
 import { prepareDatabases } from './boot-preparation.js';
@@ -96,13 +95,7 @@ async function setupWorkspaceFixture() {
     name: 'Original Name',
   });
   const wsRoot = workspaceLiveDir(dataRoot, ws.id);
-  const startup = loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } });
-  const runtimeConfig = createRuntimeConfigManager({
-    dataRoot,
-    initialSnapshot: startup.initialSnapshot,
-    s2ConfigActive: startup.s2ConfigActive,
-  });
-  await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
+  const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local' });
   const fileAdmission = new FileStorageAdmission(dataRoot, () => 0n);
   const ops = createWorkspaceOperations({
     dataRoot,

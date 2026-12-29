@@ -11,10 +11,10 @@ import { listServerAuditEvents } from '../audit-events.js';
 import { createAppUpdateModule } from '../composition/app-update.js';
 import { createInFlightMutatingCommandCounter } from '../composition/compose.js';
 import type { CoreServices } from '../composition/core-module.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { OperationError } from '../operation-error.js';
 import { createOperationEngine } from '../operation-invocation.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { CORE_CALLER } from './storage-caller.js';
 import {
@@ -394,7 +394,11 @@ describe('App update contract (legacy:docs/specs/20260910-app_update_delivery.md
     // together and exercise both helper preflight callbacks during app-update.prepare / app-update.start
     // (idle without unrelated work, busy when an unrelated workspace.export is held open).
     const counter = createInFlightMutatingCommandCounter();
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
+    const runtimeConfig = await openRuntimeConfig({
+      dataRoot: fixture.dataRoot,
+      mode: 'local',
+      hydrate: false,
+    });
     const appUpdate = createAppUpdateModule({
       dataRoot: fixture.dataRoot,
       runtimeConfig,

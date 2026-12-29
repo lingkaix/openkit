@@ -36,7 +36,6 @@ import {
   readTurnConfigRefsInTx,
 } from '../config/config-spine-sql.js';
 import * as configTurnContinuity from '../config/config-turn-continuity.js';
-import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { StoredWorkspaceV1Schema } from '../history/retained-work-metadata-v1.js';
 import { workerInputId } from '../history/turn-command-operations.js';
@@ -54,6 +53,7 @@ import {
 } from '../runtime/worker-storage-binding-records.js';
 import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import { createWorkerTurnRunner } from '../runtime/worker-turn-runner.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { pinTurnConfigRefs } from '../turns/turn-admission.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import {
@@ -339,13 +339,7 @@ async function setupPinnedRunnerFixture(options?: { readonly hostInitiallyOnline
   const threadOwner = { kind: 'workspace' as const, workspaceId };
 
   async function startRunnerInstance() {
-    const { initialSnapshot } = loadStartupBootAndConfig({ dataRoot });
-    const runtimeConfig = createRuntimeConfigManager({
-      dataRoot,
-      initialSnapshot,
-      s2ConfigActive: true,
-    });
-    await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
+    const runtimeConfig = await openRuntimeConfig({ dataRoot });
     const shutdown = new AbortController();
 
     const gateway = {
@@ -1228,13 +1222,7 @@ describe('Wave 2 Runner Finding 2 consumer: worker-turn-runner pinned config lau
     );
     const expectedAgentRevision = `sha256:${createHash('sha256').update(agentFileContent).digest('hex')}`;
 
-    const { initialSnapshot } = loadStartupBootAndConfig({ dataRoot: ctx.dataRoot });
-    const realRuntimeConfig = createRuntimeConfigManager({
-      dataRoot: ctx.dataRoot,
-      initialSnapshot,
-      s2ConfigActive: true,
-    });
-    await hydrateRuntimeConfigFromS2Storage(ctx.dataRoot, realRuntimeConfig);
+    const realRuntimeConfig = await openRuntimeConfig({ dataRoot: ctx.dataRoot });
     const runtimeConfigForExec = {
       ...realRuntimeConfig,
       reload: async () => {

@@ -22,7 +22,7 @@ import { composeCore } from '../composition/compose.js';
 import { bootConfigPath } from '../config/boot-config.js';
 import { serverRuntimeKindDescriptor } from '../config/config-kind-descriptors.js';
 import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
-import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
+import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import {
   readBootReleaseIdentity,
   SOURCE_BUILD_WORKER_IMAGE,
@@ -30,6 +30,7 @@ import {
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { INITIAL_BROWSER_ORIGIN_KEY } from '../policy/config-publication-authority.js';
 import { configStorageOperations } from '../storage-operations/config.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
@@ -1048,7 +1049,7 @@ describe('createBetterAuth', () => {
 
   function buildComposedServerApp(
     dataRoot: string,
-    runtimeConfig: ReturnType<typeof createRuntimeConfigManager>,
+    runtimeConfig: RuntimeConfigManager,
     secret: string
   ) {
     const bootId = createBootId();
@@ -1103,18 +1104,10 @@ describe('createBetterAuth', () => {
     );
     try {
       const secret = randomBytes(32).toString('hex');
-      const startup = loadStartupBootAndConfig({
+      const runtimeConfig = await openRuntimeConfig({
         dataRoot,
         env: { BETTER_AUTH_SECRET: secret },
-        runtimeConfigOptions: { quarantineMalformedWorkspaceConfig: true, version: 1 },
-        hasActiveS2Config: true,
       });
-      const runtimeConfig = createRuntimeConfigManager({
-        dataRoot,
-        initialSnapshot: startup.initialSnapshot,
-        s2ConfigActive: true,
-      });
-      await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
       await shutdownAllCoreStorageClients();
 
       const bootstrapBody = JSON.stringify({

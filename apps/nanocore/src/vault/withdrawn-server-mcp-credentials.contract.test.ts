@@ -3,11 +3,11 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createGatewayModule, type GatewayModule } from '../composition/gateway.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import {
   createLocalWorkspaceFixture,
   type WorkspaceFixture,
@@ -54,7 +54,7 @@ beforeEach(async () => {
     dataRoot,
     vault,
     shutdown: new AbortController().signal,
-    runtimeConfig: createRuntimeConfigManager({ dataRoot }),
+    runtimeConfig: await openRuntimeConfig({ dataRoot, mode: 'local' }),
   } as unknown as CoreServices);
   const actor = { kind: 'local', userId } as const;
   asAdministrator = (run) =>

@@ -16,8 +16,6 @@ import {
   recoverRunningCapabilityCallsOffMain,
 } from '../capability/usage-ledger.js';
 import { composeCore } from '../composition/compose.js';
-import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
-import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
   readBootReleaseIdentity,
   SOURCE_BUILD_WORKER_IMAGE,
@@ -72,6 +70,7 @@ import {
   type Issue,
   issueToken,
 } from '../test-support/outside-agent.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { openOperator, placeVaultKey, registerTool } from '../test-support/stored-credentials.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 
@@ -1890,9 +1889,10 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     let onExchange: (() => Promise<void>) | undefined;
     const stopping = new AbortController();
     const bootId = createBootId();
-    const startup = loadStartupBootAndConfig({
+    const runtimeConfig = await openRuntimeConfig({
       dataRoot,
       env: { BETTER_AUTH_SECRET: 'external-actions-test-secret-0123456789abcdef' },
+      hydrate: false,
     });
 
     const composition = composeCore(
@@ -1903,11 +1903,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         bootId,
         releaseIdentity: readBootReleaseIdentity().build,
         releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-        runtimeConfig: createRuntimeConfigManager({
-          dataRoot,
-          initialSnapshot: startup.initialSnapshot,
-          s2ConfigActive: startup.s2ConfigActive,
-        }),
+        runtimeConfig,
         vault,
         fileAdmission: new FileStorageAdmission(dataRoot, () => BigInt(DEFAULT_FILE_RESERVE_BYTES)),
         readiness: () => computeBootReadinessSnapshot({ bootId }),
@@ -2481,16 +2477,10 @@ for (const first of ['unknown', 'succeeded'] as const) {
     let calls = 0;
     try {
       await vault.unlock({ masterKey: await readFile(keyPath) });
-      const startup = loadStartupBootAndConfig({
+      const runtimeConfig = await openRuntimeConfig({
         dataRoot,
         env: { BETTER_AUTH_SECRET: 'external-actions-test-secret-0123456789abcdef' },
       });
-      const runtimeConfig = createRuntimeConfigManager({
-        dataRoot,
-        initialSnapshot: startup.initialSnapshot,
-        s2ConfigActive: startup.s2ConfigActive,
-      });
-      await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
       const owner = {
         dataRoot,
         runtimeConfig,

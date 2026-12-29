@@ -40,6 +40,7 @@ import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import { ensureLayout, readDataRootLayoutMarker, userDbPath } from '../storage/fs-layout.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { userTarget, workspaceTarget } from '../storage/workspace-target.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { fixtureMaterial, installWorkspaceMoveCopy } from '../test-support/vault-values.js';
 import {
   createLocalWorkspaceFixture,
@@ -145,16 +146,11 @@ async function currentRuntimeConfig(
     typeof createRuntimeConfigManager
   >[0]['providerCredentialConfigured']
 ) {
-  const { dataRoot } = fixture;
-  const startup = loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } });
-  const runtimeConfig = createRuntimeConfigManager({
-    dataRoot,
-    initialSnapshot: startup.initialSnapshot,
-    s2ConfigActive: startup.s2ConfigActive,
+  return openRuntimeConfig({
+    dataRoot: fixture.dataRoot,
+    mode: 'local',
     ...(providerCredentialConfigured ? { providerCredentialConfigured } : {}),
   });
-  await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
-  return runtimeConfig;
 }
 
 const operations = () => {

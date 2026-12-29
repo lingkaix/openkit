@@ -55,6 +55,7 @@ import { DEFAULT_FILE_RESERVE_BYTES } from '../storage/file-reserve.js';
 import { ensureLayout, ensureUserLayout, readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { subscriptions } from '../test-support/gateway-routing-fixture.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import {
   createLocalWorkspaceFixture,
   createWorkspaceFixture,
@@ -74,7 +75,6 @@ import {
   parseModelPresetsJsonc,
   readSuppliedModelPresetsTemplate,
 } from './model-presets.js';
-import { createRuntimeConfigManager, loadStartupBootAndConfig } from './runtime-config.js';
 
 const REPO_ROOT = fileURLToPath(new URL('../../../..', import.meta.url));
 const PROVIDERS_TEMPLATE_DIR = join(
@@ -121,13 +121,7 @@ async function createFreshDataRoot(): Promise<string> {
 async function startStandingCore(dataRoot: string) {
   const localUserId = await ensureLocalUserOffMain(dataRoot, { freshInitialization: true });
   ensureUserLayout(dataRoot, localUserId);
-  const startup = loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } });
-  const manager = createRuntimeConfigManager({
-    dataRoot,
-    initialSnapshot: startup.initialSnapshot,
-    s2ConfigActive: startup.s2ConfigActive,
-  });
-  await hydrateRuntimeConfigFromS2Storage(dataRoot, manager);
+  const manager = await openRuntimeConfig({ dataRoot, mode: 'local' });
   const bootId = createBootId();
   const stopping = new AbortController();
   const composition = composeCore(
@@ -1120,14 +1114,11 @@ describe('lifecycle, recovery, backup/restore, history, and administration targe
 
     const openaiSecretRef = (await readServerProviderKeyHeadOffMain(dataRoot, 'openai'))?.secretRef;
     const onlyOpenAi = (ref: string | undefined) => ref !== undefined && ref === openaiSecretRef;
-    const startup = loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } });
-    let manager = createRuntimeConfigManager({
+    let manager = await openRuntimeConfig({
       dataRoot,
-      initialSnapshot: startup.initialSnapshot,
-      s2ConfigActive: startup.s2ConfigActive,
+      mode: 'local',
       providerCredentialConfigured: onlyOpenAi,
     });
-    await hydrateRuntimeConfigFromS2Storage(dataRoot, manager);
     const standing = await startStandingCore(dataRoot);
     onTestFinished(standing.stop);
     const dispatcher = new LLMGatewayProviderDispatcher({ piAiClient: new PiAiGatewayClient() });
@@ -1196,14 +1187,11 @@ describe('lifecycle, recovery, backup/restore, history, and administration targe
     expect(requestedModels).toEqual(['gpt-6.2-sol', 'gpt-6.1-terra']);
 
     // 4. Restart / update on the same Data Root preserves the edit and still routes to gpt-6.1-terra.
-    const restarted = loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } });
-    manager = createRuntimeConfigManager({
+    manager = await openRuntimeConfig({
       dataRoot,
-      initialSnapshot: restarted.initialSnapshot,
-      s2ConfigActive: restarted.s2ConfigActive,
+      mode: 'local',
       providerCredentialConfigured: onlyOpenAi,
     });
-    await hydrateRuntimeConfigFromS2Storage(dataRoot, manager);
     const restartedApp = buildApp();
     const thirdRes = await restartedApp.request('/v1/responses', {
       method: 'POST',

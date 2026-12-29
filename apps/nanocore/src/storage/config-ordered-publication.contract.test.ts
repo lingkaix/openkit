@@ -25,7 +25,7 @@ import {
   createConfigOperationImplementations,
   readConfigScopeTargetGenerationOffMain,
 } from '../config/config-operation-implementations.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { StoredWorkspaceV1Schema } from '../history/retained-work-metadata-v1.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
@@ -33,6 +33,7 @@ import {
   type ConfigApplyTextResult,
   configStorageOperations,
 } from '../storage-operations/config.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { createVaultReferenceOffMain } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { controlStoreFor } from './control-store.js';
@@ -85,7 +86,7 @@ interface OrderedPubHarness {
   readonly adminTokenId: string;
   readonly actor: Actor;
   readonly vault: ReturnType<typeof createVaultUnlockState>;
-  readonly runtimeConfig: ReturnType<typeof createRuntimeConfigManager>;
+  readonly runtimeConfig: RuntimeConfigManager;
   readonly ops: ReturnType<typeof createConfigOperationImplementations>;
   readonly makeContext: (
     scope: AdmittedOperationContext['scope'],
@@ -93,10 +94,10 @@ interface OrderedPubHarness {
   ) => AdmittedOperationContext;
 }
 
-function createOrderedPubHarness(
+async function createOrderedPubHarness(
   mode: 'server' | 'local' = 'server',
   options?: { readonly authTtlMs?: number }
-): OrderedPubHarness {
+): Promise<OrderedPubHarness> {
   const userId = allocateEntityId('usr');
   const sessionId = allocateEntityId('auth');
   const adminTokenId = allocateEntityId('tok');
@@ -191,7 +192,7 @@ function createOrderedPubHarness(
 
   const vault = createVaultUnlockState({ dataRoot });
   vaults.push(vault);
-  const runtimeConfig = createRuntimeConfigManager({ dataRoot, s2ConfigActive: true });
+  const runtimeConfig = await openRuntimeConfig({ dataRoot, hydrate: false });
   const admission = {
     dataRoot,
   } as unknown as CoreServices['admission'];
@@ -300,7 +301,7 @@ function buildBundle(
 
 describe('Ordered configuration publication with real authority, reciprocal evidence, and runner receipts (A-EVD-7..9, S2 §4.8)', () => {
   it('commits real Server, Workspace, and User single applies with reciprocal permission_decisions + audit_events + runner receipt in each owner DB', async () => {
-    const h = createOrderedPubHarness('server');
+    const h = await createOrderedPubHarness('server');
 
     // 1. Server scope (`agent`)
     const serverGen = await readConfigScopeTargetGenerationOffMain(h.dataRoot, 'server', 'server');
@@ -449,7 +450,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
   });
 
   it('commits a two-member bundle with two distinct reciprocal decision/audit pairs + one receipt, and rolls back member #1 completely when member #2 fails', async () => {
-    const h = createOrderedPubHarness('server');
+    const h = await createOrderedPubHarness('server');
     const serverGen = await readConfigScopeTargetGenerationOffMain(h.dataRoot, 'server', 'server');
 
     const bundle = buildBundle('server', [
@@ -612,7 +613,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
   });
 
   it('replays historical R1 after R2 committed without reinstalling R1 over R2 in live runtimeConfig, and survives 7-day receipt expiry/pruning while failing closed on tampered evidence', async () => {
-    const h = createOrderedPubHarness('server');
+    const h = await createOrderedPubHarness('server');
     const wsGen = await readConfigScopeTargetGenerationOffMain(
       h.dataRoot,
       'workspace',
@@ -794,7 +795,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     vi.useFakeTimers();
     try {
       vi.setSystemTime(t0);
-      const agedH = createOrderedPubHarness('server', { authTtlMs: agedAuthTtlMs });
+      const agedH = await createOrderedPubHarness('server', { authTtlMs: agedAuthTtlMs });
 
       const agedWsKey: ConfigEntityKey = {
         scopeKind: 'workspace',
@@ -1023,7 +1024,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
   });
 
   it('enforces idempotency conflicts, credential revocation on fresh and replay, stale targetGeneration, approvedCandidateId refusal, and verified rollback', async () => {
-    const h = createOrderedPubHarness('server');
+    const h = await createOrderedPubHarness('server');
     const serverGen = await readConfigScopeTargetGenerationOffMain(h.dataRoot, 'server', 'server');
     const agentKey: ConfigEntityKey = {
       scopeKind: 'server',
@@ -1199,7 +1200,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
   });
 
   it('admits local-mode actor (serverMode: false) for ordered Server configuration publication', async () => {
-    const h = createOrderedPubHarness('local');
+    const h = await createOrderedPubHarness('local');
     const serverGen = await readConfigScopeTargetGenerationOffMain(h.dataRoot, 'server', 'server');
     const reqId = randomUUID();
     const agentKey: ConfigEntityKey = {
@@ -1237,7 +1238,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
   });
 
   it('exposes targetGeneration on config.read/validate/list (incl. empty scopes), refuses unauthorized callers before disclosure, stays stable across edits, and goes stale on replacement incl. equal content while permitting exact replay (231f9361)', async () => {
-    const h = createOrderedPubHarness('server');
+    const h = await createOrderedPubHarness('server');
 
     // Create a second non-admin non-member user to verify authorization before generation disclosure.
     const outsiderId = allocateEntityId('usr');
@@ -1622,7 +1623,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
   });
 
   it('validates complete resulting-set dependencies (Gateway->Provider, Vault binding, retained removal) before writing (54147d2c Finding 1)', async () => {
-    const h = createOrderedPubHarness('server');
+    const h = await createOrderedPubHarness('server');
     const serverGen = await readConfigScopeTargetGenerationOffMain(h.dataRoot, 'server', 'server');
     const gwKey: ConfigEntityKey = {
       scopeKind: 'server',
@@ -1890,7 +1891,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
   });
 
   it('refuses replay live and post-7d-pruned when only decision rollbackSourceRevisionId is tampered, and replays JSONC comments-only retries (54147d2c Findings 3 & 4)', async () => {
-    const h = createOrderedPubHarness('server');
+    const h = await createOrderedPubHarness('server');
     const serverGen = await readConfigScopeTargetGenerationOffMain(h.dataRoot, 'server', 'server');
     const agentKey: ConfigEntityKey = {
       scopeKind: 'server',
@@ -2023,7 +2024,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
   });
 
   it('proves true mid-write member-2 rollback, lost-ack replay recovery, and bundle R1 replay after R2 + 7-day pruning (54147d2c Finding 5)', async () => {
-    const h = createOrderedPubHarness('server');
+    const h = await createOrderedPubHarness('server');
     const serverGen = await readConfigScopeTargetGenerationOffMain(h.dataRoot, 'server', 'server');
 
     // 1. True mid-write rollback: install SQLite trigger that aborts member #2's INSERT INTO
@@ -2324,7 +2325,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
   });
 
   it('refuses adding a new Gateway logical-model route to an already-removed Provider/model pair while permitting the unchanged retained route (90e00f5c Finding 1)', async () => {
-    const h = createOrderedPubHarness('server');
+    const h = await createOrderedPubHarness('server');
     const serverGen = await readConfigScopeTargetGenerationOffMain(h.dataRoot, 'server', 'server');
     const provKey: ConfigEntityKey = {
       scopeKind: 'server',
@@ -2484,7 +2485,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
   });
 
   it('refuses recovery_required on exact bundle retry when a fresh receipt is lost and only one member has an aged published_at (90e00f5c Finding 2a exact)', async () => {
-    const h = createOrderedPubHarness('server');
+    const h = await createOrderedPubHarness('server');
     const wsGen = await readConfigScopeTargetGenerationOffMain(
       h.dataRoot,
       'workspace',
@@ -2611,7 +2612,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
   });
 
   it('refuses recovery_required on changed bundle retry when a fresh receipt is lost and only one member has an aged published_at (90e00f5c Finding 2a changed)', async () => {
-    const h = createOrderedPubHarness('server');
+    const h = await createOrderedPubHarness('server');
     const wsGen = await readConfigScopeTargetGenerationOffMain(
       h.dataRoot,
       'workspace',
@@ -2736,7 +2737,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
   });
 
   it('verifies durable proof before returning idempotency_key_conflict on a live-receipt changed-reason single apply retry (90e00f5c Finding 2b single)', async () => {
-    const h = createOrderedPubHarness('server');
+    const h = await createOrderedPubHarness('server');
     const wsGen = await readConfigScopeTargetGenerationOffMain(
       h.dataRoot,
       'workspace',
@@ -2822,7 +2823,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
   });
 
   it('verifies durable proof before returning idempotency_key_conflict on a live-receipt changed-reason bundle retry (90e00f5c Finding 2b bundle)', async () => {
-    const h = createOrderedPubHarness('server');
+    const h = await createOrderedPubHarness('server');
     const wsGen = await readConfigScopeTargetGenerationOffMain(
       h.dataRoot,
       'workspace',

@@ -22,7 +22,6 @@ import {
   workspaceDataSourcesKindDescriptor,
   workspaceSettingsKindDescriptor,
 } from '../config/config-kind-descriptors.js';
-import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import {
   initializeConfigRevisionInTx,
@@ -45,6 +44,7 @@ import {
 import { AutomationStore, type UserStorageCaller } from '../runtime/automation-store.js';
 import { findSchedulerAdmissionForOccurrenceOffMain } from '../runtime/scheduler-storage-ops.js';
 import { configStorageOperations } from '../storage-operations/config.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { pinTurnConfigRefs } from '../turns/turn-admission.js';
 import { ControlStoreBusyError } from './control-store-config.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
@@ -314,8 +314,7 @@ describe('Wave 2 Runner Finding 2: off-Main pinned Turn config lookup by (key, r
       inputHash: `sha256:${'b'.repeat(64)}`,
     }).revision;
 
-    const restarted = createRuntimeConfigManager({ dataRoot, s2ConfigActive: true });
-    await hydrateRuntimeConfigFromS2Storage(dataRoot, restarted);
+    const restarted = await openRuntimeConfig({ dataRoot, mode: 'local' });
     expect(
       restarted.current().agentManifests.find((a) => a.id === 'worker-codex')?.displayName
     ).toBe('Codex Rev B');
@@ -782,10 +781,7 @@ describe('Wave 2 Runner Finding 2: off-Main pinned Turn config lookup by (key, r
     ]);
 
     // Live ambient RuntimeConfig holds B for all three kinds.
-    const liveManager = createRuntimeConfigManager({
-      dataRoot,
-      s2ConfigActive: true,
-    });
+    const liveManager = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
     liveManager.publishCommittedConfigRevision(serverRuntimeKey, srRevB.document, false, {
       revisionId: srRevB.revisionId,
       documentDigest: srRevB.documentDigest,

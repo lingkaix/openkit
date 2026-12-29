@@ -5,7 +5,6 @@ import { type ActorRef, allocateEntityId, formatReferenceUri } from '@openkit/pr
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Actor } from '../auth/identity.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import {
   assertValidMaskReason,
   computeSuppressionImpact,
@@ -42,6 +41,7 @@ import {
 } from '../knowledge/workspace-knowledge-service.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { shutdownFileWorker } from './file-worker-client.js';
 import { userDbPath } from './fs-layout.js';
 import {
@@ -916,7 +916,11 @@ describe('notebook-suppressions single gateway', () => {
     const fixture = createStorageFixture([aliceId]);
     fixtures.push(fixture);
     addUserDatabase(fixture, aliceId);
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
+    const runtimeConfig = await openRuntimeConfig({
+      dataRoot: fixture.dataRoot,
+      mode: 'local',
+      hydrate: false,
+    });
     const ops = createUserMemoryOperationImplementations({
       dataRoot: fixture.dataRoot,
       runtimeConfig,
@@ -1020,7 +1024,11 @@ describe('notebook-suppressions single gateway', () => {
     const fixture = createStorageFixture([aliceId]);
     fixtures.push(fixture);
     addUserDatabase(fixture, aliceId);
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
+    const runtimeConfig = await openRuntimeConfig({
+      dataRoot: fixture.dataRoot,
+      mode: 'local',
+      hydrate: false,
+    });
     const ops = createUserMemoryOperationImplementations({
       dataRoot: fixture.dataRoot,
       runtimeConfig,

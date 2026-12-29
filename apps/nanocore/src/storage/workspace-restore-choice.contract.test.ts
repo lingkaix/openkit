@@ -7,7 +7,6 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { type Actor, actorFromSession } from '../auth/identity.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { prepareOperation } from '../operation-admission.js';
@@ -30,6 +29,7 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import { openNotebook } from '../test-support/notebook.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { removeWorkspaceBackup } from '../workspace/backup-removal.js';
 import { archiveWorkspaceOffMain } from '../workspace/workspace-lifecycle-service.js';
 import { createWorkspaceOperations } from '../workspace/workspace-operations.js';
@@ -89,7 +89,7 @@ async function sessionActor(core: Core, person: Person) {
 async function admitted(dataRoot: string, actor: Actor) {
   const session = actor.kind === 'session';
   const admission = await prepareOperation(
-    { dataRoot, runtimeConfig: createRuntimeConfigManager({ dataRoot }), readers: {} },
+    { dataRoot, runtimeConfig: await openRuntimeConfig({ dataRoot }), readers: {} },
     OPERATION_DEFINITIONS[session ? 'credential.list' : preview],
     session ? {} : { workspaceId },
     { kind: 'public', actor }
@@ -659,8 +659,8 @@ async function completedSelection(root: string) {
   return { kind: 'attempt' as const, restoreOriginalKey, w7Revision };
 }
 
-function publicOperations(dataRoot: string) {
-  const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+async function publicOperations(dataRoot: string) {
+  const runtimeConfig = await openRuntimeConfig({ dataRoot });
   return createOperationEngine(
     createWorkspaceOperations({
       dataRoot,
@@ -684,7 +684,7 @@ describe('A-POL-75, A-POL-79 and A-POL-80: authority withdrawn after public admi
   ] as const)('refuses the original credential at %s', async (port) => {
     const root = await copyRoot(team.dataRoot);
     const actor = issue(root, admin.userId);
-    const invoke = publicOperations(root);
+    const invoke = await publicOperations(root);
     const finish = port === 'finishWorkspaceRestoreAttempt';
     const abandon = port === 'abandonWorkspaceRestoreAttempt';
     const operation = finish

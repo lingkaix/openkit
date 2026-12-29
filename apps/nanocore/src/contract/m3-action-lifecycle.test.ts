@@ -29,7 +29,6 @@ import {
   selectConnectorOffMain,
   stageConnectorOffMain,
 } from '../catalog/supply-storage.js';
-import { createRuntimeConfigManager, loadRuntimeConfig } from '../config/runtime-config.js';
 import { createActionCalls } from '../generative-kernel/action-calls.js';
 import {
   type ExternalActionRuntime,
@@ -59,6 +58,7 @@ import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js'
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { seedActionRequesters } from '../test-support/action-requester.js';
 import { copyRoot, disposeCores } from '../test-support/core-process.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { createVaultUnlockState, type VaultUnlockState } from '../vault/vault-unlock-state.js';
 
 /**
@@ -422,7 +422,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
 
   it('enforces Worker audience on zero-secret tools, mid-pagination revocation, unknown write after reopening storage, recovery without resend on identical or changed input, disclosure recheck, 412 precondition, and 302 redirect refusal', async () => {
     const dataRoot = await copyRoot(team.dataRoot);
-    const { compiledServerPolicy } = loadRuntimeConfig(dataRoot);
+    const { compiledServerPolicy } = (await openRuntimeConfig({ dataRoot })).current();
     onTestFinished(registerLoadedServerPolicy(dataRoot, () => compiledServerPolicy));
     const decl = makeDeclaration({ authKind: 'none', versionHeader: '2026-01' });
     const digest = compileConnectorDeclaration(decl).digest;
@@ -835,7 +835,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
 
   it('cancels before send with zero external calls and invalidates pending consent on A -> B -> A version switch with zero stale sends', async () => {
     const dataRoot = await copyRoot(team.dataRoot);
-    const { compiledServerPolicy } = loadRuntimeConfig(dataRoot);
+    const { compiledServerPolicy } = (await openRuntimeConfig({ dataRoot })).current();
     onTestFinished(registerLoadedServerPolicy(dataRoot, () => compiledServerPolicy));
     const declA = makeDeclaration({ authKind: 'none', versionHeader: '2026-01' });
     const declB = makeDeclaration({ authKind: 'none', versionHeader: '2026-02' });
@@ -924,7 +924,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     expect(serverState.calls.length).toBe(callsAtStart);
 
     // 2) Create a pending write approval bound to version A, bindingRevision 1 (zero external calls).
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    const runtimeConfig = await openRuntimeConfig({ dataRoot });
     const admissionOwner: OperationAdmissionOwner = {
       dataRoot,
       runtimeConfig,
@@ -1024,7 +1024,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
 
   it('produces real Worker connector pins through readWorkerConnectorSupply -> AEP -> workerEntry and denies unpinned or stale pins', async () => {
     const dataRoot = await copyRoot(team.dataRoot);
-    const { compiledServerPolicy } = loadRuntimeConfig(dataRoot);
+    const { compiledServerPolicy } = (await openRuntimeConfig({ dataRoot })).current();
     onTestFinished(registerLoadedServerPolicy(dataRoot, () => compiledServerPolicy));
     const decl = makeDeclaration({ authKind: 'none', versionHeader: '2026-01' });
     const digest = compileConnectorDeclaration(decl).digest;

@@ -6,9 +6,9 @@ import { listServerAuditEvents } from '../audit-events.js';
 import { checkCodexResetAuditOffMain } from '../capability/gateway-storage.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createGatewayModule, type GatewayModule } from '../composition/gateway.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import { upsertSubscriptionObservationOffMain } from '../llm/provider-subscription-sql.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import {
   createWorkspaceFixture,
   type WorkspaceFixture,
@@ -115,7 +115,7 @@ describe('the use of limit resets that expire soon', () => {
       dataRoot,
       vault,
       shutdown: stopping.signal,
-      runtimeConfig: createRuntimeConfigManager({ dataRoot }),
+      runtimeConfig: await openRuntimeConfig({ dataRoot, mode: 'local' }),
     } as unknown as CoreServices);
     const accounts = gateway.providerSubscriptionAccountManager;
     for (const accountSlotId of ['a-damaged', 'b-first', 'c-second']) {

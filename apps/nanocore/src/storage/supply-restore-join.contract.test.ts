@@ -29,14 +29,12 @@ import {
   workspaceDataSourcesKindDescriptor,
   workspaceSettingsKindDescriptor,
 } from '../config/config-kind-descriptors.js';
-import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import {
   publishAutomaticRestoreNarrowingInTx,
   publishConfigRevisionInTx,
   readConfigHeadInTx,
 } from '../config/config-spine-sql.js';
-import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import { openThread } from '../history/thread-commands.js';
 import { listThreads, workspaceHistory } from '../history/work-history.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
@@ -45,6 +43,7 @@ import {
   writePublishedPolicyRevisionInTx,
 } from '../policy/policy-revision-sql.js';
 import { recordProductPermissionDecisionInTx } from '../policy/policy-storage.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import {
   keepChannelRefusalInSql,
   WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
@@ -544,12 +543,7 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
     expect(cmp.canonicalChoice).not.toBeNull();
 
     // Restore using S2 off-Main SQLite post-swap refresh (zero legacy config files!).
-    const startup = loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } });
-    const runtimeConfig = createRuntimeConfigManager({
-      dataRoot,
-      initialSnapshot: startup.initialSnapshot,
-      s2ConfigActive: true,
-    });
+    const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
     let refreshedWorkspaceName: string | null = null;
     const restored = await restoreWorkspaceWithChoice(dataRoot, {
       ...fx.restore1,
@@ -868,12 +862,7 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
     });
     expect(cmp.canonicalChoice).not.toBeNull();
 
-    const startup = loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } });
-    const runtimeConfig = createRuntimeConfigManager({
-      dataRoot,
-      initialSnapshot: startup.initialSnapshot,
-      s2ConfigActive: true,
-    });
+    const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
     const restoreReqId = randomUUID();
     const restored = await restoreWorkspaceWithChoice(dataRoot, {
       ...fx.restore1,
@@ -1465,13 +1454,7 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
     });
     expect(cmp.canonicalChoice).not.toBeNull();
 
-    const startup = loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } });
-    const runtimeConfig = createRuntimeConfigManager({
-      dataRoot,
-      initialSnapshot: startup.initialSnapshot,
-      s2ConfigActive: true,
-    });
-    await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
+    const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local' });
     // Seed live pre-restore snapshot with gen-1's re-allowed Channels so refusesChannels starts false!
     runtimeConfig.reloadRecoveredWorkspaceFromSql(
       workspaceId,
@@ -1558,12 +1541,7 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
     expect(cmp.coverage.liveDamage.damageDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
     expect(cmp.canonicalChoice).not.toBeNull();
 
-    const startup = loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } });
-    const runtimeConfig = createRuntimeConfigManager({
-      dataRoot,
-      initialSnapshot: startup.initialSnapshot,
-      s2ConfigActive: true,
-    });
+    const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
     const restored = await restoreWorkspaceWithChoice(dataRoot, {
       ...fx.restore1,
       workspaceId,

@@ -15,9 +15,7 @@ import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readine
 import type { AssistantCoreModule } from '../composition/assistant.js';
 import { type CoreComposition, composeCore } from '../composition/compose.js';
 import type { LiveFacts } from '../composition/core-module.js';
-import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
 import { applyDelegatedConfiguration } from '../config/configuration-apply.js';
-import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
   readBootReleaseIdentity,
   SOURCE_BUILD_WORKER_IMAGE,
@@ -76,6 +74,7 @@ import {
   type OutsideHost,
   prepareImage,
 } from '../test-support/outside-host.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { placeVaultKey } from '../test-support/stored-credentials.js';
 import { page } from '../test-support/workspace-content.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
@@ -272,19 +271,13 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
       freshInitialization: false,
       releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     });
-    const startup = loadStartupBootAndConfig({
+    const runtimeConfig = await openRuntimeConfig({
       dataRoot,
       env: {
         OPENKIT_CORE_MODE: 'server',
         BETTER_AUTH_SECRET: 'core-process-fixture-only-secret-at-least-32-characters',
       },
     });
-    const runtimeConfig = createRuntimeConfigManager({
-      dataRoot,
-      initialSnapshot: startup.initialSnapshot,
-      s2ConfigActive: startup.s2ConfigActive,
-    });
-    await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
     const deploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
     const composition = composeCore(
       {

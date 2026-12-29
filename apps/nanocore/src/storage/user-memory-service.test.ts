@@ -5,7 +5,6 @@ import { type ActorRef, allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Actor } from '../auth/identity.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import {
   createUserMemoryOperationImplementations,
@@ -14,6 +13,7 @@ import {
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { userNotebookStorageOperations } from '../storage-operations/knowledge.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
   CoreStorageClient,
@@ -103,7 +103,7 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
     addUserDatabase(fixture, aliceId);
     addUserDatabase(fixture, bobId);
     const { dataRoot } = fixture;
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
     const ops = createUserMemoryOperationImplementations({ dataRoot, runtimeConfig });
     const aliceCtx = makeUserContext(aliceId);
     const bobCtx = makeUserContext(bobId);
@@ -323,7 +323,7 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
     addUserDatabase(fixture, aliceId);
     addUserDatabase(fixture, bobId);
     const { dataRoot } = fixture;
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
     const ops = createUserMemoryOperationImplementations({ dataRoot, runtimeConfig });
     const mismatchedCtx: AdmittedOperationContext = {
       ...makeUserContext(aliceId),
@@ -338,7 +338,7 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
     fixtures.push(fixture);
     addUserDatabase(fixture, aliceId);
     const { dataRoot } = fixture;
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
     const ops = createUserMemoryOperationImplementations({ dataRoot, runtimeConfig });
     const aliceCtx = makeUserContext(aliceId);
 
@@ -399,7 +399,7 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
     fixtures.push(fixture);
     addUserDatabase(fixture, aliceId);
     const { dataRoot } = fixture;
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
     const ops = createUserMemoryOperationImplementations({ dataRoot, runtimeConfig });
     const aliceCtx = makeUserContext(aliceId);
 
@@ -633,7 +633,7 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
     fixtures.push(fixture);
     addUserDatabase(fixture, aliceId);
     const { dataRoot } = fixture;
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
     const ops = createUserMemoryOperationImplementations({ dataRoot, runtimeConfig });
     const aliceCtx = makeUserContext(aliceId);
 
@@ -729,7 +729,7 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
     fixtures.push(fixture);
     addUserDatabase(fixture, aliceId);
     const { dataRoot } = fixture;
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
     const ops = createUserMemoryOperationImplementations({ dataRoot, runtimeConfig });
     const aliceCtx = makeUserContext(aliceId);
 
@@ -861,7 +861,7 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
     await shutdownFileWorker();
     const reopenedOps = createUserMemoryOperationImplementations({
       dataRoot,
-      runtimeConfig: createRuntimeConfigManager({ dataRoot }),
+      runtimeConfig: await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false }),
     });
     await assertTruthAfterLaggingRef(reopenedOps);
   });
@@ -873,7 +873,7 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
     fixtures.push(fixture);
     addUserDatabase(fixture, aliceId);
     const { dataRoot } = fixture;
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
     const ops = createUserMemoryOperationImplementations({ dataRoot, runtimeConfig });
     const tokenActor: ActorRef = { kind: 'integration', id: tokenId, responsibleUserId: aliceId };
     const tokenCtx: AdmittedOperationContext = {

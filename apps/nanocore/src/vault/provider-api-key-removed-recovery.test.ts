@@ -6,7 +6,6 @@ import { createApp } from '../app.js';
 import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
 import { composeCore } from '../composition/compose.js';
 import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
-import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
   readBootReleaseIdentity,
   SOURCE_BUILD_WORKER_IMAGE,
@@ -22,6 +21,7 @@ import {
 import { DEFAULT_FILE_RESERVE_BYTES } from '../storage/file-reserve.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import { ensureLayout, readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import {
   createLocalWorkspaceFixture,
   type WorkspaceFixture,
@@ -101,14 +101,11 @@ describe('removed provider API-key reference refusal and hot-swap recovery', () 
       vaultBackend: () => vault.backend(),
       fallback: () => null,
     });
-    const startup = loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } });
-    const runtimeConfigManager = createRuntimeConfigManager({
+    const runtimeConfigManager = await openRuntimeConfig({
       dataRoot,
-      initialSnapshot: startup.initialSnapshot,
-      s2ConfigActive: startup.s2ConfigActive,
+      mode: 'local',
       providerCredentialConfigured,
     });
-    await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfigManager);
     const bootId = createBootId();
     const stopping = new AbortController();
     const composition = composeCore(

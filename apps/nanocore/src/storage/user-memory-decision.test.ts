@@ -6,7 +6,6 @@ import { join } from 'node:path';
 import { type ActorRef, allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { knowledgeProposalId } from '../knowledge/knowledge-records.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import {
@@ -15,6 +14,7 @@ import {
 } from '../knowledge/user-memory-service.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { userNotebookStorageOperations } from '../storage-operations/knowledge.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { CoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import * as fileWorkerClient from './file-worker-client.js';
 import { shutdownFileWorker } from './file-worker-client.js';
@@ -72,10 +72,10 @@ async function memoryOfOnePerson() {
   fixture.workspace.close();
   fixture.core.close();
   const { dataRoot } = fixture;
-  const openMemory = () =>
+  const openMemory = async () =>
     createUserMemoryOperationImplementations({
       dataRoot,
-      runtimeConfig: createRuntimeConfigManager({ dataRoot }),
+      runtimeConfig: await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false }),
     });
   const context: AdmittedOperationContext = {
     kind: 'public',
@@ -88,7 +88,7 @@ async function memoryOfOnePerson() {
     signal: new AbortController().signal,
   };
   const agent: ActorRef = { kind: 'agent', id: 'memory-agent', responsibleUserId: userId };
-  const ops = openMemory();
+  const ops = await openMemory();
   const seed = memoryPage(userId, 'Seed', 'Seed text.');
   const base = await ops['memory.create'](
     { requestId: randomUUID(), baseRevision: null, pageId: 'seed', content: seed, summary: 'Seed' },
@@ -361,7 +361,7 @@ describe('A failure while a Memory Proposal is accepted', () => {
     await shutdownAllCoreStorageClients();
     await shutdownFileWorker();
 
-    const reopened = memory.openMemory();
+    const reopened = await memory.openMemory();
     expect(await memory.pageText('fault', reopened)).toContain('Text of fault.');
     expect(await memory.publishedRevision(reopened)).toBe(draft.candidateRevision);
     const { decided_at } = memory.onRows((db) =>

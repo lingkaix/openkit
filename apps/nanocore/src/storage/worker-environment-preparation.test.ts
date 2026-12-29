@@ -26,7 +26,6 @@ import {
   createConfigurationRevisionRegistry,
   createConfigurationRevisionService,
 } from '../config/configuration-revisions.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { artifactReference, createArtifact } from '../history/artifact-storage-operations.js';
 import { contentDigestOf } from '../history/artifact-version-records.js';
@@ -62,6 +61,7 @@ import {
   readWorkerStorageBindingOffMain,
 } from '../runtime/worker-storage-binding-storage-ops.js';
 import { configStorageOperations } from '../storage-operations/config.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { createTurnAdmission } from '../turns/turn-admission.js';
 import { admitStartedTurn, recordTurnInterruption } from '../turns/turn-commands.js';
 import {
@@ -1724,7 +1724,11 @@ describe('The preparation of a Worker environment', () => {
 
     const initialAgentV2 = sampleAgentV2(imageOld);
     const seededAgent = seedCoreAgentInSqlite(fixture, initialAgentV2);
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
+    const runtimeConfig = await openRuntimeConfig({
+      dataRoot: fixture.dataRoot,
+      mode: 'local',
+      hydrate: false,
+    });
     runtimeConfig.publishCommittedConfigRevision(
       { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'agent_codex_host' },
       initialAgentV2,
@@ -2762,7 +2766,11 @@ describe('The preparation of a Worker environment', () => {
     const seeded = seedCoreAgentInSqlite(fixture, docA);
     const revA1 = seeded.revisionId;
 
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
+    const runtimeConfig = await openRuntimeConfig({
+      dataRoot: fixture.dataRoot,
+      mode: 'local',
+      hydrate: false,
+    });
     runtimeConfig.publishCommittedConfigRevision(agentKey, docA, false, {
       revisionId: revA1,
       documentDigest: seeded.documentDigest,
@@ -3380,7 +3388,11 @@ describe('The preparation of a Worker environment', () => {
     fixture.core.close();
     await shutdownCoreStorageClient(fixture.dataRoot, { drain: true });
 
-    const restartedRuntime = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
+    const restartedRuntime = await openRuntimeConfig({
+      dataRoot: fixture.dataRoot,
+      mode: 'local',
+      hydrate: false,
+    });
     const hydrated = await hydrateRuntimeConfigFromS2Storage(fixture.dataRoot, restartedRuntime);
     expect(hydrated.hydratedCount).toBeGreaterThanOrEqual(1);
     expect(
@@ -3790,7 +3802,11 @@ describe('The preparation of a Worker environment', () => {
       },
     };
     const seededAgent = seedCoreAgentInSqlite(fixture, baseAgentV2);
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
+    const runtimeConfig = await openRuntimeConfig({
+      dataRoot: fixture.dataRoot,
+      mode: 'local',
+      hydrate: false,
+    });
     const syncRuntimeAgent = (doc: AgentConfigV2, revisionId: string, documentDigest: string) => {
       runtimeConfig.publishCommittedConfigRevision(
         { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'agent_codex_host' },

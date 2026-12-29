@@ -7,7 +7,6 @@ import Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Actor } from '../auth/identity.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { createThread } from '../history/work-history-writes.js';
 import {
@@ -31,6 +30,7 @@ import { getAppApiRouteDefinition } from '../openapi.js';
 import { OperationError } from '../operation-error.js';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { copyRoot, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import * as fileWorkerClient from './file-worker-client.js';
 import { installPackageFilesSync } from './file-worker-entry.js';
@@ -778,7 +778,11 @@ describe('knowledge package off-Main export and import', () => {
       )
       .run(ownerId);
     initializeFixturePolicy(fixture);
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
+    const runtimeConfig = await openRuntimeConfig({
+      dataRoot: fixture.dataRoot,
+      mode: 'local',
+      hydrate: false,
+    });
     const app = new Hono<{ Variables: { actor: Actor } }>();
     app.use('*', async (c, next) => {
       c.set('actor', { kind: 'local', userId: ownerId });
@@ -945,7 +949,11 @@ describe('knowledge package off-Main export and import', () => {
       )
       .run(ownerId);
     initializeFixturePolicy(fixture);
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
+    const runtimeConfig = await openRuntimeConfig({
+      dataRoot: fixture.dataRoot,
+      mode: 'local',
+      hydrate: false,
+    });
     const app = new Hono<{ Variables: { actor: Actor } }>();
     app.use('*', async (c, next) => {
       c.set('actor', { kind: 'local', userId: ownerId });

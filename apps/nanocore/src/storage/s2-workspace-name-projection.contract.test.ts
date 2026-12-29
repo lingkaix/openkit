@@ -17,6 +17,7 @@ import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { StoredWorkspaceV1Schema } from '../history/retained-work-metadata-v1.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
@@ -128,7 +129,7 @@ describe('One Workspace name S2 runtime projection and fail-closed controls (S2 
     }
 
     // 1. Direct projection without authoritative workspaceName refuses (zero workspaceId ID fallback!).
-    const emptyManager = createRuntimeConfigManager({ dataRoot, s2ConfigActive: true });
+    const emptyManager = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
     expect(() =>
       emptyManager.publishCommittedConfigRevision(wsSettingsKey, settingsDoc, false, {
         revisionId: settingsRev.revisionId,
@@ -147,8 +148,7 @@ describe('One Workspace name S2 runtime projection and fail-closed controls (S2 
 
     // 2. Startup hydration reads authoritative name off-Main via M1 readWorkspaceIdentityInTx with
     // zero config/workspace.jsonc on disk.
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot, s2ConfigActive: true });
-    await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
+    const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local' });
     const hydratedWs = runtimeConfig
       .current()
       .workspaceConfigs.find((entry) => entry.workspaceId === workspaceId)?.config.workspace;
@@ -212,7 +212,11 @@ describe('One Workspace name S2 runtime projection and fail-closed controls (S2 
       .run(JSON.stringify(writeRetainedV1(nameless)), workspaceId);
     wsNoName.close();
 
-    const failClosedManager = createRuntimeConfigManager({ dataRoot, s2ConfigActive: true });
+    const failClosedManager = await openRuntimeConfig({
+      dataRoot,
+      mode: 'local',
+      hydrate: false,
+    });
     await expect(
       hydrateRuntimeConfigFromS2Storage(dataRoot, failClosedManager)
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });

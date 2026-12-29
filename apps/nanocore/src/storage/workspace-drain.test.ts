@@ -7,7 +7,6 @@ import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { goalOperations } from '../goals/goal-commands.js';
@@ -39,6 +38,7 @@ import {
 } from '../storage-operations/workspace.js';
 import { reviewedStorageRestore } from '../test-support/confirmed-workspace-restore.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import {
   archiveWorkspaceOffMain,
   deleteWorkspaceOffMain,
@@ -1079,7 +1079,7 @@ it('public workspace.archive with deleteAfter reserves destination space and ski
   );
   const ops = createWorkspaceOperations({
     dataRoot,
-    runtimeConfig: createRuntimeConfigManager({ dataRoot }),
+    runtimeConfig: await openRuntimeConfig({ dataRoot, mode: 'local' }),
     fileAdmission: tinyAdmission,
     releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
   });
@@ -1213,7 +1213,7 @@ it('deferred watchDrain archive-delete wakeup preserves destination admission on
   );
   const ops = createWorkspaceOperations({
     dataRoot,
-    runtimeConfig: createRuntimeConfigManager({ dataRoot }),
+    runtimeConfig: await openRuntimeConfig({ dataRoot, mode: 'local' }),
     fileAdmission: tinyAdmission,
     releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
   });

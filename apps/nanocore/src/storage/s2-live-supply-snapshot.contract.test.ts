@@ -16,11 +16,11 @@ import {
 } from '../config/config-operation-implementations.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { readTeamToolSupply } from '../runtime/team-tools.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import type { StorageWriteTx } from './control-store.js';
 import { workspaceLiveDir } from './fs-layout.js';
 import type { StorageCaller } from './storage-caller.js';
@@ -107,10 +107,7 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
       targetGeneration: '1',
     });
 
-    const runtimeConfig = createRuntimeConfigManager({
-      dataRoot,
-      s2ConfigActive: true,
-    });
+    const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
     const ops = createCatalogOperationImplementations({ dataRoot, runtimeConfig });
     const ctx = makeAdminContext(adminId);
     const runWs = <T>(fn: () => Promise<T>) =>
@@ -218,7 +215,7 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
 
     // 3. Restart hydration (fresh manager + hydrateRuntimeConfigFromS2Storage) preserves exact
     // SQLite Supply selection and entryIdentities with zero catalog.json.
-    const restarted = createRuntimeConfigManager({ dataRoot, s2ConfigActive: true });
+    const restarted = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
     const hydrated = await hydrateRuntimeConfigFromS2Storage(dataRoot, restarted, signal);
     expect(hydrated.hydratedCount).toBeGreaterThanOrEqual(2);
     expect(
@@ -238,7 +235,7 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
 
     // 4. Post-restore targeted SQLite refresh (refreshRestoredWorkspaceConfigFromS2Storage) plus
     // full safe S2 refresh (hydrateRuntimeConfigFromS2Storage) both populate entryIdentities.
-    const restored = createRuntimeConfigManager({ dataRoot, s2ConfigActive: true });
+    const restored = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
     await refreshRestoredWorkspaceConfigFromS2Storage(dataRoot, workspaceId, restored, { signal });
     expect(restored.matchesWorkspaceMcpEntry(workspaceId, 'mcp-echo', afterReauthDoc)).toBe(true);
     expect(restored.matchesWorkspaceMcpEntry(workspaceId, 'mcp-beta', afterReauthDoc)).toBe(true);
@@ -256,10 +253,7 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
     seedFixturePolicies(fixture);
     const { dataRoot, workspaceId } = fixture;
 
-    const runtimeConfig = createRuntimeConfigManager({
-      dataRoot,
-      s2ConfigActive: true,
-    });
+    const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
     const ops = createCatalogOperationImplementations({ dataRoot, runtimeConfig });
     const ctx = makeAdminContext(adminId);
     const signal = new AbortController().signal;
