@@ -80,9 +80,6 @@ async fn write_credential_slot_secret_seals_at_delivery_and_cleans_staged_dirs_o
         HostObjectKind::Transfer,
         AttemptOp::StartObject,
         serde_json::json!({}),
-        budget,
-        admitted_at,
-        deadline_at,
         ExecCtx::bind_deadline(
             attempt_id,
             deadline_at,

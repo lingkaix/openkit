@@ -2572,9 +2572,6 @@ mod tests {
             HostObjectKind::Transfer,
             AttemptOp::StartObject,
             spec,
-            budget,
-            now,
-            deadline_at,
             ctx,
             facts,
         );

@@ -471,9 +471,6 @@ mod tests {
             HostObjectKind::Transfer,
             AttemptOp::StartObject,
             json!({}),
-            budget,
-            admitted_at,
-            deadline_at,
             ctx,
             None,
         )

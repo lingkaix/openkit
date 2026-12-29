@@ -2480,7 +2480,6 @@ async fn run_object_exchange(
                     event: Box::new(ControlEvent::DesiredReceived {
                         desired: *desired,
                         canonical_bytes,
-                        core_remaining_ms: BTreeMap::new(),
                     }),
                 },
                 session_loop.clock.now(),
@@ -6769,7 +6768,6 @@ mod tests {
             crate::exec_core::ControlEvent::DesiredReceived {
                 desired: desired_set,
                 canonical_bytes,
-                core_remaining_ms: std::collections::BTreeMap::new(),
             },
             crate::exec_core::Clock::now(&*session.clock),
         );

@@ -3549,7 +3549,6 @@ mod tests {
             ControlEvent::DesiredReceived {
                 desired,
                 canonical_bytes: canonical,
-                core_remaining_ms: Default::default(),
             },
             clock.now(),
         );
@@ -3614,9 +3613,6 @@ mod tests {
             HostObjectKind::Sandbox,
             crate::exec_core::AttemptOp::StopObject,
             valid_sandbox_spec(epoch, inc),
-            crate::exec_core::OwnerBudget::new(90_000, None, None),
-            clock.now(),
-            clock.now() + Duration::from_secs(90),
             ExecCtx::bind_deadline(
                 crate::exec_core::AttemptId::for_test(1),
                 clock.now() + Duration::from_secs(90),
@@ -3675,9 +3671,6 @@ mod tests {
             HostObjectKind::Sandbox,
             crate::exec_core::AttemptOp::StartObject,
             spec,
-            crate::exec_core::OwnerBudget::new(90_000, None, None),
-            clock.now(),
-            clock.now() + Duration::from_secs(90),
             ExecCtx::bind_deadline(
                 crate::exec_core::AttemptId::for_test(1),
                 clock.now() + Duration::from_secs(90),
@@ -3755,7 +3748,6 @@ mod tests {
             ControlEvent::DesiredReceived {
                 desired,
                 canonical_bytes: canonical,
-                core_remaining_ms: Default::default(),
             },
             clock.now(),
         );
@@ -3824,7 +3816,6 @@ mod tests {
             ControlEvent::DesiredReceived {
                 desired: withdraw,
                 canonical_bytes: canonical_w,
-                core_remaining_ms: Default::default(),
             },
             clock.now(),
         );

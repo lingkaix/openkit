@@ -5112,9 +5112,6 @@ mod tests {
             HostObjectKind::Storage,
             AttemptOp::StartObject,
             spec,
-            budget,
-            now,
-            deadline_at,
             ctx,
             None,
         );

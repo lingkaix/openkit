@@ -4356,9 +4356,6 @@ mod tests {
             HostObjectKind::Transfer,
             AttemptOp::StartObject,
             spec.clone(),
-            budget,
-            now,
-            deadline_at,
             ctx,
             Some(facts.clone()),
         );
@@ -4405,9 +4402,6 @@ mod tests {
             HostObjectKind::Transfer,
             AttemptOp::StartObject,
             spec,
-            budget2,
-            now2,
-            deadline2,
             ctx2,
             Some(facts),
         );

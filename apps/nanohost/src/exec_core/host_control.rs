@@ -1063,8 +1063,6 @@ pub enum ControlEvent {
     DesiredReceived {
         desired: HostDesiredSet,
         canonical_bytes: String,
-        /// Optional per-object Core remaining budget with transit deducted (Delta 1 D5).
-        core_remaining_ms: BTreeMap<String, u64>,
     },
     ExchangeFailed,
     Tick,
@@ -1297,27 +1295,6 @@ impl HostControl {
 
     fn instant_for_ms(&self, ms: u64) -> Instant {
         self.origin_instant + std::time::Duration::from_millis(ms.saturating_sub(self.origin_ms))
-    }
-
-    /// Purely computes the admission `OwnerBudget = min(class_cap, spec_user_limit, core_owner_remaining)` (D5).
-    pub(super) fn compute_admission_budget(
-        kind: HostObjectKind,
-        spec: &Value,
-        core_owner_remaining_ms: Option<u64>,
-    ) -> OwnerBudget {
-        let class_cap_ms = crate::contract::Contract::class_deadline_ms(kind, spec);
-        let spec_user_limit_ms = match kind {
-            HostObjectKind::Image => crate::contract::Contract::parse_image_spec(spec)
-                .ok()
-                .and_then(|parsed| match parsed {
-                    crate::contract::HostImageObjectSpec::Build {
-                        time_limit_seconds, ..
-                    } => Some(time_limit_seconds.saturating_mul(1_000)),
-                    _ => None,
-                }),
-            _ => None,
-        };
-        OwnerBudget::new(class_cap_ms, spec_user_limit_ms, core_owner_remaining_ms)
     }
 
     fn mint_attempt_id(&mut self) -> AttemptId {
@@ -1558,14 +1535,12 @@ impl HostControl {
             ControlEvent::DesiredReceived {
                 desired,
                 canonical_bytes: _,
-                core_remaining_ms,
             } => {
                 // H-P1 / U2: HostKernel validates session, connection_generation, revision,
                 // immutability, and wants FIRST. A refused snapshot has ZERO side effects.
                 let lookup = ControlKernelLookup(&self.driver_index);
                 let (kernel_actions, withdrawn_ids) = self.kernel.decide_desired_with_budgets(
                     desired,
-                    &core_remaining_ms,
                     now_ms,
                     &lookup,
                 );
@@ -2040,12 +2015,7 @@ impl HostControl {
                     let obj_revoked = Arc::new(AtomicBool::new(false));
                     self.object_revoked
                         .insert(id.clone(), Arc::clone(&obj_revoked));
-                    let admitted_at_ms = self.kernel.object_admitted_at_ms(&id).unwrap_or(now_ms);
-                    let admitted_at = self.instant_for_ms(admitted_at_ms);
                     let deadline_at = self.instant_for_ms(deadline_ms);
-                    let remaining_budget_ms = deadline_ms.saturating_sub(admitted_at_ms);
-                    let budget =
-                        Self::compute_admission_budget(kind, &spec, Some(remaining_budget_ms));
                     let meta = self.objects.entry(id.clone()).or_default();
                     meta.active_attempt = Some(attempt_id);
                     meta.active_op = Some(AttemptOp::StartObject);
@@ -2081,9 +2051,6 @@ impl HostControl {
                             kind,
                             AttemptOp::StartObject,
                             spec,
-                            budget,
-                            admitted_at,
-                            deadline_at,
                             ctx,
                             sandbox_facts,
                             material_scope,
@@ -2105,7 +2072,6 @@ impl HostControl {
                         .insert(id.clone(), Arc::clone(&obj_revoked));
                     let remaining_ms = deadline_ms.saturating_sub(now_ms);
                     let deadline_at = now + std::time::Duration::from_millis(remaining_ms);
-                    let budget = OwnerBudget::new(remaining_ms, None, None);
                     let meta = self.objects.entry(id.clone()).or_default();
                     meta.active_attempt = Some(attempt_id);
                     meta.active_op = Some(AttemptOp::StopObject);
@@ -2141,9 +2107,6 @@ impl HostControl {
                             kind,
                             AttemptOp::StopObject,
                             spec,
-                            budget,
-                            now,
-                            deadline_at,
                             ctx,
                             sandbox_facts,
                             material_scope,
@@ -2533,30 +2496,6 @@ mod tests {
     }
 
     #[test]
-    fn admission_budget_uses_min_of_class_cap_spec_user_limit_and_core_remaining() {
-        let spec = json!({
-            "operation": "build",
-            "contextRef": "empty",
-            "contextDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            "dockerfileDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            "dockerfileByteLength": 16,
-            "arguments": {},
-            "argumentsDigest": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
-            "egress": [],
-            "layerLimit": 16,
-            "outputLimitBytes": 1024,
-            "timeLimitSeconds": 2,
-        });
-        // Class cap is 1_800_000ms; user limit is 2_000ms.
-        let b1 = HostControl::compute_admission_budget(HostObjectKind::Image, &spec, None);
-        assert_eq!(b1.effective_budget_ms(), 2_000);
-
-        // Tighter Core remaining budget wins over user limit.
-        let b2 = HostControl::compute_admission_budget(HostObjectKind::Image, &spec, Some(750));
-        assert_eq!(b2.effective_budget_ms(), 750);
-    }
-
-    #[test]
     fn publication_gate_truth_table_and_late_physical_evidence() {
         let (mut ctrl, clock) = make_control();
         let desired = desired_image_build("obj-1", 1, 5, HostObjectWant::Run);
@@ -2565,7 +2504,6 @@ mod tests {
             ControlEvent::DesiredReceived {
                 desired,
                 canonical_bytes: canonical,
-                core_remaining_ms: BTreeMap::new(),
             },
             clock.now(),
         );
@@ -2675,7 +2613,6 @@ mod tests {
                 canonical_bytes: canonical_json_string(
                     &serde_json::to_value(&sbx_desired).unwrap(),
                 ),
-                core_remaining_ms: BTreeMap::new(),
             },
             clock.now(),
         );
@@ -2712,7 +2649,6 @@ mod tests {
             ControlEvent::DesiredReceived {
                 desired: withdraw,
                 canonical_bytes: withdraw_canonical,
-                core_remaining_ms: BTreeMap::new(),
             },
             clock.origin() + std::time::Duration::from_millis(1_100),
         );
@@ -2759,7 +2695,6 @@ mod tests {
             ControlEvent::DesiredReceived {
                 desired,
                 canonical_bytes: canonical,
-                core_remaining_ms: BTreeMap::new(),
             },
             clock.now(),
         );
@@ -2857,7 +2792,6 @@ mod tests {
             ControlEvent::DesiredReceived {
                 desired,
                 canonical_bytes: canonical,
-                core_remaining_ms: BTreeMap::new(),
             },
             clock.now(),
         );
@@ -2897,7 +2831,6 @@ mod tests {
             ControlEvent::DesiredReceived {
                 desired,
                 canonical_bytes: canonical,
-                core_remaining_ms: BTreeMap::new(),
             },
             clock.now(),
         );
@@ -2969,7 +2902,6 @@ mod tests {
             ControlEvent::DesiredReceived {
                 desired,
                 canonical_bytes: canonical,
-                core_remaining_ms: BTreeMap::new(),
             },
             clock.now(),
         );
@@ -3069,7 +3001,6 @@ mod tests {
             ControlEvent::DesiredReceived {
                 desired,
                 canonical_bytes: canonical,
-                core_remaining_ms: BTreeMap::new(),
             },
             clock.now(),
         );
@@ -3122,7 +3053,6 @@ mod tests {
             ControlEvent::DesiredReceived {
                 desired: withdraw,
                 canonical_bytes: withdraw_canonical,
-                core_remaining_ms: BTreeMap::new(),
             },
             clock.now(),
         );

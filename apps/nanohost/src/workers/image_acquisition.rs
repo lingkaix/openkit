@@ -6851,9 +6851,6 @@ mod tests {
             HostObjectKind::Image,
             AttemptOp::StartObject,
             spec,
-            budget,
-            now,
-            deadline_at,
             ctx,
             None,
         );

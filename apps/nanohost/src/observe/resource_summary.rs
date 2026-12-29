@@ -132,9 +132,6 @@ where
         crate::contract::HostObjectKind::Sandbox,
         crate::exec_core::AttemptOp::StartObject,
         serde_json::Value::Null,
-        crate::exec_core::OwnerBudget::new(ctx.remaining().as_millis().max(1) as u64, None, None),
-        std::time::Instant::now(),
-        ctx.deadline_at(),
         ctx.clone(),
         None,
     );

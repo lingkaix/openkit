@@ -653,7 +653,6 @@ struct ManagedObject {
     spec: Value,
     spec_canonical: String,
     admitted_order: u64,
-    admitted_at_ms: u64,
     /// Single release deadline anchored at the first valid withdrawal (`want >= Absent`),
     /// preserved across T13/T19/T22 (Delta 1 D5, H-P1).
     release_deadline_ms: Option<u64>,
@@ -967,11 +966,6 @@ impl HostKernel {
         Some((obj.want, is_cancelling, deadline_ms))
     }
 
-    /// Returns the kernel admission timestamp in ms for `id`.
-    pub(super) fn object_admitted_at_ms(&self, id: &str) -> Option<u64> {
-        self.objects.get(id).map(|obj| obj.admitted_at_ms)
-    }
-
     /// Returns the object kind stored by the kernel for `id` (H-P3).
     pub(super) fn object_kind(&self, id: &str) -> Option<HostObjectKind> {
         self.objects.get(id).map(|obj| obj.kind)
@@ -1020,12 +1014,9 @@ impl HostKernel {
             .is_some_and(|obj| self.matches_stop_target(obj, proof))
     }
 
-    /// Applies a `DesiredReceived` snapshot with optional per-object Core remaining budgets and
-    /// driver-owned read-only receipt index (U2 / U8).
     pub(super) fn decide_desired_with_budgets(
         &mut self,
         desired: HostDesiredSet,
-        core_remaining_ms: &BTreeMap<String, u64>,
         now_ms: u64,
         receipt_index: &impl SettledStopLookup,
     ) -> (Vec<KernelAction>, Vec<String>) {
@@ -1035,7 +1026,6 @@ impl HostKernel {
         let mut actions = Vec::new();
         let withdrawn_ids = match self.handle_desired(
             desired,
-            core_remaining_ms,
             now_ms,
             receipt_index,
             &mut actions,
@@ -1159,33 +1149,6 @@ impl HostKernel {
                 desired,
                 canonical_bytes: _,
             } => {
-                let empty_budgets = BTreeMap::new();
-                match self.handle_desired(
-                    desired,
-                    &empty_budgets,
-                    now_ms,
-                    receipt_index,
-                    &mut actions,
-                ) {
-                    DesiredAccept::Rejected => return Vec::new(),
-                    DesiredAccept::Conflict => {
-                        // U2: equal-revision conflict reports Ending without running T24 or scheduling.
-                        if self.dirty && self.connected && !self.exchange_in_flight {
-                            actions.push(KernelAction::SendExchange);
-                        }
-                        return actions;
-                    }
-                    DesiredAccept::Accepted { .. } => {}
-                }
-                self.exchange_in_flight = false;
-                self.last_review_at_ms = now_ms;
-                self.schedule(now_ms, receipt_index, &mut actions);
-                if self.generation_ended {
-                    return actions;
-                }
-                if self.dirty && self.connected && !self.exchange_in_flight {
-                    actions.push(KernelAction::SendExchange);
-                }
             }
             KernelEvent::Tick => {
                 // Late ticks process overdue deadlines without ending the Host generation.
@@ -1795,7 +1758,6 @@ impl HostKernel {
     fn handle_desired(
         &mut self,
         desired: HostDesiredSet,
-        core_remaining_ms: &BTreeMap<String, u64>,
         now_ms: u64,
         receipt_index: &impl SettledStopLookup,
         actions: &mut Vec<KernelAction>,
@@ -1955,10 +1917,6 @@ impl HostKernel {
                         let order = self.next_admitted_order;
                         self.next_admitted_order += 1;
                         let base_budget_ms = Self::admission_budget_ms(entry.kind, &entry.spec);
-                        let effective_ms = core_remaining_ms
-                            .get(&entry.id)
-                            .copied()
-                            .map_or(base_budget_ms, |core| base_budget_ms.min(core));
                         let deadline_ms = now_ms.saturating_add(effective_ms);
                         let (phase, lineage) = if entry.kind == HostObjectKind::Sandbox {
                             match self.bind_sandbox_request_ids(
@@ -2019,7 +1977,6 @@ impl HostKernel {
                                 spec: entry.spec,
                                 spec_canonical,
                                 admitted_order: order,
-                                admitted_at_ms: now_ms,
                                 release_deadline_ms: None,
                                 phase,
                                 standing_pools: Vec::new(),
@@ -2064,7 +2021,6 @@ impl HostKernel {
                                 spec: entry.spec,
                                 spec_canonical,
                                 admitted_order: order,
-                                admitted_at_ms: now_ms,
                                 release_deadline_ms: None,
                                 phase,
                                 standing_pools: Vec::new(),
@@ -2092,12 +2048,6 @@ impl HostKernel {
                     }
                     match entry.want {
                         HostObjectWant::Run => {
-                            if let Some(&core_rem) = core_remaining_ms.get(&entry.id)
-                                && let ObjectPhaseState::Queued { deadline_ms, .. } =
-                                    &mut existing.phase
-                            {
-                                *deadline_ms = (*deadline_ms).min(now_ms.saturating_add(core_rem));
-                            }
                             // I10: T06 revocation (`start_allowed = false`) is permanent for this ID.
                         }
                         HostObjectWant::Absent => {
@@ -3379,9 +3329,6 @@ impl HostKernel {
             } else {
                 (Vec::new(), pools)
             };
-            let deadline_ms = now_ms
-                .saturating_add(Self::admission_budget_ms(kind, &spec))
-                .min(queued_deadline_ms);
             let step = crate::contract::Contract::spec_operation_tag(kind, &spec).to_string();
             let exec_id = self.allocate_exec_id(&id);
             if let Some(obj) = self.objects.get_mut(&id) {

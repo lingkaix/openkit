@@ -51,9 +51,6 @@ pub struct AttemptGrant {
     pub kind: HostObjectKind,
     pub op: AttemptOp,
     pub spec: Value,
-    pub budget: OwnerBudget,
-    pub admitted_at: Instant,
-    pub deadline_at: Instant,
     pub ctx: ExecCtx,
     pub sandbox_facts: Option<SandboxFacts>,
     pub material_scope: MaterialRevocationScope,
@@ -61,15 +58,11 @@ pub struct AttemptGrant {
 }
 
 impl AttemptGrant {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn new_admitted(
         key: AttemptKey,
         kind: HostObjectKind,
         op: AttemptOp,
         spec: Value,
-        budget: OwnerBudget,
-        admitted_at: Instant,
-        deadline_at: Instant,
         ctx: ExecCtx,
         sandbox_facts: Option<SandboxFacts>,
         material_scope: MaterialRevocationScope,
@@ -79,9 +72,6 @@ impl AttemptGrant {
             kind,
             op,
             spec,
-            budget,
-            admitted_at,
-            deadline_at,
             ctx,
             sandbox_facts,
             material_scope,
@@ -1811,9 +1801,6 @@ mod tests {
             HostObjectKind::Transfer,
             AttemptOp::StartObject,
             json!({}),
-            budget,
-            admitted_at,
-            deadline_at,
             ctx,
             None,
         )

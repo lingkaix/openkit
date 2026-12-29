@@ -698,7 +698,6 @@ pub(crate) fn desired(
         ControlEvent::DesiredReceived {
             desired,
             canonical_bytes,
-            core_remaining_ms: BTreeMap::new(),
         },
         now,
     )
@@ -816,9 +815,7 @@ pub(crate) struct DispatchedAttempt {
     pub kind: HostObjectKind,
     pub op: AttemptOp,
     pub spec: Value,
-    pub deadline_at: std::time::Instant,
     pub ctx: crate::exec_core::ExecCtx,
-    pub budget_ms: u64,
 }
 
 impl From<&AttemptGrant> for DispatchedAttempt {
@@ -828,9 +825,7 @@ impl From<&AttemptGrant> for DispatchedAttempt {
             kind: grant.kind,
             op: grant.op,
             spec: grant.spec.clone(),
-            deadline_at: grant.deadline_at,
             ctx: grant.ctx.clone(),
-            budget_ms: grant.budget.effective_budget_ms(),
         }
     }
 }

@@ -7744,7 +7744,6 @@ mod tests {
             ControlEvent::DesiredReceived {
                 desired,
                 canonical_bytes: canonical,
-                core_remaining_ms: Default::default(),
             },
             clock.now(),
         );

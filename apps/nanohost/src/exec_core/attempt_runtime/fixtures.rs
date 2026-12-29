@@ -1,8 +1,6 @@
 //! Test-only fixtures for `exec_core::attempt_runtime`.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use std::time::Instant;
-
 use serde_json::Value;
 
 use crate::contract::HostObjectKind;
@@ -13,15 +11,11 @@ use super::{
 };
 
 impl AttemptGrant {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn for_unit_test(
         key: AttemptKey,
         kind: HostObjectKind,
         op: AttemptOp,
         spec: Value,
-        budget: OwnerBudget,
-        admitted_at: Instant,
-        deadline_at: Instant,
         ctx: ExecCtx,
         sandbox_facts: Option<SandboxFacts>,
     ) -> Self {
@@ -30,9 +24,6 @@ impl AttemptGrant {
             kind,
             op,
             spec,
-            budget,
-            admitted_at,
-            deadline_at,
             ctx,
             sandbox_facts,
             material_scope: MaterialRevocationScope::standalone(),
