@@ -12,6 +12,7 @@ import { chmod, mkdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/pr
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import {
   applyStagedFilesystemChanges,
   buildFilesystemWorkspaceChangeSet,
@@ -2535,6 +2536,21 @@ async function applyDurabilityFixture(
 }
 
 describe('filesystem publication durability', () => {
+  it('keeps the applied target and rollback data when persistence reports an unknown commit', async () => {
+    const f = await createChangedFileFixture('commit-unknown', 'after\n');
+    const error = new ControlStoreWorkerError('commit-unknown', 'unknown');
+    const rollback = rollbackRootFor(f.stagingRoot, 'swr_durability');
+    try {
+      await expect(applyDurabilityFixture(f, () => Promise.reject(error))).rejects.toBe(error);
+      expect(readFileSync(join(f.targetRoot, 'notes.txt'), 'utf8')).toBe('after\n');
+      expect(existsSync(join(rollback, 'ready.json'))).toBe(true);
+      expect(readFileSync(join(rollback, 'files', 'notes.txt'), 'utf8')).toBe('base\n');
+    } finally {
+      for (const path of [f.targetRoot, f.workerRoot, f.stagingRoot])
+        await rm(path, { recursive: true, force: true });
+    }
+  });
+
   it('syncs complete rollback data and copied replacement bytes before either rename and both parents afterward', async () => {
     const f = await createChangedFileFixture('durable', 'after\n');
     publication.events.length = 0;
