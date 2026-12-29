@@ -1,14 +1,3 @@
-import {
-  closeSync,
-  existsSync,
-  fsyncSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  writeSync,
-} from 'node:fs';
-import { dirname, join } from 'node:path';
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
   LIGHT_APP_KERNEL_FORMAT_VERSION,
@@ -77,33 +66,6 @@ export function openExistingAppDb(dataRoot: string, workspaceId: string, appId: 
   } catch (error) {
     sqlite.close();
     throw error;
-  }
-}
-
-/**
- * Durably writes exact UTF-8 or binary bytes and fsyncs the file plus its directory.
- *
- * @param path Destination path.
- * @param contents Exact UTF-8 text or binary bytes.
- */
-export function writeDurableFile(path: string, contents: string | Buffer): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const fd = openSync(path, 'wx');
-  try {
-    const bytes = typeof contents === 'string' ? Buffer.from(contents, 'utf8') : contents;
-    let offset = 0;
-    while (offset < bytes.length) {
-      offset += writeSync(fd, bytes, offset, bytes.length - offset);
-    }
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  const directoryFd = openSync(dirname(path), 'r');
-  try {
-    fsyncSync(directoryFd);
-  } finally {
-    closeSync(directoryFd);
   }
 }
 
