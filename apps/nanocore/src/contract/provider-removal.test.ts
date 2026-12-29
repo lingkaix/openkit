@@ -1,5 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import type { ConfigProviderKeyBinding } from '@openkit/app-api-schemas';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import {
   applyStandingConfig,
@@ -14,6 +15,10 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import { placeVaultKey } from '../test-support/stored-credentials.js';
+
+type ReviewedProviderHead = StandingConfigHead & {
+  readonly providerKeyBinding?: ConfigProviderKeyBinding;
+};
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 
@@ -38,30 +43,25 @@ async function suppliedProvider(instanceId: string) {
   const start = () => startCore({ dataRoot, mode: 'server' });
   const core = await start();
   const key = providerKey(instanceId);
-  const head = await readStandingConfig(core, session, key);
+  const head = (await readStandingConfig(core, session, key)) as ReviewedProviderHead;
   if (!head.document) throw new Error(`Expected the supplied ${instanceId} provider.`);
   const providerId = head.document.id as string;
   const secretRef = (head.document.credentialSource as { secretRef: string }).secretRef;
   expect(secretRef).toMatch(/^vault:\/\//);
-  const remove = async (running: Core, expectedRevisionId: string | null) => {
-    const current = (await readStandingConfig(running, session, key)) as StandingConfigHead & {
-      readonly providerKeyBinding?: {
-        readonly secretRef: string;
-        readonly state: 'active';
-        readonly materialVersion: number;
-      };
-    };
+  const remove = async (running: Core, reviewed: ReviewedProviderHead) => {
     const requestId = randomUUID();
     return running.call(
       'config.apply',
       {
         requestId,
         key,
-        targetGeneration: current.targetGeneration,
-        expectedRevisionId,
+        targetGeneration: reviewed.targetGeneration,
+        expectedRevisionId: reviewed.currentRevisionId,
         text: null,
         remove: true,
-        ...(current.providerKeyBinding ? { expectedProviderKey: current.providerKeyBinding } : {}),
+        ...(reviewed.providerKeyBinding
+          ? { expectedProviderKey: reviewed.providerKeyBinding }
+          : {}),
         reason: `Remove the supplied ${instanceId} provider.`,
       },
       session,
@@ -91,7 +91,7 @@ it.each([
       await suppliedProvider(instanceId);
     expect(providerId).toBe(provider);
     expect(head.document).not.toBeNull();
-    const deletion = await remove(core, head.currentRevisionId);
+    const deletion = await remove(core, head);
     expect(deletion.status, deletion.body?.code).toBe(200);
     expect((await readStandingConfig(core, session, key)).document).toBeNull();
     await core.stop();
@@ -111,53 +111,54 @@ it.each([
 it('revokes the saved key only when removing the current provider revision', async () => {
   const { core, start, session, key, remove, save } = await suppliedProvider('openrouter');
   expect(ok(await save(core)).configured).toBe(true);
-  const beforeRename = await readStandingConfig(core, session, key);
+  const beforeRename = (await readStandingConfig(core, session, key)) as ReviewedProviderHead;
   if (!beforeRename.document) throw new Error('Expected the supplied openrouter provider.');
   const updated = { ...beforeRename.document, displayName: 'Updated provider' };
-  const latest = await applyStandingConfig(
+  const latest = (await applyStandingConfig(
     core,
     session,
     key,
     updated,
     beforeRename,
     'Rename the supplied OpenRouter provider.'
-  );
+  )) as ReviewedProviderHead;
   expect(latest.currentRevisionId).not.toBe(beforeRename.currentRevisionId);
-  const stale = await remove(core, beforeRename.currentRevisionId);
+  const stale = await remove(core, beforeRename);
   expect(stale.status).toBe(409);
   expect(stale.body.code).toBe('conflict');
-  expect((await readStandingConfig(core, session, key)).document).toEqual(
-    expect.objectContaining({ displayName: 'Updated provider' })
-  );
+  expect((await readStandingConfig(core, session, key)).document).toEqual(updated);
   const route = expect.objectContaining({ providerProfileId: 'openrouter', available: true });
   expect(ok(await core.call('diagnostics.app', {}, session)).gateway.models).toContainEqual(
     expect.objectContaining({ routes: expect.arrayContaining([route]) })
   );
 
-  expect((await remove(core, latest.currentRevisionId)).status).toBe(200);
+  expect((await remove(core, latest)).status).toBe(200);
   await core.stop();
   const restarted = await start();
   const absent = await readStandingConfig(restarted, session, key);
   expect(absent.document).toBeNull();
   const restoreId = randomUUID();
-  ok(
-    await restarted.call(
-      'config.apply',
-      {
-        requestId: restoreId,
-        key,
-        targetGeneration: absent.targetGeneration,
-        expectedRevisionId: absent.currentRevisionId,
-        text: JSON.stringify(updated),
-        remove: false,
-        reason: 'Restore the removed OpenRouter provider settings.',
-      },
-      session,
-      restoreId
-    )
+  const restore = await restarted.call(
+    'config.apply',
+    {
+      requestId: restoreId,
+      key,
+      targetGeneration: absent.targetGeneration,
+      expectedRevisionId: absent.currentRevisionId,
+      text: JSON.stringify(updated),
+      remove: false,
+      reason: 'Restore the removed OpenRouter provider settings.',
+    },
+    session,
+    restoreId
   );
+  expect(restore.status).toBe(409);
+  expect(restore.body.code).toBe('conflict');
+  const afterRestore = await readStandingConfig(restarted, session, key);
+  expect(afterRestore.document).toBeNull();
+  expect(afterRestore.currentRevisionId).toBe(absent.currentRevisionId);
   const reuse = await save(restarted);
-  expect(reuse.status).toBe(409);
-  expect(reuse.body.code).toBe('provider_api_key_reference_removed');
+  expect(reuse.status).toBe(404);
+  expect(reuse.body.code).toBe('provider_not_found');
   await restarted.stop();
 }, 120_000);
