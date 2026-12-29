@@ -79,6 +79,14 @@ function inspectPackageSource(sourceFile, pkgName, errors) {
       );
     }
     if (
+      sourceFile.fileName === 'packages/app-api-schemas/src/goal.ts' &&
+      ts.isIdentifier(node) &&
+      node.text === 'optionalCardFields' &&
+      ts.isDeclarationName(node)
+    ) {
+      errors.push(`${sourceFile.fileName}: use GoalCardOptionalFields from Protocol retained.`);
+    }
+    if (
       (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
       node.moduleSpecifier &&
       ts.isStringLiteral(node.moduleSpecifier)

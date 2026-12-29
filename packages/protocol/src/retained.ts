@@ -67,6 +67,7 @@ export {
   GoalCardArchivedSchema,
   type GoalCardDisposition,
   GoalCardDispositionSchema,
+  GoalCardOptionalFields,
   GoalCardSchema,
   type GoalClaimedScope,
   GoalClaimedScopeSchema,

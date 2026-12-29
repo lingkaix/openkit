@@ -10,6 +10,7 @@ import {
 } from '@openkit/protocol';
 import {
   GoalBoardChangeOpSchema,
+  GoalCardOptionalFields,
   GoalCompletionCandidateSchema,
   GoalEvidenceSchema,
   GoalModeSchema,
@@ -226,7 +227,7 @@ export const GOAL_OPERATION_DEFINITIONS = {
       .object({
         ...command,
         description: text,
-        ...optionalCardFields,
+        ...GoalCardOptionalFields,
       })
       .strict(),
   },
@@ -243,7 +244,7 @@ export const GOAL_OPERATION_DEFINITIONS = {
         cardId: id,
         expectedRevision: revision,
         description: text,
-        ...optionalCardFields,
+        ...GoalCardOptionalFields,
       })
       .strict(),
   },

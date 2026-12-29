@@ -390,6 +390,25 @@ export const GoalCardSchema = z
   })
   .superRefine(refineGoalCardInvariants);
 
+/** Optional card inputs shared by direct commands and board changes, not saved card records. */
+export const GoalCardOptionalFields = {
+  boardOrder: z.number().int().optional(),
+  acceptanceCriteria: z.array(goalText).max(50).optional(),
+  line: goalLabel.nullable().optional(),
+  wave: goalLabel.nullable().optional(),
+  labels: z.array(goalLabel).max(20).optional(),
+  disposition: z.enum(['proposed', 'backlog', 'selected', 'parked']).optional(),
+  dispositionReason: goalText.nullable().optional(),
+  parentCardId: goalId.nullable().optional(),
+  dependsOn: z.array(goalId).max(50).optional(),
+  claimedScopes: z.array(GoalClaimedScopeSchema).max(50).optional(),
+  startAt: goalTimestamp.nullable().optional(),
+  dueAt: goalTimestamp.nullable().optional(),
+  dueAtRequired: z.boolean().optional(),
+  upstreamInputs: z.array(GoalUpstreamInputSchema).max(50).optional(),
+  designatedKnowledgePages: z.array(z.string().trim().min(1).max(512)).max(50).optional(),
+};
+
 /** Batched board change operation proposed at any time for approval or direct authorized edit. */
 export const GoalBoardChangeOpSchema = z.discriminatedUnion('op', [
   z
@@ -397,6 +416,7 @@ export const GoalBoardChangeOpSchema = z.discriminatedUnion('op', [
       op: z.literal('card.create'),
       tempId: goalId.optional(),
       description: goalText,
+      ...GoalCardOptionalFields,
     })
     .strict(),
   z
@@ -405,6 +425,7 @@ export const GoalBoardChangeOpSchema = z.discriminatedUnion('op', [
       cardId: goalId,
       expectedRevision: goalRevision,
       description: goalText.optional(),
+      ...GoalCardOptionalFields,
     })
     .strict(),
   z
