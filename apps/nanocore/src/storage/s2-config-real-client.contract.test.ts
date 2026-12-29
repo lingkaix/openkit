@@ -51,6 +51,7 @@ import { readWorkerConnectorSupply } from '../runtime/worker-supply.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { configStorageOperations } from '../storage-operations/config.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import { finishDeclaredShutdown } from '../test-support/declared-shutdown.js';
 import { openNotebook } from '../test-support/notebook.js';
 import { createTurnAdmission, pinTurnConfigRefs } from '../turns/turn-admission.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
@@ -81,11 +82,20 @@ import { workspaceTarget } from './workspace-target.js';
 const tempRoots: string[] = [];
 
 afterEach(async () => {
+  const failures: unknown[] = [];
   for (const root of tempRoots.splice(0)) {
-    await shutdownCoreStorageClient(root, { drain: true }).catch(() => undefined);
-    await shutdownFileWorker(500).catch(() => undefined);
-    rmSync(root, { recursive: true, force: true });
+    try {
+      await finishDeclaredShutdown(root, [
+        () => shutdownCoreStorageClient(root, { drain: true }),
+        () => shutdownFileWorker(500),
+      ]);
+      rmSync(root, { recursive: true, force: true });
+    } catch (error) {
+      failures.push(error);
+    }
   }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, 'Test root cleanup failed.');
 });
 
 /**
