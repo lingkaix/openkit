@@ -26,6 +26,7 @@ import {
 } from '@openkit/worker-protocol';
 import { selectAgent } from '../agents/selector.js';
 import { resolveAgentSetup } from '../agents/setup-resolver.js';
+import { scopeAuthorityFailure } from '../bootstrap/readiness.js';
 import { recoverWorkspaces } from '../bootstrap/workspace-recovery-walk.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
@@ -3318,7 +3319,11 @@ export function createWorkerTurnRunner(deps: {
     endTurn: safeEndTurn,
   });
   async function triggerReconcileUnreleasedSandboxes(): Promise<void> {
-    if (shutdown.aborted) return;
+    if (
+      shutdown.aborted ||
+      scopeAuthorityFailure(dataRoot, 'extension', 'nanohost')?.check === 'database'
+    )
+      return;
     if (reconcileAllInFlight) return reconcileAllInFlight;
     const run = (async () => {
       let hasPending = false;
@@ -8418,21 +8423,27 @@ export function createWorkerTurnRunner(deps: {
     },
 
     async recover() {
-      // Never swallow storage inventory failures as empty (A4).
-      const [openAttempts, openSandboxes, stoppedSandboxes] = await Promise.all([
-        listOpenWorkerAttemptsOffMain(dataRoot, shutdown),
-        listOpenExecutionSandboxesOffMain(dataRoot, shutdown),
-        listUnsettledStoppedSandboxesOffMain(dataRoot, shutdown),
-      ]);
+      const nanoHostHeld =
+        scopeAuthorityFailure(dataRoot, 'extension', 'nanohost')?.check === 'database';
+      // Never swallow storage inventory failures as empty (A4). Only a boot-proved database hold on
+      // extension:nanohost skips Host sandbox scans; unfinished Turns settle fail-closed as unknown.
+      const openAttempts = await listOpenWorkerAttemptsOffMain(dataRoot, shutdown);
+      const hostSandboxes = nanoHostHeld
+        ? null
+        : await Promise.all([
+            listOpenExecutionSandboxesOffMain(dataRoot, shutdown),
+            listUnsettledStoppedSandboxesOffMain(dataRoot, shutdown),
+          ]).then(([openSandboxes, stoppedSandboxes]) => ({
+            sandboxTurnIds: new Set(openSandboxes.flatMap(turnsOf)),
+            // A launch goes into one Sandbox only, so an attempt that was in a stopped one cannot start again.
+            stoppedAttemptIds: new Set(stoppedSandboxes.map((stopped) => stopped.attemptId)),
+          }));
       // Preserve ordered effective-attempt selection per Turn using the single shared busy predicate.
       const attemptByTurnId = new Map<string, (typeof openAttempts)[number]>();
       for (const openAttempt of openAttempts) {
         if (isBusyRefusalAttemptRow(openAttempt)) continue;
         attemptByTurnId.set(openAttempt.turnId, openAttempt);
       }
-      const sandboxTurnIds = new Set(openSandboxes.flatMap(turnsOf));
-      // A launch goes into one Sandbox only, so an attempt that was in a stopped one cannot start again.
-      const stoppedAttemptIds = new Set(stoppedSandboxes.map((stopped) => stopped.attemptId));
 
       await recoverWorkspaces(
         dataRoot,
@@ -8450,22 +8461,25 @@ export function createWorkerTurnRunner(deps: {
           for (const row of unfinished.turns) {
             const attempt = attemptByTurnId.get(row.turnId);
             const launched =
+              hostSandboxes === null ||
               row.status !== 'Queued' ||
               attempt?.disposition === 'accepted' ||
-              sandboxTurnIds.has(row.turnId) ||
-              (attempt !== undefined && stoppedAttemptIds.has(attempt.attemptId));
-            if (launched && attempt?.disposition === 'not_accepted') {
+              hostSandboxes.sandboxTurnIds.has(row.turnId) ||
+              (attempt !== undefined && hostSandboxes.stoppedAttemptIds.has(attempt.attemptId));
+            if (hostSandboxes !== null && launched && attempt?.disposition === 'not_accepted') {
               // The Worker never got its Turn. Core may have stopped before the Host made a Sandbox,
               // so this ending does not name a package.
-              await updateWorkerAttemptOffMain(
-                dataRoot,
-                {
-                  kind: 'closing',
-                  attemptId: attempt.attemptId,
-                  terminalCause: 'core_restarted_before_launch',
-                },
-                shutdown
-              ).catch(() => {});
+              if (attempt.phase === 'open') {
+                await updateWorkerAttemptOffMain(
+                  dataRoot,
+                  {
+                    kind: 'closing',
+                    attemptId: attempt.attemptId,
+                    terminalCause: 'core_restarted_before_launch',
+                  },
+                  shutdown
+                );
+              }
               await safeEndTurn(row.workspaceId, row.turnId, {
                 outcome: 'failed',
                 completedAt: new Date().toISOString(),
@@ -8478,7 +8492,7 @@ export function createWorkerTurnRunner(deps: {
               // The cleanup of the Worker can have closed its attempt before the Turn ended.
               const launch = attempt ?? (await readEffectiveLaunchOffMain(dataRoot, row, shutdown));
               const { launchId, inputRef: packageSnapshotId } = launch ?? {};
-              if (launch && launchId && packageSnapshotId) {
+              if (hostSandboxes !== null && launch && launchId && packageSnapshotId) {
                 const { attemptId, requestId } = launch;
                 const { threadId, turnId } = row;
                 const worker = { workspaceId, threadId, turnId, attemptId, launchId };
@@ -8489,7 +8503,7 @@ export function createWorkerTurnRunner(deps: {
                 );
                 if (isKept) continue;
               }
-              // Core restarted while a Worker was running: outcome is unknown, project as interrupted (A3 / T11-T13)!
+              // Core restarted while a Worker was running (or Host store is held): outcome is unknown, project as interrupted (A3 / T11-T13)!
               if (attempt && attempt.phase === 'open') {
                 await updateWorkerAttemptOffMain(
                   dataRoot,
@@ -8500,11 +8514,14 @@ export function createWorkerTurnRunner(deps: {
                     terminalCause: 'core_restarted_during_execution',
                   },
                   shutdown
-                ).catch(() => {});
+                );
               }
               const error = {
                 code: 'worker_outcome_unknown',
-                message: 'Core restarted while the Worker was running; its outcome is unknown.',
+                message:
+                  hostSandboxes === null
+                    ? 'Core restarted while the Host store was unavailable; the Worker outcome is unknown.'
+                    : 'Core restarted while the Worker was running; its outcome is unknown.',
               };
               await safeEndTurn(row.workspaceId, row.turnId, {
                 outcome: 'interrupted',
@@ -8640,6 +8657,12 @@ export function createWorkerTurnRunner(deps: {
         }
       );
 
+      if (hostSandboxes === null) {
+        preparingBeforePlacementTurns.clear();
+        rebuildWorkspaceRing();
+        return;
+      }
+
       // The walk above reads one Workspace after the other. The Turns get their places in the order in
       // which Core admitted them, which is the order of this list.
       const inOrder = await listOpenWorkerAttemptsOffMain(dataRoot, shutdown);
@@ -8733,7 +8756,7 @@ export function createWorkerTurnRunner(deps: {
       // An attempt that no Worker got can outlive its Turn. Without a Sandbox nobody else closes it.
       const withSandbox = new Set([
         ...postTurnSandboxes.flatMap(membersHeldBy).map((member) => member.attemptId),
-        ...stoppedAttemptIds,
+        ...hostSandboxes.stoppedAttemptIds,
       ]);
       for (const { workspaceId, threadId, turnId, attemptId, disposition } of inOrder) {
         if (disposition !== 'not_accepted' || withSandbox.has(attemptId)) continue;

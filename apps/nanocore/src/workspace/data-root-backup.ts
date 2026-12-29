@@ -198,11 +198,27 @@ export async function sealDataRootBackup({
   return { manifest, checkedFiles: contentInventory.map((entry) => entry.path) };
 }
 
+/**
+ * Verifies a backup's Core database baseline before verification or restore touches any target,
+ * classifying proved ledger version mismatches through `backupVersionMismatchMessage` while
+ * preserving native causes, marker/pre-spine refusals, local damage, and scratch errors.
+ */
+export async function verifyBackupCoreBaseline(backupRoot: string): Promise<void> {
+  try {
+    await verifyExistingCoreBaseline(backupRoot, { requireS2Spine: true, kind: 'backup' });
+  } catch (error) {
+    if (backupVersionMismatchMessage(error) !== null) {
+      throw new DatabaseNotAdmittedError(CORE_DB_BACKUP_PATH, { cause: error });
+    }
+    throw error;
+  }
+}
+
 /** Checks a stored backup as a restore does, without changing it. */
 export async function verifyDataRootBackup(backupRoot: string): Promise<VerifiedDataRootBackup> {
   const verified = await verifyDataRootInventory(backupRoot);
   assertEarlierReleaseRootRefused(backupRoot, 'backup');
-  await verifyExistingCoreBaseline(backupRoot, { requireS2Spine: true, kind: 'backup' });
+  await verifyBackupCoreBaseline(backupRoot);
   await assertDatabasesAdmitted(backupRoot, verified.manifest.contentInventory, 'verify');
   return verified;
 }
