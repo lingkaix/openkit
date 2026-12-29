@@ -1,5 +1,8 @@
 import type { Thread } from '@openkit/protocol';
-import { readThreadRow } from '../history/history-records.js';
+import { hasExecutingRequest } from '../history/gate-records.js';
+import type { HistoryReader } from '../history/history-events.js';
+import { readActiveTurnRow, readThreadRow } from '../history/history-records.js';
+import { readThreadExecutionBarrierInTx } from '../runtime/execution-barrier.js';
 import {
   StorageOperationRefusalError,
   type StorageReadTx,
@@ -9,6 +12,7 @@ import {
   type GoalRow,
   goalState,
   isOpenGoal,
+  readAgent,
   readGoal,
   readGoalOfThread,
 } from '../storage/lifecycle-bindings-agents.js';
@@ -16,10 +20,17 @@ import {
   isTaskEnded,
   readTask,
   type TaskRow,
+  type TaskSettlementEvidence,
   taskAgent,
 } from '../storage/lifecycle-bindings-tasks.js';
 import { mayReadThreadRecord, type StorageCaller } from '../storage/storage-caller.js';
-import { readTaskLink, readTaskLinks } from './goal-cards.js';
+import {
+  isCardArchived,
+  isCardClosed,
+  readTaskLink,
+  readTaskLinks,
+  tryReadCard,
+} from './goal-cards.js';
 import { isThreadAvailableOnGoalInTx } from './goal-evidence.js';
 
 /*
@@ -43,6 +54,144 @@ function requireTask(tx: StorageReadTx, workspaceId: string, threadId: string): 
       stage: 'load',
     });
   return task;
+}
+
+/** Combined Workspace and Execution work-state verdict owned here for one Goal Task. */
+export interface TaskWorkState {
+  readonly terminal: boolean;
+  readonly hasLiveWork: boolean;
+  readonly hasHeldClaims: boolean;
+  readonly unknown: boolean;
+  readonly settleEvidence: TaskSettlementEvidence | null;
+}
+
+/**
+ * Single Goal Task work-state owner: joins Workspace facts (Task, Agent, Turn, executing Gate)
+ * with Execution's cleanup barrier (`readThreadExecutionBarrierInTx`).
+ */
+export function readTaskWorkState(
+  reader: HistoryReader,
+  task: TaskRow,
+  options?: {
+    readonly onProofUnavailable?: 'throw' | 'unknown' | undefined;
+    readonly includeExecutionForTerminal?: boolean | undefined;
+  }
+): TaskWorkState {
+  const { tx, owner } = reader;
+  const { workspaceId, threadId, dbGeneration, state } = task.fact;
+  const terminal = isTaskEnded(task);
+  const onProofUnavailable = options?.onProofUnavailable ?? 'throw';
+  if (terminal && !options?.includeExecutionForTerminal) {
+    return {
+      terminal: true,
+      hasLiveWork: false,
+      hasHeldClaims: false,
+      unknown: false,
+      settleEvidence: null,
+    };
+  }
+  const hasTurn = !terminal && readActiveTurnRow(tx, owner, threadId) !== null;
+  const hasGate = !terminal && hasExecutingRequest(tx, threadId);
+  const workspaceBusy = hasTurn || hasGate;
+  if (
+    onProofUnavailable === 'unknown' &&
+    reader.coreTx === undefined &&
+    !reader.nanohostUnavailable
+  ) {
+    if (terminal) {
+      return {
+        terminal: true,
+        hasLiveWork: false,
+        hasHeldClaims: task.fact.cleanup_unresolved,
+        unknown: false,
+        settleEvidence: null,
+      };
+    }
+    const busy = workspaceBusy || state === 'Stopping';
+    return {
+      terminal: false,
+      hasLiveWork: busy,
+      hasHeldClaims: busy,
+      unknown: false,
+      settleEvidence: null,
+    };
+  }
+  const mode = reader.restoreExecutionMode ?? 'live';
+  const barrier = readThreadExecutionBarrierInTx(reader, {
+    workspaceId,
+    dbGeneration,
+    threadId,
+    now: reader.now ?? new Date().toISOString(),
+    mode,
+    onProofUnavailable,
+  });
+  if (terminal) {
+    return {
+      terminal: true,
+      hasLiveWork: false,
+      hasHeldClaims: barrier.hasHeldClaims,
+      unknown: barrier.status === 'unknown',
+      settleEvidence: null,
+    };
+  }
+  const unknown = barrier.status === 'unknown';
+  const hasLiveWork = workspaceBusy || barrier.hasLiveWork || state === 'Stopping';
+  const agentStopped = readAgent(tx, taskAgent(task))?.fact.state === 'Stopped';
+  let settleEvidence: TaskSettlementEvidence | null = null;
+  if (state === 'Stopping' && agentStopped && !workspaceBusy && !unknown) {
+    if (mode === 'whole-deployment-restore') {
+      settleEvidence = { kind: 'whole-deployment-restore', unresolvedIds: barrier.unresolvedIds };
+    } else if (barrier.status === 'clean' || barrier.status === 'quarantined') {
+      settleEvidence = {
+        kind: 'live',
+        status: barrier.status,
+        unresolvedIds: barrier.unresolvedIds,
+      };
+    }
+  }
+  return {
+    terminal: false,
+    hasLiveWork,
+    hasHeldClaims: workspaceBusy || barrier.hasHeldClaims,
+    unknown,
+    settleEvidence,
+  };
+}
+
+/** True when a non-terminal Task still has live Workspace work, Execution claims, or is Stopping. */
+export function taskHasLiveWork(
+  reader: HistoryReader,
+  task: TaskRow,
+  options?: { readonly onProofUnavailable?: 'throw' | 'unknown' | undefined }
+): boolean {
+  return readTaskWorkState(reader, task, options).hasLiveWork;
+}
+
+/** True when a card cannot be archived: live/stopping/unproved Task work or any pending Gate. */
+export function cardHasBlockingWorkForArchive(
+  reader: HistoryReader,
+  goal: GoalKey,
+  cardId: string
+): boolean {
+  const links = readTaskLinks(reader.tx, goal.goalId).filter((link) => link.cardId === cardId);
+  for (const { threadId } of links) {
+    const task = requireTask(reader.tx, goal.workspaceId, threadId);
+    if (!isTaskEnded(task) && taskHasLiveWork(reader, task)) return true;
+    if (
+      reader.tx.get(
+        `SELECT 1 FROM pending_requests WHERE workspace_id = ? AND thread_id = ? AND state = 'pending' LIMIT 1`,
+        goal.workspaceId,
+        threadId
+      ) !== undefined
+    )
+      return true;
+  }
+  return false;
+}
+
+/** Verified settlement evidence when a Stopping Task can enter K5/K6/K7 now, or null while waiting. */
+export function taskCanSettle(reader: HistoryReader, task: TaskRow): TaskSettlementEvidence | null {
+  return readTaskWorkState(reader, task).settleEvidence;
 }
 
 /** The Tasks of a Goal that have not ended, or those of one of its cards. */
@@ -80,6 +229,8 @@ export function whyNoTaskWork(
   const link = readTaskLink(tx, threadId);
   if (!link) return null;
   if (requireTask(tx, workspaceId, threadId).fact.state !== 'Active') return 'task_ended';
+  const card = tryReadCard(tx, link.goalId, link.cardId)?.record;
+  if (!card || isCardClosed(card) || isCardArchived(card) || card.stopping) return 'task_ended';
   const goal = readGoal(tx, { workspaceId, goalId: link.goalId });
   return goal && goalState(goal) === 'Active' ? null : 'goal_not_active';
 }

@@ -634,6 +634,16 @@ export const GoalViewSchema = z.object({
       exactIntent: z.record(z.string(), z.unknown()),
     })
   ),
+  /** Read-only summary when a Goal ended with unconfirmed Worker cleanup (zero Host or Sandbox IDs). */
+  cleanupSummary: z
+    .strictObject({
+      unconfirmedWorkerCount: z.number().int().positive(),
+      requestedEnd: z.enum(['cancelled', 'accepted', 'failed']).optional(),
+      requestedByActorId: UserIdSchema.optional(),
+      requestedAt: goalTimestamp.optional(),
+      cleanupStillHeld: z.boolean(),
+    })
+    .optional(),
   board: z
     .object({
       cardStates: z.record(

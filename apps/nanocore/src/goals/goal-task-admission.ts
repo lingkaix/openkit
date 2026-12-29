@@ -83,7 +83,7 @@ export function assertGoalTaskVisibilityBoundaryInTx(
 
 /** A person's follow-up and a Worker outcome start a new Turn without a Coordinator handoff. */
 export function continueGoalTask(
-  { tx, coreTx, now, contentRoot }: HistoryWriter,
+  { tx, coreTx, nanohostTx, nanohostUnavailable, dataRoot, now, contentRoot }: HistoryWriter,
   workspaceId: string,
   threadId: string,
   turnId: string,
@@ -107,6 +107,11 @@ export function continueGoalTask(
     role: link.role,
     ...(contentRoot ? { contentRoot } : {}),
     caller,
+    coreTx,
+    nanohostTx,
+    nanohostUnavailable,
+    dataRoot,
+    now,
   });
   const attempt = {
     dependencies: link.dependencies,

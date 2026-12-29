@@ -211,7 +211,9 @@ const conversations: WorkspaceRecords = {
   // Nothing that ran when the backup was made still runs. What it did outside stays unknown.
   restore: ({ copy, replaced, now, restoredBy, interruptedTurnIds }) => {
     const writer = { ...historyOf(copy), tx: copy.tx, now, requestId: null };
-    interruptedTurnIds.push(...settleRestoredWork(writer, copy.workspaceId, restoredBy.userId));
+    interruptedTurnIds.push(
+      ...settleRestoredWork(writer, copy.workspaceId, restoredBy.userId, 'single-workspace-restore')
+    );
     if (
       replaced?.isReadable(conversations.name) &&
       hasTurnFeedbackTableInTx(copy.tx) &&

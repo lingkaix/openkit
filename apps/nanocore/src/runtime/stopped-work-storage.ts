@@ -41,6 +41,10 @@ import {
 import type { ApprovedStorageRefusalCode } from '../storage/storage-refusals.js';
 import { ControlCoreSharingActorSchema } from '../storage/workspace-sharing-codecs.js';
 import { listUnfinishedDeletions } from '../storage-operations/workspace.js';
+import {
+  type ExecutionAttemptSummary as AttemptRow,
+  heldClaimsOfAttempt,
+} from './execution-barrier.js';
 import { closeAttemptRow, hasSandboxReleaseHandoff } from './execution-turn-storage-ops.js';
 import { readOpenInstructions } from './turn-steer-obligation-operations.js';
 
@@ -65,17 +69,6 @@ function parse<T extends z.ZodType>(schema: T, payload: unknown, check: string):
 }
 
 // --- One stopped attempt ---------------------------------------------------------------------------
-
-interface AttemptRow {
-  readonly attemptId: string;
-  readonly workspaceId: string;
-  readonly threadId: string;
-  readonly turnId: string;
-  readonly launchId: string | null;
-  readonly phase: 'open' | 'closing' | 'closed';
-  readonly disposition: 'not_accepted' | 'accepted' | 'unknown';
-  readonly terminalCause: string | null;
-}
 
 const ATTEMPT_COLUMNS = `attempt_id AS attemptId, workspace_id AS workspaceId, thread_id AS threadId,
   turn_id AS turnId, launch_id AS launchId, phase, disposition, terminal_cause AS terminalCause`;
@@ -108,37 +101,17 @@ function abandonmentOf(
   attempt: AttemptRow
 ): { readonly choice: AttemptAbandonment; readonly held: HeldClaims } {
   const { attemptId, turnId, threadId, launchId, phase, disposition, terminalCause } = attempt;
-  const sandboxes =
-    host?.all<HeldClaims['sandboxes'][number]>(
-      `SELECT sandbox_runtime_id AS id, lifecycle_state AS state
-       FROM sandbox_runtime_records
-       WHERE lifecycle_state <> 'stopped'
-         AND (sandbox_runtime_id IN (
-                SELECT sandbox_incarnation FROM sandbox_participants
-                WHERE attempt_id = ? AND state <> 'disposed')
-              OR sandbox_binding_ref IN (
-                SELECT sandbox_binding_ref FROM worker_backend_sessions WHERE attempt_id = ?))
-       ORDER BY sandbox_runtime_id`,
-      attemptId,
-      attemptId
-    ) ?? [];
-  const volumes =
-    host?.all<HeldClaims['volumes'][number]>(
-      `SELECT storage_ref AS storageRef, state, revision
-       FROM worker_storage_bindings b
-       WHERE state IN ('attached', 'unknown')
-         AND (EXISTS (SELECT 1 FROM worker_storage_contributors c
-                      WHERE c.storage_ref = b.storage_ref
-                        AND c.attachment_generation = b.attachment_generation
-                        AND c.reservation_launch_id = ?)
-              OR EXISTS (SELECT 1 FROM sandbox_participants p
-                         WHERE p.storage_ref = b.storage_ref
-                           AND p.attachment_generation = b.attachment_generation
-                           AND p.attempt_id = ? AND p.state <> 'disposed'))
-       ORDER BY storage_ref`,
-      launchId,
-      attemptId
-    ) ?? [];
+  const claims = host
+    ? heldClaimsOfAttempt(host, attempt)
+    : { sandboxes: [], volumes: [], unlinkedSessionRefs: [] };
+  const sandboxesById = new Map<string, HeldClaims['sandboxes'][number]>();
+  for (const sb of claims.sandboxes) {
+    if (!sandboxesById.has(sb.id)) sandboxesById.set(sb.id, { id: sb.id, state: sb.state });
+  }
+  const sandboxes = [...sandboxesById.values()].sort((a, b) => (a.id < b.id ? -1 : 1));
+  const volumes: HeldClaims['volumes'] = claims.volumes
+    .filter(({ state }) => state === 'attached' || state === 'unknown')
+    .map(({ storageRef, state, revision }) => ({ storageRef, state, revision }));
   const areFilesCollected = sandboxes.some(({ id }) =>
     hasSandboxReleaseHandoff(core, id, attemptId)
   );

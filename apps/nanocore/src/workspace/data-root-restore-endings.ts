@@ -42,6 +42,7 @@ import { readPermissionDecisionRowV1 } from '../policy/retained-records-v1.js';
 import { checkPolicyDocument, UnavailablePolicyFeature } from '../policy/statements.js';
 import { restorePolicyHistoryInTx } from '../policy/work-policy-grants.js';
 import { pauseRestoredAutomations } from '../runtime/automation-storage-ops.js';
+import { nanoHostStoreStatusInCoreTx } from '../runtime/execution-barrier.js';
 import { settleRestoredSchedulerClaimsInTx } from '../runtime/execution-turn-storage-ops.js';
 import type { StorageReadTx } from '../storage/control-store.js';
 import {
@@ -529,20 +530,29 @@ export async function reconcileStagedRestoreEndings(input: {
   try {
     const stagedDeploymentId = readDataRootLayoutMarker(input.stagingRoot).deploymentId;
     // Inspect staged Core to learn which non-deleted Workspaces and Users exist in the backup.
-    const { stagedWorkspaces, stagedUserIds } = await withPrivateReadOnlyDatabase(
-      coreDbPath(input.stagingRoot),
-      (tx) => ({
-        stagedWorkspaces: selectCapturedWorkspaceRegistryRows((sql) =>
-          tx.all<CapturedWorkspaceRegistryRow>(sql)
-        ),
-        stagedUserIds: tx
-          .all<{ id: string }>('SELECT id FROM users ORDER BY id')
-          .map((row) => row.id),
-      }),
-      scratchParentDir
-    );
+    const { stagedWorkspaces, stagedUserIds, stagedNanoHostStatus } =
+      await withPrivateReadOnlyDatabase(
+        coreDbPath(input.stagingRoot),
+        (tx) => ({
+          stagedWorkspaces: selectCapturedWorkspaceRegistryRows((sql) =>
+            tx.all<CapturedWorkspaceRegistryRow>(sql)
+          ),
+          stagedUserIds: tx
+            .all<{ id: string }>('SELECT id FROM users ORDER BY id')
+            .map((row) => row.id),
+          stagedNanoHostStatus: nanoHostStoreStatusInCoreTx(tx, input.stagingRoot),
+        }),
+        scratchParentDir
+      );
     const stagedNanoHostPath = serverStoragePath(input.stagingRoot, 'nanohost');
-    const stagedHasNanoHost = await restoreFileStat(stagedNanoHostPath);
+    if (stagedNanoHostStatus === 'unavailable') {
+      throw new StorageOperationRefusalError('recovery_required', {
+        owner: 'Execution',
+        check: 'restore.staged-nanohost',
+        stage: 'load',
+      });
+    }
+    const stagedHasNanoHost = stagedNanoHostStatus === 'present';
 
     const unreadableOwners = new Map<string, string>();
     const unknownSuppressionOwnersSet = new Set<string>();
@@ -1146,19 +1156,40 @@ export async function reconcileStagedRestoreEndings(input: {
       revokedWorkspaceInvitations += wsResult.revokedWorkspaceInvitations;
       pausedAutomations += wsResult.paused;
       reportDisabledTargets(wsResult.disabledWsTargets, wsId, wsName ?? null, wsLabel);
-      // History settles captured work in its own transaction (A-STO-32).
-      const settledIds = withStagedDatabaseWrite(stagedWsDbPath, 'workspace', (tx) =>
-        settleRestoredWork(
-          {
-            tx,
-            owner: { kind: 'workspace', workspaceId: wsId },
-            contentRoot: join(stagedWsRoot, 'evidence', 'backend'),
-            now: nowIso,
-            requestId: null,
-          },
-          wsId,
-          restoreSystemActor
-        )
+      // History settles captured work in its own transaction with staged Execution views (A-STO-32).
+      const settledIds = await withPrivateReadOnlyDatabase(
+        coreDbPath(input.stagingRoot),
+        (stagedCoreTx) => {
+          const runSettle = (stagedHostTx?: StorageReadTx) =>
+            withStagedDatabaseWrite(stagedWsDbPath, 'workspace', (tx) =>
+              settleRestoredWork(
+                {
+                  tx,
+                  coreTx: stagedCoreTx,
+                  nanohostTx: stagedHostTx,
+                  dataRoot: input.stagingRoot,
+                  restoreExecutionMode: 'whole-deployment-restore',
+                  owner: { kind: 'workspace', workspaceId: wsId },
+                  contentRoot: join(stagedWsRoot, 'evidence', 'backend'),
+                  now: nowIso,
+                  requestId: null,
+                },
+                wsId,
+                restoreSystemActor,
+                'whole-deployment-restore'
+              )
+            );
+          return stagedHasNanoHost
+            ? withPrivateReadOnlyDatabase(
+                stagedNanoHostPath,
+                runSettle,
+                scratchParentDir,
+                SPLIT_STORAGE_JOURNALS.nanohost
+              )
+            : runSettle();
+        },
+        scratchParentDir,
+        'core'
       );
       settledRestoredTurns += settledIds.length;
     }

@@ -9,6 +9,7 @@ import type {
 import type { z } from 'zod';
 import { artifactOriginThread } from '../history/artifact-version-records.js';
 import { SELECT_GATE_COLUMNS } from '../history/gate-records.js';
+import type { HistoryReader } from '../history/history-events.js';
 import { listThreadTurnRows, readThreadRow } from '../history/history-records.js';
 import {
   StorageOperationRefusalError,
@@ -16,6 +17,7 @@ import {
 } from '../storage/core-write-operation-table.js';
 import type { GoalRow } from '../storage/lifecycle-bindings-agents.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
+import { isTaskEnded, readTask } from '../storage/lifecycle-bindings-tasks.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import {
   type GoalCard,
@@ -29,6 +31,7 @@ import { resolveCurrentGoalDelegation } from './goal-delegation.js';
 import { artifactHeadInfo } from './goal-evidence.js';
 import { goalResults, listGoalEntryItemsInTx } from './goal-results.js';
 import { returnAllowance } from './goal-retained-v1.js';
+import { readTaskWorkState, taskHasLiveWork, taskKey } from './goal-task-state.js';
 
 export type DerivedCardStatus = z.output<typeof GoalDerivedCardStatusSchema>;
 
@@ -430,6 +433,9 @@ export function checkGoalBoardInTx(
     readonly isAcceptedAvailable: (cardId: string) => boolean;
     readonly isInputAvailable: (pin: GoalUpstreamInput) => boolean;
     readonly isKnowledgePageAvailable: (pageRef: string) => boolean;
+    readonly execution?:
+      | Pick<HistoryReader, 'coreTx' | 'nanohostTx' | 'nanohostUnavailable' | 'dataRoot' | 'now'>
+      | undefined;
   }
 ): ProjectedGoalBoard {
   const {
@@ -442,10 +448,12 @@ export function checkGoalBoardInTx(
     isAcceptedAvailable,
     isInputAvailable,
     isKnowledgePageAvailable,
+    execution,
   } = options;
   const { goal } = row;
   const { workspaceId } = goal;
   const owner = { kind: 'workspace' as const, workspaceId };
+  const barrierReader: HistoryReader = { tx, ...execution, owner, contentRoot: null };
   const relations = validateCardRelations(cards);
   const delegation = resolveCurrentGoalDelegation(row, nowMs);
   const isCardVisible = (cardId: string): boolean => !visibleCardIds || visibleCardIds.has(cardId);
@@ -454,8 +462,15 @@ export function checkGoalBoardInTx(
     (link) => isCardVisible(link.cardId) && isThreadAvailable(link.threadId)
   );
   const activeLinkThreads = new Set<string>();
+  const unknownLinkThreads = new Set<string>();
   const pendingUserInputsByThread = new Map<string, readonly StoredGateRow[]>();
   for (const link of visibleLinks) {
+    const task = readTask(tx, taskKey(workspaceId, link.threadId));
+    if (task && !isTaskEnded(task)) {
+      const work = readTaskWorkState(barrierReader, task, { onProofUnavailable: 'unknown' });
+      if (work.unknown) unknownLinkThreads.add(link.threadId);
+      else if (work.hasLiveWork) activeLinkThreads.add(link.threadId);
+    }
     const pending = tx.all<StoredGateRow>(
       `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
        WHERE workspace_id = ? AND thread_id = ? AND state = 'pending' AND kind = 'user-input'`,
@@ -678,6 +693,10 @@ export function checkGoalBoardInTx(
       });
     }
     if (goal.paused !== null) blockedReasons.push('goal_paused');
+    if (goal.stopping) blockedReasons.push('goal_stopping');
+    else if (goal.disposition !== null) blockedReasons.push('goal_closed');
+    const hasUnknownWork = links.some((link) => unknownLinkThreads.has(link.threadId));
+    if (hasUnknownWork) blockedReasons.push('work_state_unknown');
 
     for (const link of links) {
       if (!readThreadRow(tx, owner, link.threadId)?.thread) {
@@ -705,13 +724,15 @@ export function checkGoalBoardInTx(
       }
     }
 
-    const status: DerivedCardStatus = activeLinks.some((link) => link.role === 'reviewer')
-      ? 'in_review'
-      : activeLinks.length > 0
-        ? 'running'
-        : blockedReasons.length > 0
-          ? 'blocked'
-          : 'ready';
+    const status: DerivedCardStatus = hasUnknownWork
+      ? 'blocked'
+      : activeLinks.some((link) => link.role === 'reviewer')
+        ? 'in_review'
+        : activeLinks.length > 0
+          ? 'running'
+          : blockedReasons.length > 0
+            ? 'blocked'
+            : 'ready';
     if (status === 'running' || status === 'in_review') activeScopedCards.push(card);
     cardStates[card.cardId] = { status, blockedReasons, returnCount, upstreamChanged };
   }
@@ -734,6 +755,8 @@ export function checkGoalBoardInTx(
   }
 
   if (
+    goal.disposition === null &&
+    !goal.stopping &&
     !hasHiddenOpenSelected &&
     openSelectedIds.length > 0 &&
     openSelectedIds.every(
@@ -766,6 +789,11 @@ export function assertDispatchAllowedByBoard(
     readonly role: 'worker' | 'reviewer';
     readonly contentRoot?: string;
     readonly caller?: StorageCaller | undefined;
+    readonly coreTx?: StorageReadTx | undefined;
+    readonly nanohostTx?: StorageReadTx | undefined;
+    readonly nanohostUnavailable?: boolean | undefined;
+    readonly dataRoot?: string | undefined;
+    readonly now?: string | undefined;
   }
 ): void {
   const { goal } = row;
@@ -835,8 +863,27 @@ export function assertDispatchAllowedByBoard(
     }
   }
 
+  const barrierReader: HistoryReader = {
+    tx,
+    coreTx: options.coreTx,
+    nanohostTx: options.nanohostTx,
+    nanohostUnavailable: options.nanohostUnavailable,
+    dataRoot: options.dataRoot,
+    now: options.now,
+    owner,
+    contentRoot: options.contentRoot ?? null,
+  };
   const activeCardIds = new Set<string>();
-  const activeTaskCount = 0;
+  let activeTaskCount = 0;
+  for (const link of links) {
+    const task = readTask(tx, taskKey(goal.workspaceId, link.threadId));
+    if (!task || isTaskEnded(task) || !taskHasLiveWork(barrierReader, task)) continue;
+    activeTaskCount += 1;
+    activeCardIds.add(link.cardId);
+    if (options.role === 'worker' && link.cardId === card.cardId && link.role === 'worker') {
+      throw new StorageOperationRefusalError('revision_conflict');
+    }
+  }
 
   if (
     goal.settings.maxConcurrentTasks !== null &&
