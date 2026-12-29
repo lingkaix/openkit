@@ -490,12 +490,7 @@ async function reserveFilesystemTarget(rootPath: string, identity: string): Prom
   filesystemTargetReservations.push(reservation);
   await Promise.all(blockers);
 
-  let released = false;
   return () => {
-    if (released) {
-      return;
-    }
-    released = true;
     settle();
     const index = filesystemTargetReservations.indexOf(reservation);
     if (index >= 0) {
@@ -1313,15 +1308,6 @@ async function restoreFilesystemRollback(
         continue;
       }
       const normalizedPath = normalizeRelativePath(changedPath.path);
-      if (!replacementPaths.includes(normalizedPath)) {
-        throw new z.ZodError([
-          {
-            code: 'custom',
-            message: `Filesystem rollback replacement is unproven: ${changedPath.path}`,
-            path: [],
-          },
-        ]);
-      }
       await replaceFileFromSource(
         backupPath,
         targetPath,
