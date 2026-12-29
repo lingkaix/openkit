@@ -2,11 +2,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -14,6 +16,7 @@ import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { parse } from 'yaml';
+import { REPO_CHECKS } from '../scripts/check-repo.mjs';
 import { coveragePlan, requireShardResults, runShard, shardPlan } from '../scripts/ci-l0-l2.mjs';
 import {
   coveredSuite,
@@ -43,7 +46,7 @@ test('execution inventory refuses missing and repeated files or cases', () => {
   );
 });
 
-test('the twenty-job plan preserves every owner and all six static tasks', () => {
+test('the twenty-job plan preserves every owner and runs each static obligation once', (t) => {
   const owners = testOwners(process.cwd());
   const plan = shardPlan();
   assert.equal(plan.length, 20);
@@ -54,6 +57,46 @@ test('the twenty-job plan preserves every owner and all six static tasks', () =>
     statics.map((s) => s.id),
     ['static']
   );
+  const tasks = [];
+  runShard('static', { execute: ([, , task]) => tasks.push(task) });
+  assert.deepEqual(tasks, ['check:repo', 'check:omni-validate', 'lint:rust', 'typecheck', 'build']);
+  const { scripts } = JSON.parse(readFileSync('package.json', 'utf8'));
+  assert.deepEqual(scripts['verify:l0-l2'].split(' && '), [
+    'pnpm run check:repo',
+    'pnpm lint:rust',
+    'pnpm typecheck',
+    'pnpm run test:ci',
+    'pnpm build',
+  ]);
+  assert.equal(
+    scripts['lint:rust'],
+    'bash scripts/test-env.sh any turbo run lint --filter=@openkit/nanohost --filter=@openkit/retrieval-kernel'
+  );
+  for (const path of ['apps/nanohost', 'packages/retrieval-kernel']) {
+    const { lint } = JSON.parse(readFileSync(join(path, 'package.json'), 'utf8')).scripts;
+    assert.match(lint, /^cargo fmt --check && .*\bclippy\b.* -- -D warnings$/u);
+  }
+  // The repository check supplies Biome and must refuse a missing lifecycle table.
+  const commands = REPO_CHECKS.map(({ command }) => command);
+  assert.deepEqual(
+    commands.filter((args) => args.includes('scripts/check-biome.mjs')),
+    [['node', 'scripts/check-biome.mjs', '.']]
+  );
+  const structure = commands.filter((args) => args.includes('scripts/check-structure.mjs'));
+  assert.equal(structure.length, 1);
+  const root = mkdtempSync(join(tmpdir(), 'static-lifecycle-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const dir of ['node_modules', 'packages'])
+    symlinkSync(join(process.cwd(), dir), join(root, dir), 'dir');
+  mkdirSync(join(root, 'scripts'));
+  for (const file of ['check-structure.mjs', 'check-lifecycle-contract.mjs'])
+    copyFileSync(join('scripts', file), join(root, 'scripts', file));
+  const result = spawnSync(process.execPath, structure[0].slice(1), {
+    cwd: root,
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /ENOENT.*lifecycle-contract\.json/u);
   for (const owner of owners) {
     const matches = plan.filter((s) => s.owners.includes(owner.name));
     const count =
