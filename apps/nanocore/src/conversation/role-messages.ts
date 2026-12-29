@@ -21,11 +21,13 @@ import {
 } from '../internal-agents/assistant-turn.js';
 import { uuidv5 } from '../lib/uuid.js';
 import { OperationError, projectOperationError } from '../operation-error.js';
+import { projectProductTurn } from '../turns/turn-error-presentation.js';
 import type { CheckedMessage } from './message-files.js';
 import {
   messageText,
   type PersonMessage,
-  requireResult,
+  requireCompletedResult,
+  settledNonCompletedResponse,
   submissionOf,
   wordsAndArtifacts,
 } from './person-message.js';
@@ -159,7 +161,9 @@ export function createRoleMessages(
         async (turn) => {
           if (isTurnRunning(turn))
             return acceptedTurnResponse(turn, workspaceId, request.targetRef);
-          const line = requireResult(turn);
+          if (turn.status !== 'completed')
+            return settledNonCompletedResponse(turn, workspaceId, request.targetRef);
+          const line = requireCompletedResult(turn);
           const answer =
             line.type === 'status' && line.causationId
               ? await getTurn(history, line.causationId)
@@ -178,18 +182,19 @@ export function createRoleMessages(
               'The answer to this message is missing. Inspect its Thread before a new request.',
               409
             );
+          const projected = projectProductTurn(answer);
           return {
             outcome: 'answered',
             explanation: 'The Knowledge Manager answered in its own Thread.',
-            turn: answer,
+            turn: projected,
             item,
             handoff: null,
             originatingWorkspaceId: workspaceId,
             originatingThreadId: thread.id,
             receivingWorkspaceId: workspaceId,
-            receivingThreadId: answer.threadId,
+            receivingThreadId: projected.threadId,
             targetRef: request.targetRef,
-            logicalModelId: answer.internalExecution?.logicalModelId ?? null,
+            logicalModelId: projected.internalExecution?.logicalModelId ?? null,
           };
         }
       );
@@ -244,22 +249,26 @@ export function createRoleMessages(
           },
         },
         required,
-        async (turn) =>
-          isTurnRunning(turn)
-            ? acceptedTurnResponse(turn, workspaceId, request.targetRef)
-            : {
-                outcome: 'answered',
-                explanation: 'The Goal Coordinator answered in this conversation Thread.',
-                turn,
-                item: requireResult(turn),
-                handoff: null,
-                originatingWorkspaceId: workspaceId,
-                originatingThreadId: thread.id,
-                receivingWorkspaceId: workspaceId,
-                receivingThreadId: thread.id,
-                targetRef: request.targetRef,
-                logicalModelId: turn.internalExecution?.logicalModelId ?? null,
-              }
+        async (turn) => {
+          if (isTurnRunning(turn))
+            return acceptedTurnResponse(turn, workspaceId, request.targetRef);
+          if (turn.status !== 'completed')
+            return settledNonCompletedResponse(turn, workspaceId, request.targetRef);
+          const projected = projectProductTurn(turn);
+          return {
+            outcome: 'answered',
+            explanation: 'The Goal Coordinator answered in this conversation Thread.',
+            turn: projected,
+            item: requireCompletedResult(turn),
+            handoff: null,
+            originatingWorkspaceId: workspaceId,
+            originatingThreadId: thread.id,
+            receivingWorkspaceId: workspaceId,
+            receivingThreadId: thread.id,
+            targetRef: request.targetRef,
+            logicalModelId: projected.internalExecution?.logicalModelId ?? null,
+          };
+        }
       );
     },
 
@@ -309,23 +318,27 @@ export function createRoleMessages(
           },
         },
         required,
-        async (turn) =>
-          isTurnRunning(turn)
-            ? acceptedTurnResponse(turn, workspaceId, request.targetRef)
-            : {
-                outcome: 'accepted',
-                // A repeat says the same, also when the Goal has another intent by then or is closed.
-                explanation: 'The Goal took this message as its intent.',
-                turn,
-                item: requireResult(turn),
-                handoff: null,
-                originatingWorkspaceId: workspaceId,
-                originatingThreadId: thread.id,
-                receivingWorkspaceId: workspaceId,
-                receivingThreadId: thread.id,
-                targetRef: request.targetRef,
-                logicalModelId: null,
-              }
+        async (turn) => {
+          if (isTurnRunning(turn))
+            return acceptedTurnResponse(turn, workspaceId, request.targetRef);
+          if (turn.status !== 'completed')
+            return settledNonCompletedResponse(turn, workspaceId, request.targetRef);
+          const projected = projectProductTurn(turn);
+          return {
+            outcome: 'accepted',
+            // A repeat says the same, also when the Goal has another intent by then or is closed.
+            explanation: 'The Goal took this message as its intent.',
+            turn: projected,
+            item: requireCompletedResult(turn),
+            handoff: null,
+            originatingWorkspaceId: workspaceId,
+            originatingThreadId: thread.id,
+            receivingWorkspaceId: workspaceId,
+            receivingThreadId: thread.id,
+            targetRef: request.targetRef,
+            logicalModelId: null,
+          };
+        }
       );
     },
   };

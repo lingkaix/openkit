@@ -26,11 +26,17 @@ import { authorizeWorkspace } from '../policy/operation-authorizer.js';
 import { assertAgentWorkNotPaused } from '../runtime/agent-work-pause.js';
 import type { TurnExecution } from '../runtime/turn-execution.js';
 import type { TurnAdmission } from '../turns/turn-admission.js';
+import { projectProductTurn } from '../turns/turn-error-presentation.js';
 import type { AssistantHandoffs } from './assistant-handoffs.js';
 import { ASSISTANT_TARGET_REF, createAssistantReplies } from './assistant-reply.js';
-import { type CheckMessage, createMessageFileBody, sendWithoutBytes } from './message-files.js';
+import {
+  type CheckedMessage,
+  type CheckMessage,
+  createMessageFileBody,
+  sendWithoutBytes,
+} from './message-files.js';
 import { readConversationNavigation } from './navigation.js';
-import { requireResult } from './person-message.js';
+import { requireCompletedResult, settledNonCompletedResponse } from './person-message.js';
 import { createRoleMessages } from './role-messages.js';
 import {
   isGoalCoordinator,
@@ -122,33 +128,19 @@ export function createConversationOperations(
     // A repeat gets the first result, also when the same message would be refused by now.
     const required = () => requireTarget(targetsOf(workspaceId, context, place), request);
     if (request.targetRef === KNOWLEDGE_MANAGER_TARGET_REF) {
-      const checked = await roles.checkQuestion(message, required);
-      return {
-        isRepeat: checked.isRepeat,
-        send: async (files) => {
-          const response = await checked.send(files);
-          if (response.outcome === 'accepted') context.observeSuccessStatus?.(202);
-          return response;
-        },
-      };
+      return withAcceptedStatus(await roles.checkQuestion(message, required), context);
     }
     if (isGoalCoordinator(request.targetRef)) {
       const isLinkedGoalConversation =
         place.goal?.isLinkedConversation === true ||
         (place.thread.threadSource === 'conversation' && place.thread.parentThreadId !== null);
       if (isLinkedGoalConversation) {
-        const checked = await roles.checkGoalConversation(message, place.goal, required);
-        return {
-          isRepeat: checked.isRepeat,
-          send: async (files) => {
-            const response = await checked.send(files);
-            if (response.outcome === 'accepted') context.observeSuccessStatus?.(202);
-            return response;
-          },
-        };
+        return withAcceptedStatus(
+          await roles.checkGoalConversation(message, place.goal, required),
+          context
+        );
       }
-      context.observeSuccessStatus?.(202);
-      return roles.checkIntent(message, place.goal, required);
+      return withAcceptedStatus(await roles.checkIntent(message, place.goal, required), context);
     }
     if (request.targetRef !== ASSISTANT_TARGET_REF) {
       context.observeSuccessStatus?.(202);
@@ -230,13 +222,31 @@ function requireTarget(
   return target;
 }
 
+/** Sets HTTP 202 only when the settled or in-flight outcome is `accepted`. */
+function withAcceptedStatus(
+  checked: CheckedMessage,
+  context: AdmittedOperationContext
+): CheckedMessage {
+  return {
+    isRepeat: checked.isRepeat,
+    send: async (files) => {
+      const response = await checked.send(files);
+      if (response.outcome === 'accepted') context.observeSuccessStatus?.(202);
+      return response;
+    },
+  };
+}
+
 /**
- * Tells the person what the Assistant did with the message. Only an answer is a success, also when it
- * asks the person to confirm work, which has not started then.
+ * Tells the person what the Assistant did with the message: a running Turn (`202 accepted`), a
+ * completed answer or handoff confirmation (`answered` / `202 clarification-needed`), or a recorded
+ * non-completed Turn (`200 refused` with its stored Turn status, error, and warning Item).
  */
 function answered(turn: Turn, workspaceId: string, targetRef: string): SubmitConversationResponse {
   if (isTurnRunning(turn)) return acceptedTurnResponse(turn, workspaceId, targetRef);
-  const item = requireResult(turn);
+  if (turn.status !== 'completed') return settledNonCompletedResponse(turn, workspaceId, targetRef);
+  const item = requireCompletedResult(turn);
+  const projected = projectProductTurn(turn);
   return {
     ...(item.type === 'user-input-request'
       ? {
@@ -244,14 +254,14 @@ function answered(turn: Turn, workspaceId: string, targetRef: string): SubmitCon
           explanation: 'Confirm the exact work before it starts.',
         }
       : { outcome: 'answered', explanation: 'The Assistant answered directly.' }),
-    turn,
+    turn: projected,
     item,
     handoff: null,
     originatingWorkspaceId: workspaceId,
-    originatingThreadId: turn.threadId,
+    originatingThreadId: projected.threadId,
     receivingWorkspaceId: workspaceId,
-    receivingThreadId: turn.threadId,
+    receivingThreadId: projected.threadId,
     targetRef,
-    logicalModelId: turn.internalExecution?.logicalModelId ?? null,
+    logicalModelId: projected.internalExecution?.logicalModelId ?? null,
   };
 }
