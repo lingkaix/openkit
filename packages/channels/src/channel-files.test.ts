@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { ChannelFiles } from './files.js';
-import type { ProgramChannel } from './records.js';
+import { isProgramChannel, type ProgramChannel } from './records.js';
 
 const now = Date.parse('2026-12-25T01:00:00Z');
 const at = new Date(now).toISOString();
@@ -109,7 +109,8 @@ it('discards only an incomplete final line including a partial UTF-8 sequence', 
   const { dir, history } = setup();
   const original = readFileSync(history);
   appendFileSync(history, Buffer.from([123, 34, 0xf0, 0x9f]));
-  expect(new ChannelFiles(dir, now).configuration.channels[0]?.state).toBe('open');
+  const [first] = new ChannelFiles(dir, now).configuration.channels;
+  expect(first && isProgramChannel(first) ? first.state : undefined).toBe('open');
   expect(readFileSync(history)).toEqual(original);
 });
 

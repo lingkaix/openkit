@@ -28,4 +28,4 @@ A `next` poll waits up to 25 seconds under one deadline, including while the acc
 
 [A program of somebody else](../../skills/openkit-ops/references/channel-program.en.md) connects a chat system that OpenKit does not support. `examples/telegram.mjs` is the program that this page prints, and its tests keep both the same.
 
-Run `pnpm --filter @openkit/channels typecheck`, `pnpm --filter @openkit/channels lint`, `pnpm --filter @openkit/channels build` and `pnpm --filter @openkit/channels test` from the repository root. The shared test setup gives each test run its own temporary directory.
+Run `pnpm --filter @openkit/channels typecheck`, `pnpm --filter @openkit/channels lint`, `pnpm --filter @openkit/channels build` and `pnpm --filter @openkit/channels test` from the repository root. The shared test setup gives each test run its own temporary directory. `pnpm check:test-types` includes the tests in both `src/` and `examples/`.

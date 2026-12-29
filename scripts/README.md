@@ -34,7 +34,7 @@ Two directories have their own guide: [`docker/`](docker/README.md) for the imag
 | `check-lifecycle-contract.mjs` | A state change in the code that the lifecycle contract does not have, or by a writer that it does not name |
 | `check-storage-path.mjs` | See [Storage Path](#storage-path) |
 | `check-generated-files.mjs` | A committed generated file that differs from what its generator writes now. It writes nothing. |
-| `check-test-types.mjs` | Any type error in a test file |
+| `check-test-types.mjs` | An omitted TypeScript unit test or an error in a test project |
 | `check-migration-journals.mjs` | A migration journal whose entries are out of order or wrongly numbered, in any journal folder under `apps/nanocore/drizzle`; the rule is shared with the release preflight |
 | `validate-test-governance.mjs` | See [Test Rules](#test-rules) |
 | `check-workflows.mjs` | A finding of the pinned workflow linters, and `runner` in a context of a job where GitHub does not have it. It prints no text that could hold a credential. |

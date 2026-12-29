@@ -129,7 +129,7 @@ A decision enters this registry only when at least two owners need it, divergenc
 
 ### Test File Types
 
-`pnpm check:test-types` compiles every package that has a `tsconfig.test.json`, and `check:repo` includes it. There is no error budget: any type error or incomplete compile fails immediately. Every diagnostic of every compile fails the check and is printed under that compile, because a widened `rootDir` can place it in a file of another package. To see all type errors of one package's tests, run `node_modules/.bin/tsc --noEmit -p <package>/tsconfig.test.json`. Every `tsconfig.test.json` keeps full production strictness and widens `rootDir` so that cross-package source imports add no noise.
+`pnpm check:test-types` compiles every package that has a `tsconfig.test.json`, and `check:repo` includes it. Every workspace TypeScript unit test and spec must belong to a package typecheck or test project, including projects reached through references. The separate end-to-end and focused growth runners have their own inventories. Any type error or incomplete compile fails immediately. Every diagnostic of every compile fails the check and is printed under that compile, because a widened `rootDir` can place it in a file of another package. To see all type errors of one package's tests, run `node_modules/.bin/tsc --noEmit -p <package>/tsconfig.test.json`. Every `tsconfig.test.json` keeps full production strictness and widens `rootDir` so that cross-package source imports add no noise.
 
 ### Version Maintenance
 

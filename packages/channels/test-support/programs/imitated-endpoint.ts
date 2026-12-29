@@ -15,7 +15,8 @@ import { Sessions } from '../../src/sessions.js';
 const CONNECTION = 'connection';
 const PATH = '/api/channels/program';
 
-type Received = Extract<ChannelRequest, { method: 'message' }>['params'];
+type Params = { [R in ChannelRequest as R['method']]: R['params'] };
+type Received = Params['message'];
 type Reply = { readonly result: object } | { readonly error: { readonly code: number } };
 /** What a test does to one exchange: loses the answer after the effect, or answers by itself. */
 type Fault = 'answer lost' | { readonly status: number } | Reply;
@@ -147,11 +148,12 @@ export async function imitateEndpoint({
     /** Waits until a request fits, also one that already came. */
     async request<Method extends ChannelRequest['method']>(
       method: Method,
-      fits: (params: Extract<ChannelRequest, { method: Method }>['params']) => boolean = () => true
-    ): Promise<Extract<ChannelRequest, { method: Method }>['params']> {
+      fits: (params: Params[Method]) => boolean = () => true
+    ): Promise<Params[Method]> {
       for (;;) {
         for (const request of endpoint.requests)
           if (request.method === method) {
+            const params = request.params as Params[Method];
             if (fits(params)) return params;
           }
         await changed.promise;

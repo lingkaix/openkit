@@ -130,3 +130,25 @@ test('two errors of one code on one line stay two', () => {
   assert.match(lines[0], /one\.test\.ts:1:\d+ TS2322/);
   assert.match(lines[1], /one\.test\.ts:1:\d+ TS2322/);
 });
+
+// docs/toolchain.md, test types. A project can compile successfully while omitting a test.
+test('test membership follows project references and rejects a partly excluded suite', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'check-test-membership-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'packages/one');
+  mkdirSync(dir, { recursive: true });
+  const put = (name, value) => writeFileSync(join(dir, name), JSON.stringify(value));
+  put('tsconfig.test.json', { include: ['*.test.ts'] });
+  put('tsconfig.json', { files: [], references: [{ path: './tsconfig.browser.json' }] });
+  put('tsconfig.browser.json', { include: ['*.spec.tsx'] });
+  writeFileSync(join(dir, 'one.test.ts'), 'export {};');
+  writeFileSync(join(dir, 'two.spec.tsx'), 'export {};');
+  const run = () => spawnSync(process.execPath, [script, '--root', root], { encoding: 'utf8' });
+  const admitted = run();
+  assert.equal(admitted.status, 0, admitted.stderr);
+  writeFileSync(join(dir, 'outside.test.tsx'), unbound);
+  const omitted = run();
+  assert.equal(omitted.status, 1, omitted.stderr);
+  assert.match(omitted.stderr, /packages\/one\/outside.test.tsx.*not included/);
+  assert.doesNotMatch(omitted.stderr, /two.spec.tsx/);
+});

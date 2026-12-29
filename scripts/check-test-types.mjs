@@ -8,9 +8,10 @@
  * The workspace packages must be built first: `pnpm check:test-types` does it.
  */
 import { spawn } from 'node:child_process';
-import { globSync } from 'node:fs';
+import { existsSync, globSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import ts from 'typescript6';
 
 const { values: options } = parseArgs({
   options: {
@@ -62,6 +63,49 @@ async function typeErrors(directory) {
   return errors;
 }
 
+// A successful compile says nothing about a file absent from every project.
+// Read the same package configs as typecheck and the test compiler, including Web's solution.
+function missingTests() {
+  const seen = new Set();
+  const included = new Set();
+  function project(path) {
+    if (seen.has(path)) return;
+    seen.add(path);
+    const config = ts.getParsedCommandLineOfConfigFile(
+      path,
+      {},
+      {
+        ...ts.sys,
+        onUnRecoverableConfigFileDiagnostic(error) {
+          throw Error(`${path}: ${ts.flattenDiagnosticMessageText(error.messageText, '\n')}`);
+        },
+      }
+    );
+    for (const file of config.fileNames) included.add(resolve(file));
+    for (const reference of config.projectReferences ?? [])
+      project(ts.resolveProjectReferencePath(reference));
+  }
+  const tests = globSync('{apps,packages}/*/**/*.{test,spec}.{ts,tsx,cts,mts}', {
+    cwd: root,
+    exclude: [
+      '**/node_modules/**',
+      '**/dist/**',
+      '**/coverage/**',
+      '**/temp/**',
+      'apps/nanocore/e2e/**',
+      'apps/web/e2e/**',
+      'apps/web/focused-growth/**',
+    ],
+  });
+  for (const owner of new Set(tests.map((file) => file.split('/').slice(0, 2).join('/')))) {
+    for (const name of ['tsconfig.json', 'tsconfig.test.json']) {
+      const path = join(root, owner, name);
+      if (existsSync(path)) project(path);
+    }
+  }
+  return tests.filter((file) => !included.has(join(root, file))).sort();
+}
+
 const directories = globSync('{apps,packages}/*/tsconfig.test.json', { cwd: root })
   .map(dirname)
   .sort();
@@ -91,4 +135,7 @@ for (const directory of directories) {
 }
 
 console.log(`test types: ${totalErrors} error(s) in ${directories.length} packages`);
-process.exitCode = totalErrors === 0 ? 0 : 1;
+const omitted = missingTests();
+for (const file of omitted)
+  console.error(`${file}: not included in a package typecheck or test project`);
+process.exitCode = totalErrors === 0 && omitted.length === 0 ? 0 : 1;
