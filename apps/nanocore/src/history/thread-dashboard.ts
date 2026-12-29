@@ -101,6 +101,8 @@ export function createThreadDashboard(ports: ThreadDashboardPorts) {
       turn ? nameParticipants(turn, seesWorkspace, viewerUserId) : [],
       Promise.all(
         stored.requests.map(async (gate) => {
+          const inspect =
+            gate.kind === 'user-input' && gate.state === 'pending' && gate.questions === null;
           const isGoalGate = isGoalApprovalGate(gate);
           const canApprovePending =
             gate.kind === 'approval' && gate.state === 'pending'
@@ -117,12 +119,12 @@ export function createThreadDashboard(ports: ThreadDashboardPorts) {
               : undefined;
           return {
             requestId: gate.requestId,
-            state: gate.state,
+            state: inspect ? ('inspect-only' as const) : gate.state,
             resolution: gate.resolution,
             ending: gate.ending,
             invalidatingEvent: gate.invalidatingEvent,
             disposition: gate.disposition,
-            canRespond: gate.state === 'pending' && mayRespond,
+            canRespond: !inspect && gate.state === 'pending' && mayRespond,
             ...(effect ? { approvalEffect: effect } : {}),
           };
         })

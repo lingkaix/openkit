@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Core,
@@ -19,6 +20,7 @@ import {
   readTask,
   seedWorkers,
   startTask,
+  toolResult,
   type WorkerSeed,
   type WorkerTask,
   workerTurn,
@@ -51,6 +53,97 @@ async function newestTurn(core: Core, { workspaceId, threadId }: WorkerTask, rea
 }
 
 describe('the answer to a question of a Worker', () => {
+  it('refuses repeated field IDs before publishing either question', async () => {
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    host.worker = (turn) => turn.start();
+    const task = await startTask(core, workspaceId, owner);
+    const worker = await workerTurn(host, task);
+    const requestId = randomUUID();
+    const field = { id: 'side', header: 'Side', options: null, isOther: false, isSecret: false };
+    const ask = (second: string) =>
+      worker.tool('openkit-work', 'work_input_request', {
+        requestId,
+        prompt: 'Choose two sides.',
+        questions: [
+          { ...field, question: 'Which side for A?' },
+          { ...field, id: second, question: 'Which side for B?' },
+        ],
+      });
+    const refused = await ask('side');
+    accepted(refused);
+    expect(JSON.parse(refused.text).result).toMatchObject({
+      isError: true,
+      structuredContent: { code: 'invalid_request' },
+    });
+    const { items } = ok(
+      await core.call('thread.items', { workspaceId, threadId: task.threadId }, owner.session)
+    );
+    expect(items).not.toContainEqual(expect.objectContaining({ type: 'user-input-request' }));
+    expect(toolResult(await ask('other'))).toMatchObject({ status: 'pending-input', requestId });
+    accepted(await worker.finish());
+    await endOfTask(core, host, task, owner);
+    host.worker = (turn) => turn.start();
+    const answer = (answers: Record<string, string[]>, commandId = randomUUID()) =>
+      core.call(
+        'question.answer',
+        {
+          workspaceId,
+          threadId: task.threadId,
+          userInputRequestId: requestId,
+          requestId: commandId,
+          answers,
+        },
+        owner.session,
+        commandId
+      );
+    for (const answers of [
+      { side: ['Left'] },
+      { side: ['Left'], other: ['Right'], extra: ['Up'] },
+      { side: [], other: ['Right'] },
+      { side: ['Left', 'Right'], other: ['Right'] },
+      { side: [''], other: ['Right'] },
+    ]) {
+      expect(await answer(answers)).toMatchObject({
+        status: 400,
+        body: { code: 'invalid_request' },
+      });
+    }
+    const correct = { other: ['Right'], side: ['Left'] };
+    const commandId = randomUUID();
+    ok(await answer(correct, commandId));
+    ok(await answer(correct, commandId));
+    const next = await eventually('both answers', async () => turnsIn(host, task)[1], host);
+    expect(next.input).toContain('Right');
+    expect(next.input).toContain('Left');
+    expect(turnsIn(host, task)).toHaveLength(2);
+    accepted(await next.finish());
+  });
+
+  it('leaves an unanswered Worker question open after an unrelated answer', async () => {
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const { task, requestId } = await askingTask(core, host, workspaceId, owner);
+    const commandId = randomUUID();
+    const refused = await core.call(
+      'question.answer',
+      {
+        workspaceId,
+        threadId: task.threadId,
+        userInputRequestId: requestId,
+        requestId: commandId,
+        answers: { other: ['Upwards'] },
+      },
+      owner.session,
+      commandId
+    );
+    expect(refused).toMatchObject({ status: 400, body: { code: 'invalid_request' } });
+    ok(await answerQuestion(core, owner, task, requestId, 'Right'));
+    const next = await eventually('the corrected answer', async () => turnsIn(host, task)[1], host);
+    expect(next.input).toContain('Right');
+    expect(next.input).not.toContain('Upwards');
+  });
+
   it('comes from the responsible person and reaches the next Turn of the same Thread, once', async () => {
     // A-PRT-67, A-FLT-60
     const { workspaceId, owner, member } = seed.team;

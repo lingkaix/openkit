@@ -3,6 +3,7 @@ import {
   ArtifactMediaTypeSchema,
   CapabilityCallIdSchema,
   LaunchIdSchema,
+  PendingQuestionsSchema,
   RequestIdSchema,
   ThreadIdSchema,
   TurnIdSchema,
@@ -112,6 +113,7 @@ const AskInput = z.strictObject({
   launchId: LaunchIdSchema,
   responsibleUserId: UserIdSchema,
   prompt: z.string().min(1),
+  questions: PendingQuestionsSchema,
 });
 const ApprovalInput = z.strictObject({
   ...workerTurnShape,

@@ -88,6 +88,37 @@ describe('decision sheet', () => {
     }
   );
 
+  it('shows both stored prompts without an answer form when their IDs coincide', () => {
+    if (question.type !== 'user-input-request') throw new Error('expected a question');
+    const item = {
+      ...question,
+      questions: [
+        ...question.questions,
+        ...question.questions.map((field) => ({
+          ...field,
+          question: 'Which delimiter should exports use?',
+        })),
+      ],
+    };
+    render(
+      <TimelineNowProvider now={NOW}>
+        <DecisionSheet
+          item={item}
+          actor="Worker"
+          blocking={false}
+          effect={null}
+          more={0}
+          onSubmitAnswers={() => {}}
+          onClose={() => {}}
+        />
+      </TimelineNowProvider>
+    );
+    expect(screen.getByText('Which date format should exports use?')).toBeInTheDocument();
+    expect(screen.getByText('Which delimiter should exports use?')).toBeInTheDocument();
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Submit answers' })).not.toBeInTheDocument();
+  });
+
   it('shows a question once and puts the answer field under it', () => {
     if (question.type !== 'user-input-request') throw new Error('expected a question');
     render(

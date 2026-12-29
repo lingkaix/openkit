@@ -40,7 +40,7 @@ describe('Gate visibility follows loaded reader closed lists', () => {
     fixture.close();
   });
 
-  async function seedPair() {
+  async function seedPair(isSecret = false) {
     const { dataRoot, workspaceId } = fixture;
     const owner = { kind: 'workspace' as const, workspaceId };
     const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
@@ -145,7 +145,7 @@ describe('Gate visibility follows loaded reader closed lists', () => {
           question: 'Which way?',
           options: null,
           isOther: false,
-          isSecret: false,
+          isSecret,
         },
       ],
     });
@@ -164,6 +164,76 @@ describe('Gate visibility follows loaded reader closed lists', () => {
       restrictedQuestionId,
     };
   }
+
+  async function pendingQuestion(isSecret = false) {
+    const s = await seedPair(isSecret);
+    const reader: StorageCaller = {
+      kind: 'user',
+      userId: OWNER_ID,
+      isDeploymentAdministrator: false,
+      closed: { threadIds: [], restrictedThreadIds: [s.restrictedThreadId], workspaceIds: [] },
+    };
+    const caller = { reader, actorId: OWNER_ID, actorAuthority: OWNER_AUTH };
+    const id = s.restrictedQuestionId;
+    const lineage = await readGateLineage(s.dataRoot, s.target, id, caller);
+    const expectedTurnRevision = lineage?.parentTurnRevision;
+    if (!expectedTurnRevision) throw new Error('Expected a question on a waiting Turn.');
+    return {
+      read: () => getGate(s.dataRoot, s.target, id, caller),
+      listed: async () =>
+        (await listGates(s.dataRoot, s.target, s.workspaceId, caller, { state: 'pending' })).find(
+          (row) => row.requestId === id
+        ),
+      answer: () =>
+        answerGate(s.dataRoot, s.target, {
+          ...caller,
+          userInputRequestId: id,
+          workspaceId: s.workspaceId,
+          threadId: s.childThreadId,
+          answers: { q1: ['East'] },
+          requestId: randomUUID(),
+          expectedUpdatedAt: lineage.updatedAt,
+          expectedGeneration: 1,
+          expectedTurnRevision,
+        }),
+    };
+  }
+
+  it('keeps a contradictory question inspectable and refuses an answer without consuming it', async () => {
+    const question = await pendingQuestion();
+    const before = await question.read();
+    expect(before?.questions).toHaveLength(1);
+    const field = before?.questions?.[0] as { question: string };
+    for (const damaged of [[{ ...field, question: 'Something else?' }], [field, field]]) {
+      fixture.workspace
+        .prepare('UPDATE pending_requests SET questions_json = ? WHERE request_id = ?')
+        .run(JSON.stringify(damaged), before?.requestId); // write-time-exception: damage-class setup contradicts the completed question Item
+      await expect(question.answer()).rejects.toMatchObject({
+        status: 409,
+        code: 'recovery_required',
+      });
+      expect(await question.listed()).toMatchObject({ questions: null });
+      expect(await question.read()).toMatchObject({
+        state: 'pending',
+        questions: damaged,
+        updatedAt: before?.updatedAt,
+        answerMap: null,
+      });
+    }
+  });
+
+  it('keeps a secret question visible without accepting its answer', async () => {
+    const question = await pendingQuestion(true);
+    await expect(question.answer()).rejects.toMatchObject({
+      status: 400,
+      code: 'secret_input_not_supported',
+    });
+    expect(await question.read()).toMatchObject({
+      state: 'pending',
+      questions: [{ isSecret: true }],
+      answerMap: null,
+    });
+  });
 
   it('hides restricted and child-of-restricted Gates from list/get/lineage and refuses respond/answer/withdraw for an unpermitted administrator', async () => {
     const s = await seedPair();

@@ -1,3 +1,4 @@
+import { PendingQuestionsSchema } from '@openkit/protocol';
 import { type ReactNode, useCallback, useId, useState } from 'react';
 import { TextField as AriaTextField, Label, TextArea } from 'react-aria-components';
 import { Button, InlineAlert, RadioGroup, Skeleton } from '../../../primitives';
@@ -271,10 +272,9 @@ export function DecisionRowSheet({
 }
 
 function useQuestionAnswers(item: QuestionItem | null) {
-  const identity =
-    item && !item.questions.some((entry) => entry.isSecret)
-      ? [item.threadId, item.turnId, item.id, item.userInputRequestId].join('/')
-      : '';
+  const identity = item
+    ? [item.threadId, item.turnId, item.id, item.userInputRequestId].join('/')
+    : '';
   const [forItem, setForItem] = useState(identity);
   const [answers, setAnswers] = useState<Record<string, string>>({});
   if (forItem !== identity) {
@@ -287,22 +287,25 @@ function useQuestionAnswers(item: QuestionItem | null) {
   };
 }
 
-/** Secret questions stay visible and collect nothing. The command contract rejects secret transport. */
-function SecretRefusal({ item }: { item: QuestionItem }) {
+/** Show retained questions without collecting secrets or combining fields that share an ID. */
+function QuestionInspection({ item, reason }: { item: QuestionItem; reason: string }) {
   const seen = new Set<string>();
+  const occurrences = new Map<string, number>();
   const prompt = item.prompt.trim();
   const showPrompt = !item.assistantHandoff && prompt.length > 0;
   if (showPrompt) seen.add(prompt);
   return (
     <>
-      <p role="status">This request asks for a secret. Web can't send secret answers.</p>
+      <p role="status">{reason}</p>
       {showPrompt ? <p className="text-base font-medium text-fg">{item.prompt}</p> : null}
       {item.questions.map((entry) => {
+        const occurrence = occurrences.get(entry.id) ?? 0;
+        occurrences.set(entry.id, occurrence + 1);
         const text = entry.question.trim();
         const showText = text.length > 0 && !seen.has(text);
         if (showText) seen.add(text);
         return (
-          <div key={entry.id} className="flex flex-col gap-2">
+          <div key={`${entry.id}:${occurrence}`} className="flex flex-col gap-2">
             {showText ? <p className="text-base font-medium text-fg">{entry.question}</p> : null}
             <p className="font-bold text-fg-strong">{entry.header}</p>
           </div>
@@ -416,7 +419,14 @@ export function useQuestionForm({
   emphasizePrimary?: boolean;
 }) {
   const why = useId();
-  const state = useQuestionAnswers(onSubmit ? item : null);
+  const reason =
+    item &&
+    (item.status !== 'completed' || !PendingQuestionsSchema.safeParse(item.questions).success)
+      ? 'This request requires inspection.'
+      : item?.questions.some((entry) => entry.isSecret)
+        ? "This request asks for a secret. Web can't send secret answers."
+        : null;
+  const state = useQuestionAnswers(onSubmit && !reason ? item : null);
   const requestId = item?.userInputRequestId;
   const [readyRequestId, setReadyRequestId] = useState<string | undefined>();
   const onHandoffReady = useCallback(
@@ -428,9 +438,7 @@ export function useQuestionForm({
     [requestId]
   );
   if (!item) return null;
-  if (item.questions.some((entry) => entry.isSecret)) {
-    return { body: <SecretRefusal item={item} />, submit: null };
-  }
+  if (reason) return { body: <QuestionInspection item={item} reason={reason} />, submit: null };
   const complete =
     item.questions.length > 0 &&
     item.questions.every((entry) => Boolean(state.answers[entry.id]?.trim()));

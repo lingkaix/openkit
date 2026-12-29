@@ -1,9 +1,36 @@
-import { deriveEntityId } from '@openkit/protocol';
+import { isDeepStrictEqual } from 'node:util';
+import { deriveEntityId, type Item, PendingQuestionsSchema } from '@openkit/protocol';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { toolCallNeedsRunningTurn } from '../runtime/built-in-tool-servers.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import { type LifecycleEffect, runLifecycleTransition } from '../storage/lifecycle-commit-p03.js';
+
+/** A pending answer must refer to the exact questions and handoff that the person can read. */
+export function matchesPendingQuestion(
+  row: StoredGateRow | null,
+  item: Item | null
+): item is Extract<Item, { type: 'user-input-request' }> {
+  return (
+    row?.kind === 'user-input' &&
+    row.state === 'pending' &&
+    item?.type === 'user-input-request' &&
+    item.status === 'completed' &&
+    item.owner.kind === 'workspace' &&
+    item.owner.workspaceId === row.workspace_id &&
+    item.threadId === row.thread_id &&
+    item.turnId === row.raising_turn_id &&
+    item.id === row.request_item_id &&
+    item.userInputRequestId === row.request_id &&
+    item.responsibleUserId === row.responsible_user_id &&
+    PendingQuestionsSchema.safeParse(item.questions).success &&
+    isDeepStrictEqual(item.questions, JSON.parse(row.questions_json ?? 'null')) &&
+    isDeepStrictEqual(
+      item.assistantHandoff ?? null,
+      JSON.parse(row.assistant_handoff_json ?? 'null')
+    )
+  );
+}
 
 /** Every column of a Gate row, in the shape that readers decode. */
 export const SELECT_GATE_COLUMNS = `

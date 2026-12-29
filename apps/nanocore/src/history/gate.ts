@@ -1,9 +1,11 @@
 import {
+  AnswerUserInputRequestSchema,
   ApprovalRequestSchema,
   type AssistantHandoff,
   deriveEntityId,
   type Item,
   LifecycleGateError,
+  PendingQuestionsSchema,
   type PendingRequestOutcome,
   PendingRequestOutcomeSchema,
 } from '@openkit/protocol';
@@ -52,16 +54,18 @@ import {
   gateItemId,
   gateNeedsRunningTurn,
   gateOutlivesFailedTurn,
+  matchesPendingQuestion,
   pendingGatesOfEndedTurns,
   SELECT_GATE_COLUMNS,
   selectGateRow,
   writeGateAuditInTx,
 } from './gate-records.js';
-import type { HistoryWriter } from './history-events.js';
+import type { HistoryReader, HistoryWriter } from './history-events.js';
 import { putItem } from './history-items.js';
 import { readThreadAudienceInTx } from './history-operations.js';
 import { decodeStoredTurnRow } from './history-records.js';
 import { endTurn, endTurnEffects, isEndedTurn } from './history-turns.js';
+import { openHistoryReaderInTx, readItemInTx } from './history-tx.js';
 import { PendingRequestCommandError } from './pending-request-error.js';
 import type { TurnState } from './retained-work-metadata-v1.js';
 
@@ -637,10 +641,26 @@ function isThreadVisibleToCaller(
   }
 }
 
-function projectGateRecordForCaller(row: StoredGateRow, grant: GateReadGrant): GateRecord {
-  const full = rowToGateRecord(row);
+/** A missing or unreadable Item cannot authorize a fresh decision. Keep the record inspectable. */
+function pendingQuestion(reader: HistoryReader, row: StoredGateRow) {
+  try {
+    const item = readItemInTx(reader, row.request_item_id);
+    return matchesPendingQuestion(row, item) ? item : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Keep the stored state, but withhold contradictory questions from decision surfaces. */
+export function gateForDisplay(reader: HistoryReader, row: StoredGateRow): GateRecord {
+  if (row.kind === 'user-input' && row.state === 'pending' && !pendingQuestion(reader, row))
+    return rowToGateRecord({ ...row, questions_json: null });
+  return rowToGateRecord(row);
+}
+
+function projectGateRecordForCaller(full: GateRecord, grant: GateReadGrant): GateRecord {
   const canSeeSensitive =
-    grant.isDeploymentAdministrator || row.responsible_user_id === grant.actorId;
+    grant.isDeploymentAdministrator || full.responsibleUserId === grant.actorId;
   if (canSeeSensitive) return full;
   return {
     ...full,
@@ -1587,6 +1607,8 @@ export const OPEN_REQUESTS_PER_THREAD = 16;
  * that waits. The operation that calls it declares `gateCreationEffects`.
  */
 export function createGateInTx(ctx: StorageWriteContext, input: CreateGateInput): void {
+  if (input.kind === 'user-input' && !PendingQuestionsSchema.safeParse(input.questions).success)
+    throw new StorageOperationRefusalError('invalid_request');
   const now = input.now ?? ctx.now;
   assertSelectedGeneration(ctx.generation, input.expectedGeneration);
   const { turn } = loadLiveParentTurn(
@@ -2316,6 +2338,8 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
       ),
     validateInput: (payload: unknown): AnswerGateInput => {
       const obj = assertObjectRecord(payload, 'AnswerGateInput');
+      if (!AnswerUserInputRequestSchema.shape.answers.safeParse(obj.answers).success)
+        throw new StorageOperationRefusalError('invalid_request');
       assertNonEmptyString(obj.userInputRequestId, 'userInputRequestId');
       assertNonEmptyString(obj.workspaceId, 'workspaceId');
       assertNonEmptyString(obj.threadId, 'threadId');
@@ -2539,6 +2563,23 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
                 });
               }
               owningWaitingTurnId = turn.id;
+            }
+            if (authorized) {
+              const reader = openHistoryReaderInTx(
+                { ...ctx, tx: readTx },
+                {
+                  owner: { kind: 'workspace', workspaceId: current.workspace_id },
+                }
+              );
+              const item = pendingQuestion(reader, current);
+              if (!item) throw new StorageOperationRefusalError('recovery_required');
+              if (item.questions.some(({ isSecret }) => isSecret))
+                throw new StorageOperationRefusalError('secret_input_not_supported');
+              if (
+                Object.keys(input.answers).length !== item.questions.length ||
+                item.questions.some(({ id }) => !Object.hasOwn(input.answers, id))
+              )
+                throw new StorageOperationRefusalError('invalid_request');
             }
             return {
               authorized,
@@ -3180,7 +3221,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
       const row = selectGateRow(ctx.tx, input.requestId);
       if (!row || row.workspace_id !== input.workspaceId) return null;
       if (!isThreadVisibleToCaller(ctx.tx, row.workspace_id, row.thread_id, grant)) return null;
-      return projectGateRecordForCaller(row, grant);
+      return projectGateRecordForCaller(rowToGateRecord(row), grant);
     },
   },
 
@@ -3227,10 +3268,13 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         input.threadIds ? 0 : 1,
         JSON.stringify(input.threadIds ?? [])
       );
+      const reader = openHistoryReaderInTx(ctx, {
+        owner: { kind: 'workspace', workspaceId: input.workspaceId },
+      });
       const visible: GateRecord[] = [];
       for (const row of rows) {
         if (!isThreadVisibleToCaller(ctx.tx, row.workspace_id, row.thread_id, grant)) continue;
-        visible.push(projectGateRecordForCaller(row, grant));
+        visible.push(projectGateRecordForCaller(gateForDisplay(reader, row), grant));
       }
       return visible;
     },

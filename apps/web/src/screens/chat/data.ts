@@ -14,6 +14,7 @@ import {
 import {
   ItemSchema,
   isSealedTurnTerminal,
+  PendingQuestionsSchema,
   type ReasoningEffort,
   workspaceIdForOwner,
 } from '@openkit/protocol';
@@ -1791,6 +1792,11 @@ export function usePendingRequestDecision(
         : approval && (kind === 'grant_approval' || kind === 'deny_approval');
     const secret = !approval && item.questions.some((entry) => entry.isSecret);
     function unavailableReason() {
+      if (
+        !approval &&
+        (item.status !== 'completed' || !PendingQuestionsSchema.safeParse(item.questions).success)
+      )
+        return 'This request requires inspection.';
       if (statusFailed) return 'Request status could not be loaded. Refresh to try again.';
       if (!dashboard) return approval ? 'Checking approval status…' : 'Checking request status…';
       if (!state) return 'Request status is unavailable. Refresh to check again.';

@@ -16,6 +16,7 @@ import {
   GoalEntryCommandSchema,
   MAX_ARTIFACT_FILE_BYTES,
   MaterialIdSchema,
+  PendingQuestionsSchema,
   RequestIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
@@ -36,6 +37,7 @@ export const WorkRequestInputArgsSchema = z
   .object({
     requestId: RequestIdSchema,
     prompt: z.string().min(1),
+    questions: PendingQuestionsSchema,
   })
   .strip();
 

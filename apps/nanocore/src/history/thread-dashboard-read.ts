@@ -14,7 +14,7 @@ import { mayReadThreadRecord, type StorageCaller } from '../storage/storage-call
 import { isReviewBackingArtifact } from './artifact-storage-operations.js';
 import { currentArtifactVersion } from './artifact-version-records.js';
 
-import { type GateRecord, OPEN_REQUESTS_PER_THREAD, rowToGateRecord } from './gate.js';
+import { type GateRecord, gateForDisplay, OPEN_REQUESTS_PER_THREAD } from './gate.js';
 import { SELECT_GATE_COLUMNS } from './gate-records.js';
 import {
   authorizeHistoryCaller,
@@ -277,11 +277,12 @@ function readNewestOutputs(reader: TimelineReader) {
  * the current run. Nobody can grant what they cannot see, so no other limit takes a waiting one away.
  */
 function readRequests(
-  { tx, owner, threadId }: TimelineReader,
+  reader: TimelineReader,
   caller: StorageCaller,
   turnId: string | null
 ): GateRecord[] {
   if (caller.kind !== 'user') return [];
+  const { tx, owner, threadId } = reader;
   const read = (which: string, limit: number, ...values: readonly (string | null)[]) =>
     tx
       .all<StoredGateRow>(
@@ -295,7 +296,7 @@ function readRequests(
         ...values,
         limit
       )
-      .map(rowToGateRecord);
+      .map((row) => gateForDisplay(reader, row));
   return [
     ...read(`state = 'pending'`, OPEN_REQUESTS_PER_THREAD),
     ...read(`state <> 'pending' AND raising_turn_id = ?`, LIMITS.settledRequests, turnId),

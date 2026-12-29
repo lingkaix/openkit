@@ -7,6 +7,7 @@
 export const APPROVED_STORAGE_REFUSALS = {
   // Shared
   invalid_request: { status: 400, message: 'Invalid request.' },
+  secret_input_not_supported: { status: 400, message: 'Secret answers are not supported.' },
   cascade_confirmation_required: {
     status: 409,
     message: 'This also affects other work or pages. Look at what is affected and confirm.',

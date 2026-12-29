@@ -254,6 +254,22 @@ function main() {
       if (args.root === REPO_ROOT && !args.report) {
         checkLifecycleRepository();
         checkCoreBuild();
+        const coreSource = 'apps/nanocore/src';
+        const retiredQuestions = [
+          ['runtime/openkit-work-supply.ts', 'questions: z.array(UserInputQuestionSchema).min(1)'],
+          [
+            'runtime/worker-tool-operations.ts',
+            'questions: z.array(UserInputQuestionSchema).min(1)',
+          ],
+          ['storage-operations/workspace.ts', 'new Set(questionIds).size === questionIds.length'],
+          ['history/gate.ts', "assertObjectRecord(obj.answers, 'answers')"],
+        ].filter(([file, call]) =>
+          readFileSync(join(REPO_ROOT, coreSource, file), 'utf8').includes(call)
+        );
+        if (retiredQuestions.length)
+          throw Error(
+            `Retired question checks: ${retiredQuestions.map(([file, call]) => `${file}: ${call}`).join(', ')}. Raw array allowed modules: [packages/protocol/src/models/item.ts, apps/nanocore/src/history/retained-work-items-v1.ts]. Other allowed modules: []`
+          );
         const shim = 'packages/worker-shim/src';
         const retiredReplies = [
           ['integration-client.ts', 'body.result.isError ||'],

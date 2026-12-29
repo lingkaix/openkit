@@ -87,7 +87,11 @@ import { BootConfigError } from '../config/mode.js';
 import { listCurrentArtifacts, readArtifactVersion } from '../history/artifact-version-records.js';
 import { endRequestsOfMember, memberRequestEffects } from '../history/gate-membership.js';
 import { isUnfinished } from '../history/gate-outcomes.js';
-import { SELECT_GATE_COLUMNS } from '../history/gate-records.js';
+import {
+  matchesPendingQuestion,
+  SELECT_GATE_COLUMNS,
+  selectGateRow,
+} from '../history/gate-records.js';
 import {
   decodeItemBody,
   listThreadRows,
@@ -1303,7 +1307,8 @@ function projectWorkspaceInTx(
                 !item.questions.some((question) => question.isSecret) &&
                 workspaceIdForOwner(item.owner) === workspaceId &&
                 item.threadId === thread.id &&
-                turnIds.has(item.turnId)
+                turnIds.has(item.turnId) &&
+                matchesPendingQuestion(selectGateRow(tx, item.userInputRequestId) ?? null, item)
               );
             }
           );

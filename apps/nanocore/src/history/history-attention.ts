@@ -122,10 +122,14 @@ function questionRow(gate: GateRecord): HumanAttentionRow {
     ...row,
     id: `question:${gate.requestId}`,
     kind: 'question',
-    title: 'Answer required',
-    summary: 'Answer the question on its pending request.',
+    title: gate.questions ? 'Answer required' : 'Question needs inspection',
+    summary: gate.questions
+      ? 'Answer the question on its pending request.'
+      : 'The stored question could not be verified.',
     questionSummary: secret || !text ? null : { text, truncated: text !== full },
-    recommendedAction: 'Answer the question before the next Turn can use it.',
+    recommendedAction: gate.questions
+      ? 'Answer the question before the next Turn can use it.'
+      : 'Inspect the request in its Thread.',
     source: {
       type: 'protocol_item',
       itemType: 'user-input-request',
@@ -140,7 +144,11 @@ function questionRow(gate: GateRecord): HumanAttentionRow {
         label: 'Answer',
         method: 'POST',
         href: operationHttpPath('question.answer'),
-        ...(secret ? { disabled: true, reason: 'Secret answers are not supported.' } : {}),
+        ...(!gate.questions
+          ? { disabled: true, reason: 'This request requires inspection.' }
+          : secret
+            ? { disabled: true, reason: 'Secret answers are not supported.' }
+            : {}),
       },
       withdraw,
       openThreadAction(gate.threadId),
