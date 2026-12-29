@@ -1,8 +1,10 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { changedFiles } from './changed-lines.mjs';
 import { parseFrontmatter, validateFields } from './lib/doc-fields.mjs';
 
 // Rule files that may own an audit record besides a specification: root
@@ -785,10 +787,55 @@ export function rootByteLimitErrors(repoRoot) {
   ];
 }
 
+/** Check the active command surface, leaving historical decisions and audits intact. */
+export function changedGuidanceErrors(repoRoot, env) {
+  const errors = [];
+  const active = (path) =>
+    path !== 'scripts/repo-init.sh' &&
+    !/^docs\/(?:decisions|audits)\//u.test(path) &&
+    (/\.md$/u.test(path) ||
+      /^(?:scripts|containers|\.github\/workflows)\//u.test(path) ||
+      /(?:^|\/)(?:package\.json|Dockerfile[^/]*)$/u.test(path));
+  const command =
+    /(?:^|[;&|`"']|\b(?:run:|RUN|exec|env|command:))\s*(?:\$\s+)?mise\s+(?:exec\s+--|run)\s+[^\s`"']/u;
+  for (const { path, text, lines } of changedFiles(repoRoot, active, env)) {
+    const content = text.split('\n');
+    for (const line of lines) {
+      if (command.test(content[line - 1]))
+        errors.push(`${path}:${line}: TC-2 put the mise shims on PATH and invoke pnpm directly`);
+    }
+    if (path.endsWith('.md') && lines.size) {
+      for (const line of softBreaks(text))
+        if (lines.has(line) || lines.has(line + 1))
+          errors.push(`${path}:${line}: T-3 keep the paragraph on one source line`);
+    }
+  }
+  return errors;
+}
+
+/** Markdown paragraph tokens distinguish ordinary wrapping from tables, fences and explicit breaks. */
+function* softBreaks(text) {
+  const require = createRequire(new URL('../apps/nanocore/package.json', import.meta.url));
+  const MarkdownIt = require('markdown-it');
+  const body = text.replace(/^---\r?\n[\s\S]*?\n---\r?\n/u, (header) =>
+    header.replace(/[^\n]/gu, '')
+  );
+  const tokens = new MarkdownIt().parse(body, {});
+  for (const [i, token] of tokens.entries()) {
+    if (token.type !== 'inline' || tokens[i - 1]?.type !== 'paragraph_open') continue;
+    let line = token.map[0] + 1;
+    for (const child of token.children) {
+      if (child.type === 'softbreak') yield line;
+      if (child.type === 'hardbreak' || child.type === 'softbreak') line++;
+    }
+  }
+}
+
 const scriptPath = fileURLToPath(import.meta.url);
 if (process.argv[1] && resolve(process.argv[1]) === scriptPath) {
   const repoRoot = resolve(dirname(scriptPath), '..');
   const errors = [
+    ...changedGuidanceErrors(repoRoot),
     ...rootByteLimitErrors(repoRoot),
     ...rootWordCeilingErrors(repoRoot),
     ...validateDocModel(repoRoot, {

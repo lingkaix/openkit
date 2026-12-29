@@ -30,10 +30,10 @@ export function comparison(root, env = process.env) {
 }
 
 /** Read only relevant files. A rename changes the name, not every line in the old file. */
-export function* changedFiles(root, accepts) {
+export function* changedFiles(root, accepts, env = process.env) {
   let range;
   try {
-    range = comparison(root);
+    range = comparison(root, env);
   } catch (cause) {
     throw Error('Cannot determine the change comparison. Check the base and fetch full history.', {
       cause,

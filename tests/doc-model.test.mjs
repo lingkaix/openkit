@@ -7,6 +7,7 @@ import { afterEach, describe, it } from 'node:test';
 
 import { checkDocIndex, generateDocIndex, writeDocIndex } from '../scripts/generate-doc-index.mjs';
 import {
+  changedGuidanceErrors,
   classifyDocuments,
   countRootWords,
   ROOT_BYTE_LIMIT,
@@ -15,6 +16,8 @@ import {
   rootWordCeilingErrors,
   validateDocModel,
 } from '../scripts/validate-doc-model.mjs';
+
+import { repository } from './support/git-repository.mjs';
 
 const repoRoot = resolve(import.meta.dirname, '..');
 const roots = new Set();
@@ -340,4 +343,32 @@ describe('documentation index generator', () => {
     writeDocIndex(root);
     assert.equal(checkDocIndex(root).current, true);
   });
+});
+
+// AGENTS.md TC-2 and T-3. Keep historical examples and Markdown structure out of the command gate.
+it('checks added guide commands and soft paragraph breaks while retaining structured examples', (t) => {
+  const r = repository(t);
+  const guide = join(r.dir, 'README.md');
+  writeFileSync(guide, 'old wrapped\nparagraph\n\n');
+  r.base = r.commit('existing stock');
+  mkdirSync(join(r.dir, 'scripts'));
+  writeFileSync(join(r.dir, 'scripts/repo-init.sh'), 'mise exec -- pnpm install\n');
+  const before = 'old wrapped\nparagraph\n\n- one\n- two\n\n| a | b |\n|---|---|\n| c | d |\n\n';
+  writeFileSync(
+    guide,
+    before +
+      'Use shims. Avoid the `mise exec --` prefix.  \nExplicit break.\n\n```text\nfirst\nsecond\n```\n'
+  );
+  const check = () => changedGuidanceErrors(r.dir, { OPENKIT_CHANGE_BASE: r.base });
+  assert.deepEqual(check(), []);
+  writeFileSync(
+    guide,
+    `${before}This sentence\ncontinues here.\n\n\`\`\`bash\nmise exec -- pnpm build\n\`\`\`\n`
+  );
+  writeFileSync(join(r.dir, 'scripts/run.sh'), 'set -e\nmise run test\n');
+  const findings = check();
+  assert.equal(findings.length, 3);
+  assert.match(findings.join('\n'), /README.md:\d+: T-3/);
+  assert.match(findings.join('\n'), /README.md:\d+: TC-2/);
+  assert.match(findings.join('\n'), /scripts\/run.sh:2: TC-2/);
 });
