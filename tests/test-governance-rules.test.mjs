@@ -247,6 +247,26 @@ client.prepare('request UPDATE status');
   }
 });
 
+// DESIGN.md §§3.4 and 10 keep phone navigation and live updates with their consumers.
+test('the Web timeline excludes synthetic harnesses and retired calculations', async () => {
+  const { validateTestGovernance } = await loadGovernance();
+  const chat = 'apps/web/src/screens/chat';
+  const root = writeFixtureRepo({
+    [`${chat}/render-parent.test.tsx`]: '',
+    [`${chat}/timeline/phone-stack.behavior.test.tsx`]: '',
+    [`${chat}/timeline/window.ts`]: 'export function textFrames() {}',
+    [`${chat}/timeline/window.test.tsx`]: 'expect(windowPollMs(input)).toBe(false);',
+  });
+  try {
+    const errors = validateTestGovernance(root);
+    assert.equal(errors.length, 3);
+    assert.equal(errors.filter((error) => error.includes('synthetic timeline')).length, 2);
+    assert.ok(errors.some((error) => error.includes('retired timeline helper textFrames')));
+  } finally {
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
 // apps/web/README.md directs first-run administrators to Server settings.
 test('first-run guidance rejects retired file instructions without banning configuration fixtures', async () => {
   const { validateTestGovernance } = await loadGovernance();

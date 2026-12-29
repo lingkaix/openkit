@@ -132,6 +132,22 @@ export function validateTestGovernance(root) {
     });
   }
   errors.push(...supportFindings(resolvedRoot));
+  const chat = join(resolvedRoot, 'apps/web/src/screens/chat');
+  if (existsSync(chat)) {
+    for (const file of sourceFiles(chat)) {
+      const path = relative(chat, file).split('\\').join('/');
+      if (path === 'render-parent.test.tsx' || path === 'timeline/phone-stack.behavior.test.tsx') {
+        errors.push(`${file}: retired synthetic timeline test. Allowed modules: []`);
+      } else if (path.startsWith('timeline/')) {
+        const retired =
+          /\b(?:textFrames|admissionGaps|settledOpeningAnchor|keepsUnreadMark|TIMELINE_READ_GAPS|classifyRunError|referenceTitle)\b/u.exec(
+            readFileSync(file, 'utf8')
+          );
+        if (retired)
+          errors.push(`${file}: retired timeline helper ${retired[0]}. Allowed modules: []`);
+      }
+    }
+  }
   return errors;
 }
 
