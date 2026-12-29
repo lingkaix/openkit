@@ -131,4 +131,41 @@ describe('Knowledge OKF page editing', () => {
     ).toBeNull();
     expect(readKnowledgePageDisplay(PATH, 'No frontmatter here.\n').state).toBeNull();
   });
+
+  it('preserves untouched YAML framing and exact trailing-LF boundaries on body-only edits', () => {
+    const frontmatter = [
+      '---',
+      'type: KnowledgePage',
+      'title: "Quoted title"',
+      'status: stable',
+      '# Keep operator note',
+      'custom: {preserved: [one, two]}',
+      'sources: []',
+      '---',
+      '',
+    ].join('\n');
+
+    const withTwoTrailingLfs = `${frontmatter}Line\n\n`;
+    const editedTwoDisplay = readKnowledgePageDisplay(PATH, withTwoTrailingLfs).body;
+    const editedTwo = patchKnowledgePageTitleBody({
+      path: PATH,
+      content: withTwoTrailingLfs,
+      body: `New ${editedTwoDisplay}`,
+    });
+    expect(editedTwo).toBe(`${frontmatter}New Line\n\n`);
+    const editedTwoAgain = patchKnowledgePageTitleBody({
+      path: PATH,
+      content: editedTwo,
+      body: `Final ${readKnowledgePageDisplay(PATH, editedTwo).body}`,
+    });
+    expect(editedTwoAgain).toBe(`${frontmatter}Final New Line\n\n`);
+
+    const withoutTrailingLf = `${frontmatter}Line`;
+    const editedNone = patchKnowledgePageTitleBody({
+      path: PATH,
+      content: withoutTrailingLf,
+      body: `New ${readKnowledgePageDisplay(PATH, withoutTrailingLf).body}`,
+    });
+    expect(editedNone).toBe(`${frontmatter}New Line`);
+  });
 });

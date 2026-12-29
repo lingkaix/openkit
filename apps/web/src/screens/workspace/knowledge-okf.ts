@@ -7,6 +7,7 @@ const REQUIRED_SCOPED_KNOWLEDGE_FEATURES = [
 ] as const;
 
 interface OkfFraming {
+  readonly prefix: string;
   readonly frontmatter: string | null;
   readonly body: string;
   readonly unclosed: boolean;
@@ -15,14 +16,16 @@ interface OkfFraming {
 /** Splits one OKF Markdown document into frontmatter and body without validating profile fields. */
 function splitOkfDocument(content: string): OkfFraming {
   if (!content.startsWith('---\n')) {
-    return { body: content, frontmatter: null, unclosed: false };
+    return { prefix: '', body: content, frontmatter: null, unclosed: false };
   }
   const end = content.indexOf('\n---\n', 4);
   if (end === -1) {
-    return { body: '', frontmatter: '', unclosed: true };
+    return { prefix: '', body: '', frontmatter: '', unclosed: true };
   }
+  const bodyStart = end + '\n---\n'.length;
   return {
-    body: content.slice(end + '\n---\n'.length),
+    prefix: content.slice(0, bodyStart),
+    body: content.slice(bodyStart),
     frontmatter: content.slice(4, end),
     unclosed: false,
   };
@@ -38,6 +41,16 @@ function normalizeEditableBody(body: string): string {
 function serializeBody(body: string): string {
   if (body.length === 0) return body;
   return body.endsWith('\n') ? body : `${body}\n`;
+}
+
+/**
+ * Restores the single trailing newline that `normalizeEditableBody` stripped from the original
+ * body so multi-LF endings and no-LF endings survive an edit byte for byte.
+ */
+function serializePatchedBody(body: string, originalBody: string): string {
+  if (body.length === 0) return body;
+  if (originalBody.length === 0) return serializeBody(body);
+  return originalBody.endsWith('\n') ? `${body}\n` : body;
 }
 
 /** OKF 0.3 page lifecycle statuses the Notebook UI may select. */
@@ -121,12 +134,16 @@ export function patchKnowledgePageTitleBody(input: {
   if (document.errors.length > 0) {
     throw new Error('Knowledge page bytes cannot be edited because frontmatter YAML is invalid.');
   }
+  const body =
+    input.body !== undefined ? serializePatchedBody(input.body, framing.body) : framing.body;
+  if (input.title === undefined && input.state === undefined) {
+    return `${framing.prefix}${body}`;
+  }
   if (input.title !== undefined) document.set('title', input.title);
   if (input.state !== undefined) {
     document.set('status', input.state);
   }
   const serialized = document.toString({ lineWidth: 0 });
-  const body = input.body !== undefined ? serializeBody(input.body) : framing.body;
   return `---\n${serialized}---\n${body}`;
 }
 

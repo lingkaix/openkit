@@ -5382,7 +5382,7 @@ describe('Knowledge (board 14)', () => {
     );
   });
 
-  it('keeps line breaks, lists, fenced code, and indented code blocks byte-identical when editing one word of a Knowledge page', async () => {
+  it('keeps line breaks, lists, fenced code, indented code blocks, trailing blank lines, and untouched YAML byte-identical when editing one word of a Knowledge page', async () => {
     const user = userEvent.setup();
     const initialBody = [
       '    indented-code --check',
@@ -5396,8 +5396,9 @@ describe('Knowledge (board 14)', () => {
       'make',
       'make test',
       '```',
+      '',
+      '',
     ].join('\n');
-    const expectedBody = initialBody.replace('# Release checklist', '# New Release checklist');
     const entryPage = knowledgeNotebookPageFixture({
       id: KNOWLEDGE_LIST_PAGE.id,
       title: 'Release checklist',
@@ -5405,8 +5406,12 @@ describe('Knowledge (board 14)', () => {
       workspaceId: WORKSPACE_A.id,
       timestamp: TIMESTAMP_OLD,
       path: KNOWLEDGE_LIST_PAGE.path,
-      contentDigest: KNOWLEDGE_LIST_PAGE.contentDigest,
+      extraFrontmatterLine: 'custom: {preserved: [one, two]}',
     });
+    const expectedContent = entryPage.content.replace(
+      '# Release checklist',
+      '# New Release checklist'
+    );
     const updateKnowledge = vi.fn().mockResolvedValue({ outcome: 'published' });
     renderApp(
       '/knowledge',
@@ -5425,15 +5430,13 @@ describe('Knowledge (board 14)', () => {
     await user.click(await screen.findByRole('button', { name: 'Edit Release checklist' }));
     const content = screen.getByRole('textbox', { name: 'Content' });
     expect(content).toBeInstanceOf(HTMLTextAreaElement);
-    expect(content).toHaveValue(initialBody);
 
     const textarea = content as HTMLTextAreaElement;
-    const insertAt = initialBody.indexOf('Release checklist');
+    const insertAt = textarea.value.indexOf('Release checklist');
     textarea.focus();
     textarea.setSelectionRange(insertAt, insertAt);
     await user.keyboard('New ');
 
-    expect(content).toHaveValue(expectedBody);
     await user.click(screen.getByRole('button', { name: 'Save changes' }));
 
     await waitFor(() =>
@@ -5445,18 +5448,11 @@ describe('Knowledge (board 14)', () => {
         changes: [
           {
             path: entryPage.path,
-            content: patchKnowledgePageTitleBody({
-              path: entryPage.path,
-              content: entryPage.content,
-              body: expectedBody,
-            }),
+            content: expectedContent,
           },
         ],
       })
     );
-    const published = updateKnowledge.mock.calls[0]?.[0]?.changes[0]?.content as string;
-    expect(published).toContain('\n    indented-code --check\n\n# New Release checklist\n');
-    expect(published).toContain('\n```sh\nmake\nmake test\n```\n');
   });
 
   it('lets an authorized user archive a page by selecting its state', async () => {
