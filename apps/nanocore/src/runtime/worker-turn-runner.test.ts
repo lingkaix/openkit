@@ -1,29 +1,15 @@
 // openkit-test-platform: posix
 import { createHash, randomUUID } from 'node:crypto';
 import type { AttentionListRow } from '@openkit/app-api-schemas';
-import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import type { GatewayModule } from '../composition/gateway.js';
-import type { HostsCoreModule } from '../composition/hosts.js';
-import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
-import { workspaceHistory } from '../history/work-history.js';
-import { createThread } from '../history/work-history-writes.js';
-import { readWorkerImageEnvironmentOffMain } from '../hosts/nanohost-desired-objects-storage-ops.js';
-import {
-  mutateNanoHostRuntimeTargetOffMain,
-  readNanoHostRuntimeTargetOffMain,
-} from '../hosts/nanohost-lifecycle.js';
 import { withNotebookGate } from '../knowledge/notebook-gate.js';
-import { commandInputHash } from '../storage/control-store-input.js';
 import {
   getCoreStorageClient,
   shutdownAllCoreStorageClients,
   shutdownCoreStorageClient,
 } from '../storage/core-write-entry.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
   type Core,
-  copyRoot,
   disposeCores,
   ok,
   type Person,
@@ -45,21 +31,13 @@ import {
   type WorkerTask,
   workerTurn,
 } from '../test-support/outside-host.js';
-import { openRuntimeConfig, selectPinnedTurnConfigRefs } from '../test-support/runtime-config.js';
-import { admitStartedTurn } from '../turns/turn-commands.js';
-import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
+import { setupSeededRunner } from '../test-support/seeded-worker-runner.js';
 import {
   claimWorkerTurnOffMain,
   listOpenExecutionSandboxesOffMain,
   listOpenWorkerAttemptsOffMain,
   updateWorkerAttemptOffMain,
 } from './execution-turn-storage-ops.js';
-import { createWorkerHarnessBroker } from './worker-harness-broker.js';
-import {
-  type WorkerStorageLayout,
-  workerStorageLayoutDigest,
-} from './worker-storage-binding-records.js';
-import { createWorkerTurnRunner } from './worker-turn-runner.js';
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -944,129 +922,10 @@ describe('WorkerTurnRunner end-to-end execution', () => {
   });
 
   it('waits for an admitted counted context-preparation Workspace write to settle before stop resolves, then closes storage strictly with no late placement', async () => {
-    seed.needHost();
-    const dataRoot = await copyRoot(seed.team.dataRoot);
-    const { workspaceId, owner } = seed.team;
-    const runtimeConfig = await openRuntimeConfig({ dataRoot });
-
-    const target = await readNanoHostRuntimeTargetOffMain(dataRoot);
-    expect(target).toBeTruthy();
-    const agent = runtimeConfig.current().agentManifests.find((item) => item.id === WORKER_AGENT);
-    expect(agent && agent.runtime.kind !== 'assistant').toBe(true);
-    const workerImage = agent!.runtime.kind !== 'assistant' ? agent!.runtime.image : null;
-    const pinnedDigest =
-      workerImage?.kind === 'reference' && /^sha256:[0-9a-f]{64}$/.test(workerImage.ref)
-        ? workerImage.ref
-        : null;
-    const imageEnv = await readWorkerImageEnvironmentOffMain(dataRoot, {
-      imageDigest: pinnedDigest,
-      inputDigest: commandInputHash(materializeRuntimeImage(workerImage!)),
-      mode: 'defaults',
+    const ctx = await setupSeededRunner(seed, {
+      waitForSessionReady: async () => {},
+      inspectImage: async () => {},
     });
-    expect(imageEnv.defaults).toBeTruthy();
-
-    const now = new Date().toISOString();
-    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
-      kind: 'allocate',
-      targetId: target!.targetId,
-      identityId: target!.identityId,
-      deploymentId: target!.deploymentId,
-      observedAt: now,
-    });
-    const connectionGeneration = target!.connectionGeneration + 1;
-    const physicalEpoch = allocateEntityId('hepoch');
-    const receiptStoreId = target!.receiptStoreId ?? '0'.repeat(64);
-    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
-      kind: 'ready',
-      targetId: target!.targetId,
-      identityId: target!.identityId,
-      deploymentId: target!.deploymentId,
-      connectionGeneration,
-      predecessorFenced: true,
-      ready: true,
-      freshEmpty: true,
-      physicalEpoch,
-      receiptStoreId,
-      hostSequence: 1,
-      observedAt: now,
-      slotCount: 2,
-    });
-
-    const layout: WorkerStorageLayout = {
-      family: 'openkit-worker',
-      version: '1',
-      uid: 1000,
-      gid: 1000,
-      workingDirectory: '/workspace',
-      platform: { architecture: 'amd64', os: 'linux' },
-      targets: [{ target: '/workspace' }],
-    };
-    const readiness = {
-      targetId: target!.targetId,
-      deploymentId: target!.deploymentId,
-      physicalEpoch,
-      receiptStoreId,
-      connectionGeneration,
-      transportRevision: 6,
-      readySince: now,
-      maxSlots: 2,
-      supportedFeatures: [],
-    };
-    const gateway = {
-      dispatcher: {} as never,
-      providerCredentialConfigured: () => true,
-      observeSupply: async () => ({
-        providerCredentialConfigured: () => true,
-        subscriptionAccounts: undefined,
-      }),
-      workerMcpGateway: {
-        listServersForWorkspace: async () => [],
-      },
-    } as unknown as GatewayModule;
-    const broker = createWorkerHarnessBroker({
-      dataRoot,
-      gateway,
-      runtimeConfig,
-      readWorkerAdmission: async () => null,
-      onRawOutputStop: async () => {},
-    });
-    const startSandboxObjectSpy = vi.fn(async () => {
-      throw new Error('Must not place a Sandbox after shutdown.');
-    });
-    const shutdown = new AbortController();
-    const runner = createWorkerTurnRunner({
-      dataRoot,
-      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-      hosts: {
-        readCurrentReadiness: () => readiness,
-        watchEpochEnd: () => () => {},
-        objectExchange: {
-          waitForSessionReady: async () => {},
-          startSandboxObject: startSandboxObjectSpy,
-          stopSandboxObject: vi.fn(async () => {}),
-        },
-      } as unknown as HostsCoreModule,
-      gateway,
-      runtimeConfig,
-      runtimeEffects: {
-        inspectImage: vi.fn(async () => ({
-          imageDigest: imageEnv.defaults!.imageDigest,
-          layout,
-          layoutDigest: workerStorageLayoutDigest(layout),
-          environmentDefaults: {
-            defaultsDigest: imageEnv.defaults!.defaultsDigest,
-            values: imageEnv.defaults!.values,
-          },
-        })),
-        inspectStorage: vi.fn(),
-      },
-      broker,
-      vault: {} as never,
-      shutdown: shutdown.signal,
-    });
-
-    await runner.recover();
-    runner.start();
 
     const events: string[] = [];
     let inWorkspaceStarted = false;
@@ -1083,13 +942,13 @@ describe('WorkerTurnRunner end-to-end execution', () => {
       releaseGate = resolve;
     });
 
-    const client = getCoreStorageClient(dataRoot);
+    const client = getCoreStorageClient(ctx.dataRoot);
     const originalInWorkspace = client.inWorkspace.bind(client);
     const inWorkspaceSpy = vi.spyOn(client, 'inWorkspace').mockImplementation((wsId, fn, opts) =>
       originalInWorkspace(
         wsId,
         async () => {
-          const tracked = wsId === workspaceId && !inWorkspaceStarted;
+          const tracked = wsId === ctx.workspaceId && !inWorkspaceStarted;
           if (tracked) {
             inWorkspaceStarted = true;
             events.push('counted-write-admitted');
@@ -1112,55 +971,13 @@ describe('WorkerTurnRunner end-to-end execution', () => {
     // runner's context-preparation Knowledge initialization enters its counted Workspace scope
     // and waits deterministically until released.
     const gatePromise = withNotebookGate(
-      dataRoot,
-      { kind: 'workspace', workspaceId },
+      ctx.dataRoot,
+      { kind: 'workspace', workspaceId: ctx.workspaceId },
       () => gateReleased
     );
 
     try {
-      const scope = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
-      const ts = new Date().toISOString();
-      const thread = await createThread(scope, {
-        id: allocateEntityId('th'),
-        owner: { kind: 'workspace' as const, workspaceId },
-        name: 'Context stop witness',
-        preview: 'Context stop witness',
-        status: 'active',
-        entryPath: 'conversation',
-        visibility: 'workspace',
-        createdAt: ts,
-        updatedAt: ts,
-      } as never);
-      const requestId = randomUUID();
-      const { turn } = await admitStartedTurn(scope, 'turn.start', {
-        requestId,
-        threadId: thread.id,
-        actor: { kind: 'user', id: owner.userId },
-        authentication: null,
-        choices: {},
-        facts: {
-          text: 'Prepare context during shutdown',
-          agentId: WORKER_AGENT,
-          agentProfileId: null,
-          configVersion: runtimeConfig.current().version,
-          captureCoverage: { scope: 'server', value: 'on' },
-          configRefs: selectPinnedTurnConfigRefs(runtimeConfig, {
-            workspaceId,
-            userId: owner.userId,
-            agentId: WORKER_AGENT,
-          }),
-        },
-      });
-      await runner.turnExecution.begin(
-        { workspaceId, threadId: thread.id, turnId: turn.id },
-        {
-          requestId,
-          modelId: null,
-          storageChoice: null,
-          credential: null,
-          serverAdminTokenId: null,
-        }
-      );
+      const turn = await ctx.enqueueTurn('Prepare context during shutdown');
 
       // Step 1: context-preparation Workspace write is actually admitted and counted inside inWorkspace.
       await inWorkspaceEntered;
@@ -1168,8 +985,7 @@ describe('WorkerTurnRunner end-to-end execution', () => {
       // Step 2: shutdown is requested while the counted write is still held, and stop() must stay pending.
       let stopResolved = false;
       events.push('stop-requested');
-      shutdown.abort();
-      const stopPromise = runner.stop().then(() => {
+      const stopPromise = ctx.stop().then(() => {
         stopResolved = true;
         events.push('stop-resolved');
       });
@@ -1192,26 +1008,25 @@ describe('WorkerTurnRunner end-to-end execution', () => {
       ]);
 
       // Step 5: strict storage close (no drain relaxation) succeeds immediately and no placement occurred.
-      await expect(shutdownCoreStorageClient(dataRoot)).resolves.toBeUndefined();
-      expect(startSandboxObjectSpy).not.toHaveBeenCalled();
-      const openAttempts = await listOpenWorkerAttemptsOffMain(dataRoot);
+      await expect(shutdownCoreStorageClient(ctx.dataRoot)).resolves.toBeUndefined();
+      expect(ctx.startSandboxObjectSpy).not.toHaveBeenCalled();
+      const openAttempts = await listOpenWorkerAttemptsOffMain(ctx.dataRoot);
       expect(openAttempts).toHaveLength(1);
       expect(openAttempts[0]).toMatchObject({
-        turnId: turn.id,
+        turnId: turn.turnId,
         phase: 'open',
         disposition: 'not_accepted',
         bindingRef: null,
         operationId: null,
       });
-      expect(await listOpenExecutionSandboxesOffMain(dataRoot)).toEqual([]);
+      expect(await listOpenExecutionSandboxesOffMain(ctx.dataRoot)).toEqual([]);
     } finally {
       inWorkspaceSpy.mockRestore();
       releaseGate();
-      shutdown.abort();
       await gatePromise.catch(() => {});
       if (inWorkspaceStarted) await inWorkspaceSettled;
-      await runner.stop().catch(() => {});
-      await shutdownCoreStorageClient(dataRoot, { drain: true }).catch(() => {});
+      await ctx.stop().catch(() => {});
+      await shutdownCoreStorageClient(ctx.dataRoot, { drain: true }).catch(() => {});
     }
   });
 });

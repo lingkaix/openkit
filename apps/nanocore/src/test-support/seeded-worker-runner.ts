@@ -147,6 +147,10 @@ export async function setupSeededRunner(
     };
   });
 
+  const startSandboxObjectSpy = vi.fn(async () => {
+    throw new Error('Test stops before Sandbox creation.');
+  });
+
   const runner = createWorkerTurnRunner({
     dataRoot,
     releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
@@ -155,9 +159,7 @@ export async function setupSeededRunner(
       watchEpochEnd: () => () => {},
       objectExchange: {
         waitForSessionReady: options.waitForSessionReady,
-        startSandboxObject: vi.fn(async () => {
-          throw new Error('Test stops before Sandbox creation.');
-        }),
+        startSandboxObject: startSandboxObjectSpy,
         stopSandboxObject: vi.fn(async () => {
           throw new Error('Test stops before Sandbox deletion.');
         }),
@@ -231,16 +233,22 @@ export async function setupSeededRunner(
     return { threadId: thread.id, turnId, repeat: begin };
   }
 
+  const stop = async () => {
+    shutdown.abort();
+    await runner.stop();
+  };
+
   return {
     dataRoot,
     workspaceId,
     runtimeConfig,
     runner,
     inspectImageSpy,
+    startSandboxObjectSpy,
     enqueueTurn,
+    stop,
     close: async () => {
-      shutdown.abort();
-      await runner.stop();
+      await stop();
       await shutdownAllCoreStorageClients();
     },
   };
