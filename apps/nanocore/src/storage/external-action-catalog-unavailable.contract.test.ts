@@ -101,7 +101,7 @@ describe('External Action fail-closed 503 when Workspace SQLite Supply catalog i
     });
 
     const freshInitialization = await admitDataRootForBoot(dataRoot);
-    ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
+    ensureLayout(dataRoot);
     await prepareDatabases(dataRoot, {
       freshInitialization,
       releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
