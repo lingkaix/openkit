@@ -7,6 +7,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -19,7 +20,7 @@ import {
 import { allocateEntityId, type PolicyDocumentV1, writeRetainedV1 } from '@openkit/protocol';
 import { policyDigest, sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import {
   readSupplyCatalogDocumentInTx,
@@ -43,6 +44,17 @@ import {
   writePublishedPolicyRevisionInTx,
 } from '../policy/policy-revision-sql.js';
 import { recordProductPermissionDecisionInTx } from '../policy/policy-storage.js';
+import { restorePreview, reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
+import {
+  type Core,
+  copyRoot,
+  disposeCores,
+  ok,
+  seedTeam,
+  startCore,
+  walkLiveTree,
+} from '../test-support/core-process.js';
+import { dailyBackupIsMade } from '../test-support/outside-host.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import {
   keepChannelRefusalInSql,
@@ -71,6 +83,7 @@ import {
 } from './fs-layout.js';
 import { applyNativeScopeMigrations, createStagingReadTx } from './migrate.js';
 import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
+import { withReadOnlySqliteCopy } from './test-support/read-sqlite-copy.js';
 import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 import { managedBoundaryDocument } from './test-support/workspace-restore-policy.js';
 import { exportWorkspaceRecords, WorkspaceCopy } from './workspace-copy.js';
@@ -428,6 +441,7 @@ afterEach(async () => {
     rmSync(`${root}.backups`, { recursive: true, force: true });
   }
 });
+afterAll(disposeCores);
 
 describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Supply)', () => {
   it('previews, stages, swaps, refreshes from SQLite, and disables all Supply targets on a fileless converted Workspace', async () => {
@@ -1503,76 +1517,103 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
       });
       expect(gen2Head?.revisionId).toBe(backupSettingsHeadId);
       expect(gen2Head?.document?.channels).toBe('off');
+      expect(
+        gen2Db
+          .prepare(
+            `SELECT COUNT(*) FROM audit_events WHERE workspace_id = ? AND action = 'workspace.channels.keep-refusal'`
+          )
+          .pluck()
+          .get(workspaceId)
+      ).toBe(0);
     } finally {
       gen2Db.close();
     }
   });
 
-  it('fails closed to channels:"off" when replaced standing configuration is unreadable on single-Workspace restore', async () => {
-    const fx = await createFilelessS2WorkspaceFixture();
-    const { dataRoot, workspaceId } = fx;
-    const wsDir = workspaceLiveDir(dataRoot, workspaceId);
-    rmSync(join(wsDir, 'config'), { recursive: true, force: true });
+  it.each(['standing configuration', 'refusal records'] as const)(
+    'preserves Channel refusal with a Workspace-named Audit when replaced %s is unreadable on single-Workspace restore',
+    async (damagedFamily) => {
+      const fx = await createFilelessS2WorkspaceFixture();
+      const { dataRoot, workspaceId } = fx;
+      const wsDir = workspaceLiveDir(dataRoot, workspaceId);
+      rmSync(join(wsDir, 'config'), { recursive: true, force: true });
 
-    // Backup has Channels allowed.
-    const backupId = await fx.backupNow();
-    await fx.archiveNow();
+      // Backup has Channels allowed.
+      const backupId = await fx.backupNow();
+      await fx.archiveNow();
 
-    // Corrupt replaced live gen-1 config_heads so standing configuration / workspace.settings is unreadable!
-    await shutdownAllCoreStorageClients({ drain: true });
-    const liveDb = new Database(workspaceGenerationPath(wsDir, workspaceId, 1));
-    try {
-      liveDb.exec('DROP TRIGGER IF EXISTS config_heads_no_delete');
-      liveDb
-        .prepare(
-          `DELETE FROM config_heads WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'workspace.settings' AND instance_id = 'default'`
-        )
-        .run(workspaceId);
-    } finally {
-      liveDb.close();
-    }
+      await shutdownAllCoreStorageClients({ drain: true });
+      const liveDb = new Database(workspaceGenerationPath(wsDir, workspaceId, 1));
+      try {
+        if (damagedFamily === 'standing configuration') {
+          liveDb.exec('DROP TRIGGER IF EXISTS config_heads_no_delete'); // write-time-exception: damage replaced standing configuration head for A-STO-124 unreadable-settings restore proof
+          liveDb
+            .prepare(
+              `DELETE FROM config_heads WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'workspace.settings' AND instance_id = 'default'`
+            )
+            .run(workspaceId); // write-time-exception: remove replaced workspace.settings head for A-STO-124 unreadable-settings restore proof
+        } else {
+          liveDb
+            .prepare(`UPDATE audit_events SET actor_json = 'not-json' WHERE workspace_id = ?`)
+            .run(workspaceId); // write-time-exception: corrupt replaced audit_events JSON for A-STO-124 unreadable-refusal-records restore proof
+        }
+      } finally {
+        controlStoreFor(liveDb).closeClean();
+      }
 
-    const cmp = await inspectWorkspaceRestoreComparison(dataRoot, {
-      ...fx.restore1,
-      workspaceId,
-      backupId,
-    });
-    expect(cmp.live.inventory.unreadableFamilies).toContain('settings');
-    expect(cmp.coverage.liveDamage.damageDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
-    expect(cmp.canonicalChoice).not.toBeNull();
-
-    const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
-    const restored = await restoreWorkspaceWithChoice(dataRoot, {
-      ...fx.restore1,
-      workspaceId,
-      backupId,
-      requestId: randomUUID(),
-      confirmedChoice: cmp.canonicalChoice!,
-      acceptDamagedState: cmp.coverage.liveDamage.damageDigest!,
-      reloadRecoveredWorkspace: (id, loaded) => {
-        runtimeConfig.reloadRecoveredWorkspaceFromSql(id, loaded, () => undefined);
-      },
-    });
-    expect(restored.report.disposition).toBe('restored');
-    expect(runtimeConfig.refusesChannels(workspaceId)).toBe(true);
-
-    await shutdownAllCoreStorageClients({ drain: true });
-    const gen2Db = new Database(workspaceGenerationPath(wsDir, workspaceId, 2), { readonly: true });
-    try {
-      const sql = toConfigSqlHandle(gen2Db);
-      const gen2Head = readConfigHeadInTx(sql, workspaceSettingsKindDescriptor, {
-        scopeKind: 'workspace',
-        ownerId: workspaceId,
-        kind: 'workspace.settings',
-        instanceId: 'default',
+      const cmp = await inspectWorkspaceRestoreComparison(dataRoot, {
+        ...fx.restore1,
+        workspaceId,
+        backupId,
       });
-      expect(gen2Head?.document?.channels).toBe('off');
-      expect(gen2Head?.decisionId).toBeNull();
-      expect(gen2Head?.targetGeneration).toBe('2');
-    } finally {
-      gen2Db.close();
+      if (damagedFamily === 'standing configuration') {
+        expect(cmp.live.inventory.unreadableFamilies).toContain('settings');
+        expect(cmp.coverage.liveDamage.failedChecks).toContain('settings');
+      } else {
+        expect(cmp.coverage.liveDamage.failedChecks).toContain('permission and audit history');
+      }
+      expect(cmp.coverage.liveDamage.damageDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
+      expect(cmp.canonicalChoice).not.toBeNull();
+
+      const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
+      const restored = await restoreWorkspaceWithChoice(dataRoot, {
+        ...fx.restore1,
+        workspaceId,
+        backupId,
+        requestId: randomUUID(),
+        confirmedChoice: cmp.canonicalChoice!,
+        acceptDamagedState: cmp.coverage.liveDamage.damageDigest!,
+        reloadRecoveredWorkspace: (id, loaded) => {
+          runtimeConfig.reloadRecoveredWorkspaceFromSql(id, loaded, () => undefined);
+        },
+      });
+      expect(restored.report.disposition).toBe('restored');
+      expect(runtimeConfig.refusesChannels(workspaceId)).toBe(true);
+
+      await shutdownAllCoreStorageClients({ drain: true });
+      withReadOnlySqliteCopy(workspaceGenerationPath(wsDir, workspaceId, 2), (gen2Db) => {
+        const sql = toConfigSqlHandle(gen2Db);
+        const gen2Head = readConfigHeadInTx(sql, workspaceSettingsKindDescriptor, {
+          scopeKind: 'workspace',
+          ownerId: workspaceId,
+          kind: 'workspace.settings',
+          instanceId: 'default',
+        });
+        expect(gen2Head?.document?.channels).toBe('off');
+        expect(gen2Head?.decisionId).toBeNull();
+        expect(gen2Head?.targetGeneration).toBe('2');
+
+        const keepAudits = gen2Db
+          .prepare(
+            `SELECT resource, summary FROM audit_events WHERE workspace_id = ? AND action = 'workspace.channels.keep-refusal'`
+          )
+          .all(workspaceId) as Array<{ readonly resource: string; readonly summary: string }>;
+        expect(keepAudits).toHaveLength(1);
+        expect(keepAudits[0]?.resource).toBe(`workspace:${workspaceId}`);
+        expect(keepAudits[0]?.summary).toMatch(/^The backup allowed Channels\./);
+      });
     }
-  });
+  );
 
   it('narrows both Channel settings and Supply catalog together in one restore with distinct bound Audits and zero decision-index collision (SUP-RESTORE-DECISION-VIA-AUDIT-1228)', async () => {
     const fx = await createFilelessS2WorkspaceFixture();
@@ -1809,4 +1850,239 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
       gen1Db.close();
     }
   });
+
+  /**
+   * Produces a stored unresolved Channel refusal through real Workspace operations:
+   * backup captured while Channels are allowed, `workspace.update` commits the real refusal
+   * request Audit, `workspace.settings` allows Channels, and the update-completion Audit rows are
+   * removed as damage-class setup so the refusal request remains unresolved in SQLite.
+   */
+  async function arrangeUnresolvedChannelRefusal() {
+    const team = await seedTeam();
+    const dataRoot = await copyRoot(team.dataRoot);
+    roots.push(team.dataRoot, dataRoot);
+    const { owner, administrator, workspaceId } = team;
+    let core: Core = await startCore({ dataRoot, mode: 'server' });
+    const backupId = allocateEntityId('wsbak');
+    try {
+      expect(
+        ok(await core.call('workspace.read', { workspaceId }, owner.session)).channels
+      ).toBeUndefined();
+      ok(
+        await core.call(
+          'workspace.backup-capture',
+          { workspaceId, backupId, purpose: 'backup' },
+          administrator.session
+        )
+      );
+      ok(await core.call('workspace.update', { workspaceId, channels: 'off' }, owner.session));
+      ok(await core.call('workspace.update', { workspaceId, channels: 'on' }, owner.session));
+    } finally {
+      await core.stop();
+    }
+    const wsDb = new Database(
+      workspaceGenerationPath(workspaceLiveDir(dataRoot, workspaceId), workspaceId, 1)
+    );
+    try {
+      const settingsHead = readConfigHeadInTx(
+        toConfigSqlHandle(wsDb),
+        workspaceSettingsKindDescriptor,
+        {
+          scopeKind: 'workspace',
+          ownerId: workspaceId,
+          kind: 'workspace.settings',
+          instanceId: 'default',
+        }
+      );
+      expect(settingsHead?.document?.channels).toBeUndefined();
+      wsDb
+        .prepare(
+          `DELETE FROM audit_events WHERE workspace_id = ? AND action = 'workspace.update.completed'`
+        )
+        .run(workspaceId); // write-time-exception: leave the owner-recorded Channel refusal request unresolved while workspace.settings allows Channels
+    } finally {
+      controlStoreFor(wsDb).closeClean();
+    }
+    core = await startCore({ dataRoot, mode: 'server' });
+    return { team, dataRoot, core, backupId };
+  }
+
+  it('keeps an unresolved Channel refusal across Core restart and single-Workspace restore and records the Workspace-named Audit only when the restore adds a refusal', async () => {
+    // Negative control: restoring an allowing backup over an allowing Workspace adds no refusal Audit.
+    const cleanTeam = await seedTeam();
+    const cleanRoot = await copyRoot(cleanTeam.dataRoot);
+    roots.push(cleanTeam.dataRoot, cleanRoot);
+    const cleanCore = await startCore({ dataRoot: cleanRoot, mode: 'server' });
+    try {
+      const cleanBackupId = allocateEntityId('wsbak');
+      ok(
+        await cleanCore.call(
+          'workspace.backup-capture',
+          { workspaceId: cleanTeam.workspaceId, backupId: cleanBackupId, purpose: 'backup' },
+          cleanTeam.administrator.session
+        )
+      );
+      ok(
+        await cleanCore.call(
+          'workspace.archive',
+          { workspaceId: cleanTeam.workspaceId },
+          cleanTeam.owner.session
+        )
+      );
+      const cleanChoice = await reviewedRestore(
+        cleanCore,
+        cleanTeam.workspaceId,
+        cleanBackupId,
+        cleanTeam.administrator.session
+      );
+      ok(
+        await cleanCore.call(
+          'workspace.backup-restore',
+          cleanChoice,
+          cleanTeam.administrator.session
+        )
+      );
+      expect(
+        ok(
+          await cleanCore.call(
+            'workspace.read',
+            { workspaceId: cleanTeam.workspaceId },
+            cleanTeam.owner.session
+          )
+        ).channels
+      ).toBeUndefined();
+      const cleanAudits = ok(
+        await cleanCore.call(
+          'audit.workspace-list',
+          { workspaceId: cleanTeam.workspaceId, limit: 100 },
+          cleanTeam.owner.session
+        )
+      ).auditEvents as Array<{ readonly action: string }>;
+      expect(
+        cleanAudits.filter((event) => event.action === 'workspace.channels.keep-refusal')
+      ).toHaveLength(0);
+    } finally {
+      await cleanCore.stop();
+    }
+
+    // Positive proof: unresolved refusal survives Core restart and single-Workspace restore with Workspace-named Audit.
+    const { team, core, backupId } = await arrangeUnresolvedChannelRefusal();
+    try {
+      const { owner, administrator, workspaceId } = team;
+      expect(ok(await core.call('workspace.read', { workspaceId }, owner.session))).toMatchObject({
+        channels: 'off',
+      });
+      ok(await core.call('workspace.archive', { workspaceId }, owner.session));
+      const choice = await reviewedRestore(core, workspaceId, backupId, administrator.session);
+      ok(await core.call('workspace.backup-restore', choice, administrator.session));
+      expect(ok(await core.call('workspace.read', { workspaceId }, owner.session))).toMatchObject({
+        channels: 'off',
+      });
+      const audits = ok(
+        await core.call('audit.workspace-list', { workspaceId, limit: 100 }, owner.session)
+      ).auditEvents as Array<{
+        readonly action: string;
+        readonly resource: string;
+        readonly summary: string;
+      }>;
+      const keepAudits = audits.filter(
+        (event) => event.action === 'workspace.channels.keep-refusal'
+      );
+      expect(keepAudits).toHaveLength(1);
+      expect(keepAudits[0]?.resource).toBe(`workspace:${workspaceId}`);
+      expect(keepAudits[0]?.summary).toMatch(/^The backup allowed Channels\./);
+    } finally {
+      await core.stop();
+    }
+  }, 60_000);
+
+  it('settles an unresolved Channel refusal after a later authorized allow across Core restart and single-Workspace restore', async () => {
+    const { team, dataRoot, core: initialCore, backupId } = await arrangeUnresolvedChannelRefusal();
+    let core = initialCore;
+    try {
+      const { owner, administrator, workspaceId } = team;
+      expect(ok(await core.call('workspace.read', { workspaceId }, owner.session))).toMatchObject({
+        channels: 'off',
+      });
+      ok(await core.call('workspace.update', { workspaceId, channels: 'on' }, owner.session));
+      await core.stop();
+      core = await startCore({ dataRoot, mode: 'server' });
+      ok(await core.call('workspace.archive', { workspaceId }, owner.session));
+      const choice = await reviewedRestore(core, workspaceId, backupId, administrator.session);
+      ok(await core.call('workspace.backup-restore', choice, administrator.session));
+      expect(
+        ok(await core.call('workspace.read', { workspaceId }, owner.session)).channels
+      ).toBeUndefined();
+      const audits = ok(
+        await core.call('audit.workspace-list', { workspaceId, limit: 100 }, owner.session)
+      ).auditEvents as Array<{ readonly action: string }>;
+      expect(
+        audits.filter((event) => event.action === 'workspace.channels.keep-refusal')
+      ).toHaveLength(0);
+    } finally {
+      await core.stop();
+    }
+  }, 60_000);
+
+  it('preserves Channel refusal with a Workspace-named Audit when replaced Workspace databases are damaged across Core restart and single-Workspace restore', async () => {
+    const team = await seedTeam();
+    const dataRoot = await copyRoot(team.dataRoot);
+    roots.push(team.dataRoot, dataRoot);
+    const { owner, administrator, workspaceId } = team;
+    let core: Core = await startCore({ dataRoot, mode: 'server' });
+    const backupId = allocateEntityId('wsbak');
+    try {
+      await dailyBackupIsMade(core, team);
+      ok(
+        await core.call(
+          'workspace.backup-capture',
+          { workspaceId, backupId, purpose: 'backup' },
+          administrator.session
+        )
+      );
+      ok(await core.call('workspace.update', { workspaceId, channels: 'off' }, owner.session));
+      ok(await core.call('workspace.archive', { workspaceId }, owner.session));
+      await core.stop();
+
+      const dbFiles = (await walkLiveTree(dataRoot)).filter(
+        ({ kind, path }) => kind === 'file' && path.includes(`/${workspaceId}/db/`)
+      );
+      expect(dbFiles.length).toBeGreaterThan(0);
+      for (const { path } of dbFiles) await writeFile(path, 'not a database');
+
+      core = await startCore({ dataRoot, mode: 'server' });
+      const offer = await restorePreview(core, { workspaceId, backupId }, administrator.session);
+      expect(offer.canRestore).toBe(false);
+      expect(offer.blockers).toContainEqual(
+        expect.objectContaining({ code: 'live_damage_unaccepted' })
+      );
+      expect(offer.kept.damageDigest).toMatch(/^sha256:/);
+      const choice = await reviewedRestore(
+        core,
+        workspaceId,
+        backupId,
+        administrator.session,
+        offer.kept.damageDigest
+      );
+      ok(await core.call('workspace.backup-restore', choice, administrator.session));
+      expect(ok(await core.call('workspace.read', { workspaceId }, owner.session))).toMatchObject({
+        channels: 'off',
+      });
+      const audits = ok(
+        await core.call('audit.workspace-list', { workspaceId, limit: 100 }, owner.session)
+      ).auditEvents as Array<{
+        readonly action: string;
+        readonly resource: string;
+        readonly summary: string;
+      }>;
+      const keepAudits = audits.filter(
+        (event) => event.action === 'workspace.channels.keep-refusal'
+      );
+      expect(keepAudits).toHaveLength(1);
+      expect(keepAudits[0]?.resource).toBe(`workspace:${workspaceId}`);
+      expect(keepAudits[0]?.summary).toMatch(/^The backup allowed Channels\./);
+    } finally {
+      await core.stop();
+    }
+  }, 60_000);
 });

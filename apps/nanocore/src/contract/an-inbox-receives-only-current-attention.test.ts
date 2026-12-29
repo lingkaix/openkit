@@ -249,17 +249,33 @@ it('keeps a selection fixed while the inbox for all Workspaces includes a later 
 it.each(['membership ends', 'Workspace refuses Channels'])(
   'stops a waiting notice when the %s and keeps serving another Workspace (A-COM-40)',
   async (change) => {
-    const core = await start();
+    let core = await start();
     const { owner, member, workspaceId } = seed.team;
-    const chat = await inbox(core, member, 'east');
+    const first = await inbox(core, member, 'east');
+    let chat: Pick<Awaited<ReturnType<typeof inbox>>, 'notice' | 'quiet'> = first;
     const later = await joinLater(core);
     await chat.notice((await approval(core, member)).row);
     await approval(core, member);
-    if (change === 'membership ends') await removeMember(core, workspaceId, owner, member);
-    else ok(await core.call('workspace.update', { workspaceId, channels: 'off' }, owner.session));
-    await chat.quiet();
-    await chat.notice((await approval(core, member, later)).row);
-    await chat.quiet();
+    if (change === 'membership ends') {
+      await removeMember(core, workspaceId, owner, member);
+      await chat.quiet();
+      await chat.notice((await approval(core, member, later)).row);
+      await chat.quiet();
+    } else {
+      ok(await core.call('workspace.update', { workspaceId, channels: 'off' }, owner.session));
+      await chat.quiet();
+      await chat.notice((await approval(core, member, later)).row);
+      await chat.quiet();
+
+      // The same pending inbox stays quiet after Core restarts and reconnects, while the sibling Workspace still serves.
+      await approval(core, member);
+      await core.stop();
+      core = await start(core.dataRoot);
+      chat = await first.reconnect(core);
+      await chat.quiet();
+      await chat.notice((await approval(core, member, later)).row);
+      await chat.quiet();
+    }
   }
 );
 
