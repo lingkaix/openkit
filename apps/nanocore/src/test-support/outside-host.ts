@@ -2152,16 +2152,6 @@ export async function applyOneWorkerPerSandbox(core: Core, administrator: Person
   );
 }
 
-/**
- * Retired stopped-root `config/server.jsonc` writer removed under Decision 9030.
- * Call `applyOneWorkerPerSandbox(core, administrator)` against a running current-shape Core instead.
- */
-export const oneWorkerPerSandbox: Author = async () => {
-  throw new Error(
-    'Retired legacy oneWorkerPerSandbox file setup is removed (9030): call applyOneWorkerPerSandbox(core, administrator) against a running current-shape Core instead.'
-  );
-};
-
 /** Starts one more copy of a seeded deployment. Its Host exists and is not connected yet. */
 export async function openBeforeTheHost(
   seed: WorkerSeed,

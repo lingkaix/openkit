@@ -242,20 +242,6 @@ export async function configureModelProvider(
   );
 }
 
-/**
- * Retired stopped-root file writer removed under Decision 9030.
- * Call `configureModelProvider(core, caller, provider, credential)` against a running Core instead.
- */
-export async function useModelProvider(
-  _dataRoot: string,
-  _provider: ModelProvider,
-  _credential: Readonly<Record<string, unknown>> = {}
-): Promise<void> {
-  throw new Error(
-    'Retired legacy model-provider file setup is removed (9030): call configureModelProvider(core, caller, provider, credential) against a running current-shape Core instead.'
-  );
-}
-
 /** Reads the result that Core returned to the model for its last tool call. */
 export function lastToolResult(request: ModelRequest): unknown {
   const last = request.body?.messages?.at(-1);
