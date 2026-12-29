@@ -1,6 +1,12 @@
-import type { KnowledgeClient, KnowledgeNode } from '@openkit/knowledge-ui';
+import type {
+  KnowledgeClient,
+  KnowledgeListPage,
+  KnowledgeNode,
+  KnowledgeRead,
+  KnowledgeSearchPage,
+} from '@openkit/knowledge-ui';
 import { KnowledgeBrowser } from '@openkit/knowledge-ui';
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import '@testing-library/jest-dom/vitest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -418,5 +424,162 @@ describe('KnowledgeBrowser extensions', () => {
 
     expect(await screen.findByRole('list', { name: 'Pages' })).toBeVisible();
     expect(screen.queryByText(/Host extension for/)).not.toBeInTheDocument();
+  });
+});
+
+// DESIGN.md §9.12–9.13. A reply belongs to the view that requested it.
+describe('KnowledgeBrowser while requests overlap', () => {
+  function pending<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason: Error) => void;
+    const promise = new Promise<T>((success, failure) => {
+      resolve = success;
+      reject = failure;
+    });
+    return { promise, resolve, reject };
+  }
+
+  const first = knowledgeNode({ id: 'first', title: 'First page' });
+  const second = knowledgeNode({ id: 'second', title: 'Second page' });
+  const folder = knowledgeNode({ id: 'notes', title: 'Notes', kind: 'folder' });
+  const list = async () => ({ nodes: [first, second, folder], nextCursor: null });
+  const read = async (id: string) => ({
+    node: id === first.id ? first : second,
+    body: id,
+    version: 'original',
+  });
+  const result = { nodes: [{ node: second, snippet: 'Latest result' }], nextCursor: null };
+
+  function browse(overrides: Partial<KnowledgeClient>) {
+    const user = userEvent.setup();
+    const client = knowledgeClient({ list, read, ...overrides });
+    render(<KnowledgeBrowser client={client} parentId={null} />);
+    return {
+      click: async (name: string) => user.click(await screen.findByRole('button', { name })),
+      search: async (text: string) => {
+        const field = screen.getByRole('textbox', { name: 'Search' });
+        await user.clear(field);
+        await user.type(field, `${text}{Enter}`);
+      },
+      type: async (text: string) =>
+        user.type(await screen.findByRole('textbox', { name: 'Page body' }), text),
+    };
+  }
+
+  it('keeps the latest search results and their end of list when the first search finishes last', async () => {
+    const earlier = pending<KnowledgeSearchPage>();
+    const { search } = browse({
+      search: async (text) => (text === 'old' ? earlier.promise : result),
+    });
+    await search('old');
+    await search('new');
+    expect(await screen.findByText('Latest result')).toBeVisible();
+    await act(async () =>
+      earlier.resolve({ nodes: [{ node: first, snippet: 'Old result' }], nextCursor: 'more' })
+    );
+    expect(screen.getByText('Latest result')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Load earlier' })).not.toBeInTheDocument();
+  });
+
+  it('keeps the page opened last and its draft when the first read finishes', async () => {
+    const earlier = pending<KnowledgeRead>();
+    const { click, type } = browse({
+      read: (id) => (id === first.id ? earlier.promise : read(id)),
+    });
+    await click(first.title);
+    await click(second.title);
+    await click('Edit');
+    await type(' draft');
+    const old = await read(first.id);
+    await act(async () => earlier.resolve(old));
+    expect(screen.getByRole('textbox', { name: 'Page body' })).toHaveValue('second draft');
+    expect(screen.getByRole('heading', { name: second.title })).toBeVisible();
+  });
+
+  it('keeps the second folder and its cursor when the first folder finishes last', async () => {
+    const earlier = pending<KnowledgeListPage>();
+    const other = knowledgeNode({ id: 'maps', title: 'Maps', kind: 'folder' });
+    const { click } = browse({
+      list: async (parent, cursor) => {
+        if (parent === folder.id) return earlier.promise;
+        if (parent === other.id) {
+          return cursor === 'maps-next'
+            ? { nodes: [first], nextCursor: null }
+            : { nodes: [second], nextCursor: 'maps-next' };
+        }
+        return { nodes: [folder, other], nextCursor: null };
+      },
+    });
+    await click(folder.title);
+    await click(other.title);
+    expect(await screen.findByRole('button', { name: second.title })).toBeVisible();
+    await act(async () => earlier.resolve({ nodes: [], nextCursor: null }));
+    expect(screen.getByRole('button', { name: second.title })).toBeVisible();
+    await click('Load earlier');
+    expect(await screen.findByRole('button', { name: first.title })).toBeVisible();
+  });
+
+  it('keeps earlier folder pages out of a later search', async () => {
+    const earlier = pending<KnowledgeListPage>();
+    const { click, search } = browse({
+      list: async (_, cursor) =>
+        cursor ? earlier.promise : { nodes: [folder], nextCursor: 'more' },
+      search: async () => result,
+    });
+    await click('Load earlier');
+    await search('new');
+    expect(await screen.findByText('Latest result')).toBeVisible();
+    await act(async () => earlier.resolve({ nodes: [first], nextCursor: 'older' }));
+    expect(screen.queryByRole('button', { name: first.title })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Load earlier' })).not.toBeInTheDocument();
+  });
+
+  it('leaves a new page and its draft open when the previous save finishes', async () => {
+    const saved = pending<{ version: string }>();
+    const { click, type } = browse({ saveText: () => saved.promise });
+    await click(first.title);
+    await click('Edit');
+    await type(' edit');
+    await click('Save');
+    await click(second.title);
+    await click('Edit');
+    await type(' draft');
+    await act(async () => saved.resolve({ version: 'saved' }));
+    expect(screen.getByRole('heading', { name: second.title })).toBeVisible();
+    expect(screen.getByRole('textbox', { name: 'Page body' })).toHaveValue('second draft');
+  });
+
+  it('does not report an abandoned search failure in the folder opened next', async () => {
+    const earlier = pending<never>();
+    const { click, search } = browse({
+      list: async (parent) =>
+        parent ? { nodes: [second], nextCursor: null } : { nodes: [folder], nextCursor: null },
+      search: () => earlier.promise,
+    });
+    await search('old');
+    await click(folder.title);
+    expect(await screen.findByRole('button', { name: second.title })).toBeVisible();
+    await act(async () => earlier.reject(new Error('Unavailable')));
+    expect(screen.queryByText(/could not search/i)).not.toBeInTheDocument();
+  });
+
+  it('keeps typing during a save and saves the new text against the returned version', async () => {
+    const saved = pending<{ version: string }>();
+    const { click, type } = browse({
+      saveText: async (_, body, version) => {
+        if (body === 'first edit') return saved.promise;
+        if (version !== 'saved') throw { kind: 'version-conflict', currentVersion: 'saved' };
+        return { version: 'next' };
+      },
+    });
+    await click(first.title);
+    await click('Edit');
+    await type(' edit');
+    await click('Save');
+    await type(' continued');
+    await act(async () => saved.resolve({ version: 'saved' }));
+    expect(screen.getByRole('textbox', { name: 'Page body' })).toHaveValue('first edit continued');
+    await click('Save');
+    expect(await screen.findByText('first edit continued')).toBeVisible();
   });
 });

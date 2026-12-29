@@ -10,4 +10,6 @@ A host implements `KnowledgeClient` from `src/client.ts` and gives it to `Knowle
 - `saveText` names the version that was read. When the page changed since then, the host rejects with `{ kind: 'version-conflict', currentVersion }`, and the browser shows the current version.
 - `extensions` lets the host add its own parts to the header and to each entry, for example a review or a history.
 
+A new search or folder owns its results, cursor and errors. Opening a page replaces the previous preview. A late reply cannot reopen a page or replace a newer draft. When you keep typing while saving, the next save uses the returned version.
+
 Run `pnpm --filter @openkit/knowledge-ui test`.
