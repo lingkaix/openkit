@@ -1,15 +1,15 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
-import { parse } from 'jsonc-parser';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import {
+  applyStandingConfig,
   type Core,
   copyRoot,
   disposeCores,
   neverInReplies,
   ok,
+  readStandingConfig,
+  type StandingConfigHead,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
@@ -22,17 +22,52 @@ beforeAll(async () => {
 }, 120_000);
 afterAll(disposeCores);
 
-async function suppliedProvider(id: string) {
+function providerKey(instanceId: string) {
+  return {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'provider',
+    instanceId,
+  };
+}
+
+async function suppliedProvider(instanceId: string) {
   const dataRoot = await copyRoot(team.dataRoot);
   await placeVaultKey(dataRoot);
   const { session } = team.administrator;
   const start = () => startCore({ dataRoot, mode: 'server' });
   const core = await start();
-  const { file, content } = ok(await core.call('runtime.file-read', { id }, session));
-  const { id: providerId, secretRef } = parse(content);
+  const key = providerKey(instanceId);
+  const head = await readStandingConfig(core, session, key);
+  if (!head.document) throw new Error(`Expected the supplied ${instanceId} provider.`);
+  const providerId = head.document.id as string;
+  const secretRef = (head.document.credentialSource as { secretRef: string }).secretRef;
   expect(secretRef).toMatch(/^vault:\/\//);
-  const remove = (expectedRevision: string) =>
-    core.call('runtime.file-delete', { id, kind: 'provider', expectedRevision }, session);
+  const remove = async (running: Core, expectedRevisionId: string | null) => {
+    const current = (await readStandingConfig(running, session, key)) as StandingConfigHead & {
+      readonly providerKeyBinding?: {
+        readonly secretRef: string;
+        readonly state: 'active';
+        readonly materialVersion: number;
+      };
+    };
+    const requestId = randomUUID();
+    return running.call(
+      'config.apply',
+      {
+        requestId,
+        key,
+        targetGeneration: current.targetGeneration,
+        expectedRevisionId,
+        text: null,
+        remove: true,
+        ...(current.providerKeyBinding ? { expectedProviderKey: current.providerKeyBinding } : {}),
+        reason: `Remove the supplied ${instanceId} provider.`,
+      },
+      session,
+      requestId
+    );
+  };
   const save = (running: Core) => {
     const apiKey = randomUUID();
     neverInReplies(apiKey, 'provider removal fixture');
@@ -42,27 +77,27 @@ async function suppliedProvider(id: string) {
       session
     );
   };
-  return { core, start, session, file, content, remove, save, providerId };
+  return { core, start, session, key, head, remove, save, providerId };
 }
 
-// runtime.file-delete and A-STO-43. A supplied reference alone does not mean a key was stored.
+// A-STO-43. A supplied reference alone does not mean a key was stored.
 it.each([
-  ['openrouter', 'providers/openrouter-default.provider.jsonc'],
-  ['xai', 'providers/xai-grok-default.provider.jsonc'],
+  ['openrouter', 'openrouter'],
+  ['xai', 'xai'],
 ])(
   'removes the supplied %s provider before the first key save and keeps it absent after restart',
-  async (provider, id) => {
-    const { core, start, file, remove, save, providerId } = await suppliedProvider(id);
+  async (provider, instanceId) => {
+    const { core, start, session, key, head, remove, save, providerId } =
+      await suppliedProvider(instanceId);
     expect(providerId).toBe(provider);
-    const path = join(core.dataRoot, 'config', id);
-    expect(existsSync(path)).toBe(true);
-    const deletion = await remove(file.revision);
-    expect(deletion.status, deletion.body?.code).toBe(204);
-    expect(existsSync(path)).toBe(false);
+    expect(head.document).not.toBeNull();
+    const deletion = await remove(core, head.currentRevisionId);
+    expect(deletion.status, deletion.body?.code).toBe(200);
+    expect((await readStandingConfig(core, session, key)).document).toBeNull();
     await core.stop();
 
     const restarted = await start();
-    expect(existsSync(path)).toBe(false);
+    expect((await readStandingConfig(restarted, session, key)).document).toBeNull();
     const late = await save(restarted);
     expect(late.status).toBe(404);
     expect(late.body.code).toBe('provider_not_found');
@@ -74,37 +109,52 @@ it.each([
 // A-STO-43, A-VLT-7. A stale removal preserves both the settings and the working key.
 // Restoring the same settings after successful removal cannot restore use of the old reference.
 it('revokes the saved key only when removing the current provider revision', async () => {
-  const id = 'providers/openrouter-default.provider.jsonc';
-  const { core, start, session, file, content, remove, save } = await suppliedProvider(id);
+  const { core, start, session, key, remove, save } = await suppliedProvider('openrouter');
   expect(ok(await save(core)).configured).toBe(true);
-  const updated = JSON.stringify({ ...parse(content), displayName: 'Updated provider' });
-  const latest = ok(
-    await core.call(
-      'runtime.file-update',
-      {
-        id,
-        kind: 'provider',
-        content: updated,
-        expectedRevision: file.revision,
-      },
-      session
-    )
-  ).file;
-  expect(latest.revision).not.toBe(file.revision);
-  const stale = await remove(file.revision);
+  const beforeRename = await readStandingConfig(core, session, key);
+  if (!beforeRename.document) throw new Error('Expected the supplied openrouter provider.');
+  const updated = { ...beforeRename.document, displayName: 'Updated provider' };
+  const latest = await applyStandingConfig(
+    core,
+    session,
+    key,
+    updated,
+    beforeRename,
+    'Rename the supplied OpenRouter provider.'
+  );
+  expect(latest.currentRevisionId).not.toBe(beforeRename.currentRevisionId);
+  const stale = await remove(core, beforeRename.currentRevisionId);
   expect(stale.status).toBe(409);
-  expect(stale.body.code).toBe('config_revision_conflict');
-  expect(ok(await core.call('runtime.file-read', { id }, session)).content).toBe(updated);
+  expect(stale.body.code).toBe('conflict');
+  expect((await readStandingConfig(core, session, key)).document).toEqual(
+    expect.objectContaining({ displayName: 'Updated provider' })
+  );
   const route = expect.objectContaining({ providerProfileId: 'openrouter', available: true });
   expect(ok(await core.call('diagnostics.app', {}, session)).gateway.models).toContainEqual(
     expect.objectContaining({ routes: expect.arrayContaining([route]) })
   );
 
-  expect((await remove(latest.revision)).status).toBe(204);
+  expect((await remove(core, latest.currentRevisionId)).status).toBe(200);
   await core.stop();
   const restarted = await start();
+  const absent = await readStandingConfig(restarted, session, key);
+  expect(absent.document).toBeNull();
+  const restoreId = randomUUID();
   ok(
-    await restarted.call('runtime.file-create', { id, kind: 'provider', content: updated }, session)
+    await restarted.call(
+      'config.apply',
+      {
+        requestId: restoreId,
+        key,
+        targetGeneration: absent.targetGeneration,
+        expectedRevisionId: absent.currentRevisionId,
+        text: JSON.stringify(updated),
+        remove: false,
+        reason: 'Restore the removed OpenRouter provider settings.',
+      },
+      session,
+      restoreId
+    )
   );
   const reuse = await save(restarted);
   expect(reuse.status).toBe(409);
