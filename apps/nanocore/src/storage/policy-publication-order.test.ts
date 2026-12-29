@@ -1506,14 +1506,17 @@ describe('Storage admission ordering for Policy publication (A-STO-10/11/12/14/1
 
       // The client is shut down, so a backup that would have to wait is refused, never run.
       let backupRan = false;
-      const backup = () =>
-        w.client.withoutFileWriters(async () => {
+      const backup = (client: CoreStorageClient) =>
+        client.withoutFileWriters(async () => {
           backupRan = true;
         });
-      await expect(backup()).rejects.toMatchObject({ code: 'unavailable' });
+      await expect(backup(w.client)).rejects.toMatchObject({ code: 'unavailable' });
       expect(backupRan).toBe(false);
       w.exitWorker();
-      await backup();
+      // Admission still refuses the retired client; the owner supplies a current client.
+      await expect(backup(w.client)).rejects.toMatchObject({ code: 'unavailable' });
+      expect(backupRan).toBe(false);
+      await backup(getCoreStorageClient(h.dataRoot));
       expect(backupRan).toBe(true);
     } finally {
       w.closePorts();

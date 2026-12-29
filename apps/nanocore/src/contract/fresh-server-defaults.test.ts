@@ -1085,7 +1085,19 @@ describe('fresh server defaults (Standard 9)', () => {
       gateway.logicalModels.push(nested);
       chosen.routes = [{ id: 'pool', logicalModelId: nested.id }];
       await checkUnavailable();
+      // Editing logicalModels after admission does not withdraw the admitted Turn's supply.
+      expect((await readTask(core, task, member)).completedAt).toBeNull();
+      expect((await readTask(core, first, admin)).startWait?.reason).toBe('no_host_connected');
+
+      // Negative witness: lock the Vault so the admitted xAI key is unusable, without removing the provider.
+      ok(await core.call('vault.lock', {}, admin.session));
+      await checkSupply(member, memberWorkspaceId);
+      expect((await readTask(core, task, member)).completedAt).toBeNull();
+
       ok(await core.call('turn.interrupt', { ...first }, admin.session));
+      await expect
+        .poll(async () => (await readTask(core, first, admin)).completedAt, { timeout: 20_000 })
+        .toBeTruthy();
       const ended = await endOfTask(core, host, task, member);
       expect(ended).toMatchObject({
         status: 'failed',
