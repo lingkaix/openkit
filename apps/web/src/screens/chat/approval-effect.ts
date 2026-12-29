@@ -19,6 +19,7 @@ export type PlainApprovalEffect = {
   summary: string;
   notice: string | null;
   fields: ApprovalField[];
+  appDetail?: string;
   text: string;
 };
 
@@ -187,7 +188,21 @@ export function plainApprovalEffect(
   const notice = isRecord(value.goalDomain)
     ? 'This approval includes a scoped grant. Review who may act, the actions, the resources, and when the grant ends.'
     : null;
-  return finalizeApprovalEffect(summary, notice, fields);
+  const full = finalizeApprovalEffect(summary, notice, fields);
+  const call = value.arguments;
+  if (
+    (value.serverId === 'openkit-generative' || value.serverId === 'openkit-actions') &&
+    isRecord(call) &&
+    isRecord(call.key) &&
+    call.key.origin === 'app' &&
+    isRecord(call.arguments)
+  ) {
+    // Keep the complete projection for size checks and plain-text review.
+    const inputs: ApprovalField[] = [];
+    collectFields(call.arguments, 0, inputs);
+    return { ...full, fields: inputs, appDetail: effect.detail };
+  }
+  return full;
 }
 
 function finalizeApprovalEffect(

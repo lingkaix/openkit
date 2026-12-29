@@ -2,6 +2,7 @@ import { ItemSchema } from '@openkit/protocol';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
+import { plainApprovalEffect } from '../approval-effect';
 import { barDecisionTarget, openDecisionsAfter } from './needs-you';
 import { DecisionSheet, PhoneSheetFrame } from './PhoneChrome';
 
@@ -96,6 +97,54 @@ describe('decision sheet', () => {
     expect(approve).toBeDisabled();
     expect(approve).toHaveAccessibleDescription(/Exact effect unavailable/);
     expect(screen.getByRole('button', { name: 'Next decision (2 more) ›' })).toBeInTheDocument();
+  });
+
+  it('shows App values and the requester before deciding, with the full capture one step away', async () => {
+    if (approval.type !== 'approval-request') throw new Error('expected an approval');
+    const user = userEvent.setup();
+    const detail = JSON.stringify({
+      serverId: 'openkit-generative',
+      toolName: 'action_call',
+      argumentsDigest: 'sha256:abcd',
+      arguments: {
+        key: { origin: 'app', appId: 'feedback', actionId: 'submit' },
+        bindingRevision: 2,
+        version: 'sha256:abc',
+        arguments: { text: 'Check this sentence.', recipients: ['Ada', 'Ben'], confirmed: false },
+      },
+    });
+    const summary = `${approval.title}\n${approval.description}`;
+    const effect = plainApprovalEffect({ status: 'available', summary, detail });
+    render(
+      <DecisionSheet
+        item={approval}
+        actor="Writer"
+        blocking
+        effect={effect}
+        effectSummary={summary}
+        more={0}
+        onApprove={() => {}}
+        onDeny={() => {}}
+        onWithdraw={() => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(screen.getAllByText(/Publish the weekly summary/)).toHaveLength(1);
+    const region = screen.getByRole('region', { name: 'Complete exact effect' });
+    expect(region).toHaveTextContent('Check this sentence.');
+    expect(region).toHaveTextContent('Ben');
+    expect(region).toHaveTextContent('false');
+    expect(region).not.toHaveTextContent('sha256:abcd');
+    const requester = screen.getByText('Writer');
+    expect(
+      region.compareDocumentPosition(requester) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Withdraw' })).toHaveAccessibleDescription(
+      /close this request/i
+    );
+    await user.click(screen.getByRole('button', { name: 'Technical details' }));
+    expect(region).toHaveTextContent(detail);
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled();
   });
 
   it('enables Approve once the exact effect is shown', () => {

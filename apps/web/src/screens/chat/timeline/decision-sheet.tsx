@@ -1,6 +1,13 @@
 import { PendingQuestionsSchema } from '@openkit/protocol';
 import { type ReactNode, useCallback, useId, useState } from 'react';
-import { Button, InlineAlert, RadioGroup, Skeleton, TextAreaField } from '../../../primitives';
+import {
+  ActionButton,
+  Button,
+  InlineAlert,
+  RadioGroup,
+  Skeleton,
+  TextAreaField,
+} from '../../../primitives';
 import { outputExceedsInlineOutputCap, utf8ByteLength } from '../../../primitives/inline-output';
 import { ApprovalDetails } from '../ApprovalDetails';
 import type { PlainApprovalEffect } from '../approval-effect';
@@ -16,7 +23,7 @@ type QuestionItem = Extract<ThreadItem, { type: 'user-input-request' }>;
 /**
  * Full-height decision.
  * A question is shown once, and its answer field sits under that line.
- * Approve stays off until the exact effect is shown. The commit buttons stay in the bottom band.
+ * Approve stays off until the exact effect is shown. App decisions follow all input values in the same scrolling area.
  */
 export function DecisionSheet({
   inline,
@@ -87,46 +94,49 @@ export function DecisionSheet({
   const navigation = { inline, onOpen, blocking, more, onNext, onClose, onRefresh };
   if (!item) return <DecisionRowSheet title="Decision" {...navigation} {...placeholder} />;
   const missing = !effect || outputExceedsInlineOutputCap(utf8ByteLength(effect.text));
+  const app = !question && !missing && effect.appDetail && (!unavailable || inspectEffect);
+  const actions = (
+    <>
+      {form?.submit}
+      {!question && !unavailable ? (
+        <ApprovalActions
+          key={effect?.text}
+          sheet
+          canApprove={!missing}
+          pending={!!pending}
+          holdReason={holdReason}
+          pendingDecision={pendingDecision}
+          effectName={effectSummary?.trim() || item.title}
+          destructive={item.kind === 'destructive-action'}
+          onApprove={onApprove}
+          onDeny={onDeny}
+          onWithdraw={onWithdraw}
+        />
+      ) : null}
+      {question && onWithdraw ? (
+        <Button variant="secondary" isDisabled={!!holdReason || pending} onPress={onWithdraw}>
+          Withdraw
+        </Button>
+      ) : null}
+      {failed && onRetry ? (
+        <Button variant="secondary" onPress={onRetry}>
+          Retry
+        </Button>
+      ) : null}
+      {onRefresh && (unavailable || failed || (!question && missing) || holdReason) ? (
+        <Button variant="secondary" onPress={onRefresh}>
+          Refresh
+        </Button>
+      ) : null}
+    </>
+  );
   return (
     <DecisionRowSheet
       title={item.type === 'approval-request' ? item.title : item.prompt}
       {...navigation}
-      actions={
-        <>
-          {form?.submit}
-          {!question && !unavailable ? (
-            <ApprovalActions
-              key={effect?.text}
-              sheet
-              canApprove={!missing}
-              pending={!!pending}
-              holdReason={holdReason}
-              pendingDecision={pendingDecision}
-              effectName={effectSummary?.trim() || item.title}
-              destructive={item.kind === 'destructive-action'}
-              onApprove={onApprove}
-              onDeny={onDeny}
-              onWithdraw={onWithdraw}
-            />
-          ) : null}
-          {question && onWithdraw ? (
-            <Button variant="secondary" isDisabled={!!holdReason || pending} onPress={onWithdraw}>
-              Withdraw
-            </Button>
-          ) : null}
-          {failed && onRetry ? (
-            <Button variant="secondary" onPress={onRetry}>
-              Retry
-            </Button>
-          ) : null}
-          {onRefresh && (unavailable || failed || (!question && missing) || holdReason) ? (
-            <Button variant="secondary" onPress={onRefresh}>
-              Refresh
-            </Button>
-          ) : null}
-        </>
-      }
+      actions={app ? null : actions}
     >
+      {app ? <ApprovalDetails effect={effect} /> : null}
       <p className="ok-meta">
         <span>{actor}</span> · <TimelineTime iso={item.createdAt} />
       </p>
@@ -144,13 +154,14 @@ export function DecisionSheet({
       ) : null}
       {unavailable ? <p role="status">{unavailable}</p> : null}
       {form?.body}
-      {!question && (missing || unavailable || effectSummary !== item.title) ? (
+      {!question && !app && (missing || unavailable || effectSummary !== item.title) ? (
         <p className="text-base font-medium text-fg">{item.title}</p>
       ) : null}
       {!question && missing && effectReason ? <p>{effectReason}</p> : null}
-      {!question && !missing && (!unavailable || inspectEffect) ? (
+      {!question && !app && !missing && (!unavailable || inspectEffect) ? (
         <ApprovalDetails effect={effect} />
       ) : null}
+      {app ? actions : null}
     </DecisionRowSheet>
   );
 }
@@ -514,6 +525,7 @@ export function ApprovalActions({
   const [confirm, setConfirm] = useState(false);
   const missingId = useId();
   const approveId = `approve-why-${itemId}`;
+  const withdrawId = `withdraw-why-${itemId}`;
   const denyId = `deny-why-${itemId}`;
   const waitId = `decision-wait-${itemId}`;
   const approvingId = `approving-${itemId}`;
@@ -589,6 +601,22 @@ export function ApprovalActions({
               Deny
             </Button>
           </div>
+          {onWithdraw ? (
+            <div className="flex flex-col gap-1">
+              <p id={withdrawId} className="text-xs text-fg-muted">
+                Close this request without deciding it.
+              </p>
+              <ActionButton
+                isQuiet
+                size={sheet ? 'md' : 'sm'}
+                isDisabled={pending || held}
+                aria-describedby={described(withdrawId, pendingDecision === 'withdraw')}
+                onPress={onWithdraw}
+              >
+                Withdraw
+              </ActionButton>
+            </div>
+          ) : null}
         </div>
       )}
     </div>

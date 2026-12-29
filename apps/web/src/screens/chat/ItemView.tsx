@@ -519,7 +519,8 @@ export function ItemView({
                   effect={plainEffect}
                   showSummary={
                     approvalEffect.summary !== item.title &&
-                    approvalEffect.summary !== item.description
+                    approvalEffect.summary !== item.description &&
+                    approvalEffect.summary !== `${item.title}\n${item.description}`
                   }
                 />
               ) : (
@@ -532,6 +533,9 @@ export function ItemView({
                       : ': Complete detail has not been loaded.'}
                 </p>
               ))}
+            {open && plainEffect?.appDetail && authorName ? (
+              <p className="ok-meta">Requested by {authorName}</p>
+            ) : null}
             {open && approvalPending && pendingDecision !== 'granted' ? (
               <p role="status">{timelineCopy.waitForDecision}</p>
             ) : null}

@@ -55,6 +55,7 @@ export function ApprovalDetails({
   showSummary?: boolean;
 }) {
   // Walk the projection once. Each collection's definition contains its own child list.
+  const [expanded, setExpanded] = useState(false);
   let next = 0;
   function renderLevel(depth: number): ReactNode {
     const rows: ReactNode[] = [];
@@ -88,6 +89,21 @@ export function ApprovalDetails({
       ) : null}
       {effect.notice ? <p>{effect.notice}</p> : null}
       {renderLevel(0)}
+      {effect.appDetail ? (
+        <>
+          <ActionButton
+            size="sm"
+            isQuiet
+            aria-expanded={expanded}
+            onPress={() => setExpanded(!expanded)}
+          >
+            Technical details
+          </ActionButton>
+          {expanded ? (
+            <pre className="whitespace-pre-wrap wrap-anywhere text-xs">{effect.appDetail}</pre>
+          ) : null}
+        </>
+      ) : null}
     </section>
   );
 }

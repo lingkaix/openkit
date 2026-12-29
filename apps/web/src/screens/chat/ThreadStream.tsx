@@ -2027,7 +2027,11 @@ export function ThreadStream({
           blocking={openRow?.blocking ?? false}
           placeholder={{
             title: openRow?.title ?? 'Decision',
-            outcome: ending ?? (!openRow ? statusFor(decisionId) : undefined),
+            outcome:
+              ending ??
+              (!openRow
+                ? (approvedCallEnd(feedItems, decisionId) ?? statusFor(decisionId))
+                : undefined),
             createdAt: openRow?.createdAt,
             loading: selected.loading,
             failed: selected.failed || attention.isError,
