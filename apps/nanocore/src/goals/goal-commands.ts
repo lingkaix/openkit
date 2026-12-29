@@ -41,7 +41,7 @@ import {
   readThreadRow,
   readTurnRow,
 } from '../history/history-records.js';
-import { createThread, createTurn, endTurn } from '../history/history-turns.js';
+import { createThread, endTurn } from '../history/history-turns.js';
 import { mayUseThreadForDestination } from '../history/source-lineage-read.js';
 import {
   LocalCascadeAffectedSummarySchema,
@@ -55,7 +55,6 @@ import {
   type StorageReadContext,
   type StorageReadTx,
   type StorageWriteContext,
-  type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
 import {
   agentScopeKey,
@@ -105,6 +104,7 @@ import {
 import {
   applyBoardChangeOperations,
   approvedDomain,
+  assertInlineBoardChangeSize,
   BOARD_CHANGE_APPROVAL,
   boardChangeProposalDigest,
   COMPLETION_ACCEPTANCE,
@@ -112,7 +112,9 @@ import {
   endGoalRequests,
   type GoalAuthorityReadContext,
   goalIntentOf,
+  recordBoardChange,
   resolveGoalDeploymentId,
+  startSimpleTurn,
 } from './goal-decisions.js';
 import {
   buildCommittedGoalDelegation,
@@ -897,37 +899,6 @@ function singleCardChangeIds(
   };
 }
 
-function startSimpleTurn(
-  writer: {
-    tx: StorageWriteTx;
-    now: string;
-    owner: { kind: 'workspace'; workspaceId: string };
-    contentRoot: null;
-    requestId: string;
-  },
-  thread: NonNullable<ReturnType<typeof readThreadRow>>,
-  turnId: string,
-  actorId: string,
-  preview: string
-): void {
-  createTurn(writer, thread, {
-    turn: {
-      id: turnId,
-      threadId: thread.thread.id,
-      owner: writer.owner,
-      triggerActor: { kind: 'user', id: actorId },
-      error: null,
-      configVersion: null,
-      startedAt: writer.now,
-      completedAt: null,
-      durationMs: null,
-    },
-    preview,
-    start: true,
-    captureCoverage: null,
-  });
-}
-
 function entryIds(tx: StorageReadTx, input: Extract<Change, { operation: 'goal.entry.add' }>) {
   const targetThreadId = input.targetThreadId ?? input.threadId;
   const explicitTurnId = input.targetTurnId ?? coordinatorTurnOf(input);
@@ -1557,7 +1528,7 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
     if (!thread) throw new StorageOperationRefusalError('not_found');
     const { pendingRequestId, turnId, createNewTurn, itemId } = boardChangeIds(tx, input);
     const writer = { tx, now, owner, contentRoot: null, requestId };
-    // Refuse batches whose audit Status Item would exceed inline content storage limit (65,536 bytes).
+    // Reject an oversized proposal before opening a request. Publication checks the complete Item.
     assertInlineBoardChangeSize({
       goalId,
       intentRevision: goal.intentRevision,
@@ -1577,10 +1548,9 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
         requestId,
         input.caller
       );
-      recordDirectBoardChangeAudit(tx, now, row, {
+      recordBoardChange(tx, now, row, {
         requestId,
         actorId: input.actor.userId,
-        caller: input.caller,
         createNewTurn,
         turnId,
         itemId,
@@ -2008,10 +1978,9 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
       upstreamInputs: value.upstreamInputs,
       designatedKnowledgePages: value.designatedKnowledgePages,
     };
-    recordDirectBoardChangeAudit(tx, now, row, {
+    recordBoardChange(tx, now, row, {
       requestId,
       actorId: input.actor.userId,
-      caller: input.caller,
       createNewTurn,
       turnId,
       itemId,
@@ -2035,10 +2004,9 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
       if (hasCardRelationViolation(validateCardRelations(readCards(tx, goalId))))
         throw new StorageOperationRefusalError('invalid_request');
       const { turnId, createNewTurn, itemId } = singleCardChangeIds(tx, input);
-      recordDirectBoardChangeAudit(tx, now, row, {
+      recordBoardChange(tx, now, row, {
         requestId,
         actorId: input.actor.userId,
-        caller: input.caller,
         createNewTurn,
         turnId,
         itemId,
@@ -2098,10 +2066,9 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
       if (hasCardRelationViolation(validateCardRelations(readCards(tx, goalId))))
         throw new StorageOperationRefusalError('invalid_request');
       const { turnId, createNewTurn, itemId } = singleCardChangeIds(tx, input);
-      recordDirectBoardChangeAudit(tx, now, row, {
+      recordBoardChange(tx, now, row, {
         requestId,
         actorId: input.actor.userId,
-        caller: input.caller,
         createNewTurn,
         turnId,
         itemId,

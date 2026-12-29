@@ -255,6 +255,11 @@ function main() {
         checkLifecycleRepository();
         checkCoreBuild();
         const coreSource = 'apps/nanocore/src';
+        for (const name of ['goal-commands.ts', 'goal-decisions.ts']) {
+          const file = `${coreSource}/goals/${name}`;
+          if (readFileSync(join(REPO_ROOT, file), 'utf8').includes('recordDirectBoardChangeAudit'))
+            throw Error(`${file}: retired recordDirectBoardChangeAudit. Allowed modules: []`);
+        }
         const retiredAppBindings = [
           [
             `${coreSource}/openapi.ts`,

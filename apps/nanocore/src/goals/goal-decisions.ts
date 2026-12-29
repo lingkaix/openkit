@@ -480,6 +480,108 @@ export function applyBoardChangeOperations(
   return { assignedCardIds: Object.fromEntries(createdTempIds.entries()) };
 }
 
+/** Check both the proposal estimate and the final Status Item, including assigned card IDs. */
+export function assertInlineBoardChangeSize(payload: unknown): void {
+  if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > 60_000) {
+    throw new StorageOperationRefusalError('invalid_request', {
+      owner: 'History',
+      check: 'goal-board-change-size',
+      stage: 'execute',
+    });
+  }
+}
+
+export function startSimpleTurn(
+  writer: {
+    tx: StorageWriteTx;
+    now: string;
+    owner: { kind: 'workspace'; workspaceId: string };
+    contentRoot: null;
+    requestId: string;
+  },
+  thread: NonNullable<ReturnType<typeof readThreadRow>>,
+  turnId: string,
+  actorId: string,
+  preview: string
+): void {
+  createTurn(writer, thread, {
+    turn: {
+      id: turnId,
+      threadId: thread.thread.id,
+      owner: writer.owner,
+      triggerActor: { kind: 'user', id: actorId },
+      error: null,
+      configVersion: null,
+      startedAt: writer.now,
+      completedAt: null,
+      durationMs: null,
+    },
+    preview,
+    start: true,
+    captureCoverage: null,
+  });
+}
+
+/** Publish the same protected Status Item for a direct change and a granted proposal. */
+export function recordBoardChange(
+  tx: StorageWriteTx,
+  now: string,
+  { goal }: GoalRow,
+  change: {
+    readonly requestId: string;
+    readonly actorId: string;
+    readonly createNewTurn: boolean;
+    readonly turnId: string;
+    readonly itemId: string;
+    readonly changeRevision: number;
+    readonly summary: string;
+    readonly preview?: string;
+    readonly operations: readonly Record<string, unknown>[];
+    readonly affectedCardRevisions: readonly {
+      readonly cardId: string;
+      readonly revision: number;
+    }[];
+    readonly assignedCardIds?: Readonly<Record<string, string>>;
+  }
+): void {
+  const { requestId, actorId, turnId, itemId, summary, changeRevision } = change;
+  const owner = { kind: 'workspace' as const, workspaceId: goal.workspaceId };
+  const thread = readThreadRow(tx, owner, goal.threadId);
+  if (!thread) throw new StorageOperationRefusalError('not_found');
+  const item: Item = {
+    id: itemId,
+    owner,
+    threadId: goal.threadId,
+    turnId,
+    type: 'status',
+    ingress: 'core',
+    status: 'completed',
+    level: 'info',
+    title: 'Goal board change',
+    summary,
+    goalBoardChange: {
+      goalId: goal.goalId,
+      intentRevision: goal.intentRevision,
+      changeRevision,
+      summary,
+      actorId,
+      operations: sanitizeAuditOperationsForGoalThread(change.operations),
+      affectedCardRevisions: [...change.affectedCardRevisions],
+      assignedCardIds: { ...change.assignedCardIds },
+    },
+    createdAt: now,
+    completedAt: now,
+  };
+  assertInlineBoardChangeSize(item);
+  const writer = { tx, now, owner, contentRoot: null, requestId };
+  if (change.createNewTurn) {
+    startSimpleTurn(writer, thread, turnId, actorId, change.preview ?? summary.slice(0, 100));
+    endTurn(writer, turnId, { outcome: 'completed', items: [item] });
+  } else {
+    putItems(writer, turnId, [item]);
+  }
+}
+
 function approvedBoardChangeIds(
   tx: StorageReadTx,
   workspaceId: string,
@@ -639,16 +741,17 @@ export function applyGoalDecision(
       requestId,
       reader
     );
-    const owner = { kind: 'workspace' as const, workspaceId: goal.workspaceId };
-    const thread = readThreadRow(tx, owner, goal.threadId);
-    if (thread) {
-      const { turnId, createNewTurn, itemId } = approvedBoardChangeIds(
-        tx,
-        goal.workspaceId,
-        goal.threadId,
-        gate.request_id
-      );
-    }
+    recordBoardChange(tx, now, row, {
+      ...approvedBoardChangeIds(tx, goal.workspaceId, goal.threadId, gate.request_id),
+      requestId,
+      actorId: gate.deciding_actor_id,
+      changeRevision: nextChangeRevision,
+      summary: intent.summary,
+      preview: 'Board change approved',
+      operations: intent.operations,
+      affectedCardRevisions: intent.affectedCardRevisions,
+      assignedCardIds,
+    });
   }
   const patch = {
     ...goal,
