@@ -5,6 +5,10 @@ import { mkdir, readFile } from 'node:fs/promises';
 import { type ClientHttp2Session, connect } from 'node:http2';
 import { createConnection, createServer } from 'node:net';
 import { dirname, join } from 'node:path';
+import {
+  type WorkerEnvironmentConfiguration,
+  WorkerEnvironmentConfigurationSchema,
+} from '@openkit/app-api-schemas';
 import { WorkerCredentialBindingsSchema } from '@openkit/config-schema/worker-credentials';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
@@ -1999,6 +2003,7 @@ export async function preparationOfTheImage(
   declarationOverride?: Json
 ): Promise<{
   readonly administrationThreadId: string;
+  readonly configuration: WorkerEnvironmentConfiguration;
   readonly declaration: Json;
   readonly replaceNow: null;
   readonly target: { readonly agentId: string; readonly kind: 'agent' };
@@ -2026,6 +2031,7 @@ export async function preparationOfTheImage(
   }
   return {
     administrationThreadId,
+    configuration: WorkerEnvironmentConfigurationSchema.parse(current.readSet),
     declaration,
     replaceNow: null,
     target: { agentId, kind: 'agent' },
