@@ -7,7 +7,6 @@ import {
   assertCanonicalDirectory,
   copyFileForCut,
   createPrivateTree,
-  readCanonicalTextFileAsync,
   readLayoutDirectory,
   removePrivateTree,
 } from '@openkit/storage';
@@ -15,10 +14,10 @@ import Database from 'better-sqlite3';
 import { eq } from 'drizzle-orm';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
-import { parse as parseJsonc } from 'jsonc-parser';
 import { assertScopeAdmitted, isScopeAdmitted } from '../bootstrap/readiness.js';
 import { BootConfigError } from '../config/mode.js';
 import type { ReleaseWorkerImageResolution } from '../diagnostics/release-identity.js';
+import { OperationError } from '../operation-error-core.js';
 import { closeVaultReaders } from '../vault/vault-home-readers.js';
 import { configureOwnedSqlite } from './control-store-config.js';
 import {
@@ -34,6 +33,8 @@ import {
   serverStoragePath,
   userDbPath,
   workspaceDbPath,
+  workspaceGenerationPath,
+  workspaceLiveDir,
 } from './fs-layout.js';
 import {
   assertCurrentCoreSchema,
@@ -47,6 +48,7 @@ import {
   withPrivateReadOnlyDatabase,
 } from './migrate.js';
 import * as schema from './schema/index.js';
+import { readWorkspaceIdentityInTx } from './workspace-identity-read.js';
 
 export { inspectServerOwnerFile, isScopeAdmitted, serverStoragePath, workspaceDbPath };
 
@@ -286,7 +288,13 @@ function isDamagedDatabase(error: unknown): boolean {
 }
 
 /** Inspects Core and its committed WAL without touching canonical SQLite sidecars. */
-export async function verifyExistingCoreBaseline(dataRoot: string): Promise<void> {
+export async function verifyExistingCoreBaseline(
+  dataRoot: string,
+  options?: {
+    readonly requireS2Spine?: boolean | undefined;
+    readonly kind?: 'root' | 'backup' | undefined;
+  }
+): Promise<void> {
   const path = serverStoragePath(dataRoot, 'control-kernel');
   let present: Awaited<ReturnType<typeof inspectServerOwnerFile>>;
   try {
@@ -342,7 +350,16 @@ export async function verifyExistingCoreBaseline(dataRoot: string): Promise<void
     const sqlite = openSqliteConnection(inspectionPath, { fileMustExist: true, readonly: true });
     try {
       sqlite.pragma('query_only = ON');
-      readCoreJournal(sqlite, () => openSqliteConnection(':memory:', {}));
+      const journal = readCoreJournal(sqlite, () => openSqliteConnection(':memory:', {}));
+      if (options?.requireS2Spine && journal.rows.length < S2_CORE_SPINE_APPLIED_COUNT) {
+        throw new OperationError(
+          'unconverted_root_requires_stopped_conversion',
+          options.kind === 'backup'
+            ? 'This whole-Server backup comes from an earlier release. This release supports a fresh install only. Nothing was changed. Install a fresh Data Root, or restore only a whole-Server backup made by this release.'
+            : 'This Data Root comes from an earlier release. This release supports a fresh install only. Nothing was changed. Install a fresh Data Root, or restore only a whole-Server backup made by this release.',
+          409
+        );
+      }
     } finally {
       sqlite.close();
     }
@@ -461,11 +478,40 @@ export function assertDataRootRestoreRecoveryClear(dataRoot: string): void {
   }
 }
 
+/** Standing S2 configuration begins at Core migration 0015. A shorter valid prefix is an earlier release. */
+const S2_CORE_SPINE_APPLIED_COUNT = 16;
+
+/**
+ * Refuses a Core journal that stops before the S2 configuration spine.
+ * Pending migrations after 0015 are ordinary upgrades, not an earlier release.
+ */
+export function assertCoreJournalSupportsThisRelease(
+  path: string,
+  kind: 'root' | 'backup' = 'root'
+): void {
+  const sqlite = openSqliteConnection(path, { fileMustExist: true, readonly: true });
+  try {
+    sqlite.pragma('query_only = ON');
+    const journal = readCoreJournal(sqlite, () => openSqliteConnection(':memory:', {}));
+    if (journal.rows.length < S2_CORE_SPINE_APPLIED_COUNT) {
+      throw new OperationError(
+        'unconverted_root_requires_stopped_conversion',
+        kind === 'backup'
+          ? 'This whole-Server backup comes from an earlier release. This release supports a fresh install only. Nothing was changed. Install a fresh Data Root, or restore only a whole-Server backup made by this release.'
+          : 'This Data Root comes from an earlier release. This release supports a fresh install only. Nothing was changed. Install a fresh Data Root, or restore only a whole-Server backup made by this release.',
+        409
+      );
+    }
+  } finally {
+    sqlite.close();
+  }
+}
+
 /** Checks whether this root can be seeded or booted before either caller may write. */
 export async function admitDataRootForBoot(dataRoot: string): Promise<boolean> {
   assertDataRootRestoreRecoveryClear(dataRoot);
   if (isFreshCoreInitializationScope(dataRoot)) return true;
-  await verifyExistingCoreBaseline(dataRoot);
+  await verifyExistingCoreBaseline(dataRoot, { requireS2Spine: true, kind: 'root' });
   assertCanonicalDirectory(resolveDataRootPath(dataRoot, 'server'));
   readDataRootLayoutMarker(dataRoot);
   return false;
@@ -774,13 +820,28 @@ function checkSqliteIntegrity(path: string): { ok: true } | { ok: false; detail:
  * Proves a fresh owned deployment before layout creation. Existing markers, databases or owned data
  * exclude first User allocation even if an initialized User table is later empty.
  */
+function directoryHasOnlyNames(path: string, allowed: ReadonlySet<string>): boolean {
+  if (!existsSync(path)) return true;
+  return readdirSync(path).every((name) => allowed.has(name));
+}
+
+/** Owned lock promotion may create `server/runtime` after fresh-scope admission. */
+function serverDirectoryIsUninitialized(dataRoot: string): boolean {
+  const server = join(dataRoot, 'server');
+  if (!existsSync(server)) return true;
+  if (!directoryHasOnlyNames(server, new Set(['runtime']))) return false;
+  return directoryHasOnlyNames(join(server, 'runtime'), new Set(['nanocore.lock']));
+}
+
 export function isFreshCoreInitializationScope(dataRoot: string): boolean {
   if (existsSync(coreDbPath(dataRoot)) || existsSync(join(dataRoot, 'server', 'layout.json')))
     return false;
-  const emptyOwnedDirectories = ['server', 'users', 'workspaces', 'local', 'logs'].every((name) => {
-    const path = join(dataRoot, name);
-    return !existsSync(path) || readdirSync(path).length === 0;
-  });
+  const emptyOwnedDirectories =
+    serverDirectoryIsUninitialized(dataRoot) &&
+    ['users', 'workspaces', 'local', 'logs'].every((name) => {
+      const path = join(dataRoot, name);
+      return !existsSync(path) || readdirSync(path).length === 0;
+    });
   return (
     emptyOwnedDirectories &&
     !readLayoutDirectory(dataRoot).some((entry) => entry.name === 'core.sqlite')
@@ -812,9 +873,11 @@ export async function listDataRootEntitiesReadOnly(
         const workspaceRows = tx.all<{
           readonly id: string;
           readonly lifecycleState: string;
+          readonly activeDbGeneration: number | null;
         }>(
           `SELECT workspace_id AS id,
-                  lifecycle_state AS lifecycleState
+                  lifecycle_state AS lifecycleState,
+                  active_db_generation AS activeDbGeneration
            FROM workspace_registry
            WHERE status <> 'deleted' AND lifecycle_state <> 'deleted'
            ORDER BY workspace_id`
@@ -837,25 +900,20 @@ export async function listDataRootEntitiesReadOnly(
         }> = [];
         for (const row of workspaceRows) {
           let name: string | null = null;
-          try {
-            const configPath = resolveDataRootPath(
-              dataRoot,
-              'workspaces',
-              row.id,
-              'config',
-              'workspace.jsonc'
-            );
-            const parsed = parseJsonc(await readCanonicalTextFileAsync(configPath)) as {
-              readonly workspace?: { readonly name?: unknown };
-            } | null;
-            if (
-              typeof parsed?.workspace?.name === 'string' &&
-              parsed.workspace.name.trim().length > 0
-            ) {
-              name = parsed.workspace.name.trim();
+          if (row.activeDbGeneration !== null) {
+            try {
+              const workspaceRoot = workspaceLiveDir(dataRoot, row.id);
+              const dbPath = workspaceGenerationPath(workspaceRoot, row.id, row.activeDbGeneration);
+              const identity = await withPrivateReadOnlyDatabase(
+                dbPath,
+                (wsTx) => readWorkspaceIdentityInTx(wsTx, row.id, { dataRoot, workspaceRoot }),
+                tmpdir(),
+                'workspace'
+              );
+              name = identity?.name ?? null;
+            } catch {
+              name = null;
             }
-          } catch {
-            name = null;
           }
           workspaces.push({ id: row.id, name, lifecycleState: row.lifecycleState });
         }

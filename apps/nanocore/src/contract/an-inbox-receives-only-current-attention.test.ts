@@ -163,9 +163,8 @@ async function questionRow(core: Core, person: Person, id: string) {
 
 it('sends linked notices only to the responsible person even when both members read the Threads (A-PRT-54)', async () => {
   const { workspaceId } = seed.team;
-  const { core, host } = await openWorkers(seed, (root) => configureSignIn(root, WEB_ORIGIN), {
-    shorterWaits,
-  });
+  const { core, host } = await openWorkers(seed, undefined, { shorterWaits });
+  await configureSignIn(core, await openSession(core, 'administrator'), WEB_ORIGIN);
   const administrator = await openSession(core, 'administrator');
   const owner = await openSession(core, 'owner');
   const member = await openSession(core, 'member');

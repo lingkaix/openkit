@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import type { TurnSandboxDrain } from '@openkit/app-api-schemas';
+import { OPERATION_DEFINITIONS, type TurnSandboxDrain } from '@openkit/app-api-schemas';
 import { isSealedTurnTerminal, responsibleUserIdForActor } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
@@ -16,20 +16,18 @@ import {
   resolveDefaultAgentId,
   selectAdmittedTurnConfigRefs,
 } from '../config/runtime-config.js';
-import {
-  type AsyncRuntimeConfigFileService,
-  RuntimeConfigFileService,
-} from '../config/runtime-config-files.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { reportWorkerImageNotice } from '../diagnostics/setup.js';
 import type { CapturedCall } from '../history/approved-commands.js';
 import { closedThreadsOf, policyAuthorFacts } from '../history/thread-access.js';
+import type { ExpectedAgentConfigPredicate } from '../history/turn-command-operations.js';
 import type { ReadTurnExecutionFacts } from '../history/turn-operations.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from '../history/work-history.js';
 import { createHostFenceOperations } from '../hosts/host-fence.js';
 import { settleHostFencesOffMain } from '../hosts/host-fence-storage.js';
-import { workspaceAuthority } from '../operation-admission.js';
-import { publicOperationActor } from '../operation-contract.js';
+import { readWorkerImageEnvironmentOffMain } from '../hosts/nanohost-desired-objects-storage-ops.js';
+import { prepareOperation, workspaceAuthority } from '../operation-admission.js';
+import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import {
   authorizeWorkspace,
@@ -70,7 +68,7 @@ import { createStoppedWorkOperations } from '../runtime/stopped-work.js';
 import { submissionIdOf } from '../runtime/submission-mark.js';
 import { createTeamToolServers, requireCurrentDefinitionReview } from '../runtime/team-tools.js';
 import { DEFINITION_REVIEW } from '../runtime/tool-definition-review.js';
-import { TOO_MANY_WAIT, type TurnExecution, type TurnStart } from '../runtime/turn-execution.js';
+import type { TurnExecution, TurnStart } from '../runtime/turn-execution.js';
 import { concludeInstruction } from '../runtime/turn-steer-obligations.js';
 import { findWorkerCheckpointByTurnOffMain } from '../runtime/worker-checkpoints.js';
 import { readerOf } from '../runtime/worker-context.js';
@@ -92,6 +90,7 @@ import {
 } from '../runtime/worker-storage-binding-storage-ops.js';
 import { createWorkerTools, type WorkerToolPorts } from '../runtime/worker-tools.js';
 import { createWorkerTurnRunner, type WorkerTurnRunner } from '../runtime/worker-turn-runner.js';
+import { commandInputHash } from '../storage/control-store-input.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { cancelMonotonicTimer, scheduleMonotonicTimer } from '../storage/core-write-time.js';
 import type { CoreDb } from '../storage/db.js';
@@ -104,12 +103,15 @@ import type { ReplaceSecretFile } from '../vault/worker-secret-bindings.js';
 import {
   createWorkerEnvironmentActivation,
   createWorkerEnvironmentAffectedStorageDeriver,
+  publishSelectedAgentConfigurationOffMain,
   type ReplaceWorkerEnvironmentResidentWork,
 } from '../worker-environments/worker-environment-activation.js';
 import { createWorkerEnvironmentOperationImplementations } from '../worker-environments/worker-environment-operation-implementations.js';
 import { createWorkerEnvironmentOperations } from '../worker-environments/worker-environment-operations.js';
 import {
   createWorkerEnvironmentPreparation,
+  materializeRuntimeImage,
+  readSelectedAgentConfigurationOffMain,
   type WorkerEnvironmentPreparationContext,
 } from '../worker-environments/worker-environment-preparation.js';
 import {
@@ -150,6 +152,21 @@ export interface ExecutionCoreModule extends CoreModule {
   bindKnowledgeScan(scan: (() => void) | null): void;
   /** The existing scan wakes the Goal timed-check pass (startAt, dueAt, review cadence). Null removes it. */
   bindGoalScan(scan: (() => void) | null): void;
+  /** Binds the Turn interrupt admission owner so resident replacement enforces its predicate in the admitting tx. */
+  bindTurnInterruptAdmission(
+    admitInterrupt:
+      | ((
+          input: {
+            readonly workspaceId: string;
+            readonly threadId: string;
+            readonly turnId: string;
+            readonly requestId: string;
+          },
+          context: AdmittedOperationContext,
+          options?: { readonly expectedAgentConfig?: ExpectedAgentConfigPredicate | undefined }
+        ) => Promise<void>)
+      | null
+  ): void;
 }
 
 /** When Core looks at the time limits of the Volume deletions again after a look failed. */
@@ -314,16 +331,16 @@ export function createExecutionModule(
     return reader(userId);
   };
 
-  const configFilesForUser = (userId: string, actor?: Actor): AsyncRuntimeConfigFileService =>
-    new RuntimeConfigFileService({
-      actor: { kind: 'user', id: actor?.userId ?? userId },
-      dataRoot,
-      workspaceIds: [],
-      userId,
-      runtimeConfigManager: runtimeConfig,
-      readRuntimeConfigStatus: () => runtimeConfig.status(),
-      releaseWorkerImage: services.releaseWorkerImage,
-    }).asyncView();
+  const readSelectedAgentConfig = (agentId: string, signal?: AbortSignal) =>
+    readSelectedAgentConfigurationOffMain(dataRoot, agentId, signal ?? shutdown);
+
+  const publishAgentConfig = (
+    input: Parameters<typeof publishSelectedAgentConfigurationOffMain>[1]
+  ) =>
+    publishSelectedAgentConfigurationOffMain(
+      { dataRoot, mode, runtimeConfig },
+      { ...input, signal: input.signal ?? shutdown }
+    );
 
   let volumePurgeExpiryTimer: ReturnType<typeof setTimeout> | undefined;
   let volumePurgeScheduledAtMs: number | null = null;
@@ -478,11 +495,23 @@ export function createExecutionModule(
     resumeActor: resumePreparationActor,
     resolvePersonalWorkspaceId,
     deriveAffectedStorage,
-    configFilesForUser: (userId) => configFilesForUser(userId),
+    readSelectedAgentConfig,
     runtimeEffects: workerEnvironmentRuntimeEffects,
   });
 
   let turnRunnerRef: WorkerTurnRunner | null = null;
+  let turnInterruptAdmissionRef:
+    | ((
+        input: {
+          readonly workspaceId: string;
+          readonly threadId: string;
+          readonly turnId: string;
+          readonly requestId: string;
+        },
+        context: AdmittedOperationContext,
+        options?: { readonly expectedAgentConfig?: ExpectedAgentConfigPredicate | undefined }
+      ) => Promise<void>)
+    | null = null;
 
   const replaceResidentWork: ReplaceWorkerEnvironmentResidentWork = async (input) => {
     const runner = turnRunnerRef;
@@ -555,130 +584,331 @@ export function createExecutionModule(
       ) {
         throw new Error('Worker source audience changed.');
       }
+      const selectedConfig = await readSelectedAgentConfigurationOffMain(
+        dataRoot,
+        target.agentId,
+        shutdown
+      );
+      if (
+        !selectedConfig ||
+        selectedConfig.revisionId !== input.configuration.revision ||
+        selectedConfig.targetGeneration !== input.targetGeneration ||
+        selectedConfig.document.runtime.image.kind !== 'reference' ||
+        selectedConfig.document.runtime.image.pullPolicy !== 'never' ||
+        selectedConfig.document.runtime.image.ref !== candidate.resolved.image.digest
+      ) {
+        throw new Error('Selected Agent configuration revision or generation changed.');
+      }
       return { binding, candidate };
     };
 
-    const { binding: before, candidate } = await requireAuthority();
-    if (before.revision !== expected.expectedRevision) {
-      throw new Error('Worker storage changed.');
-    }
-    // The work that runs is only stopped when the new work can at least wait.
-    if (!runner.turnExecution.canWait()) throw new Error(TOO_MANY_WAIT.message);
-    const history = workspaceHistory(dataRoot, replaceNow.workspaceId, caller);
-    for (const member of residentMembers) {
-      if (!member.turnId) continue;
-      await requireAuthority();
-      const turn = await getTurnMetadata(history, member.turnId);
-      if (isSealedTurnTerminal(turn.status)) continue;
-      await services.invoke(
-        'turn.interrupt',
-        {
-          workspaceId: replaceNow.workspaceId,
-          threadId: member.threadId,
-          turnId: member.turnId,
-          requestId: deterministicUuid([
-            'worker_environment.activate.interrupt',
-            requestId,
-            member.threadId,
-            member.turnId,
-          ]),
-        },
-        { kind: 'public', actor }
+    const observeBindingDisposition = async (
+      beforeBinding: NonNullable<Awaited<ReturnType<typeof readWorkerStorageBindingOffMain>>>,
+      imageDigest: string
+    ): Promise<'fenced' | 'reattached' | 'unchanged' | 'unknown'> => {
+      const after = await readWorkerStorageBindingOffMain(dataRoot, expected.storageRef).catch(
+        () => null
       );
-    }
-    const deadline = Date.now() + 20_000;
-    for (const member of residentMembers) {
-      if (!member.turnId) continue;
-      for (;;) {
-        if (shutdown.aborted) throw new Error('Core is shutting down.');
-        const turn = await getTurnMetadata(history, member.turnId);
-        if (isSealedTurnTerminal(turn.status)) break;
-        if (Date.now() >= deadline) {
-          throw new Error('Worker still requires human intervention.');
-        }
-        await new Promise((resolve) => setTimeout(resolve, 50));
+      if (!after) return 'unknown';
+      const openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, shutdown).catch(
+        () => []
+      );
+      const liveSandbox =
+        after.currentSandboxBindingRef !== null
+          ? openSandboxes.find((row) => row.sandboxBindingRef === after.currentSandboxBindingRef)
+          : undefined;
+      if (
+        after.state === 'attached' &&
+        after.attachmentGeneration > beforeBinding.attachmentGeneration &&
+        liveSandbox &&
+        liveSandbox.imageDigest === imageDigest &&
+        liveSandbox.lifecycleState === 'open'
+      ) {
+        return 'reattached';
       }
+      if (after.state === 'idle' && after.currentSandboxBindingRef === null) {
+        return 'fenced';
+      }
+      if (
+        after.state === 'attached' &&
+        after.currentSandboxBindingRef === beforeBinding.currentSandboxBindingRef &&
+        after.attachmentGeneration === beforeBinding.attachmentGeneration
+      ) {
+        return 'unchanged';
+      }
+      return 'unknown';
+    };
+
+    // 1. Pre-interrupt authority and confirmation recheck. Failure before any interrupt leaves
+    //    resident work untouched and reports "unchanged" (published, replacement not done).
+    let before: NonNullable<Awaited<ReturnType<typeof readWorkerStorageBindingOffMain>>>;
+    let candidate: Awaited<ReturnType<typeof workerEnvironmentPreparation.readResolved>>;
+    try {
+      const verified = await requireAuthority();
+      before = verified.binding;
+      candidate = verified.candidate;
+    } catch {
+      return [{ ...expected, disposition: 'unchanged' }];
     }
-    // Wait briefly for exact_stop Volume release to settle if the Turn just ended.
-    let released = (await requireAuthority()).binding;
+    if (before.revision !== expected.expectedRevision || !runner.turnExecution.canWait()) {
+      return [{ ...expected, disposition: 'unchanged' }];
+    }
+
+    // 2. Only the Turn named by replaceNow.threadId is eligible for interruption.
+    //    Sibling resident Turns sharing the storage are never interrupted.
+    const namedMembers = residentMembers.filter(
+      (member) => member.threadId === replaceNow.threadId && member.turnId !== null
+    );
+    if (namedMembers.length !== 1) {
+      const disposition =
+        before.state === 'idle' && before.currentSandboxBindingRef === null
+          ? ('fenced' as const)
+          : ('unchanged' as const);
+      return [{ ...expected, disposition }];
+    }
+    const namedMember = namedMembers[0]!;
+    const namedTurnId = namedMember.turnId!;
+
+    const history = workspaceHistory(dataRoot, replaceNow.workspaceId, caller);
+
+    // 3. Per-Turn interrupt admission: recheck live confirmation authority immediately before
+    //    admitting interrupt. If the Turn already ended on its own, keep its own terminal result
+    //    and do not start a successor ("nothing to replace").
+    try {
+      await requireAuthority();
+    } catch {
+      return [{ ...expected, disposition: 'unchanged' }];
+    }
+    const initialTurn = await getTurnMetadata(history, namedTurnId);
+    if (isSealedTurnTerminal(initialTurn.status)) {
+      return [
+        {
+          ...expected,
+          disposition: await observeBindingDisposition(before, candidate.resolved.image.digest),
+        },
+      ];
+    }
+
+    const expectedAgentConfig: ExpectedAgentConfigPredicate = {
+      agentId: target.agentId,
+      expectedRevisionId: input.configuration.revision,
+      targetGeneration: input.targetGeneration,
+    };
+    const interruptRequest = {
+      workspaceId: replaceNow.workspaceId,
+      threadId: namedMember.threadId,
+      turnId: namedTurnId,
+      requestId: deterministicUuid([
+        'worker_environment.activate.interrupt',
+        requestId,
+        namedMember.threadId,
+        namedTurnId,
+      ]),
+    };
+    try {
+      if (turnInterruptAdmissionRef) {
+        const admitInterrupt = turnInterruptAdmissionRef;
+        const prepared = await prepareOperation(
+          admission,
+          OPERATION_DEFINITIONS['turn.interrupt'],
+          interruptRequest,
+          { kind: 'public', actor }
+        );
+        await prepared.run(async ({ input: admittedInput, context }) => {
+          if (context.kind === 'bootstrap') {
+            throw new OperationError('core.auth.unauthenticated', 'Authentication required.', 401);
+          }
+          await admitInterrupt(
+            admittedInput as {
+              readonly workspaceId: string;
+              readonly threadId: string;
+              readonly turnId: string;
+              readonly requestId: string;
+            },
+            context,
+            { expectedAgentConfig }
+          );
+        });
+      } else {
+        try {
+          await requireAuthority();
+        } catch {
+          return [
+            {
+              ...expected,
+              disposition: await observeBindingDisposition(before, candidate.resolved.image.digest),
+            },
+          ];
+        }
+        await services.invoke('turn.interrupt', interruptRequest, { kind: 'public', actor });
+      }
+    } catch (error) {
+      const provedInterruptRefusal =
+        error instanceof OperationError &&
+        error.code !== 'recovery_required' &&
+        (error.status === 400 ||
+          error.status === 401 ||
+          error.status === 403 ||
+          error.status === 404 ||
+          error.status === 409);
+      if (provedInterruptRefusal) {
+        return [
+          {
+            ...expected,
+            disposition: await observeBindingDisposition(before, candidate.resolved.image.digest),
+          },
+        ];
+      }
+      return [{ ...expected, disposition: 'unknown' }];
+    }
+
+    // 4. Wait for the named Turn to reach a terminal state. If it finishes on its own (not
+    //    interrupted), keep its own terminal result and do not start a successor. If terminal
+    //    status cannot be proved before the deadline, report unknown and start no successor.
+    const deadline = Date.now() + 20_000;
+    let settledTurn: Awaited<ReturnType<typeof getTurnMetadata>> | null = null;
+    for (;;) {
+      if (shutdown.aborted) {
+        return [{ ...expected, disposition: 'unknown' }];
+      }
+      const turn = await getTurnMetadata(history, namedTurnId);
+      if (isSealedTurnTerminal(turn.status)) {
+        settledTurn = turn;
+        break;
+      }
+      if (Date.now() >= deadline) {
+        return [{ ...expected, disposition: 'unknown' }];
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    if (settledTurn.status !== 'interrupted' && settledTurn.status !== 'cancelled') {
+      return [
+        {
+          ...expected,
+          disposition: await observeBindingDisposition(before, candidate.resolved.image.digest),
+        },
+      ];
+    }
+
+    // 5. Prove old writers are fenced (storage released to idle with no active sandbox binding)
+    //    before ordinary successor admission. An unproved fence blocks successor start and
+    //    reports unknown — never "reattached".
+    let released = await readWorkerStorageBindingOffMain(dataRoot, expected.storageRef).catch(
+      () => null
+    );
     const releaseDeadline = Math.min(deadline, Date.now() + 5_000);
     while (
+      released &&
       released.state === 'attached' &&
       released.revision === before.revision &&
       Date.now() < releaseDeadline &&
       !shutdown.aborted
     ) {
       await new Promise((resolve) => setTimeout(resolve, 50));
-      released = (await requireAuthority()).binding;
+      released = await readWorkerStorageBindingOffMain(dataRoot, expected.storageRef).catch(
+        () => null
+      );
     }
-    if (
-      released.scopeDigest !== before.scopeDigest ||
-      released.layoutDigest !== before.layoutDigest ||
-      released.attachmentGeneration !== before.attachmentGeneration ||
-      !(
-        (released.revision === before.revision &&
-          released.state === before.state &&
-          released.currentSandboxBindingRef === before.currentSandboxBindingRef) ||
-        (released.revision === before.revision + 1 &&
-          released.state === 'idle' &&
-          released.currentSandboxBindingRef === null)
-      )
-    ) {
-      throw new Error('Worker storage changed during interruption.');
+    const fenceProved =
+      released !== null &&
+      released.scopeDigest === before.scopeDigest &&
+      released.layoutDigest === before.layoutDigest &&
+      released.attachmentGeneration === before.attachmentGeneration &&
+      released.state === 'idle' &&
+      released.currentSandboxBindingRef === null &&
+      (released.revision === before.revision + 1 ||
+        (before.state === 'idle' && released.revision === before.revision));
+    if (!fenceProved || !released) {
+      return [{ ...expected, disposition: 'unknown' }];
     }
 
-    const snapshot = runtimeConfig.current();
-    assertAgentWorkNotPaused(snapshot.openKitConfig.security?.pauseAgentWork);
-    await withWorkerWorkspaceMembership(
-      admission,
-      {
-        ...workspaceAuthority(admission, actor),
-        mode: 'workspace',
-        workspaceId: replaceNow.workspaceId,
-      },
-      () => {
-        if (
-          !authorizeWorkspace(admission, actor, replaceNow.workspaceId, {
-            mutating: true,
-            policyOperation: 'turn.run',
-          }) ||
-          !authorizeWorkspace(admission, actor, replaceNow.workspaceId, {
-            mutating: true,
-            policyOperation: 'runtime.launch',
-          })
-        ) {
-          throw new Error('Worker launch authority denied.');
-        }
+    // 6. Recheck publication, proved admitted environment, and current launch authority before
+    //    admitting the ordinary successor Turn. Any refusal after fencing leaves storage "fenced"
+    //    with no successor started.
+    let snapshot: ReturnType<typeof runtimeConfig.current>;
+    let selectedAgent: ReturnType<typeof selectAgent>;
+    let setup: ReturnType<typeof resolveAgentSetup>['setup'];
+    try {
+      await requireAuthority();
+      const admittedEnvironment = await readWorkerImageEnvironmentOffMain(dataRoot, {
+        imageDigest: candidate.resolved.image.digest,
+        inputDigest: commandInputHash(materializeRuntimeImage(candidate.authored.declaration)),
+        mode: 'defaults',
+      });
+      if (
+        !admittedEnvironment.defaults ||
+        admittedEnvironment.defaults.imageDigest !== candidate.resolved.image.digest ||
+        !candidate.resolved.image.environmentDefaults ||
+        admittedEnvironment.defaults.defaultsDigest !==
+          candidate.resolved.image.environmentDefaults.defaultsDigest
+      ) {
+        throw new Error('Prepared Worker environment is not proved.');
       }
-    );
-    const workspaceConfig = findWorkspaceConfig(snapshot, replaceNow.workspaceId)?.config;
-    const userConfig = snapshot.userConfigs.find(({ userId }) => userId === actor.userId)?.config;
-    const selectedAgent = selectAgent(
-      { defaultAgentId: resolveDefaultAgentId(snapshot, replaceNow.workspaceId, actor.userId) },
-      { agentId: target.agentId },
-      snapshot.agentManifests
-    );
-    if (!('id' in selectedAgent) || !isAgentLaunchable(computeReadiness(selectedAgent))) {
-      throw new Error('Target Agent is not ready for replacement.');
+      snapshot = runtimeConfig.current();
+      assertAgentWorkNotPaused(snapshot.openKitConfig.security?.pauseAgentWork);
+      await withWorkerWorkspaceMembership(
+        admission,
+        {
+          ...workspaceAuthority(admission, actor),
+          mode: 'workspace',
+          workspaceId: replaceNow.workspaceId,
+        },
+        () => {
+          if (
+            !authorizeWorkspace(admission, actor, replaceNow.workspaceId, {
+              mutating: true,
+              policyOperation: 'turn.run',
+            }) ||
+            !authorizeWorkspace(admission, actor, replaceNow.workspaceId, {
+              mutating: true,
+              policyOperation: 'runtime.launch',
+            })
+          ) {
+            throw new Error('Worker launch authority denied.');
+          }
+        }
+      );
+      const workspaceConfig = findWorkspaceConfig(snapshot, replaceNow.workspaceId)?.config;
+      const userConfig = snapshot.userConfigs.find(({ userId }) => userId === actor.userId)?.config;
+      selectedAgent = selectAgent(
+        { defaultAgentId: resolveDefaultAgentId(snapshot, replaceNow.workspaceId, actor.userId) },
+        { agentId: target.agentId },
+        snapshot.agentManifests
+      );
+      if (!('id' in selectedAgent) || !isAgentLaunchable(computeReadiness(selectedAgent))) {
+        throw new Error('Target Agent is not ready for replacement.');
+      }
+      const supply = await gateway.observeSupply(snapshot);
+      const resolvedSetup = resolveAgentSetup(selectedAgent, {
+        supportedRequiredFeatures: runner.turnExecution.supportedFeatures,
+        releaseWorkerImage: services.releaseWorkerImage,
+        gatewayConfig: snapshot.gatewayConfig,
+        modelPresets: snapshot.modelPresets,
+        providerRegistry: snapshot.providerRegistry,
+        providerCredentialConfigured: supply.providerCredentialConfigured,
+        subscriptionAccounts: supply.subscriptionAccounts,
+        selectedProfileId: null,
+        requestedLogicalModelId: null,
+        workspaceId: replaceNow.workspaceId,
+        ...(workspaceConfig ? { workspaceConfig } : {}),
+        ...(userConfig ? { userConfig } : {}),
+      });
+      setup = resolvedSetup.setup;
+      if (
+        !setup ||
+        resolvedSetup.diagnostics.length > 0 ||
+        selectedAgent.runtime.image.kind !== 'reference' ||
+        selectedAgent.runtime.image.pullPolicy !== 'never' ||
+        selectedAgent.runtime.image.ref !== candidate.resolved.image.digest
+      ) {
+        throw new Error('Target Agent setup is not ready for replacement.');
+      }
+    } catch {
+      return [{ ...expected, disposition: 'fenced' }];
     }
-    const supply = await gateway.observeSupply(snapshot);
-    const { setup, diagnostics } = resolveAgentSetup(selectedAgent, {
-      supportedRequiredFeatures: runner.turnExecution.supportedFeatures,
-      releaseWorkerImage: services.releaseWorkerImage,
-      gatewayConfig: snapshot.gatewayConfig,
-      modelPresets: snapshot.modelPresets,
-      providerRegistry: snapshot.providerRegistry,
-      providerCredentialConfigured: supply.providerCredentialConfigured,
-      subscriptionAccounts: supply.subscriptionAccounts,
-      selectedProfileId: null,
-      requestedLogicalModelId: null,
-      workspaceId: replaceNow.workspaceId,
-      ...(workspaceConfig ? { workspaceConfig } : {}),
-      ...(userConfig ? { userConfig } : {}),
-    });
-    if (!setup || diagnostics.length > 0) {
-      throw new Error('Target Agent setup is not ready for replacement.');
-    }
+
+    // 7. Admit successor strictly through ordinary turn.start (enforcing no non-terminal Turn
+    //    on replaceNow.threadId atomically) and report truthful post-start storage attachment.
     const workerStorageChoice = {
       kind: 'selected' as const,
       storageRef: before.storageRef,
@@ -687,44 +917,61 @@ export function createExecutionModule(
       goalId: null,
       taskId: null,
     };
-    const { turn } = await admitStartedTurn(history, 'turn.start', {
-      requestId,
-      threadId: replaceNow.threadId,
-      actor: { kind: 'user', id: actor.userId },
-      authentication: auditAuthenticationFromActor(actor),
-      choices: {
-        agentId: target.agentId,
-        workerStorageChoice,
-      },
-      facts: {
-        agentId: selectedAgent.id,
-        text: replaceNow.prompt,
-        agentProfileId: null,
-        configVersion: snapshot.version,
-        captureCoverage: captureCoverageOf(snapshot, replaceNow.workspaceId),
-        ...(setup.manifest.models.reasoningEffort === undefined
-          ? {}
-          : { reasoningEffort: setup.manifest.models.reasoningEffort }),
-      },
-    });
-    await runner.turnExecution.begin(
-      { workspaceId: replaceNow.workspaceId, threadId: replaceNow.threadId, turnId: turn.id },
-      {
+    try {
+      const { turn } = await admitStartedTurn(history, 'turn.start', {
         requestId,
-        modelId: null,
-        storageChoice: workerStorageChoice,
-        ...credentialOfActor(actor),
-      }
-    );
+        threadId: replaceNow.threadId,
+        actor: { kind: 'user', id: actor.userId },
+        authentication: auditAuthenticationFromActor(actor),
+        expectedAgentConfig,
+        choices: {
+          agentId: target.agentId,
+          workerStorageChoice,
+        },
+        facts: {
+          agentId: selectedAgent.id,
+          text: replaceNow.prompt,
+          agentProfileId: null,
+          configVersion: snapshot.version,
+          captureCoverage: captureCoverageOf(snapshot, replaceNow.workspaceId),
+          ...(setup.manifest.models.reasoningEffort === undefined
+            ? {}
+            : { reasoningEffort: setup.manifest.models.reasoningEffort }),
+        },
+      });
+      await runner.turnExecution.begin(
+        { workspaceId: replaceNow.workspaceId, threadId: replaceNow.threadId, turnId: turn.id },
+        {
+          requestId,
+          modelId: null,
+          storageChoice: workerStorageChoice,
+          ...credentialOfActor(actor),
+        }
+      );
+    } catch {
+      return [
+        {
+          ...expected,
+          disposition: await observeBindingDisposition(before, candidate.resolved.image.digest),
+        },
+      ];
+    }
 
-    let after = (await requireAuthority()).binding;
+    let after = await readWorkerStorageBindingOffMain(dataRoot, expected.storageRef).catch(
+      () => null
+    );
     let openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, shutdown).catch(() => []);
-    let liveSandbox =
-      after.currentSandboxBindingRef !== null
-        ? openSandboxes.find((row) => row.sandboxBindingRef === after.currentSandboxBindingRef)
-        : undefined;
+    const findLiveSandbox = (
+      binding: typeof after,
+      sandboxes: typeof openSandboxes
+    ): (typeof openSandboxes)[number] | undefined => {
+      const ref = binding?.currentSandboxBindingRef ?? null;
+      return ref !== null ? sandboxes.find((row) => row.sandboxBindingRef === ref) : undefined;
+    };
+    let liveSandbox = findLiveSandbox(after, openSandboxes);
     const attachDeadline = Math.min(deadline, Date.now() + 5_000);
     while (
+      after &&
       after.state === 'attached' &&
       after.attachmentGeneration > before.attachmentGeneration &&
       liveSandbox?.lifecycleState === 'allocating' &&
@@ -732,19 +979,19 @@ export function createExecutionModule(
       !shutdown.aborted
     ) {
       await new Promise((resolve) => setTimeout(resolve, 50));
-      after = (await requireAuthority()).binding;
+      after = await readWorkerStorageBindingOffMain(dataRoot, expected.storageRef).catch(
+        () => null
+      );
       openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, shutdown).catch(() => []);
-      liveSandbox =
-        after.currentSandboxBindingRef !== null
-          ? openSandboxes.find((row) => row.sandboxBindingRef === after.currentSandboxBindingRef)
-          : undefined;
+      liveSandbox = findLiveSandbox(after, openSandboxes);
     }
-    const disposition =
-      after.state === 'attached' &&
-      after.attachmentGeneration > before.attachmentGeneration &&
-      liveSandbox &&
-      liveSandbox.imageDigest === candidate.resolved.image.digest &&
-      liveSandbox.lifecycleState === 'open'
+    const disposition = !after
+      ? ('unknown' as const)
+      : after.state === 'attached' &&
+          after.attachmentGeneration > before.attachmentGeneration &&
+          liveSandbox &&
+          liveSandbox.imageDigest === candidate.resolved.image.digest &&
+          liveSandbox.lifecycleState === 'open'
         ? ('reattached' as const)
         : after.state === 'idle' && after.currentSandboxBindingRef === null
           ? ('fenced' as const)
@@ -768,7 +1015,7 @@ export function createExecutionModule(
     runtimeConfig,
     shutdown,
     release,
-    files: configFilesForUser,
+    readSelectedAgentConfig,
     exchange: hosts.objectExchange,
     effects: workerEnvironmentRuntimeEffects,
     notice: reportWorkerImageNotice,
@@ -779,11 +1026,11 @@ export function createExecutionModule(
     release,
     admission,
     runtimeEffects: workerEnvironmentRuntimeEffects,
-    configFilesForActor: (actor) => configFilesForUser(actor.userId, actor),
+    readSelectedAgentConfig,
+    publishAgentConfig,
     preparation: workerEnvironmentPreparation,
     requireCurrentAdministrator,
     replaceResidentWork,
-    reloadRuntimeConfig: () => runtimeConfig.reload({ dryRun: false, mode: 'safe' }),
   });
   const readWorkerAdmission: WorkerToolPorts['readWorkerAdmission'] = (scope) =>
     findWorkerAdmissionForInferenceOffMain(dataRoot, scope, shutdown);
@@ -1151,6 +1398,9 @@ export function createExecutionModule(
     },
     bindGoalScan: (scan) => {
       goalScan = scan;
+    },
+    bindTurnInterruptAdmission: (admitInterrupt) => {
+      turnInterruptAdmissionRef = admitInterrupt;
     },
     stopWorkersOf: turnRunner.stopWorkersOf,
     replaceSecretFile: turnRunner.replaceSecretFile,

@@ -1,18 +1,30 @@
+import { isDeepStrictEqual } from 'node:util';
 import { parseWorkspacePolicyDocument } from '@openkit/config-schema';
 import {
   type ActorRef,
   type PolicyDocumentV1,
   PolicyDocumentV1Schema,
+  PolicyExternalActionResourceV1Schema,
   type PolicyGroupV1,
+  PolicyOwnerV1Schema,
   type PolicyPermissionScopeSubjectV1Schema,
   type PolicyResourceV1Schema,
+  RequestIdSchema,
+  UserIdSchema,
+  WorkspaceIdSchema,
 } from '@openkit/protocol';
-import { policyDigest } from '@openkit/protocol/digest';
-import type { z } from 'zod';
+import { effectivePolicyStatementDigest, policyDigest } from '@openkit/protocol/digest';
+import { z } from 'zod';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import type { RevisionScope, StoredRevisionRecord } from '../config/index.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
+import { readRevisionGenerationContextInTx } from '../storage/installation-audit.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import { type CompiledPolicyDocument, compiledPolicyDocument } from './compiled-policy.js';
+import { corruptPolicyError, readPolicyHeadIdInTx, scopeKey } from './policy-head-read.js';
+import { readAuditEventRowV1, readPermissionDecisionRowV1 } from './retained-records-v1.js';
+
+export { readPolicyHeadIdInTx };
 
 /** All Workspace SQLite tables belonging to scoped Policy revisions (for WorkspaceRecords copy). */
 export const WORKSPACE_POLICY_REVISION_TABLES = [
@@ -67,31 +79,17 @@ export function clearCompiledPolicyDocumentCache(): void {
   compiledPolicyCache.clear();
 }
 
-/** Counts committed `'publication'` revisions in one Policy scope. */
+/** A restore successor must not revive shipped defaults when the last allowance is removed. */
 export function countPublishedPolicyRevisionsInTx(tx: StorageReadTx, scope: RevisionScope): number {
   const { scopeKind, scopeId } = scopeKey(scope);
   const row = tx.get<{ readonly count: number }>(
     `SELECT COUNT(*) AS count
      FROM policy_revisions
-     WHERE scope_kind = ? AND scope_id = ? AND origin = 'publication'`,
+     WHERE scope_kind = ? AND scope_id = ? AND origin IN ('publication','restore-authority-narrowing')`,
     scopeKind,
     scopeId
   );
   return row?.count ?? 0;
-}
-
-function scopeKey(scope: RevisionScope): { readonly scopeKind: string; readonly scopeId: string } {
-  return scope.kind === 'server'
-    ? { scopeKind: 'server', scopeId: 'server' }
-    : { scopeKind: 'workspace', scopeId: scope.workspaceId };
-}
-
-function corruptPolicyError(check: string, cause?: unknown): StorageOperationRefusalError {
-  return new StorageOperationRefusalError(
-    'recovery_required',
-    { owner: 'Policy', check, stage: 'validate' },
-    cause === undefined ? undefined : { cause }
-  );
 }
 
 /** Validates the bounded revision extensions envelope on write and read (v1 admits `{ schemaVersion: 1 }` only). */
@@ -138,35 +136,12 @@ export function parsePolicyDocumentForScope(scope: RevisionScope, raw: unknown):
     : parseWorkspacePolicyDocument(scope.workspaceId, raw);
 }
 
-/**
- * Reads the single active head revision ID for `scope` from `policy_heads`.
- * Fails closed when revisions exist in `policy_revisions` for this scope without a head row.
- */
-export function readPolicyHeadIdInTx(tx: StorageReadTx, scope: RevisionScope): string | null {
-  const { scopeKind, scopeId } = scopeKey(scope);
-  const row = tx.get<{ readonly revision_id: string }>(
-    `SELECT revision_id FROM policy_heads WHERE scope_kind = ? AND scope_id = ?`,
-    scopeKind,
-    scopeId
-  );
-  if (row) return row.revision_id;
-  const anyRev = tx.get<{ readonly revision_id: string }>(
-    `SELECT revision_id FROM policy_revisions WHERE scope_kind = ? AND scope_id = ? LIMIT 1`,
-    scopeKind,
-    scopeId
-  );
-  if (anyRev) {
-    throw corruptPolicyError('policy-head-missing-with-revisions');
-  }
-  return null;
-}
-
 interface PolicyRevisionRow {
   readonly scope_kind: string;
   readonly scope_id: string;
   readonly revision_id: string;
   readonly predecessor_revision_id: string | null;
-  readonly origin: 'shipped-defaults' | 'admitted-import' | 'publication';
+  readonly origin: StoredRevisionRecord<PolicyDocumentV1>['origin'];
   readonly content_digest: string;
   readonly document_schema_version: number;
   readonly required_format_version: number;
@@ -785,6 +760,11 @@ function reconstructRevisionRowInTx(
   }
 
   const isInitial = row.origin === 'shipped-defaults' || row.origin === 'admitted-import';
+  const isRestore = row.origin === 'restore-authority-narrowing';
+  if (!isInitial && !isRestore && row.origin !== 'publication')
+    throw corruptPolicyError('policy-revision-unknown-origin');
+  if (row.origin === 'publication' && (!row.decision_id || !row.predecessor_revision_id))
+    throw corruptPolicyError('policy-revision-publication-decision');
   return {
     scope,
     revisionId: row.revision_id,
@@ -807,29 +787,31 @@ function reconstructRevisionRowInTx(
           sourceDecisionId: row.source_decision_id,
         }
       : null,
-    publication: !isInitial
-      ? {
-          proposer: { kind: row.proposer_kind!, id: row.proposer_id! },
-          rationale: row.rationale!,
-          decisionId: row.decision_id!,
-          decidingActor: decodeDecidingActor(row),
-          requestKey: row.request_key!,
-          originalInputHash: row.original_input_hash!,
-          targetGenerationDigest: row.target_generation_digest!,
-          candidate:
-            row.candidate_artifact_id &&
-            row.candidate_artifact_version !== null &&
-            row.candidate_content_digest
-              ? {
-                  artifactId: row.candidate_artifact_id,
-                  artifactVersion: row.candidate_artifact_version,
-                  contentDigest: row.candidate_content_digest,
-                }
-              : null,
-          approvalRequestId: row.approval_request_id,
-          rollbackSourceRevisionId: row.rollback_source_revision_id,
-        }
-      : null,
+    ...(isRestore ? { restore: readRestoreProvenance(tx, row) } : {}),
+    publication:
+      row.origin === 'publication'
+        ? {
+            proposer: { kind: row.proposer_kind!, id: row.proposer_id! },
+            rationale: row.rationale!,
+            decisionId: row.decision_id!,
+            decidingActor: decodeDecidingActor(row),
+            requestKey: row.request_key!,
+            originalInputHash: row.original_input_hash!,
+            targetGenerationDigest: row.target_generation_digest!,
+            candidate:
+              row.candidate_artifact_id &&
+              row.candidate_artifact_version !== null &&
+              row.candidate_content_digest
+                ? {
+                    artifactId: row.candidate_artifact_id,
+                    artifactVersion: row.candidate_artifact_version,
+                    contentDigest: row.candidate_content_digest,
+                  }
+                : null,
+            approvalRequestId: row.approval_request_id,
+            rollbackSourceRevisionId: row.rollback_source_revision_id,
+          }
+        : null,
     auditEventId: row.audit_event_id,
     publishedAt: row.published_at,
     extensions,
@@ -948,10 +930,8 @@ function insertRevisionAndMembersInTx(
     Object.hasOwn(validatedDoc, 'groups') && validatedDoc.groups !== undefined ? 1 : 0;
   const init = record.initial;
   const pub = record.publication;
-  const decidingActorResponsibleUserId =
-    pub?.decidingActor && pub.decidingActor.kind !== 'user'
-      ? pub.decidingActor.responsibleUserId
-      : null;
+  const provenance = pub ?? record.restore;
+  const decidingActor = provenance?.decidingActor;
 
   tx.run(
     `INSERT INTO policy_revisions (
@@ -997,14 +977,14 @@ function insertRevisionAndMembersInTx(
     pub?.proposer.id ?? null,
     pub?.rationale ?? null,
     pub?.decisionId ?? null,
-    pub?.decidingActor.kind ?? null,
-    pub?.decidingActor.id ?? null,
-    decidingActorResponsibleUserId,
+    decidingActor?.kind ?? null,
+    decidingActor?.id ?? null,
+    decidingActor && decidingActor.kind !== 'user' ? decidingActor.responsibleUserId : null,
     record.auditEventId,
     record.publishedAt,
-    pub?.requestKey ?? null,
-    pub?.originalInputHash ?? null,
-    pub?.targetGenerationDigest ?? null,
+    provenance?.requestKey ?? null,
+    provenance?.originalInputHash ?? null,
+    provenance?.targetGenerationDigest ?? null,
     pub?.candidate?.artifactId ?? null,
     pub?.candidate?.artifactVersion ?? null,
     pub?.candidate?.contentDigest ?? null,
@@ -1315,12 +1295,433 @@ function insertRevisionAndMembersInTx(
   }
 }
 
+/** Loss is determined by the restore owners. A Workspace alone means its entire call history was lost. */
+export interface PolicyRestoreLoss {
+  readonly finite: readonly z.infer<typeof PolicyOwnerV1Schema>[];
+  readonly writes: readonly {
+    readonly workspaceId: string;
+    readonly actionOrigin?: 'connector' | 'mcp';
+    readonly connectionId?: string;
+    readonly actionId?: string;
+    readonly actionVersion?: string;
+  }[];
+}
+
+type RestoreStatement = { readonly id: string; readonly digest: string };
+export interface PolicyRestorePlan {
+  readonly removed: readonly RestoreStatement[];
+  readonly blocked: readonly RestoreStatement[];
+}
+
+/** Shared by preview and activation. A gate can restrict a call even if it has a use limit. */
+export function planPolicyRestoreNarrowing(
+  document: PolicyDocumentV1,
+  loss: PolicyRestoreLoss,
+  workspaceId: string | null
+): PolicyRestorePlan {
+  const removed: RestoreStatement[] = [];
+  const blocked: RestoreStatement[] = [];
+  const finite = loss.finite.map((owner) => PolicyOwnerV1Schema.parse(owner));
+  const writes = loss.writes.map((binding) =>
+    Object.keys(binding).length === 1
+      ? z.strictObject({ workspaceId: WorkspaceIdSchema }).parse(binding)
+      : PolicyExternalActionResourceV1Schema.parse({ kind: 'external-action', ...binding })
+  );
+  const exceptions = new Set<string>();
+  for (const entries of compiledPolicyDocument(document).externalActionWriteExceptions.values()) {
+    for (const { statement } of entries) {
+      const resource = statement.scope.resources[0];
+      if (
+        resource?.kind === 'external-action' &&
+        writes.some((binding) =>
+          'kind' in binding
+            ? isDeepStrictEqual(resource, binding)
+            : resource.workspaceId === binding.workspaceId
+        )
+      )
+        exceptions.add(statement.id);
+    }
+  }
+  for (const statement of document.statements) {
+    if (
+      statement.kind !== 'permission' ||
+      statement.state !== 'active' ||
+      statement.effect !== 'allow'
+    )
+      continue;
+    const owners = [
+      statement.lifetime.anchor.owner,
+      ...statement.scope.resources.map((resource) =>
+        resource.kind === 'container'
+          ? resource.container.owner
+          : { kind: 'workspace' as const, workspaceId: resource.workspaceId }
+      ),
+    ];
+    const affected =
+      statement.lifetime.uses !== undefined &&
+      owners.some((owner) => finite.some((lost) => isDeepStrictEqual(owner, lost)));
+    if (!affected && !exceptions.has(statement.id)) continue;
+    const isolated =
+      workspaceId === null ||
+      owners.every((owner) => owner.kind === 'workspace' && owner.workspaceId === workspaceId);
+    (isolated ? removed : blocked).push({
+      id: statement.id,
+      digest: effectivePolicyStatementDigest(statement, document),
+    });
+  }
+  return { removed, blocked };
+}
+
+type RestoreProvenance = NonNullable<StoredRevisionRecord<PolicyDocumentV1>['restore']>;
+const restoreOrigin = 'restore-authority-narrowing';
+const restoreAction = 'policy.restore-authority-narrowing';
+
+function restoreRevisionId(
+  predecessor: string,
+  contentDigest: string,
+  provenance: RestoreProvenance,
+  audit: ReturnType<typeof readAuditEventRowV1>
+) {
+  return policyDigest([
+    'openkit.policy-revision.restore-authority-narrowing.v1',
+    'server',
+    predecessor,
+    contentDigest,
+    provenance,
+    audit.id,
+    audit.resource,
+    audit.resourceRevision,
+    audit.requestId,
+    audit.permissionDecisionId,
+    audit.occurredAt,
+  ]);
+}
+
+/** A decision for the restore is not a decision for this automatic revision. Follow the original Audit pair. */
+function checkRestoreDecision(
+  tx: StorageReadTx,
+  event: ReturnType<typeof readAuditEventRowV1>
+): void {
+  if (event.permissionDecisionId === null) return;
+  const decision = readPermissionDecisionRowV1(
+    tx.get('SELECT * FROM permission_decisions WHERE decision_id = ?', event.permissionDecisionId)
+  );
+  const original = readAuditEventRowV1(
+    tx.get('SELECT * FROM audit_events WHERE audit_event_id = ?', decision.auditEventId)
+  );
+  const action = event.requestId === null ? 'backup.restore' : 'workspace.backup-restore';
+  if (
+    decision.ownerScope !== 'server' ||
+    decision.workspaceId !== null ||
+    decision.result !== 'allow' ||
+    original.workspaceId !== null ||
+    original.permissionDecisionId !== decision.decisionId ||
+    original.action !== action ||
+    original.outcome !== 'succeeded' ||
+    original.requestId !== event.requestId ||
+    original.resource !== event.resource ||
+    !isDeepStrictEqual(original.actor, event.subject ?? event.actor)
+  )
+    throw corruptPolicyError('policy-revision-restore-decision');
+}
+
+function readRestoreProvenance(tx: StorageReadTx, row: PolicyRevisionRow): RestoreProvenance {
+  const actor = decodeDecidingActor(row);
+  if (
+    row.scope_kind !== 'server' ||
+    !row.predecessor_revision_id ||
+    row.decision_id !== null ||
+    row.proposer_kind !== null ||
+    row.proposer_id !== null ||
+    row.rationale !== null ||
+    row.source_identity !== null ||
+    row.source_format !== null ||
+    row.source_digest !== null ||
+    row.source_reason !== null ||
+    row.source_actor_kind !== null ||
+    row.source_actor_id !== null ||
+    row.source_decision_id !== null ||
+    row.candidate_artifact_id !== null ||
+    row.candidate_artifact_version !== null ||
+    row.candidate_content_digest !== null ||
+    row.approval_request_id !== null ||
+    row.rollback_source_revision_id !== null ||
+    actor.kind !== 'system' ||
+    actor.id !== 'openkit-restore' ||
+    !row.request_key ||
+    !row.original_input_hash ||
+    !row.target_generation_digest
+  )
+    throw corruptPolicyError('policy-revision-restore-provenance');
+  const provenance: RestoreProvenance = {
+    decidingActor: {
+      kind: 'system',
+      id: 'openkit-restore',
+      responsibleUserId: actor.responsibleUserId,
+    },
+    requestKey: row.request_key,
+    originalInputHash: row.original_input_hash,
+    targetGenerationDigest: row.target_generation_digest,
+  };
+  try {
+    const audit = readAuditEventRowV1(
+      tx.get('SELECT * FROM audit_events WHERE audit_event_id = ?', row.audit_event_id)
+    );
+    const subject =
+      actor.responsibleUserId === null ? null : { kind: 'user', id: actor.responsibleUserId };
+    if (
+      audit.category !== 'system' ||
+      audit.action !== restoreAction ||
+      audit.outcome !== 'succeeded' ||
+      audit.workspaceId !== null ||
+      audit.occurredAt !== row.published_at ||
+      !isDeepStrictEqual(audit.actor, actor) ||
+      !isDeepStrictEqual(audit.subject, subject) ||
+      provenance.requestKey !== restoreRequestKey(audit) ||
+      restoreRevisionId(row.predecessor_revision_id, row.content_digest, provenance, audit) !==
+        row.revision_id
+    )
+      throw corruptPolicyError('policy-revision-restore-link');
+    checkRestoreDecision(tx, audit);
+  } catch (error) {
+    throw new StorageOperationRefusalError(
+      'recovery_required',
+      { owner: 'Policy', check: 'policy-revision-restore-audit', stage: 'validate' },
+      { cause: error }
+    );
+  }
+  return provenance;
+}
+
+export function workspacePolicyRestoreRequestKey(
+  workspaceId: string,
+  requestedBy: string,
+  requestId: string
+): string {
+  return `policy.restore:workspace:${workspaceId}:${requestedBy}:${requestId}`;
+}
+
+function restoreRequestKey(event: ReturnType<typeof readAuditEventRowV1>): string {
+  if (
+    event.subject?.kind === 'user' &&
+    event.requestId &&
+    event.resourceRevision &&
+    event.resource?.startsWith('workspace:')
+  )
+    return workspacePolicyRestoreRequestKey(
+      event.resource.slice('workspace:'.length),
+      event.subject.id,
+      event.requestId
+    );
+  if (
+    event.subject === null &&
+    event.requestId === null &&
+    event.resourceRevision === null &&
+    event.resource?.startsWith('backup:')
+  )
+    return `policy.restore:${event.resource}`;
+  throw corruptPolicyError('policy-revision-restore-request');
+}
+
+interface WorkspacePolicyRestore {
+  readonly kind: 'workspace';
+  readonly workspaceId: string;
+  readonly generation: number;
+  readonly requestedBy: string;
+  readonly requestId: string;
+}
+
+interface PolicyRestoreInput {
+  readonly expectedHeadRevisionId: string;
+  readonly loss: PolicyRestoreLoss;
+  readonly plan: PolicyRestorePlan;
+  readonly restore: WorkspacePolicyRestore | { readonly kind: 'server'; readonly backupId: string };
+  readonly decisionId?: string | null;
+}
+
+export function policyRestoreInputHash(input: PolicyRestoreInput): string {
+  return policyDigest([
+    restoreOrigin,
+    input.restore,
+    input.expectedHeadRevisionId,
+    input.loss,
+    input.plan,
+    input.decisionId ?? null,
+  ]);
+}
+
+/** Verify the completed attempt, not today's head or a new evaluation of the loss. */
+export function verifyPolicyRestoreProofInTx(
+  tx: StorageReadTx,
+  input: {
+    readonly restore: WorkspacePolicyRestore;
+    readonly expectedHeadRevisionId: string;
+    readonly successorRevisionId: string | null;
+    readonly originalInputHash: string | null;
+  }
+): void {
+  const scope = { kind: 'server' } as const;
+  const { workspaceId, requestedBy, requestId, generation } = input.restore;
+  const key = workspacePolicyRestoreRequestKey(workspaceId, requestedBy, requestId);
+  if (!readPolicyRevisionInTx(tx, scope, input.expectedHeadRevisionId))
+    throw corruptPolicyError('policy-restore-predecessor-missing');
+  // The revision reader verifies the immutable content, restore provenance and linked system Audit.
+  const revision = findPolicyRevisionByRequestKeyInTx(tx, scope, key);
+  const audits = tx.all(
+    'SELECT * FROM audit_events WHERE request_id = ? AND action = ? AND resource = ?',
+    requestId,
+    restoreAction,
+    `workspace:${workspaceId}`
+  );
+  let auditId: string | null = null;
+  for (const row of audits) {
+    let event: ReturnType<typeof readAuditEventRowV1>;
+    try {
+      event = readAuditEventRowV1(row);
+    } catch (error) {
+      throw new StorageOperationRefusalError(
+        'recovery_required',
+        { owner: 'Policy', check: 'policy-restore-audit-unreadable', stage: 'validate' },
+        { cause: error }
+      );
+    }
+    if (event.subject?.kind !== 'user') throw corruptPolicyError('policy-restore-audit-subject');
+    if (event.subject.id !== requestedBy) continue;
+    if (auditId !== null || event.resourceRevision !== generation)
+      throw corruptPolicyError('policy-restore-audit-attempt');
+    auditId = event.id;
+  }
+  if (input.successorRevisionId === null) {
+    if (revision || auditId !== null || input.originalInputHash !== null)
+      throw corruptPolicyError('policy-restore-unexpected-narrowing');
+    return;
+  }
+  if (
+    !revision?.restore ||
+    revision.revisionId !== input.successorRevisionId ||
+    revision.predecessorRevisionId !== input.expectedHeadRevisionId ||
+    revision.auditEventId !== auditId ||
+    revision.restore.originalInputHash !== input.originalInputHash
+  )
+    throw corruptPolicyError('policy-restore-successor-mismatch');
+}
+
+/** Only the ordered restore owner supplies loss facts. There is no replacement document input. */
+export function narrowPolicyOnRestoreInTx(
+  tx: StorageWriteTx,
+  input: PolicyRestoreInput & { readonly now: string }
+): string | null {
+  const scope = { kind: 'server' } as const;
+  const { restore, expectedHeadRevisionId, loss, plan } = input;
+  const workspaceId =
+    restore.kind === 'workspace' ? WorkspaceIdSchema.parse(restore.workspaceId) : null;
+  const requestedBy = restore.kind === 'workspace' ? UserIdSchema.parse(restore.requestedBy) : null;
+  const decidingActor = {
+    kind: 'system',
+    id: 'openkit-restore',
+    responsibleUserId: requestedBy,
+  } as const;
+  const event = prepareAuditEvent({
+    actor: decidingActor,
+    subject: requestedBy ? { kind: 'user', id: requestedBy } : null,
+    category: 'system',
+    action: restoreAction,
+    outcome: 'succeeded',
+    now: new Date(input.now),
+    resource:
+      restore.kind === 'workspace'
+        ? `workspace:${workspaceId}`
+        : `backup:${z.string().min(1).parse(restore.backupId)}`,
+    resourceRevision: restore.kind === 'workspace' ? restore.generation : null,
+    requestId: restore.kind === 'workspace' ? RequestIdSchema.parse(restore.requestId) : null,
+    permissionDecisionId: input.decisionId ?? null,
+    summary: 'Restore removed Server Policy allowances with unproved continuity.',
+  });
+  const requestKey = restoreRequestKey(event);
+  const originalInputHash = policyRestoreInputHash(input);
+  const prior = findPolicyRevisionByRequestKeyInTx(tx, scope, requestKey);
+  if (prior) {
+    if (!prior.restore) throw corruptPolicyError('policy-revision-restore-prior');
+    if (prior.restore.originalInputHash !== originalInputHash)
+      throw new StorageOperationRefusalError('idempotency_key_conflict', {
+        owner: 'Policy',
+        check: 'policy-revision-restore-input',
+        stage: 'replay',
+      });
+    return prior.revisionId;
+  }
+  const headId = readPolicyHeadIdInTx(tx, scope);
+  if (!headId || headId !== expectedHeadRevisionId)
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Policy',
+      check: 'policy-revision-restore-head',
+      stage: 'apply',
+    });
+  const base = readPolicyRevisionInTx(tx, scope, headId);
+  if (!base) throw corruptPolicyError('policy-revision-restore-predecessor');
+  const current = planPolicyRestoreNarrowing(base.document, loss, workspaceId);
+  if (current.blocked.length || !isDeepStrictEqual(current, plan))
+    throw corruptPolicyError('policy-revision-restore-affected-set');
+  if (!current.removed.length) return null;
+  const generation = readRevisionGenerationContextInTx(tx, workspaceId ? [workspaceId] : []);
+  if (restore.kind === 'workspace') {
+    if (generation.workspaces[0]?.activeDbGeneration !== restore.generation)
+      throw corruptPolicyError('policy-revision-restore-generation');
+  } else if (
+    !tx.get(
+      "SELECT 1 FROM audit_events WHERE audit_event_id = ? AND action = 'backup.restore' AND resource = ?",
+      generation.installationAuditId,
+      event.resource
+    )
+  ) {
+    throw corruptPolicyError('policy-revision-restore-installation');
+  }
+  const removed = new Set(current.removed.map((ref) => ref.id));
+  const document = {
+    ...base.document,
+    statements: base.document.statements.filter((statement) => !removed.has(statement.id)),
+  };
+  const contentDigest = policyDigest(document);
+  const provenance = {
+    decidingActor,
+    requestKey,
+    originalInputHash,
+    targetGenerationDigest: generation.generationDigest,
+  };
+  const revisionId = restoreRevisionId(headId, contentDigest, provenance, event);
+  appendAuditEvent(tx, event);
+  advancePolicyHeadInTx(tx, scope, headId, {
+    scope,
+    revisionId,
+    predecessorRevisionId: headId,
+    origin: restoreOrigin,
+    contentDigest,
+    documentSchemaVersion: 1,
+    requiredFormatVersion: 1,
+    document,
+    initial: null,
+    publication: null,
+    restore: provenance,
+    auditEventId: event.id,
+    publishedAt: event.occurredAt,
+    extensions: base.extensions,
+  });
+  if (!readPolicyRevisionInTx(tx, scope, revisionId)?.restore)
+    throw corruptPolicyError('policy-revision-restore-readback');
+  return revisionId;
+}
+
 /** Inserts an initial revision and creates its `policy_heads` pointer in one transaction. */
 export function writeInitialPolicyRevisionInTx(
   tx: StorageWriteTx,
   scope: RevisionScope,
   record: StoredRevisionRecord<PolicyDocumentV1>
 ): void {
+  if (
+    record.restore ||
+    (record.origin !== 'shipped-defaults' && record.origin !== 'admitted-import')
+  )
+    throw corruptPolicyError('policy-revision-initial-origin');
   const { scopeKind, scopeId } = scopeKey(scope);
   insertRevisionAndMembersInTx(tx, scope, record);
   tx.run(
@@ -1333,6 +1734,17 @@ export function writeInitialPolicyRevisionInTx(
 
 /** Inserts a published revision and conditionally advances `policy_heads` from `expectedHeadRevisionId`. */
 export function writePublishedPolicyRevisionInTx(
+  tx: StorageWriteTx,
+  scope: RevisionScope,
+  expectedHeadRevisionId: string,
+  record: StoredRevisionRecord<PolicyDocumentV1>
+): void {
+  if (record.origin !== 'publication' || !record.publication?.decisionId || record.restore)
+    throw corruptPolicyError('policy-revision-publication-origin');
+  advancePolicyHeadInTx(tx, scope, expectedHeadRevisionId, record);
+}
+
+function advancePolicyHeadInTx(
   tx: StorageWriteTx,
   scope: RevisionScope,
   expectedHeadRevisionId: string,

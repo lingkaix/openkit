@@ -1,10 +1,18 @@
 // openkit-test-platform: posix
 import { type ChildProcess, spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { type Dirent, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import {
+  type Dirent,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+} from 'node:fs';
 import {
   cp,
   link,
+  lstat,
   mkdir,
   mkdtemp,
   readdir,
@@ -452,33 +460,208 @@ export async function freePort(
   }
 }
 
-/** Reads every TCP port already named in a Data Root's `config/server.jsonc`, if readable. */
+/** Public standing configuration key used with `config.read` and `config.apply`. */
+export interface StandingConfigKey {
+  readonly scopeKind: 'server' | 'workspace' | 'user';
+  readonly ownerId: string;
+  readonly kind: string;
+  readonly instanceId: string;
+}
+
+/** The Server runtime configuration: public address, browser origins, sign-up and the agent work pause. */
+export const SERVER_RUNTIME_KEY: StandingConfigKey = {
+  scopeKind: 'server',
+  ownerId: 'server',
+  kind: 'server.runtime',
+  instanceId: 'default',
+};
+
+/** Public standing configuration head returned by `config.read`. */
+export interface StandingConfigHead {
+  readonly targetGeneration: string;
+  readonly currentRevisionId: string | null;
+  // biome-ignore lint/suspicious/noExplicitAny: Standing configuration bodies vary by kind.
+  readonly document: any;
+  readonly selectedRevision?: { readonly origin?: string } | null;
+}
+
+/** Reads every TCP port already named in a Data Root's `config/boot.jsonc` (or a refusal test's `config/server.jsonc`), if readable. */
 export async function configuredCorePorts(dataRoot: string): Promise<Set<number>> {
   const ports = new Set<number>();
-  let text: string;
-  try {
-    text = await readFile(join(dataRoot, 'config', 'server.jsonc'), 'utf8');
-  } catch {
-    return ports;
-  }
-  const parsed = parseJsonc(text) as {
-    server?: { bind?: { port?: unknown } };
-    nanohost?: { bind?: { port?: unknown }; rendezvousUrl?: unknown };
-  } | null;
-  for (const candidate of [parsed?.server?.bind?.port, parsed?.nanohost?.bind?.port]) {
-    if (typeof candidate === 'number' && Number.isInteger(candidate) && candidate > 0) {
-      ports.add(candidate);
-    }
-  }
-  if (typeof parsed?.nanohost?.rendezvousUrl === 'string') {
+  for (const name of ['boot.jsonc', 'server.jsonc'] as const) {
+    let text: string;
     try {
-      const urlPort = Number(new URL(parsed.nanohost.rendezvousUrl).port);
-      if (Number.isInteger(urlPort) && urlPort > 0) ports.add(urlPort);
+      text = await readFile(join(dataRoot, 'config', name), 'utf8');
     } catch {
-      // Malformed rendezvousUrl is left for Core's own boot validation.
+      continue;
+    }
+    const parsed = parseJsonc(text) as {
+      server?: { bind?: { port?: unknown } };
+      nanohost?: { bind?: { port?: unknown }; rendezvousUrl?: unknown };
+    } | null;
+    for (const candidate of [parsed?.server?.bind?.port, parsed?.nanohost?.bind?.port]) {
+      if (typeof candidate === 'number' && Number.isInteger(candidate) && candidate > 0) {
+        ports.add(candidate);
+      }
+    }
+    if (typeof parsed?.nanohost?.rendezvousUrl === 'string') {
+      try {
+        const urlPort = Number(new URL(parsed.nanohost.rendezvousUrl).port);
+        if (Number.isInteger(urlPort) && urlPort > 0) ports.add(urlPort);
+      } catch {
+        // Malformed rendezvousUrl is left for Core's own boot validation.
+      }
     }
   }
   return ports;
+}
+
+/**
+ * Merges read-only `BootV1` fields into `config/boot.jsonc` on a stopped current-shape root.
+ * Fails closed before any write if retired `config/server.jsonc` is present, if an existing
+ * `config/boot.jsonc` is a symlink/directory, malformed, duplicate-keyed, or fails `BootV1Schema`,
+ * or if the merged document fails `BootV1Schema`.
+ */
+export async function mergeBootConfig(
+  dataRoot: string,
+  patch: Readonly<Record<string, unknown>>
+): Promise<string> {
+  const [{ BootV1Schema }, { bootConfigPath, legacyMixedServerConfigPath, parseStrictBootJsonc }] =
+    await Promise.all([import('@openkit/config-schema'), import('../config/boot-config.js')]);
+  const legacyPath = legacyMixedServerConfigPath(dataRoot);
+  if (existsSync(legacyPath)) {
+    throw new Error(
+      'Refusing to write config/boot.jsonc beside existing retired config/server.jsonc.'
+    );
+  }
+  const path = bootConfigPath(dataRoot);
+  let existing: Record<string, unknown> = {};
+  let stat: Awaited<ReturnType<typeof lstat>> | null = null;
+  try {
+    stat = await lstat(path);
+  } catch (error) {
+    if (!isMissingEntry(error)) throw error;
+  }
+  if (stat !== null) {
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      throw new Error('config/boot.jsonc must be a regular file, not a symlink or directory.');
+    }
+    const raw = await readFile(path, 'utf8');
+    const parsedExisting = BootV1Schema.safeParse(parseStrictBootJsonc(raw, 'config/boot.jsonc'));
+    if (!parsedExisting.success) {
+      const first = parsedExisting.error.issues[0];
+      throw new Error(
+        `Refusing to overwrite invalid config/boot.jsonc: ${first ? `${first.path.join('.') || 'root'}: ${first.message}` : 'validation failed'}.`
+      );
+    }
+    existing = parsedExisting.data;
+  }
+  const candidate = { schemaVersion: 1, ...existing, ...patch };
+  const parsedMerged = BootV1Schema.safeParse(candidate);
+  if (!parsedMerged.success) {
+    const first = parsedMerged.error.issues[0];
+    throw new Error(
+      `Refusing to write invalid merged config/boot.jsonc: ${first ? `${first.path.join('.') || 'root'}: ${first.message}` : 'validation failed'}.`
+    );
+  }
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  await writeFile(path, JSON.stringify(parsedMerged.data), { mode: 0o600 });
+  return path;
+}
+
+/** Reads one standing configuration head through public `config.read` and requires a live `targetGeneration`. */
+export async function readStandingConfig(
+  core: Core,
+  caller: Caller,
+  key: StandingConfigKey
+): Promise<StandingConfigHead> {
+  const current = ok(await core.call('config.read', { key }, caller)) as StandingConfigHead;
+  if (typeof current.targetGeneration !== 'string' || current.targetGeneration.length === 0) {
+    throw new Error(
+      `Expected targetGeneration from config.read for ${key.scopeKind}/${key.kind}/${key.instanceId}.`
+    );
+  }
+  return current;
+}
+
+/** Publishes one standing configuration document through public `config.apply` bound to the reviewed generation and revision. */
+export async function applyStandingConfig(
+  core: Core,
+  caller: Caller,
+  key: StandingConfigKey,
+  document: Readonly<Record<string, unknown>>,
+  prior: Pick<StandingConfigHead, 'targetGeneration' | 'currentRevisionId'>,
+  reason: string
+): Promise<StandingConfigHead> {
+  const requestId = randomUUID();
+  const applied = ok(
+    await core.call(
+      'config.apply',
+      {
+        requestId,
+        key,
+        targetGeneration: prior.targetGeneration,
+        expectedRevisionId: prior.currentRevisionId,
+        text: JSON.stringify(document),
+        remove: false,
+        reason,
+      },
+      caller,
+      requestId
+    )
+  );
+  const selected = await readStandingConfig(core, caller, key);
+  if (applied.outcome !== 'active' || selected.currentRevisionId !== applied.revisionId) {
+    throw new Error(
+      `Expected active config.apply selection for ${key.scopeKind}/${key.kind}/${key.instanceId}.`
+    );
+  }
+  return selected;
+}
+
+/**
+ * Publishes `server.cors.origins` (and optional `auth.signup.enabled`) for `WEB_ORIGIN` on
+ * `server.runtime/default` through public `config.read` and `config.apply`.
+ */
+export async function enableTestWebOrigin(
+  core: Core,
+  caller: Caller,
+  options?: { readonly signup?: boolean; readonly requireShippedDefaults?: boolean }
+): Promise<StandingConfigHead> {
+  const key = SERVER_RUNTIME_KEY;
+  const current = await readStandingConfig(core, caller, key);
+  if (
+    !current.currentRevisionId ||
+    !current.document ||
+    (options?.requireShippedDefaults && current.selectedRevision?.origin !== 'shipped-defaults')
+  ) {
+    throw new Error('Expected the shipped Server runtime configuration before sign-up.');
+  }
+  const { auth, server } = current.document;
+  const selected = await applyStandingConfig(
+    core,
+    caller,
+    key,
+    {
+      ...current.document,
+      ...(options?.signup ? { auth: { ...auth, signup: { enabled: true } } } : {}),
+      server: {
+        ...server,
+        cors: { origins: [...new Set([...(server?.cors?.origins ?? []), WEB_ORIGIN])] },
+      },
+    },
+    current,
+    options?.signup
+      ? 'Enable sign-up from the test Web origin for the Workspace members.'
+      : 'Allow the test Web origin on the Server runtime configuration.'
+  );
+  if (
+    (options?.signup && selected.document?.auth?.signup?.enabled !== true) ||
+    !selected.document?.server?.cors?.origins?.includes(WEB_ORIGIN)
+  ) {
+    throw new Error('The selected Server configuration does not admit the test Web origin.');
+  }
+  return selected;
 }
 
 /** What no answer may show, with a name for the message (A-SBX-73, A-PRT-122). */
@@ -879,18 +1062,13 @@ export async function removeMember(
   ok(await core.call('workspace.member-remove', input, owner.session));
 }
 
-/** Starts a server deployment on an empty Data Root, and reads the setup Token that Core wrote for its operator. */
-export async function startEmptyDeployment(signup: boolean) {
+/**
+ * Starts a current-shape server deployment (`config/boot.jsonc` + shipped SQLite defaults) on an
+ * empty Data Root, and reads the setup Token that Core wrote for its operator.
+ */
+export async function startEmptyDeployment(_signup = false) {
   const dataRoot = join(await fixtureRoot(), 'data');
-  await mkdir(join(dataRoot, 'config'), { recursive: true, mode: 0o700 });
-  await writeFile(
-    join(dataRoot, 'config', 'server.jsonc'),
-    JSON.stringify({
-      schemaVersion: 1,
-      server: { cors: { origins: [WEB_ORIGIN] } },
-      ...(signup ? { auth: { signup: { enabled: true } } } : {}),
-    })
-  );
+  await mergeBootConfig(dataRoot, { mode: 'server' });
   const core = await startCore({ dataRoot, mode: 'server' });
   const emission = await readFile(
     join(dataRoot, 'server', 'files', 'auth', 'bootstrap-token.txt'),
@@ -918,13 +1096,20 @@ export function setUpAdministrator(
 }
 
 /**
- * Prepares one stopped Server-mode deployment with an administrator, a Workspace owner, one member and one outsider.
+ * Prepares one stopped current-shape Server-mode deployment with an administrator, a Workspace
+ * owner, one member and one outsider.
  *
- * Everything goes through the public Web entry and public operations.
+ * Everything goes through Boot (`config/boot.jsonc`), shipped SQLite defaults, public bootstrap,
+ * public standing configuration (`config.read` / `config.apply`), and public Web entry operations.
  */
 export async function seedTeam() {
-  const { core, setupToken } = await startEmptyDeployment(true);
+  const { core, setupToken } = await startEmptyDeployment();
   const setup = ok(await setUpAdministrator(core, setupToken));
+  await enableTestWebOrigin(
+    core,
+    { authorization: `Bearer ${setup.token}` },
+    { signup: true, requireShippedDefaults: true }
+  );
   const administrator = await openSession(core, 'administrator');
   const owner = await openSession(core, 'owner', 'sign-up');
   const member = await openSession(core, 'member', 'sign-up');

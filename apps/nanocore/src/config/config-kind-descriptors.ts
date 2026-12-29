@@ -1,4 +1,5 @@
 import {
+  AGENT_CONNECTORS_FEATURE,
   type AgentConfigV2,
   AgentConfigV2Schema,
   CONFIG_KIND_METADATA,
@@ -33,6 +34,7 @@ import type { ActorRef } from '@openkit/protocol';
 import { canonicalJsonText } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { OperationError } from '../operation-error-core.js';
+import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import {
   type ConfigExtensionWarning,
   type ConfigFieldHorizon,
@@ -206,7 +208,66 @@ export const serverRuntimeKindDescriptor: ConfigKindDescriptor<
       );
     }
     const warnings = collectExtensionWarnings(parsed.data.extensions, 'authority');
-    return { document: parsed.data, warnings };
+    const rawDoc = parsed.data;
+    const auth =
+      rawDoc.auth?.signup?.enabled !== undefined || rawDoc.auth?.trustedProxyHops !== undefined
+        ? {
+            ...(rawDoc.auth.signup?.enabled !== undefined
+              ? { signup: { enabled: rawDoc.auth.signup.enabled } }
+              : {}),
+            ...(rawDoc.auth.trustedProxyHops !== undefined
+              ? { trustedProxyHops: rawDoc.auth.trustedProxyHops }
+              : {}),
+          }
+        : undefined;
+    const corsOrigins = rawDoc.server?.cors?.origins;
+    const server =
+      rawDoc.server?.fileReserveBytes !== undefined ||
+      rawDoc.server?.publicBaseUrl !== undefined ||
+      (corsOrigins !== undefined && corsOrigins.length > 0)
+        ? {
+            ...(rawDoc.server?.fileReserveBytes !== undefined
+              ? { fileReserveBytes: rawDoc.server.fileReserveBytes }
+              : {}),
+            ...(rawDoc.server?.publicBaseUrl !== undefined
+              ? { publicBaseUrl: rawDoc.server.publicBaseUrl }
+              : {}),
+            ...(corsOrigins !== undefined && corsOrigins.length > 0
+              ? { cors: { origins: corsOrigins } }
+              : {}),
+          }
+        : undefined;
+    const defaults =
+      rawDoc.defaults?.defaultAgentId !== undefined
+        ? { defaultAgentId: rawDoc.defaults.defaultAgentId }
+        : undefined;
+    const nanohost =
+      rawDoc.nanohost?.maxSandboxes !== undefined ||
+      rawDoc.nanohost?.maxActiveTurnsPerSandbox !== undefined
+        ? {
+            ...(rawDoc.nanohost.maxSandboxes !== undefined
+              ? { maxSandboxes: rawDoc.nanohost.maxSandboxes }
+              : {}),
+            ...(rawDoc.nanohost.maxActiveTurnsPerSandbox !== undefined
+              ? { maxActiveTurnsPerSandbox: rawDoc.nanohost.maxActiveTurnsPerSandbox }
+              : {}),
+          }
+        : undefined;
+    const {
+      auth: _rawAuth,
+      server: _rawServer,
+      defaults: _rawDefaults,
+      nanohost: _rawNanohost,
+      ...restDoc
+    } = rawDoc;
+    const document: ServerRuntimeConfigV1 = {
+      ...restDoc,
+      ...(auth !== undefined ? { auth } : {}),
+      ...(server !== undefined ? { server } : {}),
+      ...(defaults !== undefined ? { defaults } : {}),
+      ...(nanohost !== undefined ? { nanohost } : {}),
+    };
+    return { document, warnings };
   },
   formatExportText: formatCanonicalConfigExport,
   computeDocumentDigest: (doc) => computeCanonicalDocumentDigest('server.runtime', 1, doc),
@@ -966,7 +1027,7 @@ export const providerKindDescriptor: ConfigKindDescriptor<'provider', ProviderCo
       credentialSource = { kind: 'none' };
     }
     const extensions = readRevisionExtensionsInTx(tx, key, revisionId);
-    return ProviderConfigV2Schema.parse({
+    const parsed = ProviderConfigV2Schema.parse({
       schemaVersion: 2,
       ...(row.required_features_json
         ? { requiredFeatures: JSON.parse(String(row.required_features_json)) }
@@ -983,6 +1044,14 @@ export const providerKindDescriptor: ConfigKindDescriptor<'provider', ProviderCo
       ...(Object.keys(modelMetadata).length > 0 ? { modelMetadata } : {}),
       credentialSource,
     });
+    if (parsed.id !== key.instanceId) {
+      throw new StorageOperationRefusalError('recovery_required', {
+        owner: 'Entry',
+        check: 'provider-body-id-mismatch',
+        stage: 'execute',
+      });
+    }
+    return parsed;
   },
 };
 
@@ -1473,13 +1542,15 @@ export const agentKindDescriptor: ConfigKindDescriptor<'agent', AgentConfigV2> =
         profiles: 'turn-admission',
         skills: 'turn-admission',
         mcp: 'turn-admission',
+        connectors: 'turn-admission',
       },
       'turn-admission'
     );
     const widening =
       changedPaths.includes('sandbox') ||
       changedPaths.includes('runtime') ||
-      changedPaths.includes('mcp');
+      changedPaths.includes('mcp') ||
+      changedPaths.includes('connectors');
     return {
       changedPaths,
       horizons,
@@ -1549,6 +1620,8 @@ export const agentKindDescriptor: ConfigKindDescriptor<'agent', AgentConfigV2> =
     for (const [ord, skill] of (doc.skills ?? []).entries())
       insertItem('skill', ord, skill.id, skill);
     for (const [ord, mcp] of (doc.mcp ?? []).entries()) insertItem('mcp', ord, mcp.id, mcp);
+    for (const [ord, connectorId] of (doc.connectors ?? []).entries())
+      insertItem('connector', ord, connectorId, null);
   },
   readBodyInTx(tx, key, revisionId) {
     const row = tx.get<Record<string, unknown>>(
@@ -1582,6 +1655,7 @@ export const agentKindDescriptor: ConfigKindDescriptor<'agent', AgentConfigV2> =
     const profiles: unknown[] = [];
     const skills: unknown[] = [];
     const mcp: unknown[] = [];
+    const connectors: string[] = [];
     for (const item of items) {
       if (item.item_kind === 'binary' && item.detail_json)
         binaries.push(JSON.parse(item.detail_json));
@@ -1591,8 +1665,21 @@ export const agentKindDescriptor: ConfigKindDescriptor<'agent', AgentConfigV2> =
       else if (item.item_kind === 'skill' && item.detail_json)
         skills.push(JSON.parse(item.detail_json));
       else if (item.item_kind === 'mcp' && item.detail_json) mcp.push(JSON.parse(item.detail_json));
+      else if (item.item_kind === 'connector') connectors.push(item.item_id);
     }
     const extensions = readRevisionExtensionsInTx(tx, key, revisionId);
+    const requiredFeatures = row.required_features_json
+      ? (JSON.parse(String(row.required_features_json)) as string[])
+      : undefined;
+    const hasConnectorFeature =
+      Array.isArray(requiredFeatures) && requiredFeatures.includes(AGENT_CONNECTORS_FEATURE);
+    if (!hasConnectorFeature && connectors.length > 0) {
+      throw new OperationError(
+        'recovery_required',
+        `Stored Agent ${key.instanceId} revision ${revisionId} holds connector items without required feature ${AGENT_CONNECTORS_FEATURE}.`,
+        503
+      );
+    }
     const image =
       row.runtime_image_kind === 'build'
         ? JSON.parse(String(row.runtime_image_build_json))
@@ -1603,9 +1690,7 @@ export const agentKindDescriptor: ConfigKindDescriptor<'agent', AgentConfigV2> =
           };
     return AgentConfigV2Schema.parse({
       schemaVersion: 2,
-      ...(row.required_features_json
-        ? { requiredFeatures: JSON.parse(String(row.required_features_json)) }
-        : {}),
+      ...(requiredFeatures ? { requiredFeatures } : {}),
       ...(extensions ? { extensions } : {}),
       id: row.agent_id,
       displayName: row.display_name,
@@ -1629,6 +1714,7 @@ export const agentKindDescriptor: ConfigKindDescriptor<'agent', AgentConfigV2> =
       ...(row.sandbox_json ? { sandbox: JSON.parse(String(row.sandbox_json)) } : {}),
       ...(skills.length > 0 ? { skills } : {}),
       ...(mcp.length > 0 ? { mcp } : {}),
+      ...(hasConnectorFeature ? { connectors } : {}),
       ...(row.workspace_json ? { workspace: JSON.parse(String(row.workspace_json)) } : {}),
     });
   },

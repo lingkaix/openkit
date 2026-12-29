@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
   CONFIG_KIND_METADATA,
   type ConfigEntityKey,
@@ -7,6 +8,7 @@ import {
   type SkillCandidateRecord,
   type SupplyCatalogConfigV2,
   SupplyCatalogConfigV2Schema,
+  type WorkspaceMcpServerCatalog,
 } from '@openkit/config-schema';
 import type { ResourceCatalogOwner } from '@openkit/config-schema/action-declaration';
 import type { ActorRef } from '@openkit/protocol';
@@ -20,11 +22,14 @@ import {
   formatCanonicalConfigExport,
 } from '../config/config-spine-contract.js';
 import {
+  type AutomaticRestoreSystemActor,
+  publishAutomaticRestoreNarrowingInTx,
   publishConfigRevisionInTx,
   readConfigHeadInTx,
   readConfigRevisionInTx,
 } from '../config/config-spine-sql.js';
 import { OperationError } from '../operation-error-core.js';
+import { projectEffectiveWorkspaceMcpCatalog } from './resource-catalog.js';
 
 /** Read-only SQLite handle accepted by all Supply read/inspection helpers (compatible with `StorageReadTx`). */
 export type ConfigReadSqlHandle = Pick<ConfigSqlHandle, 'get' | 'all'>;
@@ -50,10 +55,8 @@ export function supplyCatalogDdlStatements(scope: 'server' | 'workspace'): reado
       uploaded_source_id TEXT,
       plugin_version_digest TEXT,
       plugin_member_key TEXT,
-      mcp_transport_kind TEXT CHECK (mcp_transport_kind IS NULL OR mcp_transport_kind IN ('http', 'stdio')),
+      mcp_transport_kind TEXT CHECK (mcp_transport_kind IS NULL OR mcp_transport_kind = 'http'),
       mcp_endpoint TEXT,
-      mcp_command TEXT,
-      mcp_cwd TEXT,
       mcp_package_root_digest TEXT,
       definition_json TEXT,
       schema_version INTEGER NOT NULL CHECK (schema_version = 1),
@@ -79,15 +82,6 @@ export function supplyCatalogDdlStatements(scope: 'server' | 'workspace'): reado
       header_value TEXT NOT NULL,
       PRIMARY KEY (entry_id, digest, ordinal),
       UNIQUE (entry_id, digest, header_name)
-    )`,
-    `CREATE TABLE IF NOT EXISTS supply_mcp_stdio_items (
-      entry_id TEXT NOT NULL,
-      digest TEXT NOT NULL,
-      item_kind TEXT NOT NULL CHECK (item_kind IN ('arg', 'env', 'env-slot')),
-      ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
-      name TEXT NOT NULL,
-      value TEXT NOT NULL,
-      PRIMARY KEY (entry_id, digest, item_kind, ordinal)
     )`,
     `CREATE TABLE IF NOT EXISTS supply_plugin_members (
       entry_id TEXT NOT NULL,
@@ -1049,9 +1043,9 @@ export const supplyCatalogKindDescriptor: ConfigKindDescriptor<
            producer_kind, producer_id, publisher_label, publisher_version,
            base_digest, parent_digest, source_locator, source_commit, source_subpath,
            uploaded_source_id, plugin_version_digest, plugin_member_key,
-           mcp_transport_kind, mcp_endpoint, mcp_command, mcp_cwd, mcp_package_root_digest,
+           mcp_transport_kind, mcp_endpoint, mcp_package_root_digest,
            definition_json, schema_version, extensions_json
-         ) VALUES ('skill', ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, 1, NULL)`,
+         ) VALUES ('skill', ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 1, NULL)`,
         v.entryId,
         v.digest,
         v.digestFormat,
@@ -1124,9 +1118,9 @@ export const supplyCatalogKindDescriptor: ConfigKindDescriptor<
            producer_kind, producer_id, publisher_label, publisher_version,
            base_digest, parent_digest, source_locator, source_commit, source_subpath,
            uploaded_source_id, plugin_version_digest, plugin_member_key,
-           mcp_transport_kind, mcp_endpoint, mcp_command, mcp_cwd, mcp_package_root_digest,
+           mcp_transport_kind, mcp_endpoint, mcp_package_root_digest,
            definition_json, schema_version, extensions_json
-         ) VALUES ('mcp', ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL, NULL, NULL, ?, NULL, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, 1, NULL)`,
+         ) VALUES ('mcp', ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL, NULL, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, 1, NULL)`,
         v.entryId,
         v.digest,
         v.digestFormat,
@@ -1211,9 +1205,9 @@ export const supplyCatalogKindDescriptor: ConfigKindDescriptor<
            producer_kind, producer_id, publisher_label, publisher_version,
            base_digest, parent_digest, source_locator, source_commit, source_subpath,
            uploaded_source_id, plugin_version_digest, plugin_member_key,
-           mcp_transport_kind, mcp_endpoint, mcp_command, mcp_cwd, mcp_package_root_digest,
+           mcp_transport_kind, mcp_endpoint, mcp_package_root_digest,
            definition_json, schema_version, extensions_json
-         ) VALUES ('plugin', ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL, NULL, NULL, ?, NULL, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1, NULL)`,
+         ) VALUES ('plugin', ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL, NULL, NULL, ?, NULL, ?, NULL, NULL, NULL, NULL, NULL, NULL, 1, NULL)`,
         v.entryId,
         v.digest,
         v.digestFormat,
@@ -1276,9 +1270,9 @@ export const supplyCatalogKindDescriptor: ConfigKindDescriptor<
            producer_kind, producer_id, publisher_label, publisher_version,
            base_digest, parent_digest, source_locator, source_commit, source_subpath,
            uploaded_source_id, plugin_version_digest, plugin_member_key,
-           mcp_transport_kind, mcp_endpoint, mcp_command, mcp_cwd, mcp_package_root_digest,
+           mcp_transport_kind, mcp_endpoint, mcp_package_root_digest,
            definition_json, schema_version, extensions_json
-         ) VALUES ('connector', ?, ?, 'openkit-connector-v1', ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, 1, NULL)`,
+         ) VALUES ('connector', ?, ?, 'openkit-connector-v1', ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, 1, NULL)`,
         v.entryId,
         v.digest,
         v.createdAt,
@@ -1325,9 +1319,9 @@ export const supplyCatalogKindDescriptor: ConfigKindDescriptor<
            producer_kind, producer_id, publisher_label, publisher_version,
            base_digest, parent_digest, source_locator, source_commit, source_subpath,
            uploaded_source_id, plugin_version_digest, plugin_member_key,
-           mcp_transport_kind, mcp_endpoint, mcp_command, mcp_cwd, mcp_package_root_digest,
+           mcp_transport_kind, mcp_endpoint, mcp_package_root_digest,
            definition_json, schema_version, extensions_json
-         ) VALUES ('light-app', ?, ?, 'openkit-light-app-v1', ?, ?, ?, NULL, NULL, NULL, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, 1, NULL)`,
+         ) VALUES ('light-app', ?, ?, 'openkit-light-app-v1', ?, ?, ?, NULL, NULL, NULL, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, 1, NULL)`,
         v.entryId,
         v.digest,
         v.createdAt,
@@ -1449,40 +1443,25 @@ export const supplyCatalogKindDescriptor: ConfigKindDescriptor<
     const mcpVersions = revVersions
       .filter((v) => v.family === 'mcp')
       .map((v) => {
-        let declaration: Record<string, unknown>;
-        if (v.mcp_transport_kind === 'http') {
-          const headerRows = tx.all<{ header_name: string; header_value: string }>(
-            `SELECT header_name, header_value FROM supply_mcp_headers WHERE entry_id = ? AND digest = ? ORDER BY ordinal ASC`,
-            v.entry_id,
-            v.digest
+        if (v.mcp_transport_kind !== 'http') {
+          throw new OperationError(
+            'recovery_required',
+            `Retired local-process (stdio) MCP server "${String(v.entry_id)}" is no longer supported (A-SUP-22); remove this stdio entry from the catalog before upgrading or starting, and configure an HTTP MCP server instead.`,
+            409
           );
-          const headers: Record<string, string> = {};
-          for (const h of headerRows) headers[h.header_name] = h.header_value;
-          declaration = { kind: 'http', endpoint: v.mcp_endpoint, headers };
-        } else {
-          const stdioRows = tx.all<{ item_kind: string; name: string; value: string }>(
-            `SELECT item_kind, name, value FROM supply_mcp_stdio_items WHERE entry_id = ? AND digest = ? ORDER BY item_kind ASC, ordinal ASC`,
-            v.entry_id,
-            v.digest
-          );
-          const args: string[] = [];
-          const environment: Record<string, string> = {};
-          const environmentSlots: Record<string, { credentialSlot: string }> = {};
-          for (const item of stdioRows) {
-            if (item.item_kind === 'arg') args.push(item.value);
-            else if (item.item_kind === 'env') environment[item.name] = item.value;
-            else if (item.item_kind === 'env-slot')
-              environmentSlots[item.name] = { credentialSlot: item.value };
-          }
-          declaration = {
-            kind: 'stdio',
-            command: v.mcp_command,
-            args,
-            cwd: v.mcp_cwd,
-            environment,
-            environmentSlots,
-          };
         }
+        const headerRows = tx.all<{ header_name: string; header_value: string }>(
+          `SELECT header_name, header_value FROM supply_mcp_headers WHERE entry_id = ? AND digest = ? ORDER BY ordinal ASC`,
+          v.entry_id,
+          v.digest
+        );
+        const headers: Record<string, string> = {};
+        for (const h of headerRows) headers[h.header_name] = h.header_value;
+        const declaration: Record<string, unknown> = {
+          kind: 'http',
+          endpoint: v.mcp_endpoint,
+          headers,
+        };
         return {
           createdAt: v.created_at,
           declaration,
@@ -1663,17 +1642,85 @@ export function supplyCatalogConfigKey(owner: ResourceCatalogOwner): ConfigEntit
       };
 }
 
-/** Reads the current `supply.catalog/default` head and monotonic revision count inside a transaction. */
+/** Tables that hold Supply body or operational rows and cannot be populated when `supply.catalog/default` has no head. */
+const SUPPLY_REQUIRED_TABLES_COMMON = [
+  'supply_versions',
+  'supply_entries',
+  'supply_revision_versions',
+  'supply_pins',
+  'supply_disabled_shared_mcp',
+  'supply_mcp_bindings',
+  'supply_connector_bindings',
+  'supply_plugin_installations',
+  'supply_payload_state',
+] as const;
+
+function hasSqliteTable(tx: ConfigReadSqlHandle, tableName: string): boolean {
+  const row = tx.get<{ readonly name: string }>(
+    `SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`,
+    tableName
+  );
+  return row !== undefined;
+}
+
+function assertSupplyDatabaseOwnershipInTx(
+  tx: ConfigReadSqlHandle,
+  owner: ResourceCatalogOwner,
+  key: ConfigEntityKey
+): void {
+  if (owner.kind === 'workspace' && hasSqliteTable(tx, 'control_workspaces')) {
+    const workspaces = tx.all<{ readonly id: string }>(`SELECT id FROM control_workspaces`);
+    if (workspaces.length !== 1 || workspaces[0]!.id !== owner.workspaceId) {
+      throw new OperationError(
+        'recovery_required',
+        `Workspace database ownership mismatch for supply.catalog (${owner.workspaceId}).`,
+        409
+      );
+    }
+  }
+  for (const table of ['config_heads', 'config_revisions'] as const) {
+    const foreignScopeRow = tx.get<{ readonly scope_kind: string; readonly owner_id: string }>(
+      `SELECT scope_kind, owner_id FROM ${table}
+       WHERE scope_kind != ? OR owner_id != ?
+       LIMIT 1`,
+      key.scopeKind,
+      key.ownerId
+    );
+    if (foreignScopeRow) {
+      throw new OperationError(
+        'recovery_required',
+        `Database ownership mismatch in ${table} for supply.catalog: expected ${key.scopeKind}/${key.ownerId}, found ${foreignScopeRow.scope_kind}/${foreignScopeRow.owner_id}.`,
+        409
+      );
+    }
+    const unexpectedInstanceRow = tx.get<{ readonly instance_id: string }>(
+      `SELECT instance_id FROM ${table}
+       WHERE kind = 'supply.catalog' AND instance_id != 'default'
+       LIMIT 1`
+    );
+    if (unexpectedInstanceRow) {
+      throw new OperationError(
+        'recovery_required',
+        `Unexpected supply.catalog instance "${unexpectedInstanceRow.instance_id}" in ${table}.`,
+        409
+      );
+    }
+  }
+}
+
+/** Reads the current `supply.catalog/default` head, verified digest, and monotonic revision count inside a transaction. */
 export function readSupplyCatalogHeadStateInTx(
   tx: ConfigReadSqlHandle,
   owner: ResourceCatalogOwner
 ): {
   readonly key: ConfigEntityKey;
   readonly revisionId: string | null;
+  readonly documentDigest: string | null;
   readonly revisionCount: number;
   readonly document: SupplyCatalogConfigV2 | null;
 } {
   const key = supplyCatalogConfigKey(owner);
+  assertSupplyDatabaseOwnershipInTx(tx, owner, key);
   const head = readConfigHeadInTx(tx as ConfigSqlHandle, supplyCatalogKindDescriptor, key);
   const countRow = tx.get<{ readonly count: number }>(
     `SELECT COUNT(*) AS count
@@ -1685,18 +1732,137 @@ export function readSupplyCatalogHeadStateInTx(
     key.instanceId
   );
   const revisionCount = Number(countRow?.count ?? 0);
-  if (head === null && revisionCount > 0) {
+  if (head !== null) {
+    if (head.removed || head.document === null) {
+      throw new OperationError(
+        'recovery_required',
+        'supply.catalog/default head cannot be removed or empty.',
+        409
+      );
+    }
+    if (revisionCount === 0) {
+      throw new OperationError(
+        'recovery_required',
+        'supply.catalog/default head has no matching revision row.',
+        409
+      );
+    }
+    return {
+      key,
+      revisionId: head.revisionId,
+      documentDigest: head.documentDigest,
+      revisionCount,
+      document: head.document,
+    };
+  }
+  if (revisionCount > 0) {
     throw new OperationError(
       'recovery_required',
       `supply.catalog/default has ${revisionCount} revisions without a head.`,
       409
     );
   }
+  const tablesToCheck: readonly string[] =
+    owner.kind === 'workspace'
+      ? [...SUPPLY_REQUIRED_TABLES_COMMON, 'skill_candidates']
+      : SUPPLY_REQUIRED_TABLES_COMMON;
+  for (const table of tablesToCheck) {
+    const orphan = tx.get<{ readonly found: number }>(`SELECT 1 AS found FROM ${table} LIMIT 1`);
+    if (orphan) {
+      throw new OperationError(
+        'recovery_required',
+        `${table} contains Supply rows without a supply.catalog/default head.`,
+        409
+      );
+    }
+  }
   return {
     key,
-    revisionId: head?.revisionId ?? null,
-    revisionCount,
-    document: head?.document ?? null,
+    revisionId: null,
+    documentDigest: null,
+    revisionCount: 0,
+    document: null,
+  };
+}
+
+/** Effective MCP entry identity tuple consumed by `RuntimeConfigSnapshot` (`S2 §4.8`). */
+export interface CommittedSupplyMcpEntryIdentity {
+  readonly availability: 'available' | 'removed';
+  readonly currentVersionDigest: string | null;
+  readonly bindingRevision: number | null;
+}
+
+/** Pure committed MCP projection for `RuntimeConfigManager.publishCommittedConfigRevision` (keeps operational Skill facts separate). */
+export interface CommittedSupplyMcpSnapshot {
+  readonly scope: 'server' | 'workspace';
+  readonly revisionId: string;
+  readonly documentDigest: string;
+  readonly catalog: WorkspaceMcpServerCatalog;
+  readonly entryIdentities: ReadonlyMap<string, CommittedSupplyMcpEntryIdentity>;
+}
+
+/**
+ * Pure projection of a verified committed `supply.catalog/default` revision into the effective
+ * MCP server catalog and entry identity map (`S2 §4.8`). Verifies the revision identity and
+ * recomputed document digest, reuses the SQL owner's parser and `projectEffectiveWorkspaceMcpCatalog`,
+ * and keeps operational Skill candidate and payload availability facts completely separate.
+ */
+export function projectCommittedSupplyMcpSnapshot(input: {
+  readonly key: ConfigEntityKey;
+  readonly revisionId: string;
+  readonly documentDigest: string;
+  readonly document: unknown;
+}): CommittedSupplyMcpSnapshot {
+  if (input.key.kind !== 'supply.catalog' || input.key.instanceId !== 'default') {
+    throw new OperationError(
+      'invalid_request',
+      `Expected supply.catalog/default key for committed Supply projection, got ${input.key.kind}/${input.key.instanceId}.`,
+      400
+    );
+  }
+  const revisionId = typeof input.revisionId === 'string' ? input.revisionId.trim() : '';
+  const documentDigest =
+    typeof input.documentDigest === 'string' ? input.documentDigest.trim() : '';
+  if (!revisionId || !documentDigest) {
+    throw new OperationError(
+      'recovery_required',
+      'Committed Supply projection requires a verified revisionId and documentDigest.',
+      409
+    );
+  }
+  const parsed = supplyCatalogKindDescriptor.parseDocument(input.document, input.key).document;
+  const recomputedDigest = supplyCatalogKindDescriptor.computeDocumentDigest(parsed);
+  if (recomputedDigest !== documentDigest) {
+    throw new OperationError(
+      'recovery_required',
+      `Committed Supply revision ${revisionId} failed digest verification.`,
+      409
+    );
+  }
+  const catalog = projectEffectiveWorkspaceMcpCatalog({
+    ...EMPTY_RESOURCE_CATALOG,
+    scope: parsed.scope,
+    mcp: parsed.mcp,
+  });
+  const bindingRevisions = new Map(
+    parsed.mcp.bindings.map((binding) => [binding.entryId, binding.revision])
+  );
+  const entryIdentities = new Map<string, CommittedSupplyMcpEntryIdentity>(
+    parsed.mcp.entries.map((entry) => [
+      entry.id,
+      {
+        availability: entry.availability,
+        currentVersionDigest: entry.currentVersionDigest,
+        bindingRevision: bindingRevisions.get(entry.id) ?? null,
+      },
+    ])
+  );
+  return {
+    scope: parsed.scope,
+    revisionId,
+    documentDigest: recomputedDigest,
+    catalog,
+    entryIdentities,
   };
 }
 
@@ -1913,82 +2079,91 @@ export function publishSupplyCatalogDocumentInTx(
 }
 
 /**
- * Imports one legacy Skill candidate during stopped a1 conversion (`a1-root-converter.ts`).
- * Preserves exact disposition (`proposed | withdrawn | rejected | promoted`), terminal decision
- * lineage, evidence order, and nullable `submitter` without reopening terminal candidates or
- * inferring withdrawal rights.
+ * Publishes one mandatory restore-time Supply deactivation narrowing revision in SQLite
+ * (`SUP-RESTORE-DECISION-VIA-AUDIT-1228`, decision logs 8999/9003, S2 §5.4).
+ *
+ * Always stores `config_revisions.decision_id = NULL`, verifies the same-transaction system Audit
+ * row written beforehand (including any genuine initiating restore decision reached only via that
+ * Audit's `permission_decision_id`), and proves exact deactivation-only narrowing against
+ * `reconcileRestoredSupplyCatalog(previous)`.
  */
-export function importLegacySkillCandidateInTx(
-  tx: ConfigSqlHandle,
-  candidate: SkillCandidateRow
-): void {
-  const isTerminal = candidate.disposition !== 'proposed';
-  if (isTerminal && (!candidate.decider || !candidate.decisionAuditRef || !candidate.decidedAt)) {
-    throw new OperationError(
-      'invalid_request',
-      `Terminal legacy Skill candidate "${candidate.id}" (${candidate.disposition}) must carry decider, decisionAuditRef, and decidedAt.`,
-      400
-    );
-  }
-  tx.run(
-    `INSERT INTO skill_candidates (
-       id, entry_id, producer_kind, producer_id, submitter_kind, submitter_id,
-       summary, created_at, base_digest, candidate_digest,
-       disposition, decision_audit_ref, decider_kind, decider_id, decided_at,
-       schema_version, extensions_json
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL)`,
-    candidate.id,
-    candidate.entryId,
-    candidate.producer.kind,
-    candidate.producer.id,
-    candidate.submitter?.kind ?? null,
-    candidate.submitter?.id ?? null,
-    candidate.summary,
-    candidate.createdAt,
-    candidate.baseDigest,
-    candidate.candidateDigest,
-    candidate.disposition,
-    candidate.decisionAuditRef,
-    candidate.decider?.kind ?? null,
-    candidate.decider?.id ?? null,
-    candidate.decidedAt
-  );
-  for (const [ordinal, ref] of candidate.evidenceRefs.entries()) {
-    tx.run(
-      `INSERT INTO skill_candidate_evidence (candidate_id, ordinal, evidence_ref) VALUES (?, ?, ?)`,
-      candidate.id,
-      ordinal,
-      ref
-    );
-  }
-}
-
-/**
- * Imports one explicit Skill payload state (`retained | purged`) during stopped a1 conversion
- * (`a1-root-converter.ts`). Never infers `purged` from missing files.
- */
-export function importLegacySkillPayloadStateInTx(
+export function publishAutomaticRestoreSupplyDeactivationInTx(
   tx: ConfigSqlHandle,
   input: {
-    readonly entryId: string;
-    readonly digest: string;
-    readonly contentState: 'retained' | 'purged';
-    readonly purgedAt?: string | null | undefined;
-    readonly purgeAuditRef?: string | null | undefined;
+    readonly owner: ResourceCatalogOwner;
+    readonly expectedRevision: number;
+    readonly document: ResourceCatalogDocument;
+    readonly systemActor: AutomaticRestoreSystemActor;
+    readonly restoreCause: string;
+    readonly restoreRequestId: string;
+    readonly initiatingDecisionId?: string | null | undefined;
+    readonly auditEventId: string;
+    readonly publishedAt: string;
+    readonly targetGeneration: string;
+    readonly requestKey: string;
+    readonly inputHash: string;
   }
-): void {
-  tx.run(
-    `INSERT INTO supply_payload_state (
-       entry_id, digest, content_state, purged_at, purge_audit_ref, schema_version, extensions_json
-     ) VALUES (?, ?, ?, ?, ?, 1, NULL)
-     ON CONFLICT (entry_id, digest) DO UPDATE SET
-       content_state = excluded.content_state,
-       purged_at = excluded.purged_at,
-       purge_audit_ref = excluded.purge_audit_ref`,
-    input.entryId,
-    input.digest,
-    input.contentState,
-    input.contentState === 'purged' ? (input.purgedAt ?? null) : null,
-    input.contentState === 'purged' ? (input.purgeAuditRef ?? null) : null
-  );
+): {
+  readonly catalog: ResourceCatalogDocument;
+  readonly revisionId: string;
+  readonly documentDigest: string;
+  readonly revision: number;
+  readonly replayed: boolean;
+} {
+  const current = readSupplyCatalogHeadStateInTx(tx, input.owner);
+  if (current.revisionCount !== input.expectedRevision) {
+    throw new OperationError(
+      'config_revision_conflict',
+      `Stale supply.catalog revision ${input.expectedRevision}; current revision is ${current.revisionCount}.`,
+      409
+    );
+  }
+  if (current.revisionId === null || current.document === null) {
+    throw new OperationError(
+      'config_revision_conflict',
+      `Automatic restore Supply deactivation requires an active predecessor head for ${input.owner.kind}.`,
+      409
+    );
+  }
+  const standingDoc = convertLegacyCatalogDocumentToSupplyV2(input.document);
+  const published = publishAutomaticRestoreNarrowingInTx(tx, supplyCatalogKindDescriptor, {
+    key: current.key,
+    restoreEffect: 'supply-deactivation',
+    expectedRevisionId: current.revisionId,
+    document: standingDoc,
+    systemActor: input.systemActor,
+    restoreCause: input.restoreCause,
+    restoreRequestId: input.restoreRequestId,
+    initiatingDecisionId: input.initiatingDecisionId ?? null,
+    auditEventId: input.auditEventId,
+    publishedAt: input.publishedAt,
+    targetGeneration: input.targetGeneration,
+    requestKey: input.requestKey,
+    inputHash: input.inputHash,
+    verifyNarrowing: (previous, next) => {
+      const expected = reconcileRestoredSupplyCatalog(previous);
+      if (isDeepStrictEqual(previous, expected)) {
+        throw new OperationError(
+          'invalid_request',
+          'Automatic restore Supply deactivation requires at least one enabled target or open personActions.',
+          400
+        );
+      }
+      if (!isDeepStrictEqual(expected, next)) {
+        throw new OperationError(
+          'forbidden',
+          'Automatic restore Supply deactivation may only disable enabled targets and clear MCP personActions.',
+          403
+        );
+      }
+    },
+  });
+  const catalog = readSupplyCatalogDocumentInTx(tx, input.owner);
+  return {
+    catalog,
+    revisionId: published.revision.revisionId,
+    documentDigest: published.revision.documentDigest,
+    revision: catalog.revision,
+    replayed: published.replayed,
+  };
 }

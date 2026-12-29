@@ -1,7 +1,14 @@
 import { randomBytes } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { type Caller, type Core, ok, type Person, type Reply } from './core-process.js';
+import {
+  type Caller,
+  type Core,
+  mergeBootConfig,
+  ok,
+  type Person,
+  type Reply,
+} from './core-process.js';
 import type { McpHttpStub } from './mcp-http-stub.js';
 
 /** Where a secret, its grants and the tool that uses them live. */
@@ -17,13 +24,11 @@ export interface RegisteredTool {
   readonly revision: number;
 }
 
-/** Gives the encrypted Vault of a stopped deployment a key file outside its Data Root. */
+/** Gives the encrypted Vault of a stopped current-shape deployment a key file outside its Data Root via `config/boot.jsonc`. */
 export async function placeVaultKey(dataRoot: string): Promise<string> {
   const keyFilePath = join(dirname(dataRoot), 'vault-key');
   await writeFile(keyFilePath, randomBytes(32), { mode: 0o600 });
-  const path = join(dataRoot, 'config', 'server.jsonc');
-  const config = JSON.parse(await readFile(path, 'utf8'));
-  await writeFile(path, JSON.stringify({ ...config, vault: { encryptedFile: { keyFilePath } } }));
+  await mergeBootConfig(dataRoot, { vault: { encryptedFile: { keyFilePath } } });
   return keyFilePath;
 }
 

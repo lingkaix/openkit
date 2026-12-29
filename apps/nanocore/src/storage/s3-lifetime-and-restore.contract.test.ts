@@ -226,6 +226,7 @@ describe('S3 lifetime and restore preservation contracts (§4.5, §5.2)', () => 
         channelsBlocked: false,
         ownerUserId: allocateEntityId('usr'),
         now,
+        targetGeneration: '1', // First standalone in-memory generation.
         restoredBy: { userId: allocateEntityId('usr'), requestId: randomUUID() },
         interruptedTurnIds: [],
       });
@@ -253,6 +254,7 @@ describe('S3 lifetime and restore preservation contracts (§4.5, §5.2)', () => 
           channelsBlocked: false,
           ownerUserId: allocateEntityId('usr'),
           now,
+          targetGeneration: '1', // First standalone in-memory generation.
           restoredBy: { userId: allocateEntityId('usr'), requestId: randomUUID() },
           interruptedTurnIds: [],
         })

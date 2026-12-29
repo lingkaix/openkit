@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { OperationInput } from '@openkit/app-api-schemas';
+import {
+  CATALOG_OPERATION_DEFINITIONS,
+  type OperationInput,
+  SERVER_MCP_OPERATION_DEFINITIONS,
+} from '@openkit/app-api-schemas';
 import {
   type ConfigEntityKey,
   digestMcpConfig,
@@ -16,10 +20,13 @@ import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { projectCatalogExportInTx } from '../catalog/catalog-portability.js';
+import { computeConnectorProposalDigest } from '../catalog/connector-compiler.js';
 import {
   CatalogIntegrityError,
   importWorkspaceSkill,
+  mcpEntries,
   readResourceCatalogAt,
   resourceCatalogDocumentPath,
   skillSnapshotPath,
@@ -27,9 +34,11 @@ import {
 import {
   buildSupplyCatalogRollbackDocument,
   convertLegacyCatalogDocumentToSupplyV2,
+  ensureSupplyCatalogSchema,
   importLegacySkillCandidateInTx,
   importLegacySkillPayloadStateInTx,
   inspectSkillPayloadStateInTx,
+  publishAutomaticRestoreSupplyDeactivationInTx,
   readSupplyCatalogDocumentInTx,
   readSupplyCatalogHeadStateInTx,
   supplyCatalogConfigKey,
@@ -38,6 +47,7 @@ import {
 import {
   disableSupplyToolsOnRestoreInTx,
   projectSupplyToolResetInTx,
+  SUPPLY_RESTORE_SYSTEM_ACTOR,
   supplyCopy,
 } from '../catalog/supply-copy.js';
 import { verifyLegacyCatalogPublicationMarkersInTx } from '../catalog/supply-publication-proof.js';
@@ -47,6 +57,7 @@ import {
   decideSkillCandidateOffMain,
   diffWorkspaceSkillVersionsOffMain,
   disableOrRemoveConnectorOffMain,
+  importPluginOffMain,
   importSkillOffMain,
   pinSkillOffMain,
   projectServerCatalogToolResetOffMain,
@@ -77,23 +88,32 @@ import {
   legacyMixedServerConfigPath,
   loadBootConfig,
 } from '../config/boot-config.js';
+import { workspaceSettingsKindDescriptor } from '../config/config-kind-descriptors.js';
 import { hasPersistedS2ConfigHeadsInExistingDbs } from '../config/config-operation-implementations.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import {
+  ensureConfigSpineSchema,
   initializeConfigRevisionInTx,
   publishConfigRevisionInTx,
+  readConfigHeadInTx,
   readConfigRevisionInTx,
 } from '../config/config-spine-sql.js';
 import { createKernelOperations } from '../generative-kernel/commands.js';
 import { createDefinitionOperations } from '../generative-kernel/light-app-commands.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { IdempotencyKeyConflictError } from '../operation-error.js';
+import {
+  keepChannelRefusalInSql,
+  WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
+} from '../workspace/channel-refusal.js';
+import { controlStoreFor } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { StorageOperationRefusalError } from './core-write-operation-table.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 import type { StorageCaller } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import type { WorkspaceRestore } from './workspace-copy.js';
 
 function sqlHandle(db: Database.Database): ConfigSqlHandle {
   return {
@@ -129,41 +149,51 @@ function skillTree(name: string, body: string) {
   ];
 }
 
+const SAMPLE_CONNECTOR_ENDPOINT = 'https://records.example.invalid/api';
+
 function sampleConnectorDecl(purpose: string): ConnectorDeclaration {
   return {
-    kind: 'http',
-    authentication: 'restosuite-signature',
+    kind: 'http-openapi',
+    authentication: { kind: 'none' },
+    connectionFields: [{ name: 'orgSlug', required: true, maxLength: 64 }],
     actions: [
       {
-        id: 'list_shops',
+        id: 'list_records',
         purpose,
         effect: 'read',
-        objectType: 'Shop',
-        targets: ['corporationId'],
-        input: { type: 'object', properties: {}, required: [] },
-        output: {
-          type: 'object',
-          properties: {
-            list: {
-              type: 'array',
-              maxItems: 10,
-              items: {
-                type: 'object',
-                properties: {
-                  shopId: { type: 'string', dataClass: 'workspace', maxLength: 64 },
-                },
-                required: ['shopId'],
-              },
+        objectType: 'Record',
+        targets: ['orgSlug'],
+        dataClass: 'workspace',
+        openapi: {
+          method: 'GET',
+          path: '/orgs/{org}/records',
+          parameters: [
+            {
+              name: 'org',
+              in: 'path',
+              required: true,
+              schema: { connectionField: 'orgSlug' },
             },
-          },
-          required: ['list'],
-        },
-        http: {
-          method: 'POST',
-          path: '/api/v1/bo/shop/queryShopList',
-          response: 'biz-data',
-          body: {
-            corporationId: { from: 'connection', field: 'corporationId' },
+          ],
+          response: {
+            successStatus: [200],
+            schema: {
+              type: 'object',
+              properties: {
+                items: {
+                  type: 'array',
+                  maxItems: 10,
+                  items: {
+                    type: 'object',
+                    properties: {
+                      recordId: { type: 'string', maxLength: 64 },
+                    },
+                    required: ['recordId'],
+                  },
+                },
+              },
+              required: ['items'],
+            },
           },
         },
       },
@@ -495,8 +525,8 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     expect(exported.catalog.lightApps.entries.map((e) => e.id)).toEqual(['notes']);
     expect(exported.payloads).toHaveLength(2);
 
-    // Restore projection reports empty SQLite cleanly (no targets), fails closed on damaged SQLite,
-    // and reports disabled MCP carrying personActions on populated SQLite.
+    // Restore projection reports empty SQLite cleanly (catalog-missing, no targets), fails closed
+    // on damaged SQLite and bad tx, and reports disabled MCP carrying personActions on populated SQLite.
     const emptyFixture = createStorageFixture([ownerId]);
     fixtures.push(emptyFixture);
     expect(
@@ -506,8 +536,9 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       })
     ).toEqual({
       available: true,
-      reason: 'confirmed',
+      reason: 'catalog-missing',
       catalogRevision: 0,
+      catalogDigest: null,
       enabledTargets: [],
       disabledTargets: [],
       keptTargets: [],
@@ -516,13 +547,14 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       projectSupplyToolResetInTx(sqlHandle(emptyFixture.core) as never, { kind: 'server' })
     ).toEqual({
       available: true,
-      reason: 'confirmed',
+      reason: 'catalog-missing',
       catalogRevision: 0,
+      catalogDigest: null,
       enabledTargets: [],
       disabledTargets: [],
       keptTargets: [],
     });
-    // Corrupt ONLY supply_entries on a copy of a populated SQLite catalog -> fails closed with proof-unverified.
+    // Corrupt ONLY supply_disabled_shared_mcp on a copy of a populated SQLite catalog -> fails closed with proof-unverified.
     const damagedFixture = createStorageFixture([ownerId]);
     fixtures.push(damagedFixture);
     const damagedWsOwner: ResourceCatalogOwner = {
@@ -554,13 +586,24 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       available: false,
       reason: 'proof-unverified',
       catalogRevision: null,
+      catalogDigest: null,
       enabledTargets: [],
       disabledTargets: [],
       keptTargets: [],
     });
 
+    expect(projectSupplyToolResetInTx({} as never, wsOwner)).toMatchObject({
+      available: false,
+      reason: 'proof-unverified',
+      catalogRevision: null,
+      catalogDigest: null,
+    });
+    const srvKey = supplyCatalogConfigKey({ kind: 'server' });
+    const beforeRestoreHead = readConfigHeadInTx(wsSql, supplyCatalogKindDescriptor, wsKey);
     const resetProjection = projectSupplyToolResetInTx(wsSql as never, wsOwner);
     expect(resetProjection.available).toBe(true);
+    expect(resetProjection.reason).toBe('confirmed');
+    expect(resetProjection.catalogDigest).toBe(beforeRestoreHead?.documentDigest ?? null);
     expect(resetProjection.disabledTargets).toEqual([
       expect.objectContaining({
         targetKind: 'mcp',
@@ -570,8 +613,15 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       }),
     ]);
 
+    const srvHeadBefore = readConfigHeadInTx(
+      sqlHandle(fixture.core),
+      supplyCatalogKindDescriptor,
+      srvKey
+    );
     const serverResetProj = await projectServerCatalogToolResetOffMain(dataRoot, adminCaller);
     expect(serverResetProj.available).toBe(true);
+    expect(serverResetProj.reason).toBe('confirmed');
+    expect(serverResetProj.catalogDigest).toBe(srvHeadBefore?.documentDigest ?? null);
     expect(serverResetProj.disabledTargets).toEqual([
       expect.objectContaining({
         targetKind: 'mcp',
@@ -581,15 +631,53 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       }),
     ]);
 
-    // Execute restore deactivation on SQLite -> clears personActions even on already-disabled MCP!
+    // Read actual Workspace generation via its Core registry owner and execute restore deactivation
+    // on SQLite -> clears personActions even on already-disabled MCP and records real generation!
+    const wsGenRow = fixture.core
+      .prepare(`SELECT active_db_generation FROM workspace_registry WHERE workspace_id = ?`)
+      .get(workspaceId) as { readonly active_db_generation: number | null } | undefined;
+    expect(wsGenRow?.active_db_generation).toBeGreaterThan(0);
+    const wsTargetGeneration = String(wsGenRow!.active_db_generation!);
+    const restoreRequestId = randomUUID();
     const deactivated = disableSupplyToolsOnRestoreInTx({
       tx: wsSql as never,
       owner: wsOwner,
       now: '2026-12-28T10:00:00.000Z',
       actor: { kind: 'user', id: ownerId },
-      requestId: randomUUID(),
+      requestId: restoreRequestId,
+      targetGeneration: wsTargetGeneration,
     });
     expect(deactivated).toEqual([{ targetKind: 'mcp', targetId: 'local-mcp' }]);
+    const afterRestoreHead = readConfigHeadInTx(wsSql, supplyCatalogKindDescriptor, wsKey);
+    const afterRestoreHeadState = readSupplyCatalogHeadStateInTx(wsSql, wsOwner);
+    expect(afterRestoreHead?.decisionId).toBeNull();
+    expect(afterRestoreHead?.targetGeneration).toBe(wsTargetGeneration);
+    expect(afterRestoreHead?.documentDigest).toBe(afterRestoreHeadState.documentDigest);
+    const restoreAuditRow = fixture.workspace
+      .prepare(
+        `SELECT audit_event_id, action, request_id, outcome, actor_json, delegated_by_json, permission_decision_id
+         FROM audit_events WHERE audit_event_id = ?`
+      )
+      .get(afterRestoreHead!.auditEventId) as
+      | {
+          readonly audit_event_id: string;
+          readonly action: string;
+          readonly request_id: string;
+          readonly outcome: string;
+          readonly actor_json: string;
+          readonly delegated_by_json: string | null;
+          readonly permission_decision_id: string | null;
+        }
+      | undefined;
+    expect(restoreAuditRow).toEqual({
+      audit_event_id: afterRestoreHead!.auditEventId,
+      action: 'workspace.restore.supply-deactivate',
+      request_id: restoreRequestId,
+      outcome: 'succeeded',
+      actor_json: JSON.stringify(SUPPLY_RESTORE_SYSTEM_ACTOR),
+      delegated_by_json: JSON.stringify([{ kind: 'user', id: ownerId }]),
+      permission_decision_id: null,
+    });
     const afterRestore = readSupplyCatalogDocumentInTx(wsSql, wsOwner);
     const localBindingAfterRestore = afterRestore.mcp.bindings.find(
       (b) => b.entryId === 'local-mcp'
@@ -660,15 +748,21 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     // 1. Server Connector: stage V1 -> select (binding_revision 1) -> stage inactive V2 (source-only: binding_revision stays 1!)
     //    -> disable (2) -> re-enable (3).
     const conn: ConnectorConnection = {
-      connectionId: 'merchant-1',
-      region: 'SEA',
-      corporationId: 'corp-1',
+      kind: 'http-openapi',
+      connectionId: 'records-primary',
+      endpoint: SAMPLE_CONNECTOR_ENDPOINT,
+      accountId: 'acct-1',
+      connectionValues: { orgSlug: 'org-1' },
       workspaceIds: [workspaceId],
-      grants: {
-        appKey: allocateEntityId('grant'),
-        secretKey: allocateEntityId('grant'),
-      },
+      audiences: { people: true, workers: false },
+      grants: {},
     };
+    const declV1 = sampleConnectorDecl('Records v1');
+    const v1ProposalDigest = computeConnectorProposalDigest({
+      entryId: 'records',
+      endpoint: SAMPLE_CONNECTOR_ENDPOINT,
+      declaration: declV1,
+    });
     const staged1 = await stageConnectorOffMain(dataRoot, {
       caller: adminCaller,
       sender: adminSender,
@@ -676,8 +770,10 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         catalogScope: srvOwner,
         requestId: randomUUID(),
         expectedRevision: 0,
-        entryId: 'pos',
-        declaration: sampleConnectorDecl('Shops v1'),
+        entryId: 'records',
+        declaration: declV1,
+        proposedEndpoint: SAMPLE_CONNECTOR_ENDPOINT,
+        expectedProposalDigest: v1ProposalDigest,
       },
     });
     const selected1 = await selectConnectorOffMain(dataRoot, {
@@ -687,9 +783,10 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         catalogScope: srvOwner,
         requestId: randomUUID(),
         expectedRevision: staged1.value.revision,
-        entryId: 'pos',
+        entryId: 'records',
         versionDigest: staged1.value.versionDigest,
         connection: conn,
+        expectedProposalDigest: v1ProposalDigest,
       },
       authorized: true,
       reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
@@ -700,6 +797,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     expect(rev1Head.document!.connectors.entries[0]!.binding?.revision).toBe(1);
 
     // Stage inactive V2 -> V1 historical revision export remains byte-exact, and binding_revision stays 1!
+    const declV2 = sampleConnectorDecl('Records v2 inactive');
     const staged2 = await stageConnectorOffMain(dataRoot, {
       caller: adminCaller,
       sender: adminSender,
@@ -707,8 +805,14 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         catalogScope: srvOwner,
         requestId: randomUUID(),
         expectedRevision: selected1.value.revision,
-        entryId: 'pos',
-        declaration: sampleConnectorDecl('Shops v2 inactive'),
+        entryId: 'records',
+        declaration: declV2,
+        proposedEndpoint: SAMPLE_CONNECTOR_ENDPOINT,
+        expectedProposalDigest: computeConnectorProposalDigest({
+          entryId: 'records',
+          endpoint: SAMPLE_CONNECTOR_ENDPOINT,
+          declaration: declV2,
+        }),
       },
     });
     const rev1ReadBack = readConfigRevisionInTx(
@@ -732,7 +836,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         catalogScope: srvOwner,
         requestId: randomUUID(),
         expectedRevision: staged2.value.revision,
-        entryId: 'pos',
+        entryId: 'records',
       },
     });
     const reenabled = await selectConnectorOffMain(dataRoot, {
@@ -742,9 +846,10 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         catalogScope: srvOwner,
         requestId: randomUUID(),
         expectedRevision: disabled.value.revision,
-        entryId: 'pos',
+        entryId: 'records',
         versionDigest: staged1.value.versionDigest,
         connection: conn,
+        expectedProposalDigest: v1ProposalDigest,
       },
       authorized: true,
       reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
@@ -1618,6 +1723,554 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     assertNoCatalogJson(dataRoot, workspaceId);
   });
 
+  it('enforces SUP-RESTORE-DECISION-VIA-AUDIT-1228 (9003) automatic Supply deactivation: NULL decision_id, same-tx system Audit, simultaneous Channel+Supply restore, Server whole-restore, negatives, and rollback', async () => {
+    const { fixture, ownerId, adminCaller, adminSender } = setupFixture();
+    const { dataRoot, workspaceId } = fixture;
+    const wsOwner: ResourceCatalogOwner = { kind: 'workspace', workspaceId };
+    const wsKey = supplyCatalogConfigKey(wsOwner);
+    const srvOwner: ResourceCatalogOwner = { kind: 'server' };
+    const srvKey = supplyCatalogConfigKey(srvOwner);
+    const wsSql = sqlHandle(fixture.workspace);
+    const coreSql = sqlHandle(fixture.core);
+
+    // Seed enabled Workspace MCP + enabled Server MCP through the live off-Main owners.
+    const wsMcp = await createMcpOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 0,
+        id: 'restore-mcp',
+        displayName: 'Restore MCP',
+        allowedTools: ['search_docs'],
+        declaration: { kind: 'http', endpoint: 'https://restore.example.com/mcp', headers: {} },
+      },
+    });
+    await updateMcpBindingOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: wsMcp.value.revision,
+        mcpId: 'restore-mcp',
+        bindingRevision: 1,
+        allowedTools: ['search_docs'],
+        enabled: true,
+        schemaPolicy: 'tracking',
+        timeoutMs: 15_000,
+        personActions: {
+          tools: [
+            {
+              name: 'search_docs',
+              effect: 'read',
+              definition: {
+                name: 'search_docs',
+                description: 'Search docs',
+                inputSchema: { type: 'object', properties: {} },
+              },
+            },
+          ],
+          credentialBindings: [],
+        },
+      },
+      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
+    });
+    const srvMcp = await createServerMcpOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        requestId: randomUUID(),
+        expectedRevision: 0,
+        id: 'srv-restore-mcp',
+        displayName: 'Server Restore MCP',
+        allowedTools: ['lookup'],
+        declaration: { kind: 'http', endpoint: 'https://srv-restore.example.com/mcp', headers: {} },
+      },
+    });
+    await updateServerMcpBindingOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        requestId: randomUUID(),
+        expectedRevision: srvMcp.value.revision,
+        mcpId: 'srv-restore-mcp',
+        bindingRevision: 1,
+        allowedTools: ['lookup'],
+        enabled: true,
+        schemaPolicy: 'tracking',
+        timeoutMs: 15_000,
+      },
+      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
+    });
+
+    // 1) Production caller (`supplyCopy[0].restore`) with real WorkspaceRestore.targetGeneration.
+    const restoreReqId1 = randomUUID();
+    const wsRoot = join(dataRoot, 'workspaces', workspaceId);
+    const restoreBeforeHead = readConfigHeadInTx(wsSql, supplyCatalogKindDescriptor, wsKey)!;
+    const restoreObj = {
+      copy: {
+        workspaceId,
+        root: wsRoot,
+        tx: wsSql as never,
+        restored: true,
+      },
+      targetGeneration: '2',
+      replaced: null,
+      replacedRoot: wsRoot,
+      now: '2026-12-28T11:00:00.000Z',
+      restoredBy: { userId: ownerId, requestId: restoreReqId1 },
+    } as unknown as WorkspaceRestore;
+    supplyCopy[0]!.restore?.(restoreObj);
+    // Verification passes on the restored copy (all enabled targets + personActions cleared).
+    supplyCopy[0]!.verify?.(restoreObj.copy);
+    const afterProdHead = readConfigHeadInTx(wsSql, supplyCatalogKindDescriptor, wsKey)!;
+    expect(afterProdHead.predecessorId).toBe(restoreBeforeHead.revisionId);
+    expect(afterProdHead.decisionId).toBeNull();
+    expect(afterProdHead.targetGeneration).toBe('2');
+    const prodAudit = fixture.workspace
+      .prepare(
+        `SELECT audit_event_id, action, request_id, outcome, actor_json, delegated_by_json, permission_decision_id
+         FROM audit_events WHERE audit_event_id = ?`
+      )
+      .get(afterProdHead.auditEventId) as {
+      readonly audit_event_id: string;
+      readonly action: string;
+      readonly request_id: string;
+      readonly outcome: string;
+      readonly actor_json: string;
+      readonly delegated_by_json: string | null;
+      readonly permission_decision_id: string | null;
+    };
+    expect(prodAudit).toEqual({
+      audit_event_id: afterProdHead.auditEventId,
+      action: 'workspace.restore.supply-deactivate',
+      request_id: restoreReqId1,
+      outcome: 'succeeded',
+      actor_json: JSON.stringify(SUPPLY_RESTORE_SYSTEM_ACTOR),
+      delegated_by_json: JSON.stringify([{ kind: 'user', id: ownerId }]),
+      permission_decision_id: null,
+    });
+    const bindingAfterProd = readSupplyCatalogDocumentInTx(wsSql, wsOwner).mcp.bindings.find(
+      (b) => b.entryId === 'restore-mcp'
+    );
+    expect(bindingAfterProd?.enabled).toBe(false);
+    expect(bindingAfterProd?.personActions).toBeUndefined();
+
+    // 2) Simultaneous Channel refusal + Supply deactivation in ONE SQLite transaction sharing ONE
+    //    genuine initiating restore Policy decision ID (9003): BOTH succeed with zero unique-index
+    //    collision, BOTH config_revisions rows have decision_id IS NULL, and BOTH distinct same-tx
+    //    system Audits link to the exact initiating Policy decision ID!
+    const wsDocBeforeMulti = readSupplyCatalogDocumentInTx(wsSql, wsOwner);
+    const wsBindBeforeMulti = wsDocBeforeMulti.mcp.bindings.find(
+      (b) => b.entryId === 'restore-mcp'
+    )!;
+    await updateMcpBindingOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: wsDocBeforeMulti.revision,
+        mcpId: 'restore-mcp',
+        bindingRevision: wsBindBeforeMulti.revision,
+        allowedTools: ['search_docs'],
+        enabled: true,
+        schemaPolicy: 'tracking',
+        timeoutMs: 15_000,
+      },
+      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
+    });
+    const settingsKey: ConfigEntityKey = {
+      scopeKind: 'workspace',
+      ownerId: workspaceId,
+      kind: 'workspace.settings',
+      instanceId: 'default',
+    };
+    const settingsInitAudit = prepareAuditEvent({
+      workspaceId,
+      action: 'workspace.settings.init',
+      category: 'system',
+      actor: { kind: 'system', id: 'test-init', responsibleUserId: null },
+      requestId: randomUUID(),
+      outcome: 'succeeded',
+      resource: `workspace:${workspaceId}`,
+      summary: 'Seed workspace settings allowing channels.',
+      now: new Date('2026-12-28T11:05:00.000Z'),
+    });
+    appendAuditEvent(wsSql as never, settingsInitAudit);
+    initializeConfigRevisionInTx(wsSql, workspaceSettingsKindDescriptor, {
+      key: settingsKey,
+      document: workspaceSettingsKindDescriptor.parseDocument({ schemaVersion: 2 }, settingsKey)
+        .document,
+      origin: 'shipped-defaults',
+      auditEventId: settingsInitAudit.id,
+      publishedAt: '2026-12-28T11:05:00.000Z',
+      targetGeneration: '1',
+    });
+
+    const sharedRestoreReqId = randomUUID();
+    const sharedInitiatingDecisionId = allocateEntityId('pd');
+    const channelAudit = prepareAuditEvent({
+      workspaceId,
+      action: 'workspace.channels.keep-refusal',
+      category: 'command',
+      actor: WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
+      delegatedBy: [{ kind: 'user', id: ownerId }],
+      permissionDecisionId: sharedInitiatingDecisionId,
+      requestId: sharedRestoreReqId,
+      outcome: 'succeeded',
+      resource: `workspace:${workspaceId}`,
+      summary: 'Keep channel refusal on restore.',
+      now: new Date('2026-12-28T11:10:00.000Z'),
+    });
+
+    const multiKeyResult = controlStoreFor(fixture.workspace).write((tx) => {
+      const channelOutcome = keepChannelRefusalInSql({
+        stagedTx: tx,
+        workspaceId,
+        targetGeneration: '3',
+        actor: { kind: 'user', id: ownerId },
+        requestId: sharedRestoreReqId,
+        decisionId: sharedInitiatingDecisionId,
+        auditEventId: channelAudit.id,
+        publishedAt: '2026-12-28T11:10:00.000Z',
+        replacedState: { channels: 'off', hasOpenRefusal: false, liveBlocked: false },
+        onRecordKeepRefusalAudit: () => appendAuditEvent(tx, channelAudit),
+      });
+      const supplyDisabled = disableSupplyToolsOnRestoreInTx({
+        tx,
+        owner: wsOwner,
+        now: '2026-12-28T11:10:00.000Z',
+        actor: { kind: 'user', id: ownerId },
+        requestId: sharedRestoreReqId,
+        targetGeneration: '3',
+        initiatingDecisionId: sharedInitiatingDecisionId,
+        actionPrefix: 'workspace.restore.supply-deactivate',
+      });
+      return { channelOutcome, supplyDisabled };
+    });
+
+    expect(multiKeyResult.channelOutcome.addedRefusal).toBe(true);
+    expect(multiKeyResult.supplyDisabled).toEqual([{ targetKind: 'mcp', targetId: 'restore-mcp' }]);
+    const settingsAfterMulti = readConfigHeadInTx(
+      wsSql,
+      workspaceSettingsKindDescriptor,
+      settingsKey
+    )!;
+    const supplyAfterMulti = readConfigHeadInTx(wsSql, supplyCatalogKindDescriptor, wsKey)!;
+    expect(settingsAfterMulti.decisionId).toBeNull();
+    expect(supplyAfterMulti.decisionId).toBeNull();
+    expect(settingsAfterMulti.auditEventId).not.toBe(supplyAfterMulti.auditEventId);
+    expect(settingsAfterMulti.targetGeneration).toBe('3');
+    expect(supplyAfterMulti.targetGeneration).toBe('3');
+
+    const linkedAudits = fixture.workspace
+      .prepare(
+        `SELECT audit_event_id, action, permission_decision_id FROM audit_events
+         WHERE audit_event_id IN (?, ?) ORDER BY action`
+      )
+      .all(settingsAfterMulti.auditEventId, supplyAfterMulti.auditEventId) as Array<{
+      readonly audit_event_id: string;
+      readonly action: string;
+      readonly permission_decision_id: string | null;
+    }>;
+    expect(linkedAudits).toEqual([
+      {
+        audit_event_id: settingsAfterMulti.auditEventId,
+        action: 'workspace.channels.keep-refusal',
+        permission_decision_id: sharedInitiatingDecisionId,
+      },
+      {
+        audit_event_id: supplyAfterMulti.auditEventId,
+        action: 'workspace.restore.supply-deactivate',
+        permission_decision_id: sharedInitiatingDecisionId,
+      },
+    ]);
+
+    // 3) Server-scoped whole-restore deactivation with real deploymentId & synthetic CLI requestId.
+    const deploymentId = allocateEntityId('dep');
+    const srvDisabled = controlStoreFor(fixture.core).write((tx) =>
+      disableSupplyToolsOnRestoreInTx({
+        tx,
+        owner: srvOwner,
+        now: '2026-12-28T11:15:00.000Z',
+        actor: { kind: 'system', id: 'backup-restore', responsibleUserId: null },
+        requestId: 'backup-restore:bk_9003:server',
+        targetGeneration: deploymentId,
+        actionPrefix: 'backup.restore.supply-deactivate',
+      })
+    );
+    expect(srvDisabled).toEqual([{ targetKind: 'mcp', targetId: 'srv-restore-mcp' }]);
+    const srvAfter = readConfigHeadInTx(coreSql, supplyCatalogKindDescriptor, srvKey)!;
+    expect(srvAfter.decisionId).toBeNull();
+    expect(srvAfter.targetGeneration).toBe(deploymentId);
+    const srvAudit = fixture.core
+      .prepare(
+        `SELECT action, request_id, actor_json, permission_decision_id
+         FROM audit_events WHERE audit_event_id = ?`
+      )
+      .get(srvAfter.auditEventId) as {
+      readonly action: string;
+      readonly request_id: string | null;
+      readonly actor_json: string;
+      readonly permission_decision_id: string | null;
+    };
+    expect(srvAudit).toEqual({
+      action: 'backup.restore.supply-deactivate',
+      request_id: null,
+      actor_json: JSON.stringify({ kind: 'system', id: 'backup-restore', responsibleUserId: null }),
+      permission_decision_id: null,
+    });
+
+    // 4) Negative controls: widening/re-enablement, invented aud_ decision, zero targetGeneration,
+    //    missing/wrong-action Audit, and ordinary publication rejecting null decision.
+    const curWsDoc = readSupplyCatalogDocumentInTx(wsSql, wsOwner);
+    const reEnabledDoc: ResourceCatalogDocument = {
+      ...curWsDoc,
+      mcp: {
+        ...curWsDoc.mcp,
+        bindings: curWsDoc.mcp.bindings.map((b) =>
+          b.entryId === 'restore-mcp' ? { ...b, enabled: true, revision: b.revision + 1 } : b
+        ),
+      },
+    };
+    const negReqId = randomUUID();
+    const negAudit = prepareAuditEvent({
+      workspaceId,
+      action: 'workspace.restore.supply-deactivate',
+      category: 'command',
+      actor: SUPPLY_RESTORE_SYSTEM_ACTOR,
+      requestId: negReqId,
+      outcome: 'succeeded',
+      resource: `workspace:${workspaceId}`,
+      summary: 'Negative narrowing control audit.',
+      now: new Date('2026-12-28T11:20:00.000Z'),
+    });
+    appendAuditEvent(wsSql as never, negAudit);
+
+    // 4a. Re-enabling a disabled MCP binding is refused 403.
+    expect(() =>
+      publishAutomaticRestoreSupplyDeactivationInTx(wsSql, {
+        owner: wsOwner,
+        expectedRevision: curWsDoc.revision,
+        document: reEnabledDoc,
+        systemActor: SUPPLY_RESTORE_SYSTEM_ACTOR,
+        restoreCause: 'Attempted illegal re-enablement',
+        restoreRequestId: negReqId,
+        initiatingDecisionId: null,
+        auditEventId: negAudit.id,
+        publishedAt: '2026-12-28T11:20:00.000Z',
+        targetGeneration: '3',
+        requestKey: `neg-reenable:${negReqId}`,
+        inputHash: sha256CanonicalJson({ neg: 'reenable' }),
+      })
+    ).toThrow(/widening|re-enabl|deactivat|narrow|forbidden/i);
+
+    // 4b. Zero targetGeneration refused 409 before any write.
+    expect(() =>
+      disableSupplyToolsOnRestoreInTx({
+        tx: wsSql as never,
+        owner: wsOwner,
+        now: '2026-12-28T11:20:00.000Z',
+        actor: { kind: 'user', id: ownerId },
+        requestId: randomUUID(),
+        targetGeneration: '0',
+      })
+    ).toThrow(/targetGeneration/i);
+
+    // 4c. Invented aud_* as initiatingDecisionId refused before writing any revision.
+    expect(() =>
+      publishAutomaticRestoreSupplyDeactivationInTx(wsSql, {
+        owner: wsOwner,
+        expectedRevision: curWsDoc.revision,
+        document: reEnabledDoc,
+        systemActor: SUPPLY_RESTORE_SYSTEM_ACTOR,
+        restoreCause: 'Attempted invented aud_ decision',
+        restoreRequestId: negReqId,
+        initiatingDecisionId: allocateEntityId('aud'),
+        auditEventId: negAudit.id,
+        publishedAt: '2026-12-28T11:20:00.000Z',
+        targetGeneration: '3',
+        requestKey: `neg-aud-dec:${negReqId}`,
+        inputHash: sha256CanonicalJson({ neg: 'aud-dec' }),
+      })
+    ).toThrow(/initiatingDecisionId|Audit/i);
+    const curBindBeforeRollback = curWsDoc.mcp.bindings.find((b) => b.entryId === 'restore-mcp')!;
+    await updateMcpBindingOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: curWsDoc.revision,
+        mcpId: 'restore-mcp',
+        bindingRevision: curBindBeforeRollback.revision,
+        allowedTools: ['search_docs'],
+        enabled: true,
+        schemaPolicy: 'tracking',
+        timeoutMs: 15_000,
+      },
+      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
+    });
+    const enabledBeforeRollback = readConfigHeadInTx(wsSql, supplyCatalogKindDescriptor, wsKey)!;
+    const enabledDocBeforeRollback = readSupplyCatalogDocumentInTx(wsSql, wsOwner);
+    expect(() =>
+      controlStoreFor(fixture.workspace).write((tx) =>
+        disableSupplyToolsOnRestoreInTx({
+          tx,
+          owner: wsOwner,
+          now: '2026-12-28T11:25:00.000Z',
+          actor: { kind: 'user', id: ownerId },
+          requestId: randomUUID(),
+          targetGeneration: '4',
+          initiatingDecisionId: allocateEntityId('aud'),
+        })
+      )
+    ).toThrow();
+    expect(readConfigHeadInTx(wsSql, supplyCatalogKindDescriptor, wsKey)?.revisionId).toBe(
+      enabledBeforeRollback.revisionId
+    );
+
+    // 4d. Missing Audit and wrong-action Audit are refused 409 before writing any revision.
+    const deactivatedCandidate: ResourceCatalogDocument = {
+      ...enabledDocBeforeRollback,
+      mcp: {
+        ...enabledDocBeforeRollback.mcp,
+        bindings: enabledDocBeforeRollback.mcp.bindings.map((b) =>
+          b.entryId === 'restore-mcp' ? { ...b, enabled: false, revision: b.revision + 1 } : b
+        ),
+      },
+    };
+    expect(() =>
+      publishAutomaticRestoreSupplyDeactivationInTx(wsSql, {
+        owner: wsOwner,
+        expectedRevision: enabledDocBeforeRollback.revision,
+        document: deactivatedCandidate,
+        systemActor: SUPPLY_RESTORE_SYSTEM_ACTOR,
+        restoreCause: 'Missing audit control',
+        restoreRequestId: randomUUID(),
+        initiatingDecisionId: null,
+        auditEventId: allocateEntityId('aud'),
+        publishedAt: '2026-12-28T11:25:00.000Z',
+        targetGeneration: '4',
+        requestKey: `neg-missing-audit:${randomUUID()}`,
+        inputHash: sha256CanonicalJson({ neg: 'missing-audit' }),
+      })
+    ).toThrow(/same-transaction system Audit/i);
+
+    const wrongActionReqId = randomUUID();
+    const wrongActionAudit = prepareAuditEvent({
+      workspaceId,
+      action: 'workspace.update',
+      category: 'command',
+      actor: SUPPLY_RESTORE_SYSTEM_ACTOR,
+      requestId: wrongActionReqId,
+      outcome: 'succeeded',
+      resource: `workspace:${workspaceId}`,
+      summary: 'Wrong action for supply deactivation.',
+      now: new Date('2026-12-28T11:25:00.000Z'),
+    });
+    appendAuditEvent(wsSql as never, wrongActionAudit);
+    expect(() =>
+      publishAutomaticRestoreSupplyDeactivationInTx(wsSql, {
+        owner: wsOwner,
+        expectedRevision: enabledDocBeforeRollback.revision,
+        document: deactivatedCandidate,
+        systemActor: SUPPLY_RESTORE_SYSTEM_ACTOR,
+        restoreCause: 'Wrong action audit control',
+        restoreRequestId: wrongActionReqId,
+        initiatingDecisionId: null,
+        auditEventId: wrongActionAudit.id,
+        publishedAt: '2026-12-28T11:25:00.000Z',
+        targetGeneration: '4',
+        requestKey: `neg-wrong-action:${wrongActionReqId}`,
+        inputHash: sha256CanonicalJson({ neg: 'wrong-action' }),
+      })
+    ).toThrow(/not permitted for supply-deactivation/i);
+    expect(readConfigHeadInTx(wsSql, supplyCatalogKindDescriptor, wsKey)?.revisionId).toBe(
+      enabledBeforeRollback.revisionId
+    );
+
+    // 4e. Unrelated edit alongside deactivation is refused 403 by narrowing verification.
+    const unrelatedEditAudit = prepareAuditEvent({
+      workspaceId,
+      action: 'workspace.restore.supply-deactivate',
+      category: 'command',
+      actor: SUPPLY_RESTORE_SYSTEM_ACTOR,
+      requestId: negReqId,
+      outcome: 'succeeded',
+      resource: `workspace:${workspaceId}`,
+      summary: 'Unrelated edit narrowing control.',
+      now: new Date('2026-12-28T11:25:00.000Z'),
+    });
+    appendAuditEvent(wsSql as never, unrelatedEditAudit);
+    const unrelatedEditDoc: ResourceCatalogDocument = {
+      ...deactivatedCandidate,
+      mcp: {
+        ...deactivatedCandidate.mcp,
+        entries: deactivatedCandidate.mcp.entries.map((e) =>
+          e.id === 'restore-mcp' ? { ...e, displayName: 'Tampered Name' } : e
+        ),
+      },
+    };
+    expect(() =>
+      publishAutomaticRestoreSupplyDeactivationInTx(wsSql, {
+        owner: wsOwner,
+        expectedRevision: enabledDocBeforeRollback.revision,
+        document: unrelatedEditDoc,
+        systemActor: SUPPLY_RESTORE_SYSTEM_ACTOR,
+        restoreCause: 'Attempted unrelated edit during restore deactivation',
+        restoreRequestId: negReqId,
+        initiatingDecisionId: null,
+        auditEventId: unrelatedEditAudit.id,
+        publishedAt: '2026-12-28T11:25:00.000Z',
+        targetGeneration: '4',
+        requestKey: `neg-unrelated-edit:${randomUUID()}`,
+        inputHash: sha256CanonicalJson({ neg: 'unrelated-edit' }),
+      })
+    ).toThrow(/only disable|unrelated|forbidden|narrow|deactivat/i);
+    expect(readConfigHeadInTx(wsSql, supplyCatalogKindDescriptor, wsKey)?.revisionId).toBe(
+      enabledBeforeRollback.revisionId
+    );
+
+    // 5) Transactional rollback: aborting INSERT ON config_revisions rolls back BOTH the
+    //    pre-inserted same-tx system Audit AND the Supply revision atomically!
+    const rollbackReqId = randomUUID();
+    fixture.workspace.exec(
+      `CREATE TEMP TRIGGER abort_supply_auto_restore_rev BEFORE INSERT ON config_revisions
+       WHEN NEW.kind = 'supply.catalog'
+       BEGIN SELECT RAISE(ABORT, 'simulated_supply_restore_rev_abort'); END;`
+    );
+    try {
+      expect(() =>
+        controlStoreFor(fixture.workspace).write((tx) =>
+          disableSupplyToolsOnRestoreInTx({
+            tx,
+            owner: wsOwner,
+            now: '2026-12-28T11:30:00.000Z',
+            actor: { kind: 'user', id: ownerId },
+            requestId: rollbackReqId,
+            targetGeneration: '4',
+          })
+        )
+      ).toThrow(/simulated_supply_restore_rev_abort/);
+    } finally {
+      fixture.workspace.exec(`DROP TRIGGER IF EXISTS temp.abort_supply_auto_restore_rev;`);
+    }
+    expect(readConfigHeadInTx(wsSql, supplyCatalogKindDescriptor, wsKey)?.revisionId).toBe(
+      enabledBeforeRollback.revisionId
+    );
+    const rolledBackAuditCount = (
+      fixture.workspace
+        .prepare(`SELECT COUNT(*) AS count FROM audit_events WHERE request_id = ?`)
+        .get(rollbackReqId) as { readonly count: number }
+    ).count;
+    expect(rolledBackAuditCount).toBe(0);
+    assertNoCatalogJson(dataRoot, workspaceId);
+  });
+
   it('refuses Server, Workspace, Promotion, and Light App Supply writes on unconverted or mixed roots before admission, file staging, or head creation (P1, S2 §§4.6,5.4)', async () => {
     const { fixture, ownerId, adminCaller, adminSender } = setupFixture();
     const { dataRoot, workspaceId } = fixture;
@@ -1982,5 +2635,280 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     ).resolves.toStrictEqual(lightAppOk);
     expect(serverEvidence()).toStrictEqual(beforeServerReplay);
     expect(appEvidence()).toStrictEqual(beforeAppReplay);
+  });
+
+  it('refuses retired stdio across Server MCP and Workspace catalog public boundaries without disclosing commands while HTTP siblings work (A-SUP-22, Decision 9010)', async () => {
+    const { fixture, adminCaller, adminSender } = setupFixture();
+    const { dataRoot, workspaceId } = fixture;
+    const retiredArg = 'old server.js';
+
+    // 1. Public App API input schemas refuse retired stdio on both Server and Workspace write surfaces
+    //    and output schemas cannot carry retired stdio commands/arguments.
+    const srvWriteParsed = SERVER_MCP_OPERATION_DEFINITIONS[
+      'administration.server-mcp-create'
+    ].inputSchema.safeParse({
+      requestId: randomUUID(),
+      displayName: 'Retired Server Stdio',
+      allowedTools: ['read'],
+      declaration: { kind: 'stdio', command: 'node', args: [retiredArg, '--offline'] },
+      expectedRevision: 0,
+    });
+    expect(srvWriteParsed.success).toBe(false);
+    if (!srvWriteParsed.success) {
+      const text = srvWriteParsed.error.issues.map((i) => i.message).join('\n');
+      expect(text).not.toContain(retiredArg);
+      expect(text).not.toContain('--offline');
+    }
+
+    const wsWriteParsed = CATALOG_OPERATION_DEFINITIONS['catalog.mcp-create'].inputSchema.safeParse(
+      {
+        workspaceId,
+        requestId: randomUUID(),
+        displayName: 'Retired Workspace Stdio',
+        allowedTools: ['read'],
+        declaration: { kind: 'stdio', command: 'node', args: [retiredArg, '--offline'] },
+        expectedRevision: 0,
+      }
+    );
+    expect(wsWriteParsed.success).toBe(false);
+    if (!wsWriteParsed.success) {
+      const text = wsWriteParsed.error.issues.map((i) => i.message).join('\n');
+      expect(text).not.toContain(retiredArg);
+      expect(text).not.toContain('--offline');
+    }
+
+    // Worker boundary also refuses retired stdio writes on both Server and Workspace scopes.
+    for (const attempt of [
+      () =>
+        createServerMcpOffMain(dataRoot, {
+          caller: adminCaller,
+          sender: adminSender,
+          command: {
+            requestId: randomUUID(),
+            expectedRevision: 0,
+            displayName: 'Retired Server Stdio',
+            allowedTools: ['read'],
+            declaration: {
+              kind: 'stdio',
+              command: 'node',
+              args: [retiredArg, '--offline'],
+            } as never,
+          },
+        }),
+      () =>
+        createMcpOffMain(dataRoot, {
+          caller: adminCaller,
+          sender: adminSender,
+          command: {
+            workspaceId,
+            requestId: randomUUID(),
+            expectedRevision: 0,
+            displayName: 'Retired Workspace Stdio',
+            allowedTools: ['read'],
+            declaration: {
+              kind: 'stdio',
+              command: 'node',
+              args: [retiredArg, '--offline'],
+            } as never,
+          },
+        }),
+    ]) {
+      let caught: unknown;
+      try {
+        await attempt();
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeDefined();
+      const msg = caught instanceof Error ? caught.message : String(caught);
+      expect(msg).not.toContain(retiredArg);
+      expect(msg).not.toContain('--offline');
+    }
+
+    // 2. Unrelated HTTP Server MCP entry continues to work on Server MCP read/list projections.
+    const srvHttp = await createServerMcpOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        requestId: randomUUID(),
+        expectedRevision: 0,
+        id: 'healthy-server-http',
+        displayName: 'Healthy Server HTTP',
+        allowedTools: ['ping'],
+        declaration: { kind: 'http', endpoint: 'https://server-mcp.example.test/mcp', headers: {} },
+      },
+    });
+    const srvCatalog = await readServerCatalogOffMain(dataRoot, adminCaller);
+    const srvProjected = mcpEntries(srvCatalog);
+    expect(srvProjected).toHaveLength(1);
+    expect(srvProjected[0]).toMatchObject({ id: srvHttp.value.entry.id, transportKind: 'http' });
+    expect(
+      SERVER_MCP_OPERATION_DEFINITIONS['administration.server-mcp-list'].outputSchema.safeParse({
+        entries: srvProjected,
+        revision: srvCatalog.revision,
+      }).success
+    ).toBe(true);
+
+    // 3. Workspace plugin import with retired stdio + valid HTTP sibling keeps stdio unavailable
+    //    with zero command/argument disclosure while the HTTP sibling works on catalog.read.
+    const mixedPluginTree = [
+      {
+        kind: 'file' as const,
+        path: 'plugin.json',
+        contentBase64: Buffer.from(
+          JSON.stringify({
+            $schema: 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json',
+            name: 'mixed-stdio-http',
+            version: '1.0.0',
+            description: 'Mixed transport plugin',
+          }),
+          'utf8'
+        ).toString('base64'),
+      },
+      {
+        kind: 'file' as const,
+        path: 'skills/helper/SKILL.md',
+        contentBase64: Buffer.from(
+          '---\nname: helper\ndescription: Helper\n---\nHelper skill.\n',
+          'utf8'
+        ).toString('base64'),
+      },
+      {
+        kind: 'file' as const,
+        path: 'mcp.json',
+        contentBase64: Buffer.from(
+          JSON.stringify({
+            $schema: 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json',
+            mcpServers: {
+              'retired-stdio': { type: 'stdio', command: 'node', args: [retiredArg, '--offline'] },
+              'healthy-http': { type: 'streamable-http', url: 'https://ws-mcp.example.test/mcp' },
+            },
+          }),
+          'utf8'
+        ).toString('base64'),
+      },
+    ];
+    const imported = await importPluginOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 0,
+        install: true,
+        tree: mixedPluginTree,
+      },
+    });
+    expect(JSON.stringify(imported.value.diagnostics)).not.toContain(retiredArg);
+    expect(JSON.stringify(imported.value.diagnostics)).not.toContain('--offline');
+
+    const wsCatalog = await readWorkspaceCatalogOffMain(dataRoot, workspaceId, adminCaller);
+    const wsProjected = mcpEntries(wsCatalog);
+    expect(JSON.stringify(wsProjected)).not.toContain(retiredArg);
+    expect(JSON.stringify(wsProjected)).not.toContain('--offline');
+    expect(wsProjected).toHaveLength(1);
+    expect(wsProjected[0]?.id).toBe('healthy-http');
+    expect(wsProjected[0]?.versions).toHaveLength(1);
+    expect(wsProjected[0]?.versions[0]?.transportKind).toBe('http');
+    expect(
+      CATALOG_OPERATION_DEFINITIONS['catalog.read'].outputSchema.safeParse({
+        candidates: [],
+        mcp: wsProjected,
+        plugins: [],
+        revision: wsCatalog.revision,
+        skills: [],
+      }).success
+    ).toBe(true);
+
+    // 4. Predecessor SQLite row holding mcp_transport_kind='stdio' fails closed in
+    //    readSupplyCatalogDocumentInTx naming the retired entry and removal step without disclosing commands.
+    const legacyDb = new Database(':memory:');
+    try {
+      const legacyTx = sqlHandle(legacyDb);
+      ensureConfigSpineSchema(legacyTx, 'server');
+      ensureSupplyCatalogSchema(legacyTx, 'server');
+      const seeded = initializeConfigRevisionInTx(legacyTx, supplyCatalogKindDescriptor, {
+        key: supplyCatalogConfigKey({ kind: 'server' }),
+        origin: 'admitted-import',
+        document: {
+          schemaVersion: 2,
+          scope: 'server',
+          skills: { entries: [], versions: [], pins: [] },
+          mcp: { entries: [], versions: [], bindings: [], disabledServerIds: [] },
+          plugins: { entries: [], versions: [], installations: [] },
+          connectors: { entries: [], versions: [] },
+          lightApps: { entries: [], versions: [], pins: [] },
+        },
+        auditEventId: 'aud_1',
+        publishedAt: '2026-12-28T00:00:00.000Z',
+        targetGeneration: 'gen_1',
+        reason: 'Seed server catalog before simulating pre-9010 stdio row',
+      });
+      // Recreate supply_versions without the http-only CHECK to simulate a pre-9010 database row.
+      legacyDb.exec(`
+        DROP TABLE supply_versions;
+        CREATE TABLE supply_versions (
+          family TEXT NOT NULL,
+          entry_id TEXT NOT NULL,
+          digest TEXT NOT NULL,
+          format TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          producer_kind TEXT,
+          producer_id TEXT,
+          publisher_label TEXT,
+          publisher_version TEXT,
+          base_digest TEXT,
+          parent_digest TEXT,
+          source_locator TEXT,
+          source_commit TEXT,
+          source_subpath TEXT,
+          uploaded_source_id TEXT,
+          plugin_version_digest TEXT,
+          plugin_member_key TEXT,
+          mcp_transport_kind TEXT,
+          mcp_endpoint TEXT,
+          mcp_package_root_digest TEXT,
+          definition_json TEXT,
+          schema_version INTEGER NOT NULL,
+          extensions_json TEXT,
+          PRIMARY KEY (family, entry_id, digest)
+        );
+      `);
+      const digest = `sha256:${'f'.repeat(64)}`;
+      legacyDb
+        .prepare(
+          `INSERT INTO supply_versions (family, entry_id, digest, format, created_at, mcp_transport_kind, schema_version)
+           VALUES ('mcp', 'legacy-stdio-row', ?, 'openkit-mcp-config-v1', '2026-12-28T00:00:00.000Z', 'stdio', 1)`
+        )
+        .run(digest);
+      legacyDb
+        .prepare(
+          `INSERT INTO supply_revision_versions (revision_id, family, entry_id, digest, ordinal)
+           VALUES (?, 'mcp', 'legacy-stdio-row', ?, 0)`
+        )
+        .run(seeded.revisionId, digest);
+      legacyDb
+        .prepare(
+          `INSERT INTO supply_entries (revision_id, family, entry_id, ordinal, availability, display_name, selected_digest)
+           VALUES (?, 'mcp', 'legacy-stdio-row', 0, 'available', 'Legacy Stdio', ?)`
+        )
+        .run(seeded.revisionId, digest);
+
+      let sqlReadErr: unknown;
+      try {
+        readSupplyCatalogDocumentInTx(legacyTx, { kind: 'server' });
+      } catch (error) {
+        sqlReadErr = error;
+      }
+      expect(sqlReadErr).toBeDefined();
+      const msg = sqlReadErr instanceof Error ? sqlReadErr.message : String(sqlReadErr);
+      expect(msg).toContain('legacy-stdio-row');
+      expect(msg).toContain('stdio');
+      expect(msg).toMatch(/remove/i);
+      expect(msg).not.toContain(retiredArg);
+      expect(msg).not.toContain('--offline');
+    } finally {
+      legacyDb.close();
+    }
   });
 });

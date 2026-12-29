@@ -54,12 +54,45 @@ export const ConfigReadRequestSchema = z
   })
   .strict();
 
+const VAULT_SECRET_REF_PATTERN = /^vault:\/\/[A-Za-z0-9_-]{1,128}$/;
+
+/**
+ * Non-secret reviewed binding for a Server `provider-api-key` Vault reference returned by
+ * authorized `config.read` of a current `vault-key` Provider head and required on `config.apply`
+ * removal of that Provider (Decision 9022 / S2 §§4.7–4.8). Carries no secret value or digest.
+ */
+export const ConfigProviderKeyBindingSchema = z.discriminatedUnion('state', [
+  z
+    .object({
+      secretRef: z.string().regex(VAULT_SECRET_REF_PATTERN),
+      state: z.literal('active'),
+      materialVersion: z.number().int().positive(),
+    })
+    .strict(),
+  z
+    .object({
+      secretRef: z.string().regex(VAULT_SECRET_REF_PATTERN),
+      state: z.literal('revoked'),
+    })
+    .strict(),
+  z
+    .object({
+      secretRef: z.string().regex(VAULT_SECRET_REF_PATTERN),
+      state: z.literal('absent'),
+    })
+    .strict(),
+]);
+
+export type ConfigProviderKeyBinding = z.infer<typeof ConfigProviderKeyBindingSchema>;
+
 export const ConfigReadResponseSchema = z
   .object({
     key: ConfigEntityKeySchema,
+    targetGeneration: ResourceDigestSchema,
     currentRevisionId: ResourceDigestSchema.nullable(),
     selectedRevision: ConfigRevisionSummarySchema.nullable(),
     document: z.record(z.string(), z.unknown()).nullable(),
+    providerKeyBinding: ConfigProviderKeyBindingSchema.optional(),
   })
   .strict();
 
@@ -74,6 +107,7 @@ export const ConfigListRequestSchema = z
 
 export const ConfigListResponseSchema = z
   .object({
+    targetGeneration: ResourceDigestSchema,
     items: z.array(ConfigRevisionSummarySchema),
   })
   .strict();
@@ -127,6 +161,7 @@ export const ConfigValidateResponseSchema = z
   .object({
     valid: z.boolean(),
     key: ConfigEntityKeySchema,
+    targetGeneration: ResourceDigestSchema,
     documentDigest: ResourceDigestSchema.nullable(),
     warnings: z.array(ConfigExtensionWarningSchema),
     horizons: z.array(ConfigFieldHorizonSchema),
@@ -148,6 +183,8 @@ export const ConfigApplyRequestSchema = z
     reason: z.string().trim().min(1),
     rollbackSourceRevisionId: ResourceDigestSchema.optional(),
     approvedCandidateId: z.string().min(1).optional(),
+    expectedProviderKey: ConfigProviderKeyBindingSchema.optional(),
+    initialProviderApiKey: z.string().min(1).max(65_536).optional(),
   })
   .strict();
 
@@ -330,6 +367,7 @@ export const CONFIG_OPERATION_DEFINITIONS = {
     binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
+    inputSensitivity: 'secret stdin',
   },
   'config.bundle-export': {
     stability: 'release-coupled',

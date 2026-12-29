@@ -112,9 +112,6 @@ export function SharedMcpScreen() {
                           ? 'enabled for selection'
                           : 'inactive'}
                     </p>
-                    {entry.inactive ? (
-                      <p className="text-xs text-fg-muted">{entry.inactive.instruction}</p>
-                    ) : null}
                   </div>
                   <Button size="sm" isDisabled={busy} onPress={() => setSelected(entry.id)}>
                     Inspect {redactSecretShapedText(entry.displayName)}

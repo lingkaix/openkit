@@ -134,6 +134,8 @@ export interface ReplacedWorkspace {
 /** A restore that no reader can see yet. Its files and its database are private. */
 export interface WorkspaceRestore {
   readonly copy: WorkspaceCopy<StorageWriteTx>;
+  /** Staged Workspace database generation receiving any restore-time SQLite publication. */
+  readonly targetGeneration: string;
   /** The live Workspace that the restore replaces, null only when its database cannot be read. */
   readonly replaced: ReplacedWorkspace | null;
   /** The live Workspace on the disk, also when its database cannot be read. It is frozen by now. */

@@ -6,7 +6,6 @@ import {
   ConfigEntityKeySchema,
   type ConfigScopeKind,
   type WorkspaceDataSourcesConfigV2,
-  type WorkspaceSettingsConfigV2,
 } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import type { Actor } from '../auth/identity.js';
@@ -15,6 +14,7 @@ import {
   withWorkerWorkspaceMembership,
 } from '../auth/workspace-membership-worker-read.js';
 import { isScopeAdmitted, refuseScope, type ScopeFailureCategory } from '../bootstrap/readiness.js';
+import { projectCommittedSupplyMcpSnapshot } from '../catalog/supply-catalog-sql.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { type FamilyImplementations, publicOperationActor } from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
@@ -22,6 +22,7 @@ import {
   authorizeWorkspace,
   isCurrentDeploymentAdministrator,
 } from '../policy/operation-authorizer.js';
+import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import { coreDbPath, userDbPath } from '../storage/fs-layout.js';
@@ -35,9 +36,24 @@ import {
   workspaceTarget,
   workspaceTargetOperations,
 } from '../storage/workspace-target.js';
-import { configStorageOperations } from '../storage-operations/config.js';
-import { assertS2ConfigWriteAdmitted, classifyDataRootConfigAuthority } from './boot-config.js';
-import type { ConfigStoredRevision } from './config-spine-contract.js';
+import {
+  type ConfigApplyTextResult,
+  type ConfigListHeadsWithGenerationResult,
+  type ConfigReadHeadWithGenerationResult,
+  type ConfigValidateTextResult,
+  configStorageOperations,
+} from '../storage-operations/config.js';
+import { VaultBackendError } from '../vault/vault-backend.js';
+import {
+  SINGLE_CONCEALED_VALUE_FIELDS,
+  type VaultReferenceRecord,
+} from '../vault/vault-native-codecs.js';
+import { reserveProviderKeyWrite } from '../vault/vault-references.js';
+import { parseServerProviderKeySecretRef } from '../vault/vault-storage.js';
+import { assertEarlierReleaseRootRefused, assertS2ConfigWriteAdmitted } from './boot-config.js';
+import type { ConfigBundleApplyResult } from './config-bundle.js';
+import { providerKindDescriptor } from './config-kind-descriptors.js';
+import { type ConfigStoredRevision, parseStrictConfigJsonc } from './config-spine-contract.js';
 import type { RawRevisionRow } from './config-spine-sql.js';
 import type { RuntimeConfigManager, RuntimeConfigSnapshot } from './runtime-config.js';
 
@@ -169,6 +185,96 @@ async function resolveScopeTarget(
 }
 
 /**
+ * Reads the authoritative `readRevisionGenerationContextInTx` generation digest off-Main for one
+ * configuration scope (`server` -> Core installation, `workspace` -> Core + active Workspace
+ * generation, `user` -> Core installation).
+ */
+export async function readConfigScopeTargetGenerationOffMain(
+  dataRoot: string,
+  scopeKind: ConfigScopeKind,
+  ownerId: string,
+  signal?: AbortSignal
+): Promise<string> {
+  const client = getCoreStorageClient(dataRoot);
+  if (scopeKind === 'server') {
+    const result = await client.read(
+      coreTarget(dataRoot),
+      configStorageOperations.ops.readGenerationCore,
+      { scopeKind: 'server', ownerId },
+      { signal }
+    );
+    return result.targetGeneration;
+  }
+  if (scopeKind === 'user') {
+    const result = await client.read(
+      userTarget(dataRoot, ownerId),
+      configStorageOperations.ops.readGenerationUser,
+      { scopeKind: 'user', ownerId },
+      { signal }
+    );
+    return result.targetGeneration;
+  }
+  const wsTarget = await workspaceTarget(dataRoot, ownerId, { access: 'read', signal });
+  const result = await client.read(
+    wsTarget,
+    configStorageOperations.ops.readGenerationWorkspace,
+    { scopeKind: 'workspace', ownerId },
+    { signal }
+  );
+  return result.targetGeneration;
+}
+
+/**
+ * Reconciles `runtimeConfig` ONLY against the CURRENT committed SQLite head for `key` (never
+ * reinstalling a historical revision returned by a replayed command over a newer head).
+ */
+async function reconcileCurrentConfigHeadIntoRuntime(
+  dataRoot: string,
+  runtimeConfig: RuntimeConfigManager,
+  target: StorageDbTarget<'core' | 'workspace' | 'user'>,
+  key: ConfigEntityKey,
+  signal?: AbortSignal
+): Promise<void> {
+  const client = getCoreStorageClient(dataRoot);
+  const currentHead = await client.read(
+    target,
+    configStorageOperations.ops.readHeadOrRevision,
+    { key },
+    { signal }
+  );
+  if (!currentHead.selected) return;
+
+  let workspaceName: string | undefined;
+  if (key.kind === 'workspace.settings' && !currentHead.selected.removed) {
+    const identity = await client.read(
+      target as StorageDbTarget<'workspace'>,
+      configStorageOperations.ops.readWorkspaceIdentity,
+      { workspaceId: key.ownerId },
+      { signal }
+    );
+    if (!identity) {
+      throw new OperationError(
+        'recovery_required',
+        `Workspace ${key.ownerId} is missing its authoritative control_workspaces record.`,
+        409
+      );
+    }
+    workspaceName = identity.name;
+  }
+
+  runtimeConfig.publishCommittedConfigRevision(
+    key,
+    currentHead.selected.document,
+    currentHead.selected.removed,
+    {
+      revisionId: currentHead.selected.revisionId,
+      documentDigest: currentHead.selected.documentDigest,
+      ...(workspaceName !== undefined ? { workspaceName } : {}),
+    }
+  );
+}
+
+/**
  * Composes all 9 real S2 configuration and listener TLS renewal operations onto NanoCore's
  * off-Main Storage Worker and live `RuntimeConfigManager` projection (S2-completion.md).
  */
@@ -181,55 +287,92 @@ export function createConfigOperationImplementations(
     'config.read': async (input, context) => {
       const actor = publicOperationActor(context);
       await authorizeConfigScope(services, actor, input.key.scopeKind, input.key.ownerId, false);
-      const target = await resolveScopeTarget(
-        dataRoot,
-        input.key.scopeKind,
-        input.key.ownerId,
-        'read',
-        context.signal
-      );
-      const result = await getCoreStorageClient(dataRoot).read(
-        target,
-        configStorageOperations.ops.readHeadOrRevision,
-        {
-          key: input.key,
-          ...(input.revisionId ? { revisionId: input.revisionId } : {}),
-        },
-        { signal: context.signal }
-      );
+      const client = getCoreStorageClient(dataRoot);
+      const readPayload = {
+        key: input.key,
+        ...(input.revisionId ? { revisionId: input.revisionId } : {}),
+      };
+      let result: ConfigReadHeadWithGenerationResult;
+      if (input.key.scopeKind === 'server') {
+        result = await client.read(
+          coreTarget(dataRoot),
+          configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
+          readPayload,
+          { signal: context.signal }
+        );
+      } else if (input.key.scopeKind === 'user') {
+        result = await client.read(
+          userTarget(dataRoot, input.key.ownerId),
+          configStorageOperations.ops.readHeadOrRevisionWithGenerationUser,
+          readPayload,
+          { signal: context.signal }
+        );
+      } else {
+        const wsTarget = await workspaceTarget(dataRoot, input.key.ownerId, {
+          access: 'read',
+          signal: context.signal,
+        });
+        result = await client.read(
+          wsTarget,
+          configStorageOperations.ops.readHeadOrRevisionWithGenerationWorkspace,
+          readPayload,
+          { signal: context.signal }
+        );
+      }
       return {
         key: input.key,
+        targetGeneration: result.targetGeneration,
         currentRevisionId: result.currentRevisionId,
         selectedRevision: result.selected ? toRevisionSummary(result.selected) : null,
         document:
           result.selected && !result.selected.removed && result.selected.document
             ? (result.selected.document as Record<string, unknown>)
             : null,
+        ...(result.providerKeyBinding ? { providerKeyBinding: result.providerKeyBinding } : {}),
       };
     },
 
     'config.list': async (input, context) => {
       const actor = publicOperationActor(context);
       await authorizeConfigScope(services, actor, input.scopeKind, input.ownerId, false);
-      const target = await resolveScopeTarget(
-        dataRoot,
-        input.scopeKind,
-        input.ownerId,
-        'read',
-        context.signal
-      );
-      const rows = await getCoreStorageClient(dataRoot).read(
-        target,
-        configStorageOperations.ops.listHeads,
-        {
-          scopeKind: input.scopeKind,
-          ownerId: input.ownerId,
-          ...(input.kind ? { kind: input.kind } : {}),
-          includeRemoved: input.includeRemoved,
-        },
-        { signal: context.signal }
-      );
-      return { items: rows.map(rowToRevisionSummary) };
+      const client = getCoreStorageClient(dataRoot);
+      const listPayload = {
+        scopeKind: input.scopeKind,
+        ownerId: input.ownerId,
+        ...(input.kind ? { kind: input.kind } : {}),
+        includeRemoved: input.includeRemoved,
+      };
+      let result: ConfigListHeadsWithGenerationResult;
+      if (input.scopeKind === 'server') {
+        result = await client.read(
+          coreTarget(dataRoot),
+          configStorageOperations.ops.listHeadsWithGenerationCore,
+          listPayload,
+          { signal: context.signal }
+        );
+      } else if (input.scopeKind === 'user') {
+        result = await client.read(
+          userTarget(dataRoot, input.ownerId),
+          configStorageOperations.ops.listHeadsWithGenerationUser,
+          listPayload,
+          { signal: context.signal }
+        );
+      } else {
+        const wsTarget = await workspaceTarget(dataRoot, input.ownerId, {
+          access: 'read',
+          signal: context.signal,
+        });
+        result = await client.read(
+          wsTarget,
+          configStorageOperations.ops.listHeadsWithGenerationWorkspace,
+          listPayload,
+          { signal: context.signal }
+        );
+      }
+      return {
+        targetGeneration: result.targetGeneration,
+        items: result.items.map(rowToRevisionSummary),
+      };
     },
 
     'config.list-revisions': async (input, context) => {
@@ -299,28 +442,45 @@ export function createConfigOperationImplementations(
         input.key.ownerId,
         false
       );
-      const target = await resolveScopeTarget(
-        dataRoot,
-        input.key.scopeKind,
-        input.key.ownerId,
-        'read',
-        context.signal
-      );
-      const validated = await getCoreStorageClient(dataRoot).read(
-        target,
-        configStorageOperations.ops.validateText,
-        {
-          key: input.key,
-          expectedRevisionId: input.expectedRevisionId,
-          text: input.text,
-          remove: input.remove,
-          allowChannelRefusalRemoval,
-        },
-        { signal: context.signal }
-      );
+      const client = getCoreStorageClient(dataRoot);
+      const validatePayload = {
+        key: input.key,
+        expectedRevisionId: input.expectedRevisionId,
+        text: input.text,
+        remove: input.remove,
+        allowChannelRefusalRemoval,
+      };
+      let validated: ConfigValidateTextResult;
+      if (input.key.scopeKind === 'server') {
+        validated = await client.read(
+          coreTarget(dataRoot),
+          configStorageOperations.ops.validateTextCore,
+          validatePayload,
+          { signal: context.signal }
+        );
+      } else if (input.key.scopeKind === 'user') {
+        validated = await client.read(
+          userTarget(dataRoot, input.key.ownerId),
+          configStorageOperations.ops.validateTextUser,
+          validatePayload,
+          { signal: context.signal }
+        );
+      } else {
+        const wsTarget = await workspaceTarget(dataRoot, input.key.ownerId, {
+          access: 'read',
+          signal: context.signal,
+        });
+        validated = await client.read(
+          wsTarget,
+          configStorageOperations.ops.validateTextWorkspace,
+          validatePayload,
+          { signal: context.signal }
+        );
+      }
       return {
         valid: validated.valid,
         key: validated.key,
+        targetGeneration: validated.targetGeneration,
         documentDigest: validated.documentDigest,
         warnings: [...validated.warnings],
         horizons: [...validated.horizons],
@@ -333,56 +493,310 @@ export function createConfigOperationImplementations(
 
     'config.apply': async (input, context) => {
       const actor = publicOperationActor(context);
-      const { allowChannelRefusalRemoval } = await authorizeConfigScope(
-        services,
-        actor,
-        input.key.scopeKind,
-        input.key.ownerId,
-        true
-      );
       assertS2ConfigWriteAdmitted(dataRoot, runtimeConfig.hasActiveS2Config());
-      const target = await resolveScopeTarget(
+      const client = getCoreStorageClient(dataRoot);
+      const initialProviderApiKey = input.initialProviderApiKey;
+      const baseApplyPayload = {
+        actor: toStoragePolicyActor(actor),
+        actorRef: context.actorRef,
+        caller: context.caller,
+        serverMode: services.mode === 'server',
+        requestId: input.requestId,
+        key: input.key,
+        expectedRevisionId: input.expectedRevisionId,
+        text: input.text,
+        remove: input.remove,
+        reason: input.reason,
+        targetGeneration: input.targetGeneration,
+        rollbackSourceRevisionId: input.rollbackSourceRevisionId ?? null,
+        approvedCandidateId: input.approvedCandidateId ?? null,
+        ...(input.expectedProviderKey !== undefined
+          ? { expectedProviderKey: input.expectedProviderKey }
+          : {}),
+        ...(initialProviderApiKey !== undefined ? { initialProviderKeyRequested: true } : {}),
+      };
+
+      let initialProviderKeyTarget: {
+        readonly secretRef: string;
+        readonly referenceId: string;
+      } | null = null;
+      if (
+        initialProviderApiKey !== undefined &&
+        input.key.scopeKind === 'server' &&
+        input.key.ownerId === 'server' &&
+        input.key.kind === 'provider' &&
+        !input.remove &&
+        input.expectedRevisionId === null &&
+        input.rollbackSourceRevisionId === undefined &&
+        input.approvedCandidateId === undefined &&
+        input.expectedProviderKey === undefined &&
+        typeof input.text === 'string'
+      ) {
+        try {
+          const raw = parseStrictConfigJsonc(
+            input.text,
+            undefined,
+            `${input.key.kind}/${input.key.instanceId}`
+          );
+          const parsed = providerKindDescriptor.parseDocument(raw, input.key);
+          if (parsed.document.credentialSource.kind === 'vault-key') {
+            const secretRef = parsed.document.credentialSource.secretRef;
+            const referenceId = parseServerProviderKeySecretRef(secretRef);
+            initialProviderKeyTarget = { secretRef, referenceId };
+          }
+        } catch {
+          // Defer invalid JSONC/schema/secretRef handling to applyTextCore after authorization.
+          initialProviderKeyTarget = null;
+        }
+      }
+
+      const verifyReplayedInitialProviderKey = async (
+        referenceId: string,
+        apiKey: string
+      ): Promise<void> => {
+        let same: boolean | undefined;
+        try {
+          same = await services.vault.backend().matchesCreation?.({
+            metadata: { ownerScope: 'server' },
+            referenceId,
+            declarations: SINGLE_CONCEALED_VALUE_FIELDS,
+            fields: [{ id: 'value', value: apiKey }],
+          });
+        } catch {
+          // Vault locked, key rotated past v1, or key withdrawn: original creation cannot be proved.
+        }
+        if (same === false) {
+          throw new OperationError(
+            'idempotency_key_conflict',
+            'This request ID was already used with a different provider API key.',
+            409
+          );
+        }
+        if (same === undefined) {
+          throw new OperationError(
+            'recovery_required',
+            'The original provider API-key creation cannot be verified.',
+            409
+          );
+        }
+      };
+
+      let target: StorageDbTarget<'core' | 'workspace' | 'user'>;
+      let writeResult: { readonly replayed: boolean; readonly value: ConfigApplyTextResult };
+
+      if (initialProviderApiKey !== undefined && initialProviderKeyTarget !== null) {
+        target = coreTarget(dataRoot);
+        const prior = await client.findReplay(
+          target,
+          configStorageOperations.ops.applyTextCore,
+          baseApplyPayload,
+          { signal: context.signal }
+        );
+        if (prior !== null) {
+          await verifyReplayedInitialProviderKey(
+            initialProviderKeyTarget.referenceId,
+            initialProviderApiKey
+          );
+          writeResult = { replayed: true, value: prior.value };
+        } else {
+          const releaseProviderKey = reserveProviderKeyWrite(
+            dataRoot,
+            initialProviderKeyTarget.secretRef
+          );
+          if (!releaseProviderKey) {
+            throw new OperationError(
+              'conflict',
+              'The provider key is being updated or removed. Reload the provider before creating it.',
+              409
+            );
+          }
+          try {
+            const backend = services.vault.backend();
+            if (backend.health().state !== 'available') {
+              throw new OperationError(
+                'vault_backend_not_available',
+                'Vault backend is not available.',
+                423
+              );
+            }
+            let committedResult:
+              | { readonly replayed: boolean; readonly value: ConfigApplyTextResult }
+              | undefined;
+            try {
+              await backend.store(
+                {
+                  referenceId: initialProviderKeyTarget.referenceId,
+                  metadata: { ownerScope: 'server' },
+                  material: initialProviderApiKey,
+                },
+                async (_version, sealed): Promise<VaultReferenceRecord> => {
+                  const res = await client.write(
+                    target,
+                    configStorageOperations.ops.applyTextCore,
+                    {
+                      ...baseApplyPayload,
+                      initialProviderKey: {
+                        secretRef: initialProviderKeyTarget.secretRef,
+                        sealed,
+                      },
+                    },
+                    { signal: context.signal }
+                  );
+                  committedResult = res;
+                  if (res.value.provisionedProviderKeyReference) {
+                    return res.value.provisionedProviderKeyReference;
+                  }
+                  return {
+                    referenceId: initialProviderKeyTarget.referenceId,
+                    ownerScope: 'server',
+                    workspaceId: null,
+                    userId: null,
+                    displayName: 'Provider API key',
+                    secretKind: 'provider-api-key',
+                    status: 'active',
+                    currentVersion: 1,
+                    createdAt: res.value.revision.publishedAt,
+                    updatedAt: res.value.revision.publishedAt,
+                  };
+                }
+              );
+            } catch (error) {
+              if (error instanceof VaultBackendError) {
+                if (error.code === 'vault-locked') {
+                  throw new OperationError(
+                    'vault_backend_not_available',
+                    'Vault backend is not available.',
+                    423,
+                    { cause: error }
+                  );
+                }
+                if (
+                  error.code === 'backend-unavailable' &&
+                  error.reason === 'Vault reference already exists.'
+                ) {
+                  // Route through authoritative Core tx validation/replay without sealed material
+                  // so stale generation, existing head, existing/revoked Vault ref, damaged Vault
+                  // state, or concurrent replay produce their exact owner outcomes.
+                  committedResult = await client.write(
+                    target,
+                    configStorageOperations.ops.applyTextCore,
+                    baseApplyPayload,
+                    { signal: context.signal }
+                  );
+                } else {
+                  throw new OperationError(
+                    'vault_backend_not_available',
+                    'Vault backend is not available.',
+                    503,
+                    { cause: error }
+                  );
+                }
+              } else {
+                throw error;
+              }
+            }
+            if (!committedResult) {
+              throw new OperationError(
+                'recovery_required',
+                'Provider API-key creation did not return a committed result.',
+                409
+              );
+            }
+            if (committedResult.replayed) {
+              await verifyReplayedInitialProviderKey(
+                initialProviderKeyTarget.referenceId,
+                initialProviderApiKey
+              );
+            }
+            writeResult = committedResult;
+          } finally {
+            releaseProviderKey();
+          }
+        }
+      } else {
+        const releaseProviderKey =
+          input.key.scopeKind === 'server' &&
+          input.key.kind === 'provider' &&
+          input.remove &&
+          input.expectedProviderKey
+            ? reserveProviderKeyWrite(dataRoot, input.expectedProviderKey.secretRef)
+            : undefined;
+        if (releaseProviderKey === null) {
+          throw new OperationError(
+            'conflict',
+            'The provider key is being updated or removed. Reload the provider before removing it.',
+            409
+          );
+        }
+        try {
+          if (input.key.scopeKind === 'server') {
+            target = coreTarget(dataRoot);
+            writeResult = await client.write(
+              target,
+              configStorageOperations.ops.applyTextCore,
+              baseApplyPayload,
+              { signal: context.signal }
+            );
+          } else if (input.key.scopeKind === 'user') {
+            target = userTarget(dataRoot, input.key.ownerId);
+            writeResult = await client.write(
+              target,
+              configStorageOperations.ops.applyTextUser,
+              baseApplyPayload,
+              { signal: context.signal }
+            );
+          } else {
+            target = await workspaceTarget(dataRoot, input.key.ownerId, {
+              access: 'write',
+              signal: context.signal,
+            });
+            writeResult = await client.write(
+              target,
+              configStorageOperations.ops.applyTextWorkspace,
+              baseApplyPayload,
+              { signal: context.signal }
+            );
+          }
+        } finally {
+          releaseProviderKey?.();
+        }
+      }
+      const applied = writeResult.value;
+      if (!applied.revision.decisionId) {
+        throw new OperationError(
+          'recovery_required',
+          'Committed configuration revision is missing its linked permission decision.',
+          409
+        );
+      }
+
+      // Reconcile the live runtime snapshot ONLY against the current committed SQLite head so a
+      // replayed earlier command can never overwrite a newer committed head (S2 §4.8).
+      await reconcileCurrentConfigHeadIntoRuntime(
         dataRoot,
-        input.key.scopeKind,
-        input.key.ownerId,
-        'write',
+        runtimeConfig,
+        target,
+        input.key,
         context.signal
       );
-      const decisionId = allocateEntityId('pd');
-      const auditEventId = allocateEntityId('aud');
-      const requestKey = `config.apply:${input.key.scopeKind}:${input.key.ownerId}:${input.key.kind}:${input.key.instanceId}:${input.requestId}`;
-      const writeResult = await getCoreStorageClient(dataRoot).write(
-        target,
-        configStorageOperations.ops.applyText,
-        {
-          key: input.key,
-          expectedRevisionId: input.expectedRevisionId,
-          text: input.text,
-          remove: input.remove,
-          proposer: context.actorRef,
-          reason: input.reason,
-          requestKey,
-          decisionId,
-          auditEventId,
-          targetGeneration: input.targetGeneration,
-          rollbackSourceRevisionId: input.rollbackSourceRevisionId ?? null,
-          allowChannelRefusalRemoval,
-        },
-        { signal: context.signal }
-      );
-      const applied = writeResult.value;
 
-      // Immediately project the committed SQLite revision into the live runtime snapshot at its
-      // exact activation horizon without writing any configuration file or calling runtime.reload.
-      runtimeConfig.publishCommittedConfigRevision(
-        input.key,
-        applied.revision.document,
-        applied.revision.removed,
-        {
-          revisionId: applied.revision.revisionId,
-          documentDigest: applied.revision.documentDigest,
+      let externalErasure:
+        | { readonly status: 'confirmed' | 'failed' | 'unknown'; readonly referenceId: string }
+        | undefined;
+      if (!writeResult.replayed && applied.withdrawnProviderKeyReferenceId) {
+        const referenceId = applied.withdrawnProviderKeyReferenceId;
+        let status: 'confirmed' | 'failed' | 'unknown';
+        try {
+          const erased = await services.vault.backend().erase({
+            referenceId,
+            owner: { ownerScope: 'server' },
+          });
+          status = erased ? 'confirmed' : 'failed';
+        } catch {
+          status = 'unknown';
         }
-      );
+        externalErasure = { status, referenceId };
+      }
 
       return {
         outcome: 'active',
@@ -391,12 +805,13 @@ export function createConfigOperationImplementations(
         predecessorId: applied.revision.predecessorId,
         documentDigest: applied.revision.documentDigest,
         removed: applied.revision.removed,
-        decisionId: applied.revision.decisionId ?? decisionId,
+        decisionId: applied.revision.decisionId,
         auditEventId: applied.revision.auditEventId,
         publishedAt: applied.revision.publishedAt,
         horizons: [...applied.horizons],
         warnings: [...applied.warnings],
-        replayed: applied.replayed,
+        replayed: writeResult.replayed,
+        ...(externalErasure ? { externalErasure } : {}),
       };
     },
 
@@ -429,18 +844,55 @@ export function createConfigOperationImplementations(
 
     'config.bundle-apply': async (input, context) => {
       const actor = publicOperationActor(context);
-      await authorizeConfigScope(services, actor, input.scopeKind, input.ownerId, !input.dryRun);
       assertS2ConfigWriteAdmitted(dataRoot, runtimeConfig.hasActiveS2Config());
-      const target = await resolveScopeTarget(
-        dataRoot,
-        input.scopeKind,
-        input.ownerId,
-        input.dryRun ? 'read' : 'write',
-        context.signal
-      );
-      const decisionIdPrefix = allocateEntityId('pd');
-      const auditEventIdPrefix = allocateEntityId('aud');
-      const payload = {
+      const client = getCoreStorageClient(dataRoot);
+
+      if (input.dryRun) {
+        await authorizeConfigScope(services, actor, input.scopeKind, input.ownerId, false);
+        const target = await resolveScopeTarget(
+          dataRoot,
+          input.scopeKind,
+          input.ownerId,
+          'read',
+          context.signal
+        );
+        const preview = await client.read(
+          target,
+          configStorageOperations.ops.bundleApplyDryRun,
+          {
+            scopeKind: input.scopeKind,
+            ownerId: input.ownerId,
+            targetGeneration: input.targetGeneration,
+            expectedRevisions: input.expectedRevisions,
+            manifest: input.manifest,
+            files: input.files,
+            bindings: input.bindings,
+            proposer: context.actorRef,
+            reason: input.reason,
+            requestId: input.requestId,
+          },
+          { signal: context.signal }
+        );
+        return {
+          dryRun: preview.dryRun,
+          scopeKind: preview.scopeKind,
+          ownerId: preview.ownerId,
+          missingBindings: [...preview.missingBindings],
+          results: preview.results.map((r) => ({
+            key: r.key,
+            revisionId: r.revisionId,
+            documentDigest: r.documentDigest,
+            horizons: [...r.horizons],
+            warnings: [...r.warnings],
+          })),
+        };
+      }
+
+      const bundlePayload = {
+        actor: toStoragePolicyActor(actor),
+        actorRef: context.actorRef,
+        caller: context.caller,
+        serverMode: services.mode === 'server',
         scopeKind: input.scopeKind,
         ownerId: input.ownerId,
         targetGeneration: input.targetGeneration,
@@ -448,49 +900,52 @@ export function createConfigOperationImplementations(
         manifest: input.manifest,
         files: input.files,
         bindings: input.bindings,
-        dryRun: input.dryRun,
-        proposer: context.actorRef,
         reason: input.reason,
         requestId: input.requestId,
-        decisionIdPrefix,
-        auditEventIdPrefix,
       };
-      const applied = input.dryRun
-        ? await getCoreStorageClient(dataRoot).read(
+
+      let target: StorageDbTarget<'core' | 'workspace' | 'user'>;
+      let applied: ConfigBundleApplyResult;
+      if (input.scopeKind === 'server') {
+        target = coreTarget(dataRoot);
+        applied = (
+          await client.write(target, configStorageOperations.ops.bundleApplyCore, bundlePayload, {
+            signal: context.signal,
+          })
+        ).value;
+      } else if (input.scopeKind === 'user') {
+        target = userTarget(dataRoot, input.ownerId);
+        applied = (
+          await client.write(target, configStorageOperations.ops.bundleApplyUser, bundlePayload, {
+            signal: context.signal,
+          })
+        ).value;
+      } else {
+        target = await workspaceTarget(dataRoot, input.ownerId, {
+          access: 'write',
+          signal: context.signal,
+        });
+        applied = (
+          await client.write(
             target,
-            configStorageOperations.ops.bundleApplyDryRun,
-            payload,
+            configStorageOperations.ops.bundleApplyWorkspace,
+            bundlePayload,
             { signal: context.signal }
           )
-        : (
-            await getCoreStorageClient(dataRoot).write(
-              target,
-              configStorageOperations.ops.bundleApply,
-              payload,
-              { signal: context.signal }
-            )
-          ).value;
+        ).value;
+      }
 
-      if (!input.dryRun && applied.missingBindings.length === 0) {
-        // Re-read each applied member from SQLite and install into the live runtime view.
+      if (applied.missingBindings.length === 0) {
+        // Reconcile each affected key ONLY against its current committed SQLite head so a replayed
+        // earlier bundle can never overwrite newer heads.
         for (const member of applied.results) {
-          const read = await getCoreStorageClient(dataRoot).read(
+          await reconcileCurrentConfigHeadIntoRuntime(
+            dataRoot,
+            runtimeConfig,
             target,
-            configStorageOperations.ops.readHeadOrRevision,
-            { key: member.key },
-            { signal: context.signal }
+            member.key as ConfigEntityKey,
+            context.signal
           );
-          if (read.selected) {
-            runtimeConfig.publishCommittedConfigRevision(
-              member.key as ConfigEntityKey,
-              read.selected.document,
-              read.selected.removed,
-              {
-                revisionId: read.selected.revisionId,
-                documentDigest: read.selected.documentDigest,
-              }
-            );
-          }
         }
       }
 
@@ -531,8 +986,8 @@ export function createConfigOperationImplementations(
 
 /**
  * Classifies ONLY proved, worker-attributed local database failures encountered while opening or
- * reading a single Workspace or User SQLite database during startup scan or hydration
- * (`A-FLT-64`, `A-FLT-65`, `A-FLT-68`, `e320e137`).
+ * reading a single Workspace or User SQLite database during startup hydration
+ * (`A-FLT-64`, `A-FLT-65`, `A-FLT-68`).
  *
  * Requires positive `diagnostic.check === SCOPED_TARGET_DB_FAULT_CHECK[expectedScope]` stamped by
  * `storage-worker.ts` at the target database boundary after Core selection/admission succeeded.
@@ -575,144 +1030,20 @@ function classifyScopedInspectionDatabaseFailure(
 }
 
 /**
- * Checks ALREADY-EXISTING scope databases (`core`, active `workspace`s, existing `user`s) off-Main
- * through the Storage Worker for any persisted S2 `config_heads` row. Never creates a database.
- *
- * Isolates proved local database faults on a single Workspace or User through the scoped hold owner
- * (`refuseScope`) without mutating its bytes, continues scanning remaining healthy databases so
- * mixed-root refusal (`unconverted_mixed_root`) still fires on any readable head (including
- * Supply or removed heads), and rethrows Core, enumeration, cancelled, shared, or unknown failures.
- */
-export async function hasPersistedS2ConfigHeadsInExistingDbs(
-  dataRoot: string,
-  signal?: AbortSignal
-): Promise<boolean> {
-  if (!existsSync(coreDbPath(dataRoot))) return false;
-  const client = getCoreStorageClient(dataRoot);
-
-  let coreUpToDate = true;
-  try {
-    const coreHeads = await client.read(
-      coreTarget(dataRoot),
-      configStorageOperations.ops.listHeads,
-      { scopeKind: 'server', ownerId: 'server', includeRemoved: true },
-      { signal }
-    );
-    if (coreHeads.length > 0) return true;
-  } catch (error) {
-    if (error instanceof ControlStoreWorkerError && error.code === 'owner-unsupported') {
-      // Pre-S2 Core schema awaiting boot migrations cannot hold Core config_heads yet; still
-      // inspect any already-migrated User DBs below before returning.
-      coreUpToDate = false;
-    } else {
-      throw error;
-    }
-  }
-
-  if (coreUpToDate) {
-    const activeWorkspaces = await client.read(
-      coreTarget(dataRoot),
-      workspaceTargetOperations.ops.activeSelections,
-      {},
-      { signal }
-    );
-    for (const ws of activeWorkspaces) {
-      if (!isScopeAdmitted(dataRoot, 'workspace', ws.workspaceId)) continue;
-      const wsTarget = await workspaceTarget(dataRoot, ws.workspaceId, {
-        access: 'read',
-        signal,
-      });
-      if (!existsSync(wsTarget.dbPath)) continue;
-      try {
-        const wsHeads = await client.read(
-          wsTarget,
-          configStorageOperations.ops.listHeads,
-          { scopeKind: 'workspace', ownerId: ws.workspaceId, includeRemoved: true },
-          { signal }
-        );
-        if (wsHeads.length > 0) return true;
-      } catch (error) {
-        const reasonCategory = classifyScopedInspectionDatabaseFailure(error, 'workspace', signal);
-        if (!reasonCategory) throw error;
-        refuseScope(dataRoot, {
-          scope: 'workspace',
-          id: ws.workspaceId,
-          check: 'database',
-          reasonCategory,
-          cause: error,
-        });
-      }
-    }
-  }
-
-  const usersDir = join(dataRoot, 'users');
-  if (existsSync(usersDir)) {
-    for (const userId of readdirSync(usersDir)
-      .filter((entry) => entry.startsWith('usr_'))
-      .sort()) {
-      if (!isScopeAdmitted(dataRoot, 'user', userId)) continue;
-      if (!existsSync(userDbPath(dataRoot, userId))) continue;
-      try {
-        const userHeads = await client.read(
-          userTarget(dataRoot, userId),
-          configStorageOperations.ops.listHeads,
-          { scopeKind: 'user', ownerId: userId, includeRemoved: true },
-          { signal }
-        );
-        if (userHeads.length > 0) return true;
-      } catch (error) {
-        const reasonCategory = classifyScopedInspectionDatabaseFailure(error, 'user', signal);
-        if (!reasonCategory) throw error;
-        refuseScope(dataRoot, {
-          scope: 'user',
-          id: userId,
-          check: 'database',
-          reasonCategory,
-          cause: error,
-        });
-      }
-    }
-  }
-
-  return false;
-}
-
-/**
  * Hydrates all active S2 SQLite standing configuration heads (`core`, active `workspace`s, and
  * `user`s) off-Main through the Storage Worker into `runtimeConfig` during startup recovery so
- * committed fresh and converted S2 configuration values survive restart without configuration files.
+ * committed S2 configuration values survive restart without configuration files.
  *
- * Also enforces S2 §5.4 mixed-root exclusion on restart: if legacy `config/server.jsonc` is
- * present alongside persisted S2 SQLite `config_heads` (even on a fileless local root with no
- * `config/boot.jsonc`), latches S2 presence and fails closed with `unconverted_mixed_root` (409)
- * instead of reverting to file authority or skipping hydration.
+ * Isolates proved local database faults on a single Workspace or User through `refuseScope`
+ * without mutating its bytes, continues remaining healthy scopes, and rethrows Core, enumeration,
+ * cancelled, shared, or unknown failures.
  */
 export async function hydrateRuntimeConfigFromS2Storage(
   dataRoot: string,
   runtimeConfig: RuntimeConfigManager,
   signal?: AbortSignal
 ): Promise<{ readonly hydratedCount: number }> {
-  const authority = classifyDataRootConfigAuthority(dataRoot, {
-    hasActiveS2Config: runtimeConfig.hasActiveS2Config(),
-  });
-  if (authority === 'unconverted-mixed') {
-    throw new OperationError(
-      'unconverted_mixed_root',
-      'Refusing startup recovery: legacy config/server.jsonc coexists with S2 Boot or SQLite configuration authority.',
-      409
-    );
-  }
-  if (authority === 'unconverted-legacy') {
-    if (await hasPersistedS2ConfigHeadsInExistingDbs(dataRoot, signal)) {
-      runtimeConfig.markS2ConfigActive();
-      throw new OperationError(
-        'unconverted_mixed_root',
-        'Refusing startup recovery: persisted S2 SQLite configuration heads coexist with legacy config/server.jsonc. Remove legacy config/server.jsonc before restarting.',
-        409
-      );
-    }
-    return { hydratedCount: 0 };
-  }
+  assertEarlierReleaseRootRefused(dataRoot);
   if (!existsSync(coreDbPath(dataRoot))) {
     return { hydratedCount: 0 };
   }
@@ -723,7 +1054,8 @@ export async function hydrateRuntimeConfigFromS2Storage(
   const hydrateScope = async (
     target: StorageDbTarget<'core' | 'workspace' | 'user'>,
     scopeKind: ConfigScopeKind,
-    ownerId: string
+    ownerId: string,
+    workspaceName?: string | undefined
   ): Promise<void> => {
     const heads = await client.read(
       target,
@@ -743,6 +1075,9 @@ export async function hydrateRuntimeConfigFromS2Storage(
         runtimeConfig.publishCommittedConfigRevision(key, read.selected.document, false, {
           revisionId: read.selected.revisionId,
           documentDigest: read.selected.documentDigest,
+          ...(key.kind === 'workspace.settings' && workspaceName !== undefined
+            ? { workspaceName }
+            : {}),
         });
         hydratedCount += 1;
       }
@@ -773,7 +1108,27 @@ export async function hydrateRuntimeConfigFromS2Storage(
       continue;
     }
     try {
-      await hydrateScope(wsTarget, 'workspace', ws.workspaceId);
+      const identity = await client.read(
+        wsTarget,
+        configStorageOperations.ops.readWorkspaceIdentity,
+        { workspaceId: ws.workspaceId },
+        { signal }
+      );
+      if (!identity) {
+        refuseScope(dataRoot, {
+          scope: 'workspace',
+          id: ws.workspaceId,
+          check: 'database',
+          reasonCategory: 'missing',
+          cause: new OperationError(
+            'recovery_required',
+            `Workspace ${ws.workspaceId} is missing its authoritative control_workspaces record.`,
+            409
+          ),
+        });
+        continue;
+      }
+      await hydrateScope(wsTarget, 'workspace', ws.workspaceId, identity.name);
     } catch (error) {
       const reasonCategory = classifyScopedInspectionDatabaseFailure(error, 'workspace', signal);
       if (!reasonCategory) throw error;
@@ -814,6 +1169,53 @@ export async function hydrateRuntimeConfigFromS2Storage(
 }
 
 /**
+ * Refreshes one Workspace's committed `supply.catalog/default` projection off-Main from its active
+ * Workspace SQLite generation into `runtimeConfig`, with zero legacy `catalog.json` reads or file
+ * fallback (S2 §4.8, d762defc).
+ */
+export async function refreshWorkspaceSupplyCatalogFromS2Storage(
+  dataRoot: string,
+  workspaceId: string,
+  runtimeConfig: Pick<RuntimeConfigManager, 'publishCommittedConfigRevision'>,
+  options?: {
+    readonly signal?: AbortSignal | undefined;
+  }
+): Promise<{
+  readonly revisionId: string | null;
+  readonly documentDigest: string | null;
+}> {
+  const client = getCoreStorageClient(dataRoot);
+  const wsTarget = await workspaceTarget(dataRoot, workspaceId, {
+    access: 'read',
+    signal: options?.signal,
+  });
+  const supplyKey: ConfigEntityKey = {
+    scopeKind: 'workspace',
+    ownerId: workspaceId,
+    kind: 'supply.catalog',
+    instanceId: 'default',
+  };
+  const read = await client.read(
+    wsTarget,
+    configStorageOperations.ops.readHeadOrRevision,
+    { key: supplyKey },
+    { signal: options?.signal }
+  );
+  if (!read.selected || read.selected.removed || read.selected.document === null) {
+    runtimeConfig.publishCommittedConfigRevision(supplyKey, null, true);
+    return { revisionId: null, documentDigest: null };
+  }
+  runtimeConfig.publishCommittedConfigRevision(supplyKey, read.selected.document, false, {
+    revisionId: read.selected.revisionId,
+    documentDigest: read.selected.documentDigest,
+  });
+  return {
+    revisionId: read.selected.revisionId,
+    documentDigest: read.selected.documentDigest,
+  };
+}
+
+/**
  * Refreshes one Workspace's live standing-configuration snapshot off-Main from its currently active
  * (post-swap) SQLite generation without reading any legacy file on disk (S2 §§4.6–4.8, A-STO-124).
  */
@@ -832,27 +1234,17 @@ export async function refreshRestoredWorkspaceConfigFromS2Storage(
     signal: options?.signal,
   });
 
-  const settingsKey: ConfigEntityKey = {
-    scopeKind: 'workspace',
-    ownerId: workspaceId,
-    kind: 'workspace.settings',
-    instanceId: 'default',
-  };
-  const settingsRead = await client.read(
+  const identity = await client.read(
     wsTarget,
-    configStorageOperations.ops.readHeadOrRevision,
-    { key: settingsKey },
+    configStorageOperations.ops.readWorkspaceIdentity,
+    { workspaceId },
     { signal: options?.signal }
   );
-  if (
-    !settingsRead.selected ||
-    settingsRead.selected.removed ||
-    settingsRead.selected.document === null
-  ) {
+  if (!identity || !identity.settingsHead) {
     throw new OperationError(
       'recovery_required',
-      `Restored Workspace ${workspaceId} is missing an active SQLite workspace.settings/default head.`,
-      503
+      `Restored Workspace ${workspaceId} is missing its authoritative SQLite name or workspace.settings/default head.`,
+      409
     );
   }
 
@@ -879,15 +1271,43 @@ export async function refreshRestoredWorkspaceConfigFromS2Storage(
         }
       : null;
 
+  const supplyKey: ConfigEntityKey = {
+    scopeKind: 'workspace',
+    ownerId: workspaceId,
+    kind: 'supply.catalog',
+    instanceId: 'default',
+  };
+  const supplyRead = await client.read(
+    wsTarget,
+    configStorageOperations.ops.readHeadOrRevision,
+    { key: supplyKey },
+    { signal: options?.signal }
+  );
+  const workspaceMcpCatalog =
+    supplyRead.selected && !supplyRead.selected.removed && supplyRead.selected.document !== null
+      ? (() => {
+          const projected = projectCommittedSupplyMcpSnapshot({
+            key: supplyKey,
+            revisionId: supplyRead.selected.revisionId,
+            documentDigest: supplyRead.selected.documentDigest,
+            document: supplyRead.selected.document,
+          });
+          return {
+            revisionId: projected.revisionId,
+            documentDigest: projected.documentDigest,
+            catalog: projected.catalog,
+            entryIdentities: projected.entryIdentities,
+          };
+        })()
+      : null;
+
   return runtimeConfig.reloadRecoveredWorkspaceFromSql(
     workspaceId,
     {
-      workspaceSettings: {
-        revisionId: settingsRead.selected.revisionId,
-        documentDigest: settingsRead.selected.documentDigest,
-        document: settingsRead.selected.document as WorkspaceSettingsConfigV2,
-      },
+      workspaceName: identity.name,
+      workspaceSettings: identity.settingsHead,
       workspaceDataSources,
+      workspaceMcpCatalog,
     },
     options?.assertCurrent
   );

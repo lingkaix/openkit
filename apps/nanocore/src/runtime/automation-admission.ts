@@ -373,7 +373,21 @@ async function publishOccurrenceSerialized(
   }
 
   // Resolve selection and capture coverage before reserving or publishing.
-  const selection = await deps.resolveSelection(occurrence);
+  // When a scheduler reservation already exists (e.g. Core stopped between reservation and Turn
+  // publication), pin selection resolution to the exact reserved Agent/profile/model so a default
+  // Agent edit during the window cannot substitute a different Agent, capture setting, or configRefs.
+  const selectionOccurrence: RecurringOccurrence = reservation
+    ? {
+        ...occurrence,
+        snapshot: {
+          ...occurrence.snapshot,
+          agentId: reservation.requestedAgentId,
+          profileId: reservation.profileRef ?? undefined,
+          modelId: reservation.modelId ?? undefined,
+        },
+      }
+    : occurrence;
+  const selection = await deps.resolveSelection(selectionOccurrence);
   if (selection.kind === 'refused') {
     if (decision.state === 'eligible') {
       try {
@@ -543,6 +557,30 @@ async function publishOccurrenceSerialized(
     return { status: 'held', occurrence, decision };
   }
 
+  // Never mix a reserved Agent/profile/model/effort with a different selection's capture coverage
+  // or pinned configRefs (S2 §4.7 / Wave 2 finding 3). Stop closed on any contradiction.
+  const selectionMatchesReservation =
+    selection.agentId === reservation.requestedAgentId &&
+    selection.profileRef === reservation.profileRef &&
+    selection.modelId === reservation.modelId &&
+    (selection.reasoningEffort ?? null) === (reservation.reasoningEffort ?? null) &&
+    (selection.configRefs === undefined ||
+      selection.configRefs
+        .filter((ref) => ref.key.kind === 'agent')
+        .every((ref) => ref.key.instanceId === reservation.requestedAgentId));
+  if (!selectionMatchesReservation) {
+    return {
+      status: 'held',
+      occurrence,
+      decision: {
+        kind: 'undecided',
+        state: 'recovery_required',
+        reason: 'reserved_selection_mismatch',
+        publicationIssue: 'turn_contradictory',
+      },
+    };
+  }
+
   // Publish the canonical Turn and record Execution's guarded acceptance in the same Workspace tx.
   try {
     const turn = await runCreateTurn(historyScope, {
@@ -552,11 +590,11 @@ async function publishOccurrenceSerialized(
       turnId: occurrence.turnId,
       threadId: occurrence.snapshot.threadId,
       triggerActor: occurrence.snapshot.actor,
-      agentId: reservation.requestedAgentId,
-      agentProfileId: reservation.profileRef,
+      agentId: selection.agentId,
+      agentProfileId: selection.profileRef,
       requestId: occurrence.requestId,
-      ...(reservation.reasoningEffort !== null
-        ? { reasoningEffort: reservation.reasoningEffort }
+      ...(selection.reasoningEffort !== undefined
+        ? { reasoningEffort: selection.reasoningEffort }
         : {}),
       ...(selection.configRefs !== undefined ? { configRefs: selection.configRefs } : {}),
     });

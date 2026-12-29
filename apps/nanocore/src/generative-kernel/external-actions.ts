@@ -12,13 +12,9 @@ import {
   mcpCatalogContainsRawSecret,
   type ResourceCatalogDocument,
 } from '@openkit/config-schema';
-import {
-  type ConnectorAction,
-  type GeneralConnectorAction,
-  isGeneralConnectorAction,
-  isGeneralConnectorConnection,
-  type LegacyConnectorAction,
-  type ResourceCatalogOwner,
+import type {
+  ConnectorAction,
+  ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
@@ -36,16 +32,11 @@ import {
   WorkerMcpGatewayCallError,
   type WorkerMcpGatewayServerInput,
 } from '../capability/worker-mcp-gateway.js';
-import {
-  ConnectorReadError,
-  connectorOriginForRegion,
-  prepareConnectorRead,
-} from '../catalog/action-http.js';
 import { actionRegistry } from '../catalog/action-registry.js';
 import {
-  compileGeneralConnector,
-  GeneralConnectorCallError,
-  prepareGeneralConnectorCall,
+  ConnectorCallError,
+  compileConnectorDeclaration,
+  prepareConnectorCall,
 } from '../catalog/connector-compiler.js';
 import { connectorGrantCheck } from '../catalog/connector-grant.js';
 import {
@@ -57,12 +48,10 @@ import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import type { ActionAuthorityTarget } from '../policy/policy-port.js';
 import {
+  inspectConnectorGrant,
   inspectConnectorGrantMetadata,
-  inspectGeneralConnectorGrant,
   inspectPersonActionGrants,
-  inspectServerConnectorGrants,
-  openConnectorActionCredentials,
-  openGeneralConnectorCredentials,
+  openConnectorCredentials,
   openPersonActionCredentials,
 } from '../runtime/team-tool-credentials.js';
 import { requireMcpToolArguments } from '../runtime/team-tools.js';
@@ -157,10 +146,7 @@ function workerPinnedConnectors(
   return context.workerConnectorPins ?? [];
 }
 
-function workerTurnPinsConnector(
-  context: AdmittedOperationContext,
-  pin: GeneralConnectorAction
-): boolean {
+function workerTurnPinsConnector(context: AdmittedOperationContext, pin: ConnectorAction): boolean {
   const pins = workerPinnedConnectors(context);
   if (!pins) return false;
   return pins.some(
@@ -306,39 +292,23 @@ export async function previewExternalAction(
     });
     const pin = actionRegistry.resolveConnectorAction(() => catalog, input);
     if (!pin || pin.action.effect !== effect) return null;
-    if (isGeneralConnectorAction(pin)) {
-      const audience = worker ? 'workers' : 'people';
-      if (
-        !pin.connection.audiences[audience] ||
-        isNonPublicWorkerSandboxNetworkHost(new URL(pin.connection.endpoint).hostname)
-      )
+    const audience = worker ? 'workers' : 'people';
+    if (
+      !pin.connection.audiences[audience] ||
+      isNonPublicWorkerSandboxNetworkHost(new URL(pin.connection.endpoint).hostname)
+    )
+      return null;
+    if (pin.authentication.kind === 'header') {
+      const check = connectorGrantCheck(pin, audience);
+      if (!check || !(await inspectConnectorGrantMetadata(dataRoot, pin.key.scope, check)).usable)
         return null;
-      if (pin.authentication.kind === 'header') {
-        const check = connectorGrantCheck(pin, audience);
-        if (!check || !(await inspectConnectorGrantMetadata(dataRoot, pin.key.scope, check)).usable)
-          return null;
-      }
-      const { url, method, headers, targets, body } = prepareGeneralConnectorCall(
-        pin,
-        input.arguments
-      );
-      return {
-        endpoint: pin.connection.endpoint,
-        accountId: pin.connection.accountId,
-        constants: compiledConnectorAction(pin).constants,
-        conditionalWrite: pin.action.openapi.conditionalWrite ?? null,
-        url,
-        method,
-        headers,
-        targets,
-        body,
-      };
     }
-    if (worker || !pin.connection.shopIds) return null;
-    const { url, method, headers, targets, body } = prepareConnectorRead(pin, input.arguments);
+    const { url, method, headers, targets, body } = prepareConnectorCall(pin, input.arguments);
     return {
-      endpoint: connectorOriginForRegion(pin.connection.region),
-      accountId: pin.connection.corporationId,
+      endpoint: pin.connection.endpoint,
+      accountId: pin.connection.accountId,
+      constants: compiledConnectorAction(pin).constants,
+      conditionalWrite: pin.action.openapi.conditionalWrite ?? null,
       url,
       method,
       headers,
@@ -410,8 +380,8 @@ export async function previewExternalAction(
   return { endpoint, headers, toolName, accountId: null };
 }
 
-function compiledConnectorAction(pin: GeneralConnectorAction) {
-  return compileGeneralConnector({
+function compiledConnectorAction(pin: ConnectorAction) {
+  return compileConnectorDeclaration({
     kind: 'http-openapi',
     authentication: pin.authentication,
     ...(pin.connectionFields.length > 0 ? { connectionFields: [...pin.connectionFields] } : {}),
@@ -422,34 +392,22 @@ function compiledConnectorAction(pin: GeneralConnectorAction) {
 function describeConnectorAction(
   pin: ConnectorAction
 ): ResolvedConnectorPersonAction['description'] {
-  if (isGeneralConnectorAction(pin)) {
-    const compiledAction = compiledConnectorAction(pin);
-    const input = toJsonValue(compiledAction.callerInputSchema) as Record<string, JsonValue>;
-    const output = compiledAction.emptyBody
-      ? ({ kind: 'empty' as const } as const)
-      : (toJsonValue(compiledAction.outputSchema ?? {}) as Record<string, JsonValue>);
-    return {
-      key: pin.key,
-      version: pin.version,
-      bindingRevision: pin.bindingRevision,
-      purpose: pin.action.purpose,
-      effect: pin.action.effect,
-      inputSummary: inputSummaryFromJsonSchema(compiledAction.callerInputSchema),
-      input,
-      output,
-      externallyInfluenced: true,
-      ...(pin.action.effect === 'write' ? { requiresApproval: true } : {}),
-    };
-  }
+  const compiledAction = compiledConnectorAction(pin);
+  const input = toJsonValue(compiledAction.callerInputSchema) as Record<string, JsonValue>;
+  const output = compiledAction.emptyBody
+    ? ({ kind: 'empty' as const } as const)
+    : (toJsonValue(compiledAction.outputSchema ?? {}) as Record<string, JsonValue>);
   return {
     key: pin.key,
     version: pin.version,
     bindingRevision: pin.bindingRevision,
     purpose: pin.action.purpose,
     effect: pin.action.effect,
-    inputSummary: Object.keys(pin.action.input.properties).slice(0, 128),
-    input: pin.action.input,
-    output: pin.action.output,
+    inputSummary: inputSummaryFromJsonSchema(compiledAction.callerInputSchema),
+    input,
+    output,
+    externallyInfluenced: true,
+    ...(pin.action.effect === 'write' ? { requiresApproval: true } : {}),
   };
 }
 
@@ -571,15 +529,9 @@ export function externalTarget(
           scope: resolved.pin.key.scope,
           sourceId: resolved.pin.key.entryId,
           connection: resolved.pin.connection,
-          authentication: isGeneralConnectorAction(resolved.pin)
-            ? resolved.pin.authentication
-            : { kind: 'signature' },
-          endpoint: isGeneralConnectorAction(resolved.pin)
-            ? resolved.pin.connection.endpoint
-            : connectorOriginForRegion(resolved.pin.connection.region),
-          accountId: isGeneralConnectorAction(resolved.pin)
-            ? resolved.pin.connection.accountId
-            : null,
+          authentication: resolved.pin.authentication,
+          endpoint: resolved.pin.connection.endpoint,
+          accountId: resolved.pin.connection.accountId,
         }
       : {
           origin: 'mcp' as const,
@@ -618,31 +570,26 @@ async function resolveConnector(
   context: AdmittedOperationContext
 ): Promise<ResolvedConnectorPersonAction | null> {
   const worker = isWorkerConnectorActionCaller(context);
-  if (isGeneralConnectorAction(pin)) {
-    if (worker && !workerTurnPinsConnector(context, pin)) return null;
-    const grant = await inspectGeneralConnectorGrant(
-      runtime.dataRoot,
-      runtime.vault,
-      pin,
-      worker ? 'workers' : 'people'
-    );
-    if (!grant.usable) return null;
-    const credentials: CredentialPin[] = [];
-    if (pin.authentication.kind === 'header') {
-      if (!grant.grantId || !grant.referenceId || !grant.field || grant.secretVersion === null)
-        return null;
-      credentials.push({
-        grantId: grant.grantId,
-        referenceId: grant.referenceId,
-        field: grant.field,
-        secretVersion: grant.secretVersion,
-      });
-    }
-    return { pin, credentials, description: describeConnectorAction(pin) };
+  if (worker && !workerTurnPinsConnector(context, pin)) return null;
+  const grant = await inspectConnectorGrant(
+    runtime.dataRoot,
+    runtime.vault,
+    pin,
+    worker ? 'workers' : 'people'
+  );
+  if (!grant.usable) return null;
+  const credentials: CredentialPin[] = [];
+  if (pin.authentication.kind === 'header') {
+    if (!grant.grantId || !grant.referenceId || !grant.field || grant.secretVersion === null)
+      return null;
+    credentials.push({
+      grantId: grant.grantId,
+      referenceId: grant.referenceId,
+      field: grant.field,
+      secretVersion: grant.secretVersion,
+    });
   }
-  if (worker || !runtime.vault || pin.connection.shopIds === undefined) return null;
-  const credentials = await inspectServerConnectorGrants(runtime.dataRoot, runtime.vault, pin);
-  return credentials && { pin, credentials, description: describeConnectorAction(pin) };
+  return { pin, credentials, description: describeConnectorAction(pin) };
 }
 
 async function visible(
@@ -1225,7 +1172,7 @@ export async function executeMcpActionWrite(
   }
 }
 
-/** Executes one pinned Server HTTP Connector read (legacy signature or general OpenAPI subset). */
+/** Executes one pinned Server HTTP-OpenAPI connector read. */
 export async function executeConnectorActionRead(
   runtime: ExternalActionRuntime,
   input: OperationInput<'action.read'> & { readonly key: ConnectorKey },
@@ -1236,38 +1183,14 @@ export async function executeConnectorActionRead(
   if (!isPerson && !isWorker) throw externalActionNotFound();
   if (input.key.scope.kind !== 'server') throw externalActionNotFound();
   const resolved = await findPinnedConnectorAction(runtime, input, context);
-  if (!resolved) throw externalActionNotFound();
+  if (!resolved || resolved.pin.action.effect !== 'read') throw externalActionNotFound();
   const { pin } = resolved;
+  const audience = isWorker ? 'workers' : 'people';
+  const expectedVersion = resolved.credentials[0]?.secretVersion;
 
-  if (isGeneralConnectorAction(pin)) {
-    if (pin.action.effect !== 'read') throw externalActionNotFound();
-    return await executeGeneralConnectorRead(
-      runtime,
-      pin,
-      input,
-      context,
-      isWorker ? 'workers' : 'people',
-      resolved.credentials[0]?.secretVersion
-    );
-  }
-  if (!isPerson) throw externalActionNotFound();
-  if (!runtime.vault) {
-    throw new OperationError('action_unavailable', 'Vault backend is unavailable.', 503);
-  }
-  return await executeLegacyConnectorRead(runtime, pin, input, context);
-}
-
-async function executeGeneralConnectorRead(
-  runtime: ExternalActionRuntime,
-  pin: GeneralConnectorAction,
-  input: OperationInput<'action.read'> & { readonly key: ConnectorKey },
-  context: AdmittedOperationContext,
-  audience: 'people' | 'workers',
-  expectedVersion: number | undefined
-): Promise<OperationOutput<'action.read'>> {
-  let prepared: ReturnType<typeof prepareGeneralConnectorCall>;
+  let prepared: ReturnType<typeof prepareConnectorCall>;
   try {
-    prepared = prepareGeneralConnectorCall(pin, input.arguments);
+    prepared = prepareConnectorCall(pin, input.arguments);
   } catch (error) {
     throw new OperationError('validation_failed', 'Invalid connector Action arguments.', 400, {
       cause: error,
@@ -1303,7 +1226,7 @@ async function executeGeneralConnectorRead(
 
   let recorded = false;
   try {
-    const credentials = await openGeneralConnectorCredentials(runtime.dataRoot, runtime.vault, {
+    const credentials = await openConnectorCredentials(runtime.dataRoot, runtime.vault, {
       workspaceId: input.workspaceId,
       pin,
       expectedVersion,
@@ -1358,7 +1281,7 @@ async function executeGeneralConnectorRead(
     };
   } catch (error) {
     if (recorded) throw error;
-    if (error instanceof GeneralConnectorCallError) {
+    if (error instanceof ConnectorCallError) {
       const status = error.outcome === 'precondition_failed' ? 'failed' : error.outcome;
       await finishCapabilityCallOffMain(owner, {
         callId: started.id,
@@ -1398,7 +1321,7 @@ async function executeGeneralConnectorRead(
 }
 
 /**
- * Executes one pinned mutating general HTTP-OpenAPI connector Action with an atomic
+ * Executes one pinned mutating HTTP-OpenAPI connector Action with an atomic
  * `capability_calls` receipt (`openkit.action/receipt`) so lost or partial writes stay unknown
  * across restart and never resend.
  */
@@ -1414,19 +1337,15 @@ export async function executeConnectorActionWrite(
   if (!isPerson && !isWorker) throw externalActionNotFound();
   if (input.key.scope.kind !== 'server') throw externalActionNotFound();
   const resolved = await findPinnedConnectorAction(runtime, input, context);
-  if (
-    !resolved ||
-    !isGeneralConnectorAction(resolved.pin) ||
-    resolved.pin.action.effect !== 'write'
-  ) {
+  if (!resolved || resolved.pin.action.effect !== 'write') {
     throw externalActionNotFound();
   }
   const pin = resolved.pin;
   const audience = isWorker ? 'workers' : 'people';
 
-  let prepared: ReturnType<typeof prepareGeneralConnectorCall>;
+  let prepared: ReturnType<typeof prepareConnectorCall>;
   try {
-    prepared = prepareGeneralConnectorCall(pin, input.arguments);
+    prepared = prepareConnectorCall(pin, input.arguments);
   } catch (error) {
     throw new OperationError('validation_failed', 'Invalid connector Action arguments.', 400, {
       cause: error,
@@ -1440,7 +1359,7 @@ export async function executeConnectorActionWrite(
   };
   const lineage = context.kind === 'worker' ? context.lineage : undefined;
   const callId = allocateEntityId('cap');
-  const credentials = await openGeneralConnectorCredentials(runtime.dataRoot, runtime.vault, {
+  const credentials = await openConnectorCredentials(runtime.dataRoot, runtime.vault, {
     workspaceId: input.workspaceId,
     pin,
     expectedVersion: resolved.credentials[0]?.secretVersion,
@@ -1575,9 +1494,9 @@ export async function executeConnectorActionWrite(
   } catch (error) {
     if (finishing) throw error;
     const isPreconditionFailed =
-      error instanceof GeneralConnectorCallError && error.outcome === 'precondition_failed';
+      error instanceof ConnectorCallError && error.outcome === 'precondition_failed';
     const isDeniedBeforeContact =
-      error instanceof GeneralConnectorCallError &&
+      error instanceof ConnectorCallError &&
       error.stage === 'admission' &&
       error.outcome === 'denied';
     const terminalStatus = isPreconditionFailed || isDeniedBeforeContact ? 'failed' : 'unknown';
@@ -1611,147 +1530,5 @@ export async function executeConnectorActionWrite(
     );
   } finally {
     activeWriteKeys.delete(inFlightKey);
-  }
-}
-
-async function executeLegacyConnectorRead(
-  runtime: ExternalActionRuntime,
-  pin: LegacyConnectorAction,
-  input: OperationInput<'action.read'> & { readonly key: ConnectorKey },
-  context: AdmittedOperationContext
-): Promise<OperationOutput<'action.read'>> {
-  const vault = runtime.vault!;
-
-  let prepared: ReturnType<typeof prepareConnectorRead>;
-  try {
-    prepared = prepareConnectorRead(pin, input.arguments);
-  } catch (error) {
-    throw new OperationError('validation_failed', 'Invalid connector Action arguments.', 400, {
-      cause: error,
-    });
-  }
-
-  const owner = {
-    scope: 'workspace' as const,
-    dataRoot: runtime.dataRoot,
-    workspaceId: input.workspaceId,
-  };
-  const started = await startCapabilityCallOffMain(owner, {
-    callId: allocateEntityId('cap'),
-    ...actionHistory(context),
-    context: {
-      workspaceId: input.workspaceId,
-      authorityActor: context.actorRef,
-      ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
-      ...(context.authentication === undefined ? {} : { authentication: context.authentication }),
-      threadId: context.actionAudit?.threadId ?? null,
-      turnId: context.actionAudit?.turnId ?? null,
-      agentId: null,
-      launchId: null,
-      packageSnapshotId: null,
-      family: 'mcp',
-      operation: 'action.read',
-      capabilityId: `connector.${pin.key.entryId}`,
-      serviceRef: pin.key.entryId,
-      redactionClass: 'metadata-only',
-    },
-  });
-
-  /** Loads current allowed shop IDs off-Main, failing closed if binding, grants, or admission changed. */
-  const refreshAllowedShopIds = async (): Promise<ReadonlySet<string> | null> => {
-    try {
-      await context.recheckAdmission?.();
-      const catalog = await readServerCatalogOffMain(
-        runtime.dataRoot,
-        context.caller,
-        context.signal,
-        { confirmedTargetKinds: ['connector'] }
-      );
-      if (!actionRegistry.connectorStillBound(() => catalog, pin)) return null;
-      if (!(await inspectServerConnectorGrants(runtime.dataRoot, vault, pin))) return null;
-      const entry = catalog.connectors?.entries.find((item) => item.id === pin.key.entryId);
-      const connection = entry?.binding?.connection;
-      const shopIds =
-        connection && !isGeneralConnectorConnection(connection) ? connection.shopIds : undefined;
-      return shopIds ? new Set(shopIds) : null;
-    } catch {
-      return null;
-    }
-  };
-
-  try {
-    const credentials = await openConnectorActionCredentials(runtime.dataRoot, vault, {
-      workspaceId: input.workspaceId,
-      pin,
-      callId: started.id,
-      actor: context.actorRef,
-      ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
-    });
-
-    let latestShopIds = await refreshAllowedShopIds();
-    const exchangeFn = runtime.connectorExchange ?? globalThis.fetch;
-    let exchangeEntered = false;
-    const dispatched = await prepared.dispatch({
-      appKey: credentials.appKey,
-      secretKey: credentials.secretKey,
-      signal: context.signal ?? new AbortController().signal,
-      currentShopIds: () => latestShopIds,
-      exchange: async (request) => {
-        exchangeEntered = true;
-        const response = await exchangeFn(request);
-        // Refresh current shop audience, binding, and grants off-Main before disclosure release.
-        latestShopIds = await refreshAllowedShopIds();
-        return response;
-      },
-    });
-
-    if (exchangeEntered) {
-      await credentials.delivered();
-    }
-    const now = new Date().toISOString();
-    await finishCapabilityCallOffMain(owner, {
-      callId: started.id,
-      status: 'succeeded',
-      errorCode: null,
-      usage: { call: started, ...mcpToolContactUsage(now) },
-      now,
-    });
-    return { result: toJsonValue(dispatched.result), externallyInfluenced: true };
-  } catch (error) {
-    if (error instanceof ConnectorReadError) {
-      await finishCapabilityCallOffMain(owner, {
-        callId: started.id,
-        status: error.outcome,
-        errorCode: `connector_read_${error.outcome}`,
-      }).catch(() => undefined);
-      if (error.outcome === 'unknown') {
-        throw new OperationError('outcome_unknown', error.message, 503, {
-          details: { capabilityCallId: started.id, traceId: error.traceId },
-          cause: error,
-        });
-      }
-      if (error.outcome === 'denied') {
-        throw new OperationError(
-          'not_found',
-          'Action not found. Search again for the Actions that you may call now.',
-          404,
-          { cause: error }
-        );
-      }
-      throw new OperationError('connector_read_failed', error.message, 502, {
-        details: { capabilityCallId: started.id, traceId: error.traceId },
-        cause: error,
-      });
-    }
-    logRedactedErrorCause('action.connector.read-failed', error, {});
-    await finishCapabilityCallOffMain(owner, {
-      callId: started.id,
-      status: error instanceof OperationError && error.status === 404 ? 'denied' : 'failed',
-      errorCode: error instanceof OperationError ? error.code : 'connector_read_failed',
-    }).catch(() => undefined);
-    if (error instanceof OperationError) throw error;
-    throw new OperationError('connector_read_failed', 'Connector read failed.', 502, {
-      cause: error,
-    });
   }
 }

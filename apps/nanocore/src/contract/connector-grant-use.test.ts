@@ -1,15 +1,15 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import type {
-  GeneralConnectorAction,
-  GeneralConnectorConnection,
-  GeneralConnectorDeclaration,
+  ConnectorAction,
+  ConnectorConnection,
+  ConnectorDeclaration,
 } from '@openkit/config-schema/action-declaration';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, expect, it } from 'vitest';
 import {
-  inspectGeneralConnectorGrant,
-  openGeneralConnectorCredentials,
+  inspectConnectorGrant,
+  openConnectorCredentials,
 } from '../runtime/team-tool-credentials.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
@@ -19,7 +19,7 @@ import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 afterAll(disposeCores);
 
 const authentication = { kind: 'header', headerName: 'Authorization', scheme: 'bearer' } as const;
-const declaration: GeneralConnectorDeclaration = {
+const declaration: ConnectorDeclaration = {
   kind: 'http-openapi',
   authentication,
   connectionFields: [{ name: 'org', required: true, maxLength: 64 }],
@@ -123,12 +123,12 @@ it('A-VLT-3/32/33: both audiences require their own exact issued connection at s
   const people = await issue('people');
   const workers = await issue('workers');
   expect(workers).not.toBe(people);
-  const connection: GeneralConnectorConnection = {
+  const connection: ConnectorConnection = {
     ...target,
     audiences: { people: true, workers: true },
     grants: { people: { secret: people }, workers: { secret: workers } },
   };
-  const select = (value: GeneralConnectorConnection) =>
+  const select = (value: ConnectorConnection) =>
     core.call(
       'administration.connector-select',
       {
@@ -166,7 +166,7 @@ it('A-VLT-3/32/33: both audiences require their own exact issued connection at s
   const vault = createVaultUnlockState({ dataRoot });
   await vault.unlock({ keyFilePath });
   try {
-    const pin: GeneralConnectorAction = {
+    const pin: ConnectorAction = {
       kind: 'http-openapi',
       key: { origin: 'connector', scope: catalogScope, entryId, actionId: 'lookup' },
       version: versionDigest,
@@ -179,10 +179,10 @@ it('A-VLT-3/32/33: both audiences require their own exact issued connection at s
       action: declaration.actions[0]!,
     };
     for (const audience of ['people', 'workers'] as const) {
-      const inspect = (value: GeneralConnectorConnection) =>
-        inspectGeneralConnectorGrant(dataRoot, vault, { ...pin, connection: value }, audience);
-      const use = (value: GeneralConnectorConnection) =>
-        openGeneralConnectorCredentials(dataRoot, vault, {
+      const inspect = (value: ConnectorConnection) =>
+        inspectConnectorGrant(dataRoot, vault, { ...pin, connection: value }, audience);
+      const use = (value: ConnectorConnection) =>
+        openConnectorCredentials(dataRoot, vault, {
           pin: { ...pin, connection: value },
           audience,
           callId: allocateEntityId('cap'),
@@ -237,7 +237,7 @@ it('A-VLT-3/32/33: review names only a verified Vault field, independently of th
       connectionValues: { org: 'shop' },
       workspaceIds: [workspaceId],
     };
-    const check = async (grants: GeneralConnectorConnection['grants'], proposed = declaration) =>
+    const check = async (grants: ConnectorConnection['grants'], proposed = declaration) =>
       ok(
         await core.call(
           'action.connector-check',

@@ -53,7 +53,19 @@ import {
 } from '@openkit/storage';
 import { applyEdits, modify } from 'jsonc-parser';
 import { ZodError } from 'zod';
-import { parseLoadedResourceCatalogText } from '../catalog/resource-catalog.js';
+import {
+  parseLoadedResourceCatalogText,
+  projectEffectiveWorkspaceMcpCatalog,
+} from '../catalog/resource-catalog.js';
+import {
+  readSupplyCatalogDocumentInTx,
+  supplyCatalogKindDescriptor,
+} from '../catalog/supply-catalog-sql.js';
+import { projectSupplyToolResetInTx } from '../catalog/supply-copy.js';
+import { classifyDataRootConfigAuthority } from '../config/boot-config.js';
+import { workspaceDataSourcesKindDescriptor } from '../config/config-kind-descriptors.js';
+import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
+import { readConfigHeadInTx } from '../config/config-spine-sql.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import { creationManagedKnowledgeMount, readKnowledgeMounts } from '../config/knowledge-base.js';
 import {
@@ -180,6 +192,7 @@ import type {
   FileWorkerNotebookValidation,
   FileWorkerReply,
   FileWorkerRequest,
+  FileWorkerRestoredWorkspaceSqlConfigResult,
   FileWorkerStoredNotebook,
   FileWorkerStoredNotebookPage,
   FileWorkerSyncWorkspaceConfigResult,
@@ -188,10 +201,13 @@ import type {
 import {
   findUnsupportedWorkspaceRecord,
   readDataRootLayoutMarker,
+  workspaceGenerationPath,
   workspaceLiveDir,
 } from './fs-layout.js';
 import { readImmutableContentBytes } from './immutable-content-read.js';
+import { withPrivateReadOnlyDatabase } from './migrate.js';
 import { atomicWrite, syncInstalledFile } from './stored-trees.js';
+import { readWorkspaceIdentityInTx } from './workspace-identity-read.js';
 import {
   editWorkspaceSettings,
   readWorkspaceSettings,
@@ -626,6 +642,138 @@ function readWorkspaceConfigFilesSync(input: {
     dataSources,
     resourceCatalog,
   };
+}
+
+/**
+ * Reads the restored Workspace's active SQLite `workspace.settings/default`,
+ * `workspace.data-sources/default`, and validates `supply.catalog/default` off-Main from the exact
+ * placed generation database while the Storage Worker holds `withWorkspaceFreeze` (`537b87c3`).
+ * Never accepts arbitrary paths and returns only the typed configuration documents needed to
+ * install the live `RuntimeConfigSnapshot`.
+ */
+async function readRestoredWorkspaceSqlConfigAsync(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly generation: number;
+}): Promise<FileWorkerRestoredWorkspaceSqlConfigResult> {
+  const workspaceId = WorkspaceIdSchema.parse(input.workspaceId);
+  if (!Number.isSafeInteger(input.generation) || input.generation < 1) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Restored Workspace SQLite configuration read requires a valid positive generation.'
+    );
+  }
+  const liveRoot = workspaceLiveDir(input.dataRoot, workspaceId);
+  assertCanonicalDirectory(liveRoot);
+  const dbPath = workspaceGenerationPath(liveRoot, workspaceId, input.generation);
+  try {
+    return await withPrivateReadOnlyDatabase(dbPath, (tx) => {
+      const readSql: ConfigSqlHandle = {
+        get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+          tx.get<T>(sql, ...params),
+        all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+          tx.all<T>(sql, ...params),
+        run: () => {
+          throw new WorkerTaskError(
+            'recovery_required',
+            'Restored Workspace SQLite configuration read is read-only.'
+          );
+        },
+      };
+      const identity = readWorkspaceIdentityInTx(tx, workspaceId);
+      if (!identity || !identity.settingsHead) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Restored Workspace ${workspaceId} is missing an active SQLite identity or workspace.settings/default head.`
+        );
+      }
+      const settingsHead = identity.settingsHead;
+      const dataSourcesHead = readConfigHeadInTx(readSql, workspaceDataSourcesKindDescriptor, {
+        scopeKind: 'workspace',
+        ownerId: workspaceId,
+        kind: 'workspace.data-sources',
+        instanceId: 'default',
+      });
+      if (dataSourcesHead && (dataSourcesHead.removed || !dataSourcesHead.document)) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Restored Workspace ${workspaceId} has an invalid SQLite workspace.data-sources/default head.`
+        );
+      }
+      const supplyProjection = projectSupplyToolResetInTx(tx, {
+        kind: 'workspace',
+        workspaceId,
+      });
+      if (!supplyProjection.available) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Restored Workspace ${workspaceId} has an unreadable SQLite supply.catalog/default head.`
+        );
+      }
+      const supplyHead = readConfigHeadInTx(readSql, supplyCatalogKindDescriptor, {
+        scopeKind: 'workspace',
+        ownerId: workspaceId,
+        kind: 'supply.catalog',
+        instanceId: 'default',
+      });
+      if (supplyHead && (supplyHead.removed || !supplyHead.document)) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Restored Workspace ${workspaceId} has an invalid SQLite supply.catalog/default head.`
+        );
+      }
+      let workspaceMcpCatalog: FileWorkerRestoredWorkspaceSqlConfigResult['workspaceMcpCatalog'] =
+        null;
+      if (supplyHead?.document) {
+        const resourceCatalog = readSupplyCatalogDocumentInTx(readSql, {
+          kind: 'workspace',
+          workspaceId,
+        });
+        const bindings = new Map(
+          resourceCatalog.mcp.bindings.map(({ entryId, revision }) => [entryId, revision])
+        );
+        const entryIdentities = new Map(
+          resourceCatalog.mcp.entries.map(({ id, availability, currentVersionDigest }) => [
+            id,
+            { availability, currentVersionDigest, bindingRevision: bindings.get(id) ?? null },
+          ])
+        );
+        workspaceMcpCatalog = {
+          revisionId: supplyHead.revisionId,
+          documentDigest: supplyHead.documentDigest,
+          catalog: projectEffectiveWorkspaceMcpCatalog(resourceCatalog),
+          entryIdentities,
+        };
+      }
+      return {
+        workspaceId,
+        workspaceName: identity.name,
+        generation: input.generation,
+        workspaceSettings: {
+          revisionId: settingsHead.revisionId,
+          documentDigest: settingsHead.documentDigest,
+          document: settingsHead.document,
+        },
+        workspaceDataSources: dataSourcesHead?.document
+          ? {
+              revisionId: dataSourcesHead.revisionId,
+              documentDigest: dataSourcesHead.documentDigest,
+              document: dataSourcesHead.document,
+            }
+          : null,
+        workspaceMcpCatalog,
+      };
+    });
+  } catch (error) {
+    if (error instanceof WorkerTaskError) throw error;
+    throw new WorkerTaskError(
+      'recovery_required',
+      error instanceof Error
+        ? error.message
+        : `Restored Workspace ${workspaceId} SQLite configuration could not be read.`,
+      { cause: error }
+    );
+  }
 }
 
 /**
@@ -1073,88 +1221,19 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
     }
 
     case 'ensure-workspace-kb-config': {
-      const { workspaceRoot, workspaceId, preferredKnowledgeBaseId } = request;
-      const configPath = join(workspaceRoot, 'config', 'workspace.jsonc');
-      const repoPath = join(workspaceRoot, 'knowledge', 'notebook.git');
-      if (!existsSync(configPath)) {
-        const kbId =
-          preferredKnowledgeBaseId !== undefined
-            ? KnowledgeBaseIdSchema.parse(preferredKnowledgeBaseId)
-            : allocateEntityId('kb');
-        const configDir = dirname(configPath);
-        mkdirSync(configDir, { recursive: true, mode: 0o700 });
-        const document = writeRetainedV1({
-          workspace: {
-            name: workspaceId,
-            defaultKnowledgeBaseId: kbId,
-            knowledgeMounts: [creationManagedKnowledgeMount(kbId)],
-          },
-        });
-        atomicWrite(configPath, `${JSON.stringify(document, null, 2)}\n`);
-        syncCanonicalDirectory(configDir);
-        return { knowledgeBaseId: kbId };
-      }
-      const raw = readCanonicalTextFile(configPath);
-      const parsed = readRetainedV1(parseJsoncObject(raw, configPath), (record) =>
-        WorkspaceConfigSchema.parse(record)
-      );
-      const existingId = parsed.workspace.defaultKnowledgeBaseId;
-      const existingMounts = parsed.workspace.knowledgeMounts;
-      if (existingId !== undefined) {
-        const retained = KnowledgeBaseIdSchema.parse(existingId);
-        if (existingMounts !== undefined) {
-          return { knowledgeBaseId: retained };
-        }
-        const sourcesRoot = join(workspaceRoot, 'sources');
-        const hasLegacySources = existsSync(sourcesRoot) && readdirSync(sourcesRoot).length > 0;
-        if (existsSync(repoPath) || hasLegacySources) {
-          throw new WorkerTaskError(
-            'recovery_required',
-            'Orphaned Knowledge storage without mounts.'
-          );
-        }
-        const mounted = applyEdits(
-          raw,
-          modify(raw, ['workspace', 'knowledgeMounts'], [creationManagedKnowledgeMount(retained)], {
-            formattingOptions: { insertSpaces: true, tabSize: 2 },
-          })
-        );
-        readRetainedV1(parseJsoncObject(mounted, configPath), (record) =>
-          WorkspaceConfigSchema.parse(record)
-        );
-        atomicWrite(configPath, mounted);
-        syncCanonicalDirectory(dirname(configPath));
-        return { knowledgeBaseId: retained };
-      }
-      const sourcesRoot = join(workspaceRoot, 'sources');
-      const hasLegacySources = existsSync(sourcesRoot) && readdirSync(sourcesRoot).length > 0;
-      if (existsSync(repoPath) || hasLegacySources) {
+      const { workspaceRoot, preferredKnowledgeBaseId } = request;
+      const dataRoot = dirname(dirname(workspaceRoot));
+      const rootAuthority = classifyDataRootConfigAuthority(dataRoot);
+      if (rootAuthority !== 's2-sqlite') {
         throw new WorkerTaskError(
           'recovery_required',
-          'Orphaned Knowledge storage without defaultKnowledgeBaseId.'
+          'This Data Root comes from an earlier release. This release supports a fresh install only. Nothing was changed. Install a fresh Data Root, or restore only a whole-Server backup made by this release.'
         );
       }
       const kbId =
         preferredKnowledgeBaseId !== undefined
           ? KnowledgeBaseIdSchema.parse(preferredKnowledgeBaseId)
           : allocateEntityId('kb');
-      const bound = applyEdits(
-        raw,
-        modify(raw, ['workspace', 'defaultKnowledgeBaseId'], kbId, {
-          formattingOptions: { insertSpaces: true, tabSize: 2 },
-        })
-      );
-      const updated = applyEdits(
-        bound,
-        modify(bound, ['workspace', 'knowledgeMounts'], [creationManagedKnowledgeMount(kbId)], {
-          formattingOptions: { insertSpaces: true, tabSize: 2 },
-        })
-      );
-      readRetainedV1(parseJsoncObject(updated, configPath), (record) =>
-        WorkspaceConfigSchema.parse(record)
-      );
-      atomicWrite(configPath, updated);
-      syncCanonicalDirectory(dirname(configPath));
       return { knowledgeBaseId: kbId };
     }
 
@@ -1954,6 +2033,10 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
 
     case 'read-workspace-config-files': {
       return readWorkspaceConfigFilesSync(request);
+    }
+
+    case 'read-restored-workspace-sql-config': {
+      return await readRestoredWorkspaceSqlConfigAsync(request);
     }
 
     case 'prepare-backup-download-stream': {

@@ -2,12 +2,12 @@ import {
   ActionIdSchema,
   ActionObjectSchema,
   CatalogScopeSchema,
+  ConnectorAuthSchema,
+  ConnectorConnectionSchema,
+  ConnectorDeclarationSchema,
   ConnectorDigestSchema,
+  ConnectorEndpointSchema,
   ConnectorIdSchema,
-  GeneralConnectorAuthSchema,
-  GeneralConnectorConnectionSchema,
-  GeneralConnectorDeclarationSchema,
-  GeneralConnectorEndpointSchema,
 } from '@openkit/config-schema/action-declaration';
 import {
   WorkspaceMcpServerIdSchema,
@@ -88,7 +88,7 @@ const authority = z
   .optional();
 const mcpDescribeInputSchema = z.record(z.string(), z.json());
 const mcpDescribeOutputSchema = z.strictObject({ kind: z.literal('mcp-content') });
-const generalConnectorOutputSchema = z.union([
+const connectorOutputSchema = z.union([
   z.record(z.string(), z.json()),
   z.strictObject({ kind: z.literal('empty') }),
 ]);
@@ -117,20 +117,20 @@ export const ACTION_OPERATION_DEFINITIONS = {
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
     policyOperation: 'action.discover',
     description:
-      'Compile and check one general HTTP-OpenAPI connector proposal without storing, contacting the external system, or granting access.',
+      'Compile and check one HTTP-OpenAPI connector proposal without storing, contacting the external system, or granting access.',
     inputSchema: z.strictObject({
       workspaceId: WorkspaceIdSchema,
       entryId: ConnectorIdSchema,
-      endpoint: GeneralConnectorEndpointSchema,
-      declaration: GeneralConnectorDeclarationSchema,
-      connection: GeneralConnectorConnectionSchema.optional(),
+      endpoint: ConnectorEndpointSchema,
+      declaration: ConnectorDeclarationSchema,
+      connection: ConnectorConnectionSchema.optional(),
     }),
     outputSchema: z.strictObject({
       proposalDigest: ConnectorDigestSchema,
       declarationDigest: ConnectorDigestSchema,
       entryId: ConnectorIdSchema,
-      endpoint: GeneralConnectorEndpointSchema,
-      authentication: GeneralConnectorAuthSchema,
+      endpoint: ConnectorEndpointSchema,
+      authentication: ConnectorAuthSchema,
       catalogRevision: z.int().nonnegative().nullable(),
       policyWrites: z.int().nonnegative().nullable(),
       summary: z.string(),
@@ -140,16 +140,16 @@ export const ACTION_OPERATION_DEFINITIONS = {
           actionId: ActionIdSchema,
           name: z.string(),
           value: z.string(),
-          endpoint: GeneralConnectorEndpointSchema,
+          endpoint: ConnectorEndpointSchema,
         })
       ),
       currentSelection: z
         .strictObject({
           versionDigest: ConnectorDigestSchema,
           bindingRevision: z.int().nonnegative(),
-          endpoint: GeneralConnectorEndpointSchema,
-          accountId: GeneralConnectorConnectionSchema.shape.accountId,
-          audiences: GeneralConnectorConnectionSchema.shape.audiences,
+          endpoint: ConnectorEndpointSchema,
+          accountId: ConnectorConnectionSchema.shape.accountId,
+          audiences: ConnectorConnectionSchema.shape.audiences,
         })
         .nullable(),
       diff: z.array(z.record(z.string(), z.json())),
@@ -191,7 +191,7 @@ export const ACTION_OPERATION_DEFINITIONS = {
       summary.extend({
         authority,
         requiresApproval: z.boolean().optional(),
-        key: z.discriminatedUnion('origin', [connectorKey, appKey]),
+        key: appKey,
         input: ActionObjectSchema,
         output: ActionObjectSchema,
       }),
@@ -199,7 +199,7 @@ export const ACTION_OPERATION_DEFINITIONS = {
         authority,
         key: connectorKey,
         input: mcpDescribeInputSchema,
-        output: generalConnectorOutputSchema,
+        output: connectorOutputSchema,
         externallyInfluenced: z.literal(true),
         requiresApproval: z.boolean().optional(),
       }),

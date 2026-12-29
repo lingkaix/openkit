@@ -55,6 +55,7 @@ import {
   parseLoadedResourceCatalogText,
   projectEffectiveWorkspaceMcpCatalog,
 } from '../catalog/resource-catalog.js';
+import { projectCommittedSupplyMcpSnapshot } from '../catalog/supply-catalog-sql.js';
 import { carryWorkerImageNotices } from '../diagnostics/setup.js';
 import {
   assertConfiguredModelsHaveKnownContext,
@@ -67,6 +68,7 @@ import {
 import type { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import { officialProviderBaseUrl } from '../llm/stock-providers.js';
 import { LISTENER_TLS_PLAN_PATH, type NativeTlsReloadCheck } from '../native-listener-tls.js';
+import { OperationError } from '../operation-error-core.js';
 import { type CompiledServerPolicy, compileServerPolicy } from '../policy/admitted-document.js';
 import { registerCompiledPolicyDocument } from '../policy/compiled-policy.js';
 import type { ProviderDiagnosticsSnapshot } from '../providers/diagnostics.js';
@@ -75,15 +77,15 @@ import { type ProviderCredentialConfigured, ProviderRegistry } from '../provider
 import { fileWorkerReadConfigTree } from '../storage/file-worker-client.js';
 import { parseAgentManifestsFromEntries } from './agents-loader.js';
 import {
+  assertEarlierReleaseRootRefused,
   type BootProcessEnv,
-  classifyDataRootConfigAuthority,
   type DataRootConfigAuthority,
   loadBootConfig,
   type ResolvedBootConfig,
 } from './boot-config.js';
 import { type CommittedConfigRevisionRef, configEntityRefKey } from './config-spine-contract.js';
 import { parseJsoncObject } from './jsonc.js';
-import { BootConfigError, type CoreMode, resolveMode } from './mode.js';
+import { BootConfigError, type CoreMode } from './mode.js';
 import { parseModelCatalogFromText } from './model-catalog.js';
 import {
   formatFirstZodIssueJsonPath,
@@ -291,6 +293,7 @@ export type WorkspaceMcpEntryIdentity = Pick<
 
 /** S2 SQLite Workspace standing-configuration snapshot loaded off-Main after a Workspace swap. */
 export interface RecoveredWorkspaceSqlConfig {
+  readonly workspaceName?: string | undefined;
   readonly workspaceSettings: {
     readonly revisionId: string;
     readonly documentDigest: string;
@@ -468,8 +471,20 @@ export interface RuntimeConfigManager {
     key: ConfigEntityKey,
     document: unknown | null,
     removed: boolean,
-    meta?: { readonly revisionId: string; readonly documentDigest: string } | undefined
+    meta?:
+      | {
+          readonly revisionId: string;
+          readonly documentDigest: string;
+          readonly workspaceName?: string | undefined;
+        }
+      | undefined
   ): void;
+  /**
+   * Drops the cached Workspace MCP server catalog and its `supply.catalog/default` committed ref
+   * when post-commit activation cannot confirm the committed SQLite revision, so stale pre-change
+   * authorization never remains active on uncertainty.
+   */
+  invalidateWorkspaceMcpCatalog(workspaceId: string): void;
   /** Installs one exact saved Workspace source catalog without applying any other authored changes. */
   publishWorkspaceSourceCatalog(
     workspaceId: string,
@@ -869,13 +884,8 @@ export interface StartupConfigResolution {
 /**
  * Real NanoCore startup entry point for pre-database boot configuration (S2 §§4.6, 5.4).
  *
- * - On an S2 or unconverted-mixed root (`config/server.jsonc` absent, or `config/boot.jsonc`
- *   present alongside `config/server.jsonc`): delegates strictly to `loadBootConfig`, refusing
- *   unconverted mixed roots and established roots missing explicit mode, and building the initial
- *   snapshot without reading or creating `config/server.jsonc`.
- * - On an unconverted legacy root (`config/server.jsonc` present, `config/boot.jsonc` absent):
- *   preserves §5.4 stopped-only conversion (never auto-converts live) while runtime `config.apply`
- *   and `config.bundle-apply` fail closed so no competing SQLite values can be acquired.
+ * Refuses any Data Root that still carries `config/server.jsonc`, then loads Boot and the
+ * S2 SQLite standing-configuration snapshot. This release never boots a legacy file root.
  */
 export function loadStartupBootAndConfig(options: {
   readonly dataRoot: string;
@@ -884,36 +894,19 @@ export function loadStartupBootAndConfig(options: {
   readonly hasActiveS2Config?: boolean | undefined;
 }): StartupConfigResolution {
   const { dataRoot, env = process.env as BootProcessEnv } = options;
-  const authority = classifyDataRootConfigAuthority(dataRoot, {
-    hasActiveS2Config: options.hasActiveS2Config,
-  });
-  if (authority === 'unconverted-mixed' || authority === 's2-sqlite') {
-    const boot = loadBootConfig({ dataRoot, env });
-    const initialSnapshot = createBootRuntimeConfigSnapshot(
-      dataRoot,
-      boot,
-      options.runtimeConfigOptions
-    );
-    return {
-      authority,
-      mode: boot.launchView.mode,
-      boot,
-      initialSnapshot,
-      s2ConfigActive: true,
-    };
-  }
-  const runtimeOpts = options.runtimeConfigOptions ?? {
-    quarantineMalformedWorkspaceConfig: true,
-    version: 1,
-  };
-  const initialSnapshot = loadRuntimeConfig(dataRoot, runtimeOpts);
-  const mode = resolveMode(env as NodeJS.ProcessEnv, initialSnapshot.openKitConfig);
+  assertEarlierReleaseRootRefused(dataRoot);
+  const boot = loadBootConfig({ dataRoot, env });
+  const initialSnapshot = createBootRuntimeConfigSnapshot(
+    dataRoot,
+    boot,
+    options.runtimeConfigOptions
+  );
   return {
-    authority,
-    mode,
-    boot: null,
+    authority: 's2-sqlite',
+    mode: boot.launchView.mode,
+    boot,
     initialSnapshot,
-    s2ConfigActive: false,
+    s2ConfigActive: true,
   };
 }
 
@@ -1081,7 +1074,7 @@ export function createRuntimeConfigManager(
   let lastReload: RuntimeConfigReloadSummary | null = null;
   let lastFailedReload: RuntimeConfigReloadSummary | null = null;
   let pendingRestart: RuntimeConfigChange[] = [];
-  let s2ConfigActive = Boolean(options.s2ConfigActive);
+  const s2ConfigActive = Boolean(options.s2ConfigActive);
   const authUrlOverridden = Boolean(process.env.BETTER_AUTH_URL);
   const bindOverrides = [
     process.env.OPENKIT_BIND_HOST ? 'OPENKIT_BIND_HOST' : undefined,
@@ -1187,11 +1180,29 @@ export function createRuntimeConfigManager(
     tree: ConfigFileTreeSnapshot,
     mode: RuntimeConfigReloadRequest['mode']
   ) {
-    const candidate = loadRuntimeConfigFromTree(requireDataRoot(options.dataRoot), tree, {
+    const dataRoot = requireDataRoot(options.dataRoot);
+    const rawCandidate = loadRuntimeConfigFromTree(dataRoot, tree, {
       version: current.version + 1,
       subscriptionAccounts: options.subscriptionAccounts,
       providerCredentialConfigured: options.providerCredentialConfigured,
     });
+    const sqliteMcpCatalogs = current.workspaceMcpServerCatalogs.filter((entry) =>
+      entry.path.startsWith('sqlite://')
+    );
+    const candidate =
+      sqliteMcpCatalogs.length === 0
+        ? rawCandidate
+        : createRuntimeConfigSnapshot({
+            ...rawCandidate,
+            dataRoot,
+            workspaceMcpServerCatalogs: [
+              ...rawCandidate.workspaceMcpServerCatalogs.filter(
+                (entry) => !sqliteMcpCatalogs.some((s) => s.workspaceId === entry.workspaceId)
+              ),
+              ...sqliteMcpCatalogs,
+            ],
+            committedConfigRefs: current.committedConfigRefs,
+          });
     return planCandidateSnapshot(candidate, mode);
   }
 
@@ -1304,7 +1315,6 @@ export function createRuntimeConfigManager(
       });
     },
     publishCommittedConfigRevision: (key, document, removed, meta) => {
-      s2ConfigActive = true;
       const dataRoot = options.dataRoot;
       const now = new Date().toISOString();
       const nextRefs = new Map(current.committedConfigRefs);
@@ -1317,31 +1327,172 @@ export function createRuntimeConfigManager(
           documentDigest: meta.documentDigest,
         });
       }
-      if (key.kind === 'server.runtime' && !removed && document) {
-        const sr = document as ServerRuntimeConfigV1;
+      if (key.kind === 'supply.catalog') {
+        if (key.scopeKind === 'workspace') {
+          if (removed || !document) {
+            installSnapshot(
+              createRuntimeConfigSnapshot({
+                ...current,
+                dataRoot,
+                version: current.version + 1,
+                loadedAt: now,
+                workspaceMcpServerCatalogs: replaceWorkspaceConfigEntries(
+                  current.workspaceMcpServerCatalogs,
+                  [],
+                  key.ownerId
+                ),
+                committedConfigRefs: nextRefs,
+              })
+            );
+            return;
+          }
+          if (!meta) {
+            throw new OperationError(
+              'recovery_required',
+              'Committed supply.catalog projection requires verified revisionId and documentDigest.',
+              409
+            );
+          }
+          const projected = projectCommittedSupplyMcpSnapshot({
+            key,
+            revisionId: meta.revisionId,
+            documentDigest: meta.documentDigest,
+            document,
+          });
+          nextRefs.set(configEntityRefKey(key), {
+            key,
+            revisionId: projected.revisionId,
+            documentDigest: projected.documentDigest,
+          });
+          installSnapshot(
+            createRuntimeConfigSnapshot({
+              ...current,
+              dataRoot,
+              version: current.version + 1,
+              loadedAt: now,
+              workspaceMcpServerCatalogs: replaceWorkspaceConfigEntries(
+                current.workspaceMcpServerCatalogs,
+                [
+                  {
+                    workspaceId: key.ownerId,
+                    path: `sqlite://workspaces/${key.ownerId}/supply.catalog/default`,
+                    catalog: projected.catalog,
+                    entryIdentities: projected.entryIdentities,
+                  },
+                ],
+                key.ownerId
+              ),
+              committedConfigRefs: nextRefs,
+            })
+          );
+          return;
+        }
+        if (!removed && document) {
+          if (!meta) {
+            throw new OperationError(
+              'recovery_required',
+              'Committed supply.catalog projection requires verified revisionId and documentDigest.',
+              409
+            );
+          }
+          const projected = projectCommittedSupplyMcpSnapshot({
+            key,
+            revisionId: meta.revisionId,
+            documentDigest: meta.documentDigest,
+            document,
+          });
+          nextRefs.set(configEntityRefKey(key), {
+            key,
+            revisionId: projected.revisionId,
+            documentDigest: projected.documentDigest,
+          });
+        }
+        installSnapshot(
+          createRuntimeConfigSnapshot({
+            ...current,
+            dataRoot,
+            version: current.version + 1,
+            loadedAt: now,
+            committedConfigRefs: nextRefs,
+          })
+        );
+        return;
+      }
+      if (key.kind === 'server.runtime') {
+        const sr = !removed && document ? (document as ServerRuntimeConfigV1) : null;
+        const {
+          auth: _prevAuth,
+          server: prevServer,
+          security: _prevSecurity,
+          defaults: _prevDefaults,
+          appUpdate: _prevAppUpdate,
+          knowledgeMounts: _prevKnowledgeMounts,
+          knowledgeMaintenance: _prevKnowledgeMaintenance,
+          nanohost: prevNanohost,
+          policy: prevPolicy,
+          ...bootPreserved
+        } = current.openKitConfig;
+
+        const bootBind = prevServer?.bind;
+        const nextServer: OpenKitConfig['server'] =
+          bootBind !== undefined ||
+          sr?.server?.fileReserveBytes !== undefined ||
+          sr?.server?.cors !== undefined ||
+          sr?.server?.publicBaseUrl !== undefined
+            ? {
+                ...(bootBind !== undefined ? { bind: bootBind } : {}),
+                ...(sr?.server?.fileReserveBytes !== undefined
+                  ? { fileReserveBytes: sr.server.fileReserveBytes }
+                  : {}),
+                ...(sr?.server?.cors !== undefined ? { cors: sr.server.cors } : {}),
+                ...(sr?.server?.publicBaseUrl !== undefined
+                  ? { publicBaseUrl: sr.server.publicBaseUrl }
+                  : {}),
+              }
+            : undefined;
+
+        const nextNanohost: OpenKitConfig['nanohost'] = prevNanohost
+          ? (() => {
+              const {
+                maxSandboxes: _prevMaxSandboxes,
+                maxActiveTurnsPerSandbox: _prevMaxActiveTurnsPerSandbox,
+                ...bootNanohost
+              } = prevNanohost;
+              return {
+                ...bootNanohost,
+                ...(sr?.nanohost?.maxSandboxes !== undefined
+                  ? { maxSandboxes: sr.nanohost.maxSandboxes }
+                  : {}),
+                ...(sr?.nanohost?.maxActiveTurnsPerSandbox !== undefined
+                  ? { maxActiveTurnsPerSandbox: sr.nanohost.maxActiveTurnsPerSandbox }
+                  : {}),
+              };
+            })()
+          : undefined;
+
+        const nextPolicy: OpenKitConfig['policy'] =
+          prevPolicy?.mediation !== undefined || sr?.workDataCapture !== undefined
+            ? {
+                ...(prevPolicy?.mediation !== undefined ? { mediation: prevPolicy.mediation } : {}),
+                ...(sr?.workDataCapture !== undefined
+                  ? { workDataCapture: sr.workDataCapture }
+                  : {}),
+              }
+            : undefined;
+
         const nextOpenKitConfig: OpenKitConfig = {
-          ...current.openKitConfig,
-          ...(sr.security !== undefined ? { security: sr.security } : {}),
-          ...(sr.defaults !== undefined ? { defaults: sr.defaults } : {}),
-          ...(sr.workDataCapture !== undefined ? { workDataCapture: sr.workDataCapture } : {}),
-          ...(sr.appUpdate !== undefined ? { appUpdate: sr.appUpdate } : {}),
-          ...(sr.knowledgeMounts !== undefined ? { knowledgeMounts: sr.knowledgeMounts } : {}),
-          ...(sr.knowledgeMaintenance !== undefined
+          ...bootPreserved,
+          ...(sr?.auth !== undefined ? { auth: sr.auth } : {}),
+          ...(nextServer !== undefined ? { server: nextServer } : {}),
+          ...(sr?.security !== undefined ? { security: sr.security } : {}),
+          ...(sr?.defaults !== undefined ? { defaults: sr.defaults } : {}),
+          ...(nextPolicy !== undefined ? { policy: nextPolicy } : {}),
+          ...(sr?.appUpdate !== undefined ? { appUpdate: sr.appUpdate } : {}),
+          ...(sr?.knowledgeMounts !== undefined ? { knowledgeMounts: sr.knowledgeMounts } : {}),
+          ...(sr?.knowledgeMaintenance !== undefined
             ? { knowledgeMaintenance: sr.knowledgeMaintenance }
             : {}),
-          ...(sr.nanohost !== undefined && current.openKitConfig.nanohost
-            ? {
-                nanohost: {
-                  ...current.openKitConfig.nanohost,
-                  ...(sr.nanohost.maxSandboxes !== undefined
-                    ? { maxSandboxes: sr.nanohost.maxSandboxes }
-                    : {}),
-                  ...(sr.nanohost.maxActiveTurnsPerSandbox !== undefined
-                    ? { maxActiveTurnsPerSandbox: sr.nanohost.maxActiveTurnsPerSandbox }
-                    : {}),
-                },
-              }
-            : {}),
+          ...(nextNanohost !== undefined ? { nanohost: nextNanohost } : {}),
         };
         installSnapshot(
           createRuntimeConfigSnapshot({
@@ -1484,16 +1635,39 @@ export function createRuntimeConfigManager(
       if (key.kind === 'workspace.settings' && !removed && document) {
         const ws = document as WorkspaceSettingsConfigV2;
         const previous = findWorkspaceConfig(current, key.ownerId);
+        const resolvedName = meta?.workspaceName?.trim() || previous?.config.workspace.name?.trim();
+        if (!resolvedName) {
+          throw new OperationError(
+            'recovery_required',
+            `Workspace ${key.ownerId} settings projection requires an authoritative Workspace name.`,
+            409
+          );
+        }
+        const prevPolicy = previous?.config.workspace.policy;
+        const nextWsPolicy =
+          prevPolicy?.mediation !== undefined || ws.workDataCapture !== undefined
+            ? {
+                ...(prevPolicy?.mediation !== undefined ? { mediation: prevPolicy.mediation } : {}),
+                ...(ws.workDataCapture !== undefined
+                  ? { workDataCapture: ws.workDataCapture }
+                  : {}),
+              }
+            : undefined;
+        const defaultKnowledgeBaseId =
+          previous?.config.workspace.defaultKnowledgeBaseId ??
+          ws.knowledgeMounts?.find((mount) => mount.default)?.knowledgeBaseId;
         const mergedConfig = WorkspaceConfigSchema.parse({
           schemaVersion: 1,
           workspace: {
-            ...(previous?.config.workspace ?? { name: key.ownerId }),
-            ...(ws.channels === 'off' ? { channels: 'off' } : { channels: undefined }),
+            name: resolvedName,
+            ...(defaultKnowledgeBaseId !== undefined ? { defaultKnowledgeBaseId } : {}),
+            ...(ws.channels === 'off' ? { channels: 'off' } : {}),
             ...(ws.defaultAgentId !== undefined ? { defaultAgentId: ws.defaultAgentId } : {}),
             ...(ws.knowledgeMounts !== undefined ? { knowledgeMounts: ws.knowledgeMounts } : {}),
             ...(ws.knowledgeMaintenance !== undefined
               ? { knowledgeMaintenance: ws.knowledgeMaintenance }
               : {}),
+            ...(nextWsPolicy !== undefined ? { policy: nextWsPolicy } : {}),
             agents: ws.agents,
             internalRoles: ws.internalRoles,
             assistant: ws.assistant,
@@ -1525,13 +1699,46 @@ export function createRuntimeConfigManager(
         return;
       }
 
-      if (key.kind === 'user.preferences' && !removed && document) {
+      if (key.kind === 'workspace.data-sources') {
+        const nextCatalogs: LoadedWorkspaceDataSourceCatalog[] =
+          !removed && document
+            ? [
+                {
+                  workspaceId: key.ownerId,
+                  path: `sqlite://workspaces/${key.ownerId}/workspace.data-sources/default`,
+                  catalog: parseWorkspaceDataSourceCatalog({
+                    schemaVersion: 1,
+                    sources: (document as WorkspaceDataSourcesConfigV2).sources,
+                  }),
+                },
+              ]
+            : [];
+        installSnapshot(
+          createRuntimeConfigSnapshot({
+            ...current,
+            dataRoot,
+            version: current.version + 1,
+            loadedAt: now,
+            workspaceDataSourceCatalogs: replaceWorkspaceConfigEntries(
+              current.workspaceDataSourceCatalogs,
+              nextCatalogs,
+              key.ownerId
+            ),
+            committedConfigRefs: nextRefs,
+          })
+        );
+        return;
+      }
+
+      if (key.kind === 'user.preferences') {
         const nextUsers = current.userConfigs.filter((u) => u.userId !== key.ownerId);
-        nextUsers.push({
-          userId: key.ownerId,
-          path: `sqlite://users/${key.ownerId}/user.preferences/default`,
-          config: document as UserConfig,
-        });
+        if (!removed && document) {
+          nextUsers.push({
+            userId: key.ownerId,
+            path: `sqlite://users/${key.ownerId}/user.preferences/default`,
+            config: document as UserConfig,
+          });
+        }
         installSnapshot(
           createRuntimeConfigSnapshot({
             ...current,
@@ -1551,6 +1758,33 @@ export function createRuntimeConfigManager(
           dataRoot,
           version: current.version + 1,
           loadedAt: now,
+          committedConfigRefs: nextRefs,
+        })
+      );
+    },
+    invalidateWorkspaceMcpCatalog: (workspaceId) => {
+      WorkspaceIdSchema.parse(workspaceId);
+      const dataRoot = options.dataRoot;
+      const nextRefs = new Map(current.committedConfigRefs);
+      nextRefs.delete(
+        configEntityRefKey({
+          scopeKind: 'workspace',
+          ownerId: workspaceId,
+          kind: 'supply.catalog',
+          instanceId: 'default',
+        })
+      );
+      installSnapshot(
+        createRuntimeConfigSnapshot({
+          ...current,
+          dataRoot,
+          version: current.version + 1,
+          loadedAt: new Date().toISOString(),
+          workspaceMcpServerCatalogs: replaceWorkspaceConfigEntries(
+            current.workspaceMcpServerCatalogs,
+            [],
+            workspaceId
+          ),
           committedConfigRefs: nextRefs,
         })
       );
@@ -1582,7 +1816,7 @@ export function createRuntimeConfigManager(
     getDataRoot: () => options.dataRoot,
     hasActiveS2Config: () => s2ConfigActive,
     markS2ConfigActive: () => {
-      s2ConfigActive = true;
+      // Authority is the boot decision. A later call cannot change it.
     },
     reloadRecoveredWorkspace: (workspaceId, assertCurrent) => {
       WorkspaceIdSchema.parse(workspaceId);
@@ -1673,20 +1907,40 @@ export function createRuntimeConfigManager(
     reloadRecoveredWorkspaceFromSql: (workspaceId, loaded, assertCurrent) => {
       WorkspaceIdSchema.parse(workspaceId);
       const dataRoot = requireDataRoot(options.dataRoot);
-      s2ConfigActive = true;
       const now = new Date().toISOString();
       const ws = loaded.workspaceSettings.document;
       const previous = findWorkspaceConfig(current, workspaceId);
+      const resolvedName = loaded.workspaceName?.trim() || previous?.config.workspace.name?.trim();
+      if (!resolvedName) {
+        throw new OperationError(
+          'recovery_required',
+          `Restored Workspace ${workspaceId} projection requires an authoritative Workspace name.`,
+          409
+        );
+      }
+      const prevPolicy = previous?.config.workspace.policy;
+      const nextWsPolicy =
+        prevPolicy?.mediation !== undefined || ws.workDataCapture !== undefined
+          ? {
+              ...(prevPolicy?.mediation !== undefined ? { mediation: prevPolicy.mediation } : {}),
+              ...(ws.workDataCapture !== undefined ? { workDataCapture: ws.workDataCapture } : {}),
+            }
+          : undefined;
+      const defaultKnowledgeBaseId =
+        previous?.config.workspace.defaultKnowledgeBaseId ??
+        ws.knowledgeMounts?.find((mount) => mount.default)?.knowledgeBaseId;
       const mergedConfig = WorkspaceConfigSchema.parse({
         schemaVersion: 1,
         workspace: {
-          ...(previous?.config.workspace ?? { name: workspaceId }),
-          ...(ws.channels === 'off' ? { channels: 'off' } : { channels: undefined }),
+          name: resolvedName,
+          ...(defaultKnowledgeBaseId !== undefined ? { defaultKnowledgeBaseId } : {}),
+          ...(ws.channels === 'off' ? { channels: 'off' } : {}),
           ...(ws.defaultAgentId !== undefined ? { defaultAgentId: ws.defaultAgentId } : {}),
           ...(ws.knowledgeMounts !== undefined ? { knowledgeMounts: ws.knowledgeMounts } : {}),
           ...(ws.knowledgeMaintenance !== undefined
             ? { knowledgeMaintenance: ws.knowledgeMaintenance }
             : {}),
+          ...(nextWsPolicy !== undefined ? { policy: nextWsPolicy } : {}),
           agents: ws.agents,
           internalRoles: ws.internalRoles,
           assistant: ws.assistant,

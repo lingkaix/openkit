@@ -13,9 +13,13 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { InboundCredentialRecord } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { listWorkspaceAuditEvents, recordWorkspaceAuditEvent } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
+import { isScopeAdmitted, scopeAuthorityFailure } from '../bootstrap/readiness.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { mutateNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
 import { readActiveCompiledPolicyInTx } from '../policy/policy-revision-kind.js';
 import {
@@ -23,10 +27,25 @@ import {
   type WorkerStorageLayout,
 } from '../runtime/worker-storage-binding-records.js';
 import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
-import { workspaceStorageOperations } from '../storage-operations/workspace.js';
+import {
+  workspaceRestoreServerPolicyNarrowingDigest,
+  workspaceStorageOperations,
+} from '../storage-operations/workspace.js';
 import { restorePreview, reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
-import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
-import { readRestoreServerAuthority } from '../workspace/workspace-restore-steps.js';
+import {
+  type Core,
+  copyRoot,
+  disposeCores,
+  ok,
+  seedTeam,
+  startCore,
+} from '../test-support/core-process.js';
+import {
+  admittedServerPolicyWithHead,
+  readRestoreServerAuthority,
+} from '../workspace/workspace-restore-steps.js';
+import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
+import { prepareDatabases } from './boot-preparation.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { fileWorkerStageWorkspaceRestoreTree } from './file-worker-client.js';
 import {
@@ -34,7 +53,11 @@ import {
   workspaceGenerationPath,
   workspaceRestorePredecessorDir,
 } from './fs-layout.js';
-import { createStagingReadTx, listAppliedNativeMigrationIds } from './migrate.js';
+import {
+  applyNativeScopeMigrations,
+  createStagingReadTx,
+  listAppliedNativeMigrationIds,
+} from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { rewindSqliteDatabaseToMigration } from './test-support/drizzle-rewind.js';
 import { coreTarget } from './workspace-target.js';
@@ -81,56 +104,15 @@ const WORKSPACE_0001_DROPPED_TABLES = [
 ] as const;
 
 /**
- * Verifies the Workspace migration prefix, owner row, and active SQLite Policy revision before and
- * after startup migration from `0014_s2_runtime_config_spine` to tip.
+ * Rewinds one stopped Workspace database from the current journal back to `0000_baseline`
+ * by comparing against the real shipped SQL files while preserving all live rows.
  */
-function startupEvidence(path: string, workspaceId: string, ownerId: string, atTip: boolean) {
-  const db = new Database(path, { readonly: true, fileMustExist: true });
-  try {
-    const entries = atTip ? WORKSPACE_JOURNAL.entries : WORKSPACE_JOURNAL.entries.slice(0, 15);
-    expect(listAppliedNativeMigrationIds(db, 'workspace')).toEqual(
-      entries.map(({ tag }) => `workspace_${tag}`)
-    );
-    const columns = db
-      .prepare("SELECT name FROM pragma_table_info('capability_calls')")
-      .pluck()
-      .all();
-    expect(columns.includes('step_ordinal')).toBe(atTip);
-    expect(columns.includes('invocation_input_hash')).toBe(atTip);
-    expect(
-      db
-        .prepare("SELECT name FROM pragma_index_list('capability_calls')")
-        .pluck()
-        .all()
-        .includes('capability_calls_turn_step_idx')
-    ).toBe(atTip);
-    const tx = createStagingReadTx(db);
-    expect(tx.get('SELECT id FROM control_workspaces WHERE id = ?', workspaceId)).toEqual({
-      id: workspaceId,
-    });
-    expect(
-      tx.get(
-        'SELECT status FROM workspace_members WHERE workspace_id = ? AND user_id = ?',
-        workspaceId,
-        ownerId
-      )
-    ).toEqual({ status: 'active' });
-    const active = readActiveCompiledPolicyInTx(tx, { kind: 'workspace', workspaceId });
-    return { head: active.headRevisionId, digest: active.revision.contentDigest };
-  } finally {
-    db.close();
-  }
-}
-
-/** Rewinds a stopped Workspace DB to `0014_s2_runtime_config_spine`, retaining its SQLite Policy head. */
-function rewindForStartup(path: string, workspaceId: string, ownerId: string) {
-  const original = startupEvidence(path, workspaceId, ownerId, true);
-  rewindSqliteDatabaseToMigration(path, {
+function rewindWorkspaceDbToBaseline(dbPath: string): void {
+  rewindSqliteDatabaseToMigration(dbPath, {
     scope: 'workspace',
-    throughTag: '0014_s2_runtime_config_spine',
+    throughTag: '0000_baseline',
+    droppedColumnDefaults: { backend_kind: 'encrypted-file' },
   });
-  expect(startupEvidence(path, workspaceId, ownerId, false)).toEqual(original);
-  return original;
 }
 
 function readWorkspaceMigrationState(dbPath: string): {
@@ -174,6 +156,144 @@ function readWorkspaceMigrationState(dbPath: string): {
   } finally {
     db.close();
   }
+}
+
+// The last supported prefix before Administration Tool invocations retains the original Policy.
+function startupEvidence(path: string, workspaceId: string, ownerId: string, atTip: boolean) {
+  const db = new Database(path, { readonly: true, fileMustExist: true });
+  try {
+    const entries = atTip ? WORKSPACE_JOURNAL.entries : WORKSPACE_JOURNAL.entries.slice(0, 15);
+    expect(listAppliedNativeMigrationIds(db, 'workspace')).toEqual(
+      entries.map(({ tag }) => `workspace_${tag}`)
+    );
+    const columns = db
+      .prepare("SELECT name FROM pragma_table_info('capability_calls')")
+      .pluck()
+      .all();
+    expect(columns.includes('step_ordinal')).toBe(atTip);
+    expect(columns.includes('invocation_input_hash')).toBe(atTip);
+    expect(
+      db
+        .prepare("SELECT name FROM pragma_index_list('capability_calls')")
+        .pluck()
+        .all()
+        .includes('capability_calls_turn_step_idx')
+    ).toBe(atTip);
+    const tx = createStagingReadTx(db);
+    expect(tx.get('SELECT id FROM control_workspaces WHERE id = ?', workspaceId)).toEqual({
+      id: workspaceId,
+    });
+    expect(
+      tx.get(
+        'SELECT status FROM workspace_members WHERE workspace_id = ? AND user_id = ?',
+        workspaceId,
+        ownerId
+      )
+    ).toEqual({ status: 'active' });
+    const active = readActiveCompiledPolicyInTx(tx, { kind: 'workspace', workspaceId });
+    return { head: active.headRevisionId, digest: active.revision.contentDigest };
+  } finally {
+    db.close();
+  }
+}
+
+function rewindForStartup(path: string, workspaceId: string, ownerId: string) {
+  const original = startupEvidence(path, workspaceId, ownerId, true);
+  rewindSqliteDatabaseToMigration(path, {
+    scope: 'workspace',
+    throughTag: '0014_s2_runtime_config_spine',
+  });
+  expect(startupEvidence(path, workspaceId, ownerId, false)).toEqual(original);
+  return original;
+}
+
+// A-FLT-64/65/68. Keep the older database for stopped conversion. Only migrate a separate copy.
+async function checkEarlierWorkspace(
+  dataRoot: string,
+  workspaceId: string,
+  healthyId: string,
+  state: 'archived' | 'archiving'
+): Promise<void> {
+  const root = await copyRoot(dataRoot);
+  const registry = new Database(coreDbPath(root), { readonly: true, fileMustExist: true });
+  try {
+    expect(
+      registry
+        .prepare(
+          'SELECT lifecycle_state, active_db_generation FROM workspace_registry WHERE workspace_id = ?'
+        )
+        .get(workspaceId)
+    ).toEqual({ lifecycle_state: state, active_db_generation: 1 });
+  } finally {
+    registry.close();
+  }
+  const path = workspaceGenerationPath(join(root, 'workspaces', workspaceId), workspaceId, 1);
+  rewindWorkspaceDbToBaseline(path);
+  const stopped = new Database(path, { fileMustExist: true });
+  try {
+    stopped.pragma('wal_checkpoint(TRUNCATE)');
+    stopped.pragma('journal_mode = DELETE');
+  } finally {
+    stopped.close();
+  }
+  const before = readWorkspaceMigrationState(path);
+  expect(before.migrationCount).toBe(1);
+  expect(before.triggerNames).not.toContain('control_workspaces_single_owner_insert');
+  expect(before.droppedTablesPresent).toEqual([...WORKSPACE_0001_DROPPED_TABLES]);
+  expect(before.hasVaultMaterial).toBe(false);
+  expect(before.hasMembershipId).toBe(false);
+  expect(before.hasStopRequestedAt).toBe(false);
+  const dir = mkdtempSync(join(tmpdir(), 'openkit-stopped-upgrade-'));
+  cleanupPaths.push(dir);
+  const copy = join(dir, 'copy.sqlite');
+  copyFileSync(path, copy);
+  const db = new Database(copy, { fileMustExist: true });
+  try {
+    applyNativeScopeMigrations(db, 'workspace');
+  } finally {
+    db.close();
+  }
+  const after = readWorkspaceMigrationState(copy);
+  expect(after.migrationCount).toBe(WORKSPACE_JOURNAL.entries.length);
+  for (const trigger of WORKSPACE_0001_TRIGGERS) expect(after.triggerNames).toContain(trigger);
+  expect(after.droppedTablesPresent).toEqual([]);
+  expect(after.hasVaultMaterial).toBe(true);
+  expect(after.hasMembershipId).toBe(true);
+  expect(after.hasStopRequestedAt).toBe(true);
+
+  const bytes = readFileSync(path);
+  expect(existsSync(`${path}-wal`)).toBe(false);
+  expect(existsSync(`${path}-shm`)).toBe(false);
+  try {
+    await prepareDatabases(root, {
+      freshInitialization: false,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
+    expect(isScopeAdmitted(root, 'workspace', workspaceId)).toBe(false);
+    expect(scopeAuthorityFailure(root, 'workspace', workspaceId)).toMatchObject({
+      check: 'database',
+      reasonCategory: 'unsupported',
+      cause: { code: 'policy_upgrade_required' },
+    });
+    await expect(listWorkspaceAuditEvents(root, workspaceId, CORE_CALLER)).rejects.toMatchObject({
+      code: 'recovery_required',
+      status: 409,
+    });
+    expect(isScopeAdmitted(root, 'workspace', healthyId)).toBe(true);
+    await recordWorkspaceAuditEvent(root, {
+      workspaceId: healthyId,
+      action: 'probe',
+      outcome: 'succeeded',
+      summary: 'Healthy sibling.',
+    });
+    const events = await listWorkspaceAuditEvents(root, healthyId, CORE_CALLER);
+    expect(events.filter((event) => event.action === 'probe')).toHaveLength(1);
+  } finally {
+    await shutdownAllCoreStorageClients();
+  }
+  expect(readFileSync(path).equals(bytes)).toBe(true);
+  expect(existsSync(`${path}-wal`)).toBe(false);
+  expect(existsSync(`${path}-shm`)).toBe(false);
 }
 
 async function retryCall(core: Core, ...args: Parameters<Core['call']>) {
@@ -273,7 +393,7 @@ async function seedLostSandboxBlocker(
 
 describe('Core startup migrates archiving and archived Workspace databases (sprint-data)', () => {
   it('migrates an archived Workspace at start, leaves its database complete in the main file, and supports read, unarchive, and write', async () => {
-    const { owner, dataRoot } = await seedTeam();
+    const { owner, dataRoot, workspaceId: healthyId } = await seedTeam();
     let core = await startCore({ dataRoot, mode: 'server', identified: true });
 
     const createReqId = randomUUID();
@@ -304,6 +424,7 @@ describe('Core startup migrates archiving and archived Workspace databases (spri
       workspaceId,
       1
     );
+    await checkEarlierWorkspace(dataRoot, workspaceId, healthyId, 'archived');
     const originalPolicy = rewindForStartup(dbPath, workspaceId, owner.userId);
 
     // Restart Core: boot preparation must migrate the archived Workspace and leave it clean at rest.
@@ -351,7 +472,7 @@ describe('Core startup migrates archiving and archived Workspace databases (spri
   }, 120_000);
 
   it('migrates an archiving Workspace at start and supports read, unarchive, and write', async () => {
-    const { owner, dataRoot } = await seedTeam();
+    const { owner, dataRoot, workspaceId: healthyId } = await seedTeam();
     let core = await startCore({ dataRoot, mode: 'server', identified: true });
 
     const createReqId = randomUUID();
@@ -393,6 +514,7 @@ describe('Core startup migrates archiving and archived Workspace databases (spri
       workspaceId,
       1
     );
+    await checkEarlierWorkspace(dataRoot, workspaceId, healthyId, 'archiving');
     const originalPolicy = rewindForStartup(dbPath, workspaceId, owner.userId);
 
     core = await startCore({ dataRoot, mode: 'server', identified: true });
@@ -627,7 +749,7 @@ describe('Core startup migrates archiving and archived Workspace databases (spri
     await core.stop();
 
     // Enter W7 restoring and simulate a crash after the predecessor moved into the restore slot,
-    // with the predecessor database still at pre-upgrade 0000_baseline.
+    // with the predecessor database still at Workspace 0014.
     const adminCaller = {
       kind: 'user' as const,
       userId: administrator.userId,
@@ -641,20 +763,46 @@ describe('Core startup migrates archiving and archived Workspace databases (spri
       preflight: { dataRoot, workspaceId },
     });
     const restoreReqId = randomUUID();
-    const w7 = await client.write(coreDb, workspaceStorageOperations.ops.restoreStartCommit, {
-      caller: adminCaller,
-      actor,
-      start: {
-        dataRoot,
+    const restoreCommand = {
+      workspaceId,
+      backupId,
+      acknowledgeLostSafety: true as const,
+    };
+    const preservationBackupId = allocateEntityId('wsbak');
+    const w7 = await client.withWorkspaceFreeze(workspaceId, async (withinFreeze) => {
+      const preservation = await captureWorkspaceBackupOffMain(dataRoot, {
+        caller: CORE_CALLER,
         workspaceId,
-        expectedRegistryRevision: pre.record.registryRevision,
-        requestId: restoreReqId,
-        backupId,
-        acknowledgeLostSafety: true,
-        sourceManifestDigest: manifestDigest,
-        preservationBackupId: allocateEntityId('wsbak'),
-        preservationManifestDigest: manifestDigest,
-      },
+        backupId: preservationBackupId,
+        purpose: 'preservation',
+        requestBinding: {
+          command: 'workspace.backup-restore',
+          requestId: restoreReqId,
+          actorId: adminCaller.userId,
+          inputHash: sha256CanonicalJson(restoreCommand),
+        },
+        withinFreeze,
+      });
+      const serverPolicy = await admittedServerPolicyWithHead(dataRoot);
+      expect(serverPolicy.headRevisionId).not.toBeNull();
+      return client.write(coreDb, workspaceStorageOperations.ops.restoreStartCommit, {
+        caller: adminCaller,
+        actor,
+        start: {
+          ...restoreCommand,
+          dataRoot,
+          expectedRegistryRevision: pre.record.registryRevision,
+          requestId: restoreReqId,
+          sourceManifestDigest: manifestDigest,
+          preservationBackupId,
+          preservationManifestDigest: preservation.capture!.manifestDigest,
+          expectedServerPolicyHeadRevisionId: serverPolicy.headRevisionId!,
+          serverPolicyNarrowingDigest: workspaceRestoreServerPolicyNarrowingDigest(
+            { finite: [], writes: [] },
+            { removed: [], blocked: [] }
+          ),
+        },
+      });
     });
     const w7Rev = w7.value.registryRevision;
     const { record, serverUsers } = await client.read(
@@ -739,7 +887,7 @@ describe('Core startup migrates archiving and archived Workspace databases (spri
     const initialCore = await startCore({ dataRoot, mode: 'server', identified: true });
     await initialCore.stop();
 
-    // Reserve and stage gen 1 without committing W1, then rewind gen 1 to pre-upgrade 0000_baseline.
+    // Reserve and stage gen 1 without committing W1, then rewind gen 1 to Workspace 0014.
     const client = getCoreStorageClient(dataRoot);
     const coreDb = coreTarget(dataRoot);
     const ownerCaller = {

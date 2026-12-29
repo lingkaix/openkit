@@ -11,6 +11,7 @@ import {
 } from '@openkit/protocol';
 import type { WorkspaceRegistryStatus } from '@openkit/protocol/retained';
 import { z } from 'zod';
+import type { RevisionOrigin } from '../config/index.js';
 import {
   evaluateNanoHostTransportTokenUsability,
   type NanoHostTransportTokenUsabilityInput,
@@ -251,7 +252,7 @@ function collectCoreUserFactInTx(
 export interface ActiveServerPolicyAuthorityFact {
   readonly headRevisionId: string;
   readonly contentDigest: string;
-  readonly origin: 'shipped-defaults' | 'admitted-import' | 'publication';
+  readonly origin: RevisionOrigin;
   readonly document: PolicyDocumentV1;
   readonly shippedDefaultsApply: boolean;
   readonly writes: number;

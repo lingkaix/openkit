@@ -98,7 +98,7 @@ Replace every path before execution. The Boot `nanohost` slot paths must resolve
 
 ### Establish Administrator Access And Enroll NanoHost
 
-On a fresh server-mode Data Root whose standing configuration is stored in SQLite without `server.publicBaseUrl`, stop the App container after first initialization (when `DATA_ROOT/server/files/auth/bootstrap-token.txt` exists and no administrator exists yet). If the selected release ships `openkit-operator bootstrap set-browser-origin`, set the exact browser origin with that stopped command, then start the App container again:
+On a fresh server-mode Data Root whose standing configuration is stored in SQLite without `server.publicBaseUrl`, stop the App container after first initialization (when `DATA_ROOT/server/files/auth/bootstrap-token.txt` exists and no administrator exists yet) and set the exact browser origin through `openkit-operator`, then start the App container again:
 
 ```bash
 docker run --rm --entrypoint openkit-operator \
@@ -110,9 +110,7 @@ docker run --rm --entrypoint openkit-operator \
   --origin http://127.0.0.1:18080
 ```
 
-Pass the selected external port in `--origin`. This example uses `http://127.0.0.1:18080`. Pass `-e OPENKIT_CORE_MODE=server` when the Data Root has no `config/boot.jsonc` (when `config/boot.jsonc` declares `mode: "server"`, no environment override is required; local-mode and unknown-mode roots refuse). Supply one exact `http://` or `https://` origin with no wildcard, path, query, fragment, or credentials (for remote access, use the exact HTTPS origin). You may run this command again to correct the origin while no administrator exists. Once the first administrator exists, this command refuses and origin changes use the normal administrator configuration flow. Do not put the origin into Boot, and do not weaken the browser origin check.
-
-If the selected release does not ship `openkit-operator bootstrap set-browser-origin`, do not open Web first login yet. Create the first owner through the released CLI's secret-safe `bootstrap.consume` operation below. Web first login waits until that stopped origin command is in the selected release and the exact origin has been published.
+Pass the selected external port in `--origin`. This example uses `http://127.0.0.1:18080`. Pass `-e OPENKIT_CORE_MODE=server` when the Data Root has no `config/boot.jsonc` (when `config/boot.jsonc` declares `mode: "server"`, no environment override is required; local-mode and unknown-mode roots refuse). Supply one exact `http://` or `https://` origin with no wildcard, path, query, fragment, or credentials (for remote access, use the exact HTTPS origin). You may run this command again to correct the origin while no administrator exists; each change records an initialization Audit and a `server.runtime/default` revision. Once the first administrator exists, this command refuses and origin changes use the normal administrator configuration flow. Do not put the origin into Boot, and do not weaken the browser origin check.
 
 Set `OPENKIT_NANOCORE_URL` to the exact selected public origin before any networked CLI operation; this example uses `http://127.0.0.1:18080`. Establish the package's supported endpoint credential store, using a working OS secret-store writer or its explicitly permitted encrypted fallback. Credential-store preflight must pass before consuming bootstrap; unavailable storage stops this step.
 

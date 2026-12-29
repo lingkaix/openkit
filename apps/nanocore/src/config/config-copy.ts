@@ -131,7 +131,6 @@ const SUPPLY_SQL_TABLES = [
   'supply_versions',
   'supply_skill_inventory',
   'supply_mcp_headers',
-  'supply_mcp_stdio_items',
   'supply_plugin_members',
   'supply_entries',
   'supply_revision_versions',

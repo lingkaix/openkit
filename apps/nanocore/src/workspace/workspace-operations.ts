@@ -448,8 +448,8 @@ export function createWorkspaceOperations(
   const userCaller = (actor: Actor, context: AdmittedOperationContext): UserStorageCaller =>
     makeUserCaller(owner, actor, context);
 
-  const reloadRecoveredWorkspace: ReloadRestoredWorkspace = (workspaceId, configFiles) => {
-    runtimeConfig.reloadRecoveredWorkspaceFromFiles(workspaceId, configFiles, () => undefined);
+  const reloadRecoveredWorkspace: ReloadRestoredWorkspace = (workspaceId, loaded) => {
+    runtimeConfig.reloadRecoveredWorkspaceFromSql(workspaceId, loaded, () => undefined);
   };
 
   const lifecycleRequestId = (context: AdmittedOperationContext) => {
@@ -885,6 +885,9 @@ export function createWorkspaceOperations(
                   ...(name !== undefined ? { name } : {}),
                   ...(kind !== undefined ? { kind } : {}),
                   ...(channels !== undefined ? { channels } : {}),
+                  ...(target.generation !== undefined
+                    ? { targetGeneration: String(target.generation) }
+                    : {}),
                 },
               },
               { signal: context.signal }
@@ -915,11 +918,9 @@ export function createWorkspaceOperations(
               // retaining the runtime block until final settings settlement.
               shutdownFence.markDurableRefusalRecorded(workspaceId);
             }
-            // workspace.jsonc is the single owner of editable names (review2-n1-4f0842d45 A1/B2, S-5):
-            // - Completed replay: zero file writes, project current authored name.
-            // - Unconfirmed replay: refuse 409 recovery_required with zero file writes.
-            // - Fresh commit: CAS-write workspace.jsonc off-Main, refuse 409 recovery_required on error or base-changed,
-            //   then durably confirm completion in SQLite before returning 200.
+            // On S2 roots, `recordUpdate` already committed `name`, `channels` (`workspace.settings/default`),
+            // and both Audit entries atomically in SQLite (`configSyncCompleted: true`, zero file sync).
+            // On unconverted legacy roots, `workspace.jsonc` stays the file owner with off-Main CAS sync.
             if (name !== undefined || channels !== undefined) {
               if (committed.replayed) {
                 if (!committed.value.configSyncCompleted) {
@@ -929,6 +930,40 @@ export function createWorkspaceOperations(
                     409
                   );
                 }
+              } else if (committed.value.configSyncCompleted) {
+                if (committed.value.settingsRevision) {
+                  runtimeConfig.publishCommittedConfigRevision(
+                    {
+                      scopeKind: 'workspace',
+                      ownerId: workspaceId,
+                      kind: 'workspace.settings',
+                      instanceId: 'default',
+                    },
+                    committed.value.settingsRevision.document,
+                    false,
+                    {
+                      revisionId: committed.value.settingsRevision.revisionId,
+                      documentDigest: committed.value.settingsRevision.documentDigest,
+                    }
+                  );
+                }
+                if (channels !== undefined) {
+                  await runtimeConfig
+                    .publishWorkspaceChannels(workspaceId, channels)
+                    .catch((publishError: unknown) => {
+                      throw new OperationError(
+                        'recovery_required',
+                        'Workspace configuration updated, but the running server did not take it over. Change the setting again.',
+                        409,
+                        { cause: publishError }
+                      );
+                    });
+                  if (!shutdownFence.hasLiveOnlyRefusal(workspaceId)) {
+                    runtimeConfig.unblockChannels(workspaceId);
+                  }
+                }
+                if (name !== undefined)
+                  await publishConfig(workspaceId, name).catch(() => undefined);
               } else {
                 // A refusal holds from here on, also when one of the next steps fails.
                 block();

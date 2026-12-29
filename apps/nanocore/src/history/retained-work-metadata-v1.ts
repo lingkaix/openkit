@@ -104,11 +104,18 @@ export const StoredWorkspacePayloadV1Shape = {
   updatedAt: TimestampSchema,
 };
 
-/** System metadata excludes the editable Workspace name and derived aggregate counts. */
+/**
+ * Persisted Workspace metadata row (`control_workspaces.record_json`).
+ *
+ * Excludes `status` and derived aggregate counts; carries optional trimmed non-empty `name`
+ * (owning the Workspace name on S2 SQLite roots while remaining optional for unconverted rows;
+ * kept off `StoredWorkspacePayloadV1Shape` so event snapshots retain their own shape).
+ */
 export const StoredWorkspaceV1Schema = z
   .object({
     schemaVersion: z.literal(RETAINED_FORMAT_VERSION),
     ...StoredWorkspacePayloadV1Shape,
+    name: z.string().trim().min(1).optional(),
   })
   .omit({ status: true })
   .strip();

@@ -111,6 +111,7 @@ function restore(target: string, readable = true) {
         },
         liveRoot: fixture.dataRoot,
         channelsBlocked: false,
+        targetGeneration: '2', // The private target succeeds the fixture's generation 1.
         ownerUserId: actor.id,
         now,
         restoredBy: { userId: actor.id, requestId },

@@ -220,6 +220,7 @@ it('requires new consent after restoring a Workspace to a capture where the memb
     replaced: null,
     liveRoot: fixture.dataRoot,
     channelsBlocked: false,
+    targetGeneration: '1', // This fixture restores in place on generation 1.
     ownerUserId,
     now,
     restoredBy: { userId: ownerUserId, requestId: randomUUID() },
@@ -285,6 +286,7 @@ async function checkRestoredShare(stay: 'same' | 'different' | 'unreadable') {
       replaced,
       liveRoot: fixture.dataRoot,
       channelsBlocked: false,
+      targetGeneration: '1', // This fixture restores in place on generation 1.
       ownerUserId,
       now,
       restoredBy: { userId: ownerUserId, requestId: randomUUID() },
@@ -509,6 +511,7 @@ it.each(['workspace', 'user'] as const)(
     // A-VLT-9, A-VLT-13, A-VLT-34
     const { owner, workspace, dataRoot, workspaceId, share, referenceId, add, vault } =
       await setup();
+    initializeFixturePolicy(fixture);
     const personal = scope === 'user';
     const item = personal ? referenceId : await add(workspace);
     const issue = (shareId?: string) =>

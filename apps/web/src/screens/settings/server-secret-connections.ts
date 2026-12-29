@@ -4,7 +4,7 @@ import type { CoreClient } from '@openkit/core-client';
 export type AccountConfirmation = {
   grantId: string;
   connectorTarget: Omit<
-    Extract<OperationInput<'vault.server-mcp-grant-create'>['connectorTarget'], { slot: 'secret' }>,
+    NonNullable<OperationInput<'vault.server-mcp-grant-create'>['connectorTarget']>,
     'expectedVersion'
   >;
 };
@@ -20,8 +20,7 @@ export async function serverSecretConnections(
   const audiences = ['people', 'workers'] as const;
   for (const entry of catalog.entries) {
     const binding = entry.binding;
-    if (entry.removed || !entry.currentDigest || !binding || !('kind' in binding.connection))
-      continue;
+    if (entry.removed || !entry.currentDigest || !binding) continue;
     const listed = binding.connection;
     if (!audiences.some((audience) => grantIds.has(listed.grants[audience]?.secret ?? '')))
       continue;
@@ -37,15 +36,13 @@ export async function serverSecretConnections(
       current.removed ||
       current.currentDigest !== entry.currentDigest ||
       !selected ||
-      selected.revision !== binding.revision ||
-      !('kind' in selected.connection)
+      selected.revision !== binding.revision
     )
       continue;
     const declaration = inspected.versions.find(
       (version) => version.entryId === entry.id && version.digest === entry.currentDigest
     )?.declaration;
-    if (declaration?.kind !== 'http-openapi' || declaration.authentication.kind !== 'header')
-      continue;
+    if (!declaration || declaration.authentication.kind !== 'header') continue;
     const { connectionId, endpoint, accountId, connectionValues, workspaceIds, grants } =
       selected.connection;
     for (const audience of audiences) {

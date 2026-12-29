@@ -93,8 +93,8 @@ beforeAll(async () => {
   seed = await seedWorkers(provider);
   // What a person cannot make any more when the entries are off.
   const { dataRoot, owner: seeded, workspaceId } = seed.team;
-  await configureSignIn(dataRoot, WEB_ORIGIN);
   const before = await startCore({ dataRoot, mode: 'server' });
+  await configureSignIn(before, await openSession(before, 'administrator'), WEB_ORIGIN);
   const owner = await openSession(before, 'owner');
   administrator = await openSession(before, 'administrator');
   const { token } = await issueToken(before, administrator, seeded, {

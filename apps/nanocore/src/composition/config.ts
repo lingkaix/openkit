@@ -150,7 +150,7 @@ export function createConfigModule(
         assertLegacyFileConfigWriteAdmitted(dataRoot, runtimeConfig.hasActiveS2Config());
         return runtimeOps['runtime.reload'](input);
       },
-      'runtime.schemas': withAllWorkspaces(guardLegacyFileRead(runtimeOps['runtime.schemas'])),
+      'runtime.schemas': runtimeOps['runtime.schemas'],
       'runtime.file-list': withAllWorkspaces(guardLegacyFileRead(runtimeOps['runtime.file-list'])),
       'runtime.file-read': withAllWorkspaces(guardLegacyFileRead(runtimeOps['runtime.file-read'])),
       'runtime.file-create': withAllWorkspaces(

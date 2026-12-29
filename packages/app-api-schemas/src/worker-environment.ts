@@ -354,8 +354,16 @@ export const WorkerEnvironmentTargetSchema = z
   })
   .strict();
 
-/** Existing Agent configuration file and exact content revision used for compare-and-swap. */
+/** Selected Server Agent configuration revision and installation generation from one authorized read (9007, 9087). */
 export const WorkerEnvironmentConfigurationSchema = z
+  .object({
+    expectedRevision: Sha256DigestSchema,
+    targetGeneration: Sha256DigestSchema,
+  })
+  .strict();
+
+/** Historic file-based Agent configuration shape retained for immutable evidence readers only (9007, DA-1/DA-2). */
+export const RetainedLegacyWorkerEnvironmentConfigurationSchema = z
   .object({
     expectedRevision: Sha256DigestSchema,
     fileId: z
@@ -364,6 +372,19 @@ export const WorkerEnvironmentConfigurationSchema = z
       .refine((value) => !value.includes('..'), 'Agent configuration file id is invalid.'),
   })
   .strict();
+
+/** Current or historic Agent configuration identity for immutable evidence reading only (never current authorization). */
+export const RetainedWorkerEnvironmentConfigurationSchema = z.union([
+  WorkerEnvironmentConfigurationSchema,
+  RetainedLegacyWorkerEnvironmentConfigurationSchema,
+]);
+
+/** True when a retained configuration identity uses the retired pre-9007 file shape. */
+export function isLegacyWorkerEnvironmentConfiguration(
+  configuration: z.infer<typeof RetainedWorkerEnvironmentConfigurationSchema>
+): configuration is z.infer<typeof RetainedLegacyWorkerEnvironmentConfigurationSchema> {
+  return 'fileId' in configuration;
+}
 
 /** Optional current resident work selected for an immediate ordinary successor Turn. */
 export const WorkerEnvironmentReplaceNowSchema = z
@@ -401,12 +422,45 @@ export const WorkerEnvironmentAuthoredCandidateArtifactSchema = z
     addWorkerEnvironmentImpactIssues(value, context);
   });
 
+/** Read-only retained authored candidate Artifact decoder preserving pre-9007 immutable evidence (DA-1/DA-2). */
+export const RetainedWorkerEnvironmentAuthoredCandidateArtifactSchema = z
+  .object({
+    affectedStorage: z.array(WorkerEnvironmentAffectedStorageSchema).max(1_000),
+    configuration: RetainedWorkerEnvironmentConfigurationSchema,
+    declaration: WorkerEnvironmentImageDeclarationSchema,
+    kind: z.literal('worker-environment-authored-candidate'),
+    replaceNow: WorkerEnvironmentReplaceNowSchema.nullable(),
+    schemaVersion: z.literal(1),
+    target: WorkerEnvironmentTargetSchema,
+  })
+  .strict()
+  .superRefine((value, context) => {
+    addWorkerEnvironmentImpactIssues(value, context);
+  });
+
 /** Canonical JSON body of one immutable resolved candidate Artifact. */
 export const WorkerEnvironmentResolvedCandidateArtifactSchema = z
   .object({
     affectedStorage: z.array(WorkerEnvironmentAffectedStorageSchema).max(1_000),
     authoredCandidate: WorkerEnvironmentCandidateRefSchema,
     configuration: WorkerEnvironmentConfigurationSchema,
+    image: WorkerEnvironmentImageInspectionSchema,
+    kind: z.literal('worker-environment-resolved-candidate'),
+    replaceNow: WorkerEnvironmentReplaceNowSchema.nullable(),
+    schemaVersion: z.literal(1),
+    target: WorkerEnvironmentTargetSchema,
+  })
+  .strict()
+  .superRefine((value, context) => {
+    addWorkerEnvironmentImpactIssues(value, context);
+  });
+
+/** Read-only retained resolved candidate Artifact decoder preserving pre-9007 immutable evidence (DA-1/DA-2). */
+export const RetainedWorkerEnvironmentResolvedCandidateArtifactSchema = z
+  .object({
+    affectedStorage: z.array(WorkerEnvironmentAffectedStorageSchema).max(1_000),
+    authoredCandidate: WorkerEnvironmentCandidateRefSchema,
+    configuration: RetainedWorkerEnvironmentConfigurationSchema,
     image: WorkerEnvironmentImageInspectionSchema,
     kind: z.literal('worker-environment-resolved-candidate'),
     replaceNow: WorkerEnvironmentReplaceNowSchema.nullable(),
@@ -546,7 +600,7 @@ export function workerEnvironmentActivationConfirmation(input: {
     defaultsDigest: input.image.environmentDefaults?.defaultsDigest ?? null,
     configuration: {
       expectedRevision: input.configuration.expectedRevision,
-      fileId: input.configuration.fileId,
+      targetGeneration: input.configuration.targetGeneration,
     },
     replaceNow: input.replaceNow
       ? {
@@ -576,10 +630,47 @@ export const ActivateWorkerEnvironmentResponseSchema = z
       .max(1_000),
     configuration: z
       .object({
-        fileId: WorkerEnvironmentConfigurationSchema.shape.fileId,
         revision: Sha256DigestSchema,
       })
       .strict()
+      .nullable(),
+    replaceNow: WorkerEnvironmentReplaceNowSchema.nullable(),
+    requestId: RequestIdSchema,
+    resolvedCandidate: WorkerEnvironmentCandidateRefSchema,
+    target: WorkerEnvironmentTargetSchema,
+  })
+  .strict()
+  .superRefine((value, context) => {
+    addWorkerEnvironmentImpactIssues(
+      { affectedStorage: value.affected, replaceNow: value.replaceNow },
+      context
+    );
+  });
+
+/** Read-only retained activation result Artifact decoder preserving pre-9007 immutable evidence (DA-1/DA-2). */
+export const RetainedActivateWorkerEnvironmentResponseSchema = z
+  .object({
+    affected: z
+      .array(
+        WorkerEnvironmentAffectedStorageSchema.extend({
+          disposition: z.enum(['fenced', 'reattached', 'unchanged', 'unknown']),
+        }).strict()
+      )
+      .max(1_000),
+    configuration: z
+      .union([
+        z
+          .object({
+            revision: Sha256DigestSchema,
+          })
+          .strict(),
+        z
+          .object({
+            fileId: RetainedLegacyWorkerEnvironmentConfigurationSchema.shape.fileId,
+            revision: Sha256DigestSchema,
+          })
+          .strict(),
+      ])
       .nullable(),
     replaceNow: WorkerEnvironmentReplaceNowSchema.nullable(),
     requestId: RequestIdSchema,
@@ -722,17 +813,33 @@ export type WorkerEnvironmentAffectedStorage = z.infer<
 >;
 /** Exact Server Agent environment target. */
 export type WorkerEnvironmentTarget = z.infer<typeof WorkerEnvironmentTargetSchema>;
-/** Existing Agent configuration file and exact revision. */
+/** Selected Server Agent configuration revision. */
 export type WorkerEnvironmentConfiguration = z.infer<typeof WorkerEnvironmentConfigurationSchema>;
+/** Historic file-based Agent configuration shape (read-only evidence). */
+export type RetainedLegacyWorkerEnvironmentConfiguration = z.infer<
+  typeof RetainedLegacyWorkerEnvironmentConfigurationSchema
+>;
+/** Current or historic Agent configuration shape (read-only evidence). */
+export type RetainedWorkerEnvironmentConfiguration = z.infer<
+  typeof RetainedWorkerEnvironmentConfigurationSchema
+>;
 /** Optional resident work selected for immediate replacement. */
 export type WorkerEnvironmentReplaceNow = z.infer<typeof WorkerEnvironmentReplaceNowSchema>;
 /** Canonical body of one immutable authored candidate Artifact. */
 export type WorkerEnvironmentAuthoredCandidateArtifact = z.infer<
   typeof WorkerEnvironmentAuthoredCandidateArtifactSchema
 >;
+/** Read-only retained authored candidate Artifact (current or pre-9007 historic evidence). */
+export type RetainedWorkerEnvironmentAuthoredCandidateArtifact = z.infer<
+  typeof RetainedWorkerEnvironmentAuthoredCandidateArtifactSchema
+>;
 /** Canonical body of one immutable resolved candidate Artifact. */
 export type WorkerEnvironmentResolvedCandidateArtifact = z.infer<
   typeof WorkerEnvironmentResolvedCandidateArtifactSchema
+>;
+/** Read-only retained resolved candidate Artifact (current or pre-9007 historic evidence). */
+export type RetainedWorkerEnvironmentResolvedCandidateArtifact = z.infer<
+  typeof RetainedWorkerEnvironmentResolvedCandidateArtifactSchema
 >;
 /** Worker environment preparation request. */
 export type PrepareWorkerEnvironmentRequest = z.infer<typeof PrepareWorkerEnvironmentRequestSchema>;
@@ -747,6 +854,10 @@ export type ActivateWorkerEnvironmentRequest = z.infer<
 /** Worker environment activation response. */
 export type ActivateWorkerEnvironmentResponse = z.infer<
   typeof ActivateWorkerEnvironmentResponseSchema
+>;
+/** Read-only retained activation result Artifact (current or pre-9007 historic evidence). */
+export type RetainedActivateWorkerEnvironmentResponse = z.infer<
+  typeof RetainedActivateWorkerEnvironmentResponseSchema
 >;
 /** Whole-environment purge request. */
 export type PurgeWorkerEnvironmentRequest = z.infer<typeof PurgeWorkerEnvironmentRequestSchema>;

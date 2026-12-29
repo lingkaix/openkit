@@ -25,10 +25,8 @@ export const supplyVersions = sqliteTable(
     uploadedSourceId: text('uploaded_source_id'),
     pluginVersionDigest: text('plugin_version_digest'),
     pluginMemberKey: text('plugin_member_key'),
-    mcpTransportKind: text('mcp_transport_kind'), // 'http' | 'stdio'
+    mcpTransportKind: text('mcp_transport_kind'), // 'http'
     mcpEndpoint: text('mcp_endpoint'),
-    mcpCommand: text('mcp_command'),
-    mcpCwd: text('mcp_cwd'),
     mcpPackageRootDigest: text('mcp_package_root_digest'),
     definitionJson: text('definition_json'), // Light App or Connector immutable body
     schemaVersion: integer('schema_version').notNull(),
@@ -67,20 +65,6 @@ export const supplyMcpHeaders = sqliteTable(
     primaryKey({ columns: [table.entryId, table.digest, table.ordinal] }),
     unique('supply_mcp_headers_name_unique').on(table.entryId, table.digest, table.headerName),
   ]
-);
-
-/** Ordered stdio command arguments, non-secret env, and env credential slots for one MCP version (R1 #6). */
-export const supplyMcpStdioItems = sqliteTable(
-  'supply_mcp_stdio_items',
-  {
-    entryId: text('entry_id').notNull(),
-    digest: text('digest').notNull(),
-    itemKind: text('item_kind').notNull(), // 'arg' | 'env' | 'env-slot'
-    ordinal: integer('ordinal').notNull(),
-    name: text('name').notNull(),
-    value: text('value').notNull(),
-  },
-  (table) => [primaryKey({ columns: [table.entryId, table.digest, table.itemKind, table.ordinal] })]
 );
 
 /** Ordered package member mappings for one Plugin version. */

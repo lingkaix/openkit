@@ -5,7 +5,6 @@ import { WORKER_CREDENTIAL_FILE_REQUIREMENT } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
-import { connectorOriginForRegion } from '../catalog/action-http.js';
 import { OpenAICompatibleProviderError } from '../llm/openai-compatible-client.js';
 import {
   createProviderCredentialAuthorityChecker,
@@ -1118,10 +1117,12 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
     }
   });
 
-  it('enforces item destination list on digest-verified connector grants while still forbidding a separate grant destination (A-VLT-33)', async () => {
+  it('enforces item destination list on connector grants while still forbidding a separate grant destination (A-VLT-33)', async () => {
     const { fixture, backend } = await setupFixture();
     const serverOwner = { ownerScope: 'server' as const };
     const refId = allocateEntityId('vault');
+    const allowedOrigin = 'https://eu-api.example.invalid';
+    const otherOrigin = 'https://us-api.example.invalid';
     const created = await backend.store(
       { referenceId: refId, material: 'connector-secret-val', metadata: serverOwner },
       async (_v, sealed) =>
@@ -1132,40 +1133,37 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
             referenceId: refId,
             displayName: 'EU Connector Key',
             secretKind: 'mcp-credential',
-            destinations: [connectorOriginForRegion('EU')],
+            destinations: [allowedOrigin],
             sealed,
           })
         ).reference
     );
 
-    // Matching connector region passes without requiring a separate grant destination.
+    // Matching connector endpoint passes and derives the canonical destination origin.
     expect(
       validateGrantFieldAndDestination({
         reference: created,
         injectionPath: 'gateway-only',
-        connectorDigestVerified: true,
-        resolvedConnectorEndpoint: connectorOriginForRegion('EU'),
+        connectorEndpoint: `${allowedOrigin}/v1`,
       })
-    ).toEqual({ field: null, destination: null });
+    ).toEqual({ field: null, destination: allowedOrigin });
 
-    // Mismatched connector region is refused by the item's destination list.
+    // Mismatched connector endpoint is refused by the item's destination list.
     expect(() =>
       validateGrantFieldAndDestination({
         reference: created,
         injectionPath: 'gateway-only',
-        connectorDigestVerified: true,
-        resolvedConnectorEndpoint: connectorOriginForRegion('US'),
+        connectorEndpoint: `${otherOrigin}/v1`,
       })
     ).toThrow(/allowed destinations/i);
 
-    // Separate destination input stays refused for digest-verified connectors.
+    // Separate destination input stays refused for connector grants.
     expect(() =>
       validateGrantFieldAndDestination({
         reference: created,
         injectionPath: 'gateway-only',
-        destination: connectorOriginForRegion('EU'),
-        connectorDigestVerified: true,
-        resolvedConnectorEndpoint: connectorOriginForRegion('EU'),
+        destination: allowedOrigin,
+        connectorEndpoint: `${allowedOrigin}/v1`,
       })
     ).toThrow(/separate destination/i);
   });

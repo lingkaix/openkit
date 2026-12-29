@@ -45,7 +45,7 @@ describe('B10 family declarations', () => {
     const prepare = {
       administrationThreadId: 'th_00000000-0000-79b7-9009-e76cfeceddee',
       requestId,
-      configuration: { fileId: 'agents/codex.agent.jsonc', expectedRevision: digest },
+      configuration: { expectedRevision: digest, targetGeneration: digest },
       declaration: { kind: 'reference', pullPolicy: 'never', ref: digest },
       target: { kind: 'agent', agentId: 'codex' },
     };

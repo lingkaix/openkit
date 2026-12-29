@@ -32,6 +32,7 @@ import {
   type TurnMetadata,
   type WorkerTurnFacts,
 } from '../history/history-tx.js';
+import type { ExpectedAgentConfigPredicate } from '../history/turn-command-operations.js';
 import {
   getTurnMetadata,
   type WorkspaceHistoryScope,
@@ -494,7 +495,8 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
      */
     interrupt: async (
       { workspaceId, threadId, turnId, requestId }: z.infer<typeof InterruptTurnRequestSchema>,
-      context: AdmittedOperationContext
+      context: AdmittedOperationContext,
+      options?: { readonly expectedAgentConfig?: ExpectedAgentConfigPredicate | undefined }
     ): Promise<void> => {
       const history = historyOf(dataRoot, workspaceId, context);
       const command = {
@@ -504,6 +506,9 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
         actor: context.actorRef,
         ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
         authentication: context.authentication ?? null,
+        ...(options?.expectedAgentConfig
+          ? { expectedAgentConfig: options.expectedAgentConfig }
+          : {}),
       };
       if (await isTurnInterruptionRecorded(history, command)) return;
       const found = await findTurn(history, turnId);

@@ -1,11 +1,14 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { hostname, tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import type { ServerRuntimeConfigV1 } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 
 import { describe, expect, it, vi } from 'vitest';
+import { createApp } from '../app.js';
 import { verifyOpenKitAccessTokenRecord } from '../auth/access-token-verification.js';
+import { type InitialBrowserOriginSummary, runOpenKitOperatorCli } from '../auth/admin-recovery.js';
 import { createBetterAuth, resolveBetterAuthSecret } from '../auth/better-auth.js';
 import { ensureServerBootstrapTokenForStartup } from '../auth/bootstrap-ensure.js';
 import {
@@ -13,9 +16,27 @@ import {
   writeServerBootstrapTokenEmission,
 } from '../auth/bootstrap-token.js';
 import { applyAccessTokenLifecycleOffMain } from '../auth/identity-storage.js';
-import { shutdownAllCoreStorageClients } from './core-write-entry.js';
-import { openCoreDb } from './db.js';
+import { acquireDataRootLock, dataRootLockPath } from '../bootstrap/lock.js';
+import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
+import { composeCore } from '../composition/compose.js';
+import { bootConfigPath } from '../config/boot-config.js';
+import { serverRuntimeKindDescriptor } from '../config/config-kind-descriptors.js';
+import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
+import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
+import {
+  readBootReleaseIdentity,
+  SOURCE_BUILD_WORKER_IMAGE,
+} from '../diagnostics/release-identity.js';
+import { FileStorageAdmission } from '../files/file-admission.js';
+import { INITIAL_BROWSER_ORIGIN_KEY } from '../policy/config-publication-authority.js';
+import { configStorageOperations } from '../storage-operations/config.js';
+import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { prepareDatabases } from './boot-preparation.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { admitDataRootForBoot, openCoreDb } from './db.js';
+import { DEFAULT_FILE_RESERVE_BYTES } from './file-reserve.js';
 import { applyMigrations } from './migrate.js';
+import { coreTarget } from './workspace-target.js';
 
 describe('createBetterAuth', () => {
   it.each([
@@ -945,6 +966,767 @@ describe('createBetterAuth', () => {
       expect(eleventh.status).toBe(429);
     } finally {
       coreDb.sqlite.close();
+      await shutdownAllCoreStorageClients();
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  });
+
+  async function initFreshS2ServerRoot(
+    prefix: string,
+    options?: { bootMode?: 'server' | 'local' }
+  ) {
+    const dataRoot = mkdtempSync(join(tmpdir(), prefix));
+    if (options?.bootMode) {
+      const bootPath = bootConfigPath(dataRoot);
+      mkdirSync(dirname(bootPath), { recursive: true });
+      writeFileSync(
+        bootPath,
+        `${JSON.stringify({ schemaVersion: 1, mode: options.bootMode }, null, 2)}\n`,
+        'utf8'
+      );
+    }
+    const fresh = await admitDataRootForBoot(dataRoot);
+    expect(fresh).toBe(true);
+    await prepareDatabases(dataRoot, {
+      freshInitialization: true,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+      initializeShippedConfigDefaults: true,
+    });
+    const issued = await ensureServerBootstrapTokenForStartup({ dataRoot });
+    expect(issued).not.toBeNull();
+    await shutdownAllCoreStorageClients();
+    return { dataRoot, issued: issued! };
+  }
+
+  async function withCoreModeEnv<T>(mode: string | undefined, fn: () => Promise<T>): Promise<T> {
+    const previousMode = process.env.OPENKIT_CORE_MODE;
+    const previousSecret = process.env.BETTER_AUTH_SECRET;
+    if (mode === undefined) delete process.env.OPENKIT_CORE_MODE;
+    else process.env.OPENKIT_CORE_MODE = mode;
+    delete process.env.BETTER_AUTH_SECRET;
+    await shutdownAllCoreStorageClients();
+    try {
+      return await fn();
+    } finally {
+      await shutdownAllCoreStorageClients();
+      if (previousMode === undefined) delete process.env.OPENKIT_CORE_MODE;
+      else process.env.OPENKIT_CORE_MODE = previousMode;
+      if (previousSecret === undefined) delete process.env.BETTER_AUTH_SECRET;
+      else process.env.BETTER_AUTH_SECRET = previousSecret;
+    }
+  }
+
+  function countServerRuntimeRows(dataRoot: string) {
+    const db = openCoreDb(dataRoot);
+    try {
+      const revisions = (
+        db.sqlite
+          .prepare(
+            "SELECT COUNT(*) AS count FROM config_revisions WHERE scope_kind = 'server' AND kind = 'server.runtime'"
+          )
+          .get() as { count: number }
+      ).count;
+      const decisions = (
+        db.sqlite
+          .prepare(
+            "SELECT COUNT(*) AS count FROM permission_decisions WHERE action = 'config.initial-browser-origin.set'"
+          )
+          .get() as { count: number }
+      ).count;
+      const audits = (
+        db.sqlite
+          .prepare(
+            "SELECT COUNT(*) AS count FROM audit_events WHERE category = 'system' AND action = 'config.apply' AND resource = 'server:server:server.runtime:default'"
+          )
+          .get() as { count: number }
+      ).count;
+      return { revisions, decisions, audits };
+    } finally {
+      db.sqlite.close();
+    }
+  }
+
+  function buildComposedServerApp(
+    dataRoot: string,
+    runtimeConfig: ReturnType<typeof createRuntimeConfigManager>,
+    secret: string
+  ) {
+    const bootId = createBootId();
+    const stopping = new AbortController();
+    const composition = composeCore(
+      {
+        dataRoot,
+        deploymentId: 'dep_0195f000-0000-7000-8000-000000000099',
+        mode: 'server',
+        bootId,
+        releaseIdentity: readBootReleaseIdentity().build,
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+        runtimeConfig,
+        vault: createVaultUnlockState({ dataRoot }),
+        fileAdmission: new FileStorageAdmission(dataRoot, () => BigInt(DEFAULT_FILE_RESERVE_BYTES)),
+        readiness: () => computeBootReadinessSnapshot({ bootId }),
+        listenerPosture: () => ({
+          app: {
+            bindHost: '127.0.0.1',
+            port: 0,
+            loopback: true,
+            tlsEnabled: false,
+            certificateNotAfter: null,
+          },
+          nanoHost: null,
+        }),
+        shutdown: stopping.signal,
+      },
+      {}
+    );
+    const auth = createBetterAuth(
+      { dataRoot },
+      {
+        mode: 'server',
+        env: { BETTER_AUTH_SECRET: secret },
+        openKitConfig: runtimeConfig.current().openKitConfig,
+        currentOpenKitConfig: () => runtimeConfig.current().openKitConfig,
+      }
+    );
+    return { app: createApp({ composition, betterAuth: auth }), auth, stopping };
+  }
+
+  it('sets, corrects, and replays the initial server browser origin across explicit and fileless server roots and completes bootstrap through the composed app', async () => {
+    const { dataRoot, issued } = await initFreshS2ServerRoot('openkit-initial-origin-boot-', {
+      bootMode: 'server',
+    });
+    const { dataRoot: localRoot } = await initFreshS2ServerRoot('openkit-initial-origin-local-', {
+      bootMode: 'local',
+    });
+    const { dataRoot: filelessRoot } = await initFreshS2ServerRoot(
+      'openkit-initial-origin-fileless-'
+    );
+    try {
+      const secret = randomBytes(32).toString('hex');
+      const startup = loadStartupBootAndConfig({
+        dataRoot,
+        env: { BETTER_AUTH_SECRET: secret },
+        runtimeConfigOptions: { quarantineMalformedWorkspaceConfig: true, version: 1 },
+        hasActiveS2Config: true,
+      });
+      const runtimeConfig = createRuntimeConfigManager({
+        dataRoot,
+        initialSnapshot: startup.initialSnapshot,
+        s2ConfigActive: true,
+      });
+      await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
+      await shutdownAllCoreStorageClients();
+
+      const bootstrapBody = JSON.stringify({
+        token: issued.token,
+        ownerUserId: allocateEntityId('usr'),
+        displayName: 'Browser Bootstrap Owner',
+        email: 'browser-owner@example.test',
+        password: 'browser-owner-password-2026',
+        tokenExpiresAt: '2999-01-01T00:00:00.000Z',
+      });
+
+      // Missing origin before bootstrap refuses bootstrap.consume with secret-free operator guidance.
+      const beforeOrigin = buildComposedServerApp(dataRoot, runtimeConfig, secret);
+      const missingRes = await beforeOrigin.app.request(
+        'http://127.0.0.1:3000/api/app/operations/bootstrap.consume',
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            origin: 'https://first.example.test',
+          },
+          body: bootstrapBody,
+        }
+      );
+      expect(missingRes.status).toBe(403);
+      expect(missingRes.headers.get('access-control-allow-origin')).toBeNull();
+      const missingBody = (await missingRes.json()) as { code: string; message: string };
+      expect(missingBody.code).toBe('cors_origin_forbidden');
+      expect(missingBody.message).toContain('openkit-operator bootstrap set-browser-origin');
+      expect(missingBody.message).not.toContain(dataRoot);
+      expect(missingBody.message).not.toContain(issued.token);
+      await shutdownAllCoreStorageClients();
+
+      const initialCounts = countServerRuntimeRows(dataRoot);
+      expect(initialCounts).toEqual({ revisions: 1, decisions: 0, audits: 0 });
+
+      // Unknown mode (fileless without OPENKIT_CORE_MODE) and local mode (fileless or explicit Boot) refuse with zero writes.
+      await withCoreModeEnv(undefined, async () => {
+        await expect(
+          runOpenKitOperatorCli(
+            [
+              'bootstrap',
+              'set-browser-origin',
+              '--data-root',
+              filelessRoot,
+              '--origin',
+              'https://fileless.example.test',
+            ],
+            { write: () => {} }
+          )
+        ).rejects.toMatchObject({ code: 'bootstrap_unavailable' });
+      });
+      await withCoreModeEnv('local', async () => {
+        await expect(
+          runOpenKitOperatorCli(
+            [
+              'bootstrap',
+              'set-browser-origin',
+              '--data-root',
+              filelessRoot,
+              '--origin',
+              'https://fileless.example.test',
+            ],
+            { write: () => {} }
+          )
+        ).rejects.toMatchObject({ code: 'bootstrap_unavailable' });
+      });
+      await withCoreModeEnv('server', async () => {
+        await expect(
+          runOpenKitOperatorCli(
+            [
+              'bootstrap',
+              'set-browser-origin',
+              '--data-root',
+              localRoot,
+              '--origin',
+              'https://local.example.test',
+            ],
+            { write: () => {} }
+          )
+        ).rejects.toMatchObject({ code: 'bootstrap_unavailable' });
+      });
+      expect(countServerRuntimeRows(filelessRoot)).toEqual(initialCounts);
+      expect(countServerRuntimeRows(localRoot)).toEqual(initialCounts);
+
+      // Malformed and wildcard origins are refused with zero writes.
+      for (const badOrigin of [
+        '*',
+        'http://*',
+        'https://*',
+        'https://*.example.test',
+        'https://first.example.test/',
+        'https://first.example.test/app',
+        `https://${['user', 'placeholder'].join(':')}@first.example.test`,
+        'https://first.example.test:443',
+        'ftp://first.example.test',
+      ]) {
+        await expect(
+          runOpenKitOperatorCli(
+            ['bootstrap', 'set-browser-origin', '--data-root', dataRoot, '--origin', badOrigin],
+            { write: () => {} }
+          )
+        ).rejects.toMatchObject({ code: 'invalid_request' });
+      }
+      expect(countServerRuntimeRows(dataRoot)).toEqual(initialCounts);
+
+      // Unlocked write, forged metadata-only lock without kernel flock, live boot lock, and unrelated field edits all refuse.
+      const head0 = await withCoreModeEnv(undefined, async () => {
+        const current = await getCoreStorageClient(dataRoot).read(
+          coreTarget(dataRoot),
+          configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
+          { key: INITIAL_BROWSER_ORIGIN_KEY }
+        );
+        await expect(
+          getCoreStorageClient(dataRoot).write(
+            coreTarget(dataRoot),
+            configStorageOperations.ops.applyInitialBrowserOriginCore,
+            { requestId: randomUUID(), origin: 'https://first.example.test' }
+          )
+        ).rejects.toMatchObject({ code: 'forbidden' });
+
+        // Forged nanocore.lock metadata matching current PID/hostname without holding a kernel flock refuses.
+        const lockPath = dataRootLockPath(dataRoot);
+        mkdirSync(dirname(lockPath), { recursive: true });
+        writeFileSync(
+          lockPath,
+          `${JSON.stringify({
+            schemaVersion: 1,
+            bootId: `operator-${randomUUID()}`,
+            pid: process.pid,
+            hostname: hostname(),
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          })}\n`,
+          'utf8'
+        );
+        try {
+          await expect(
+            getCoreStorageClient(dataRoot).write(
+              coreTarget(dataRoot),
+              configStorageOperations.ops.applyInitialBrowserOriginCore,
+              { requestId: randomUUID(), origin: 'https://first.example.test' }
+            )
+          ).rejects.toMatchObject({ code: 'forbidden' });
+        } finally {
+          rmSync(lockPath, { force: true });
+        }
+
+        const liveLock = acquireDataRootLock(dataRoot, { bootId: `boot_${randomUUID()}` });
+        try {
+          await expect(
+            getCoreStorageClient(dataRoot).write(
+              coreTarget(dataRoot),
+              configStorageOperations.ops.applyInitialBrowserOriginCore,
+              { requestId: randomUUID(), origin: 'https://first.example.test' }
+            )
+          ).rejects.toMatchObject({ code: 'forbidden' });
+        } finally {
+          liveLock.release();
+        }
+
+        const opLock = acquireDataRootLock(dataRoot, { bootId: `operator-${randomUUID()}` });
+        try {
+          const widenedText = serverRuntimeKindDescriptor.formatExportText(
+            serverRuntimeKindDescriptor.parseDocument(
+              {
+                ...(current.selected!.document as ServerRuntimeConfigV1),
+                auth: { signup: { enabled: true } },
+                server: { publicBaseUrl: 'https://first.example.test' },
+              },
+              INITIAL_BROWSER_ORIGIN_KEY
+            ).document
+          );
+          await expect(
+            getCoreStorageClient(dataRoot).write(
+              coreTarget(dataRoot),
+              configStorageOperations.ops.applyInitialBrowserOriginCore,
+              {
+                requestId: randomUUID(),
+                origin: 'https://first.example.test',
+                text: widenedText,
+              }
+            )
+          ).rejects.toMatchObject({ code: 'forbidden' });
+        } finally {
+          opLock.release();
+        }
+        return current;
+      });
+      expect(countServerRuntimeRows(dataRoot)).toEqual(initialCounts);
+
+      // Explicit config/boot.jsonc (mode: server) works through real CLI with NO BETTER_AUTH_SECRET and NO OPENKIT_CORE_MODE.
+      const req1 = randomUUID();
+      const lines: string[] = [];
+      const first = await withCoreModeEnv(
+        undefined,
+        () =>
+          runOpenKitOperatorCli(
+            [
+              'bootstrap',
+              'set-browser-origin',
+              '--data-root',
+              dataRoot,
+              '--origin',
+              'https://first.example.test',
+              '--request-id',
+              req1,
+            ],
+            { write: (line) => lines.push(line) }
+          ) as Promise<InitialBrowserOriginSummary>
+      );
+      expect(first).toMatchObject({
+        status: 'completed',
+        origin: 'https://first.example.test',
+        previousOrigin: null,
+        predecessorId: head0.selected!.revisionId,
+        replayed: false,
+      });
+      expect(JSON.parse(lines[0]!)).toEqual(first);
+      expect(countServerRuntimeRows(dataRoot)).toEqual({ revisions: 2, decisions: 1, audits: 1 });
+
+      // Real CLI exact retry after lost reply returns original decision/revision with zero new rows.
+      const firstReplay = await withCoreModeEnv(
+        undefined,
+        () =>
+          runOpenKitOperatorCli(
+            [
+              'bootstrap',
+              'set-browser-origin',
+              '--data-root',
+              dataRoot,
+              '--origin',
+              'https://first.example.test',
+              '--request-id',
+              req1,
+            ],
+            { write: () => {} }
+          ) as Promise<InitialBrowserOriginSummary>
+      );
+      expect(firstReplay).toEqual({ ...first, replayed: true });
+      expect(countServerRuntimeRows(dataRoot)).toEqual({ revisions: 2, decisions: 1, audits: 1 });
+
+      // Correct origin before bootstrap via real CLI: chains revision, second decision, and second system Audit.
+      const second = await withCoreModeEnv(
+        undefined,
+        () =>
+          runOpenKitOperatorCli(
+            [
+              'bootstrap',
+              'set-browser-origin',
+              '--data-root',
+              dataRoot,
+              '--origin',
+              'https://final.example.test',
+            ],
+            { write: () => {} }
+          ) as Promise<InitialBrowserOriginSummary>
+      );
+      expect(second).toMatchObject({
+        status: 'completed',
+        origin: 'https://final.example.test',
+        previousOrigin: 'https://first.example.test',
+        predecessorId: first.revisionId,
+        replayed: false,
+      });
+      expect(countServerRuntimeRows(dataRoot)).toEqual({ revisions: 3, decisions: 2, audits: 2 });
+
+      // Real CLI retry of req1 AFTER later correction returns req1's original result without rolling back head.
+      const lateReplay = await withCoreModeEnv(
+        undefined,
+        () =>
+          runOpenKitOperatorCli(
+            [
+              'bootstrap',
+              'set-browser-origin',
+              '--data-root',
+              dataRoot,
+              '--origin',
+              'https://first.example.test',
+              '--request-id',
+              req1,
+            ],
+            { write: () => {} }
+          ) as Promise<InitialBrowserOriginSummary>
+      );
+      expect(lateReplay).toEqual({ ...first, replayed: true });
+      expect(countServerRuntimeRows(dataRoot)).toEqual({ revisions: 3, decisions: 2, audits: 2 });
+
+      // Real CLI retry of req1 with changed origin returns exact idempotency_key_conflict (not generic conflict).
+      await withCoreModeEnv(undefined, async () => {
+        await expect(
+          runOpenKitOperatorCli(
+            [
+              'bootstrap',
+              'set-browser-origin',
+              '--data-root',
+              dataRoot,
+              '--origin',
+              'https://tampered.example.test',
+              '--request-id',
+              req1,
+            ],
+            { write: () => {} }
+          )
+        ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
+      });
+      expect(countServerRuntimeRows(dataRoot)).toEqual({ revisions: 3, decisions: 2, audits: 2 });
+
+      // Hydrate into runtimeConfig and prove composed app refuses other origins and completes bootstrap.consume on the selected origin.
+      await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
+      expect(runtimeConfig.current().openKitConfig.server?.publicBaseUrl).toBe(
+        'https://final.example.test'
+      );
+      expect(runtimeConfig.current().openKitConfig.defaults?.defaultAgentId).toBe('agent_pi');
+      const afterOrigin = buildComposedServerApp(dataRoot, runtimeConfig, secret);
+      expect(afterOrigin.auth.options.baseURL).toBe('https://final.example.test');
+
+      for (const disallowedOrigin of ['https://first.example.test', 'https://other.example.test']) {
+        const denied = await afterOrigin.app.request(
+          'https://final.example.test/api/app/operations/bootstrap.consume',
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              origin: disallowedOrigin,
+            },
+            body: bootstrapBody,
+          }
+        );
+        expect(denied.status).toBe(403);
+        expect(denied.headers.get('access-control-allow-origin')).toBeNull();
+        expect(await denied.json()).toMatchObject({
+          code: 'cors_origin_forbidden',
+          message: 'Browser origin is not allowed.',
+        });
+      }
+
+      const consumedRes = await afterOrigin.app.request(
+        'https://final.example.test/api/app/operations/bootstrap.consume',
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            origin: 'https://final.example.test',
+          },
+          body: bootstrapBody,
+        }
+      );
+      expect(consumedRes.status).toBe(201);
+      expect(consumedRes.headers.get('access-control-allow-origin')).toBe(
+        'https://final.example.test'
+      );
+      const consumedJson = (await consumedRes.json()) as {
+        record: { scope: string; ownerUserId: string };
+        token: string;
+      };
+      expect(consumedJson.record.scope).toBe('server-admin');
+      expect(consumedJson.token.length).toBeGreaterThan(20);
+
+      // Fileless Server root with OPENKIT_CORE_MODE=server succeeds and damaged decision evidence returns recovery_required.
+      const filelessReq = randomUUID();
+      const filelessFirst = await withCoreModeEnv(
+        'server',
+        () =>
+          runOpenKitOperatorCli(
+            [
+              'bootstrap',
+              'set-browser-origin',
+              '--data-root',
+              filelessRoot,
+              '--origin',
+              'https://fileless.example.test',
+              '--request-id',
+              filelessReq,
+            ],
+            { write: () => {} }
+          ) as Promise<InitialBrowserOriginSummary>
+      );
+      expect(filelessFirst).toMatchObject({
+        status: 'completed',
+        origin: 'https://fileless.example.test',
+        previousOrigin: null,
+        replayed: false,
+      });
+
+      const filelessDb = openCoreDb(filelessRoot);
+      try {
+        filelessDb.sqlite
+          .prepare('DELETE FROM permission_decisions WHERE decision_id = ?')
+          .run(filelessFirst.decisionId);
+      } finally {
+        filelessDb.sqlite.close();
+      }
+      await withCoreModeEnv('server', async () => {
+        await expect(
+          runOpenKitOperatorCli(
+            [
+              'bootstrap',
+              'set-browser-origin',
+              '--data-root',
+              filelessRoot,
+              '--origin',
+              'https://fileless.example.test',
+              '--request-id',
+              filelessReq,
+            ],
+            { write: () => {} }
+          )
+        ).rejects.toMatchObject({ code: 'recovery_required' });
+        await expect(
+          runOpenKitOperatorCli(
+            [
+              'bootstrap',
+              'set-browser-origin',
+              '--data-root',
+              filelessRoot,
+              '--origin',
+              'https://other-fileless.example.test',
+              '--request-id',
+              filelessReq,
+            ],
+            { write: () => {} }
+          )
+        ).rejects.toMatchObject({ code: 'recovery_required' });
+      });
+    } finally {
+      await shutdownAllCoreStorageClients();
+      rmSync(dataRoot, { recursive: true, force: true });
+      rmSync(localRoot, { recursive: true, force: true });
+      rmSync(filelessRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses host-operator browser origin changes, replays, and late races once an administrator exists while keeping ordinary admin publication working', async () => {
+    const { dataRoot, issued } = await initFreshS2ServerRoot('openkit-origin-post-admin-', {
+      bootMode: 'server',
+    });
+    try {
+      const req1 = randomUUID();
+      const first = await withCoreModeEnv(
+        undefined,
+        () =>
+          runOpenKitOperatorCli(
+            [
+              'bootstrap',
+              'set-browser-origin',
+              '--data-root',
+              dataRoot,
+              '--origin',
+              'https://initial.example.test',
+              '--request-id',
+              req1,
+            ],
+            { write: () => {} }
+          ) as Promise<InitialBrowserOriginSummary>
+      );
+      expect(first.status).toBe('completed');
+
+      // Race bootstrap consumption against an operator origin write on the same serialized Core writer.
+      let consumed: Awaited<ReturnType<typeof consumeServerBootstrapToken>> | undefined;
+      let raceOriginOutcome:
+        | PromiseSettledResult<{
+            readonly value: { readonly revision: { readonly auditEventId: string } };
+          }>
+        | undefined;
+      await withCoreModeEnv(undefined, async () => {
+        const raceLock = acquireDataRootLock(dataRoot, { bootId: `operator-${randomUUID()}` });
+        try {
+          const [consumeResult, originResult] = await Promise.allSettled([
+            consumeServerBootstrapToken(
+              { dataRoot },
+              {
+                token: issued.token,
+                ownerUserId: allocateEntityId('usr'),
+                displayName: 'Initial Administrator',
+                email: 'admin-race@example.test',
+                password: 'initial-admin-password-2026',
+                tokenExpiresAt: '2999-01-01T00:00:00.000Z',
+              }
+            ),
+            getCoreStorageClient(dataRoot).write(
+              coreTarget(dataRoot),
+              configStorageOperations.ops.applyInitialBrowserOriginCore,
+              {
+                requestId: randomUUID(),
+                origin: 'https://raced.example.test',
+              }
+            ),
+          ]);
+          expect(consumeResult.status).toBe('fulfilled');
+          consumed = (
+            consumeResult as PromiseFulfilledResult<
+              Awaited<ReturnType<typeof consumeServerBootstrapToken>>
+            >
+          ).value;
+          expect(consumed.status).toBe('consumed');
+          raceOriginOutcome = originResult;
+        } finally {
+          raceLock.release();
+        }
+      });
+
+      const countsAfterBootstrap = countServerRuntimeRows(dataRoot);
+      if (raceOriginOutcome!.status === 'rejected') {
+        expect(raceOriginOutcome!.reason).toMatchObject({ code: 'forbidden' });
+        expect(countsAfterBootstrap).toEqual({ revisions: 2, decisions: 1, audits: 1 });
+      } else {
+        // When both succeed, SQLite audit commit order must prove the operator write committed strictly before bootstrap.
+        expect(countsAfterBootstrap).toEqual({ revisions: 3, decisions: 2, audits: 2 });
+        const db = openCoreDb(dataRoot);
+        try {
+          const originAudit = db.sqlite
+            .prepare('SELECT rowid FROM audit_events WHERE audit_event_id = ?')
+            .get(raceOriginOutcome!.value.value.revision.auditEventId) as { rowid: number };
+          const bootstrapAudit = db.sqlite
+            .prepare("SELECT rowid FROM audit_events WHERE action = 'auth.bootstrap.consume'")
+            .get() as { rowid: number };
+          expect(originAudit.rowid).toBeLessThan(bootstrapAudit.rowid);
+        } finally {
+          db.sqlite.close();
+        }
+      }
+
+      // Post-admin operator command and post-admin replay of req1 both refuse with zero writes.
+      await withCoreModeEnv(undefined, async () => {
+        await expect(
+          runOpenKitOperatorCli(
+            [
+              'bootstrap',
+              'set-browser-origin',
+              '--data-root',
+              dataRoot,
+              '--origin',
+              'https://after-admin.example.test',
+            ],
+            { write: () => {} }
+          )
+        ).rejects.toMatchObject({ code: 'bootstrap_unavailable' });
+
+        await expect(
+          runOpenKitOperatorCli(
+            [
+              'bootstrap',
+              'set-browser-origin',
+              '--data-root',
+              dataRoot,
+              '--origin',
+              'https://initial.example.test',
+              '--request-id',
+              req1,
+            ],
+            { write: () => {} }
+          )
+        ).rejects.toMatchObject({ code: 'bootstrap_unavailable' });
+      });
+      expect(countServerRuntimeRows(dataRoot)).toEqual(countsAfterBootstrap);
+
+      // Ordinary administrator config.apply continues seamlessly from the operator-committed head.
+      if (!consumed || consumed.status !== 'consumed') {
+        throw new Error('Expected consumed bootstrap.');
+      }
+      const currentHead = await getCoreStorageClient(dataRoot).read(
+        coreTarget(dataRoot),
+        configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
+        { key: INITIAL_BROWSER_ORIGIN_KEY }
+      );
+      const adminNextText = serverRuntimeKindDescriptor.formatExportText(
+        serverRuntimeKindDescriptor.parseDocument(
+          {
+            ...(currentHead.selected!.document as ServerRuntimeConfigV1),
+            server: { publicBaseUrl: 'https://admin-updated.example.test' },
+          },
+          INITIAL_BROWSER_ORIGIN_KEY
+        ).document
+      );
+      const adminWrite = await getCoreStorageClient(dataRoot).write(
+        coreTarget(dataRoot),
+        configStorageOperations.ops.applyTextCore,
+        {
+          actor: {
+            kind: 'token',
+            userId: consumed.record.ownerUserId,
+            tokenId: consumed.tokenId,
+            tokenScope: 'server-admin',
+            tokenWorkspaceIds: [],
+          },
+          actorRef: {
+            kind: 'integration',
+            id: consumed.tokenId,
+            responsibleUserId: consumed.record.ownerUserId,
+          },
+          caller: {
+            kind: 'user',
+            userId: consumed.record.ownerUserId,
+            isDeploymentAdministrator: true,
+          },
+          serverMode: true,
+          requestId: randomUUID(),
+          key: INITIAL_BROWSER_ORIGIN_KEY,
+          expectedRevisionId: currentHead.selected!.revisionId,
+          text: adminNextText,
+          remove: false,
+          reason: 'Administrator updated server.publicBaseUrl after bootstrap.',
+          targetGeneration: currentHead.targetGeneration,
+        }
+      );
+      expect(adminWrite.replayed).toBe(false);
+      expect(adminWrite.value.revision.predecessorId).toBe(currentHead.selected!.revisionId);
+      expect(
+        (adminWrite.value.revision.document as ServerRuntimeConfigV1).server?.publicBaseUrl
+      ).toBe('https://admin-updated.example.test');
+    } finally {
       await shutdownAllCoreStorageClients();
       rmSync(dataRoot, { recursive: true, force: true });
     }

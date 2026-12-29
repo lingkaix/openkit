@@ -1,13 +1,8 @@
 import { lstatSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import {
-  isUnavailableWorkspaceOperation,
-  OpenKitConfigSchema,
-  WorkspaceConfigSchema,
-} from '@openkit/config-schema';
+import { isUnavailableWorkspaceOperation } from '@openkit/config-schema';
 import { compareCodeUnits } from '@openkit/protocol';
-import { readCanonicalTextFileAsync, readLayoutDirectory } from '@openkit/storage';
-import { type ParseError, parse as parseJsonc } from 'jsonc-parser';
+import { readLayoutDirectory } from '@openkit/storage';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import {
@@ -25,8 +20,7 @@ import {
   reconcileWorkspaceMembershipOnRestoreInTx,
 } from '../auth/membership-copy.js';
 import { restoreGatewayHistoryInTx } from '../capability/gateway-storage.js';
-import { resourceCatalogDocumentPath } from '../catalog/resource-catalog.js';
-import { disableCatalogToolsOnRestore } from '../catalog/supply-copy.js';
+import { disableSupplyToolsOnRestoreInTx } from '../catalog/supply-copy.js';
 import { deleteAllChannelMessageSourcesInTx } from '../composition/channel-message-sources-sql.js';
 import type { RevisionScope } from '../config/index.js';
 import { BootConfigError } from '../config/mode.js';
@@ -36,6 +30,9 @@ import {
   reconcileNanoHostCredentialsOnRestoreInTx,
 } from '../hosts/nanohost-transport-storage-ops.js';
 import {
+  narrowPolicyOnRestoreInTx,
+  type PolicyRestoreLoss,
+  planPolicyRestoreNarrowing,
   readPolicyHeadIdInTx,
   readPolicyRevisionInTx,
   WORKSPACE_POLICY_REVISION_TABLES,
@@ -50,7 +47,6 @@ import type { StorageReadTx } from '../storage/control-store.js';
 import {
   coreDbPath,
   readDataRootLayoutMarker,
-  resolveDataRootPath,
   serverStoragePath,
   userDbPath,
   workspaceGenerationPath,
@@ -66,7 +62,7 @@ import {
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import { createRestoredUserDatabase, userDatabaseRecordPrefix } from '../storage/user-database.js';
 import { DATA_ROOT_BACKUP_MANIFEST_FILE } from './data-root-backup.js';
-import { checkRestoreVersion, RestoreSourceUnreadableError } from './data-root-restore-record.js';
+import { RestoreSourceUnreadableError } from './data-root-restore-record.js';
 import { hostEpochs, restoreWorkspaceVault, wholeVaultRestore } from './data-root-restore-vault.js';
 import { settleRestoredWork } from './workspace-drain.js';
 
@@ -424,60 +420,6 @@ export function resolveReplacesSource(input: {
   };
 }
 
-/** Parses strict JSONC text without tolerating syntax errors. */
-function parseStrictJsonc(text: string): unknown {
-  const errors: ParseError[] = [];
-  const parsed = parseJsonc(text, errors, {
-    allowTrailingComma: true,
-    disallowComments: false,
-  }) as unknown;
-  if (errors.length > 0 || parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new RestoreSourceUnreadableError('configuration file is not valid JSONC');
-  }
-  return parsed;
-}
-
-function checkDocumentVersion(subject: string, document: unknown) {
-  if (document && typeof document === 'object' && 'schemaVersion' in document)
-    checkRestoreVersion(subject, document.schemaVersion);
-}
-
-async function readReplacedConfig(path: string, subject: string) {
-  const stat = await restoreFileStat(path);
-  if (!stat) throw new RestoreSourceUnreadableError(`${subject}: file is missing`);
-  if (!stat.isFile()) throw new RestoreSourceUnreadableError(`${subject}: expected a regular file`);
-  const raw = parseStrictJsonc(await readCanonicalTextFileAsync(path));
-  checkDocumentVersion(subject, raw);
-  return raw;
-}
-
-function checkReplacedConfig(
-  subject: string,
-  raw: unknown,
-  schema: typeof OpenKitConfigSchema | typeof WorkspaceConfigSchema
-) {
-  // A required feature can change the meaning of the rest of the document.
-  // Check each name independently, even when a sibling is malformed.
-  const features = (raw as { requiredFeatures?: unknown }).requiredFeatures;
-  if (Array.isArray(features)) {
-    const unavailable = features.filter(
-      (name) =>
-        typeof name === 'string' &&
-        name.length > 0 &&
-        !schema.shape.requiredFeatures.safeParse([name]).success
-    );
-    if (unavailable.length)
-      throw new Error(
-        `Required features unavailable in this release: ${JSON.stringify(unavailable)}`
-      );
-  }
-  const result = schema.safeParse(raw);
-  if (result.success) return;
-  if (result.error.issues.every(isUnavailableWorkspaceOperation))
-    throw new Error('Workspace Policy operation is unavailable in this release.');
-  throw new RestoreSourceUnreadableError(`${subject}: invalid configuration or policy schema`);
-}
-
 /** Reads and verifies the active scoped SQLite Policy revision for restore inspection or capture. */
 function inspectPolicyRevisionForRestoreInTx(tx: StorageReadTx, scope: RevisionScope) {
   const label = scope.kind === 'server' ? 'Server Policy' : 'Workspace Policy';
@@ -581,6 +523,7 @@ export async function reconcileStagedRestoreEndings(input: {
   mkdirSync(scratchParentDir, { recursive: true, mode: 0o700 });
 
   try {
+    const stagedDeploymentId = readDataRootLayoutMarker(input.stagingRoot).deploymentId;
     // Inspect staged Core to learn which non-deleted Workspaces and Users exist in the backup.
     const { stagedWorkspaces, stagedUserIds } = await withPrivateReadOnlyDatabase(
       coreDbPath(input.stagingRoot),
@@ -636,24 +579,7 @@ export async function reconcileStagedRestoreEndings(input: {
     } else {
       const replacedPath = input.replacesSource.replacedPath;
 
-      // 1. Server configuration (checked before SQLite Policy so requiredFeatures stops first).
-      // Converted S2 roots retire config/server.jsonc; Policy then comes only from Core SQLite.
-      const replacedServerConfigPath = resolveDataRootPath(replacedPath, 'config', 'server.jsonc');
-      if (await restoreFileStat(replacedServerConfigPath)) {
-        try {
-          const raw = await readReplacedConfig(replacedServerConfigPath, 'config/server.jsonc');
-          checkReplacedConfig('config/server.jsonc', raw, OpenKitConfigSchema);
-        } catch (error) {
-          if (!(error instanceof RestoreSourceUnreadableError))
-            throw new Error(inspectionMessage('Server Policy', error), { cause: error });
-          unreadableOwners.set(
-            'server-policy',
-            `Server Policy (config/server.jsonc) could not be read (${error.reason}); restrictions made after ${input.backupCreatedAt} would be lost.`
-          );
-        }
-      }
-
-      // 2. Core database owner (including active Server Policy SQLite revision and decision record).
+      // 1. Core database owner (including active Server Policy SQLite revision and decision record).
       try {
         replacedCore = await withPrivateReadOnlyDatabase(
           coreDbPath(replacedPath),
@@ -777,34 +703,6 @@ export async function reconcileStagedRestoreEndings(input: {
             replacedWsRow.lifecycle_state === 'deleted');
 
         if (isDeletedInReplaced) continue;
-
-        // Workspace configuration is independently locatable even when Core cannot identify the DB.
-        // Converted S2 roots retire config/workspace.jsonc; Policy then comes only from the Workspace database.
-        const replacedWorkspaceConfigPath = resolveDataRootPath(
-          replacedPath,
-          'workspaces',
-          wsId,
-          'config',
-          'workspace.jsonc'
-        );
-        if (await restoreFileStat(replacedWorkspaceConfigPath)) {
-          try {
-            const raw = await readReplacedConfig(
-              replacedWorkspaceConfigPath,
-              `Workspace ${wsId} config/workspace.jsonc`
-            );
-            checkReplacedConfig(`Workspace ${wsId} config`, raw, WorkspaceConfigSchema);
-          } catch (error) {
-            if (!(error instanceof RestoreSourceUnreadableError))
-              throw new Error(inspectionMessage(`Workspace ${wsId} Policy`, error), {
-                cause: error,
-              });
-            unreadableOwners.set(
-              `workspace-policy:${wsId}`,
-              `Workspace Policy for ${wsId} (config/workspace.jsonc) could not be read (${error.reason}); restrictions made after ${input.backupCreatedAt} would be lost.`
-            );
-          }
-        }
 
         // Workspace DB (memberships, invitations, Policy revision, and Knowledge masks) needs active_db_generation from Core.
         if (!replacedCore || !replacedWsRow || replacedWsRow.active_db_generation === null) {
@@ -992,6 +890,16 @@ export async function reconcileStagedRestoreEndings(input: {
       id: 'openkit-restore',
       responsibleUserId: null,
     };
+    const unknownContinuityFor = (workspaceId: string | null) => ({
+      cause: 'authority_lost' as const,
+      actor: restoreSystemActor,
+      requestId: null,
+      now: nowIso,
+      workspaceId,
+      standingFiniteNarrowing: { planned: true as const, blockedCount: 0 as const },
+    });
+    const serverPolicyLossFinite: PolicyRestoreLoss['finite'][number][] = [];
+    const serverPolicyLossWrites: PolicyRestoreLoss['writes'][number][] = [];
     const disabledSupplyTargets: DisabledSupplyTarget[] = [];
     const reconcileStagedCore = (replacedCoreTx: StorageReadTx | null) =>
       withStagedDatabaseWrite(coreDbPath(input.stagingRoot), 'core', (tx) => {
@@ -1007,19 +915,20 @@ export async function reconcileStagedRestoreEndings(input: {
         restorePolicyHistoryInTx(tx, replacedCoreTx, {
           mode: 'restore',
           copyDecisionRow: copyPermissionDecisionRowInTx,
+          ...(replacedCoreTx === null ? { unknownContinuity: unknownContinuityFor(null) } : {}),
         });
         if (replacedCoreTx) {
           restoreGatewayHistoryInTx(tx, replacedCoreTx, { server: true });
         }
         const capturedServerPolicy = inspectServerPolicyRevisionInTx(tx).document;
         const schedulerResult = settleRestoredSchedulerClaimsInTx(tx, now);
-        const disabledServerTargets = disableCatalogToolsOnRestore({
+        const disabledServerTargets = disableSupplyToolsOnRestoreInTx({
           tx,
-          catalogPath: resourceCatalogDocumentPath(input.stagingRoot, { kind: 'server' }),
           owner: { kind: 'server' },
           now: nowIso,
           actor: restoreSystemActor,
           requestId: `backup-restore:${input.backupId}:server`,
+          targetGeneration: stagedDeploymentId,
           actionPrefix: 'backup.restore.supply-deactivate',
         });
         const users = tx.all<{ id: string; status: 'active' | 'disabled' }>(
@@ -1043,6 +952,9 @@ export async function reconcileStagedRestoreEndings(input: {
             'core'
           )
         : reconcileStagedCore(null);
+    if (!replacedRoot || !replacedCore) {
+      serverPolicyLossFinite.push({ kind: 'server' });
+    }
 
     // Reconcile per-User Policy decisions, standing uses, and work grant closures (S3 §§4.3, 4.5).
     for (const userId of stagedUserIds) {
@@ -1069,18 +981,22 @@ export async function reconcileStagedRestoreEndings(input: {
           scratchParentDir,
           'user'
         );
-      } else if (hasStagedUserDb) {
-        withStagedDatabaseWrite(stagedUserDbPath, 'user', (tx) => {
-          restorePolicyHistoryInTx(tx, null, {
-            mode: 'restore',
-            copyDecisionRow: copyPermissionDecisionRowInTx,
+      } else {
+        serverPolicyLossFinite.push({ kind: 'user', userId });
+        if (hasStagedUserDb) {
+          withStagedDatabaseWrite(stagedUserDbPath, 'user', (tx) => {
+            restorePolicyHistoryInTx(tx, null, {
+              mode: 'restore',
+              copyDecisionRow: copyPermissionDecisionRowInTx,
+              unknownContinuity: unknownContinuityFor(null),
+            });
           });
-        });
+        }
       }
     }
 
     function reportDisabledTargets(
-      targets: ReturnType<typeof disableCatalogToolsOnRestore>,
+      targets: ReturnType<typeof disableSupplyToolsOnRestoreInTx>,
       workspaceId: string | null,
       workspaceName: string | null,
       label: string
@@ -1125,60 +1041,10 @@ export async function reconcileStagedRestoreEndings(input: {
       const deleted =
         replacedWsRow?.status === 'deleted' || replacedWsRow?.lifecycle_state === 'deleted';
       const stagedWsRoot = workspaceLiveDir(input.stagingRoot, wsId);
-      const stagedWorkspaceConfigPath = resolveDataRootPath(
-        input.stagingRoot,
-        'workspaces',
-        wsId,
-        'config',
-        'workspace.jsonc'
-      );
-      let wsName: string | undefined;
-      if (await restoreFileStat(stagedWorkspaceConfigPath)) {
-        const { workspace } = WorkspaceConfigSchema.parse(
-          parseStrictJsonc(await readCanonicalTextFileAsync(stagedWorkspaceConfigPath))
-        );
-        wsName = workspace.name;
-      } else if (stagedWs.active_db_generation !== null) {
-        // Converted roots keep the Workspace name in SQLite after workspace.jsonc is retired.
-        try {
-          wsName = await withPrivateReadOnlyDatabase(
-            workspaceGenerationPath(stagedWsRoot, wsId, stagedWs.active_db_generation),
-            (tx) => {
-              const row = tx.get<{ readonly record_json: string }>(
-                'SELECT record_json FROM control_workspaces WHERE id = ?',
-                wsId
-              );
-              if (!row) return undefined;
-              const parsed = JSON.parse(row.record_json) as { readonly name?: unknown };
-              return typeof parsed.name === 'string' && parsed.name.trim().length > 0
-                ? parsed.name
-                : undefined;
-            },
-            scratchParentDir,
-            'workspace'
-          );
-        } catch {
-          wsName = undefined;
-        }
-      }
-      const wsLabel = wsName ? `Workspace "${wsName}" (${wsId})` : `Workspace ${wsId}`;
-      if (unreadableOwners.has(`workspace:${wsId}`)) {
-        notices.push(
-          `Workspace members removed from ${wsLabel} after ${input.backupCreatedAt} return to their captured state. The replaced Workspace database could not be compared.`
-        );
-      }
-      if (!replacedCore || unreadableOwners.has(`workspace-policy:${wsId}`)) {
-        notices.push(
-          `Workspace Policy for ${wsLabel} could not be compared: restrictions made for ${wsLabel} after ${input.backupCreatedAt} are lost.`
-        );
-      }
-      if (coreOutcome.capturedUsers.get(stagedWs.owner_user_id) === 'disabled') {
-        notices.push(
-          `${wsLabel} has a disabled owner. An administrator can use workspace.access-recover to transfer ownership.`
-        );
-      }
       if (stagedWs.active_db_generation === null) {
-        throw new Error(`Restore authority: ${wsLabel} has no captured database generation.`);
+        throw new Error(
+          `Restore authority: Workspace ${wsId} has no captured database generation.`
+        );
       }
       const stagedWsDbPath = workspaceGenerationPath(
         stagedWsRoot,
@@ -1195,6 +1061,17 @@ export async function reconcileStagedRestoreEndings(input: {
           : null;
       const wsResult = await vault.withOwner(`workspace:${wsId}`, source, (current) =>
         withStagedDatabaseWrite(stagedWsDbPath, 'workspace', (tx) => {
+          const wsRow = tx.get<{ readonly record_json: string }>(
+            'SELECT record_json FROM control_workspaces WHERE id = ?',
+            wsId
+          );
+          const parsedWsRecord = wsRow
+            ? (JSON.parse(wsRow.record_json) as { readonly name?: unknown })
+            : null;
+          const wsName =
+            typeof parsedWsRecord?.name === 'string' && parsedWsRecord.name.trim().length > 0
+              ? parsedWsRecord.name
+              : undefined;
           // Hot backups already scrub pending Channel message text at sealing; clear it again
           // on restore so a cold or foreign Data Root copy can never carry waiting text (A-STO-123).
           deleteAllChannelMessageSourcesInTx(tx);
@@ -1210,27 +1087,61 @@ export async function reconcileStagedRestoreEndings(input: {
             now,
           });
           restoreWorkspaceVault(vault, tx, current, deleted);
-          restorePolicyHistoryInTx(tx, current, {
+          const policyHistoryResult = restorePolicyHistoryInTx(tx, current, {
             mode: 'restore',
             copyDecisionRow: copyPermissionDecisionRowInTx,
+            ...(current === null ? { unknownContinuity: unknownContinuityFor(wsId) } : {}),
           });
           if (current) {
             restoreGatewayHistoryInTx(tx, current);
           }
           const paused = pauseRestoredAutomations(tx, nowIso);
           const owner = { kind: 'workspace' as const, workspaceId: wsId };
-          const disabledWsTargets = disableCatalogToolsOnRestore({
+          const disabledWsTargets = disableSupplyToolsOnRestoreInTx({
             tx,
-            catalogPath: resourceCatalogDocumentPath(input.stagingRoot, owner),
             owner,
             now: nowIso,
             actor: restoreSystemActor,
             requestId: `backup-restore:${input.backupId}:${wsId}`,
+            targetGeneration: String(stagedWs.active_db_generation),
             actionPrefix: 'backup.restore.supply-deactivate',
           });
-          return { paused, disabledWsTargets, ...membership };
+          return {
+            wsName,
+            paused,
+            disabledWsTargets,
+            lostContinuity: current === null,
+            closedWorkAllowGrantIds: policyHistoryResult.closedAllowGrantIds,
+            ...membership,
+          };
         })
       );
+      if (wsResult.lostContinuity) {
+        serverPolicyLossFinite.push({ kind: 'workspace', workspaceId: wsId });
+        serverPolicyLossWrites.push({ workspaceId: wsId });
+      }
+      const wsName = wsResult.wsName;
+      const wsLabel = wsName ? `Workspace "${wsName}" (${wsId})` : `Workspace ${wsId}`;
+      if (wsResult.closedWorkAllowGrantIds.length > 0) {
+        notices.push(
+          `Closed ${wsResult.closedWorkAllowGrantIds.length} captured work-scoped allow grant(s) in ${wsLabel} because replaced permission history could not be verified.`
+        );
+      }
+      if (unreadableOwners.has(`workspace:${wsId}`)) {
+        notices.push(
+          `Workspace members removed from ${wsLabel} after ${input.backupCreatedAt} return to their captured state. The replaced Workspace database could not be compared.`
+        );
+      }
+      if (!replacedCore || unreadableOwners.has(`workspace-policy:${wsId}`)) {
+        notices.push(
+          `Workspace Policy for ${wsLabel} could not be compared: restrictions made for ${wsLabel} after ${input.backupCreatedAt} are lost.`
+        );
+      }
+      if (coreOutcome.capturedUsers.get(stagedWs.owner_user_id) === 'disabled') {
+        notices.push(
+          `${wsLabel} has a disabled owner. An administrator can use workspace.access-recover to transfer ownership.`
+        );
+      }
       revokedWorkspaceInvitations += wsResult.revokedWorkspaceInvitations;
       pausedAutomations += wsResult.paused;
       reportDisabledTargets(wsResult.disabledWsTargets, wsId, wsName ?? null, wsLabel);
@@ -1318,6 +1229,29 @@ export async function reconcileStagedRestoreEndings(input: {
         now: nowIso,
         allowReplace: true,
       });
+      if (serverPolicyLossFinite.length > 0 || serverPolicyLossWrites.length > 0) {
+        const headId = readPolicyHeadIdInTx(tx, { kind: 'server' });
+        const headRevision = headId ? readPolicyRevisionInTx(tx, { kind: 'server' }, headId) : null;
+        if (headId && headRevision) {
+          const loss: PolicyRestoreLoss = {
+            finite: serverPolicyLossFinite,
+            writes: serverPolicyLossWrites,
+          };
+          const plan = planPolicyRestoreNarrowing(headRevision.document, loss, null);
+          if (plan.removed.length > 0) {
+            narrowPolicyOnRestoreInTx(tx, {
+              expectedHeadRevisionId: headId,
+              loss,
+              plan,
+              restore: { kind: 'server', backupId: input.backupId },
+              now: nowIso,
+            });
+            notices.push(
+              `Removed Server Policy allowance(s) whose continuity could not be verified across restore: ${plan.removed.map((s) => s.id).join(', ')}.`
+            );
+          }
+        }
+      }
       return event.id;
     });
 

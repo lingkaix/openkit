@@ -117,14 +117,6 @@ export const SkillCatalogCandidateSchema = z
   })
   .strict();
 
-const inactiveStdio = z
-  .object({
-    reason: z.literal('stdio-inactive'),
-    instruction: z.literal('Create a new HTTP entry.'),
-  })
-  .strict()
-  .optional();
-
 /** Redacted MCP entry. */
 export const McpCatalogEntrySchema = z
   .object({
@@ -137,15 +129,13 @@ export const McpCatalogEntrySchema = z
     allowedTools: z.array(WorkspaceMcpToolNameSchema),
     schemaPolicy: z.enum(['pinned', 'tracking']).nullable(),
     timeoutMs: z.number().int().positive().nullable(),
-    transportKind: z.enum(['stdio', 'http']).nullable(),
-    inactive: inactiveStdio,
+    transportKind: z.literal('http').nullable(),
     versions: z.array(
       z
         .object({
           createdAt: z.string().min(1),
           digest: z.string().regex(SHA256),
-          transportKind: z.enum(['stdio', 'http']).nullable(),
-          inactive: inactiveStdio,
+          transportKind: z.literal('http').nullable(),
         })
         .strict()
     ),

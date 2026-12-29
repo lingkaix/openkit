@@ -1,8 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import {
   type ActivateWorkerEnvironmentRequest,
   ActivateWorkerEnvironmentRequestSchema,
   type ActivateWorkerEnvironmentResponse,
   ActivateWorkerEnvironmentResponseSchema,
+  type RetainedActivateWorkerEnvironmentResponse,
+  RetainedActivateWorkerEnvironmentResponseSchema,
   type WorkerEnvironmentAffectedStorage,
   type WorkerEnvironmentCandidateRef,
   type WorkerEnvironmentConfiguration,
@@ -10,34 +13,46 @@ import {
   type WorkerEnvironmentTarget,
   workerEnvironmentActivationConfirmation,
 } from '@openkit/app-api-schemas';
-import { type AuthoredAgentConfig, AuthoredAgentConfigSchema } from '@openkit/config-schema';
-import { compareCodeUnits } from '@openkit/protocol';
+import {
+  type AgentConfigV2,
+  AgentConfigV2Schema,
+  type AuthoredAgentConfig,
+} from '@openkit/config-schema';
+import { type ActorRef, compareCodeUnits } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { NativeEnvironmentRecordSchema } from '@openkit/worker-protocol';
-import { applyEdits, modify, type ParseError, parse } from 'jsonc-parser';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import { assertS2ConfigWriteAdmitted } from '../config/boot-config.js';
+import { agentKindDescriptor } from '../config/config-kind-descriptors.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
-import type { AsyncRuntimeConfigFileService } from '../config/runtime-config-files.js';
 import type { PairedWorkerImage } from '../diagnostics/release-identity.js';
 import {
   admitWorkerImageEnvironmentOffMain,
   readWorkerImageEnvironmentOffMain,
 } from '../hosts/nanohost-desired-objects-storage-ops.js';
 import { type OperationAdmissionOwner, workspaceAuthority } from '../operation-admission.js';
-import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { isWorkspaceOperationAuthorized } from '../policy/operation-authorizer.js';
+import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import type { WorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import {
   readWorkerEnvironmentGroupOffMain,
   readWorkerStorageBindingsByRefsOffMain,
 } from '../runtime/worker-storage-binding-storage-ops.js';
 import { commandInputHash } from '../storage/control-store-input.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
+import { coreTarget } from '../storage/workspace-target.js';
+import { configStorageOperations } from '../storage-operations/config.js';
 import { WorkerEnvironmentOperationError } from './worker-environment-operations.js';
 import {
   type DeriveWorkerEnvironmentAffectedStorageInput,
   materializeRuntimeImage,
+  type ReadSelectedAgentConfiguration,
   type ReadWorkerEnvironmentResolvedCandidate,
   type WorkerEnvironmentPreparation,
 } from './worker-environment-preparation.js';
@@ -51,13 +66,129 @@ import {
 } from './worker-environment-storage-ops.js';
 import { namedWorkerDigest, workerImageChoice } from './worker-image-choice.js';
 
-type ConfigFiles = Pick<AsyncRuntimeConfigFileService, 'readFile' | 'updateFile'>;
 type EstablishedConfiguration = NonNullable<ActivateWorkerEnvironmentResponse['configuration']>;
 type AffectedResult = ActivateWorkerEnvironmentResponse['affected'][number];
+
+const Sha256RevisionPattern = /^sha256:[a-f0-9]{64}$/;
+
+/** Input to the ordered off-Main Core SQLite publisher for one selected Server Agent update (9007). */
+export interface PublishSelectedAgentConfigInput {
+  readonly actor: Actor;
+  readonly actorRef: ActorRef;
+  readonly caller: StorageCaller;
+  readonly requestId: string;
+  readonly agentId: string;
+  readonly expectedRevisionId: string;
+  readonly targetGeneration: string;
+  readonly text: string;
+  readonly reason: string;
+  readonly expectedWorkerStorage?: readonly WorkerEnvironmentAffectedStorage[] | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+/** Result of publishing a selected Server Agent revision through `applyTextCore` and reconciling live state. */
+export interface PublishSelectedAgentConfigResult {
+  readonly revisionId: string;
+  readonly reconciled: boolean;
+  /** True only when the exact published revision is still the active, unremoved head at the reviewed generation. */
+  readonly publishedRevisionActive: boolean;
+}
+
+/** Off-Main ordered publication callback for one selected Server Agent update. */
+export type PublishSelectedAgentConfiguration = (
+  input: PublishSelectedAgentConfigInput
+) => Promise<PublishSelectedAgentConfigResult>;
+
+/**
+ * Publishes an updated Server Agent revision through the ordered off-Main `applyTextCore`
+ * transaction (checking current authority, generation, selected-key CAS, and recording real
+ * `permission_decisions` + same-tx `audit_events`) and reconciles `runtimeConfig` ONLY against
+ * the current committed SQLite head (9007, S2 §4.8).
+ */
+export async function publishSelectedAgentConfigurationOffMain(
+  dependencies: {
+    readonly dataRoot: string;
+    readonly mode: 'local' | 'server';
+    readonly runtimeConfig: RuntimeConfigManager;
+  },
+  input: PublishSelectedAgentConfigInput
+): Promise<PublishSelectedAgentConfigResult> {
+  const { dataRoot, mode, runtimeConfig } = dependencies;
+  assertS2ConfigWriteAdmitted(dataRoot, runtimeConfig.hasActiveS2Config());
+  const key = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'agent' as const,
+    instanceId: input.agentId,
+  };
+  const client = getCoreStorageClient(dataRoot);
+  const target = coreTarget(dataRoot);
+  const writeResult = await client.write(
+    target,
+    configStorageOperations.ops.applyTextCore,
+    {
+      actor: toStoragePolicyActor(input.actor),
+      actorRef: input.actorRef,
+      caller: input.caller,
+      serverMode: mode === 'server',
+      requestId: input.requestId,
+      key,
+      expectedRevisionId: input.expectedRevisionId,
+      text: input.text,
+      remove: false,
+      reason: input.reason,
+      targetGeneration: input.targetGeneration,
+      rollbackSourceRevisionId: null,
+      approvedCandidateId: null,
+      ...(input.expectedWorkerStorage && input.expectedWorkerStorage.length > 0
+        ? { expectedWorkerStorage: canonicalWorkerEnvAffectedStorage(input.expectedWorkerStorage) }
+        : {}),
+    },
+    { signal: input.signal }
+  );
+  const applied = writeResult.value;
+  if (!applied.revision.decisionId || !applied.revision.auditEventId) {
+    throw new WorkerEnvironmentOperationError(
+      'recovery_required',
+      'Committed Agent configuration revision is missing its linked authority evidence.'
+    );
+  }
+  let reconciled = false;
+  let publishedRevisionActive = false;
+  try {
+    const currentHead = await client.read(
+      target,
+      configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
+      { key },
+      { signal: input.signal }
+    );
+    if (currentHead.selected) {
+      runtimeConfig.publishCommittedConfigRevision(
+        key,
+        currentHead.selected.document,
+        currentHead.selected.removed,
+        {
+          revisionId: currentHead.selected.revisionId,
+          documentDigest: currentHead.selected.documentDigest,
+        }
+      );
+      reconciled = true;
+      publishedRevisionActive =
+        !currentHead.selected.removed &&
+        currentHead.selected.revisionId === applied.revision.revisionId &&
+        currentHead.targetGeneration === input.targetGeneration;
+    }
+  } catch {
+    reconciled = false;
+    publishedRevisionActive = false;
+  }
+  return { revisionId: applied.revision.revisionId, reconciled, publishedRevisionActive };
+}
 
 /** Current caller context for one Worker environment activation. */
 export interface WorkerEnvironmentActivationContext {
   readonly actor: Actor;
+  readonly actorRef?: ActorRef | undefined;
   readonly caller: StorageCaller;
   readonly signal?: AbortSignal | undefined;
 }
@@ -78,6 +209,7 @@ export interface ReplaceWorkerEnvironmentResidentWorkInput {
   readonly requestId: string;
   readonly resolvedCandidate: WorkerEnvironmentCandidateRef;
   readonly target: WorkerEnvironmentTarget;
+  readonly targetGeneration: string;
 }
 
 /** Callback for fencing writers and starting the ordinary successor Turn. */
@@ -97,13 +229,11 @@ export interface CreateWorkerEnvironmentActivationInput {
   readonly release: PairedWorkerImage | null;
   readonly admission: OperationAdmissionOwner;
   readonly runtimeEffects: Pick<WorkerEnvironmentRuntimeEffects, 'inspectImage'>;
-  readonly configFilesForActor: (actor: Actor) => ConfigFiles;
+  readonly readSelectedAgentConfig: ReadSelectedAgentConfiguration;
+  readonly publishAgentConfig: PublishSelectedAgentConfiguration;
   readonly preparation: Pick<WorkerEnvironmentPreparation, 'readResolved'>;
   readonly requireCurrentAdministrator: (actor: Actor) => Promise<void>;
   readonly replaceResidentWork?: ReplaceWorkerEnvironmentResidentWork | undefined;
-  readonly reloadRuntimeConfig: () =>
-    | Awaited<ReturnType<RuntimeConfigManager['reload']>>
-    | ReturnType<RuntimeConfigManager['reload']>;
 }
 
 /** Shared activation operation consumed by the public route owner. */
@@ -165,12 +295,12 @@ export function createWorkerEnvironmentActivation(
       const currentCandidate = await requireExactResolvedCandidate(dependencies, context, request);
       requireExactAffectedStorage(request.affectedStorage, group?.affectedStorage ?? []);
 
-      const configFiles = dependencies.configFilesForActor(context.actor);
       const configurationUpdate = await prepareAgentConfigurationUpdate(
-        configFiles,
+        dependencies.readSelectedAgentConfig,
         request.configuration,
         request.target,
-        currentCandidate.resolved.image
+        currentCandidate.resolved.image,
+        context.signal
       );
       const confirmedDefaults = currentCandidate.resolved.image.environmentDefaults;
       if (
@@ -215,11 +345,12 @@ export function createWorkerEnvironmentActivation(
       if (recheck.status === 'replayed') {
         return recheck.response;
       }
-      await prepareAgentConfigurationUpdate(
-        configFiles,
+      const recheckedUpdate = await prepareAgentConfigurationUpdate(
+        dependencies.readSelectedAgentConfig,
         request.configuration,
         request.target,
-        currentCandidate.resolved.image
+        currentCandidate.resolved.image,
+        context.signal
       );
 
       // Check both keys before accepting the activation. The new choice is recorded only after save.
@@ -274,6 +405,7 @@ export function createWorkerEnvironmentActivation(
       let configuration: EstablishedConfiguration | null = null;
       let affected = unchangedAffected(request.affectedStorage);
       let reloadApplied = false;
+      let replacementAuthorized = false;
       try {
         await dependencies.requireCurrentAdministrator(context.actor);
         await requireCurrentCandidateAudiences(dependencies, context, request);
@@ -283,56 +415,121 @@ export function createWorkerEnvironmentActivation(
         }
         await dependencies.requireCurrentAdministrator(context.actor);
         await requireExactResolvedCandidate(dependencies, context, request);
-        if (configurationUpdate.content !== null) {
-          const written = await configFiles.updateFile({
-            content: configurationUpdate.content,
-            expectedRevision: request.configuration.expectedRevision,
-            id: request.configuration.fileId,
-            kind: 'agent',
+        if (recheckedUpdate.text !== null) {
+          const written = await dependencies.publishAgentConfig({
+            actor: context.actor,
+            actorRef: resolveActivationActorRef(context),
+            caller: context.caller,
+            requestId: deterministicActivationConfigRequestId(request.requestId),
+            agentId: request.target.agentId,
+            expectedRevisionId: request.configuration.expectedRevision,
+            targetGeneration: request.configuration.targetGeneration,
+            text: recheckedUpdate.text,
+            reason: `Activate Worker environment image ${inspection.imageDigest} for Agent ${request.target.agentId}`,
+            ...(request.replaceNow && request.affectedStorage.length > 0
+              ? { expectedWorkerStorage: request.affectedStorage }
+              : {}),
+            signal: context.signal,
           });
-          if (
-            written.file.id !== request.configuration.fileId ||
-            written.file.kind !== 'agent' ||
-            !written.file.revision
-          ) {
-            throw new Error('Agent configuration write result is inconsistent.');
+          if (!Sha256RevisionPattern.test(written.revisionId)) {
+            throw new WorkerEnvironmentOperationError(
+              'recovery_required',
+              'Agent configuration write result is inconsistent.'
+            );
           }
-          configuration = { fileId: written.file.id, revision: written.file.revision };
+          configuration = { revision: written.revisionId };
+          await history.record(request.target.agentId, inspection.imageDigest);
+          reloadApplied = written.reconciled;
+          replacementAuthorized = written.reconciled && written.publishedRevisionActive;
         } else {
-          configuration = configurationUpdate.configuration;
+          const current = await dependencies.readSelectedAgentConfig(
+            request.target.agentId,
+            context.signal
+          );
+          if (
+            !current ||
+            current.revisionId !== request.configuration.expectedRevision ||
+            current.targetGeneration !== request.configuration.targetGeneration
+          ) {
+            throw new WorkerEnvironmentOperationError(
+              'revision_conflict',
+              'Agent configuration revision or installation generation changed before activation.'
+            );
+          }
+          configuration = recheckedUpdate.configuration;
+          await history.record(request.target.agentId, inspection.imageDigest);
+          reloadApplied = true;
+          replacementAuthorized = true;
         }
-        await history.record(request.target.agentId, inspection.imageDigest);
-        reloadApplied = (await dependencies.reloadRuntimeConfig()).status === 'applied';
-      } catch {
-        reloadApplied = false;
+      } catch (error) {
+        if (configuration === null) {
+          if (!isProvedNonCommitPublicationRefusal(error)) {
+            throw new WorkerEnvironmentOperationError(
+              'recovery_required',
+              'Agent configuration activation outcome is unknown; inspect storage before retrying.',
+              { cause: error }
+            );
+          }
+          reloadApplied = false;
+          replacementAuthorized = false;
+        } else {
+          // Publication already committed; keep the committed selection intact and skip replacement.
+          reloadApplied = false;
+          replacementAuthorized = false;
+        }
       }
 
-      if (configuration && reloadApplied && request.replaceNow && group) {
-        try {
-          if (!dependencies.replaceResidentWork) {
-            throw new Error('Resident replacement runner is unavailable.');
+      if (configuration && reloadApplied && replacementAuthorized && request.replaceNow && group) {
+        let currentGroup: ResidentGroup | null = null;
+        if (dependencies.replaceResidentWork) {
+          try {
+            await dependencies.requireCurrentAdministrator(context.actor);
+            await requireCurrentCandidateAudiences(dependencies, context, request);
+            const selectedAfterPublish = await dependencies.readSelectedAgentConfig(
+              request.target.agentId,
+              context.signal
+            );
+            if (
+              !selectedAfterPublish ||
+              selectedAfterPublish.revisionId !== configuration.revision ||
+              selectedAfterPublish.targetGeneration !== request.configuration.targetGeneration
+            ) {
+              throw new WorkerEnvironmentOperationError(
+                'revision_conflict',
+                'Selected Agent configuration changed after publication and before replacement.'
+              );
+            }
+            const nextGroup = await deriveResidentGroup(dependencies, context, request.replaceNow);
+            await dependencies.requireCurrentAdministrator(context.actor);
+            await requireExactResolvedCandidate(dependencies, context, request);
+            requireExactAffectedStorage(request.affectedStorage, nextGroup.affectedStorage);
+            currentGroup = nextGroup;
+          } catch {
+            // Pre-interrupt recheck failed before any host effect; report honest observed state
+            // ("fenced" if already idle/released on its own, otherwise "unchanged" — never "unknown").
+            currentGroup = null;
+            affected = await observePreInterruptAffected(dataRoot, request.affectedStorage);
           }
-          await dependencies.requireCurrentAdministrator(context.actor);
-          await requireCurrentCandidateAudiences(dependencies, context, request);
-          const currentGroup = await deriveResidentGroup(dependencies, context, request.replaceNow);
-          await dependencies.requireCurrentAdministrator(context.actor);
-          await requireExactResolvedCandidate(dependencies, context, request);
-          requireExactAffectedStorage(request.affectedStorage, currentGroup.affectedStorage);
-          affected = requireExactAffectedResult(
-            request.affectedStorage,
-            await dependencies.replaceResidentWork({
-              actor: context.actor,
-              affectedStorage: request.affectedStorage,
-              configuration,
-              residentMembers: currentGroup.members,
-              replaceNow: request.replaceNow,
-              requestId: request.requestId,
-              resolvedCandidate: request.resolvedCandidate,
-              target: request.target,
-            })
-          );
-        } catch {
-          affected = unknownAffected(request.affectedStorage);
+        }
+        if (currentGroup && dependencies.replaceResidentWork) {
+          try {
+            affected = requireExactAffectedResult(
+              request.affectedStorage,
+              await dependencies.replaceResidentWork({
+                actor: context.actor,
+                affectedStorage: request.affectedStorage,
+                configuration,
+                residentMembers: currentGroup.members,
+                replaceNow: request.replaceNow,
+                requestId: request.requestId,
+                resolvedCandidate: request.resolvedCandidate,
+                target: request.target,
+                targetGeneration: request.configuration.targetGeneration,
+              })
+            );
+          } catch {
+            affected = unknownAffected(request.affectedStorage);
+          }
         }
       }
 
@@ -360,6 +557,30 @@ export function createWorkerEnvironmentActivation(
       return parseActivationResultBody(recorded.responseBodyJson, request);
     },
   };
+}
+
+/** Decodes one stored immutable activation result Artifact for read-only evidence inspection (preserving pre-9007 Artifacts). */
+export function parseRetainedActivationResultBody(
+  bodyJson: string
+): RetainedActivateWorkerEnvironmentResponse {
+  let value: unknown;
+  try {
+    value = JSON.parse(bodyJson);
+  } catch (cause) {
+    throw new WorkerEnvironmentOperationError(
+      'recovery_required',
+      'Activation result Artifact is invalid.',
+      { cause }
+    );
+  }
+  const parsed = RetainedActivateWorkerEnvironmentResponseSchema.safeParse(value);
+  if (!parsed.success || JSON.stringify(parsed.data) !== bodyJson) {
+    throw new WorkerEnvironmentOperationError(
+      'recovery_required',
+      'Activation result Artifact is inconsistent.'
+    );
+  }
+  return parsed.data;
 }
 
 function parseActivationResultBody(
@@ -391,9 +612,7 @@ function parseActivationResultBody(
           storageRef,
         }))
       )
-    ) !== JSON.stringify(canonicalWorkerEnvAffectedStorage(request.affectedStorage)) ||
-    (parsed.data.configuration !== null &&
-      parsed.data.configuration.fileId !== request.configuration.fileId)
+    ) !== JSON.stringify(canonicalWorkerEnvAffectedStorage(request.affectedStorage))
   ) {
     throw new WorkerEnvironmentOperationError(
       'recovery_required',
@@ -645,7 +864,7 @@ function canonicalCandidateFacts(input: {
     affectedStorage: canonicalWorkerEnvAffectedStorage(input.affectedStorage),
     configuration: {
       expectedRevision: input.configuration.expectedRevision,
-      fileId: input.configuration.fileId,
+      targetGeneration: input.configuration.targetGeneration,
     },
     replaceNow: input.replaceNow
       ? {
@@ -658,16 +877,47 @@ function canonicalCandidateFacts(input: {
   };
 }
 
+function resolveActivationActorRef(context: WorkerEnvironmentActivationContext): ActorRef {
+  if (context.actorRef) return context.actorRef;
+  if (context.actor.kind === 'local' || context.actor.kind === 'session') {
+    return { kind: 'user', id: context.actor.userId };
+  }
+  throw new WorkerEnvironmentOperationError(
+    'invalid_request',
+    'Authenticated actor reference is required to publish Agent configuration.'
+  );
+}
+
+function deterministicActivationConfigRequestId(requestId: string): string {
+  const hex = sha256CanonicalJson(['worker_environment.activate.config', requestId]);
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    `5${hex.slice(13, 16)}`,
+    `8${hex.slice(17, 20)}`,
+    hex.slice(20, 32),
+  ].join('-');
+}
+
 async function prepareAgentConfigurationUpdate(
-  configFiles: ConfigFiles,
+  readSelectedAgentConfig: ReadSelectedAgentConfiguration,
   configuration: WorkerEnvironmentConfiguration,
   target: WorkerEnvironmentTarget,
-  image: Pick<ReadWorkerEnvironmentResolvedCandidate['resolved']['image'], 'digest'>
+  image: Pick<ReadWorkerEnvironmentResolvedCandidate['resolved']['image'], 'digest'>,
+  signal?: AbortSignal
 ) {
-  let read: Awaited<ReturnType<ConfigFiles['readFile']>>;
+  let selected: Awaited<ReturnType<ReadSelectedAgentConfiguration>>;
   try {
-    read = await configFiles.readFile(configuration.fileId);
+    selected = await readSelectedAgentConfig(target.agentId, signal);
   } catch (cause) {
+    if (
+      cause instanceof WorkerEnvironmentOperationError ||
+      cause instanceof StorageOperationRefusalError ||
+      cause instanceof ControlStoreWorkerError ||
+      (cause instanceof OperationError && cause.code === 'recovery_required')
+    ) {
+      throw cause;
+    }
     throw new WorkerEnvironmentOperationError(
       'revision_conflict',
       'Agent configuration revision changed before activation.',
@@ -675,16 +925,16 @@ async function prepareAgentConfigurationUpdate(
     );
   }
   if (
-    read.file.id !== configuration.fileId ||
-    read.file.kind !== 'agent' ||
-    read.file.revision !== configuration.expectedRevision
+    !selected ||
+    selected.revisionId !== configuration.expectedRevision ||
+    selected.targetGeneration !== configuration.targetGeneration
   ) {
     throw new WorkerEnvironmentOperationError(
       'revision_conflict',
-      'Agent configuration revision changed before activation.'
+      'Agent configuration revision or installation generation changed before activation.'
     );
   }
-  const current = parseAgentConfiguration(read.content, target);
+  const current = parseAgentConfiguration(selected.document, target);
   const previousImage = current.runtime.image;
   const pinnedImage = {
     kind: 'reference' as const,
@@ -694,33 +944,32 @@ async function prepareAgentConfigurationUpdate(
   if (JSON.stringify(current.runtime.image) === JSON.stringify(pinnedImage)) {
     return {
       previousImage,
-      content: null,
-      configuration: { fileId: read.file.id, revision: read.file.revision },
+      text: null,
+      targetGeneration: configuration.targetGeneration,
+      configuration: { revision: selected.revisionId },
     };
   }
-  let content: string;
-  try {
-    content = applyEdits(
-      read.content,
-      modify(read.content, ['runtime', 'image'], pinnedImage, {
-        formattingOptions: { eol: '\n', insertSpaces: true, tabSize: 2 },
-      })
-    );
-  } catch (cause) {
-    throw new WorkerEnvironmentOperationError(
-      'invalid_request',
-      'Agent configuration cannot accept the resolved image digest.',
-      { cause }
-    );
-  }
-  const updated = parseAgentConfiguration(content, target);
+  const updatedCandidate: AgentConfigV2 = {
+    ...current,
+    runtime: {
+      ...current.runtime,
+      image: pinnedImage,
+    },
+  };
+  const updated = parseAgentConfiguration(updatedCandidate, target);
   if (JSON.stringify(updated.runtime.image) !== JSON.stringify(pinnedImage)) {
     throw new WorkerEnvironmentOperationError(
       'invalid_request',
       'Agent configuration cannot accept the resolved image digest.'
     );
   }
-  return { previousImage, content, configuration: null };
+  const text = agentKindDescriptor.formatExportText(updated);
+  return {
+    previousImage,
+    text,
+    targetGeneration: configuration.targetGeneration,
+    configuration: null,
+  };
 }
 
 /** An index reference is not the platform image that the Host selected. */
@@ -760,49 +1009,98 @@ export async function activeWorkerDigest(
   return (await settled(pin)) === pin ? pin : null;
 }
 
-/** Compare the actual Agent file to the admitted manifest before preparing its revision-bound edit. */
-export async function planWorkerImageSelection(
-  files: AsyncRuntimeConfigFileService,
-  agent: AuthoredAgentConfig,
-  digest: string
-) {
-  const { files: entries } = await files.listFiles();
-  for (const file of entries) {
-    if (file.kind !== 'agent' || !file.revision) continue;
-    const read = await files.readFile(file.id);
-    const current = AuthoredAgentConfigSchema.safeParse(
-      parse(read.content, [], { allowTrailingComma: true })
-    );
-    if (!current.success || current.data.id !== agent.id) continue;
-    if (commandInputHash(current.data) !== commandInputHash(agent))
-      throw new Error('Loaded Worker configuration changed.');
-    const expectedRevision = file.revision;
-    const { content } = await prepareAgentConfigurationUpdate(
-      files,
-      { fileId: file.id, expectedRevision },
-      { kind: 'agent', agentId: agent.id },
-      { digest }
-    );
-    if (!content) throw new Error('Worker image selection changed.');
-    return async () => {
-      const written = await files.updateFile({
-        content,
-        expectedRevision,
-        id: file.id,
-        kind: 'agent',
-      });
-      if (written.file.id !== file.id || written.file.kind !== 'agent' || !written.file.revision)
-        throw new Error('Worker image selection outcome is unknown.');
-    };
-  }
-  throw new Error('Worker Agent configuration not found.');
+/** Verified standing `worker-environment-maintenance` Policy grant identity (Decision 9087). */
+export interface WorkerMaintenanceGrantIdentity {
+  readonly statementId: string;
+  readonly statementDigest: string;
+  readonly responsibleUserId: string;
 }
 
-function parseAgentConfiguration(content: string, target: WorkerEnvironmentTarget) {
-  const errors: ParseError[] = [];
-  const parsedJson = parse(content, errors, { allowTrailingComma: true });
-  const parsed = errors.length === 0 ? AuthoredAgentConfigSchema.safeParse(parsedJson) : null;
-  if (!parsed?.success || parsed.data.id !== target.agentId) {
+/**
+ * Plans and returns an ordered Core SQLite Agent image update executed strictly under the verified
+ * standing `worker-environment-maintenance` Policy grant inside the winning Core write transaction
+ * (Decision 9087). Binds exact `expectedRevisionId`, `targetGeneration`, `agentId`, and standing
+ * grant identity; refuses mismatch, revocation, expiry, or stale generation with `conflict` and
+ * zero published writes, and fails closed explicitly on unknown commit outcomes.
+ */
+export async function planWorkerImageSelection(input: {
+  readonly dataRoot: string;
+  readonly readSelectedAgentConfig: ReadSelectedAgentConfiguration;
+  readonly agent: AuthoredAgentConfig | AgentConfigV2;
+  readonly digest: string;
+  readonly permission: WorkerMaintenanceGrantIdentity;
+  readonly requestId?: string | undefined;
+  readonly signal?: AbortSignal | undefined;
+}) {
+  const { dataRoot, readSelectedAgentConfig, agent, digest, permission, signal } = input;
+  const selected = await readSelectedAgentConfig(agent.id, signal);
+  if (!selected) {
+    throw new Error('Worker Agent configuration not found.');
+  }
+  const { schemaVersion: _selectedSchemaVersion, ...selectedComparable } = selected.document;
+  const { schemaVersion: _agentSchemaVersion, ...agentComparable } = agent;
+  if (commandInputHash(selectedComparable) !== commandInputHash(agentComparable)) {
+    throw new Error('Loaded Worker configuration changed.');
+  }
+  const { text } = await prepareAgentConfigurationUpdate(
+    readSelectedAgentConfig,
+    { expectedRevision: selected.revisionId, targetGeneration: selected.targetGeneration },
+    { kind: 'agent', agentId: agent.id },
+    { digest },
+    signal
+  );
+  if (!text) throw new Error('Worker image selection changed.');
+  const requestId = input.requestId ?? randomUUID();
+  return async () => {
+    try {
+      const writeResult = await getCoreStorageClient(dataRoot).write(
+        coreTarget(dataRoot),
+        configStorageOperations.ops.applyWorkerMaintenanceAgentCore,
+        {
+          requestId,
+          agentId: agent.id,
+          expectedRevisionId: selected.revisionId,
+          targetGeneration: selected.targetGeneration,
+          targetImageDigest: digest,
+          text,
+          reason: `Automatic Worker image selection ${digest} for Agent ${agent.id} under standing grant ${permission.statementId}`,
+          grant: {
+            statementId: permission.statementId,
+            statementDigest: permission.statementDigest,
+            responsibleUserId: permission.responsibleUserId,
+          },
+        },
+        { signal }
+      );
+      if (!writeResult.value.revision.decisionId || !writeResult.value.revision.auditEventId) {
+        throw new WorkerEnvironmentOperationError(
+          'recovery_required',
+          'Committed automatic Worker image selection is missing its linked authority evidence.'
+        );
+      }
+    } catch (error) {
+      if (
+        (error instanceof ControlStoreWorkerError && error.commit === 'unknown') ||
+        (error instanceof StorageOperationRefusalError && error.code === 'recovery_required') ||
+        (error instanceof OperationError && error.code === 'recovery_required')
+      ) {
+        throw new WorkerEnvironmentOperationError(
+          'recovery_required',
+          'Automatic Worker image selection outcome is unknown; inspect storage before retrying.',
+          { cause: error }
+        );
+      }
+      throw error;
+    }
+  };
+}
+
+function parseAgentConfiguration(
+  document: unknown,
+  target: WorkerEnvironmentTarget
+): AgentConfigV2 {
+  const parsed = AgentConfigV2Schema.safeParse(document);
+  if (!parsed.success || parsed.data.id !== target.agentId) {
     throw new WorkerEnvironmentOperationError(
       'invalid_request',
       'Agent configuration does not match the requested target.'
@@ -859,6 +1157,56 @@ function canonicalAffectedResult(values: readonly AffectedResult[]): AffectedRes
 
 function affectedKey(value: WorkerEnvironmentAffectedStorage): string {
   return `${value.storageRef}:${value.expectedRevision}`;
+}
+
+function isProvedNonCommitPublicationRefusal(error: unknown): boolean {
+  if (error instanceof WorkerEnvironmentOperationError) {
+    return error.code !== 'recovery_required';
+  }
+  if (error instanceof StorageOperationRefusalError) {
+    return error.code !== 'recovery_required';
+  }
+  if (error instanceof OperationError) {
+    return (
+      error.code !== 'recovery_required' &&
+      (error.status === 400 ||
+        error.status === 401 ||
+        error.status === 403 ||
+        error.status === 404 ||
+        error.status === 409)
+    );
+  }
+  if (error instanceof ControlStoreWorkerError) {
+    return error.commit === 'not-committed';
+  }
+  return false;
+}
+
+async function observePreInterruptAffected(
+  dataRoot: string,
+  values: readonly WorkerEnvironmentAffectedStorage[]
+): Promise<AffectedResult[]> {
+  const canonical = canonicalWorkerEnvAffectedStorage(values);
+  if (canonical.length === 0) return [];
+  try {
+    const bindings = await readWorkerStorageBindingsByRefsOffMain(
+      dataRoot,
+      canonical.map(({ storageRef }) => storageRef)
+    );
+    return canonical.map((value, index) => {
+      const binding = bindings[index];
+      const disposition =
+        binding &&
+        binding.storageRef === value.storageRef &&
+        binding.state === 'idle' &&
+        binding.currentSandboxBindingRef === null
+          ? ('fenced' as const)
+          : ('unchanged' as const);
+      return { ...value, disposition };
+    });
+  } catch {
+    return unchangedAffected(canonical);
+  }
 }
 
 function unchangedAffected(values: readonly WorkerEnvironmentAffectedStorage[]): AffectedResult[] {

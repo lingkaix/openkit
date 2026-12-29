@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -59,16 +59,6 @@ export function assertWorkspaceWorkOwner(record: unknown, workspaceId: string): 
   }
 }
 
-const CONFIG_TEMPLATE_SUFFIXES = {
-  providers: '.provider.jsonc',
-  agents: '.agent.jsonc',
-} as const;
-/** Provider templates copied as `.example` so they stay discoverable without becoming active first-boot profiles. */
-const EXAMPLE_PROVIDER_TEMPLATE_FILES = new Set([
-  'openai-compatible-custom.provider.jsonc',
-  'openai-flagship.provider.jsonc',
-  'openai-codex-subscription.provider.jsonc',
-]);
 const DATA_ROOT_LAYOUT_VERSION = 1;
 const DATA_ROOT_SUPPORTED_CANONICAL_RECORD_TYPES = new Set([
   'data-root-backup',
@@ -212,11 +202,6 @@ export interface WorkspaceLayoutPaths {
  */
 export interface EnsureLayoutOptions {
   readonly releaseWorkerImage?: ReleaseWorkerImageResolution | undefined;
-  /**
-   * When `false`, initializes the directory tree and `server/layout.json` without creating legacy
-   * `config/server.jsonc` templates (used for fresh S2 SQLite roots). Defaults to `true`.
-   */
-  readonly seedLegacyConfigTemplates?: boolean | undefined;
 }
 
 export function ensureLayout(root: string, options?: EnsureLayoutOptions): FsLayoutPaths {
@@ -230,7 +215,7 @@ export function ensureLayout(root: string, options?: EnsureLayoutOptions): FsLay
 }
 
 /**
- * Creates the data-root directories and templates without walking stored records.
+ * Creates the data-root directories without walking stored records.
  *
  * Boot and stopped-process migration own tree verification; request callers only prepare their directories.
  *
@@ -239,7 +224,7 @@ export function ensureLayout(root: string, options?: EnsureLayoutOptions): FsLay
  */
 export function ensureLayoutDirectories(
   root: string,
-  options: EnsureLayoutOptions | undefined
+  _options: EnsureLayoutOptions | undefined
 ): FsLayoutPaths {
   const serverRoot = resolveDataRootPath(root, 'server');
   const paths: FsLayoutPaths = {
@@ -266,7 +251,7 @@ export function ensureLayoutDirectories(
     logs: resolveDataRootPath(root, 'logs'),
   };
 
-  ensureDataRootLayoutMarker(root, options);
+  ensureDataRootLayoutMarker(root);
 
   for (const path of Object.values(paths).filter(
     (path) => path !== paths.root && path !== paths.server
@@ -275,32 +260,6 @@ export function ensureLayoutDirectories(
   }
 
   return paths;
-}
-
-/**
- * Supplies initial configuration templates only during first initialization before DATA_ROOT/server/layout.json exists.
- *
- * @param root Data root directory to prepare for config loading.
- */
-export function ensureConfigTemplateSurface(
-  root: string,
-  options?: { readonly releaseWorkerImage: ReleaseWorkerImageResolution }
-): void {
-  const configRoot = resolveDataRootPath(root, 'config');
-  const providersRoot = join(configRoot, 'providers');
-  const agentsRoot = join(configRoot, 'agents');
-
-  // Config setup can run before the marker writer and create its Data Root ancestors.
-  ensureCanonicalDirectory(resolve(root), 0o777, 'retry-creation');
-  for (const path of [configRoot, providersRoot, agentsRoot]) {
-    ensureLayoutDirectory(path);
-  }
-
-  if (existsSync(dataRootLayoutMarkerPath(root))) return;
-  copyRootConfigTemplates(configRoot);
-  copyFirstInitRootConfigTemplate(configRoot, 'model-presets.jsonc');
-  copyConfigTemplates(providersRoot, 'providers');
-  copyConfigTemplates(agentsRoot, 'agents', options?.releaseWorkerImage);
 }
 
 /**
@@ -566,7 +525,7 @@ function dataRootLayoutMarkerPath(root: string): string {
  *
  * @param root Data root directory.
  */
-function ensureDataRootLayoutMarker(root: string, options?: EnsureLayoutOptions): void {
+function ensureDataRootLayoutMarker(root: string): void {
   const markerPath = dataRootLayoutMarkerPath(root);
 
   const markerExists = existsSync(markerPath);
@@ -583,22 +542,7 @@ function ensureDataRootLayoutMarker(root: string, options?: EnsureLayoutOptions)
 
   ensureCanonicalDirectory(dirname(markerPath), 0o777, 'retry-creation');
   if (markerExists) readDataRootLayoutMarker(root);
-  // Direct layout initialization also supplies legacy templates unless opted out for fresh S2 roots.
-  const seedLegacyTemplates = options?.seedLegacyConfigTemplates ?? true;
-  if (seedLegacyTemplates) {
-    ensureConfigTemplateSurface(
-      root,
-      options?.releaseWorkerImage ? { releaseWorkerImage: options.releaseWorkerImage } : undefined
-    );
-  }
   if (!markerExists) {
-    // A retry can see files whose directory entries were not acknowledged.
-    if (seedLegacyTemplates) {
-      const config = resolveDataRootPath(root, 'config');
-      syncCanonicalDirectory(join(config, 'providers'));
-      syncCanonicalDirectory(join(config, 'agents'));
-      syncCanonicalDirectory(config);
-    }
     writeBootLayoutMarker(markerPath);
   }
 }
@@ -991,129 +935,6 @@ export function resolveDataRootPath(root: string, ...segments: string[]): string
   }
 
   throw new Error(`Resolved path escapes DATA_ROOT: ${segments.join('/')}`);
-}
-
-/**
- * Copies Server-scoped root config templates into the data root when missing.
- *
- * @param configRoot Config directory under the data root.
- */
-function copyRootConfigTemplates(configRoot: string): void {
-  for (const fileName of [
-    'server.jsonc',
-    'gateway.jsonc',
-    'internal-role-profiles.jsonc',
-    'model-catalog.jsonc',
-  ]) {
-    const sourcePath = findConfigTemplateFile(fileName);
-    const targetPath = join(configRoot, fileName);
-    if (sourcePath && !existsSync(targetPath)) copyFileSync(sourcePath, targetPath);
-  }
-}
-
-function copyFirstInitRootConfigTemplate(configRoot: string, fileName: string): void {
-  const sourcePath = findConfigTemplateFile(fileName);
-  if (!sourcePath) throw new Error(`Missing configuration template for ${fileName}.`);
-  const targetPath = join(configRoot, fileName);
-  if (existsSync(targetPath)) return;
-  const content = readFileSync(sourcePath, 'utf8');
-  writeCanonicalFileAtomic(
-    targetPath,
-    content,
-    Buffer.byteLength(content),
-    undefined,
-    {},
-    'create'
-  );
-}
-
-/**
- * Copies committed config templates into the data root when missing.
- *
- * @param targetRoot Config directory under the data root.
- * @param templateKind Config template kind.
- */
-function copyConfigTemplates(
-  targetRoot: string,
-  templateKind: 'providers' | 'agents',
-  releaseWorkerImage?: ReleaseWorkerImageResolution
-): void {
-  const templateRoot = findConfigTemplateRoot(templateKind);
-
-  if (!templateRoot) throw new Error(`Missing configuration templates for ${templateKind}.`);
-
-  const pinnedWorkerImageRef =
-    templateKind === 'agents' && releaseWorkerImage?.status === 'pinned'
-      ? releaseWorkerImage.reference
-      : null;
-
-  const files = readdirSync(templateRoot)
-    .filter((name) => name.endsWith(CONFIG_TEMPLATE_SUFFIXES[templateKind]))
-    .sort();
-  // Before the marker, a subset of shipped names can be an interrupted copy.
-  if (
-    templateKind === 'agents' &&
-    readdirSync(targetRoot).some(
-      (name) => name.endsWith(CONFIG_TEMPLATE_SUFFIXES.agents) && !files.includes(name)
-    )
-  )
-    return;
-
-  for (const fileName of files) {
-    const sourcePath = join(templateRoot, fileName);
-    const seededName =
-      templateKind === 'providers' && EXAMPLE_PROVIDER_TEMPLATE_FILES.has(fileName)
-        ? `${fileName}.example`
-        : fileName;
-    const targetPath = join(targetRoot, seededName);
-
-    if (!statSync(sourcePath).isFile() || existsSync(targetPath)) {
-      continue;
-    }
-
-    const template = readFileSync(sourcePath, 'utf8');
-    // Each first-published Provider template retains its own independent Vault candidate, and a
-    // release build writes its digest-pinned Worker image into freshly copied Agent templates.
-    const content =
-      templateKind === 'providers'
-        ? template.replace(
-            /("secretRef"\s*:\s*)"vault:\/\/[^"\n]+"/,
-            (_match, field) => `${field}${JSON.stringify(`vault://${allocateEntityId('vault')}`)}`
-          )
-        : pinnedWorkerImageRef
-          ? template.replace(
-              /("ref"\s*:\s*)"openkit\/worker-runtimes:dev"/,
-              (_match, field) => `${field}${JSON.stringify(pinnedWorkerImageRef)}`
-            )
-          : template;
-    // An interrupted copy may be retried. Never expose a partial file or replace an authored one.
-    writeCanonicalFileAtomic(
-      targetPath,
-      content,
-      Buffer.byteLength(content),
-      undefined,
-      {},
-      'create'
-    );
-  }
-}
-
-/**
- * Finds a committed config template directory from source or built runtime paths.
- *
- * @param templateKind Config template kind.
- * @returns Template directory path when found.
- */
-function findConfigTemplateRoot(templateKind: 'providers' | 'agents'): string | null {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    join(process.cwd(), 'apps', 'nanocore', 'data-templates', 'config', templateKind),
-    join(process.cwd(), 'data-templates', 'config', templateKind),
-    join(here, '..', '..', 'data-templates', 'config', templateKind),
-    join(here, '..', 'data-templates', 'config', templateKind),
-  ];
-
-  return candidates.find((path) => existsSync(path)) ?? null;
 }
 
 /**

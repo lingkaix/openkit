@@ -1,6 +1,5 @@
 import { existsSync, lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { parseWorkspaceDataSourceCatalog, WorkspaceConfigSchema } from '@openkit/config-schema';
 import {
   compareCodeUnits,
   type Thread,
@@ -22,8 +21,11 @@ import {
   readWorkspaceMembershipForRestoreInTx,
   type WorkspaceRestoreAuthorityProjectionInput,
 } from '../auth/membership-copy.js';
-import { projectCatalogToolResetInTx } from '../catalog/supply-copy.js';
-import { parseJsoncObject } from '../config/jsonc.js';
+import { supplyCatalogKindDescriptor } from '../catalog/supply-catalog-sql.js';
+import { projectSupplyToolResetInTx } from '../catalog/supply-copy.js';
+import { workspaceDataSourcesKindDescriptor } from '../config/config-kind-descriptors.js';
+import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
+import { readConfigHeadInTx } from '../config/config-spine-sql.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { parseScopeKnowledgeSchema } from '../knowledge/okf.js';
 import { evaluateThreadVisibility } from '../policy/policy-port.js';
@@ -32,6 +34,7 @@ import {
   readPolicyRevisionInTx,
   WORKSPACE_POLICY_REVISION_TABLES,
 } from '../policy/policy-revision-sql.js';
+import { listCapturedLiveWorkAllowGrantIdsInTx } from '../policy/work-policy-grants.js';
 import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 import { WorkerTaskError } from '../storage/file-worker-error.js';
 import {
@@ -46,6 +49,7 @@ import {
   readWorkspaceCopyDatabase,
 } from '../storage/migrate.js';
 import { mayReadThreadRecord, type UserStorageCaller } from '../storage/storage-caller.js';
+import { readWorkspaceIdentityInTx } from '../storage/workspace-identity-read.js';
 import { readNotebookSuppressionsInTx } from '../storage-operations/knowledge.js';
 import {
   projectWorkspaceGrantEndCount,
@@ -141,6 +145,7 @@ export const WorkspaceInventorySnapshotSchema = z.strictObject({
     })
   ),
   settings: z.strictObject({
+    workspaceName: z.string().min(1).nullable(),
     workspaceConfigDigest: SealedBackupDigestSchema.nullable(),
     dataSourcesDigest: SealedBackupDigestSchema.nullable(),
     policyStatementsDigest: SealedBackupDigestSchema.nullable(),
@@ -199,6 +204,7 @@ export const WorkspaceInventorySnapshotSchema = z.strictObject({
     unfinishedTurnIds: z.array(z.string().min(1)),
     unknownEffectTurnIds: z.array(z.string().min(1)),
   }),
+  capturedLiveWorkAllowGrantIds: z.array(z.string().min(1)).nullable(),
   legalHoldRecordIds: z.array(z.string().min(1)).nullable(),
 });
 export type WorkspaceInventorySnapshot = z.infer<typeof WorkspaceInventorySnapshotSchema>;
@@ -239,6 +245,7 @@ function emptyUnreadableInventory(reason: string): WorkspaceInventorySnapshot {
     },
     appData: [],
     settings: {
+      workspaceName: null,
       workspaceConfigDigest: null,
       dataSourcesDigest: null,
       policyStatementsDigest: null,
@@ -250,6 +257,7 @@ function emptyUnreadableInventory(reason: string): WorkspaceInventorySnapshot {
     membership: { members: [], invitations: [] },
     vaultMetadata: { references: [], activeGrantIds: [] },
     inFlightWork: { unfinishedCount: null, unfinishedTurnIds: [], unknownEffectTurnIds: [] },
+    capturedLiveWorkAllowGrantIds: null,
     legalHoldRecordIds: null,
   };
 }
@@ -557,7 +565,17 @@ function extractWorkspaceInventoryFromTx(
     unreadableFamilies.push('light apps');
   }
 
-  // 5. Settings, Policy statements digest, external links, and Catalog enabled targets
+  // 5. Settings, Policy statements digest, external links, and Catalog enabled targets (all SQLite)
+  const configReadSql: ConfigSqlHandle = {
+    get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      tx.get<T>(sql, ...params),
+    all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      tx.all<T>(sql, ...params),
+    run: () => {
+      throw new Error('Workspace restore inventory configuration read is read-only.');
+    },
+  };
+  let workspaceName: string | null = null;
   let workspaceConfigDigest: string | null = null;
   let dataSourcesDigest: string | null = null;
   let policyStatementsDigest: string | null = null;
@@ -568,11 +586,10 @@ function extractWorkspaceInventoryFromTx(
   const externalLinks: WorkspaceInventorySnapshot['externalLinks'] = [];
   const enabledSupplyTargets: WorkspaceInventorySnapshot['settings']['enabledSupplyTargets'] = [];
   try {
-    const wsConfigPath = join(rootDir, 'config', 'workspace.jsonc');
-    if (existsSync(wsConfigPath)) {
-      const text = readCanonicalTextFile(wsConfigPath);
-      WorkspaceConfigSchema.parse(parseJsoncObject(text, 'config/workspace.jsonc'));
-      workspaceConfigDigest = `sha256:${sha256Hex(text)}`;
+    const identity = readWorkspaceIdentityInTx(tx, workspaceId);
+    if (identity && identity.settingsHead) {
+      workspaceName = identity.name;
+      workspaceConfigDigest = identity.settingsHead.documentDigest;
     } else {
       unreadableFamilies.push('settings');
     }
@@ -588,14 +605,15 @@ function extractWorkspaceInventoryFromTx(
     unreadableFamilies.push('policy');
   }
   try {
-    const dsPath = join(rootDir, 'config', 'data-sources.jsonc');
-    if (existsSync(dsPath)) {
-      const dsText = readCanonicalTextFile(dsPath);
-      dataSourcesDigest = `sha256:${sha256Hex(dsText)}`;
-      const catalog = parseWorkspaceDataSourceCatalog(
-        parseJsoncObject(dsText, 'config/data-sources.jsonc')
-      );
-      for (const source of catalog.sources) {
+    const dsHead = readConfigHeadInTx(configReadSql, workspaceDataSourcesKindDescriptor, {
+      scopeKind: 'workspace',
+      ownerId: workspaceId,
+      kind: 'workspace.data-sources',
+      instanceId: 'default',
+    });
+    if (dsHead && !dsHead.removed && dsHead.document) {
+      dataSourcesDigest = dsHead.documentDigest;
+      for (const source of dsHead.document.sources) {
         externalLinks.push({
           id: source.id,
           kind: source.kind,
@@ -643,15 +661,20 @@ function extractWorkspaceInventoryFromTx(
     permittedThreadIds = allowed.sort(compareCodeUnits);
   }
   try {
-    const catalogPath = join(rootDir, 'catalog', 'catalog.json');
-    if (existsSync(catalogPath)) {
-      const text = readCanonicalTextFile(catalogPath);
-      catalogDigest = `sha256:${sha256Hex(text)}`;
-      const projection = projectCatalogToolResetInTx(tx, catalogPath, {
-        kind: 'workspace',
-        workspaceId,
+    const projection = projectSupplyToolResetInTx(tx, {
+      kind: 'workspace',
+      workspaceId,
+    });
+    if (!projection.available) {
+      unreadableFamilies.push('catalog');
+    } else {
+      const supplyHead = readConfigHeadInTx(configReadSql, supplyCatalogKindDescriptor, {
+        scopeKind: 'workspace',
+        ownerId: workspaceId,
+        kind: 'supply.catalog',
+        instanceId: 'default',
       });
-      if (!projection.available) unreadableFamilies.push('catalog');
+      catalogDigest = supplyHead && !supplyHead.removed ? supplyHead.documentDigest : null;
       catalogRevision = projection.catalogRevision;
       for (const target of projection.disabledTargets) {
         enabledSupplyTargets.push({
@@ -752,6 +775,14 @@ function extractWorkspaceInventoryFromTx(
     unreadableFamilies.push('in-flight work');
   }
 
+  // 9b. Captured live work-scoped allow grants for continuity narrowing parity (S3 §4.5, 9000)
+  let capturedLiveWorkAllowGrantIds: string[] | null = null;
+  try {
+    capturedLiveWorkAllowGrantIds = [...listCapturedLiveWorkAllowGrantIdsInTx(tx)];
+  } catch {
+    unreadableFamilies.push('permission and audit history');
+  }
+
   // 10. Legal holds
   let legalHoldRecordIds: string[] | null = null;
   try {
@@ -801,6 +832,7 @@ function extractWorkspaceInventoryFromTx(
     },
     appData,
     settings: {
+      workspaceName,
       workspaceConfigDigest,
       dataSourcesDigest,
       policyStatementsDigest,
@@ -812,6 +844,7 @@ function extractWorkspaceInventoryFromTx(
     membership: { members, invitations },
     vaultMetadata: { references, activeGrantIds },
     inFlightWork,
+    capturedLiveWorkAllowGrantIds,
     legalHoldRecordIds,
   };
   const liveAuthority = { members: membership?.members ?? null, policy };

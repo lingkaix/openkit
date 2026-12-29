@@ -26,6 +26,7 @@ import {
   type StorageReadTx,
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
+import { readRevisionGenerationContextInTx } from '../storage/installation-audit.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import {
@@ -88,12 +89,24 @@ export interface WorkerTurnFacts {
   readonly configRefs?: readonly CommittedConfigRevisionRef[] | undefined;
 }
 
+/**
+ * Internal admission precondition pinning the exact selected Server Agent revision and installation
+ * generation verified inside the admitting Workspace SQLite transaction via `readsCore`.
+ */
+export interface ExpectedAgentConfigPredicate {
+  readonly agentId: string;
+  readonly expectedRevisionId: string;
+  readonly targetGeneration: string;
+}
+
 /** The message of a person to a Worker, in a Thread that exists. */
 export interface StartTurnInput extends ThreadCommandRequest {
   readonly threadId: string;
   readonly facts: WorkerTurnFacts;
   /** The choices as the person made them. They tell a repeat from another request. */
   readonly choices: Readonly<Record<string, unknown>>;
+  /** Optional internal Agent head + generation predicate checked inside the admitting commit. */
+  readonly expectedAgentConfig?: ExpectedAgentConfigPredicate | undefined;
 }
 
 export interface InterruptTurnInput extends ThreadCommandRequest {
@@ -101,6 +114,80 @@ export interface InterruptTurnInput extends ThreadCommandRequest {
   readonly turnId: string;
   /** Until then an effect that is still running may report how it ended. */
   readonly abortDeadlineAt: string;
+  /** Optional internal Agent head + generation predicate checked inside the admitting commit. */
+  readonly expectedAgentConfig?: ExpectedAgentConfigPredicate | undefined;
+}
+
+function parseExpectedAgentConfig(payload: unknown): ExpectedAgentConfigPredicate | undefined {
+  const raw = (payload as { readonly expectedAgentConfig?: unknown }).expectedAgentConfig;
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return refuse('invalid_request', 'expected-agent-config');
+  }
+  const record = raw as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (
+    keys.length !== 3 ||
+    !keys.includes('agentId') ||
+    !keys.includes('expectedRevisionId') ||
+    !keys.includes('targetGeneration')
+  ) {
+    return refuse('invalid_request', 'expected-agent-config');
+  }
+  return {
+    agentId: text(record, 'agentId'),
+    expectedRevisionId: text(record, 'expectedRevisionId'),
+    targetGeneration: text(record, 'targetGeneration'),
+  };
+}
+
+function assertExpectedAgentConfigInTx(
+  coreTx: StorageReadTx | undefined,
+  expected: ExpectedAgentConfigPredicate
+): void {
+  if (!coreTx) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'History',
+      check: 'expected-agent-config-core-tx-missing',
+      stage: 'load',
+    });
+  }
+  const hasHeads =
+    coreTx.get<{ readonly ok: number }>(
+      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_heads'`
+    )?.ok === 1;
+  if (!hasHeads) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'History',
+      check: 'expected-agent-config-heads-missing',
+      stage: 'load',
+    });
+  }
+  const head = coreTx.get<{ readonly revision_id: string; readonly removed: number }>(
+    `SELECT h.revision_id, r.removed
+     FROM config_heads h
+     JOIN config_revisions r
+       ON r.scope_kind = h.scope_kind
+      AND r.owner_id = h.owner_id
+      AND r.kind = h.kind
+      AND r.instance_id = h.instance_id
+      AND r.revision_id = h.revision_id
+     WHERE h.scope_kind = 'server' AND h.owner_id = 'server' AND h.kind = 'agent' AND h.instance_id = ?`,
+    expected.agentId
+  );
+  const generation = readRevisionGenerationContextInTx(coreTx, []);
+  if (
+    !head ||
+    head.removed !== 0 ||
+    head.revision_id !== expected.expectedRevisionId ||
+    generation.generationDigest !== expected.targetGeneration
+  ) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'History',
+      check: 'expected-agent-config-stale',
+      stage: 'load',
+    });
+  }
 }
 
 export { workerInputId };
@@ -367,11 +454,17 @@ function startCommand(command: StartCommand) {
       const { facts, choices } = payload as Partial<StartTurnInput>;
       const request = parseCommand(payload);
       if (!startsWork(request.actor)) refuse('invalid_request', 'actor');
+      const parsedFacts = parseWorkerTurnFacts(facts);
+      const expectedAgentConfig = parseExpectedAgentConfig(payload);
+      if (expectedAgentConfig && expectedAgentConfig.agentId !== parsedFacts.agentId) {
+        refuse('invalid_request', 'expected-agent-config');
+      }
       return {
         ...request,
         threadId: text(payload, 'threadId'),
-        facts: parseWorkerTurnFacts(facts),
+        facts: parsedFacts,
         choices: choices && typeof choices === 'object' ? choices : {},
+        ...(expectedAgentConfig ? { expectedAgentConfig } : {}),
       };
     },
     authorize: authorizeHistoryCaller,
@@ -393,7 +486,11 @@ function startCommand(command: StartCommand) {
           workspaceId: input.owner.workspaceId,
           threadId: input.threadId,
         },
-        semanticInput: { ...input.choices, input: input.facts.text },
+        semanticInput: {
+          ...input.choices,
+          input: input.facts.text,
+          ...(input.expectedAgentConfig ? { expectedAgentConfig: input.expectedAgentConfig } : {}),
+        },
         responseKind: 'turn',
         responseId: startedTurnId(command, input),
       }),
@@ -406,6 +503,9 @@ function startCommand(command: StartCommand) {
       },
     },
     handler: (ctx: StorageWriteContext, input: StartTurnInput): void => {
+      if (input.expectedAgentConfig) {
+        assertExpectedAgentConfigInTx(ctx.coreTx, input.expectedAgentConfig);
+      }
       const id = startedTurnId(command, input);
       const thread = visibleThread(ctx.tx, input, input.threadId);
       if (command === 'task.start' && thread.thread.visibility !== 'workspace')
@@ -604,6 +704,7 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
     kind: 'write',
     op: 'history.turn-command.interrupt',
     families: ['workspace'],
+    readsCore: true,
     lifecycleObjects: ['Turn', 'Item', 'Gate', 'Agent'],
     bindSubject: (input: InterruptTurnInput) => historyDbKey(input.owner),
     effects: ({ tx }: StorageReadContext, input: InterruptTurnInput): LifecycleEffect[] => {
@@ -612,12 +713,16 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
         ? cancelTurnEffects({ ...input, tx }, input.turnId, stopOutcome(row))
         : [];
     },
-    validateInput: (payload: unknown): InterruptTurnInput => ({
-      ...parseCommand(payload),
-      threadId: text(payload, 'threadId'),
-      turnId: text(payload, 'turnId'),
-      abortDeadlineAt: text(payload, 'abortDeadlineAt'),
-    }),
+    validateInput: (payload: unknown): InterruptTurnInput => {
+      const expectedAgentConfig = parseExpectedAgentConfig(payload);
+      return {
+        ...parseCommand(payload),
+        threadId: text(payload, 'threadId'),
+        turnId: text(payload, 'turnId'),
+        abortDeadlineAt: text(payload, 'abortDeadlineAt'),
+        ...(expectedAgentConfig ? { expectedAgentConfig } : {}),
+      };
+    },
     authorize: authorizeHistoryCaller,
     validateOutput: (value: unknown) => value as TurnMetadata,
     answer: {
@@ -629,10 +734,20 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
     receipt: {
       mode: 'required',
       commandName: 'turn.interrupt',
-      keyFromInput: ({ actor, owner, requestId, threadId, turnId }: InterruptTurnInput) => ({
+      keyFromInput: ({
+        actor,
+        owner,
+        requestId,
+        threadId,
+        turnId,
+        expectedAgentConfig,
+      }: InterruptTurnInput) => ({
         requestId,
         scope: { actorId: actor.id, workspaceId: owner.workspaceId, threadId, turnId },
-        semanticInput: { turnId },
+        semanticInput: {
+          turnId,
+          ...(expectedAgentConfig ? { expectedAgentConfig } : {}),
+        },
         responseKind: 'turn',
         responseId: turnId,
       }),
@@ -645,6 +760,9 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
     },
     handler: (ctx: StorageWriteContext, input: InterruptTurnInput): void => {
       const row = stoppableTurn(ctx.tx, input);
+      if (input.expectedAgentConfig) {
+        assertExpectedAgentConfigInTx(ctx.coreTx, input.expectedAgentConfig);
+      }
       const writer = writerOf(ctx, input);
       if (stopsAtOnce(writer, row))
         cancelTurn(writer, input.turnId, {

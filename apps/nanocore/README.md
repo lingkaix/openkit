@@ -33,7 +33,9 @@ Light App discovery and calls check the App and exported Action against current 
 
 After a lost connector reply, use `audit.workspace-list` without issuing the Action again. History joins visible Gate and Gateway records to the returned events. A Core success does not prove completion at the destination. `administration.connector-worker-check` uses the same selection and grant checks as Worker launch. It describes current setup, not the cause of an earlier failure.
 
-[Policy](src/policy/README.md) reads each active revision in its owning database. [Configuration](src/config/README.md) publishes a reviewed change and inspects the original request after a lost reply. Reloading bootstrap files does not change the active Policy.
+[Policy](src/policy/README.md) reads each active revision in its owning database. [Configuration](src/config/README.md) publishes a reviewed change and inspects the original request after a lost reply. Reloading bootstrap files does not change the active Policy. Before administrator bootstrap completes in server mode, the stopped-server `openkit-operator bootstrap set-browser-origin` command sets or corrects `server.publicBaseUrl` on `server.runtime/default` through the standing Server apply path with a linked permission decision and system initialization Audit; after bootstrap completes, only authenticated administrator configuration changes apply.
+
+[Policy restore](src/policy/policy-revision-sql.ts) compares the proposed removals with the active Server revision. When restore loses the evidence needed to enforce a use limit or recognize a repeated external write, the restore owner can remove only the affected allowances and write exceptions. A Workspace restore stops if the change would also affect another scope. The [storage contract](src/storage/policy-restore-narrowing.contract.test.ts) checks the predecessor, generation and system Audit across restart.
 
 ## How The Process Is Built
 

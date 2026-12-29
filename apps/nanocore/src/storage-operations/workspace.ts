@@ -1,9 +1,11 @@
 import { existsSync, lstatSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { CascadeAffectedSummary } from '@openkit/app-api-schemas';
 import {
   WorkspaceConfigSchema,
   WorkspaceDataSourcesConfigV2Schema,
+  type WorkspaceSettingsConfigV2,
   WorkspaceSettingsConfigV2Schema,
 } from '@openkit/config-schema';
 import {
@@ -17,6 +19,7 @@ import {
   isSealedTurnTerminal,
   KnowledgeBaseIdSchema,
   type PolicyDocumentV1,
+  PolicyOwnerV1Schema,
   RETAINED_FORMAT_VERSION,
   RequestIdSchema,
   readRetainedV1,
@@ -68,12 +71,16 @@ import {
   type WorkspaceInvitationRowData,
   type WorkspaceMemberRowData,
 } from '../auth/workspace-membership-context.js';
+import { gatewayCopy } from '../capability/gateway-copy.js';
 import { classifyDataRootConfigAuthority } from '../config/boot-config.js';
 import {
   workspaceDataSourcesKindDescriptor,
   workspaceSettingsKindDescriptor,
 } from '../config/config-kind-descriptors.js';
-import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
+import {
+  initializeConfigRevisionInTx,
+  publishConfigRevisionInTx,
+} from '../config/config-spine-sql.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import { BootConfigError } from '../config/mode.js';
 import { listCurrentArtifacts, readArtifactVersion } from '../history/artifact-version-records.js';
@@ -94,12 +101,24 @@ import {
   LocalCascadeAffectedSummarySchema,
   planAndProjectCascadeInTx,
 } from '../history/work-lineage.js';
-import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { decisions } from '../policy/policy-copy.js';
 import { evaluateThreadVisibility } from '../policy/policy-port.js';
 import {
   ensureInitialPolicyRevisionInTx,
   readActiveCompiledPolicyInTx,
 } from '../policy/policy-revision-kind.js';
+import {
+  narrowPolicyOnRestoreInTx,
+  type PolicyRestoreLoss,
+  type PolicyRestorePlan,
+  planPolicyRestoreNarrowing,
+  readPolicyHeadIdInTx,
+  readPolicyRevisionInTx,
+  verifyPolicyRestoreProofInTx,
+  workspacePolicyRestoreRequestKey,
+} from '../policy/policy-revision-sql.js';
+import { recordProductPermissionDecisionInTx } from '../policy/policy-storage.js';
 import { readWorkerCheckpointInTx } from '../runtime/worker-checkpoint-storage-ops.js';
 import { isTerminalWorkerTurnStage } from '../runtime/worker-stage.js';
 import { CONTENT_BODY_LIMITS, contentMount } from '../storage/content-body.js';
@@ -156,6 +175,7 @@ import {
   readWorkspaceMemberStatusInGenerationReadOnly,
   stageNewWorkspaceGeneration,
   verifyExistingWorkspaceGeneration,
+  type WorkspaceGenerationVerifyContext,
   withReadOnlyTxInWorker,
 } from '../storage/migrate.js';
 import {
@@ -165,6 +185,7 @@ import {
   type StorageCaller,
   type UserStorageCaller,
 } from '../storage/storage-caller.js';
+import { readWorkspaceIdentityInTx } from '../storage/workspace-identity-read.js';
 import { ControlCoreSharingActorSchema } from '../storage/workspace-sharing-codecs.js';
 import {
   coreTarget,
@@ -774,6 +795,121 @@ function insertBoundedTop<T>(
   if (list.length > limit) list.length = limit;
 }
 
+/**
+ * Single-owner stopped-conversion helper (`One Workspace name`, `check-storage-path` sole writer
+ * of `control_workspaces`). Validates the existing `control_workspaces` row against `workspaceId`,
+ * preserves `id`, `kind`, `importedFrom`, `createdAt`, `updatedAt`, and `revision`, and writes
+ * the validated trimmed `workspaceName` into `record_json`. Fails closed with `409 recovery_required`
+ * on missing table/row, multi-row or owner mismatch, corrupt JSON, or blank name.
+ */
+export function setControlWorkspaceNameForConversionInTx(
+  tx: {
+    readonly get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) => T | undefined;
+    readonly run: (sql: string, ...params: unknown[]) => { readonly changes: number };
+  },
+  workspaceId: string,
+  workspaceName: string
+): void {
+  const parsedId = WorkspaceIdSchema.safeParse(workspaceId);
+  if (!parsedId.success) {
+    throw new OperationError(
+      'recovery_required',
+      `Invalid Workspace id during stopped conversion name transfer: ${String(workspaceId)}`,
+      409
+    );
+  }
+  const validatedId = parsedId.data;
+  const trimmedName = typeof workspaceName === 'string' ? workspaceName.trim() : '';
+  if (trimmedName.length === 0) {
+    throw new OperationError(
+      'recovery_required',
+      `Workspace ${validatedId} stopped conversion requires a non-empty Workspace name.`,
+      409
+    );
+  }
+  let rowCount: { readonly count: number } | undefined;
+  let row:
+    | {
+        readonly id: string;
+        readonly schemaVersion: unknown;
+        readonly record_json: string;
+      }
+    | undefined;
+  try {
+    rowCount = tx.get<{ readonly count: number }>(
+      'SELECT COUNT(*) AS count FROM control_workspaces'
+    );
+    row = tx.get<{
+      readonly id: string;
+      readonly schemaVersion: unknown;
+      readonly record_json: string;
+    }>(
+      'SELECT id, schema_version AS schemaVersion, record_json FROM control_workspaces WHERE id = ?',
+      validatedId
+    );
+  } catch (cause) {
+    throw new OperationError(
+      'recovery_required',
+      `Workspace ${validatedId} control_workspaces table is missing or unreadable during conversion.`,
+      409,
+      { cause }
+    );
+  }
+  if (!rowCount || rowCount.count !== 1 || !row || row.id !== validatedId) {
+    throw new OperationError(
+      'recovery_required',
+      `Workspace ${validatedId} control_workspaces row is missing or mismatched during conversion.`,
+      409
+    );
+  }
+  let parsed: z.output<typeof StoredWorkspaceV1Schema>;
+  try {
+    const raw = readRetainedV1(row, () => JSON.parse(row.record_json) as Record<string, unknown>);
+    parsed = StoredWorkspaceV1Schema.parse(raw);
+  } catch (cause) {
+    throw new OperationError(
+      'recovery_required',
+      `Workspace ${validatedId} control_workspaces record_json is unreadable during conversion.`,
+      409,
+      { cause }
+    );
+  }
+  if (parsed.id !== validatedId) {
+    throw new OperationError(
+      'recovery_required',
+      `Workspace ${validatedId} control_workspaces record id ${parsed.id} does not match expected owner.`,
+      409
+    );
+  }
+  const { schemaVersion: _schemaVersion, ...fields } = parsed;
+  const updated = writeRetainedV1({
+    ...fields,
+    name: trimmedName,
+  });
+  let result: { readonly changes: number };
+  try {
+    result = tx.run(
+      'UPDATE control_workspaces SET record_json = ? WHERE id = ?',
+      JSON.stringify(updated),
+      validatedId
+    );
+  } catch (cause) {
+    throw new OperationError(
+      'recovery_required',
+      `Workspace ${validatedId} control_workspaces name update failed during conversion.`,
+      409,
+      { cause }
+    );
+  }
+  if (result.changes !== 1) {
+    throw new OperationError(
+      'recovery_required',
+      `Workspace ${validatedId} control_workspaces name update affected unexpected row count.`,
+      409
+    );
+  }
+}
+
 /** Evaluates Workspace metadata, list counts, or viewer-filtered read/dashboard projections strictly inside `ctx.tx`. */
 function projectWorkspaceInTx(
   tx: StorageReadTx,
@@ -782,31 +918,22 @@ function projectWorkspaceInTx(
   reviewArtifactIds: ReadonlySet<string>
 ): WorkspaceProductProjectionResult {
   const { workspaceId, mode } = input;
-  const wsRow = tx.get<{ readonly schemaVersion: unknown; readonly record_json: string }>(
-    'SELECT schema_version AS schemaVersion, record_json FROM control_workspaces WHERE id = ?',
-    workspaceId
-  );
-  if (!wsRow) return { kind: 'missing' };
-  const rawRecord = readRetainedV1(
-    wsRow,
-    () => JSON.parse(wsRow.record_json) as Record<string, unknown>
-  );
-  const parsedSystem = StoredWorkspaceV1Schema.parse(rawRecord);
-  const { schemaVersion: _schemaVersion, ...system } = parsedSystem;
   const workspaceRoot = join(dataRoot, 'workspaces', workspaceId);
-  const configPath = join(workspaceRoot, 'config', 'workspace.jsonc');
-  const rawConfigText = readCanonicalTextFile(configPath);
-  const config = WorkspaceConfigSchema.parse(parseJsoncObject(rawConfigText, configPath));
+  const identity = readWorkspaceIdentityInTx(tx, workspaceId, {
+    dataRoot,
+    workspaceRoot,
+  });
+  if (!identity) return { kind: 'missing' };
   const metadata = {
-    ...system,
+    ...identity.record,
     status:
       input.lifecycleState !== undefined
         ? input.lifecycleState === 'archived'
           ? ('archived' as const)
           : ('active' as const)
         : workspaceProductStatus(workspaceRoot, workspaceId),
-    name: config.workspace.name,
-    ...(config.workspace.channels ? { channels: config.workspace.channels } : {}),
+    name: identity.name,
+    ...(identity.channels ? { channels: identity.channels } : {}),
   };
   if (mode === 'metadata') {
     return { kind: 'ready', metadata };
@@ -1397,6 +1524,7 @@ const WorkspaceRecordUpdatePayloadSchema = z.strictObject({
   name: z.string().min(1).optional(),
   kind: WorkspaceKindSchema.optional(),
   channels: z.enum(['on', 'off']).optional(),
+  targetGeneration: z.string().min(1).optional(),
 });
 
 /** The name and the choice about Channels are stored in the settings file, after the commit. */
@@ -1545,6 +1673,13 @@ export function workspaceRestoreAccessDigest(
   return `sha256:${sha256CanonicalJson({ authorityDigest, secrets, grants })}`;
 }
 
+export function workspaceRestoreServerPolicyNarrowingDigest(
+  loss: PolicyRestoreLoss,
+  plan: PolicyRestorePlan
+): string {
+  return `sha256:${sha256CanonicalJson({ loss, plan })}`;
+}
+
 export const workspaceRestoreCommand = ({
   workspaceId,
   backupId,
@@ -1619,50 +1754,107 @@ const WorkspaceRestoreRequestSchema = z.strictObject({
   acceptDamagedState: SealedBackupDigestSchema.optional(),
 });
 
-const restoreEdge = z.object({
+const WorkspaceRestoreServerPolicyNarrowingProofSchema = z.discriminatedUnion('outcome', [
+  z.strictObject({
+    outcome: z.literal('not_needed'),
+    expectedHeadRevisionId: z.string().min(1),
+  }),
+  z.strictObject({
+    outcome: z.literal('no_op'),
+    expectedHeadRevisionId: z.string().min(1),
+  }),
+  z.strictObject({
+    outcome: z.literal('narrowed'),
+    expectedHeadRevisionId: z.string().min(1),
+    successorRevisionId: z.string().min(1),
+    auditEventId: z.string().min(1),
+    requestKey: z.string().min(1),
+    originalInputHash: z.string().min(1),
+  }),
+]);
+type WorkspaceRestoreServerPolicyNarrowingProof = z.infer<
+  typeof WorkspaceRestoreServerPolicyNarrowingProofSchema
+>;
+
+const restoreEdgeFields = {
   object: z.literal('Workspace'),
   subjectId: WorkspaceIdSchema,
   fromRevision: z.number().int().nonnegative(),
   toRevision: z.number().int().positive(),
   fromGeneration: z.number().int().positive(),
   toGeneration: z.number().int().positive(),
-});
-const restoreCommandEdge = restoreEdge.extend({
+} as const;
+const restoreCommandEdgeFields = {
+  ...restoreEdgeFields,
   command: z.literal('workspace.backup-restore'),
   requestId: RequestIdSchema,
-  actor: z.object({ kind: z.literal('user'), id: UserIdSchema }),
+  actor: z.strictObject({ kind: z.literal('user'), id: UserIdSchema }),
   inputHash: z.string().regex(/^[0-9a-f]{64}$/),
   sourceBackupId: WorkspaceBackupIdSchema,
   sourceManifestDigest: SealedBackupDigestSchema,
   preservationBackupId: WorkspaceBackupIdSchema,
-});
-const restoreStart = restoreCommandEdge.extend({
+} as const;
+const restoreStartLegacy = z.strictObject({
+  ...restoreCommandEdgeFields,
   edgeId: z.literal('W7'),
   nextState: z.literal('Restoring'),
   acceptDamagedState: SealedBackupDigestSchema.optional(),
 });
-const restorePublication = restoreCommandEdge.extend({
+const restoreStartV2 = z.strictObject({
+  ...restoreCommandEdgeFields,
+  intentVersion: z.literal(2),
+  edgeId: z.literal('W7'),
+  nextState: z.literal('Restoring'),
+  acceptDamagedState: SealedBackupDigestSchema.optional(),
+  serverPolicyHeadRevisionId: z.string().min(1),
+  serverPolicyNarrowingDigest: SealedBackupDigestSchema,
+});
+const restoreStart = z.union([restoreStartV2, restoreStartLegacy]);
+type RestoreStartV2 = z.infer<typeof restoreStartV2>;
+function isRestoreStartV2(edge: z.infer<typeof restoreStart>): edge is RestoreStartV2 {
+  return 'intentVersion' in edge && edge.intentVersion === 2;
+}
+const restorePublicationCommonFields = {
+  ...restoreCommandEdgeFields,
   edgeId: z.literal('W1'),
   nextState: z.literal('Active'),
   restoreOriginalKey: z.string(),
   w7Revision: z.number().int().positive(),
   preservationManifestDigest: SealedBackupDigestSchema,
   placedInventoryDigest: SealedBackupDigestSchema,
+  placedLiveIno: z.string().regex(/^\d+$/).optional(),
+  placedDbIno: z.string().regex(/^\d+$/).optional(),
   interruptedTurnIds: z.array(z.string().min(1)),
   finishedBy: z
-    .object({ kind: z.literal('user'), id: UserIdSchema, requestId: RequestIdSchema })
+    .strictObject({ kind: z.literal('user'), id: UserIdSchema, requestId: RequestIdSchema })
     .optional(),
   vault: WorkspaceRestoreVaultSchema.optional(),
   knowledgeSchemaChange: WorkspaceRestoreKnowledgeSchemaChangeSchema.optional(),
+} as const;
+const restorePublicationLegacy = z.strictObject(restorePublicationCommonFields);
+const restorePublicationV2 = z.strictObject({
+  ...restorePublicationCommonFields,
+  intentVersion: z.literal(2),
+  serverPolicyHeadRevisionId: z.string().min(1),
+  serverPolicyNarrowingDigest: SealedBackupDigestSchema,
+  serverPolicyNarrowing: WorkspaceRestoreServerPolicyNarrowingProofSchema,
 });
-const restoreReversal = restoreEdge.extend({
+const restorePublication = z.union([restorePublicationV2, restorePublicationLegacy]);
+type RestorePublicationV2 = z.infer<typeof restorePublicationV2>;
+function isRestorePublicationV2(
+  edge: z.infer<typeof restorePublication>
+): edge is RestorePublicationV2 {
+  return 'intentVersion' in edge && edge.intentVersion === 2;
+}
+const restoreReversal = z.strictObject({
+  ...restoreEdgeFields,
   edgeId: z.literal('W2'),
   nextState: z.literal('Archived'),
   command: z.literal('workspace.restore-abort'),
   requestId: RequestIdSchema.nullable(),
   actor: z.discriminatedUnion('kind', [
-    z.object({ kind: z.literal('core'), id: z.literal('core') }),
-    z.object({ kind: z.literal('user'), id: UserIdSchema }),
+    z.strictObject({ kind: z.literal('core'), id: z.literal('core') }),
+    z.strictObject({ kind: z.literal('user'), id: UserIdSchema }),
   ]),
   inputHash: z.null(),
   restoreOriginalKey: z.string(),
@@ -1864,6 +2056,46 @@ function readRestoreProof(
     closed.preservationBackupId !== w7.preservationBackupId
   )
     uncertainRestore('publication');
+  const w7IsV2 = isRestoreStartV2(w7);
+  const w1IsV2 = isRestorePublicationV2(closed);
+  if (w7IsV2 !== w1IsV2) uncertainRestore('publication-version');
+  if (isRestoreStartV2(w7) && isRestorePublicationV2(closed)) {
+    if (
+      closed.serverPolicyHeadRevisionId !== w7.serverPolicyHeadRevisionId ||
+      closed.serverPolicyNarrowingDigest !== w7.serverPolicyNarrowingDigest ||
+      closed.serverPolicyNarrowing.expectedHeadRevisionId !== w7.serverPolicyHeadRevisionId
+    )
+      uncertainRestore('publication-policy-binding');
+    const narrowing = closed.serverPolicyNarrowing;
+    // Verify historical Policy proof via C's typed owner without checking policy_heads.
+    verifyPolicyRestoreProofInTx(tx, {
+      restore: {
+        kind: 'workspace',
+        workspaceId,
+        generation: closed.toGeneration,
+        requestedBy: w7.actor.id,
+        requestId: w7.requestId,
+      },
+      expectedHeadRevisionId: closed.serverPolicyHeadRevisionId,
+      successorRevisionId: narrowing.outcome === 'narrowed' ? narrowing.successorRevisionId : null,
+      originalInputHash: narrowing.outcome === 'narrowed' ? narrowing.originalInputHash : null,
+    });
+    if (narrowing.outcome === 'narrowed') {
+      const expectedRequestKey = workspacePolicyRestoreRequestKey(
+        workspaceId,
+        w7.actor.id,
+        w7.requestId
+      );
+      const byId = readPolicyRevisionInTx(tx, { kind: 'server' }, narrowing.successorRevisionId);
+      if (
+        !byId ||
+        narrowing.requestKey !== expectedRequestKey ||
+        byId.auditEventId !== narrowing.auditEventId ||
+        byId.restore?.requestKey !== narrowing.requestKey
+      )
+        uncertainRestore('publication-policy-successor');
+    }
+  }
   // A pruned receipt is ordinary only after its required lifetime. Expiry never erases the originals.
   const committed = Date.parse(end.committed_at);
   if (
@@ -1913,6 +2145,8 @@ function projectRestoreStart(
       sourceBackupId: w7.sourceBackupId,
       sourceManifestDigest: w7.sourceManifestDigest,
       preservationBackupId: w7.preservationBackupId,
+      serverPolicyHeadRevisionId: isRestoreStartV2(w7) ? w7.serverPolicyHeadRevisionId : null,
+      serverPolicyNarrowingDigest: isRestoreStartV2(w7) ? w7.serverPolicyNarrowingDigest : null,
       request: {
         requestId: w7.requestId,
         requestedBy: w7.actor.id,
@@ -1943,6 +2177,8 @@ const WorkspaceRestoreStartCommitSchema = z.strictObject({
   sourceManifestDigest: SealedBackupDigestSchema,
   preservationBackupId: WorkspaceBackupIdSchema,
   preservationManifestDigest: SealedBackupDigestSchema,
+  expectedServerPolicyHeadRevisionId: z.string().min(1),
+  serverPolicyNarrowingDigest: SealedBackupDigestSchema,
 });
 
 const WorkspaceRestorePlacementProofSchema = z.strictObject({
@@ -1984,6 +2220,38 @@ const WorkspaceRestoreActivateCommitSchema = z.strictObject({
   interruptedTurnIds: z.array(z.string().min(1)).default([]),
   vault: WorkspaceRestoreVaultSchema.optional(),
   knowledgeSchemaChange: WorkspaceRestoreKnowledgeSchemaChangeSchema.optional(),
+  expectedServerPolicyHeadRevisionId: z.string().min(1),
+  serverPolicyNarrowing: z
+    .strictObject({
+      expectedHeadRevisionId: z.string().min(1),
+      loss: z.strictObject({
+        finite: z.array(PolicyOwnerV1Schema),
+        writes: z.array(
+          z.strictObject({
+            workspaceId: WorkspaceIdSchema,
+            actionOrigin: z.enum(['connector', 'mcp']).optional(),
+            connectionId: z.string().min(1).optional(),
+            actionId: z.string().min(1).optional(),
+            actionVersion: z.string().min(1).optional(),
+          })
+        ),
+      }),
+      plan: z.strictObject({
+        removed: z.array(
+          z.strictObject({
+            id: z.string().min(1),
+            digest: z.string().min(1),
+          })
+        ),
+        blocked: z.array(
+          z.strictObject({
+            id: z.string().min(1),
+            digest: z.string().min(1),
+          })
+        ),
+      }),
+    })
+    .optional(),
 });
 
 const WorkspaceRecoveryRequestSchema = z.strictObject({
@@ -2181,6 +2449,16 @@ function authorizeRestore(
   return isCurrentWorkspaceRestoreAdministratorInTx(ctx.tx, caller, actor)
     ? administrator
     : { allowed: false as const, refusal: 'deployment_admin_required' as const };
+}
+
+function assertAuthorizeRestoreBeforeCommit(
+  ctx: StorageReadContext,
+  input: { readonly caller: UserStorageCaller; readonly actor: Actor }
+): void {
+  const decision = authorizeRestore(ctx, input);
+  if (!decision.allowed) {
+    throw refusal(decision.refusal, 'workspace-restore-before-commit', 'commit');
+  }
 }
 
 function authorizeRestoreOrCore(
@@ -5278,6 +5556,14 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         readonly updatedAt: string;
         readonly configSyncCompleted: boolean;
         readonly baseConfigDigest: string | null;
+        readonly settingsRevision?:
+          | {
+              readonly revisionId: string;
+              readonly documentDigest: string;
+              readonly document: WorkspaceSettingsConfigV2;
+            }
+          | null
+          | undefined;
       },
     answer: {
       requested: (
@@ -5309,10 +5595,27 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         );
         const configSyncCompleted =
           earlierWorkspaceUpdate(tx, row.id, input.update.requestId) === 'completed';
+        const dataRoot = input.update.dataRoot;
+        const authority = dataRoot ? classifyDataRootConfigAuthority(dataRoot) : 's2-sqlite';
+        if (authority !== 's2-sqlite') {
+          throw refusal(
+            'unconverted_root_requires_stopped_conversion',
+            'workspace-record-update-earlier-release',
+            'project'
+          );
+        }
         let baseConfigDigest: string | null = null;
-        if (changesSettings(input.update) && !configSyncCompleted && input.update.dataRoot) {
+        let settingsRevision: {
+          readonly revisionId: string;
+          readonly documentDigest: string;
+          readonly document: WorkspaceSettingsConfigV2;
+        } | null = null;
+        if (authority === 's2-sqlite') {
+          const identity = readWorkspaceIdentityInTx(tx, row.id);
+          settingsRevision = identity?.settingsHead ?? null;
+        } else if (changesSettings(input.update) && !configSyncCompleted && dataRoot) {
           const configPath = resolveDataRootPath(
-            input.update.dataRoot,
+            dataRoot,
             'workspaces',
             row.id,
             'config',
@@ -5333,6 +5636,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             typeof parsed.updatedAt === 'string' ? parsed.updatedAt : input.update.updatedAt,
           configSyncCompleted,
           baseConfigDigest,
+          settingsRevision,
         };
       },
     },
@@ -5420,10 +5724,166 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           throw refusal('invalid_request', 'workspace-kind-immutable', 'execute');
         }
       }
-      // Never replace workspace.jsonc inside SQLite, and never persist editable names in SQLite
-      // (workspace.jsonc is the single owner per review2-n1-4f0842d45 A1, retained-work-metadata-v1.ts).
+      const dataRoot = ctx.dataRoot ?? input.update.dataRoot;
+      const rootAuthority = dataRoot ? classifyDataRootConfigAuthority(dataRoot) : 's2-sqlite';
+      if (rootAuthority !== 's2-sqlite') {
+        throw refusal(
+          'unconverted_root_requires_stopped_conversion',
+          'workspace-update-earlier-release',
+          'execute'
+        );
+      }
+      const isS2Root = true;
+
+      if (isS2Root) {
+        const workspaceRoot = dataRoot
+          ? resolveDataRootPath(dataRoot, 'workspaces', input.update.workspaceId)
+          : undefined;
+        const identity = readWorkspaceIdentityInTx(ctx.tx, input.update.workspaceId, {
+          ...(dataRoot ? { dataRoot, workspaceRoot } : {}),
+        });
+        if (!identity || !identity.settingsHead) {
+          throw refusal('recovery_required', 'workspace-update-s2-identity', 'execute');
+        }
+        const trimmedName = input.update.name !== undefined ? input.update.name.trim() : undefined;
+        if (input.update.name !== undefined && !trimmedName) {
+          throw refusal('invalid_request', 'workspace-name-empty', 'execute');
+        }
+        const {
+          status: _droppedStatus,
+          nameConfigProjection: _droppedNameProjection,
+          ...rest
+        } = retained;
+        const next = writeRetainedV1({
+          ...rest,
+          name: trimmedName ?? identity.name,
+          ...(input.update.kind !== undefined ? { kind: input.update.kind } : {}),
+          updatedAt: input.update.updatedAt,
+        });
+        ctx.tx.run(
+          `UPDATE control_workspaces
+           SET revision = revision + 1, record_json = ?
+           WHERE id = ? AND revision = ?`,
+          JSON.stringify(next),
+          input.update.workspaceId,
+          row.revision
+        );
+        const channelsDecisionId =
+          input.update.channels !== undefined ? allocateEntityId('pd') : null;
+        const updateAudit = prepareAuditEvent({
+          workspaceId: input.update.workspaceId,
+          action: 'workspace.update',
+          category: 'command',
+          actor: { kind: 'user', id: input.caller.userId },
+          requestId: input.update.requestId,
+          outcome: 'succeeded',
+          resource: `workspace:${input.update.workspaceId}`,
+          resourceRevision: row.revision + 1,
+          severity: 'info',
+          ...(channelsDecisionId ? { permissionDecisionId: channelsDecisionId } : {}),
+          summary: input.update.channels
+            ? channelsRequested(input.update.channels)
+            : 'Workspace metadata updated.',
+        });
+        appendAuditEvent(ctx.tx, updateAudit);
+        if (input.update.channels !== undefined && channelsDecisionId !== null) {
+          const { channels: _prevChannels, ...baseSettings } = identity.settingsHead.document;
+          const nextSettingsDoc: WorkspaceSettingsConfigV2 = WorkspaceSettingsConfigV2Schema.parse({
+            ...baseSettings,
+            ...(input.update.channels === 'off' ? { channels: 'off' } : {}),
+          });
+          const settingsKey = {
+            scopeKind: 'workspace' as const,
+            ownerId: input.update.workspaceId,
+            kind: 'workspace.settings' as const,
+            instanceId: 'default',
+          };
+          const wsSql = {
+            get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+              ctx.tx.get<T>(sql, ...params),
+            all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+              ctx.tx.all<T>(sql, ...params),
+            run: (sql: string, ...params: unknown[]) => ({
+              changes: ctx.tx.run(sql, ...params).changes,
+            }),
+          };
+          const targetGeneration =
+            input.update.targetGeneration ??
+            ctx.tx.get<{ readonly targetGeneration: string }>(
+              'SELECT target_generation AS targetGeneration FROM config_revisions WHERE revision_id = ?',
+              identity.settingsHead.revisionId
+            )?.targetGeneration ??
+            '1';
+          const policySnapshotId =
+            readPolicyHeadIdInTx(ctx.tx, {
+              kind: 'workspace',
+              workspaceId: input.update.workspaceId,
+            }) ?? 'initial';
+          recordProductPermissionDecisionInTx(ctx.tx, {
+            ownerScope: 'workspace',
+            workspaceId: input.update.workspaceId,
+            decision: {
+              decisionId: channelsDecisionId,
+              action: 'workspace.configure',
+              result: 'allow',
+              reasonCode: 'granted',
+              policyEngineVersion: 'nanocore-policy:v1',
+              policySnapshotId,
+              subjectSummary: { principal: { kind: 'human', id: input.caller.userId } },
+              resourceSummary: {
+                kind: 'config',
+                scope: 'workspace',
+                workspaceId: input.update.workspaceId,
+                configKind: 'workspace.settings',
+              },
+              contextSummary: {
+                operation: 'workspace.update',
+                requestId: input.update.requestId,
+                channels: input.update.channels,
+              },
+              enforcementPoint: 'workspace.update@decide',
+              auditEventId: updateAudit.id,
+              now: input.update.updatedAt,
+            },
+          });
+          publishConfigRevisionInTx(wsSql, workspaceSettingsKindDescriptor, {
+            key: settingsKey,
+            expectedRevisionId: identity.settingsHead.revisionId,
+            document: nextSettingsDoc,
+            proposer: { kind: 'user', id: input.caller.userId },
+            reason: channelsRequested(input.update.channels),
+            decisionId: channelsDecisionId,
+            auditEventId: updateAudit.id,
+            publishedAt: input.update.updatedAt,
+            targetGeneration,
+            requestKey: `workspace.update:${input.update.workspaceId}:${input.update.requestId}`,
+            inputHash: sha256CanonicalJson({
+              workspaceId: input.update.workspaceId,
+              channels: input.update.channels,
+              expectedRevisionId: identity.settingsHead.revisionId,
+            }),
+          });
+        }
+        appendAuditEvent(
+          ctx.tx,
+          prepareAuditEvent({
+            workspaceId: input.update.workspaceId,
+            action: 'workspace.update.completed',
+            category: 'command',
+            actor: { kind: 'user', id: input.caller.userId },
+            requestId: input.update.requestId,
+            outcome: 'succeeded',
+            resource: `workspace:${input.update.workspaceId}`,
+            resourceRevision: row.revision + 1,
+            severity: 'info',
+            summary: 'Workspace update completed.',
+          })
+        );
+        return;
+      }
+
+      // Unconverted legacy root: keep workspace.jsonc check and off-Main CAS sync flow.
       if (changesSettings(input.update)) {
-        const dataRoot = ctx.dataRoot ?? input.update.dataRoot;
         if (!dataRoot) {
           throw refusal('invalid_request', 'workspace-update-root', 'execute');
         }
@@ -5975,6 +6435,16 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       }
       const reservedPersonal = isReservedPersonalWorkspaceInTx(ctx.tx, row);
       const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', stage.workspaceId);
+      const rootAuthority = classifyDataRootConfigAuthority(dataRoot);
+      if (rootAuthority !== 's2-sqlite') {
+        throw refusal(
+          'unconverted_root_requires_stopped_conversion',
+          'workspace-stage-earlier-release',
+          'execute'
+        );
+      }
+      const isS2Root = true;
+
       const targetPath = workspaceGenerationPath(
         workspaceRoot,
         stage.workspaceId,
@@ -5982,11 +6452,19 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       );
       const configPath = join(workspaceRoot, 'config', 'workspace.jsonc');
 
-      const verifySeededRows = (wsReadTx: StorageReadTx): z.infer<typeof WorkspaceKindSchema> => {
-        readActiveCompiledPolicyInTx(wsReadTx, {
-          kind: 'workspace',
-          workspaceId: stage.workspaceId,
-        });
+      const verifySeededRows = (
+        wsReadTx: StorageReadTx,
+        context?: WorkspaceGenerationVerifyContext
+      ): {
+        readonly kind: z.infer<typeof WorkspaceKindSchema>;
+        readonly name: string | undefined;
+      } => {
+        if (!context?.prePolicyLedger) {
+          readActiveCompiledPolicyInTx(wsReadTx, {
+            kind: 'workspace',
+            workspaceId: stage.workspaceId,
+          });
+        }
         const wsRow = wsReadTx.get<{
           readonly schemaVersion: unknown;
           readonly record_json: string;
@@ -6021,9 +6499,14 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         const parsedWsResult = readRetainedV1(wsRow, () =>
           StoredWorkspaceV1Schema.safeParse(decodedJson)
         );
-        if (!parsedWsResult.success) {
+        if (!parsedWsResult.success || parsedWsResult.data.id !== stage.workspaceId) {
           throw new IncompleteWorkspaceGenerationError(
             'Staged Workspace control_workspaces record failed v1 validation.'
+          );
+        }
+        if ((parsedWsResult.data.kind === 'personal') !== reservedPersonal) {
+          throw new IncompleteWorkspaceGenerationError(
+            'Staged Workspace control_workspaces kind disagrees with reservation.'
           );
         }
         const memberRow = wsReadTx.get<{ readonly status: string }>(
@@ -6036,7 +6519,24 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             'Staged Workspace generation is missing active owner membership.'
           );
         }
-        return parsedWsResult.data.kind;
+        if (isS2Root && !context?.prePolicyLedger) {
+          let identity: ReturnType<typeof readWorkspaceIdentityInTx>;
+          try {
+            identity = readWorkspaceIdentityInTx(wsReadTx, stage.workspaceId);
+          } catch (error) {
+            throw new IncompleteWorkspaceGenerationError(
+              'Staged S2 Workspace generation is missing authoritative SQLite identity or settings.',
+              { cause: error }
+            );
+          }
+          if (!identity) {
+            throw new IncompleteWorkspaceGenerationError(
+              'Staged S2 Workspace generation is missing control_workspaces identity.'
+            );
+          }
+          return { kind: parsedWsResult.data.kind, name: identity.name };
+        }
+        return { kind: parsedWsResult.data.kind, name: parsedWsResult.data.name };
       };
 
       const inspectConfig = ():
@@ -6147,20 +6647,31 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       };
 
       if (stage.verifyOnly) {
-        const configInspection = inspectConfig();
-        let discoveredKind: z.infer<typeof WorkspaceKindSchema> | undefined;
-        const dbInspection = inspectExistingWorkspaceGeneration(targetPath, (wsReadTx) => {
-          discoveredKind = verifySeededRows(wsReadTx);
+        const configInspection = isS2Root ? ({ status: 'absent' } as const) : inspectConfig();
+        let discovered:
+          | {
+              readonly kind: z.infer<typeof WorkspaceKindSchema>;
+              readonly name: string | undefined;
+            }
+          | undefined;
+        const dbInspection = inspectExistingWorkspaceGeneration(targetPath, (wsReadTx, context) => {
+          discovered = verifySeededRows(wsReadTx, context);
         });
         if (configInspection.status === 'unverifiable' || dbInspection.status === 'unverifiable') {
           return recordUnverifiable(configInspection, dbInspection);
         }
         // review2-n1-3b9ed6e8e A2: recovery verification must match the original reservation kind.
+        const resolvedName = isS2Root
+          ? discovered?.name
+          : configInspection.status === 'valid'
+            ? configInspection.name
+            : undefined;
         if (
-          configInspection.status !== 'valid' ||
+          (!isS2Root && configInspection.status !== 'valid') ||
           dbInspection.status !== 'verified' ||
-          !discoveredKind ||
-          (discoveredKind === 'personal') !== reservedPersonal
+          !discovered ||
+          !resolvedName ||
+          (discovered.kind === 'personal') !== reservedPersonal
         ) {
           return { workspaceId: stage.workspaceId, verified: false, outcome: 'incomplete' };
         }
@@ -6168,8 +6679,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           workspaceId: stage.workspaceId,
           verified: true,
           outcome: 'verified',
-          workspaceKind: discoveredKind,
-          name: configInspection.name,
+          workspaceKind: discovered.kind,
+          name: resolvedName,
         };
       }
 
@@ -6180,7 +6691,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
 
       // A-STO-58: inspect any pre-existing candidate read-only before creating or modifying files so
       // an unreadable or newer-version candidate is never overwritten or discarded.
-      const configInspection = inspectConfig();
+      const configInspection = isS2Root ? ({ status: 'absent' } as const) : inspectConfig();
       let dbAbsent = false;
       try {
         statSync(targetPath);
@@ -6190,11 +6701,13 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           dbAbsent = true;
         }
       }
-      let discoveredKind: z.infer<typeof WorkspaceKindSchema> | undefined;
+      let discovered:
+        | { readonly kind: z.infer<typeof WorkspaceKindSchema>; readonly name: string | undefined }
+        | undefined;
       const dbInspection = dbAbsent
         ? null
-        : inspectExistingWorkspaceGeneration(targetPath, (wsReadTx) => {
-            discoveredKind = verifySeededRows(wsReadTx);
+        : inspectExistingWorkspaceGeneration(targetPath, (wsReadTx, context) => {
+            discovered = verifySeededRows(wsReadTx, context);
           });
       if (configInspection.status === 'unverifiable' || dbInspection?.status === 'unverifiable') {
         return recordUnverifiable(configInspection, dbInspection);
@@ -6203,10 +6716,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         return { workspaceId: stage.workspaceId, verified: false, outcome: 'incomplete' };
       }
       if (dbInspection?.status === 'verified') {
-        if (!discoveredKind || (discoveredKind === 'personal') !== reservedPersonal) {
+        if (!discovered || (discovered.kind === 'personal') !== reservedPersonal) {
           return { workspaceId: stage.workspaceId, verified: false, outcome: 'incomplete' };
         }
-        if (configInspection.status === 'absent') {
+        if (!isS2Root && configInspection.status === 'absent') {
           ensureWorkspaceLayout(dataRoot, stage.workspaceId);
           writeWorkspaceConfigFile(configPath, {
             schemaVersion: 1,
@@ -6219,12 +6732,16 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           outcome: 'staged',
           reused: true,
           workspaceKind: stageKind,
-          name: configInspection.status === 'valid' ? configInspection.name : stage.name,
+          name: isS2Root
+            ? (discovered.name ?? stage.name)
+            : configInspection.status === 'valid'
+              ? configInspection.name
+              : stage.name,
         };
       }
 
       ensureWorkspaceLayout(dataRoot, stage.workspaceId);
-      if (configInspection.status === 'absent') {
+      if (!isS2Root && configInspection.status === 'absent') {
         writeWorkspaceConfigFile(configPath, {
           schemaVersion: 1,
           workspace: { name: stage.name },
@@ -6236,6 +6753,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           const retained = writeRetainedV1({
             id: stage.workspaceId,
             kind: stageKind,
+            ...(isS2Root ? { name: stage.name } : {}),
             createdAt: ctx.now,
             updatedAt: ctx.now,
           });
@@ -6402,6 +6920,15 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       if (row.revision !== activate.expectedRegistryRevision) {
         throw refusal('revision_conflict', 'workspace-activate-rev', 'execute');
       }
+      const rootAuthority = classifyDataRootConfigAuthority(dataRoot);
+      if (rootAuthority !== 's2-sqlite') {
+        throw refusal(
+          'unconverted_root_requires_stopped_conversion',
+          'workspace-activate-earlier-release',
+          'execute'
+        );
+      }
+      const isS2Root = true;
       const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', activate.workspaceId);
       const genPath = workspaceGenerationPath(
         workspaceRoot,
@@ -6409,7 +6936,11 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         activate.generation
       );
       const configPath = join(workspaceRoot, 'config', 'workspace.jsonc');
-      if (!existsSync(genPath) || statSync(genPath).size === 0 || !existsSync(configPath)) {
+      if (
+        !existsSync(genPath) ||
+        statSync(genPath).size === 0 ||
+        (!isS2Root && !existsSync(configPath))
+      ) {
         throw refusal('recovery_required', 'workspace-activate-staged-missing', 'execute');
       }
       // Verify staged generation integrity, control_workspaces kind, and active owner membership (A3).
@@ -6428,6 +6959,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         const parsedWs = StoredWorkspaceV1Schema.parse(
           readRetainedV1(wsRow, () => JSON.parse(wsRow.record_json))
         );
+        if (parsedWs.id !== activate.workspaceId) {
+          throw new Error('Staged Workspace generation control_workspaces id mismatch.');
+        }
         const ownerMember = wsReadTx.get<{ readonly status: string }>(
           'SELECT status FROM workspace_members WHERE workspace_id = ? AND user_id = ?',
           activate.workspaceId,
@@ -6435,6 +6969,12 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         );
         if (ownerMember?.status !== 'active') {
           throw new Error('Staged Workspace generation is missing active owner membership.');
+        }
+        if (isS2Root) {
+          const identity = readWorkspaceIdentityInTx(wsReadTx, activate.workspaceId);
+          if (!identity) {
+            throw new Error('Staged S2 Workspace generation is missing identity.');
+          }
         }
         stagedKind = parsedWs.kind;
       });
@@ -6480,7 +7020,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       }
       // Migrate a staged pre-upgrade generation before W1 makes it active (startup migrations skip Restoring).
       try {
-        migrateWorkspaceGenerationFile(genPath, { requireCleanAtRest: true });
+        migrateWorkspaceGenerationFile(genPath, {
+          workspaceId: activate.workspaceId,
+          requireCleanAtRest: true,
+        });
       } catch (error) {
         logRedactedErrorCause('workspace-activate-migration-failed', error, {
           workspaceId: activate.workspaceId,
@@ -6808,6 +7351,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       );
       try {
         migrateWorkspaceGenerationFile(dbPath, {
+          workspaceId: prepare.workspaceId,
           requireCleanAtRest: row.lifecycle_state !== 'active',
         });
       } catch (error) {
@@ -7572,6 +8116,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
               sourceBackupId: z.string().nullable(),
               sourceManifestDigest: SealedBackupDigestSchema.nullable(),
               preservationBackupId: z.string().nullable(),
+              serverPolicyHeadRevisionId: z.string().min(1).nullable(),
+              serverPolicyNarrowingDigest: SealedBackupDigestSchema.nullable(),
               request: WorkspaceRestoreRequestSchema.nullable(),
             })
             .nullable(),
@@ -7607,6 +8153,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
               interruptedTurnIds: z.array(z.string().min(1)),
               vault: WorkspaceRestoreVaultSchema.optional(),
               knowledgeSchemaChange: WorkspaceRestoreKnowledgeSchemaChangeSchema.optional(),
+              serverPolicyNarrowing: WorkspaceRestoreServerPolicyNarrowingProofSchema.optional(),
             })
             .nullable(),
           w2: z
@@ -7755,6 +8302,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
               ...(w1.vault ? { vault: w1.vault } : {}),
               ...(w1.knowledgeSchemaChange
                 ? { knowledgeSchemaChange: w1.knowledgeSchemaChange }
+                : {}),
+              ...(isRestorePublicationV2(w1)
+                ? { serverPolicyNarrowing: w1.serverPolicyNarrowing }
                 : {}),
             }
           : null,
@@ -8393,9 +8943,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         );
       }
       // Fast metadata-only seal and digest proof on the shared writer (full verification ran on the file worker).
+      const expectedDeploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
       let verifiedSource: { readonly manifestDigest: string };
+      let preservationFailedChecks: readonly string[] = [];
       try {
-        const expectedDeploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
         verifiedSource = verifyServerWorkspaceBackupSealSync({
           bundleDir: resolveDataRootPath(
             dataRoot,
@@ -8428,6 +8979,79 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       }
       const actorUserId = input.caller.userId;
       const restoreInputHash = sha256CanonicalJson(workspaceRestoreCommand(start));
+      try {
+        const preservation = verifyServerWorkspaceBackupSealSync({
+          bundleDir: workspaceBackupDir(dataRoot, start.workspaceId, start.preservationBackupId),
+          expectedWorkspaceId: start.workspaceId,
+          expectedBackupId: start.preservationBackupId,
+          expectedDeploymentId,
+          expectedPurposes: ['preservation'],
+          expectedSourceGeneration: row.active_db_generation,
+          expectedManifestDigest: start.preservationManifestDigest,
+          expectedRequest: {
+            command: 'workspace.backup-restore',
+            actorId: actorUserId,
+            requestId: start.requestId,
+            inputHash: restoreInputHash,
+          },
+          mayBeAsFound: true,
+        });
+        preservationFailedChecks = preservation.manifest.asFound?.failedChecks ?? [];
+      } catch (error) {
+        logRedactedErrorCause('workspace-restore-start-preservation-unverified', error);
+        throw new StorageOperationRefusalError(
+          'recovery_required',
+          {
+            owner: 'Workspace',
+            check: 'workspace-restore-start-preservation-unverified',
+            stage: 'execute',
+          },
+          { cause: error }
+        );
+      }
+      const currentServerPolicyHeadId = readPolicyHeadIdInTx(ctx.tx, { kind: 'server' });
+      if (
+        !currentServerPolicyHeadId ||
+        currentServerPolicyHeadId !== start.expectedServerPolicyHeadRevisionId
+      ) {
+        throw refusal('conflict', 'workspace-restore-start-policy-head', 'execute');
+      }
+      const baseServerPolicy = readPolicyRevisionInTx(
+        ctx.tx,
+        { kind: 'server' },
+        currentServerPolicyHeadId
+      );
+      if (!baseServerPolicy) {
+        throw refusal('recovery_required', 'workspace-restore-start-policy-unreadable', 'execute');
+      }
+      const lostPolicyHistory =
+        preservationFailedChecks.includes(DATABASE_CHECK) ||
+        preservationFailedChecks.includes(decisions.name);
+      const lostGatewayHistory =
+        preservationFailedChecks.includes(DATABASE_CHECK) ||
+        preservationFailedChecks.includes(gatewayCopy[0]!.name);
+      const expectedPolicyLoss: PolicyRestoreLoss = {
+        finite: lostPolicyHistory ? [{ kind: 'workspace', workspaceId: start.workspaceId }] : [],
+        writes: lostGatewayHistory ? [{ workspaceId: start.workspaceId }] : [],
+      };
+      const expectedPolicyPlan: PolicyRestorePlan =
+        lostPolicyHistory || lostGatewayHistory
+          ? planPolicyRestoreNarrowing(
+              baseServerPolicy.document,
+              expectedPolicyLoss,
+              start.workspaceId
+            )
+          : { removed: [], blocked: [] };
+      if (expectedPolicyPlan.blocked.length > 0) {
+        throw refusal('conflict', 'workspace-restore-start-policy-blocked', 'execute');
+      }
+      const actualPolicyNarrowingDigest = workspaceRestoreServerPolicyNarrowingDigest(
+        expectedPolicyLoss,
+        expectedPolicyPlan
+      );
+      if (actualPolicyNarrowingDigest !== start.serverPolicyNarrowingDigest) {
+        throw refusal('conflict', 'workspace-restore-start-policy-plan', 'execute');
+      }
       runLifecycleTransition(ctx.tx, {
         object: 'Workspace',
         ownerModule: 'Workspace',
@@ -8444,6 +9068,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         },
         committedAt: ctx.now,
         intent: (before: RawWorkspaceRegistryRow, after: RawWorkspaceRegistryRow) => ({
+          intentVersion: 2 as const,
           object: 'Workspace',
           subjectId: start.workspaceId,
           edgeId: 'W7',
@@ -8460,12 +9085,28 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           sourceManifestDigest: verifiedSource.manifestDigest,
           preservationBackupId: start.preservationBackupId,
           ...(start.acceptDamagedState ? { acceptDamagedState: start.acceptDamagedState } : {}),
+          serverPolicyHeadRevisionId: currentServerPolicyHeadId,
+          serverPolicyNarrowingDigest: actualPolicyNarrowingDigest,
         }),
         decide: () => ({
           authorized: true,
           patch: { updatedAt: ctx.now },
         }),
       });
+    },
+    beforeCommit: (
+      ctx,
+      input: {
+        readonly caller: UserStorageCaller;
+        readonly actor: Actor;
+        readonly start: z.infer<typeof WorkspaceRestoreStartCommitSchema>;
+      }
+    ) => {
+      assertAuthorizeRestoreBeforeCommit(ctx, input);
+      const headId = readPolicyHeadIdInTx(ctx.tx, { kind: 'server' });
+      if (!headId || headId !== input.start.expectedServerPolicyHeadRevisionId) {
+        throw refusal('conflict', 'workspace-restore-start-policy-head-commit', 'commit');
+      }
     },
   },
 
@@ -8636,6 +9277,113 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       ) {
         throw refusal('recovery_required', 'workspace-restore-w7-mismatch', 'execute');
       }
+      if (!isRestoreStartV2(w7Intent)) {
+        throw refusal('recovery_required', 'workspace-restore-w7-version', 'execute');
+      }
+      if (finish) {
+        const expectedFinishResource = `workspace_restore:${activate.restoreOriginalKey}`;
+        const finishAuditRows = ctx.tx.all<{
+          readonly resource: string | null;
+          readonly created_at: string;
+        }>(
+          `SELECT resource, created_at
+           FROM audit_events
+           WHERE workspace_id = ?
+             AND action = 'workspace.recovery-finish.request'
+             AND request_id = ?
+             AND json_extract(actor_json, '$.kind') = 'user'
+             AND json_extract(actor_json, '$.id') = ?
+           LIMIT 2`,
+          activate.workspaceId,
+          finish.requestId,
+          caller.userId
+        );
+        if (
+          finishAuditRows.length !== 1 ||
+          finishAuditRows[0]?.resource !== expectedFinishResource
+        ) {
+          throw refusal('conflict', 'workspace-restore-finish-unbound', 'execute');
+        }
+        const finishReceiptKey = storageIdempotencyKey(
+          'workspace.recovery-finish',
+          finish.requestId,
+          { workspaceId: activate.workspaceId, actorId: caller.userId }
+        );
+        const finishReceipt = ctx.tx.get<{
+          readonly command_name: string;
+          readonly request_id: string;
+          readonly scope_json: string;
+          readonly input_hash: string;
+          readonly response_kind: string;
+          readonly response_id: string;
+          readonly created_at: string;
+          readonly expires_at: string | null;
+        }>(
+          `SELECT command_name, request_id, scope_json, input_hash, response_kind, response_id, created_at, expires_at
+           FROM idempotency_requests
+           WHERE request_key = ?`,
+          finishReceiptKey
+        );
+        const expectedFinishHash = sha256CanonicalJson({
+          workspaceId: activate.workspaceId,
+          restoreOriginalKey: activate.restoreOriginalKey,
+          w7Revision: row.revision,
+        });
+        const auditCreatedMs = Date.parse(finishAuditRows[0].created_at);
+        const nowMs = Date.parse(ctx.now);
+        if (!Number.isFinite(auditCreatedMs) || !Number.isFinite(nowMs)) {
+          throw refusal('recovery_required', 'workspace-restore-finish-receipt', 'execute');
+        }
+        let liveFinishReceipt: typeof finishReceipt | undefined;
+        if (finishReceipt) {
+          let scope: Record<string, unknown> | null = null;
+          try {
+            const parsed = JSON.parse(finishReceipt.scope_json) as unknown;
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              scope = parsed as Record<string, unknown>;
+            }
+          } catch {
+            scope = null;
+          }
+          const createdMs = Date.parse(finishReceipt.created_at);
+          const expiresMs =
+            finishReceipt.expires_at === null ? Number.NaN : Date.parse(finishReceipt.expires_at);
+          // Validate receipt identity and lifetime interval BEFORE payload comparison (A-PRT-109).
+          if (
+            finishReceipt.command_name !== 'workspace.recovery-finish' ||
+            finishReceipt.request_id !== finish.requestId ||
+            !scope ||
+            scope.workspaceId !== activate.workspaceId ||
+            scope.actorId !== caller.userId ||
+            storageIdempotencyKey('workspace.recovery-finish', finish.requestId, scope) !==
+              finishReceiptKey ||
+            finishReceipt.response_kind !== 'workspace_restore' ||
+            !Number.isFinite(createdMs) ||
+            !Number.isFinite(expiresMs) ||
+            expiresMs - createdMs !== DEFAULT_IDEMPOTENCY_TTL_MS
+          ) {
+            throw refusal('recovery_required', 'workspace-restore-finish-receipt', 'execute');
+          }
+          // Classify live vs expired: ONLY a live receipt decides payload binding; an expired
+          // retained row follows the exact same durable-evidence and early-loss rules as a pruned row.
+          if (expiresMs > nowMs) {
+            liveFinishReceipt = finishReceipt;
+          }
+        }
+        if (liveFinishReceipt) {
+          if (
+            liveFinishReceipt.response_id !== activate.restoreOriginalKey ||
+            liveFinishReceipt.input_hash !== expectedFinishHash
+          ) {
+            throw refusal('conflict', 'workspace-restore-finish-unbound', 'execute');
+          }
+        } else if (nowMs < auditCreatedMs + DEFAULT_IDEMPOTENCY_TTL_MS) {
+          // A live finish receipt is required during the request's TTL (A-PRT-106/109); both a
+          // missing row and an already-expired row against a still-recent request Audit are
+          // uncertain evidence and refuse before W1, Policy narrowing, or success Audit.
+          throw refusal('recovery_required', 'workspace-restore-finish-receipt', 'execute');
+        }
+      }
 
       // Verify intact predecessor generation n at P and zero legal holds.
       const predecessorDir = workspaceRestorePredecessorDir(
@@ -8679,6 +9427,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       // Fast metadata-only seal and identity proof on the shared writer (full verification ran on the file worker).
       const expectedDeploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
       let needsConfirmation: boolean;
+      let lostPolicyHistory = false;
+      let lostGatewayHistory = false;
       let backupStartedAt: string;
       let keptAsFound: boolean;
       try {
@@ -8706,6 +9456,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         keptAsFound = manifest.asFound !== undefined;
         const failed = manifest.asFound?.failedChecks ?? [];
         needsConfirmation = failed.includes(DATABASE_CHECK) || failed.includes('Vault history');
+        lostPolicyHistory = failed.includes(DATABASE_CHECK) || failed.includes(decisions.name);
+        lostGatewayHistory =
+          failed.includes(DATABASE_CHECK) || failed.includes(gatewayCopy[0]!.name);
       } catch (error) {
         logRedactedErrorCause('workspace-restore-preservation-unverified', error);
         throw new StorageOperationRefusalError(
@@ -8832,6 +9585,65 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           confirmed_by_json: null,
         });
       }
+      const expectedPolicyLoss: PolicyRestoreLoss = {
+        finite: lostPolicyHistory ? [{ kind: 'workspace', workspaceId: activate.workspaceId }] : [],
+        writes: lostGatewayHistory ? [{ workspaceId: activate.workspaceId }] : [],
+      };
+      const requiresServerPolicyNarrowing = lostPolicyHistory || lostGatewayHistory;
+      if (activate.expectedServerPolicyHeadRevisionId !== w7Intent.serverPolicyHeadRevisionId) {
+        throw refusal('conflict', 'workspace-restore-policy-head-changed', 'execute');
+      }
+      const currentServerPolicyHeadId = readPolicyHeadIdInTx(ctx.tx, { kind: 'server' });
+      if (
+        !currentServerPolicyHeadId ||
+        currentServerPolicyHeadId !== w7Intent.serverPolicyHeadRevisionId
+      ) {
+        throw refusal('conflict', 'workspace-restore-policy-head-changed', 'execute');
+      }
+      const baseServerPolicy = readPolicyRevisionInTx(
+        ctx.tx,
+        { kind: 'server' },
+        currentServerPolicyHeadId
+      );
+      if (!baseServerPolicy) {
+        throw refusal('recovery_required', 'workspace-restore-policy-unreadable', 'execute');
+      }
+      const currentPolicyPlan: PolicyRestorePlan = requiresServerPolicyNarrowing
+        ? planPolicyRestoreNarrowing(
+            baseServerPolicy.document,
+            expectedPolicyLoss,
+            activate.workspaceId
+          )
+        : { removed: [], blocked: [] };
+      if (currentPolicyPlan.blocked.length > 0) {
+        throw refusal('conflict', 'workspace-restore-policy-narrowing', 'execute');
+      }
+      const currentPolicyNarrowingDigest = workspaceRestoreServerPolicyNarrowingDigest(
+        expectedPolicyLoss,
+        currentPolicyPlan
+      );
+      if (currentPolicyNarrowingDigest !== w7Intent.serverPolicyNarrowingDigest) {
+        throw refusal('conflict', 'workspace-restore-policy-plan-changed', 'execute');
+      }
+      if (requiresServerPolicyNarrowing) {
+        if (
+          !activate.serverPolicyNarrowing ||
+          activate.serverPolicyNarrowing.expectedHeadRevisionId !== currentServerPolicyHeadId ||
+          activate.serverPolicyNarrowing.plan.blocked.length > 0 ||
+          !isDeepStrictEqual(activate.serverPolicyNarrowing.loss, expectedPolicyLoss) ||
+          !isDeepStrictEqual(activate.serverPolicyNarrowing.plan, currentPolicyPlan)
+        ) {
+          throw refusal('conflict', 'workspace-restore-policy-narrowing', 'execute');
+        }
+      } else if (
+        activate.serverPolicyNarrowing &&
+        (activate.serverPolicyNarrowing.loss.finite.length > 0 ||
+          activate.serverPolicyNarrowing.loss.writes.length > 0 ||
+          activate.serverPolicyNarrowing.plan.removed.length > 0 ||
+          activate.serverPolicyNarrowing.plan.blocked.length > 0)
+      ) {
+        throw refusal('conflict', 'workspace-restore-policy-narrowing-unexpected', 'execute');
+      }
       const restoreInputHash = sha256CanonicalJson(workspaceRestoreCommand(activate));
       if (w7Intent.inputHash !== restoreInputHash)
         throw refusal('conflict', 'workspace-restore-admission-changed', 'execute');
@@ -8861,37 +9673,110 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           authorized: true,
           patch: { activeDbGeneration: activate.generation, updatedAt: ctx.now },
         }),
-        intent: (before: RawWorkspaceRegistryRow, after: RawWorkspaceRegistryRow) => ({
-          object: 'Workspace',
-          subjectId: activate.workspaceId,
-          edgeId: 'W1',
-          nextState: 'Active',
-          command: 'workspace.backup-restore',
-          requestId: activate.requestId,
-          actor: { kind: 'user', id: actorUserId },
-          ...(finish
-            ? { finishedBy: { kind: 'user', id: caller.userId, requestId: finish.requestId } }
-            : {}),
-          inputHash: restoreInputHash,
-          fromGeneration: before.active_db_generation,
-          toGeneration: after.active_db_generation,
-          fromRevision: before.revision,
-          toRevision: after.revision,
-          restoreOriginalKey: activate.restoreOriginalKey,
-          w7Revision: before.revision,
-          sourceBackupId: activate.backupId,
-          sourceManifestDigest: activate.sourceManifestDigest,
-          preservationBackupId: activate.preservationBackupId,
-          preservationManifestDigest: activate.preservationManifestDigest,
-          placedInventoryDigest: activate.placedInventoryDigest,
-          placedLiveIno: activate.placementProof.liveIno,
-          placedDbIno: activate.placementProof.dbIno,
-          interruptedTurnIds: [...activate.interruptedTurnIds],
-          ...(activate.vault ? { vault: activate.vault } : {}),
-          ...(activate.knowledgeSchemaChange !== undefined
-            ? { knowledgeSchemaChange: activate.knowledgeSchemaChange }
-            : {}),
-        }),
+        intent: (before: RawWorkspaceRegistryRow, after: RawWorkspaceRegistryRow) => {
+          let serverPolicyNarrowingProof: WorkspaceRestoreServerPolicyNarrowingProof;
+          if (requiresServerPolicyNarrowing && activate.serverPolicyNarrowing) {
+            const successorRevisionId = narrowPolicyOnRestoreInTx(ctx.tx, {
+              expectedHeadRevisionId: currentServerPolicyHeadId,
+              loss: expectedPolicyLoss,
+              plan: currentPolicyPlan,
+              restore: {
+                kind: 'workspace',
+                workspaceId: activate.workspaceId,
+                generation: activate.generation,
+                requestedBy: actorUserId,
+                requestId: activate.requestId,
+              },
+              now: ctx.now,
+            });
+            if (currentPolicyPlan.removed.length > 0) {
+              if (!successorRevisionId) {
+                throw refusal(
+                  'recovery_required',
+                  'workspace-restore-policy-successor-missing',
+                  'execute'
+                );
+              }
+              const created = readPolicyRevisionInTx(
+                ctx.tx,
+                { kind: 'server' },
+                successorRevisionId
+              );
+              if (
+                !created ||
+                created.origin !== 'restore-authority-narrowing' ||
+                !created.restore ||
+                !created.auditEventId
+              ) {
+                throw refusal(
+                  'recovery_required',
+                  'workspace-restore-policy-successor-invalid',
+                  'execute'
+                );
+              }
+              serverPolicyNarrowingProof = {
+                outcome: 'narrowed',
+                expectedHeadRevisionId: currentServerPolicyHeadId,
+                successorRevisionId,
+                auditEventId: created.auditEventId,
+                requestKey: created.restore.requestKey,
+                originalInputHash: created.restore.originalInputHash,
+              };
+            } else {
+              if (successorRevisionId !== null) {
+                throw refusal(
+                  'recovery_required',
+                  'workspace-restore-policy-unexpected-successor',
+                  'execute'
+                );
+              }
+              serverPolicyNarrowingProof = {
+                outcome: 'no_op',
+                expectedHeadRevisionId: currentServerPolicyHeadId,
+              };
+            }
+          } else {
+            serverPolicyNarrowingProof = {
+              outcome: 'not_needed',
+              expectedHeadRevisionId: currentServerPolicyHeadId,
+            };
+          }
+          return {
+            intentVersion: 2 as const,
+            object: 'Workspace',
+            subjectId: activate.workspaceId,
+            edgeId: 'W1',
+            nextState: 'Active',
+            command: 'workspace.backup-restore',
+            requestId: activate.requestId,
+            actor: { kind: 'user', id: actorUserId },
+            ...(finish
+              ? { finishedBy: { kind: 'user', id: caller.userId, requestId: finish.requestId } }
+              : {}),
+            inputHash: restoreInputHash,
+            fromGeneration: before.active_db_generation,
+            toGeneration: after.active_db_generation,
+            fromRevision: before.revision,
+            toRevision: after.revision,
+            restoreOriginalKey: activate.restoreOriginalKey,
+            w7Revision: before.revision,
+            sourceBackupId: activate.backupId,
+            sourceManifestDigest: activate.sourceManifestDigest,
+            preservationBackupId: activate.preservationBackupId,
+            preservationManifestDigest: activate.preservationManifestDigest,
+            placedInventoryDigest: activate.placedInventoryDigest,
+            placedLiveIno: activate.placementProof.liveIno,
+            placedDbIno: activate.placementProof.dbIno,
+            interruptedTurnIds: [...activate.interruptedTurnIds],
+            ...(activate.vault ? { vault: activate.vault } : {}),
+            ...(activate.knowledgeSchemaChange !== undefined
+              ? { knowledgeSchemaChange: activate.knowledgeSchemaChange }
+              : {}),
+            serverPolicyHeadRevisionId: currentServerPolicyHeadId,
+            serverPolicyNarrowingDigest: currentPolicyNarrowingDigest,
+            serverPolicyNarrowing: serverPolicyNarrowingProof,
+          };
+        },
         audit: (tx) => {
           appendAuditEvent(
             tx,
@@ -8915,6 +9800,16 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           );
         },
       });
+    },
+    beforeCommit: (
+      ctx,
+      input: {
+        readonly caller: UserStorageCaller;
+        readonly actor: Actor;
+        readonly activate: z.infer<typeof WorkspaceRestoreActivateCommitSchema>;
+      }
+    ) => {
+      assertAuthorizeRestoreBeforeCommit(ctx, input);
     },
   },
 
