@@ -63,7 +63,6 @@ import { providerKindDescriptor } from './config-kind-descriptors.js';
 import { type ConfigStoredRevision, parseStrictConfigJsonc } from './config-spine-contract.js';
 import type { RawRevisionRow } from './config-spine-sql.js';
 import {
-  hasInstalledWorkspaceSettings,
   type RecoveredWorkspaceSqlConfig,
   type RuntimeConfigManager,
   type RuntimeConfigSnapshot,
@@ -1270,9 +1269,6 @@ export async function publishActiveWorkspaceConfigFromS2Storage(
       }
       throw error;
     }
-  }
-  if (hasInstalledWorkspaceSettings(runtimeConfig.current(), workspaceId)) {
-    return runtimeConfig.current();
   }
   throw new OperationError(
     'recovery_required',
