@@ -8,7 +8,12 @@ import {
   storeContentFile,
 } from '../storage/content-body.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
-import { accountOf, forgetAccount, sizeOf } from './turn-observation-account.js';
+import {
+  accountOf,
+  forgetAccount,
+  sizeOf,
+  TURN_OBSERVATION_LIMITS,
+} from './turn-observation-account.js';
 import {
   type AnnouncedContent,
   contentEndId,
@@ -90,6 +95,13 @@ export function openObservationRecord(
     ): Crossing | null {
       const counted = account();
       const retainedSequence = counted.sequence;
+      if (Buffer.byteLength(observation.ts) > TURN_OBSERVATION_LIMITS.timestamp) {
+        return {
+          reason: 'unresolved-call-bytes',
+          position: counted.observations + 1,
+          retainedSequence,
+        };
+      }
       const rowWith = (body?: ContentBody): StoredRecord => ({
         ...observation,
         v: 1,

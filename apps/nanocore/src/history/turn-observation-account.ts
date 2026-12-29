@@ -41,6 +41,8 @@ export const TURN_OBSERVATION_LIMITS = {
   bodies: 64 * 1024 * 1024,
   /** Bytes in the list of calls without an answer. */
   calls: 61_440,
+  /** UTF-8 bytes in an incoming timestamp, repeated in every announced part. */
+  timestamp: 64,
 } as const;
 
 export const sizeOf = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
@@ -246,6 +248,8 @@ export class ObservationAccount {
 
   /** Which limit the last observation crosses, or null when the Turn has room for it. */
   crossing(last: StoredRecord): ObservationTruncation['reason'] | null {
+    const list = 2 + this.callBytes + Math.max(0, this.calls.size - 1);
+    if (list > TURN_OBSERVATION_LIMITS.calls) return 'unresolved-call-bytes';
     // The number of parts is only claimed, so it is checked before anything is done for each of them.
     if (this.unitsPromised() > TURN_OBSERVATION_LIMITS.units) return 'row-count';
     if (this.metadataPromised() > TURN_OBSERVATION_LIMITS.metadata || this.hasWideRow(last))

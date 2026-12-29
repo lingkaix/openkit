@@ -596,6 +596,24 @@ it('has the exact room for announced content, whatever comes between and after a
   expect(await cutoffOf(id)).toMatchObject({ reason: 'metadata-bytes' });
 });
 
+// Turn collection cutoff. Each part repeats the timestamp of its announcement.
+it('keeps a 64-byte timestamp intact and omits a 65-byte announcement before its parts', async () => {
+  const core = as(CORE_CALLER);
+  const { observation } = announcing('native', ['one']);
+  const time = (bytes: number) => `${'2026-12-22T00:00:00.'.padEnd(bytes - 1, '0')}Z`;
+  const kept = await runningTurn();
+  expect(await recordAll(core, kept.id, [{ ...observation, ts: time(64) }])).toBe('open');
+  expect(await listed(kept.id)).toMatchObject([{ ts: time(64) }]);
+
+  const omitted = await runningTurn();
+  expect(await recordAll(core, omitted.id, [{ ...observation, ts: time(65) }])).toBe('full');
+  expect(await cutoffOf(omitted.id)).toMatchObject({
+    reason: 'unresolved-call-bytes',
+    firstOmittedSequence: 1,
+  });
+  expect(await rowsOf(omitted.id)).toEqual([]);
+});
+
 it('fits content to the last unit and byte, and gives back the room of what never comes', async () => {
   const core = as(CORE_CALLER);
   const { units, bodies } = TURN_OBSERVATION_LIMITS;
