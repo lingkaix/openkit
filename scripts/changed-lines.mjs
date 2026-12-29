@@ -41,17 +41,42 @@ export function* changedFiles(root, accepts, env = process.env) {
   }
   if (!range) return;
   const { base, head } = range;
+  yield* changedSnapshot(root, accepts, base, head);
+  if (head) return;
+  // The index is a second input only when a working edit hides or alters a staged change.
+  const edited = new Set(gitNames(readGit(root, ['diff', '--no-renames', '--name-only', '-z'])));
+  if (edited.size) {
+    const staged = gitNames(
+      readGit(root, ['diff', '--cached', '--no-renames', '--name-only', '-z'])
+    );
+    const both = new Set(staged.filter((path) => edited.has(path) && accepts(path)));
+    if (both.size) yield* changedSnapshot(root, (path) => both.has(path), base, undefined, true);
+  }
+  for (const path of gitNames(
+    readGit(root, ['ls-files', '--others', '--exclude-standard', '-z'])
+  )) {
+    if (!accepts(path)) continue;
+    const text = localText(root, path);
+    if (text !== null)
+      yield { path, text, lines: new Set(text.split('\n').map((_, i) => i + 1)), newName: true };
+  }
+}
+
+// Hunk offsets and text must always come from the same version of the file.
+function* changedSnapshot(root, accepts, base, head, index = false) {
   const diff = ['--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '-M', base];
   if (head) diff.push(head);
+  if (index) diff.push('--cached');
   const entries = readGit(root, [...diff, '--name-status', '--diff-filter=AMRT', '-z']).split('\0');
   for (let i = 0; entries[i]; ) {
     const status = entries[i++];
     const old = status.startsWith('R') ? entries[i++] : null;
     const path = entries[i++];
     if (!accepts(path)) continue;
-    const text = head
-      ? readGit(root, ['cat-file', 'blob', `${head}:${path}`])
-      : localText(root, path);
+    const text =
+      head || index
+        ? readGit(root, ['cat-file', 'blob', `${head ?? ''}:${path}`])
+        : localText(root, path);
     if (text === null) continue;
     const lines = new Set();
     const patch = readGit(root, [...diff, '-U0', '--text', '--', ...(old ? [old] : []), path]);
@@ -60,15 +85,6 @@ export function* changedFiles(root, accepts, env = process.env) {
     ))
       for (let line = +start; line < +start + +count; line++) lines.add(line);
     yield { path, text, lines, newName: status === 'A' || !!old };
-  }
-  if (head) return;
-  for (const path of gitNames(
-    readGit(root, ['ls-files', '--others', '--exclude-standard', '-z'])
-  )) {
-    if (!accepts(path)) continue;
-    const text = localText(root, path);
-    if (text !== null)
-      yield { path, text, lines: new Set(text.split('\n').map((_, i) => i + 1)), newName: true };
   }
 }
 

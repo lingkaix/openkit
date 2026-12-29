@@ -67,7 +67,7 @@ Prepare the state of a test through operations of its owner or through shared bu
 
 The repository gate also checks new and changed tests, specs and fixtures. W1 refuses direct SQL writes, including in storage tests. W2 refuses writes to configuration paths, JSONC files and `catalog.json`. Use an owner operation or a reviewed helper in `test-support/`. When a fault needs a direct write after valid setup, put `// write-time-exception: <what is damaged and why the owner cannot produce it>` after that write. This leaves all whole-tree checks in force. W3 keeps review IDs, round numbers and dated review names out of case and suite titles and new filenames. Cite the contract in a comment.
 
-`changed-lines.mjs` selects the PR merge base and head or the push bounds. A new branch uses the default branch merge base. Locally it compares the working tree including untracked files with the merge base of `origin/dev`. At a dev landing set `OPENKIT_CHANGE_BASE` to the recorded previous tip. A missing comparison or shallow history fails the check.
+`changed-lines.mjs` selects the PR merge base and head or the push bounds. A new branch uses the default branch merge base. Locally it checks staged content and the working tree including untracked files against the merge base of `origin/dev`. At a dev landing set `OPENKIT_CHANGE_BASE` to the recorded previous tip. A missing comparison or shallow history fails the check.
 
 With `--run -- <command>` it runs a test command and fails when a test was skipped without a declaration.
 

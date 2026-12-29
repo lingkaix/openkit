@@ -138,6 +138,7 @@ test('test membership follows project references and rejects a partly excluded s
   const dir = join(root, 'packages/one');
   mkdirSync(dir, { recursive: true });
   const put = (name, value) => writeFileSync(join(dir, name), JSON.stringify(value));
+  put('package.json', { scripts: { typecheck: 'tsc -b' } });
   put('tsconfig.test.json', { include: ['*.test.ts'] });
   put('tsconfig.json', { files: [], references: [{ path: './tsconfig.browser.json' }] });
   put('tsconfig.browser.json', { include: ['*.spec.tsx'] });
@@ -151,4 +152,9 @@ test('test membership follows project references and rejects a partly excluded s
   assert.equal(omitted.status, 1, omitted.stderr);
   assert.match(omitted.stderr, /packages\/one\/outside.test.tsx.*not included/);
   assert.doesNotMatch(omitted.stderr, /two.spec.tsx/);
+  put('package.json', { scripts: { typecheck: 'tsc -p tsconfig.json --noEmit' } });
+  writeFileSync(join(dir, 'two.spec.tsx'), unbound);
+  const plain = run();
+  assert.equal(plain.status, 1);
+  assert.match(plain.stderr, /two.spec.tsx.*not included/);
 });

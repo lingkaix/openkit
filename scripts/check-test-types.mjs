@@ -8,7 +8,7 @@
  * The workspace packages must be built first: `pnpm check:test-types` does it.
  */
 import { spawn } from 'node:child_process';
-import { existsSync, globSync } from 'node:fs';
+import { existsSync, globSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import ts from 'typescript6';
@@ -68,7 +68,7 @@ async function typeErrors(directory) {
 function missingTests() {
   const seen = new Set();
   const included = new Set();
-  function project(path) {
+  function project(path, build = false) {
     if (seen.has(path)) return;
     seen.add(path);
     const config = ts.getParsedCommandLineOfConfigFile(
@@ -82,8 +82,10 @@ function missingTests() {
       }
     );
     for (const file of config.fileNames) included.add(resolve(file));
-    for (const reference of config.projectReferences ?? [])
-      project(ts.resolveProjectReferencePath(reference));
+    if (build) {
+      for (const reference of config.projectReferences ?? [])
+        project(ts.resolveProjectReferencePath(reference), true);
+    }
   }
   const tests = globSync('{apps,packages}/*/**/*.{test,spec}.{ts,tsx,cts,mts}', {
     cwd: root,
@@ -98,11 +100,15 @@ function missingTests() {
     ],
   });
   for (const owner of new Set(tests.map((file) => file.split('/').slice(0, 2).join('/')))) {
-    for (const name of ['tsconfig.json', 'tsconfig.test.json']) {
-      const path = join(root, owner, name);
-      if (existsSync(path)) project(path);
-    }
+    // tsc -p never builds referenced projects. Only the workspace solution command does.
+    const manifest = join(root, owner, 'package.json');
+    if (!existsSync(manifest)) continue;
+    const command = JSON.parse(readFileSync(manifest, 'utf8')).scripts?.typecheck;
+    if (/^tsc (?:-b|--build)$/u.test(command)) project(join(root, owner, 'tsconfig.json'), true);
+    else if (/^tsc (?:-p tsconfig\.json )?--noEmit$/u.test(command))
+      project(join(root, owner, 'tsconfig.json'));
   }
+  for (const directory of directories) project(join(root, directory, 'tsconfig.test.json'));
   return tests.filter((file) => !included.has(join(root, file))).sort();
 }
 

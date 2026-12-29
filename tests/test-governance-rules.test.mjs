@@ -1238,3 +1238,42 @@ db.run('DELETE FROM users');
   assert.match(result.stderr, /fault.test.ts:3: W1/);
   assert.doesNotMatch(result.stderr, /fault.test.ts:[12]: W/);
 });
+
+test('restoring a working copy cannot conceal an indexed configuration write', (t) => {
+  const r = repository(t);
+  const path = join(r.dir, 'boot.test.ts');
+  const stock = "writeFileSync('catalog.json', old);\n";
+  writeFileSync(path, stock);
+  r.base = r.commit('old setup');
+  writeFileSync(path, `${stock}writeFileSync('server.jsonc', data);\n`);
+  r.git('add', 'boot.test.ts');
+  writeFileSync(path, stock);
+  const result = changes(r);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /boot.test.ts:2: W2/);
+  assert.doesNotMatch(result.stderr, /boot.test.ts:1: W2/);
+});
+
+test('a changed filename behind a fixed configuration directory is checked once', (t) => {
+  const r = repository(t);
+  const path = join(r.dir, 'config.test.ts');
+  const stock = "const leaf = 'one.jsonc';\nwriteFileSync(join(root, 'config', leaf), data);\n";
+  writeFileSync(path, stock);
+  r.base = r.commit('existing configuration');
+  writeFileSync(path, stock.replace('one.jsonc', 'two.jsonc'));
+  const result = changes(r);
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(result.stderr.match(/config.test.ts:1: W2/g)?.length, 1);
+});
+
+test('a named prepared read binds a string without executing it as SQL', (t) => {
+  const r = repository(t);
+  const storage = join(r.dir, 'apps/nanocore/src/storage');
+  mkdirSync(storage, { recursive: true });
+  writeFileSync(
+    join(storage, 'bind.test.ts'),
+    "const stmt = db.prepare('SELECT ?');\nstmt.run('DELETE');\n"
+  );
+  const result = changes(r);
+  assert.equal(result.status, 0, result.stderr);
+});

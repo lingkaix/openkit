@@ -497,20 +497,23 @@ function setupInputs(source) {
     if (!scopes.has(scope)) scopes.set(scope, new Map());
     scopes.get(scope).set(node.name.text, node.initializer);
   });
+  function initializer(node) {
+    if (!ts.isIdentifier(node)) return node;
+    const scope = ancestor(node, (item) => scopes.get(item)?.has(node.text));
+    return scopes.get(scope)?.get(node.text) ?? node;
+  }
   function values(input, seen = new Set()) {
     if (!input || seen.has(input)) return [];
     seen.add(input);
-    if (ts.isIdentifier(input)) {
-      const scope = ancestor(input, (item) => scopes.get(item)?.has(input.text));
-      if (scope) return values(scopes.get(scope).get(input.text), seen);
-    }
+    const resolved = initializer(input);
+    if (resolved !== input) return values(resolved, seen);
     if (ts.isCallExpression(input) && ['join', 'resolve'].includes(calleeName(input)))
       return input.arguments.flatMap((arg) => values(arg, seen));
     if (ts.isStringLiteralLike(input) || ts.isTemplateExpression(input))
       return [{ node: input, text: sqlLiteralText(input) }];
     return [];
   }
-  return { aliases, values };
+  return { aliases, values, initializer };
 }
 
 /** A title belongs to the declaration, never to its callback or the table passed to each. */
@@ -558,7 +561,7 @@ function setupFindings({ path, text, lines, newName }) {
     errors.push(`${path}:1: W3 use a behaviour filename and put review references in comments`);
   if (!lines.size) return errors;
   const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
-  const { aliases, values } = setupInputs(source);
+  const { aliases, values, initializer } = setupInputs(source);
   const line = (pos) => source.getLineAndCharacterOfPosition(pos).line + 1;
   const changed = (node) => {
     const last = line(node.end - 1);
@@ -585,7 +588,7 @@ function setupFindings({ path, text, lines, newName }) {
       ['prepare', 'exec', 'run'].includes(method) &&
       ts.isPropertyAccessExpression(call.expression) &&
       !ts.isRegularExpressionLiteral(call.expression.expression) &&
-      !(method === 'run' && calleeName(call.expression.expression) === 'prepare');
+      !(method === 'run' && calleeName(initializer(call.expression.expression)) === 'prepare');
     if (!sql && !['writeFile', 'writeFileSync', 'appendFile', 'appendFileSync'].includes(method))
       return;
     const write =
@@ -595,27 +598,21 @@ function setupFindings({ path, text, lines, newName }) {
       ts.isCallExpression(call.parent.parent)
         ? call.parent.parent
         : call;
-    for (const value of values(input)) {
-      if (
-        sql
-          ? !sqlStatementVerbs(value.text).some((v) =>
-              /^(INSERT|UPDATE|DELETE|REPLACE|ALTER)$/u.test(v)
-            )
-          : !CONFIG_FILE.test(value.text)
-      )
-        continue;
-      const at = changed(write) ?? changed(value.node);
-      if (at && !damageReason(source, write))
-        errors.push(
-          path +
-            ':' +
-            at +
-            (sql
-              ? ': W1 use an owner operation for row setup'
-              : ': W2 use config.apply or an owner helper for configuration')
-        );
-      break;
-    }
+    const inputs = values(input);
+    const forbidden = inputs.some(({ text }) =>
+      sql
+        ? sqlStatementVerbs(text).some((v) => /^(INSERT|UPDATE|DELETE|REPLACE|ALTER)$/u.test(v))
+        : CONFIG_FILE.test(text)
+    );
+    if (!forbidden || damageReason(source, write)) return;
+    const at = changed(write) ?? inputs.map(({ node }) => changed(node)).find(Boolean);
+    if (at)
+      errors.push(
+        `${path}:${at}: ` +
+          (sql
+            ? 'W1 use an owner operation for row setup'
+            : 'W2 use config.apply or an owner helper for configuration')
+      );
   });
   return errors;
 }
