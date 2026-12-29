@@ -64,8 +64,8 @@ AD1_TARGET_SERIES = (0, 2)
 FRESH_ROOT_RELEASE_MESSAGE = (
     "A 0.1.x to 0.2.x App update requires a fresh Data Root installation."
 )
-FRESH_ROOT_RC7_MESSAGE = (
-    "A v0.2.0 release candidate up to rc.7 requires a fresh Data Root installation."
+FRESH_ROOT_RC8_MESSAGE = (
+    "A v0.2.0 release candidate up to rc.8 requires a fresh Data Root installation."
 )
 RESTORE_PROBE_LINE = "Missing required restore flag: --backup-root"
 LOCAL_DIGEST_MISMATCH_MESSAGE = (
@@ -615,7 +615,7 @@ def _needs_fresh_root_install(tag: Any) -> bool:
     if not isinstance(tag, str):
         return False
     match = re.fullmatch(r"v0\.2\.0-rc\.(\d+)", tag)
-    return match is not None and int(match.group(1)) <= 7
+    return match is not None and int(match.group(1)) <= 8
 
 
 def _crossing_held(
@@ -1498,7 +1498,7 @@ class AppUpdateHelper:
                     )
                     if target != running:
                         if _needs_fresh_root_install(running_tag):
-                            raise HelperError("app_update_invalid_request", FRESH_ROOT_RC7_MESSAGE)
+                            raise HelperError("app_update_invalid_request", FRESH_ROOT_RC8_MESSAGE)
                         raise HelperError(
                             "app_update_invalid_request",
                             "Target %s migration journal differs from the running App. Use the stopped-App forward migration procedure. Make a verified cold Data Root backup before starting the target." % scope,

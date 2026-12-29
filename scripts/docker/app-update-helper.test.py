@@ -2286,7 +2286,7 @@ class MigrationJournalTests(unittest.TestCase):
             root = Path(tmp)
             effects = RecordingEffects()
             effects.candidate_journal_entries["extensions/nanohost"] = ["0000_setup", "0006_rename_last_used_entry"]
-            source = pin_series(effects, "v0.2.0-rc.8", "v0.2.0-rc.9")
+            source = pin_series(effects, "v0.2.0", "v0.2.1")
             _path, effects, _, result = _prepare(module, root, source=source, effects=effects)
             error = result.get("error") or {}
             self.assertEqual(error.get("code"), "app_update_invalid_request", result)
@@ -2307,6 +2307,22 @@ class MigrationJournalTests(unittest.TestCase):
             error = result.get("error") or {}
             self.assertEqual(error.get("code"), "app_update_invalid_request", result)
             self.assertIn("fresh Data Root", error.get("message", ""))
+            self.assertNotIn("stopped-App", error.get("message", ""))
+            self.assertEqual(list((root / "receipts").glob("*.json")), [])
+            assert_no_replacement(self, effects)
+
+    def test_rc8_journal_difference_requires_fresh_installation(self) -> None:
+        module = load_helper()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            effects = RecordingEffects()
+            effects.candidate_journal_entries["extensions/nanohost"] = ["0000_setup", "0006_rename_last_used_entry"]
+            source = pin_series(effects, "v0.2.0-rc.8", "v0.2.0-rc.9")
+            _path, effects, _, result = _prepare(module, root, source=source, effects=effects)
+            error = result.get("error") or {}
+            self.assertEqual(error.get("code"), "app_update_invalid_request", result)
+            self.assertIn("fresh Data Root", error.get("message", ""))
+            self.assertIn("up to rc.8", error.get("message", ""))
             self.assertNotIn("stopped-App", error.get("message", ""))
             self.assertEqual(list((root / "receipts").glob("*.json")), [])
             assert_no_replacement(self, effects)
