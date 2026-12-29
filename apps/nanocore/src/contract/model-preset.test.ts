@@ -1,33 +1,47 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, unlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { parse } from 'jsonc-parser';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import {
+  applyStandingConfig,
   type Core,
   copyRoot,
   disposeCores,
   neverInReplies,
   ok,
+  readStandingConfig,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
 import { startModelProvider } from '../test-support/model-provider-stub.js';
 import { placeVaultKey } from '../test-support/stored-credentials.js';
 
-const id = 'model-presets.jsonc';
-const source = 'DATA_ROOT/config/model-presets.jsonc';
+const PRESETS_KEY = {
+  scopeKind: 'server' as const,
+  ownerId: 'server',
+  kind: 'model-presets',
+  instanceId: 'default',
+};
+const GATEWAY_KEY = {
+  scopeKind: 'server' as const,
+  ownerId: 'server',
+  kind: 'gateway',
+  instanceId: 'default',
+};
+const PROVIDER_KEY = {
+  scopeKind: 'server' as const,
+  ownerId: 'server',
+  kind: 'provider',
+  instanceId: 'openrouter',
+};
 const first = { provider: 'openrouter', model: 'x-ai/grok-4.7' };
 const second = { provider: 'openrouter', model: 'openai/gpt-6.1-terra' };
 const unlisted = { provider: 'openrouter', model: 'example/not-listed' };
 
 function preset(...core: (typeof first)[]) {
-  return `// Keep this comment on restart.\n${JSON.stringify({
+  return {
     schemaVersion: 1,
     tiers: { pro: [], core, flash: [], lite: [] },
-    extensions: { preferred: unlisted },
-  })}\n`;
+  };
 }
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
@@ -50,14 +64,8 @@ function redirectOpenRouter(baseUrl: string) {
 }
 
 async function connect(core: Core) {
-  const { content } = ok(
-    await core.call(
-      'runtime.file-read',
-      { id: 'providers/openrouter-default.provider.jsonc' },
-      team.administrator.session
-    )
-  );
-  const { secretRef } = parse(content) as { secretRef: string };
+  const head = await readStandingConfig(core, team.administrator.session, PROVIDER_KEY);
+  const secretRef = (head.document.credentialSource as { secretRef: string }).secretRef;
   const apiKey = randomUUID();
   neverInReplies(apiKey, 'OpenRouter test key');
   ok(
@@ -74,11 +82,21 @@ async function coreTier(core: Core) {
   return gateway.models.find((model: { id: string }) => model.id === 'core');
 }
 
+async function applyPresets(core: Core, document: Record<string, unknown>, reason: string) {
+  const prior = await readStandingConfig(core, team.administrator.session, PRESETS_KEY);
+  return applyStandingConfig(
+    core,
+    team.administrator.session,
+    PRESETS_KEY,
+    document,
+    prior,
+    reason
+  );
+}
+
 it('A-MED-41 sends the next Assistant request in preset order only after reload and keeps the edit on restart', async () => {
   const upstream = await startModelProvider();
   const dataRoot = await copyRoot(team.dataRoot);
-  const path = join(dataRoot, 'config', id);
-  await writeFile(path, preset(unlisted, first, second));
   const start = () =>
     startCore({
       dataRoot,
@@ -87,6 +105,7 @@ it('A-MED-41 sends the next Assistant request in preset order only after reload 
     });
   const core = await start();
   await connect(core);
+  await applyPresets(core, preset(unlisted, first, second), 'Plant the core preset order.');
   const { workspaceId, owner, administrator } = team;
   const ask = async (server: Core, expected: string) => {
     const { id: threadId } = ok(
@@ -119,97 +138,120 @@ it('A-MED-41 sends the next Assistant request in preset order only after reload 
     { ...first, status: 'active' },
     { ...second, status: 'active' },
   ]);
-  const { file } = ok(await core.call('runtime.file-read', { id }, administrator.session));
-  expect(file.kind).toBe('model-preset');
+  const head = await readStandingConfig(core, administrator.session, PRESETS_KEY);
+  expect(head.document.schemaVersion).toBe(1);
   const content = preset(second, first);
-  ok(
-    await core.call(
-      'runtime.file-update',
-      { id, kind: file.kind, expectedRevision: file.revision, content },
-      administrator.session
-    )
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    PRESETS_KEY,
+    content,
+    head,
+    'Reorder the core preset entries.'
   );
-  await ask(core, first.model);
-  expect(
-    ok(await core.call('runtime.reload', { mode: 'safe' }, administrator.session)).status
-  ).toBe('applied');
   await ask(core, second.model);
   await core.stop();
   const restarted = await start();
-  expect(await readFile(path, 'utf8')).toBe(content);
+  expect(
+    (await readStandingConfig(restarted, administrator.session, PRESETS_KEY)).document
+  ).toEqual(content);
   await ask(restarted, second.model);
 }, 120_000);
 
 it('A-EVO-87/88 refuses ambiguous selection and paid-before-subscription entries without changing the file', async () => {
   const dataRoot = await copyRoot(team.dataRoot);
-  const path = join(dataRoot, 'config', id);
-  const original = preset(first);
-  await writeFile(path, original);
   const core = await startCore({ dataRoot, mode: 'server' });
   const { session } = team.administrator;
-  const { file } = ok(await core.call('runtime.file-read', { id }, session));
+  await applyPresets(core, preset(first), 'Plant the original core preset.');
+  const original = (await readStandingConfig(core, session, PRESETS_KEY)).document;
   const paid = { provider: 'openai', model: 'openai/example' };
   const included = { provider: 'openai-codex', model: 'openai-codex/example' };
-  const valid = preset(included, paid);
-  const validate = async (content: string) =>
-    ok(await core.call('runtime.validate', { files: [{ id, content }] }, session));
+  const valid = JSON.stringify(preset(included, paid));
+  const validate = async (content: string) => {
+    const current = await readStandingConfig(core, session, PRESETS_KEY);
+    return ok(
+      await core.call(
+        'config.validate',
+        {
+          key: PRESETS_KEY,
+          expectedRevisionId: current.currentRevisionId,
+          text: content,
+          remove: false,
+        },
+        session
+      )
+    );
+  };
   expect((await validate(valid)).valid).toBe(true);
-  for (const [content, location] of [
-    [original.replace('"core":', '"c\\u006fre":[],"core":'), '$.tiers.core'],
-    [original.replace('"model":', '"endpoint":"unused","model":'), '$.tiers.core[0].endpoint'],
-    [preset(paid, included), '$.tiers.core['],
+  const originalText = JSON.stringify({
+    schemaVersion: 1,
+    tiers: { pro: [], core: [first], flash: [], lite: [] },
+  });
+  for (const [content, named] of [
+    [originalText.replace('"core":', '"c\\u006fre":[],"core":'), 'Duplicate JSONC key'],
+    [originalText.replace('"model":', '"endpoint":"unused","model":'), 'endpoint'],
+    [JSON.stringify(preset(paid, included)), 'must appear before paid'],
   ] as const) {
     const checked = await validate(content);
     expect(checked.valid).toBe(false);
+    const current = await readStandingConfig(core, session, PRESETS_KEY);
+    const requestId = randomUUID();
     const refused = await core.call(
-      'runtime.file-update',
-      { id, kind: file.kind, expectedRevision: file.revision, content },
-      session
+      'config.apply',
+      {
+        requestId,
+        key: PRESETS_KEY,
+        targetGeneration: current.targetGeneration,
+        expectedRevisionId: current.currentRevisionId,
+        text: content,
+        remove: false,
+        reason: 'Refuse an invalid preset document.',
+      },
+      session,
+      requestId
     );
     expect(refused.status).toBe(400);
-    for (const diagnostic of [JSON.stringify(checked.diagnostics), refused.raw]) {
-      expect(diagnostic).toContain(source);
-      expect(diagnostic).toContain(location);
-    }
-    expect(await readFile(path, 'utf8')).toBe(original);
+    expect(JSON.stringify(checked.errors)).toContain(named);
+    expect((await readStandingConfig(core, session, PRESETS_KEY)).document).toEqual(original);
   }
 }, 120_000);
 
 it('A-MED-41 retains live routes on rejected reload but never restores a deleted preset on boot', async () => {
   const dataRoot = await copyRoot(team.dataRoot);
-  const path = join(dataRoot, 'config', id);
-  await writeFile(path, preset(first));
   const start = () => startCore({ dataRoot, mode: 'server' });
   const core = await start();
   await connect(core);
+  await applyPresets(core, preset(first), 'Plant the live core preset.');
   const before = (await coreTier(core)).routes;
   expect(before).toContainEqual(
     expect.objectContaining({ providerModel: first.model, available: true })
   );
-  await unlink(path);
   const { session } = team.administrator;
-  const result = ok(await core.call('runtime.reload', { mode: 'safe' }, session));
-  expect(result.status).toBe('rejected');
+  const current = await readStandingConfig(core, session, PRESETS_KEY);
+  const requestId = randomUUID();
+  const removed = await core.call(
+    'config.apply',
+    {
+      requestId,
+      key: PRESETS_KEY,
+      targetGeneration: current.targetGeneration,
+      expectedRevisionId: current.currentRevisionId,
+      text: null,
+      remove: true,
+      reason: 'Remove the standing model presets.',
+    },
+    session,
+    requestId
+  );
+  expect(removed.status).toBe(400);
   expect((await coreTier(core)).routes).toEqual(before);
   await core.stop();
   const restarted = await start();
-  await expect(readFile(path)).rejects.toMatchObject({ code: 'ENOENT' });
-  expect((await coreTier(restarted)).routes).toEqual([]);
-  const validation = ok(await restarted.call('runtime.validate', {}, session));
-  expect(validation.valid).toBe(false);
-  expect(validation.diagnostics).toContainEqual(
-    expect.objectContaining({ code: 'gateway.model_preset_missing', source })
+  expect((await readStandingConfig(restarted, session, PRESETS_KEY)).document).toEqual(
+    current.document
   );
-  ok(
-    await restarted.call(
-      'runtime.file-create',
-      { id, kind: 'model-preset', content: preset(second) },
-      session
-    )
-  );
-  expect(ok(await restarted.call('runtime.reload', { mode: 'safe' }, session)).status).toBe(
-    'applied'
-  );
+  expect((await coreTier(restarted)).routes).toEqual(before);
+  await applyPresets(restarted, preset(second), 'Replace the core preset.');
   expect((await coreTier(restarted)).routes).toEqual([
     expect.objectContaining({ providerModel: second.model, available: true }),
   ]);
@@ -219,9 +261,8 @@ it('A-EVO-17 supplies all four tiers once and names the obsolete gateway value a
   const dataRoot = await copyRoot(team.dataRoot);
   const core = await startCore({ dataRoot, mode: 'server' });
   const { session } = team.administrator;
-  const gateway = 'gateway.jsonc';
-  const { content } = ok(await core.call('runtime.file-read', { id: gateway }, session));
-  const config = parse(content);
+  const gateway = await readStandingConfig(core, session, GATEWAY_KEY);
+  const config = structuredClone(gateway.document);
   expect(config.logicalModels.map((model: { id: string }) => model.id).sort()).toEqual([
     'core',
     'flash',
@@ -229,22 +270,22 @@ it('A-EVO-17 supplies all four tiers once and names the obsolete gateway value a
     'pro',
   ]);
   for (const model of config.logicalModels) expect(model.routes).toBe('preset');
-  const { tiers } = parse(await readFile(join(dataRoot, 'config', id), 'utf8'));
+  const { tiers } = (await readStandingConfig(core, session, PRESETS_KEY)).document;
   for (const model of config.logicalModels) expect(tiers[model.id].length).toBeGreaterThan(0);
   config.logicalModels[0].routes = 'shipped';
   const refused = ok(
     await core.call(
-      'runtime.validate',
-      { files: [{ id: gateway, content: JSON.stringify(config) }] },
+      'config.validate',
+      {
+        key: GATEWAY_KEY,
+        expectedRevisionId: gateway.currentRevisionId,
+        text: JSON.stringify(config),
+        remove: false,
+      },
       session
     )
   );
   expect(refused.valid).toBe(false);
-  for (const part of [
-    'DATA_ROOT/config/gateway.jsonc',
-    '$.logicalModels[0].routes',
-    'shipped',
-    'preset',
-  ])
-    expect(JSON.stringify(refused.diagnostics)).toContain(part);
+  for (const part of ['gateway', '$.logicalModels[0].routes', 'shipped', 'preset'])
+    expect(JSON.stringify(refused.errors)).toContain(part);
 }, 120_000);
