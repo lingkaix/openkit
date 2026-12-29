@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
 import { sha256Hex } from '@openkit/protocol/digest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { EMPTY_DIRECTORY } from '../files/workspace-collect-wire.js';
 import {
   arrangeActionRules,
   arrangeConversationPolicy,
@@ -194,6 +195,21 @@ describe('the directory of a Worker', () => {
     host.collected = () => ({ outcome: 'baseline', head });
     const { end } = await work(core, host);
     expect(end).toMatchObject({ status: 'failed', error: { code: 'recovery_required' } });
+    expect(host.turns).toEqual([]);
+  });
+
+  it('refuses a capture result as the initial baseline even with an empty head', async () => {
+    const { core, host } = await openWorkers(seed);
+    const capture = {
+      outcome: 'empty',
+      head: EMPTY_DIRECTORY,
+      acceptedBase: EMPTY_DIRECTORY,
+      previousHead: { tree: 'a'.repeat(40), manifest: 'b'.repeat(40) },
+      unstable: false,
+    };
+    host.collected = (mode) => (mode === 'baseline' ? capture : undefined);
+    const { end } = await work(core, host);
+    expect(end).toMatchObject({ status: 'failed', error: { code: 'workspace_collection_failed' } });
     expect(host.turns).toEqual([]);
   });
 
