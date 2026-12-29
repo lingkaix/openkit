@@ -34,6 +34,36 @@ test('a person sees what the cancel of a Goal affects before they confirm it, on
     description: 'Check the guide on a phone',
   });
 
+  // Wait through public Goal and Target reads until the Coordinator finishes considering the
+  // newly created card and is idle, so Cancel runs from a defined state instead of racing a wake.
+  await expect
+    .poll(
+      async () => {
+        const [view, targets] = await Promise.all([
+          operation('goal.read', {
+            workspaceId,
+            threadId: createdGoal.goal.threadId,
+          }) as Promise<{
+            goal?: { changeRevision: number; consideredRevision: number };
+          }>,
+          operation('conversation.targets', {
+            workspaceId,
+            threadId: createdGoal.goal.threadId,
+          }) as Promise<{
+            targets: Array<{ kind: string; availability: string }>;
+          }>,
+        ]);
+        const coordinator = targets.targets.find((target) => target.kind === 'goal-coordinator');
+        return {
+          caughtUp:
+            view.goal !== undefined && view.goal.consideredRevision >= view.goal.changeRevision,
+          availability: coordinator?.availability ?? null,
+        };
+      },
+      { timeout: 30_000 }
+    )
+    .toEqual({ caughtUp: true, availability: 'available' });
+
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${createdGoal.goal.threadId}`);
   const reasonBox = page.getByRole('textbox', { name: 'Goal cancellation reason' });

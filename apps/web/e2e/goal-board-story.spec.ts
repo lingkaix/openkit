@@ -718,12 +718,18 @@ test('non-responsible Workspace member proposes a card and posts a note; respons
   await page.goto(goalUrl);
   const ownerCard = page.getByRole('listitem', { name: 'Add tide chart notes' });
   await expect(ownerCard).toBeVisible({ timeout: 20_000 });
-  await expect(ownerCard.getByText('Proposed', { exact: true })).toBeVisible();
+  const ownerCardHeader = ownerCard
+    .getByRole('heading', { level: 3, name: 'Add tide chart notes' })
+    .locator('..');
+  await expect(ownerCardHeader.getByText('Proposed', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Add card', exact: true })).toBeVisible();
   await ownerCard.getByRole('button', { name: 'Details' }).click();
   await ownerCard.getByLabel('Disposition').selectOption('selected');
   await ownerCard.getByRole('button', { name: 'Save card' }).click();
-  await expect(ownerCard.getByText('Selected', { exact: true })).toBeVisible({ timeout: 20_000 });
+  await expect(ownerCardHeader.getByText('Selected', { exact: true })).toBeVisible({
+    timeout: 20_000,
+  });
+  await expect(ownerCard.getByLabel('Disposition')).toHaveValue('selected');
 
   // Verify persisted card disposition in real Core via owner session cookie.
   const cookies = await page.context().cookies(stack.coreUrl);

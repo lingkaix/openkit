@@ -87,22 +87,20 @@ test('a person reads, rejects and accepts the file changes of a run on a desktop
   })) as { turn: { id: string } };
   const turnId = started.turn.id;
 
-  await expect
-    .poll(async () => {
-      const res = (await operation('sync.turn-changes', {
-        workspaceId,
-        threadId,
-        turnId,
-      })) as { status?: string };
-      return res.status;
-    })
-    .toBe('changed');
-
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${threadId}`);
 
   const filesButton = page.getByRole('button', { name: '2 files', exact: true });
   await expect(filesButton).toBeVisible({ timeout: 20_000 });
+  expect(
+    (
+      (await operation('sync.turn-changes', {
+        workspaceId,
+        threadId,
+        turnId,
+      })) as { status?: string }
+    ).status
+  ).toBe('changed');
   await filesButton.click();
 
   const changesPanel = page.getByTestId('turn-changes-panel');
@@ -148,16 +146,17 @@ test('a person reads, rejects and accepts the file changes of a run on a desktop
   })) as { turn: { id: string } };
   const turn2Id = started2.turn.id;
 
-  await expect
-    .poll(async () => {
-      const res = (await operation('sync.turn-changes', {
+  const turn2FilesButton = page.getByRole('button', { name: '1 file', exact: true });
+  await expect(turn2FilesButton).toBeVisible({ timeout: 20_000 });
+  expect(
+    (
+      (await operation('sync.turn-changes', {
         workspaceId,
         threadId,
         turnId: turn2Id,
-      })) as { status?: string };
-      return res.status;
-    })
-    .toBe('changed');
+      })) as { status?: string }
+    ).status
+  ).toBe('changed');
 
   await page.reload();
   // Turn 1 keeps its Rejected decision, never overwritten as replaced.
@@ -172,7 +171,6 @@ test('a person reads, rejects and accepts the file changes of a run on a desktop
   ).toBeVisible();
 
   // Turn 2 reports its own 1 changed file next to the 3 files of the whole review and the notice of the rejected ones.
-  const turn2FilesButton = page.getByRole('button', { name: '1 file', exact: true });
   await expect(turn2FilesButton).toBeVisible({ timeout: 20_000 });
   await turn2FilesButton.click();
 

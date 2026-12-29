@@ -32,7 +32,11 @@ test('a person goes from a run to what it was started with and back, on a deskto
   })) as { turn: { id: string } };
   await expect
     .poll(
-      async () => (await operation('turn.read', { workspaceId, threadId, turnId: turn.id })).status
+      async () => {
+        if (host.failure) throw host.failure;
+        return (await operation('turn.read', { workspaceId, threadId, turnId: turn.id })).status;
+      },
+      { timeout: 30_000 }
     )
     .toBe('completed');
   const { items } = (await operation('environment.snapshot-list', {
