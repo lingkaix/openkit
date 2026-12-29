@@ -1,22 +1,7 @@
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { type KnowledgeMount, KnowledgeMountsSchema } from '@openkit/config-schema';
-import type { KnowledgeOwnerScope } from '@openkit/protocol';
 import { NotebookError } from '../knowledge/notebook-error.js';
-
-/** An already admitted logical owner; this internal identity lookup grants no content access. */
-interface KnowledgeBaseOwner {
-  readonly dataRoot: string;
-  readonly scope: KnowledgeOwnerScope;
-}
-
-/**
- * Retired legacy disk lookup retained solely until `TEST-LEAD` deletes `config/knowledge-base.test.ts`
- * (rc9-live-config-owners-1229). Never reads or creates disk files; always fails closed.
- */
-export function readDefaultKnowledgeBaseId(_input: KnowledgeBaseOwner): never {
-  throw new NotebookError('recovery_required');
-}
 
 /** The sole managed mount shape written by fresh scope Knowledge initialization. */
 export function creationManagedKnowledgeMount(knowledgeBaseId: string): KnowledgeMount {
