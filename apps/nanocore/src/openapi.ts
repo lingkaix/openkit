@@ -355,9 +355,6 @@ function operationPaths() {
                   ),
                 }
               : {}),
-            ...(definition.mutating && 'requestId' in definition.inputSchema.shape
-              ? { parameters: [REQUEST_ID_HEADER] }
-              : {}),
           }),
         },
       ])

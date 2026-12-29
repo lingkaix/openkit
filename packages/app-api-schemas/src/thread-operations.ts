@@ -140,7 +140,6 @@ export const THREAD_OPERATION_DEFINITIONS = {
     returnsOneTimeSecret: false,
     successStatus: 200,
     description: 'Update one visible Thread with exact command replay.',
-    inputSchema: UpdateThreadRequestSchema,
     outputSchema: ProductThreadSchema,
     credentials: publicCredentials,
     scope: { kind: 'body-workspace', field: 'workspaceId' },
