@@ -6,7 +6,7 @@
 
 `local.ts` has the helpers that NanoCore uses. The comment of each one says exactly what it checks and what stays with the caller. They follow these rules:
 
-- A path must not lead through a symbolic link, and a file must be an ordinary file. A read compares the file before and after, so a change in between is an error.
+- A path must not lead through a symbolic link, and a file must be an ordinary file. An exact read verifies its bytes with a second bounded pass over the open descriptor, confirms EOF and unchanged descriptor metadata and path binding, and rejects any detected change without retrying; a timestamp match alone never proves stability, and callers requiring content integrity still verify their expected digest independently.
 - A helper whose result must survive a crash writes a temporary file, synchronizes it, renames or links it, and synchronizes its directory. When the last step fails after the rename, the outcome is uncertain; the caller must look and must not assume a rollback.
 - Names with `canonical` or `durable` are for records that stay. Names with `private` are for temporary trees, which are not synchronized: a crash loses them.
 - A helper that needs space gets the reservation of the caller. When it cannot prove that it cleaned up, it does not give the space back.

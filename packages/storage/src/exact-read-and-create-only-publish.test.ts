@@ -467,4 +467,104 @@ describe('exact async reads and create-only immutable publication', () => {
     expect(releasedUuid).toBe(1);
     expect(existsSync(target)).toBe(false);
   });
+
+  it.each([undefined, 131_072])(
+    'refuses an async in-place replacement before the second read even when identity, size, and timestamps agree (expectedBytes=%s)',
+    async (expectedBytes) => {
+      const dir = createTempDir('async-same-time-overwrite-');
+      const target = join(dir, 'record.bin');
+      const size = 131_072;
+      writeFileSync(target, Buffer.alloc(size, 0x41));
+
+      let readCalls = 0;
+      let overwrote = false;
+      let closed = false;
+      let pinnedStat: {
+        mtimeNs: bigint;
+        ctimeNs: bigint;
+        mtimeMs: bigint;
+        ctimeMs: bigint;
+      } | null = null;
+
+      hooks.onOpen = (openedPath, handle) => {
+        if (openedPath !== target) return;
+        const realRead = handle.read.bind(handle);
+        const realStat = handle.stat.bind(handle);
+        const realClose = handle.close.bind(handle);
+        handle.stat = (async (...args: Parameters<typeof realStat>) => {
+          const stat = await realStat(...args);
+          if ('mtimeNs' in stat) {
+            if (!pinnedStat) {
+              pinnedStat = {
+                mtimeNs: stat.mtimeNs,
+                ctimeNs: stat.ctimeNs,
+                mtimeMs: stat.mtimeMs,
+                ctimeMs: stat.ctimeMs,
+              };
+              return stat;
+            }
+            return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, pinnedStat);
+          }
+          return stat;
+        }) as typeof handle.stat;
+        handle.read = (async (...args: Parameters<typeof realRead>) => {
+          readCalls += 1;
+          if (readCalls === 2 && !overwrote) {
+            overwrote = true;
+            const fd = openSync(target, 'r+');
+            try {
+              writeSync(fd, Buffer.alloc(size, 0x42), 0, size, 0);
+            } finally {
+              closeSync(fd);
+            }
+          }
+          return realRead(...args);
+        }) as typeof handle.read;
+        handle.close = (async () => {
+          closed = true;
+          return realClose();
+        }) as typeof handle.close;
+      };
+
+      await expect(readCanonicalFileAsync(target, expectedBytes)).rejects.toThrow(/changed/i);
+      expect(overwrote).toBe(true);
+      expect(closed).toBe(true);
+      expect(readFileSync(target)).toEqual(Buffer.alloc(size, 0x42));
+    }
+  );
+
+  it.each([undefined, 131_072])(
+    'completes an unchanged async file after a short first read and closes the handle (expectedBytes=%s)',
+    async (expectedBytes) => {
+      const dir = createTempDir('async-short-read-control-');
+      const target = join(dir, 'stable.bin');
+      const expected = Buffer.concat([Buffer.alloc(65_536, 0x41), Buffer.alloc(65_536, 0x42)]);
+      writeFileSync(target, expected);
+
+      let cappedFirstRead = false;
+      let closed = false;
+      hooks.onOpen = (openedPath, handle) => {
+        if (openedPath !== target) return;
+        const realRead = handle.read.bind(handle);
+        const realClose = handle.close.bind(handle);
+        handle.read = (async (...args: Parameters<typeof realRead>) => {
+          const nextArgs = [...args] as unknown[];
+          if (!cappedFirstRead && typeof nextArgs[2] === 'number') {
+            cappedFirstRead = true;
+            nextArgs[2] = Math.min(nextArgs[2], 2);
+          }
+          return (realRead as (...callArgs: unknown[]) => ReturnType<typeof realRead>)(...nextArgs);
+        }) as typeof handle.read;
+        handle.close = (async () => {
+          closed = true;
+          return realClose();
+        }) as typeof handle.close;
+      };
+
+      const bytes = await readCanonicalFileAsync(target, expectedBytes);
+      expect(cappedFirstRead).toBe(true);
+      expect(closed).toBe(true);
+      expect(bytes).toEqual(expected);
+    }
+  );
 });

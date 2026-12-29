@@ -1,15 +1,18 @@
 // openkit-test-platform: posix
 import {
   appendFileSync,
+  closeSync,
   fstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   renameSync,
   rmSync,
   symlinkSync,
   truncateSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -21,6 +24,16 @@ const fault = vi.hoisted(() => ({
   descriptor: undefined as number | undefined,
   beforeOpen: undefined as (() => void) | undefined,
   afterRead: undefined as (() => void) | undefined,
+  firstReadLimit: undefined as number | undefined,
+  pinStatTimestamps: false,
+  pinnedTimestamps: undefined as
+    | {
+        mtimeNs: bigint;
+        ctimeNs: bigint;
+        mtimeMs: number;
+        ctimeMs: number;
+      }
+    | undefined,
   closed: false,
 }));
 
@@ -36,17 +49,49 @@ vi.mock('node:fs', async (load) => {
   return {
     ...actual,
     openSync(...args: Parameters<typeof actual.openSync>) {
-      if (String(args[0]) === fault.path) {
+      if (String(args[0]) === fault.path && fault.descriptor === undefined) {
         const inject = fault.beforeOpen;
         fault.beforeOpen = undefined;
         inject?.();
       }
       const descriptor = actual.openSync(...args);
-      if (String(args[0]) === fault.path) fault.descriptor = descriptor;
+      if (String(args[0]) === fault.path && fault.descriptor === undefined) {
+        fault.descriptor = descriptor;
+      }
       return descriptor;
     },
+    fstatSync(...args: Parameters<typeof actual.fstatSync>) {
+      const stat = actual.fstatSync(...args);
+      if (args[0] === fault.descriptor && fault.pinStatTimestamps && 'mtimeNs' in stat) {
+        if (!fault.pinnedTimestamps) {
+          fault.pinnedTimestamps = {
+            mtimeNs: stat.mtimeNs,
+            ctimeNs: stat.ctimeNs,
+            mtimeMs: Number(stat.mtimeMs),
+            ctimeMs: Number(stat.ctimeMs),
+          };
+          return stat;
+        }
+        return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, {
+          mtimeNs: fault.pinnedTimestamps.mtimeNs,
+          ctimeNs: fault.pinnedTimestamps.ctimeNs,
+          mtimeMs: BigInt(fault.pinnedTimestamps.mtimeMs),
+          ctimeMs: BigInt(fault.pinnedTimestamps.ctimeMs),
+        });
+      }
+      return stat;
+    },
     readSync(...args: Parameters<typeof actual.readSync>) {
-      const count = actual.readSync(...args);
+      const nextArgs = [...args] as unknown[];
+      if (
+        nextArgs[0] === fault.descriptor &&
+        fault.firstReadLimit !== undefined &&
+        typeof nextArgs[3] === 'number'
+      ) {
+        nextArgs[3] = Math.min(nextArgs[3], fault.firstReadLimit);
+        fault.firstReadLimit = undefined;
+      }
+      const count = (actual.readSync as (...callArgs: unknown[]) => number)(...nextArgs);
       afterRead(args[0]);
       return count;
     },
@@ -68,6 +113,9 @@ afterEach(() => {
   fault.descriptor = undefined;
   fault.beforeOpen = undefined;
   fault.afterRead = undefined;
+  fault.firstReadLimit = undefined;
+  fault.pinStatTimestamps = false;
+  fault.pinnedTimestamps = undefined;
   fault.closed = false;
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
@@ -160,4 +208,31 @@ describe('canonical exact byte acquisition', () => {
       expectClosed();
     }
   );
+
+  it('refuses a short first read followed by an in-place same-size overwrite even when identity, size, and timestamps agree', () => {
+    const f = fixture(Buffer.alloc(5, 1));
+    let crossed = false;
+    fault.firstReadLimit = 2;
+    fault.pinStatTimestamps = true;
+    fault.afterRead = () => {
+      crossed = true;
+      const writer = openSync(f.path, 'r+');
+      try {
+        writeSync(writer, Buffer.alloc(5, 9), 0, 5, 0);
+      } finally {
+        closeSync(writer);
+      }
+    };
+    expect(() => readCanonicalFile(f.path, 5)).toThrow(/changed/i);
+    expect(crossed).toBe(true);
+    expect(readFileSync(f.path)).toEqual(Buffer.alloc(5, 9));
+    expectClosed();
+  });
+
+  it('completes an unchanged file after a short first read and closes the descriptor', () => {
+    const f = fixture(Buffer.from([1, 2, 3, 4, 5]));
+    fault.firstReadLimit = 2;
+    expect(readCanonicalFile(f.path, 5)).toEqual(Buffer.from([1, 2, 3, 4, 5]));
+    expectClosed();
+  });
 });

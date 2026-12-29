@@ -1,6 +1,7 @@
 import { constants as bufferConstants } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  type BigIntStats,
   chmodSync,
   closeSync,
   constants,
@@ -721,6 +722,62 @@ export async function publishCanonicalPathAsync(
   if (dirname(staged) !== dirname(destination)) await syncTreeDirectory(dirname(staged));
 }
 
+const EXACT_READ_CHUNK_BYTES = 65_536;
+const CANONICAL_INPUT_CHANGED_ERROR = 'Canonical input changed while its selected bytes were read.';
+
+/** Resolves and validates the admitted byte length for one exact regular-file read before allocation. */
+function resolveExactReadLength(
+  before: BigIntStats,
+  path: string,
+  expectedBytes?: number,
+  maxBytes?: number
+): number {
+  if (!before.isFile()) {
+    throw new Error(`Canonical path must be a regular file: ${path}.`);
+  }
+  if (
+    before.size < 0n ||
+    before.size > BigInt(Number.MAX_SAFE_INTEGER) ||
+    before.size > BigInt(bufferConstants.MAX_LENGTH)
+  ) {
+    throw new Error('Canonical input size exceeds the representable byte bound.');
+  }
+  const length = expectedBytes ?? Number(before.size);
+  if (before.size !== BigInt(length)) {
+    throw new Error('Canonical input size does not match its immutable selection.');
+  }
+  if (maxBytes !== undefined && length > maxBytes) {
+    throw new Error('Canonical input size exceeds its allowed byte bound.');
+  }
+  return length;
+}
+
+/** Rejects descriptor metadata drift after an exact read; timestamps supplement, never replace, content verification. */
+function assertExactReadMetadataStable(before: BigIntStats, after: BigIntStats): void {
+  if (
+    !after.isFile() ||
+    before.dev !== after.dev ||
+    before.ino !== after.ino ||
+    before.size !== after.size ||
+    before.mtimeNs !== after.mtimeNs ||
+    before.ctimeNs !== after.ctimeNs
+  ) {
+    throw new Error(CANONICAL_INPUT_CHANGED_ERROR);
+  }
+}
+
+/** Rejects named-path substitution or link replacement observed after an exact read. */
+function assertExactReadPathStable(before: BigIntStats, selected: BigIntStats): void {
+  if (
+    !selected.isFile() ||
+    selected.isSymbolicLink() ||
+    selected.dev !== before.dev ||
+    selected.ino !== before.ino
+  ) {
+    throw new Error(CANONICAL_INPUT_CHANGED_ERROR);
+  }
+}
+
 /**
  * Reads one canonical UTF-8 file without following a symbolic link.
  *
@@ -733,12 +790,13 @@ export function readCanonicalTextFile(path: string): string {
 }
 
 /**
- * Reads one canonical file buffer through a no-follow regular-file descriptor.
+ * Reads one canonical file buffer through a held no-follow regular-file descriptor with exact-length,
+ * second-pass bounded byte verification, EOF, descriptor metadata, and named-identity checks.
  *
  * @param path Canonical file path.
- * @param expectedBytes Optional exact size of immutable caller-owned input.
- * @returns Complete file bytes.
- * @throws Error when the path is a symbolic link or not a regular file.
+ * @param expectedBytes Optional exact size of immutable caller-owned input; omitted uses opened size.
+ * @returns Complete verified file bytes.
+ * @throws Error when the path is a symbolic link, not a regular file, or changes during the read.
  */
 export function readCanonicalFile(path: string, expectedBytes?: number): Buffer {
   if (expectedBytes !== undefined && (!Number.isSafeInteger(expectedBytes) || expectedBytes < 0))
@@ -753,31 +811,49 @@ export function readCanonicalFile(path: string, expectedBytes?: number): Buffer 
   }
 
   try {
-    if (!fstatSync(descriptor).isFile()) {
-      throw new Error(`Canonical path must be a regular file: ${path}.`);
-    }
-    if (expectedBytes === undefined) return readFileSync(descriptor);
     const before = fstatSync(descriptor, { bigint: true });
-    if (before.size !== BigInt(expectedBytes))
-      throw new Error('Canonical input size does not match its immutable selection.');
-    const bytes = Buffer.allocUnsafe(expectedBytes);
+    const length = resolveExactReadLength(before, path, expectedBytes);
+    const bytes = Buffer.allocUnsafe(length);
     let offset = 0;
-    while (offset < expectedBytes) {
-      const count = readSync(descriptor, bytes, offset, expectedBytes - offset, offset);
+    while (offset < length) {
+      const count = readSync(
+        descriptor,
+        bytes,
+        offset,
+        Math.min(EXACT_READ_CHUNK_BYTES, length - offset),
+        offset
+      );
       if (count === 0) throw new Error('Canonical input ended before its selected size.');
       offset += count;
     }
-    const after = fstatSync(descriptor, { bigint: true });
-    const selected = lstatSync(path, { bigint: true });
-    if (
-      before.size !== after.size ||
-      before.mtimeNs !== after.mtimeNs ||
-      before.ctimeNs !== after.ctimeNs ||
-      !selected.isFile() ||
-      selected.dev !== before.dev ||
-      selected.ino !== before.ino
-    )
-      throw new Error('Canonical input changed while its selected bytes were read.');
+    if (length > 0) {
+      const verifyBuffer = Buffer.allocUnsafe(Math.min(EXACT_READ_CHUNK_BYTES, length));
+      let verifyOffset = 0;
+      while (verifyOffset < length) {
+        const count = readSync(
+          descriptor,
+          verifyBuffer,
+          0,
+          Math.min(verifyBuffer.byteLength, length - verifyOffset),
+          verifyOffset
+        );
+        if (
+          count === 0 ||
+          !verifyBuffer
+            .subarray(0, count)
+            .equals(bytes.subarray(verifyOffset, verifyOffset + count))
+        ) {
+          throw new Error(CANONICAL_INPUT_CHANGED_ERROR);
+        }
+        verifyOffset += count;
+      }
+    }
+    const trailing = Buffer.allocUnsafe(1);
+    if (readSync(descriptor, trailing, 0, 1, length) !== 0) {
+      throw new Error(CANONICAL_INPUT_CHANGED_ERROR);
+    }
+    assertExactReadMetadataStable(before, fstatSync(descriptor, { bigint: true }));
+    assertExactReadPathStable(before, lstatSync(path, { bigint: true }));
     return bytes;
   } finally {
     closeSync(descriptor);
@@ -1785,24 +1861,9 @@ async function readOpenedFile(
 ): Promise<Buffer> {
   const { handle, path, root } = source;
   try {
+    signal?.throwIfAborted();
     const before = await handle.stat({ bigint: true });
-    if (!before.isFile()) {
-      throw new Error(`Canonical path must be a regular file: ${path}.`);
-    }
-    if (
-      before.size < 0n ||
-      before.size > BigInt(Number.MAX_SAFE_INTEGER) ||
-      before.size > BigInt(bufferConstants.MAX_LENGTH)
-    ) {
-      throw new Error('Canonical input size exceeds the representable byte bound.');
-    }
-    const length = expectedBytes ?? Number(before.size);
-    if (before.size !== BigInt(length)) {
-      throw new Error('Canonical input size does not match its immutable selection.');
-    }
-    if (maxBytes !== undefined && length > maxBytes) {
-      throw new Error('Canonical input size exceeds its allowed byte bound.');
-    }
+    const length = resolveExactReadLength(before, path, expectedBytes, maxBytes);
     const bytes = Buffer.allocUnsafe(length);
     let offset = 0;
     while (offset < length) {
@@ -1810,38 +1871,47 @@ async function readOpenedFile(
       const { bytesRead } = await handle.read(
         bytes,
         offset,
-        Math.min(65_536, length - offset),
+        Math.min(EXACT_READ_CHUNK_BYTES, length - offset),
         offset
       );
       if (bytesRead === 0) throw new Error('Canonical input ended before its selected size.');
       offset += bytesRead;
     }
+    if (length > 0) {
+      const verifyBuffer = Buffer.allocUnsafe(Math.min(EXACT_READ_CHUNK_BYTES, length));
+      let verifyOffset = 0;
+      while (verifyOffset < length) {
+        signal?.throwIfAborted();
+        const { bytesRead } = await handle.read(
+          verifyBuffer,
+          0,
+          Math.min(verifyBuffer.byteLength, length - verifyOffset),
+          verifyOffset
+        );
+        if (
+          bytesRead === 0 ||
+          !verifyBuffer
+            .subarray(0, bytesRead)
+            .equals(bytes.subarray(verifyOffset, verifyOffset + bytesRead))
+        ) {
+          throw new Error(CANONICAL_INPUT_CHANGED_ERROR);
+        }
+        verifyOffset += bytesRead;
+      }
+    }
     signal?.throwIfAborted();
     const trailing = Buffer.allocUnsafe(1);
     const eof = await handle.read(trailing, 0, 1, length);
     if (eof.bytesRead !== 0) {
-      throw new Error('Canonical input changed while its selected bytes were read.');
+      throw new Error(CANONICAL_INPUT_CHANGED_ERROR);
     }
-    const after = await handle.stat({ bigint: true });
-    if (
-      before.size !== after.size ||
-      before.mtimeNs !== after.mtimeNs ||
-      before.ctimeNs !== after.ctimeNs
-    ) {
-      throw new Error('Canonical input changed while its selected bytes were read.');
-    }
+    signal?.throwIfAborted();
+    assertExactReadMetadataStable(before, await handle.stat({ bigint: true }));
+    signal?.throwIfAborted();
     if (root !== undefined) {
       await verifyBinding(root, path, `${before.dev}:${before.ino}`);
     } else {
-      const selected = await lstat(path, { bigint: true });
-      if (
-        !selected.isFile() ||
-        selected.isSymbolicLink() ||
-        selected.dev !== before.dev ||
-        selected.ino !== before.ino
-      ) {
-        throw new Error('Canonical input changed while its selected bytes were read.');
-      }
+      assertExactReadPathStable(before, await lstat(path, { bigint: true }));
     }
     return bytes;
   } finally {
