@@ -46,6 +46,7 @@ export {
   inspectServerConnectorGrant,
   inspectServerConnectorGrantInTx,
   inspectSession,
+  invalidateSession,
   type ServerConnectorGrantCheck,
   type ServerConnectorGrantEligibility,
   stampRestoredPrograms,

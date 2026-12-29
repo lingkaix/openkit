@@ -52,6 +52,24 @@ export function writeVaultValue(
   );
 }
 
+/** Record the first proved rejection without changing the version or its sealed fields. */
+export function invalidateVaultValue(
+  tx: StorageWriteTx,
+  referenceId: string,
+  version: number,
+  now: string
+) {
+  return (
+    tx.run(
+      `UPDATE vault_material SET session_invalidated_at=?
+      WHERE reference_id=? AND material_version=? AND session_invalidated_at IS NULL`,
+      now,
+      referenceId,
+      version
+    ).changes === 1
+  );
+}
+
 export function deleteVaultValue(tx: StorageWriteTx, referenceId: string) {
   tx.run('DELETE FROM vault_material WHERE reference_id = ?', referenceId);
 }

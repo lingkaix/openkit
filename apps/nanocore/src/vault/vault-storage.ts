@@ -4,10 +4,13 @@ import {
   type ActorRef,
   ActorRefSchema,
   allocateEntityId,
+  CapabilityCallIdSchema,
   isEntityId,
   KernelAuditEventSchema,
   UserIdSchema,
+  VaultGrantIdSchema,
   VaultReferenceIdSchema,
+  VaultUseIdSchema,
   WorkspaceIdSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
@@ -151,6 +154,7 @@ import {
 } from './vault-native-codecs.js';
 import {
   deleteVaultValue,
+  invalidateVaultValue,
   SESSION_COLUMNS,
   VALID_SEALED_VALUE,
   writeVaultValue,
@@ -613,6 +617,36 @@ const UseMarkDecryptionFailedInputSchema = VaultOwnerTargetSchema.extend({
   useId: z.string().min(1),
   failureCode: z.string().min(1),
 }).strict();
+
+const SessionDelivery = z.strictObject({
+  owner: VaultOwnerTargetSchema,
+  referenceId: VaultReferenceIdSchema,
+  materialVersion: z.int().positive(),
+  grantId: VaultGrantIdSchema,
+  capabilityCallId: CapabilityCallIdSchema,
+  useId: VaultUseIdSchema,
+});
+type SessionDelivery = z.infer<typeof SessionDelivery>;
+
+function requireSessionDelivery(input: SessionDelivery, use: VaultUseRecord | null) {
+  if (
+    !use ||
+    use.useId !== input.useId ||
+    use.ownerScope !== input.owner.ownerScope ||
+    use.workspaceId !== (input.owner.workspaceId ?? null) ||
+    use.vaultReferenceId !== input.referenceId ||
+    use.materialVersion !== input.materialVersion ||
+    use.grantId !== input.grantId ||
+    use.capabilityCallId !== input.capabilityCallId ||
+    use.resolvingPath !== 'grant' ||
+    use.injectionPath !== 'gateway-only' ||
+    !use.field ||
+    use.outcome !== 'succeeded' ||
+    use.failureCode !== null ||
+    !canonicalIsoOrNull(use.deliveredAt)
+  )
+    refuse('vault_use_conflict', 'session-delivery');
+}
 
 const UseMarkDeliveredInputSchema = VaultOwnerTargetSchema.extend({
   useIds: z.array(z.string().min(1)).optional(),
@@ -4471,6 +4505,43 @@ const vaultOperations = {
     ): VaultClaimStorageResult => executeVaultClaimInTx(ctx, payload),
   },
 
+  sessionInvalidate: {
+    kind: 'write',
+    op: 'vault.session.invalidate',
+    families: ['core', 'workspace', 'user'],
+    validateInput: (value: unknown) => SessionDelivery.parse(value),
+    bindSubject: (input: SessionDelivery) => ownerDbKey(input.owner),
+    authorize: (ctx: StorageReadContext, input: SessionDelivery) => {
+      assertTargetMatchesOwner(ctx, input.owner);
+      return { allowed: true as const, grant: null };
+    },
+    validateOutput: (value: unknown) => value as 'ended' | 'stale',
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' },
+    handler: (ctx: StorageWriteContext, input: SessionDelivery): 'ended' | 'stale' => {
+      requireSessionDelivery(input, readVaultUseInTx(ctx.tx, input.useId));
+      const [item] = storedItems(ctx, {
+        ...input.owner,
+        referenceId: input.referenceId,
+        metadataOnly: true,
+      });
+      if (
+        !item ||
+        item.reference.status !== 'active' ||
+        item.reference.currentVersion !== input.materialVersion
+      )
+        return 'stale';
+      if (item.materialVersion !== input.materialVersion)
+        refuse('recovery_required', 'session-material');
+      if (
+        !item.session?.invalidatedAt &&
+        !invalidateVaultValue(ctx.tx, input.referenceId, input.materialVersion, ctx.now)
+      )
+        refuse('recovery_required', 'session-invalidation');
+      return 'ended';
+    },
+  },
+
   useMarkDecryptionFailed: {
     kind: 'write',
     op: 'vault.use.mark-decryption-failed',
@@ -6934,6 +7005,33 @@ export async function inspectSession(
   const refusal = materialRefusal(item, now);
   if (refusal && refusal !== 'login-required') return null;
   return { status: refusal ?? ('usable' as const), reference: item.reference };
+}
+
+/** The Gateway has proved a definite end. Never repeat the exchange to settle a lost answer. */
+export async function invalidateSession(dataRoot: string, input: SessionDelivery) {
+  const target = await resolveVaultTarget(dataRoot, input.owner, 'write');
+  const client = getCoreStorageClient(dataRoot);
+  return decidedWrite(
+    async () => (await client.write(target, vaultOps.sessionInvalidate, input)).value,
+    async () => {
+      const use = await client.read(target, vaultOps.useGet, {
+        dbKey: target.dbKey,
+        useId: input.useId,
+      });
+      requireSessionDelivery(input, use);
+      const [item] = await client.read(target, vaultOps.materialRead, {
+        ...input.owner,
+        referenceId: input.referenceId,
+        metadataOnly: true,
+      });
+      if (
+        item?.materialVersion !== input.materialVersion ||
+        item.reference.currentVersion !== input.materialVersion
+      )
+        throw new Error('The observed Vault version is no longer available for inspection.');
+      return item.session?.invalidatedAt ? ('ended' as const) : null;
+    }
+  );
 }
 
 export async function createVaultGrantOffMain(
