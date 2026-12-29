@@ -1210,7 +1210,7 @@ const claimOwner = [
   '',
 ].join('\n');
 
-test('D20 refuses retired preview opener forms and direct Vault claim use outside the shared opener', () => {
+test('refuses retired preview opener forms and direct Vault claim use outside the shared opener', () => {
   const allowed = {
     [claimOwnerPath]: claimOwner,
     [sharedOpenerPath]: [
@@ -1305,6 +1305,18 @@ test('D20 refuses retired preview opener forms and direct Vault claim use outsid
         ].join('\n'),
       },
       /mcp-discovery-preview\.ts.*recordVaultUseDeliveredOffMain|recordVaultUseDeliveredOffMain.*mcp-discovery-preview/,
+    ],
+    [
+      'preview calls claimVaultValue without a named import',
+      {
+        ...allowed,
+        [previewPath]: [
+          "import * as vaultClaim from '../vault/vault-claim.js';",
+          'export async function previewMcpDiscovery() { return vaultClaim.claimVaultValue(); }',
+          '',
+        ].join('\n'),
+      },
+      /mcp-discovery-preview\.ts.*claimVaultValue|claimVaultValue.*mcp-discovery-preview/,
     ],
     [
       'MCP gateway claims Vault material outside the shared opener',
