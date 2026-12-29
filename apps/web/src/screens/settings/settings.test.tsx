@@ -69,6 +69,11 @@ const PROVIDERS = {
 };
 
 const CODEX_ACCOUNT = {
+  readSet: {
+    expectedRevision: 'sha256:' + '1'.repeat(64),
+    targetGeneration: 'sha256:' + 'f'.repeat(64),
+    dependencies: [],
+  },
   subscriptionProviderId: 'openai-codex' as const,
   accountSlotId: 'primary',
   displayName: 'Codex primary',
@@ -81,6 +86,11 @@ const CODEX_ACCOUNT = {
 };
 
 const XAI_ACCOUNT = {
+  readSet: {
+    expectedRevision: 'sha256:' + '2'.repeat(64),
+    targetGeneration: 'sha256:' + 'f'.repeat(64),
+    dependencies: [],
+  },
   subscriptionProviderId: 'xai' as const,
   accountSlotId: 'primary',
   displayName: 'xAI primary',
@@ -746,6 +756,11 @@ function makeClient(
           key,
           targetGeneration:
             'sha256:0000000000000000000000000000000000000000000000000000000000000001',
+          readSet: {
+            expectedRevision: 'sha256:' + '1'.repeat(64),
+            targetGeneration: 'sha256:' + '0'.repeat(63) + '1',
+            dependencies: [],
+          },
           currentRevisionId:
             'sha256:1111111111111111111111111111111111111111111111111111111111111111',
           selectedRevision: {
@@ -2087,8 +2102,25 @@ describe('General settings (board 10)', () => {
   it('attaches and refreshes a public repository using the Workspace revision', async () => {
     const user = userEvent.setup();
     const url = 'https://github.com/example/project.git';
+    const seedSet = {
+      expectedRevision: 'sha256:' + '3'.repeat(64),
+      targetGeneration: 'sha256:' + 'f'.repeat(64),
+      dependencies: [],
+    };
+    const configuredSet = { ...seedSet, expectedRevision: 'sha256:' + '4'.repeat(64) };
+    const configured = {
+      state: 'configured',
+      url,
+      revision: configuredSet.expectedRevision,
+      readSet: configuredSet,
+      active: true,
+    };
     const readWorkspace = vi
       .fn()
+      .mockResolvedValueOnce({
+        ...WORKSPACE,
+        repositorySupply: { state: 'empty', revision: seedSet.expectedRevision, readSet: seedSet },
+      })
       .mockResolvedValue({ ...WORKSPACE, repositorySupply: configured });
     const supply = vi.fn().mockResolvedValue(configured);
     const client = makeClient({
@@ -2109,7 +2141,7 @@ describe('General settings (board 10)', () => {
         workspaceId: WORKSPACE.id,
         url,
         branch: 'main',
-        expectedRevision: null,
+        expectedReadSet: seedSet,
       })
     );
     expect(await screen.findByText('Repository attached.')).toBeInTheDocument();
@@ -2120,7 +2152,7 @@ describe('General settings (board 10)', () => {
         workspaceId: WORKSPACE.id,
         url,
         branch: 'main',
-        expectedRevision: configured.revision,
+        expectedReadSet: configuredSet,
       })
     );
     expect(client.operations['config.list']).not.toHaveBeenCalled();
