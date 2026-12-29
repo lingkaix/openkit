@@ -796,3 +796,99 @@ it('fails closed identically for one unreadable page and among many pages', asyn
     expect(reply.body).toMatchObject({ code: 'recovery_required' });
   }
 });
+
+it('reports policy_excluded for every pinned closed page regardless of sensitivity', async () => {
+  const { owner, member } = team;
+  const wsId = ok(await core.call('workspace.create', { name: 'Closed Pins' }, owner.session))
+    .id as string;
+  await joinWorkspace(core, wsId, owner, member);
+
+  const wsCall = (operation: string, input: object, person: Person = owner) =>
+    core.call(operation, { workspaceId: wsId, ...input }, person.session);
+
+  const { id: threadId } = ok(
+    await wsCall('thread.create', { name: 'Restricted Notes', visibility: 'workspace' })
+  );
+  const { source } = ok(
+    await wsCall('knowledge.source.register', {
+      kind: 'transcript',
+      title: 'Origin Notes',
+      content: 'Restricted origin fact.',
+      originatingThreadId: threadId,
+    })
+  );
+  const sourceRef = `source:${source.id}@${source.contentDigest}`;
+  const addPage = async (id: string, title: string, sensitivity: 'normal' | 'confidential') => {
+    const { notebookRevision: baseRevision } = ok(await wsCall('knowledge.notebook.list', {}));
+    const bytes = page(title, `Fact for ${id}.`, { kind: 'workspace', workspaceId: wsId })
+      .replace('sources: []', `sources: ${JSON.stringify([{ resource: sourceRef }])}`)
+      .replace(
+        /^x-openkit-sensitivity: .*$/m,
+        `x-openkit-sensitivity: ${JSON.stringify(sensitivity)}`
+      );
+    ok(
+      await wsCall('knowledge.notebook.create', {
+        baseRevision,
+        path: `${id}.md`,
+        summary: `Add ${id}`,
+        content: bytes,
+      })
+    );
+  };
+
+  await addPage('closed-normal', 'Closed Normal', 'normal');
+  await addPage('closed-sensitive', 'Closed Sensitive', 'confidential');
+
+  const ownerNormal = ok(await wsCall('knowledge.retrieval', { query: 'closed-normal' }));
+  const scopeId = ownerNormal.selected[0].reference.scopeId as string;
+  await restrictThread(core, wsId, owner, { target: threadId, readers: [owner] });
+
+  const memberPinned = ok(
+    await wsCall(
+      'knowledge.retrieval',
+      {
+        query: 'restricted',
+        pinnedReferences: [
+          { scopeId, objectId: 'closed-normal' },
+          { scopeId, objectId: 'closed-sensitive' },
+        ],
+      },
+      member
+    )
+  );
+  expect(memberPinned.selected).toEqual([]);
+  expect(memberPinned.excluded).toEqual([
+    expect.objectContaining({
+      reference: { scopeId, objectId: 'closed-normal' },
+      reason: 'policy_excluded',
+      contentDigest: null,
+      sourceReferences: [],
+    }),
+    expect.objectContaining({
+      reference: { scopeId, objectId: 'closed-sensitive' },
+      reason: 'policy_excluded',
+      contentDigest: null,
+      sourceReferences: [],
+    }),
+  ]);
+
+  // An authorized reader for whom the page is open still sees sensitive_content.
+  const ownerPinned = ok(
+    await wsCall(
+      'knowledge.retrieval',
+      {
+        query: 'restricted',
+        pinnedReferences: [{ scopeId, objectId: 'closed-sensitive' }],
+      },
+      owner
+    )
+  );
+  expect(ownerPinned.excluded).toEqual([
+    expect.objectContaining({
+      reference: { scopeId, objectId: 'closed-sensitive' },
+      reason: 'sensitive_content',
+      contentDigest: null,
+      sourceReferences: [],
+    }),
+  ]);
+});
