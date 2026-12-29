@@ -32,10 +32,11 @@ import { requireAdministratorCaller } from './workspace-snapshot-service.js';
 
 type Comparison = NonNullable<WorkspaceRestorePreview['selected']>;
 type Inventory = WorkspaceRestoreComparisonEvidence['backup']['inventory'];
+type RestoreWorkspaceName = string | (() => string | undefined);
 type RestoreRequest = {
   caller: UserStorageCaller;
   workspaceId: string;
-  workspaceName?: string | undefined;
+  workspaceName?: RestoreWorkspaceName | undefined;
   signal?: AbortSignal | undefined;
   actor: Actor;
   recheck: () => Promise<void>;
@@ -46,6 +47,15 @@ type RestoreWrite = RestoreRequest & {
   channelsBlocked?: (() => boolean) | undefined;
   reloadRecoveredWorkspace?: ReloadRestoredWorkspace | undefined;
 };
+
+/** Resolve the displayed Workspace identity from the single admitted owner at format time. */
+function resolveWorkspaceName(
+  input: Pick<RestoreRequest, 'workspaceId' | 'workspaceName'>
+): string {
+  const raw =
+    typeof input.workspaceName === 'function' ? input.workspaceName() : input.workspaceName;
+  return raw?.trim() || input.workspaceId;
+}
 
 const damagePrompt = 'I understand that nobody can open, download or restore the damaged original.';
 const conversationNotice =
@@ -514,7 +524,6 @@ export function compare(
     const { workspaceId, backupId, acceptDamagedState } = input;
     if (acceptDamagedState !== undefined && !backupId)
       throw new OperationError('invalid_request', 'Select a backup before accepting damage.', 400);
-    const workspaceName = input.workspaceName?.trim() || workspaceId;
     const listed = await listWorkspaceRestoreCandidates(dataRoot, input);
     const now = Date.now();
     const candidates = {
@@ -526,7 +535,14 @@ export function compare(
       nonRestorableBackupIds: [...listed.nonRestorableBackupIds],
       unreadableBackupIds: [...listed.unreadableBackupIds],
     };
-    if (!backupId) return { workspaceId, workspaceName, candidates, selected: null };
+    if (!backupId) {
+      return {
+        workspaceId,
+        workspaceName: resolveWorkspaceName(input),
+        candidates,
+        selected: null,
+      };
+    }
     const comparison = await inspectWorkspaceRestoreComparison(dataRoot, { ...input, backupId });
     const { backup, live, coverage, resets, canonicalChoice, canRestore } = comparison;
     const candidate = candidates.restorable.find(
@@ -638,6 +654,7 @@ export function compare(
         409
       );
     }
+    const workspaceName = resolveWorkspaceName(input);
     return {
       workspaceId,
       workspaceName,
@@ -960,7 +977,6 @@ async function renderResult(
 ): Promise<WorkspaceRestoreResult> {
   const { workspaceId, caller, actor, recheck, signal } = input;
   const request = { workspaceId, caller, actor, recheck, signal };
-  const workspaceName = input.workspaceName?.trim() || workspaceId;
   const { attempt, state, source, predecessor, outcome } = evidence;
   // A completed retry needs no copy. Only verified historical sides can add comparison detail.
   const history =
@@ -1003,6 +1019,8 @@ async function renderResult(
           ? 'pending'
           : state;
   const guidance = currentAdvice(evidence, current, diagnosis);
+  const outcomePresentation = await outcomeText(dataRoot, evidence, history, capture?.coverage);
+  const workspaceName = resolveWorkspaceName(input);
   return {
     command,
     disposition,
@@ -1050,7 +1068,7 @@ async function renderResult(
     presentation: {
       header: `${workspaceName} · ${source.capturedAt ? `copy from ${timestamp(source.capturedAt)}` : 'copy date not known'}`,
       state: stateText(workspaceName, evidence, current),
-      ...(await outcomeText(dataRoot, evidence, history, capture?.coverage)),
+      ...outcomePresentation,
       nextStep: guidance.nextStep.summary,
     },
   };

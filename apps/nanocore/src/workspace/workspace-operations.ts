@@ -461,8 +461,8 @@ export function createWorkspaceOperations(
       throw accessDenied();
     return {
       workspaceId,
-      workspaceName: findWorkspaceConfig(runtimeConfig.current(), workspaceId)?.config.workspace
-        .name,
+      workspaceName: () =>
+        findWorkspaceConfig(runtimeConfig.current(), workspaceId)?.config.workspace.name,
       caller: context.caller,
       actor: publicOperationActor(context),
       recheck: context.recheckAdmission,
