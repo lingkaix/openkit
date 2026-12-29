@@ -1955,7 +1955,8 @@ function isDisallowedIpv6Segments(segs: number[]): boolean {
 /**
  * Checks whether a network host is non-public or local-only for sandbox access.
  *
- * Enforced at Turn policy admission, new/edited config writes, and NanoHost rendering.
+ * Enforced on read and write in `WorkerSandboxNetworkGrantSchema`, at Turn policy admission,
+ * and during NanoHost rendering.
  *
  * @param host Hostname or IP literal.
  * @returns True when the host must not be used for public-only Sandbox network grants.

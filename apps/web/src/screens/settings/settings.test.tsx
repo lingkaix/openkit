@@ -693,41 +693,83 @@ function makeClient(
     operations: {
       'caller.read': vi.fn().mockResolvedValue({ userId: 'local', credential: { kind: 'local' } }),
       'diagnostics.app': vi.fn().mockResolvedValue(DIAGNOSTICS),
-      'runtime.file-list': vi.fn().mockResolvedValue({
-        files: [
+      'config.list': vi.fn().mockResolvedValue({
+        targetGeneration: 'sha256:0000000000000000000000000000000000000000000000000000000000000001',
+        items: [
           {
-            id: 'server',
-            kind: 'server',
-            path: 'config/server.jsonc',
-            exists: true,
-            revision: 'rev1',
-            updatedAt: TIMESTAMP,
+            key: {
+              scopeKind: 'server',
+              ownerId: 'server',
+              kind: 'server.runtime',
+              instanceId: 'default',
+            },
+            revisionId: 'sha256:1111111111111111111111111111111111111111111111111111111111111111',
+            predecessorId: null,
+            documentDigest:
+              'sha256:1111111111111111111111111111111111111111111111111111111111111111',
+            documentVersion: 1,
+            schemaVersion: 1,
+            origin: 'publication',
+            removed: false,
+            publishedAt: TIMESTAMP,
+            decisionId: 'dec_1',
+            auditEventId: 'aud_1',
+            reason: null,
           },
           {
-            id: 'provider_demo',
-            kind: 'provider',
-            path: 'config/providers/demo.provider.jsonc',
-            exists: true,
-            revision: 'rev2',
-            updatedAt: TIMESTAMP,
+            key: {
+              scopeKind: 'server',
+              ownerId: 'server',
+              kind: 'provider',
+              instanceId: 'demo',
+            },
+            revisionId: 'sha256:2222222222222222222222222222222222222222222222222222222222222222',
+            predecessorId: null,
+            documentDigest:
+              'sha256:2222222222222222222222222222222222222222222222222222222222222222',
+            documentVersion: 2,
+            schemaVersion: 2,
+            origin: 'publication',
+            removed: false,
+            publishedAt: TIMESTAMP,
+            decisionId: 'dec_2',
+            auditEventId: 'aud_2',
+            reason: null,
           },
         ],
       }),
-      'runtime.file-read': vi.fn(async ({ id }: { id: string }) => ({
-        file: {
-          id,
-          kind: id === 'gateway.jsonc' ? 'gateway' : 'server',
-          path: id === 'gateway.jsonc' ? id : 'config/server.jsonc',
-          exists: true,
-          revision: 'rev1',
-          updatedAt: TIMESTAMP,
-        },
-        content: JSON.stringify({ apiKey: POISON_SECRET }),
-      })),
-      'runtime.file-create': vi.fn(),
-      'runtime.validate': vi.fn(),
-      'runtime.file-update': vi.fn(),
-      'runtime.reload': vi.fn(),
+      'config.read': vi.fn(
+        async ({
+          key,
+        }: {
+          key: { scopeKind: string; ownerId: string; kind: string; instanceId: string };
+        }) => ({
+          key,
+          targetGeneration:
+            'sha256:0000000000000000000000000000000000000000000000000000000000000001',
+          currentRevisionId:
+            'sha256:1111111111111111111111111111111111111111111111111111111111111111',
+          selectedRevision: {
+            key,
+            revisionId: 'sha256:1111111111111111111111111111111111111111111111111111111111111111',
+            predecessorId: null,
+            documentDigest:
+              'sha256:1111111111111111111111111111111111111111111111111111111111111111',
+            documentVersion: 1,
+            schemaVersion: 1,
+            origin: 'publication',
+            removed: false,
+            publishedAt: TIMESTAMP,
+            decisionId: 'dec_1',
+            auditEventId: 'aud_1',
+            reason: null,
+          },
+          document: { apiKey: POISON_SECRET },
+        })
+      ),
+      'config.validate': vi.fn(),
+      'config.apply': vi.fn(),
+      'config.bundle-apply': vi.fn(),
       'provider-subscription.provider-list': vi.fn().mockResolvedValue(PROVIDERS),
       'provider-subscription.account-list': vi
         .fn()
@@ -1970,7 +2012,7 @@ describe('General settings (board 10)', () => {
     expect(
       screen.queryByRole('heading', { name: 'Diagnostics', level: 2 })
     ).not.toBeInTheDocument();
-    expect(client.operations['runtime.file-list']).not.toHaveBeenCalled();
+    expect(client.operations['config.list']).not.toHaveBeenCalled();
     expect(client.operations['diagnostics.app']).not.toHaveBeenCalled();
     expect(screen.getByRole('link', { name: /Appearance/i })).toHaveAttribute(
       'href',
@@ -2019,7 +2061,7 @@ describe('General settings (board 10)', () => {
         expectedRevision: configured.revision,
       })
     );
-    expect(client.operations['runtime.file-list']).not.toHaveBeenCalled();
+    expect(client.operations['config.list']).not.toHaveBeenCalled();
   });
 
   it('shows a skeleton while workspace settings load', async () => {

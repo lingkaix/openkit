@@ -20,7 +20,6 @@ import {
 import { ApiCallError, type CoreClient, createRequestId } from '@openkit/core-client';
 import { compareCodeUnits, isRecord, isSealedTurnTerminal } from '@openkit/protocol';
 import { useMutation, useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
-import { type ParseError, parse } from 'jsonc-parser';
 import { type FormEvent, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useConnection, useCoreClient } from '../../app/core-client';
@@ -62,6 +61,7 @@ import {
   type ConfigurationCandidate,
   PreUpdatePolicyConfigurationCandidateSchema,
 } from './AdministrationConfigurationReview';
+import { serverConfigKey } from './config-draft';
 
 const administrationKeys = {
   access: ['settings', 'administration', 'access'] as const,
@@ -770,21 +770,24 @@ function EnvironmentPreparation({
   const client = useCoreClient();
   const queryClient = useQueryClient();
   const threads = useThreads(workspaceId);
-  const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
+  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [replaceMode, setReplaceMode] = useState<'later' | 'now'>('later');
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const [prompt, setPrompt] = useState('');
-  const configFiles = useQuery({
-    queryKey: ['settings', 'administration', 'agent-config-files'],
-    queryFn: () => client.operations['runtime.file-list']({}),
+  const agentConfigs = useQuery({
+    queryKey: ['settings', 'administration', 'agent-configs'],
+    queryFn: () =>
+      client.operations['config.list']({
+        scopeKind: 'server',
+        ownerId: 'server',
+        kind: 'agent',
+        includeRemoved: false,
+      }),
     retry: false,
   });
-  const agentFiles = useMemo(
-    () =>
-      (configFiles.data?.files ?? []).filter(
-        (file) => file.kind === 'agent' && file.exists && file.revision
-      ),
-    [configFiles.data?.files]
+  const agents = useMemo(
+    () => (agentConfigs.data?.items ?? []).filter((item) => !item.removed),
+    [agentConfigs.data?.items]
   );
   const replaceableThreads = useMemo(
     () =>
@@ -795,10 +798,10 @@ function EnvironmentPreparation({
   );
 
   useEffect(() => {
-    if (!agentFiles.some((file) => file.id === selectedFileId)) {
-      setSelectedFileId(agentFiles[0]?.id ?? null);
+    if (!agents.some((item) => item.key.instanceId === selectedAgentId)) {
+      setSelectedAgentId(agents[0]?.key.instanceId ?? null);
     }
-  }, [agentFiles, selectedFileId]);
+  }, [agents, selectedAgentId]);
 
   useEffect(() => {
     if (!replaceableThreads.some((thread) => thread.id === selectedThreadId)) {
@@ -806,33 +809,45 @@ function EnvironmentPreparation({
     }
   }, [replaceableThreads, selectedThreadId]);
 
-  const configFile = useQuery({
-    queryKey: ['settings', 'administration', 'agent-config-file', selectedFileId],
-    queryFn: () => client.operations['runtime.file-read']({ id: selectedFileId as string }),
-    enabled: Boolean(selectedFileId),
+  const agentConfig = useQuery({
+    queryKey: ['settings', 'administration', 'agent-config', selectedAgentId],
+    queryFn: () =>
+      client.operations['config.read']({
+        key: serverConfigKey('agent', selectedAgentId as string),
+      }),
+    enabled: Boolean(selectedAgentId),
     retry: false,
   });
   const source = useMemo(
-    () => (configFile.data ? readAgentEnvironmentSource(configFile.data.content) : null),
-    [configFile.data]
+    () =>
+      agentConfig.data &&
+      agentConfig.data.selectedRevision &&
+      !agentConfig.data.selectedRevision.removed &&
+      agentConfig.data.document
+        ? readAgentEnvironmentSource(agentConfig.data.document)
+        : null,
+    [agentConfig.data]
   );
+  const agentConfiguration =
+    agentConfig.data?.key.kind === 'agent' &&
+    agentConfig.data.key.instanceId === selectedAgentId &&
+    agentConfig.data.selectedRevision &&
+    !agentConfig.data.selectedRevision.removed &&
+    agentConfig.data.currentRevisionId
+      ? {
+          expectedRevision: agentConfig.data.currentRevisionId,
+          targetGeneration: agentConfig.data.targetGeneration,
+        }
+      : null;
   const replaceNow =
     replaceMode === 'now' && workspaceId && selectedThreadId && prompt.trim()
       ? { prompt: prompt.trim(), threadId: selectedThreadId, workspaceId }
       : null;
   const prepareInput =
-    administrationThreadId &&
-    configFile.data?.file.id === selectedFileId &&
-    configFile.data.file.exists &&
-    configFile.data?.file.kind === 'agent' &&
-    configFile.data.file.revision &&
-    source
+    administrationThreadId && agentConfiguration && source
       ? prepareRequest({
           administrationThreadId,
-          configuration: {
-            expectedRevision: configFile.data.file.revision,
-            fileId: configFile.data.file.id,
-          },
+          configuration: agentConfiguration,
           declaration: source.declaration,
           replaceNow,
           requestId: '00000000-0000-4000-8000-000000000000',
@@ -851,7 +866,10 @@ function EnvironmentPreparation({
         return { accepted };
       }
       const { mode: _mode, ...request } = input;
-      return { recovered: await client.operations['worker-environment.recover'](request) };
+      const recoveredResponse = await client.operations['worker-environment.recover'](request);
+      const recovered = tryPreparedCandidateFromResponse(recoveredResponse);
+      if (!recovered) throw new Error('Recovered candidate confirmation mismatch.');
+      return { recovered };
     },
     onSettled: () => {
       if (administrationWorkspaceId && administrationThreadId) {
@@ -912,6 +930,10 @@ function EnvironmentPreparation({
         threadId: administrationThreadId,
       });
       signal.throwIfAborted();
+      const resolvedCandidate =
+        turn.preparation?.state === 'resolved'
+          ? tryPreparedCandidateFromResponse(turn.preparation.result)
+          : null;
       if (
         turn.id !== accepted.turnId ||
         turn.threadId !== administrationThreadId ||
@@ -920,6 +942,7 @@ function EnvironmentPreparation({
         (receipt && !turn.preparation) ||
         (turn.preparation?.state === 'resolved' &&
           (turn.status !== 'completed' ||
+            !resolvedCandidate ||
             turn.preparation.result.requestId !== requestId ||
             (expectedCandidate &&
               !sameCandidateRef(expectedCandidate, turn.preparation.result.authoredCandidate)))) ||
@@ -930,6 +953,7 @@ function EnvironmentPreparation({
         throw new Error('Preparation observation unavailable.');
       return {
         preparation: turn.preparation,
+        resolvedCandidate,
         running: !isSealedTurnTerminal(turn.status) || turn.preparation?.state === 'pending',
         failureText: recordedFailureText(turn.error, null),
       };
@@ -947,9 +971,9 @@ function EnvironmentPreparation({
   const preparing =
     prepare.isPending ||
     Boolean(accepted && (preparationTurn?.running || (!preparationTurn && !observation.isError)));
-  const resolved = observed?.state === 'resolved' ? observed.result : recovered;
-  const displayedCandidate = resolved
-    ? preparedCandidateFromResponse(resolved)
+  const resolvedCandidate = preparationTurn?.resolvedCandidate ?? recovered;
+  const displayedCandidate = resolvedCandidate
+    ? resolvedCandidate
     : observed?.state === 'recovery-required' &&
         authored &&
         sameCandidateRef(authored.recoverFrom, observed.authoredCandidate)
@@ -1032,19 +1056,22 @@ function EnvironmentPreparation({
               profile.
             </p>
           </div>
-          {configFiles.isError ? (
+          {agentConfigs.isError ? (
             <InlineAlert
-              message="Couldn't load Server Agent configuration files."
-              onRetry={() => void configFiles.refetch()}
+              message="Couldn't load Server Agent configurations."
+              onRetry={() => void agentConfigs.refetch()}
             />
-          ) : agentFiles.length ? (
+          ) : agents.length ? (
             <div className="grid gap-3 md:grid-cols-2">
               <Picker
                 label="Server Agent configuration"
-                items={agentFiles.map((file) => ({ id: file.id, label: file.path }))}
-                selectedKey={selectedFileId}
+                items={agents.map((item) => ({
+                  id: item.key.instanceId,
+                  label: item.key.instanceId,
+                }))}
+                selectedKey={selectedAgentId}
                 isDisabled={preparing}
-                onSelectionChange={(key) => setSelectedFileId(String(key))}
+                onSelectionChange={(key) => setSelectedAgentId(String(key))}
               />
               <Picker
                 label="Activation impact"
@@ -1057,28 +1084,32 @@ function EnvironmentPreparation({
                 onSelectionChange={(key) => setReplaceMode(key === 'now' ? 'now' : 'later')}
               />
             </div>
-          ) : configFiles.isSuccess ? (
+          ) : agentConfigs.isSuccess ? (
             <p className="text-sm text-fg-muted">
               No published Server Agent configuration is available.
             </p>
           ) : (
             <Skeleton lines={2} />
           )}
-          {configFile.isError ? (
+          {agentConfig.isError ? (
             <InlineAlert
               message="Couldn't read the selected Server Agent configuration."
-              onRetry={() => void configFile.refetch()}
+              onRetry={() => void agentConfig.refetch()}
             />
           ) : null}
-          {configFile.isSuccess && !source ? (
+          {agentConfig.isSuccess && !source ? (
             <p role="alert" className="text-sm font-bold text-negative-fg">
-              The selected file does not contain a usable Agent id and runtime image declaration.
+              The selected configuration does not contain a usable Agent id and runtime image
+              declaration.
             </p>
           ) : null}
-          {source && configFile.data?.file.revision ? (
+          {source && agentConfiguration ? (
             <div className="text-xs text-fg-muted">
               <p>Agent {source.agentId}</p>
-              <p className="break-all">Configuration revision {configFile.data.file.revision}</p>
+              <p className="break-all">
+                Configuration revision {agentConfiguration.expectedRevision}
+              </p>
+              <p className="break-all">Target generation {agentConfiguration.targetGeneration}</p>
             </div>
           ) : null}
           {replaceMode === 'now' ? (
@@ -1229,9 +1260,10 @@ function RecoverableCandidateCard({
             <h3 className="font-bold text-fg-strong">Authored candidate needs recovery</h3>
             <StatusLight tone="notice">Recovery required</StatusLight>
           </div>
-          <p className="mt-1 text-sm text-fg">
-            Agent {candidate.details.target.agentId} · configuration{' '}
-            {candidate.details.configuration.fileId}
+          <p className="mt-1 break-all text-sm text-fg">
+            Agent {candidate.details.target.agentId} · configuration revision{' '}
+            {candidate.details.configuration.expectedRevision} · target generation{' '}
+            {candidate.details.configuration.targetGeneration}
           </p>
         </div>
         <Button isDisabled={disabled} aria-describedby={waitDescription} onPress={onRecover}>
@@ -1282,10 +1314,10 @@ function PreparedCandidateReview({
       }),
     onSuccess: (result) => {
       void queryClient.invalidateQueries({
-        queryKey: ['settings', 'administration', 'agent-config-files'],
+        queryKey: ['settings', 'administration', 'agent-configs'],
       });
       void queryClient.invalidateQueries({
-        queryKey: ['settings', 'administration', 'agent-config-file'],
+        queryKey: ['settings', 'administration', 'agent-config'],
       });
       if (result.replaceNow) {
         void queryClient.invalidateQueries({
@@ -1318,8 +1350,8 @@ function PreparedCandidateReview({
                 and profiles
               </p>
               <p className="break-all text-xs text-fg-muted">
-                Configuration {candidate.details.configuration.fileId} at{' '}
-                {candidate.details.configuration.expectedRevision}
+                Configuration revision {candidate.details.configuration.expectedRevision} · target
+                generation {candidate.details.configuration.targetGeneration}
               </p>
             </>
           )}
@@ -1390,10 +1422,8 @@ function CandidateFacts({
         {details.authoredCandidate.artifactVersion} · {details.authoredCandidate.contentDigest}
       </p>
       <p>Agent {details.target.agentId}</p>
-      <p className="break-all">
-        Configuration {details.configuration.fileId} at revision{' '}
-        {details.configuration.expectedRevision}
-      </p>
+      <p className="break-all">Configuration revision {details.configuration.expectedRevision}</p>
+      <p className="break-all">Target generation {details.configuration.targetGeneration}</p>
       <p>
         Image {details.image.digest} · {details.image.platform.os}/
         {details.image.platform.architecture}
@@ -1453,9 +1483,8 @@ function ActivationResultCard({ result }: { result: ActivationResult }) {
     <>
       <p className="text-sm font-bold text-fg-strong">Activation command result</p>
       {result.configuration ? (
-        <p className="text-xs text-fg-muted">
-          Agent configuration {result.configuration.fileId} written at revision{' '}
-          {result.configuration.revision}
+        <p className="break-all text-xs text-fg-muted">
+          Agent configuration written at revision {result.configuration.revision}
         </p>
       ) : (
         <p className="text-xs text-fg-muted">No configuration write was confirmed.</p>
@@ -1775,34 +1804,43 @@ async function discoverAdministrationCandidates(
   return { configuration, environment };
 }
 
-function preparedCandidateFromResponse(
+function tryPreparedCandidateFromResponse(
   response: PrepareWorkerEnvironmentResponse
-): PreparedCandidate {
+): PreparedCandidate | null {
+  const parsed = WorkerEnvironmentResolvedCandidateArtifactSchema.safeParse({
+    affectedStorage: response.affectedStorage,
+    authoredCandidate: response.authoredCandidate,
+    configuration: response.configuration,
+    image: response.image,
+    kind: 'worker-environment-resolved-candidate',
+    replaceNow: response.replaceNow,
+    schemaVersion: 1,
+    target: response.target,
+  });
+  if (!parsed.success) return null;
+  const expectedConfirmation = workerEnvironmentActivationConfirmation({
+    affectedStorage: parsed.data.affectedStorage,
+    configuration: parsed.data.configuration,
+    image: parsed.data.image,
+    replaceNow: parsed.data.replaceNow,
+    resolvedCandidate: response.resolvedCandidate,
+    target: parsed.data.target,
+  });
+  if (response.activationConfirmation !== expectedConfirmation) return null;
   return {
-    activationConfirmation: response.activationConfirmation,
-    details: WorkerEnvironmentResolvedCandidateArtifactSchema.parse({
-      affectedStorage: response.affectedStorage,
-      authoredCandidate: response.authoredCandidate,
-      configuration: response.configuration,
-      image: response.image,
-      kind: 'worker-environment-resolved-candidate',
-      replaceNow: response.replaceNow,
-      schemaVersion: 1,
-      target: response.target,
-    }),
+    activationConfirmation: expectedConfirmation,
+    details: parsed.data,
     kind: 'resolved',
     resolvedCandidate: response.resolvedCandidate,
   };
 }
 
 function readAgentEnvironmentSource(
-  content: string
+  document: Record<string, unknown>
 ): { agentId: string; declaration: unknown } | null {
-  const errors: ParseError[] = [];
-  const parsed: unknown = parse(content, errors, { allowTrailingComma: true });
-  if (errors.length || !isRecord(parsed) || typeof parsed.id !== 'string') return null;
-  if (!isRecord(parsed.runtime) || !Object.hasOwn(parsed.runtime, 'image')) return null;
-  return { agentId: parsed.id, declaration: parsed.runtime.image };
+  if (typeof document.id !== 'string') return null;
+  if (!isRecord(document.runtime) || !Object.hasOwn(document.runtime, 'image')) return null;
+  return { agentId: document.id, declaration: document.runtime.image };
 }
 
 function prepareRequest(
@@ -1814,8 +1852,8 @@ function prepareRequest(
 
 function candidateMatchesInput(candidate: EnvironmentCandidate, input: PrepareInput): boolean {
   return (
-    candidate.details.configuration.fileId === input.configuration.fileId &&
     candidate.details.configuration.expectedRevision === input.configuration.expectedRevision &&
+    candidate.details.configuration.targetGeneration === input.configuration.targetGeneration &&
     candidate.details.target.agentId === input.target.agentId &&
     JSON.stringify(candidate.details.replaceNow) === JSON.stringify(input.replaceNow)
   );
@@ -1824,8 +1862,8 @@ function candidateMatchesInput(candidate: EnvironmentCandidate, input: PrepareIn
 function samePrepareInput(left: PrepareInput, right: PrepareInput): boolean {
   return (
     left.administrationThreadId === right.administrationThreadId &&
-    left.configuration.fileId === right.configuration.fileId &&
     left.configuration.expectedRevision === right.configuration.expectedRevision &&
+    left.configuration.targetGeneration === right.configuration.targetGeneration &&
     left.target.agentId === right.target.agentId &&
     JSON.stringify(left.declaration) === JSON.stringify(right.declaration) &&
     JSON.stringify(left.replaceNow) === JSON.stringify(right.replaceNow)

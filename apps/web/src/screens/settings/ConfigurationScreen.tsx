@@ -1,8 +1,9 @@
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import { ApiCallError } from '@openkit/core-client';
+import { compareCodeUnits } from '@openkit/protocol';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { createScanner } from 'jsonc-parser';
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
-import { Collection, Link, Tree, TreeItem, TreeItemContent } from 'react-aria-components';
+import { Link } from 'react-router-dom';
 import { useCoreClient } from '../../app/core-client';
 import {
   ActionButton,
@@ -19,322 +20,654 @@ import {
   StatusLight,
   Switch,
 } from '../../primitives';
-import { applyConfirmedAgentConnectors, parseAgentConnectorSelection } from './agent-connectors';
-import { useCurrentWorkspaceId, useWorkspaces } from './data';
-import { useFileDraft } from './file-draft';
+import { useCurrentWorkspaceId, useWorkspaces } from '../workspace/data';
+import {
+  applyConfirmedAgentConnectors,
+  editAgentConnectorsInDraft,
+  parseAgentConnectorSelection,
+} from './agent-connectors';
+import {
+  ActivationNotices,
+  type ConfigEntityKey,
+  type ConfigKindId,
+  type ConfigRevisionSummary,
+  type ConfigScopeKind,
+  type ConfigValidateResult,
+  configEntityLabel,
+  configKeyId,
+  configKindLabel,
+  configScopeLabel,
+  SettingsChangeNotices,
+  summarizeActivationHorizons,
+  useConfigDraft,
+  useDraftConfirmation,
+} from './config-draft';
 
-type RuntimeConfigFileList = Awaited<ReturnType<CoreClient['operations']['runtime.file-list']>>;
-type RuntimeConfigFileSummary = RuntimeConfigFileList['files'][number];
-type RuntimeConfigValidation = Awaited<ReturnType<CoreClient['operations']['runtime.validate']>>;
-type RuntimeConfigReload = Awaited<ReturnType<CoreClient['operations']['runtime.reload']>>;
-
-/** One relative-path entry in the authorized configuration tree. */
-interface ConfigTreeNode {
-  id: string;
-  name: string;
-  children: ConfigTreeNode[];
-  file: RuntimeConfigFileSummary | null;
+interface ListedSetting {
+  readonly id: string;
+  readonly key: ConfigEntityKey;
+  readonly label: string;
+  readonly scopeLabel: string;
+  readonly summary: ConfigRevisionSummary;
 }
 
-/** Mutable folder used only while assembling the relative-path tree. */
-interface MutableConfigTreeNode {
-  name: string;
-  children: Map<string, MutableConfigTreeNode>;
-  file: RuntimeConfigFileSummary | null;
+const SCOPE_ORDER: readonly ConfigScopeKind[] = ['server', 'workspace', 'user'];
+const KIND_ORDER: readonly ConfigKindId[] = [
+  'server.runtime',
+  'gateway',
+  'model-presets',
+  'model-catalog',
+  'provider',
+  'subscription',
+  'local-ai',
+  'agent',
+  'internal-roles',
+  'policy',
+  'supply.catalog',
+  'workspace.settings',
+  'workspace.data-sources',
+  'user.preferences',
+];
+
+/**
+ * Standing setting kinds managed through their own dedicated page or operations.
+ * Configuration lists these with a link to the owning page instead of becoming a second raw editor.
+ */
+const DEDICATED_SETTING_OWNERS: Partial<
+  Record<
+    ConfigKindId,
+    {
+      readonly description: string;
+      readonly links: readonly { readonly to: string; readonly label: string }[];
+    }
+  >
+> = {
+  policy: {
+    description:
+      'Policy is managed through its dedicated Policy operations and Administration rather than raw text edits here.',
+    links: [{ to: '/settings/administration', label: 'Open Administration' }],
+  },
+  subscription: {
+    description:
+      'Subscription accounts are managed in Models and providers rather than raw text edits here.',
+    links: [{ to: '/settings/gateway', label: 'Open Models and providers' }],
+  },
+  'local-ai': {
+    description:
+      'Local speech and local small model settings are managed in Models and providers rather than raw text edits here.',
+    links: [{ to: '/settings/gateway', label: 'Open Models and providers' }],
+  },
+  'supply.catalog': {
+    description:
+      'Outside systems and shared MCP servers are managed on their dedicated settings pages rather than raw text edits here.',
+    links: [
+      { to: '/settings/outside-systems', label: 'Open Outside systems' },
+      { to: '/settings/shared-mcp', label: 'Open Shared MCP' },
+    ],
+  },
+  'user.preferences': {
+    description:
+      'Personal preferences are managed in Account and Appearance settings rather than raw text edits here.',
+    links: [
+      { to: '/settings/account', label: 'Open Account' },
+      { to: '/settings/appearance', label: 'Open Appearance' },
+    ],
+  },
+};
+
+function sameConnectorSelection(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((id, index) => id === right[index]);
 }
 
-/** Deployment-admin source editor over the existing unified runtime-config API. */
+/** Deployment-admin settings editor over the S2 configuration operations. */
 export function ConfigurationScreen() {
   const client = useCoreClient();
   const queryClient = useQueryClient();
-  const [filesVisible, setFilesVisible] = useState(true);
+  const workspacesQuery = useWorkspaces();
+  const [listVisible, setListVisible] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const agentConfirmation = useDraftConfirmation();
 
-  const files = useQuery({
-    queryKey: ['settings', 'configuration', 'files'],
-    queryFn: () => client.operations['runtime.file-list']({}),
+  const activeWorkspaces = useMemo(
+    () => (workspacesQuery.data ?? []).filter((workspace) => workspace.status === 'active'),
+    [workspacesQuery.data]
+  );
+
+  const settingsQuery = useQuery({
+    queryKey: [
+      'settings',
+      'configuration',
+      'entities',
+      activeWorkspaces.map((workspace) => workspace.id),
+    ],
+    queryFn: async () => {
+      const serverList = await client.operations['config.list']({
+        scopeKind: 'server',
+        ownerId: 'server',
+        includeRemoved: false,
+      });
+      const items: ListedSetting[] = serverList.items
+        .filter((summary) => !summary.removed)
+        .map((summary) => ({
+          id: configKeyId(summary.key),
+          key: summary.key,
+          label: configEntityLabel(summary.key),
+          scopeLabel: configScopeLabel('server'),
+          summary,
+        }));
+
+      const unavailableWorkspaces: string[] = [];
+      if (activeWorkspaces.length > 0) {
+        const wsResults = await Promise.allSettled(
+          activeWorkspaces.map(async (workspace) => {
+            const listed = await client.operations['config.list']({
+              scopeKind: 'workspace',
+              ownerId: workspace.id,
+              includeRemoved: false,
+            });
+            return listed.items
+              .filter((summary) => !summary.removed)
+              .map((summary) => ({
+                id: configKeyId(summary.key),
+                key: summary.key,
+                label: configEntityLabel(summary.key, workspace.name),
+                scopeLabel: configScopeLabel('workspace'),
+                summary,
+              }));
+          })
+        );
+        for (const [index, result] of wsResults.entries()) {
+          if (result.status === 'fulfilled') items.push(...result.value);
+          else unavailableWorkspaces.push(activeWorkspaces[index]!.name);
+        }
+      }
+
+      items.sort((left, right) => {
+        const scopeDiff =
+          SCOPE_ORDER.indexOf(left.key.scopeKind) - SCOPE_ORDER.indexOf(right.key.scopeKind);
+        if (scopeDiff !== 0) return scopeDiff;
+        const ownerDiff = compareCodeUnits(left.key.ownerId, right.key.ownerId);
+        if (ownerDiff !== 0) return ownerDiff;
+        const kindDiff = KIND_ORDER.indexOf(left.key.kind) - KIND_ORDER.indexOf(right.key.kind);
+        if (kindDiff !== 0) return kindDiff;
+        return compareCodeUnits(left.key.instanceId, right.key.instanceId);
+      });
+      return { targetGeneration: serverList.targetGeneration, items, unavailableWorkspaces };
+    },
     gcTime: 0,
     retry: false,
   });
 
-  useEffect(() => {
-    if (!selectedId) setSelectedId(files.data?.files[0]?.id ?? null);
-  }, [files.data?.files, selectedId]);
+  const listedItems = settingsQuery.data?.items ?? [];
+  const unavailableWorkspaces = settingsQuery.data?.unavailableWorkspaces ?? [];
 
-  const editor = useFileDraft(
+  useEffect(() => {
+    if (!selectedId && listedItems[0]) {
+      setSelectedId(listedItems[0].id);
+    }
+  }, [listedItems, selectedId]);
+
+  const listed = listedItems.find((entry) => entry.id === selectedId) ?? null;
+  const dedicatedOwner = listed ? (DEDICATED_SETTING_OWNERS[listed.key.kind] ?? null) : null;
+  const editor = useConfigDraft(
     client,
-    selectedId,
-    ['settings', 'configuration', 'file', selectedId],
+    dedicatedOwner ? null : (listed?.key ?? null),
+    ['settings', 'configuration', 'entity', dedicatedOwner ? null : selectedId],
     (content) => content,
-    (_, value) => value
+    (_, value) => value,
+    {
+      reason: 'Update standing configuration in Configuration screen',
+      noticeScope: 'configuration',
+      changeSlot: 'configuration',
+    }
   );
-  const { read: file, current, save: saveFile } = editor;
-  const listed = files.data?.files.find((file) => file.id === selectedId);
-  const selectedFile = current?.base.file ?? listed;
+  const { read: setting, current, save: saveSetting } = editor;
+  const selectedKey = dedicatedOwner ? listed!.key : (current?.base.key ?? listed?.key ?? null);
+  const selectedLabel =
+    listed?.label ?? (selectedKey ? configEntityLabel(selectedKey) : 'Configuration');
   const draft = current?.value ?? '';
   // Until the write settles, typing the original text can itself be an edit of the submission.
   const dirty =
-    saveFile.isPending || Boolean(editor.issue) || draft !== (current?.base.content ?? '');
+    !dedicatedOwner &&
+    (saveSetting.isPending || Boolean(editor.issue) || draft !== (current?.base.content ?? ''));
+
   const validateDraft = useMutation({
-    mutationFn: () =>
-      client.operations['runtime.validate']({
-        files: [{ id: selectedId as string, content: draft }],
-        mode: 'safe',
-      }),
+    mutationFn: () => {
+      if (!current) throw new Error('No setting loaded.');
+      return client.operations['config.validate']({
+        key: current.base.key,
+        expectedRevisionId: current.base.currentRevisionId,
+        text: draft,
+        remove: false,
+      });
+    },
   });
+
+  const savedAgentConnectors = useMemo(
+    () =>
+      selectedKey?.kind === 'agent' && current
+        ? parseAgentConnectorSelection(current.base.content)
+        : null,
+    [selectedKey?.kind, current]
+  );
+  const draftAgentConnectors = useMemo(
+    () => (selectedKey?.kind === 'agent' && current ? parseAgentConnectorSelection(draft) : null),
+    [selectedKey?.kind, current, draft]
+  );
+  const agentSelectionUnchanged = Boolean(
+    savedAgentConnectors &&
+      draftAgentConnectors &&
+      savedAgentConnectors.parseable &&
+      draftAgentConnectors.parseable &&
+      savedAgentConnectors.duplicateKeys.length === 0 &&
+      draftAgentConnectors.duplicateKeys.length === 0 &&
+      savedAgentConnectors.hasConnectorsField === draftAgentConnectors.hasConnectorsField &&
+      savedAgentConnectors.confirmed === draftAgentConnectors.confirmed &&
+      sameConnectorSelection(savedAgentConnectors.connectors, draftAgentConnectors.connectors)
+  );
+  const agentConsentMatches = Boolean(
+    selectedKey?.kind === 'agent' &&
+      current &&
+      draftAgentConnectors &&
+      draftAgentConnectors.parseable &&
+      draftAgentConnectors.duplicateKeys.length === 0 &&
+      draftAgentConnectors.confirmed &&
+      agentConfirmation.isConfirmedFor(current.base, draft)
+  );
+  const agentDuplicateKeysBlocked = Boolean(
+    selectedKey?.kind === 'agent' &&
+      current &&
+      !dedicatedOwner &&
+      dirty &&
+      draftAgentConnectors &&
+      draftAgentConnectors.parseable &&
+      draftAgentConnectors.duplicateKeys.length > 0
+  );
+  const agentConfirmationRequired = Boolean(
+    selectedKey?.kind === 'agent' &&
+      current &&
+      !dedicatedOwner &&
+      dirty &&
+      draftAgentConnectors &&
+      draftAgentConnectors.parseable &&
+      draftAgentConnectors.duplicateKeys.length === 0 &&
+      !agentSelectionUnchanged &&
+      !agentConsentMatches
+  );
+
   const validation =
-    validateDraft.data ?? (!dirty || !saveFile.data?.revision ? saveFile.data?.checked : null);
-  const cannotSave = !listed || !dirty || editor.blocked || validateDraft.isPending;
+    validateDraft.data ??
+    (!dirty || !saveSetting.data?.revisionId ? saveSetting.data?.checked : null);
+  const cannotSave =
+    !listed ||
+    !dirty ||
+    editor.blocked ||
+    validateDraft.isPending ||
+    agentDuplicateKeysBlocked ||
+    agentConfirmationRequired;
+
   function save() {
     if (cannotSave) return;
     validateDraft.reset();
     editor.submit(() => {
-      void queryClient.invalidateQueries({ queryKey: ['settings', 'configuration', 'files'] });
-    });
-  }
-  const applyConfiguration = useMutation({
-    mutationFn: () => client.operations['runtime.reload']({ dryRun: false, mode: 'safe' }),
-    onSuccess: () => {
+      agentConfirmation.clear();
+      void queryClient.invalidateQueries({ queryKey: ['settings', 'configuration', 'entities'] });
       void queryClient.invalidateQueries({
         queryKey: ['settings', 'configuration', 'connector-worker-check'],
       });
-    },
-  });
-  const cannotApply = !listed || dirty || editor.blocked || applyConfiguration.isPending;
-  const tree = useMemo(() => buildConfigTree(files.data?.files ?? []), [files.data?.files]);
+    });
+  }
 
-  /** Opens another file only after resolving any unsaved draft. */
-  function selectFile(id: string) {
+  /** Opens another setting only after resolving any unsaved draft. */
+  function selectSetting(id: string) {
     if (id === selectedId) return;
     if (dirty && !window.confirm('Discard the unsaved configuration draft?')) return;
     editor.discard();
+    agentConfirmation.clear();
     validateDraft.reset();
-    applyConfiguration.reset();
     setSelectedId(id);
   }
 
-  const adminDenied = isAdminDenied(files.error);
+  const groupedItems = useMemo(() => {
+    const groups = new Map<ConfigScopeKind, ListedSetting[]>();
+    for (const item of listedItems) {
+      const bucket = groups.get(item.key.scopeKind);
+      if (bucket) bucket.push(item);
+      else groups.set(item.key.scopeKind, [item]);
+    }
+    return SCOPE_ORDER.filter((scope) => groups.has(scope)).map((scope) => ({
+      scope,
+      label: configScopeLabel(scope),
+      items: groups.get(scope) ?? [],
+    }));
+  }, [listedItems]);
+
+  const adminDenied = isAdminDenied(settingsQuery.error);
 
   return (
     <Page className="max-w-[1280px]">
       <PageHeader
         eyebrow="Deployment administration"
         title="Configuration"
-        subtitle="Inspect and edit the JSONC documents that currently configure this OpenKit deployment."
+        subtitle="Inspect and edit the standing settings stored for this OpenKit deployment."
       />
 
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-ok bg-sunken p-3">
         <p className="text-sm text-fg-muted">
           For everyday configuration, use NanoCore’s Server Operation Agent in Administration with
-          permissions you grant. Use this file editor for inspection and careful manual edits.
+          permissions you grant. Use this editor for inspection and careful manual edits.
         </p>
         <Link
-          href="/settings/administration"
+          to="/settings/administration"
           className="rounded-ok text-sm font-bold text-accent-content outline-none hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
         >
           Open Administration
         </Link>
       </div>
 
-      {files.isLoading ? (
+      <SettingsChangeNotices
+        client={client}
+        scope="configuration"
+        onCommitted={(committed) => {
+          void queryClient.invalidateQueries({
+            queryKey: ['settings', 'configuration', 'entities'],
+          });
+          void queryClient.invalidateQueries({
+            queryKey: ['settings', 'configuration', 'connector-worker-check'],
+          });
+          if (committed.change.kind === 'config-write') {
+            for (const entry of committed.change.entries) {
+              void queryClient.invalidateQueries({
+                queryKey: ['settings', 'configuration', 'entity', configKeyId(entry.key)],
+                exact: true,
+              });
+            }
+          }
+        }}
+      />
+
+      {settingsQuery.isLoading ? (
         <Skeleton lines={6} />
-      ) : files.isError && adminDenied ? (
+      ) : settingsQuery.isError && adminDenied ? (
         <EmptyState
           icon="key"
           title="Access denied"
           hint="Deployment configuration requires derived server-admin authority on the signed-in session."
           action={
-            <Button variant="secondary" onPress={() => void files.refetch()}>
+            <Button variant="secondary" onPress={() => void settingsQuery.refetch()}>
               Retry
             </Button>
           }
         />
-      ) : files.isError ? (
+      ) : settingsQuery.isError ? (
         <InlineAlert
           message="Couldn't load deployment configuration."
-          onRetry={() => void files.refetch()}
+          onRetry={() => void settingsQuery.refetch()}
         />
-      ) : files.data?.files.length === 0 && !current ? (
+      ) : listedItems.length === 0 && !current ? (
         <EmptyState
           icon="file"
-          title="No configuration files"
-          hint="NanoCore did not report any authored runtime configuration documents."
+          title="No configuration settings"
+          hint="NanoCore did not report any standing configuration settings."
         />
       ) : (
         <div className="flex min-w-0 flex-col gap-3">
+          {unavailableWorkspaces.length > 0 ? (
+            <InlineAlert
+              variant="notice"
+              message={`Couldn't load settings for ${unavailableWorkspaces.join(', ')}.`}
+              onRetry={() => void settingsQuery.refetch()}
+            />
+          ) : null}
           <div className="flex items-center gap-3">
             <ActionButton
               isQuiet
               size="sm"
-              aria-expanded={filesVisible}
-              aria-controls="configuration-files"
-              onPress={() => setFilesVisible((visible) => !visible)}
+              aria-expanded={listVisible}
+              aria-controls="configuration-settings"
+              onPress={() => setListVisible((visible) => !visible)}
             >
               <Icon name="folder" size="sm" />
-              {filesVisible ? 'Hide files' : 'Show files'}
+              {listVisible ? 'Hide settings' : 'Show settings'}
             </ActionButton>
-            <span className="text-xs text-fg-muted">{files.data?.files.length} files</span>
+            <span className="text-xs text-fg-muted">{listedItems.length} settings</span>
           </div>
           <div
-            className={`grid min-w-0 gap-4 ${filesVisible ? 'grid-cols-1 md:grid-cols-[minmax(0,1fr)_minmax(0,3fr)]' : 'grid-cols-1'}`}
+            className={`grid min-w-0 gap-4 ${listVisible ? 'grid-cols-1 md:grid-cols-[minmax(0,1fr)_minmax(0,3fr)]' : 'grid-cols-1'}`}
           >
-            <div id="configuration-files" hidden={!filesVisible} className="min-w-0 self-start">
+            <div id="configuration-settings" hidden={!listVisible} className="min-w-0 self-start">
               <Card className="min-w-0 p-2">
-                <h2 className="px-2 py-1.5 text-xs font-bold text-fg-muted">Configuration files</h2>
+                <h2 className="px-2 py-1.5 text-xs font-bold text-fg-muted">Settings</h2>
                 <div className="max-h-96 overflow-auto">
-                  <ConfigTree nodes={tree} selectedId={selectedId} onSelect={selectFile} />
+                  <div className="flex flex-col gap-3">
+                    {groupedItems.map((group) => (
+                      <section key={group.scope} aria-label={group.label}>
+                        <h3 className="px-2 py-1 text-xs font-bold text-fg-muted">{group.label}</h3>
+                        <ul className="flex flex-col gap-0.5">
+                          {group.items.map((entry) => {
+                            const isSelected = entry.id === selectedId;
+                            return (
+                              <li key={entry.id}>
+                                <ActionButton
+                                  isQuiet
+                                  size="sm"
+                                  aria-current={isSelected ? 'true' : undefined}
+                                  onPress={() => selectSetting(entry.id)}
+                                  className={`w-full justify-start text-left ${
+                                    isSelected
+                                      ? 'bg-selected font-bold text-accent-content'
+                                      : 'text-fg'
+                                  }`}
+                                >
+                                  <span className="truncate">{entry.label}</span>
+                                </ActionButton>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </section>
+                    ))}
+                  </div>
                 </div>
               </Card>
             </div>
 
             <div className="flex min-w-0 flex-col gap-3">
-              {file.isLoading && !current ? (
-                <Skeleton lines={8} />
-              ) : file.isError ? (
-                <InlineAlert
-                  message="Couldn't load this configuration file."
-                  onRetry={editor.check}
-                />
-              ) : null}
-              {selectedFile && current && !isAdminDenied(file.error) ? (
+              {dedicatedOwner && listed ? (
                 <Card className="flex min-w-0 flex-col gap-3">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <h2 className="break-all font-mono text-sm font-bold text-fg-strong">
-                        {selectedFile.path}
-                      </h2>
-                      <p className="text-xs text-fg-muted">
-                        {selectedFile.kind} · JSON with comments · conflicts are detected
-                      </p>
-                    </div>
-                    <StatusLight tone={dirty ? 'notice' : 'positive'}>
-                      {editor.issue === 'unknown'
-                        ? 'Save unconfirmed'
-                        : saveFile.isPending
-                          ? 'Saving'
-                          : dirty
-                            ? 'Unsaved'
-                            : 'Saved'}
-                    </StatusLight>
+                  <div className="min-w-0">
+                    <h2 className="break-all text-sm font-bold text-fg-strong">{listed.label}</h2>
+                    <p className="text-xs text-fg-muted">
+                      {configKindLabel(listed.key.kind)} · managed on its dedicated page
+                    </p>
                   </div>
-
-                  <JsoncEditor
-                    label={`${selectedFile.path} source`}
-                    value={draft}
-                    onChange={(value) => {
-                      editor.edit(value);
-                      validateDraft.reset();
-                    }}
-                  />
-
-                  {validation ? <ValidationResult result={validation} /> : null}
-                  {validateDraft.isError ? (
-                    <InlineAlert
-                      message="Couldn't validate this draft."
-                      onRetry={() => validateDraft.mutate()}
-                    />
-                  ) : null}
-                  {!listed ? (
-                    <InlineAlert message="This file is no longer listed. Your edits are still here." />
-                  ) : null}
-                  {editor.notice((content) => content)}
-                  {saveFile.isError && !editor.issue ? (
-                    <InlineAlert
-                      message="Couldn't save this configuration file."
-                      onRetry={cannotSave ? undefined : save}
-                    />
-                  ) : null}
-                  {applyConfiguration.isError ? (
-                    <InlineAlert
-                      message="Couldn't apply the saved configuration."
-                      onRetry={cannotApply ? undefined : () => applyConfiguration.mutate()}
-                    />
-                  ) : null}
-                  {applyConfiguration.data ? (
-                    <ReloadResult result={applyConfiguration.data} />
-                  ) : null}
-
-                  <div className="flex flex-wrap justify-end gap-2">
-                    <ActionButton
-                      isQuiet
-                      size="sm"
-                      isDisabled={file.isFetching || saveFile.isPending}
-                      onPress={editor.check}
-                    >
-                      Reload file
-                    </ActionButton>
-                    <ActionButton
-                      isQuiet
-                      size="sm"
-                      isDisabled={!dirty || editor.blocked}
-                      onPress={editor.discard}
-                    >
-                      Reset draft
-                    </ActionButton>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      isDisabled={!selectedId || validateDraft.isPending || saveFile.isPending}
-                      onPress={() => validateDraft.mutate()}
-                    >
-                      Validate draft
-                    </Button>
-                    <Button size="sm" isDisabled={cannotSave} onPress={save}>
-                      Save file
-                    </Button>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      isDisabled={cannotApply}
-                      onPress={() => applyConfiguration.mutate()}
-                    >
-                      Apply saved configuration
-                    </Button>
+                  <p className="text-sm text-fg">{dedicatedOwner.description}</p>
+                  <p className="break-all text-xs text-fg-muted">
+                    Current revision: {listed.summary.revisionId}
+                  </p>
+                  <div className="flex flex-wrap gap-3">
+                    {dedicatedOwner.links.map((link) => (
+                      <Link
+                        key={link.to}
+                        to={link.to}
+                        className="rounded-ok text-sm font-bold text-accent-content outline-none hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
+                      >
+                        {link.label}
+                      </Link>
+                    ))}
                   </div>
                 </Card>
-              ) : null}
-              {selectedFile?.kind === 'agent' && current && !isAdminDenied(file.error) ? (
-                <AgentConnectorsCard
-                  fileId={selectedFile.id}
-                  savedContent={current.base.content}
-                  draft={draft}
-                  dirty={dirty}
-                  disabled={editor.blocked || saveFile.isPending}
-                  onConfirm={(nextContent) => {
-                    editor.edit(nextContent);
-                    validateDraft.reset();
-                  }}
-                />
-              ) : null}
-              {selectedFile ? <SchemaReference kind={selectedFile.kind} /> : null}
+              ) : (
+                <>
+                  {setting.isLoading && !current ? (
+                    <Skeleton lines={8} />
+                  ) : setting.isError ? (
+                    <InlineAlert
+                      message="Couldn't load this configuration setting."
+                      onRetry={editor.check}
+                    />
+                  ) : null}
+                  {selectedKey && current && !isAdminDenied(setting.error) ? (
+                    <Card className="flex min-w-0 flex-col gap-3">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <h2 className="break-all text-sm font-bold text-fg-strong">
+                            {selectedLabel}
+                          </h2>
+                          <p className="text-xs text-fg-muted">
+                            {configKindLabel(selectedKey.kind)} · JSON with comments · conflicts are
+                            detected
+                          </p>
+                        </div>
+                        <StatusLight tone={dirty ? 'notice' : 'positive'}>
+                          {editor.issue === 'unknown'
+                            ? 'Save unconfirmed'
+                            : saveSetting.isPending
+                              ? 'Saving'
+                              : dirty
+                                ? 'Unsaved'
+                                : 'Saved'}
+                        </StatusLight>
+                      </div>
+
+                      <JsoncEditor
+                        label={`${selectedLabel} source`}
+                        value={draft}
+                        onChange={(value) => {
+                          editor.edit(value);
+                          validateDraft.reset();
+                        }}
+                      />
+
+                      {validation ? <ValidationResult result={validation} /> : null}
+                      {validateDraft.isError ? (
+                        <InlineAlert
+                          message="Couldn't validate this draft."
+                          onRetry={() => validateDraft.mutate()}
+                        />
+                      ) : null}
+                      {!listed ? (
+                        <InlineAlert message="This setting is no longer listed. Your edits are still here." />
+                      ) : null}
+                      {editor.notice((content) => content)}
+                      {saveSetting.isError && !editor.issue ? (
+                        <InlineAlert
+                          message="Couldn't save this configuration setting."
+                          onRetry={cannotSave ? undefined : save}
+                        />
+                      ) : null}
+                      {saveSetting.data?.revisionId ? (
+                        <div className="flex flex-col gap-1 rounded-ok bg-positive-bg px-3 py-2 text-xs text-positive-fg">
+                          <p className="font-bold">Configuration saved</p>
+                          <p className="break-all">Revision {saveSetting.data.revisionId}</p>
+                          <ActivationNotices
+                            horizons={saveSetting.data.horizons}
+                            warnings={saveSetting.data.warnings}
+                          />
+                        </div>
+                      ) : null}
+
+                      {agentDuplicateKeysBlocked ? (
+                        <InlineAlert
+                          variant="notice"
+                          message="Fix duplicate outside-systems keys in the draft before saving."
+                        />
+                      ) : agentConfirmationRequired ? (
+                        <InlineAlert
+                          variant="notice"
+                          message="Outside systems changed in this draft. Confirm the listed systems below before saving."
+                        />
+                      ) : null}
+                      <div className="flex flex-wrap justify-end gap-2">
+                        <ActionButton
+                          isQuiet
+                          size="sm"
+                          isDisabled={setting.isFetching || saveSetting.isPending}
+                          onPress={editor.check}
+                        >
+                          Reload setting
+                        </ActionButton>
+                        <ActionButton
+                          isQuiet
+                          size="sm"
+                          isDisabled={!dirty || editor.blocked}
+                          onPress={() => {
+                            editor.discard();
+                            agentConfirmation.clear();
+                          }}
+                        >
+                          Reset draft
+                        </ActionButton>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          isDisabled={
+                            !selectedKey || validateDraft.isPending || saveSetting.isPending
+                          }
+                          onPress={() => validateDraft.mutate()}
+                        >
+                          Validate draft
+                        </Button>
+                        <Button size="sm" isDisabled={cannotSave} onPress={save}>
+                          Save settings
+                        </Button>
+                      </div>
+                    </Card>
+                  ) : null}
+                  {selectedKey?.kind === 'agent' && current && !isAdminDenied(setting.error) ? (
+                    <AgentConnectorsCard
+                      agentInstanceId={selectedKey.instanceId}
+                      savedContent={current.base.content}
+                      draft={draft}
+                      dirty={dirty}
+                      disabled={editor.blocked || saveSetting.isPending}
+                      confirmationRequired={agentConfirmationRequired}
+                      selectionConfirmed={
+                        Boolean(draftAgentConnectors?.confirmed) &&
+                        (agentSelectionUnchanged || agentConsentMatches)
+                      }
+                      onEditDraft={(nextContent) => {
+                        editor.edit(nextContent);
+                        validateDraft.reset();
+                      }}
+                      onConfirm={(nextContent) => {
+                        agentConfirmation.confirm(current.base, nextContent);
+                        editor.edit(nextContent);
+                        validateDraft.reset();
+                      }}
+                    />
+                  ) : null}
+                  {selectedKey ? <SchemaReference kind={selectedKey.kind} /> : null}
+                </>
+              )}
             </div>
           </div>
         </div>
       )}
-
-      <p className="text-xs text-fg-muted">
-        Policy-bearing settings remain in their current server, Agent, Workspace, and data-source
-        documents. A standalone Policy file will appear here only after it has an enforcement-backed
-        runtime owner.
-      </p>
     </Page>
   );
 }
 
-/** Explicit outside-system setup for one Base Agent document without silently rewriting unmarked lists. */
+/** Explicit outside-system setup for one Agent setting without silently rewriting unmarked lists. */
 function AgentConnectorsCard({
-  fileId,
+  agentInstanceId,
   savedContent,
   draft,
   dirty,
   disabled,
+  confirmationRequired,
+  selectionConfirmed,
+  onEditDraft,
   onConfirm,
 }: {
-  fileId: string;
+  agentInstanceId: string;
   savedContent: string;
   draft: string;
   dirty: boolean;
   disabled: boolean;
+  confirmationRequired: boolean;
+  selectionConfirmed: boolean;
+  onEditDraft: (nextContent: string) => void;
   onConfirm: (nextContent: string) => void;
 }) {
   const client = useCoreClient();
@@ -343,13 +676,7 @@ function AgentConnectorsCard({
   const [explicitWorkspaceId, setExplicitWorkspaceId] = useState<string | null>(null);
   const parsed = useMemo(() => parseAgentConnectorSelection(draft), [draft]);
   const savedParsed = useMemo(() => parseAgentConnectorSelection(savedContent), [savedContent]);
-  const activeAgentId = savedParsed.agentId ?? parsed.agentId;
-  const parsedKey = `${fileId}:${parsed.connectors.join(',')}:${parsed.confirmed}`;
-  const [selectionState, setSelectionState] = useState<{
-    key: string;
-    ids: readonly string[];
-  }>(() => ({ key: parsedKey, ids: parsed.connectors }));
-  const chosenIds = selectionState.key === parsedKey ? selectionState.ids : parsed.connectors;
+  const activeAgentId = savedParsed.agentId ?? parsed.agentId ?? agentInstanceId;
 
   const workspaceChoices = useMemo(
     () =>
@@ -385,14 +712,14 @@ function AgentConnectorsCard({
     queryFn: () =>
       client.operations['administration.connector-worker-check']({
         workspaceId: checkWorkspaceId as string,
-        agentId: activeAgentId as string,
+        agentId: activeAgentId,
       }),
     enabled: Boolean(checkWorkspaceId && activeAgentId),
     gcTime: 0,
     retry: false,
   });
 
-  const agentName = parsed.agentLabel ?? fileId;
+  const agentName = parsed.agentLabel ?? agentInstanceId;
   const catalogEntries = connectorsQuery.data?.entries ?? [];
   const workerUsability = useMemo(() => {
     const map = new Map<string, boolean>();
@@ -408,9 +735,15 @@ function AgentConnectorsCard({
       if (!entry.removed) ids.add(entry.id);
     }
     for (const selection of workerCheckQuery.data?.selections ?? []) ids.add(selection.entryId);
-    for (const id of chosenIds) ids.add(id);
+    for (const id of savedParsed.connectors) ids.add(id);
+    for (const id of parsed.connectors) ids.add(id);
     return [...ids];
-  }, [catalogEntries, workerCheckQuery.data?.selections, chosenIds]);
+  }, [
+    catalogEntries,
+    workerCheckQuery.data?.selections,
+    savedParsed.connectors,
+    parsed.connectors,
+  ]);
 
   const unavailableActive = workerCheckQuery.isSuccess
     ? workerCheckQuery.data.selections
@@ -426,18 +759,20 @@ function AgentConnectorsCard({
   const hasUncheckedSelections =
     !hasDuplicates &&
     workerCheckQuery.isSuccess &&
-    (dirty || !parsed.confirmed || chosenIds.some((id) => !workerUsability.has(id)));
+    (dirty || !parsed.confirmed || parsed.connectors.some((id) => !workerUsability.has(id)));
 
   function toggleConnector(id: string, selected: boolean) {
+    if (hasDuplicates) return;
     const next = selected
-      ? [...new Set([...chosenIds, id])]
-      : chosenIds.filter((item) => item !== id);
-    setSelectionState({ key: parsedKey, ids: next });
+      ? [...new Set([...parsed.connectors, id])]
+      : parsed.connectors.filter((item) => item !== id);
+    const nextContent = editAgentConnectorsInDraft(draft, next);
+    if (nextContent !== null) onEditDraft(nextContent);
   }
 
   function confirmSelection() {
     if (hasDuplicates) return;
-    const nextContent = applyConfirmedAgentConnectors(draft, chosenIds);
+    const nextContent = applyConfirmedAgentConnectors(draft, parsed.connectors);
     if (nextContent !== null) onConfirm(nextContent);
   }
 
@@ -453,20 +788,22 @@ function AgentConnectorsCard({
         </div>
         <StatusLight
           tone={
-            !parsed.parseable || hasDuplicates || parsed.unmarked
+            !parsed.parseable || hasDuplicates || confirmationRequired || parsed.unmarked
               ? 'notice'
-              : parsed.confirmed
+              : selectionConfirmed
                 ? 'positive'
                 : 'neutral'
           }
         >
           {!parsed.parseable || hasDuplicates
             ? 'Needs repair'
-            : parsed.unmarked
-              ? 'Not in use'
-              : parsed.confirmed
-                ? 'Confirmed'
-                : 'Not set'}
+            : confirmationRequired
+              ? 'Needs confirmation'
+              : parsed.unmarked
+                ? 'Not in use'
+                : selectionConfirmed
+                  ? 'Confirmed'
+                  : 'Not set'}
         </StatusLight>
       </div>
 
@@ -513,7 +850,7 @@ function AgentConnectorsCard({
         workerCheckNotLoaded ? (
           <InlineAlert
             variant="notice"
-            message="Save and apply this Agent configuration to check which outside systems are available to Workers."
+            message="Save this Agent configuration to check which outside systems are available to Workers."
           />
         ) : workerCheckChanged ? (
           <InlineAlert
@@ -530,10 +867,10 @@ function AgentConnectorsCard({
       ) : null}
 
       {!parsed.parseable ? (
-        <InlineAlert message="Fix JSONC syntax errors in this Agent file before confirming outside systems." />
+        <InlineAlert message="Fix JSONC syntax errors in this Agent setting before confirming outside systems." />
       ) : hasDuplicates ? (
         <InlineAlert
-          message={`This Agent file defines ${parsed.duplicateKeys.join(' and ')} more than once. Remove the duplicate key in the editor before confirming outside systems.`}
+          message={`This Agent setting defines ${parsed.duplicateKeys.join(' and ')} more than once. Remove the duplicate key in the editor before confirming outside systems.`}
         />
       ) : connectorsQuery.isLoading ? (
         <Skeleton lines={3} />
@@ -550,31 +887,30 @@ function AgentConnectorsCard({
             <fieldset className="flex flex-col gap-1.5 border-0 p-0">
               <legend className="text-xs font-bold text-fg-strong">Choose systems</legend>
               {selectableIds.map((id) => {
-                const selected = chosenIds.includes(id);
+                const selected = parsed.connectors.includes(id);
                 const checkedUsable = workerCheckQuery.isSuccess
                   ? workerUsability.get(id)
                   : undefined;
+                const entry = catalogEntries.find((item) => item.id === id);
+                const statusNote =
+                  checkedUsable === true
+                    ? `Available to Workers in ${selectedWorkspaceLabel}`
+                    : checkedUsable === false
+                      ? `Not ready for Workers in ${selectedWorkspaceLabel}`
+                      : entry?.removed
+                        ? 'Removed from outside systems'
+                        : null;
                 return (
                   <div key={id} className="flex flex-wrap items-center justify-between gap-2">
                     <Switch
                       isSelected={selected}
                       isDisabled={disabled}
-                      onChange={(next) => toggleConnector(id, next)}
+                      onChange={(checked) => toggleConnector(id, checked)}
                     >
                       {id}
                     </Switch>
-                    {checkedUsable === true ? (
-                      <StatusLight tone="positive" size="sm">
-                        Available to Workers
-                      </StatusLight>
-                    ) : checkedUsable === false ? (
-                      <StatusLight tone="notice" size="sm">
-                        Unavailable to Workers
-                      </StatusLight>
-                    ) : selected && workerCheckQuery.isSuccess ? (
-                      <StatusLight tone="neutral" size="sm">
-                        Not active yet
-                      </StatusLight>
+                    {statusNote ? (
+                      <span className="text-xs text-fg-muted">{statusNote}</span>
                     ) : null}
                   </div>
                 );
@@ -582,27 +918,22 @@ function AgentConnectorsCard({
             </fieldset>
           )}
 
-          {chosenIds.length === 0 && selectableIds.length > 0 ? (
-            <p className="text-xs text-fg-muted">No systems selected.</p>
-          ) : null}
-
-          {unavailableActive.map((id) => (
+          {unavailableActive.length > 0 ? (
             <InlineAlert
-              key={id}
               variant="notice"
-              message={`${id} is unavailable to Workers${selectedWorkspaceLabel ? ` in ${selectedWorkspaceLabel}` : ''}. Choose another system or remove it before starting ${agentName}.`}
+              message={`Not ready for Workers in ${selectedWorkspaceLabel}: ${unavailableActive.join(', ')}.`}
             />
-          ))}
+          ) : null}
 
           {hasUncheckedSelections ? (
             <p className="text-xs text-fg-muted">
-              Save and apply configuration to check updated selections for Workers.
+              Save this setting to check Worker availability for your updated selection.
             </p>
           ) : null}
 
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="secondary" size="sm" isDisabled={disabled} onPress={confirmSelection}>
-              {chosenIds.length > 0 ? 'Confirm these systems' : 'Confirm no systems'}
+              {parsed.connectors.length > 0 ? 'Confirm these systems' : 'Confirm no systems'}
             </Button>
           </div>
         </>
@@ -611,8 +942,8 @@ function AgentConnectorsCard({
   );
 }
 
-/** Shows the selected file kind's server-owned schema on explicit administrator request. */
-function SchemaReference({ kind }: { kind: RuntimeConfigFileSummary['kind'] }) {
+/** Loads the server-owned JSON Schema on demand through `runtime.schemas` (retained per S2:281 / 11d73d21). */
+function SchemaReference({ kind }: { kind: ConfigKindId }) {
   const client = useCoreClient();
   const [expanded, setExpanded] = useState(false);
   const catalog = useQuery({
@@ -666,104 +997,6 @@ function SchemaReference({ kind }: { kind: RuntimeConfigFileSummary['kind'] }) {
         ) : null}
       </div>
     </Card>
-  );
-}
-
-/** Builds a deterministic folder tree from runtime-config relative paths. */
-function buildConfigTree(files: RuntimeConfigFileSummary[]): ConfigTreeNode[] {
-  const root: MutableConfigTreeNode = { name: '', children: new Map(), file: null };
-  for (const file of files) {
-    let parent = root;
-    for (const part of file.path.split('/')) {
-      let node = parent.children.get(part);
-      if (!node) {
-        node = { name: part, children: new Map(), file: null };
-        parent.children.set(part, node);
-      }
-      parent = node;
-    }
-    parent.file = file;
-  }
-  return freezeTree(root);
-}
-
-/** Converts one mutable tree level into sorted render nodes. */
-function freezeTree(node: MutableConfigTreeNode, parentPath = ''): ConfigTreeNode[] {
-  return [...node.children.values()]
-    .sort((left, right) => {
-      const folderOrder = Number(Boolean(left.file)) - Number(Boolean(right.file));
-      return folderOrder || left.name.localeCompare(right.name);
-    })
-    .map((child) => ({
-      id: child.file?.id ?? `folder:${parentPath}${child.name}`,
-      name: child.name,
-      file: child.file,
-      children: freezeTree(child, `${parentPath}${child.name}/`),
-    }));
-}
-
-/** Renders a React Aria tree with folder expansion, keyboard navigation, and controlled file selection. */
-function ConfigTree({
-  nodes,
-  selectedId,
-  onSelect,
-}: {
-  nodes: ConfigTreeNode[];
-  selectedId: string | null;
-  onSelect: (id: string) => void;
-}) {
-  const entries = nodes.flatMap(function flatten(node): ConfigTreeNode[] {
-    return [node, ...node.children.flatMap(flatten)];
-  });
-  return (
-    <Tree
-      aria-label="Configuration files"
-      items={nodes}
-      defaultExpandedKeys={entries.filter((node) => !node.file).map((node) => node.id)}
-      selectionMode="single"
-      selectedKeys={selectedId ? [selectedId] : []}
-      onSelectionChange={(keys) => {
-        const entry = entries.find((node) => keys !== 'all' && keys.has(node.id));
-        if (entry?.file) onSelect(entry.file.id);
-      }}
-      className="min-w-0 text-xs"
-    >
-      {renderConfigTreeNode}
-    </Tree>
-  );
-}
-
-/** Renders one uniquely keyed folder or file using React Aria's disclosure control. */
-function renderConfigTreeNode(node: ConfigTreeNode): ReactNode {
-  return (
-    <TreeItem
-      id={node.id}
-      textValue={node.name}
-      aria-label={node.name}
-      className="rounded-ok outline-none hover:bg-overlay data-[focus-visible]:outline-2 data-[focus-visible]:outline-solid data-[focus-visible]:outline-offset-2 data-[focus-visible]:outline-focus data-[selected]:bg-selected data-[selected]:font-bold data-[selected]:text-accent-content"
-    >
-      <TreeItemContent>
-        {({ isExpanded, level }) => (
-          <div
-            className="flex min-w-0 items-center gap-2 py-1.5 pr-2"
-            style={{ paddingInlineStart: `calc(${level} * var(--spacing) * 2)` }}
-          >
-            {node.file ? (
-              <Icon name="file" size="sm" />
-            ) : (
-              <ActionButton slot="chevron" isQuiet size="sm" className="shrink-0 px-1">
-                <Icon name={isExpanded ? 'chevron-down' : 'chevron-right'} size="sm" />
-                <Icon name="folder" size="sm" />
-              </ActionButton>
-            )}
-            <span className="truncate" title={node.file?.path ?? node.name}>
-              {node.name}
-            </span>
-          </div>
-        )}
-      </TreeItemContent>
-      <Collection items={node.children}>{renderConfigTreeNode}</Collection>
-    </TreeItem>
   );
 }
 
@@ -849,8 +1082,15 @@ function highlightClass(kind: string): string {
   return 'font-bold text-accent-content';
 }
 
-/** Displays server validation diagnostics and the resulting safe reload plan. */
-function ValidationResult({ result }: { result: RuntimeConfigValidation }) {
+/** Displays server validation diagnostics, extension warnings, and activation horizons. */
+function ValidationResult({ result }: { result: ConfigValidateResult }) {
+  const { summary } = summarizeActivationHorizons(result.horizons);
+  const errorCounts = new Map<string, number>();
+  const keyedErrors = result.errors.map((message) => {
+    const seen = (errorCounts.get(message) ?? 0) + 1;
+    errorCounts.set(message, seen);
+    return { key: `err:${seen}:${message}`, message };
+  });
   return (
     <div
       role="status"
@@ -859,40 +1099,22 @@ function ValidationResult({ result }: { result: RuntimeConfigValidation }) {
       }`}
     >
       <p className="font-bold">{result.valid ? 'Draft is valid' : 'Draft has errors'}</p>
-      {result.diagnostics.map((diagnostic, index) => (
-        <p key={`${diagnostic.code}:${diagnostic.range?.startLine ?? index}`}>
-          {diagnostic.range ? `Line ${diagnostic.range.startLine}: ` : ''}
-          {diagnostic.message}
+      {keyedErrors.map((entry) => (
+        <p key={entry.key}>{entry.message}</p>
+      ))}
+      {result.warnings.map((warning) => (
+        <p key={`warn:${warning.path}:${warning.key}:${warning.message}`}>
+          {warning.path ? `${warning.path}: ` : ''}
+          {warning.message}
         </p>
       ))}
-      {result.valid ? (
-        <p>
-          {result.plan.applied.length + result.plan.deferred.length} live changes ·{' '}
-          {result.plan.requiresRestart.length} restart required
-        </p>
+      {result.unavailableDependents.length > 0 ? (
+        <p>Affected dependents: {result.unavailableDependents.join(', ')}</p>
       ) : null}
-    </div>
-  );
-}
-
-/** Displays the truthful result of applying saved runtime configuration. */
-function ReloadResult({ result }: { result: RuntimeConfigReload }) {
-  const applied = result.status === 'applied';
-  return (
-    <div
-      role="status"
-      className={`rounded-ok px-3 py-2 text-xs ${
-        applied ? 'bg-positive-bg text-positive-fg' : 'bg-notice-bg text-notice-fg'
-      }`}
-    >
-      <p className="font-bold">{applied ? 'Configuration applied' : `Reload ${result.status}`}</p>
-      {result.plan.warnings.map((warning) => (
-        <p key={`${warning.code}:${warning.message}`}>{warning.message}</p>
-      ))}
-      <p>
-        Runtime version {result.runtimeConfig.currentVersion} · {result.plan.requiresRestart.length}{' '}
-        changes require restart
-      </p>
+      {!result.nonLockoutOk ? (
+        <p>This change would remove deployment-admin access and will be refused.</p>
+      ) : null}
+      {result.valid ? <p>{summary}</p> : null}
     </div>
   );
 }

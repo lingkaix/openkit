@@ -1,4 +1,4 @@
-import type { CoreClient } from '@openkit/core-client';
+import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -7,56 +7,43 @@ import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AiInterfaceScreen } from './AiInterfaceScreen';
+import type { ConfigEntityKey } from './config-draft';
 
-const TIMESTAMP = '2026-08-30T00:00:00.000Z';
+const TIMESTAMP = '2026-12-28T00:00:00.000Z';
+const TARGET_GEN = 'sha256:0000000000000000000000000000000000000000000000000000000000000001';
+const REV_1 = 'sha256:1111111111111111111111111111111111111111111111111111111111111111';
+const REV_2 = 'sha256:2222222222222222222222222222222222222222222222222222222222222222';
 
-const SERVER_JSONC = `{
-  "schemaVersion": 1,
-  "mode": "local",
-  "defaults": {
-    // Keep this comment
-    "defaultAgentId": "agent_demo"
-  }
-}
-`;
-
-const GATEWAY_JSONC = `{
-  "schemaVersion": 1,
-  "enabled": true,
-  "requiredFeatures": ["gateway.routing.v1"],
-  "defaultLogicalModelId": "notes",
-  "logicalModels": [
+const GATEWAY_DOC = {
+  schemaVersion: 1,
+  enabled: true,
+  requiredFeatures: ['gateway.routing.v1'],
+  defaultLogicalModelId: 'notes',
+  logicalModels: [
     {
-      "id": "notes",
-      "displayName": "Notes model",
-      "routing": { "strategy": "order" },
-      "contextManagement": [{ "type": "compaction", "compactThreshold": 100000 }],
-      "routes": [
-        { "id": "route-notes-primary", "providerProfileId": "provider_anthropic", "providerModel": "claude-x" },
-        { "id": "route-notes-backup", "providerProfileId": "provider_openai_sub", "providerModel": "gpt-y" },
-        { "id": "route-notes-backup-2", "providerProfileId": "provider_deepseek", "providerModel": "v4" }
-      ]
-    }
-  ]
-}
-`;
-
-const PLAN = {
-  previousVersion: 1,
-  nextVersion: 2,
-  applied: [],
-  deferred: [],
-  requiresRestart: [],
-  rejected: [],
-  warnings: [],
-};
-
-const RUNTIME_CONFIG = {
-  currentVersion: 1,
-  loadedAt: TIMESTAMP,
-  lastReload: null,
-  lastFailedReload: null,
-  pendingRestart: [],
+      id: 'notes',
+      displayName: 'Notes model',
+      routing: { strategy: 'order' },
+      contextManagement: [{ type: 'compaction', compactThreshold: 100000 }],
+      routes: [
+        {
+          id: 'route-notes-primary',
+          providerProfileId: 'provider_anthropic',
+          providerModel: 'claude-x',
+        },
+        {
+          id: 'route-notes-backup',
+          providerProfileId: 'provider_openai_sub',
+          providerModel: 'gpt-y',
+        },
+        {
+          id: 'route-notes-backup-2',
+          providerProfileId: 'provider_deepseek',
+          providerModel: 'v4',
+        },
+      ],
+    },
+  ],
 };
 
 const PROVIDERS = {
@@ -328,15 +315,21 @@ function diagnosticsFixture(
 
 const GATEWAY_DIAGNOSTICS = diagnosticsFixture();
 
-function fileSummary(id: string) {
-  const isGateway = id.includes('gateway');
+function configRevision(key: ConfigEntityKey, revisionId = REV_1) {
+  const version = key.kind === 'provider' ? 2 : 1;
   return {
-    id,
-    kind: isGateway ? ('gateway' as const) : ('server' as const),
-    path: isGateway ? 'gateway.jsonc' : 'server.jsonc',
-    exists: true,
-    revision: 'revision-1',
-    updatedAt: TIMESTAMP,
+    key,
+    revisionId,
+    predecessorId: null,
+    documentDigest: revisionId,
+    documentVersion: version,
+    schemaVersion: version,
+    origin: 'publication' as const,
+    removed: false,
+    publishedAt: TIMESTAMP,
+    decisionId: 'dec_1',
+    auditEventId: 'aud_1',
+    reason: null,
   };
 }
 
@@ -348,8 +341,7 @@ function makeClient(
     operations?: Record<string, unknown>;
   } = {}
 ): CoreClient {
-  let currentServerContent = SERVER_JSONC;
-  let currentGatewayContent = GATEWAY_JSONC;
+  let currentGatewayDoc: Record<string, unknown> = structuredClone(GATEWAY_DOC);
   const accounts = overrides.accounts ?? ACCOUNTS;
 
   return {
@@ -359,43 +351,94 @@ function makeClient(
     app: {},
     operations: {
       'diagnostics.app': vi.fn().mockResolvedValue(overrides.diagnostics ?? GATEWAY_DIAGNOSTICS),
-      'runtime.file-read': vi.fn().mockImplementation((input: { id: string }) => {
-        const isGateway = input.id.includes('gateway');
-        return Promise.resolve({
-          file: fileSummary(input.id),
-          content: isGateway ? currentGatewayContent : currentServerContent,
-        });
-      }),
-      'runtime.validate': vi.fn().mockResolvedValue({
-        valid: true,
-        diagnostics: [],
-        plan: PLAN,
-        runtimeConfig: RUNTIME_CONFIG,
-      }),
-      'runtime.file-update': vi
-        .fn()
-        .mockImplementation((input: { id?: string; kind?: string; content?: string }) => {
-          const isGateway = (input.id ?? '').includes('gateway') || input.kind === 'gateway';
-          if (isGateway) {
-            currentGatewayContent = input.content ?? currentGatewayContent;
-          } else {
-            currentServerContent = input.content ?? currentServerContent;
+      'config.read': vi.fn().mockImplementation(async ({ key }: { key: ConfigEntityKey }) => {
+        if (key.kind === 'gateway') {
+          return {
+            key,
+            targetGeneration: TARGET_GEN,
+            currentRevisionId: REV_1,
+            selectedRevision: configRevision(key, REV_1),
+            document: currentGatewayDoc,
+          };
+        }
+        if (key.kind === 'provider') {
+          const entry = PROVIDER_REGISTRY.find((item) => item.id === key.instanceId);
+          if (!entry) {
+            return {
+              key,
+              targetGeneration: TARGET_GEN,
+              currentRevisionId: null,
+              selectedRevision: null,
+              document: null,
+            };
           }
-          return Promise.resolve({
-            file: fileSummary(input.id ?? 'server.jsonc'),
-            diagnostics: [],
-          });
-        }),
-      'runtime.file-create': vi.fn().mockResolvedValue({
-        file: fileSummary('providers/openrouter.provider.jsonc'),
-        diagnostics: [],
+          return {
+            key,
+            targetGeneration: TARGET_GEN,
+            currentRevisionId: REV_1,
+            selectedRevision: configRevision(key, REV_1),
+            document: {
+              schemaVersion: 2,
+              id: entry.id,
+              displayName: entry.displayName,
+              kind: entry.kind,
+              models: entry.models,
+              credentialSource: {
+                kind: 'vault-key',
+                secretRef: `vault://vault_${entry.id}`,
+              },
+            },
+            providerKeyBinding: {
+              secretRef: `vault://vault_${entry.id}`,
+              state: 'active' as const,
+              materialVersion: 1,
+            },
+          };
+        }
+        return {
+          key,
+          targetGeneration: TARGET_GEN,
+          currentRevisionId: null,
+          selectedRevision: null,
+          document: null,
+        };
       }),
-      'runtime.file-delete': vi.fn().mockResolvedValue(null),
-      'runtime.reload': vi.fn().mockResolvedValue({
-        status: 'applied',
-        plan: PLAN,
-        runtimeConfig: RUNTIME_CONFIG,
-      }),
+      'config.validate': vi.fn().mockImplementation(async ({ key }: { key: ConfigEntityKey }) => ({
+        valid: true,
+        key,
+        targetGeneration: TARGET_GEN,
+        documentDigest: REV_2,
+        warnings: [],
+        horizons: [{ fieldPath: 'logicalModels', horizon: 'turn-admission' as const }],
+        unavailableDependents: [],
+        widening: false,
+        nonLockoutOk: true,
+        errors: [],
+      })),
+      'config.apply': vi
+        .fn()
+        .mockImplementation(
+          async (input: { key: ConfigEntityKey; text: string | null; remove?: boolean }) => {
+            if (input.key.kind === 'gateway' && input.text) {
+              currentGatewayDoc = parse(input.text) as Record<string, unknown>;
+            }
+            return {
+              outcome: 'active' as const,
+              key: input.key,
+              revisionId: REV_2,
+              predecessorId: REV_1,
+              documentDigest: REV_2,
+              removed: Boolean(input.remove),
+              decisionId: 'dec_2',
+              auditEventId: 'aud_2',
+              publishedAt: TIMESTAMP,
+              horizons: [{ fieldPath: 'logicalModels', horizon: 'turn-admission' as const }],
+              warnings: [],
+              replayed: false,
+            };
+          }
+        ),
+      'config.bundle-apply': vi.fn(),
       'provider-subscription.provider-list': vi
         .fn()
         .mockResolvedValue(overrides.providers ?? PROVIDERS),
@@ -632,10 +675,9 @@ describe('Gateway piles', () => {
     expect(within(provider).getByText(/Notes model \(primary\)/)).toBeVisible();
   });
 
-  it('edits the route order without drag and reloads only after Reload configuration', async () => {
+  it('edits the route order without drag and applies atomically through config.apply', async () => {
     const client = makeClient();
-    const update = client.operations['runtime.file-update'] as ReturnType<typeof vi.fn>;
-    const reload = client.operations['runtime.reload'] as ReturnType<typeof vi.fn>;
+    const apply = client.operations['config.apply'] as ReturnType<typeof vi.fn>;
     renderScreen(client);
 
     const card = await screen.findByRole('region', { name: 'Notes model' });
@@ -647,51 +689,50 @@ describe('Gateway piles', () => {
     expect(document.querySelector('[draggable="true"]')).toBeNull();
 
     await userEvent.click(within(dialog).getByRole('button', { name: 'Move up Backup 1' }));
-    await userEvent.click(within(dialog).getAllByRole('button', { name: /save|apply/i })[0]);
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Save routes' }));
 
-    await waitFor(() => expect(update).toHaveBeenCalled());
-    const gatewayWrite = update.mock.calls.find(([input]) =>
-      String((input as { content?: string }).content ?? '').includes('gpt-y')
-    ) as [{ content: string }] | undefined;
+    await waitFor(() => expect(apply).toHaveBeenCalled());
+    const gatewayWrite = apply.mock.calls.find(
+      ([input]) => (input as { key?: ConfigEntityKey }).key?.kind === 'gateway'
+    ) as [{ text: string; expectedRevisionId: string; targetGeneration: string }] | undefined;
     expect(gatewayWrite).toBeDefined();
+    expect(gatewayWrite?.[0].expectedRevisionId).toBe(REV_1);
+    expect(gatewayWrite?.[0].targetGeneration).toBe(TARGET_GEN);
 
-    const parsed = parse(gatewayWrite?.[0].content ?? '') as {
+    const parsed = parse(gatewayWrite?.[0].text ?? '') as {
       logicalModels?: Array<{ id: string; routes: Array<{ id: string }> }>;
-      models?: Array<{ id: string; routes: Array<{ id: string }> }>;
     };
-    const models = parsed.logicalModels ?? parsed.models ?? [];
-    const notes = models.find((model) => model.id === 'notes');
+    const notes = (parsed.logicalModels ?? []).find((model) => model.id === 'notes');
     expect(notes).toBeDefined();
     expect(notes?.routes.map((route) => route.id)).toEqual([
       'route-notes-backup',
       'route-notes-primary',
       'route-notes-backup-2',
     ]);
-    expect(reload).not.toHaveBeenCalled();
-
-    await userEvent.click(screen.getByRole('button', { name: 'Reload configuration' }));
-    await waitFor(() => expect(reload).toHaveBeenCalled());
+    expect(await within(dialog).findByText('Applies to new turns')).toBeVisible();
+    expect(screen.queryByRole('button', { name: /Reload configuration/i })).toBeNull();
   });
 
-  it('keeps reload and restart distinct and does not expose a restart-required button', async () => {
+  it('shows pending restart status from diagnostics without exposing a reload or restart button', async () => {
     renderScreen(
       makeClient({
         diagnostics: diagnosticsFixture({
           pendingRestart: [
             {
-              path: 'gateway.jsonc',
+              path: 'server.runtime',
               category: 'restart-required',
               action: 'requires-restart',
-              summary: 'Gateway routes changed',
+              summary: 'Server listener changed',
             },
           ],
         }),
       })
     );
 
-    const reload = await screen.findByRole('button', { name: 'Reload configuration' });
-    expect(reload).toBeVisible();
-    expect(reload).not.toHaveTextContent(/restart/i);
+    expect(
+      await screen.findByText('Pending restart (last diagnostics read): server.runtime')
+    ).toBeVisible();
+    expect(screen.queryByRole('button', { name: /Reload configuration/i })).toBeNull();
     expect(screen.queryByRole('button', { name: /restart required/i })).toBeNull();
   });
 
@@ -704,18 +745,154 @@ describe('Gateway piles', () => {
     ).toBeVisible();
   });
 
-  it('removes a provider through Remove Provider without rewriting routes', async () => {
-    const client = makeClient();
-    const update = client.operations['runtime.file-update'] as ReturnType<typeof vi.fn>;
+  it('reads exact target before confirmation, rejects concurrent rotation during confirmation without withdrawing the newer key, and requires fresh review', async () => {
+    const user = userEvent.setup();
+    let currentRev = REV_1;
+    let currentKeyVersion = 1;
+    const providerKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'provider_anthropic',
+    };
+    const read = vi.fn().mockImplementation(async ({ key }: { key: ConfigEntityKey }) => {
+      if (key.kind === 'gateway') {
+        return {
+          key,
+          targetGeneration: TARGET_GEN,
+          currentRevisionId: REV_1,
+          selectedRevision: {
+            key,
+            revisionId: REV_1,
+            predecessorId: null,
+            documentDigest: REV_1,
+            documentVersion: 1,
+            schemaVersion: 1,
+            origin: 'publication' as const,
+            removed: false,
+            publishedAt: TIMESTAMP,
+            decisionId: 'dec_1',
+            auditEventId: 'aud_1',
+            reason: null,
+          },
+          document: GATEWAY_DOC,
+        };
+      }
+      return {
+        key,
+        targetGeneration: TARGET_GEN,
+        currentRevisionId: currentRev,
+        selectedRevision: {
+          key,
+          revisionId: currentRev,
+          predecessorId: null,
+          documentDigest: currentRev,
+          documentVersion: 2,
+          schemaVersion: 2,
+          origin: 'publication' as const,
+          removed: false,
+          publishedAt: TIMESTAMP,
+          decisionId: 'dec_1',
+          auditEventId: 'aud_1',
+          reason: null,
+        },
+        document: {
+          schemaVersion: 2,
+          id: key.instanceId,
+          displayName: 'Anthropic',
+          kind: 'direct',
+          models: ['claude-x'],
+          credentialSource: {
+            kind: 'vault-key',
+            secretRef: `vault://vault_${key.instanceId}`,
+          },
+        },
+        providerKeyBinding: {
+          secretRef: `vault://vault_${key.instanceId}`,
+          state: 'active' as const,
+          materialVersion: currentKeyVersion,
+        },
+      };
+    });
+    const apply = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new ApiCallError(409, 'Provider key rotated concurrently.', {
+          code: 'config_revision_conflict',
+        })
+      )
+      .mockResolvedValueOnce({
+        outcome: 'active' as const,
+        key: providerKey,
+        revisionId: `sha256:${'3'.repeat(64)}`,
+        predecessorId: REV_2,
+        documentDigest: `sha256:${'3'.repeat(64)}`,
+        removed: true,
+        decisionId: 'dec_2',
+        auditEventId: 'aud_2',
+        publishedAt: TIMESTAMP,
+        horizons: [{ fieldPath: 'removed', horizon: 'immediate' as const }],
+        warnings: [],
+        externalErasure: { status: 'confirmed' as const, referenceId: 'vault_provider_anthropic' },
+        replayed: false,
+      });
+    const client = makeClient({ operations: { 'config.read': read, 'config.apply': apply } });
+    const confirm = vi.spyOn(window, 'confirm').mockImplementationOnce((message) => {
+      // Simulate another admin rotating the key and advancing revision while the prompt is open.
+      expect(message).toContain(`Revision: ${REV_1}.`);
+      expect(message).toContain('version 1 (vault://vault_provider_anthropic)');
+      currentRev = REV_2;
+      currentKeyVersion = 2;
+      return true;
+    });
     renderScreen(client);
 
     const provider = await screen.findByRole('region', { name: 'Anthropic' });
     expect(within(provider).getByText(/Notes model \(primary\)/)).toBeVisible();
 
-    await userEvent.click(within(provider).getByRole('button', { name: 'Remove Provider' }));
+    await user.click(within(provider).getByRole('button', { name: 'Remove Provider' }));
 
-    const routeWrites = update.mock.calls.filter(([input]) =>
-      String((input as { content?: string }).content ?? '').includes('routes')
+    // Submits ONLY the reviewed v1 snapshot (never rereads v2 behind the person's back).
+    await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
+    expect(apply.mock.calls[0]?.[0]).toMatchObject({
+      key: providerKey,
+      remove: true,
+      text: null,
+      expectedRevisionId: REV_1,
+      expectedProviderKey: {
+        secretRef: 'vault://vault_provider_anthropic',
+        state: 'active',
+        materialVersion: 1,
+      },
+    });
+    expect(
+      await within(provider).findByText(
+        'The provider settings changed or its key is being updated. Reload the provider before removing it.'
+      )
+    ).toBeVisible();
+    // Conflict requires explicit fresh review; does not auto-resubmit v2.
+    expect(apply).toHaveBeenCalledTimes(1);
+
+    confirm.mockImplementationOnce((message) => {
+      expect(message).toContain(`Revision: ${REV_2}.`);
+      expect(message).toContain('version 2 (vault://vault_provider_anthropic)');
+      return true;
+    });
+    await user.click(within(provider).getByRole('button', { name: 'Remove Provider' }));
+    await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+    expect(apply.mock.calls[1]?.[0]).toMatchObject({
+      key: providerKey,
+      remove: true,
+      text: null,
+      expectedRevisionId: REV_2,
+      expectedProviderKey: {
+        secretRef: 'vault://vault_provider_anthropic',
+        state: 'active',
+        materialVersion: 2,
+      },
+    });
+    const routeWrites = apply.mock.calls.filter(
+      ([input]) => (input as { key?: ConfigEntityKey }).key?.kind === 'gateway'
     );
     expect(routeWrites).toHaveLength(0);
   });

@@ -37,6 +37,8 @@ const SECOND_PROJECT = {
 };
 const STORAGE_REF = 'wst_00000000-0000-7000-8000-000000000001';
 const CONFIG_REVISION = `sha256:${'c'.repeat(64)}`;
+const TARGET_GENERATION = `sha256:${'a'.repeat(64)}`;
+const OTHER_TARGET_GENERATION = `sha256:${'1'.repeat(64)}`;
 const ENVIRONMENT = {
   attachmentGeneration: 1,
   contributors: [],
@@ -82,7 +84,7 @@ const CANDIDATE_PAYLOAD = {
   authoredCandidate: AUTHORED_CANDIDATE,
   configuration: {
     expectedRevision: CONFIG_REVISION,
-    fileId: 'agents/codex.agent.jsonc',
+    targetGeneration: TARGET_GENERATION,
   },
   image: {
     digest: `sha256:${'f'.repeat(64)}`,
@@ -273,8 +275,11 @@ function makeClient(
     operations: {
       'credential.list': vi.fn().mockResolvedValue({ items: [], canManageServerCredentials: true }),
       ...app,
-      'runtime.file-list': vi.fn().mockResolvedValue({ files: [] }),
-      'runtime.file-read': vi.fn(),
+      'config.list': vi.fn().mockResolvedValue({
+        targetGeneration: `sha256:${'0'.repeat(64)}`,
+        items: [],
+      }),
+      'config.read': vi.fn(),
       ...operations,
       'thread.list': vi.fn().mockResolvedValue({ items: [] }),
       'thread.read': vi
@@ -936,9 +941,7 @@ describe('Administration', () => {
                     disposition,
                   },
                 ],
-          configuration: established
-            ? { fileId: candidatePayload.configuration.fileId, revision: CONFIG_REVISION }
-            : null,
+          configuration: established ? { revision: CONFIG_REVISION } : null,
           replaceNow: candidatePayload.replaceNow,
           requestId: input.requestId,
           resolvedCandidate: RESOLVED_CANDIDATE,
@@ -990,6 +993,8 @@ describe('Administration', () => {
           `Resolved Artifact ${RESOLVED_CANDIDATE.artifactId} v1 · ${RESOLVED_CANDIDATE.contentDigest}`
         )
       ).not.toHaveLength(0);
+      expect(screen.getAllByText(`Configuration revision ${CONFIG_REVISION}`)).not.toHaveLength(0);
+      expect(screen.getAllByText(`Target generation ${TARGET_GENERATION}`)).not.toHaveLength(0);
       expect(screen.getAllByText('Persistent targets: /workspace, /sandbox')).not.toHaveLength(0);
       expect(
         screen.getAllByText(
@@ -1078,7 +1083,7 @@ describe('Administration', () => {
               affectedStorage: CANDIDATE_PAYLOAD.affectedStorage,
               configuration: {
                 expectedRevision: CONFIG_REVISION,
-                fileId: 'agents/codex.agent.jsonc',
+                targetGeneration: TARGET_GENERATION,
               },
               replaceNow: {
                 prompt: 'Continue from the retained files with the prepared environment.',
@@ -1092,7 +1097,7 @@ describe('Administration', () => {
             authoredCandidate: AUTHORED_CANDIDATE,
             configuration: {
               expectedRevision: CONFIG_REVISION,
-              fileId: 'agents/codex.agent.jsonc',
+              targetGeneration: TARGET_GENERATION,
             },
             image: CANDIDATE_PAYLOAD.image,
             preparedAt: TIMESTAMP,
@@ -1134,16 +1139,26 @@ describe('Administration', () => {
         ),
       },
       {
-        'runtime.file-read': vi.fn().mockResolvedValue({
-          file: {
-            exists: true,
-            id: 'agents/codex.agent.jsonc',
-            kind: 'agent',
-            path: 'agents/codex.agent.jsonc',
-            revision: CONFIG_REVISION,
-            updatedAt: TIMESTAMP,
+        'config.read': vi.fn().mockResolvedValue({
+          key: { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'codex' },
+          targetGeneration: TARGET_GENERATION,
+          currentRevisionId: CONFIG_REVISION,
+          selectedRevision: {
+            key: { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'codex' },
+            revisionId: CONFIG_REVISION,
+            predecessorId: null,
+            documentDigest: CONFIG_REVISION,
+            documentVersion: 2,
+            schemaVersion: 2,
+            origin: 'publication',
+            removed: false,
+            publishedAt: TIMESTAMP,
+            decisionId: 'dec_1',
+            auditEventId: 'aud_1',
+            reason: null,
           },
-          content: JSON.stringify({
+          document: {
+            schemaVersion: 2,
             id: 'codex',
             runtime: {
               image: {
@@ -1152,17 +1167,24 @@ describe('Administration', () => {
                 ref: `sha256:${'f'.repeat(64)}`,
               },
             },
-          }),
+          },
         }),
-        'runtime.file-list': vi.fn().mockResolvedValue({
-          files: [
+        'config.list': vi.fn().mockResolvedValue({
+          targetGeneration: `sha256:${'0'.repeat(64)}`,
+          items: [
             {
-              exists: true,
-              id: 'agents/codex.agent.jsonc',
-              kind: 'agent',
-              path: 'agents/codex.agent.jsonc',
-              revision: CONFIG_REVISION,
-              updatedAt: TIMESTAMP,
+              key: { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'codex' },
+              revisionId: CONFIG_REVISION,
+              predecessorId: null,
+              documentDigest: CONFIG_REVISION,
+              documentVersion: 2,
+              schemaVersion: 2,
+              origin: 'publication',
+              removed: false,
+              publishedAt: TIMESTAMP,
+              decisionId: 'dec_1',
+              auditEventId: 'aud_1',
+              reason: null,
             },
           ],
         }),
@@ -1171,6 +1193,7 @@ describe('Administration', () => {
     renderScreen(client);
 
     expect(await screen.findByText('Agent codex')).toBeInTheDocument();
+    expect(screen.getByText(`Target generation ${TARGET_GENERATION}`)).toBeInTheDocument();
     await user.click(screen.getByLabelText('Activation impact'));
     await user.click(screen.getByRole('option', { name: 'Replace current Thread now' }));
     await user.type(
@@ -1187,7 +1210,7 @@ describe('Administration', () => {
       administrationThreadId: ADMIN_THREAD.id,
       configuration: {
         expectedRevision: CONFIG_REVISION,
-        fileId: 'agents/codex.agent.jsonc',
+        targetGeneration: TARGET_GENERATION,
       },
       declaration: {
         kind: 'reference',
@@ -1203,17 +1226,162 @@ describe('Administration', () => {
       target: { agentId: 'codex', kind: 'agent' },
     });
     expect(await screen.findByText('Prepared environment change')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Review activation' }));
+    const reviewDialog = screen.getByRole('dialog', { name: 'Activate prepared candidate?' });
+    expect(
+      within(reviewDialog).getByText(`Configuration revision ${CONFIG_REVISION}`)
+    ).toBeVisible();
+    expect(within(reviewDialog).getByText(`Target generation ${TARGET_GENERATION}`)).toBeVisible();
+    const expectedConfirmation = workerEnvironmentActivationConfirmation({
+      affectedStorage: CANDIDATE_PAYLOAD.affectedStorage,
+      configuration: {
+        expectedRevision: CONFIG_REVISION,
+        targetGeneration: TARGET_GENERATION,
+      },
+      replaceNow: {
+        prompt: 'Continue from the retained files with the prepared environment.',
+        threadId: 'th_00000000-0000-7661-815f-0101e9c6c0d8',
+        workspaceId: PROJECT.id,
+      },
+      resolvedCandidate: RESOLVED_CANDIDATE,
+      image: CANDIDATE_PAYLOAD.image,
+      target: { agentId: 'codex', kind: 'agent' },
+    });
+    expect(
+      within(reviewDialog).getByText(`Exact confirmation: ${expectedConfirmation}`)
+    ).toBeVisible();
+  });
+
+  it('fails closed when a resolved preparation returns an activationConfirmation bound to a different targetGeneration', async () => {
+    const user = userEvent.setup();
+    const turnId = 'tu_00000000-0000-71df-9e29-90f5b5578e48';
+    let acceptedRequestId: string | undefined;
+    const prepareWorkerEnvironment = vi.fn().mockImplementation((input) => {
+      acceptedRequestId = input.requestId;
+      return Promise.resolve({ turnId, workspaceId: QUICK_CHAT.id });
+    });
+    const activateWorkerEnvironment = vi.fn();
+    const readTurn = vi.fn().mockImplementation((input) =>
+      Promise.resolve({
+        completedAt: TIMESTAMP,
+        configVersion: null,
+        contextPackageDigest: null,
+        durationMs: null,
+        error: null,
+        id: input.turnId,
+        items: [],
+        owner: { kind: 'workspace', workspaceId: QUICK_CHAT.id },
+        preparation: {
+          result: {
+            affectedStorage: [],
+            activationConfirmation: workerEnvironmentActivationConfirmation({
+              affectedStorage: [],
+              configuration: {
+                expectedRevision: CONFIG_REVISION,
+                targetGeneration: OTHER_TARGET_GENERATION,
+              },
+              replaceNow: null,
+              resolvedCandidate: RESOLVED_CANDIDATE,
+              image: CANDIDATE_PAYLOAD.image,
+              target: { agentId: 'codex', kind: 'agent' },
+            }),
+            authoredCandidate: AUTHORED_CANDIDATE,
+            configuration: {
+              expectedRevision: CONFIG_REVISION,
+              targetGeneration: TARGET_GENERATION,
+            },
+            image: CANDIDATE_PAYLOAD.image,
+            preparedAt: TIMESTAMP,
+            replaceNow: null,
+            requestId: acceptedRequestId,
+            resolvedCandidate: RESOLVED_CANDIDATE,
+            target: { agentId: 'codex', kind: 'agent' },
+          },
+          state: 'resolved',
+        },
+        startedAt: TIMESTAMP,
+        status: 'completed',
+        threadId: input.threadId,
+        triggerActor: { id: 'usr_00000000-0000-7000-8000-000000000001', kind: 'user' },
+      })
+    );
+    const agentSummary = {
+      key: {
+        scopeKind: 'server' as const,
+        ownerId: 'server',
+        kind: 'agent' as const,
+        instanceId: 'codex',
+      },
+      revisionId: CONFIG_REVISION,
+      predecessorId: null,
+      documentDigest: CONFIG_REVISION,
+      documentVersion: 2,
+      schemaVersion: 2,
+      origin: 'publication' as const,
+      removed: false,
+      publishedAt: TIMESTAMP,
+      decisionId: 'dec_1',
+      auditEventId: 'aud_1',
+      reason: null,
+    };
+    const client = makeClient(
+      {
+        'worker-environment.activate': activateWorkerEnvironment,
+        'worker-environment.prepare': prepareWorkerEnvironment,
+        'turn.read': readTurn,
+      },
+      { 'thread.list': vi.fn().mockResolvedValue({ items: [ADMIN_THREAD] }) },
+      {
+        'config.list': vi.fn().mockResolvedValue({
+          targetGeneration: `sha256:${'0'.repeat(64)}`,
+          items: [agentSummary],
+        }),
+        'config.read': vi.fn().mockResolvedValue({
+          key: agentSummary.key,
+          targetGeneration: TARGET_GENERATION,
+          currentRevisionId: CONFIG_REVISION,
+          selectedRevision: agentSummary,
+          document: {
+            schemaVersion: 2,
+            id: 'codex',
+            runtime: { image: AUTHORED_PAYLOAD.declaration },
+          },
+        }),
+      }
+    );
+    renderScreen(client);
+
+    await screen.findByText('Agent codex');
+    await user.click(screen.getByRole('button', { name: 'Prepare candidate' }));
+    expect(
+      await screen.findByText(
+        'Preparation outcome unavailable. Could not read the preparation Turn.'
+      )
+    ).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Review activation' })).not.toBeInTheDocument();
+    expect(activateWorkerEnvironment).not.toHaveBeenCalled();
   });
 
   describe('preparing the same Worker environment again', () => {
     const secondTurnId = 'tu_00000000-0000-71df-9e29-90f5b5578e47';
-    const file = {
-      exists: true,
-      id: AUTHORED_PAYLOAD.configuration.fileId,
-      kind: 'agent',
-      path: AUTHORED_PAYLOAD.configuration.fileId,
-      revision: CONFIG_REVISION,
-      updatedAt: TIMESTAMP,
+    const agentSummary = {
+      key: {
+        scopeKind: 'server' as const,
+        ownerId: 'server',
+        kind: 'agent' as const,
+        instanceId: 'codex',
+      },
+      revisionId: CONFIG_REVISION,
+      predecessorId: null,
+      documentDigest: CONFIG_REVISION,
+      documentVersion: 2,
+      schemaVersion: 2,
+      origin: 'publication' as const,
+      removed: false,
+      publishedAt: TIMESTAMP,
+      decisionId: 'dec_1',
+      auditEventId: 'aud_1',
+      reason: null,
     };
     const firstTurn = {
       id: AUTHORED_ITEM.turnId,
@@ -1256,13 +1424,20 @@ describe('Administration', () => {
             body: JSON.stringify({ ...AUTHORED_PAYLOAD, affectedStorage: [], replaceNow: null }),
           },
         })),
-        'runtime.file-list': vi.fn().mockResolvedValue({ files: [file] }),
-        'runtime.file-read': vi.fn().mockResolvedValue({
-          file,
-          content: JSON.stringify({
+        'config.list': vi.fn().mockResolvedValue({
+          targetGeneration: `sha256:${'0'.repeat(64)}`,
+          items: [agentSummary],
+        }),
+        'config.read': vi.fn().mockResolvedValue({
+          key: agentSummary.key,
+          targetGeneration: TARGET_GENERATION,
+          currentRevisionId: CONFIG_REVISION,
+          selectedRevision: agentSummary,
+          document: {
+            schemaVersion: 2,
             id: 'codex',
             runtime: { image: AUTHORED_PAYLOAD.declaration },
-          }),
+          },
         }),
       });
       const { queryClient } = renderScreen(client);

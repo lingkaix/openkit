@@ -33,7 +33,7 @@ function makeClient(
         })
       ),
 
-      'runtime.file-list': vi.fn().mockRejectedValue(
+      'config.list': vi.fn().mockRejectedValue(
         new ApiCallError(403, 'Current deployment administrator authority is required.', {
           code: 'deployment_admin_required',
         })

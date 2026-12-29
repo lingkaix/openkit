@@ -35,7 +35,7 @@ function account(path = '/settings/account') {
     'credential.revoke': vi.fn().mockResolvedValue({ status: 'revoked' }),
     'vault.status': vi.fn().mockRejectedValue(denied),
     'token.my-admin-list': vi.fn().mockResolvedValue({ items: [] }),
-    'runtime.file-list': vi.fn().mockRejectedValue(denied),
+    'config.list': vi.fn().mockRejectedValue(denied),
     'provider-subscription.provider-list': vi.fn().mockRejectedValue(denied),
   };
   const email = {

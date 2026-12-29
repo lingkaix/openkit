@@ -95,6 +95,50 @@ export function parseAgentConnectorSelection(content: string): ParsedAgentConnec
 }
 
 /**
+ * Updates `connectors` directly in the Agent JSONC draft while clearing
+ * `openkit.agent-connectors.v1` so the visible switches and draft text never drift apart
+ * and any edited connector selection requires explicit confirmation before saving.
+ */
+export function editAgentConnectorsInDraft(
+  content: string,
+  selectedIds: readonly string[]
+): string | null {
+  const parsed = parseAgentConnectorSelection(content);
+  if (!parsed.parseable || parsed.duplicateKeys.length > 0) return null;
+  const distinctSelected = distinctStrings(selectedIds);
+  const remainingFeatures = parsed.requiredFeatures.filter(
+    (feature) => feature !== AGENT_CONNECTORS_FEATURE
+  );
+  const formattingOptions = { tabSize: 2, insertSpaces: true };
+  let updated = content;
+  const connectorsEdits = modify(updated, ['connectors'], distinctSelected, {
+    formattingOptions,
+  });
+  updated = applyEdits(updated, connectorsEdits);
+  if (parsed.requiredFeatures.includes(AGENT_CONNECTORS_FEATURE)) {
+    const featuresEdits = modify(
+      updated,
+      ['requiredFeatures'],
+      remainingFeatures.length > 0 ? remainingFeatures : undefined,
+      { formattingOptions }
+    );
+    updated = applyEdits(updated, featuresEdits);
+  }
+
+  const verified = parseAgentConnectorSelection(updated);
+  if (
+    !verified.parseable ||
+    verified.duplicateKeys.length > 0 ||
+    verified.confirmed ||
+    verified.connectors.length !== distinctSelected.length ||
+    verified.connectors.some((entry, index) => entry !== distinctSelected[index])
+  ) {
+    return null;
+  }
+  return updated;
+}
+
+/**
  * Writes the explicitly confirmed connector list (including `[]`) together with
  * `openkit.agent-connectors.v1` in `requiredFeatures`, preserving existing JSONC comments.
  * Refuses ambiguous documents with duplicate decoded `connectors` or `requiredFeatures` keys
