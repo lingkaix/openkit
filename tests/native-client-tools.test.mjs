@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
 // No real network: pinned Linux/x64 clients and a private POSIX helper alias.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -208,6 +209,38 @@ test('normal worker setup exposes only the repo-built canonical helper before wo
     new URL('../packages/worker-shim/dist/credential-helper-cli.js', import.meta.url)
   );
   try {
+    // Vitest starts its workers after global setup resolves. Inspect the environment they inherit.
+    const prepared = spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '--eval',
+        `
+      import assert from 'node:assert/strict';
+      import { accessSync, constants, readlinkSync } from 'node:fs';
+      import { delimiter, join } from 'node:path';
+      import setup from './apps/nanocore/vitest-worker-setup.mjs';
+      await setup();
+      const bin = process.env.PATH.split(delimiter)[0];
+      assert.equal(bin, join(process.env.TMPDIR, 'nanocore-worker', 'bin'));
+      const alias = join(bin, 'docker-credential-openkit');
+      assert.equal(readlinkSync(alias), ${JSON.stringify(cli)});
+      accessSync(alias, constants.X_OK);
+    `,
+      ],
+      { encoding: 'utf8', env: { ...process.env, TMPDIR: root }, timeout: 180000 }
+    );
+    assert.equal(prepared.status, 0, prepared.stderr);
+    assert.equal(prepared.stdout, '');
+    for (const entry of [
+      'index.js',
+      'storage/storage-worker-entry.bundle.mjs',
+      'storage/file-worker-entry.bundle.mjs',
+    ]) {
+      const shipped = readFileSync(join('apps/nanocore/dist', entry));
+      const worker = readFileSync(join(root, 'nanocore-worker/dist', entry));
+      assert.ok(worker.equals(shipped), `workers must use the shipped ${entry}`);
+    }
     prepareNativeCredentialHelper({ root, cli });
     const bin = join(root, 'bin');
     assert.equal(readlinkSync(join(bin, 'docker-credential-openkit')), cli);
