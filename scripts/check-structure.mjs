@@ -340,7 +340,7 @@ function main() {
         const retiredHostPaths = [
           [
             'session/nanocore_session.rs',
-            /\b(?:EFFECT_PATHS|poll_effect_command|submit_effect_result|submit_file_export_result|submit_workspace_collect_result|fetch_image_build_input)\b/u,
+            /\b(?:EFFECT_PATHS|poll_effect_command|submit_effect_result|submit_file_export_result|submit_workspace_collect_result|fetch_image_build_input|OuterSessionEnvelope|OuterSessionState)\b/u,
           ],
           [
             'session/nanocore_session.rs',
@@ -348,6 +348,10 @@ function main() {
           ],
           ['exec_core/host_control.rs', /\bcompute_admission_budget\b/u],
           ['exec_core/kernel.rs', /\b(?:decide_desired_with_budgets|core_remaining_ms)\b/u],
+          [
+            'main.rs',
+            /\b(?:stage_stop_or_check_liveness|submit_stop_before_fault|submit_live_stop)\b/u,
+          ],
         ];
         for (const [file, pattern] of retiredHostPaths) {
           const match = readFileSync(join(REPO_ROOT, hostSource, file), 'utf8').match(pattern);
