@@ -109,6 +109,16 @@ export function validateTestGovernance(root) {
     });
     visit(source, (node) => {
       collectSkipFinding(errors, path, source, node);
+      if (
+        relativePath === 'apps/web/src/screens/workspace/workspace.test.tsx' &&
+        (ts.isStringLiteralLike(node) || ts.isRegularExpressionLiteral(node)) &&
+        /\b(?:agents\/pi\.agent|server)\.jsonc\b/u.test(node.text.replaceAll('\\', '')) &&
+        ancestor(node, isFirstRunGuidance)
+      ) {
+        errors.push(
+          finding(path, source, node, 'check first-run guidance through Server settings')
+        );
+      }
       if (!containerSubject) {
         const runtime = containerRuntimeInvocation(node);
         if (runtime) {
@@ -745,6 +755,14 @@ function ancestor(node, predicate) {
     current = current.parent;
   }
   return null;
+}
+
+/** File names are valid configuration fixtures outside the Web first-run instructions. */
+function isFirstRunGuidance(node) {
+  if (ts.isFunctionDeclaration(node)) return node.name?.text === 'expectWelcome';
+  if (calleeName(node) !== 'describe') return false;
+  const title = node.arguments[0];
+  return title && ts.isStringLiteralLike(title) && /^First run\b/u.test(title.text);
 }
 
 /** Collects one anti-skip finding for a skip, skipIf, or runIf call. */

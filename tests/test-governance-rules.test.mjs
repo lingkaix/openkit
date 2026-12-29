@@ -247,6 +247,29 @@ client.prepare('request UPDATE status');
   }
 });
 
+// apps/web/README.md directs first-run administrators to Server settings.
+test('first-run guidance rejects retired file instructions without banning configuration fixtures', async () => {
+  const { validateTestGovernance } = await loadGovernance();
+  const root = writeFixtureRepo({
+    'apps/web/src/screens/workspace/workspace.test.tsx': String.raw`
+      function expectWelcome() { expect(main).toHaveTextContent('agents/pi.agent.jsonc'); }
+      describe('First run', () => {
+        it('guides administrators', () => expect(main).toHaveTextContent(/set.*server\.jsonc/));
+        it('shows settings', () => expect(main).toHaveTextContent('Server settings'));
+      });
+      it('reads a configuration fixture', () => openFixture('server.jsonc'));
+    `,
+  });
+  try {
+    const errors = validateTestGovernance(root);
+    assert.equal(errors.length, 2);
+    assert.match(errors[0], /:2: .*first-run/);
+    assert.match(errors[1], /:4: .*first-run/);
+  } finally {
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
 // TA-6 requires setup through the configuration owner on running Core.
 for (const name of ['useModelProvider', 'oneWorkerPerSandbox']) {
   test(`NanoCore test support refuses the retired ${name} helper`, async () => {
