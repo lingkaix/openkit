@@ -57,6 +57,11 @@ import {
 import { dailyBackupIsMade } from '../test-support/outside-host.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import {
+  assertUnresolvedChannelRefusal,
+  leaveChannelRefusalUnresolved,
+  recordUnresolvedChannelRefusal,
+} from '../test-support/unresolved-channel-refusal.js';
+import {
   keepChannelRefusalInSql,
   WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
 } from '../workspace/channel-refusal.js';
@@ -1852,10 +1857,9 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
   });
 
   /**
-   * Produces a stored unresolved Channel refusal through real Workspace operations:
-   * backup captured while Channels are allowed, `workspace.update` commits the real refusal
-   * request Audit, `workspace.settings` allows Channels, and the update-completion Audit rows are
-   * removed as damage-class setup so the refusal request remains unresolved in SQLite.
+   * Produces a stored unresolved Channel refusal through real Workspace operations and the shared
+   * marked damage helper, then proves the pending refusal through public Core operations after
+   * restart.
    */
   async function arrangeUnresolvedChannelRefusal() {
     const team = await seedTeam();
@@ -1875,35 +1879,13 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
           administrator.session
         )
       );
-      ok(await core.call('workspace.update', { workspaceId, channels: 'off' }, owner.session));
-      ok(await core.call('workspace.update', { workspaceId, channels: 'on' }, owner.session));
+      await recordUnresolvedChannelRefusal(core, workspaceId, owner.session);
     } finally {
       await core.stop();
     }
-    const wsDb = new Database(
-      workspaceGenerationPath(workspaceLiveDir(dataRoot, workspaceId), workspaceId, 1)
-    );
-    try {
-      const settingsHead = readConfigHeadInTx(
-        toConfigSqlHandle(wsDb),
-        workspaceSettingsKindDescriptor,
-        {
-          scopeKind: 'workspace',
-          ownerId: workspaceId,
-          kind: 'workspace.settings',
-          instanceId: 'default',
-        }
-      );
-      expect(settingsHead?.document?.channels).toBeUndefined();
-      wsDb
-        .prepare(
-          `DELETE FROM audit_events WHERE workspace_id = ? AND action = 'workspace.update.completed'`
-        )
-        .run(workspaceId); // write-time-exception: leave the owner-recorded Channel refusal request unresolved while workspace.settings allows Channels
-    } finally {
-      controlStoreFor(wsDb).closeClean();
-    }
+    await leaveChannelRefusalUnresolved(dataRoot, workspaceId);
     core = await startCore({ dataRoot, mode: 'server' });
+    await assertUnresolvedChannelRefusal(core, workspaceId, owner.session, administrator.session);
     return { team, dataRoot, core, backupId };
   }
 

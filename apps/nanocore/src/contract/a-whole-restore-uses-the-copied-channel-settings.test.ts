@@ -21,6 +21,11 @@ import {
   WEB_ORIGIN,
   walkLiveTree,
 } from '../test-support/core-process.js';
+import {
+  assertUnresolvedChannelRefusal,
+  leaveChannelRefusalUnresolved,
+  recordUnresolvedChannelRefusal,
+} from '../test-support/unresolved-channel-refusal.js';
 
 const NAMES = [
   'Allowed',
@@ -32,6 +37,7 @@ const NAMES = [
 type Name = (typeof NAMES)[number];
 
 let owner: Person;
+let administrator: Person;
 let ids: Record<Name, string>;
 /** A complete backup, and its stopped deployment, which changed after the backup. */
 let made: { readonly dataRoot: string; readonly backupRoot: string };
@@ -69,18 +75,19 @@ const choose = (core: Core, name: Name, channels: 'on' | 'off') =>
 
 beforeAll(async () => {
   const team = await seedTeam();
-  ({ owner } = team);
+  ({ owner, administrator } = team);
   const core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
   const created: [Name, string][] = [];
   for (const name of NAMES)
     created.push([name, ok(await core.call('workspace.create', { name }, owner.session)).id]);
   ids = Object.fromEntries(created) as Record<Name, string>;
   ok(await choose(core, 'Refused in the backup', 'off'));
-  const { backupId } = ok(await core.call('backup.create', {}, team.administrator.session));
+  const { backupId } = ok(await core.call('backup.create', {}, administrator.session));
 
   ok(await choose(core, 'Refused', 'off'));
   ok(await choose(core, 'Refused in the backup', 'on'));
   ok(await choose(core, 'Refused and deleted', 'off'));
+  await recordUnresolvedChannelRefusal(core, ids['Asked to refuse'], owner.session);
   const workspaceId = ids['Refused and deleted'];
   ok(await core.call('workspace.archive', { workspaceId }, owner.session));
   const { items } = ok(await core.call('workspace.list', {}, owner.session));
@@ -99,6 +106,7 @@ beforeAll(async () => {
     )
   );
   await core.stop();
+  await leaveChannelRefusalUnresolved(core.dataRoot, ids['Asked to refuse']);
   made = { dataRoot: core.dataRoot, backupRoot: join(`${core.dataRoot}.backups`, backupId) };
 }, 120_000);
 afterAll(disposeCores);
@@ -184,7 +192,19 @@ async function restore(dataRoot: string, ...options: readonly string[]) {
 // A-STO-124 governs the settings after the connection reset required by A-STO-123.
 describe('the restore of a whole deployment from a backup', () => {
   it('uses the saved Channel settings after later changes and an unfinished refusal', async () => {
-    const { notices, refused, recorded } = await restore(await copyRoot(made.dataRoot));
+    const dataRoot = await copyRoot(made.dataRoot);
+    const before = await startCore({ dataRoot, mode: 'server' });
+    try {
+      await assertUnresolvedChannelRefusal(
+        before,
+        ids['Asked to refuse'],
+        owner.session,
+        administrator.session
+      );
+    } finally {
+      await before.stop();
+    }
+    const { notices, refused, recorded } = await restore(dataRoot);
     expect(refused).toEqual(['Refused in the backup']);
     expect([...notices, ...recorded]).toEqual([]);
   });
