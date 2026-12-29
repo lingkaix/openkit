@@ -29,6 +29,7 @@ import {
 } from '../capability/usage-ledger.js';
 import {
   mcpCallFailure,
+  mcpDeliveryRecorder,
   type WorkerMcpGateway,
   WorkerMcpGatewayCallError,
   type WorkerMcpGatewayServerInput,
@@ -772,14 +773,14 @@ async function verifyLiveToolDefinition(
   gateway: Pick<WorkerMcpGateway, 'listTools'>,
   connection: WorkerMcpGatewayServerInput,
   tool: McpPersonActionTool,
-  recordDelivery: () => Promise<void>
+  recordDelivery: (failure?: WorkerMcpGatewayCallError) => Promise<void>
 ): Promise<void> {
   let live: Awaited<ReturnType<WorkerMcpGateway['listTools']>>;
   try {
     live = await gateway.listTools(connection);
   } catch (error) {
     if (error instanceof WorkerMcpGatewayCallError && error.credentialsMaterialized) {
-      await recordDelivery();
+      await recordDelivery(error);
     }
     throw error;
   }
@@ -913,6 +914,7 @@ async function prepareMcpActionCall(
       };
       await recheckAdmission();
 
+      const recordDelivery = mcpDeliveryRecorder(credentials.delivered);
       const connection: WorkerMcpGatewayServerInput = {
         server,
         workspaceId: input.workspaceId,
@@ -946,7 +948,7 @@ async function prepareMcpActionCall(
             });
           } catch (error) {
             if (error instanceof WorkerMcpGatewayCallError && error.credentialsMaterialized) {
-              await recordDelivery();
+              await recordDelivery(error);
             }
             throw error;
           }

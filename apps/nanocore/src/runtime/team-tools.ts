@@ -13,6 +13,7 @@ import {
   startCapabilityCallOffMain,
 } from '../capability/gateway-storage.js';
 import {
+  mcpDeliveryRecorder,
   type WorkerMcpGateway,
   WorkerMcpGatewayCallError,
   type WorkerMcpGatewayServerInput,
@@ -202,6 +203,7 @@ export function createTeamToolServers(
       };
       // The first request of a new connection carries the credentials already.
       await recheckAdmission();
+      const recordDelivery = mcpDeliveryRecorder(credentials.delivered);
       let result: T;
       try {
         result = await act({
@@ -221,7 +223,7 @@ export function createTeamToolServers(
         });
       } catch (error) {
         if (error instanceof WorkerMcpGatewayCallError && error.credentialsMaterialized)
-          await recordDelivery();
+          await recordDelivery(error);
         throw error;
       }
       // A list from memory sent nothing.

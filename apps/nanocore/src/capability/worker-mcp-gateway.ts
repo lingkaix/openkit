@@ -88,6 +88,29 @@ export function mcpCallFailure(error: unknown, effect: 'read' | 'write') {
   } as const;
 }
 
+/** One opening has one delivery record even when the caller lists and invokes on the same pin. */
+export function mcpDeliveryRecorder(delivered: () => Promise<void>) {
+  let recorded = false;
+  return async (failure?: WorkerMcpGatewayCallError) => {
+    if (recorded) return;
+    try {
+      await delivered();
+      recorded = true;
+    } catch (cause) {
+      throw new WorkerMcpGatewayCallError(
+        'outcome_unknown',
+        'The use of a credential could not be recorded.',
+        503,
+        failure?.upstreamEffect ?? 'unknown',
+        false,
+        true,
+        failure,
+        { cause }
+      );
+    }
+  };
+}
+
 /** Gateway-private credentials resolved for one MCP server connection. */
 export interface WorkerMcpGatewayCredentials {
   /** Unchanged HTTP bearer material; serializable for private session identity, never a provider. */
@@ -253,7 +276,7 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
     input.signal?.addEventListener('abort', forwardCancellation, { once: true });
     const operationInput = { ...input, signal: cancellation.signal };
     const key = workerMcpSessionKey(operationInput);
-    const evidence = new McpExchange();
+    const evidence = new McpExchange(input.server.timeoutMs);
     const pending = this.session(operationInput, evidence);
     let connected = false;
     try {
@@ -364,7 +387,7 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
     input.signal?.addEventListener('abort', forwardCancellation, { once: true });
     const operationInput = { ...input, signal: cancellation.signal };
     const key = workerMcpSessionKey(operationInput);
-    const evidence = new McpExchange();
+    const evidence = new McpExchange(input.server.timeoutMs);
     const pending = this.session(operationInput, evidence);
     let session: WorkerMcpSession;
     try {
@@ -938,6 +961,8 @@ async function closeMcpSession(
       // A diagnostic sink failure cannot turn cleanup into a Tool or Turn failure.
     }
   } finally {
+    // The SDK can still be negotiating and have no transport attached to the client.
+    if (!client.transport) await transport.close();
     await client.close();
   }
 }
@@ -1034,14 +1059,28 @@ class McpHttpResponseTooLargeError extends Error {
 const mcpSend = new AsyncLocalStorage<{
   exchange: McpExchange;
   opening: boolean;
-  signal: AbortSignal | undefined;
+  signal: AbortSignal;
+  active: boolean;
 }>();
 class McpExchange {
+  constructor(private readonly timeoutMs: number) {}
   effect: WorkerMcpUpstreamEffect = 'not-contacted';
   delivered = false;
 
-  run<T>(signal: AbortSignal | undefined, opening: boolean, send: () => Promise<T>) {
-    return mcpSend.run({ exchange: this, opening, signal }, send);
+  async run<T>(signal: AbortSignal | undefined, opening: boolean, send: () => Promise<T>) {
+    const deadline = AbortSignal.timeout(this.timeoutMs);
+    const leg = {
+      exchange: this,
+      opening,
+      signal: signal ? AbortSignal.any([deadline, signal]) : deadline,
+      active: true,
+    };
+    try {
+      return await mcpSend.run(leg, send);
+    } finally {
+      // Legacy SDK timeout can settle without cancelling the fetch that is still waiting for Vault.
+      leg.active = false;
+    }
   }
 
   failure(error: WorkerControlGatewayError | OperationError, cancelled = false) {
@@ -1109,6 +1148,8 @@ function boundedMcpFetch(
       request instanceof Request ? new Request(request, { redirect: 'error' }) : request;
     if (credentialed) await checkBeforeSend(check, signal);
     signal.throwIfAborted();
+    if (method === 'POST' && current && !current.active)
+      throw new DOMException('MCP request ended.', 'AbortError');
     const exchange = method === 'POST' ? current?.exchange : undefined;
     if (exchange && !current?.opening) exchange.effect = 'unknown';
     const response = await fetch(target, { ...init, redirect: 'error', signal });
