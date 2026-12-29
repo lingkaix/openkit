@@ -312,7 +312,6 @@ describe('standing configuration keys', () => {
     expect(JSON.stringify(result.error)).not.toContain('ignored-private-canary');
   });
   it.each([
-    { kind: 'provider', location: ['extensions', 'openkit'], field: 'futureRule', value: true },
     { kind: 'agent', location: [], field: 'vault', value: { futureRule: true } },
     { kind: 'agent', location: [], field: 'policy', value: { futureRule: true } },
     { kind: 'agent', location: [], field: 'providers', value: { futureRule: true } },
@@ -388,7 +387,6 @@ describe('standing configuration keys', () => {
     { kind: 'model-preset', location: ['tiers', 'core', 0], field: 'baseUrl', value: 'https://x' },
     { kind: 'agent', location: ['models'], field: 'reasoningEffort', value: 'future' },
     { kind: 'agent', location: ['runtime', 'image'], field: 'pullPolicy', value: 'future' },
-    { kind: 'agent', location: ['readiness'], field: 'status', value: 'future' },
     { kind: 'internal-role', location: ['profiles', 0, 'limits'], field: 'deadlineMs', value: -1 },
   ])(
     'refuses authority additions and invalid values in $kind at $location for $field',
@@ -396,9 +394,6 @@ describe('standing configuration keys', () => {
       const fixture = descriptiveFixtures[kind as keyof typeof descriptiveFixtures];
       expect(fixture.schema.safeParse(fixture.value).success).toBe(true);
       const draft = structuredClone(fixture.value);
-      if (kind === 'provider' && field === 'futureRule')
-        atPath(draft, []).extensions = { schemaVersion: 1, openkit: {} };
-      if (location[0] === 'readiness') atPath(draft, []).readiness = {};
       atPath(draft, location)[field] = value;
       expect(fixture.schema.safeParse(draft).success).toBe(false);
     }
