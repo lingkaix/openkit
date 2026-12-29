@@ -117,10 +117,6 @@ function makeRuntimeConfigStub(matches = true) {
       return reloads;
     },
     current: () => ({ version: 1 }) as never,
-    reload: async () => {
-      reloads += 1;
-      return { status: 'applied' as const };
-    },
     matchesWorkspaceMcpEntry: () => matches,
   };
 }
