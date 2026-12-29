@@ -279,6 +279,48 @@ it('A-PRT-59: editing an affected card invalidates the entire change, not only t
   expect(recorded(await read())).toEqual(recorded(before));
 });
 
+it('A-PRT-59: revising the Goal intent invalidates a proposed card creation', async () => {
+  const { call, address, read, propose } = await goalTeam();
+  const change = await propose([add('Draw maps')]);
+  expect(change.request.exactIntent.intentRevision).toBe(change.view.goal.intentRevision);
+  ok(
+    await call('goal.intent.revise', {
+      ...address,
+      intent: 'Publish one local guide',
+      expectedRevision: change.view.goal.intentRevision,
+    })
+  );
+  const before = await read();
+  expect(await change.decide('granted')).toMatchObject({
+    status: 409,
+    body: { code: 'goal_request_stale' },
+  });
+  expect(recorded(await read())).toEqual(recorded(before));
+});
+
+it('A-PRT-59: editing the parent invalidates a proposed child card creation', async () => {
+  const { call, address, read, propose } = await goalTeam();
+  const {
+    cards: [{ cardId, revision }],
+  } = ok(await call('goal.card.create', { ...address, description: 'Draw maps' }));
+  const change = await propose([{ ...add('Draw coastal maps'), parentCardId: cardId }]);
+  expect(change.request.exactIntent.affectedCardRevisions).toEqual([{ cardId, revision }]);
+  ok(
+    await call('goal.card.edit', {
+      ...address,
+      cardId,
+      expectedRevision: revision,
+      description: 'Draw inland maps',
+    })
+  );
+  const before = await read();
+  expect(await change.decide('granted')).toMatchObject({
+    status: 409,
+    body: { code: 'goal_request_stale' },
+  });
+  expect(recorded(await read())).toEqual(recorded(before));
+});
+
 it('A-PRT-54: a member can suggest work and leave a note but cannot select, apply or approve it', async () => {
   const { address, member, owner, call, read, restart } = await goalTeam();
   const suggest = (operation: string, input: object) =>
