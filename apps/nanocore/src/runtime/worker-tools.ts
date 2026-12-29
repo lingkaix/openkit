@@ -2032,22 +2032,11 @@ async function endOf(act: () => Promise<CallEnd>): Promise<CallEnd> {
 }
 
 function endFor(error: unknown): CallEnd {
-  if (
-    error instanceof UnknownToolOutcomeError ||
-    (error instanceof WorkerMcpGatewayCallError && error.upstreamEffect === 'unknown')
-  )
-    return unknownOutcome();
   if (error instanceof OperationError || error instanceof WorkerControlGatewayError)
     return ended('failed', error.code, error.message);
   console.warn('A Tool call of a Worker failed.', error);
   return unknownOutcome();
 }
-
-/** Whether a call failed before anything outside of it was used. */
-const isWithoutContact = (error: unknown, { needsRunningTurn }: ToolServer) =>
-  error instanceof WorkerMcpGatewayCallError
-    ? error.upstreamEffect === 'not-contacted'
-    : !needsRunningTurn && error instanceof OperationError;
 
 const unknownOutcome = () =>
   ended(

@@ -1025,8 +1025,6 @@ export async function executeMcpActionRead(
     return { result: jsonResult, externallyInfluenced: true };
   } catch (error) {
     if (recorded) throw error;
-    const isUnknown =
-      error instanceof WorkerMcpGatewayCallError && error.upstreamEffect === 'unknown';
     const isDenied =
       error instanceof OperationError && (error.status === 403 || error.status === 404);
     const status = isUnknown ? 'unknown' : isDenied ? 'denied' : 'failed';
@@ -1138,9 +1136,6 @@ export async function executeMcpActionWrite(
     return { result: jsonResult, externallyInfluenced: true };
   } catch (error) {
     if (finishing) throw error;
-    const definitelyNotContacted =
-      error instanceof WorkerMcpGatewayCallError && error.upstreamEffect === 'not-contacted';
-    const terminalStatus = definitelyNotContacted ? 'failed' : 'unknown';
     const errorCode =
       error instanceof OperationError
         ? error.code
