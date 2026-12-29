@@ -335,9 +335,11 @@ it('records a pause and calls no model', async () => {
   });
   const before = provider.requests.length;
   const root = await copyRoot(team.dataRoot);
+  const setup = await startDay(root);
+  await pauseAgentWork(setup.core, team.administrator, true);
+  await enableSchedule(setup.core);
+  await setup.core.stop();
   const { core } = await startDay(root);
-  await enableSchedule(core);
-  await pauseAgentWork(core, team.administrator, true);
   const deadline = Date.now() + 15_000;
   let paused = false;
   while (Date.now() < deadline) {
