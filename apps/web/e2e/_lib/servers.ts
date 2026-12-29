@@ -1,4 +1,4 @@
-import { type ChildProcessByStdio, spawn } from 'node:child_process';
+import { type ChildProcessByStdio, execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants, lstatSync, statSync } from 'node:fs';
 import { access, mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
@@ -8,7 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import type { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { stripVTControlCharacters } from 'node:util';
+import { promisify, stripVTControlCharacters } from 'node:util';
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import type { Page } from '@playwright/test';
@@ -1082,14 +1082,28 @@ async function readRecordedSourceCommit(identityPath: string): Promise<string | 
   return undefined;
 }
 
+const execFileAsync = promisify(execFile);
+
+function isFailedGitProcessError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const detail = error as NodeJS.ErrnoException & {
+    readonly code?: number | string | undefined;
+    readonly signal?: NodeJS.Signals | null | undefined;
+  };
+  if (typeof detail.code === 'number') return true;
+  if (detail.code === 'ENOENT' || detail.code === 'EACCES' || detail.code === 'ENOTDIR')
+    return true;
+  return typeof detail.signal === 'string';
+}
+
 /**
  * Reads the checkout commit, or undefined for a supported Git-free run. Mirrors the writer's
  * ownership check: rev-parse climbs into an enclosing repository, so only an exact canonical
  * root match is a real checkout of that repository — a nested copy stays unidentified.
  */
 async function readCheckoutCommit(checkoutRoot: string): Promise<string | undefined> {
-  try {
-    const git = async (...args: string[]) => {
+  const git = async (...args: string[]): Promise<string | undefined> => {
+    try {
       const { stdout } = await execFileAsync(
         'git',
         ['-c', `safe.directory=${checkoutRoot}`, ...args],
@@ -1099,16 +1113,16 @@ async function readCheckoutCommit(checkoutRoot: string): Promise<string | undefi
         }
       );
       return stdout.trim();
-    };
-    if (
-      (await realpath(await git('rev-parse', '--show-toplevel'))) !== (await realpath(checkoutRoot))
-    )
-      return undefined;
-    const commit = await git('rev-parse', '--verify', 'HEAD');
-    return /^[0-9a-f]{40}$/.test(commit) ? commit : undefined;
-  } catch {
-    return undefined;
-  }
+    } catch (error) {
+      if (isFailedGitProcessError(error)) return undefined;
+      throw error;
+    }
+  };
+  const topLevel = await git('rev-parse', '--show-toplevel');
+  if (!topLevel) return undefined;
+  if ((await realpath(topLevel)) !== (await realpath(checkoutRoot))) return undefined;
+  const commit = await git('rev-parse', '--verify', 'HEAD');
+  return commit !== undefined && /^[0-9a-f]{40}$/.test(commit) ? commit : undefined;
 }
 
 /**

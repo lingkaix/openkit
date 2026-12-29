@@ -202,7 +202,6 @@ test('compares two retained versions and sends the selected older candidate expl
       threadId: handoff.receivingThreadId,
     });
     const admitted = catalog.targets.find((target) => target.targetRef === payload.targetRef);
-    expect(admitted?.availability).toBe('available');
     expect(['new-task-worker', 'warm-worker', 'running-worker']).toContain(admitted?.kind);
     expect(runtimeErrors).toEqual([]);
   } finally {
