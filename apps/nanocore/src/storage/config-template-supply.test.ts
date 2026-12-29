@@ -1,6 +1,5 @@
 import fs, {
   existsSync,
-  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -11,9 +10,11 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { BootConfigError } from '../config/mode.js';
-import { createRuntimeConfigManager, loadRuntimeConfig } from '../config/runtime-config.js';
-import { ensureConfigTemplateSurface, ensureLayout } from './fs-layout.js';
+import {
+  assertEarlierReleaseRootRefused,
+  legacyMixedServerConfigPath,
+} from '../config/boot-config.js';
+import { ensureLayout, findConfigTemplateFile } from './fs-layout.js';
 
 const roots: string[] = [];
 function freshRoot() {
@@ -25,105 +26,32 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-it('does not publish the layout marker when initial configuration fails', () => {
+it('does not publish the layout marker when initial server directory creation fails and never writes legacy templates', () => {
   const root = freshRoot();
-  const agents = join(root, 'config', 'agents');
-  mkdirSync(join(root, 'config'));
-  writeFileSync(agents, 'not a directory');
+  const serverDir = join(root, 'server');
+  writeFileSync(serverDir, 'not a directory');
   expect(() => ensureLayout(root)).toThrow();
   expect(existsSync(join(root, 'server', 'layout.json'))).toBe(false);
-  rmSync(agents);
+  rmSync(serverDir);
   ensureLayout(root);
-  expect(existsSync(join(agents, 'pi.agent.jsonc'))).toBe(true);
   expect(existsSync(join(root, 'server', 'layout.json'))).toBe(true);
+  expect(existsSync(join(root, 'config', 'server.jsonc'))).toBe(false);
+  expect(readdirSync(join(root, 'config', 'agents'))).toEqual([]);
+  expect(readdirSync(join(root, 'config', 'providers'))).toEqual([]);
 });
 
-it('completes an interrupted first copy and preserves every published file on restart', () => {
+it('withholds the layout marker while initial marker sync fails and publishes it once sync recovers', () => {
   const root = freshRoot();
-  const agents = join(root, 'config', 'agents');
-  const providers = join(root, 'config', 'providers');
-  const snapshot = () =>
-    [agents, providers].flatMap((directory) =>
-      readdirSync(directory)
-        .sort()
-        .map((name) => {
-          const path = join(directory, name);
-          return { path, content: readFileSync(path, 'utf8') };
-        })
-    );
-  ensureConfigTemplateSurface(root);
-  const initial = snapshot();
-  const partial = [
-    join(agents, 'pi.agent.jsonc'),
-    join(providers, 'openrouter-default.provider.jsonc'),
-    join(providers, 'openai-codex-subscription.provider.jsonc.example'),
-  ];
-  for (const path of partial) rmSync(path);
-  expect(existsSync(join(root, 'server', 'layout.json'))).toBe(false);
-  ensureLayout(root);
-  const supplied = snapshot();
-  expect(supplied.map(({ path }) => path)).toEqual(initial.map(({ path }) => path));
-  for (const { path, content } of initial)
-    if (!partial.includes(path)) expect(readFileSync(path, 'utf8') === content).toBe(true);
-  ensureConfigTemplateSurface(root);
-  ensureLayout(root);
-  expect(snapshot()).toEqual(supplied);
-});
-
-it('keeps empty Agent and provider directories empty including examples after initial supply', () => {
-  const root = freshRoot();
-  ensureLayout(root);
-  const directories = ['agents', 'providers'].map((name) => join(root, 'config', name));
-  for (const directory of directories) {
-    const files = readdirSync(directory);
-    expect(files.length).toBeGreaterThan(0);
-    for (const name of files) rmSync(join(directory, name));
-  }
-  ensureConfigTemplateSurface(root);
-  ensureLayout(root);
-  for (const directory of directories) expect(readdirSync(directory)).toEqual([]);
-});
-
-it.each(['team.agent.jsonc', 'pi.agent.jsonc'])(
-  'respects an operator-provided %s on first start',
-  (name) => {
-    const reference = freshRoot();
-    ensureConfigTemplateSurface(reference);
-    const supplied = join(reference, 'config', 'agents');
-    const root = freshRoot();
-    const agents = join(root, 'config', 'agents');
-    mkdirSync(agents, { recursive: true });
-    const authored = join(agents, name);
-    const content = `// Team Agent\n${readFileSync(join(supplied, 'pi.agent.jsonc'), 'utf8')}`;
-    writeFileSync(authored, content);
-    ensureConfigTemplateSurface(root);
-    ensureLayout(root);
-    expect(readdirSync(agents).sort()).toEqual(
-      name === 'team.agent.jsonc' ? [name] : readdirSync(supplied).sort()
-    );
-    expect(readFileSync(authored, 'utf8')).toBe(content);
-    expect(existsSync(join(root, 'config', 'providers', 'openrouter-default.provider.jsonc'))).toBe(
-      true
-    );
-  }
-);
-
-it('withholds the marker while an Agent directory sync fails even after the files are visible', () => {
-  const root = freshRoot();
-  const agents = join(root, 'config', 'agents');
-  const last = join(agents, 'pi.agent.jsonc');
   const marker = join(root, 'server', 'layout.json');
   const sync = fs.fsyncSync;
   const fault = vi.spyOn(fs, 'fsyncSync').mockImplementation((fd) => {
-    if (existsSync(last) && fs.fstatSync(fd).ino === fs.statSync(agents).ino)
-      throw new Error('Agent directory sync failed');
+    if (!existsSync(marker)) throw new Error('Layout marker sync failed');
     sync(fd);
   });
   syncBuiltinESMExports();
   try {
     for (let attempt = 0; attempt < 2; attempt++) {
-      expect(() => ensureLayout(root)).toThrow('Agent directory sync failed');
-      expect(existsSync(last)).toBe(true);
+      expect(() => ensureLayout(root)).toThrow('Layout marker sync failed');
       expect(existsSync(marker)).toBe(false);
     }
   } finally {
@@ -134,73 +62,64 @@ it('withholds the marker while an Agent directory sync fails even after the file
   expect(existsSync(marker)).toBe(true);
 });
 
-it('does not recreate deleted root config files after server/layout.json exists', () => {
+it('preserves the layout marker across restarts with zero legacy files while keeping shipped SQLite default templates resolvable', () => {
   const root = freshRoot();
   ensureLayout(root);
+  const markerPath = join(root, 'server', 'layout.json');
+  const initialMarker = readFileSync(markerPath, 'utf8');
   const configDir = join(root, 'config');
-  const rootFiles = [
+  for (const retired of [
     'server.jsonc',
     'gateway.jsonc',
     'internal-role-profiles.jsonc',
     'model-catalog.jsonc',
-  ] as const;
-  for (const name of rootFiles) {
-    expect(existsSync(join(configDir, name))).toBe(true);
-    rmSync(join(configDir, name));
+    'model-presets.jsonc',
+  ]) {
+    expect(existsSync(join(configDir, retired))).toBe(false);
   }
-  ensureConfigTemplateSurface(root);
+  expect(readdirSync(join(configDir, 'agents'))).toEqual([]);
+  expect(readdirSync(join(configDir, 'providers'))).toEqual([]);
+
+  // Restart layout initialization keeps the exact deployment marker and still plants no legacy files.
   ensureLayout(root);
-  for (const name of rootFiles) {
-    expect(existsSync(join(configDir, name))).toBe(false);
+  expect(readFileSync(markerPath, 'utf8')).toBe(initialMarker);
+  expect(existsSync(legacyMixedServerConfigPath(root))).toBe(false);
+
+  // Shipped default template files remain resolvable for SQLite default seeding.
+  for (const shipped of [
+    'gateway.jsonc',
+    'internal-role-profiles.jsonc',
+    'model-catalog.jsonc',
+    'agents/pi.agent.jsonc',
+    'providers/openrouter-default.provider.jsonc',
+  ]) {
+    const templatePath = findConfigTemplateFile(shipped);
+    expect(templatePath, `Expected shipped SQLite default template ${shipped}`).not.toBeNull();
+    expect(readFileSync(templatePath!, 'utf8').length).toBeGreaterThan(0);
   }
 });
 
-it('fails closed when server.jsonc is absent after initialization and reports other absent root files without recreating them', async () => {
+it('refuses an earlier-release config/server.jsonc marker on an initialized root without mutating layout or marker bytes', () => {
   const root = freshRoot();
   ensureLayout(root);
-  const initialSnapshot = loadRuntimeConfig(root);
-  const manager = createRuntimeConfigManager({ dataRoot: root, initialSnapshot });
+  const markerPath = join(root, 'server', 'layout.json');
+  const markerBefore = readFileSync(markerPath, 'utf8');
+  const legacyPath = legacyMixedServerConfigPath(root);
+  const legacyBytes = '{"schemaVersion":1,"mode":"local"}\n';
+  writeFileSync(legacyPath, legacyBytes, 'utf8');
 
-  // Deleting server.jsonc after layout.json stops boot and rejects reload while keeping live snapshot.
-  const serverPath = join(root, 'config', 'server.jsonc');
-  const savedServer = readFileSync(serverPath, 'utf8');
-  rmSync(serverPath);
-
-  let bootError: unknown;
+  let caught: unknown;
   try {
-    loadRuntimeConfig(root);
+    assertEarlierReleaseRootRefused(root);
   } catch (error) {
-    bootError = error;
+    caught = error;
   }
-  expect(bootError).toBeInstanceOf(BootConfigError);
-  expect((bootError as BootConfigError).code).toBe('missing_server_config');
-  expect((bootError as BootConfigError).message).toContain('DATA_ROOT/config/server.jsonc');
-
-  const failedReload = await manager.reload({ mode: 'safe', dryRun: false });
-  expect(failedReload.status).toBe('failed');
-  expect(manager.current().version).toBe(initialSnapshot.version);
-
-  // Restore server.jsonc and delete the remaining root config files: they stay absent and report diagnostics.
-  writeFileSync(serverPath, savedServer, 'utf8');
-  rmSync(join(root, 'config', 'gateway.jsonc'));
-  rmSync(join(root, 'config', 'internal-role-profiles.jsonc'));
-  rmSync(join(root, 'config', 'model-catalog.jsonc'));
-
-  ensureConfigTemplateSurface(root);
-  expect(existsSync(join(root, 'config', 'gateway.jsonc'))).toBe(false);
-  expect(existsSync(join(root, 'config', 'internal-role-profiles.jsonc'))).toBe(false);
-  expect(existsSync(join(root, 'config', 'model-catalog.jsonc'))).toBe(false);
-
-  const snapshot = loadRuntimeConfig(root);
-  expect(snapshot.gatewayConfig.logicalModels).toEqual([]);
-  expect(snapshot.internalRoleProfiles.profiles).toEqual([]);
-  expect(snapshot.modelCatalog.providers).toEqual({});
-  expect(snapshot.diagnostics.map((entry) => entry.code)).toEqual(
-    expect.arrayContaining([
-      'config.gateway_missing',
-      'config.internal_role_profiles_missing',
-      'config.model_catalog_missing',
-    ])
-  );
-  expect(snapshot.diagnostics.every((entry) => entry.severity === 'warning')).toBe(true);
+  expect(caught).toMatchObject({
+    status: 409,
+    code: 'unconverted_root_requires_stopped_conversion',
+  });
+  expect((caught as Error).message).toMatch(/This Data Root comes from an earlier release/i);
+  expect((caught as Error).message).toMatch(/Nothing was changed/i);
+  expect(readFileSync(markerPath, 'utf8')).toBe(markerBefore);
+  expect(readFileSync(legacyPath, 'utf8')).toBe(legacyBytes);
 });
