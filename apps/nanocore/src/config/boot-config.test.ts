@@ -147,17 +147,10 @@ describe('S2 Boot contract (loadBootConfig)', () => {
 
   it('accepts additional Host identities in Boot and refuses a malformed value', async () => {
     const root = makeRoot();
-    mkdirSync(join(root, 'config'), { recursive: true });
-    mkdirSync(join(root, 'server'), { recursive: true });
-    writeFileSync(
-      join(root, 'server', 'layout.json'),
-      JSON.stringify({ layoutVersion: 1, deploymentId: 'dep_0195f000-0000-7000-8000-000000000003' })
-    );
     const nanohost = {
       bind: { host: '127.0.0.1', port: 4443 },
       rendezvousUrl: 'https://core.example.com',
       identityId: 'nh-1',
-      deploymentId: 'dep_0195f000-0000-7000-8000-000000000003',
       credentialRef: 'nh_cred_1',
       credentialSlots: {
         A: { secretPath: '/etc/openkit/a.sec', companionPath: '/etc/openkit/a.env' },
@@ -191,18 +184,11 @@ describe('S2 Boot contract (loadBootConfig)', () => {
 
   it('reports NanoHost transport drift when additional Host identities change and none when they do not', async () => {
     const root = makeRoot();
-    mkdirSync(join(root, 'config'), { recursive: true });
-    mkdirSync(join(root, 'server'), { recursive: true });
-    writeFileSync(
-      join(root, 'server', 'layout.json'),
-      JSON.stringify({ layoutVersion: 1, deploymentId: 'dep_0195f000-0000-7000-8000-000000000004' })
-    );
     const nanohost = {
       bind: { host: '127.0.0.1', port: 4443 },
       rendezvousUrl: 'https://core.example.com',
       identityId: 'nh-1',
       additionalIdentityIds: ['stand-in-host', 'spare-host'],
-      deploymentId: 'dep_0195f000-0000-7000-8000-000000000004',
       credentialRef: 'nh_cred_1',
       credentialSlots: {
         A: { secretPath: '/etc/openkit/a.sec', companionPath: '/etc/openkit/a.env' },
