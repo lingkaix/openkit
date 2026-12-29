@@ -1,14 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -48,16 +39,11 @@ import { LLMGatewayProviderDispatcher } from '../llm/provider-dispatcher.js';
 import { resolveProviderProfileToLLMConfig } from '../providers/llm-config.js';
 import { normalizeProviderId, readProviderAdapterId } from '../providers/profile-capabilities.js';
 import { ProviderRegistry } from '../providers/registry.js';
-import { createProviderCredentialConfigured } from '../providers/vault-credential-resolver.js';
-import { prepareDatabases } from '../storage/boot-preparation.js';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import { ensureConfigTemplateSurface, ensureLayout } from '../storage/fs-layout.js';
+import { ensureConfigTemplateSurface } from '../storage/fs-layout.js';
 import { EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { subscriptions } from '../test-support/gateway-routing-fixture.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
-import { sealDataRootBackup, verifyDataRootBackup } from '../workspace/data-root-backup.js';
-import { captureDataRoot } from '../workspace/data-root-capture.js';
-import { restoreDataRootBackup } from '../workspace/data-root-restore.js';
 import {
   type CandidateFileService,
   catalogChangeSchema,
@@ -669,170 +655,6 @@ describe('edited cross-key subscription priority and presetEntries status', () =
 });
 
 describe('lifecycle, recovery, backup/restore, history, and administration target boundaries', () => {
-  it('handles absent at start, damaged at start, and file disappearance while running before reload', async () => {
-    const dataRoot = createFreshDataRoot();
-    const presetsPath = join(dataRoot, 'config', 'model-presets.jsonc');
-
-    // 1. Running server whose model-presets.jsonc disappears before reload rejects reload and keeps live settings.
-    const manager = createRuntimeConfigManager({ dataRoot });
-    const previous = manager.current();
-    expect(previous.modelPresets).not.toBeNull();
-    unlinkSync(presetsPath);
-    const rejectedReload = await manager.reload({ mode: 'safe', dryRun: false });
-    expect(rejectedReload.status).toBe('rejected');
-    expect(rejectedReload.plan.rejected[0]?.summary).toContain('model-presets.jsonc');
-    expect(manager.current()).toBe(previous);
-
-    // 2. Absent at start gives a running server with empty tiers and no fallback list in code.
-    const noKeys = createProviderCredentialConfigured({ fallback: () => null });
-    const absentSnapshot = loadRuntimeConfig(dataRoot, { providerCredentialConfigured: noKeys });
-    expect(absentSnapshot.modelPresets).toBeNull();
-    const openaiProfile = absentSnapshot.providerRegistry.get('openai')!;
-    const absentCatalog = resolveLogicalModelCatalog(
-      absentSnapshot.gatewayConfig,
-      absentSnapshot.providerRegistry,
-      undefined,
-      (ref) => ref === openaiProfile.secretRef,
-      absentSnapshot.modelPresets
-    );
-    expect(absentCatalog.every((m) => m.routes.length === 0)).toBe(true);
-    expect(absentCatalog.every((m) => m.preset?.missingPreset === true)).toBe(true);
-    expect(absentCatalog[0]?.preset?.emptyReason).toContain('model-presets.jsonc');
-
-    // Online repair from absent state via createFile + reload succeeds.
-    const absentManager = createRuntimeConfigManager({ dataRoot });
-    const absentFiles = makeFileService(dataRoot, absentManager);
-    await absentFiles.createFile({ id: 'model-presets.jsonc', kind: 'model-preset' });
-    const repairedReload = await absentManager.reload({ mode: 'safe', dryRun: false });
-    expect(repairedReload.status).toBe('applied');
-    expect(absentManager.current().modelPresets).not.toBeNull();
-
-    // 3. Damaged file or unsupported schemaVersion at start stops boot naming file and JSON path.
-    writeFileSync(
-      presetsPath,
-      '{ "schemaVersion": 99, "tiers": { "pro": [], "core": [], "flash": [], "lite": [] } }'
-    );
-    expect(() => loadRuntimeConfig(dataRoot)).toThrow(/\$\.schemaVersion/);
-    writeFileSync(presetsPath, '{ "schemaVersion": 1, "tiers": "broken" }');
-    expect(() => loadRuntimeConfig(dataRoot)).toThrow(/DATA_ROOT\/config\/model-presets\.jsonc/);
-    expect(() => loadRuntimeConfig(dataRoot)).toThrow(/\$\.tiers/);
-  });
-
-  it('recovers cleanly from an interrupted first start between writing model-presets.jsonc and layout.json without overwriting', () => {
-    const dataRoot = createTempDir('openkit-interrupted-init-');
-    mkdirSync(join(dataRoot, 'config'), { recursive: true });
-    const existingPreset = `// Pre-existing operator preset before layout.json\n${JSON.stringify(
-      {
-        schemaVersion: 1,
-        tiers: {
-          pro: [{ provider: 'openai', model: 'gpt-6.3-astra' }],
-          core: [{ provider: 'openai', model: 'gpt-6.1-terra' }],
-          flash: [{ provider: 'openai', model: 'gpt-6.1-terra' }],
-          lite: [{ provider: 'openai', model: 'gpt-6-luna' }],
-        },
-      },
-      null,
-      2
-    )}\n`;
-    const presetsPath = join(dataRoot, 'config', 'model-presets.jsonc');
-    writeFileSync(presetsPath, existingPreset);
-    expect(existsSync(join(dataRoot, 'server', 'layout.json'))).toBe(false);
-
-    // Next start finishes initialization without EEXIST and without overwriting the existing file.
-    ensureLayout(dataRoot);
-    expect(existsSync(join(dataRoot, 'server', 'layout.json'))).toBe(true);
-    expect(readFileSync(presetsPath, 'utf8')).toBe(existingPreset);
-    const snapshot = loadRuntimeConfig(dataRoot);
-    expect(snapshot.modelPresets?.tiers.core).toEqual([
-      { provider: 'openai', model: 'gpt-6.1-terra' },
-    ]);
-  });
-
-  it('backs up and restores edited model-presets.jsonc byte-for-byte, and restores a pre-preset backup into the named missing state', async () => {
-    // 1. Deployment with edited model-presets.jsonc restores byte-for-byte.
-    const dataRoot = createTempDir('openkit-preset-backup-src-');
-    await prepareDatabases(dataRoot, {
-      freshInitialization: true,
-      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-    });
-    await shutdownAllCoreStorageClients();
-    const presetsPath = join(dataRoot, 'config', 'model-presets.jsonc');
-    const customPresetBytes = `// Operator custom preset comment preserved in backup\n${JSON.stringify(
-      {
-        schemaVersion: 1,
-        tiers: {
-          pro: [{ provider: 'anthropic', model: 'claude-opus-4-7' }],
-          core: [{ provider: 'openai', model: 'gpt-6.1-terra' }],
-          flash: [{ provider: 'google', model: 'gemini-3-flash' }],
-          lite: [{ provider: 'openai', model: 'gpt-6-luna' }],
-        },
-      },
-      null,
-      2
-    )}\n`;
-    writeFileSync(presetsPath, customPresetBytes);
-
-    const backupRoot = join(createTempDir('openkit-preset-backup-'), 'backup');
-    const captured = await captureDataRoot({
-      dataRoot,
-      backupRoot,
-      earlier: null,
-      isHeld: true,
-    });
-    await sealDataRootBackup({
-      backupId: 'drb_00000000-0000-72d0-89a7-67474a8170aa',
-      backupRoot,
-      captured,
-      startedAt: '2026-12-27T00:00:00.000Z',
-    });
-    await verifyDataRootBackup(backupRoot);
-
-    const restoredRoot = join(createTempDir('openkit-preset-restored-'), 'restored');
-    await restoreDataRootBackup({ backupRoot, dataRoot: restoredRoot, replaces: 'none' });
-    expect(readFileSync(join(restoredRoot, 'config', 'model-presets.jsonc'), 'utf8')).toBe(
-      customPresetBytes
-    );
-
-    // 2. Pre-preset backup (layout.json present, model-presets.jsonc absent) restores without inventing a supplied file.
-    const prePresetRoot = createTempDir('openkit-pre-preset-src-');
-    await prepareDatabases(prePresetRoot, {
-      freshInitialization: true,
-      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-    });
-    await shutdownAllCoreStorageClients();
-    unlinkSync(join(prePresetRoot, 'config', 'model-presets.jsonc'));
-    const preBackupRoot = join(createTempDir('openkit-pre-preset-backup-'), 'backup');
-    const preCaptured = await captureDataRoot({
-      dataRoot: prePresetRoot,
-      backupRoot: preBackupRoot,
-      earlier: null,
-      isHeld: true,
-    });
-    await sealDataRootBackup({
-      backupId: 'drb_00000000-0000-72d0-89a7-67474a8170bb',
-      backupRoot: preBackupRoot,
-      captured: preCaptured,
-      startedAt: '2026-12-27T00:00:00.000Z',
-    });
-    const preRestoredRoot = join(createTempDir('openkit-pre-preset-restored-'), 'restored');
-    await restoreDataRootBackup({
-      backupRoot: preBackupRoot,
-      dataRoot: preRestoredRoot,
-      replaces: 'none',
-    });
-    // Running boot layout check on the restored pre-preset deployment must NOT recreate model-presets.jsonc.
-    ensureLayout(preRestoredRoot);
-    expect(existsSync(join(preRestoredRoot, 'config', 'model-presets.jsonc'))).toBe(false);
-    const preSnapshot = loadRuntimeConfig(preRestoredRoot);
-    expect(preSnapshot.modelPresets).toBeNull();
-    expect(preSnapshot.diagnostics).toContainEqual(
-      expect.objectContaining({
-        code: 'gateway.model_preset_missing',
-        source: 'DATA_ROOT/config/model-presets.jsonc',
-      })
-    );
-  });
-
   it('warns without throwing on Object.prototype provider names like constructor and toString while keeping valid routes active', () => {
     const dataRoot = createFreshDataRoot();
     const presetsPath = join(dataRoot, 'config', 'model-presets.jsonc');

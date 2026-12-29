@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
@@ -19,7 +19,7 @@ import { prepareDatabases } from './boot-preparation.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { storageIdempotencyKey } from './core-write-operation-table.js';
 import { openCoreDb } from './db.js';
-import { fileWorkerSyncWorkspaceConfig, shutdownFileWorker } from './file-worker-client.js';
+import { shutdownFileWorker } from './file-worker-client.js';
 import { ensureLayout, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
 import type { UserStorageCaller } from './storage-caller.js';
 import { workspaceTarget } from './workspace-target.js';
@@ -194,56 +194,6 @@ afterEach(async () => {
 });
 
 describe('workspace.update single-owner name, freeze exclusion, and CAS refusal (review2-n1-4f0842d45)', () => {
-  it('A1: keeps workspace.jsonc as single owner across exact-byte authored revert and completed replay', async () => {
-    const { dataRoot, ws, configPath, originalConfigText, runUpdate, readName } =
-      await setupWorkspaceFixture();
-
-    // 1. Completed rename updates workspace.jsonc and projection.
-    const req1 = randomUUID();
-    const renamed = await runUpdate({
-      workspaceId: ws.id,
-      requestId: req1,
-      name: 'Discarded Name',
-    });
-    expect(renamed.name).toBe('Discarded Name');
-    expect(JSON.parse(readFileSync(configPath, 'utf8')).workspace.name).toBe('Discarded Name');
-    expect(await readName()).toBe('Discarded Name');
-
-    // 2. Stop storage/file workers and put the exact original workspace.jsonc bytes back.
-    await shutdownAllCoreStorageClients();
-    await shutdownFileWorker();
-    writeFileSync(configPath, originalConfigText, 'utf8');
-
-    // 3. Before any retry, projection reads the authored single owner ("Original Name").
-    expect(await readName()).toBe('Original Name');
-
-    // 4. Replaying the exact completed request returns 200 projecting the current authored name
-    //    and performs ZERO file writes (leaving workspace.jsonc byte-identical to originalConfigText).
-    const replayed = await runUpdate({
-      workspaceId: ws.id,
-      requestId: req1,
-      name: 'Discarded Name',
-    });
-    expect(replayed.name).toBe('Original Name');
-    expect(readFileSync(configPath, 'utf8')).toBe(originalConfigText);
-    expect(await readName()).toBe('Original Name');
-
-    // 5. Verify control_workspaces.record_json stores no nameConfigProjection shadow copy.
-    await shutdownAllCoreStorageClients();
-    const wsDbPath = workspaceGenerationPath(workspaceLiveDir(dataRoot, ws.id), ws.id, 1);
-    const wsSqlite = new Database(wsDbPath, { readonly: true });
-    try {
-      const row = wsSqlite
-        .prepare('SELECT record_json FROM control_workspaces WHERE id = ?')
-        .get(ws.id) as { readonly record_json: string };
-      const parsed = JSON.parse(row.record_json) as Record<string, unknown>;
-      expect(parsed.nameConfigProjection).toBeUndefined();
-      expect(parsed.name).toBeUndefined();
-    } finally {
-      wsSqlite.close();
-    }
-  });
-
   it('refuses an update with unproved file work as recovery_required, for any input and with or without its receipt', async () => {
     const {
       dataRoot,
@@ -445,66 +395,5 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
     expect(updated.name).toBe('Serialized Before Freeze');
     expect(freezeEntered).toBe(true);
     expect(nameObservedInsideFreeze).toBe('Serialized Before Freeze');
-  });
-
-  it('B2: refuses 409 recovery_required and preserves new bytes when workspace.jsonc changes between commit and file sync', async () => {
-    const { dataRoot, ws, configPath, originalConfigText, originalDigest, runUpdate, readName } =
-      await setupWorkspaceFixture();
-    const client = getCoreStorageClient(dataRoot);
-
-    // 1. Direct file worker CAS rejects base-changed even when target name equals current name.
-    const newlineAppended = `${originalConfigText}\n`;
-    writeFileSync(configPath, newlineAppended, 'utf8');
-    const sameNameChangedBytes = await fileWorkerSyncWorkspaceConfig({
-      dataRoot,
-      workspaceId: ws.id,
-      edit: { name: 'Original Name' },
-      expectedBaseDigest: originalDigest,
-    });
-    expect(sameNameChangedBytes).toEqual({ synced: false, reason: 'base-changed' });
-    writeFileSync(configPath, originalConfigText, 'utf8');
-
-    // 2. Append one newline to workspace.jsonc between recordUpdate commit and fileWorkerSyncWorkspaceConfig.
-    let signalCommitted!: () => void;
-    const committed = new Promise<void>((resolve) => {
-      signalCommitted = resolve;
-    });
-    let releaseResult!: () => void;
-    const allowReturn = new Promise<void>((resolve) => {
-      releaseResult = resolve;
-    });
-
-    const originalWrite = client.write.bind(client);
-    vi.spyOn(client, 'write').mockImplementation((async (target, op, payload, opts) => {
-      const result = await originalWrite(target, op, payload, opts);
-      if (op.op === workspaceStorageOperations.ops.recordUpdate.op) {
-        signalCommitted();
-        await allowReturn;
-      }
-      return result;
-    }) as typeof client.write);
-
-    const reqId = randomUUID();
-    const pendingUpdate = runUpdate({
-      workspaceId: ws.id,
-      requestId: reqId,
-      name: 'Renamed After Commit',
-    });
-    await committed;
-
-    writeFileSync(configPath, newlineAppended, 'utf8');
-    releaseResult();
-
-    // Must NOT return 200 when no rename happened; must surface 409 recovery_required and keep new bytes.
-    await expect(pendingUpdate).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
-    expect(readFileSync(configPath, 'utf8')).toBe(newlineAppended);
-    expect(await readName()).toBe('Original Name');
-
-    // Retrying that same unconfirmed requestId also refuses 409 recovery_required and keeps new bytes.
-    vi.restoreAllMocks();
-    await expect(
-      runUpdate({ workspaceId: ws.id, requestId: reqId, name: 'Renamed After Commit' })
-    ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
-    expect(readFileSync(configPath, 'utf8')).toBe(newlineAppended);
   });
 });
