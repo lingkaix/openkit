@@ -48,13 +48,16 @@ export interface BootLaunchView {
     readonly identityId: string;
     readonly deploymentId: string | null;
     readonly credentialRef: string;
+    /** Non-secret digest of configured NanoHost credential slot paths (never opens files or leaks paths). */
+    readonly credentialSlotsDigest?: string | undefined;
   } | null;
   readonly authUrlOverride: string | null;
   readonly bootFilePresent: boolean;
   readonly bootDocumentDigest: string | null;
-  /** Non-secret launch environment listener overrides captured once at startup. */
+  /** Non-secret launch environment overrides captured once at startup. */
   readonly envOverrides?:
     | {
+        readonly mode?: CoreMode | null | undefined;
         readonly bindHost: string | null;
         readonly bindPort: number | null;
       }
@@ -523,12 +526,26 @@ export function loadBootConfig(options: {
           identityId: document.nanohost.identityId,
           deploymentId: document.nanohost.deploymentId ?? null,
           credentialRef: document.nanohost.credentialRef,
+          credentialSlotsDigest: policyDigest([
+            'openkit.boot.nanohost.credential-slots.v1',
+            {
+              A: {
+                secretPath: document.nanohost.credentialSlots.A.secretPath,
+                companionPath: document.nanohost.credentialSlots.A.companionPath,
+              },
+              B: {
+                secretPath: document.nanohost.credentialSlots.B.secretPath,
+                companionPath: document.nanohost.credentialSlots.B.companionPath,
+              },
+            },
+          ]),
         }
       : null,
     authUrlOverride,
     bootFilePresent,
     bootDocumentDigest,
     envOverrides: {
+      mode: options.explicitMode ?? envMode ?? null,
       bindHost: env.OPENKIT_BIND_HOST?.trim() || null,
       bindPort: envPort ?? null,
     },
@@ -539,8 +556,10 @@ export function loadBootConfig(options: {
 
 /** Reconstructs the fixed non-secret launch environment selectors from a captured launch view. */
 function launchComparisonEnv(captured: BootLaunchView): BootProcessEnv {
+  const modeOverride =
+    captured.envOverrides === undefined ? captured.mode : (captured.envOverrides.mode ?? null);
   return {
-    OPENKIT_CORE_MODE: captured.mode,
+    ...(modeOverride ? { OPENKIT_CORE_MODE: modeOverride } : {}),
     ...(captured.envOverrides?.bindHost
       ? { OPENKIT_BIND_HOST: captured.envOverrides.bindHost }
       : {}),
@@ -555,9 +574,9 @@ function launchComparisonEnv(captured: BootLaunchView): BootProcessEnv {
 
 /**
  * Compares observable on-disk `boot.jsonc` inputs against the captured non-secret launch view.
- * Reports only effective resolved setting changes (never bare document-digest churn masked by
- * launch environment overrides), never rebinds listeners, and never speculates about future
- * process environment variables (S2 §4.8).
+ * Preserves actual launch selector precedence (never masking a file-chosen mode as an environment
+ * override), reports only effective resolved setting changes (never bare document-digest churn),
+ * never rebinds listeners, and never speculates about future process environment variables (S2 §4.8).
  */
 export function compareBootLaunchView(
   dataRoot: string,
@@ -573,10 +592,11 @@ export function compareBootLaunchView(
     const next = loadBootConfig({
       dataRoot,
       env: effectiveEnv,
-      explicitMode: captured.mode,
+      explicitMode: !observedPresent && !captured.bootFilePresent ? captured.mode : undefined,
       skipEnvSecretCheck: true,
     }).launchView;
 
+    if (next.mode !== captured.mode) changedFields.push('mode');
     if (next.bindHost !== captured.bindHost) changedFields.push('server.bind.host');
     if (next.bindPort !== captured.bindPort) changedFields.push('server.bind.port');
     if (next.vaultKeyFilePath !== captured.vaultKeyFilePath) {
@@ -597,7 +617,8 @@ export function compareBootLaunchView(
       if (
         next.nanohost.identityId !== captured.nanohost.identityId ||
         next.nanohost.deploymentId !== captured.nanohost.deploymentId ||
-        next.nanohost.credentialRef !== captured.nanohost.credentialRef
+        next.nanohost.credentialRef !== captured.nanohost.credentialRef ||
+        next.nanohost.credentialSlotsDigest !== captured.nanohost.credentialSlotsDigest
       ) {
         changedFields.push('nanohost.transport');
       }

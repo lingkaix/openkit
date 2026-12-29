@@ -373,6 +373,8 @@ export function evaluateSecurityPosture(
   if (nonLoopbackHttpCorsOriginCount > 0) {
     addFinding('listener_insecure_cors_origin', 'listener', 'warning');
   }
+  const bootObservationUnknown =
+    input.bootDrift === null || input.bootDrift?.unreadableOnDisk === true;
   const bootDriftPaths =
     input.bootDrift && !input.bootDrift.unreadableOnDisk ? input.bootDrift.changedFields : [];
   const restartPaths = new Set<string>([
@@ -472,8 +474,10 @@ export function evaluateSecurityPosture(
   const reloadFailed = lastReloadFailed(input.runtimeConfigStatus);
   if (reloadFailed) addFinding('version_config_reload_failed', 'version', 'warning');
 
-  const unknownAreas = AREA_ORDER.filter((area) =>
-    findings.some((finding) => finding.area === area && finding.severity === 'unknown')
+  const unknownAreas = AREA_ORDER.filter(
+    (area) =>
+      findings.some((finding) => finding.area === area && finding.severity === 'unknown') ||
+      (bootObservationUnknown && area === 'listener')
   );
   const hasAttention = findings.some(
     (finding) => finding.severity === 'action-required' || finding.severity === 'warning'
@@ -532,12 +536,15 @@ export function formatDailySecurityPostureAuditSummary(
   dateUtc: string,
   report: SecurityPostureResponse
 ): string {
-  if (report.overall === 'ok' && report.findings.length === 0) {
+  if (report.overall === 'ok' && report.findings.length === 0 && report.unknownAreas.length === 0) {
     return `Daily configuration posture report (${dateUtc}): ok (0 findings).`;
   }
   const codes = report.findings.map((finding) => finding.code).join(', ');
   const unknownSuffix =
     report.unknownAreas.length > 0 ? `; unknown areas: ${report.unknownAreas.join(', ')}` : '';
+  if (report.findings.length === 0) {
+    return `Daily configuration posture report (${dateUtc}): ${report.overall} (0 findings${unknownSuffix}).`;
+  }
   return `Daily configuration posture report (${dateUtc}): ${report.overall} (${report.findings.length} findings: ${codes}${unknownSuffix}).`;
 }
 
@@ -673,7 +680,7 @@ export async function observeSecurityPosture(
     openKitConfig: config,
     releaseIdentity: ports.releaseIdentity,
     runtimeConfigStatus: ports.runtimeConfigStatus(),
-    bootDrift,
+    ...(capturedBootLaunchView ? { bootDrift } : {}),
     appUpdateConfigured: ports.appUpdateConfigured(),
     listener: ports.listenerPosture(),
     auth,
