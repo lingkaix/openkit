@@ -619,40 +619,43 @@ export class CoreStorageClient {
     };
   }
 
-  /** Orders the end of a non-Workspace database hold behind every earlier call. A lost worker ended it. */
-  private async releaseHeldDb(dbKey: string): Promise<void> {
-    while (
-      this.activeWorker &&
-      !this.activeWorker.failed &&
-      !this.closed &&
-      !this.atRestProofPending
-    ) {
-      try {
-        await this.send(
-          { id: this.allocateId(), kind: 'release', dbKey },
-          { mutating: false, deadline: this.resolveSubmissionDeadline(undefined) }
-        );
-        return;
-      } catch {
-        // The worker still runs an earlier call, or it is gone and the loop ends.
+  /**
+   * Sends one bounded `release` or `thaw` cleanup request to the active worker under a single
+   * non-renewed deadline. If acknowledgement never arrives while the worker has not confirmed exit,
+   * marks that worker incarnation failed so confirmed-exit occupancy and exclusion hold until exit,
+   * while allowing Main accounting to unwind and preserving the primary callback outcome.
+   */
+  private async settleWorkerExclusionCleanup(
+    request:
+      | { readonly kind: 'release'; readonly dbKey: string }
+      | { readonly kind: 'thaw'; readonly workspaceId: string }
+  ): Promise<void> {
+    const slot = this.activeWorker;
+    if (!slot || slot.failed || slot.exited || this.closed || this.atRestProofPending) {
+      return;
+    }
+    const deadline = this.resolveSubmissionDeadline(undefined);
+    try {
+      await this.send({ id: this.allocateId(), ...request }, { mutating: false, deadline });
+    } catch {
+      if (!slot.exited) {
+        slot.failed = true;
+        // Unacknowledged exclusion cleanup is not confirmed exit: keep occupancy and block
+        // further work or replacement until this worker incarnation confirms exit.
+        this.settleWorkerPending(slot.pending, { confirmedExit: false });
       }
     }
+  }
+
+  /** Orders the end of a non-Workspace database hold behind every earlier call. A lost worker ended it. */
+  private async releaseHeldDb(dbKey: string): Promise<void> {
+    await this.settleWorkerExclusionCleanup({ kind: 'release', dbKey });
   }
 
   /** Orders the end of a freeze behind every earlier call. A lost worker has ended them all. */
   private async thaw(workspaceId: string): Promise<void> {
     this.frozen.delete(workspaceId);
-    while (this.activeWorker && !this.activeWorker.failed && !this.closed) {
-      try {
-        await this.send(
-          { id: this.allocateId(), kind: 'thaw', workspaceId },
-          { mutating: false, deadline: this.resolveSubmissionDeadline(undefined) }
-        );
-        return;
-      } catch {
-        // The worker still runs an earlier call, or it is gone and the loop ends.
-      }
-    }
+    await this.settleWorkerExclusionCleanup({ kind: 'thaw', workspaceId });
   }
 
   /**
