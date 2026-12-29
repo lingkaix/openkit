@@ -198,7 +198,7 @@ fn accepted_create_timeout_retains_writer_until_renewal() {
 
                 let (mut successor, _) =
                     crate::epoch_runtime::EpochCoordinator::collection_fixture(&root.join("successor"));
-                successor.fixture_set_volumes(retained);
+                successor.fixture_set_volumes(retained.clone());
                 successor.fixture_invalidation_reports(&root.join("successor"));
                 successor.fixture_image_probe("/usr/bin/true".into());
                 let deadline = || tokio::time::Instant::now() + Duration::from_secs(3);
@@ -221,15 +221,28 @@ fn accepted_create_timeout_retains_writer_until_renewal() {
                 let observed = successor.inspect_storage("storage-one", 1);
                 assert_eq!(observed["state"], "attached");
                 assert_eq!(observed["attachment"], held["attachment"]);
-                crate::commit_acknowledged_readiness(
-                    &mut successor,
-                    &mut None,
-                    &mut Some(deadline()),
-                    || Ok(()),
-                    |_| Ok(()),
-                )
-                .unwrap();
-                let released = successor.inspect_storage("storage-one", 1);
+                {
+                    use crate::boundary_tests::test_support::session_fixture::{CorePeer, exchange};
+                    let mut core = CorePeer::start(|seen, _| exchange(seen, 1, &[])).await;
+                    let inputs =
+                        crate::tests::loopback_session_inputs(&root.join("successor"), &core.url);
+                    let host = crate::run_sessions_fixture(
+                        inputs,
+                        successor,
+                        None,
+                        tokio::time::Instant::now() + crate::STARTUP_READINESS_HARD_LIMIT,
+                    );
+                    tokio::pin!(host);
+                    tokio::select! {
+                        result = &mut host => panic!("Host ended before renewal: {}", result.unwrap_err()),
+                        ready = tokio::time::timeout(Duration::from_secs(10), async {
+                            while !core.seen().iter().any(|seen| seen.path.ends_with("/objects/exchange")) {
+                                core.version.changed().await.unwrap();
+                            }
+                        }) => ready.expect("first exchange after acknowledged readiness"),
+                    }
+                }
+                let released = retained.inspect("storage-one", 1);
                 assert_eq!(released["state"], "available");
                 assert!(released["attachment"].is_null());
                 assert_eq!(
@@ -238,7 +251,6 @@ fn accepted_create_timeout_retains_writer_until_renewal() {
                 );
                 peer.peer.abort();
                 assert!(peer.peer.await.unwrap_err().is_cancelled());
-                drop(successor);
                 fs::remove_dir_all(root).unwrap();
             });
     });
