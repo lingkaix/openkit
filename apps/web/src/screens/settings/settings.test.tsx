@@ -2170,6 +2170,28 @@ describe('General settings (board 10)', () => {
     );
   });
 
+  it('keeps the unsaved display name and offers sign-in when the session expires', async () => {
+    const user = userEvent.setup();
+    const client = makeClient({
+      core: {},
+      operations: {
+        'workspace.update': vi
+          .fn()
+          .mockRejectedValue(
+            new ApiCallError(401, 'Sign in again.', { code: 'core.auth.unauthenticated' })
+          ),
+      },
+    });
+    renderApp('/workspace', client);
+    const name = await screen.findByLabelText(/Display name/i);
+    await user.clear(name);
+    await user.type(name, 'Team workspace');
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    expect(await screen.findByRole('button', { name: 'Sign in again' })).toBeEnabled();
+    expect(name).toHaveValue('Team workspace');
+    expect(screen.getByText(/only while this page is open/i)).toBeVisible();
+  });
+
   it('disables Save when disconnected', async () => {
     const client = makeClient({
       core: {
