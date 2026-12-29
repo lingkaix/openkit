@@ -1361,100 +1361,6 @@ function insertGrantRecordInTx(
       refuse('invalid_request', 'grant-destination-invalid', 'validate', cause);
     }
   }
-  const inserted =
-    ctx.scope === 'workspace'
-      ? ctx.tx.run(
-          `INSERT INTO vault_grants (
-      schema_version,
-      grant_id,
-      issuance,
-      vault_reference_id,
-      reference_scope,
-      reference_owner_id,
-      reference_generation,
-      subject_summary,
-      target_agent_id,
-      target_launch_id,
-      target_capability_id,
-      allowed_injection_paths,
-      lifetime,
-      policy_decision_id,
-      approval_id,
-      status,
-      created_at,
-      expires_at,
-      field,
-      destination,
-      connection_id,
-      share_id,
-      creation_request_json
-    ) VALUES (?, ?, 'target', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)`,
-          writeRetainedV1({}).schemaVersion,
-          grantId,
-          payload.vaultReferenceId,
-          referenceOrigin.scope,
-          referenceOrigin.id,
-          referenceOrigin.generation,
-          payload.subjectSummary ?? null,
-          payload.targetAgentId ?? null,
-          payload.targetLaunchId ?? null,
-          payload.targetCapabilityId ?? null,
-          JSON.stringify([...payload.allowedInjectionPaths]),
-          payload.lifetime,
-          payload.policyDecisionId ?? null,
-          payload.approvalId ?? null,
-          timestamp,
-          payload.expiresAt ?? null,
-          payload.field ?? null,
-          normalizedDestination,
-          payload.connectionId ?? null,
-          payload.shareId ?? null,
-          creation ? JSON.stringify(creation) : null
-        )
-      : ctx.tx.run(
-          `INSERT INTO vault_grants (
-      schema_version,
-      grant_id,
-      issuance,
-      vault_reference_id,
-      reference_scope,
-      reference_owner_id,
-      reference_generation,
-      subject_summary,
-      target_agent_id,
-      target_launch_id,
-      target_capability_id,
-      allowed_injection_paths,
-      lifetime,
-      policy_decision_id,
-      approval_id,
-      status,
-      created_at,
-      expires_at,
-      field,
-      destination,
-      connection_id
-    ) VALUES (?, ?, 'target', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)`,
-          writeRetainedV1({}).schemaVersion,
-          grantId,
-          payload.vaultReferenceId,
-          referenceOrigin.scope,
-          referenceOrigin.id,
-          referenceOrigin.generation,
-          payload.subjectSummary ?? null,
-          payload.targetAgentId ?? null,
-          payload.targetLaunchId ?? null,
-          payload.targetCapabilityId ?? null,
-          JSON.stringify([...payload.allowedInjectionPaths]),
-          payload.lifetime,
-          payload.policyDecisionId ?? null,
-          payload.approvalId ?? null,
-          timestamp,
-          payload.expiresAt ?? null,
-          payload.field ?? null,
-          normalizedDestination,
-          payload.connectionId ?? null
-        );
   if (inserted.changes !== 1) {
     refuse('vault_grant_conflict', 'grant-insert-conflict');
   }
@@ -6831,21 +6737,6 @@ export async function inspectSession(
   selected: VaultGrantRecord,
   responsibleUserId?: string | null
 ) {
-  const grant = await getVaultGrantOffMain(dataRoot, selected, selected.grantId);
-  if (
-    !grant ||
-    !isDeepStrictEqual(grant, selected) ||
-    grantUseRefusal(grant, Date.now()) ||
-    !(await isGrantShareCurrentOffMain(dataRoot, grant, responsibleUserId))
-  )
-    return null;
-  const owner = grantedItemOwner(grant);
-  const target = await resolveVaultTarget(dataRoot, owner, 'read');
-  const [item] = await getCoreStorageClient(dataRoot).read(target, vaultOps.materialRead, {
-    ...owner,
-    referenceId: grant.vaultReferenceId,
-    metadataOnly: true,
-  });
   const now = Date.now();
   if (!item || grantUseRefusal(grant, now)) return null;
   const refusal = materialRefusal(item, now);
