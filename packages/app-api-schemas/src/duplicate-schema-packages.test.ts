@@ -2,6 +2,7 @@ import { AgentHealthSchema, AgentIdSchema } from '@openkit/protocol';
 import { GoalViewSchema } from '@openkit/protocol/retained';
 import { describe, expect, it } from 'vitest';
 import { AgentHealthRefreshResponseSchema, WorkspaceDashboardResponseSchema } from './dashboard.js';
+import { OPERATION_DEFINITIONS } from './index.js';
 
 import { UpdateKnowledgeNotebookResponseSchema } from './knowledge-notebook.js';
 import { MemoryPublicationSchema } from './memory.js';
@@ -108,6 +109,20 @@ describe('GB-DUP1-12 goal request resolution', () => {
     disposition: 'approved-executed' as const,
     exactIntent: {},
   };
+
+  it('validates Goal request resolution and disposition independently', () => {
+    const view = { goal: null, cards: [], tasks: [], requests: [request] };
+    for (const schema of [GoalViewSchema, OPERATION_DEFINITIONS['goal.read'].outputSchema]) {
+      expect(schema.parse(view).requests).toEqual([request]);
+      for (const invalid of [
+        { ...request, resolution: 'bogus' },
+        { ...request, disposition: 'bogus' },
+        { ...request, resolution: 'bogus', disposition: 'bogus' },
+      ]) {
+        expect(schema.safeParse({ ...view, requests: [invalid] }).success).toBe(false);
+      }
+    }
+  });
 
   it('refuses open resolution and disposition strings on the goal view', () => {
     expect(
