@@ -6,11 +6,14 @@ import { CONVERSATION_FILE_MEDIA_TYPE } from '@openkit/app-api-schemas';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
+  applyStandingConfig,
   type Core,
   disposeCores,
   ok,
   type Person,
+  readStandingConfig,
   removeMember,
+  startCore,
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -39,10 +42,26 @@ beforeAll(async () => {
   seed = await seedWorkers(provider);
   const { dataRoot, administrator, workspaceId } = seed.team;
   await arrangeConversationPolicy(dataRoot, administrator.userId);
-  const configPath = join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc');
-  const config = JSON.parse(await readFile(configPath, 'utf8'));
-  config.workspace.defaultAgentId = WORKER_AGENT;
-  await writeFile(configPath, JSON.stringify(config));
+  const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  const settingsKey = {
+    scopeKind: 'workspace' as const,
+    ownerId: workspaceId,
+    kind: 'workspace.settings',
+    instanceId: 'default',
+  };
+  const settings = await readStandingConfig(core, administrator.session, settingsKey);
+  if (!settings.currentRevisionId || !settings.document) {
+    throw new Error('Expected selected Workspace settings.');
+  }
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    settingsKey,
+    { ...settings.document, defaultAgentId: WORKER_AGENT },
+    settings,
+    'Keep the shipped Worker Agent as the Workspace default.'
+  );
+  await core.stop();
 });
 
 afterAll(async () => {

@@ -1,29 +1,38 @@
 // openkit-test-platform: posix
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { ApiCallError, createCoreClient } from '@openkit/core-client';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  applyStandingConfig,
   type Core,
   disposeCores,
   ok,
   openSession,
   PASSWORD,
+  readStandingConfig,
+  SERVER_RUNTIME_KEY,
   startCore,
   WEB_ORIGIN,
 } from '../test-support/core-process.js';
 import { issueToken } from '../test-support/outside-agent.js';
 import { copyTeam } from '../test-support/stopped-team.js';
 
-async function configureAuthProxyHop(dataRoot: string, signupEnabled: boolean): Promise<void> {
-  const path = join(dataRoot, 'config', 'server.jsonc');
-  const current = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
-  await writeFile(
-    path,
-    JSON.stringify({
-      ...current,
-      auth: { signup: { enabled: signupEnabled }, trustedProxyHops: 1 },
-    })
+async function configureAuthProxyHop(core: Core, signupEnabled: boolean): Promise<void> {
+  const administrator = await openSession(core, 'administrator', 'sign-in');
+  const current = await readStandingConfig(core, administrator.session, SERVER_RUNTIME_KEY);
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    SERVER_RUNTIME_KEY,
+    {
+      ...current.document,
+      auth: {
+        ...current.document?.auth,
+        signup: { enabled: signupEnabled },
+        trustedProxyHops: 1,
+      },
+    },
+    current,
+    'Enable sign-up and trust one proxy hop for password-change limits.'
   );
 }
 
@@ -232,12 +241,12 @@ describe('Real-server password change contract (change-password-rc8)', () => {
   it('limits password change per verified account across multiple sources, keeps sign-in separate, ignores unauthenticated calls, and writes threshold Audit without secrets or IP', async () => {
     expect(process.env.NODE_ENV).not.toBe('production');
     const limitTeam = await copyTeam();
-    await configureAuthProxyHop(limitTeam.dataRoot, true);
     const limitCore = await startCore({
       dataRoot: limitTeam.dataRoot,
       mode: 'server',
       identified: true,
     });
+    await configureAuthProxyHop(limitCore, true);
     const adminSession = await openSession(limitCore, 'administrator', 'sign-in');
     const memberSessionA = await openSession(limitCore, 'member', 'sign-in');
     const memberSessionB = await openSession(limitCore, 'member', 'sign-in');
@@ -393,12 +402,12 @@ describe('Real-server password change contract (change-password-rc8)', () => {
 
   it('bounds concurrent password-change bursts to 10 per account and counts successful changes as attempts', async () => {
     const burstTeam = await copyTeam();
-    await configureAuthProxyHop(burstTeam.dataRoot, true);
     const burstCore = await startCore({
       dataRoot: burstTeam.dataRoot,
       mode: 'server',
       identified: true,
     });
+    await configureAuthProxyHop(burstCore, true);
     const adminSession = await openSession(burstCore, 'administrator', 'sign-in');
     const memberSession = await openSession(burstCore, 'member', 'sign-in');
     const burstSources = ['198.51.100.21', '198.51.100.22', '198.51.100.23', '198.51.100.24'];
@@ -518,12 +527,12 @@ describe('Real-server password change contract (change-password-rc8)', () => {
   it('enforces 50/15m source limits on password change, sign-up, and registration completion and keeps get-session clear for a 50-person team behind one proxy', async () => {
     expect(process.env.NODE_ENV).not.toBe('production');
     const sourceTeam = await copyTeam();
-    await configureAuthProxyHop(sourceTeam.dataRoot, true);
     const sourceCore = await startCore({
       dataRoot: sourceTeam.dataRoot,
       mode: 'server',
       identified: true,
     });
+    await configureAuthProxyHop(sourceCore, true);
     const adminSession = await openSession(sourceCore, 'administrator', 'sign-in');
     const memberSession = await openSession(sourceCore, 'member', 'sign-in');
 

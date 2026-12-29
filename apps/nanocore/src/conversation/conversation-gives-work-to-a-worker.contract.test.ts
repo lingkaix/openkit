@@ -1,10 +1,15 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
-import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import {
+  applyStandingConfig,
+  type Core,
+  disposeCores,
+  ok,
+  readStandingConfig,
+  startCore,
+} from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -37,15 +42,54 @@ beforeAll(async () => {
   seed = await seedWorkers(provider);
   const { dataRoot, administrator, workspaceId } = seed.team;
   await arrangeConversationPolicy(dataRoot, administrator.userId);
-  const agents = join(dataRoot, 'config', 'agents');
-  const agent = JSON.parse(await readFile(join(agents, 'codex.agent.jsonc'), 'utf8'));
-  const other = { ...agent, id: OTHER_AGENT, displayName: 'Other Worker' };
-  await writeFile(join(agents, 'other.agent.jsonc'), JSON.stringify(other));
-  const path = join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc');
-  const config = JSON.parse(await readFile(path, 'utf8'));
-  config.workspace.agents = [...(config.workspace.agents ?? []), { agentId: OTHER_AGENT }];
-  config.workspace.defaultAgentId = WORKER_AGENT;
-  await writeFile(path, JSON.stringify(config));
+  const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  const shipped = await readStandingConfig(core, administrator.session, {
+    scopeKind: 'server',
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: WORKER_AGENT,
+  });
+  if (!shipped.currentRevisionId || !shipped.document) {
+    throw new Error(`Expected selected Server Agent configuration for ${WORKER_AGENT}.`);
+  }
+  const otherKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: OTHER_AGENT,
+  };
+  const otherPrior = await readStandingConfig(core, administrator.session, otherKey);
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    otherKey,
+    { ...shipped.document, id: OTHER_AGENT, displayName: 'Other Worker' },
+    otherPrior,
+    'Publish a second Worker Agent for conversation hand-off.'
+  );
+  const settingsKey = {
+    scopeKind: 'workspace' as const,
+    ownerId: workspaceId,
+    kind: 'workspace.settings',
+    instanceId: 'default',
+  };
+  const settings = await readStandingConfig(core, administrator.session, settingsKey);
+  if (!settings.currentRevisionId || !settings.document) {
+    throw new Error('Expected selected Workspace settings.');
+  }
+  const agents = [
+    ...((settings.document.agents as { agentId: string }[] | undefined) ?? []),
+    { agentId: OTHER_AGENT },
+  ];
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    settingsKey,
+    { ...settings.document, agents, defaultAgentId: WORKER_AGENT },
+    settings,
+    'Bind both Worker Agents and keep the shipped default.'
+  );
+  await core.stop();
 });
 afterAll(async () => {
   await disposeCores();
@@ -74,28 +118,56 @@ const submitTo = (core: Core, input: object, requestId: string) =>
     requestId
   );
 
-/** Gives a stopped Core another logical model that its Worker prefers from now on. */
-async function makeDefault(dataRoot: string, id: string): Promise<void> {
-  const change = async (
-    file: string, // biome-ignore lint/suspicious/noExplicitAny: The configuration schema of Core is the owner.
-    edit: (config: any) => void
-  ) => {
-    const path = join(dataRoot, 'config', file);
-    const config = JSON.parse(await readFile(path, 'utf8'));
-    edit(config);
-    await writeFile(path, JSON.stringify(config));
+/** Gives a running Core another logical model that its Worker prefers from now on. */
+async function makeDefault(core: Core, id: string): Promise<void> {
+  const administrator = seed.team.administrator;
+  const gatewayKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'gateway',
+    instanceId: 'default',
   };
-  await change('gateway.jsonc', ({ defaultLogicalModelId, logicalModels }) => {
-    const baseModel =
-      logicalModels.find((model: { id: string }) => model.id === defaultLogicalModelId) ??
-      logicalModels[0];
-    const routes = baseModel.routes.map((route: object) => ({ ...route, id: `${id}-route` }));
-    logicalModels.push({ ...baseModel, id, displayName: 'Other model', routes });
-  });
-  await change('agents/codex.agent.jsonc', ({ models }) => {
-    models.preferredLogicalModelId = id;
-    if (Array.isArray(models.allowedLogicalModelIds)) models.allowedLogicalModelIds.push(id);
-  });
+  const gateway = await readStandingConfig(core, administrator.session, gatewayKey);
+  if (!gateway.currentRevisionId || !gateway.document) {
+    throw new Error('Expected selected Server gateway configuration.');
+  }
+  const logicalModels = [...(gateway.document.logicalModels as Array<Record<string, unknown>>)];
+  const baseModel =
+    logicalModels.find((model) => model.id === gateway.document.defaultLogicalModelId) ??
+    logicalModels[0]!;
+  const routes = (baseModel.routes as object[]).map((route) => ({ ...route, id: `${id}-route` }));
+  logicalModels.push({ ...baseModel, id, displayName: 'Other model', routes });
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    gatewayKey,
+    { ...gateway.document, logicalModels },
+    gateway,
+    'Offer another logical model as a later default.'
+  );
+  const agentKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: WORKER_AGENT,
+  };
+  const agent = await readStandingConfig(core, administrator.session, agentKey);
+  if (!agent.currentRevisionId || !agent.document) {
+    throw new Error(`Expected selected Server Agent configuration for ${WORKER_AGENT}.`);
+  }
+  const models = { ...(agent.document.models as Record<string, unknown>) };
+  models.preferredLogicalModelId = id;
+  if (Array.isArray(models.allowedLogicalModelIds)) {
+    models.allowedLogicalModelIds = [...models.allowedLogicalModelIds, id];
+  }
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    agentKey,
+    { ...agent.document, models },
+    agent,
+    'Prefer the later logical model on the Worker Agent.'
+  );
 }
 
 /** The Worker Turn that a message started, after its end. */
@@ -405,8 +477,8 @@ describe('a new Task', () => {
     expect(body).toMatchObject({ logicalModelId, turn: { logicalModelId } });
 
     await core.kill();
-    await makeDefault(core.dataRoot, 'other-model');
     const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    await makeDefault(next, 'other-model');
     const later = await writer(next, 'workspace');
     const offered = (await later.targets()).find(({ kind }: { kind: string }) => kind === NEW_TASK);
     expect(offered.defaultLogicalModelId).toBe('other-model');

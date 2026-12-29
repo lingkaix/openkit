@@ -20,16 +20,19 @@ import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
+  applyStandingConfig,
   type Caller,
   type Core,
   copyRoot,
   disposeCores,
   ok,
   type Reply,
+  readStandingConfig,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
-import { coreDbPath } from './fs-layout.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 
 const BUSY = ['workspace_frozen', 'capacity-exceeded'];
 const BACKUP = 'wsbak_01a29bf6-0000-7000-8000-000000000001';
@@ -230,13 +233,27 @@ beforeAll(async () => {
     })
   );
   ok(await thread(LATER));
+  const settingsKey = {
+    scopeKind: 'workspace' as const,
+    ownerId: workspaceId,
+    kind: 'workspace.settings',
+    instanceId: 'default',
+  };
+  const settings = await readStandingConfig(core, team.administrator.session, settingsKey);
+  if (!settings.currentRevisionId || !settings.document) {
+    throw new Error('Expected selected Workspace settings after the backup.');
+  }
+  await applyStandingConfig(
+    core,
+    team.administrator.session,
+    settingsKey,
+    { ...settings.document, defaultAgentId: LATER_AGENT },
+    settings,
+    'Choose a later default Agent after the backup.'
+  );
   ok(await call(core, 'workspace.archive', { workspaceId }, owner.session));
   await core.stop();
   archived = core.dataRoot;
-  const settings = join(archived, 'workspaces', workspaceId, 'config', 'workspace.jsonc');
-  const written = JSON.parse(await readFile(settings, 'utf8'));
-  written.workspace.defaultAgentId = LATER_AGENT;
-  await writeFile(settings, JSON.stringify(written));
 });
 
 afterEach(async () => {
@@ -353,7 +370,7 @@ describe('a restore that stopped', () => {
   it.each(
     (
       [
-        ['its settings cannot be read', ['config', 'workspace.jsonc']],
+        ['its settings cannot be read', 'settings'],
         [
           'one of its records is half written',
           ['threads', 'thread_half', 'turns', 'turn_half', 'turn.json'],
@@ -376,9 +393,45 @@ describe('a restore that stopped', () => {
       };
       const { dataRoot, input, slot } = await interruptRestore('predecessor');
       await placeCopy(dataRoot, slot, COPY_PLACES[1]);
-      const damaged = join(slot, 'predecessor', ...path);
-      await mkdir(dirname(damaged), { recursive: true });
-      await writeFile(damaged, '{"id":');
+      if (path === 'settings') {
+        await shutdownAllCoreStorageClients({ drain: true });
+        const workspaceRoot = join(slot, 'predecessor');
+        const dbDir = join(workspaceRoot, 'db');
+        let changed = 0;
+        for (const name of await readdir(dbDir)) {
+          const match = /^ws_.*\.gen_(\d+)\.sqlite$/.exec(name);
+          if (!match) continue;
+          const db = new Database(
+            workspaceGenerationPath(workspaceRoot, workspaceId, Number(match[1]))
+          );
+          try {
+            db.pragma('wal_checkpoint(TRUNCATE)');
+            const head = db
+              .prepare(
+                `SELECT revision_id FROM config_heads
+                 WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'workspace.settings'
+                   AND instance_id = 'default'`
+              )
+              .get(workspaceId) as { revision_id: string } | undefined;
+            if (!head) continue;
+            db.prepare(
+              `UPDATE config_workspace_settings_bodies
+               SET required_features_json = '{ not valid json !!!'
+               WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'workspace.settings'
+                 AND instance_id = 'default'`
+            ).run(workspaceId); // write-time-exception: damage selected workspace.settings/default so recovery cannot read settings
+            changed += Number(db.prepare('SELECT changes()').pluck().get());
+            db.pragma('wal_checkpoint(TRUNCATE)');
+          } finally {
+            db.close();
+          }
+        }
+        expect(changed).toBeGreaterThan(0);
+      } else {
+        const damaged = join(slot, 'predecessor', ...path);
+        await mkdir(dirname(damaged), { recursive: true });
+        await writeFile(damaged, '{"id":');
+      }
       if (by === 'a person') {
         closedPaths.push(slot);
         await chmod(slot, 0o000);

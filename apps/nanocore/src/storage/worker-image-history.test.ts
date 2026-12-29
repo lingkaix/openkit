@@ -1,14 +1,20 @@
 // openkit-test-platform: posix
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, expect, it } from 'vitest';
-import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import {
+  applyStandingConfig,
+  disposeCores,
+  ok,
+  readStandingConfig,
+  seedTeam,
+  startCore,
+} from '../test-support/core-process.js';
 import {
   activateImage,
   configureNewHost,
   enrollHost,
   prepareImage,
+  WORKER_AGENT,
 } from '../test-support/outside-host.js';
 import { activeWorkerDigest } from '../worker-environments/worker-environment-activation.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
@@ -22,15 +28,35 @@ afterAll(async () => {
   await disposeCores();
 });
 
+const AGENT_KEY = {
+  scopeKind: 'server' as const,
+  ownerId: 'server',
+  kind: 'agent',
+  instanceId: WORKER_AGENT,
+};
+
 it('recovers the platform selection at startup and proves a human digest pin from the Host settlement and Core request', async () => {
   const { administrator, dataRoot } = await seedTeam();
-  const path = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-  const agent = JSON.parse(await readFile(path, 'utf8'));
   const ref = `ghcr.io/example/openkit-worker-runtimes@sha256:${'1'.repeat(64)}`;
-  agent.runtime.image = { kind: 'reference', pullPolicy: 'if-not-present', ref };
-  await writeFile(path, JSON.stringify(agent));
   const start = () => startCore({ dataRoot, mode: 'server', identified: true });
   const { core, host } = await configureNewHost(await start(), 'selection-test');
+  const current = await readStandingConfig(core, administrator.session, AGENT_KEY);
+  if (!current.currentRevisionId || !current.document) {
+    throw new Error(`Expected selected Server Agent configuration for ${WORKER_AGENT}.`);
+  }
+  const originalImage = { kind: 'reference', pullPolicy: 'if-not-present', ref };
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    AGENT_KEY,
+    {
+      ...current.document,
+      runtime: { ...current.document.runtime, image: originalImage },
+    },
+    current,
+    'Pin the Worker image to a digest reference.'
+  );
+  const agent = (await readStandingConfig(core, administrator.session, AGENT_KEY)).document;
   try {
     await enrollHost(core, administrator);
     await host.connect();
@@ -41,7 +67,15 @@ it('recovers the platform selection at startup and proves a human digest pin fro
     await host.disconnect();
     await core.stop();
   }
-  const selected = JSON.parse(await readFile(path, 'utf8')).runtime.image;
+  const selected = (await (async () => {
+    const next = await start();
+    try {
+      return (await readStandingConfig(next, administrator.session, AGENT_KEY)).document.runtime
+        .image;
+    } finally {
+      await next.stop();
+    }
+  })()) as { kind: 'reference'; pullPolicy: 'never'; ref: string };
   const digest = selected.ref;
   expect(selected).toEqual({
     kind: 'reference',

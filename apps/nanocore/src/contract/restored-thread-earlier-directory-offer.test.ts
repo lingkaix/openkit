@@ -1,18 +1,20 @@
 // openkit-test-platform: posix
 
 import { randomUUID } from 'node:crypto';
-import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { cp, readFile, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { workerEnvironmentPurgeConfirmation } from '@openkit/app-api-schemas';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { EMPTY_DIRECTORY, sameWorkspaceSnapshot } from '../files/workspace-collect-wire.js';
 import { serverStoragePath, workspaceGenerationPath } from '../storage/fs-layout.js';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
+  applyStandingConfig,
   type Core,
   disposeCores,
   fixtureRoot,
   ok,
+  readStandingConfig,
   startCore,
   stopCores,
 } from '../test-support/core-process.js';
@@ -126,14 +128,39 @@ afterAll(async () => {
   await provider?.close();
 });
 
-const withSources =
-  (...sources: unknown[]) =>
-  async (dataRoot: string) => {
-    const { workspaceId } = seed.team;
-    const path = join(dataRoot, 'workspaces', workspaceId, 'config', 'data-sources.jsonc');
-    await mkdir(dirname(path), { recursive: true });
-    await writeFile(path, JSON.stringify({ schemaVersion: 1, sources }));
+async function attachSources(core: Core, source: typeof ATTACHED_REPO) {
+  const { workspaceId, administrator } = seed.team;
+  const key = {
+    scopeKind: 'workspace' as const,
+    ownerId: workspaceId,
+    kind: 'workspace.data-sources',
+    instanceId: 'default',
   };
+  const current = await readStandingConfig(core, administrator.session, key);
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    key,
+    {
+      schemaVersion: 2,
+      sources: [
+        {
+          id: source.id,
+          kind: 'git',
+          displayName: source.displayName,
+          status: source.status,
+          access: source.access,
+          sensitivity: source.sensitivity,
+          allowedSlotKinds: source.allowedSlotKinds,
+          repository: { role: 'primary', worktreeMode: 'public-readonly' },
+          locator: { kind: 'git', url: source.locator.url, commit: source.locator.commit },
+        },
+      ],
+    },
+    current,
+    'Attach the Workspace repository.'
+  );
+}
 
 async function sealBackup(core: Core): Promise<string> {
   const { workspaceId, administrator } = seed.team;
@@ -577,7 +604,8 @@ describe('earlierDirectory on thread.read and /mcp thread_read', () => {
 
   it('reports git_after_backup when the earlier directory has Git work without a cursor after restore', async () => {
     const { workspaceId, owner, administrator } = seed.team;
-    const { core, host } = await openWorkers(seed, withSources(ATTACHED_REPO));
+    const { core, host } = await openWorkers(seed);
+    await attachSources(core, ATTACHED_REPO);
     const threadId = ok(
       await core.call(
         'thread.create',

@@ -1,10 +1,10 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { chmod, readdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { disposeCores, ok, startCore } from '../test-support/core-process.js';
+import { disposeCores, ok, readStandingConfig, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -217,10 +217,51 @@ describe('a version that a person sends back', () => {
     const { core, host, workspaceId, owner } = work;
     const version = await work.handIn(await work.start(), 'The door is blue.');
     await host.disconnect();
+    const administrator = seed.team.administrator;
+    const agentKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: WORKER_AGENT,
+    };
+    const current = await readStandingConfig(core, administrator.session, agentKey);
+    if (!current.currentRevisionId || !current.document) {
+      throw new Error(`Expected selected Server Agent configuration for ${WORKER_AGENT}.`);
+    }
+    const validated = ok(
+      await core.call(
+        'config.validate',
+        {
+          key: agentKey,
+          expectedRevisionId: current.currentRevisionId,
+          text: null,
+          remove: true,
+        },
+        administrator.session
+      )
+    );
+    if (!validated.valid) {
+      throw new Error(`Expected Agent removal to validate: ${JSON.stringify(validated.errors)}`);
+    }
+    const requestId = randomUUID();
+    ok(
+      await core.call(
+        'config.apply',
+        {
+          requestId,
+          key: agentKey,
+          targetGeneration: validated.targetGeneration ?? current.targetGeneration,
+          expectedRevisionId: current.currentRevisionId,
+          ...(validated.readSet ? { expectedReadSet: validated.readSet } : {}),
+          text: null,
+          remove: true,
+          reason: `Remove ${WORKER_AGENT} before a redo.`,
+        },
+        administrator.session,
+        requestId
+      )
+    );
     await core.stop();
-    const file = join(core.dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-    const agent = JSON.parse(await readFile(file, 'utf8'));
-    await writeFile(file, JSON.stringify({ ...agent, readiness: { status: 'disabled' } }));
     const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
     const back = { workspaceId, ...version, decision: 'redo', feedback: 'Say which blue.' };
     expect(await next.call('artifact.review.decide', back, owner.session)).toMatchObject({

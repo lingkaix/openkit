@@ -1,15 +1,15 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { administer } from '../test-support/administration-conversation.js';
 import {
+  applyStandingConfig,
   type Core,
   disposeCores,
   joinWorkspace,
   ok,
+  readStandingConfig,
   startCore,
 } from '../test-support/core-process.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
@@ -94,38 +94,75 @@ beforeAll(async () => {
   seed = await seedWorkers(provider);
   const { dataRoot, workspaceId, owner, administrator } = seed.team;
 
-  const agentPath = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-  const agent = JSON.parse(await readFile(agentPath, 'utf8'));
-  agent.sandbox.network.find(({ id }: { id: string }) => id === GRANT).rules = [
-    { method: 'GET', path: '/example/widgets.git/info/refs' },
-    ...AFTER_RULES.slice(2),
-  ];
-  agent.mcp = [{ id: TEAM_SERVER }];
-  await writeFile(agentPath, `${JSON.stringify(agent, null, 2)}\n`);
-
-  const sourcePath = join(dataRoot, 'workspaces', workspaceId, 'config', 'data-sources.jsonc');
-  await mkdir(dirname(sourcePath), { recursive: true });
-  await writeFile(
-    sourcePath,
-    JSON.stringify({
-      schemaVersion: 1,
+  const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  const agentKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: WORKER_AGENT,
+  };
+  const agent = await readStandingConfig(core, administrator.session, agentKey);
+  if (!agent.currentRevisionId || !agent.document) {
+    throw new Error(`Expected selected Server Agent configuration for ${WORKER_AGENT}.`);
+  }
+  const sandbox = {
+    ...(agent.document.sandbox as Record<string, unknown>),
+    network: (
+      (agent.document.sandbox as { network: Array<{ id: string; rules: unknown }> }).network ?? []
+    ).map((grant) =>
+      grant.id === GRANT
+        ? {
+            ...grant,
+            rules: [
+              { method: 'GET', path: '/example/widgets.git/info/refs' },
+              ...AFTER_RULES.slice(2),
+            ],
+          }
+        : grant
+    ),
+  };
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    agentKey,
+    { ...agent.document, sandbox, mcp: [{ id: TEAM_SERVER }] },
+    agent,
+    'Give the Worker Agent the team tool and a short Git read grant.'
+  );
+  const sourcesKey = {
+    scopeKind: 'workspace' as const,
+    ownerId: workspaceId,
+    kind: 'workspace.data-sources',
+    instanceId: 'default',
+  };
+  const sources = await readStandingConfig(core, administrator.session, sourcesKey);
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    sourcesKey,
+    {
+      schemaVersion: 2,
       sources: [
         {
           id: 'workspace-repository',
           kind: 'git',
           displayName: 'example/widgets',
-          locator: { url: 'https://github.com/example/widgets.git', commit: 'a'.repeat(40) },
+          status: 'active',
           access: 'read-write',
           sensitivity: 'public',
           allowedSlotKinds: ['worktree'],
-          status: 'active',
-          extensions: { 'openkit.workspace-repository': 1 },
+          repository: { role: 'primary', worktreeMode: 'public-readonly' },
+          locator: {
+            kind: 'git',
+            url: 'https://github.com/example/widgets.git',
+            commit: 'a'.repeat(40),
+          },
         },
       ],
-    })
+    },
+    sources,
+    'Attach the Workspace repository.'
   );
-
-  const core = await startCore({ dataRoot, mode: 'server', identified: true });
   await joinWorkspace(core, workspaceId, owner, administrator);
   await admitConversations(core, provider, administrator);
   const operator = await openOperator(core, administrator);
@@ -335,6 +372,7 @@ describe('Tool schemas and input-error contracts (A-MED-23, A-MED-26, A-MED-39, 
           targetFamily: 'provider',
           targetId: 'provider_stand_in',
           expectedRevision: read.expectedRevision,
+          ...(read.readSet !== undefined ? { readSet: read.readSet } : {}),
           changes: JSON.stringify({ displayName: 'Wrong Stringified', apiKey: VALUE_MARKER }),
         },
       }),
@@ -344,6 +382,7 @@ describe('Tool schemas and input-error contracts (A-MED-23, A-MED-26, A-MED-39, 
           targetFamily: 'provider',
           targetId: 'provider_stand_in',
           expectedRevision: read.expectedRevision,
+          ...(read.readSet !== undefined ? { readSet: read.readSet } : {}),
           changes: { displayName: 'Extra' },
           [UNKNOWN_KEY_MARKER]: VALUE_MARKER,
         },
@@ -354,6 +393,7 @@ describe('Tool schemas and input-error contracts (A-MED-23, A-MED-26, A-MED-39, 
           targetFamily: 'provider',
           targetId: 'provider_stand_in',
           expectedRevision: read.expectedRevision,
+          ...(read.readSet !== undefined ? { readSet: read.readSet } : {}),
           changes: { displayName: 'Recovered Provider Name' },
         },
       }),
@@ -499,12 +539,14 @@ describe('Tool schemas and input-error contracts (A-MED-23, A-MED-26, A-MED-39, 
       targetFamily: 'provider',
       targetId: 'provider_stand_in',
       expectedRevision: read.expectedRevision,
+      ...(read.readSet !== undefined ? { readSet: read.readSet } : {}),
       changes: { displayName: 'Provider Proposal Valid' },
     }));
     await runProposal({ targetFamily: 'gateway', targetId: 'gateway' }, (read) => ({
       targetFamily: 'gateway',
       targetId: 'gateway',
       expectedRevision: read.expectedRevision,
+      ...(read.readSet !== undefined ? { readSet: read.readSet } : {}),
       changes: { defaultLogicalModelId: 'core' },
     }));
     await runProposal({ targetFamily: 'policy', targetId: 'server' }, (read) => {
@@ -513,6 +555,7 @@ describe('Tool schemas and input-error contracts (A-MED-23, A-MED-26, A-MED-39, 
         targetFamily: 'policy',
         targetId: 'server',
         expectedRevision: read.expectedRevision,
+        ...(read.readSet !== undefined ? { readSet: read.readSet } : {}),
         changes: {
           proposed: { ...config, statements: config.statements.slice(0, -1) },
           rationale: 'Verify policy proposal form.',
@@ -523,6 +566,9 @@ describe('Tool schemas and input-error contracts (A-MED-23, A-MED-26, A-MED-39, 
       targetFamily: 'agent',
       targetId: WORKER_AGENT,
       expectedRevision: (read.configuration as { expectedRevision: string }).expectedRevision,
+      ...((read.configuration as { readSet?: unknown }).readSet !== undefined
+        ? { readSet: (read.configuration as { readSet: unknown }).readSet }
+        : {}),
       failure: {
         workspaceId: failed.workspaceId,
         threadId: failed.threadId,

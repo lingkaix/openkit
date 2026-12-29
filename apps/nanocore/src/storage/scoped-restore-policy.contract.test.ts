@@ -4,12 +4,14 @@
 // unreadable or wrong-owner heads, catches missing managed-audience references, and agrees
 // between preview and staging. Traces to A-POL-35, A-POL-75, A-FLT-98, A-STO-34, DA-1, DA-2.
 import { randomUUID } from 'node:crypto';
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { rmSync } from 'node:fs';
 import { allocateEntityId } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
+import { workspaceSettingsKindDescriptor } from '../config/config-kind-descriptors.js';
+import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
+import { readConfigHeadInTx } from '../config/config-spine-sql.js';
 import {
   inspectWorkspaceRestoreComparison,
   restoreWorkspaceWithChoice,
@@ -17,7 +19,6 @@ import {
 import { readScopedWorkspacePolicyForRestoreInTx } from '../workspace/workspace-restore-inventory.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { shutdownFileWorker } from './file-worker-client.js';
-import { workspaceLiveDir } from './fs-layout.js';
 import { createStagingReadTx } from './migrate.js';
 import {
   createScopedPolicyRestoreFixture,
@@ -26,6 +27,18 @@ import {
 } from './test-support/workspace-restore-policy.js';
 
 const roots: string[] = [];
+
+function toConfigSqlHandle(db: Database.Database): ConfigSqlHandle {
+  return {
+    get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      db.prepare(sql).get(...params) as T | undefined,
+    all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      db.prepare(sql).all(...params) as T[],
+    run: (sql: string, ...params: unknown[]) => ({
+      changes: db.prepare(sql).run(...params).changes,
+    }),
+  };
+}
 
 afterEach(async () => {
   await shutdownAllCoreStorageClients({ drain: true });
@@ -37,7 +50,7 @@ afterEach(async () => {
 });
 
 describe('Single-Workspace restore scoped SQLite Policy boundaries (A-POL-35, A-POL-75)', () => {
-  it('enforces a live-only SQLite Policy restriction, ignores retired config/workspace.jsonc policy, and separates settings damage', async () => {
+  it('enforces a live-only SQLite Policy restriction and separates settings damage', async () => {
     const fx = await createScopedPolicyRestoreFixture(roots);
     const { dataRoot, workspaceId, admin1, member1, threadId } = fx;
 
@@ -48,17 +61,6 @@ describe('Single-Workspace restore scoped SQLite Policy boundaries (A-POL-35, A-
     const restrictedDoc = managedBoundaryDocument(workspaceId, admin1, member1, threadId);
     await fx.publishWorkspacePolicy(restrictedDoc);
     await fx.archiveNow();
-
-    // Confirm config/workspace.jsonc has NO policy.mediation section (SQL-only copy).
-    const liveConfigPath = join(
-      workspaceLiveDir(dataRoot, workspaceId),
-      'config',
-      'workspace.jsonc'
-    );
-    const rawConfig = JSON.parse(readFileSync(liveConfigPath, 'utf8')) as {
-      workspace: Record<string, unknown>;
-    };
-    expect(rawConfig.workspace.policy).toBeUndefined();
 
     const cmp = await inspectWorkspaceRestoreComparison(dataRoot, {
       ...fx.restore1,
@@ -76,24 +78,34 @@ describe('Single-Workspace restore scoped SQLite Policy boundaries (A-POL-35, A-
     expect(cmp.live.inventory.settings.policyStatementsDigest).toBe(policyDigest(restrictedDoc));
     expect(cmp.access?.policyChanged).toBe(true);
 
-    // Writing a retired workspace.policy.mediation block in config/workspace.jsonc has zero authority.
-    rawConfig.workspace.policy = {
-      mediation: { schemaVersion: 1, statements: [] },
+    // Damage only the selected SQLite workspace.settings/default row. The live restriction must still be enforced.
+    const settingsKey = {
+      scopeKind: 'workspace' as const,
+      ownerId: workspaceId,
+      kind: 'workspace.settings' as const,
+      instanceId: 'default',
     };
-    writeFileSync(liveConfigPath, JSON.stringify(rawConfig, null, 2), 'utf8');
-    const withRetiredFile = await inspectWorkspaceRestoreComparison(dataRoot, {
-      ...fx.restore1,
-      workspaceId,
-      backupId,
-    });
-    expect(withRetiredFile.live.inventory.permittedThreadIds).not.toContain(threadId);
-    expect(withRetiredFile.live.inventory.settings.policyStatementsDigest).toBe(
-      policyDigest(restrictedDoc)
-    );
-    expect(withRetiredFile.access?.policyChanged).toBe(true);
-
-    // Corrupting non-Policy config/workspace.jsonc reports 'settings' damage without dropping SQLite Policy enforcement.
-    writeFileSync(liveConfigPath, '{ not valid jsonc !!!', 'utf8');
+    await shutdownAllCoreStorageClients({ drain: true });
+    {
+      const db = new Database(fx.liveDbPath(1));
+      try {
+        const head = readConfigHeadInTx(
+          toConfigSqlHandle(db),
+          workspaceSettingsKindDescriptor,
+          settingsKey
+        );
+        expect(head).not.toBeNull();
+        db.prepare(
+          `UPDATE config_workspace_settings_bodies
+           SET required_features_json = '{ not valid json !!!'
+           WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'workspace.settings'
+             AND instance_id = 'default' AND revision_id = ?`
+        ).run(workspaceId, head!.revisionId); // write-time-exception: damage selected workspace.settings/default so restore reports settings unreadability
+        expect(db.prepare('SELECT changes()').pluck().get()).toBe(1);
+      } finally {
+        db.close();
+      }
+    }
     const withCorruptSettings = await inspectWorkspaceRestoreComparison(dataRoot, {
       ...fx.restore1,
       workspaceId,

@@ -1,7 +1,6 @@
 // openkit-test-platform: posix
 
 import { readFile, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { parseWorkspacePolicyDocument } from '@openkit/config-schema';
 import {
   allocateEntityId,
@@ -10,11 +9,11 @@ import {
 } from '@openkit/protocol';
 import { effectivePolicyStatementDigest, policyDigest } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
-import { applyEdits, modify } from 'jsonc-parser';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { readAdmittedPolicyDocumentOffMain } from '../policy/admitted-document.js';
 import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
 import { readWorkspacePolicyHeadForResourceRequest } from '../policy/resource-policy-requests.js';
+import { pauseAgentWork } from '../test-support/agent-work-pause.js';
 import {
   copyRoot,
   disposeCores,
@@ -483,6 +482,8 @@ describe('Server Policy restricts named Users across credentials and contexts', 
     expect(extraSessionId).toBeTruthy();
 
     const dataRoot = before.core.dataRoot;
+    // Keep work paused while checking which interruption and credential operations remain available.
+    await pauseAgentWork(before.core, administrator, true);
     await before.core.stop();
 
     // Keep the head and damage its normalized group evidence on the stopped Core.
@@ -500,17 +501,6 @@ describe('Server Policy restricts named Users across credentials and contexts', 
     } finally {
       db.close();
     }
-
-    // Keep work paused while checking which interruption and credential operations remain available.
-    const serverConfigPath = join(dataRoot, 'config', 'server.jsonc');
-    const rawConfig = await readFile(serverConfigPath, 'utf8');
-    const edited = applyEdits(
-      rawConfig,
-      modify(rawConfig, ['security', 'pauseAgentWork'], true, {
-        formattingOptions: { insertSpaces: true, tabSize: 2 },
-      })
-    );
-    await writeFile(serverConfigPath, edited, 'utf8');
 
     const core = await startCore({ dataRoot, mode: 'server' });
 

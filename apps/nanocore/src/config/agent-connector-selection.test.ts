@@ -1,14 +1,27 @@
 // openkit-test-platform: posix
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { disposeCores, ok } from '../test-support/core-process.js';
+import {
+  applyStandingConfig,
+  disposeCores,
+  ok,
+  readStandingConfig,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
-import { openWorkers, seedWorkers, type WorkerSeed } from '../test-support/outside-host.js';
-import { parseAgentManifestsFromEntries } from './agents-loader.js';
+import {
+  openWorkers,
+  seedWorkers,
+  WORKER_AGENT,
+  type WorkerSeed,
+} from '../test-support/outside-host.js';
 
-const fileId = 'agents/codex.agent.jsonc';
+const fileId = `agents/${WORKER_AGENT}.agent.jsonc`;
 const marker = 'openkit.agent-connectors.v1';
+const AGENT_KEY = {
+  scopeKind: 'server' as const,
+  ownerId: 'server',
+  kind: 'agent',
+  instanceId: WORKER_AGENT,
+};
 let provider: ModelProvider;
 let seed: WorkerSeed;
 beforeAll(async () => {
@@ -23,28 +36,30 @@ afterAll(async () => {
 it.each([false, true])(
   'A-EVO-17: a native environment edit preserves the original connector choice (marked=%s)',
   async (marked) => {
-    const { core } = await openWorkers(seed, async (root) => {
-      const path = join(root, 'config', fileId);
-      const source = JSON.parse(await readFile(path, 'utf8'));
-      if (marked) source.requiredFeatures = [...(source.requiredFeatures ?? []), marker];
-      const json = JSON.stringify(source, null, 2).replace(
-        /^\{/,
-        `{\n  // The author keeps this choice.\n  "connectors": ["orders"],`
-      );
-      await writeFile(path, json);
-    });
+    const { core } = await openWorkers(seed);
     const session = seed.team.administrator.session;
+    const current = await readStandingConfig(core, session, AGENT_KEY);
+    if (!current.currentRevisionId || !current.document) {
+      throw new Error(`Expected selected Server Agent configuration for ${WORKER_AGENT}.`);
+    }
+    if (marked) {
+      await applyStandingConfig(
+        core,
+        session,
+        AGENT_KEY,
+        {
+          ...current.document,
+          connectors: ['orders'],
+          requiredFeatures: [...(current.document.requiredFeatures ?? []), marker],
+        },
+        current,
+        'Keep the original Server connector choice on the Agent.'
+      );
+    }
     const read = async () => {
-      const content = await readFile(join(core.dataRoot, 'config', fileId), 'utf8');
-      expect(content).toContain('// The author keeps this choice.');
-      expect(content).toContain('"connectors": ["orders"]');
-      expect(content.includes(marker)).toBe(marked);
-      const loaded = parseAgentManifestsFromEntries([{ path: fileId, content }]);
-      expect(loaded.manifests).toHaveLength(1);
-      expect(loaded.manifests[0]?.connectors).toEqual(marked ? ['orders'] : undefined);
-      const warnings = loaded.diagnostics.filter((d) => d.message.includes('$.connectors'));
-      expect(warnings).toHaveLength(marked ? 0 : 1);
-      if (!marked) expect(warnings[0]).toMatchObject({ severity: 'warning', path: fileId });
+      const shown = await readStandingConfig(core, session, AGENT_KEY);
+      expect(shown.document.connectors).toEqual(marked ? ['orders'] : undefined);
+      expect((shown.document.requiredFeatures ?? []).includes(marker)).toBe(marked);
     };
     await read();
     const shown = ok(await core.call('runtime.agent-environment-read', { fileId }, session));
@@ -54,6 +69,7 @@ it.each([false, true])(
         {
           fileId,
           expectedRevision: shown.persistedRevision,
+          ...(shown.readSet !== undefined ? { readSet: shown.readSet } : {}),
           imageDigest: shown.desired.imageDigest,
           defaultsDigest: shown.desired.defaultsDigest,
           environment: { TEAM_STAGE: 'review' },

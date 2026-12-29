@@ -1323,7 +1323,7 @@ describe('Server Policy restricts named Users across credentials and contexts', 
 
     // Seed a personal Codex Login owned by member on the stopped Data Root.
     const serverCfg = JSON.parse(
-      await readFile(join(dataRoot, 'config', 'server.jsonc'), 'utf8')
+      await readFile(join(dataRoot, 'config', 'boot.jsonc'), 'utf8')
     ) as {
       vault?: { encryptedFile?: { keyFilePath?: string } };
     };

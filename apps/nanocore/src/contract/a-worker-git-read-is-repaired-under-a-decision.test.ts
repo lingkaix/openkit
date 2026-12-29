@@ -1,7 +1,5 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   administer,
@@ -9,11 +7,13 @@ import {
   renameProvider,
 } from '../test-support/administration-conversation.js';
 import {
+  applyStandingConfig,
   type Core,
   disposeCores,
   joinWorkspace,
   ok,
   type Person,
+  readStandingConfig,
   startCore,
 } from '../test-support/core-process.js';
 import {
@@ -52,11 +52,24 @@ const OTHERS = [...gitRead('/example/gadgets.git'), OTHER_READ];
 /** The rule for this repository does not match the request that Git makes. */
 const BEFORE = [{ method: 'GET', path: '/example/widgets.git/info/refs' }, ...OTHERS];
 const AFTER = [...gitRead('/example/widgets.git'), ...OTHERS];
-const COMMENT = '// Kept by the operator: ask the network team before you change this.';
+const AGENT_KEY = {
+  scopeKind: 'server' as const,
+  ownerId: 'server',
+  kind: 'agent',
+  instanceId: WORKER_AGENT,
+};
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
 let administrator: Person;
+
+async function agentDocument(core: Core) {
+  const current = await readStandingConfig(core, administrator.session, AGENT_KEY);
+  if (!current.currentRevisionId || !current.document) {
+    throw new Error(`Expected selected Server Agent configuration for ${WORKER_AGENT}.`);
+  }
+  return current;
+}
 
 beforeAll(async () => {
   provider = await startModelProvider();
@@ -65,39 +78,62 @@ beforeAll(async () => {
   administrator = seed.team.administrator;
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
   await joinWorkspace(core, workspaceId, owner, administrator);
+  const current = await agentDocument(core);
+  const sandbox = {
+    ...(current.document.sandbox as Record<string, unknown>),
+    network: (
+      (current.document.sandbox as { network: Array<{ id: string; rules: unknown }> }).network ?? []
+    ).map((grant) => (grant.id === GRANT ? { ...grant, rules: BEFORE } : grant)),
+  };
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    AGENT_KEY,
+    { ...current.document, sandbox },
+    current,
+    'Leave the Git read grant short of the Workspace repository.'
+  );
+  await attachRepository(core);
   await core.stop();
-
-  const file = agentFile(dataRoot);
-  const agent = JSON.parse(await readFile(file, 'utf8'));
-  const grant = agent.sandbox.network.find(({ id }: { id: string }) => id === GRANT);
-  grant.rules = BEFORE;
-  await writeFile(file, `${COMMENT}\n${JSON.stringify(agent, null, 2)}\n`);
-  await attachRepository(dataRoot);
 }, 180_000);
 afterAll(async () => {
   await disposeCores();
   await provider?.close();
 });
 
-const agentFile = (dataRoot: string) => join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-
 /** Attaches the repository to the Workspace, as an operator does. */
-async function attachRepository(dataRoot: string) {
+async function attachRepository(core: Core) {
   const { workspaceId } = seed.team;
-  const path = join(dataRoot, 'workspaces', workspaceId, 'config', 'data-sources.jsonc');
-  const source = {
-    id: 'workspace-repository',
-    kind: 'git',
-    displayName: 'example/widgets',
-    locator: { url: REPOSITORY, commit: 'a'.repeat(40) },
-    access: 'read-write',
-    sensitivity: 'public',
-    allowedSlotKinds: ['worktree'],
-    status: 'active',
-    extensions: { 'openkit.workspace-repository': 1 },
+  const key = {
+    scopeKind: 'workspace' as const,
+    ownerId: workspaceId,
+    kind: 'workspace.data-sources',
+    instanceId: 'default',
   };
-  await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, JSON.stringify({ schemaVersion: 1, sources: [source] }));
+  const current = await readStandingConfig(core, administrator.session, key);
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    key,
+    {
+      schemaVersion: 2,
+      sources: [
+        {
+          id: 'workspace-repository',
+          kind: 'git',
+          displayName: 'example/widgets',
+          status: 'active',
+          access: 'read-write',
+          sensitivity: 'public',
+          allowedSlotKinds: ['worktree'],
+          repository: { role: 'primary', worktreeMode: 'public-readonly' },
+          locator: { kind: 'git', url: REPOSITORY, commit: 'a'.repeat(40) },
+        },
+      ],
+    },
+    current,
+    'Attach the Workspace repository.'
+  );
 }
 
 const explanation = {
@@ -150,6 +186,7 @@ const repair =
       targetFamily: 'agent',
       targetId: WORKER_AGENT,
       expectedRevision: read.configuration.expectedRevision,
+      ...(read.configuration.readSet !== undefined ? { readSet: read.configuration.readSet } : {}),
       failure,
       changes: { networkGrantId: GRANT, rules: AFTER },
       ...over,
@@ -277,8 +314,7 @@ async function rulesOfNextWorker(core: Core, host: OutsideHost) {
 describe('a repair of the Git read of a Worker', () => {
   it('is applied when a person confirms it, and changes nothing else', async () => {
     const { core, host } = await openWorkers(seed);
-    const file = agentFile(core.dataRoot);
-    const before = await readFile(file, 'utf8');
+    const before = (await agentDocument(core)).document;
     const failure = await failedTask(core, host);
     const { results, ...place } = await administer(core, provider, administrator, [
       readAgent,
@@ -292,16 +328,17 @@ describe('a repair of the Git read of a Worker', () => {
       before: { networkGrantId: GRANT, rules: BEFORE },
       after: { networkGrantId: GRANT, rules: AFTER },
     });
-    expect(await readFile(file, 'utf8')).toBe(before);
+    expect((await agentDocument(core)).document).toEqual(before);
 
     const applied = ok(await confirm(core, proposal));
     expect(applied).toMatchObject({ persisted: true, reload: 'applied' });
     expect(await shown(core, place)).toEqual([proposal.preview, applied]);
-    const after = await readFile(file, 'utf8');
-    expect(after.startsWith(`${COMMENT}\n`)).toBe(true);
-    const [then, now] = [before, after].map((text) => JSON.parse(text.slice(COMMENT.length)));
-    then.sandbox.network.find(({ id }: { id: string }) => id === GRANT).rules = AFTER;
-    expect(now).toEqual(then);
+    const after = (await agentDocument(core)).document;
+    const expected = structuredClone(before) as {
+      sandbox: { network: Array<{ id: string; rules: unknown }> };
+    };
+    expected.sandbox.network.find(({ id }) => id === GRANT)!.rules = AFTER;
+    expect(after).toEqual(expected);
 
     expect(await rulesOfNextWorker(core, host)).toMatchObject({ rules: AFTER });
     await host.disconnect();
@@ -324,9 +361,11 @@ describe('a repair of the Git read of a Worker', () => {
     expect(again).toEqual(applied);
     expect(await startsOf(core, requestId)).toHaveLength(1);
     expect(await shown(core, place)).toEqual([proposal.preview, applied]);
-    const { rules } = JSON.parse(
-      (await readFile(agentFile(core.dataRoot), 'utf8')).slice(COMMENT.length)
-    ).sandbox.network.find(({ id }: { id: string }) => id === GRANT);
+    const { rules } = (
+      (await agentDocument(core)).document.sandbox as {
+        network: Array<{ id: string; rules: unknown }>;
+      }
+    ).network.find(({ id }) => id === GRANT)!;
     expect(rules).toEqual(AFTER);
     expect(await decisions(core)).toMatchObject([{ result: 'allow' }]);
     await host.disconnect();
@@ -335,8 +374,7 @@ describe('a repair of the Git read of a Worker', () => {
 
   it('is not applied by the Assistant on any other permission, and a person can still confirm it', async () => {
     const { core, host } = await openWorkers(seed);
-    const file = agentFile(core.dataRoot);
-    const before = await readFile(file, 'utf8');
+    const before = (await agentDocument(core)).document;
     const failure = await failedTask(core, host);
     const past = new Date(Date.now() - 60_000).toISOString();
     const later = new Date(Date.now() + 1_800_000).toISOString();
@@ -360,7 +398,7 @@ describe('a repair of the Git read of a Worker', () => {
       });
       proposal = results[1];
       expect(await shown(core, place)).toEqual([proposal.preview]);
-      expect(await readFile(file, 'utf8')).toBe(before);
+      expect((await agentDocument(core)).document).toEqual(before);
     }
     expect((await decisions(core)).map(({ result }: { result: string }) => result)).toEqual(
       permissions.map(() => 'deny')
@@ -383,8 +421,15 @@ describe('a repair of the Git read of a Worker', () => {
       'the operator changed the Agent',
       'config_revision_conflict',
       async (core) => async () => {
-        const file = agentFile(core.dataRoot);
-        await writeFile(file, `${await readFile(file, 'utf8')}// A later note.\n`);
+        const current = await agentDocument(core);
+        await applyStandingConfig(
+          core,
+          administrator.session,
+          AGENT_KEY,
+          { ...current.document, displayName: `${current.document.displayName} later` },
+          current,
+          'Change the Agent after the repair proposal.'
+        );
       },
     ],
   ])(
@@ -401,12 +446,12 @@ describe('a repair of the Git read of a Worker', () => {
         repair(failure),
         async (earlier) => {
           await change();
-          left = await readFile(agentFile(core.dataRoot), 'utf8');
+          left = JSON.stringify((await agentDocument(core)).document);
           return dispatch(requestId)(earlier);
         },
       ]);
       expect(results[2]).toMatchObject({ code });
-      expect(await readFile(agentFile(core.dataRoot), 'utf8')).toBe(left);
+      expect(JSON.stringify((await agentDocument(core)).document)).toBe(left);
       expect(await shown(core, place)).toEqual([results[1].preview]);
       expect(await startsOf(core, requestId)).toEqual([]);
       await host.disconnect();
@@ -419,8 +464,7 @@ describe('a repair of the Git read of a Worker', () => {
     const { core, host } = await openWorkers(seed);
     await assign(core);
     const failure = await failedTask(core, host);
-    const file = agentFile(core.dataRoot);
-    const before = await readFile(file, 'utf8');
+    const before = (await agentDocument(core)).document;
     const { workspaceId, threadId } = await administer(core, provider, administrator, []);
     const requestId = randomUUID();
     const { results } = await administer(
@@ -440,7 +484,7 @@ describe('a repair of the Git read of a Worker', () => {
       ],
       threadId
     );
-    expect(await readFile(file, 'utf8')).toBe(before);
+    expect((await agentDocument(core)).document).toEqual(before);
     expect(await shown(core, { workspaceId, threadId })).toEqual([results[1].preview]);
     expect(await startsOf(core, requestId)).toEqual([]);
     await host.disconnect();

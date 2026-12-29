@@ -1,18 +1,19 @@
 // openkit-test-platform: posix
 
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
+  applyStandingConfig,
   type Caller,
   type Core,
   disposeCores,
   ok,
   type Reply,
+  readStandingConfig,
   startCore,
 } from '../test-support/core-process.js';
+import { mcpToolDef } from '../test-support/mcp-action-fixture.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -42,9 +43,27 @@ beforeAll(async () => {
   upstream = await createMcpHttpStub({ onCall: (message) => received.push(message) });
   provider = await startModelProvider();
   seed = await seedWorkers(provider);
-  const agent = join(seed.team.dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-  const text = await readFile(agent, 'utf8');
-  await writeFile(agent, text.replace(/"mcp":\s*\[\]/, `"mcp": [{ "id": "${SERVER}" }]`));
+  const { dataRoot, administrator } = seed.team;
+  const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  const agentKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: 'agent_codex_host',
+  };
+  const current = await readStandingConfig(core, administrator.session, agentKey);
+  if (!current.currentRevisionId || !current.document) {
+    throw new Error('Expected selected Server Agent configuration for agent_codex_host.');
+  }
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    agentKey,
+    { ...current.document, mcp: [{ id: SERVER }] },
+    current,
+    'Give the Worker Agent the restored tool server.'
+  );
+  await core.stop();
 });
 
 afterAll(async () => {
@@ -88,6 +107,10 @@ const switchOn = (state: { bindingRevision: number; revision: number }) => ({
   enabled: true,
   schemaPolicy: 'tracking',
   timeoutMs: 10_000,
+  personActions: {
+    tools: [{ name: 'echo', effect: 'read', definition: mcpToolDef('echo') }],
+    credentialBindings: [],
+  },
 });
 
 /** Runs one Worker that calls the Tool, and says whether the call reached the tool server. */

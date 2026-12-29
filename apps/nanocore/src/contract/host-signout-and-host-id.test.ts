@@ -6,6 +6,8 @@ import {
   type Core,
   configuredCorePorts,
   disposeCores,
+  enableTestWebOrigin,
+  mergeBootConfig,
   ok,
   openSession,
   setUpAdministrator,
@@ -45,25 +47,19 @@ async function writeConfiguredHost(
   const { deploymentId } = JSON.parse(
     await readFile(join(dataRoot, 'server', 'layout.json'), 'utf8')
   ) as { deploymentId: string };
-  const configPath = join(dataRoot, 'config', 'server.jsonc');
-  const authored = JSON.parse(await readFile(configPath, 'utf8')) as Record<string, unknown>;
-  await writeFile(
-    configPath,
-    JSON.stringify({
-      ...authored,
-      nanohost: {
-        bind: { host: '127.0.0.1', port },
-        credentialRef: `nanohost-transport:${identityId}`,
-        credentialSlots: {
-          A: { secretPath: join(slots, 'A.token'), companionPath: join(slots, 'A.meta') },
-          B: { secretPath: join(slots, 'B.token'), companionPath: join(slots, 'B.meta') },
-        },
-        deploymentId,
-        identityId,
-        rendezvousUrl: `http://127.0.0.1:${port}`,
+  await mergeBootConfig(dataRoot, {
+    nanohost: {
+      bind: { host: '127.0.0.1', port },
+      credentialRef: `nanohost-transport:${identityId}`,
+      credentialSlots: {
+        A: { secretPath: join(slots, 'A.token'), companionPath: join(slots, 'A.meta') },
+        B: { secretPath: join(slots, 'B.token'), companionPath: join(slots, 'B.meta') },
       },
-    })
-  );
+      deploymentId,
+      identityId,
+      rendezvousUrl: `http://127.0.0.1:${port}`,
+    },
+  });
   return { port, slots };
 }
 
@@ -86,7 +82,8 @@ async function listNanoHostTokens(
 
 it('requires configured hostId on fresh enrollment before first connection, refuses mismatches with zero effects, and keeps rotate/abort bound to configured Host', async () => {
   const { core: initial, setupToken } = await startEmptyDeployment(false);
-  ok(await setUpAdministrator(initial, setupToken));
+  const setup = ok(await setUpAdministrator(initial, setupToken));
+  await enableTestWebOrigin(initial, { authorization: `Bearer ${setup.token}` });
   const dataRoot = initial.dataRoot;
   expect(await initial.stop()).toBe(0);
 
@@ -177,17 +174,14 @@ it('requires configured hostId on fresh enrollment before first connection, refu
 
   // Reconfigure Core for host-beta while keeping the same credential slot files on disk.
   expect(await core.stop()).toBe(0);
-  const configPath = join(dataRoot, 'config', 'server.jsonc');
-  const currentConfig = JSON.parse(await readFile(configPath, 'utf8')) as {
+  const currentConfig = JSON.parse(
+    await readFile(join(dataRoot, 'config', 'boot.jsonc'), 'utf8')
+  ) as {
     nanohost: Record<string, unknown>;
   };
-  await writeFile(
-    configPath,
-    JSON.stringify({
-      ...currentConfig,
-      nanohost: { ...currentConfig.nanohost, identityId: 'host-beta' },
-    })
-  );
+  await mergeBootConfig(dataRoot, {
+    nanohost: { ...currentConfig.nanohost, identityId: 'host-beta' },
+  });
 
   const switched = await startCore({ dataRoot, mode: 'server' });
   const switchedAdmin = await openSession(switched, 'administrator');

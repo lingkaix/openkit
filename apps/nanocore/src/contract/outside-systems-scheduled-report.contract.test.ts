@@ -1,10 +1,14 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { disposeCores, joinWorkspace, ok } from '../test-support/core-process.js';
+import {
+  applyStandingConfig,
+  disposeCores,
+  joinWorkspace,
+  ok,
+  readStandingConfig,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -120,16 +124,33 @@ async function waitForScheduledRun(
 
 async function openReportsFixture() {
   const { workspaceId, administrator } = seed.team;
-  const { core, host } = await openWorkers(
-    seed,
-    async (root) => {
-      const path = join(root, 'config', 'agents', 'codex.agent.jsonc');
-      const agent = JSON.parse(await readFile(path, 'utf8'));
-      agent.connectors = [entryId];
-      agent.requiredFeatures = [...(agent.requiredFeatures ?? []), 'openkit.agent-connectors.v1'];
-      await writeFile(path, JSON.stringify(agent));
+  const { core, host } = await openWorkers(seed, undefined, {
+    env: { NODE_OPTIONS: localReportsTransport() },
+  });
+  const agentKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: 'agent_codex_host',
+  };
+  const current = await readStandingConfig(core, administrator.session, agentKey);
+  if (!current.currentRevisionId || !current.document) {
+    throw new Error('Expected selected Server Agent configuration for agent_codex_host.');
+  }
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    agentKey,
+    {
+      ...current.document,
+      connectors: [entryId],
+      requiredFeatures: [
+        ...(current.document.requiredFeatures ?? []),
+        'openkit.agent-connectors.v1',
+      ],
     },
-    { env: { NODE_OPTIONS: localReportsTransport() } }
+    current,
+    'Give the Worker Agent the reports connector.'
   );
 
   const connection = {

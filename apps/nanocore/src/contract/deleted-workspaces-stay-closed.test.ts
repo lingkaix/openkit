@@ -494,9 +494,9 @@ describe('a deleted Workspace', () => {
     // A-STO-101; ENG-DELETED-FINAL-1223
     const { owner } = team;
     const dataRoot = await copyRoot(archived);
-    const path = join(dataRoot, 'config', 'server.jsonc');
+    const path = join(dataRoot, 'config', 'boot.jsonc');
     const { vault: _key, ...locked } = JSON.parse(await readFile(path, 'utf8'));
-    await writeFile(path, JSON.stringify(locked));
+    await writeFile(path, JSON.stringify(locked)); // write-time-exception: operator removes Vault key path from boot.jsonc so nobody can open the Vault
     const core = await resume(dataRoot);
     const requestId = randomUUID();
     await beforeDeletion(core);

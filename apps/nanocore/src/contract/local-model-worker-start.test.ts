@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 
-import { mkdir, mkdtemp, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -14,7 +14,15 @@ import {
   WorkerHarness,
 } from '../../../../packages/worker-shim/src/index.js';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import { disposeCores, ok, startCore } from '../test-support/core-process.js';
+import {
+  applyStandingConfig,
+  type Core,
+  disposeCores,
+  ok,
+  readStandingConfig,
+  SERVER_RUNTIME_KEY,
+  startCore,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   endOfTask,
@@ -29,7 +37,7 @@ import {
 
 /*
  * A local uncatalogued model declaring only its context size starts a real Pi Worker through the
- * Gateway, even when another logical model in gateway.jsonc is Assistant-only. When model settings
+ * Gateway, even when another logical model is Assistant-only. When model settings
  * prevent a Worker from starting or a model omits limit.context, the exact refusal or warning
  * reaches the caller through the public HTTP seams.
  */
@@ -215,40 +223,66 @@ async function installRealPiWorker(host: OutsideHost): Promise<void> {
 
 /** Configures a local provider with a context-only model and an image-only Assistant model. */
 async function authorLocalModels(
-  dataRoot: string,
+  core: Core,
+  administrator: {
+    readonly session: { readonly cookie?: string; readonly authorization?: string };
+  },
   preferredLogicalModelId: 'local-chat' | 'image-only'
 ): Promise<void> {
-  await unlink(join(dataRoot, 'config', 'providers', 'stand-in.provider.jsonc')).catch(() => {});
-  for (const name of ['codex.agent.jsonc', 'opencode.agent.jsonc', 'deepseek.agent.jsonc']) {
-    await unlink(join(dataRoot, 'config', 'agents', name)).catch(() => {});
+  const session = administrator.session;
+  const runtime = await readStandingConfig(core, session, SERVER_RUNTIME_KEY);
+  if (!runtime.currentRevisionId || !runtime.document) {
+    throw new Error('Expected selected Server runtime configuration.');
   }
-  const serverPath = join(dataRoot, 'config', 'server.jsonc');
-  const server = JSON.parse(await readFile(serverPath, 'utf8'));
-  await writeFile(
-    serverPath,
-    JSON.stringify({
-      ...server,
-      defaults: { ...(server.defaults ?? {}), defaultAgentId: 'agent_pi' },
-    })
+  await applyStandingConfig(
+    core,
+    session,
+    SERVER_RUNTIME_KEY,
+    {
+      ...runtime.document,
+      defaults: { ...(runtime.document.defaults ?? {}), defaultAgentId: 'agent_pi' },
+    },
+    runtime,
+    'Select the Pi Worker as the default Agent.'
   );
 
-  const piPath = join(dataRoot, 'config', 'agents', 'pi.agent.jsonc');
-  const pi = JSON.parse(await readFile(piPath, 'utf8'));
-  await writeFile(
-    piPath,
-    JSON.stringify({
-      ...pi,
+  const piKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: 'agent_pi',
+  };
+  const pi = await readStandingConfig(core, session, piKey);
+  if (!pi.currentRevisionId || !pi.document) {
+    throw new Error('Expected selected Server Agent configuration for agent_pi.');
+  }
+  await applyStandingConfig(
+    core,
+    session,
+    piKey,
+    {
+      ...pi.document,
       models: {
         preferredLogicalModelId,
         allowedLogicalModelIds: 'all',
       },
-    })
+    },
+    pi,
+    'Point the Pi Worker at the local logical model.'
   );
 
-  await writeFile(
-    join(dataRoot, 'config', 'providers', 'local-custom.provider.jsonc'),
-    JSON.stringify({
-      schemaVersion: 1,
+  const providerKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'provider',
+    instanceId: 'local-custom',
+  };
+  await applyStandingConfig(
+    core,
+    session,
+    providerKey,
+    {
+      schemaVersion: 2,
       id: 'local-custom',
       displayName: 'Local Custom',
       kind: 'local',
@@ -264,13 +298,24 @@ async function authorLocalModels(
           modalities: { input: ['image'] },
         },
       },
-      readiness: { status: 'ready' },
-    })
+      credentialSource: { kind: 'none' },
+    },
+    await readStandingConfig(core, session, providerKey),
+    'Publish the local custom provider.'
   );
 
-  await writeFile(
-    join(dataRoot, 'config', 'internal-role-profiles.jsonc'),
-    JSON.stringify({
+  const rolesKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'internal-roles',
+    instanceId: 'default',
+  };
+  const roles = await readStandingConfig(core, session, rolesKey);
+  await applyStandingConfig(
+    core,
+    session,
+    rolesKey,
+    {
       schemaVersion: 1,
       defaultLogicalModelId: preferredLogicalModelId,
       profiles: [
@@ -282,16 +327,29 @@ async function authorLocalModels(
           requiredLogicalModelCapabilities: ['chat-completions'],
         },
       ],
-      extensions: {},
-    })
+    },
+    roles,
+    'Route the Assistant to the local logical models.'
   );
 
-  await writeFile(
-    join(dataRoot, 'config', 'gateway.jsonc'),
-    JSON.stringify({
-      schemaVersion: 1,
-      enabled: true,
-      requiredFeatures: ['gateway.routing.v1'],
+  const gatewayKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'gateway',
+    instanceId: 'default',
+  };
+  const gateway = await readStandingConfig(core, session, gatewayKey);
+  if (!gateway.currentRevisionId || !gateway.document) {
+    throw new Error('Expected selected Server gateway configuration.');
+  }
+  const gatewayDocument = { ...gateway.document };
+  delete gatewayDocument.titleLogicalModelId;
+  await applyStandingConfig(
+    core,
+    session,
+    gatewayKey,
+    {
+      ...gatewayDocument,
       defaultLogicalModelId: preferredLogicalModelId,
       logicalModels: [
         {
@@ -319,17 +377,18 @@ async function authorLocalModels(
           ],
         },
       ],
-    })
+    },
+    gateway,
+    'Publish the local logical models.'
   );
 }
 
-it('starts and completes a real Pi Worker against a local context-only model even when an Assistant-only model exists in gateway.jsonc', async () => {
+it('starts and completes a real Pi Worker against a local context-only model even when an Assistant-only model exists', async () => {
   provider.requests.length = 0;
   provider.answer = () => ({ text: LOCAL_ANSWER });
   const { workspaceId, owner, administrator } = seed.team;
-  const { core, host } = await openBeforeTheHost(seed, (root) =>
-    authorLocalModels(root, 'local-chat')
-  );
+  const { core, host } = await openBeforeTheHost(seed);
+  await authorLocalModels(core, administrator, 'local-chat');
   await installRealPiWorker(host);
   await host.connect();
 
@@ -365,7 +424,8 @@ it('starts and completes a real Pi Worker against a local context-only model eve
 
 it('surfaces model settings refusals and missing limit.context warnings through public Core seams', async () => {
   const { workspaceId, owner, administrator } = seed.team;
-  const { core } = await openBeforeTheHost(seed, (root) => authorLocalModels(root, 'image-only'));
+  const { core } = await openBeforeTheHost(seed);
+  await authorLocalModels(core, administrator, 'image-only');
 
   // 1. diagnostics.setup names the incompatible Worker input kinds.
   const setup = ok(await core.call('diagnostics.setup', {}, administrator.session));
@@ -413,44 +473,62 @@ it('surfaces model settings refusals and missing limit.context warnings through 
   expect(refused.body.message).not.toContain('local/image-only');
 
   // 4. Saving a provider listing two uncatalogued chat models without limit.context warns about both.
-  const created = ok(
-    await core.call(
-      'runtime.file-create',
-      {
-        id: 'providers/no-context.provider.jsonc',
-        kind: 'provider',
-        content: JSON.stringify({
-          schemaVersion: 1,
-          id: 'no-context',
-          displayName: 'No Context',
-          kind: 'local',
-          baseUrl: 'http://127.0.0.1:11434/v1',
-          models: ['local/missing-a', 'local/missing-b'],
-        }),
-      },
-      administrator.session
-    )
+  const noContextKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'provider',
+    instanceId: 'no-context',
+  };
+  const noContextPrior = await readStandingConfig(core, administrator.session, noContextKey);
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    noContextKey,
+    {
+      schemaVersion: 2,
+      id: 'no-context',
+      displayName: 'No Context',
+      kind: 'local',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      models: ['local/missing-a', 'local/missing-b'],
+      credentialSource: { kind: 'none' },
+    },
+    noContextPrior,
+    'Publish uncatalogued local models that omit limit.context.'
   );
-  const contextWarnings = created.diagnostics.filter(
-    (entry: { code: string }) => entry.code === 'provider.unknown_model_context'
-  );
+  await core.stop();
+  const restarted = await startCore({
+    dataRoot: core.dataRoot,
+    mode: 'server',
+    identified: true,
+  });
+  const appDiag = ok(await restarted.call('diagnostics.app', {}, administrator.session));
+  const contextWarnings = (
+    (appDiag.providers?.diagnostics as
+      | Array<{ code: string; message: string; status: string }>
+      | undefined) ?? []
+  ).filter((entry) => /local\/missing-[ab]/.test(entry.message));
   expect(contextWarnings).toEqual(
     expect.arrayContaining([
       expect.objectContaining({
-        severity: 'warning',
+        code: 'provider.unknown_model_context',
         message: expect.stringContaining('local/missing-a'),
+        status: 'degraded',
       }),
       expect.objectContaining({
-        severity: 'warning',
+        code: 'provider.unknown_model_context',
         message: expect.stringContaining('local/missing-b'),
+        status: 'degraded',
       }),
     ])
   );
+  expect(appDiag.readiness.productWork).not.toBe('blocked');
 }, 120_000);
 
-it('ends an already-admitted Task with the member-facing refusal when setup changes before launch', async () => {
+it('keeps the setup an already-admitted Task was accepted with when gateway routes change before launch', async () => {
   const { workspaceId, owner, administrator } = seed.team;
-  const { core } = await openBeforeTheHost(seed, (root) => authorLocalModels(root, 'local-chat'));
+  const { core, host } = await openBeforeTheHost(seed);
+  await authorLocalModels(core, administrator, 'local-chat');
 
   // 1. Admit a Task while local-chat routes to a text-capable model and no Host is connected yet.
   const task = await startTask(core, workspaceId, owner, undefined, 'Wait until setup changes.');
@@ -458,58 +536,82 @@ it('ends an already-admitted Task with the member-facing refusal when setup chan
     .poll(async () => (await readTask(core, task, owner)).startWait?.reason, { timeout: 30_000 })
     .toBe('no_host_connected');
 
-  // 2. Stop Core, change local-chat to route only to the image-only model, and restart so the
-  //    runner re-resolves setup for the already-admitted pending Turn before placement.
-  await core.stop();
-  const gatewayPath = join(core.dataRoot, 'config', 'gateway.jsonc');
-  const gateway = JSON.parse(await readFile(gatewayPath, 'utf8'));
-  const updatedGateway = {
-    ...gateway,
-    logicalModels: gateway.logicalModels.map((entry: { id: string; routes: unknown[] }) =>
-      entry.id === 'local-chat'
-        ? {
-            ...entry,
-            routes: [
-              {
-                id: 'primary',
-                providerProfileId: 'local-custom',
-                providerModel: 'local/image-only',
-              },
-            ],
-          }
-        : entry
-    ),
+  // 2. Change local-chat to route only to the image-only model, then restart. The admitted Turn
+  //    keeps the gateway revision it was accepted with.
+  const gatewayKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'gateway',
+    instanceId: 'default',
   };
-  await writeFile(gatewayPath, JSON.stringify(updatedGateway));
+  const gateway = await readStandingConfig(core, administrator.session, gatewayKey);
+  if (!gateway.currentRevisionId || !gateway.document) {
+    throw new Error('Expected selected Server gateway configuration.');
+  }
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    gatewayKey,
+    {
+      ...gateway.document,
+      logicalModels: (
+        gateway.document.logicalModels as Array<{ id: string; routes: unknown[] }>
+      ).map((entry) =>
+        entry.id === 'local-chat'
+          ? {
+              ...entry,
+              routes: [
+                {
+                  id: 'primary',
+                  providerProfileId: 'local-custom',
+                  providerModel: 'local/image-only',
+                },
+              ],
+            }
+          : entry
+      ),
+    },
+    gateway,
+    'Route local-chat to the image-only model before the waiting Task launches.'
+  );
+  await core.stop();
   const restarted = await startCore({
     dataRoot: core.dataRoot,
     mode: 'server',
     identified: true,
   });
 
-  // 3. The failed Turn and Thread dashboard expose only the logical-model member refusal.
-  await expect
-    .poll(async () => (await readTask(restarted, task, owner)).status, { timeout: 30_000 })
-    .toBe('failed');
-  const failed = await readTask(restarted, task, owner);
-  expect(failed.error?.code).toBe('agent_not_ready');
-  expect(failed.error?.message).toContain('local-chat');
-  expect(failed.error?.message).toContain('text input');
-  expect(failed.error?.message).not.toContain('local-custom');
-  expect(failed.error?.message).not.toContain('local/image-only');
+  // 3. The waiting Task still launches on the text-capable route it was accepted with.
+  expect((await readTask(restarted, task, owner)).status).toBe('pending');
+  await host.connect();
+  expect(await endOfTask(restarted, host, task, owner)).toMatchObject({
+    status: 'completed',
+    error: null,
+  });
 
-  const dashboard = ok(
-    await restarted.call(
-      'thread.dashboard',
-      { workspaceId: task.workspaceId, threadId: task.threadId },
-      owner.session
-    )
+  // 4. A new Task sees the live image-only route and the member-facing refusal.
+  const refused = await restarted.call(
+    'task.start',
+    {
+      workspaceId,
+      threadId: ok(
+        await restarted.call(
+          'thread.create',
+          { workspaceId, name: 'After route change', visibility: 'workspace' },
+          owner.session
+        )
+      ).id,
+      input: 'Run after the route change.',
+    },
+    owner.session
   );
-  const dashboardText = JSON.stringify(dashboard);
-  expect(dashboardText).not.toContain('local-custom');
-  expect(dashboardText).not.toContain('local/image-only');
+  expect(refused.status).toBe(409);
+  expect(refused.body.code).toBe('task_mode_not_delegated');
+  expect(refused.body.message).toContain('local-chat');
+  expect(refused.body.message).toContain('text input');
+  expect(refused.body.message).not.toContain('local-custom');
+  expect(refused.body.message).not.toContain('local/image-only');
 
-  // 4. Administrator diagnostics still show the full contributing member and input kinds.
   const setup = ok(await restarted.call('diagnostics.setup', {}, administrator.session));
   const piSetup = setup.agents.find((agent: { id: string }) => agent.id === 'agent_pi');
   expect(piSetup.setup.status).toBe('blocked');

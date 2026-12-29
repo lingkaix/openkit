@@ -1,8 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { pauseAgentWork } from '../test-support/agent-work-pause.js';
 import { BirdApp } from '../test-support/app-actions.js';
 import { arrangeActionRules } from '../test-support/conversation-policy.js';
 import {
@@ -133,10 +132,8 @@ describe('what an outside agent finds', () => {
     expect(await shows(agent, 'goal.create')).toBe(true);
 
     await core.stop();
-    const path = join(core.dataRoot, 'config', 'server.jsonc');
-    const settings = JSON.parse(await readFile(path, 'utf8'));
-    await writeFile(path, JSON.stringify({ ...settings, security: { pauseAgentWork: true } }));
     core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
+    await pauseAgentWork(core, administrator, true);
     agent = await connectAgent(core, token);
     // The administrator paused the work of agents. Everything else goes on.
     expect(await agent.tools()).not.toContain('task_start');

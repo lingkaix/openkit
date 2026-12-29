@@ -1,6 +1,4 @@
 // openkit-test-platform: posix
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -9,7 +7,14 @@ import {
   arrangeSwitchedOff,
   arrangeToolRestriction,
 } from '../test-support/conversation-policy.js';
-import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import {
+  applyStandingConfig,
+  type Core,
+  disposeCores,
+  ok,
+  readStandingConfig,
+  startCore,
+} from '../test-support/core-process.js';
 import hostCandidates from '../test-support/host-workspace-candidates.json' with { type: 'json' };
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -40,10 +45,33 @@ let seed: WorkerSeed;
 beforeAll(async () => {
   provider = await startModelProvider();
   seed = await seedWorkers(provider);
-  const agents = join(seed.team.dataRoot, 'config', 'agents');
-  const agent = JSON.parse(await readFile(join(agents, 'codex.agent.jsonc'), 'utf8'));
-  const other = { ...agent, id: OTHER_AGENT, displayName: 'Other Worker' };
-  await writeFile(join(agents, 'other.agent.jsonc'), JSON.stringify(other));
+  const { dataRoot, administrator } = seed.team;
+  const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  const shipped = await readStandingConfig(core, administrator.session, {
+    scopeKind: 'server',
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: WORKER_AGENT,
+  });
+  if (!shipped.currentRevisionId || !shipped.document) {
+    throw new Error(`Expected selected Server Agent configuration for ${WORKER_AGENT}.`);
+  }
+  const otherKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: OTHER_AGENT,
+  };
+  const otherPrior = await readStandingConfig(core, administrator.session, otherKey);
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    otherKey,
+    { ...shipped.document, id: OTHER_AGENT, displayName: 'Other Worker' },
+    otherPrior,
+    'Publish a second Worker Agent for work-place cases.'
+  );
+  await core.stop();
 });
 afterAll(async () => {
   await disposeCores();
@@ -68,18 +96,46 @@ const attached = {
   sensitivity: 'public',
   allowedSlotKinds: ['worktree'],
   status: 'active',
-  extensions: { 'openkit.workspace-repository': 1 },
 };
 
-/** Writes the sources of the Workspace, as an operator does. */
-const withSources =
-  (...sources: unknown[]) =>
-  async (dataRoot: string) => {
-    const { workspaceId } = seed.team;
-    const path = join(dataRoot, 'workspaces', workspaceId, 'config', 'data-sources.jsonc');
-    await mkdir(dirname(path), { recursive: true });
-    await writeFile(path, JSON.stringify({ schemaVersion: 1, sources }));
+function asDataSource(source: Record<string, unknown>) {
+  const locator = source.locator as { url: string; commit: string };
+  return {
+    id: source.id,
+    kind: 'git',
+    displayName: source.displayName,
+    status: source.status === 'disabled' ? 'disabled' : 'active',
+    access: source.access,
+    sensitivity: source.sensitivity,
+    allowedSlotKinds: source.allowedSlotKinds,
+    repository: {
+      role: 'primary',
+      worktreeMode: 'public-readonly',
+    },
+    locator: { kind: 'git', url: locator.url, commit: locator.commit },
+    ...(typeof source.vaultGrantRef === 'string' ? { vaultGrantRef: source.vaultGrantRef } : {}),
   };
+}
+
+/** Publishes the sources of the Workspace through standing configuration. */
+async function attachSources(core: Core, ...sources: Record<string, unknown>[]) {
+  const { workspaceId, administrator } = seed.team;
+  const key = {
+    scopeKind: 'workspace' as const,
+    ownerId: workspaceId,
+    kind: 'workspace.data-sources',
+    instanceId: 'default',
+  };
+  const current = await readStandingConfig(core, administrator.session, key);
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    key,
+    { schemaVersion: 2, sources: sources.map(asDataSource) },
+    current,
+    'Attach the Workspace repository sources.'
+  );
+}
 
 /** A person gives a Thread one more Task. A refusal shows what the Turns before it still hold. */
 async function goOn(core: Core, host: OutsideHost, threadId: string, more: object = {}) {
@@ -361,7 +417,8 @@ describe('the storage of a Thread', () => {
   });
 
   it('wakes on a fresh Sandbox incarnation with the retained durable Volume after sleep and refuses stale pre-sleep authority (A-SBX-67..70, A-FLT-42)', async () => {
-    const { core, host } = await openWorkers(seed, withSources(attached));
+    const { core, host } = await openWorkers(seed);
+    await attachSources(core, attached);
     const { workspaceId } = seed.team;
     // The Host's second patch contains edits to tracked files and a new, untracked file.
     const changes = Buffer.from(hostCandidates.find(({ name }) => name === 'second')!.patch);
@@ -417,7 +474,8 @@ describe('the storage of a Thread', () => {
 
 describe('the repository of a Workspace', () => {
   it('is checked out in the directory of the Worker at the attached commit', async () => {
-    const { core, host } = await openWorkers(seed, withSources(attached));
+    const { core, host } = await openWorkers(seed);
+    await attachSources(core, attached);
     const first = await work(core, host);
     expect(first.end.status).toBe('completed');
     const sourcesOf = ({ package: { workspace } }: WorkerTurn) =>
@@ -510,10 +568,10 @@ describe('the repository of a Workspace', () => {
       (dataRoot, administratorId) => arrangeSwitchedOff(dataRoot, administratorId, 'automation'),
     ],
   ])('is there also while the Server Policy %s', async (_, arrange) => {
-    const { core, host } = await openWorkers(seed, async (dataRoot) => {
-      await withSources(attached)(dataRoot);
-      await arrange(dataRoot, seed.team.administrator.userId);
-    });
+    const { core, host } = await openWorkers(seed, (dataRoot) =>
+      arrange(dataRoot, seed.team.administrator.userId)
+    );
+    await attachSources(core, attached);
     const { end, turn } = await work(core, host);
     expect(end).toMatchObject({ status: 'completed', error: null });
     expect(turn.package.workspace.inputs).toContainEqual(
@@ -522,7 +580,8 @@ describe('the repository of a Workspace', () => {
   });
 
   it('is not accepted at another commit', async () => {
-    const { core, host } = await openWorkers(seed, withSources(attached));
+    const { core, host } = await openWorkers(seed);
+    await attachSources(core, attached);
     host.answer = ({ operation }) =>
       operation === 'session.open'
         ? {
@@ -546,7 +605,8 @@ describe('the repository of a Workspace', () => {
     ['is not a public one', { sensitivity: 'internal' }],
     ['is switched off', { status: 'disabled' }],
   ])('stops the Task with its reason when it %s', async (_, change) => {
-    const { core, host } = await openWorkers(seed, withSources({ ...attached, ...change }));
+    const { core, host } = await openWorkers(seed);
+    await attachSources(core, { ...attached, ...change });
     const { end } = await work(core, host);
     expect(end).toMatchObject({
       status: 'failed',
@@ -560,9 +620,9 @@ describe('the repository of a Workspace', () => {
 
   /** Starts Core again after an operator changed the sources of the Workspace. */
   async function withOtherSources(core: Core, host: OutsideHost, ...sources: unknown[]) {
+    await attachSources(core, ...(sources as Record<string, unknown>[]));
     await core.stop();
     await host.disconnect();
-    await withSources(...sources)(core.dataRoot);
     return startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
   }
 
@@ -574,7 +634,8 @@ describe('the repository of a Workspace', () => {
     ['changed', [attached], [other]],
     ['went', [attached], []],
   ])('cannot replace what a Thread works on when it %s', async (_, before, after) => {
-    const { core, host } = await openWorkers(seed, withSources(...before));
+    const { core, host } = await openWorkers(seed);
+    await attachSources(core, ...(before as Record<string, unknown>[]));
     const { threadId } = await work(core, host);
     const next = await withOtherSources(core, host, ...after);
     await host.connect();
@@ -591,13 +652,31 @@ describe('the repository of a Workspace', () => {
     'is the one that a waiting Task was accepted with, also when it %s',
     async (_, before, after) => {
       const { workspaceId, owner } = seed.team;
-      const { core, host } = await openWorkers(seed, withSources(...before));
+      const { core, host } = await openWorkers(seed);
+      await attachSources(core, ...(before as Record<string, unknown>[]));
       await host.disconnect();
       const task = await startTask(core, workspaceId, owner);
-      const next = await withOtherSources(core, host, ...after);
+      const next = await withOtherSources(core, host, ...(after as unknown[]));
       await host.connect();
-      expect(await endOfTask(next, host, task, owner)).toMatchObject(blocked);
-      expect(host.turns).toEqual([]);
+      // S2 pins the admitted Turn to the sources it was accepted with, so a later live change
+      // cannot replace that source and the waiting Task still launches on the accepted one.
+      expect(await endOfTask(next, host, task, owner)).toMatchObject({
+        status: 'completed',
+        error: null,
+      });
+      expect(host.turns).toHaveLength(1);
+      const inputs = host.turns[0]!.package.workspace.inputs.filter(
+        ({ kind }: { kind: string }) => kind === 'directory'
+      );
+      if ((before as unknown[]).length === 0) {
+        expect(inputs).toEqual([]);
+      } else {
+        expect(inputs).toEqual([
+          expect.objectContaining({
+            source: expect.objectContaining({ url: REPOSITORY, commit: COMMIT }),
+          }),
+        ]);
+      }
     }
   );
 });

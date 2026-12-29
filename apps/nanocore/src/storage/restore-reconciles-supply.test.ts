@@ -1,8 +1,10 @@
 // openkit-test-platform: posix
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { afterAll, describe, expect, it } from 'vitest';
 import { runOpenKitOperatorCli } from '../auth/admin-recovery.js';
+import { readWorkspaceCatalogOffMain } from '../catalog/supply-storage.js';
 import {
   type Caller,
   type Core,
@@ -16,6 +18,9 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import { openOperator } from '../test-support/stored-credentials.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
+import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
 
 afterAll(async () => {
   await disposeCores();
@@ -384,10 +389,39 @@ describe('whole-deployment restore reconciles tools and connectors (A-FLT-71)', 
     // Case 4: Unreadable/corrupted replaced Workspace catalog switches all tools in that Workspace OFF
     // without refusing the restore!
     const corruptCatalogRoot = await copyRoot(team.dataRoot);
-    await writeFile(
-      join(corruptCatalogRoot, 'workspaces', workspaceId, 'catalog', 'catalog.json'),
-      '{not-valid-json'
-    );
+    {
+      const db = new Database(
+        workspaceGenerationPath(workspaceLiveDir(corruptCatalogRoot, workspaceId), workspaceId, 1)
+      );
+      try {
+        const head = db
+          .prepare(
+            `SELECT revision_id FROM config_heads
+             WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'supply.catalog'
+               AND instance_id = 'default'`
+          )
+          .get(workspaceId) as { revision_id: string } | undefined;
+        if (!head) throw new Error('Expected a selected Workspace supply.catalog head.');
+        const updateTriggers = db
+          .prepare(
+            `SELECT name, sql FROM sqlite_master
+             WHERE type = 'trigger' AND tbl_name = 'config_revisions' AND sql IS NOT NULL`
+          )
+          .all() as { name: string; sql: string }[];
+        for (const trigger of updateTriggers) db.exec(`DROP TRIGGER "${trigger.name}"`);
+        try {
+          db.prepare(
+            `UPDATE config_revisions SET document_digest = 'sha256:${'0'.repeat(64)}'
+             WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'supply.catalog'
+               AND instance_id = 'default' AND revision_id = ?`
+          ).run(workspaceId, head.revision_id); // write-time-exception: damage Workspace supply.catalog so restore cannot authorize later tools
+        } finally {
+          for (const trigger of updateTriggers) db.exec(trigger.sql);
+        }
+      } finally {
+        db.close();
+      }
+    }
     const corruptRun = await runRestoreCommand(
       '--backup-root',
       await copyRoot(backupRoot),
@@ -559,12 +593,14 @@ describe('whole-deployment restore reconciles tools and connectors (A-FLT-71)', 
     await core.stop();
 
     const readBindings = async (dataRoot: string) => {
-      const raw = JSON.parse(
-        await readFile(join(dataRoot, 'workspaces', workspaceId, 'catalog', 'catalog.json'), 'utf8')
-      ) as {
-        mcp: { bindings: Array<{ entryId: string; enabled: boolean; personActions?: unknown }> };
-      };
-      return new Map(raw.mcp.bindings.map((binding) => [binding.entryId, binding]));
+      await shutdownAllCoreStorageClients({ drain: true });
+      const catalog = await readWorkspaceCatalogOffMain(dataRoot, workspaceId, {
+        kind: 'user',
+        userId: administrator.userId,
+        isDeploymentAdministrator: true,
+        closed: EMPTY_CLOSED_THREADS,
+      });
+      return new Map(catalog.mcp.bindings.map((binding) => [binding.entryId, binding]));
     };
 
     const currentBindings = await readBindings(team.dataRoot);

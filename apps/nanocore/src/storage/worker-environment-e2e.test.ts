@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
@@ -8,9 +8,11 @@ import { afterAll, describe, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
+  mergeBootConfig,
   ok,
   openSession,
   type Person,
+  readStandingConfig,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
@@ -49,24 +51,25 @@ async function configureTestHost(dataRoot: string): Promise<{ port: number; slot
   const { deploymentId } = JSON.parse(
     await readFile(join(dataRoot, 'server', 'layout.json'), 'utf8')
   );
-  const path = join(dataRoot, 'config', 'server.jsonc');
-  const authored = JSON.parse(await readFile(path, 'utf8'));
-  await writeFile(
-    path,
-    JSON.stringify({
-      ...authored,
-      nanohost: {
-        bind: { host: '127.0.0.1', port },
-        credentialRef: 'nanohost-transport:stand-in',
-        credentialSlots: { A: slot('A'), B: slot('B') },
-        deploymentId,
-        identityId: 'stand-in-host',
-        rendezvousUrl: `http://127.0.0.1:${port}`,
-      },
-    })
-  );
+  await mergeBootConfig(dataRoot, {
+    nanohost: {
+      bind: { host: '127.0.0.1', port },
+      credentialRef: 'nanohost-transport:stand-in',
+      credentialSlots: { A: slot('A'), B: slot('B') },
+      deploymentId,
+      identityId: 'stand-in-host',
+      rendezvousUrl: `http://127.0.0.1:${port}`,
+    },
+  });
   return { port, slots };
 }
+
+const AGENT_KEY = {
+  scopeKind: 'server' as const,
+  ownerId: 'server',
+  kind: 'agent',
+  instanceId: 'agent_codex_host',
+};
 
 async function enrollTestHost(core: Core, administrator: Person): Promise<void> {
   const expiresAt = new Date(Date.now() + 86_400_000).toISOString();
@@ -173,7 +176,6 @@ describe('off-Main worker-environment operations', () => {
         requestId: activateRequestId,
         target: activateInput.target,
         configuration: {
-          fileId: activateInput.configuration.fileId,
           revision: expect.any(String),
         },
       });
@@ -519,11 +521,9 @@ describe('off-Main worker-environment operations', () => {
         host
       );
       expect(resolved.state).toBe('resolved');
+      const configBeforeBoot = await readStandingConfig(core, administrator.session, AGENT_KEY);
       await host.disconnect();
       await core.stop();
-
-      const configPath = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-      const configBeforeBoot = await readFile(configPath, 'utf8');
 
       // Simulate a crash right after startActivate left a Running administration Turn.
       const interruptedReqId = randomUUID();
@@ -552,8 +552,14 @@ describe('off-Main worker-environment operations', () => {
       const restarted = await startCore({ dataRoot, mode: 'server', identified: true });
       try {
         await host.connect();
-        // Config file was NOT mutated by boot recovery.
-        expect(await readFile(configPath, 'utf8')).toBe(configBeforeBoot);
+        // Agent standing configuration was NOT mutated by boot recovery.
+        const configAfterBoot = await readStandingConfig(
+          restarted,
+          administrator.session,
+          AGENT_KEY
+        );
+        expect(configAfterBoot.currentRevisionId).toBe(configBeforeBoot.currentRevisionId);
+        expect(configAfterBoot.document).toEqual(configBeforeBoot.document);
 
         // Original interrupted activation Turn is now terminal (interrupted).
         const interruptedTurn = ok(
@@ -718,13 +724,13 @@ describe('off-Main worker-environment operations', () => {
     const host = new OutsideHost(place);
     const digestV1 = `sha256:${'1'.repeat(64)}`;
     const digestV2 = `sha256:${'2'.repeat(64)}`;
-    const agentPath = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-    const readPinnedImage = async () =>
-      (
-        JSON.parse(await readFile(agentPath, 'utf8')) as {
-          runtime: { image: { kind: string; pullPolicy: string; ref: string } };
-        }
-      ).runtime.image;
+    const readPinnedImage = async (running: Core = core) =>
+      (await readStandingConfig(running, administrator.session, AGENT_KEY)).document.runtime
+        .image as {
+        kind: string;
+        pullPolicy: string;
+        ref: string;
+      };
 
     try {
       await enrollTestHost(core, administrator);
@@ -854,7 +860,7 @@ describe('off-Main worker-environment operations', () => {
             )
           )
         ).toEqual(rolledBack);
-        expect(await readPinnedImage()).toEqual({
+        expect(await readPinnedImage(restarted)).toEqual({
           kind: 'reference',
           pullPolicy: 'never',
           ref: digestV1,

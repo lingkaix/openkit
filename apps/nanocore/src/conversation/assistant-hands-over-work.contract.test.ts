@@ -1,17 +1,17 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { handoffIds } from '../history/assistant-handoff.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
+  applyStandingConfig,
   type Core,
   disposeCores,
   joinWorkspace,
   ok,
   openSession,
   type Person,
+  readStandingConfig,
   removeMember,
   startCore,
 } from '../test-support/core-process.js';
@@ -233,18 +233,30 @@ describe('a proposal', () => {
 
 describe('a confirmed proposal', () => {
   it('starts exactly the shown Task, and nothing else of the conversation goes along', async () => {
-    const gatewayPath = join(seed.team.dataRoot, 'config', 'gateway.jsonc');
-    const before = await readFile(gatewayPath, 'utf8');
-    const parsedGateway = JSON.parse(before) as { defaultLogicalModelId?: string };
-    await writeFile(
-      gatewayPath,
-      JSON.stringify({
-        ...parsedGateway,
-        titleLogicalModelId: parsedGateway.defaultLogicalModelId ?? 'core',
-      })
+    const { core, host } = await open(seed);
+    const gatewayKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'gateway',
+      instanceId: 'default',
+    };
+    const administrator = seed.team.administrator;
+    const before = await readStandingConfig(core, administrator.session, gatewayKey);
+    if (!before.currentRevisionId || !before.document) {
+      throw new Error('Expected selected Server gateway configuration.');
+    }
+    await applyStandingConfig(
+      core,
+      administrator.session,
+      gatewayKey,
+      {
+        ...before.document,
+        titleLogicalModelId: before.document.defaultLogicalModelId ?? 'core',
+      },
+      before,
+      'Name Tasks with the default logical model.'
     );
     try {
-      const { core, host } = await open(seed);
       const talking = await talk(core);
       propose([task()]);
       const { body } = await talking.submit('My secret is the blue door. Have somebody do this.');
@@ -314,7 +326,15 @@ describe('a confirmed proposal', () => {
         titlesBefore + 1
       );
     } finally {
-      await writeFile(gatewayPath, before);
+      const current = await readStandingConfig(core, administrator.session, gatewayKey);
+      await applyStandingConfig(
+        core,
+        administrator.session,
+        gatewayKey,
+        before.document,
+        current,
+        'Restore the previous gateway title model.'
+      );
     }
   });
 

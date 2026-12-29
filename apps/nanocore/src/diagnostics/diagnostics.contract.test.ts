@@ -1,150 +1,232 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, describe, expect, it } from 'vitest';
-import { disposeCores, ok, startCore } from '../test-support/core-process.js';
+import {
+  applyStandingConfig,
+  type Core,
+  disposeCores,
+  ok,
+  readStandingConfig,
+  startCore,
+} from '../test-support/core-process.js';
 import { copyTeam } from '../test-support/stopped-team.js';
 import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
 
-function writeConfiguredProviderAndAgentTree(
-  dataRoot: string,
+async function publishVaultBackedProvider(
+  core: Core,
+  session: { readonly cookie?: string; readonly authorization?: string },
+  vaultRefId: string
+): Promise<void> {
+  const vaultKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'provider',
+    instanceId: 'vault-api',
+  };
+  const prior = await readStandingConfig(core, session, vaultKey);
+  if (prior.currentRevisionId) return;
+  const document = {
+    schemaVersion: 2,
+    id: 'vault-api',
+    displayName: 'Vault API',
+    kind: 'llm-gateway',
+    vendor: 'openai',
+    baseUrl: 'https://api.openai.com/v1',
+    models: ['gpt-5'],
+    modelMetadata: { 'gpt-5': { limit: { context: 128_000, output: 16_000 } } },
+    credentialSource: { kind: 'vault-key', secretRef: `vault://${vaultRefId}` },
+  };
+  const text = JSON.stringify(document);
+  const validated = await core.call(
+    'config.validate',
+    {
+      key: vaultKey,
+      expectedRevisionId: prior.currentRevisionId,
+      text,
+      remove: false,
+    },
+    session
+  );
+  const expectedReadSet =
+    validated.status >= 200 && validated.status < 300
+      ? ((validated.body as { readSet?: unknown; currentReadSet?: unknown }).readSet ??
+        (validated.body as { currentReadSet?: unknown }).currentReadSet ??
+        prior.readSet)
+      : prior.readSet;
+  const requestId = randomUUID();
+  ok(
+    await core.call(
+      'config.apply',
+      {
+        requestId,
+        key: vaultKey,
+        targetGeneration: prior.targetGeneration,
+        expectedRevisionId: prior.currentRevisionId,
+        ...(expectedReadSet !== undefined ? { expectedReadSet } : {}),
+        text,
+        remove: false,
+        reason: 'Publish the Vault-backed provider with its initial key.',
+        initialProviderApiKey: 'fixture-provider-api-key-value',
+      },
+      session,
+      requestId
+    )
+  );
+}
+
+async function publishSubscriptionProvider(
+  core: Core,
+  session: { readonly cookie?: string; readonly authorization?: string }
+): Promise<void> {
+  const subKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'provider',
+    instanceId: 'codex-sub',
+  };
+  ok(
+    await core.call(
+      'provider-subscription.account-create',
+      {
+        subscriptionProviderId: 'openai-codex',
+        accountSlotId: 'primary',
+        displayName: 'Codex primary',
+      },
+      session
+    )
+  );
+  await applyStandingConfig(
+    core,
+    session,
+    subKey,
+    {
+      schemaVersion: 2,
+      id: 'codex-sub',
+      displayName: 'Codex Subscription',
+      kind: 'oauth',
+      vendor: 'openai-codex',
+      models: ['gpt-5-codex'],
+      modelMetadata: { 'gpt-5-codex': { limit: { context: 128_000, output: 16_000 } } },
+      credentialSource: {
+        kind: 'subscription',
+        subscriptionProviderId: 'openai-codex',
+        accountSlotId: 'primary',
+      },
+    },
+    await readStandingConfig(core, session, subKey),
+    'Publish the subscription provider.'
+  );
+  ok(
+    await core.call(
+      'provider-subscription.account-delete',
+      {
+        subscriptionProviderId: 'openai-codex',
+        accountSlotId: 'primary',
+      },
+      session
+    )
+  );
+}
+
+async function publishConfiguredProviderAndAgentTree(
+  core: Core,
+  session: { readonly cookie?: string; readonly authorization?: string },
   options: {
     readonly vaultRefId: string;
     readonly includeSubscriptionModel: boolean;
     readonly allowedLogicalModelIds?: 'all' | readonly string[];
   }
-): void {
-  mkdirSync(join(dataRoot, 'config', 'providers'), { recursive: true });
-  mkdirSync(join(dataRoot, 'config', 'agents'), { recursive: true });
-
-  writeFileSync(
-    join(dataRoot, 'config', 'providers', 'vault-api.provider.jsonc'),
-    `${JSON.stringify(
-      {
-        schemaVersion: 1,
-        id: 'vault-api',
-        displayName: 'Vault API',
-        kind: 'llm-gateway',
-        vendor: 'openai',
-        baseUrl: 'https://api.openai.com/v1',
-        secretRef: `vault://${options.vaultRefId}`,
-        models: ['gpt-5'],
-        modelMetadata: { 'gpt-5': { limit: { context: 128_000, output: 16_000 } } },
-      },
-      null,
-      2
-    )}\n`
-  );
-
+): Promise<void> {
+  await publishVaultBackedProvider(core, session, options.vaultRefId);
   if (options.includeSubscriptionModel) {
-    writeFileSync(
-      join(dataRoot, 'config', 'providers', 'codex-sub.provider.jsonc'),
-      `${JSON.stringify(
-        {
-          schemaVersion: 1,
-          id: 'codex-sub',
-          displayName: 'Codex Subscription',
-          kind: 'oauth',
-          vendor: 'openai-codex',
-          models: ['gpt-5-codex'],
-          modelMetadata: { 'gpt-5-codex': { limit: { context: 128_000, output: 16_000 } } },
-          extensions: {
-            openkit: {
-              subscriptionAccount: {
-                accountSlotId: 'primary',
-              },
-            },
-          },
-        },
-        null,
-        2
-      )}\n`
-    );
+    await publishSubscriptionProvider(core, session);
   }
 
-  writeFileSync(
-    join(dataRoot, 'config', 'gateway.jsonc'),
-    `${JSON.stringify(
-      {
-        schemaVersion: 1,
-        enabled: true,
-        defaultLogicalModelId: 'vault-smart',
-        requiredFeatures: ['gateway.routing.v1'],
-        logicalModels: [
-          {
-            id: 'vault-smart',
-            displayName: 'Vault Smart',
-            contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
-            routes: [
-              {
-                id: 'vault-primary',
-                providerProfileId: 'vault-api',
-                providerModel: 'gpt-5',
-              },
-            ],
-          },
-          ...(options.includeSubscriptionModel
-            ? [
-                {
-                  id: 'codex-smart',
-                  displayName: 'Codex Smart',
-                  contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
-                  routes: [
-                    {
-                      id: 'codex-primary',
-                      providerProfileId: 'codex-sub',
-                      providerModel: 'gpt-5-codex',
-                    },
-                  ],
-                },
-              ]
-            : []),
-        ],
-      },
-      null,
-      2
-    )}\n`
-  );
-
-  writeFileSync(
-    join(dataRoot, 'config', 'agents', 'default.agent.jsonc'),
-    `${JSON.stringify(
-      {
-        schemaVersion: 1,
-        id: 'default',
-        displayName: 'Default Worker',
-        requiredFeatures: [],
-        runtime: {
-          kind: 'codex',
-          adapter: 'codex',
-          version: '0.180.0',
-          image: {
-            kind: 'reference',
-            ref: 'openkit/worker-runtimes:dev',
-            pullPolicy: 'if-not-present',
-          },
-          binaries: [
-            { id: 'node', path: '/usr/local/bin/node' },
-            { id: 'openkit-worker-shim', path: '/usr/local/bin/openkit-worker-shim' },
-            { id: 'git', path: '/usr/bin/git' },
+  const gatewayKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'gateway',
+    instanceId: 'default',
+  };
+  const gateway = await readStandingConfig(core, session, gatewayKey);
+  if (!gateway.currentRevisionId || !gateway.document) {
+    throw new Error('Expected selected Server gateway configuration.');
+  }
+  const gatewayDocument = { ...gateway.document };
+  delete gatewayDocument.titleLogicalModelId;
+  await applyStandingConfig(
+    core,
+    session,
+    gatewayKey,
+    {
+      ...gatewayDocument,
+      defaultLogicalModelId: 'vault-smart',
+      logicalModels: [
+        {
+          id: 'vault-smart',
+          displayName: 'Vault Smart',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [
+            {
+              id: 'vault-primary',
+              providerProfileId: 'vault-api',
+              providerModel: 'gpt-5',
+            },
           ],
         },
-        models: {
-          preferredLogicalModelId: 'vault-smart',
-          allowedLogicalModelIds: options.allowedLogicalModelIds ?? 'all',
-        },
-        profiles: [{ id: 'default' }],
-        defaultProfileId: 'default',
-        skills: [],
-        mcp: [],
-        workspace: { root: '.' },
-        sandbox: { filesystem: [], network: [] },
+        ...(options.includeSubscriptionModel
+          ? [
+              {
+                id: 'codex-smart',
+                displayName: 'Codex Smart',
+                contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+                routes: [
+                  {
+                    id: 'codex-primary',
+                    providerProfileId: 'codex-sub',
+                    providerModel: 'gpt-5-codex',
+                  },
+                ],
+              },
+            ]
+          : []),
+      ],
+    },
+    gateway,
+    'Route diagnostics models through the published providers.'
+  );
+
+  const shipped = await readStandingConfig(core, session, {
+    scopeKind: 'server',
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: 'agent_codex_host',
+  });
+  if (!shipped.currentRevisionId || !shipped.document) {
+    throw new Error('Expected selected Server Agent configuration for agent_codex_host.');
+  }
+  const agentKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: 'default',
+  };
+  await applyStandingConfig(
+    core,
+    session,
+    agentKey,
+    {
+      ...shipped.document,
+      id: 'default',
+      displayName: 'Default Worker',
+      models: {
+        preferredLogicalModelId: 'vault-smart',
+        allowedLogicalModelIds: options.allowedLogicalModelIds ?? 'all',
       },
-      null,
-      2
-    )}\n`
+    },
+    await readStandingConfig(core, session, agentKey),
+    'Publish the Default Worker that references the Vault-backed model.'
   );
 }
 
@@ -215,48 +297,15 @@ describe('Diagnostics contract (legacy:docs/specs/20260704-nanocore_bootstrap_re
     const team = await copyTeam();
     await placeVaultKey(team.dataRoot);
     const vaultRefId = allocateEntityId('vault');
-    writeConfiguredProviderAndAgentTree(team.dataRoot, {
-      vaultRefId,
-      includeSubscriptionModel: true,
-    });
-
     const core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
     try {
       const { administrator } = team;
-
-      // Before storing the Vault key, both configured routes report their exact unavailable reasons.
-      const beforeApp = ok(await core.call('diagnostics.app', {}, administrator.session));
-      expect(beforeApp.boot.subsystems.llmGateway.state).toBe('degraded');
-      expect(
-        beforeApp.gateway.models.find((m: { id: string }) => m.id === 'vault-smart')?.routes[0]
-      ).toMatchObject({
-        providerProfileId: 'vault-api',
-        available: false,
-        unavailableReason: 'provider_api_key_missing',
-      });
-      expect(
-        beforeApp.gateway.models.find((m: { id: string }) => m.id === 'codex-smart')?.routes[0]
-      ).toMatchObject({
-        providerProfileId: 'codex-sub',
-        available: false,
-        unavailableReason: 'subscription_account_absent',
+      await publishConfiguredProviderAndAgentTree(core, administrator.session, {
+        vaultRefId,
+        includeSubscriptionModel: false,
       });
 
-      // Store the server Vault API key through the public operation; diagnostics must reflect live supply immediately.
-      const operator = await openOperator(core, administrator);
-      ok(
-        await core.call(
-          'vault.provider-api-key-set',
-          {
-            providerId: 'vault-api',
-            expectedSecretRef: `vault://${vaultRefId}`,
-            apiKey: 'fixture-provider-api-key-value',
-          },
-          operator,
-          randomUUID()
-        )
-      );
-
+      // S2 publishes a new Vault-backed provider together with its key; diagnostics must show that live supply.
       const afterApp = ok(await core.call('diagnostics.app', {}, administrator.session));
       expect(
         afterApp.gateway.models.find((m: { id: string }) => m.id === 'vault-smart')?.routes[0]
@@ -264,21 +313,54 @@ describe('Diagnostics contract (legacy:docs/specs/20260704-nanocore_bootstrap_re
         providerProfileId: 'vault-api',
         available: true,
       });
+
+      const operator = await openOperator(core, administrator);
+      ok(
+        await core.call(
+          'vault.provider-api-key-set',
+          {
+            providerId: 'vault-api',
+            expectedSecretRef: `vault://${vaultRefId}`,
+            apiKey: 'fixture-provider-api-key-rotated',
+          },
+          operator,
+          randomUUID()
+        )
+      );
+
+      const rotatedApp = ok(await core.call('diagnostics.app', {}, administrator.session));
       expect(
-        afterApp.gateway.models.find((m: { id: string }) => m.id === 'codex-smart')?.routes[0]
+        rotatedApp.gateway.models.find((m: { id: string }) => m.id === 'vault-smart')?.routes[0]
+      ).toMatchObject({
+        providerProfileId: 'vault-api',
+        available: true,
+      });
+
+      const vaultSetup = ok(await core.call('diagnostics.setup', {}, administrator.session));
+      expect(vaultSetup.providers.map((p: { id: string }) => p.id)).toEqual(
+        expect.arrayContaining(['vault-api'])
+      );
+      const defaultAgent = vaultSetup.agents.find((a: { id: string }) => a.id === 'default');
+      expect(defaultAgent).toBeDefined();
+      expect(defaultAgent?.readiness.status).toBe('ready');
+
+      await publishConfiguredProviderAndAgentTree(core, administrator.session, {
+        vaultRefId,
+        includeSubscriptionModel: true,
+      });
+      const subscriptionApp = ok(await core.call('diagnostics.app', {}, administrator.session));
+      expect(
+        subscriptionApp.gateway.models.find((m: { id: string }) => m.id === 'codex-smart')
+          ?.routes[0]
       ).toMatchObject({
         providerProfileId: 'codex-sub',
         available: false,
         unavailableReason: 'subscription_account_absent',
       });
-
       const setupDiag = ok(await core.call('diagnostics.setup', {}, administrator.session));
       expect(setupDiag.providers.map((p: { id: string }) => p.id)).toEqual(
         expect.arrayContaining(['codex-sub', 'vault-api'])
       );
-      const defaultAgent = setupDiag.agents.find((a: { id: string }) => a.id === 'default');
-      expect(defaultAgent).toBeDefined();
-      expect(defaultAgent?.readiness.status).toBe('ready');
     } finally {
       await core.stop();
     }

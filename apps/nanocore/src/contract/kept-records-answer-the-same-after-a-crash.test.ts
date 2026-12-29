@@ -1,11 +1,10 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
 import { formatReferenceUri } from '@openkit/protocol';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { arrangeToolRestriction } from '../test-support/conversation-policy.js';
 import {
+  applyStandingConfig,
   type Caller,
   type Core,
   disposeCores,
@@ -13,6 +12,7 @@ import {
   openSession,
   type Person,
   partOfSetup,
+  readStandingConfig,
   runningCore,
   startCore,
 } from '../test-support/core-process.js';
@@ -538,22 +538,37 @@ describe('a deployment that starts again after a crash', () => {
     const { dataRoot } = core;
     await host.disconnect();
     await core.stop();
-    const catalog = join(dataRoot, 'workspaces', workspaceId, 'config', 'data-sources.jsonc');
-    await mkdir(dirname(catalog), { recursive: true });
-    const source = {
-      id: 'workspace-repository',
-      kind: 'git',
-      displayName: 'launch',
-      locator: { url: REPOSITORY, commit: 'a'.repeat(40) },
-      access: 'read-write',
-      sensitivity: 'public',
-      allowedSlotKinds: ['worktree'],
-      status: 'active',
-      extensions: { 'openkit.workspace-repository': 1 },
-    };
-    await writeFile(catalog, JSON.stringify({ schemaVersion: 1, sources: [source] }));
-
     core = await startCore({ dataRoot, mode: 'server', identified: true });
+    const key = {
+      scopeKind: 'workspace' as const,
+      ownerId: workspaceId,
+      kind: 'workspace.data-sources',
+      instanceId: 'default',
+    };
+    const current = await readStandingConfig(core, administrator.session, key);
+    await applyStandingConfig(
+      core,
+      administrator.session,
+      key,
+      {
+        schemaVersion: 2,
+        sources: [
+          {
+            id: 'workspace-repository',
+            kind: 'git',
+            displayName: 'launch',
+            status: 'active',
+            access: 'read-write',
+            sensitivity: 'public',
+            allowedSlotKinds: ['worktree'],
+            repository: { role: 'primary', worktreeMode: 'public-readonly' },
+            locator: { kind: 'git', url: REPOSITORY, commit: 'a'.repeat(40) },
+          },
+        ],
+      },
+      current,
+      'Attach the stored Workspace repository.'
+    );
     const workspace = await core.call('workspace.read', { workspaceId }, owner.session);
     expect(workspace.raw).toContain(REPOSITORY);
   });
