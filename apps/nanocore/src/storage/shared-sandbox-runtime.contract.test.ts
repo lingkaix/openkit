@@ -318,6 +318,25 @@ function readSandboxDrainState(dataRoot: string, sandboxId: string): string | nu
   }
 }
 
+function readSandboxStop(
+  dataRoot: string,
+  sandboxId: string
+): { readonly lifecycleState: string; readonly stopRequestId: string | null } | undefined {
+  const nh = new Database(serverStoragePath(dataRoot, 'nanohost'), { readonly: true });
+  try {
+    return nh
+      .prepare(
+        `SELECT lifecycle_state AS lifecycleState, stop_request_id AS stopRequestId
+         FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`
+      )
+      .get(sandboxId) as
+      | { readonly lifecycleState: string; readonly stopRequestId: string | null }
+      | undefined;
+  } finally {
+    nh.close();
+  }
+}
+
 function backdateDrainCutoff(dataRoot: string, sandboxId: string): void {
   const nh = new Database(serverStoragePath(dataRoot, 'nanohost'));
   try {
@@ -1880,6 +1899,187 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     await host.disconnect();
     await restarted.stop();
   }, 240_000);
+
+  it.each([
+    ['on its own Epoch', 'own'],
+    ['on a successor Epoch', 'successor'],
+  ] as const)(
+    'keeps the approved browser origin after a Core restart with a Ready Sandbox, holds its stop until the Host returns, and settles the original stop once when the Host returns %s',
+    async (_, returns) => {
+      const { workspaceId, owner, administrator } = seed.team;
+      const { core, host } = await openMultiHarnessWorkers(seed);
+      const approved = 'https://approved.example.test';
+      const unrelated = 'https://unrelated.example.test';
+      const runtimeKey = {
+        scopeKind: 'server' as const,
+        ownerId: 'server',
+        kind: 'server.runtime',
+        instanceId: 'default',
+      };
+      const runtime = await readStandingConfig(core, administrator.session, runtimeKey);
+      const runtimeDocument = runtime.document ?? {};
+      await applyStandingConfig(
+        core,
+        administrator.session,
+        runtimeKey,
+        {
+          ...runtimeDocument,
+          server: { ...(runtimeDocument.server ?? {}), cors: { origins: [approved] } },
+        },
+        runtime,
+        'Approve one browser origin for the restart-recovery case'
+      );
+
+      // Hold the Host right after the Sandbox opened and before the Turn joins it.
+      const held = Promise.withResolvers<void>();
+      const opened = Promise.withResolvers<{
+        readonly id: string;
+        readonly incarnationId: string;
+        readonly deleteRequestId: string;
+        readonly epoch: string;
+      }>();
+      host.beforeReport = async (status) => {
+        if (status.kind !== 'sandbox' || status.phase !== 'running') return;
+        const wish = host.desiredObjects.find((object) => object.id === status.id);
+        if (wish?.kind !== 'sandbox') throw new Error('Core named no Sandbox for the opened one.');
+        opened.resolve({
+          id: status.id,
+          incarnationId: wish.spec.incarnationId,
+          deleteRequestId: wish.spec.deleteRequestId,
+          epoch: wish.spec.originPhysicalEpoch,
+        });
+        await held.promise;
+      };
+      host.worker = completeTurn;
+      const task = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
+      const original = await opened.promise;
+      await expect
+        .poll(async () => {
+          const open = await listOpenExecutionSandboxesOffMain(core.dataRoot);
+          const sandbox = open.find((entry) => entry.sandboxRuntimeId === original.id);
+          return sandbox && [sandbox.lifecycleState, sandbox.participants.length];
+        }, PATIENCE)
+        .toEqual(['open', 0]);
+
+      // What Core asks of the Host about Sandboxes from here on, and the stop proofs that the Host sends.
+      const wishes: {
+        readonly id: string;
+        readonly want: string;
+        readonly identity: readonly unknown[];
+      }[] = [];
+      const proofs: { readonly epoch: string; readonly id: string; readonly proof: unknown }[] = [];
+      const forward = host.forward.bind(host);
+      host.forward = async (path, body, headers) => {
+        const reply = await forward(path, body, headers);
+        if (path !== '/api/nanohost/transport/objects/exchange' || reply.status !== 200)
+          return reply;
+        const sent = JSON.parse(body) as {
+          readonly session: { readonly physicalEpoch: string };
+          readonly objects: readonly { readonly id: string; readonly proof?: { kind: string } }[];
+        };
+        for (const { id, proof } of sent.objects) {
+          if (proof?.kind === 'exact_stop')
+            proofs.push({ epoch: sent.session.physicalEpoch, id, proof });
+        }
+        const wanted = JSON.parse(reply.text) as {
+          readonly objects: readonly {
+            readonly id: string;
+            readonly kind: string;
+            readonly want: string;
+            readonly spec?: Readonly<Record<string, unknown>>;
+          }[];
+        };
+        for (const { id, kind, want, spec } of wanted.objects) {
+          if (kind !== 'sandbox' || want === 'forget') continue;
+          const identity = [
+            id,
+            spec?.incarnationId,
+            spec?.deleteRequestId,
+            spec?.originPhysicalEpoch,
+          ];
+          wishes.push({ id, want, identity });
+        }
+        return reply;
+      };
+
+      await core.stop();
+      host.beforeReport = async () => {};
+      const away = host.disconnect();
+      held.resolve();
+      await away;
+      const restarted = await startCore({
+        dataRoot: core.dataRoot,
+        mode: 'server',
+        identified: true,
+      });
+
+      const preflight = (origin: string) =>
+        restarted.send('/api/app/operations/attention.list', {
+          method: 'OPTIONS',
+          headers: {
+            origin,
+            'access-control-request-method': 'POST',
+            'access-control-request-headers': 'content-type',
+          },
+        });
+      const meta = (origin: string) =>
+        restarted.send('/api/meta', { method: 'GET', headers: { origin } });
+      const allowedPreflight = await preflight(approved);
+      await allowedPreflight.arrayBuffer();
+      expect(allowedPreflight.status).toBe(204);
+      expect(allowedPreflight.headers.get('access-control-allow-origin')).toBe(approved);
+      const allowedMeta = await meta(approved);
+      await allowedMeta.arrayBuffer();
+      expect(allowedMeta.status).toBe(200);
+      expect(allowedMeta.headers.get('access-control-allow-origin')).toBe(approved);
+      for (const refused of [await preflight(unrelated), await meta(unrelated)]) {
+        await refused.arrayBuffer();
+        expect(refused.status).toBe(403);
+        expect(refused.headers.get('access-control-allow-origin')).toBeNull();
+      }
+
+      // The stop intent is recorded with the original delete request; the Turn gets no new start and
+      // nothing is cleaned up while the Host is away.
+      await expect
+        .poll(() => readSandboxStop(restarted.dataRoot, original.id), PATIENCE)
+        .toEqual({ lifecycleState: 'closing', stopRequestId: original.deleteRequestId });
+      await expect
+        .poll(async () => (await readTask(restarted, task, owner)).error?.code, PATIENCE)
+        .toBe('core_restarted_before_launch');
+
+      if (returns === 'own') await host.connect();
+      else await host.restart();
+      await expect
+        .poll(() => readSandboxStop(restarted.dataRoot, original.id), PATIENCE)
+        .toEqual({ lifecycleState: 'stopped', stopRequestId: original.deleteRequestId });
+      await expect.poll(() => countOpenSandboxes(restarted, seed), PATIENCE).toBe(0);
+
+      // Core asked for one withdrawal: the original Sandbox incarnation with its original delete
+      // request and Epoch, and no other Sandbox.
+      const originalIdentity = [
+        original.id,
+        original.incarnationId,
+        original.deleteRequestId,
+        original.epoch,
+      ];
+      expect(wishes.length).toBeGreaterThan(0);
+      for (const wish of wishes)
+        expect(wish).toEqual({ id: original.id, want: 'absent', identity: originalIdentity });
+      // On its own Epoch the Host proves that exact stop; a successor Epoch has no proof for it, and
+      // Core settles the Sandbox from the Epoch replacement without a stop on the successor.
+      if (returns === 'own') {
+        expect(proofs.length).toBeGreaterThan(0);
+        for (const { epoch, id } of proofs)
+          expect([epoch, id]).toEqual([original.epoch, original.id]);
+      } else {
+        expect(proofs).toEqual([]);
+      }
+      expect(host.failure).toBeUndefined();
+      await host.disconnect();
+      await restarted.stop();
+    },
+    240_000
+  );
 
   it('bounds the wait for an allocating Sandbox with truthful startWait and falls back on fresh Host facts', async () => {
     // A-SBX-18: bounded wait for an allocating Sandbox with truthful startWait and fresh Host facts

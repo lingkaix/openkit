@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 
 import { formatBootFailureMessage, runBootPhases } from './phases.js';
+import { computeCurrentReadiness } from './readiness.js';
 
 describe('boot phase runner', () => {
   it('runs no boot phase when shutdown was requested before boot', async () => {
@@ -215,6 +217,91 @@ describe('boot phase runner', () => {
       overall: 'degraded',
       subsystems: { scheduler: { state: 'degraded' }, vault: { state: 'ready' } },
     });
+  });
+
+  it('closes admission when a critical phase of any subsystem fails, also on later live reads', async () => {
+    const order: string[] = [];
+    const result = await runBootPhases({
+      bootId: 'boot_critical_scheduler_failure',
+      phases: [
+        {
+          name: 'scheduler-recovery',
+          subsystem: 'scheduler',
+          critical: true,
+          run: () => {
+            order.push('scheduler-recovery');
+            return {
+              status: 'failed',
+              reason: {
+                code: 'scheduler.recovery_failed',
+                message: 'Survivor recovery could not settle.',
+                blocks: [],
+              },
+            };
+          },
+        },
+        {
+          name: 'vault',
+          subsystem: 'vault',
+          critical: false,
+          run: () => {
+            order.push('vault');
+            return { status: 'ok' };
+          },
+        },
+      ],
+    });
+
+    expect(order).toEqual(['scheduler-recovery']);
+    expect(result.readiness).toMatchObject({
+      acceptingProductWork: false,
+      overall: 'failed',
+      subsystems: { scheduler: { state: 'failed' } },
+    });
+    expect(formatBootFailureMessage(result)).toBe(
+      'NanoCore boot failed during critical phase "scheduler-recovery": Survivor recovery could not settle.'
+    );
+    const live = computeCurrentReadiness({
+      snapshot: result.readiness,
+      dataRoot: `/tmp/openkit-phases-${randomUUID()}`,
+      vaultHealth: 'available',
+      llmGatewayAvailable: true,
+    });
+    expect(live.acceptingProductWork).toBe(false);
+    expect(live.overall).toBe('failed');
+  });
+
+  it('keeps admission open and runs later phases when a non-critical phase throws', async () => {
+    const order: string[] = [];
+    const result = await runBootPhases({
+      bootId: 'boot_non_critical_throw',
+      phases: [
+        {
+          name: 'knowledge-index',
+          subsystem: 'storage',
+          critical: false,
+          run: () => {
+            order.push('knowledge-index');
+            throw new Error('Index scan failed.');
+          },
+        },
+        {
+          name: 'vault',
+          subsystem: 'vault',
+          critical: false,
+          run: () => {
+            order.push('vault');
+            return { status: 'ok' };
+          },
+        },
+      ],
+    });
+
+    expect(order).toEqual(['knowledge-index', 'vault']);
+    expect(result.readiness.acceptingProductWork).toBe(true);
+    expect(result.readiness.subsystems.storage.reasons).toContainEqual(
+      expect.objectContaining({ code: 'knowledge-index.failed', message: 'Index scan failed.' })
+    );
   });
 
   it('keeps storage ready when a later ok outcome carries an informational reason', async () => {
