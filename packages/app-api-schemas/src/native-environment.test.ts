@@ -47,6 +47,7 @@ const image = {
   },
 };
 const cases = [
+  ['request', UpdateAgentNativeEnvironmentRequestSchema, request, []],
   ['response', AgentNativeEnvironmentResponseSchema, response, []],
   ['desired', AgentNativeEnvironmentResponseSchema, response, ['desired']],
   ['reload', AgentNativeEnvironmentResponseSchema, response, ['reload']],
@@ -65,13 +66,12 @@ const cases = [
 ] as const;
 
 describe('native environment envelope readers', () => {
-  it('rejects unknown members on an Agent environment update', () => {
-    expect(UpdateAgentNativeEnvironmentRequestSchema.parse(request)).toEqual(request);
-    expect(
-      UpdateAgentNativeEnvironmentRequestSchema.safeParse({ ...request, note: 'inert' }).success
-    ).toBe(false);
-  });
-  it.each(cases)('strips inert additive metadata in %s', (_name, schema, value, path) => {
+  it.each(cases)('applies the additive metadata policy for %s', (name, schema, value, path) => {
+    if (name === 'request') {
+      expect(schema.parse(value)).toEqual(value);
+      expect(schema.safeParse({ ...value, note: 'inert' }).success).toBe(false);
+      return;
+    }
     const input = structuredClone(value);
     let envelope: unknown = input;
     for (const key of path) envelope = (envelope as Record<string, unknown>)[key];
@@ -79,8 +79,8 @@ describe('native environment envelope readers', () => {
     expect(schema.parse(input)).toEqual(schema.parse(value));
   });
   it.each(cases)(
-    'strips optional metadata names at their envelope in %s',
-    (_name, schema, value, path) => {
+    'applies the selector and credential field policy for %s',
+    (name, schema, value, path) => {
       for (const key of [
         'requiredFeatures',
         'minCoreVersion',
@@ -99,8 +99,9 @@ describe('native environment envelope readers', () => {
         for (const part of path) envelope = (envelope as Record<string, unknown>)[part];
         (envelope as Record<string, unknown>)[key] = { description: 'inert metadata' };
         if (
-          (path[0] === 'desired' || path[2] === 'environment') &&
-          ['requiredFeatures', 'minCoreVersion', 'env', 'runtimeEnvironment'].includes(key)
+          name === 'request' ||
+          ((path[0] === 'desired' || path[2] === 'environment') &&
+            ['requiredFeatures', 'minCoreVersion', 'env', 'runtimeEnvironment'].includes(key))
         ) {
           expect(schema.safeParse(input).success, key).toBe(false);
         } else {
