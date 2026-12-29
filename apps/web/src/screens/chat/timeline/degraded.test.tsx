@@ -18,7 +18,7 @@ import { advanceAccountGeneration } from '../../account/generation';
 import { useSendTurn, useThreadItems } from '../data';
 import { ItemView } from '../ItemView';
 import { ThreadStream } from '../ThreadStream';
-import { classifyRunError, freshnessCopy, readRetryAfterSeconds } from './degraded';
+import { readRetryAfterSeconds } from './degraded';
 import { SendFailure, SendPending } from './SendState';
 
 const APPROVAL = ItemSchema.parse({
@@ -476,14 +476,6 @@ describe('admission and reconnect', () => {
 });
 
 describe('error class, consequence, and empty state', () => {
-  it('uses neutral copy for an unmapped error code', () => {
-    const result = classifyRunError('not_a_real_code');
-    expect(result.text).toBe('This run ended with an error');
-    expect(result.text.toLowerCase()).not.toContain('nothing changed');
-    expect(result.text.toLowerCase()).not.toContain('safe');
-    expect(freshnessCopy(3, Date.now() - 120_000, Date.now())).toBe('Updated 2 min ago');
-  });
-
   it('shows consequence text as the accessible description and a reason on every disabled control', () => {
     const { rerender } = render(
       <ItemView

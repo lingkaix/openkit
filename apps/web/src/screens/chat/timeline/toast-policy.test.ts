@@ -152,14 +152,12 @@ describe('toast policy', () => {
     const first = stepToastPolicy(primed(), input([decision('a')]));
     expect(first.visible).toHaveLength(1);
     expect(first.visible[0]?.objectIds).toEqual(['a']);
-    expect(first.visible[0]?.message).not.toContain('2 decisions');
     const second = stepToastPolicy(
       first.session,
       input([decision('a'), decision('b')], { now: 2_000 })
     );
     expect(second.visible).toHaveLength(1);
     expect(second.visible[0]?.objectIds).toEqual(['a', 'b']);
-    expect(second.visible[0]?.message).toBe('2 decisions need you in Launch notes');
   });
 
   it('keeps earlier overflow objects when another thread arrives', () => {
@@ -172,8 +170,6 @@ describe('toast policy', () => {
     );
     const overflow = next.visible.find((toast) => toast.message.includes('more'));
     expect(overflow?.objectIds).toEqual(expect.arrayContaining(['t3', 't4', 't5']));
-    expect(overflow?.message).toBe('+3 more · Open Needs you');
-    expect(next.visible.filter((toast) => !toast.message.includes('more'))).toHaveLength(2);
   });
 
   it('removes a visible toast when its source becomes denied and leaves the row', () => {

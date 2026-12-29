@@ -16,19 +16,16 @@ import {
   absorbEdge,
   absorbItemEdge,
   absorbPoll,
-  admissionGaps,
   anchorFromSearch,
   anchorInput,
   contentAfterDividerPx,
   cursorInput,
   dividerPlacement,
-  earlierUnread,
   entryFromRun,
   holdFromResponse,
   holdItems,
   isFollowing,
   itemAnchorHasLevel2,
-  keepsUnreadMark,
   level2Input,
   mergeItemPage,
   mergeRuns,
@@ -38,12 +35,9 @@ import {
   provisionalOpeningAnchor,
   runStaysNew,
   scrollCorrection,
-  settledOpeningAnchor,
   shouldPageEdge,
   showCatchUpDivider,
   showJumpToLatest,
-  TIMELINE_READ_GAPS,
-  textFrames,
   timelineJump,
   wantsMeasuredOpening,
   windowPollMs,
@@ -130,25 +124,6 @@ describe('timeline window anchors', () => {
     ).toBe(true);
     expect(itemAnchorHasLevel2({ anchor: { turnId }, itemWindow: null })).toBe(false);
   });
-
-  it('does not invent a catch-up digest', () => {
-    expect(TIMELINE_READ_GAPS.some((gap) => gap.includes('digest'))).toBe(true);
-    const held = holdFromResponse({
-      workspaceId,
-      threadId,
-      view: 'runs',
-      runs: [],
-      items: [],
-      beforeCursor: null,
-      afterCursor: null,
-      itemWindow: null,
-      anchor: null,
-      catchUpAnchor: null,
-      digest: { lines: [], coverage: 'complete' },
-      restrictedReferences: false,
-    });
-    expect(held).not.toHaveProperty('digest');
-  });
 });
 
 describe('timeline cursor paging', () => {
@@ -159,10 +134,6 @@ describe('timeline cursor paging', () => {
     const afterEarlier = mergeRuns(held, earlier);
     const afterAppend = mergeRuns(afterEarlier, appended);
     expect(afterAppend.map((entry) => entry.admissionOrder)).toEqual([8, 9, 10, 11, 12, 13, 14]);
-    expect(admissionGaps(afterAppend.map((entry) => entry.admissionOrder))).toEqual({
-      duplicate: false,
-      missing: [],
-    });
     const page = holdFromResponse({
       workspaceId,
       threadId,
@@ -201,8 +172,6 @@ describe('timeline cursor paging', () => {
     expect(polled.runs.map((entry) => entry.admissionOrder)).toEqual([8, 9, 10, 11, 12, 13, 15]);
     expect(polled.beforeCursor).toBe('older');
     expect(polled.afterCursor).toBe('fresh-after');
-    // Admission 14 is in neither page. The overlap must not invent it.
-    expect(admissionGaps(polled.runs.map((entry) => entry.admissionOrder)).missing).toEqual([14]);
   });
 
   it('sends a cursor alone', () => {
@@ -250,8 +219,6 @@ describe('timeline scroll and follow', () => {
   });
 
   it('coalesces 100 text deltas to at most 10 frames in one second', () => {
-    expect(textFrames(100, 1_000)).toBe(10);
-    expect(textFrames(100, 50)).toBe(1);
     expect(windowPollMs({ hidden: true, running: true, pending: false })).toBe(false);
     expect(windowPollMs({ hidden: false, running: false, pending: false })).toBe(15_000);
     expect(windowPollMs({ hidden: false, running: true, pending: false })).toBe(5_000);
@@ -310,8 +277,6 @@ describe('catch-up opening', () => {
     for (const profile of profiles) {
       for (const anchor of explicit) {
         expect(provisionalOpeningAnchor(profile, anchor)).toEqual(anchor);
-        expect(settledOpeningAnchor(profile, anchor, true)).toEqual(anchor);
-        expect(settledOpeningAnchor(profile, anchor, false)).toEqual(anchor);
       }
     }
   });
@@ -320,15 +285,10 @@ describe('catch-up opening', () => {
     for (const profile of measured) {
       expect(wantsMeasuredOpening(profile)).toBe(true);
       expect(provisionalOpeningAnchor(profile, { kind: 'latest' })).toEqual({ kind: 'catch-up' });
-      expect(settledOpeningAnchor(profile, { kind: 'latest' }, true)).toEqual({ kind: 'catch-up' });
-      const short = settledOpeningAnchor(profile, { kind: 'latest' }, false);
-      expect(short).toEqual({ kind: 'latest' });
-      expect(short.kind === 'latest' && isFollowing(0)).toBe(true);
     }
     for (const profile of ['assistant', 'administration'] as const) {
       expect(wantsMeasuredOpening(profile)).toBe(false);
       expect(provisionalOpeningAnchor(profile, { kind: 'latest' })).toEqual({ kind: 'latest' });
-      expect(settledOpeningAnchor(profile, { kind: 'latest' }, true)).toEqual({ kind: 'latest' });
     }
     expect(newContentExceedsScreen({ continues: true, contentAfterPx: 0, viewportPx: 800 })).toBe(
       true
@@ -374,24 +334,6 @@ describe('catch-up opening', () => {
   });
 
   it('keeps an unread mark before B and names the oldest jump', () => {
-    const unread = new Set(['before', itemId, 'after']);
-    expect(keepsUnreadMark('before', unread)).toBe(true);
-    expect(keepsUnreadMark('read', unread)).toBe(false);
-    const found = earlierUnread({
-      items: [
-        { id: 'before', turnId: 'earlier', index: 0, type: 'user-message' },
-        { id: 'same', turnId, index: 0, type: 'assistant-message' },
-        { id: itemId, turnId, index: 1, type: 'assistant-message' },
-        { id: 'after', turnId, index: 2, type: 'user-message' },
-      ],
-      unreadIds: new Set(['before', 'same', itemId, 'after']),
-      catchUp: { turnId, itemId },
-      runOrder: new Map([
-        ['earlier', 1],
-        [turnId, 2],
-      ]),
-    });
-    expect(found).toEqual({ count: 2, oldestId: 'before' });
     expect(
       showCatchUpDivider({ profile: 'assistant', catchUp: { turnId }, hasUnreadAnswer: false })
     ).toBe(false);

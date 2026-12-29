@@ -1,14 +1,7 @@
 import type { HumanAttentionSource } from '@openkit/app-api-schemas';
 import { describe, expect, it } from 'vitest';
 import { lintTimelineNotices, timelineNotices } from './notices';
-import {
-  hrefOf,
-  type ObjectRef,
-  type ResolveFacts,
-  referenceTitle,
-  resolve,
-  versionFactKey,
-} from './resolve';
+import { hrefOf, type ObjectRef, type ResolveFacts, resolve, versionFactKey } from './resolve';
 
 const WS = 'ws_1';
 const THREAD = 'th_1';
@@ -128,7 +121,6 @@ describe('timeline object resolver', () => {
       threads(false)
     );
     expect(result).toEqual({ unavailable: timelineNotices.sourceNotAvailable });
-    expect(referenceTitle(result, 'Launch notes')).toBeNull();
     expect(hrefOf(result)).toBeNull();
     expect(JSON.stringify(result)).not.toContain('Launch notes');
   });
@@ -246,7 +238,6 @@ describe('timeline object resolver', () => {
     );
     expect(denied).toEqual({ unavailable: timelineNotices.sourceNotAvailable });
     expect(hrefOf(denied)).toBeNull();
-    expect(referenceTitle(denied, 'Secret thread')).toBeNull();
   });
 
   it('opens the environment of a run beside its Thread, and only for a Thread that can be read', () => {

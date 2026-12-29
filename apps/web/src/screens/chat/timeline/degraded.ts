@@ -18,37 +18,6 @@ export type SendFailureKind = 'not-sent' | 'unknown' | 'kept' | 'refused';
 
 const ASSISTANT_TARGET_REF = 'internal-role:assistant';
 
-/** Server error class. Unmapped codes stay neutral. */
-export type RunErrorClass = 'work' | 'system' | 'needs-you' | 'unknown' | 'unmapped';
-
-const SYSTEM_CODES = new Set([
-  'provider_unavailable',
-  'quota_exhausted',
-  'rate_limited',
-  'context_overflow',
-  'output_limit',
-  'unsupported',
-  'worker_governance_turn_failed',
-  'worker_start_failed',
-  'worker_preparation_failed',
-  'worker_governance_restart_recovery',
-  'git_fetch_failed',
-  'git_fetch_tls_failed',
-  'git_fetch_transport_failed',
-  'git_fetch_http_refused',
-  'sandbox_network_denied',
-]);
-
-const NEEDS_YOU_CODES = new Set([
-  'auth_rejected',
-  'workspace_access_denied',
-  'provider_api_key_missing',
-]);
-
-const UNKNOWN_CODES = new Set(['delivery_unknown', 'recovery_required', 'unknown']);
-
-const PROVIDER_CODES = new Set(['provider_unavailable', 'quota_exhausted', 'rate_limited']);
-
 const HTTP_MONTHS: Record<string, number> = {
   Jan: 0,
   Feb: 1,
@@ -323,27 +292,6 @@ export function sendFailureCopy(kind: SendFailureKind, error: unknown): string {
     return isPolicyUnavailable(error) ? timelineCopy.policyUnusable : timelineCopy.policyRefuses;
   if (isWorkerSetupRefusal(error)) return redactSecretShapedText(error.message.trim());
   return timelineCopy.notSent;
-}
-
-/** Maps a Turn error code that exists today. Null and unknown codes stay neutral. */
-export function classifyRunError(code: string | null | undefined): {
-  class: RunErrorClass;
-  text: string;
-} {
-  if (code && SYSTEM_CODES.has(code)) {
-    return {
-      class: 'system',
-      text: PROVIDER_CODES.has(code)
-        ? timelineCopy.providerUnavailable
-        : timelineCopy.systemProblem,
-    };
-  }
-  if (code && NEEDS_YOU_CODES.has(code))
-    return { class: 'needs-you', text: timelineCopy.needsAccount };
-  if (code && UNKNOWN_CODES.has(code))
-    return { class: 'unknown', text: timelineCopy.unknownOutcome };
-  // TB6: the server does not send an error class. Work-problem codes are not on today's Turn error.
-  return { class: 'unmapped', text: timelineCopy.runEndedNeutral };
 }
 
 /** "Updated N min ago" after three missed refreshes. Otherwise nothing. */

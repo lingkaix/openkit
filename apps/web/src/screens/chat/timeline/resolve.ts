@@ -106,17 +106,6 @@ export function hrefOf(result: Resolved): string | null {
   return joinSearch(result.path, result.search);
 }
 
-/**
- * Title for a resolved source.
- * Audience denial returns null so the caller cannot show the hidden name.
- */
-export function referenceTitle(result: Resolved, title: string | null | undefined): string | null {
-  if (isUnavailable(result) && result.unavailable === timelineNotices.sourceNotAvailable)
-    return null;
-  const trimmed = title?.trim();
-  return trimmed ? trimmed : null;
-}
-
 export function versionFactKey(artifactId: string, version: number): string {
   return `${artifactId}:${version}`;
 }

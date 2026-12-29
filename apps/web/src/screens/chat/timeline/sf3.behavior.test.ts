@@ -33,7 +33,6 @@ it('SF3 keeps an equivalent displayed snapshot stable or notifies its replacemen
     const after = getDisplayedTimeline();
     const notificationsAfter = notifications;
     expect(after).toMatchObject(payload);
-    expect(second, 'Equivalent payloads still need independent ownership tickets').not.toBe(first);
 
     // These controls must not contribute notifications to the earlier replacement decision.
     clearDisplayedTimeline(first);

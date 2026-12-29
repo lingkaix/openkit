@@ -28,15 +28,6 @@ export const IDLE_POLL_MS = 15_000;
 /** Running or waiting window refresh, plus the live stream. */
 export const RUNNING_POLL_MS = 5_000;
 
-/**
- * Fields the spec names that `thread.timeline` does not return.
- * Web renders the documented fallback and does not invent the values.
- */
-export const TIMELINE_READ_GAPS = [
-  'Run statistics have no failed-step or failed-command count.',
-  'The catch-up digest is not in this read.',
-] as const;
-
 export type TimelineAnchorRequest =
   | { kind: 'latest' }
   | { kind: 'turn'; turnId: string }
@@ -167,26 +158,6 @@ export function mergeRuns(
   for (const run of current) byId.set(run.id, run);
   for (const run of page) byId.set(run.id, run);
   return [...byId.values()].sort((left, right) => left.admissionOrder - right.admissionOrder);
-}
-
-/** Holes and duplicates in an admission sequence. Concurrent appends must create neither. */
-export function admissionGaps(orders: readonly number[]): {
-  duplicate: boolean;
-  missing: number[];
-} {
-  const seen = new Set<number>();
-  let duplicate = false;
-  for (const order of orders) {
-    if (seen.has(order)) duplicate = true;
-    seen.add(order);
-  }
-  const sorted = [...seen].sort((left, right) => left - right);
-  const missing: number[] = [];
-  if (sorted.length === 0) return { duplicate, missing };
-  for (let order = sorted[0]!; order <= sorted[sorted.length - 1]!; order += 1) {
-    if (!seen.has(order)) missing.push(order);
-  }
-  return { duplicate, missing };
 }
 
 type TimelinePage = Pick<
@@ -358,12 +329,6 @@ export function shouldPageEdge(distanceToEdgePx: number, viewportHeight: number)
 /** Pixels to add to scrollTop so a prepended page leaves the anchor entry where it was. */
 export function scrollCorrection(beforeTop: number, afterTop: number): number {
   return afterTop - beforeTop;
-}
-
-/** How many text frames  `deltaCount` events may paint in `elapsedMs`. */
-export function textFrames(deltaCount: number, elapsedMs: number): number {
-  const budget = Math.max(1, Math.floor(elapsedMs / TEXT_RENDER_INTERVAL_MS));
-  return Math.min(deltaCount, budget);
 }
 
 export function showJumpToLatest(
@@ -566,17 +531,6 @@ export function provisionalOpeningAnchor(
   return { kind: 'latest' };
 }
 
-/** After that measurement. A short tail follows the end. */
-export function settledOpeningAnchor(
-  profile: AgentProfileId,
-  explicit: TimelineAnchorRequest,
-  longerThanScreen: boolean
-): TimelineAnchorRequest {
-  if (explicit.kind !== 'latest') return explicit;
-  if (!wantsMeasuredOpening(profile)) return { kind: 'latest' };
-  return longerThanScreen ? { kind: 'catch-up' } : { kind: 'latest' };
-}
-
 /**
  * New content is longer than one screen when the loaded tail already is,
  * or when the read still has a continuation after B.
@@ -643,56 +597,6 @@ export function dividerPlacement(input: {
     return { turnId: input.catchUp.turnId, afterItemId: itemId };
   }
   return { turnId: input.catchUp.turnId, afterItemId: null };
-}
-
-/**
- * Unread messages before B, in window order. The receipt set is not trimmed.
- * An unread id that neither the loaded items nor `located` places has no order,
- * so the result is empty instead of a nearer loaded message.
- */
-export function earlierUnread(input: {
-  items: readonly CatchUpItemRef[];
-  unreadIds: ReadonlySet<string>;
-  catchUp: { turnId: string; itemId?: string } | null;
-  runOrder: ReadonlyMap<string, number>;
-  /** Placements from item-anchor reads for ids outside `items`. */
-  located?: readonly CatchUpItemRef[];
-}): { count: number; oldestId: string | null } {
-  if (!input.catchUp) return { count: 0, oldestId: null };
-  const located = input.located ?? [];
-  const byId = new Map<string, CatchUpItemRef>();
-  for (const item of input.items) byId.set(item.id, item);
-  for (const item of located) if (!byId.has(item.id)) byId.set(item.id, item);
-  for (const id of input.unreadIds) {
-    if (!byId.has(id)) return { count: 0, oldestId: null };
-  }
-  const anchorOrder = input.runOrder.get(input.catchUp.turnId);
-  if (anchorOrder === undefined) return { count: 0, oldestId: null };
-  const anchorIndex = input.catchUp.itemId ? (byId.get(input.catchUp.itemId)?.index ?? null) : null;
-  const ordered = [...byId.values()].sort((left, right) => {
-    const leftOrder = input.runOrder.get(left.turnId) ?? Number.MAX_SAFE_INTEGER;
-    const rightOrder = input.runOrder.get(right.turnId) ?? Number.MAX_SAFE_INTEGER;
-    if (leftOrder !== rightOrder) return leftOrder - rightOrder;
-    return left.index - right.index;
-  });
-  const ids = ordered
-    .filter((item) => {
-      if (item.type !== 'user-message' && item.type !== 'assistant-message') return false;
-      if (!input.unreadIds.has(item.id)) return false;
-      const order = input.runOrder.get(item.turnId);
-      if (order === undefined) return false;
-      if (order < anchorOrder) return true;
-      if (order > anchorOrder) return false;
-      if (anchorIndex === null) return false;
-      return item.index < anchorIndex;
-    })
-    .map((item) => item.id);
-  return { count: ids.length, oldestId: ids[0] ?? null };
-}
-
-/** Receipt membership is the mark. Position relative to B does not clear it. */
-export function keepsUnreadMark(itemId: string, unreadIds: ReadonlySet<string>): boolean {
-  return unreadIds.has(itemId);
 }
 
 const ENDED_RUN = new Set(['completed', 'failed', 'interrupted', 'cancelled']);

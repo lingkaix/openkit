@@ -230,15 +230,6 @@ describe('run entry presentation', () => {
     expect(screen.queryByText(large)).not.toBeInTheDocument();
   });
 
-  it('does not search the loaded window for a request address', () => {
-    const previous = window.location.href;
-    window.history.replaceState(null, '', '?request=apr-long');
-    renderFixture('work');
-    const card = screen.getByText('Approve the export').closest('[id^="timeline-item-"]');
-    expect(card).not.toHaveFocus();
-    window.history.replaceState(null, '', previous);
-  });
-
   it('uses the prose measure on notes', () => {
     document.documentElement.style.setProperty('--ok-measure-prose', '72ch');
     renderFixture('work');

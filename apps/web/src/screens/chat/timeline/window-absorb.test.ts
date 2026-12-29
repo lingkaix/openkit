@@ -2,7 +2,6 @@ import type { TimelineItem, TimelineRunEntry } from '@openkit/app-api-schemas';
 import { describe, expect, it } from 'vitest';
 import {
   absorbPoll,
-  admissionGaps,
   type HeldTimeline,
   narrativePreviews,
   retainWindowWhileAnchorLoads,
@@ -63,7 +62,6 @@ describe('timeline poll history', () => {
       )
     );
     expect(ordersOf(polled)).toEqual(Array.from({ length: 31 }, (_, index) => index + 41));
-    expect(admissionGaps(ordersOf(polled)).missing).toEqual([]);
     expect(polled.beforeCursor).toBe('before-41');
     expect(ordersOf(polled)).not.toContain(32);
   });
@@ -81,7 +79,6 @@ describe('timeline poll history', () => {
     );
     expect(ordersOf(polled)).toEqual(Array.from({ length: 31 }, (_, index) => index + 1));
     expect(polled.afterCursor).toBe('after-31');
-    expect(admissionGaps(ordersOf(polled)).missing).toEqual([]);
   });
 
   it('does not rewind a cursor that already reached the newest run', () => {
