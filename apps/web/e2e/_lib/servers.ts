@@ -206,15 +206,12 @@ export async function startIsolatedWebStack(
   };
 
   try {
-    await Promise.all([
-      mkdir(dataRoot, { recursive: true }),
-      mkdir(fixtureRoot, { recursive: true }),
-    ]);
-
+    await mkdir(dataRoot, { recursive: true });
     if (options.dataRoot) {
       const identity = lstatSync(dataRoot);
       if (identity.isDirectory()) cleanupRoots.set(dataRoot, identity);
     }
+    await mkdir(fixtureRoot, { recursive: true });
 
     if (mode === 'server' && !options.dataRoot) {
       await writeServerConfig();
@@ -455,7 +452,6 @@ export async function startIsolatedWebStack(
     }
     ({ webUrl } = await launchWebDevServer({
       coreUrl,
-      fixtureRoot,
       webPorts,
       onChild: (child) => {
         web.child = child;
@@ -502,13 +498,14 @@ export async function startIsolatedWebStack(
  */
 export async function startIsolatedWebDevServer(options: {
   coreUrl: string;
-  fixtureRoot: string;
+  fixtureRoot?: string;
   webPorts: readonly number[];
 }): Promise<IsolatedWebDevServer> {
   const spawned: { child: HarnessChildProcess | null } = { child: null };
   try {
     const started = await launchWebDevServer({
-      ...options,
+      coreUrl: options.coreUrl,
+      webPorts: options.webPorts,
       onChild: (next) => {
         spawned.child = next;
       },
@@ -533,11 +530,10 @@ export async function startIsolatedWebDevServer(options: {
 
 async function launchWebDevServer(options: {
   coreUrl: string;
-  fixtureRoot: string;
   webPorts: readonly number[];
   onChild?: (child: HarnessChildProcess | null) => void;
 }): Promise<{ child: HarnessChildProcess; webUrl: string }> {
-  const { coreUrl, fixtureRoot, webPorts, onChild } = options;
+  const { coreUrl, webPorts, onChild } = options;
   if (webPorts.length === 0) {
     throw new Error('Isolated Web server requires at least one candidate port.');
   }
@@ -562,7 +558,6 @@ async function launchWebDevServer(options: {
         env: {
           ...process.env,
           OPENKIT_WEB_E2E: '1',
-          VITE_CACHE_DIR: join(fixtureRoot, 'vite-cache'),
           VITE_CORE_BASE_URL: coreUrl,
           VITE_CORE_URL: coreUrl,
         },

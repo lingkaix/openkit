@@ -975,7 +975,7 @@ test.describe('isolated Web stack teardown safety (inert spies)', () => {
 
     expect(place.port).toBe(25_003);
     expect(place.slots).toContain('host-credentials-');
-    expect(writtenPath).toBe('/inert/data-root/config/server.jsonc');
+    expect(writtenPath).toBe('/inert/data-root/config/boot.jsonc');
     expect(released).toBe(0);
     expect(removedSlots).toBe(0);
   });

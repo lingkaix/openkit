@@ -33,9 +33,32 @@ import { postWhenCaptureAllows } from './capture-fence.js';
 import {
   assertNanoCoreBuilt,
   assertRetrievalKernel,
+  type IsolatedWebStack,
   ownerCookie,
   startIsolatedWebStack,
 } from './servers.js';
+
+/**
+ * Awaits an expected startup failure and stops any stack that unexpectedly started,
+ * preserving teardown failures alongside the unexpected-start failure.
+ */
+async function expectStartFailure(start: Promise<IsolatedWebStack>): Promise<unknown> {
+  try {
+    const stack = await start;
+    const unexpected = new Error('Web stack unexpectedly started.');
+    try {
+      await stack.stop();
+    } catch (stopError) {
+      return new AggregateError(
+        [unexpected, stopError],
+        'Web stack unexpectedly started and failed to stop cleanly.'
+      );
+    }
+    return unexpected;
+  } catch (error: unknown) {
+    return error;
+  }
+}
 
 /**
  * Retains actual startup children when a marker or assertion fails before PID observation.
@@ -741,13 +764,12 @@ setInterval(() => {}, 1000);
   process.env.PATH = `${fakeBin}:${originalPath ?? ''}`;
 
   const stopChildren = captureStartupChildren();
-  const failurePromise = startIsolatedWebStack({
-    dataRoot,
-    mode: 'local',
-    useSimulator: true,
-  }).then(
-    () => new Error('Web stack unexpectedly started.'),
-    (error: unknown) => error
+  const failurePromise = expectStartFailure(
+    startIsolatedWebStack({
+      dataRoot,
+      mode: 'local',
+      useSimulator: true,
+    })
   );
 
   try {
@@ -1183,13 +1205,12 @@ setTimeout(() => process.exit(23), 2000);
   process.env.PATH = `${fakeBin}:${originalPath ?? ''}`;
 
   const stopChildren = captureStartupChildren();
-  const failurePromise = startIsolatedWebStack({
-    dataRoot,
-    mode: 'local',
-    useSimulator: true,
-  }).then(
-    () => new Error('Web stack unexpectedly started.'),
-    (error: unknown) => error
+  const failurePromise = expectStartFailure(
+    startIsolatedWebStack({
+      dataRoot,
+      mode: 'local',
+      useSimulator: true,
+    })
   );
 
   try {
@@ -1251,14 +1272,20 @@ test('cleans the temporary data root when NanoCore exits before readiness', asyn
     expect(acquired.error).toBeUndefined();
     expect(acquired.status).toBe(0);
 
-    const failure = await startIsolatedWebStack({
-      dataRoot,
-      mode: 'local',
-      useSimulator: true,
-    }).then(
-      () => new Error('Web stack unexpectedly started.'),
-      (error: unknown) => error
+    const stopChildren = captureStartupChildren();
+    const failurePromise = expectStartFailure(
+      startIsolatedWebStack({
+        dataRoot,
+        mode: 'local',
+        useSimulator: true,
+      })
     );
+    let failure: unknown;
+    try {
+      failure = await failurePromise;
+    } finally {
+      await stopChildren(failurePromise);
+    }
 
     expect(failure).toBeInstanceOf(Error);
     expect((failure as Error).message).toContain('Process exited before');
@@ -1273,54 +1300,101 @@ test('cleans every stack-owned root when fixture initialization rejects before s
   const harnessRoot = mkdtempSync(join(tmpdir(), 'openkit-web-pre-spawn-cleanup-'));
   const dataRoot = join(harnessRoot, 'data-root');
   const originalMkdtemp = fsPromises.mkdtemp;
+  const originalMkdir = fsPromises.mkdir;
   const originalWriteFile = fsPromises.writeFile;
-  const sentinel = Object.assign(new Error('pre-spawn initialization sentinel'), {
+  const bootSentinel = Object.assign(new Error('pre-spawn boot initialization sentinel'), {
     code: 'EACCES',
   });
-  let stackRoot: string | undefined;
-  // Inject at the surviving fixture write, and observe the actual stack-owned temporary root.
+  const fixtureSentinel = Object.assign(new Error('pre-spawn fixture directory sentinel'), {
+    code: 'EACCES',
+  });
+  let serverStackRoot: string | undefined;
+  let localStackRoot: string | undefined;
+  let phase: 'server-boot' | 'local-fixture' = 'server-boot';
+  // Inject at surviving pre-spawn writes and observe each stack-owned temporary root.
   fsPromises.mkdtemp = (async (...args: Parameters<typeof fsPromises.mkdtemp>) => {
     const root = await originalMkdtemp(...args);
-    if (String(args[0]).endsWith('openkit-web-e2e-')) stackRoot = String(root);
+    if (String(args[0]).endsWith('openkit-web-e2e-')) {
+      if (phase === 'server-boot') serverStackRoot = String(root);
+      else localStackRoot = String(root);
+    }
     return root;
   }) as typeof fsPromises.mkdtemp;
   fsPromises.writeFile = async (...args) => {
     if (
-      String(args[0]) === join(dataRoot, 'config', 'providers', 'agent-openrouter.provider.jsonc')
+      phase === 'server-boot' &&
+      serverStackRoot !== undefined &&
+      String(args[0]) === join(serverStackRoot, 'data-root', 'config', 'boot.jsonc')
     ) {
-      throw sentinel;
+      throw bootSentinel;
     }
     return originalWriteFile(...args);
   };
+  fsPromises.mkdir = (async (...args: Parameters<typeof fsPromises.mkdir>) => {
+    if (
+      phase === 'local-fixture' &&
+      localStackRoot !== undefined &&
+      String(args[0]) === join(localStackRoot, 'fixture')
+    ) {
+      throw fixtureSentinel;
+    }
+    return originalMkdir(...args);
+  }) as typeof fsPromises.mkdir;
   syncBuiltinESMExports();
 
+  const stopChildren = captureStartupChildren();
+  let activeStart: Promise<unknown> = Promise.resolve();
   try {
-    const failure = await startIsolatedWebStack({
-      dataRoot,
-      mode: 'local',
-      useSimulator: true,
-    }).then(
-      () => new Error('Web stack unexpectedly started.'),
-      (error: unknown) => error
+    activeStart = expectStartFailure(
+      startIsolatedWebStack({
+        mode: 'server',
+        useSimulator: true,
+      })
     );
+    const bootFailure = await activeStart;
 
-    expect(stackRoot, 'Stack-owned temporary root was not created.').toBeDefined();
-    expect(failure).toBe(sentinel);
-    expect(failure).toMatchObject({ code: 'EACCES' });
-    expect((failure as Error).message).toContain('pre-spawn initialization sentinel');
+    expect(serverStackRoot, 'Server stack-owned temporary root was not created.').toBeDefined();
+    expect(bootFailure).toBe(bootSentinel);
+    expect(bootFailure).toMatchObject({ code: 'EACCES' });
+    expect((bootFailure as Error).message).toContain('pre-spawn boot initialization sentinel');
+    expect({
+      serverDataRootExists: existsSync(join(serverStackRoot!, 'data-root')),
+      serverStackRootExists: existsSync(serverStackRoot!),
+    }).toEqual({
+      serverDataRootExists: false,
+      serverStackRootExists: false,
+    });
+
+    phase = 'local-fixture';
+    activeStart = expectStartFailure(
+      startIsolatedWebStack({
+        dataRoot,
+        mode: 'local',
+        useSimulator: true,
+      })
+    );
+    const fixtureFailure = await activeStart;
+
+    expect(localStackRoot, 'Local stack-owned temporary root was not created.').toBeDefined();
+    expect(fixtureFailure).toBe(fixtureSentinel);
+    expect(fixtureFailure).toMatchObject({ code: 'EACCES' });
+    expect((fixtureFailure as Error).message).toContain('pre-spawn fixture directory sentinel');
     expect({
       dataRootExists: existsSync(dataRoot),
-      stackRootExists: existsSync(stackRoot!),
+      stackRootExists: existsSync(localStackRoot!),
     }).toEqual({
       dataRootExists: false,
       stackRootExists: false,
     });
   } finally {
+    await stopChildren(activeStart);
     fsPromises.mkdtemp = originalMkdtemp;
+    fsPromises.mkdir = originalMkdir;
     fsPromises.writeFile = originalWriteFile;
     syncBuiltinESMExports();
     rmSync(dataRoot, { force: true, recursive: true });
-    if (stackRoot !== undefined) rmSync(stackRoot, { force: true, recursive: true });
+    if (serverStackRoot !== undefined) rmSync(serverStackRoot, { force: true, recursive: true });
+    if (localStackRoot !== undefined) rmSync(localStackRoot, { force: true, recursive: true });
     rmSync(harnessRoot, { force: true, recursive: true });
   }
 });
@@ -1352,13 +1426,12 @@ setInterval(() => {}, 1000);
   process.env.PATH = `${fakeBin}:${originalPath ?? ''}`;
 
   const stopChildren = captureStartupChildren();
-  const failurePromise = startIsolatedWebStack({
-    dataRoot,
-    mode: 'local',
-    useSimulator: true,
-  }).then(
-    () => new Error('Web stack unexpectedly started.'),
-    (error: unknown) => error
+  const failurePromise = expectStartFailure(
+    startIsolatedWebStack({
+      dataRoot,
+      mode: 'local',
+      useSimulator: true,
+    })
   );
 
   try {
@@ -1466,13 +1539,12 @@ setInterval(() => {}, 1000);
   process.env.PATH = `${fakeBin}:${originalPath ?? ''}`;
 
   const stopChildren = captureStartupChildren();
-  const failurePromise = startIsolatedWebStack({
-    dataRoot,
-    mode: 'local',
-    useSimulator: true,
-  }).then(
-    () => new Error('Web stack unexpectedly started.'),
-    (error: unknown) => error
+  const failurePromise = expectStartFailure(
+    startIsolatedWebStack({
+      dataRoot,
+      mode: 'local',
+      useSimulator: true,
+    })
   );
 
   try {
