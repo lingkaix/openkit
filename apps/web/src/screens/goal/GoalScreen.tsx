@@ -956,6 +956,15 @@ export function GoalScreen() {
   );
 }
 
+/**
+ * Returns true only when Core definitely refused the write before committing (4xx `ApiCallError`).
+ * Lost replies (non-`ApiCallError`) and 5xx/unclassified server responses may have committed and
+ * stay unknown until the person refreshes the Goal.
+ */
+function isConfirmedGoalCommandRefusal(error: unknown): error is ApiCallError {
+  return error instanceof ApiCallError && error.status >= 400 && error.status < 500;
+}
+
 function formatGoalCommandError(error: unknown, isClosed: boolean): string {
   if (isRevisionConflictError(error)) {
     return 'This Goal changed meanwhile. Refresh and review the current state before trying again.';
@@ -963,8 +972,8 @@ function formatGoalCommandError(error: unknown, isClosed: boolean): string {
   if (isClosed) {
     return 'This Goal is stopping or has ended, so nothing was changed. Refresh to see where it stands.';
   }
-  if (error instanceof ApiCallError) {
-    if (error.status === 403 || error.code === 'forbidden') {
+  if (isConfirmedGoalCommandRefusal(error)) {
+    if (error.status === 401 || error.status === 403 || error.code === 'forbidden') {
       return 'The change was not saved. You do not have permission to make this change.';
     }
     if (error.code === 'goal_not_active') {
@@ -982,9 +991,15 @@ function formatGoalCommandError(error: unknown, isClosed: boolean): string {
     if (error.code === 'recovery_required') {
       return 'The change was not saved. Work state could not be verified right now. Refresh or try again later.';
     }
-    return 'The change was not saved. Try again or refresh.';
+    if (error.status === 404 || error.code === 'not_found') {
+      return 'The change was not saved. This Goal or card is no longer available. Refresh to see where it stands.';
+    }
+    if (error.status === 400 || error.code === 'invalid_request') {
+      return 'The change was not saved. Check the entered details and try again.';
+    }
+    return 'The change was not saved. Refresh to check the current Goal state before trying again.';
   }
-  return 'The change was not saved. Try again or refresh.';
+  return 'Could not confirm whether this change was saved. Refresh to check the current Goal state before trying again.';
 }
 
 function GoalScreenContent({
@@ -1209,29 +1224,53 @@ function GoalScreenContent({
       onRetry={disabled ? undefined : () => void view.refetch()}
     />
   ) : null;
+  const commandOutcomeUnknown = Boolean(
+    command.error && !isConfirmedGoalCommandRefusal(command.error)
+  );
   const error =
     command.error && !(handledConflict && isRevisionConflictError(command.error)) ? (
       <InlineAlert
         message={formatGoalCommandError(command.error, goalClosedError)}
         onRetry={
-          isRevisionConflictError(command.error) || goalClosedError
-            ? disabled
-              ? undefined
-              : () => void view.refetch()
-            : writesDisabled || !command.variables
-              ? undefined
-              : () => command.mutate(command.variables!)
+          commandOutcomeUnknown
+            ? undefined
+            : isRevisionConflictError(command.error) || goalClosedError
+              ? disabled
+                ? undefined
+                : () => void view.refetch()
+              : writesDisabled || !command.variables
+                ? undefined
+                : () => command.mutate(command.variables!)
+        }
+        action={
+          commandOutcomeUnknown && !disabled ? (
+            <Button variant="secondary" size="sm" onPress={() => void view.refetch()}>
+              Refresh to check
+            </Button>
+          ) : undefined
         }
       />
     ) : null;
   if (!goal) {
+    const createClosed = isGoalClosedError(createGoal.error);
+    const createOutcomeUnknown = Boolean(
+      createGoal.error && !isConfirmedGoalCommandRefusal(createGoal.error)
+    );
     const createError = createGoal.error ? (
       <InlineAlert
-        message={formatGoalCommandError(createGoal.error, isGoalClosedError(createGoal.error))}
+        message={
+          createOutcomeUnknown
+            ? 'Could not confirm whether this Goal was created. Try again to check or finish with the same request.'
+            : formatGoalCommandError(createGoal.error, createClosed)
+        }
         onRetry={
-          disabled || !createGoal.variables
-            ? undefined
-            : () => createGoal.mutate(createGoal.variables!)
+          isRevisionConflictError(createGoal.error) || createClosed
+            ? disabled
+              ? undefined
+              : () => void view.refetch()
+            : disabled || !createGoal.variables
+              ? undefined
+              : () => createGoal.mutate(createGoal.variables!)
         }
       />
     ) : null;

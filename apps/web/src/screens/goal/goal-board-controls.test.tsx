@@ -1605,15 +1605,15 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
     });
     const { operations, queryClient, setView } = mountGoal(openView, { callerKind: 'local' });
 
-    // A non-409 failed Start conversation while open offers Try again; transitioning to Stopping
-    // must remove the mutating retry while keeping read-only refresh available.
+    // A confirmed non-409 refusal on Start conversation while open offers Try again; transitioning
+    // to Stopping must remove the mutating retry while keeping read-only refresh available.
     operations['goal.conversation.link'].mockRejectedValueOnce(
-      new ApiCallError(500, 'Server error', { code: 'internal_error' })
+      new ApiCallError(403, 'Forbidden', { code: 'forbidden' })
     );
     await user.click(await screen.findByRole('button', { name: 'Start conversation' }));
     const writeAlert = await screen.findByRole('alert');
     expect(within(writeAlert).getByText(/The change was not saved\./)).toBeVisible();
-    expect(writeAlert).not.toHaveTextContent(/internal_error|Goal command rejected/);
+    expect(writeAlert).not.toHaveTextContent(/forbidden|Goal command rejected/);
     expect(within(writeAlert).getByRole('button', { name: 'Try again' })).toBeEnabled();
     expect(operations['goal.conversation.link']).toHaveBeenCalledTimes(1);
 
@@ -2407,5 +2407,85 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
       )
     ).toBeVisible();
     expect(screen.getByRole('button', { name: 'Reject' })).toBeEnabled();
+  });
+
+  it('conveys unknown and refreshes without writing on a lost reply or 5xx while preserving request identity, and keeps definitive refusal for confirmed 4xx', async () => {
+    const user = userEvent.setup();
+    const { operations } = mountGoal(baseView());
+
+    // 1. Lost reply (network failure): outcome is unknown; Refresh to check reads goal.read
+    //    without sending a second write, and a later explicit submit reuses the same requestId.
+    operations['goal.conversation.link'].mockRejectedValueOnce(new Error('Network error'));
+    await user.click(await screen.findByRole('button', { name: 'Start conversation' }));
+    const lostAlert = await screen.findByRole('alert');
+    expect(
+      within(lostAlert).getByText(
+        'Could not confirm whether this change was saved. Refresh to check the current Goal state before trying again.'
+      )
+    ).toBeVisible();
+    expect(lostAlert.textContent).not.toMatch(/not saved|Network error/i);
+    expect(within(lostAlert).queryByRole('button', { name: 'Try again' })).toBeNull();
+    const readsBeforeLostRefresh = operations['goal.read'].mock.calls.length;
+    await user.click(within(lostAlert).getByRole('button', { name: 'Refresh to check' }));
+    await waitFor(() => {
+      expect(operations['goal.read'].mock.calls.length).toBeGreaterThan(readsBeforeLostRefresh);
+    });
+    expect(operations['goal.conversation.link']).toHaveBeenCalledTimes(1);
+
+    // 2. 5xx server error on explicit repeat: preserves the exact same requestId, stays unknown,
+    //    hides raw codes, and refreshes without writing.
+    operations['goal.conversation.link'].mockRejectedValueOnce(
+      new ApiCallError(500, 'Server error', { code: 'internal_error' })
+    );
+    await user.click(screen.getByRole('button', { name: 'Start conversation' }));
+    await waitFor(() => {
+      expect(operations['goal.conversation.link']).toHaveBeenCalledTimes(2);
+    });
+    const callRequestId = (index: number) =>
+      (
+        (
+          operations['goal.conversation.link'].mock.calls[index] as readonly unknown[] | undefined
+        )?.[0] as { readonly requestId?: string } | undefined
+      )?.requestId;
+    const firstRequestId = callRequestId(0);
+    const secondRequestId = callRequestId(1);
+    expect(firstRequestId).toBeTruthy();
+    expect(secondRequestId).toBe(firstRequestId);
+    const serverErrAlert = await screen.findByRole('alert');
+    expect(
+      within(serverErrAlert).getByText(
+        'Could not confirm whether this change was saved. Refresh to check the current Goal state before trying again.'
+      )
+    ).toBeVisible();
+    expect(serverErrAlert.textContent).not.toMatch(/not saved|internal_error|Server error/i);
+    expect(within(serverErrAlert).queryByRole('button', { name: 'Try again' })).toBeNull();
+    const readsBefore5xxRefresh = operations['goal.read'].mock.calls.length;
+    await user.click(within(serverErrAlert).getByRole('button', { name: 'Refresh to check' }));
+    await waitFor(() => {
+      expect(operations['goal.read'].mock.calls.length).toBeGreaterThan(readsBefore5xxRefresh);
+    });
+    expect(operations['goal.conversation.link']).toHaveBeenCalledTimes(2);
+
+    // 3. Confirmed 4xx refusal control: definitively states the change was not saved (without raw
+    //    codes) and offers Try again while open, preserving the exact same requestId on retry.
+    operations['goal.conversation.link'].mockRejectedValueOnce(
+      new ApiCallError(409, 'Task not allowed', { code: 'goal_task_not_allowed' })
+    );
+    await user.click(screen.getByRole('button', { name: 'Start conversation' }));
+    const refusedAlert = await screen.findByRole('alert');
+    expect(
+      within(refusedAlert).getByText(
+        'The change was not saved. This card is not ready for that change right now.'
+      )
+    ).toBeVisible();
+    expect(refusedAlert.textContent).not.toMatch(/goal_task_not_allowed/);
+    expect(within(refusedAlert).queryByRole('button', { name: 'Refresh to check' })).toBeNull();
+    operations['goal.conversation.link'].mockResolvedValueOnce(baseView());
+    await user.click(within(refusedAlert).getByRole('button', { name: 'Try again' }));
+    await waitFor(() => {
+      expect(operations['goal.conversation.link']).toHaveBeenCalledTimes(4);
+    });
+    const fourthRequestId = callRequestId(3);
+    expect(fourthRequestId).toBe(firstRequestId);
   });
 });
