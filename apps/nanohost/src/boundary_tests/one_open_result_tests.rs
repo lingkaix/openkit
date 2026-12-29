@@ -22,6 +22,17 @@ use crate::exec_core::{
     ExecutorOutcome, ManualClock,
 };
 
+fn inventory_entry(session: &mut crate::SessionControlLoop, id: &str) -> serde_json::Value {
+    let now_ms = session.clock.now_ms();
+    let inventory = session.control.snapshot_inventory(now_ms).unwrap();
+    inventory
+        .objects
+        .into_iter()
+        .map(|entry| json!(entry))
+        .find(|entry| entry["id"] == id)
+        .unwrap()
+}
+
 /// When Core withdraws the Sandbox whose Create stays open.
 #[derive(Clone, Copy)]
 enum Withdrawal {
@@ -244,10 +255,7 @@ fn a_stop_that_waits_past_its_bound_still_ends_its_sandbox_and_no_other() {
                 session.control.is_epoch_healthy(),
                 "one stop ended the Epoch"
             );
-            let now_ms = session.clock.now_ms();
-            let inventory = json!(session.control.snapshot_inventory(now_ms).unwrap());
-            let objects = inventory["objects"].as_array().unwrap();
-            let entry = objects.iter().find(|entry| entry["id"] == id).unwrap();
+            let entry = inventory_entry(session, id);
             entry["phase"].as_str().unwrap().to_owned()
         };
         let ingress = coordinator.docker_ingress_handle().unwrap();
@@ -289,6 +297,22 @@ fn a_stop_that_waits_past_its_bound_still_ends_its_sandbox_and_no_other() {
         assert!(matches!(stopped.outcome(), ExecutorOutcome::Absent { .. }));
         assert!(session.handle_attempt_exit(stopped, None, None).is_ok());
         assert_eq!(phase(&mut session, &stopping.id), "absent");
+        // A-FLT-35 and A-SBX-43 require exact absence for this Sandbox and writer.
+        let entry = inventory_entry(&mut session, &stopping.id);
+        let proof = &entry["proof"];
+        assert_eq!(proof["kind"], "exact_stop");
+        for field in ["sandboxId", "incarnationId", "originPhysicalEpoch"] {
+            assert_eq!(proof[field], stopping.spec[field]);
+        }
+        assert_eq!(
+            proof["observingPhysicalEpoch"],
+            stopping.spec["originPhysicalEpoch"]
+        );
+        let writer = &proof["writerObservation"];
+        assert_eq!(writer["state"], "detached");
+        for field in ["storageRef", "scopeDigest", "attachmentGeneration"] {
+            assert_eq!(writer[field], stopping.spec["storage"][field]);
+        }
         assert_eq!(phase(&mut session, &working_id), "running");
     });
 }
@@ -776,6 +800,8 @@ fn unprovable_stops_fail_closed_and_keep_the_epoch_healthy() {
                 stop_exit.outcome()
             );
             assert!(session.handle_attempt_exit(stop_exit, None, None).is_ok());
+            let entry = inventory_entry(&mut session, &open_obj.id);
+            assert_eq!(entry["phase"], "unknown");
             assert!(session.control.is_epoch_healthy());
             assert!(!root.0.join("fence-started").exists());
         });
