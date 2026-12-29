@@ -17,7 +17,6 @@ import {
   MAX_ARTIFACT_FILE_BYTES,
   MaterialIdSchema,
   RequestIdSchema,
-  UserInputQuestionSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
 import { SOURCE_PREVIEW_LIMITS, SOURCE_READ_LIMITS } from '../context/bounded-source-view.js';
@@ -37,7 +36,6 @@ export const WorkRequestInputArgsSchema = z
   .object({
     requestId: RequestIdSchema,
     prompt: z.string().min(1),
-    questions: z.array(UserInputQuestionSchema).min(1),
   })
   .strip();
 

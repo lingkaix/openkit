@@ -2323,7 +2323,6 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
       assertNonEmptyString(obj.requestId, 'requestId');
       assertNonEmptyString(obj.expectedUpdatedAt, 'expectedUpdatedAt');
       assertActorAuthority(obj.actorAuthority);
-      assertObjectRecord(obj.answers, 'answers');
       if (!Number.isSafeInteger(obj.expectedGeneration) || (obj.expectedGeneration as number) < 1) {
         throw new StorageOperationRefusalError('invalid_request', {
           owner: 'History',
@@ -2504,7 +2503,6 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
                 stage: 'load',
               });
             }
-            assertLinkedRequestItemPresent(readTx, current);
             const authorized = authorizeGateDecider(
               readTx,
               current,

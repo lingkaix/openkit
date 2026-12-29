@@ -1296,13 +1296,11 @@ function projectWorkspaceInTx(
           const pendingQuestion = items.find(
             (item): item is Extract<Item, { type: 'user-input-request' }> => {
               if (item.type !== 'user-input-request') return false;
-              const questionIds = item.questions.map((question) => question.id);
               return (
                 item.status === 'completed' &&
                 item.responsibleUserId === viewer.userId &&
                 !respondedQuestionIds.has(item.userInputRequestId) &&
                 !item.questions.some((question) => question.isSecret) &&
-                new Set(questionIds).size === questionIds.length &&
                 workspaceIdForOwner(item.owner) === workspaceId &&
                 item.threadId === thread.id &&
                 turnIds.has(item.turnId)

@@ -7,7 +7,6 @@ import {
   ThreadIdSchema,
   TurnIdSchema,
   UserIdSchema,
-  UserInputQuestionSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
@@ -113,7 +112,6 @@ const AskInput = z.strictObject({
   launchId: LaunchIdSchema,
   responsibleUserId: UserIdSchema,
   prompt: z.string().min(1),
-  questions: z.array(UserInputQuestionSchema).min(1),
 });
 const ApprovalInput = z.strictObject({
   ...workerTurnShape,
