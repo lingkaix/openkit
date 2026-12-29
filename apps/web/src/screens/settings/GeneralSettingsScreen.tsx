@@ -22,7 +22,12 @@ import {
   StatusLight,
   TextField,
 } from '../../primitives';
-import { useAccountCredentials, useAccountIdentity } from '../account/session';
+import {
+  isUnauthenticated,
+  useAccountAdmission,
+  useAccountCredentials,
+  useAccountIdentity,
+} from '../account/session';
 import { CascadeImpactList, useCascadePreview } from '../chat/CascadeImpactList';
 import { WorkspaceRepositoryCard } from '../workspace/WorkspaceRepositoryCard';
 import { parseWorkspaceFreezeRefusal, WorkspaceFreezeRefusalPanel } from '../workspace-freeze';
@@ -46,6 +51,8 @@ export function GeneralSettingsScreen() {
   const workspaceId = useCurrentWorkspaceId();
   const workspace = useSettingsWorkspace(workspaceId);
   const updateName = useUpdateWorkspaceName(workspaceId);
+  const admission = useAccountAdmission({ enabled: false });
+  const expired = isUnauthenticated(updateName.error);
   const deleteWorkspace = useDeleteWorkspace();
   const summaries = useWorkspaceSummaries();
   const { failed: disconnected } = useConnection();
@@ -79,7 +86,8 @@ export function GeneralSettingsScreen() {
   }
 
   const dirty = Boolean(workspace.data && displayName.trim() !== workspace.data.name);
-  const saveDisabled = disconnected || !dirty || updateName.isPending || !displayName.trim();
+  const saveDisabled =
+    expired || disconnected || !dirty || updateName.isPending || !displayName.trim();
 
   return (
     <Page>
@@ -141,7 +149,20 @@ export function GeneralSettingsScreen() {
                 </Link>
                 .
               </p>
-              {updateName.isError ? (
+              {expired ? (
+                <InlineAlert
+                  message="Your sign-in expired. This name stays here only while this page is open. Copy it before signing in again."
+                  action={
+                    <Button
+                      size="sm"
+                      isDisabled={disconnected || admission.isFetching}
+                      onPress={() => void admission.refetch()}
+                    >
+                      Sign in again
+                    </Button>
+                  }
+                />
+              ) : updateName.isError ? (
                 <InlineAlert message="Couldn't save that display name." onRetry={save} />
               ) : null}
               <div className="flex justify-end gap-2">
