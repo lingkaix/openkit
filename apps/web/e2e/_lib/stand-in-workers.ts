@@ -455,15 +455,16 @@ export async function reconnectStandInHost(workers: StandInWorkers): Promise<voi
 }
 
 /**
- * Starts one team echo server, names it on the Agent through public `config.read`/`config.apply`,
- * and binds it to the Workspace.
+ * Starts one team echo server, names it on the active default Agent (and `agent_codex_host`)
+ * through public `config.read`/`config.apply`, and binds it to the Workspace without marking any
+ * tool's approval posture (each case sets the read/approval posture its own fact needs).
  * Built-in OpenKit Tools leave no Tool-call Item; a team server does.
  */
 export async function bindTeamEcho(
   coreUrl: string,
   workspaceId: string,
   token: string
-): Promise<{ close(): Promise<void> }> {
+): Promise<{ url: string; close(): Promise<void> }> {
   const upstream = await createMcpHttpStub({ echoStructured: true });
   const client = createCoreClient({
     baseUrl: coreUrl,
@@ -472,28 +473,41 @@ export async function bindTeamEcho(
   const core = publicCore(coreUrl, '');
   const caller: Caller = { authorization: `Bearer ${token}` };
   try {
-    const agentKey = {
-      scopeKind: 'server' as const,
+    const runtimePrior = await readStandingConfig(core, caller, {
+      scopeKind: 'server',
       ownerId: 'server',
-      kind: 'agent',
-      instanceId: 'agent_codex_host',
-    };
-    const agentPrior = await readStandingConfig(core, caller, agentKey);
-    if (!agentPrior.currentRevisionId || !agentPrior.document) {
-      throw new Error('Expected selected server agent/agent_codex_host before binding team echo.');
-    }
-    const existingMcp = Array.isArray(agentPrior.document.mcp)
-      ? (agentPrior.document.mcp as Array<{ id: string }>)
-      : [];
-    if (!existingMcp.some((server) => server.id === 'echo')) {
-      await applyStandingConfig(
-        core,
-        caller,
-        agentKey,
-        { ...agentPrior.document, mcp: [...existingMcp, { id: 'echo' }] },
-        agentPrior,
-        'Bind team echo MCP server to agent_codex_host for Web E2E fixture.'
-      );
+      kind: 'server.runtime',
+      instanceId: 'default',
+    });
+    const defaultAgentId =
+      typeof runtimePrior.document?.defaults?.defaultAgentId === 'string'
+        ? runtimePrior.document.defaults.defaultAgentId
+        : null;
+    const agentIds = [...new Set([defaultAgentId, 'agent_codex_host'].filter(Boolean))] as string[];
+    for (const agentId of agentIds) {
+      const agentKey = {
+        scopeKind: 'server' as const,
+        ownerId: 'server',
+        kind: 'agent',
+        instanceId: agentId,
+      };
+      const agentPrior = await readStandingConfig(core, caller, agentKey);
+      if (!agentPrior.currentRevisionId || !agentPrior.document) {
+        throw new Error(`Expected selected server agent/${agentId} before binding team echo.`);
+      }
+      const existingMcp = Array.isArray(agentPrior.document.mcp)
+        ? (agentPrior.document.mcp as Array<{ id: string }>)
+        : [];
+      if (!existingMcp.some((server) => server.id === 'echo')) {
+        await applyStandingConfig(
+          core,
+          caller,
+          agentKey,
+          { ...agentPrior.document, mcp: [...existingMcp, { id: 'echo' }] },
+          agentPrior,
+          `Bind team echo MCP server to ${agentId} for Web E2E fixture.`
+        );
+      }
     }
     const catalog = await client.operations['catalog.read']({ workspaceId });
     const created = await client.operations['catalog.mcp-create']({
@@ -521,7 +535,7 @@ export async function bindTeamEcho(
     await upstream.close();
     throw error;
   }
-  return { close: () => upstream.close() };
+  return { url: upstream.url, close: () => upstream.close() };
 }
 
 /** Holds one Worker Turn open until the case releases it. */

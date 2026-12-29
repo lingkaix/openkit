@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { createCoreClient } from '@openkit/core-client';
 import { expect, test } from '@playwright/test';
 import { accepted, toolResult } from '../../nanocore/src/test-support/outside-host.js';
@@ -23,6 +24,40 @@ test('keeps the step fold in place on desktop and at 360px', async ({ page }) =>
     if (!workspaceId) throw new Error('The server stack created no Demo Workspace.');
     if (!stack.owner) throw new Error('The server stack created no owner session.');
     echo = await bindTeamEcho(stack.coreUrl, workspaceId, stack.owner.token);
+    const adminClient = createCoreClient({
+      baseUrl: stack.coreUrl,
+      headers: { authorization: `Bearer ${stack.owner.token}` },
+    });
+    const catalog = await adminClient.operations['catalog.read']({ workspaceId });
+    const echoEntry = catalog.mcp.find((server) => server.id === 'echo');
+    if (!echoEntry?.currentVersionDigest) throw new Error('Expected bound echo MCP entry.');
+    const echoPreview = await adminClient.operations['administration.mcp-discovery-preview']({
+      catalogScope: { kind: 'workspace', workspaceId },
+      mcpId: echoEntry.id,
+      versionDigest: echoEntry.currentVersionDigest,
+      expectedRevision: catalog.revision,
+      expectedBindingRevision: echoEntry.bindingRevision || null,
+      credentialBindings: [],
+      timeoutMs: 10_000,
+    });
+    const echoDef = echoPreview.tools.find((tool) => tool.name === 'echo');
+    if (!echoDef) throw new Error('Expected discovered echo tool definition.');
+    await adminClient.operations['catalog.mcp-binding']({
+      workspaceId,
+      mcpId: echoEntry.id,
+      allowedTools: ['echo'],
+      enabled: true,
+      schemaPolicy: 'tracking',
+      timeoutMs: 10_000,
+      credentialBindings: [],
+      bindingRevision: echoEntry.bindingRevision,
+      expectedRevision: catalog.revision,
+      personActions: {
+        tools: [{ name: 'echo', effect: 'read', definition: echoDef }],
+        credentialBindings: [],
+      },
+      requestId: randomUUID(),
+    });
     const thread = await client.operations['thread.create']({
       workspaceId,
       name: 'Fold check',

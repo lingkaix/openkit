@@ -1,16 +1,22 @@
+import { createCoreClient } from '@openkit/core-client';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { expect, test } from '@playwright/test';
+import { ok } from '../../nanocore/src/test-support/core-process.js';
+import { proposePolicy } from '../../nanocore/src/test-support/model-provider-stub.js';
 import { accepted, toolResult } from '../../nanocore/src/test-support/outside-host.js';
 import { expectNoSeriousAxeViolations } from './_lib/axe.js';
 import { expectNoHorizontalOverflow, ownerOperations } from './_lib/person-operations.js';
 import {
   bindTeamEcho,
   type IsolatedWebStack,
+  ownerCookie,
   signInStandInOwner,
   startWorkerWebStack,
 } from './_lib/servers.js';
+import { publicCore } from './_lib/stand-in-workers.js';
 
 let stack: IsolatedWebStack | null = null;
-let echo: { close(): Promise<void> } | null = null;
+let echo: { url: string; close(): Promise<void> } | null = null;
 test.afterEach(async () => {
   await echo?.close();
   echo = null;
@@ -23,11 +29,94 @@ test('a person goes from a Tool call to why it was allowed and back, on a deskto
 }) => {
   test.setTimeout(240_000);
   stack = await startWorkerWebStack();
-  const { demo, host, owner } = stack;
-  if (!demo || !host || !owner) throw new Error('Expected Demo Workspace, Host and owner.');
+  const { demo, host, owner, provider } = stack;
+  if (!demo || !host || !owner || !provider) {
+    throw new Error('Expected Demo Workspace, Host, owner and stand-in model provider.');
+  }
   const { workspaceId, threadId } = demo;
   echo = await bindTeamEcho(stack.coreUrl, workspaceId, owner.token);
   const operation = ownerOperations(stack);
+  const { userId } = (await operation('user.lookup', { selector: { email: owner.email } })) as {
+    userId: string;
+  };
+  const adminClient = createCoreClient({
+    baseUrl: stack.coreUrl,
+    headers: { authorization: `Bearer ${owner.token}` },
+  });
+  const catalog = await adminClient.operations['catalog.read']({ workspaceId });
+  const echoEntry = catalog.mcp.find((server) => server.id === 'echo');
+  if (!echoEntry?.currentVersionDigest) throw new Error('Expected bound echo MCP entry.');
+  const echoPreview = await adminClient.operations['administration.mcp-discovery-preview']({
+    catalogScope: { kind: 'workspace', workspaceId },
+    mcpId: echoEntry.id,
+    versionDigest: echoEntry.currentVersionDigest,
+    expectedRevision: catalog.revision,
+    expectedBindingRevision: echoEntry.bindingRevision || null,
+    credentialBindings: [],
+    timeoutMs: 10_000,
+  });
+  const echoDef = echoPreview.tools.find((tool) => tool.name === 'echo');
+  if (!echoDef) throw new Error('Expected discovered echo tool definition.');
+  const connectionId = `sha256:${sha256CanonicalJson({
+    id: 'echo',
+    enabled: true,
+    transport: { kind: 'http', endpoint: echo.url, headers: {} },
+    credentialBindings: [],
+    allowedTools: ['echo'],
+    timeoutMs: 10_000,
+    schemaPolicy: 'tracking',
+    pinnedSchemaSnapshotId: null,
+    packageRootDigest: null,
+  })}`;
+  const actionVersion = `sha256:${sha256CanonicalJson([
+    {
+      inputSchema: echoDef.inputSchema,
+      name: echoDef.name,
+      ...(echoDef.description !== undefined ? { description: echoDef.description } : {}),
+    },
+  ])}`;
+  // Author an exact A-POL-102 external-action write exception via public administration operations
+  // so Policy governs this unmarked Tool call and records an inspectable PermissionDecision.
+  const liveCore = publicCore(stack.coreUrl, stack.dataRoot);
+  const adminPerson = { userId, email: owner.email, session: ownerCookie(stack) };
+  const proposal = await proposePolicy(liveCore, provider, adminPerson, (document) => ({
+    ...document,
+    statements: [
+      ...document.statements,
+      {
+        id: 'allow-echo-write',
+        kind: 'permission',
+        state: 'active',
+        effect: 'allow',
+        grant: { kind: 'ordinary' },
+        author: { kind: 'human', id: userId },
+        authority: { kind: 'human', userId },
+        authoredAt: '2026-12-27T00:00:00.000Z',
+        lifetime: {
+          anchor: {
+            owner: { kind: 'workspace', workspaceId },
+            kind: 'workspace',
+            id: workspaceId,
+          },
+        },
+        scope: {
+          subjects: [{ kind: 'human', id: userId }],
+          actions: ['action.execute'],
+          resources: [
+            {
+              kind: 'external-action',
+              workspaceId,
+              actionOrigin: 'mcp',
+              connectionId,
+              actionId: 'echo',
+              actionVersion,
+            },
+          ],
+        },
+      },
+    ],
+  }));
+  ok(await liveCore.call('administration.configuration-apply', proposal, adminPerson.session));
   await signInStandInOwner(stack, page);
   host.worker = async (turn) => {
     await turn.start();
