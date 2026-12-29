@@ -3817,7 +3817,6 @@ export function createWorkerTurnRunner(deps: {
             },
           };
         }
-        if (isPolicyAdmissionUnavailable(cause)) return { kind: 'unavailable', cause };
         if (
           (cause instanceof StorageOperationRefusalError || cause instanceof OperationError) &&
           cause.status < 500
