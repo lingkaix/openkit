@@ -1,4 +1,5 @@
 import type { OperationInput, OperationOutput } from '@openkit/app-api-schemas';
+import { type ConfigReadSet, sameConfigReadSet } from '@openkit/app-api-schemas';
 import { ApiCallError } from '@openkit/core-client';
 import { redactSecretShapedText } from './secret-safe';
 
@@ -131,6 +132,7 @@ export interface ProjectedConnectorPreview {
   readonly endpoint: string;
   readonly authentication: ConnectorAuth;
   readonly catalogRevision: number | null;
+  readonly readSet: ConfigReadSet | null;
   readonly policyWrites: number | null;
   readonly summary: string;
   readonly actions: readonly ProjectedPreviewAction[];
@@ -188,6 +190,7 @@ export interface ActivationStepRecord {
 export interface ActivationRunState {
   readonly proposalDigest: string;
   readonly declarationDigest: string;
+  readonly observedReadSet: ConfigReadSet | null;
   readonly stagedVersionDigest: string | null;
   readonly secretReferenceId: string | null;
   readonly secretVersion: number | null;
@@ -435,7 +438,6 @@ export function parseProposalText(
 export function projectConnectorPreview(
   raw: ConnectorCheckOutput,
   fallback?: {
-    readonly catalogRevision?: number | null | undefined;
     readonly currentSelection?: ProjectedCurrentSelection | null | undefined;
   }
 ): ProjectedConnectorPreview {
@@ -678,7 +680,8 @@ export function projectConnectorPreview(
     entryId: raw.entryId,
     endpoint: raw.endpoint,
     authentication: raw.authentication,
-    catalogRevision: raw.catalogRevision ?? fallback?.catalogRevision ?? null,
+    catalogRevision: raw.catalogRevision,
+    readSet: raw.readSet,
     policyWrites: raw.policyWrites,
     summary: redactSecretShapedText(raw.summary),
     actions,
@@ -725,7 +728,6 @@ export function createInitialActivationState(
     readonly existingSecretReferenceId?: string | null | undefined;
     readonly existingSecretVersion?: number | null | undefined;
     readonly inspect?: ConnectorInspectOutput | null | undefined;
-    readonly fallbackCatalogRevision?: number | null | undefined;
     readonly connectionCheckedByCore?: boolean | undefined;
     readonly audiences?: SelectedAudiences | undefined;
   } = {}
@@ -736,15 +738,10 @@ export function createInitialActivationState(
   const connectionCheckedByCore = options.connectionCheckedByCore === true;
   const selectedRef = needsSecret ? options.existingSecretReferenceId || null : null;
 
-  // Never let a later unrelated inspection revision silently replace the checked catalog revision.
-  const reviewedCatalogRevision =
-    preview.catalogRevision !== null
-      ? preview.catalogRevision
-      : (inspect?.revision ?? options.fallbackCatalogRevision ?? null);
   const inspectRevisionMismatch =
-    preview.catalogRevision !== null &&
     inspect !== null &&
-    inspect.revision !== preview.catalogRevision;
+    preview.readSet !== null &&
+    !sameConfigReadSet(inspect.readSet, preview.readSet);
 
   const alreadyStaged =
     preview.coreActivationSteps.some((s) => s.step === 'stage' && s.status === 'committed') ||
@@ -885,6 +882,7 @@ export function createInitialActivationState(
     proposalDigest: preview.proposalDigest,
     declarationDigest: preview.declarationDigest,
     inspection: null,
+    observedReadSet: preview.readSet,
     stagedVersionDigest: alreadyStaged ? preview.declarationDigest : null,
     secretReferenceId: selectedRef ?? existingSecretSource?.referenceId ?? null,
     secretVersion: selectedRef
@@ -1018,7 +1016,7 @@ export function reconcileActivationFromLiveState(
     readonly preview: ProjectedConnectorPreview;
     readonly inspect: ConnectorInspectOutput | null;
     readonly inspectStatus: ServerInspectStatus;
-    readonly serverCatalogRevision: number | null;
+    readonly serverReadSet: ConfigReadSet | null;
     readonly expectedWorkspaceIds: readonly string[];
     readonly expectedAccountId: string;
     readonly expectedConnectionId: string;
@@ -1027,11 +1025,14 @@ export function reconcileActivationFromLiveState(
     readonly connectionCheckedByCore: boolean;
   }
 ): ActivationRunState {
-  const { preview, inspect, inspectStatus, serverCatalogRevision } = input;
+  const { preview, inspect, inspectStatus, serverReadSet } = input;
   const expectedAudiences = input.expectedAudiences ?? DEFAULT_AUDIENCES;
-  const revision = inspect?.revision ?? serverCatalogRevision;
+  const current = inspect?.readSet ?? serverReadSet;
   const coherent =
-    inspectStatus !== 'failed' && revision !== null && revision === preview.catalogRevision;
+    inspectStatus !== 'failed' &&
+    current !== null &&
+    preview.readSet !== null &&
+    sameConfigReadSet(current, preview.readSet);
 
   const alreadyStaged =
     (inspectStatus === 'found' &&
@@ -1065,12 +1066,28 @@ export function reconcileActivationFromLiveState(
     peopleGrantMatches &&
     workersGrantMatches;
 
+  const reviewed = state.observedReadSet;
+  const unchangedContext =
+    reviewed !== null &&
+    current !== null &&
+    sameConfigReadSet({ ...reviewed, expectedRevision: current.expectedRevision }, current);
+  // An inspected result never settles an unanswered request or supplies its next base.
+  const awaitingAnswer =
+    (state.steps.stage.status === 'unknown' && alreadyStaged) ||
+    ((state.steps.select.status === 'unknown' || state.steps.select.status === 'saved') &&
+      selectionMatches);
   let computedStaleReason: string | null = null;
   if (
     preview.proposalDigest !== state.proposalDigest ||
     preview.declarationDigest !== state.declarationDigest
   ) {
     computedStaleReason = 'The checked definition changed. Check the proposal again.';
+  } else if (
+    !coherent ||
+    !unchangedContext ||
+    (!awaitingAnswer && reviewed?.expectedRevision !== current?.expectedRevision)
+  ) {
+    computedStaleReason = 'The Server catalog or Policy changed. Check the proposal again.';
   } else if (preview.selectionHeld) {
     computedStaleReason =
       'Policy restrictions now hold this change. Review the holding rules before trying again.';
@@ -1146,10 +1163,7 @@ export function activationBlocker(input: {
   if (hasUnknownActivationStep(input.activation)) {
     return 'A previous reply was lost. Select Check current state before continuing.';
   }
-  if (
-    input.activation.observedCatalogRevision === null ||
-    input.activation.observedPolicyWrites === null
-  ) {
+  if (input.activation.observedReadSet === null) {
     return 'Only a Server administrator can turn on an outside system. Ask a Server administrator to review and turn on this proposal.';
   }
   if (STEP_ORDER.some((step) => input.activation?.steps[step].status === 'running')) {
