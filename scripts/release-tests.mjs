@@ -428,7 +428,7 @@ export function packageSuite(owner, { root = process.cwd(), run = guardedExecuti
   if (errors.length) throw Error(`${owner.name}: ${errors.join('; ')}`);
 }
 /** Build coverage dependencies and the NanoCore helpers imported by CLI-backed tests before collection. */
-export function prepareCoverage(owners, { root = process.cwd() } = {}) {
+export function prepareCoverage(owners, { root = process.cwd(), bundle = false } = {}) {
   const command = (args) => {
     const r = spawnSync(args[0], args.slice(1), { cwd: root, stdio: 'inherit' });
     if (r.error || r.signal || r.status !== 0)
@@ -442,11 +442,15 @@ export function prepareCoverage(owners, { root = process.cwd() } = {}) {
       'run',
       'build',
       ...owners.map((o) => `--filter=${o.name}${o.name === '@openkit/nanocore' ? '...' : '^...'}`),
+      ...(bundle && !owners.some((o) => o.name === '@openkit/nanocore')
+        ? ['--filter=@openkit/nanocore...']
+        : []),
       // Worker transport tests import real NanoCore helpers that use Policy and Storage.
       ...(owners.some((o) => o.name === '@openkit/worker-shim')
         ? ['--filter=@openkit/policy-kernel', '--filter=@openkit/storage']
         : []),
     ]);
+  if (bundle) command([process.execPath, 'scripts/check-generated-files.mjs', '--bundle']);
 }
 /** Derive every root and recursive script Node test owner from files and the existing full host lane. */
 export function rootNodeInventory(root = process.cwd()) {
@@ -603,7 +607,7 @@ function prepareRootSuite(root) {
     '--filter=@openkit/nanocore...',
     '--concurrency=1',
   ]);
-  command([process.execPath, 'scripts/check-generated-files.mjs']);
+  command([process.execPath, 'scripts/check-generated-files.mjs', '--bundle']);
 }
 
 /** A standalone root shard cannot rely on an earlier preparation job. */

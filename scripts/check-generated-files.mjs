@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-/** Compares checked-in generated files with generator output without writing them. */
-import { spawnSync } from 'node:child_process';
+/** Checks generated files against their sources and prepares the CLI on request. */
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, posix, resolve } from 'node:path';
@@ -16,7 +16,15 @@ export function isGeneratedFile(path) {
   return path === cliBundle || (posix.dirname(path) === schemaDirectory && isSchema(path));
 }
 
-/** Builds the administrator CLI in memory and reports drift of its checked-in bytes. */
+/** Reuse the positional arguments of bundle:openkit after the calling gate builds the inputs. */
+export function administratorCliCommand() {
+  const { scripts } = JSON.parse(readFileSync(join(defaultRoot, 'package.json'), 'utf8'));
+  const [, argv] = scripts['bundle:openkit'].split(' -- ');
+  const [bin, ...args] = argv.split(' ');
+  return [join(defaultRoot, 'node_modules/.bin', bin), ...args];
+}
+
+/** Builds the administrator CLI in memory and reports drift of the installed bytes. */
 export async function administratorCliFailure(root) {
   const { build } = await import('esbuild');
   const inspected = readFileSync(join(root, cliBundle));
@@ -34,7 +42,7 @@ export async function administratorCliFailure(root) {
 
   return inspected.equals(generated.outputFiles[0].contents)
     ? undefined
-    : `${cliBundle} is stale. Run pnpm bundle:openkit and commit the updated CLI.`;
+    : `${cliBundle} is stale. Run pnpm bundle:openkit.`;
 }
 
 /** Runs the protocol JSON Schema generator into a temporary directory and byte-compares its inventory. */
@@ -91,7 +99,7 @@ export function protocolJsonSchemaFailures(root) {
   }
 }
 
-/** Reports every checked-in generated-file drift found by the owning generators. */
+/** Reports every generated-file drift found by the owning generators. */
 export async function generatedFileFailures(root = defaultRoot) {
   const cliFailure = await administratorCliFailure(root);
   return [...(cliFailure ? [cliFailure] : []), ...protocolJsonSchemaFailures(root)];
@@ -99,6 +107,10 @@ export async function generatedFileFailures(root = defaultRoot) {
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
+  if (process.argv.includes('--bundle')) {
+    const [bin, ...args] = administratorCliCommand();
+    execFileSync(bin, args, { cwd: defaultRoot, stdio: 'inherit' });
+  }
   const failures = await generatedFileFailures();
   for (const failure of failures) console.error(failure);
   if (failures.length) process.exitCode = 1;

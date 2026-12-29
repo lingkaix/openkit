@@ -64,6 +64,7 @@ export function packageReleaseAssets(input) {
   const outputDir = resolve(input.outputDir);
   mkdirSync(outputDir, { recursive: true });
 
+  const ops = packageOperationsSkill(repoRoot, ref, input.tag, outputDir);
   const checksums = [[ops.archiveName, sha256File(ops.archivePath)]];
   const nanohostArchivePaths = [];
   const targets = new Set();
@@ -86,6 +87,97 @@ export function packageReleaseAssets(input) {
     checksumPath,
     nanohostArchivePaths,
   };
+}
+
+/** Build in an isolated checkout of the resolved commit. Only the CLI leaves the build tree. */
+function packageOperationsSkill(repoRoot, ref, tag, outputDir) {
+  const prefix = `openkit-ops-skill-${tag}`;
+  const archiveName = `${prefix}.tar.gz`;
+  const archivePath = resolve(outputDir, archiveName);
+  const temporary = mkdtempSync(join(tmpdir(), 'openkit-ops-package-'));
+  try {
+    const source = join(temporary, 'source');
+    const tar = join(temporary, 'release.tar');
+    mkdirSync(source);
+    run('git', ['archive', `--output=${tar}`, ref], {
+      cwd: repoRoot,
+      message: 'Unable to read selected release sources',
+    });
+    run('tar', ['-xf', tar, '-C', source], { message: 'Unable to stage release sources' });
+    const scripts = 'skills/openkit-ops/scripts';
+    const cli = join(source, scripts, 'openkit');
+    if (lstatSync(cli, { throwIfNoEntry: false }))
+      throw Error('The selected release tracks the administrator CLI.');
+    // A temporary filesystem can otherwise select an empty store even after a frozen install.
+    const store = run('pnpm', ['store', 'path'], {
+      message: 'Unable to locate the pnpm store',
+    }).stdout.trim();
+    run('pnpm', ['install', '--frozen-lockfile', '--ignore-scripts', '--store-dir', store], {
+      cwd: source,
+      message: 'Unable to install selected release inputs',
+    });
+    run('pnpm', ['bundle:openkit'], {
+      cwd: source,
+      message: 'Unable to bundle the administrator CLI',
+    });
+    const built = lstatSync(cli, { throwIfNoEntry: false });
+    if (!built?.isFile() || !(built.mode & 0o111))
+      throw Error('The selected build must produce an executable administrator CLI.');
+
+    const identity = join(temporary, 'release-identity.json');
+    writeMode(
+      identity,
+      `${JSON.stringify({ sourceCommit: ref, releaseTag: tag }, null, 2)}\n`,
+      0o644
+    );
+    run(
+      'git',
+      [
+        'archive',
+        `--prefix=${prefix}/`,
+        `--output=${tar}`,
+        `--add-file=${identity}`,
+        ref,
+        '--',
+        'LICENSE',
+        'skills/openkit-ops',
+        'scripts/docker/app-update-helper.py',
+      ],
+      { cwd: repoRoot, message: 'Unable to archive release assets' }
+    );
+
+    // git archive --add-file omits the directory entry needed by the installed Skill.
+    const destination = join(temporary, prefix, scripts);
+    mkdirSync(destination, { recursive: true });
+    writeMode(join(destination, 'openkit'), readFileSync(cli), 0o755);
+    run(
+      'tar',
+      [
+        '--format=gnu',
+        '--mtime=@0',
+        '--owner=0',
+        '--group=0',
+        '--numeric-owner',
+        '--mode=0755',
+        '-rf',
+        tar,
+        '--',
+        `${prefix}/${scripts}`,
+      ],
+      { cwd: temporary, message: 'Unable to add the administrator CLI' }
+    );
+    writeFileSync(
+      archivePath,
+      run('gzip', ['-n', '-9', '-c', tar], {
+        encoding: null,
+        maxBuffer: 512 * 1024 * 1024,
+        message: 'Unable to compress the operations Skill archive',
+      }).stdout
+    );
+    return { archiveName, archivePath };
+  } finally {
+    rmSync(temporary, { force: true, recursive: true });
+  }
 }
 
 /**

@@ -15,6 +15,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { prepareOperationsSource } from '../../tests/support/git-repository.mjs';
 import { packageReleaseAssets } from '../package-release-assets.mjs';
 import { attributeNanoHostArchive } from './host-observation.mjs';
 
@@ -64,7 +65,7 @@ function fixture(t) {
     );
   }
   writeFileSync(path.join(repoRoot, 'LICENSE'), 'Fixture license\n');
-  mkdirSync(path.join(repoRoot, 'skills/openkit-ops'), { recursive: true });
+  prepareOperationsSource(repoRoot);
   writeFileSync(path.join(repoRoot, 'skills/openkit-ops/SKILL.md'), '# Fixture\n');
   mkdirSync(path.join(repoRoot, 'scripts/docker'), { recursive: true });
   writeFileSync(

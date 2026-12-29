@@ -87,7 +87,8 @@ const trackedPaths = execFileSync('git', ['ls-files', '-z', '--', ...scannedPath
 })
   .split('\0')
   .filter(Boolean);
-for (const path of trackedPaths) {
+const administratorCli = 'skills/openkit-ops/scripts/openkit';
+for (const path of [...trackedPaths, administratorCli]) {
   scanFile(path);
 }
 
@@ -99,7 +100,7 @@ if (errors.length > 0) {
 }
 
 /**
- * Scans one tracked current implementation or active-guide file for removed public-interface identifiers.
+ * Scans one current implementation or active-guide file for removed public-interface identifiers.
  *
  * @param {string} relativePath Repository-relative file path.
  * @returns {void}
@@ -140,7 +141,7 @@ function scanFile(relativePath) {
 function currentPublicProjectionContent(relativePath, content) {
   // Only the first compiled GeneratedPatchPaths Set is exempt; another copy still fails.
   const retainedContent =
-    relativePath === 'skills/openkit-ops/scripts/openkit'
+    relativePath === administratorCli
       ? content.replace(
           'new Set(["skills/openkit/scripts/openkit","skills/openkit-ops/scripts/openkit"])',
           'new Set(["retained-generated-artifact","skills/openkit-ops/scripts/openkit"])'

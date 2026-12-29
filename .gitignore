@@ -2,6 +2,9 @@
 # Global/VisualStudioCode, and Global/JetBrains, with monorepo-specific
 # additions for Turborepo, mise, Bun, Zig, and native/WASM builds.
 
+# Administrator CLI built from the operation catalog
+/skills/openkit-ops/scripts/openkit
+
 # OS-generated files
 .DS_Store
 Thumbs.db

@@ -11,6 +11,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { administratorCliCommand } from './check-generated-files.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -39,11 +40,6 @@ export const REPO_CHECKS = Object.freeze([
   {
     name: 'check-named-core-tests',
     command: ['node', 'scripts/check-named-core-tests.mjs'],
-    deps: [],
-  },
-  {
-    name: 'validate-agent-interface-reachability',
-    command: ['node', 'scripts/validate-agent-interface-reachability.mjs'],
     deps: [],
   },
   {
@@ -100,9 +96,19 @@ export const REPO_CHECKS = Object.freeze([
     deps: ['build-nanocore-deps'],
   },
   {
+    name: 'bundle-openkit',
+    command: administratorCliCommand(),
+    deps: ['build-nanocore'],
+  },
+  {
+    name: 'validate-agent-interface-reachability',
+    command: ['node', 'scripts/validate-agent-interface-reachability.mjs'],
+    deps: ['bundle-openkit'],
+  },
+  {
     name: 'check-generated-files',
     command: ['node', 'scripts/check-generated-files.mjs'],
-    deps: ['build-nanocore-deps', 'build-nanocore'],
+    deps: ['build-nanocore-deps', 'build-nanocore', 'bundle-openkit'],
   },
   {
     name: 'check-test-types',

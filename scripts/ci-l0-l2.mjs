@@ -173,7 +173,7 @@ export function runShard(
     throw Error('Invalid NanoCore workers');
   const owners = testOwners(root).filter((o) => shard.owners.includes(o.name));
   if (shard.kind === 'coverage') {
-    prepare(owners, { root });
+    prepare(owners, { root, bundle: nanoCore || shard.owners.includes('@openkit/web') });
     const directory = resolve(
       root,
       'temp/ci-shards',
@@ -273,7 +273,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
         ['pnpm', 'exec', 'turbo', 'run', 'build', '--filter=@openkit/core-client...'],
         process.cwd()
       );
-      command([process.execPath, 'scripts/check-generated-files.mjs'], process.cwd());
+      command([process.execPath, 'scripts/check-generated-files.mjs', '--bundle'], process.cwd());
     } else if (
       args[0] === '--run' &&
       (args.length === 2 || (args.length === 4 && args[2] === '--workers'))

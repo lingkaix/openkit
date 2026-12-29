@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { administratorCliCommand } from '../../scripts/check-generated-files.mjs';
 
 /** A local history with an initial main commit and a fixture-only author. */
 export function repository(t) {
@@ -30,4 +31,30 @@ export function repository(t) {
   git('init', '-q', '--initial-branch=main');
   writeFileSync(join(dir, 'README.md'), 'fixture\n');
   return { dir, git, commit, base: commit('base') };
+}
+
+/** Give a synthetic release its own buildable CLI source, using the real bundle arguments. */
+export function prepareOperationsSource(dir) {
+  const [bin, ...args] = administratorCliCommand();
+  const options = { cwd: dir, stdio: 'pipe' };
+  execFileSync('pnpm', ['init', '--bare'], options);
+  execFileSync(
+    'npm',
+    [
+      'pkg',
+      'set',
+      '--offline',
+      `scripts.bundle:openkit='${bin.replaceAll("'", "'\\''")}' ${args.join(' ')}`,
+    ],
+    options
+  );
+  execFileSync('pnpm', ['install', '--lockfile-only', '--offline', '--ignore-scripts'], options);
+  mkdirSync(join(dir, 'skills/openkit-ops'), { recursive: true });
+  writeFileSync(
+    join(dir, 'skills/openkit-cli.mjs'),
+    `#!/usr/bin/env node
+if (process.argv.slice(2).join(' ') !== 'ops search workspace') process.exit(1);
+console.log(JSON.stringify({ok:true,command:"ops.search",data:[{id:"workspace.list"}],source:"fixture"}));
+`
+  );
 }

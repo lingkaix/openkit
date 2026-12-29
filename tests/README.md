@@ -45,7 +45,7 @@ pnpm install --frozen-lockfile
 pnpm -w test:root
 ```
 
-`test:root` builds the shared Node inputs first: `build:openkit` is the Node closure plus the CLI bundle admission check, the same inputs the CI root shard builds for this suite. CI builds additional native inputs that the local build never compiles, so `test:root` then runs the root inventory's `tests/` files except the declared native-requiring files (`nativeRootFileReasons` in `scripts/release-tests.mjs`), printing each exclusion with its reason; those files run in the CI root shard. For a focused shard of individual files, run `node --test tests/<file>.test.mjs` after the same input build.
+`test:root` first runs `build:openkit` to compile the Node inputs and generate and verify the administrator CLI. The CI root shard prepares these inputs in its own checkout. CI builds additional native inputs that the local build never compiles, so `test:root` then runs the root inventory's `tests/` files except the declared native-requiring files (`nativeRootFileReasons` in `scripts/release-tests.mjs`), printing each exclusion with its reason; those files run in the CI root shard. For a focused shard of individual files, run `node --test tests/<file>.test.mjs` after the same input build.
 
 Run the Story schema L0 check and focused parser unit test directly:
 

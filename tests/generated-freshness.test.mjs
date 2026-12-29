@@ -1,12 +1,15 @@
 // openkit-test-platform: posix
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import {
   copyFileSync,
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -84,6 +87,20 @@ test('check:repo compares generated files after building their inputs', () => {
       REPO_CHECKS[freshness].deps.includes(REPO_CHECKS[nanoCoreBuild].name),
     'the freshness check depends on every input build'
   );
+});
+
+test('the repository build creates a fresh executable before checking its bytes and reachability', async (t) => {
+  const root = administratorCliFixture(t);
+  const path = join(root, 'skills/openkit-ops/scripts/openkit');
+  assert.equal(existsSync(path), false);
+  const writer = REPO_CHECKS.find((entry) => entry.name === 'bundle-openkit');
+  const [bin, ...args] = writer.command;
+  for (const name of ['check-generated-files', 'validate-agent-interface-reachability']) {
+    assert.ok(REPO_CHECKS.find((entry) => entry.name === name).deps.includes(writer.name));
+  }
+  execFileSync(bin, args, { cwd: root });
+  assert.notEqual(statSync(path).mode & 0o111, 0);
+  assert.equal(await administratorCliFailure(root), undefined);
 });
 
 test('administrator CLI freshness accepts current bytes and rejects a stale copy', async (t) => {

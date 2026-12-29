@@ -101,6 +101,7 @@ Before committing, ensure:
 - [ ] Commit message follows Conventional Commits format
 - [ ] All text is in English
 - [ ] No linter errors (`pnpm lint`)
+- [ ] Changes to administrator CLI inputs pass `pnpm build:openkit`. Commit the sources and leave the generated executable ignored.
 - [ ] Code is formatted (`pnpm fmt`)
 
 ### 5. Local Validation Workflow

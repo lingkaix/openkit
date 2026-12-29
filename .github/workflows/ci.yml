@@ -282,6 +282,12 @@ jobs:
       - name: Fetch main ref
         run: git fetch --no-tags origin main:refs/remotes/origin/main
 
+      - name: Build the administrator CLI for portable asset preflight
+        if: env.TAG_PUSH == 'false' || contains(env.RELEASE_TAG, '-')
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm build:openkit
+
       - name: Validate release identity and assets
         id: identity
         env:

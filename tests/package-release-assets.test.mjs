@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
@@ -24,18 +24,17 @@ import {
   verifyOperationsSkillArchive,
 } from '../scripts/package-release-assets.mjs';
 import { parseNanoHostHostManifest } from '../scripts/release-preflight.mjs';
+import { prepareOperationsSource } from './support/git-repository.mjs';
 
 test('release packager archives the complete Skill and writes its SHA-256', (t) => {
   const repoRoot = mkdtempSync(join(tmpdir(), 'openkit-release-assets-'));
   t.after(() => rmSync(repoRoot, { recursive: true, force: true }));
   writeFileSync(join(repoRoot, 'LICENSE'), 'fixture license\n');
-  mkdirSync(join(repoRoot, 'skills', 'openkit-ops', 'references'), { recursive: true });
-  writeFileSync(join(repoRoot, 'skills', 'openkit-ops', 'SKILL.md'), '# Fixture Skill\n');
   writeOpsSkillFixture(repoRoot);
   git(repoRoot, ['init', '-q']);
   git(repoRoot, ['config', 'user.email', 'release-test@openkit.local']);
   git(repoRoot, ['config', 'user.name', 'OpenKit Release Test']);
-  git(repoRoot, ['add', 'LICENSE', 'skills/openkit-ops', 'scripts/docker/app-update-helper.py']);
+  git(repoRoot, ['add', '.']);
   git(repoRoot, ['commit', '-qm', 'fixture']);
   const sourceCommit = git(repoRoot, ['rev-parse', 'HEAD^{commit}']);
   git(repoRoot, ['tag', '-am', 'selected source', 'selected-source']);
@@ -120,24 +119,46 @@ test('release packager archives the complete Skill and writes its SHA-256', (t) 
   );
 });
 
+test('the packaged CLI comes from the selected commit despite a newer HEAD and stale local command', (t) => {
+  const repoRoot = candidateOperationsRepository();
+  t.after(() => rmSync(repoRoot, { recursive: true, force: true }));
+  const ref = git(repoRoot, ['rev-parse', 'HEAD']);
+  const entry = join(repoRoot, 'skills/openkit-cli.mjs');
+  writeFileSync(entry, '#!/usr/bin/env node\nconsole.log("newer source");\n');
+  git(repoRoot, ['commit', '-qam', 'newer CLI']);
+  const cli = 'skills/openkit-ops/scripts/openkit';
+  mkdirSync(dirname(join(repoRoot, cli)), { recursive: true });
+  writeFileSync(join(repoRoot, cli), '#!/usr/bin/env node\nconsole.log("stale checkout");\n', {
+    mode: 0o755,
+  });
+  const { opsArchivePath } = packageReleaseAssets({
+    repoRoot,
+    ref,
+    tag: 'v0.0.0-source',
+    outputDir: join(repoRoot, 'out'),
+  });
+  const verified = verifyOperationsSkillArchive({
+    archivePath: opsArchivePath,
+    destDir: join(repoRoot, 'inspection'),
+  });
+  assert.equal(
+    JSON.parse(readFileSync(join(verified.envelopePath, 'release-identity.json'))).sourceCommit,
+    ref
+  );
+  const discovery = execFileSync(verified.cliPath, ['ops', 'search', 'workspace']);
+  assert.equal(JSON.parse(discovery).source, 'fixture');
+  assert.match(readFileSync(join(repoRoot, cli), 'utf8'), /stale checkout/u);
+});
+
 test('packaged administrator CLI describes current App-update operations', () => {
   const repoRoot = mkdtempSync(join(tmpdir(), 'openkit-ops-skill-app-update-archive-'));
   const extractDir = mkdtempSync(join(tmpdir(), 'openkit-ops-skill-app-update-extract-'));
   try {
-    writeFileSync(join(repoRoot, 'LICENSE'), 'fixture license\n');
-    writeFileSync(join(repoRoot, 'skills', 'openkit-ops', 'SKILL.md'), '# Fixture Skill\n');
-    writeOpsSkillFixture(repoRoot);
-    git(repoRoot, ['init', '-q']);
-    git(repoRoot, ['config', 'user.email', 'release-test@openkit.local']);
-    git(repoRoot, ['config', 'user.name', 'OpenKit Release Test']);
-    git(repoRoot, ['add', 'LICENSE', 'skills/openkit-ops', 'scripts/docker/app-update-helper.py']);
-    git(repoRoot, ['commit', '-qm', 'fixture']);
-
     const tag = 'v0.0.0-app-update-cli';
     const result = packageReleaseAssets({
       outputDir: join(repoRoot, 'dist', 'release'),
       ref: 'HEAD',
-      repoRoot,
+      repoRoot: process.cwd(),
       tag,
     });
     const extracted = spawnSync('tar', ['-xzf', result.opsArchivePath, '-C', extractDir], {
@@ -179,12 +200,11 @@ test('release packager archives the operations Skill with LICENSE and SHA-256', 
   const repoRoot = mkdtempSync(join(tmpdir(), 'openkit-ops-release-assets-'));
   t.after(() => rmSync(repoRoot, { recursive: true, force: true }));
   writeFileSync(join(repoRoot, 'LICENSE'), 'fixture license\n');
-  writeFileSync(join(repoRoot, 'skills', 'openkit-ops', 'SKILL.md'), '# Fixture Skill\n');
   writeOpsSkillFixture(repoRoot);
   git(repoRoot, ['init', '-q']);
   git(repoRoot, ['config', 'user.email', 'release-test@openkit.local']);
   git(repoRoot, ['config', 'user.name', 'OpenKit Release Test']);
-  git(repoRoot, ['add', 'LICENSE', 'skills/openkit-ops', 'scripts/docker/app-update-helper.py']);
+  git(repoRoot, ['add', '.']);
   git(repoRoot, ['commit', '-qm', 'fixture']);
 
   const outputDir = join(repoRoot, 'dist', 'release');
@@ -248,9 +268,8 @@ test('release packager archives the operations Skill with LICENSE and SHA-256', 
 
 test('operations Skill verifier rejects a packaged reference that does not resolve', () => {
   const repoRoot = mkdtempSync(join(tmpdir(), 'openkit-ops-missing-ref-'));
-  writeAppUpdateHelperFixture(repoRoot);
+  prepareOperationsFixture(repoRoot);
   writeFileSync(join(repoRoot, 'LICENSE'), 'fixture license\n');
-  writeFileSync(join(repoRoot, 'skills', 'openkit-ops', 'SKILL.md'), '# Fixture Skill\n');
   mkdirSync(join(repoRoot, 'skills', 'openkit-ops', 'references'), { recursive: true });
   writeFileSync(
     join(repoRoot, 'skills', 'openkit-ops', 'SKILL.md'),
@@ -263,7 +282,7 @@ test('operations Skill verifier rejects a packaged reference that does not resol
   git(repoRoot, ['init', '-q']);
   git(repoRoot, ['config', 'user.email', 'release-test@openkit.local']);
   git(repoRoot, ['config', 'user.name', 'OpenKit Release Test']);
-  git(repoRoot, ['add', 'LICENSE', 'skills/openkit-ops', 'scripts/docker/app-update-helper.py']);
+  git(repoRoot, ['add', '.']);
   git(repoRoot, ['commit', '-qm', 'fixture']);
   const result = packageReleaseAssets({
     outputDir: join(repoRoot, 'dist', 'release'),
@@ -879,7 +898,6 @@ function makeNanoHostReleaseFixture(architecture = 'arm64') {
   mkdirSync(join(repoRoot, 'apps', 'nanohost', 'deploy'), { recursive: true });
   mkdirSync(join(repoRoot, 'apps', 'nanohost', 'openshell'), { recursive: true });
   writeFileSync(join(repoRoot, 'LICENSE'), 'OpenKit license fixture\n');
-  writeFileSync(join(repoRoot, 'skills', 'openkit-ops', 'SKILL.md'), '# Fixture Skill\n');
   writeOpsSkillFixture(repoRoot);
   writeFileSync(
     join(repoRoot, 'apps', 'nanohost', 'deploy', 'openkit-nanohost.service'),
@@ -1229,8 +1247,9 @@ function git(cwd, args) {
   return result.stdout.trim();
 }
 
-/** Adds the checkout's reviewed helper bytes to a selected-release fixture. */
-function writeAppUpdateHelperFixture(repoRoot) {
+/** Prepare buildable CLI source and the reviewed helper for a selected-release fixture. */
+function prepareOperationsFixture(repoRoot) {
+  prepareOperationsSource(repoRoot);
   mkdirSync(join(repoRoot, 'scripts', 'docker'), { recursive: true });
   copyFileSync(
     join(process.cwd(), 'scripts', 'docker', 'app-update-helper.py'),
@@ -1294,7 +1313,7 @@ for (const [mutation, member, expected] of [
 
 /** Writes one operations Skill tree with sibling reference links. */
 function writeOpsSkillFixture(repoRoot) {
-  writeAppUpdateHelperFixture(repoRoot);
+  prepareOperationsFixture(repoRoot);
   mkdirSync(join(repoRoot, 'skills', 'openkit-ops', 'references'), { recursive: true });
   writeFileSync(
     join(repoRoot, 'skills', 'openkit-ops', 'SKILL.md'),
@@ -1313,12 +1332,16 @@ function writeOpsSkillFixture(repoRoot) {
 /** Captures the complete candidate operations package in an isolated selected-ref fixture. */
 function candidateOperationsRepository() {
   const root = mkdtempSync(join(tmpdir(), 'openkit-ops-candidate-'));
-  writeAppUpdateHelperFixture(root);
+  prepareOperationsFixture(root);
   copyFileSync(join(process.cwd(), 'LICENSE'), join(root, 'LICENSE'));
+  cpSync(join(process.cwd(), 'skills/openkit-ops'), join(root, 'skills/openkit-ops'), {
+    recursive: true,
+    filter: (file) => file !== join(process.cwd(), 'skills/openkit-ops/scripts/openkit'),
+  });
   git(root, ['init', '-q']);
   git(root, ['config', 'user.email', 'release-test@openkit.local']);
   git(root, ['config', 'user.name', 'OpenKit Release Test']);
-  git(root, ['add', 'LICENSE', 'skills/openkit-ops', 'scripts/docker/app-update-helper.py']);
+  git(root, ['add', '.']);
   git(root, ['commit', '-qm', 'candidate']);
   return root;
 }

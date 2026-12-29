@@ -8,7 +8,7 @@ This directory contains repository-level support with current consumers in more 
 
 `vitest-global-setup.mjs` isolates worker temporary files for one invocation. Teardown checks the original root's device and inode and preserves replacement directories and symlinks; reclamation also runs synchronously on the process exit path and on SIGINT, SIGTERM and SIGHUP. All active setups coordinate through one process-wide registry, so a second setup never counts as an independent exit owner and the original termination is restored exactly once when no outside listener owns it. Run its replacement regressions with `node --test --test-name-pattern='teardown preserves a caller replacement' tests/vitest-temporary-directory.test.mjs`.
 
-`git-repository.mjs` creates a local history for testing change selection in the repository checks.
+`git-repository.mjs` creates local histories for change selection and prepares CLI source inputs for synthetic release repositories.
 
 Keep support dependency-light, deterministic, and limited to demonstrated reuse. Add behavior tests at the owning consumer layer instead of creating a support-only mirror suite.
 
