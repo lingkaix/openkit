@@ -169,6 +169,21 @@ describe('Vault grant request and review controls', () => {
     );
     expect(operations['vault.grant-issue']).not.toHaveBeenCalled();
   });
+  it('reviews a corrected request with the exact destination and port', async () => {
+    setup();
+    await screen.findByRole('button', { name: 'Review exact effect' });
+    await userEvent.click(screen.getByRole('button', { name: /Requested credential/ }));
+    await userEvent.click(await screen.findByRole('option', { name: /service · version 1/ }));
+    const field = screen.getByLabelText('Destination origin');
+    await userEvent.type(field, 'https://tools.example.test:port');
+    const request = screen.getByRole('button', { name: 'Request credential-use grant' });
+    expect(request).toBeDisabled();
+    await userEvent.clear(field);
+    await userEvent.type(field, 'https://tools.example.test:8443');
+    await userEvent.click(request);
+    expect(await screen.findByRole('dialog')).toHaveTextContent('https://tools.example.test:8443');
+  });
+
   it('sends supported exact requested terms without creating a grant or collecting secret material', async () => {
     const { operations } = setup();
     await screen.findByRole('button', { name: 'Review exact effect' });

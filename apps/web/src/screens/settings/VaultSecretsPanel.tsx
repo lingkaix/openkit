@@ -19,11 +19,13 @@ import {
   type WatchedVaultHolders,
 } from './VaultWithdrawalDialog';
 import {
+  CREDENTIAL_DESTINATION_REFUSAL,
   referenceChoices,
   useVaultAgents,
   VaultAction,
   VaultAgent,
   VaultInventory,
+  vaultDestination,
 } from './vault-choices';
 
 /** Retain status for access-denial handling without retaining server error content. */
@@ -44,9 +46,6 @@ function safeGrantRefusal(error: unknown): string | null {
 
 const ROTATION_FILES_NOTICE =
   'If OpenKit has not taken the files of Workers that had the earlier value, because it restarted or because the secret stands in one of them, no Worker starts in their directories again and the files there are not published. To save this work, wait until these Workers have ended and their files are here.';
-
-const CREDENTIAL_DESTINATION_REFUSAL =
-  'Destination addresses cannot include a username or password. Enter only scheme://host[:port].';
 
 /** Administer selected-workspace secrets; material never enters query or mutation variables. */
 export function VaultSecretsPanel({
@@ -313,17 +312,11 @@ export function VaultSecretsPanel({
     void inventory.refetch();
   }
 
-  /** Reject credential-bearing destination URLs immediately before preview or mutation. */
-  function handleDestinationChange(next: string) {
-    if (hasUrlCredentials(next)) {
-      setGrantDestination('');
-      setGrantStatus(null);
-      setGrantRefusal(CREDENTIAL_DESTINATION_REFUSAL);
-      return;
-    }
-    setGrantDestination(next);
-    setGrantRefusal(null);
-  }
+  const destination = vaultDestination(grantDestination, (value, refusal) => {
+    setGrantDestination(value);
+    if (refusal) setGrantStatus(null);
+    setGrantRefusal(refusal);
+  });
 
   /** Validate before mutation retention; Core Client validation occurs after that cache boundary. */
   function submitGrant(action: 'grant' | 'narrow-grant', id: string) {
@@ -505,8 +498,7 @@ export function VaultSecretsPanel({
         <TextField
           label="Grant destination (scheme://host[:port])"
           placeholder="https://tools.example.com"
-          value={grantDestination}
-          onChange={handleDestinationChange}
+          {...destination.field}
           isDisabled={materialDisabled}
         />
       ) : null}
@@ -538,13 +530,7 @@ export function VaultSecretsPanel({
             vaultLocked,
           ])}
           delivery={visibility}
-          destination={
-            visibility === 'gateway-only'
-              ? hasUrlCredentials(grantDestination)
-                ? ''
-                : redactSecretShapedText(grantDestination.trim())
-              : undefined
-          }
+          destination={visibility === 'gateway-only' ? destination.preview : undefined}
           references={inventory.data.references}
           grants={inventory.data.grants}
           agents={agents}

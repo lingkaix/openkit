@@ -132,6 +132,18 @@ function cacheBytes(cache: QueryClient) {
 }
 
 describe('Vault secret administration', () => {
+  it('waits for a complete destination before reviewing a grant', async () => {
+    setup();
+    const field = await screen.findByLabelText('Grant destination (scheme://host[:port])');
+    await waitFor(() => expect(field).toBeEnabled());
+    await userEvent.type(field, 'https://tools.example.test:port');
+    const create = screen.getByRole('button', { name: 'Create grant' });
+    expect(create).toBeDisabled();
+    await userEvent.clear(field);
+    await userEvent.type(field, 'https://tools.example.test:8443');
+    expect(create).toBeEnabled();
+  });
+
   it('sends the exact destination for Gateway-only grants, shows Core 400 refusals cleanly, and hides destination on other delivery paths', async () => {
     const { operations, cache } = setup();
     const { ApiCallError } = await import('@openkit/core-client');

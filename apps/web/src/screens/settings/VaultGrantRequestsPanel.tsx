@@ -30,6 +30,7 @@ import {
   useVaultAgents,
   VaultAction,
   VaultAgent,
+  vaultDestination,
 } from './vault-choices';
 
 /** Keep only fixed safe error text while preserving the status for access-denied presentation. */
@@ -149,7 +150,12 @@ export function VaultGrantRequestsPanel({
   const supportsEnv = references.some(
     (item) => item.referenceId === referenceId && item.secretKind === 'github-token'
   );
+  const origin = vaultDestination(destination, (value, refusal) => {
+    setDestination(value);
+    setNotice(refusal);
+  });
   const permittedTerms =
+    (visibility !== 'gateway-only' || origin.preview !== null) &&
     !!chosen &&
     (!consent || visibility === 'gateway-only' || consent.workersMayHold) &&
     (!agentId || !!agent) &&
@@ -334,12 +340,7 @@ export function VaultGrantRequestsPanel({
             isDisabled={disabled}
           />
           {visibility === 'gateway-only' ? (
-            <TextField
-              label="Destination origin"
-              value={destination}
-              onChange={setDestination}
-              isDisabled={disabled}
-            />
+            <TextField label="Destination origin" {...origin.field} isDisabled={disabled} />
           ) : null}
           <VaultAgent
             label="Requested Agent"
@@ -378,7 +379,7 @@ export function VaultGrantRequestsPanel({
             </p>
             <p>
               {field ? redactSecretShapedText(field) : 'Default field'} ·{' '}
-              {visibility === 'gateway-only' ? redactSecretShapedText(destination) : null}
+              {visibility === 'gateway-only' ? origin.preview : null}
             </p>
             <p>
               Workspace · {visibility} · {agent?.label || 'Any agent'} · Any launch ·{' '}

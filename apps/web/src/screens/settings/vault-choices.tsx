@@ -3,7 +3,37 @@ import { useQuery } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { useCoreClient } from '../../app/core-client';
 import { Button, Dialog, DialogFooter, Modal, Picker } from '../../primitives';
-import { redactSecretShapedText } from './secret-safe';
+import { hasUrlCredentials, redactSecretShapedText } from './secret-safe';
+
+export const CREDENTIAL_DESTINATION_REFUSAL =
+  'Destination addresses cannot include a username or password. Enter only scheme://host[:port].';
+
+/** Both forms review the exact address in the confirmation dialog. */
+export function vaultDestination(
+  value: string,
+  change: (text: string, refusal: string | null) => void
+) {
+  const address = value.trim();
+  const display = redactSecretShapedText(address);
+  const incomplete =
+    !!address && display === address && (!address.includes('://') || !URL.canParse(address));
+  return {
+    field: {
+      value,
+      type: 'password' as const,
+      autoComplete: 'off' as const,
+      isInvalid: incomplete,
+      description: incomplete
+        ? 'Finish the address using scheme://host[:port].'
+        : 'Check the address in the confirmation before you continue.',
+      onChange(next: string) {
+        if (hasUrlCredentials(next)) change('', CREDENTIAL_DESTINATION_REFUSAL);
+        else change(next, null);
+      },
+    },
+    preview: incomplete ? null : display,
+  };
+}
 
 type Choice = { id: string; label: string };
 
@@ -190,7 +220,7 @@ export function VaultInventory({
   vaultLocked?: boolean;
   server?: boolean;
   delivery?: string;
-  destination?: string | undefined;
+  destination?: string | null | undefined;
   restricting: boolean;
   restrictions: string;
   grantBlocked: boolean;
@@ -282,6 +312,7 @@ export function VaultInventory({
                     disabled ||
                     vaultLocked ||
                     grantBlocked ||
+                    destination === null ||
                     (delivery === 'runtime-env' && reference.secretKind !== 'github-token')
                   }
                   onConfirm={() => onGrant(reference.referenceId)}
