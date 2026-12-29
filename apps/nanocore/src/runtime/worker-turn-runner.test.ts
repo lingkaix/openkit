@@ -15,6 +15,7 @@ import {
   type Person,
   startCore,
 } from '../test-support/core-process.js';
+import { finishDeclaredShutdown } from '../test-support/declared-shutdown.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -1020,13 +1021,19 @@ describe('WorkerTurnRunner end-to-end execution', () => {
         operationId: null,
       });
       expect(await listOpenExecutionSandboxesOffMain(ctx.dataRoot)).toEqual([]);
+      // Reopened storage client from the post-close owner reads must also close strictly at rest.
+      await expect(shutdownCoreStorageClient(ctx.dataRoot)).resolves.toBeUndefined();
     } finally {
       inWorkspaceSpy.mockRestore();
       releaseGate();
-      await gatePromise.catch(() => {});
-      if (inWorkspaceStarted) await inWorkspaceSettled;
-      await ctx.stop().catch(() => {});
-      await shutdownCoreStorageClient(ctx.dataRoot, { drain: true }).catch(() => {});
+      await finishDeclaredShutdown(ctx.dataRoot, [
+        () => gatePromise,
+        async () => {
+          if (inWorkspaceStarted) await inWorkspaceSettled;
+        },
+        () => ctx.stop(),
+        () => shutdownCoreStorageClient(ctx.dataRoot),
+      ]);
     }
   });
 });
