@@ -636,12 +636,7 @@ export async function applyStagedFilesystemChanges(
           input.reviewId,
           rollback.marker.replacementPaths
         );
-        await restoreFilesystemRollback(
-          input,
-          targetRoot,
-          rollback.rootPath,
-          rollback.marker.replacementPaths
-        );
+        await restoreFilesystemRollback(input, targetRoot, rollback.rootPath);
         await cleanupFilesystemRollback(rollback, targetRoot, input.workspaceId, input.reviewId);
       } catch (rollbackError) {
         throw new AggregateError(
@@ -1125,12 +1120,7 @@ async function recoverFilesystemRollback(
     input.reviewId,
     rollback.marker.replacementPaths
   );
-  await restoreFilesystemRollback(
-    input,
-    targetRoot,
-    rollback.rootPath,
-    rollback.marker.replacementPaths
-  );
+  await restoreFilesystemRollback(input, targetRoot, rollback.rootPath);
   await cleanupFilesystemRollback(rollback, targetRoot, input.workspaceId, input.reviewId);
 }
 
@@ -1248,8 +1238,7 @@ async function prepareFilesystemRollback(
 async function restoreFilesystemRollback(
   input: ApplyStagedFilesystemChangesInput,
   targetRoot: string,
-  rollbackRoot: string,
-  replacementPaths: readonly string[]
+  rollbackRoot: string
 ): Promise<void> {
   const beforeFiles = fileEntriesByPath(input.before);
   const beforeDirectories = new Set(
