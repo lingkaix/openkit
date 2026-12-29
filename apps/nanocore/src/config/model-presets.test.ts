@@ -68,7 +68,6 @@ import { readServerProviderKeyHeadOffMain } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { hydrateRuntimeConfigFromS2Storage } from './config-operation-implementations.js';
 import {
-  type CandidateFileService,
   catalogChangeSchema,
   proposeConfiguration,
   readCatalogConfiguration,
@@ -899,47 +898,6 @@ describe('lifecycle, recovery, backup/restore, history, and administration targe
     );
     await hydrateRuntimeConfigFromS2Storage(dataRoot, standing.manager);
     const manager = standing.manager;
-    const readStandingFile = async (id: string) => {
-      const key = id === 'model-presets.jsonc' ? MODEL_PRESETS_KEY : GATEWAY_KEY;
-      const head = await standing.client.operations['config.read']({ key });
-      return {
-        file: {
-          id,
-          kind: id === 'model-presets.jsonc' ? ('model-preset' as const) : ('gateway' as const),
-          path: `DATA_ROOT/config/${id}`,
-          exists: true,
-          revision: head.currentRevisionId,
-          updatedAt: null,
-        },
-        content: JSON.stringify(head.document),
-      };
-    };
-    const asyncFiles: CandidateFileService = {
-      listFiles: async () => ({
-        files: [
-          (await readStandingFile('gateway.jsonc')).file,
-          (await readStandingFile('model-presets.jsonc')).file,
-        ],
-      }),
-      readFile: readStandingFile,
-      validate: async () => {
-        const version = manager.current().version;
-        return {
-          valid: true,
-          diagnostics: [],
-          runtimeConfig: manager.status(),
-          plan: {
-            previousVersion: version,
-            nextVersion: version,
-            applied: [],
-            deferred: [],
-            requiresRestart: [],
-            rejected: [],
-            warnings: [],
-          },
-        };
-      },
-    };
     const actor = {
       kind: 'session' as const,
       userId: allocateEntityId('usr'),
@@ -949,7 +907,6 @@ describe('lifecycle, recovery, backup/restore, history, and administration targe
       dataRoot,
       actor,
       mode: 'server' as const,
-      files: asyncFiles,
       runtimeConfig: () => manager.current(),
       readTurn: async () => {
         throw new Error('readTurn not used for gateway targets');

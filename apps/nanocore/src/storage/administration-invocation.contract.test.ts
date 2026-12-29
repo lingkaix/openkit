@@ -21,15 +21,9 @@ import { workspaceHistory } from '../history/work-history.js';
 import { endTurn } from '../history/work-history-writes.js';
 import { ToolOutcomeUnknown } from '../internal-agents/internal-agent-loop.js';
 import { requireAdministratorOperation } from '../policy/operation-authorizer.js';
-import {
-  ensureInitialPolicyRevisionInTx,
-  readActiveCompiledPolicyInTx,
-} from '../policy/policy-revision-kind.js';
-import { controlStoreFor } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const fixtures: StorageFixture[] = [];
 afterEach(async () => {
@@ -37,31 +31,11 @@ afterEach(async () => {
 });
 
 async function restart(fixture: StorageFixture) {
-  fixture.core.close();
   fixture.workspace.close();
   await shutdownCoreStorageClient(fixture.dataRoot, { drain: true });
 }
 
 async function setup() {
-  const userId = allocateEntityId('usr');
-  const fixture = createStorageFixture([userId]);
-  fixtures.push(fixture);
-  const { dataRoot, workspaceId, core, workspace } = fixture;
-  core
-    .prepare(
-      `INSERT INTO users(id,display_name,email,kind,status,personal_workspace_id) VALUES (?,'Administrator','administrator@example.test','local','active',?)`
-    )
-    .run(userId, workspaceId);
-  workspace
-    .prepare(`UPDATE control_workspaces SET record_json='{"kind":"personal"}' WHERE id=?`)
-    .run(workspaceId);
-  const expectedRevision = controlStoreFor(core).write((tx) => {
-    ensureInitialPolicyRevisionInTx(tx, { kind: 'server' });
-    return readActiveCompiledPolicyInTx(tx, { kind: 'server' }).headRevisionId;
-  });
-  controlStoreFor(workspace).write((tx) =>
-    ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId })
-  );
   const actor = { kind: 'local' as const, userId };
   const history = workspaceHistory(dataRoot, workspaceId, {
     kind: 'user',

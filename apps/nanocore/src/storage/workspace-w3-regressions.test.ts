@@ -2697,29 +2697,6 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     const catalogOps = createCatalogOperationImplementations({
       dataRoot,
-      runtimeConfig: {
-        current: () => ({ version: 1 }) as never,
-        reload: async () => ({
-          status: 'applied' as const,
-          runtimeConfig: {
-            currentVersion: 1,
-            loadedAt: '2026-01-01T00:00:00.000Z',
-            lastReload: null,
-            lastFailedReload: null,
-            pendingRestart: [],
-          },
-          plan: {
-            previousVersion: 1,
-            nextVersion: 1,
-            applied: [],
-            deferred: [],
-            requiresRestart: [],
-            rejected: [],
-            warnings: [],
-          },
-        }),
-        matchesWorkspaceMcpEntry: () => true,
-      },
     });
     const runCatalog = <T>(fn: () => Promise<T>) =>
       withWorkerWorkspaceMembership(

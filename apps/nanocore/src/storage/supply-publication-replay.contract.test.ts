@@ -233,28 +233,6 @@ function makeHarness(fixtures: StorageFixture[], memberCount = 2) {
     dataRoot: fixture.dataRoot,
     runtimeConfig: {
       current: () => ({ version: 1 }) as never,
-      reload: async () => {
-        reloads += 1;
-        return {
-          status: 'applied' as const,
-          runtimeConfig: {
-            currentVersion: 1,
-            loadedAt: '2026-01-01T00:00:00.000Z',
-            lastReload: null,
-            lastFailedReload: null,
-            pendingRestart: [],
-          },
-          plan: {
-            previousVersion: 1,
-            nextVersion: 1,
-            applied: [],
-            deferred: [],
-            requiresRestart: [],
-            rejected: [],
-            warnings: [],
-          },
-        };
-      },
       matchesWorkspaceMcpEntry: () => true,
     },
   });
