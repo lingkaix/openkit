@@ -1,5 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { existsSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
@@ -17,11 +18,13 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { type CoordinatorView, dispatchFor, openGoal, patient } from '../test-support/goal-work.js';
 import {
   configureModelProvider,
   type ModelProvider,
   startModelProvider,
 } from '../test-support/model-provider-stub.js';
+import { seedWorkers } from '../test-support/outside-host.js';
 import { placeVaultKey } from '../test-support/stored-credentials.js';
 
 const BUSY = ['workspace_frozen', 'capacity-exceeded'];
@@ -451,3 +454,117 @@ it('ends open Goals with the closed openkit-restore system actor on offline whol
   expect(wsTerminal.goal.disposition).toEqual(terminalBefore.goal.disposition);
   await wsRestoreCore.stop();
 }, 180_000);
+
+it('T4: whole-deployment restore of a backup captured with a running Worker preserves staged Execution claims into K6/G6_ Failed with cleanupSummary and no Host IDs, and fails closed without installing when staged NanoHost is missing', async () => {
+  const workerProvider = await startModelProvider();
+  try {
+    const seed = await seedWorkers(workerProvider);
+    const oneTask = (view: CoordinatorView) =>
+      view.record.tasks.length + view.results.length === 0
+        ? dispatchFor(view.record, 'Survey the shoals.')
+        : { text: 'Given.' };
+    const goal = await openGoal(seed, workerProvider, oneTask);
+    const { workspaceId, host } = goal;
+    await goal.selectCard('Survey the shoals');
+    await goal.worker();
+    await expect
+      .poll(async () => (await goal.items(goal.address.threadId)).at(-1)?.text, patient)
+      .toBe('Given.');
+
+    // Capture a live whole-deployment backup while the Goal Worker is actively running on NanoHost.
+    const admin = await openSession(goal.core(), 'administrator');
+    const { backupId } = ok(await call(goal.core(), 'backup.create', {}, admin.session)) as {
+      backupId: string;
+    };
+    const backupRoot = join(`${goal.core().dataRoot}.backups`, backupId);
+    const sourceRoot = goal.core().dataRoot;
+    await host.disconnect();
+    await goal.core().stop();
+
+    // Sub-case A: staged NanoHost is present -> openkit-restore finishes K6/G6_ Failed with
+    // cleanupSummary, retained historical cleanup_unresolved on the Task, and zero IDs in GoalView.
+    const backupCopy = await copyRoot(backupRoot);
+    const restoredRoot = join(dirname(backupCopy), 'restored-active-worker');
+    const restoreOk = await runRestoreCommand(
+      '--backup-root',
+      backupCopy,
+      '--data-root',
+      restoredRoot,
+      '--replaces',
+      sourceRoot
+    );
+    expect(restoreOk.code, `openkit-restore output: ${restoreOk.output}`).toBe(0);
+    expect(existsSync(restoredRoot)).toBe(true);
+
+    const restoredCore = await startCore({
+      dataRoot: restoredRoot,
+      mode: 'server',
+      identified: true,
+    });
+    try {
+      const restoredOwner = await openSession(restoredCore, 'owner');
+      const view = ok(
+        await call(
+          restoredCore,
+          'goal.read',
+          { workspaceId, ...goal.address },
+          restoredOwner.session
+        )
+      );
+      expect(view.goal.stopping ?? null).toBeNull();
+      expect(view.goal.disposition).toMatchObject({
+        kind: 'failed',
+        reason: 'restored_from_snapshot',
+        actor: {
+          kind: 'system',
+          id: 'openkit-restore',
+          responsibleUserId: null,
+        },
+      });
+      expect(view.cleanupSummary).toEqual({
+        unconfirmedWorkerCount: 1,
+        cleanupStillHeld: true,
+      });
+      const serialized = JSON.stringify(view);
+      expect(serialized).not.toContain('stand-in-host');
+      expect(serialized).not.toContain('sbxi_');
+      expect(serialized).not.toContain('sp_');
+      expect(serialized).not.toContain('wst_');
+      expect(serialized).not.toContain('unresolvedIds');
+
+      // Public administrator cleanup view proves the staged non-stopped Sandbox claim survived restore.
+      const restoredAdmin = await openSession(restoredCore, 'administrator');
+      const cleanup = ok(
+        await call(restoredCore, 'administration.cleanup-read', {}, restoredAdmin.session)
+      );
+      expect(
+        (cleanup.hostCapacity as Array<{ occupiedSlots: number }>)?.some(
+          (entry) => entry.occupiedSlots >= 1
+        )
+      ).toBe(true);
+    } finally {
+      await restoredCore.stop();
+    }
+
+    // Sub-case B: staged NanoHost missing while Core records storage.server-owner:nanohost ->
+    // openkit-restore fails closed without installing targetRoot.
+    const damagedBackup = await copyRoot(backupRoot);
+    const stagedHostFile = join(damagedBackup, 'server', 'extensions', 'nanohost', 'state.sqlite');
+    expect(existsSync(stagedHostFile)).toBe(true);
+    // write-time-exception: simulate missing staged NanoHost store in a whole-deployment backup.
+    rmSync(stagedHostFile, { force: true });
+    const refusedTarget = join(dirname(damagedBackup), 'restored-missing-nanohost');
+    const restoreRefused = await runRestoreCommand(
+      '--backup-root',
+      damagedBackup,
+      '--data-root',
+      refusedTarget,
+      '--replaces',
+      sourceRoot
+    );
+    expect(restoreRefused.code).not.toBe(0);
+    expect(existsSync(refusedTarget)).toBe(false);
+  } finally {
+    await workerProvider.close();
+  }
+}, 240_000);

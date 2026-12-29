@@ -1,9 +1,18 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { dirname, join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
+import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
-import { disposeCores, ok, removeMember } from '../test-support/core-process.js';
+import {
+  copyRoot,
+  disposeCores,
+  ok,
+  openSession,
+  removeMember,
+  startCore,
+} from '../test-support/core-process.js';
 import {
   type CoordinatorView,
   confirmCascade,
@@ -17,12 +26,20 @@ import {
   toolResource,
   workerDelegation,
 } from '../test-support/goal-work.js';
-import { startModelProvider } from '../test-support/model-provider-stub.js';
+import { recordOf } from '../test-support/goals.js';
+import {
+  type ModelReply,
+  type ModelRequest,
+  startModelProvider,
+} from '../test-support/model-provider-stub.js';
 import {
   accepted,
   CANCELLED,
   completeTurn,
+  configureHost,
+  enrollHost,
   eventually,
+  OutsideHost,
   seedWorkers,
   startTask,
   type WorkerSeed,
@@ -810,5 +827,445 @@ describe('a Goal that a person cancels while a Worker works', () => {
     await expect
       .poll(async () => (await goal.read()).goal.disposition, patient)
       .toMatchObject({ kind: 'cancelled', reason: 'It is not needed any more.' });
+  }, 240_000);
+
+  it('holds a cancelled Goal in Stopping while its stop is unproved, lets a sibling Goal start work, settles Failed past stop_deadline_at with cleanupSummary and no Host IDs, and clears cleanupStillHeld on later Host proof', async () => {
+    // Finding 1 (A) + R4 + T1–T4 + Conditions 1, 3, 8
+    const goal = await openGoal(seed, provider, oneTask);
+    const { host, workspaceId } = goal;
+    host.capacity = 2;
+    await host.restart();
+    host.stops = false;
+    await goal.selectCard('Inspect the northern reef');
+    const worker1 = await goal.worker();
+    await expect
+      .poll(async () => (await goal.items(goal.address.threadId)).at(-1)?.text, patient)
+      .toBe('Given.');
+
+    const { goal: beforeCancel } = await goal.read();
+    const cancelReason = 'Cancelled while Host stop is unproven.';
+    const { goal: stoppingGoal } = ok(
+      await confirmCascade({
+        call: goal.call,
+        operation: 'goal.cancel',
+        address: goal.address,
+        input: { reason: cancelReason, expectedRevision: beforeCancel.changeRevision },
+        unchanged: async () => {
+          expectGoalNotCancelling((await goal.read()).goal);
+        },
+      })
+    );
+    expect(stoppingGoal).toMatchObject({
+      disposition: null,
+      stopping: { reason: cancelReason, target_terminal: 'Cancelled' },
+    });
+
+    await eventually(
+      'the stop of the Worker',
+      async () => host.commands.find(({ operation }) => operation === 'turn.interrupt'),
+      host
+    );
+    await worker1.finish(CANCELLED);
+    const sandbox1Id = worker1.place.spec.incarnationId as string;
+    const admin = goal.as(seed.team.administrator);
+    const readSandboxState = async (
+      c: ReturnType<typeof goal.core>,
+      session: typeof seed.team.administrator.session
+    ) =>
+      ok(await c.call('administration.cleanup-read', {}, session)).items.find(
+        (item: { source: string; target?: { sandboxRuntimeId?: string } }) =>
+          item.source === 'sandbox-runtime' && item.target?.sandboxRuntimeId === sandbox1Id
+      )?.state?.lifecycleState;
+
+    await expect
+      .poll(() => readSandboxState(goal.core(), seed.team.administrator.session), patient)
+      .toBe('closing');
+
+    // Before stop_deadline_at, the cancelled Goal stays Stopping (NOT Cancelled, NOT Failed).
+    const whileClosingBeforeBound = await goal.read();
+    expect(whileClosingBeforeBound.goal.disposition).toBeNull();
+    expect(whileClosingBeforeBound.goal.stopping).toMatchObject({
+      reason: cancelReason,
+      target_terminal: 'Cancelled',
+    });
+    expect(whileClosingBeforeBound.cleanupSummary).toBeUndefined();
+
+    // Condition 3: while Goal 1 remains Stopping with its closing Sandbox, a sibling Goal in the
+    // same Workspace opens and starts its own Worker on the Host.
+    const siblingRequestId = randomUUID();
+    const siblingGoalId = `g_${siblingRequestId}`;
+    const prevAnswer = provider.answer;
+    provider.answer = (request: ModelRequest) => {
+      try {
+        const rec = recordOf(request);
+        if (rec.goal?.goalId === siblingGoalId) {
+          if (rec.cards.length === 0) return { text: 'Waiting for sibling card.' };
+          if (rec.tasks.length === 0) return dispatchFor(rec, 'Chart the southern reef.');
+          return { text: 'Sibling work given.' };
+        }
+      } catch {
+        // Non-Coordinator prompt; delegate to prior handler.
+      }
+      return prevAnswer(request);
+    };
+    const siblingCreated = ok(
+      await goal.call(
+        'goal.create',
+        {
+          intent: 'Chart the southern reef',
+          delegation: workerDelegation(workspaceId, siblingGoalId),
+          completionEvidence: ['Southern chart'],
+        },
+        siblingRequestId
+      )
+    );
+    const siblingAddress = {
+      goalId: siblingGoalId,
+      threadId: siblingCreated.goal.threadId as string,
+    };
+    ok(
+      await goal.call('goal.card.create', {
+        ...siblingAddress,
+        description: 'Chart the southern reef',
+        disposition: 'selected',
+      })
+    );
+    const worker2 = await eventually(
+      'the sibling Worker',
+      async () => {
+        const view = ok(await goal.call('goal.read', siblingAddress));
+        const threads = view.tasks.map(({ threadId }: { threadId: string }) => threadId);
+        return host.turns.find(
+          (turn) => threads.includes(turn.lineage.threadId) && turn !== worker1
+        );
+      },
+      host
+    );
+    expect(worker2.input).toContain('Chart the southern reef.');
+    // Goal 1 is STILL Stopping while sibling Goal 2 started its Worker Turn.
+    expect((await goal.read()).goal.disposition).toBeNull();
+
+    // Note: Goal 1 holds its unproved claim, so idle-cut backup must be refused while claims remain.
+    expect(
+      await admin('workspace.backup-capture', {
+        backupId: allocateEntityId('wsbak'),
+        purpose: 'backup',
+      })
+    ).toMatchObject({ status: 409, body: { code: 'workspace_lifecycle_conflict' } });
+
+    // Disconnect the Host without proving stop, then restart Core past stop_deadline_at (~14m later)
+    // so S8 moves Sandbox 1 to Lost past its bound and K6/G6_ settles Goal 1 deterministically.
+    const { dataRoot } = goal.core();
+    await host.disconnect();
+    await goal.core().stop();
+    const laterCore = await startCore({
+      dataRoot,
+      mode: 'server',
+      identified: true,
+      daysLater: 0.01,
+    });
+    const laterOwner = await openSession(laterCore, 'owner');
+    const laterAdmin = await openSession(laterCore, 'administrator');
+    const callOwner = (op: string, input: object = {}) =>
+      laterCore.call(op, { workspaceId, ...input }, laterOwner.session);
+    const callAdmin = (op: string, input: object = {}) =>
+      laterCore.call(op, { workspaceId, ...input }, laterAdmin.session);
+
+    // Past stop_deadline_at, Core settles Goal 1 into Failed (K6/G6_) with cleanupSummary and
+    // zero Host/Sandbox/participant IDs in GoalView.
+    await expect
+      .poll(
+        async () => ok(await callOwner('goal.read', goal.address)).goal.disposition?.kind,
+        patient
+      )
+      .toBe('failed');
+    const failedView = ok(await callOwner('goal.read', goal.address));
+    expect(failedView.goal.disposition).toMatchObject({
+      kind: 'failed',
+      reason: cancelReason,
+    });
+    expect(failedView.cleanupSummary).toEqual({
+      unconfirmedWorkerCount: 1,
+      requestedEnd: 'cancelled',
+      requestedByActorId: goal.person.userId,
+      requestedAt: expect.any(String),
+      cleanupStillHeld: true,
+    });
+    const serializedView = JSON.stringify(failedView);
+    expect(serializedView).not.toContain('stand-in-host');
+    expect(serializedView).not.toContain('sbxi_');
+    expect(serializedView).not.toContain('sp_');
+    expect(serializedView).not.toContain('wst_');
+    expect(serializedView).not.toContain('unresolvedIds');
+
+    // Exclusions stay intact while live claims remain held.
+    expect(
+      ok(await laterCore.call('administration.cleanup-read', {}, laterAdmin.session)).items.length
+    ).toBeGreaterThan(0);
+    expect(
+      await callAdmin('workspace.backup-capture', {
+        backupId: allocateEntityId('wsbak'),
+        purpose: 'backup',
+      })
+    ).toMatchObject({ status: 409, body: { code: 'workspace_lifecycle_conflict' } });
+
+    // Condition 8: a fresh Host Epoch proves Epoch 1 fenced (S13) and clears live claims ->
+    // Goal 1 stays Failed with original cancel attribution, while cleanupStillHeld flips to false.
+    const nextHost = host.another();
+    nextHost.stops = true;
+    await nextHost.connect();
+
+    await expect
+      .poll(
+        async () => ok(await callOwner('goal.read', goal.address)).cleanupSummary?.cleanupStillHeld,
+        patient
+      )
+      .toBe(false);
+    const afterLateProof = ok(await callOwner('goal.read', goal.address));
+    expect(afterLateProof.goal.disposition).toMatchObject({
+      kind: 'failed',
+      reason: cancelReason,
+    });
+    expect(afterLateProof.cleanupSummary).toEqual({
+      unconfirmedWorkerCount: 1,
+      requestedEnd: 'cancelled',
+      requestedByActorId: goal.person.userId,
+      requestedAt: failedView.cleanupSummary.requestedAt,
+      cleanupStillHeld: false,
+    });
+
+    // Live idle-cut backup unblocking: once sibling Goal 2 is also settled (and zero live claims
+    // remain), workspace.backup-capture SUCCEEDS even though Goal 1's terminal Failed Task keeps
+    // its historical cleanup_unresolved marker.
+    const siblingRead = ok(await callOwner('goal.read', siblingAddress));
+    let siblingCancel = await callOwner('goal.cancel', {
+      ...siblingAddress,
+      expectedRevision: siblingRead.goal.changeRevision,
+      reason: 'Finish sibling Goal before idle-cut backup check.',
+    });
+    if (
+      siblingCancel.status === 409 &&
+      siblingCancel.body?.code === 'cascade_confirmation_required' &&
+      typeof siblingCancel.body?.details?.confirmationDigest === 'string'
+    ) {
+      siblingCancel = await callOwner('goal.cancel', {
+        ...siblingAddress,
+        expectedRevision: siblingRead.goal.changeRevision,
+        reason: 'Finish sibling Goal before idle-cut backup check.',
+        confirmCascadeDigest: siblingCancel.body.details.confirmationDigest,
+      });
+    }
+    ok(siblingCancel);
+    await expect
+      .poll(
+        async () => ok(await callOwner('goal.read', siblingAddress)).goal.disposition?.kind,
+        patient
+      )
+      .toMatch(/^(cancelled|failed)$/);
+    await expect
+      .poll(async () => {
+        const reply = await callAdmin('workspace.backup-capture', {
+          backupId: allocateEntityId('wsbak'),
+          purpose: 'backup',
+        });
+        return reply.status === 200 ? reply.body?.disposition : reply.body?.code;
+      }, patient)
+      .toBe('sealed');
+  }, 240_000);
+
+  it('ends Cancelled when Lost Host proof arrives before stop_deadline_at, and preserves 256-character Host identity through bounded occurrence refs on K6/G6_', async () => {
+    // R4 §1.2, §1.3 + T1–T3: timely Lost -> Cancelled before bound AND 256-char Host ID round-trip
+    const LONG_HOST_ID = `h_${'a'.repeat(254)}`;
+    expect(LONG_HOST_ID).toHaveLength(256);
+
+    const dataRoot = await copyRoot(seed.team.dataRoot);
+    const slots = join(dirname(dataRoot), 'long-host-credentials');
+    const place = await configureHost(dataRoot, slots, LONG_HOST_ID);
+    let core = await startCore({ dataRoot, mode: 'server', identified: true });
+    const administrator = await openSession(core, 'administrator');
+    let owner = await openSession(core, 'owner');
+    await enrollHost(core, administrator, 86_400_000, LONG_HOST_ID);
+    const host = new OutsideHost(place, seed.host);
+    host.worker = (turn) => turn.start();
+    await host.connect();
+
+    const { workspaceId } = seed.team;
+    const callOwner = (op: string, input: object = {}, requestId = randomUUID()) =>
+      core.call(op, { workspaceId, ...input }, owner.session, requestId);
+
+    const goalScripts = new Map<string, (rec: ReturnType<typeof recordOf>) => ModelReply>();
+    const prevAnswer = provider.answer;
+    provider.answer = (request: ModelRequest) => {
+      try {
+        const rec = recordOf(request);
+        const fn = rec.goal ? goalScripts.get(rec.goal.goalId) : undefined;
+        if (fn) return fn(rec);
+      } catch {
+        // Delegate non-Coordinator requests.
+      }
+      return prevAnswer(request);
+    };
+
+    const launchCancelledLostGoal = async (title: string, reason: string) => {
+      const reqId = randomUUID();
+      const goalId = `g_${reqId}`;
+      goalScripts.set(goalId, (rec) => {
+        if (rec.cards.length === 0) return { text: 'No card yet.' };
+        if (rec.tasks.length === 0) return dispatchFor(rec, title);
+        return { text: 'Given.' };
+      });
+      const created = ok(
+        await callOwner(
+          'goal.create',
+          {
+            intent: title,
+            delegation: workerDelegation(workspaceId, goalId),
+            completionEvidence: ['Done'],
+          },
+          reqId
+        )
+      );
+      const address = { goalId, threadId: created.goal.threadId as string };
+      const seenTurns = [...host.turns];
+      ok(
+        await callOwner('goal.card.create', {
+          ...address,
+          description: title,
+          disposition: 'selected',
+        })
+      );
+      const worker = await eventually(
+        `Worker for ${title}`,
+        async () => {
+          const view = ok(await callOwner('goal.read', address));
+          const threads = view.tasks.map(({ threadId }: { threadId: string }) => threadId);
+          return host.turns.find(
+            (turn) => threads.includes(turn.lineage.threadId) && !seenTurns.includes(turn)
+          );
+        },
+        host
+      );
+      await expect
+        .poll(
+          async () =>
+            ok(await callOwner('thread.items', { threadId: address.threadId })).items.at(-1)?.text,
+          patient
+        )
+        .toBe('Given.');
+      const before = ok(await callOwner('goal.read', address)).goal;
+      ok(
+        await confirmCascade({
+          call: callOwner,
+          operation: 'goal.cancel',
+          address,
+          input: { reason, expectedRevision: before.changeRevision },
+          unchanged: async () => {
+            expectGoalNotCancelling(ok(await callOwner('goal.read', address)).goal);
+          },
+        })
+      );
+      await eventually(
+        'turn.interrupt',
+        async () =>
+          host.commands.find(
+            ({ operation, body }) =>
+              operation === 'turn.interrupt' && body?.turnId === worker.lineage.turnId
+          ),
+        host
+      );
+      await worker.finish(CANCELLED);
+      const sandboxId = worker.place.spec.incarnationId as string;
+      const readSandboxState = async () =>
+        ok(await core.call('administration.cleanup-read', {}, administrator.session)).items.find(
+          (item: { source: string; target?: { sandboxRuntimeId?: string } }) =>
+            item.source === 'sandbox-runtime' && item.target?.sandboxRuntimeId === sandboxId
+        )?.state?.lifecycleState;
+      await expect.poll(readSandboxState, patient).toBe('closing');
+      return { address, worker };
+    };
+
+    // Part A: timely stop proof before stop_deadline_at ends Cancelled (K7/G7_, NOT Failed).
+    host.stops = false;
+    const goalA = await launchCancelledLostGoal('Timely Lost recovery', 'Stop before deadline.');
+    expect(ok(await callOwner('goal.read', goalA.address)).goal.disposition).toBeNull();
+    host.stops = true;
+    await host.restart();
+    await expect
+      .poll(async () => ok(await callOwner('goal.read', goalA.address)).goal.disposition, patient)
+      .toMatchObject({ kind: 'cancelled', reason: 'Stop before deadline.' });
+    expect(ok(await callOwner('goal.read', goalA.address)).cleanupSummary).toBeUndefined();
+
+    // Part B: unresolved stop past stop_deadline_at on a 256-char Host ID settles K6/G6_ cleanly
+    // with bounded occurrence refs (<= 160 chars) resolving permanently to the 256-char Host ID.
+    host.stops = false;
+    const goalB = await launchCancelledLostGoal('Long-Host K6 settlement', 'Host stayed silent.');
+    expect(ok(await callOwner('goal.read', goalB.address)).goal.disposition).toBeNull();
+
+    await host.disconnect();
+    await core.stop();
+    core = await startCore({ dataRoot, mode: 'server', identified: true, daysLater: 0.01 });
+    owner = await openSession(core, 'owner');
+
+    await expect
+      .poll(
+        async () => ok(await callOwner('goal.read', goalB.address)).goal.disposition?.kind,
+        patient
+      )
+      .toBe('failed');
+    const viewB = ok(await callOwner('goal.read', goalB.address));
+    expect(viewB.cleanupSummary).toMatchObject({
+      unconfirmedWorkerCount: 1,
+      requestedEnd: 'cancelled',
+      requestedByActorId: owner.userId,
+      cleanupStillHeld: true,
+    });
+    expect(JSON.stringify(viewB)).not.toContain(LONG_HOST_ID);
+    expect(JSON.stringify(viewB)).not.toMatch(/sbxi_|sp_|wst_/);
+
+    // Public administrator cleanup view exposes the exact 256-char Host ID holding the unproved slot.
+    const cleanupBefore = ok(
+      await core.call('administration.cleanup-read', {}, administrator.session, randomUUID())
+    );
+    const longHostBefore = (
+      cleanupBefore.hostCapacity as Array<{
+        runtimeTargetId: string;
+        heldUnprovedSlots: number;
+      }>
+    )?.find((entry) => entry.runtimeTargetId === LONG_HOST_ID);
+    expect(longHostBefore).toBeDefined();
+    expect(longHostBefore!.heldUnprovedSlots).toBeGreaterThanOrEqual(1);
+
+    // Late Host proof clears live claims; Goal stays Failed with cleanupStillHeld === false,
+    // and public administrator cleanup clears the held slot on the 256-char Host.
+    const lateHost = host.another();
+    lateHost.stops = true;
+    await lateHost.connect();
+    await expect
+      .poll(
+        async () =>
+          ok(await callOwner('goal.read', goalB.address)).cleanupSummary?.cleanupStillHeld,
+        patient
+      )
+      .toBe(false);
+    const viewBAfter = ok(await callOwner('goal.read', goalB.address));
+    expect(viewBAfter.goal.disposition?.kind).toBe('failed');
+    expect(viewBAfter.cleanupSummary).toMatchObject({
+      unconfirmedWorkerCount: 1,
+      requestedEnd: 'cancelled',
+      requestedByActorId: owner.userId,
+      cleanupStillHeld: false,
+    });
+    const cleanupAfter = ok(
+      await core.call('administration.cleanup-read', {}, administrator.session, randomUUID())
+    );
+    const longHostAfter = (
+      cleanupAfter.hostCapacity as Array<{
+        runtimeTargetId: string;
+        heldUnprovedSlots: number;
+      }>
+    )?.find((entry) => entry.runtimeTargetId === LONG_HOST_ID);
+    expect(longHostAfter?.heldUnprovedSlots ?? 0).toBe(0);
+    await lateHost.disconnect();
+    await core.stop();
   }, 240_000);
 });
