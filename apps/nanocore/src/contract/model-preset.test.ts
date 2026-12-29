@@ -41,6 +41,7 @@ function preset(...core: (typeof first)[]) {
   return {
     schemaVersion: 1,
     tiers: { pro: [], core, flash: [], lite: [] },
+    extensions: { schemaVersion: 1, preferred: unlisted },
   };
 }
 
@@ -94,7 +95,7 @@ async function applyPresets(core: Core, document: Record<string, unknown>, reaso
   );
 }
 
-it('A-MED-41 sends the next Assistant request in preset order only after reload and keeps the edit on restart', async () => {
+it('A-MED-41 sends the next Assistant request in preset order on immediate apply and keeps the edit on restart', async () => {
   const upstream = await startModelProvider();
   const dataRoot = await copyRoot(team.dataRoot);
   const start = () =>
@@ -140,6 +141,7 @@ it('A-MED-41 sends the next Assistant request in preset order only after reload 
   ]);
   const head = await readStandingConfig(core, administrator.session, PRESETS_KEY);
   expect(head.document.schemaVersion).toBe(1);
+  expect(head.document.extensions).toEqual({ schemaVersion: 1, preferred: unlisted });
   const content = preset(second, first);
   await applyStandingConfig(
     core,
@@ -186,6 +188,7 @@ it('A-EVO-87/88 refuses ambiguous selection and paid-before-subscription entries
   const originalText = JSON.stringify({
     schemaVersion: 1,
     tiers: { pro: [], core: [first], flash: [], lite: [] },
+    extensions: { schemaVersion: 1, preferred: unlisted },
   });
   for (const [content, named] of [
     [originalText.replace('"core":', '"c\\u006fre":[],"core":'), 'Duplicate JSONC key'],
@@ -212,11 +215,12 @@ it('A-EVO-87/88 refuses ambiguous selection and paid-before-subscription entries
     );
     expect(refused.status).toBe(400);
     expect(JSON.stringify(checked.errors)).toContain(named);
+    expect(refused.raw).toContain(named);
     expect((await readStandingConfig(core, session, PRESETS_KEY)).document).toEqual(original);
   }
 }, 120_000);
 
-it('A-MED-41 retains live routes on rejected reload but never restores a deleted preset on boot', async () => {
+it('A-MED-41 retains live routes when singleton preset removal is refused', async () => {
   const dataRoot = await copyRoot(team.dataRoot);
   const start = () => startCore({ dataRoot, mode: 'server' });
   const core = await start();

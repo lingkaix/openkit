@@ -7,6 +7,7 @@ import {
   disposeCores,
   ok,
   readStandingConfig,
+  type StandingConfigHead,
 } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -51,14 +52,14 @@ async function assertNonPublicDraftRefused(
     instanceId: string;
   },
   draft: Json,
-  revision: string | null
+  prior: StandingConfigHead
 ) {
   const validated = ok(
     await core.call(
       'config.validate',
       {
         key,
-        expectedRevisionId: revision,
+        expectedRevisionId: prior.currentRevisionId,
         text: JSON.stringify(draft),
         remove: false,
       },
@@ -69,16 +70,14 @@ async function assertNonPublicDraftRefused(
   expect(validated.errors).toContainEqual(
     expect.stringContaining('cannot target private or non-public network hosts')
   );
-  expect(JSON.stringify(validated)).toContain('cannot target private or non-public network hosts');
-  const current = await readStandingConfig(core, operator, key);
   const requestId = randomUUID();
   const refused = await core.call(
     'config.apply',
     {
       requestId,
       key,
-      targetGeneration: current.targetGeneration,
-      expectedRevisionId: revision,
+      targetGeneration: prior.targetGeneration,
+      expectedRevisionId: prior.currentRevisionId,
       text: JSON.stringify(draft),
       remove: false,
       reason: 'Refuse a non-public sandbox network grant.',
@@ -87,16 +86,15 @@ async function assertNonPublicDraftRefused(
     requestId
   );
   expect(refused).toMatchObject({ status: 400, body: { code: 'invalid_request' } });
+  expect(refused.raw).toContain('cannot target private or non-public network hosts');
 }
 
 describe('Sandbox network endpoint contract (A-SBX-5, A-SBX-7, DA-1)', () => {
-  it('excludes the stored Agent with a non-public host and refuses unrelated edits, new grants and Tasks', async () => {
+  it('refuses a new non-public Agent grant on validate and apply', async () => {
     const { core } = await openWorkers(seed);
     const operator: Caller = await openOperator(core, seed.team.administrator);
-    const read1 = await readStandingConfig(core, operator, AGENT_KEY);
-
-    // Isolate the new invalid grant so a retained grant cannot cause this refusal.
-    const withNewBadGrant = structuredClone(read1.document);
+    const prior = await readStandingConfig(core, operator, AGENT_KEY);
+    const withNewBadGrant = structuredClone(prior.document);
     withNewBadGrant.sandbox.network.push({
       id: 'new-gateway-alias',
       host: 'host.openshell.internal',
@@ -107,19 +105,13 @@ describe('Sandbox network endpoint contract (A-SBX-5, A-SBX-7, DA-1)', () => {
       purpose: 'Should be refused at write.',
       scope: 'session',
     });
-    await assertNonPublicDraftRefused(
-      core,
-      operator,
-      AGENT_KEY,
-      withNewBadGrant,
-      read1.currentRevisionId
-    );
+    await assertNonPublicDraftRefused(core, operator, AGENT_KEY, withNewBadGrant, prior);
     const after = await readStandingConfig(core, operator, AGENT_KEY);
-    expect(after.document).toEqual(read1.document);
-    expect(after.currentRevisionId).toBe(read1.currentRevisionId);
+    expect(after.document).toEqual(prior.document);
+    expect(after.currentRevisionId).toBe(prior.currentRevisionId);
   });
 
-  it('refuses non-public Workspace grants on write and quarantines the stored Workspace before dispatch', async () => {
+  it('refuses retained and new non-public Workspace grants on validate and apply', async () => {
     const { workspaceId, administrator } = seed.team;
     const workspaceKey = {
       scopeKind: 'workspace' as const,
@@ -138,11 +130,10 @@ describe('Sandbox network endpoint contract (A-SBX-5, A-SBX-7, DA-1)', () => {
       scope: 'session',
     };
 
-    // Exercise validation and publication while the Workspace is still admitted.
     const { core: healthy } = await openBeforeTheHost(seed);
     const admin = await openOperator(healthy, administrator);
-    const original = await readStandingConfig(healthy, admin, workspaceKey);
-    const editedDoc = structuredClone(original.document);
+    const prior = await readStandingConfig(healthy, admin, workspaceKey);
+    const editedDoc = structuredClone(prior.document);
     editedDoc.agents = [
       { agentId: WORKER_AGENT, sandbox: { filesystem: [], network: [retainedWorkspaceGrant] } },
     ];
@@ -151,13 +142,7 @@ describe('Sandbox network endpoint contract (A-SBX-5, A-SBX-7, DA-1)', () => {
       repositoryInspection: { enabled: true, excludedPaths: ['notes'] },
     };
 
-    await assertNonPublicDraftRefused(
-      healthy,
-      admin,
-      workspaceKey,
-      editedDoc,
-      original.currentRevisionId
-    );
+    await assertNonPublicDraftRefused(healthy, admin, workspaceKey, editedDoc, prior);
     const withNewBadGrant = structuredClone(editedDoc);
     withNewBadGrant.agents[0].sandbox.network = [];
     withNewBadGrant.agents[0].sandbox.network.push({
@@ -171,15 +156,9 @@ describe('Sandbox network endpoint contract (A-SBX-5, A-SBX-7, DA-1)', () => {
       scope: 'session',
     });
 
-    await assertNonPublicDraftRefused(
-      healthy,
-      admin,
-      workspaceKey,
-      withNewBadGrant,
-      original.currentRevisionId
-    );
+    await assertNonPublicDraftRefused(healthy, admin, workspaceKey, withNewBadGrant, prior);
     const unchanged = await readStandingConfig(healthy, admin, workspaceKey);
-    expect(unchanged.document).toEqual(original.document);
-    expect(unchanged.currentRevisionId).toBe(original.currentRevisionId);
+    expect(unchanged.document).toEqual(prior.document);
+    expect(unchanged.currentRevisionId).toBe(prior.currentRevisionId);
   });
 });
