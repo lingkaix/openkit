@@ -29,6 +29,12 @@ const SCHEMA_PACKAGES = new Set([
   'worker-protocol',
 ]);
 const RUNTIME_ONLY_SPECIFIERS = new Set(['better-sqlite3', 'hono']);
+const RETIRED_MATERIAL_FIELDS = new Set([
+  'requestIdSchema',
+  'contentDigestSchema',
+  'materialKindSchema',
+  'materialSensitivitySchema',
+]);
 
 function collectPackageSourceFiles(dir, out = []) {
   for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
@@ -60,6 +66,16 @@ function inspectPackageSource(sourceFile, pkgName, errors) {
     ) {
       errors.push(
         `${sourceFile.fileName}: ${node.text} splits Turn delivery. Use subscribeTurnEvents.`
+      );
+    }
+    if (
+      sourceFile.fileName === 'packages/app-api-schemas/src/material.ts' &&
+      (ts.isIdentifier(node) || ts.isStringLiteral(node)) &&
+      RETIRED_MATERIAL_FIELDS.has(node.text) &&
+      ts.isDeclarationName(node)
+    ) {
+      errors.push(
+        `${sourceFile.fileName}: replace local ${node.text} with its Protocol validator.`
       );
     }
     if (

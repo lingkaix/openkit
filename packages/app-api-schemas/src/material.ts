@@ -14,7 +14,14 @@ import {
   TurnIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
-import { ArtifactReviewViewSchema, JudgementRecordReaderSchema } from '@openkit/protocol/retained';
+import {
+  ArtifactReviewViewSchema,
+  JudgementRecordReaderSchema,
+  MaterialKindSchema,
+  MaterialSensitivitySchema,
+  ReviewContentDigestSchema,
+  ReviewRequestIdSchema,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 
 /** Opaque non-empty identifier used by app-local Material contracts. */
@@ -48,7 +55,7 @@ export const ReadArtifactVersionResponseSchema = ArtifactVersionRecordSchema.saf
 /** One manual inline revision, communicated by a new Core-local Turn in the selected idle Thread. */
 export const CommitArtifactVersionRequestSchema = z
   .object({
-    requestId: requestIdSchema,
+    requestId: ReviewRequestIdSchema,
     expectedArtifactVersion: z.number().int().positive(),
     title: z.string().min(1),
     summary: z.string().nullable(),
@@ -62,7 +69,7 @@ export const CommitArtifactFileVersionRequestSchema = CommitArtifactVersionReque
 }).extend({
   mediaType: ArtifactMediaTypeSchema,
   byteLength: z.number().int().min(0).max(MAX_ARTIFACT_FILE_BYTES),
-  contentDigest: contentDigestSchema,
+  contentDigest: ReviewContentDigestSchema,
 });
 
 /** Exact version result shared by inline and streamed publication. */
@@ -90,9 +97,9 @@ export const WorkspaceMaterialViewSchema = z
     workspaceId: WorkspaceIdSchema,
     materialId: MaterialIdSchema,
     title: z.string().min(1),
-    kind: materialKindSchema,
+    kind: MaterialKindSchema,
     currentRevisionId: MaterialRevisionIdSchema.nullable(),
-    sensitivity: materialSensitivitySchema,
+    sensitivity: MaterialSensitivitySchema,
     createdAt: TimestampSchema,
     updatedAt: TimestampSchema,
   })
@@ -106,7 +113,7 @@ export const WorkspaceMaterialRevisionSummarySchema = z
     revisionId: MaterialRevisionIdSchema,
     parentRevisionId: MaterialRevisionIdSchema.nullable(),
     mediaType: materialMediaTypeSchema,
-    contentDigest: contentDigestSchema,
+    contentDigest: ReviewContentDigestSchema,
     authorId: opaqueIdSchema,
     createdAt: TimestampSchema,
   })
@@ -165,10 +172,10 @@ export const ListArtifactReviewsResponseSchema = z
 /** Request payload for importing one immutable Workspace Artifact version. */
 export const ImportWorkspaceArtifactRequestSchema = z
   .object({
-    requestId: requestIdSchema,
+    requestId: ReviewRequestIdSchema,
     title: z.string().min(1).max(1024),
     mediaType: ArtifactMediaTypeSchema,
-    contentDigest: contentDigestSchema,
+    contentDigest: ReviewContentDigestSchema,
     byteLength: z.number().int().min(0).max(MAX_ARTIFACT_FILE_BYTES),
   })
   .strict();
@@ -223,7 +230,7 @@ export const ImportWorkspaceArtifactResponseSchema = z
 /** Request payload for introducing one exact Artifact version into a Thread. */
 export const IntroduceWorkspaceArtifactRequestSchema = z
   .object({
-    requestId: requestIdSchema,
+    requestId: ReviewRequestIdSchema,
     expectedArtifactVersion: z.number().int().positive(),
   })
   .strict();
@@ -292,7 +299,7 @@ export const ArtifactFolderEntrySchema = z
   .object({
     relativePath: z.string().min(1).max(4096),
     byteLength: z.number().int().nonnegative().max(4_000_000_000),
-    contentDigest: contentDigestSchema,
+    contentDigest: ReviewContentDigestSchema,
   })
   .strict();
 
@@ -303,10 +310,10 @@ export const ArtifactFolderSnapshotResponseSchema = z.discriminatedUnion('status
       status: z.literal('ready'),
       artifactId: ArtifactIdSchema,
       artifactVersion: z.number().int().positive(),
-      originalDigest: contentDigestSchema,
+      originalDigest: ReviewContentDigestSchema,
       originalRetained: z.literal(true),
       processor: z.literal('openkit.zip.v1'),
-      representationDigest: contentDigestSchema,
+      representationDigest: ReviewContentDigestSchema,
       expandedBytes: z.number().int().nonnegative().max(4_000_000_000),
       fileCount: z.number().int().nonnegative().max(100_000),
       directoryCount: z.number().int().nonnegative().max(131_072),
@@ -319,7 +326,7 @@ export const ArtifactFolderSnapshotResponseSchema = z.discriminatedUnion('status
       status: z.literal('unavailable'),
       artifactId: ArtifactIdSchema,
       artifactVersion: z.number().int().positive(),
-      originalDigest: contentDigestSchema,
+      originalDigest: ReviewContentDigestSchema,
       originalRetained: z.literal(true),
       reason: z.enum(['not_extracted', 'extraction_failed']),
     })

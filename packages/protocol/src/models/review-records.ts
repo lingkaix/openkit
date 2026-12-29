@@ -21,6 +21,14 @@ const requestIdSchema = opaqueIdSchema.refine((value) => !value.startsWith('impo
 const materialKindSchema = z.enum(['markdown', 'text']);
 const materialSensitivitySchema = z.enum(['public', 'internal', 'restricted']);
 
+// The App API uses these same fields for Material and Artifact requests and views.
+export {
+  contentDigestSchema as ReviewContentDigestSchema,
+  materialKindSchema as MaterialKindSchema,
+  materialSensitivitySchema as MaterialSensitivitySchema,
+  requestIdSchema as ReviewRequestIdSchema,
+};
+
 /** One immutable Artifact version referenced by a conversation submission or evaluation candidate. */
 export const ConversationArtifactReferenceSchema = z
   .object({
