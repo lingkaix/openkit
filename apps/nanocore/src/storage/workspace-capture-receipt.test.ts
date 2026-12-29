@@ -86,6 +86,43 @@ const candidate = {
   sha256: `sha256:${createHash('sha256').update(BYTES).digest('hex')}`,
 };
 
+it('accepts an empty capture only from the current head back to the accepted tree and permissions', async () => {
+  await publish('col_changed', candidate, BYTES);
+
+  const empty = {
+    outcome: 'empty',
+    previousHead: CHANGED,
+    acceptedBase: EMPTY,
+    head: EMPTY,
+    unstable: false,
+  };
+  const differentPermissions = { ...EMPTY, manifest: CHANGED.manifest };
+
+  for (const [collectionId, patch] of [
+    ['col_wrong_previous', { previousHead: EMPTY }],
+    ['col_wrong_previous_permissions', { previousHead: { ...CHANGED, manifest: EMPTY.manifest } }],
+    ['col_wrong_base', { acceptedBase: CHANGED }],
+    [
+      'col_wrong_base_permissions',
+      { acceptedBase: differentPermissions, head: differentPermissions },
+    ],
+    ['col_wrong_head', { head: CHANGED }],
+    ['col_wrong_head_permissions', { head: differentPermissions }],
+  ] as const) {
+    await expect(publish(collectionId, { ...empty, ...patch })).rejects.toThrow();
+    expect(await receiptOf(collectionId)).toBeNull();
+  }
+
+  await publish('col_returned', empty);
+  expect(await receiptOf('col_returned')).toMatchObject({
+    result: empty,
+    hasCandidate: false,
+  });
+
+  await expect(publish('col_unchanged_empty', { ...empty, previousHead: EMPTY })).rejects.toThrow();
+  expect(await receiptOf('col_unchanged_empty')).toBeNull();
+});
+
 it('leaves one Audit event with every receipt, whatever the Worker changed and however often Core repeats it', async () => {
   const { outcome: _, byteLength: _length, sha256: _sha256, ...pairs } = candidate;
   const reverted = { ...pairs, outcome: 'empty', head: EMPTY, previousHead: CHANGED };
