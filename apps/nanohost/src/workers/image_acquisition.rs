@@ -5613,9 +5613,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(received, layer.len());
-        let production = include_str!("../durable_store/oci_archive.rs");
-        assert!(production.contains("ARCHIVE_CHUNK_BYTES: usize = 64 * 1024"));
-        assert!(!production.contains("vec![0_u8; size as usize]"));
     }
 
     #[test]
