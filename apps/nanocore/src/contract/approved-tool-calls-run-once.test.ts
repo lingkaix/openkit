@@ -1,16 +1,16 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { BirdApp } from '../test-support/app-actions.js';
 import {
+  applyStandingConfig,
   type Caller,
   type Core,
   disposeCores,
   ok,
   type Person,
+  readStandingConfig,
   removeMember,
   startCore,
   WEB_ORIGIN,
@@ -39,6 +39,7 @@ import {
   openWorkers,
   seedWorkers,
   startTask,
+  WORKER_AGENT,
   type WorkerSeed,
   type WorkerTask,
   type WorkerTurn,
@@ -228,11 +229,26 @@ beforeAll(async () => {
   seed = await seedWorkers(provider);
   seed.needHost();
   const { dataRoot } = seed.team;
-  const agent = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-  const text = await readFile(agent, 'utf8');
-  await writeFile(agent, text.replace(/"mcp":\s*\[\]/, '"mcp": [{ "id": "team-tool" }]'));
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
   await supplyTool(core);
+  const agentKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: WORKER_AGENT,
+  };
+  const currentAgent = await readStandingConfig(core, seed.team.administrator.session, agentKey);
+  if (!currentAgent.currentRevisionId || !currentAgent.document) {
+    throw new Error(`Expected selected Server Agent configuration for ${WORKER_AGENT}.`);
+  }
+  await applyStandingConfig(
+    core,
+    seed.team.administrator.session,
+    agentKey,
+    { ...currentAgent.document, mcp: [{ id: 'team-tool' }] },
+    currentAgent,
+    'Attach team-tool MCP server to Worker Agent for approval test.'
+  );
   const { workspaceId, owner } = seed.team;
   birds = await BirdApp.create(core, workspaceId, owner);
   const wanted = { workspaceId, query: 'birds', limit: 5 };

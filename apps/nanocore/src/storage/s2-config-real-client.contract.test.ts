@@ -11,6 +11,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { selectReviewedWriteReadSet } from '@openkit/app-api-schemas';
 import { CONFIG_KIND_IDS, type ConfigScopeKind } from '@openkit/config-schema';
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId, deriveEntityId } from '@openkit/protocol';
@@ -72,6 +73,7 @@ import {
   workspaceGenerationPath,
 } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
+import { createStorageFixture } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const tempRoots: string[] = [];
@@ -197,9 +199,12 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       };
 
       // 1. Server scope: validate candidate server.runtime pauseAgentWork + read/list + listener-only runtime.tls-renew.
+      const serverRuntimeInitial = await client.operations['config.read']({
+        key: serverRuntimeKey,
+      });
       const validated = await client.operations['config.validate']({
         key: serverRuntimeKey,
-        expectedRevisionId: null,
+        expectedRevisionId: serverRuntimeInitial.currentRevisionId,
         text: JSON.stringify({
           schemaVersion: 1,
           security: { pauseAgentWork: true },
@@ -274,7 +279,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const rev1 = await client.operations['config.apply']({
         requestId: randomUUID(),
         key: wsSettingsKey,
-        targetGeneration: 'gen_1',
+        targetGeneration: seededWsSettings.targetGeneration,
         expectedRevisionId: seededWsSettings.currentRevisionId,
         text: JSON.stringify({
           schemaVersion: 2,
@@ -302,7 +307,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const rev2 = await client.operations['config.apply']({
         requestId: randomUUID(),
         key: wsSettingsKey,
-        targetGeneration: 'gen_1',
+        targetGeneration: readBack.targetGeneration,
         expectedRevisionId: rev1.revisionId,
         text: JSON.stringify({
           schemaVersion: 2,
@@ -318,7 +323,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const rev3 = await client.operations['config.apply']({
         requestId: randomUUID(),
         key: wsSettingsKey,
-        targetGeneration: 'gen_1',
+        targetGeneration: readBack.targetGeneration,
         expectedRevisionId: rev2.revisionId,
         text: exportedRev1.text,
         remove: false,
@@ -344,7 +349,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
         requestId: randomUUID(),
         scopeKind: 'workspace',
         ownerId: createdWorkspace.id,
-        targetGeneration: 'gen_1',
+        targetGeneration: readBack.targetGeneration,
         expectedRevisions: { 'workspace.settings/default': rev3.revisionId },
         manifest: wsBundle.manifest,
         files: wsBundle.files,
@@ -380,11 +385,12 @@ describe('S2 real client end-to-end configuration publication, activation bounda
         kind: 'user.preferences' as const,
         instanceId: 'default',
       };
+      const ownUserInitial = await client.operations['config.read']({ key: ownUserKey });
       const userApplied = await client.operations['config.apply']({
         requestId: randomUUID(),
         key: ownUserKey,
-        targetGeneration: 'usr_gen_1',
-        expectedRevisionId: null,
+        targetGeneration: ownUserInitial.targetGeneration,
+        expectedRevisionId: ownUserInitial.currentRevisionId,
         text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
         remove: false,
         reason: 'Set personal preferences via S2 SQLite',
@@ -401,7 +407,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
             kind: 'user.preferences',
             instanceId: 'default',
           },
-          targetGeneration: 'usr_gen_1',
+          targetGeneration: ownUserInitial.targetGeneration,
           expectedRevisionId: null,
           text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
           remove: false,
@@ -986,7 +992,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
           modalities: { input: ['text'], output: ['text'] },
         },
       },
-      credentialSource: { kind: 'vault-key', secretRef: `vault://provider_${id}` },
+      credentialSource: { kind: 'none' },
     });
 
     const startAdmittedTurn = async (
@@ -1075,16 +1081,40 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       thread2Id = thread2.id;
 
       // Commit USED server/workspace/user heads + UNUSED heads via real config.apply!
+      const serverRuntimeKey = {
+        scopeKind: 'server' as const,
+        ownerId: 'server',
+        kind: 'server.runtime' as const,
+        instanceId: 'default',
+      };
+      const gatewayKey = {
+        scopeKind: 'server' as const,
+        ownerId: 'server',
+        kind: 'gateway' as const,
+        instanceId: 'default',
+      };
+      const modelPresetsKey = {
+        scopeKind: 'server' as const,
+        ownerId: 'server',
+        kind: 'model-presets' as const,
+        instanceId: 'default',
+      };
+      const internalRolesKey = {
+        scopeKind: 'server' as const,
+        ownerId: 'server',
+        kind: 'internal-roles' as const,
+        instanceId: 'default',
+      };
+      const serverRuntimeInitial = await inst1.client.operations['config.read']({
+        key: serverRuntimeKey,
+      });
+      const srvGen = serverRuntimeInitial.targetGeneration;
+
       const serverRuntimeRev = await inst1.client.operations['config.apply']({
         requestId: randomUUID(),
-        key: {
-          scopeKind: 'server',
-          ownerId: 'server',
-          kind: 'server.runtime',
-          instanceId: 'default',
-        },
-        targetGeneration: 'srv_gen_1',
-        expectedRevisionId: null,
+        key: serverRuntimeKey,
+        targetGeneration: srvGen,
+        expectedRevisionId: serverRuntimeInitial.currentRevisionId,
         text: JSON.stringify({ schemaVersion: 1, security: { pauseAgentWork: false } }),
         remove: false,
         reason: 'Seed server.runtime',
@@ -1097,7 +1127,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
           kind: 'provider',
           instanceId: 'provider_used',
         },
-        targetGeneration: 'srv_gen_1',
+        targetGeneration: srvGen,
         expectedRevisionId: null,
         text: JSON.stringify(makeProviderDoc('provider_used', 'Used Provider', 'gpt-used-1')),
         remove: false,
@@ -1111,76 +1141,107 @@ describe('S2 real client end-to-end configuration publication, activation bounda
           kind: 'provider',
           instanceId: 'provider_unused',
         },
-        targetGeneration: 'srv_gen_1',
+        targetGeneration: srvGen,
         expectedRevisionId: null,
         text: JSON.stringify(makeProviderDoc('provider_unused', 'Unused Provider', 'gpt-unused-1')),
         remove: false,
         reason: 'Seed unused provider that MUST be omitted',
       });
+      const gatewayText = JSON.stringify({
+        schemaVersion: 1,
+        enabled: true,
+        requiredFeatures: ['gateway.routing.v1'],
+        defaultLogicalModelId: 'direct-core',
+        logicalModels: [
+          {
+            id: 'direct-core',
+            displayName: 'Direct Core',
+            contextManagement: [{ type: 'compaction', compactThreshold: 64000 }],
+            routes: [
+              {
+                id: 'r1',
+                providerProfileId: 'provider_used',
+                providerModel: 'gpt-used-1',
+              },
+            ],
+          },
+        ],
+      });
+      const gatewayCurrent = await inst1.client.operations['config.read']({ key: gatewayKey });
+      const gatewayValidated = await inst1.client.operations['config.validate']({
+        key: gatewayKey,
+        expectedRevisionId: gatewayCurrent.currentRevisionId,
+        text: gatewayText,
+        remove: false,
+      });
+      expect(gatewayValidated.valid).toBe(true);
+      const gatewayReadSet = selectReviewedWriteReadSet(gatewayCurrent.readSet, gatewayValidated);
       const gatewayRev = await inst1.client.operations['config.apply']({
         requestId: randomUUID(),
-        key: { scopeKind: 'server', ownerId: 'server', kind: 'gateway', instanceId: 'default' },
-        targetGeneration: 'srv_gen_1',
-        expectedRevisionId: null,
-        text: JSON.stringify({
-          schemaVersion: 1,
-          enabled: true,
-          requiredFeatures: ['gateway.routing.v1'],
-          defaultLogicalModelId: 'direct-core',
-          logicalModels: [
-            {
-              id: 'direct-core',
-              displayName: 'Direct Core',
-              contextManagement: [{ type: 'compaction', compactThreshold: 64000 }],
-              routes: [
-                {
-                  id: 'r1',
-                  providerProfileId: 'provider_used',
-                  providerModel: 'gpt-used-1',
-                },
-              ],
-            },
-          ],
-        }),
+        key: gatewayKey,
+        targetGeneration: srvGen,
+        expectedRevisionId: gatewayCurrent.currentRevisionId,
+        ...(gatewayReadSet ? { expectedReadSet: gatewayReadSet } : {}),
+        text: gatewayText,
         remove: false,
         reason: 'Seed explicit concrete route gateway (no preset)',
       });
       // Unused model-presets (gateway uses concrete routes, not 'preset') + unused internal-roles + unused agent!
+      const modelPresetsText = JSON.stringify({
+        schemaVersion: 1,
+        tiers: { pro: [], core: [], flash: [], lite: [] },
+      });
+      const modelPresetsCurrent = await inst1.client.operations['config.read']({
+        key: modelPresetsKey,
+      });
+      const modelPresetsValidated = await inst1.client.operations['config.validate']({
+        key: modelPresetsKey,
+        expectedRevisionId: modelPresetsCurrent.currentRevisionId,
+        text: modelPresetsText,
+        remove: false,
+      });
+      const modelPresetsReadSet = selectReviewedWriteReadSet(
+        modelPresetsCurrent.readSet,
+        modelPresetsValidated
+      );
       await inst1.client.operations['config.apply']({
         requestId: randomUUID(),
-        key: {
-          scopeKind: 'server',
-          ownerId: 'server',
-          kind: 'model-presets',
-          instanceId: 'default',
-        },
-        targetGeneration: 'srv_gen_1',
-        expectedRevisionId: null,
-        text: JSON.stringify({
-          schemaVersion: 1,
-          tiers: { pro: [], core: [], flash: [], lite: [] },
-        }),
+        key: modelPresetsKey,
+        targetGeneration: srvGen,
+        expectedRevisionId: modelPresetsCurrent.currentRevisionId,
+        ...(modelPresetsReadSet ? { expectedReadSet: modelPresetsReadSet } : {}),
+        text: modelPresetsText,
         remove: false,
         reason: 'Seed unused model-presets',
       });
+      const internalRolesText = JSON.stringify({ schemaVersion: 1, profiles: [] });
+      const internalRolesCurrent = await inst1.client.operations['config.read']({
+        key: internalRolesKey,
+      });
+      const internalRolesValidated = await inst1.client.operations['config.validate']({
+        key: internalRolesKey,
+        expectedRevisionId: internalRolesCurrent.currentRevisionId,
+        text: internalRolesText,
+        remove: false,
+      });
+      const internalRolesReadSet = selectReviewedWriteReadSet(
+        internalRolesCurrent.readSet,
+        internalRolesValidated
+      );
       await inst1.client.operations['config.apply']({
         requestId: randomUUID(),
-        key: {
-          scopeKind: 'server',
-          ownerId: 'server',
-          kind: 'internal-roles',
-          instanceId: 'default',
-        },
-        targetGeneration: 'srv_gen_1',
-        expectedRevisionId: null,
-        text: JSON.stringify({ schemaVersion: 1, profiles: [] }),
+        key: internalRolesKey,
+        targetGeneration: srvGen,
+        expectedRevisionId: internalRolesCurrent.currentRevisionId,
+        ...(internalRolesReadSet ? { expectedReadSet: internalRolesReadSet } : {}),
+        text: internalRolesText,
         remove: false,
         reason: 'Seed unused internal-roles',
       });
       const agentUsedRev = await inst1.client.operations['config.apply']({
         requestId: randomUUID(),
         key: { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'agent_used' },
-        targetGeneration: 'srv_gen_1',
+        targetGeneration: srvGen,
         expectedRevisionId: null,
         text: JSON.stringify(makeAgentDoc('agent_used', 'Used Agent')),
         remove: false,
@@ -1189,7 +1250,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       await inst1.client.operations['config.apply']({
         requestId: randomUUID(),
         key: { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'agent_unused' },
-        targetGeneration: 'srv_gen_1',
+        targetGeneration: srvGen,
         expectedRevisionId: null,
         text: JSON.stringify(makeAgentDoc('agent_unused', 'Unused Agent')),
         remove: false,
@@ -1206,7 +1267,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const wsUsedRev1 = await inst1.client.operations['config.apply']({
         requestId: randomUUID(),
         key: wsUsedKey,
-        targetGeneration: 'gen_1',
+        targetGeneration: wsUsedInitial.targetGeneration,
         expectedRevisionId: wsUsedInitial.currentRevisionId,
         text: JSON.stringify({
           schemaVersion: 2,
@@ -1228,7 +1289,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       await inst1.client.operations['config.apply']({
         requestId: randomUUID(),
         key: wsOtherKey,
-        targetGeneration: 'gen_1',
+        targetGeneration: wsOtherInitial.targetGeneration,
         expectedRevisionId: wsOtherInitial.currentRevisionId,
         text: JSON.stringify({
           schemaVersion: 2,
@@ -1239,16 +1300,18 @@ describe('S2 real client end-to-end configuration publication, activation bounda
         remove: false,
         reason: 'Configure unused wsOther',
       });
+      const userPrefsKey = {
+        scopeKind: 'user' as const,
+        ownerId: localUserId,
+        kind: 'user.preferences' as const,
+        instanceId: 'default',
+      };
+      const userPrefsInitial = await inst1.client.operations['config.read']({ key: userPrefsKey });
       const userPrefsRev = await inst1.client.operations['config.apply']({
         requestId: randomUUID(),
-        key: {
-          scopeKind: 'user',
-          ownerId: localUserId,
-          kind: 'user.preferences',
-          instanceId: 'default',
-        },
-        targetGeneration: 'usr_gen_1',
-        expectedRevisionId: null,
+        key: userPrefsKey,
+        targetGeneration: userPrefsInitial.targetGeneration,
+        expectedRevisionId: userPrefsInitial.currentRevisionId,
         text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
         remove: false,
         reason: 'Configure triggering user preferences',
@@ -1363,7 +1426,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const wsUsedRev2 = await inst1.client.operations['config.apply']({
         requestId: randomUUID(),
         key: wsUsedKey,
-        targetGeneration: 'gen_1',
+        targetGeneration: wsUsedInitial.targetGeneration,
         expectedRevisionId: wsUsedRev1.revisionId,
         text: JSON.stringify({
           schemaVersion: 2,
@@ -1386,7 +1449,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
           kind: 'provider',
           instanceId: 'provider_used',
         },
-        targetGeneration: 'srv_gen_1',
+        targetGeneration: srvGen,
         expectedRevisionId: providerUsedRev1.revisionId,
         text: JSON.stringify(makeProviderDoc('provider_used', 'Used Provider v2', 'gpt-used-1')),
         remove: false,
@@ -1577,7 +1640,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const wsRev1 = await client.operations['config.apply']({
         requestId: randomUUID(),
         key: wsKey,
-        targetGeneration: 'gen_1',
+        targetGeneration: wsInitial.targetGeneration,
         expectedRevisionId: wsInitial.currentRevisionId,
         text: JSON.stringify({
           schemaVersion: 2,
@@ -1588,16 +1651,18 @@ describe('S2 real client end-to-end configuration publication, activation bounda
         remove: false,
         reason: 'Seed ws settings rev1 for automation turn',
       });
+      const srvRuntimeKey = {
+        scopeKind: 'server' as const,
+        ownerId: 'server',
+        kind: 'server.runtime' as const,
+        instanceId: 'default',
+      };
+      const srvInitial = await client.operations['config.read']({ key: srvRuntimeKey });
       const srvRev = await client.operations['config.apply']({
         requestId: randomUUID(),
-        key: {
-          scopeKind: 'server',
-          ownerId: 'server',
-          kind: 'server.runtime',
-          instanceId: 'default',
-        },
-        targetGeneration: 'srv_gen_1',
-        expectedRevisionId: null,
+        key: srvRuntimeKey,
+        targetGeneration: srvInitial.targetGeneration,
+        expectedRevisionId: srvInitial.currentRevisionId,
         text: JSON.stringify({ schemaVersion: 1, security: { pauseAgentWork: false } }),
         remove: false,
         reason: 'Seed server.runtime for automation turn',
@@ -1841,7 +1906,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const appliedSettings = await client.operations['config.apply']({
         requestId: randomUUID(),
         key: wsSettingsKey,
-        targetGeneration: 'gen_2',
+        targetGeneration: initial.targetGeneration,
         expectedRevisionId: initial.currentRevisionId,
         text: JSON.stringify({
           schemaVersion: 2,
@@ -1893,24 +1958,27 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       });
 
       // Channel refusal SQL helper: null/unreadable replaced DB fails closed to 'unreadable' and keeps refusal in staged SQLite!
-      expect(readReplacedWorkspaceChannelsStateInSql(null, ws.id)).toBe('unreadable');
-      const stagedMem = new Database(':memory:');
+      const stagedFixture = createStorageFixture([localUserId]);
+      const stagedWsId = stagedFixture.workspaceId;
+      const stagedWsSettingsKey = {
+        scopeKind: 'workspace' as const,
+        ownerId: stagedWsId,
+        kind: 'workspace.settings' as const,
+        instanceId: 'default',
+      };
+      expect(readReplacedWorkspaceChannelsStateInSql(null, stagedWsId)).toBe('unreadable');
       try {
-        stagedMem.exec(
-          `CREATE TABLE audit_events (workspace_id TEXT, action TEXT, summary TEXT, resource_revision INTEGER);`
-        );
         const stagedSql: ConfigSqlHandle = {
           get: <T = Record<string, unknown>>(s: string, ...p: unknown[]) =>
-            stagedMem.prepare(s).get(...p) as T | undefined,
+            stagedFixture.workspace.prepare(s).get(...p) as T | undefined,
           all: <T = Record<string, unknown>>(s: string, ...p: unknown[]) =>
-            stagedMem.prepare(s).all(...p) as T[],
+            stagedFixture.workspace.prepare(s).all(...p) as T[],
           run: (s: string, ...p: unknown[]) => ({
-            changes: stagedMem.prepare(s).run(...p).changes,
+            changes: stagedFixture.workspace.prepare(s).run(...p).changes,
           }),
         };
-        ensureConfigSpineSchema(stagedSql, 'workspace');
         initializeConfigRevisionInTx(stagedSql, workspaceSettingsKindDescriptor, {
-          key: wsSettingsKey,
+          key: stagedWsSettingsKey,
           origin: 'shipped-defaults',
           document: {
             schemaVersion: 2,
@@ -1923,33 +1991,49 @@ describe('S2 real client end-to-end configuration publication, activation bounda
           publishedAt: '2026-12-28T09:00:00.000Z',
           targetGeneration: '1',
         });
-        expect(readReplacedWorkspaceChannelsStateInSql(stagedSql, ws.id)).toBe('on');
+        expect(readReplacedWorkspaceChannelsStateInSql(stagedSql, stagedWsId)).toBe('on');
 
         let auditHookCalled = false;
-        const kept = keepChannelRefusalInSql({
-          stagedTx: stagedSql,
-          workspaceId: ws.id,
-          targetGeneration: '2',
-          actor: { kind: 'user', id: localUserId },
+        const keepRefusalAudit = prepareAuditEvent({
+          workspaceId: stagedWsId,
+          action: 'workspace.channels.keep-refusal',
+          category: 'command',
+          actor: WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
           requestId: 'req_keep_unreadable',
-          decisionId: 'dec_keep_unreadable',
-          auditEventId: 'aud_keep_unreadable',
-          publishedAt: '2026-12-28T10:00:00.000Z',
-          replacedState: {
-            channels: readReplacedWorkspaceChannelsStateInSql(null, ws.id),
-            hasOpenRefusal: false,
-            liveBlocked: false,
-          },
-          onRecordKeepRefusalAudit: () => {
-            auditHookCalled = true;
-          },
+          outcome: 'succeeded',
+          resource: `workspace:${stagedWsId}`,
+          severity: 'info',
+          now: new Date('2026-12-28T10:00:00.000Z'),
+          summary:
+            'The backup allowed Channels. The restored Workspace refuses them, because the replaced one could not be read.',
         });
+        const kept = controlStoreFor(stagedFixture.workspace).write((tx) =>
+          keepChannelRefusalInSql({
+            stagedTx: stagedSql,
+            workspaceId: stagedWsId,
+            targetGeneration: '2',
+            actor: { kind: 'user', id: localUserId },
+            requestId: 'req_keep_unreadable',
+            decisionId: null,
+            auditEventId: keepRefusalAudit.id,
+            publishedAt: '2026-12-28T10:00:00.000Z',
+            replacedState: {
+              channels: readReplacedWorkspaceChannelsStateInSql(null, stagedWsId),
+              hasOpenRefusal: false,
+              liveBlocked: false,
+            },
+            onRecordKeepRefusalAudit: () => {
+              appendAuditEvent(tx, keepRefusalAudit);
+              auditHookCalled = true;
+            },
+          })
+        );
         expect(kept.addedRefusal).toBe(true);
         expect(kept.revisionId).toBeTruthy();
         expect(auditHookCalled).toBe(true);
-        expect(readReplacedWorkspaceChannelsStateInSql(stagedSql, ws.id)).toBe('off');
+        expect(readReplacedWorkspaceChannelsStateInSql(stagedSql, stagedWsId)).toBe('off');
       } finally {
-        stagedMem.close();
+        await stagedFixture.close();
       }
     } finally {
       vault.lock();

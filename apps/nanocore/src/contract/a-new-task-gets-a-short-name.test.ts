@@ -1,10 +1,15 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
-import { type Core, disposeCores, ok } from '../test-support/core-process.js';
+import {
+  applyStandingConfig,
+  type Core,
+  disposeCores,
+  ok,
+  readStandingConfig,
+  startCore,
+} from '../test-support/core-process.js';
 import { dispatchFor, openGoal, patient } from '../test-support/goal-work.js';
 import {
   type ModelProvider,
@@ -17,7 +22,6 @@ import {
   eventually,
   openWorkers,
   seedWorkers,
-  WORKER_AGENT,
   type WorkerSeed,
 } from '../test-support/outside-host.js';
 
@@ -44,7 +48,34 @@ function titleWords({ body }: ModelRequest): string | null {
 }
 const asked = () => provider.requests.flatMap((request) => titleWords(request) ?? []);
 
-const gatewayOf = (dataRoot: string) => join(dataRoot, 'config', 'gateway.jsonc');
+const GATEWAY_KEY = {
+  scopeKind: 'server' as const,
+  ownerId: 'server',
+  kind: 'gateway',
+  instanceId: 'default',
+};
+
+async function setTitleModel(core: Core, titleLogicalModelId?: string): Promise<void> {
+  const current = await readStandingConfig(core, seed.team.administrator.session, GATEWAY_KEY);
+  if (!current.currentRevisionId || !current.document) {
+    throw new Error('Expected selected Server Gateway configuration.');
+  }
+  const { titleLogicalModelId: _previous, ...withoutTitleModel } = current.document;
+  const nextDocument =
+    titleLogicalModelId === undefined
+      ? withoutTitleModel
+      : { ...withoutTitleModel, titleLogicalModelId };
+  await applyStandingConfig(
+    core,
+    seed.team.administrator.session,
+    GATEWAY_KEY,
+    nextDocument,
+    current,
+    titleLogicalModelId === undefined
+      ? 'Clear gateway titleLogicalModelId for short-name fallback test.'
+      : `Set gateway titleLogicalModelId to ${titleLogicalModelId} for short-name test.`
+  );
+}
 
 beforeAll(async () => {
   provider = await startModelProvider((request) => {
@@ -52,14 +83,14 @@ beforeAll(async () => {
     return words === null ? { text: 'Understood.' } : title(words);
   });
   seed = await seedWorkers(provider);
-  const { dataRoot, administrator, workspaceId } = seed.team;
+  const { dataRoot, administrator } = seed.team;
   await arrangeConversationPolicy(dataRoot, administrator.userId);
-  const workspace = join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc');
-  const config = JSON.parse(await readFile(workspace, 'utf8'));
-  config.workspace.defaultAgentId = WORKER_AGENT;
-  await writeFile(workspace, JSON.stringify(config));
-  const gateway = JSON.parse(await readFile(gatewayOf(dataRoot), 'utf8'));
-  await writeFile(gatewayOf(dataRoot), JSON.stringify({ ...gateway, titleLogicalModelId: 'core' }));
+  const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  try {
+    await setTitleModel(core, 'core');
+  } finally {
+    await core.stop();
+  }
 }, 300_000);
 afterAll(async () => {
   await disposeCores();
@@ -137,13 +168,8 @@ describe('the Thread of new work', () => {
     'keeps its first words when %s, and the work goes on',
     async (_, reply, chosen) => {
       title = reply;
-      const { core, host } = await openWorkers(seed, async (dataRoot) => {
-        if (chosen) return;
-        const { titleLogicalModelId: _id, ...gateway } = JSON.parse(
-          await readFile(gatewayOf(dataRoot), 'utf8')
-        );
-        await writeFile(gatewayOf(dataRoot), JSON.stringify(gateway));
-      });
+      const { core, host } = await openWorkers(seed);
+      if (!chosen) await setTitleModel(core);
       const { give, nameOf } = await person(core);
       const before = asked().length;
       const task = await give('Fix the build.\nIt fails on Linux.');

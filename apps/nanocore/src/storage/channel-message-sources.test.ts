@@ -31,7 +31,12 @@ import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
 import { WorkerTaskError } from './file-worker-error.js';
 import { workspaceGenerationPath } from './fs-layout.js';
-import { applyMigrations, applyScopedMigrations, snapshotSqliteToPortableCopy } from './migrate.js';
+import {
+  applyMigrations,
+  applyScopedMigrations,
+  snapshotSqliteToPortableCopy,
+  withStoppedSqliteInspection,
+} from './migrate.js';
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -256,14 +261,11 @@ describe('channel_message_sources storage and backup exclusion (A-STO-30, A-STO-
       earlier: null,
       isHeld: true,
     });
-    const dbCaptured = new Database(backedUpWsPath, { readonly: true });
-    try {
+    withStoppedSqliteInspection(backedUpWsPath, (dbCaptured) => {
       expect(
         dbCaptured.prepare('SELECT COUNT(*) AS count FROM channel_message_sources').get()
       ).toEqual({ count: 1 });
-    } finally {
-      dbCaptured.close();
-    }
+    });
     const { checkedFiles } = await sealDataRootBackup({
       backupRoot,
       backupId,
@@ -271,14 +273,11 @@ describe('channel_message_sources storage and backup exclusion (A-STO-30, A-STO-
       captured,
     });
     expect((await verifyDataRootBackup(backupRoot)).checkedFiles).toEqual(checkedFiles);
-    const db3 = new Database(backedUpWsPath, { readonly: true });
-    try {
+    withStoppedSqliteInspection(backedUpWsPath, (db3) => {
       expect(db3.prepare('SELECT COUNT(*) AS count FROM channel_message_sources').get()).toEqual({
         count: 0,
       });
-    } finally {
-      db3.close();
-    }
+    });
     expect((await readFile(backedUpWsPath)).includes(Buffer.from(pendingMarker))).toBe(false);
   });
 

@@ -559,14 +559,6 @@ async function seedPredecessorPolicyRoot(
     if (options.withNanoHost) {
       createNanoHostDatabase(coreDb.sqlite, dataRoot);
     }
-    controlStoreFor(coreDb.sqlite).write((tx) => {
-      initializeFreshCoreShippedDefaultsInTx(tx, {
-        deploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
-        auditEventId: requireInstallationAuditIdInTx(tx),
-        publishedAt: new Date().toISOString(),
-        defaults: loadVerifiedShippedCoreDefaults(SOURCE_BUILD_WORKER_IMAGE),
-      });
-    });
   } finally {
     coreDb.sqlite.close();
   }

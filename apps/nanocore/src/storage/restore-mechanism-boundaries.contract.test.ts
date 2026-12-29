@@ -42,7 +42,7 @@ import {
   workspaceGenerationPath,
   workspaceLiveDir,
 } from './fs-layout.js';
-import { applyNativeScopeMigrations } from './migrate.js';
+import { applyNativeScopeMigrations, withStoppedSqliteInspection } from './migrate.js';
 import { createRestoredUserDatabase } from './user-database.js';
 import { WorkspaceCopy } from './workspace-copy.js';
 
@@ -162,18 +162,13 @@ describe('RC9 restore mechanism boundaries and retained format invariants', () =
     // Restore onto a readable copy of the same deployment while the Channel Token is active on both sides.
     const targetRoot = await copyRoot(dataRoot);
     const localBackup = await copyRoot(sourceBackupRoot);
-    {
-      const checkDb = new Database(coreDbPath(targetRoot), { readonly: true });
-      try {
-        expect(
-          checkDb
-            .prepare('SELECT status FROM openkit_access_tokens WHERE token_id = ?')
-            .get(channelTokenId)
-        ).toEqual({ status: 'active' });
-      } finally {
-        checkDb.close();
-      }
-    }
+    withStoppedSqliteInspection(coreDbPath(targetRoot), (checkDb) => {
+      expect(
+        checkDb
+          .prepare('SELECT status FROM openkit_access_tokens WHERE token_id = ?')
+          .get(channelTokenId)
+      ).toEqual({ status: 'active' });
+    });
     const res = await runRestoreCommand('--backup-root', localBackup, '--data-root', targetRoot);
     expect(res.code, res.output).toBe(0);
 
@@ -181,30 +176,25 @@ describe('RC9 restore mechanism boundaries and retained format invariants', () =
     expect(readDataRootLayoutMarker(targetRoot).deploymentId).toBe(originalDeploymentId);
 
     // BEFORE booting Core, the copied Channel Token is already revoked and audited in core.sqlite.
-    {
-      const db = new Database(coreDbPath(targetRoot), { readonly: true });
-      try {
-        expect(
-          db
-            .prepare('SELECT status, revoked_at FROM openkit_access_tokens WHERE token_id = ?')
-            .get(channelTokenId)
-        ).toMatchObject({ status: 'revoked' });
-        const revokeAudit = db
-          .prepare(
-            "SELECT action, resource, actor_json, summary FROM audit_events WHERE action = 'auth.token.revoke' AND resource = ?"
-          )
-          .get(`auth-token:${channelTokenId}`) as
-          | { action: string; resource: string; actor_json: string; summary: string }
-          | undefined;
-        expect(revokeAudit).toBeDefined();
-        expect(JSON.parse(revokeAudit!.actor_json)).toMatchObject({
-          kind: 'system',
-          id: 'openkit-restore',
-        });
-      } finally {
-        db.close();
-      }
-    }
+    withStoppedSqliteInspection(coreDbPath(targetRoot), (db) => {
+      expect(
+        db
+          .prepare('SELECT status, revoked_at FROM openkit_access_tokens WHERE token_id = ?')
+          .get(channelTokenId)
+      ).toMatchObject({ status: 'revoked' });
+      const revokeAudit = db
+        .prepare(
+          "SELECT action, resource, actor_json, summary FROM audit_events WHERE action = 'auth.token.revoke' AND resource = ?"
+        )
+        .get(`auth-token:${channelTokenId}`) as
+        | { action: string; resource: string; actor_json: string; summary: string }
+        | undefined;
+      expect(revokeAudit).toBeDefined();
+      expect(JSON.parse(revokeAudit!.actor_json)).toMatchObject({
+        kind: 'system',
+        id: 'openkit-restore',
+      });
+    });
 
     // Booted Core refuses the copied Channel credential with 401.
     const booted = await startCore({ dataRoot: targetRoot, mode: 'server', identified: true });

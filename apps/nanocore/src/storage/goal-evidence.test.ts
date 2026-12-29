@@ -15,7 +15,11 @@ import { endTurn, recordTurn } from '../history/work-history-writes.js';
 import { contentMount } from './content-body.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  type StorageFixture,
+  seedFixtureUsers,
+} from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const USER_ID = 'usr_00000000-0000-7000-8000-000000000201';
@@ -29,6 +33,7 @@ describe('Finding 11: Artifact inputs must match the cited delivery and verdict'
 
   beforeEach(() => {
     fixture = createStorageFixture([USER_ID]);
+    seedFixtureUsers(fixture);
   });
 
   afterEach(() => {

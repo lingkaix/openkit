@@ -436,14 +436,28 @@ describe('storage that is lost or unreadable', () => {
           ({ reference }: { reference: { objectId: string } }) => reference.objectId
         )
       ).toEqual(['harbour']);
-      const audit = ok(
-        await core.call('audit.server-list', { limit: 20 }, team.administrator.session)
+      const serverAuditEvents: Array<{ readonly action: string }> = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < 20; page += 1) {
+        const audit = ok(
+          await core.call(
+            'audit.server-list',
+            cursor ? { limit: 50, cursor } : { limit: 50 },
+            team.administrator.session
+          )
+        );
+        serverAuditEvents.push(...audit.auditEvents);
+        if (
+          serverAuditEvents.some((event) => event.action === 'knowledge.proposal.decide') ||
+          !audit.nextCursor
+        ) {
+          break;
+        }
+        cursor = audit.nextCursor;
+      }
+      expect(serverAuditEvents.some((event) => event.action === 'knowledge.proposal.decide')).toBe(
+        true
       );
-      expect(
-        audit.auditEvents.some(
-          (event: { action: string }) => event.action === 'knowledge.proposal.decide'
-        )
-      ).toBe(true);
       await core.stop();
     }
   );

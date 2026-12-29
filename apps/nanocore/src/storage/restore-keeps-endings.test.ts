@@ -8,7 +8,6 @@ import { PolicyDocumentV1Schema } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { copyFileForCut, removePrivateTree } from '@openkit/storage';
 import Database from 'better-sqlite3';
-import { parse as parseJsonc } from 'jsonc-parser';
 import ts from 'typescript6';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { runOpenKitOperatorCli } from '../auth/admin-recovery.js';
@@ -19,11 +18,9 @@ import * as revisions from '../policy/policy-revision-sql.js';
 import { publishServerPolicy } from '../test-support/conversation-policy.js';
 import {
   type Core,
-  configuredCorePorts,
   copyRoot,
   disposeCores,
   fixtureRoot,
-  freePort,
   joinWorkspace,
   ok,
   openSession,
@@ -36,6 +33,7 @@ import {
   WEB_ORIGIN,
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
+import { configureHost } from '../test-support/outside-host.js';
 import { placeVaultKey } from '../test-support/stored-credentials.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { DATA_ROOT_BACKUP_MANIFEST_FILE } from '../workspace/data-root-backup.js';
@@ -240,42 +238,10 @@ function callBound(
   return core.call(operation, { ...input, requestId }, caller, requestId);
 }
 
-/** Configures NanoHost transport slots in server.jsonc so nanohost.enroll and decommission run end-to-end. */
-async function configureNanoHostSlots(dataRoot: string): Promise<void> {
-  const port = await freePort(await configuredCorePorts(dataRoot));
-  const slots = join(dirname(dataRoot), `host-credentials-${randomUUID().slice(0, 8)}`);
-  await mkdir(slots, { recursive: true });
-  const { deploymentId } = JSON.parse(
-    await readFile(join(dataRoot, 'server', 'layout.json'), 'utf8')
-  ) as { deploymentId: string };
-  const configPath = join(dataRoot, 'config', 'server.jsonc');
-  const authored = parseJsonc(await readFile(configPath, 'utf8')) as Record<string, unknown>;
-  await writeFile(
-    configPath,
-    JSON.stringify(
-      {
-        ...authored,
-        nanohost: {
-          bind: { host: '127.0.0.1', port },
-          credentialRef: 'nanohost-transport:restore-endings-test',
-          credentialSlots: {
-            A: { secretPath: join(slots, 'A.token'), companionPath: join(slots, 'A.meta') },
-            B: { secretPath: join(slots, 'B.token'), companionPath: join(slots, 'B.meta') },
-          },
-          deploymentId,
-          identityId: 'stand-in-host',
-          rendezvousUrl: `http://127.0.0.1:${port}`,
-        },
-      },
-      null,
-      2
-    )
-  );
-}
-
 beforeAll(async () => {
   const team = await seedTeam();
-  await configureNanoHostSlots(team.dataRoot);
+  const slots = join(dirname(team.dataRoot), `host-credentials-${randomUUID().slice(0, 8)}`);
+  await configureHost(team.dataRoot, slots);
   const vaultKeyPath = await placeVaultKey(team.dataRoot);
   let core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
 
@@ -655,7 +621,7 @@ describe('whole-deployment restore preserves access endings', () => {
       },
       catalog: {
         status: 'invoked',
-        ownerSymbol: 'disableCatalogToolsOnRestore',
+        ownerSymbol: 'disableSupplyToolsOnRestoreInTx',
       },
       'permission and audit history': {
         status: 'invoked',
@@ -680,11 +646,15 @@ describe('whole-deployment restore preserves access endings', () => {
     );
     const workspaceCalls = workspaceRestoreCalls(endingsSource);
     const withoutCatalog = endingsSource.replace(
-      'const disabledWsTargets = disableCatalogToolsOnRestore(',
+      'const disabledWsTargets = disableSupplyToolsOnRestoreInTx(',
       'const disabledWsTargets = omitted('
     );
-    expect(withoutCatalog).toContain('const disabledServerTargets = disableCatalogToolsOnRestore(');
-    expect(workspaceRestoreCalls(withoutCatalog).has('disableCatalogToolsOnRestore')).toBe(false);
+    expect(withoutCatalog).toContain(
+      'const disabledServerTargets = disableSupplyToolsOnRestoreInTx('
+    );
+    expect(workspaceRestoreCalls(withoutCatalog).has('disableSupplyToolsOnRestoreInTx')).toBe(
+      false
+    );
     const missingWorkspaceFamilies: string[] = [];
     for (const family of WORKSPACE_RECORDS) {
       if (!family.restore) continue;
@@ -2110,8 +2080,12 @@ describe('restore inspection at the command boundary', () => {
       damagePolicy(root, workspaceScope(), (update) => {
         update('policy_revision_statement_actions', 'item_ordinal=9', 1);
       });
-    else if (kind === 'server') await writeFile(join(root, 'config', 'server.jsonc'), '{');
-    else {
+    else if (kind === 'server') {
+      // write-time-exception: damage-class setup corrupts active Server Policy digest in SQLite
+      damagePolicy(root, serverScope, (update) => {
+        update('policy_revisions', 'content_digest=?', 1, `sha256:${'0'.repeat(64)}`);
+      });
+    } else {
       const db = new Database(coreDbPath(root));
       try {
         if (kind === 'table') db.prepare('ALTER TABLE users RENAME TO missing_users').run();

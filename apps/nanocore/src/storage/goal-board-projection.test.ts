@@ -26,7 +26,11 @@ import { contentMount, storeContentBody } from './content-body.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import type { StorageReadTx } from './core-write-operation-table.js';
 import { CORE_CALLER, type UserStorageCaller } from './storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  type StorageFixture,
+  seedFixtureUsers,
+} from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
 function readTxOf(db: StorageFixture['workspace']): StorageReadTx {
@@ -48,6 +52,7 @@ describe('Uniform Goal board, Workspace-wide write boundary, and unavailable att
 
   beforeEach(() => {
     fixture = createStorageFixture([OWNER_ID, MEMBER_ID, ADMIN_ID]);
+    seedFixtureUsers(fixture);
   });
 
   afterEach(() => {

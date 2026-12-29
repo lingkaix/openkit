@@ -1,8 +1,9 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { chmod, writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
+import { policyDigest } from '@openkit/protocol/digest';
 import { hashPassword } from 'better-auth/crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { readBetterAuthOffMain, writeBetterAuthOffMain } from '../auth/identity-storage.js';
@@ -35,8 +36,34 @@ let ids: Record<Name, string>;
 /** A complete backup, and its stopped deployment, which changed after the backup. */
 let made: { readonly dataRoot: string; readonly backupRoot: string };
 
-const configOf = (dataRoot: string, name: Name) =>
-  join(dataRoot, 'workspaces', ids[name], 'config');
+/** Corrupts the stored initial Workspace Policy digest bytes in the stopped Workspace database so restore requires acceptance for that Policy owner alone. */
+async function corruptWorkspacePolicy(dataRoot: string, workspaceId: string): Promise<void> {
+  const digest = policyDigest({ schemaVersion: 1, statements: [] });
+  const needle = Buffer.from(digest, 'ascii');
+  const damaged = Buffer.from(`${digest.slice(0, -1)}${digest.endsWith('0') ? '1' : '0'}`, 'ascii');
+  const databases = (await walkLiveTree(dataRoot)).filter(
+    ({ kind, path }) =>
+      kind === 'file' && path.includes(`/${workspaceId}/db/`) && path.endsWith('.sqlite')
+  );
+  expect(databases.length).toBeGreaterThan(0);
+  let replaced = 0;
+  for (const { path } of databases) {
+    const bytes = await readFile(path);
+    let offset = 0;
+    let changed = false;
+    while (true) {
+      const at = bytes.indexOf(needle, offset);
+      if (at < 0) break;
+      damaged.copy(bytes, at);
+      changed = true;
+      replaced += 1;
+      offset = at + needle.length;
+    }
+    if (changed) await writeFile(path, bytes); // write-time-exception: damage-class setup corrupts stored Workspace Policy digest bytes in stopped SQLite file
+  }
+  expect(replaced).toBeGreaterThan(0);
+}
+
 const choose = (core: Core, name: Name, channels: 'on' | 'off') =>
   core.call('workspace.update', { workspaceId: ids[name], channels }, owner.session);
 
@@ -54,13 +81,6 @@ beforeAll(async () => {
   ok(await choose(core, 'Refused', 'off'));
   ok(await choose(core, 'Refused in the backup', 'on'));
   ok(await choose(core, 'Refused and deleted', 'off'));
-  const config = configOf(core.dataRoot, 'Asked to refuse');
-  await chmod(config, 0o500);
-  try {
-    expect((await choose(core, 'Asked to refuse', 'off')).status).toBe(409);
-  } finally {
-    await chmod(config, 0o700);
-  }
   const workspaceId = ids['Refused and deleted'];
   ok(await core.call('workspace.archive', { workspaceId }, owner.session));
   const { items } = ok(await core.call('workspace.list', {}, owner.session));
@@ -171,7 +191,7 @@ describe('the restore of a whole deployment from a backup', () => {
 
   it('requires acceptance of the unreadable Workspace Policy before using the saved Channel settings', async () => {
     const dataRoot = await copyRoot(made.dataRoot);
-    await writeFile(join(configOf(dataRoot, 'Allowed'), 'workspace.jsonc'), 'not settings');
+    await corruptWorkspacePolicy(dataRoot, ids.Allowed);
     const owners = `workspace-policy:${ids.Allowed}`;
     expect((await restore(dataRoot)).output).toContain(`--allow-backup-access-for ${owners}`);
     const { notices, refused, recorded } = await restore(
@@ -185,15 +205,14 @@ describe('the restore of a whole deployment from a backup', () => {
 
   it('requires acceptance for both damaged owners and restores the saved Channel settings', async () => {
     const dataRoot = await copyRoot(made.dataRoot);
-    // The request to refuse was only in this database.
     const databases = (await walkLiveTree(dataRoot)).filter(
       ({ kind, path }) => kind === 'file' && path.includes(`/${ids['Asked to refuse']}/db/`)
     );
     expect(databases.length).toBeGreaterThan(0);
     for (const { path } of databases) await writeFile(path, 'not a database');
-    // Workspace Policy in SQLite is damaged when the database is unreadable, while a damaged
-    // Workspace configuration file makes that Workspace's Policy unreadable without damaging its DB.
-    await writeFile(join(configOf(dataRoot, 'Refused'), 'workspace.jsonc'), 'not settings');
+    // Corrupting only the Policy revision in SQLite makes that Workspace's Policy unreadable
+    // while keeping the Workspace database itself readable.
+    await corruptWorkspacePolicy(dataRoot, ids.Refused);
 
     const owners = [
       `workspace:${ids['Asked to refuse']}`,

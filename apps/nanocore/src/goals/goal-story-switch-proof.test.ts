@@ -1,7 +1,5 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { CONVERSATION_FILE_MEDIA_TYPE } from '@openkit/app-api-schemas';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
@@ -113,12 +111,8 @@ let seed: WorkerSeed;
 beforeAll(async () => {
   provider = await startModelProvider();
   seed = await seedWorkers(provider);
-  const { dataRoot, administrator, workspaceId } = seed.team;
+  const { dataRoot, administrator } = seed.team;
   await arrangeConversationPolicy(dataRoot, administrator.userId);
-  const path = join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc');
-  const config = JSON.parse(await readFile(path, 'utf8'));
-  config.workspace.defaultAgentId = WORKER_AGENT;
-  await writeFile(path, JSON.stringify(config));
 }, 180_000);
 
 afterAll(async () => {

@@ -33,7 +33,6 @@ import {
   type OutsideHost,
   openWorkers,
   seedWorkers,
-  WORKER_AGENT,
   type WorkerSeed,
   type WorkerTurn,
 } from '../test-support/outside-host.js';
@@ -54,12 +53,8 @@ beforeAll(async () => {
   provider = await startModelProvider();
   provider.answer = () => ({ text: 'I have read it.' });
   seed = await seedWorkers(provider);
-  const { dataRoot, administrator, workspaceId } = seed.team;
+  const { dataRoot, administrator } = seed.team;
   await arrangeConversationPolicy(dataRoot, administrator.userId);
-  const path = join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc');
-  const config = JSON.parse(await readFile(path, 'utf8'));
-  config.workspace.defaultAgentId = WORKER_AGENT;
-  await writeFile(path, JSON.stringify(config));
 });
 afterAll(async () => {
   await disposeCores();

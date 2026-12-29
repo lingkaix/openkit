@@ -205,12 +205,9 @@ async function openWorkspaceFixture() {
 function corruptLiveMaskDigest(dbPath: string): void {
   const sqlite = new Database(dbPath);
   try {
-    sqlite.pragma('ignore_check_constraints = ON');
     sqlite.exec('DROP TRIGGER IF EXISTS notebook_suppressions_lift_only');
-    expect(
-      sqlite.prepare("UPDATE notebook_suppressions SET page_digest = 'corrupt-digest'").run()
-        .changes
-    ).toBe(1);
+    sqlite.prepare('UPDATE notebook_suppressions SET source_references_json = \'[""]\'').run(); // write-time-exception: damage-class setup corrupts a Knowledge mask payload inside valid SQLite CHECK bounds so per-family decoding reports 'Knowledge masks'
+    expect(sqlite.prepare('SELECT changes() AS count').get()).toEqual({ count: 1 });
   } finally {
     sqlite.close();
   }

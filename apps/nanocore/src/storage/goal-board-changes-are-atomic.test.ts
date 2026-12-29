@@ -11,7 +11,11 @@ import { listThreadItems, workspaceHistory } from '../history/work-history.js';
 import { contentMount } from './content-body.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  type StorageFixture,
+  seedFixtureUsers,
+} from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
 // A-FLT-57, A-STO-12: observe only the Goal owner's commands and projections.
@@ -19,6 +23,7 @@ const userId = 'usr_00000000-0000-7000-8000-000000000001';
 let fixture: StorageFixture;
 beforeEach(() => {
   fixture = createStorageFixture([userId]);
+  seedFixtureUsers(fixture);
 });
 afterEach(() => fixture.close());
 

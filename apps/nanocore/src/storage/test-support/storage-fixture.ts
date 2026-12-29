@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
+import { applyControlBetterAuthInTx } from '../../auth/better-auth-native.js';
 import {
   EMPTY_COMPILED_SERVER_POLICY,
   registerLoadedServerPolicy,
@@ -35,6 +36,44 @@ function openBaseline(path: string, family: 'core' | 'user' | 'workspace'): Data
   // The arrangement handle shares the file with Core's storage workers; wait for their write locks.
   sqlite.pragma('busy_timeout = 5000');
   return sqlite;
+}
+
+/** Seeds active canonical Users for the fixture's members through the Better Auth owner interface. */
+export function seedFixtureUsers(
+  fixture: StorageFixture,
+  memberIds: readonly string[] = fixture.memberIds
+): void {
+  const core = new Database(fixture.core.name, { fileMustExist: true });
+  try {
+    const createdAt = new Date(TIME);
+    controlStoreFor(core).write((tx) => {
+      for (const [index, memberId] of [...new Set(memberIds)].entries()) {
+        applyControlBetterAuthInTx(
+          tx,
+          {
+            kind: 'human-create',
+            requireBootstrap: false,
+            record: {
+              id: memberId,
+              displayName: index === 0 ? 'Owner' : `Member ${index}`,
+              email: `${memberId.toLowerCase()}@example.test`,
+              emailVerified: false,
+              image: null,
+              createdAt,
+              updatedAt: createdAt,
+              kind: 'human',
+              lastSeenAt: null,
+              status: 'active',
+              disabledAt: null,
+            },
+          },
+          createdAt
+        );
+      }
+    });
+  } finally {
+    core.close();
+  }
 }
 
 /** Initializes both scopes after the Users exist. Keep the fixture's arrangement handles separate. */
