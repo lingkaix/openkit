@@ -86,6 +86,10 @@ import {
   type ResolvedBootConfig,
 } from './boot-config.js';
 import { type CommittedConfigRevisionRef, configEntityRefKey } from './config-spine-contract.js';
+import type {
+  PinnedTurnConfigBlockCode,
+  PinnedTurnConfigResolution,
+} from './config-turn-continuity.js';
 import { parseJsoncObject } from './jsonc.js';
 import { BootConfigError, type CoreMode } from './mode.js';
 import { parseModelCatalogFromText } from './model-catalog.js';
@@ -3430,6 +3434,112 @@ function redactSemanticSecrets(value: unknown, key = ''): unknown {
  */
 function isSecretKey(key: string): boolean {
   return /apiKey|token|secret|clientSecret|auth/i.test(key);
+}
+
+/** Single closed outcome when projecting a Turn's pinned config refs onto an isolated snapshot. */
+export type PinnedTurnConfigSnapshotResult =
+  | { readonly kind: 'snapshot'; readonly snapshot: RuntimeConfigSnapshot }
+  | {
+      readonly kind: 'blocked';
+      readonly code: PinnedTurnConfigBlockCode;
+      readonly message: string;
+      readonly cause?: unknown;
+    };
+
+/**
+ * Single authoritative projection from a `PinnedTurnConfigResolution` onto an isolated
+ * `RuntimeConfigSnapshot`, shared by Worker queue claim (`begin`) and Worker placement/launch.
+ * Never substitutes live settings for missing, blocked, or unreadable references on an S2 root,
+ * and clears unpinned `workspace.data-sources` and `user.preferences` so later live edits cannot
+ * leak into an already-admitted Turn.
+ */
+export function projectPinnedTurnConfigSnapshot(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly responsibleUserId: string | null | undefined;
+  readonly liveSnapshot: RuntimeConfigSnapshot;
+  readonly hasActiveS2Config: boolean;
+  readonly resolution: PinnedTurnConfigResolution;
+}): PinnedTurnConfigSnapshotResult {
+  const { dataRoot, workspaceId, responsibleUserId, liveSnapshot, hasActiveS2Config, resolution } =
+    input;
+  if (resolution.kind === 'blocked') {
+    return { kind: 'blocked', code: resolution.code, message: resolution.message };
+  }
+  if (resolution.kind === 'unpinned') {
+    if (hasActiveS2Config) {
+      return {
+        kind: 'blocked',
+        code: 'turn_config_ref_missing',
+        message:
+          'Turn has no stored configuration references on a current-format Data Root and cannot substitute live settings.',
+      };
+    }
+    return { kind: 'snapshot', snapshot: liveSnapshot };
+  }
+
+  const overlayManager = createRuntimeConfigManager({
+    dataRoot,
+    initialSnapshot: liveSnapshot,
+    s2ConfigActive: true,
+  });
+  const hasPinnedDataSources = resolution.refs.some(
+    (ref) =>
+      ref.key.scopeKind === 'workspace' &&
+      ref.key.ownerId === workspaceId &&
+      ref.key.kind === 'workspace.data-sources' &&
+      ref.key.instanceId === 'default'
+  );
+  const hasPinnedUserPreferences =
+    typeof responsibleUserId === 'string' &&
+    responsibleUserId.length > 0 &&
+    resolution.refs.some(
+      (ref) =>
+        ref.key.scopeKind === 'user' &&
+        ref.key.ownerId === responsibleUserId &&
+        ref.key.kind === 'user.preferences' &&
+        ref.key.instanceId === 'default'
+    );
+  try {
+    // A pinned Turn with no stored workspace.data-sources reference had no data sources at
+    // admission; clear the overlay catalog so a repository added later in live B cannot leak.
+    if (!hasPinnedDataSources) {
+      overlayManager.publishCommittedConfigRevision(
+        {
+          scopeKind: 'workspace',
+          ownerId: workspaceId,
+          kind: 'workspace.data-sources',
+          instanceId: 'default',
+        },
+        null,
+        true
+      );
+    }
+    // A pinned Turn with no stored user.preferences reference for its responsible User had no
+    // saved preferences at admission; clear that User's entry in the isolated overlay so
+    // preferences saved while the Turn waited cannot alter its model or profile.
+    if (responsibleUserId && !hasPinnedUserPreferences) {
+      overlayManager.publishCommittedConfigRevision(
+        {
+          scopeKind: 'user',
+          ownerId: responsibleUserId,
+          kind: 'user.preferences',
+          instanceId: 'default',
+        },
+        null,
+        true
+      );
+    }
+    resolution.applyTo(overlayManager);
+  } catch (cause) {
+    return {
+      kind: 'blocked',
+      code: 'turn_config_ref_unreadable',
+      message: 'Pinned configuration revisions could not be projected safely for this Turn.',
+      cause,
+    };
+  }
+  return { kind: 'snapshot', snapshot: overlayManager.current() };
 }
 
 /**

@@ -31,11 +31,13 @@ import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import {
+  createOffMainPinnedTurnConfigReader,
   type PinnedTurnConfigResolution,
   readPinnedTurnConfigOffMain,
+  resolvePinnedTurnConfigRevisions,
 } from '../config/config-turn-continuity.js';
 import {
-  createRuntimeConfigManager,
+  projectPinnedTurnConfigSnapshot,
   type RuntimeConfigManager,
   type RuntimeConfigSnapshot,
 } from '../config/runtime-config.js';
@@ -4061,122 +4063,38 @@ export function createWorkerTurnRunner(deps: {
     }
 
     const liveSnapshot = runtimeConfig.current();
-    let setupSnapshot: RuntimeConfigSnapshot = liveSnapshot;
-    const pinnedResolution = pinnedOutcome.resolution;
-    if (pinnedResolution.kind === 'blocked') {
-      job.queueWait.finish('rejected');
-      await closeUnplacedAttempt(turn, {
-        kind: 'close',
-        attemptId,
-        terminalCause: pinnedResolution.code,
-      });
-      await safeEndTurn(workspaceId, turnId, {
-        outcome: 'failed',
-        completedAt: new Date().toISOString(),
-        error: { code: pinnedResolution.code, message: pinnedResolution.message },
-        requestId: start.requestId,
-      });
-      return;
-    }
     const responsibleUserId = responsibleUserIdForActor(storedTurn.triggerActor);
-    if (pinnedResolution.kind === 'unpinned') {
-      if (runtimeConfig.hasActiveS2Config()) {
-        job.queueWait.finish('rejected');
-        await closeUnplacedAttempt(turn, {
-          kind: 'close',
-          attemptId,
-          terminalCause: 'turn_config_ref_missing',
-        });
-        await safeEndTurn(workspaceId, turnId, {
-          outcome: 'failed',
-          completedAt: new Date().toISOString(),
-          error: {
-            code: 'turn_config_ref_missing',
-            message:
-              'Turn has no stored configuration references on a current-format Data Root and cannot substitute live settings.',
-          },
-          requestId: start.requestId,
-        });
-        return;
-      }
-    } else {
-      const overlayManager = createRuntimeConfigManager({
-        dataRoot,
-        initialSnapshot: liveSnapshot,
-        s2ConfigActive: true,
-      });
-      const hasPinnedDataSources = pinnedResolution.refs.some(
-        (ref) =>
-          ref.key.scopeKind === 'workspace' &&
-          ref.key.ownerId === workspaceId &&
-          ref.key.kind === 'workspace.data-sources' &&
-          ref.key.instanceId === 'default'
-      );
-      const hasPinnedUserPreferences =
-        responsibleUserId !== undefined &&
-        pinnedResolution.refs.some(
-          (ref) =>
-            ref.key.scopeKind === 'user' &&
-            ref.key.ownerId === responsibleUserId &&
-            ref.key.kind === 'user.preferences' &&
-            ref.key.instanceId === 'default'
-        );
-      try {
-        // A pinned Turn with no stored workspace.data-sources reference had no data sources at
-        // admission; clear the overlay catalog so a repository added later in live B cannot leak.
-        if (!hasPinnedDataSources) {
-          overlayManager.publishCommittedConfigRevision(
-            {
-              scopeKind: 'workspace',
-              ownerId: workspaceId,
-              kind: 'workspace.data-sources',
-              instanceId: 'default',
-            },
-            null,
-            true
-          );
-        }
-        // A pinned Turn with no stored user.preferences reference for its responsible User had no
-        // saved preferences at admission; clear that User's entry in the isolated overlay so
-        // preferences saved while the Turn waited cannot alter its model or profile.
-        if (responsibleUserId && !hasPinnedUserPreferences) {
-          overlayManager.publishCommittedConfigRevision(
-            {
-              scopeKind: 'user',
-              ownerId: responsibleUserId,
-              kind: 'user.preferences',
-              instanceId: 'default',
-            },
-            null,
-            true
-          );
-        }
-        pinnedResolution.applyTo(overlayManager);
-      } catch (cause) {
-        logRedactedErrorCause('worker_pinned_config_projection_failed', cause, {
+    const projected = projectPinnedTurnConfigSnapshot({
+      dataRoot,
+      workspaceId,
+      responsibleUserId,
+      liveSnapshot,
+      hasActiveS2Config: runtimeConfig.hasActiveS2Config(),
+      resolution: pinnedOutcome.resolution,
+    });
+    if (projected.kind === 'blocked') {
+      if (projected.cause !== undefined) {
+        logRedactedErrorCause('worker_pinned_config_projection_failed', projected.cause, {
           workspaceId,
           threadId,
           turnId,
         });
-        job.queueWait.finish('rejected');
-        await closeUnplacedAttempt(turn, {
-          kind: 'close',
-          attemptId,
-          terminalCause: 'turn_config_ref_unreadable',
-        });
-        await safeEndTurn(workspaceId, turnId, {
-          outcome: 'failed',
-          completedAt: new Date().toISOString(),
-          error: {
-            code: 'turn_config_ref_unreadable',
-            message: 'Pinned configuration revisions could not be projected safely for this Turn.',
-          },
-          requestId: start.requestId,
-        });
-        return;
       }
-      setupSnapshot = overlayManager.current();
+      job.queueWait.finish('rejected');
+      await closeUnplacedAttempt(turn, {
+        kind: 'close',
+        attemptId,
+        terminalCause: projected.code,
+      });
+      await safeEndTurn(workspaceId, turnId, {
+        outcome: 'failed',
+        completedAt: new Date().toISOString(),
+        error: { code: projected.code, message: projected.message },
+        requestId: start.requestId,
+      });
+      return;
     }
+    const setupSnapshot: RuntimeConfigSnapshot = projected.snapshot;
 
     const agent = selectAgent(
       { defaultAgentId: storedTurn.agentId ?? '' },
@@ -8085,12 +8003,27 @@ export function createWorkerTurnRunner(deps: {
       if (!input) {
         throw new OperationError('recovery_required', 'Admitted Worker Turn has no input.', 409);
       }
-      const workspaceRoots = await admitWorkerSource(
-        runtimeConfig.current(),
-        storedTurn.agentId ?? null,
-        history,
-        turn
-      );
+      // Claim the admitted source from the Turn's stored pinned configuration refs via the same
+      // projection decision used at placement, so every entry point and pending retry agrees with
+      // the Turn's accepted refs instead of racing a later live refresh.
+      const pinnedResolution = await resolvePinnedTurnConfigRevisions({
+        workspaceId: turn.workspaceId,
+        turnId: turn.turnId,
+        reader: createOffMainPinnedTurnConfigReader(dataRoot),
+        signal: shutdown,
+      });
+      const projected = projectPinnedTurnConfigSnapshot({
+        dataRoot,
+        workspaceId: turn.workspaceId,
+        responsibleUserId: responsibleUserIdForActor(storedTurn.triggerActor),
+        liveSnapshot: runtimeConfig.current(),
+        hasActiveS2Config: runtimeConfig.hasActiveS2Config(),
+        resolution: pinnedResolution,
+      });
+      const workspaceRoots =
+        projected.kind === 'snapshot'
+          ? await admitWorkerSource(projected.snapshot, storedTurn.agentId ?? null, history, turn)
+          : [];
       const claim = await claimFreeThread(turn, (othersWaiting) =>
         claimWorkerTurnOffMain(
           dataRoot,
