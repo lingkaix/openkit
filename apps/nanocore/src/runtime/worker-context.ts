@@ -155,6 +155,19 @@ const tooLarge = (what: string) =>
 const unavailable = (message: string, cause?: unknown) =>
   new OperationError('source_unavailable', message, 409, { cause });
 
+/**
+ * Typed subclass raised by `readerOf` ONLY when its live authority read proves the caller is no
+ * longer permitted on the Workspace or Thread (distinct from a still-authorized missing Thread).
+ * Retains `code: 'source_unavailable'` (409) so non-launch `readerOf` consumers stay unchanged
+ * while `readLaunchPermission` can route a proved denial directly to `workspace_access_denied`.
+ */
+export class WorkerReaderAccessDeniedError extends OperationError {
+  public constructor(message: string) {
+    super('source_unavailable', message, 409);
+    this.name = 'WorkerReaderAccessDeniedError';
+  }
+}
+
 /** Prepares what a Worker reads through the single Goal reader. It writes nothing that a reader takes for a delivered package. */
 export async function readGoalTaskContext(
   scope: WorkspaceHistoryScope,
@@ -546,9 +559,12 @@ export async function readerOf(
         true
       );
       // The Agent acts for this person, so what the rules give the Agent alone opens nothing.
+      if (!userId || !has) {
+        throw new WorkerReaderAccessDeniedError(
+          'The person of this work may not read this Thread any more.'
+        );
+      }
       if (
-        !userId ||
-        !has ||
         !audience ||
         !mayPersonUseThread(
           owner,
@@ -556,8 +572,9 @@ export async function readerOf(
           workspaceId,
           audience
         )
-      )
+      ) {
         throw unavailable('The person of this work may not read this Thread any more.');
+      }
       const closed = await closedThreadsOf(owner, entry, [workspaceId], { agentId });
       // An Agent may work for a Thread that it may not read. It gets the message and nothing else of it.
       const isOwnOpen = mayUseThread(owner, entry, workspaceId, audience, 'thread.read', {

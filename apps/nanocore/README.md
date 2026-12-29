@@ -2,6 +2,8 @@
 
 [Goals](src/goals/README.md) links each Worker start to the exact results it used. A review names a delivery, not a Task Thread. Core derives the accepted cards and outstanding selected work when it offers a Goal for human acceptance and checks the same basis again at approval. A sender sees the state of each readable role mention through `GoalView.mentionDeliveries`. The Agent identity appears only when the sender may read the receiving Thread. A personal mention has no receipt.
 
+[Goal delegation](src/goals/README.md) records the authority that the person used to grant it. An administrator can delegate work without joining the Workspace.
+
 NanoCore is the Core server of OpenKit. It keeps every durable record, decides who may do what, runs the conversations and the Goals, sends work to Workers on a NanoHost, and serves the only public API. The Web app, the administrator CLI and outside agents are its clients.
 
 [Architecture](../../docs/core/architecture.md) owns what Core is and promises. This guide tells you where the code is and how to run, test and change it.

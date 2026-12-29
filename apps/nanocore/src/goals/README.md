@@ -6,6 +6,7 @@ This directory owns living-board Goals, human-confirmed Goal delegations, three-
 
 - `goal-commands.ts` is the Goal command and query surface (`goal.create`, `goal.intent.revise`, `goal.settings.update`, `goal.pause`, `goal.resume`, `goal.card.*`, `goal.change.propose`, `goal.entry.add`, `goal.conversation.link`, `goal.completion.accept`, `goal.cancel`, `goal.read`, `goal.graph`).
 - `goal-delegation.ts` validates and resolves human-authored Goal delegations bound to `intentHistory` (whole Goal or card subtree).
+- [Work grants](../policy/work-policy-grants.ts) bind each delegation to the original Workspace membership or administrator authority. [Identity](../auth/identity-tx.ts) checks the original administrator Token and, for a session, the original session as well. Changing the preferred Token does not replace the recorded Token or end its authority. A new or revised grant uses the current selection. A local administrator grant depends on the same deployment, local mode and local User.
 - `goal-results.ts` resolves a Task Turn's final answer and Artifact versions, verifies the delivery basis through all dependencies and counts distinct formal returns. Each continuation adds an attempt to the same Task link. A later attempt never changes the basis of an earlier one.
 - `goal-board-check.ts` derives card execution statuses, relation graph invariants, stagnation checks, and board issues without storing derived state.
 - `goal-decisions.ts` applies revision-checked board change batches and Goal completion acceptance in one transaction.

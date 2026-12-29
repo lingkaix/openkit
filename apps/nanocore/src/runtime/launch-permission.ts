@@ -113,6 +113,22 @@ export async function checkLaunchPermission(
       isGiven: task.isGiven,
     });
     if (refusal) {
+      if (
+        refusal.code === 'goal_task_not_allowed' &&
+        (task.domain === null || task.changed === 'delegation')
+      ) {
+        const currentHumanKernel = await evaluateTurnStartAuthority(
+          owner,
+          {
+            workspaceId,
+            triggerActor,
+            serverAdminTokenId: start.serverAdminTokenId,
+            credentialRef: start.credential,
+          },
+          { kind: 'audience', audience }
+        );
+        if (!currentHumanKernel) return { kind: 'refused', refusal: NOT_AUTHORIZED };
+      }
       return { kind: 'refused', refusal: { code: refusal.code, message: refusal.message } };
     }
     await assertTaskKnowledgePagesAvailable(dataRoot, { workspaceId, threadId }, visibilityCaller);

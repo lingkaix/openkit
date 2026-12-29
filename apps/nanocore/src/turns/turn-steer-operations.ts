@@ -192,6 +192,9 @@ function requireRunningTurn(ctx: StorageReadContext, input: SteerInput): void {
     threadId: input.threadId,
     turnId: input.turnId,
     now: Date.now(),
+    coreTx: ctx.coreTx,
+    dataRoot: ctx.dataRoot,
+    coreMode: ctx.coreMode,
   });
   if (goalTask) {
     if (responsibleUserIdForActor(input.actor) !== goalTask.responsibleUserId) {
@@ -309,6 +312,7 @@ export const turnSteerOperations = defineOwnerStorageOperations('History', {
     ...common,
     kind: 'write',
     op: 'history.turn-steer.open',
+    readsCore: true,
     lifecycleObjects: ['Item', 'Turn'],
     receipt: { mode: 'none' },
     validateInput: parseSteer,
@@ -357,6 +361,7 @@ export const turnSteerOperations = defineOwnerStorageOperations('History', {
     ...common,
     kind: 'write',
     op: 'history.turn-steer.dispatch',
+    readsCore: true,
     lifecycleObjects: ['Item', 'Turn'],
     receipt: { mode: 'none' },
     validateInput: (payload: unknown): DispatchSteerInput => {

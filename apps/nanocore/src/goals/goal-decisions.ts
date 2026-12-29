@@ -14,6 +14,7 @@ import {
   type StorageWriteContext,
   type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
+import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import {
   type GoalRow,
   goalState,
@@ -119,6 +120,25 @@ export function goalIntentOf(
   return parsed.data;
 }
 
+/** Ordered Core and deployment context used to verify Goal work-grant authority occurrences. */
+export interface GoalAuthorityReadContext {
+  readonly coreTx?: StorageReadTx | undefined;
+  readonly dataRoot?: string | undefined;
+  readonly deploymentId?: string | null | undefined;
+  readonly coreMode?: 'local' | 'server' | undefined;
+}
+
+/** Resolves the current deployment ID from explicit context or the data-root layout marker. */
+export function resolveGoalDeploymentId(authority?: GoalAuthorityReadContext): string | null {
+  if (authority?.deploymentId !== undefined) return authority.deploymentId;
+  if (!authority?.dataRoot) return null;
+  try {
+    return readDataRootLayoutMarker(authority.dataRoot).deploymentId;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * What the Goal's current human delegation gives to its Coordinator now, or null while none is
  * active, or while the Goal is paused, stopping, closed, expired, or its committed S3 work grant
@@ -127,7 +147,8 @@ export function goalIntentOf(
 export function approvedDomain(
   tx: StorageReadTx,
   row: GoalRow,
-  now: number
+  now: number,
+  authority?: GoalAuthorityReadContext
 ): GoalDomainStatement | null {
   const resolved = resolveCurrentGoalDelegation(row, now);
   if (!resolved) return null;
@@ -138,6 +159,9 @@ export function approvedDomain(
       responsibleUserId: row.goal.responsibleUserId,
       delegation: resolved.delegation,
       nowMs: now,
+      coreTx: authority?.coreTx,
+      deploymentId: resolveGoalDeploymentId(authority),
+      coreMode: authority?.coreMode,
     })
   ) {
     return null;

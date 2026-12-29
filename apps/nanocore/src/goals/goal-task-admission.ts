@@ -16,7 +16,7 @@ import {
   readTaskLinks,
   writeTaskLink,
 } from './goal-cards.js';
-import { resolveCurrentGoalDelegation } from './goal-delegation.js';
+import { approvedDomain, type GoalAuthorityReadContext } from './goal-decisions.js';
 import {
   assertKnowledgePagesAdmissibleInTx,
   assertThreadOpenToWholeWorkspaceInTx,
@@ -83,12 +83,13 @@ export function assertGoalTaskVisibilityBoundaryInTx(
 
 /** A person's follow-up and a Worker outcome start a new Turn without a Coordinator handoff. */
 export function continueGoalTask(
-  { tx, now, contentRoot }: HistoryWriter,
+  { tx, coreTx, now, contentRoot }: HistoryWriter,
   workspaceId: string,
   threadId: string,
   turnId: string,
   agentId: string,
-  caller: StorageCaller = CORE_CALLER
+  caller: StorageCaller = CORE_CALLER,
+  authority?: GoalAuthorityReadContext
 ): void {
   const link = readTaskLink(tx, threadId);
   // Coordinator dispatch already bound this Turn to the selected role and dependencies.
@@ -101,7 +102,7 @@ export function continueGoalTask(
     link,
     contentRoot,
   });
-  requireTaskGrant(tx, row, link.cardId, agentId, nowMs);
+  requireTaskGrant(tx, row, link.cardId, agentId, nowMs, authority ?? { coreTx });
   assertDispatchAllowedByBoard(tx, row, card, nowMs, {
     role: link.role,
     ...(contentRoot ? { contentRoot } : {}),
@@ -132,19 +133,17 @@ export function requireTaskGrant(
   row: GoalRow,
   cardId: string,
   agentId: string,
-  nowMs: number
+  nowMs: number,
+  authority?: GoalAuthorityReadContext
 ): void {
   const cards = readCards(tx, row.goal.goalId);
-  const grant = resolveCurrentGoalDelegation(row, nowMs);
+  const delegation = approvedDomain(tx, row, nowMs, authority);
   const path = verifiedCardPath(new Map(cards.map((c) => [c.cardId, c])), cardId);
   if (
-    !grant ||
+    !delegation ||
     !path ||
-    (grant.delegation.source.rootCardId !== null &&
-      !path.includes(grant.delegation.source.rootCardId)) ||
-    !grant.delegation.scope.subjects.some(
-      (subject) => subject.kind === 'agent' && subject.id === agentId
-    )
+    (delegation.source.rootCardId !== null && !path.includes(delegation.source.rootCardId)) ||
+    !delegation.scope.subjects.some((subject) => subject.kind === 'agent' && subject.id === agentId)
   )
     throw new StorageOperationRefusalError('goal_task_not_allowed');
 }

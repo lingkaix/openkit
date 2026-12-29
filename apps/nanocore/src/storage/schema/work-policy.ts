@@ -16,6 +16,16 @@ export type WorkPolicyAnchorKind = 'goal' | 'task' | 'thread' | 'light_app_actio
 /** Closed effect vocabulary for work-scoped Policy statements (S3 §4.3). */
 export type WorkPolicyEffect = 'allow' | 'prohibit' | 'require_approval';
 
+/**
+ * Closed granting authority occurrence discriminator for Workspace `work_policy_statements`
+ * (SUP-ADMIN-GRANT-OCCURRENCE-1228 / 9004, 9005).
+ */
+export type WorkPolicyAuthorityKind =
+  | 'workspace-membership'
+  | 'administrator-access-token'
+  | 'administrator-auth-session'
+  | 'local-deployment-administrator';
+
 /** Closed closing causes retained on `work_policy_grant_closures` (S3 §4.3). */
 export type WorkPolicyClosureCause =
   | 'container_closed'
@@ -48,9 +58,15 @@ export const workPolicyStatements = sqliteTable(
     notAfterMs: integer('not_after_ms'),
     maxUses: integer('max_uses'),
     foundingDecisionId: text('founding_decision_id'),
-    membershipId: text('membership_id').notNull(),
-    authorityRevision: text('authority_revision').notNull(),
+    authorityKind: text('authority_kind')
+      .$type<WorkPolicyAuthorityKind>()
+      .notNull()
+      .default('workspace-membership'),
+    membershipId: text('membership_id'),
+    authorityRevision: text('authority_revision'),
     credentialId: text('credential_id'),
+    authSessionId: text('auth_session_id'),
+    deploymentId: text('deployment_id'),
     createdAt: text('created_at').notNull(),
     extensionsJson: text('extensions_json'),
   },
@@ -79,6 +95,14 @@ export const workPolicyStatements = sqliteTable(
     check(
       'work_policy_statements_max_uses_check',
       sql`max_uses IS NULL OR (typeof(max_uses) = 'integer' AND max_uses > 0)`
+    ),
+    check(
+      'work_policy_statements_authority_kind_check',
+      sql`authority_kind IN ('workspace-membership', 'administrator-access-token', 'administrator-auth-session', 'local-deployment-administrator')`
+    ),
+    check(
+      'work_policy_statements_authority_occurrence_check',
+      sql`(authority_kind = 'workspace-membership' AND membership_id IS NOT NULL AND length(membership_id) > 0 AND authority_revision IS NOT NULL AND length(authority_revision) > 0 AND (credential_id IS NULL OR length(credential_id) > 0) AND auth_session_id IS NULL AND deployment_id IS NULL) OR (authority_kind = 'administrator-access-token' AND membership_id IS NULL AND authority_revision IS NULL AND credential_id IS NOT NULL AND credential_id GLOB 'tok_*' AND length(credential_id) > 4 AND auth_session_id IS NULL AND deployment_id IS NULL) OR (authority_kind = 'administrator-auth-session' AND membership_id IS NULL AND authority_revision IS NULL AND credential_id IS NOT NULL AND credential_id GLOB 'tok_*' AND length(credential_id) > 4 AND auth_session_id IS NOT NULL AND auth_session_id GLOB 'auth_*' AND length(auth_session_id) > 5 AND deployment_id IS NULL) OR (authority_kind = 'local-deployment-administrator' AND membership_id IS NULL AND authority_revision IS NULL AND credential_id IS NULL AND auth_session_id IS NULL AND deployment_id IS NOT NULL AND deployment_id GLOB 'dep_*' AND length(deployment_id) > 4)`
     ),
   ]
 );

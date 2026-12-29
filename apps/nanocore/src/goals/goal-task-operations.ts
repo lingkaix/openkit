@@ -71,7 +71,7 @@ import {
   readTaskLinks,
   writeTaskLink,
 } from './goal-cards.js';
-import { approvedDomain } from './goal-decisions.js';
+import { approvedDomain, type GoalAuthorityReadContext } from './goal-decisions.js';
 import { assertValidUpstreamInputsInTx } from './goal-evidence.js';
 import { listGoalEntryItemsInTx } from './goal-results.js';
 import { assertGoalTaskVisibilityBoundaryInTx, requireTaskGrant } from './goal-task-admission.js';
@@ -194,6 +194,10 @@ export function readGoalTaskScopeInTx(
     now = Date.now(),
     visibilityCaller,
     contentRoot,
+    coreTx,
+    dataRoot,
+    deploymentId,
+    coreMode,
   }: {
     readonly workspaceId: string;
     readonly threadId: string;
@@ -201,6 +205,10 @@ export function readGoalTaskScopeInTx(
     readonly now?: number;
     readonly visibilityCaller?: StorageCaller | undefined;
     readonly contentRoot?: string | undefined;
+    readonly coreTx?: StorageReadTx | undefined;
+    readonly dataRoot?: string | undefined;
+    readonly deploymentId?: string | null | undefined;
+    readonly coreMode?: 'local' | 'server' | undefined;
   }
 ): GoalTaskScope | null {
   const link = readTaskLink(tx, threadId);
@@ -215,7 +223,8 @@ export function readGoalTaskScopeInTx(
   const { resources } = StructuredWorkerDelegationRequestSchema.parse(
     JSON.parse(requestText(tx, { workspaceId }, handoff))
   );
-  const domain = approvedDomain(tx, row, now);
+  const authority: GoalAuthorityReadContext = { coreTx, dataRoot, deploymentId, coreMode };
+  const domain = approvedDomain(tx, row, now, authority);
   const { delegationRevision, intentRevision } = row.goal;
   const isDelegationChanged =
     domain === null || delegationRevision === null || delegationRevision > attempt.intentRevision;
@@ -442,15 +451,19 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
     kind: 'read',
     op: 'history.goal.task.plan',
     families: ['workspace'],
+    readsCore: true,
     bindSubject: dbKeyOf,
     validateInput: (payload: unknown): TaskInput => task.parse(payload),
     validateOutput: (value: unknown) => delegationRead.parse(value),
     authorize,
-    handler: ({ tx }: StorageReadContext, input: TaskInput): z.output<typeof delegationRead> => {
+    handler: (
+      { tx, coreTx, dataRoot, coreMode }: StorageReadContext,
+      input: TaskInput
+    ): z.output<typeof delegationRead> => {
       const row = requireGoal(tx, input);
       const cardsById = new Map(readCards(tx, input.goalId).map((item) => [item.cardId, item]));
       const path = verifiedCardPath(cardsById, input.cardId);
-      const domain = approvedDomain(tx, row, Date.now());
+      const domain = approvedDomain(tx, row, Date.now(), { coreTx, dataRoot, coreMode });
       return {
         domain,
         grantIntentRevision: domain !== null ? row.goal.delegationRevision : null,
@@ -464,6 +477,7 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
     kind: 'write',
     op: 'history.goal.task.dispatch',
     families: ['workspace'],
+    readsCore: true,
     lifecycleObjects: ['Task', 'Agent', 'Turn', 'Item', 'Gate'],
     bindSubject: dbKeyOf,
     validateInput: (payload: unknown): DispatchInput => {
@@ -548,8 +562,13 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
         input.caller,
         { contentRoot }
       );
-      requireTaskGrant(tx, row, cardId, agentId, nowMs);
-      if (!approvedDomain(tx, row, nowMs)) {
+      const authority: GoalAuthorityReadContext = {
+        coreTx: ctx.coreTx,
+        dataRoot: ctx.dataRoot,
+        coreMode: ctx.coreMode,
+      };
+      requireTaskGrant(tx, row, cardId, agentId, nowMs, authority);
+      if (!approvedDomain(tx, row, nowMs, authority)) {
         throw new StorageOperationRefusalError('goal_task_not_allowed');
       }
       assertDispatchAllowedByBoard(tx, row, card, nowMs, {
@@ -763,6 +782,7 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
     kind: 'read',
     op: 'history.goal.task.scope',
     families: ['workspace'],
+    readsCore: true,
     bindSubject: dbKeyOf,
     validateInput: (payload: unknown): WorkerScope => workerScope.parse(payload),
     validateOutput: (value: unknown) => taskScope.nullable().parse(value),
@@ -770,12 +790,18 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
       caller.kind === 'core'
         ? { allowed: true, grant: caller }
         : { allowed: false, refusal: 'forbidden' },
-    handler: ({ tx, dataRoot }: StorageReadContext, input: WorkerScope): GoalTaskScope | null =>
+    handler: (
+      { tx, coreTx, dataRoot, coreMode }: StorageReadContext,
+      input: WorkerScope
+    ): GoalTaskScope | null =>
       readGoalTaskScopeInTx(tx, {
         workspaceId: input.workspaceId,
         threadId: input.threadId,
         turnId: input.turnId,
         visibilityCaller: input.visibilityCaller,
+        coreTx,
+        dataRoot,
+        coreMode,
         ...(dataRoot ? { contentRoot: contentMount(dataRoot, ownerOf(input)).root } : {}),
       }),
   },
