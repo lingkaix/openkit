@@ -236,9 +236,15 @@ test('every any-placed CI gate runs inside the test execution image', () => {
   assert.ok(workflow?.jobs, 'ci.yml does not declare jobs');
   const image = '$' + '{{ needs.test-image.outputs.image }}';
   // Jobs admitted to consume the published image keep the container metadata naming it.
-  for (const job of ['l0-l2-shards', 'nano-core-e2e', 'web-e2e', 'smoke', 'release-preflight']) {
+  for (const job of [
+    'l0-l2-shards',
+    'nano-core-e2e',
+    'web-e2e-shards',
+    'smoke',
+    'release-preflight',
+  ]) {
     assert.equal(
-      workflow.jobs[job].container?.image,
+      workflow.jobs[job]?.container?.image,
       image,
       `ci.yml job ${job} does not run inside the test execution image`
     );

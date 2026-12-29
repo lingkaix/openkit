@@ -739,6 +739,7 @@ const shardJobNames = [
   'l0-l2-coverage',
   'l0-l2-latency',
   'l0-l2',
+  'web-e2e-shards',
 ];
 
 test('the complete job graph stays enumerated and no checkout persists credentials', () => {
@@ -1097,6 +1098,7 @@ test('a candidate tag publishes although the jobs of main are skipped, and any f
     'pr-check',
     'smoke-worker-images',
     'web-e2e',
+    'web-e2e-shards',
   ]);
   const proofs = jobsWith(results, 'success').filter(
     (id) => ![...publishingJobs, 'release-outcome'].includes(id)
