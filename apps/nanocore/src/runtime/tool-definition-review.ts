@@ -112,15 +112,6 @@ export function readServerToolDefinitions(
   const review = replaced && definitionReviewOf(replaced);
   if (!review) return { ...latest, firstTools: latest.approvedTools };
   const { acceptedDigest } = review;
-  const first =
-    acceptedDigest === null
-      ? null
-      : readRetainedMcpSchemaInTx(
-          tx,
-          workspaceId,
-          serverId,
-          definitionSnapshotId(serverId, acceptedDigest)
-        );
   return { ...latest, firstTools: first?.tools ?? null };
 }
 

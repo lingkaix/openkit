@@ -271,7 +271,6 @@ export function createTeamToolServers(
             { cause: read.error }
           );
         const tools = canonicalMcpToolSchemas(read.data);
-        const digest = sha256CanonicalJson(tools).slice('sha256:'.length);
         await recordMcpToolSchemaSnapshotOffMain(dataRoot, {
           workspaceId,
           serverId,

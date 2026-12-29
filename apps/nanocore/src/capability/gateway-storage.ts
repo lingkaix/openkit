@@ -4264,22 +4264,6 @@ export function recordMcpToolSchemaSnapshotInTx(
   const capturedAt = new Date(
     Number.isFinite(previousAt) ? Math.max(Date.now(), previousAt + 1) : Date.now()
   );
-  const existing = tx.get<{
-    schemaVersion: unknown;
-    snapshot_id: string;
-    content_digest: string;
-    tools_json: string;
-  }>(
-    `SELECT schema_version AS schemaVersion, snapshot_id, content_digest, tools_json
-     FROM mcp_tool_schema_snapshots
-     WHERE workspace_id = ? AND catalog_entry_id = ? AND source = ? AND content_digest = ?`,
-    input.workspaceId,
-    server.id,
-    input.source,
-    contentDigest
-  );
-  if (existing) readStoredMcpToolsV1(existing);
-
   const inserted = tx.run(
     `INSERT OR IGNORE INTO mcp_tool_schema_snapshots (
        schema_version,
