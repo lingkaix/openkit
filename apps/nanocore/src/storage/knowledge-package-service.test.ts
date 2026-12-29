@@ -7,6 +7,7 @@ import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { applyControlBetterAuthInTx } from '../auth/better-auth-native.js';
 import type { Actor } from '../auth/identity.js';
 import { workspaceSettingsKindDescriptor } from '../config/config-kind-descriptors.js';
 import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
@@ -51,6 +52,38 @@ import { workspaceTarget } from './workspace-target.js';
 
 function createStorageFixture(memberIds: readonly string[]): StorageFixture {
   const fixture = createBaseStorageFixture(memberIds);
+  const core = new Database(fixture.core.name, { fileMustExist: true });
+  try {
+    const createdAt = new Date('2026-12-22T00:00:00.000Z');
+    controlStoreFor(core).write((tx) => {
+      for (const [index, memberId] of memberIds.entries()) {
+        applyControlBetterAuthInTx(
+          tx,
+          {
+            kind: 'human-create',
+            requireBootstrap: false,
+            record: {
+              id: memberId,
+              displayName: index === 0 ? 'Owner' : `Member ${index}`,
+              email: index === 0 ? 'owner@example.test' : `member-${index}@example.test`,
+              emailVerified: false,
+              image: null,
+              createdAt,
+              updatedAt: createdAt,
+              kind: 'human',
+              lastSeenAt: null,
+              status: 'active',
+              disabledAt: null,
+            },
+          },
+          createdAt
+        );
+      }
+    });
+  } finally {
+    core.close();
+  }
+  initializeFixturePolicy(fixture);
   const ws = new Database(fixture.workspace.name, { fileMustExist: true });
   try {
     controlStoreFor(ws).write((tx) => {
@@ -834,11 +867,6 @@ describe('knowledge package off-Main export and import', () => {
     await stage.remove();
 
     // Exercise the actual registered HTTP route for text/plain, malformed tar, and real local ENOSPC failure.
-    fixture.core
-      .prepare(
-        `INSERT INTO users (id, display_name, email, status) VALUES (?, 'Owner', 'owner@example.test', 'active')`
-      )
-      .run(ownerId);
     initializeFixturePolicy(fixture);
     const runtimeConfig = await openRuntimeConfig({
       dataRoot: fixture.dataRoot,
@@ -1005,11 +1033,6 @@ describe('knowledge package off-Main export and import', () => {
     const fixture = createStorageFixture([ownerId]);
     fixtures.push(fixture);
     const fileAdmission = new FileStorageAdmission(fixture.dataRoot, () => 0n);
-    fixture.core
-      .prepare(
-        `INSERT INTO users (id, display_name, email, status) VALUES (?, 'Owner', 'owner@example.test', 'active')`
-      )
-      .run(ownerId);
     initializeFixturePolicy(fixture);
     const runtimeConfig = await openRuntimeConfig({
       dataRoot: fixture.dataRoot,
