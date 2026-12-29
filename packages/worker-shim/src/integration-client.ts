@@ -515,11 +515,13 @@ export class SandboxIntegrationClient {
         body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params }),
         signal,
       });
-      const reply = await collectBoundedResponse(response, CAPABILITY_MAX_BYTES, 'Action');
-      const body: unknown = JSON.parse(await reply.text());
+      const bytes = await collectResponseBytes(response, CAPABILITY_MAX_BYTES, 'Action');
+      const body: unknown = JSON.parse(
+        new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
+      );
       if (
         !current() ||
-        !reply.ok ||
+        !response.ok ||
         !isRecord(body) ||
         body.jsonrpc !== '2.0' ||
         body.id !== id ||
@@ -544,7 +546,7 @@ export class SandboxIntegrationClient {
       if (result.status === 'pending-approval') {
         const { requestId, nextStep } = result;
         if (
-          reply.status === 200 &&
+          response.status === 200 &&
           isError === true &&
           (params.name === 'action_read' || params.name === 'action_call') &&
           Object.keys(result).length === 3 &&
@@ -1204,15 +1206,24 @@ function rejectNativeRequest(
   sendNativeError(response, status);
 }
 
+/** Cancels an oversized Integration stream before decoding any response text. */
+function collectResponseBytes(
+  response: SandboxIntegrationResponse,
+  maxBytes: number,
+  label: string
+): Promise<Buffer> {
+  return collectBoundedBody(response.body, maxBytes, label, () => {
+    response.body.close(http2Constants.NGHTTP2_CANCEL);
+  });
+}
+
 /** Collects one bounded Integration response into the existing fetch-shaped surface. */
 async function collectBoundedResponse(
   response: SandboxIntegrationResponse,
   maxBytes: number,
   label: string
 ): Promise<Awaited<ReturnType<WorkerControlFetch>>> {
-  const bytes = await collectBoundedBody(response.body, maxBytes, label, () => {
-    response.body.close(http2Constants.NGHTTP2_CANCEL);
-  });
+  const bytes = await collectResponseBytes(response, maxBytes, label);
   const text = bytes.toString('utf8');
   return { ok: response.ok, status: response.status, text: async () => text };
 }

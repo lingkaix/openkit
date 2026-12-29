@@ -57,7 +57,7 @@ it('relays only the selected Action Skill through one Turn and cuts an outstandi
       });
       if (approval) {
         stream.respond({ ':status': 200 });
-        stream.end(
+        const reply = Buffer.from(
           JSON.stringify({
             jsonrpc: '2.0',
             id: foreignReply ? 'foreign' : rpc.id,
@@ -67,6 +67,8 @@ it('relays only the selected Action Skill through one Turn and cuts an outstandi
             },
           })
         );
+        if (approval.requestId === 'ap_corrupt') reply[reply.indexOf(approval.requestId)] = 0xff;
+        stream.end(reply);
         return;
       }
       if (rpc.params.name === 'action_call') {
@@ -211,6 +213,10 @@ it('relays only the selected Action Skill through one Turn and cuts an outstandi
     expect(await cli(installed, 'call', readArgs)).toEqual(unknown);
     approval = { requestId: 'ap_not_public', nextStep: tokens.controlToken };
     expect(await cli(installed, 'read', readArgs)).toEqual(unknown);
+    approval = { requestId: 'ap_corrupt', nextStep: 'This request ends when this Turn ends.' };
+    const before = entries.length;
+    expect(await cli(installed, 'read', readArgs)).toEqual(unknown);
+    expect(entries).toHaveLength(before + 1);
     approval = { requestId: 'ap_other', nextStep: 'Do not retry.' };
     foreignReply = true;
     expect(await cli(installed, 'call', readArgs)).toEqual(unknown);
