@@ -1920,11 +1920,22 @@ async function assertPublicDurableOutcome(
       .map(({ action, outcome }) => ({ action, outcome })),
     [{ action: 'capability.finish', outcome: 'succeeded' }]
   );
+  const caller = await publicOperation<{ userId: string }>(app, 'caller.read', {});
   assert.deepEqual(
     audit.auditEvents
       .filter((event) => event.capabilityCallId === call.id && event.action === 'capability.admit')
-      .map(({ action, outcome }) => ({ action, outcome })),
-    [{ action: 'capability.admit', outcome: 'unknown' }]
+      .map(({ action, outcome, actor }) => ({ action, outcome, actor })),
+    [
+      {
+        action: 'capability.admit',
+        outcome: 'unknown',
+        actor: {
+          kind: 'agent',
+          id: 'agent_codex_host',
+          responsibleUserId: caller.userId,
+        },
+      },
+    ]
   );
   const decisions = await publicOperation<ListWorkspacePermissionDecisionsResponse>(
     app,

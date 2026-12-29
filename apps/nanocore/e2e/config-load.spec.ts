@@ -28,7 +28,7 @@ afterEach(async () => {
 });
 
 describe('nanocore e2e config loading', () => {
-  it('loads seeded provider and agent files through diagnostics', async () => {
+  it('loads published provider and Agent configuration through diagnostics after restart', async () => {
     harness = await startNanoCoreHarness();
 
     // Seeds provider_e2e and routes the configured default logical model (`core`) to it.
@@ -47,6 +47,9 @@ describe('nanocore e2e config loading', () => {
       await readStandingConfig(harness, serverConfigKey('agent', 'agent_e2e')),
       'Publish the e2e Agent.'
     );
+
+    await harness.stop();
+    harness = await startNanoCoreHarness({ dataRoot: harness.dataRoot });
 
     const setupResponse = await fetch(`${harness.baseUrl}/api/app/operations/diagnostics.setup`, {
       method: 'POST',
