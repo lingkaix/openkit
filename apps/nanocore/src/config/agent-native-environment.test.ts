@@ -1,8 +1,8 @@
 // openkit-test-platform: posix
-import { readFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { disposeCores, ok } from '../test-support/core-process.js';
+import { disposeCores, ok, readStandingConfig } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   endOfTask,
@@ -12,11 +12,12 @@ import {
   readTask,
   seedWorkers,
   startTask,
+  WORKER_AGENT,
   type WorkerSeed,
   workerTurn,
 } from '../test-support/outside-host.js';
 
-const AGENT_FILE = 'agents/codex.agent.jsonc';
+const AGENT_FILE = `agents/${WORKER_AGENT}.agent.jsonc`;
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -166,10 +167,15 @@ describe('the environment of an Agent', () => {
       )
     );
     expect(after.overrides).toEqual({});
-    const authored = JSON.parse(
-      await readFile(join(core.dataRoot, 'config', AGENT_FILE), 'utf8')
-    ) as { runtime?: { environment?: unknown } };
-    expect(authored.runtime?.environment).toBeUndefined();
+    expect(existsSync(join(core.dataRoot, 'config', AGENT_FILE))).toBe(false);
+    const stored = await readStandingConfig(core, administrator.session, {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: WORKER_AGENT,
+    });
+    const authored = stored.document as { runtime?: { environment?: unknown } } | null;
+    expect(authored?.runtime?.environment).toBeUndefined();
   });
 
   it('answers that a missing Agent file was not found, and refuses a person who is not a deployment administrator', async () => {

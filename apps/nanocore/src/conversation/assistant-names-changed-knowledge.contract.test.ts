@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 
 import { randomUUID } from 'node:crypto';
-import { readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { allocateEntityId, type Item } from '@openkit/protocol';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -13,7 +13,15 @@ import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
-import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import {
+  applyStandingConfig,
+  type Core,
+  disposeCores,
+  ok,
+  readStandingConfig,
+  seedTeam,
+  startCore,
+} from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import {
   configureModelProvider,
@@ -55,13 +63,33 @@ beforeAll(async () => {
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
   core = await start();
   await configureModelProvider(core, team.administrator.session, provider);
-  // The first page of the Memory writes the settings of the person.
   await remember('tea', 'It is green.', 'Tea');
+  expect(existsSync(join(team.dataRoot, 'users', team.owner.userId, 'config', 'user.jsonc'))).toBe(
+    false
+  );
+  const preferencesKey = {
+    scopeKind: 'user' as const,
+    ownerId: team.owner.userId,
+    kind: 'user.preferences' as const,
+    instanceId: 'default',
+  };
+  const currentPreferences = await readStandingConfig(
+    core,
+    team.administrator.session,
+    preferencesKey
+  );
+  await applyStandingConfig(
+    core,
+    team.owner.session,
+    preferencesKey,
+    {
+      ...(currentPreferences.document ?? { schemaVersion: 1, workspaces: [] }),
+      knowledgeMaintenance: { enabled: true, reviewRequiredPageIds: [] },
+    },
+    currentPreferences,
+    'Enable personal Memory maintenance authority.'
+  );
   await core.stop();
-  const settings = join(team.dataRoot, 'users', team.owner.userId, 'config', 'user.jsonc');
-  const config = JSON.parse(readFileSync(settings, 'utf8'));
-  config.knowledgeMaintenance = { enabled: true, reviewRequiredPageIds: [] };
-  writeFileSync(settings, JSON.stringify(config));
   core = await start();
 });
 

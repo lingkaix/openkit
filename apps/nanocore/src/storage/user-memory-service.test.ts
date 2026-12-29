@@ -966,4 +966,156 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
       db.close();
     }
   });
+
+  it('serves fresh and repeated User Memory reads and writes from notebook heads without user.jsonc, keeps one identity across restart, and fails closed without minting a second identity on missing head evidence', async () => {
+    const aliceId = allocateEntityId('usr');
+    const bobId = allocateEntityId('usr');
+    const fixture = createStorageFixture([aliceId, bobId]);
+    fixtures.push(fixture);
+    addUserDatabase(fixture, aliceId);
+    addUserDatabase(fixture, bobId);
+    const { dataRoot } = fixture;
+    const legacyUserConfigPath = join(dataRoot, 'users', aliceId, 'config', 'user.jsonc');
+    const bobLegacyConfigPath = join(dataRoot, 'users', bobId, 'config', 'user.jsonc');
+    const aliceCtx = makeUserContext(aliceId);
+    const bobCtx = makeUserContext(bobId);
+
+    const openOps = async () =>
+      createUserMemoryOperationImplementations({
+        dataRoot,
+        runtimeConfig: await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false }),
+      });
+
+    const ops1 = await openOps();
+    expect(existsSync(legacyUserConfigPath)).toBe(false);
+    expect(existsSync(bobLegacyConfigPath)).toBe(false);
+
+    // Fresh and repeated memory.list succeed without creating user.jsonc and stay stable.
+    const firstList = await ops1['memory.list']({}, aliceCtx);
+    const secondList = await ops1['memory.list']({}, aliceCtx);
+    expect(firstList.pages).toEqual([]);
+    expect(firstList.notebookRevision).toMatch(/^[0-9a-f]{64}$/);
+    expect(secondList).toEqual(firstList);
+    expect(existsSync(legacyUserConfigPath)).toBe(false);
+    expect(existsSync(join(dataRoot, 'users', aliceId, 'config'))).toBe(false);
+
+    // First write after list creates no user.jsonc and advances the single notebook head.
+    const created = await ops1['memory.create'](
+      {
+        requestId: randomUUID(),
+        baseRevision: firstList.notebookRevision,
+        pageId: 'morning-tea',
+        content: makeUserMemoryPage(aliceId, 'Morning Tea', 'Sencha in the morning.'),
+        summary: 'Add morning tea note',
+      },
+      aliceCtx
+    );
+    expect(created.notebookRevision).toMatch(/^[0-9a-f]{64}$/);
+    expect(existsSync(legacyUserConfigPath)).toBe(false);
+    expect(existsSync(join(dataRoot, 'users', aliceId, 'config'))).toBe(false);
+
+    // Direct first write on a separate fresh User (without prior list) also creates no user.jsonc.
+    const bobCreated = await ops1['memory.create'](
+      {
+        requestId: randomUUID(),
+        baseRevision: null,
+        pageId: 'first-note',
+        content: makeUserMemoryPage(bobId, 'First Note', 'Direct first write.'),
+        summary: 'Add direct first note',
+      },
+      bobCtx
+    );
+    expect(bobCreated.notebookRevision).toMatch(/^[0-9a-f]{64}$/);
+    expect(existsSync(bobLegacyConfigPath)).toBe(false);
+    expect(existsSync(join(dataRoot, 'users', bobId, 'config'))).toBe(false);
+
+    const listedAfterWrite = await ops1['memory.list']({}, aliceCtx);
+    expect(listedAfterWrite.pages.map((entry) => entry.id)).toEqual(['morning-tea']);
+    expect(listedAfterWrite.notebookRevision).toBe(created.notebookRevision);
+
+    const readHead = async () => {
+      const evidence = await getCoreStorageClient(dataRoot).read(
+        userTarget(dataRoot, aliceId),
+        userNotebookStorageOperations.ops.read,
+        { userId: aliceId, caller: aliceCtx.caller }
+      );
+      return evidence.head;
+    };
+
+    const originalHead = await readHead();
+    expect(originalHead).not.toBeNull();
+    expect(originalHead!.knowledgeBaseId).toMatch(/^kb_/);
+    expect(originalHead!.notebookCommit).toBe(created.notebookRevision);
+
+    // Full storage and file worker restart keeps the exact same knowledgeBaseId and zero user.jsonc.
+    fixture.workspace.close();
+    fixture.core.close();
+    await shutdownAllCoreStorageClients();
+    await shutdownFileWorker();
+
+    const ops2 = await openOps();
+    const afterRestartList = await ops2['memory.list']({}, aliceCtx);
+    expect(afterRestartList.notebookRevision).toBe(created.notebookRevision);
+    expect(afterRestartList.pages.map((entry) => entry.id)).toEqual(['morning-tea']);
+    expect(
+      (await ops2['memory.read']({ pageId: 'morning-tea' }, aliceCtx)).page?.content
+    ).toContain('Sencha in the morning.');
+    expect(existsSync(legacyUserConfigPath)).toBe(false);
+    expect(await readHead()).toEqual(originalHead);
+
+    await shutdownAllCoreStorageClients();
+    await shutdownFileWorker();
+
+    // Damage-class setup: remove committed head while storage is closed; reads and writes must fail closed without minting a second ID.
+    const damageDb = new Database(userDbPath(dataRoot, aliceId));
+    try {
+      damageDb.pragma('foreign_keys = OFF');
+      damageDb.prepare('DELETE FROM notebook_heads').run(); // write-time-exception: damage-class setup removing committed User Memory head
+      damageDb.pragma('wal_checkpoint(TRUNCATE)');
+    } finally {
+      damageDb.close();
+    }
+
+    const ops3 = await openOps();
+    await expect(ops3['memory.list']({}, aliceCtx)).rejects.toMatchObject({
+      code: 'recovery_required',
+    });
+    await expect(
+      ops3['memory.create'](
+        {
+          requestId: randomUUID(),
+          baseRevision: null,
+          pageId: 'second-tea',
+          content: makeUserMemoryPage(aliceId, 'Second Tea', 'Should never mint a new ID.'),
+          summary: 'Attempt write over missing head',
+        },
+        aliceCtx
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+    expect(existsSync(legacyUserConfigPath)).toBe(false);
+    expect(await readHead()).toBeNull();
+
+    await shutdownAllCoreStorageClients();
+    await shutdownFileWorker();
+
+    // Restore the exact committed head and confirm recovery preserves the single original identity.
+    const restoreDb = new Database(userDbPath(dataRoot, aliceId));
+    try {
+      restoreDb
+        .prepare(
+          'INSERT INTO notebook_heads (knowledge_base_id, notebook_commit, schema_version) VALUES (?, ?, 1)'
+        )
+        .run(originalHead!.knowledgeBaseId, originalHead!.notebookCommit); // write-time-exception: damage-class setup restoring committed User Memory head
+      restoreDb.pragma('wal_checkpoint(TRUNCATE)');
+    } finally {
+      restoreDb.close();
+    }
+
+    const ops4 = await openOps();
+    const recoveredList = await ops4['memory.list']({}, aliceCtx);
+    expect(recoveredList.notebookRevision).toBe(created.notebookRevision);
+    expect(recoveredList.pages.map((entry) => entry.id)).toEqual(['morning-tea']);
+    expect(existsSync(legacyUserConfigPath)).toBe(false);
+    expect(await readHead()).toEqual(originalHead);
+  });
 });

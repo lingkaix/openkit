@@ -53,6 +53,7 @@ import {
 } from '../runtime/worker-storage-binding-records.js';
 import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import { createWorkerTurnRunner } from '../runtime/worker-turn-runner.js';
+import { configStorageOperations } from '../storage-operations/config.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { pinTurnConfigRefs } from '../turns/turn-admission.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
@@ -64,7 +65,7 @@ import {
 import { controlStoreFor } from './control-store.js';
 import { commandInputHash } from './control-store-input.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
-import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { coreDbPath, serverStoragePath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
@@ -75,6 +76,7 @@ import {
   STORE_ID,
   setupAdminFixture,
 } from './test-support/worker-environment-fixture.js';
+import { coreTarget } from './workspace-target.js';
 
 const IMAGE_DIGEST_A = `sha256:${'a'.repeat(64)}`;
 const IMAGE_DIGEST_B = `sha256:${'b'.repeat(64)}`;
@@ -1188,39 +1190,21 @@ describe('Wave 2 Runner Finding 2 consumer: worker-turn-runner pinned config lau
       nh.close();
     }
 
-    // Legacy Agent file read by current worker-environment-activation (pre-9007), already pinned
-    // to IMAGE_DIGEST_A so activation keeps the current S2 SQLite snapshot intact and reaches
-    // composition/execution.ts replaceResidentWork directly.
-    mkdirSync(join(ctx.dataRoot, 'config', 'agents'), { recursive: true });
-    const agentFileContent = JSON.stringify(
+    // Read the current S2 SQLite Agent head and generation (9007 shape, no legacy file plant).
+    const agentHead = await getCoreStorageClient(ctx.dataRoot).read(
+      coreTarget(ctx.dataRoot),
+      configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
       {
-        schemaVersion: 1,
-        requiredFeatures: [],
-        id: AGENT_ID,
-        displayName: 'Codex Rev A',
-        runtime: {
-          adapter: 'codex',
-          kind: 'codex',
-          version: '0.114.0',
-          binaries: [
-            { id: 'openkit-worker-shim', path: '/usr/local/bin/openkit-worker-shim' },
-            { id: 'node', path: '/usr/local/bin/node' },
-          ],
-          image: { kind: 'reference', ref: IMAGE_DIGEST_A, pullPolicy: 'never' },
+        key: {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'agent',
+          instanceId: AGENT_ID,
         },
-        models: { preferredLogicalModelId: 'fast', allowedLogicalModelIds: ['fast', 'deep'] },
-        skills: [],
-        mcp: [],
-        workspace: { root: '.' },
-      },
-      null,
-      2
+      }
     );
-    writeFileSync(
-      join(ctx.dataRoot, 'config', 'agents', `${AGENT_ID}.agent.jsonc`),
-      agentFileContent
-    );
-    const expectedAgentRevision = `sha256:${createHash('sha256').update(agentFileContent).digest('hex')}`;
+    const expectedAgentRevision = agentHead.selected!.revisionId;
+    const expectedAgentGeneration = agentHead.targetGeneration;
 
     const realRuntimeConfig = await openRuntimeConfig({ dataRoot: ctx.dataRoot });
     const runtimeConfigForExec = {
@@ -1494,8 +1478,8 @@ describe('Wave 2 Runner Finding 2 consumer: worker-turn-runner pinned config lau
           mode: 'prepare',
           administrationThreadId: adminThreadId,
           configuration: {
-            fileId: `agents/${AGENT_ID}.agent.jsonc`,
             expectedRevision: expectedAgentRevision,
+            targetGeneration: expectedAgentGeneration,
           },
           declaration: {
             kind: 'reference',

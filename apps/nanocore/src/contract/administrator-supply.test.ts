@@ -126,7 +126,7 @@ it.each(['revoked', 'expired'])(
       expiresAt: new Date(Date.now() + 600_000).toISOString(),
     });
     const elevatedSession = (await openSession(core, 'owner')).session;
-    ok(await core.call('runtime.file-list', {}, elevatedSession));
+    ok(await core.call('config.list', { scopeKind: 'server', ownerId: 'server' }, elevatedSession));
     const requestId = randomUUID();
     const { workspaceId } = team;
     const { revision } = ok(
@@ -201,7 +201,7 @@ async function supplyState(core: Core) {
   return {
     workspace: await read('catalog.read', { workspaceId }),
     server: await read('administration.server-mcp-list'),
-    files: await read('runtime.file-list'),
+    config: await read('config.list', { scopeKind: 'server', ownerId: 'server' }),
     models: (await read('diagnostics.app')).gateway.models,
   };
 }

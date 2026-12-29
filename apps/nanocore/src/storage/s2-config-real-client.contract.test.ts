@@ -454,6 +454,10 @@ describe('S2 real client end-to-end configuration publication, activation bounda
             },
             nanoHost: null,
           }),
+          renewListenerTls: async () => ({
+            status: 'renewed',
+            certificateNotAfter: '2027-12-28T00:00:00.000Z',
+          }),
           shutdown: stopping.signal,
         },
         {}
@@ -511,7 +515,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const appliedWs = await boot1.client.operations['config.apply']({
         requestId: randomUUID(),
         key: wsSettingsKey,
-        targetGeneration: 'gen_1',
+        targetGeneration: initialWsHead.targetGeneration,
         expectedRevisionId: initialWsHead.currentRevisionId,
         text: JSON.stringify({
           schemaVersion: 2,
@@ -526,23 +530,52 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       expect(appliedWs.outcome).toBe('active');
       expect(boot1.runtimeConfig.refusesChannels(workspaceId)).toBe(true);
 
+      const userPrefKey = {
+        scopeKind: 'user' as const,
+        ownerId: localUserId,
+        kind: 'user.preferences' as const,
+        instanceId: 'default',
+      };
+      const initialUserHead = await boot1.client.operations['config.read']({ key: userPrefKey });
       const appliedUser = await boot1.client.operations['config.apply']({
         requestId: randomUUID(),
-        key: {
-          scopeKind: 'user',
-          ownerId: localUserId,
-          kind: 'user.preferences',
-          instanceId: 'default',
-        },
-        targetGeneration: 'usr_gen_1',
-        expectedRevisionId: null,
+        key: userPrefKey,
+        targetGeneration: initialUserHead.targetGeneration,
+        expectedRevisionId: initialUserHead.currentRevisionId,
         text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
         remove: false,
         reason: 'Persist fresh S2 user preferences across restart',
       });
       expect(appliedUser.outcome).toBe('active');
 
-      // Legacy file mutation & reload MUST fail closed on an S2 root.
+      // Healthy standing controls (runtime.schemas, runtime.tls-renew, config.list) keep working on the clean S2 root.
+      const schemas = await boot1.client.operations['runtime.schemas']({});
+      expect(schemas.schemas.length).toBeGreaterThan(0);
+      const tlsRenew = await boot1.client.operations['runtime.tls-renew']({});
+      expect(tlsRenew.status).toBe('renewed');
+      const serverHeads = await boot1.client.operations['config.list']({
+        scopeKind: 'server',
+        ownerId: 'server',
+      });
+      expect(serverHeads.items.length).toBeGreaterThan(0);
+
+      // Legacy file listing, reading, validation, mutation & reload MUST fail closed on an S2 root.
+      await expect(boot1.client.operations['runtime.file-list']({})).rejects.toMatchObject({
+        status: 409,
+        code: 'legacy_config_retired_on_s2_root',
+      });
+      await expect(
+        boot1.client.operations['runtime.file-read']({ id: 'server.jsonc' })
+      ).rejects.toMatchObject({
+        status: 409,
+        code: 'legacy_config_retired_on_s2_root',
+      });
+      await expect(
+        boot1.client.operations['runtime.validate']({ files: [] })
+      ).rejects.toMatchObject({
+        status: 409,
+        code: 'legacy_config_retired_on_s2_root',
+      });
       await expect(boot1.client.operations['runtime.reload']({})).rejects.toMatchObject({
         status: 409,
         code: 'legacy_config_retired_on_s2_root',
@@ -574,6 +607,22 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       expect(boot2.runtimeConfig.current().userConfigs.some((u) => u.userId === localUserId)).toBe(
         true
       );
+      await expect(boot2.client.operations['runtime.file-list']({})).rejects.toMatchObject({
+        status: 409,
+        code: 'legacy_config_retired_on_s2_root',
+      });
+      await expect(
+        boot2.client.operations['runtime.file-read']({ id: 'server.jsonc' })
+      ).rejects.toMatchObject({
+        status: 409,
+        code: 'legacy_config_retired_on_s2_root',
+      });
+      await expect(
+        boot2.client.operations['runtime.validate']({ files: [] })
+      ).rejects.toMatchObject({
+        status: 409,
+        code: 'legacy_config_retired_on_s2_root',
+      });
       await expect(boot2.client.operations['runtime.reload']({})).rejects.toMatchObject({
         status: 409,
         code: 'legacy_config_retired_on_s2_root',
@@ -692,6 +741,10 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       await expect(
         client.operations['runtime.file-read']({ id: 'server.jsonc' })
       ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
+      await expect(client.operations['runtime.validate']({ files: [] })).rejects.toMatchObject({
+        status: 409,
+        code: 'unconverted_mixed_root',
+      });
       await expect(
         client.operations['runtime.file-update']({
           id: 'server.jsonc',
@@ -860,6 +913,10 @@ describe('S2 real client end-to-end configuration publication, activation bounda
               certificateNotAfter: null,
             },
             nanoHost: null,
+          }),
+          renewListenerTls: async () => ({
+            status: 'renewed',
+            certificateNotAfter: '2027-12-28T00:00:00.000Z',
           }),
           shutdown: stopping.signal,
         },

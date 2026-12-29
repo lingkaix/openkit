@@ -1,19 +1,27 @@
 // openkit-test-platform: posix
 import { createHash } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { copyRoot, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import {
+  applyStandingConfig,
+  copyRoot,
+  disposeCores,
+  ok,
+  readStandingConfig,
+  startCore,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   eventually,
   openWorkers,
   preparationOfTheImage,
   seedWorkers,
+  WORKER_AGENT,
   type WorkerSeed,
 } from '../test-support/outside-host.js';
 
-const AGENT_FILE = 'agents/codex.agent.jsonc';
+const AGENT_FILE = `agents/${WORKER_AGENT}.agent.jsonc`;
 const EMPTY_BUILD_CONTEXT_REF = 'build-context://empty/v1';
 const EMPTY_BUILD_CONTEXT_DIGEST =
   'sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
@@ -146,29 +154,45 @@ describe('dockerfile-limit-1225', () => {
     // DA-1, DA-2, dockerfile-limit-1225
     const { administrator } = seed.team;
     const dataRoot = await copyRoot(seed.team.dataRoot);
-    const agentPath = join(dataRoot, 'config', AGENT_FILE);
-    const existing = JSON.parse(await readFile(agentPath, 'utf8')) as Record<string, unknown>;
+    const agentKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'agent' as const,
+      instanceId: WORKER_AGENT,
+    };
     const prefix = 'FROM node:24\n# ';
     const oversizedContent = prefix + 'a'.repeat(300_000 - Buffer.byteLength(prefix, 'utf8'));
-    const updated = {
-      ...existing,
-      runtime: {
-        ...(existing.runtime as Record<string, unknown>),
-        image: makeBuildDeclaration(oversizedContent),
-      },
-    };
-    await writeFile(agentPath, `${JSON.stringify(updated, null, 2)}\n`, 'utf8');
+
+    const setupCore = await startCore({ dataRoot, mode: 'server', identified: true });
+    try {
+      const current = await readStandingConfig(setupCore, administrator.session, agentKey);
+      const existing = current.document as Record<string, unknown>;
+      await applyStandingConfig(
+        setupCore,
+        administrator.session,
+        agentKey,
+        {
+          ...existing,
+          runtime: {
+            ...(existing.runtime as Record<string, unknown>),
+            image: makeBuildDeclaration(oversizedContent),
+          },
+        },
+        current,
+        'Store oversized Dockerfile in standing Agent configuration.'
+      );
+    } finally {
+      await setupCore.stop();
+    }
 
     const core = await startCore({ dataRoot, mode: 'server', identified: true });
-    const fileRead = ok(
-      await core.call('runtime.file-read', { id: AGENT_FILE }, administrator.session)
-    );
-    expect(fileRead.file.id).toBe(AGENT_FILE);
-    expect(Buffer.byteLength(fileRead.content, 'utf8')).toBeGreaterThan(300_000);
+    expect(existsSync(join(dataRoot, 'config', AGENT_FILE))).toBe(false);
+    const stored = await readStandingConfig(core, administrator.session, agentKey);
+    expect(Buffer.byteLength(JSON.stringify(stored.document), 'utf8')).toBeGreaterThan(300_000);
 
     const agentRead = ok(
-      await core.call('agent.read', { agentId: String(existing.id) }, administrator.session)
+      await core.call('agent.read', { agentId: WORKER_AGENT }, administrator.session)
     );
-    expect(agentRead.id).toBe(existing.id);
+    expect(agentRead.id).toBe(WORKER_AGENT);
   }, 120_000);
 });

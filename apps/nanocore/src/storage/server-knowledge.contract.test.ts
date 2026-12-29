@@ -146,6 +146,7 @@ it('Server Knowledge: read-only calls on an unused deployment create no database
   expect(existsSync(join(team.dataRoot, 'server', 'knowledge', 'knowledge.sqlite'))).toBe(false);
   expect(existsSync(join(team.dataRoot, 'server', 'knowledge', 'notebook.git'))).toBe(false);
   expect(existsSync(join(team.dataRoot, 'server', 'knowledge'))).toBe(false);
+  expect(existsSync(join(team.dataRoot, 'config', 'server.jsonc'))).toBe(false);
 });
 
 it('Server Knowledge: what an administrator tells waits for a decision, and is then found', async () => {
@@ -435,4 +436,176 @@ it('Server Knowledge: a busy Server Knowledge Audit store answers unavailable ra
   }
   const recovered = ok(await call('audit.server-list', { limit: 10 }));
   expect(Array.isArray(recovered.auditEvents)).toBe(true);
+});
+
+it('Server Knowledge: works on a fresh root without server.jsonc, keeps one identity across restart, and fails closed without minting a second identity on missing head evidence', async () => {
+  const freshTeam = await seedTeam();
+  await arrangeConversationPolicy(freshTeam.dataRoot, freshTeam.administrator.userId);
+  const legacyServerConfigPath = join(freshTeam.dataRoot, 'config', 'server.jsonc');
+  const serverKnowledgeDir = join(freshTeam.dataRoot, 'server', 'knowledge');
+  const serverDbPath = join(serverKnowledgeDir, 'knowledge.sqlite');
+  expect(existsSync(legacyServerConfigPath)).toBe(false);
+
+  let freshCore: Core | null = await startCore({
+    dataRoot: freshTeam.dataRoot,
+    mode: 'server',
+    identified: true,
+  });
+  const callFresh = (operation: string, input: object, person: Person = freshTeam.administrator) =>
+    freshCore!.call(operation, input as Readonly<Record<string, unknown>>, person.session);
+
+  type HeadRow = {
+    knowledge_base_id: string;
+    notebook_commit: string;
+    schema_version: number;
+  };
+  const readHeads = (): HeadRow[] => {
+    const db = new Database(serverDbPath, { readonly: true });
+    try {
+      return db
+        .prepare(
+          'SELECT knowledge_base_id, notebook_commit, schema_version FROM notebook_heads ORDER BY knowledge_base_id'
+        )
+        .all() as HeadRow[];
+    } finally {
+      db.close();
+    }
+  };
+
+  try {
+    await configureModelProvider(freshCore, freshTeam.administrator.session, provider);
+    const freshWorkspaceId = ok(await callFresh('workspace.list', {})).items[0].workspace.id;
+
+    // Control: read-only retrieval on a fresh root creates neither server/knowledge nor config/server.jsonc.
+    const readOnly = ok(
+      await callFresh('knowledge.retrieval', {
+        workspaceId: freshWorkspaceId,
+        query: 'harbor',
+        sourceScope: 'server',
+      })
+    );
+    expect(readOnly.selected).toEqual([]);
+    expect(readOnly.notebookRevision).toBeNull();
+    expect(existsSync(serverKnowledgeDir)).toBe(false);
+    expect(existsSync(legacyServerConfigPath)).toBe(false);
+
+    // First Server write succeeds without config/server.jsonc and creates no Server config file.
+    play(
+      () => edit({ path: 'harbor.md', content: text('Harbor', 'The harbor bell rings at six.') }),
+      () => finish('Add Harbor.')
+    );
+    const maintained = ok(await callFresh('knowledge.server.maintain', { instruction: 'Add.' }));
+    const proposal = ok(
+      await callFresh('knowledge.server.proposal.read', { proposalId: maintained.proposalId })
+    );
+    ok(
+      await callFresh('knowledge.server.proposal.decide', {
+        proposalId: maintained.proposalId,
+        candidateRevision: proposal.candidateRevision,
+        decision: 'accepted',
+      })
+    );
+    expect(existsSync(legacyServerConfigPath)).toBe(false);
+
+    // Restart Core and prove the same single knowledgeBaseId persists with no config/server.jsonc.
+    await freshCore.stop();
+    freshCore = null;
+    const initialHeads = readHeads();
+    expect(initialHeads).toHaveLength(1);
+    const originalHead = initialHeads[0]!;
+    expect(originalHead.knowledge_base_id).toMatch(/^kb_/);
+
+    freshCore = await startCore({
+      dataRoot: freshTeam.dataRoot,
+      mode: 'server',
+      identified: true,
+    });
+    const afterRestart = ok(
+      await callFresh('knowledge.retrieval', {
+        workspaceId: freshWorkspaceId,
+        query: 'harbor',
+        sourceScope: 'server',
+      })
+    );
+    expect(afterRestart.selected.map(({ reference }: Any) => reference.objectId)).toEqual([
+      'harbor',
+    ]);
+    expect(existsSync(legacyServerConfigPath)).toBe(false);
+
+    // Damage-class setup: remove committed head while Core is stopped; read and write must fail closed without minting a second ID.
+    await freshCore.stop();
+    freshCore = null;
+    expect(readHeads()).toEqual([originalHead]);
+
+    const damageDb = new Database(serverDbPath);
+    try {
+      damageDb.pragma('foreign_keys = OFF');
+      damageDb.prepare('DELETE FROM notebook_heads').run(); // write-time-exception: damage-class setup removing committed Server Knowledge head
+      damageDb.pragma('wal_checkpoint(TRUNCATE)');
+    } finally {
+      damageDb.close();
+    }
+
+    freshCore = await startCore({
+      dataRoot: freshTeam.dataRoot,
+      mode: 'server',
+      identified: true,
+    });
+    expect(
+      await callFresh('knowledge.retrieval', {
+        workspaceId: freshWorkspaceId,
+        query: 'harbor',
+        sourceScope: 'server',
+      })
+    ).toMatchObject({ status: 503, body: { code: 'recovery_required' } });
+    expect(await callFresh('knowledge.server.maintain', { instruction: 'Retry.' })).toMatchObject({
+      status: 503,
+      body: { code: 'recovery_required' },
+    });
+    expect(existsSync(legacyServerConfigPath)).toBe(false);
+
+    await freshCore.stop();
+    freshCore = null;
+    expect(readHeads()).toEqual([]);
+
+    // Restore the exact saved head while Core is stopped and verify recovery keeps the single original ID.
+    const restoreDb = new Database(serverDbPath);
+    try {
+      restoreDb
+        .prepare(
+          'INSERT INTO notebook_heads (knowledge_base_id, notebook_commit, schema_version) VALUES (?, ?, ?)'
+        )
+        .run(
+          originalHead.knowledge_base_id,
+          originalHead.notebook_commit,
+          originalHead.schema_version
+        ); // write-time-exception: damage-class setup restoring committed Server Knowledge head
+      restoreDb.pragma('wal_checkpoint(TRUNCATE)');
+    } finally {
+      restoreDb.close();
+    }
+
+    freshCore = await startCore({
+      dataRoot: freshTeam.dataRoot,
+      mode: 'server',
+      identified: true,
+    });
+    const recoveredSearch = ok(
+      await callFresh('knowledge.retrieval', {
+        workspaceId: freshWorkspaceId,
+        query: 'harbor',
+        sourceScope: 'server',
+      })
+    );
+    expect(recoveredSearch.selected.map(({ reference }: Any) => reference.objectId)).toEqual([
+      'harbor',
+    ]);
+    expect(existsSync(legacyServerConfigPath)).toBe(false);
+
+    await freshCore.stop();
+    freshCore = null;
+    expect(readHeads()).toEqual([originalHead]);
+  } finally {
+    if (freshCore) await freshCore.stop();
+  }
 });
