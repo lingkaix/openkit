@@ -433,14 +433,18 @@ async function publishStandingProviderAndGateway(fetcher, port) {
     base,
     { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: PROVIDER_PROFILE_ID },
     {
+      credentialSource: {
+        accountSlotId: ACCOUNT_SLOT_ID,
+        kind: 'subscription',
+        subscriptionProviderId: SUBSCRIPTION_PROVIDER_ID,
+      },
       defaultModel: MODEL_ID,
       displayName: 'Real Lifecycle OpenAI Codex',
-      extensions: { openkit: { subscriptionAccount: { accountSlotId: ACCOUNT_SLOT_ID } } },
       id: PROVIDER_PROFILE_ID,
       kind: 'oauth',
       models: [MODEL_ID],
-      vendor: 'openai-codex',
-      schemaVersion: 1,
+      schemaVersion: 2,
+      vendor: SUBSCRIPTION_PROVIDER_ID,
     },
     'Publish the real lifecycle Codex provider.'
   );
@@ -453,6 +457,7 @@ async function publishStandingProviderAndGateway(fetcher, port) {
       enabled: true,
       logicalModels: [
         {
+          contextManagement: [{ compactThreshold: 128_000, type: 'compaction' }],
           displayName: MODEL_ID,
           id: MODEL_ID,
           routes: [
