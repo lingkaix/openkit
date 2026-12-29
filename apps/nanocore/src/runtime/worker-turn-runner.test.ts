@@ -1,5 +1,9 @@
 // openkit-test-platform: posix
 import { createHash, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { cp, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { AttentionListRow } from '@openkit/app-api-schemas';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { withNotebookGate } from '../knowledge/notebook-gate.js';
@@ -923,117 +927,137 @@ describe('WorkerTurnRunner end-to-end execution', () => {
   });
 
   it('waits for an admitted counted context-preparation Workspace write to settle before stop resolves, then closes storage strictly with no late placement', async () => {
-    const ctx = await setupSeededRunner(seed, {
-      waitForSessionReady: async () => {},
-      inspectImage: async () => {},
+    // Keep the copied root outside core-process.ts's disposeCores() registry so an unproved
+    // final close preserves the directory instead of allowing file afterAll to delete it.
+    const ownedParent = await mkdtemp(join(tmpdir(), 'openkit-context-stop-'));
+    const ownedDataRoot = join(ownedParent, 'data');
+    await cp(seed.team.dataRoot, ownedDataRoot, {
+      recursive: true,
+      preserveTimestamps: true,
+      verbatimSymlinks: true,
     });
-
-    const events: string[] = [];
-    let inWorkspaceStarted = false;
-    let markInWorkspaceEntered!: () => void;
-    const inWorkspaceEntered = new Promise<void>((resolve) => {
-      markInWorkspaceEntered = resolve;
-    });
-    let markInWorkspaceSettled!: () => void;
-    const inWorkspaceSettled = new Promise<void>((resolve) => {
-      markInWorkspaceSettled = resolve;
-    });
-    let releaseGate!: () => void;
-    const gateReleased = new Promise<void>((resolve) => {
-      releaseGate = resolve;
-    });
-
-    const client = getCoreStorageClient(ctx.dataRoot);
-    const originalInWorkspace = client.inWorkspace.bind(client);
-    const inWorkspaceSpy = vi.spyOn(client, 'inWorkspace').mockImplementation((wsId, fn, opts) =>
-      originalInWorkspace(
-        wsId,
-        async () => {
-          const tracked = wsId === ctx.workspaceId && !inWorkspaceStarted;
-          if (tracked) {
-            inWorkspaceStarted = true;
-            events.push('counted-write-admitted');
-            markInWorkspaceEntered();
-          }
-          try {
-            return await fn();
-          } finally {
-            if (tracked) {
-              events.push('counted-write-settled');
-              markInWorkspaceSettled();
-            }
-          }
-        },
-        opts
-      )
-    );
-
-    // Hold only the owner notebook gate (without entering inWorkspace from the test) so the
-    // runner's context-preparation Knowledge initialization enters its counted Workspace scope
-    // and waits deterministically until released.
-    const gatePromise = withNotebookGate(
-      ctx.dataRoot,
-      { kind: 'workspace', workspaceId: ctx.workspaceId },
-      () => gateReleased
-    );
+    let shutdownConfirmed = false;
 
     try {
-      const turn = await ctx.enqueueTurn('Prepare context during shutdown');
-
-      // Step 1: context-preparation Workspace write is actually admitted and counted inside inWorkspace.
-      await inWorkspaceEntered;
-
-      // Step 2: shutdown is requested while the counted write is still held, and stop() must stay pending.
-      let stopResolved = false;
-      events.push('stop-requested');
-      const stopPromise = ctx.stop().then(() => {
-        stopResolved = true;
-        events.push('stop-resolved');
+      const ctx = await setupSeededRunner(seed, {
+        dataRoot: ownedDataRoot,
+        waitForSessionReady: async () => {},
+        inspectImage: async () => {},
       });
-      for (let i = 0; i < 5; i += 1) {
-        await new Promise((resolve) => setImmediate(resolve));
+
+      const events: string[] = [];
+      let inWorkspaceStarted = false;
+      let markInWorkspaceEntered!: () => void;
+      const inWorkspaceEntered = new Promise<void>((resolve) => {
+        markInWorkspaceEntered = resolve;
+      });
+      let markInWorkspaceSettled!: () => void;
+      const inWorkspaceSettled = new Promise<void>((resolve) => {
+        markInWorkspaceSettled = resolve;
+      });
+      let releaseGate!: () => void;
+      const gateReleased = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+
+      const client = getCoreStorageClient(ctx.dataRoot);
+      const originalInWorkspace = client.inWorkspace.bind(client);
+      const inWorkspaceSpy = vi.spyOn(client, 'inWorkspace').mockImplementation((wsId, fn, opts) =>
+        originalInWorkspace(
+          wsId,
+          async () => {
+            const tracked = wsId === ctx.workspaceId && !inWorkspaceStarted;
+            if (tracked) {
+              inWorkspaceStarted = true;
+              events.push('counted-write-admitted');
+              markInWorkspaceEntered();
+            }
+            try {
+              return await fn();
+            } finally {
+              if (tracked) {
+                events.push('counted-write-settled');
+                markInWorkspaceSettled();
+              }
+            }
+          },
+          opts
+        )
+      );
+
+      // Hold only the owner notebook gate (without entering inWorkspace from the test) so the
+      // runner's context-preparation Knowledge initialization enters its counted Workspace scope
+      // and waits deterministically until released.
+      const gatePromise = withNotebookGate(
+        ctx.dataRoot,
+        { kind: 'workspace', workspaceId: ctx.workspaceId },
+        () => gateReleased
+      );
+
+      try {
+        const turn = await ctx.enqueueTurn('Prepare context during shutdown');
+
+        // Step 1: context-preparation Workspace write is actually admitted and counted inside inWorkspace.
+        await inWorkspaceEntered;
+
+        // Step 2: shutdown is requested while the counted write is still held, and stop() must stay pending.
+        let stopResolved = false;
+        events.push('stop-requested');
+        const stopPromise = ctx.stop().then(() => {
+          stopResolved = true;
+          events.push('stop-resolved');
+        });
+        for (let i = 0; i < 5; i += 1) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        expect(stopResolved).toBe(false);
+
+        // Step 3 & 4: release the notebook gate; counted work settles inside its scope before stop() resolves.
+        releaseGate();
+        await gatePromise;
+        await inWorkspaceSettled;
+        await stopPromise;
+        expect(stopResolved).toBe(true);
+        expect(events).toEqual([
+          'counted-write-admitted',
+          'stop-requested',
+          'counted-write-settled',
+          'stop-resolved',
+        ]);
+
+        // Step 5: strict storage close (no drain relaxation) succeeds immediately and no placement occurred.
+        await expect(shutdownCoreStorageClient(ctx.dataRoot)).resolves.toBeUndefined();
+        expect(ctx.startSandboxObjectSpy).not.toHaveBeenCalled();
+        const openAttempts = await listOpenWorkerAttemptsOffMain(ctx.dataRoot);
+        expect(openAttempts).toHaveLength(1);
+        expect(openAttempts[0]).toMatchObject({
+          turnId: turn.turnId,
+          phase: 'open',
+          disposition: 'not_accepted',
+          bindingRef: null,
+          operationId: null,
+        });
+        expect(await listOpenExecutionSandboxesOffMain(ctx.dataRoot)).toEqual([]);
+        // Reopened storage client from the post-close owner reads must also close strictly at rest.
+        await expect(shutdownCoreStorageClient(ctx.dataRoot)).resolves.toBeUndefined();
+      } finally {
+        inWorkspaceSpy.mockRestore();
+        releaseGate();
+        await finishDeclaredShutdown(ctx.dataRoot, [
+          () => gatePromise,
+          async () => {
+            if (inWorkspaceStarted) await inWorkspaceSettled;
+          },
+          () => ctx.stop(),
+          () => shutdownCoreStorageClient(ctx.dataRoot),
+        ]);
+        shutdownConfirmed = true;
       }
-      expect(stopResolved).toBe(false);
-
-      // Step 3 & 4: release the notebook gate; counted work settles inside its scope before stop() resolves.
-      releaseGate();
-      await gatePromise;
-      await inWorkspaceSettled;
-      await stopPromise;
-      expect(stopResolved).toBe(true);
-      expect(events).toEqual([
-        'counted-write-admitted',
-        'stop-requested',
-        'counted-write-settled',
-        'stop-resolved',
-      ]);
-
-      // Step 5: strict storage close (no drain relaxation) succeeds immediately and no placement occurred.
-      await expect(shutdownCoreStorageClient(ctx.dataRoot)).resolves.toBeUndefined();
-      expect(ctx.startSandboxObjectSpy).not.toHaveBeenCalled();
-      const openAttempts = await listOpenWorkerAttemptsOffMain(ctx.dataRoot);
-      expect(openAttempts).toHaveLength(1);
-      expect(openAttempts[0]).toMatchObject({
-        turnId: turn.turnId,
-        phase: 'open',
-        disposition: 'not_accepted',
-        bindingRef: null,
-        operationId: null,
-      });
-      expect(await listOpenExecutionSandboxesOffMain(ctx.dataRoot)).toEqual([]);
-      // Reopened storage client from the post-close owner reads must also close strictly at rest.
-      await expect(shutdownCoreStorageClient(ctx.dataRoot)).resolves.toBeUndefined();
     } finally {
-      inWorkspaceSpy.mockRestore();
-      releaseGate();
-      await finishDeclaredShutdown(ctx.dataRoot, [
-        () => gatePromise,
-        async () => {
-          if (inWorkspaceStarted) await inWorkspaceSettled;
-        },
-        () => ctx.stop(),
-        () => shutdownCoreStorageClient(ctx.dataRoot),
-      ]);
+      if (shutdownConfirmed) {
+        await rm(ownedParent, { recursive: true, force: true });
+      }
     }
+    expect(existsSync(ownedParent)).toBe(false);
   });
 });
