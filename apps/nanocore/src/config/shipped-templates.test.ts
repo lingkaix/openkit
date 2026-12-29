@@ -50,35 +50,13 @@ import { createProviderCredentialConfigured } from '../providers/vault-credentia
 import { findConfigTemplateFile } from '../storage/fs-layout.js';
 import { loadVerifiedShippedCoreDefaults } from './fresh-core-defaults.js';
 import type { ProviderProfile } from './providers-loader.js';
+import { projectProviderConfigV2ToProfile } from './runtime-config.js';
 
 const roots: string[] = [];
 const releasePlatforms = [
   { platform: 'linux/amd64', digest: `sha256:${'c'.repeat(64)}` },
   { platform: 'linux/arm64', digest: `sha256:${'d'.repeat(64)}` },
 ];
-
-function providerProfileFromV2(document: ProviderConfigV2): ProviderProfile {
-  return {
-    id: document.id,
-    kind: document.kind,
-    vendor: document.vendor,
-    displayName: document.displayName,
-    ...(document.baseUrl !== undefined ? { baseUrl: document.baseUrl } : {}),
-    models: document.models,
-    ...(document.modelMetadata !== undefined ? { modelMetadata: document.modelMetadata } : {}),
-    ...(document.credentialSource.kind === 'vault-key'
-      ? { secretRef: document.credentialSource.secretRef }
-      : {}),
-    ...(document.credentialSource.kind === 'subscription'
-      ? {
-          subscriptionAccount: {
-            subscriptionProviderId: document.credentialSource.subscriptionProviderId,
-            accountSlotId: document.credentialSource.accountSlotId,
-          },
-        }
-      : {}),
-  };
-}
 
 /** Reads the committed source templates that fresh Core initialization uses. */
 function shippedSnapshot(releaseWorkerImage?: ReleaseWorkerImageResolution): {
@@ -97,7 +75,9 @@ function shippedSnapshot(releaseWorkerImage?: ReleaseWorkerImageResolution): {
   const modelPresets = byKind('model-presets')[0]?.document as ModelPresetsConfig;
   const internalRoleProfiles = byKind('internal-roles')[0]?.document as InternalRoleProfilesConfig;
   const providerRegistry = new ProviderRegistry(
-    byKind('provider').map((entry) => providerProfileFromV2(entry.document as ProviderConfigV2))
+    byKind('provider').map((entry) =>
+      projectProviderConfigV2ToProfile(entry.document as ProviderConfigV2)
+    )
   );
   const agentManifests = byKind('agent').map((entry) => {
     const document = entry.document as Record<string, unknown>;
