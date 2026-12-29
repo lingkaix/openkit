@@ -981,6 +981,7 @@ export function createExecutionModule(
           modelId: null,
           storageChoice: workerStorageChoice,
           ...credentialOfActor(actor),
+          admittedConfigSnapshot: snapshot,
         }
       );
     } catch {
@@ -1298,7 +1299,7 @@ export function createExecutionModule(
       backendId: 'openshell',
       readSource: () =>
         admitWorkerSource(
-          runtimeConfig.current(),
+          snapshot,
           agent.id,
           workspaceHistory(dataRoot, occurrence.workspaceId, CORE_CALLER),
           { workspaceId: occurrence.workspaceId, threadId: occurrence.snapshot.threadId }

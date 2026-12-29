@@ -32,7 +32,7 @@ import { admitOutcomeTurn } from './turn-commands.js';
  */
 export function createWorkerOutcomeDelivery(
   { dataRoot, runtimeConfig, shutdown }: CoreServices,
-  admission: Pick<TurnAdmission, 'checkSetup'>,
+  admission: Pick<TurnAdmission, 'checkSetup'> & Partial<Pick<TurnAdmission, 'admittedSnapshotOf'>>,
   execution: TurnExecution
 ) {
   async function start({ workspaceId, threadId, held }: SettledThread): Promise<void> {
@@ -105,6 +105,7 @@ export function createWorkerOutcomeDelivery(
         credential: null,
         serverAdminTokenId: null,
         mayWaitAlways: true,
+        admittedConfigSnapshot: admission.admittedSnapshotOf?.(facts),
       }
     );
   }

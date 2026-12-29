@@ -190,6 +190,7 @@ export function createGoalTaskTools(
     });
     if (refusal) throw new OperationError(refusal.code, refusal.message, refusal.status);
     let task = before;
+    let replayed = Boolean(before);
     if (!task) {
       await assertCardKnowledgePagesAvailable(
         dataRoot,
@@ -197,7 +198,7 @@ export function createGoalTaskTools(
         caller,
         signal
       );
-      const { value, replayed } = await client.write(
+      const dispatched = await client.write(
         target,
         goalTaskOperations.ops.dispatch,
         {
@@ -210,7 +211,8 @@ export function createGoalTaskTools(
         },
         { signal }
       );
-      task = value;
+      task = dispatched.value;
+      replayed = dispatched.replayed;
       if (!replayed && !taskThreadId)
         nameNewThread({
           ...{ workspaceId, threadId: task.threadId, words: asked.objective },
@@ -224,6 +226,8 @@ export function createGoalTaskTools(
         requestId: uuidv5(JSON.stringify(['goal-task-start', started.turnId])),
         modelId: modelId ?? undefined,
         mayWaitAlways: isOnlyWork,
+        admittedConfigSnapshot: replayed ? undefined : admission.admittedSnapshotOf(facts),
+        resolvePinnedOnReplay: replayed,
       });
     return { ...started, status };
   }

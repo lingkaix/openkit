@@ -118,7 +118,7 @@ export function matchesOccurrence(r: RecurringOccurrence, e: CoreSchedulerQueueE
     e.triggerActor.kind === 'automation' &&
     e.triggerActor.id === r.scheduleId &&
     e.triggerActor.responsibleUserId === r.snapshot.actor.responsibleUserId &&
-    schedulerAdmissionInputHash(e) === e.inputHash
+    schedulerAdmissionInputHash({ ...e, workspaceRoots: [] }) === e.inputHash
   );
 }
 

@@ -436,6 +436,7 @@ async function publishOccurrenceSerialized(
     return { status: 'held', occurrence, decision };
   }
 
+  let selectedWorkspaceRoots: MaterializedWorkspaceRoot[] | undefined;
   if (decision.state === 'eligible') {
     if (occurrence.source.kind === 'event') {
       // Recheck original poll source after awaiting selection before creating child Thread/reservation.
@@ -486,6 +487,7 @@ async function publishOccurrenceSerialized(
     // Reserve in Core scheduler. A failure here never guesses refused unless the worker proves it.
     try {
       const workspaceRoots = selection.readSource ? await selection.readSource() : undefined;
+      selectedWorkspaceRoots = workspaceRoots;
       reservation = await deps.whileAdmitting((othersWaiting) =>
         enqueueSchedulerAdmissionOffMain(
           dataRoot,
@@ -557,13 +559,20 @@ async function publishOccurrenceSerialized(
     return { status: 'held', occurrence, decision };
   }
 
-  // Never mix a reserved Agent/profile/model/effort with a different selection's capture coverage
-  // or pinned configRefs (S2 §4.7 / Wave 2 finding 3). Stop closed on any contradiction.
+  if (selectedWorkspaceRoots === undefined && selection.readSource) {
+    selectedWorkspaceRoots = await selection.readSource();
+  }
+
+  // Never mix a reserved Agent/profile/model/effort/source with a different selection's capture
+  // coverage or pinned configRefs (S2 §4.7 / Wave 2 finding 3 / A-SUP-21). Stop closed on any
+  // contradiction.
   const selectionMatchesReservation =
     selection.agentId === reservation.requestedAgentId &&
     selection.profileRef === reservation.profileRef &&
     selection.modelId === reservation.modelId &&
     (selection.reasoningEffort ?? null) === (reservation.reasoningEffort ?? null) &&
+    (selectedWorkspaceRoots === undefined ||
+      isDeepStrictEqual(reservation.workspaceRoots, selectedWorkspaceRoots)) &&
     (selection.configRefs === undefined ||
       selection.configRefs
         .filter((ref) => ref.key.kind === 'agent')
