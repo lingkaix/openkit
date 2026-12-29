@@ -30,7 +30,7 @@ import { EmptyState, InlineAlert, Skeleton } from './states';
 import { Table } from './Table';
 import { Tabs } from './Tabs';
 import { Tag } from './Tag';
-import { TextField } from './TextField';
+import { TextAreaField, TextField } from './TextField';
 import { type QueuedToast, Toast, ToastProvider } from './Toast';
 import { Tooltip } from './Tooltip';
 import { TurnSeparator } from './TurnSeparator';
@@ -265,6 +265,11 @@ export function Gallery() {
           />
           <TextField label="Owner email" defaultValue="not-an-email" isInvalid />
           <TextField label="Server URL" defaultValue="https://example.test" isDisabled />
+          <TextAreaField
+            label="Notes"
+            description="Keeps line breaks across edits."
+            placeholder="Write multiple lines"
+          />
         </Specimen>
         <Specimen title="Switch and radio group">
           <Switch defaultSelected>Ask before spending</Switch>

@@ -110,7 +110,12 @@ export {
 } from './Table';
 export { type TabItem, Tabs, type TabsProps } from './Tabs';
 export { Tag, type TagProps } from './Tag';
-export { TextField, type TextFieldProps } from './TextField';
+export {
+  TextAreaField,
+  type TextAreaFieldProps,
+  TextField,
+  type TextFieldProps,
+} from './TextField';
 export { type QueuedToast, Toast, type ToastProps, ToastProvider, toastQueue } from './Toast';
 export { Tooltip, withTitle } from './Tooltip';
 export { TurnSeparator, type TurnSeparatorProps } from './TurnSeparator';

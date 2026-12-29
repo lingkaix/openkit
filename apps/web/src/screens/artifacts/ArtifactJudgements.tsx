@@ -1,8 +1,7 @@
 import { createRequestId } from '@openkit/core-client';
 import type { JudgementRecord } from '@openkit/protocol/retained';
 import { useState } from 'react';
-import { TextField as AriaTextField, Label, TextArea } from 'react-aria-components';
-import { Button, InlineAlert, Skeleton, TextField } from '../../primitives';
+import { Button, InlineAlert, Skeleton, TextAreaField, TextField } from '../../primitives';
 import {
   type AssessmentInput,
   judgementError,
@@ -39,18 +38,12 @@ export function AssessmentForm(props: {
   }
   return (
     <div className="flex flex-col gap-3">
-      <AriaTextField
+      <TextAreaField
+        label="Assessment note"
         value={note}
         onChange={setNote}
         isDisabled={props.disabled}
-        className="flex flex-col gap-1"
-      >
-        <Label className="ok-field-label text-fg-muted">Assessment note</Label>
-        <TextArea
-          rows={3}
-          className="min-h-20 rounded-ok border border-border bg-card px-3 py-2 text-sm text-fg outline-none transition-colors placeholder:text-fg-muted hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
-        />
-      </AriaTextField>
+      />
       <div className="flex flex-wrap gap-2">
         <Button size="sm" variant="secondary" isDisabled={blocked} onPress={() => record('accept')}>
           Record accept assessment

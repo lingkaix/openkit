@@ -1,6 +1,5 @@
 import { ApiCallError, type GetArtifactResponse } from '@openkit/core-client';
 import { useEffect, useRef, useState } from 'react';
-import { TextField as AriaTextField, Label, Text, TextArea } from 'react-aria-components';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { useSurfaceParams } from '../../app/route-params';
@@ -13,6 +12,7 @@ import {
   InlineAlert,
   Skeleton,
   StatusLight,
+  TextAreaField,
 } from '../../primitives';
 import { useArtifactVersion } from '../artifacts/data';
 import {
@@ -551,21 +551,13 @@ function ExactArtifactReview({
                   Review actions are read-only while the connection is unavailable.
                 </p>
               ) : null}
-              <AriaTextField
+              <TextAreaField
+                label="Review feedback"
+                description="Required for refinement and redo. Both start a follow-up Turn."
                 value={feedback}
                 onChange={setFeedback}
                 isDisabled={writeBlocked || decide.isUncertain}
-                className="flex flex-col gap-1"
-              >
-                <Label className="ok-field-label text-fg-muted">Review feedback</Label>
-                <TextArea
-                  rows={3}
-                  className="min-h-20 rounded-ok border border-border bg-card px-3 py-2 text-sm text-fg outline-none transition-colors placeholder:text-fg-muted hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
-                />
-                <Text slot="description" className="text-xs text-fg-muted">
-                  Required for refinement and redo. Both start a follow-up Turn.
-                </Text>
-              </AriaTextField>
+              />
               <div className="flex flex-wrap gap-3 pointer-coarse:gap-3.5">
                 {verdicts.map(([decision, label]) => (
                   <Button
@@ -638,21 +630,13 @@ function ExactArtifactReview({
               </div>
             ))}
           </div>
-          <AriaTextField
+          <TextAreaField
+            label="Selection reason"
+            description="Optional. Selection records a choice and starts no work."
             value={reason}
             onChange={setReason}
             isDisabled={writeBlocked || candidateUnavailable || select.isUncertain}
-            className="flex flex-col gap-1"
-          >
-            <Label className="ok-field-label text-fg-muted">Selection reason</Label>
-            <TextArea
-              rows={3}
-              className="min-h-20 rounded-ok border border-border bg-card px-3 py-2 text-sm text-fg outline-none transition-colors placeholder:text-fg-muted hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
-            />
-            <Text slot="description" className="text-xs text-fg-muted">
-              Optional. Selection records a choice and starts no work.
-            </Text>
-          </AriaTextField>
+          />
           <Button
             size="sm"
             className="self-start"

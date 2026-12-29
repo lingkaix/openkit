@@ -2,13 +2,7 @@ import type { SuppressionConfirmationDetails } from '@openkit/app-api-schemas';
 import { ApiCallError, createRequestId } from '@openkit/core-client';
 import { type QueryClient, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
-import {
-  TextField as AriaTextField,
-  Checkbox,
-  CheckboxGroup,
-  Label,
-  TextArea,
-} from 'react-aria-components';
+import { Checkbox, CheckboxGroup } from 'react-aria-components';
 import { useCoreClient } from '../../app/core-client';
 import {
   ActionButton,
@@ -19,6 +13,7 @@ import {
   Eyebrow,
   InlineAlert,
   Modal,
+  TextAreaField,
 } from '../../primitives';
 import {
   type KnowledgeNotebookPage,
@@ -190,19 +185,13 @@ export function MaskKnowledgePageModal({
               Masking hides this page from reads, search, and agents across this Workspace until an
               administrator lifts the mask.
             </p>
-            <AriaTextField
+            <TextAreaField
+              label="Reason"
               value={reason}
               onChange={setReason}
               isDisabled={busy}
               maxLength={1000}
-              className="flex flex-col gap-1"
-            >
-              <Label className="ok-field-label text-fg-muted">Reason</Label>
-              <TextArea
-                rows={3}
-                className="min-h-20 rounded-ok border border-border bg-card px-3 py-2 text-sm text-fg outline-none transition-colors placeholder:text-fg-muted hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
-              />
-            </AriaTextField>
+            />
             {errorMessage ? <InlineAlert message={errorMessage} /> : null}
             <DialogFooter>
               <Button

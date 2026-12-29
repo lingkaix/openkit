@@ -1,7 +1,6 @@
 import { PendingQuestionsSchema } from '@openkit/protocol';
 import { type ReactNode, useCallback, useId, useState } from 'react';
-import { TextField as AriaTextField, Label, TextArea } from 'react-aria-components';
-import { Button, InlineAlert, RadioGroup, Skeleton } from '../../../primitives';
+import { Button, InlineAlert, RadioGroup, Skeleton, TextAreaField } from '../../../primitives';
 import { outputExceedsInlineOutputCap, utf8ByteLength } from '../../../primitives/inline-output';
 import { ApprovalDetails } from '../ApprovalDetails';
 import type { PlainApprovalEffect } from '../approval-effect';
@@ -367,7 +366,8 @@ function QuestionBody({
                   }))}
                 />
                 {entry.isOther ? (
-                  <AriaTextField
+                  <TextAreaField
+                    label="Other"
                     isDisabled={pending || held}
                     value={
                       entry.options.some((option) => option.label === state.answers.get(entry.id))
@@ -377,29 +377,16 @@ function QuestionBody({
                     onChange={(value) =>
                       state.setAnswers(new Map(state.answers).set(entry.id, value))
                     }
-                    className="flex flex-col gap-1"
-                  >
-                    <Label className="ok-field-label text-fg-muted">Other</Label>
-                    <TextArea
-                      rows={3}
-                      className="min-h-20 rounded-ok border border-border bg-card px-3 py-2 text-sm text-fg outline-none transition-colors placeholder:text-fg-muted hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
-                    />
-                  </AriaTextField>
+                  />
                 ) : null}
               </>
             ) : (
-              <AriaTextField
+              <TextAreaField
+                label={entry.header}
                 isDisabled={pending || held}
                 value={state.answers.get(entry.id) ?? ''}
                 onChange={(value) => state.setAnswers(new Map(state.answers).set(entry.id, value))}
-                className="flex flex-col gap-1"
-              >
-                <Label className="ok-field-label text-fg-muted">{entry.header}</Label>
-                <TextArea
-                  rows={3}
-                  className="min-h-20 rounded-ok border border-border bg-card px-3 py-2 text-sm text-fg outline-none transition-colors placeholder:text-fg-muted hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
-                />
-              </AriaTextField>
+              />
             )}
           </div>
         );

@@ -1603,4 +1603,35 @@ describe('surfaces (WEB-UX A5)', () => {
     expect(track('Index')).toHaveClass('ok-progress-track', 'ok-progress-sm');
     expect(track('Storage')).toHaveClass('ok-meter-track');
   });
+
+  it('TextAreaField preserves multi-line input, description, monospace styling, and disabled state', async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    render(
+      <>
+        <P.TextAreaField
+          label="Page content"
+          description="Markdown body"
+          rows={6}
+          monospace
+          value=""
+          onChange={onChange}
+        />
+        <P.TextAreaField label="Locked note" value="kept" isDisabled />
+      </>
+    );
+
+    const editable = screen.getByRole('textbox', { name: 'Page content' });
+    expect(editable).toBeInstanceOf(HTMLTextAreaElement);
+    expect(editable).toHaveAttribute('rows', '6');
+    expect(editable).toHaveClass('font-mono', 'min-h-32');
+    expect(editable).toHaveAccessibleDescription('Markdown body');
+    await user.type(editable, 'a{Enter}b');
+    expect(onChange).toHaveBeenCalledWith('\n');
+
+    const locked = screen.getByRole('textbox', { name: 'Locked note' });
+    expect(locked).toBeInstanceOf(HTMLTextAreaElement);
+    expect(locked).toBeDisabled();
+    expect(locked).not.toHaveClass('font-mono');
+  });
 });

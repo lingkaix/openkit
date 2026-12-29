@@ -1,7 +1,7 @@
 import { type CoreClient, createRequestId } from '@openkit/core-client';
 import { useEffect, useState } from 'react';
 import { TextField as AriaTextField, Label, TextArea } from 'react-aria-components';
-import { Button } from '../../primitives';
+import { Button, TextAreaField } from '../../primitives';
 import {
   AssessmentForm,
   JudgementCommandStatus,
@@ -131,18 +131,12 @@ function MaterialAssessment(props: Parameters<typeof MaterialJudgements>[0]) {
         <Label className="text-sm font-bold text-fg">Replacement text</Label>
         <TextArea className="min-h-24 rounded-ok border border-border bg-card p-3 text-sm text-fg outline-none focus:border-accent" />
       </AriaTextField>
-      <AriaTextField
+      <TextAreaField
+        label="Correction note"
         value={note}
         onChange={setNote}
         isDisabled={disabled}
-        className="flex flex-col gap-1"
-      >
-        <Label className="ok-field-label text-fg-muted">Correction note</Label>
-        <TextArea
-          rows={3}
-          className="min-h-20 rounded-ok border border-border bg-card px-3 py-2 text-sm text-fg outline-none transition-colors placeholder:text-fg-muted hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
-        />
-      </AriaTextField>
+      />
       <div className="flex flex-wrap gap-2">
         <Button
           size="sm"
