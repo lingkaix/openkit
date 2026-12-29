@@ -46,6 +46,8 @@ export interface BootLaunchView {
     readonly bindPort: number;
     readonly rendezvousUrl: string;
     readonly identityId: string;
+    /** Canonical sorted set of additional enrolled NanoHost identity IDs captured at startup. */
+    readonly additionalIdentityIds?: readonly string[] | undefined;
     readonly deploymentId: string | null;
     readonly credentialRef: string;
     /** Non-secret digest of configured NanoHost credential slot paths (never opens files or leaks paths). */
@@ -540,6 +542,9 @@ export function loadBootConfig(options: {
           bindPort: document.nanohost.bind.port,
           rendezvousUrl: document.nanohost.rendezvousUrl,
           identityId: document.nanohost.identityId,
+          additionalIdentityIds: canonicalAdditionalIdentityIds(
+            document.nanohost.additionalIdentityIds
+          ),
           deploymentId: document.nanohost.deploymentId ?? null,
           credentialRef: document.nanohost.credentialRef,
           credentialSlotsDigest: policyDigest([
@@ -568,6 +573,16 @@ export function loadBootConfig(options: {
   };
 
   return { document, launchView };
+}
+
+/** Normalizes optional additional NanoHost identity IDs into a canonical code-unit-sorted set. */
+function canonicalAdditionalIdentityIds(ids: readonly string[] | undefined): readonly string[] {
+  if (!ids || ids.length === 0) return [];
+  return [...new Set(ids)].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+}
+
+function sameStringList(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
 /** Reconstructs the fixed non-secret launch environment selectors from a captured launch view. */
@@ -632,6 +647,10 @@ export function compareBootLaunchView(
       }
       if (
         next.nanohost.identityId !== captured.nanohost.identityId ||
+        !sameStringList(
+          canonicalAdditionalIdentityIds(next.nanohost.additionalIdentityIds),
+          canonicalAdditionalIdentityIds(captured.nanohost.additionalIdentityIds)
+        ) ||
         next.nanohost.deploymentId !== captured.nanohost.deploymentId ||
         next.nanohost.credentialRef !== captured.nanohost.credentialRef ||
         next.nanohost.credentialSlotsDigest !== captured.nanohost.credentialSlotsDigest

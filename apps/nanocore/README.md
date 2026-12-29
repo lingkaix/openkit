@@ -72,7 +72,7 @@ Before claiming a Worker place, Core asks that Host to check the admitted archiv
 
 For [image preparation](src/worker-environments/README.md), `turn.read` explains a Host interruption or refusal in both the error message and the displayed summary. An interruption keeps the original candidate available for recovery.
 
-People and tools use one HTTP/1.1 listener. Configured NanoHosts share a separate HTTP/2 listener at `nanohost.bind`, and only that listener serves `/api/nanohost/transport/*` and the private routes of Workers. A reverse proxy must expose only the first one. At startup, NanoCore accepts the default `nanohost.identityId` and any `nanohost.additionalIdentityIds`, each with its own valid enrollment in this Data Root. Changing this list on reload fences all previous sessions until restart. Removing an identity cannot prove its machine has stopped.
+People and tools use one HTTP/1.1 listener. Configured NanoHosts share a separate HTTP/2 listener at `nanohost.bind`, and only that listener serves `/api/nanohost/transport/*` and the private routes of Workers. A reverse proxy must expose only the first one. At startup, NanoCore reads `config/boot.jsonc` and accepts the default `nanohost.identityId` and any `nanohost.additionalIdentityIds`, each with its own valid enrollment in this Data Root. Editing `config/boot.jsonc` reports `nanohost.transport` restart required in diagnostics without rebinding, admitting, or fencing live sessions until restart or an independent lifecycle event. Removing an identity cannot prove its machine has stopped.
 
 Every App response carries the policy `script-src 'self'; object-src 'none'; base-uri 'self'`, so the built Web app must not need inline scripts.
 

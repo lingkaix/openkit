@@ -4,7 +4,7 @@
 
 A restriction on Vault administration also covers item reads, writes, showing and withdrawal. A restriction of `vault.read` MUST also restrict `vault.reveal`. Both implications are one way.
 
-In `server.jsonc`, `nanohost.identityId` is the default for enrollment and credential slots. Optional `nanohost.additionalIdentityIds` lists other enrolled Hosts eligible for dispatch after restart. Each entry must be distinct from the default and the other entries, unpadded, secret-free and 1 through 256 characters long. Omission and an empty list both leave only the default eligible. Before downgrade, preserve the authored configuration and evidence, stop and fence affected writers, then restore a default-only configuration without the member. Older readers reject even an empty list.
+In `boot.jsonc` (`BootV1.nanohost`, sharing the same validation rule as `server.ts`), `nanohost.identityId` is the default for enrollment and credential slots. Optional `nanohost.additionalIdentityIds` lists other enrolled Hosts eligible for dispatch after restart; mutable `server.runtime` caps exclude identity membership. Each entry must be distinct from the default and the other entries, unpadded, secret-free and 1 through 256 characters long. Omission and an empty list both leave only the default eligible. Before downgrade, preserve the authored configuration and evidence, stop and fence affected writers, then restore a default-only configuration without the member. Older readers reject even an empty list.
 
 ## Contents
 

@@ -3,7 +3,9 @@ import { z } from 'zod';
 import { ClosedAuthorityExtensionEnvelopeSchema } from './config-identity.js';
 import { AuthoredConfigRequiredFeaturesSchema } from './schema-evolution.js';
 import {
+  addNanoHostIdentityIssues,
   CoreModeSchema,
+  OpenKitNanoHostAdditionalIdentityIdsSchema,
   OpenKitNanoHostBindSchema,
   OpenKitNanoHostCredentialSlotSchema,
   OpenKitServerBindSchema,
@@ -71,11 +73,14 @@ export const BootNanoHostConfigSchema = z
       .strict(),
     deploymentId: DeploymentIdSchema.optional(),
     identityId: z.string().min(1),
+    /** Other enrolled Hosts eligible for dispatch on this deployment after restart. */
+    additionalIdentityIds: OpenKitNanoHostAdditionalIdentityIdsSchema,
     rendezvousUrl: HttpOriginSchema,
   })
   .strict()
   .superRefine((value, ctx) => {
     addRawSecretIssues(value, ctx, []);
+    addNanoHostIdentityIssues(value, ctx);
     const paths = [
       value.credentialSlots.A.secretPath,
       value.credentialSlots.A.companionPath,

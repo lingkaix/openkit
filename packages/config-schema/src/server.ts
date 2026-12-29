@@ -183,6 +183,33 @@ export const NANO_HOST_DEFAULT_MAX_ACTIVE_TURNS = HARNESS_DEFAULT_MAX_ACTIVE_TUR
  * and non-secret credential reference. Raw `okt_` material, Cell topology keys,
  * and unknown fields are rejected.
  */
+/** Optional additional enrolled NanoHost identity IDs eligible for dispatch after restart. */
+export const OpenKitNanoHostAdditionalIdentityIdsSchema = z
+  .array(z.string().min(1).max(256))
+  .optional();
+
+/** Shared validation ensuring additional NanoHost identities are distinct from default/peers and unpadded. */
+export function addNanoHostIdentityIssues(
+  value: {
+    readonly identityId: string;
+    readonly additionalIdentityIds?: readonly string[] | undefined;
+  },
+  ctx: z.RefinementCtx
+): void {
+  const identities = new Set([value.identityId]);
+  for (const [index, id] of (value.additionalIdentityIds ?? []).entries()) {
+    if (id !== id.trim() || identities.has(id)) {
+      ctx.addIssue({
+        code: 'custom',
+        message:
+          'Additional NanoHost identities must be distinct and have no surrounding whitespace.',
+        path: ['additionalIdentityIds', index],
+      });
+    }
+    identities.add(id);
+  }
+}
+
 export const OpenKitNanoHostConfigSchema = z
   .object({
     bind: OpenKitNanoHostBindSchema,
@@ -197,7 +224,7 @@ export const OpenKitNanoHostConfigSchema = z
     deploymentId: DeploymentIdSchema.optional(),
     identityId: z.string().min(1),
     /** Other enrolled Hosts eligible for dispatch on this deployment after restart. */
-    additionalIdentityIds: z.array(z.string().min(1).max(256)).optional(),
+    additionalIdentityIds: OpenKitNanoHostAdditionalIdentityIdsSchema,
     /** Positive backend-private Sandbox bound; omission uses the current default. */
     maxActiveTurnsPerSandbox: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
     /** Positive concurrent Sandbox bound on the configured NanoHost; omission uses the Host machine default. */
@@ -207,18 +234,7 @@ export const OpenKitNanoHostConfigSchema = z
   .strict()
   .superRefine((value, ctx) => {
     addRawSecretIssues(value, ctx, []);
-    const identities = new Set([value.identityId]);
-    for (const [index, id] of (value.additionalIdentityIds ?? []).entries()) {
-      if (id !== id.trim() || identities.has(id)) {
-        ctx.addIssue({
-          code: 'custom',
-          message:
-            'Additional NanoHost identities must be distinct and have no surrounding whitespace.',
-          path: ['additionalIdentityIds', index],
-        });
-      }
-      identities.add(id);
-    }
+    addNanoHostIdentityIssues(value, ctx);
     const paths = [
       value.credentialSlots.A.secretPath,
       value.credentialSlots.A.companionPath,
