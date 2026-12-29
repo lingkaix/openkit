@@ -30,11 +30,7 @@ test('release packager archives the complete Skill and writes its SHA-256', (t) 
   t.after(() => rmSync(repoRoot, { recursive: true, force: true }));
   writeFileSync(join(repoRoot, 'LICENSE'), 'fixture license\n');
   mkdirSync(join(repoRoot, 'skills', 'openkit-ops', 'references'), { recursive: true });
-  mkdirSync(join(repoRoot, 'skills', 'openkit-ops', 'scripts'), { recursive: true });
   writeFileSync(join(repoRoot, 'skills', 'openkit-ops', 'SKILL.md'), '# Fixture Skill\n');
-  const cliPath = join(repoRoot, 'skills', 'openkit-ops', 'scripts', 'openkit');
-  writeFileSync(cliPath, '#!/usr/bin/env node\n');
-  chmodSync(cliPath, 0o755);
   writeOpsSkillFixture(repoRoot);
   git(repoRoot, ['init', '-q']);
   git(repoRoot, ['config', 'user.email', 'release-test@openkit.local']);
@@ -125,16 +121,11 @@ test('release packager archives the complete Skill and writes its SHA-256', (t) 
 });
 
 test('packaged administrator CLI describes current App-update operations', () => {
-  const checkoutCli = join(process.cwd(), 'skills', 'openkit-ops', 'scripts', 'openkit');
   const repoRoot = mkdtempSync(join(tmpdir(), 'openkit-ops-skill-app-update-archive-'));
   const extractDir = mkdtempSync(join(tmpdir(), 'openkit-ops-skill-app-update-extract-'));
   try {
     writeFileSync(join(repoRoot, 'LICENSE'), 'fixture license\n');
-    mkdirSync(join(repoRoot, 'skills', 'openkit-ops', 'scripts'), { recursive: true });
     writeFileSync(join(repoRoot, 'skills', 'openkit-ops', 'SKILL.md'), '# Fixture Skill\n');
-    const cliPath = join(repoRoot, 'skills', 'openkit-ops', 'scripts', 'openkit');
-    copyFileSync(checkoutCli, cliPath);
-    chmodSync(cliPath, 0o755);
     writeOpsSkillFixture(repoRoot);
     git(repoRoot, ['init', '-q']);
     git(repoRoot, ['config', 'user.email', 'release-test@openkit.local']);
@@ -188,13 +179,7 @@ test('release packager archives the operations Skill with LICENSE and SHA-256', 
   const repoRoot = mkdtempSync(join(tmpdir(), 'openkit-ops-release-assets-'));
   t.after(() => rmSync(repoRoot, { recursive: true, force: true }));
   writeFileSync(join(repoRoot, 'LICENSE'), 'fixture license\n');
-  mkdirSync(join(repoRoot, 'skills', 'openkit-ops', 'scripts'), { recursive: true });
   writeFileSync(join(repoRoot, 'skills', 'openkit-ops', 'SKILL.md'), '# Fixture Skill\n');
-  writeFileSync(
-    join(repoRoot, 'skills', 'openkit-ops', 'scripts', 'openkit'),
-    '#!/usr/bin/env node\n'
-  );
-  chmodSync(join(repoRoot, 'skills', 'openkit-ops', 'scripts', 'openkit'), 0o755);
   writeOpsSkillFixture(repoRoot);
   git(repoRoot, ['init', '-q']);
   git(repoRoot, ['config', 'user.email', 'release-test@openkit.local']);
@@ -265,13 +250,7 @@ test('operations Skill verifier rejects a packaged reference that does not resol
   const repoRoot = mkdtempSync(join(tmpdir(), 'openkit-ops-missing-ref-'));
   writeAppUpdateHelperFixture(repoRoot);
   writeFileSync(join(repoRoot, 'LICENSE'), 'fixture license\n');
-  mkdirSync(join(repoRoot, 'skills', 'openkit-ops', 'scripts'), { recursive: true });
   writeFileSync(join(repoRoot, 'skills', 'openkit-ops', 'SKILL.md'), '# Fixture Skill\n');
-  writeFileSync(
-    join(repoRoot, 'skills', 'openkit-ops', 'scripts', 'openkit'),
-    '#!/usr/bin/env node\n'
-  );
-  chmodSync(join(repoRoot, 'skills', 'openkit-ops', 'scripts', 'openkit'), 0o755);
   mkdirSync(join(repoRoot, 'skills', 'openkit-ops', 'references'), { recursive: true });
   writeFileSync(
     join(repoRoot, 'skills', 'openkit-ops', 'SKILL.md'),
@@ -897,14 +876,10 @@ function packageNanoHostFixture(architecture = 'arm64') {
 
 function makeNanoHostReleaseFixture(architecture = 'arm64') {
   const repoRoot = mkdtempSync(join(tmpdir(), 'openkit-nanohost-release-'));
-  mkdirSync(join(repoRoot, 'skills', 'openkit-ops', 'scripts'), { recursive: true });
   mkdirSync(join(repoRoot, 'apps', 'nanohost', 'deploy'), { recursive: true });
   mkdirSync(join(repoRoot, 'apps', 'nanohost', 'openshell'), { recursive: true });
   writeFileSync(join(repoRoot, 'LICENSE'), 'OpenKit license fixture\n');
   writeFileSync(join(repoRoot, 'skills', 'openkit-ops', 'SKILL.md'), '# Fixture Skill\n');
-  const cliPath = join(repoRoot, 'skills', 'openkit-ops', 'scripts', 'openkit');
-  writeFileSync(cliPath, '#!/usr/bin/env node\n');
-  chmodSync(cliPath, 0o755);
   writeOpsSkillFixture(repoRoot);
   writeFileSync(
     join(repoRoot, 'apps', 'nanohost', 'deploy', 'openkit-nanohost.service'),
@@ -1320,10 +1295,6 @@ for (const [mutation, member, expected] of [
 /** Writes one operations Skill tree with sibling reference links. */
 function writeOpsSkillFixture(repoRoot) {
   writeAppUpdateHelperFixture(repoRoot);
-  mkdirSync(join(repoRoot, 'skills', 'openkit-ops', 'scripts'), { recursive: true });
-  const cliPath = join(repoRoot, 'skills', 'openkit-ops', 'scripts', 'openkit');
-  copyFileSync(join(process.cwd(), 'skills', 'openkit-ops', 'scripts', 'openkit'), cliPath);
-  chmodSync(cliPath, 0o755);
   mkdirSync(join(repoRoot, 'skills', 'openkit-ops', 'references'), { recursive: true });
   writeFileSync(
     join(repoRoot, 'skills', 'openkit-ops', 'SKILL.md'),
@@ -1344,9 +1315,6 @@ function candidateOperationsRepository() {
   const root = mkdtempSync(join(tmpdir(), 'openkit-ops-candidate-'));
   writeAppUpdateHelperFixture(root);
   copyFileSync(join(process.cwd(), 'LICENSE'), join(root, 'LICENSE'));
-  cpSync(join(process.cwd(), 'skills', 'openkit-ops'), join(root, 'skills', 'openkit-ops'), {
-    recursive: true,
-  });
   git(root, ['init', '-q']);
   git(root, ['config', 'user.email', 'release-test@openkit.local']);
   git(root, ['config', 'user.name', 'OpenKit Release Test']);

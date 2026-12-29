@@ -63,11 +63,6 @@ export function packageReleaseAssets(input) {
   }).stdout.trim();
   const outputDir = resolve(input.outputDir);
   mkdirSync(outputDir, { recursive: true });
-  const ops = gitArchiveSkill(repoRoot, ref, input.tag, outputDir, [
-    'LICENSE',
-    'skills/openkit-ops',
-    'scripts/docker/app-update-helper.py',
-  ]);
 
   const checksums = [[ops.archiveName, sha256File(ops.archivePath)]];
   const nanohostArchivePaths = [];
@@ -91,40 +86,6 @@ export function packageReleaseAssets(input) {
     checksumPath,
     nanohostArchivePaths,
   };
-}
-
-/** Archives the selected operations package, reviewed helper, license and release identity. */
-function gitArchiveSkill(repoRoot, ref, tag, outputDir, paths) {
-  const prefix = `openkit-ops-skill-${tag}`;
-  const archiveName = `${prefix}.tar.gz`;
-  const archivePath = resolve(outputDir, archiveName);
-  const temporary = mkdtempSync(join(tmpdir(), 'openkit-ops-package-'));
-  try {
-    const identityPath = join(temporary, 'release-identity.json');
-    writeMode(
-      identityPath,
-      `${JSON.stringify({ sourceCommit: ref, releaseTag: tag }, null, 2)}\n`,
-      0o644
-    );
-    run(
-      'git',
-      [
-        'archive',
-        '--format=tar.gz',
-        `--prefix=${prefix}/`,
-        `--output=${archivePath}`,
-        // Git applies the selected commit timestamp to this generated member as well.
-        `--add-file=${identityPath}`,
-        ref,
-        '--',
-        ...paths,
-      ],
-      { cwd: repoRoot, message: 'Unable to archive release assets' }
-    );
-  } finally {
-    rmSync(temporary, { force: true, recursive: true });
-  }
-  return { archiveName, archivePath };
 }
 
 /**
