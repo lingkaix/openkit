@@ -152,15 +152,17 @@ describe('app shell — routing', () => {
 });
 
 describe('app shell — build-tier gating (DESIGN.md §11)', () => {
-  const unpublishedPaths = SURFACES.filter((surface) => !isSurfaceLive(surface)).map((surface) => ({
-    path: surface.path,
-    title: surface.title,
-  }));
+  // DESIGN.md §11 keeps the review page unpublished even if its catalog tier changes.
+  const unpublishedPaths = [
+    { path: '/generative', title: 'Generative UI' },
+    ...SURFACES.filter((surface) => surface.path !== '/generative' && !isSurfaceLive(surface)),
+  ];
 
   it.each(unpublishedPaths)('does not publish $title at $path', async ({ path, title }) => {
     await renderAt(path);
-    expect(screen.getByText(/doesn't exist/i)).toBeInTheDocument();
-    expect(screen.queryByRole('heading', { name: title })).not.toBeInTheDocument();
+    const main = within(screen.getByRole('main', { name: 'Workspace' }));
+    expect(main.getByRole('heading', { name: 'Not found' })).toBeInTheDocument();
+    expect(main.queryByRole('heading', { name: title })).not.toBeInTheDocument();
   });
 
   it('keeps unpublished app surfaces out of navigation', async () => {
