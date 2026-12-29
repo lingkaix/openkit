@@ -96,23 +96,47 @@ async function stop() {
 afterEach(async () => {
   const activeRoots = roots.splice(0);
   const errors: unknown[] = [];
+  const closedRoots = new Set<string>();
   for (const root of activeRoots) {
     try {
       await finishDeclaredShutdown(root, [() => shutdownCoreStorageClient(root, { drain: true })]);
+      closedRoots.add(root);
     } catch (error) {
       errors.push(error);
     }
   }
   try {
-    await stop();
+    await shutdownAllCoreStorageClients({ drain: true });
   } catch (error) {
     errors.push(error);
   }
-  for (const root of activeRoots) {
-    rmSync(root, { recursive: true, force: true });
-    rmSync(`${root}.backups`, { recursive: true, force: true });
+  let fileWorkerClosed = false;
+  try {
+    await shutdownFileWorker();
+    fileWorkerClosed = true;
+  } catch (error) {
+    errors.push(error);
   }
-  if (errors.length > 0) throw errors[0];
+  const keptRoots: string[] = [];
+  for (const root of activeRoots) {
+    if (closedRoots.has(root) && fileWorkerClosed) {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(`${root}.backups`, { recursive: true, force: true });
+    } else {
+      keptRoots.push(root);
+    }
+  }
+  if (errors.length > 0) {
+    if (keptRoots.length > 0) {
+      throw new AggregateError(
+        errors,
+        `Teardown kept unconfirmed root(s): ${keptRoots.join(', ')}`,
+        { cause: errors[0] }
+      );
+    }
+    if (errors.length === 1) throw errors[0];
+    throw new AggregateError(errors, 'Teardown owner shutdown failed.', { cause: errors[0] });
+  }
 });
 function stored<T>(path: string, read: (db: Database.Database) => T): T {
   const db = new Database(path, { fileMustExist: true });
