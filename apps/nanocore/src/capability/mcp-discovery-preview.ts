@@ -27,7 +27,6 @@ import { isActiveServerMcpReference } from '../vault/server-mcp-authority.js';
 import { VaultClaimError } from '../vault/vault-claim.js';
 import { getGrantedReferenceOffMain, getVaultGrantOffMain } from '../vault/vault-storage.js';
 import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
-import { isTargetIssuedEffectAuthority } from '../workspace/workspace-import-authority.js';
 import {
   createDefaultWorkerMcpGateway,
   MCP_RESULT_MAX_BYTES,
@@ -159,22 +158,11 @@ export async function previewMcpDiscovery(
         const reference = grant
           ? await getGrantedReferenceOffMain(dataRoot, grant, actor.userId)
           : null;
-        const expiry = grant?.expiresAt ? Date.parse(grant.expiresAt) : null;
         if (
           !backend ||
           backend.health().state !== 'available' ||
           !grant ||
           !reference ||
-          grant.status !== 'active' ||
-          reference.status !== 'active' ||
-          grant.issuance !== 'target' ||
-          (grant.approvalId !== null &&
-            (!isTargetIssuedEffectAuthority(grant.approvalId) ||
-              grant.policyDecisionId === null)) ||
-          (expiry !== null &&
-            (!Number.isFinite(expiry) ||
-              expiry <= Date.now() ||
-              new Date(expiry).toISOString() !== grant.expiresAt)) ||
           grant.ownerScope !== scope.kind ||
           grant.lifetime !== scope.kind ||
           (workspaceId !== null &&

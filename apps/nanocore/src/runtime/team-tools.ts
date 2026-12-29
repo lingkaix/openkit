@@ -202,20 +202,6 @@ export function createTeamToolServers(
       };
       // The first request of a new connection carries the credentials already.
       await recheckAdmission();
-      /** Without its record, nobody can say who had the credential, so the use has no known end. */
-      const recordDelivery = () =>
-        credentials.delivered().catch((cause: unknown) => {
-          throw new WorkerMcpGatewayCallError(
-            'outcome_unknown',
-            'The use of a credential could not be recorded.',
-            503,
-            'unknown',
-            false,
-            true,
-            {},
-            { cause }
-          );
-        });
       let result: T;
       try {
         result = await act({

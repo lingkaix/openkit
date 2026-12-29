@@ -913,24 +913,6 @@ async function prepareMcpActionCall(
       };
       await recheckAdmission();
 
-      let deliveryRecorded = false;
-      const recordDelivery = async () => {
-        if (deliveryRecorded) return;
-        await credentials.delivered().catch((cause: unknown) => {
-          throw new WorkerMcpGatewayCallError(
-            'outcome_unknown',
-            'The use of a credential could not be recorded.',
-            503,
-            'unknown',
-            false,
-            true,
-            {},
-            { cause }
-          );
-        });
-        deliveryRecorded = true;
-      };
-
       const connection: WorkerMcpGatewayServerInput = {
         server,
         workspaceId: input.workspaceId,
