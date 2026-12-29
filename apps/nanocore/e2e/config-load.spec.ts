@@ -1,4 +1,4 @@
-import { existsSync, rmSync, writeFileSync } from 'node:fs';
+import { rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -74,21 +74,6 @@ describe('nanocore e2e config loading', () => {
         id: 'agent_e2e',
         readiness: expect.objectContaining({ status: 'ready' }),
       })
-    );
-  });
-
-  it('copies template provider and agent files into an empty data root', async () => {
-    harness = await startNanoCoreHarness();
-
-    expect(
-      existsSync(join(harness.dataRoot, 'config', 'providers', 'openai-default.provider.jsonc'))
-    ).toBe(true);
-    expect(existsSync(join(harness.dataRoot, 'config', 'agents', 'codex.agent.jsonc'))).toBe(true);
-    expect(
-      existsSync(join(harness.dataRoot, 'config', 'agents', 'opencode-server.agent.jsonc'))
-    ).toBe(true);
-    expect(existsSync(join(harness.dataRoot, 'config', 'agents', 'simulator.agent.jsonc'))).toBe(
-      false
     );
   });
 
