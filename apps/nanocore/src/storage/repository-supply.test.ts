@@ -16,13 +16,8 @@ import {
   workspaceDataSourcesKindDescriptor,
   workspaceSettingsKindDescriptor,
 } from '../config/config-kind-descriptors.js';
-import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
 import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
-import {
-  createBootRuntimeConfigSnapshot,
-  createRuntimeConfigManager,
-  type RuntimeConfigManager,
-} from '../config/runtime-config.js';
+import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
@@ -32,8 +27,12 @@ import {
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
 import { publishServerPolicy } from '../test-support/conversation-policy.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import * as repositoryRef from '../workspace/repository-ref.js';
-import { hasUnprovedWorkspaceSourcePolicy } from '../workspace/repository-source.js';
+import {
+  hasUnprovedWorkspaceSourcePolicy,
+  workspaceRepositorySource,
+} from '../workspace/repository-source.js';
 import { createWorkspaceRepositoryOperations } from '../workspace/repository-supply.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient } from './core-write-entry.js';
@@ -254,28 +253,7 @@ async function seedSupplyConfig(
       wsDb.close();
     }
   }
-  const bootSnapshot = createBootRuntimeConfigSnapshot(dataRoot, {
-    document: null,
-    launchView: {
-      mode: 'local',
-      bindHost: '127.0.0.1',
-      bindPort: 4000,
-      tlsEnabled: false,
-      tlsCertFile: null,
-      tlsKeyFile: null,
-      vaultKeyFilePath: null,
-      nanohost: null,
-      authUrlOverride: null,
-      bootFilePresent: false,
-      bootDocumentDigest: null,
-    },
-  });
-  const runtimeConfig = createRuntimeConfigManager({
-    dataRoot,
-    initialSnapshot: bootSnapshot,
-  });
-  await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
-  return runtimeConfig;
+  return openRuntimeConfig({ dataRoot, mode: 'local' });
 }
 
 function readWorkspaceAuditRows(fixture: StorageFixture) {
@@ -421,28 +399,35 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
     expect(auditsAfterUpdate).toHaveLength(2);
     expect(auditsAfterUpdate[1]?.summary).toContain(COMMIT_2);
 
-    // 5. Failed atomic publication/Audit -> refuses without activation or retry, leaving COMMIT_2 intact.
+    // 5. Real Audit INSERT failure inside publishRepositorySupply before publishConfigRevisionInTx (A-SUP-19) ->
+    // refuses without activation or retry, leaving durable head, active COMMIT_2, and Audit count unchanged.
+    resolveSpy.mockClear();
     resolveSpy.mockResolvedValueOnce(COMMIT_3);
-    const origWrite = client.write.bind(client);
-    const failWriteSpy = vi.spyOn(client, 'write');
-    failWriteSpy.mockClear();
-    failWriteSpy.mockImplementationOnce(async () => {
-      throw new Error('Simulated Workspace SQLite Audit/publication failure');
-    });
-    await expect(
-      runWithMembership(() =>
-        supply.operations['workspace.repository-supply'](
-          {
-            workspaceId: fixture.workspaceId,
-            url: REPO_URL,
-            expectedRevision: updated.revision,
-          },
-          ctx
+    storageWriteSpy.mockClear();
+    // write-time-exception: deliberate SQLite Audit INSERT fault before config publication (A-SUP-19).
+    fixture.workspace.exec(
+      `CREATE TRIGGER fail_repo_supply_audit BEFORE INSERT ON audit_events
+       WHEN NEW.action = 'data_source_catalog.authority.update'
+       BEGIN SELECT RAISE(ABORT, 'repo_supply_audit_blocked'); END;`
+    );
+    try {
+      await expect(
+        runWithMembership(() =>
+          supply.operations['workspace.repository-supply'](
+            {
+              workspaceId: fixture.workspaceId,
+              url: REPO_URL,
+              expectedRevision: updated.revision,
+            },
+            ctx
+          )
         )
-      )
-    ).rejects.toThrow('Simulated Workspace SQLite Audit/publication failure');
-    expect(failWriteSpy).toHaveBeenCalledTimes(1);
-    failWriteSpy.mockImplementation(origWrite);
+      ).rejects.toThrow();
+    } finally {
+      fixture.workspace.exec('DROP TRIGGER IF EXISTS fail_repo_supply_audit;');
+    }
+    expect(storageWriteSpy).toHaveBeenCalledTimes(1);
+    expect(resolveSpy).toHaveBeenCalledTimes(1);
 
     const afterFailedWrite = await runWithMembership(() => supply.read(fixture.workspaceId, ctx));
     expect(afterFailedWrite).toEqual({
@@ -451,6 +436,23 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
       revision: updated.revision,
       active: true,
     });
+    expect(
+      runtimeConfig
+        .current()
+        .committedConfigRefs.get(`workspace:${fixture.workspaceId}:workspace.data-sources:default`)
+        ?.revisionId
+    ).toBe(updated.revision);
+    const activeAfterFailedWrite = workspaceRepositorySource(
+      runtimeConfig
+        .current()
+        .workspaceDataSourceCatalogs.find((entry) => entry.workspaceId === fixture.workspaceId)
+        ?.catalog
+    );
+    expect(activeAfterFailedWrite?.locator).toEqual({
+      url: REPO_URL,
+      commit: COMMIT_2,
+    });
+    expect(readWorkspaceAuditRows(fixture)).toHaveLength(2);
     expect(syncReadSpy).not.toHaveBeenCalled();
 
     // 6. Corrupt/unreadable SQLite head stays distinct from absent ('unavailable', never 'empty').

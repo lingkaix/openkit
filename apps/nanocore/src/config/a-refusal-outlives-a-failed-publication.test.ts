@@ -2,8 +2,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { getChannelRefusalShutdownFence } from '../workspace/channel-refusal.js';
-import { createRuntimeConfigManager } from './runtime-config.js';
 
 let dataRoot: string;
 beforeEach(() => {
@@ -14,7 +14,7 @@ afterEach(() => rmSync(dataRoot, { recursive: true, force: true }));
 // A-COM-40. The settings can be stored although the running server cannot take them over.
 it('refuses Channels until the whole choice is stored, whether its publication fails or not', async () => {
   const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
-  const manager = createRuntimeConfigManager({ dataRoot });
+  const manager = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
   manager.blockChannels(workspaceId);
   await expect(manager.publishWorkspaceChannels(workspaceId, 'on')).rejects.toThrow();
   expect(manager.isBlockingChannels(workspaceId)).toBe(true);
