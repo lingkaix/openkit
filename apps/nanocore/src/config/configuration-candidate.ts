@@ -121,10 +121,10 @@ function project(family: CatalogFamily, value: object, targetId?: string): Recor
   );
 }
 
-/** Standing Core SQLite write target carried by S2 candidates for `configuration-apply.ts`. */
-export interface S2CandidateTarget {
+/** Standing Core SQLite write target carried by S2 candidates (key + read-time generation for proposal capture only). */
+interface S2ReadTarget {
   readonly key: ConfigEntityKey;
-  readonly targetGeneration: string;
+  readonly readGeneration: string;
 }
 
 interface S2AuthorityHint {
@@ -176,7 +176,7 @@ export async function findAgentConfiguration(
       },
       authored: parsedV2.data as unknown as Record<string, unknown>,
       value: parsed.data,
-      s2Target: { key, targetGeneration: read.targetGeneration } satisfies S2CandidateTarget,
+      s2Target: { key, readGeneration: read.targetGeneration } satisfies S2ReadTarget,
     };
   }
   const listed = await files.listFiles();
@@ -232,9 +232,9 @@ async function catalogFilesAsync(
         );
         if (!read.selected || read.selected.removed || read.selected.document === null) return null;
         const content = `${JSON.stringify(read.selected.document, null, 2)}\n`;
-        const s2Target: S2CandidateTarget = {
+        const s2Target: S2ReadTarget = {
           key,
-          targetGeneration: read.targetGeneration,
+          readGeneration: read.targetGeneration,
         };
         if (key.kind === 'model-presets') {
           const parsed = ModelPresetsConfigSchema.parse(read.selected.document);

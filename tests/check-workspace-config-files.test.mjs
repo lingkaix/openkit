@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import {
   ALLOWED_MODULES,
   ALLOWED_SERVER_USER_CONFIG_MODULES,
+  checkDeletedSubmitGenerationText,
   checkServerUserConfigFileText,
   checkWorkspaceConfigFiles,
   checkWorkspaceConfigFileText,
@@ -108,6 +109,37 @@ test('fails when an allowlist entry is stale or has no reason', () => {
     { 'apps/nanocore/src/config/runtime-config-file-ops.ts': '   ' }
   );
   assert.equal(missingReason.length, 1);
+});
+
+test('refuses deleted submit-time generation substitution symbols in production modules', () => {
+  const a = checkDeletedSubmitGenerationText(
+    'apps/nanocore/src/config/configuration-candidate.ts',
+    'export interface S2CandidateTarget { readonly targetGeneration: string; }\n'
+  );
+  assert.equal(a.length, 1);
+  assert.match(a[0], /S2CandidateTarget/u);
+
+  const b = checkDeletedSubmitGenerationText(
+    'apps/nanocore/src/config/configuration-apply.ts',
+    'targetGeneration: currentPrepared.s2Target.targetGeneration,\n'
+  );
+  assert.equal(b.length, 1);
+  assert.match(b[0], /currentPrepared\.s2Target\.targetGeneration/u);
+
+  const c = checkDeletedSubmitGenerationText(
+    'apps/nanocore/src/config/agent-native-environment.ts',
+    'targetGeneration: s2.targetGeneration,\n'
+  );
+  assert.equal(c.length, 1);
+  assert.match(c[0], /targetGeneration: s2\.targetGeneration/u);
+
+  assert.deepEqual(
+    checkDeletedSubmitGenerationText(
+      'apps/nanocore/src/config/configuration-apply.test.ts',
+      'targetGeneration: currentPrepared.s2Target.targetGeneration,\n'
+    ),
+    []
+  );
 });
 
 test('repository production sources satisfy the config file single-owner guard', () => {

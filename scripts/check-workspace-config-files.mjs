@@ -18,6 +18,18 @@ const RETIRED_WORKSPACE_CONFIG_RE = /(?:workspace|data-sources)\.jsonc/giu;
 const RETIRED_SERVER_USER_CONFIG_RE = /(?:^|[^A-Za-z0-9_-])((?:server|user)\.jsonc)/giu;
 
 /**
+ * Deleted submit-time generation substitution symbols forbidden in production sources
+ * (SUP-LIVE-CONFIG-READ-GENERATION-1229, review-live-config-20bd2626-1229-item1.md).
+ * Callers must pass the caller's reviewed generation to the ordered writer rather than
+ * substituting a freshly read submit-time generation.
+ */
+export const DELETED_SUBMIT_GENERATION_SYMBOLS = Object.freeze([
+  'S2CandidateTarget',
+  'currentPrepared.s2Target.targetGeneration',
+  'targetGeneration: s2.targetGeneration',
+]);
+
+/**
  * Explicit, minimal allowed production modules that may name `workspace.jsonc` or
  * `data-sources.jsonc`. Only export/apply round trips and explicit retired-file refusal belong
  * here; live reads, writes, projections, copies, imports, and upgrades are forbidden.
@@ -89,6 +101,34 @@ export function findRetiredWorkspaceConfigMatches(relPath, text) {
     }
   }
   return matches;
+}
+
+/** Finds any deleted submit-time generation substitution symbol in one production file. */
+export function findDeletedSubmitGenerationMatches(relPath, text) {
+  const matches = [];
+  const lines = text.split('\n');
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? '';
+    for (const symbol of DELETED_SUBMIT_GENERATION_SYMBOLS) {
+      if (line.includes(symbol)) {
+        matches.push({
+          path: relPath,
+          line: index + 1,
+          symbol,
+        });
+      }
+    }
+  }
+  return matches;
+}
+
+/** Checks one in-memory production file for deleted submit-time generation substitution symbols. */
+export function checkDeletedSubmitGenerationText(relPath, text) {
+  if (!isProductionSourcePath(relPath)) return [];
+  return findDeletedSubmitGenerationMatches(relPath, text).map(
+    (entry) =>
+      `${entry.path}:${entry.line}: deleted submit-time generation substitution symbol "${entry.symbol}" is forbidden (SUP-LIVE-CONFIG-READ-GENERATION-1229; pass the caller's reviewed targetGeneration to the ordered writer)`
+  );
 }
 
 /** Finds every retired Server or User config filename match in one production file. */
@@ -213,6 +253,12 @@ export function checkWorkspaceConfigFiles(
           );
         }
       }
+    }
+
+    for (const entry of findDeletedSubmitGenerationMatches(relPath, text)) {
+      failures.push(
+        `${entry.path}:${entry.line}: deleted submit-time generation substitution symbol "${entry.symbol}" is forbidden (SUP-LIVE-CONFIG-READ-GENERATION-1229; pass the caller's reviewed targetGeneration to the ordered writer)`
+      );
     }
   }
 

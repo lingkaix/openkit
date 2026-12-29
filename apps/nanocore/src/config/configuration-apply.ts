@@ -495,40 +495,12 @@ async function applyCandidate(
           requireAdmin();
           writing = true;
           if (currentPrepared.s2Target) {
-            const applied = await getCoreStorageClient(dataRoot).write(
-              coreTarget(dataRoot),
-              configStorageOperations.ops.applyTextCore,
-              {
-                key: currentPrepared.s2Target.key,
-                expectedRevisionId: body.expectedRevision,
-                targetGeneration: currentPrepared.s2Target.targetGeneration,
-                text: currentPrepared.content,
-                remove: false,
-                rollbackSourceRevisionId: null,
-                approvedCandidateId: null,
-                requestId: request.requestId,
-                reason: `Apply administration configuration candidate ${request.candidate.contentDigest}`,
-                actor: toStoragePolicyActor(actor),
-                actorRef,
-                caller,
-                serverMode: services.mode === 'server',
-              },
-              { signal }
+            // Submit-time generation substitution deleted per SUP-LIVE-CONFIG-READ-GENERATION-1229.
+            throw new OperationError(
+              'config_generation_required',
+              'This configuration candidate does not carry a reviewed targetGeneration. Read the current configuration and approve a new candidate.',
+              409
             );
-            persisted = true;
-            revision = applied.value.revision.revisionId;
-            reload = 'failed';
-            restartRequired = false;
-            runtimeConfig.publishCommittedConfigRevision(
-              currentPrepared.s2Target.key,
-              applied.value.revision.document,
-              false,
-              {
-                revisionId: applied.value.revision.revisionId,
-                documentDigest: applied.value.revision.documentDigest,
-              }
-            );
-            reload = 'applied';
           } else {
             const written = await files.updateFile({
               id: prepared.current.read.file.id,

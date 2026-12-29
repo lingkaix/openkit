@@ -327,64 +327,12 @@ export function createAgentNativeEnvironmentService(input: {
       resolveNativeEnvironment(next.data, defaults);
       requireAdmin(actor);
       if (s2) {
-        const nextV2 = AgentConfigV2Schema.safeParse({
-          ...s2.document,
-          runtime: { ...s2.document.runtime, environment: request.environment },
-        });
-        if (!nextV2.success)
-          throw new RuntimeConfigFileServiceError(
-            'invalid_request',
-            'Agent environment update is invalid.',
-            400
-          );
-        const applied = await getCoreStorageClient(input.dataRoot)
-          .write(coreTarget(input.dataRoot), configStorageOperations.ops.applyTextCore, {
-            key: s2.key,
-            expectedRevisionId: request.expectedRevision,
-            targetGeneration: s2.targetGeneration,
-            text: JSON.stringify(nextV2.data),
-            remove: false,
-            rollbackSourceRevisionId: null,
-            approvedCandidateId: null,
-            requestId: randomUUID(),
-            reason: `Update native environment for Agent ${manifest.id}`,
-            actor: toStoragePolicyActor(actor),
-            actorRef: { kind: 'user', id: actor.userId },
-            caller: {
-              kind: 'user',
-              userId: actor.userId,
-              isDeploymentAdministrator: true,
-              closed: EMPTY_CLOSED_THREADS,
-            },
-            serverMode: input.mode === 'server',
-          })
-          .catch((error: unknown) => {
-            if (
-              (error instanceof StorageOperationRefusalError && error.code === 'conflict') ||
-              (error instanceof OperationError && error.code === 'config_revision_conflict')
-            ) {
-              throw new RuntimeConfigFileServiceError(
-                'revision_conflict',
-                'Agent configuration changed.',
-                409,
-                { cause: error }
-              );
-            }
-            if (error instanceof StorageOperationRefusalError) {
-              throw new OperationError(error.code, error.message, error.status, { cause: error });
-            }
-            throw error;
-          });
-        input.manager.publishCommittedConfigRevision(
-          s2.key,
-          applied.value.revision.document,
-          false,
-          {
-            revisionId: applied.value.revision.revisionId,
-            documentDigest: applied.value.revision.documentDigest,
-          }
+        // Submit-time generation substitution deleted per SUP-LIVE-CONFIG-READ-GENERATION-1229.
+        throw new RuntimeConfigFileServiceError(
+          'config_generation_required',
+          'A reviewed targetGeneration is required. Read the current Agent environment and approve the change again.',
+          409
         );
-        return view(actor, request.fileId);
       }
       const content = applyEdits(
         source.content,
