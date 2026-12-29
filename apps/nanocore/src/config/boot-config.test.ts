@@ -144,6 +144,117 @@ describe('S2 Boot contract (loadBootConfig)', () => {
     expect(() => loadBootConfig({ dataRoot: root, env: {} })).toThrow(/Duplicate JSONC key/i);
   });
 
+  it('accepts additional Host identities in Boot and refuses a malformed value', () => {
+    const root = makeRoot();
+    mkdirSync(join(root, 'config'), { recursive: true });
+    mkdirSync(join(root, 'server'), { recursive: true });
+    writeFileSync(
+      join(root, 'server', 'layout.json'),
+      JSON.stringify({ layoutVersion: 1, deploymentId: 'dep_0195f000-0000-7000-8000-000000000003' })
+    );
+    const nanohost = {
+      bind: { host: '127.0.0.1', port: 4443 },
+      rendezvousUrl: 'https://core.example.com',
+      identityId: 'nh-1',
+      deploymentId: 'dep_0195f000-0000-7000-8000-000000000003',
+      credentialRef: 'nh_cred_1',
+      credentialSlots: {
+        A: { secretPath: '/etc/openkit/a.sec', companionPath: '/etc/openkit/a.env' },
+        B: { secretPath: '/etc/openkit/b.sec', companionPath: '/etc/openkit/b.env' },
+      },
+    };
+    writeFileSync(
+      bootConfigPath(root),
+      JSON.stringify({
+        schemaVersion: 1,
+        mode: 'server',
+        server: { bind: { host: '0.0.0.0', port: 4100 } },
+        nanohost: { ...nanohost, additionalIdentityIds: ['stand-in-host'] },
+      })
+    );
+    const accepted = loadBootConfig({
+      dataRoot: root,
+      env: { BETTER_AUTH_SECRET: 's'.repeat(32) },
+    });
+    expect(accepted.launchView.nanohost?.additionalIdentityIds).toEqual(['stand-in-host']);
+
+    writeFileSync(
+      bootConfigPath(root),
+      JSON.stringify({
+        schemaVersion: 1,
+        mode: 'server',
+        server: { bind: { host: '0.0.0.0', port: 4100 } },
+        nanohost: { ...nanohost, additionalIdentityIds: [' nh-2'] },
+      })
+    );
+    expect(() =>
+      loadBootConfig({ dataRoot: root, env: { BETTER_AUTH_SECRET: 's'.repeat(32) } })
+    ).toThrow();
+  });
+
+  it('reports NanoHost transport drift when additional Host identities change and none when they do not', () => {
+    const root = makeRoot();
+    mkdirSync(join(root, 'config'), { recursive: true });
+    mkdirSync(join(root, 'server'), { recursive: true });
+    writeFileSync(
+      join(root, 'server', 'layout.json'),
+      JSON.stringify({ layoutVersion: 1, deploymentId: 'dep_0195f000-0000-7000-8000-000000000004' })
+    );
+    const nanohost = {
+      bind: { host: '127.0.0.1', port: 4443 },
+      rendezvousUrl: 'https://core.example.com',
+      identityId: 'nh-1',
+      additionalIdentityIds: ['stand-in-host', 'spare-host'],
+      deploymentId: 'dep_0195f000-0000-7000-8000-000000000004',
+      credentialRef: 'nh_cred_1',
+      credentialSlots: {
+        A: { secretPath: '/etc/openkit/a.sec', companionPath: '/etc/openkit/a.env' },
+        B: { secretPath: '/etc/openkit/b.sec', companionPath: '/etc/openkit/b.env' },
+      },
+    };
+    writeFileSync(
+      bootConfigPath(root),
+      JSON.stringify({
+        schemaVersion: 1,
+        mode: 'server',
+        server: { bind: { host: '0.0.0.0', port: 4100 } },
+        nanohost,
+      })
+    );
+    const launched = loadBootConfig({
+      dataRoot: root,
+      env: { BETTER_AUTH_SECRET: 's'.repeat(32) },
+    });
+    writeFileSync(
+      bootConfigPath(root),
+      JSON.stringify({
+        schemaVersion: 1,
+        mode: 'server',
+        server: { bind: { host: '0.0.0.0', port: 4100 } },
+        nanohost: { ...nanohost, additionalIdentityIds: ['spare-host', 'stand-in-host'] },
+      })
+    );
+    expect(
+      compareBootLaunchView(root, launched.launchView, { BETTER_AUTH_SECRET: 's'.repeat(32) })
+        .changedFields
+    ).not.toContain('nanohost.transport');
+
+    writeFileSync(
+      bootConfigPath(root),
+      JSON.stringify({
+        schemaVersion: 1,
+        mode: 'server',
+        server: { bind: { host: '0.0.0.0', port: 4100 } },
+        nanohost: { ...nanohost, additionalIdentityIds: ['stand-in-host'] },
+      })
+    );
+    const drift = compareBootLaunchView(root, launched.launchView, {
+      BETTER_AUTH_SECRET: 's'.repeat(32),
+    });
+    expect(drift.restartRequired).toBe(true);
+    expect(drift.changedFields).toContain('nanohost.transport');
+  });
+
   it('enforces local loopback bind restriction even when overridden via OPENKIT_BIND_HOST', () => {
     const root = makeRoot();
     expect(() =>

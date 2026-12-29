@@ -1,8 +1,16 @@
 // openkit-test-platform: posix
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { disposeCores, ok, readStandingConfig, startCore } from '../test-support/core-process.js';
+import {
+  type Core,
+  disposeCores,
+  mergeBootConfig,
+  ok,
+  readStandingConfig,
+  SERVER_RUNTIME_KEY,
+  startCore,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   applyOneWorkerPerSandbox,
@@ -34,6 +42,28 @@ afterAll(async () => {
   await provider?.close();
 });
 
+async function readBootNanoHost(dataRoot: string): Promise<Record<string, unknown>> {
+  const boot = JSON.parse(await readFile(join(dataRoot, 'config', 'boot.jsonc'), 'utf8')) as {
+    nanohost: Record<string, unknown>;
+  };
+  return boot.nanohost;
+}
+
+async function setAdditionalIdentityIds(
+  dataRoot: string,
+  additionalIdentityIds: readonly string[]
+): Promise<void> {
+  const nanohost = await readBootNanoHost(dataRoot);
+  await mergeBootConfig(dataRoot, { nanohost: { ...nanohost, additionalIdentityIds } });
+}
+
+async function postureCodes(core: Core, session: string): Promise<string[]> {
+  const report = ok(await core.call('diagnostics.security-posture', {}, session)) as {
+    findings: { code: string }[];
+  };
+  return report.findings.map((finding) => finding.code);
+}
+
 // A-FLT-18, A-FLT-22, A-FLT-54. Core authenticates each connection and owns each claim.
 // OutsideHost supplies simulated effects over the production HTTP/2 listener.
 it('admits only configured Hosts and preserves ownership while a sibling is disconnected', async () => {
@@ -50,16 +80,9 @@ it('admits only configured Hosts and preserves ownership while a sibling is disc
   await expect(a.connect()).rejects.toThrow('nanohost_transport_other_host_configured');
 
   const { dataRoot } = single;
-  const path = join(dataRoot, 'config', 'server.jsonc');
-  const config = JSON.parse(await readFile(path, 'utf8'));
-  config.nanohost.additionalIdentityIds = ['stand-in-host'];
-  await writeFile(path, JSON.stringify(config));
-  const reload = ok(
-    await single.call('runtime.reload', { mode: 'safe', dryRun: false }, administrator.session)
-  );
-  expect(reload.plan.requiresRestart).toContainEqual(
-    expect.objectContaining({ path: 'nanohost.additionalIdentityIds' })
-  );
+  await setAdditionalIdentityIds(dataRoot, ['stand-in-host']);
+  await expect(a.connect()).rejects.toThrow('nanohost_transport_other_host_configured');
+  expect(await postureCodes(single, administrator.session)).toContain('listener_restart_pending');
   await single.stop();
 
   const start = () => startCore({ dataRoot, mode: 'server', identified: true });
@@ -196,25 +219,23 @@ it('admits only configured Hosts and preserves ownership while a sibling is disc
 
   expect(a.failure).toBeUndefined();
   expect(b.failure).toBeUndefined();
-  const remove = { ...config, nanohost: { ...config.nanohost, additionalIdentityIds: [] } };
-  await writeFile(path, JSON.stringify(remove));
-  const apply = () =>
-    next.call('runtime.reload', { mode: 'safe', dryRun: false }, administrator.session);
-  expect(ok(await apply()).plan.requiresRestart).toContainEqual(
-    expect.objectContaining({ path: 'nanohost.transport' })
-  );
-  await expect
-    .poll(() => [a.failure !== undefined, b.failure !== undefined], { timeout: 10_000 })
-    .toEqual([true, true]);
-  await writeFile(path, JSON.stringify(config));
-  expect(ok(await apply()).plan.requiresRestart).toContainEqual(
-    expect.objectContaining({ path: 'nanohost.transport' })
-  );
-  for (const host of [a, b]) {
-    await expect(host.secondConnection().connect()).rejects.toThrow(
-      'nanohost_transport_other_host_configured'
-    );
-  }
+  await setAdditionalIdentityIds(dataRoot, []);
+  expect(a.failure).toBeUndefined();
+  expect(b.failure).toBeUndefined();
+  expect(await postureCodes(next, administrator.session)).toContain('listener_restart_pending');
+  await setAdditionalIdentityIds(dataRoot, ['stand-in-host']);
+  expect(a.failure).toBeUndefined();
+  expect(b.failure).toBeUndefined();
+  expect(await postureCodes(next, administrator.session)).not.toContain('listener_restart_pending');
+  await next.stop();
+  await setAdditionalIdentityIds(dataRoot, []);
+  const omitted = await start();
+  await expect(a.connect()).rejects.toThrow('nanohost_transport_other_host_configured');
+  await b.connect();
+  b.worker = completeTurn;
+  const afterOmit = await startTask(omitted, workspaceId, owner);
+  expect((await endOfTask(omitted, b, afterOmit, owner)).status).toBe('completed');
+  await omitted.stop();
 }, 180_000);
 
 // A-FLT-18, A-FLT-54. A configured name still needs a current credential for this Data Root.
@@ -227,19 +248,20 @@ it('checks deployment and revocation independently of startup membership', async
   a.moveTo(b);
   const { dataRoot } = single;
   await single.stop();
-  const path = join(dataRoot, 'config', 'server.jsonc');
-  const config = JSON.parse(await readFile(path, 'utf8'));
-  config.nanohost.additionalIdentityIds = ['stand-in-host'];
+  const nanohost = await readBootNanoHost(dataRoot);
   const start = () => startCore({ dataRoot, mode: 'server', identified: true });
-  const other = { ...config.nanohost, deploymentId: 'dep_00000000-0000-7000-8000-000000000001' };
-  await writeFile(path, JSON.stringify({ ...config, nanohost: other }));
-  const mismatched = await start();
-  for (const peer of [a, b]) {
-    await expect(peer.connect()).rejects.toThrow('nanohost_transport_other_host_configured');
-  }
-  await mismatched.stop();
+  await mergeBootConfig(dataRoot, {
+    nanohost: {
+      ...nanohost,
+      additionalIdentityIds: ['stand-in-host'],
+      deploymentId: 'dep_00000000-0000-7000-8000-000000000001',
+    },
+  });
+  await expect(start()).rejects.toThrow(/nanohost\.deploymentId/);
 
-  await writeFile(path, JSON.stringify(config));
+  await mergeBootConfig(dataRoot, {
+    nanohost: { ...nanohost, additionalIdentityIds: ['stand-in-host'] },
+  });
   const core = await start();
   await b.connect();
   await a.connect();
@@ -276,10 +298,7 @@ it('fills the other Host when the default is busy and recovers its answer after 
   a.moveTo(b);
   const { dataRoot } = single;
   await single.stop();
-  const path = join(dataRoot, 'config', 'server.jsonc');
-  const config = JSON.parse(await readFile(path, 'utf8'));
-  config.nanohost.additionalIdentityIds = ['stand-in-host'];
-  await writeFile(path, JSON.stringify(config));
+  await setAdditionalIdentityIds(dataRoot, ['stand-in-host']);
   const start = () => startCore({ dataRoot, mode: 'server', identified: true });
   const core = await start();
 
@@ -363,12 +382,17 @@ async function openPair() {
   expect(digest).toMatch(/^sha256:[0-9a-f]{64}$/);
   expect(digest).toBe(seed.host.image.digest);
   const { dataRoot } = single;
+  const { document: runtime } = await readStandingConfig(
+    single,
+    administrator.session,
+    SERVER_RUNTIME_KEY
+  );
+  expect(
+    (runtime.nanohost as { maxActiveTurnsPerSandbox?: number } | undefined)
+      ?.maxActiveTurnsPerSandbox
+  ).toBe(1);
   await single.stop();
-  const path = join(dataRoot, 'config', 'server.jsonc');
-  const config = JSON.parse(await readFile(path, 'utf8'));
-  config.nanohost.additionalIdentityIds = [additional];
-  expect(config.nanohost.maxActiveTurnsPerSandbox).toBe(1);
-  await writeFile(path, JSON.stringify(config));
+  await setAdditionalIdentityIds(dataRoot, [additional]);
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
   const cleanup = async () =>
     ok(await core.call('administration.cleanup-read', {}, administrator.session));
