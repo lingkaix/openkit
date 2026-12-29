@@ -739,6 +739,25 @@ export function createActionCalls(
       throw withoutResult(gate);
     }
     validateArguments(first, input);
+    const reviewWorker = (loginRequired?: boolean) => {
+      if (context.kind !== 'worker' || !context.reviewAction) throw actionNotFound();
+      const { requestId: _transport, ...effect } = input;
+      return context.reviewAction({
+        digest: sha256CanonicalJson({
+          operation,
+          effect,
+          actor: context.actorRef,
+          lineage: context.lineage,
+          binding,
+          requirement,
+          facts: decision.invalidatingFacts,
+          subject: decision.decisionEvidence.subject,
+        }),
+        required: !!requirement,
+        ...(loginRequired ? { loginRequired: true as const } : {}),
+        words,
+      });
+    };
     let writeRecorded = false;
     const current = {
       ...context,
@@ -757,28 +776,16 @@ export function createActionCalls(
             decision.decisionEvidence.matchedExceptionStatementId
         )
           throw stale();
-        if (live.resolved.loginRequired)
+        if (live.resolved.loginRequired) {
+          if (context.kind === 'worker') await reviewWorker(true);
           throw new ActionLoginRequiredError(writeRecorded ? 'unknown' : 'failed');
+        }
       },
     };
     let approvalId = approved?.requestId;
     if (context.kind === 'worker') {
-      if (!context.reviewAction) throw actionNotFound();
-      const { requestId: _transport, ...effect } = input;
-      approvalId = await context.reviewAction({
-        digest: sha256CanonicalJson({
-          operation,
-          effect,
-          actor: context.actorRef,
-          lineage: context.lineage,
-          binding,
-          requirement,
-          facts: decision.invalidatingFacts,
-          subject: decision.decisionEvidence.subject,
-        }),
-        required: !!requirement,
-        words,
-      });
+      approvalId = await reviewWorker(first.resolved.loginRequired);
+      if (first.resolved.loginRequired) throw new ActionLoginRequiredError('failed');
     } else if (!approved && requirement) {
       if (!identified)
         throw new OperationError(

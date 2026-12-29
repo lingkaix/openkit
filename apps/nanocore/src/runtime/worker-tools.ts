@@ -1140,7 +1140,7 @@ export function createWorkerTools(
       signal,
       ...(connector
         ? {
-            reviewAction: async ({ digest, required, words }) => {
+            reviewAction: async ({ digest, required, words, loginRequired }) => {
               const worker = await authorize();
               const limits = await readToolLimits(worker);
               const conditions = limits.conditionsOf(server.id)(toolName);
@@ -1149,15 +1149,15 @@ export function createWorkerTools(
               // One captured call, including the accepted Turn, selected Connection and both current Policy checks.
               const catalogRevision = `sha256:${sha256CanonicalJson({ catalog: server.catalogRevision, request: approval?.requestId ?? `ap_${id}`, policy: limits.policyRevision, digest })}`;
               checkingAction = false;
-              if (approval) {
-                if (approval.catalogRevision !== catalogRevision)
-                  throw new OperationError(
-                    'policy_changed',
-                    'The approved Worker Action changed. Request a fresh review.',
-                    409
-                  );
-                return approval.requestId;
-              } else if (required || conditions.length) {
+              if (approval && approval.catalogRevision !== catalogRevision)
+                throw new OperationError(
+                  'policy_changed',
+                  'The approved Worker Action changed. Request a fresh review.',
+                  409
+                );
+              if (loginRequired) return undefined;
+              if (approval) return approval.requestId;
+              if (required || conditions.length) {
                 pendingAction = await requestApproval(
                   worker,
                   { ...server, catalogRevision },
