@@ -418,8 +418,8 @@ describe('a restore that stopped', () => {
               `UPDATE config_workspace_settings_bodies
                SET required_features_json = '{ not valid json !!!'
                WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'workspace.settings'
-                 AND instance_id = 'default'`
-            ).run(workspaceId); // write-time-exception: damage selected workspace.settings/default so recovery cannot read settings
+                 AND instance_id = 'default' AND revision_id = ?`
+            ).run(workspaceId, head.revision_id); // write-time-exception: damage selected workspace.settings/default so recovery cannot read settings
             changed += Number(db.prepare('SELECT changes()').pluck().get());
             db.pragma('wal_checkpoint(TRUNCATE)');
           } finally {

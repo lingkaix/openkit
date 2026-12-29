@@ -350,6 +350,13 @@ describe('Diagnostics contract (legacy:docs/specs/20260704-nanocore_bootstrap_re
       });
       const subscriptionApp = ok(await core.call('diagnostics.app', {}, administrator.session));
       expect(
+        subscriptionApp.gateway.models.find((m: { id: string }) => m.id === 'vault-smart')
+          ?.routes[0]
+      ).toMatchObject({
+        providerProfileId: 'vault-api',
+        available: true,
+      });
+      expect(
         subscriptionApp.gateway.models.find((m: { id: string }) => m.id === 'codex-smart')
           ?.routes[0]
       ).toMatchObject({
@@ -361,6 +368,9 @@ describe('Diagnostics contract (legacy:docs/specs/20260704-nanocore_bootstrap_re
       expect(setupDiag.providers.map((p: { id: string }) => p.id)).toEqual(
         expect.arrayContaining(['codex-sub', 'vault-api'])
       );
+      const mixedAgent = setupDiag.agents.find((a: { id: string }) => a.id === 'default');
+      expect(mixedAgent).toBeDefined();
+      expect(mixedAgent?.readiness.status).toBe('ready');
     } finally {
       await core.stop();
     }

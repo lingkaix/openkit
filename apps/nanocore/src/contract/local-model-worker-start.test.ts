@@ -590,17 +590,18 @@ it('keeps the setup an already-admitted Task was accepted with when gateway rout
   });
 
   // 4. A new Task sees the live image-only route and the member-facing refusal.
+  const afterChange = ok(
+    await restarted.call(
+      'thread.create',
+      { workspaceId, name: 'After route change', visibility: 'workspace' },
+      owner.session
+    )
+  );
   const refused = await restarted.call(
     'task.start',
     {
       workspaceId,
-      threadId: ok(
-        await restarted.call(
-          'thread.create',
-          { workspaceId, name: 'After route change', visibility: 'workspace' },
-          owner.session
-        )
-      ).id,
+      threadId: afterChange.id,
       input: 'Run after the route change.',
     },
     owner.session
@@ -611,6 +612,17 @@ it('keeps the setup an already-admitted Task was accepted with when gateway rout
   expect(refused.body.message).toContain('text input');
   expect(refused.body.message).not.toContain('local-custom');
   expect(refused.body.message).not.toContain('local/image-only');
+
+  const dashboard = ok(
+    await restarted.call(
+      'thread.dashboard',
+      { workspaceId, threadId: afterChange.id },
+      owner.session
+    )
+  );
+  const dashboardText = JSON.stringify(dashboard);
+  expect(dashboardText).not.toContain('local-custom');
+  expect(dashboardText).not.toContain('local/image-only');
 
   const setup = ok(await restarted.call('diagnostics.setup', {}, administrator.session));
   const piSetup = setup.agents.find((agent: { id: string }) => agent.id === 'agent_pi');
