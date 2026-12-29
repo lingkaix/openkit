@@ -168,8 +168,6 @@ export function maxHostReadinessSequence(
     tx,
     `host-readiness-seq:${targetId}:${receiptStoreId}:${physicalEpoch}:`
   );
-  const legacy = maxSequenceForPrefix(tx, `host-readiness-seq:${targetId}:${physicalEpoch}:`);
-  return Math.max(scoped, legacy);
 }
 
 /** True when `physicalEpoch` was previously admitted on this target and has not been fenced. */
