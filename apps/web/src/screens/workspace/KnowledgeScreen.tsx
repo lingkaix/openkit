@@ -258,9 +258,6 @@ export function KnowledgeScreen() {
     EMPTY_EDIT_DRAFT
   );
   const editing = editDraft.page;
-  // A retry publishes the original command. It must not dismiss text changed after a lost reply.
-  const submittedAdd = useRef<AddDraft | null>(null);
-  const submittedEdit = useRef<EditDraft | null>(null);
   const writePending =
     create.isPending || update.isPending || remove.isPending || proposalDecision.isPending;
   const entryWriteBlocked =
@@ -293,14 +290,12 @@ export function KnowledgeScreen() {
   function resetForm(targetId: string) {
     const restoreAdd = targetId === workspaceId && addDraft.adding;
     clearAddDraft(targetId);
-    if (create.variables?.workspaceId === targetId) create.reset();
     if (restoreAdd) addKnowledgeRef.current?.focus();
   }
 
   function settleEdit(targetId: string) {
     const pageId = targetId === workspaceId ? editing?.id : undefined;
     clearEditDraft(targetId);
-    if (update.variables?.workspaceId === targetId) update.reset();
     if (pageId) editButtonRefs.current.get(pageId)?.focus();
   }
 
@@ -333,12 +328,6 @@ export function KnowledgeScreen() {
           }
         : undefined);
     if (!next || entryWriteBlocked) return;
-    if (!command) submittedAdd.current = addDraft;
-    create.mutate(next, {
-      onSuccess: (_data, settled) => {
-        if (submittedAdd.current === addDraft) resetForm(settled.workspaceId);
-      },
-    });
   }
 
   /** Prefill the edit form from one exact authoritative page. */
@@ -352,7 +341,6 @@ export function KnowledgeScreen() {
       content: display.body,
       state: display.state,
     });
-    update.reset();
   }
 
   /** Close the current Workspace edit form and discard its local intent. */
@@ -396,33 +384,11 @@ export function KnowledgeScreen() {
       };
     }
     if (entryWriteBlocked) return;
-    if (!command) submittedEdit.current = editDraft;
-    update.mutate(next, {
-      onSuccess: async (_data, settled) => {
-        await refetchWorkspaceCatalog(
-          queryClient,
-          workspaceKeys.knowledge(settled.workspaceId),
-          () => {
-            if (submittedEdit.current === editDraft) settleEdit(settled.workspaceId);
-          }
-        );
-      },
-    });
   }
 
   /** Retry only the authoritative Knowledge read and settle a completed edit after success. */
   async function retryKnowledgeRead() {
     const result = await knowledge.refetch();
-    if (
-      result.isSuccess &&
-      workspaceId &&
-      editing &&
-      update.isSuccess &&
-      submittedEdit.current === editDraft &&
-      matchesWorkspace(workspaceId, update.variables?.workspaceId)
-    ) {
-      settleEdit(workspaceId);
-    }
   }
 
   /** Delete one page, then refresh only through the authoritative Knowledge read. */
@@ -439,24 +405,6 @@ export function KnowledgeScreen() {
     });
   }
 
-  const failedCreate =
-    create.isError && matchesWorkspace(workspaceId, create.variables?.workspaceId)
-      ? create.variables
-      : undefined;
-  const failedUpdate =
-    update.isError && matchesWorkspace(workspaceId, update.variables?.workspaceId)
-      ? update.variables
-      : undefined;
-  const unsureAdd = Boolean(failedCreate && knowledgeSaveUnconfirmed(create.error));
-  const unsureEdit = Boolean(failedUpdate && knowledgeSaveUnconfirmed(update.error));
-  const savedAdd =
-    create.isSuccess &&
-    create.variables.workspaceId === workspaceId &&
-    submittedAdd.current !== addDraft;
-  const savedEdit =
-    update.isSuccess &&
-    update.variables.workspaceId === workspaceId &&
-    submittedEdit.current !== editDraft;
   const failedRemove =
     remove.isError && matchesWorkspace(workspaceId, remove.variables?.workspaceId)
       ? remove.variables
