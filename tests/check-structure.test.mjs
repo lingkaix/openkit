@@ -575,6 +575,16 @@ for (const [file, source] of [
   });
 }
 
+// A-GEN-29. A stop during a direct write can leave a partial definition or snapshot.
+test('Light App publication rejects writing directly to the final name', () => {
+  withTree(
+    { 'apps/nanocore/src/generative-kernel/app-db.ts': "const fd = openSync(path, 'wx');" },
+    (root) => {
+      assert.throws(() => analyzeStructure(root), /direct Light App publication/);
+    }
+  );
+});
+
 test('missing docs/core/module-map.json fails closed and names the file and owner', () => {
   withTree(
     {

@@ -473,6 +473,14 @@ function inspectFile(source, rel, ctx) {
   ) {
     throw Error(`${rel}: retired Git archive schema. Allowed modules: []`);
   }
+  if (
+    rel === 'apps/nanocore/src/generative-kernel/app-db.ts' &&
+    source.text.includes("openSync(path, 'wx')")
+  ) {
+    throw Error(
+      `${rel}: direct Light App publication can leave a partial file. Use writeFileAtomic in create mode.`
+    );
+  }
   const anons = new Map();
   const isMultiModule = ctx.bridgeFiles.has(rel);
   const file = {

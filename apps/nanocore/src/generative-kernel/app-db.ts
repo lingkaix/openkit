@@ -1,3 +1,5 @@
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
   LIGHT_APP_KERNEL_FORMAT_VERSION,
@@ -8,6 +10,7 @@ import {
 import Database from 'better-sqlite3';
 
 import { BootConfigError } from '../config/mode.js';
+import { writeFileAtomic } from '../storage/atomic-file-write.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { assertSupportedNativeLedger } from '../storage/migrate.js';
 import { parseStrictJsonText } from '../storage/retained-format-codec.js';
@@ -67,6 +70,11 @@ export function openExistingAppDb(dataRoot: string, workspaceId: string, appId: 
     sqlite.close();
     throw error;
   }
+}
+
+/** Publish a complete definition or snapshot record without replacing another creator's file. */
+export function writeDurableFile(path: string, contents: string | Buffer): void {
+  writeFileAtomic(path, contents, {}, 'create');
 }
 
 /**
