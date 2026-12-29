@@ -213,10 +213,6 @@ class BoundedMcpCatalogCache extends InMemoryResponseCacheStore {
 class DefaultWorkerMcpGateway implements WorkerMcpGateway {
   private closed = false;
   private readonly activeUses = new Map<string, number>();
-  private readonly requests = new WeakMap<
-    AbortSignal,
-    { method: 'tools/list' | 'tools/call'; requestEntered: boolean }
-  >();
   private readonly sessions = new Map<string, Promise<WorkerMcpSession>>();
   private readonly sessionInputs = new Map<string, WorkerMcpGatewayServerInput>();
   // The existing health owner keeps only its projection and one content-free publication tail.
@@ -256,8 +252,6 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
     const operationInput = { ...input, signal: cancellation.signal };
     const key = workerMcpSessionKey(operationInput);
     const pending = this.session(operationInput);
-    const requestEvidence = { method: 'tools/list' as const, requestEntered: false };
-    this.requests.set(cancellation.signal, requestEvidence);
     let connected = false;
     try {
       const session = await pending;
@@ -363,7 +357,6 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
       }
       throw normalizeMcpListError(error);
     } finally {
-      this.requests.delete(cancellation.signal);
       try {
         await this.release(key, pending);
       } finally {
@@ -412,8 +405,6 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
       throw normalizeMcpCallError(error, 'not-contacted', error === cancellationReason);
     }
 
-    const requestEvidence = { method: 'tools/call' as const, requestEntered: false };
-    this.requests.set(cancellation.signal, requestEvidence);
     try {
       try {
         const admission = input.recheckAdmission?.();
@@ -536,7 +527,6 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
       }
       return result;
     } finally {
-      this.requests.delete(cancellation.signal);
       try {
         await this.release(key, pending);
       } finally {
@@ -678,35 +668,6 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
     return pending;
   }
 
-  /**
-   * Separates cached catalog reads from actual list exchanges and proves pre-request Tool refusal.
-   * Entry alone preserves the existing Tool contacted/unknown classification; it is not send proof.
-   */
-  private observeRequestEntry(client: Client): void {
-    const requests = this.requests;
-    // A Proxy preserves both public overloads, the receiver and the original Promise/error.
-    client.request = new Proxy(client.request, {
-      apply(target, receiver, args: unknown[]) {
-        const request = args[0];
-        const options = args.length > 1 ? args[args.length - 1] : undefined;
-        if (
-          typeof request === 'object' &&
-          request !== null &&
-          'method' in request &&
-          (request.method === 'tools/call' || request.method === 'tools/list') &&
-          typeof options === 'object' &&
-          options !== null &&
-          'signal' in options &&
-          options.signal instanceof AbortSignal
-        ) {
-          const evidence = requests.get(options.signal);
-          if (evidence?.method === request.method) evidence.requestEntered = true;
-        }
-        return Reflect.apply(target, receiver, args);
-      },
-    });
-  }
-
   /** Connects one catalog-declared transport through the official MCP SDK. */
   private async connect(operationInput: WorkerMcpGatewayServerInput): Promise<WorkerMcpSession> {
     // Transport callbacks outlive this invocation; retain no caller admission closure in them.
@@ -736,7 +697,6 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
         listChanged: { tools: { autoRefresh: false, debounceMs: 0, onChanged: () => undefined } },
       }
     );
-    this.observeRequestEntry(client);
     client.onclose = () => {
       if (this.teardownRequired.has(key)) return;
       const pending = this.sessions.get(key);
@@ -781,20 +741,6 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
           true,
           false,
           {},
-          { cause: error }
-        );
-      }
-      if (hasCredentials(input) && (error instanceof SdkError || mcpUpstreamWasContacted(error))) {
-        const normalized = normalizeMcpListError(error);
-        const cancelled = input.signal?.aborted && input.signal.reason === error;
-        throw new WorkerMcpGatewayCallError(
-          normalized.code,
-          normalized.message,
-          normalized.status,
-          mcpUpstreamWasContacted(error) ? 'contacted' : 'unknown',
-          cancelled,
-          true,
-          normalized instanceof WorkerMcpGatewayCallError ? normalized : {},
           { cause: error }
         );
       }
@@ -1001,8 +947,6 @@ async function closeMcpSession(
   try {
     await transport.terminateSession();
   } catch (error) {
-    // A one-off administrator preview must prove its temporary upstream session ended.
-    if (temporaryPreview) throw error;
     // Remote session deletion is best effort; local transport closure still owns cleanup proof.
     try {
       console.warn(
@@ -1113,13 +1057,6 @@ function boundedMcpFetch(timeoutMs: number, credentialsMaterialized: boolean): t
     const nextInit = { ...init, redirect: 'error' as RequestRedirect };
     const target =
       request instanceof Request ? new Request(request, { redirect: 'error' }) : request;
-    if (init?.method !== 'DELETE') {
-      const response = await fetch(target, nextInit);
-      return boundMcpHttpResponse(response, credentialsMaterialized);
-    }
-    const signals = [AbortSignal.timeout(timeoutMs)];
-    if (init?.signal) signals.push(init.signal);
-    return fetch(target, { ...nextInit, signal: AbortSignal.any(signals) });
   };
 }
 
