@@ -39,7 +39,7 @@ Engineering Doctrine D-P4, D-P6, D-P8, and D-P15; Core anchors A-STO-43, A-RUN-7
 
 - `packages/config-schema/src/server.ts` exports `OpenKitNanoHostAdditionalIdentityIdsSchema` and `addNanoHostIdentityIssues`, reused by `packages/config-schema/src/boot.ts` in `BootNanoHostConfigSchema`.
 - `apps/nanocore/src/config/boot-config.ts` records canonical sorted `additionalIdentityIds` on `BootLaunchView['nanohost']` and compares canonical sets in `compareBootLaunchView` (omission, `[]`, reordering, and reverting to the launch set report no drift; adding or removing a member reports `nanohost.transport`; malformed on-disk `boot.jsonc` reports `unreadableOnDisk: true`).
-- `packages/config-schema/README.md`, `apps/nanocore/src/config/README.md`, and `apps/nanocore/README.md` document `BootV1.nanohost.additionalIdentityIds` and restart-only observation, and `skills/openkit-ops/scripts/openkit` is regenerated for the updated `BootV1` schema.
+- `packages/config-schema/README.md`, `apps/nanocore/src/config/README.md`, and `apps/nanocore/README.md` document `BootV1.nanohost.additionalIdentityIds` and restart-only observation.
 
 ## Reasoning
 
