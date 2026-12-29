@@ -9,6 +9,8 @@ import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 
+import { repository } from './support/git-repository.mjs';
+
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const governanceScript = join(repoRoot, 'scripts/validate-test-governance.mjs');
 
@@ -1128,3 +1130,94 @@ test.skip('real-undeclared', () => {});
     });
   }
 }
+
+// scripts/README.md, Test Rules. Use the normal repository entry on actual Git changes.
+function changes(r, env = {}) {
+  return spawnSync(process.execPath, [governanceScript], {
+    cwd: r.dir,
+    encoding: 'utf8',
+    env: { PATH: process.env.PATH, OPENKIT_CHANGE_BASE: r.base, ...env },
+  });
+}
+
+test('the repository gate sees committed row setup, staged configuration and untracked titles', (t) => {
+  const r = repository(t);
+  const storage = join(r.dir, 'apps/nanocore/src/storage');
+  mkdirSync(storage, { recursive: true });
+  const path = join(storage, 'actor.test.ts');
+  writeFileSync(
+    path,
+    `core.prepare(
+  'INSERT OR IGNORE INTO users (id) VALUES (?)'
+).run('actor');
+`
+  );
+  r.commit('direct actor setup');
+  writeFileSync(
+    join(storage, 'boot.spec.tsx'),
+    `import {writeFileSync as write} from 'node:fs';
+const file = join(workspaceRoot, 'config', 'workspace.jsonc');
+write(file, '{}');
+`
+  );
+  r.git('add', '-A');
+  writeFileSync(
+    join(r.dir, 'upgrade-1225.test.mjs'),
+    `describe('upgrade (A-STO-20)', () => {
+  it.each([1])('refuses invalid migration history (f20-additive-migration-proof)', () => {});
+});
+`
+  );
+  const result = changes(r);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /actor.test.ts:\d+: W1.*owner/);
+  assert.match(result.stderr, /boot.spec.tsx:\d+: W2.*config.apply/);
+  assert.match(result.stderr, /upgrade-1225.test.mjs:1: W3.*filename/);
+  assert.match(result.stderr, /upgrade-1225.test.mjs:2: W3.*title/);
+});
+
+test('only edits to setup or titles count and a reason covers only its damage write', (t) => {
+  const r = repository(t);
+  const file = join(r.dir, 'a.test.ts');
+  const stock = `test('finding 17', () => {
+  writeFileSync(
+    join(root, 'config', 'workspace.jsonc'),
+    'old'
+  );
+});
+`;
+  writeFileSync(file, stock);
+  r.base = r.commit('old setup');
+  writeFileSync(
+    file,
+    stock.replace(
+      '});',
+      `  // A-STO-20
+  await config.apply(input);
+  writeFileSync('catalog.json', '{'); // write-time-exception: malformed JSON cannot pass apply
+  writeFileSync('latest.json', 'ok');
+});`
+    )
+  );
+  assert.equal(changes(r).status, 0);
+  writeFileSync(
+    file,
+    stock.replace("'old'", "'new'") +
+      `
+appendFile('catalog.json', ''); // write-time-exception:
+test('round 3', () => {}); // write-time-exception: named damage
+`
+  );
+  const result = changes(r);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /a.test.ts:4: W2/);
+  assert.match(result.stderr, /a.test.ts:8: W2/);
+  assert.match(result.stderr, /a.test.ts:9: W3/);
+  assert.doesNotMatch(result.stderr, /a.test.ts:1: W3/);
+});
+
+test('a missing comparison cannot admit an empty change', (t) => {
+  const result = changes(repository(t), { OPENKIT_CHANGE_BASE: `${'0'.repeat(39)}1` });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /comparison/);
+});

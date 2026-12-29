@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
+import { repository } from './support/git-repository.mjs';
+
 const root = process.cwd();
 const { checkSecurity, releaseSecretMatches } = await import(
   pathToFileURL(join(root, 'scripts/check-security.mjs')).href
@@ -17,33 +19,6 @@ const { scanSecrets, secretDiagnostic } = await import(
 const prefix = 'okt_';
 const genuine = prefix + 'Q'.repeat(40);
 const markedFake = `${prefix}FAKE_${'Q'.repeat(40)}`;
-
-function repository(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'release-secret-scope-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const git = (...args) => {
-    const r = spawnSync('git', ['-C', dir, ...args], {
-      encoding: 'utf8',
-      env: {
-        ...process.env,
-        GIT_AUTHOR_NAME: 'Fixture',
-        GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
-        GIT_COMMITTER_NAME: 'Fixture',
-        GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
-      },
-    });
-    assert.equal(r.status, 0);
-    return r.stdout.trim();
-  };
-  const commit = (message) => {
-    git('add', '-A');
-    git('commit', '-q', '-m', message);
-    return git('rev-parse', 'HEAD');
-  };
-  git('init', '-q', '--initial-branch=main');
-  writeFileSync(join(dir, 'README.md'), 'fixture\n');
-  return { dir, commit, base: commit('base') };
-}
 
 test('release scope passes when only earlier history carried a credential form', (t) => {
   const r = repository(t);

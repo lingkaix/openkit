@@ -10,6 +10,7 @@ import { join, posix, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import ts from 'typescript6';
+import { changedFiles } from './changed-lines.mjs';
 
 const STORAGE_OWNER_TEST_ROOTS = ['apps/nanocore/src/storage/', 'packages/storage/'];
 const STORAGE_TEST_SUPPORT = 'apps/nanocore/src/storage/test-support/';
@@ -472,6 +473,149 @@ function testStorageAccess(node) {
     return rawSqlFromLiteral('test uses raw SQL outside a storage owner', node.template);
   }
   return null;
+}
+
+const REVIEW_NAME =
+  /\b(?:(?:ENG|SUP)-[\w-]+|A-[A-Z]{3}-\d+|f\d+-[\w-]+|(?:round|finding)[ -]\d+)\b|-1\d{3}(?=\)|$)/iu;
+const CONFIG_FILE = /(?:^|[/\\])(?:config(?:[/\\]|$)|catalog\.json$)|\.jsonc$/iu;
+
+/** Resolve local literal inputs without conflating names reused in different tests. */
+function setupInputs(source) {
+  const scopes = new Map();
+  const aliases = new Map();
+  visit(source, (node) => {
+    if (ts.isImportSpecifier(node) && node.propertyName)
+      aliases.set(node.name.text, node.propertyName.text);
+    if (
+      !ts.isVariableDeclaration(node) ||
+      !ts.isIdentifier(node.name) ||
+      !node.initializer ||
+      !(node.parent.flags & ts.NodeFlags.Const)
+    )
+      return;
+    const scope = ancestor(node, (item) => ts.isBlock(item) || ts.isSourceFile(item));
+    if (!scopes.has(scope)) scopes.set(scope, new Map());
+    scopes.get(scope).set(node.name.text, node.initializer);
+  });
+  function values(input, seen = new Set()) {
+    if (!input || seen.has(input)) return [];
+    seen.add(input);
+    if (ts.isIdentifier(input)) {
+      const scope = ancestor(input, (item) => scopes.get(item)?.has(input.text));
+      if (scope) return values(scopes.get(scope).get(input.text), seen);
+    }
+    if (ts.isCallExpression(input) && ['join', 'resolve'].includes(calleeName(input)))
+      return input.arguments.flatMap((arg) => values(arg, seen));
+    if (ts.isStringLiteralLike(input) || ts.isTemplateExpression(input))
+      return [{ node: input, text: sqlLiteralText(input) }];
+    return [];
+  }
+  return { aliases, values };
+}
+
+/** A title belongs to the declaration, never to its callback or the table passed to each. */
+function isCaseTitle(expr, aliases) {
+  if (ts.isIdentifier(expr))
+    return ['it', 'test', 'describe'].includes(aliases.get(expr.text) ?? expr.text);
+  if (ts.isPropertyAccessExpression(expr))
+    return (
+      ['only', 'skip', 'concurrent', 'serial', 'todo', 'fails', 'describe'].includes(
+        expr.name.text
+      ) && isCaseTitle(expr.expression, aliases)
+    );
+  if (ts.isCallExpression(expr) || ts.isTaggedTemplateExpression(expr)) {
+    const member = ts.isCallExpression(expr) ? expr.expression : expr.tag;
+    return (
+      ts.isPropertyAccessExpression(member) &&
+      ['each', 'skipIf', 'runIf'].includes(member.name.text) &&
+      isCaseTitle(member.expression, aliases)
+    );
+  }
+  return false;
+}
+
+/** Accept only a trailing, nonempty reason after this write, never a waiver on a neighbouring line. */
+function damageReason(source, call) {
+  const end = ts.isExpressionStatement(call.parent) ? call.parent.end : call.end;
+  return ts
+    .getTrailingCommentRanges(source.text, end)
+    ?.some(
+      ({ pos, end: stop }) =>
+        !source.text.slice(end, pos).includes('\n') &&
+        /^\/\/\s*write-time-exception:\s*\S/u.test(source.text.slice(pos, stop))
+    );
+}
+
+/** The old whole-tree checks still apply even when a changed storage write has a damage reason. */
+function setupFindings({ path, text, lines, newName }) {
+  const errors = [];
+  const name = path
+    .split('/')
+    .at(-1)
+    .replace(/\.(?:test|spec)\.[cm]?[jt]sx?$/u, '');
+  if (newName && REVIEW_NAME.test(name))
+    errors.push(`${path}:1: W3 use a behaviour filename and put review references in comments`);
+  if (!lines.size) return errors;
+  const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
+  const { aliases, values } = setupInputs(source);
+  const line = (pos) => source.getLineAndCharacterOfPosition(pos).line + 1;
+  const changed = (node) => {
+    const last = line(node.end - 1);
+    for (let i = line(node.getStart(source)); i <= last; i++) if (lines.has(i)) return i;
+  };
+  const support = /(?:^|\/)test-support\//u.test(path);
+  visit(source, (call) => {
+    if (!ts.isCallExpression(call) || !call.arguments.length) return;
+    const input = call.arguments[0];
+    const verb = calleeName(call);
+    const method = aliases.get(verb) ?? verb;
+    if (isCaseTitle(call.expression, aliases)) {
+      for (const value of values(input)) {
+        const at = changed(value.node) ?? changed(input);
+        if (at && REVIEW_NAME.test(value.text))
+          errors.push(
+            `${path}:${at}: W3 use a behaviour title and put review references in comments`
+          );
+      }
+      return;
+    }
+    if (support) return;
+    const sql =
+      ['prepare', 'exec', 'run'].includes(method) &&
+      ts.isPropertyAccessExpression(call.expression) &&
+      !ts.isRegularExpressionLiteral(call.expression.expression);
+    if (!sql && !['writeFile', 'writeFileSync', 'appendFile', 'appendFileSync'].includes(method))
+      return;
+    const write =
+      method === 'prepare' &&
+      ts.isPropertyAccessExpression(call.parent) &&
+      call.parent.name.text === 'run' &&
+      ts.isCallExpression(call.parent.parent)
+        ? call.parent.parent
+        : call;
+    for (const value of values(input)) {
+      if (
+        sql
+          ? !sqlStatementVerbs(value.text).some((v) =>
+              /^(INSERT|UPDATE|DELETE|REPLACE|ALTER)$/u.test(v)
+            )
+          : !CONFIG_FILE.test(value.text)
+      )
+        continue;
+      const at = changed(write) ?? changed(value.node);
+      if (at && !damageReason(source, write))
+        errors.push(
+          path +
+            ':' +
+            at +
+            (sql
+              ? ': W1 use an owner operation for row setup'
+              : ': W2 use config.apply or an owner helper for configuration')
+        );
+      break;
+    }
+  });
+  return errors;
 }
 
 /** Returns whether one repository-relative test path belongs to the NanoCore write ratchet. */
@@ -1040,6 +1184,10 @@ function main(argv) {
   }
   const root = resolve(argv[0] ?? process.cwd());
   const errors = validateTestGovernance(root);
+  if (!argv.length) {
+    const accepts = (path) => TEST_FILE.test(path) || NANOCORE_SUPPORT_FILE.test(path);
+    for (const file of changedFiles(root, accepts)) errors.push(...setupFindings(file));
+  }
   const trend = testFileLineTrend(root);
   // Stdout is the convergence ratchet's one-JSON-object protocol, so the trend line goes to
   // stderr: visible in check:repo and CI logs, never parsed as a count.
