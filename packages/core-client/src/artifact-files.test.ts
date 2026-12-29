@@ -157,7 +157,7 @@ describe('Artifact binary client bindings', () => {
     }
   );
 
-  it.each(['admission', 'upload'])(
+  it.each(['admission', 'upload', 'upload refusal'])(
     'sign-out cancels an Artifact import during %s',
     async (stage) => {
       let uploads = 0;
@@ -168,18 +168,27 @@ describe('Artifact binary client bindings', () => {
         if (path === '/api/auth/sign-out') return Response.json({ success: true });
         const admission = path === '/api/meta';
         if (!admission) uploads++;
-        if (!signingOut && stage === (admission ? 'admission' : 'upload')) {
+        if (!signingOut && admission === (stage === 'admission')) {
           signingOut = true;
           observed = init?.signal;
           await client.auth.email.signOut();
         }
-        return admission
-          ? Response.json({
+        if (admission)
+          return Response.json({
+            protocolVersion: CURRENT_PROTOCOL,
+            capabilities: [],
+            eventFamilies: [],
+          });
+        if (stage === 'upload refusal')
+          return Response.json(
+            {
               protocolVersion: CURRENT_PROTOCOL,
-              capabilities: [],
-              eventFamilies: [],
-            })
-          : Response.json({ artifactId, artifactVersion: 1 }, { status: 201 });
+              code: 'workspace_access_denied',
+              message: 'Workspace access denied.',
+            },
+            { status: 403 }
+          );
+        return Response.json({ artifactId, artifactVersion: 1 }, { status: 201 });
       };
       const client = createClient({ baseUrl: 'http://127.0.0.1', fetch: fetcher });
       await expect(client.artifactFiles.import(metadata, bytes)).rejects.toMatchObject({

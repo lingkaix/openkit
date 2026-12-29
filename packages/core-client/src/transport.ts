@@ -270,19 +270,22 @@ export function createClientTransport(options: ClientTransportOptions): ClientTr
 
   const postStream: ClientTransport['postStream'] = async (path, body, headers, schema) => {
     const signal = combineSignal();
-    await admitContract({ signal });
-    signal.throwIfAborted();
-    const response = await fetcher(url(path), {
-      body,
-      credentials: 'include',
-      duplex: 'half',
-      headers: mergeHeaders(headers),
-      method: 'POST',
-      signal,
-    } as RequestInit & { duplex: 'half' });
-    const result = await parseJsonResponse(response, schema);
-    signal.throwIfAborted();
-    return result;
+    try {
+      await admitContract({ signal });
+      signal.throwIfAborted();
+      const response = await fetcher(url(path), {
+        body,
+        credentials: 'include',
+        duplex: 'half',
+        headers: mergeHeaders(headers),
+        method: 'POST',
+        signal,
+      } as RequestInit & { duplex: 'half' });
+      return await parseJsonResponse(response, schema);
+    } finally {
+      // A late refusal belongs to the previous session just as a late success does.
+      signal.throwIfAborted();
+    }
   };
 
   return {
