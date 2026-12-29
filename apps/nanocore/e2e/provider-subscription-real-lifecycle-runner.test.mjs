@@ -130,6 +130,14 @@ function scriptedFetcher(script) {
   return { fetcher, remaining: () => script.length - index };
 }
 
+const ACCOUNT_CREATE_SCRIPT = () => [
+  [
+    '/api/app/operations/provider-subscription.account-create',
+    200,
+    accountDescriptor('logged_out'),
+  ],
+];
+
 const PUBLISH_SCRIPT = () => [
   [
     '/api/app/operations/config.read',
@@ -252,6 +260,7 @@ const HAPPY_SCRIPT = () => [
 ];
 
 const LIFECYCLE_SCRIPT = () => [...PUBLISH_SCRIPT(), ...HAPPY_SCRIPT()];
+const DEFAULT_RUN_SCRIPT = () => [...ACCOUNT_CREATE_SCRIPT(), ...LIFECYCLE_SCRIPT()];
 
 test('keeps the fake real-use provider inventory Codex-only', () => {
   assert.deepEqual(
@@ -1094,11 +1103,18 @@ test('reports unchanged auth-source metadata after a completed fake run', async 
   const evidenceDir = join(testRoot, 'evidence');
   const resultPath = join(evidenceDir, 'provider-subscription-real-lifecycle-result.json');
   const before = sourceMetadata(source.path);
-  const { fetcher, remaining } = scriptedFetcher([...LIFECYCLE_SCRIPT(), ...LIFECYCLE_SCRIPT()]);
+  const { fetcher, remaining } = scriptedFetcher([
+    ...DEFAULT_RUN_SCRIPT(),
+    ...DEFAULT_RUN_SCRIPT(),
+  ]);
+  let bindCount = 0;
   let nextPid = 9300;
 
   try {
     const result = await runProviderSubscriptionRealLifecycleTest({
+      bindCredential: async () => {
+        bindCount += 1;
+      },
       env: enabledRunnerEnv(source.path, evidenceDir),
       fetchImpl: async (url, init) =>
         String(url).endsWith('/api/health')
@@ -1120,6 +1136,7 @@ test('reports unchanged auth-source metadata after a completed fake run', async 
     const evidence = JSON.parse(readFileSync(resultPath, 'utf8'));
 
     assert.deepEqual(sourceMetadata(source.path), before);
+    assert.equal(bindCount, 2);
     assert.equal(remaining(), 0);
     assert.equal(result.status, 'passed');
     assert.equal(result.authSourceMetadataUnchanged, true);
@@ -1175,12 +1192,16 @@ test('fails closed with redacted evidence when fake auth metadata changes after 
   const evidenceDir = join(testRoot, 'evidence');
   const resultPath = join(evidenceDir, 'provider-subscription-real-lifecycle-result.json');
   const before = sourceMetadata(source.path);
-  const { fetcher, remaining } = scriptedFetcher([...LIFECYCLE_SCRIPT(), ...LIFECYCLE_SCRIPT()]);
+  const { fetcher, remaining } = scriptedFetcher([
+    ...DEFAULT_RUN_SCRIPT(),
+    ...DEFAULT_RUN_SCRIPT(),
+  ]);
   let metadataMutated = false;
   let nextPid = 9400;
 
   try {
     const outcome = await runProviderSubscriptionRealLifecycleTest({
+      bindCredential: async () => {},
       env: enabledRunnerEnv(source.path, evidenceDir),
       fetchImpl: async (url, init) => {
         if (String(url).endsWith('/api/health')) {
@@ -1231,6 +1252,61 @@ test('fails closed with redacted evidence when fake auth metadata changes after 
     assert.equal(evidenceText.includes('refresh-value'), false);
     assert.equal(evidenceText.includes('acct-123'), false);
   } finally {
+    rmSync(testRoot, { force: true, recursive: true });
+    source.cleanup();
+  }
+});
+
+test('refuses credential binding and retains the root when initial boot shutdown is uncertain', async () => {
+  const source = writeAuthSource();
+  const testRoot = mkdtempSync(join(tmpdir(), 'openkit-c05-init-stop-uncertain-'));
+  const evidenceDir = join(testRoot, 'evidence');
+  const { fetcher } = scriptedFetcher(ACCOUNT_CREATE_SCRIPT());
+  const stopFailure = new Error('initial shutdown uncertain');
+  let bindCount = 0;
+  let initRunRoot;
+
+  try {
+    const outcome = await runProviderSubscriptionRealLifecycleTest({
+      bindCredential: async () => {
+        bindCount += 1;
+      },
+      env: {
+        ...enabledRunnerEnv(source.path, evidenceDir),
+        OPENKIT_E2E_LIFECYCLE_RUN_COUNT: '1',
+      },
+      fetchImpl: async (url, init) =>
+        String(url).endsWith('/api/health')
+          ? { ok: true, status: 200, text: async () => '{"status":"ok"}' }
+          : fetcher(url, init),
+      killProcess: (_target, signal) => {
+        if (signal === 'SIGTERM') throw stopFailure;
+        throw new Error(`unexpected cleanup signal: ${signal}`);
+      },
+      spawnProcess: (_command, _args, options) => {
+        initRunRoot = options.env.TMPDIR;
+        return { pid: 9_955, ref: () => {} };
+      },
+      stdout: () => {},
+    }).then(
+      () => ({ error: undefined }),
+      (error) => ({ error })
+    );
+    const evidence = readRunnerEvidence(evidenceDir);
+
+    assert.equal(outcome.error, stopFailure);
+    assert.equal(bindCount, 0);
+    assert.equal(existsSync(initRunRoot), true);
+    assert.deepEqual(
+      evidence.runs[0],
+      failedRunSummary({
+        cleanupCompleted: false,
+        phase: 'runtime',
+        temporaryRootRemoved: false,
+      })
+    );
+  } finally {
+    if (initRunRoot) rmSync(initRunRoot, { force: true, recursive: true });
     rmSync(testRoot, { force: true, recursive: true });
     source.cleanup();
   }
@@ -1339,6 +1415,7 @@ test('bounds macOS EPERM to the first post-TERM liveness probe', async () => {
     try {
       const outcome = await runProviderSubscriptionRealLifecycleTest({
         env: enabledRunnerEnv(source.path, evidenceDir),
+        prepareCredential: async () => {},
         fetchImpl: async (url, init) =>
           String(url).endsWith('/api/health')
             ? { ok: true, status: 200, text: async () => '{"status":"ok"}' }
