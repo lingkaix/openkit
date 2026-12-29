@@ -835,11 +835,9 @@ export function createActionCalls(
       throw withoutResult(gate);
     const first = await proposal(runtime, input, operation, context);
     const { binding, requirement, decision, words } = first;
-    const catalogRevision = `sha256:${sha256CanonicalJson({ operation, input, subject: decision.decisionEvidence.subject, facts: decision.invalidatingFacts, requirement })}`;
     if (
       previous &&
       (captured?.catalogRevision !== catalogRevision ||
-        !isDeepStrictEqual(previous.binding, binding) ||
         !isDeepStrictEqual(previous.requirement, requirement))
     )
       throw stale();
@@ -864,9 +862,7 @@ export function createActionCalls(
           effect,
           actor: context.actorRef,
           lineage: context.lineage,
-          binding,
           requirement,
-          facts: decision.invalidatingFacts,
           subject: decision.decisionEvidence.subject,
         }),
         required: !!requirement,
@@ -881,13 +877,11 @@ export function createActionCalls(
       context.signal?.throwIfAborted();
       const live = await proposal(runtime, input, operation, context);
       if (
-        !isDeepStrictEqual(live.decision.invalidatingFacts, decision.invalidatingFacts) ||
         !isDeepStrictEqual(
           live.decision.decisionEvidence.subject,
           decision.decisionEvidence.subject
         ) ||
         !isDeepStrictEqual(live.requirement, requirement) ||
-        !isDeepStrictEqual(live.binding, binding) ||
         live.decision.decisionEvidence.matchedExceptionStatementId !==
           decision.decisionEvidence.matchedExceptionStatementId
       )
