@@ -10,6 +10,8 @@ A provider key save and removal reserve the same reference until the write or fi
 
 ## Boundaries
 
+- A grant for program replacement names its program, release, connection, verified account and human author. It cannot deliver a credential through an ordinary claim. Issuance and replay refuse without proof of the current association in the ordered Vault decision. A holder can still rotate the whole item through the existing operation.
+
 - `../storage/schema/` owns Vault table definitions and migrations.
 
 - `../providers/vault-credential-resolver.ts` owns provider credential projection from Vault references.
