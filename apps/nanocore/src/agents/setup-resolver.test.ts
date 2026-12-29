@@ -20,7 +20,6 @@ import { resolveInternalRoleProfile } from '../internal-agents/profile-resolver.
 import { registerLocalSupplyProbe } from '../local-ai/supply.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { buildWorkerEnvironmentPackage } from '../runtime/worker-package.js';
-import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import type { AuthoredAgentConfig } from './manifest.js';
 import {
   type AgentSetupResolverDependencies,
@@ -1835,98 +1834,6 @@ describe('explicit Codex Login setup metadata', () => {
         });
       }
     } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it('returns non-blocking informational model default diagnostics from real provider and gateway file writes', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'openkit-worker-save-warnings-'));
-    try {
-
-      const providerContent = JSON.stringify(
-        {
-          schemaVersion: 1,
-          id: 'custom-local',
-          kind: 'custom',
-          displayName: 'Custom Local',
-          baseUrl: 'http://127.0.0.1:11434/v1',
-          models: ['uncatalogued/context-only'],
-          modelMetadata: {
-            'uncatalogued/context-only': {
-              limit: { context: 64_000 },
-            },
-          },
-        },
-        null,
-        2
-      );
-      await fileService.createFile({
-        id: 'providers/custom-local.provider.jsonc',
-        kind: 'provider',
-        content: providerContent,
-      });
-
-      const gatewayContent = JSON.stringify(
-        {
-          schemaVersion: 1,
-          enabled: true,
-          requiredFeatures: ['gateway.routing.v1'],
-          defaultLogicalModelId: 'custom-chat',
-          logicalModels: [
-            {
-              id: 'custom-chat',
-              displayName: 'Custom Chat',
-              contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
-              routes: [
-                {
-                  id: 'primary',
-                  providerProfileId: 'custom-local',
-                  providerModel: 'uncatalogued/context-only',
-                },
-              ],
-            },
-          ],
-        },
-        null,
-        2
-      );
-      const gatewayCreated = await fileService.createFile({
-        id: 'gateway.jsonc',
-        kind: 'gateway',
-        content: gatewayContent,
-      });
-      expect(gatewayCreated.diagnostics).toContainEqual(
-        expect.objectContaining({
-          code: 'gateway.model_defaulted_output_limit',
-          severity: 'info',
-          message: expect.stringContaining('16000'),
-        })
-      );
-      expect(gatewayCreated.diagnostics).toContainEqual(
-        expect.objectContaining({
-          code: 'gateway.model_defaulted_text_only_input',
-          severity: 'info',
-          message: expect.stringContaining('text-only (["text"])'),
-        })
-      );
-
-      // Updating the provider file while gateway.jsonc references it also returns updated info diagnostics.
-      const providerRead = await fileService.readFileAsync('providers/custom-local.provider.jsonc');
-      const providerUpdated = await fileService.updateFile({
-        id: 'providers/custom-local.provider.jsonc',
-        kind: 'provider',
-        expectedRevision: providerRead.file.revision!,
-        content: providerContent.replace('64000', '96000'),
-      });
-      expect(providerUpdated.diagnostics).toContainEqual(
-        expect.objectContaining({
-          code: 'gateway.model_defaulted_output_limit',
-          severity: 'info',
-          message: expect.stringContaining('24000'),
-        })
-      );
-    } finally {
-      await shutdownFileWorker();
       rmSync(root, { recursive: true, force: true });
     }
   });

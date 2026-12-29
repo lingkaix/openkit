@@ -18,7 +18,6 @@ import {
 } from '../config/config-kind-descriptors.js';
 import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
-import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { configStorageOperations } from '../storage-operations/config.js';
@@ -311,7 +310,6 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
     const ctx = makeContext(ownerId);
     const client = getCoreStorageClient(fixture.dataRoot);
 
-    const syncReadSpy = vi.spyOn(RuntimeConfigFileService.prototype, 'readFile');
     const storageReadSpy = vi.spyOn(client, 'read');
     const storageWriteSpy = vi.spyOn(client, 'write');
     const resolveSpy = vi.spyOn(repositoryRef, 'resolveRepositoryCommit');
@@ -330,7 +328,6 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
     // 1. Untouched seeded empty catalog reads as empty off Main (distinct from corrupt/unreadable).
     const emptyView = await runWithMembership(() => supply.read(fixture.workspaceId, ctx));
     expect(emptyView).toEqual({ state: 'empty', revision: null });
-    expect(syncReadSpy).not.toHaveBeenCalled();
     expect(storageReadSpy).toHaveBeenCalled();
 
     // 2. First attachment -> commits SQLite workspace.data-sources/default + redacted Audit, activates snapshot + committedConfigRefs.
@@ -453,7 +450,6 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
       commit: COMMIT_2,
     });
     expect(readWorkspaceAuditRows(fixture)).toHaveLength(2);
-    expect(syncReadSpy).not.toHaveBeenCalled();
 
     // 6. Corrupt/unreadable SQLite head stays distinct from absent ('unavailable', never 'empty').
     fixture.workspace

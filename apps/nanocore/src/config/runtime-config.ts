@@ -1846,38 +1846,6 @@ function change(
   return { path, category, action, summary };
 }
 
-/** The admitted call owns its registry. A new binding needs current supply before publication. */
-function providerCredentialHandoverRequired(
-  previous: ProviderRegistry,
-  next: ProviderRegistry,
-  supply:
-    | Pick<RuntimeConfigManagerOptions, 'providerCredentialConfigured' | 'subscriptionAccounts'>
-    | undefined
-): boolean {
-  return previous.list().some((profile) => {
-    const replacement = next.get(profile.id);
-    const binding = providerCredentialBinding(replacement);
-    if (equalSemantic(providerCredentialBinding(profile), binding)) return false;
-    if (!replacement) {
-      // Removing a key profile requires revocation; removing a subscription never revokes its account.
-      return Boolean(
-        profile.secretRef &&
-          supply?.providerCredentialConfigured?.(profile.secretRef, 'removal') !== false
-      );
-    }
-    if (binding?.accountSlotId) {
-      if (!binding.subscriptionProviderId) return true;
-      return (
-        supply?.subscriptionAccounts?.gatewayUnavailableReason({
-          subscriptionProviderId: binding.subscriptionProviderId,
-          accountSlotId: binding.accountSlotId,
-        }) !== null
-      );
-    }
-    return !next.canActivateKeyBinding(profile.id, supply?.providerCredentialConfigured);
-  });
-}
-
 /**
  * Projects one standing `ProviderConfigV2` document into the single runtime `ProviderProfile`
  * representation shared by live application, startup hydration, handover, and Gateway routing.
@@ -1919,19 +1887,6 @@ export function projectProviderConfigV2ToProfile(document: ProviderConfigV2): Pr
   });
 }
 
-/** Selects the authored binding identity used by current credential and subscription owners. */
-function providerCredentialBinding(profile: ReturnType<ProviderRegistry['get']>) {
-  if (!profile) return null;
-  const accountSlotId = profile.extensions?.openkit?.subscriptionAccount?.accountSlotId;
-  if (!profile.secretRef && !accountSlotId) return null;
-  return {
-    kind: profile.kind,
-    secretRef: profile.secretRef ?? null,
-    accountSlotId: accountSlotId ?? null,
-    subscriptionProviderId: accountSlotId ? resolveProviderSubscriptionFamily(profile) : null,
-  };
-}
-
 /**
  * Returns provider registry semantics with secret-bearing values fingerprinted.
  */
@@ -1939,16 +1894,6 @@ function providerSummary(snapshot: RuntimeConfigSnapshot): unknown {
   return snapshot.providerRegistry.list().map((profile) => redactSemanticSecrets(profile));
 }
 
-/**
- * Returns authored agent config semantics.
- */
-function agentSummary(snapshot: RuntimeConfigSnapshot): unknown {
-  return snapshot.agentManifests;
-}
-
-/**
- * Returns gateway fields that are safe to apply to future requests.
- */
 /**
  * Creates a semantic snapshot summary for hashing.
  */
@@ -2194,14 +2139,4 @@ export function projectPinnedTurnConfigSnapshot(input: {
     };
   }
   return { kind: 'snapshot', snapshot: overlayManager.current() };
-}
-
-/**
- * Redacts a source path for diagnostics.
- */
-function redactSourcePath(path: string): string {
-  const marker = 'config/';
-  const index = path.lastIndexOf(marker);
-
-  return index >= 0 ? path.slice(index) : (path.split('/').at(-1) ?? path);
 }
