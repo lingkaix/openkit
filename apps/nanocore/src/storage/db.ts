@@ -825,7 +825,7 @@ function directoryHasOnlyNames(path: string, allowed: ReadonlySet<string>): bool
   return readdirSync(path).every((name) => allowed.has(name));
 }
 
-/** Lock acquisition creates `server/runtime` before fresh-scope admission. */
+/** Owned lock promotion may create `server/runtime` after fresh-scope admission. */
 function serverDirectoryIsUninitialized(dataRoot: string): boolean {
   const server = join(dataRoot, 'server');
   if (!existsSync(server)) return true;

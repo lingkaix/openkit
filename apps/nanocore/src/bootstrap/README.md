@@ -6,7 +6,7 @@ This directory owns the start and the end of the NanoCore process: boot phases, 
 
 `../index.ts` runs the process in this order. A failure in a critical phase stops the start before any listener opens.
 
-1. Admit the data root, read the configuration and take the instance lock.
+1. Check the restore hold, create the data-root directory if it is missing, take a write-free data-root lock, refuse an earlier-release or unreadable Core baseline, then write lock metadata only for an admitted root. Read the configuration after that admission.
 2. Prepare the databases with `../storage/boot-preparation.ts`. This is the only database work on the Main thread. It runs before the storage worker starts.
 3. Load the policy kernel, open the Vault and ensure the local person.
 4. Compose the owner modules with `../composition/compose.ts` and run the `recover()` step of each module.
@@ -17,7 +17,7 @@ Shutdown closes the listeners, stops the modules, locks the Vault, writes the Au
 ## Boundaries
 
 - A damaged Core database stops the start. A damaged Workspace or User database is refused in `readiness.ts` and the others are served.
-- The instance lock uses `flock` on the `server/runtime` directory, so the kernel releases it when the process ends.
+- Admission holds `flock` on the data root, and on `server/runtime` when that directory already exists. After the root is admitted, ownership moves to `server/runtime` and lock metadata is written. The kernel releases the flock when the process ends. A refused start writes neither `server/runtime` nor `nanocore.lock`.
 - Request handling, authentication and the setup token belong outside this directory.
 
 ## Verification

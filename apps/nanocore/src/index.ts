@@ -12,7 +12,13 @@ import {
   recordShutdownAuditEvent,
 } from './bootstrap/audit.js';
 import { type CoreListeners, prepareListeners } from './bootstrap/listeners.js';
-import { acquireDataRootLock, type DataRootLock, dataRootLockPath } from './bootstrap/lock.js';
+import {
+  acquireAdmissionDataRootLock,
+  acquireDataRootLock,
+  type DataRootLock,
+  dataRootLockPath,
+  promoteAdmissionDataRootLock,
+} from './bootstrap/lock.js';
 import { formatBootFailureMessage, runBootPhases } from './bootstrap/phases.js';
 import { loadBootPolicyKernel } from './bootstrap/policy.js';
 import {
@@ -111,13 +117,17 @@ const boot = await runBootPhases({
       subsystem: 'storage',
       critical: true,
       run: async () => {
-        // Restore hold, then the Data Root lock, then the earlier-release marker, before any
-        // database open, template, Vault, or listener.
+        // Restore hold, then a write-free Data Root lock, then the earlier-release marker and
+        // baseline, before any database open, template, Vault, or listener. Lock metadata is
+        // written only after the root is admitted, so a refused root stays unchanged.
         assertDataRootRestoreRecoveryClear(dataRoot);
-        ensureCanonicalDirectory(dirname(dataRootLockPath(dataRoot)), 0o777, 'retry-creation');
-        lock = acquireDataRootLock(dataRoot, { bootId });
+        // Fresh boot may name a root that does not exist yet. Create only that directory here;
+        // server/runtime and nanocore.lock wait until the root is admitted.
+        ensureCanonicalDirectory(dataRoot, 0o777, 'retry-creation');
+        lock = acquireAdmissionDataRootLock(dataRoot);
         assertEarlierReleaseRootRefused(dataRoot);
         freshInitialization = await admitDataRootForBoot(dataRoot);
+        lock = promoteAdmissionDataRootLock(lock, dataRoot, { bootId });
         return { status: 'ok' };
       },
     },
@@ -169,7 +179,6 @@ const boot = await runBootPhases({
         if (freshInitialization)
           ensureLayout(dataRoot, {
             releaseWorkerImage: required(bootReleaseIdentity, 'release identity').workerImage,
-            seedLegacyConfigTemplates: false,
           });
         // A restored data root can lack the empty directory that holds the lock.
         else ensureCanonicalDirectory(dirname(dataRootLockPath(dataRoot)), 0o777, 'retry-creation');
