@@ -8,9 +8,10 @@
  * counted as passed. The final line is always `check:repo exit=N`, matching the exit code.
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { shardPlan } from './ci-l0-l2.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -258,8 +259,34 @@ export function formatCheckRepoSummary({ results, passed, failed, notRun, exitCo
   return `${lines.join('\n')}\n`;
 }
 
+/** No module may restore the source traversal or the separate schema build (allowed modules []). */
+function checkStaticPlan() {
+  const retired = [];
+  const lifecycle = readFileSync(join(REPO_ROOT, 'scripts/check-lifecycle-contract.mjs'), 'utf8');
+  if (lifecycle.includes('measureLifecycleSource')) retired.push('measureLifecycleSource');
+  if (REPO_CHECKS.some(({ name }) => name === 'build-operation-schemas'))
+    retired.push('build-operation-schemas');
+
+  // Only package.json may offer these standalone commands. Both composites already run check:repo.
+  const { scripts } = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'));
+  const tasks = shardPlan(REPO_ROOT)
+    .filter(({ kind }) => kind === 'static')
+    .flatMap(({ tasks }) => tasks);
+  for (const task of ['check:lifecycle-contract', 'lint']) {
+    if (tasks.includes(task)) retired.push(`static: ${task}`);
+    if (
+      scripts['verify:l0-l2']
+        .split(/\s*&&\s*/u)
+        .some((cmd) => cmd === `pnpm ${task}` || cmd === `pnpm run ${task}`)
+    )
+      retired.push(`verify:l0-l2: ${task}`);
+  }
+  if (retired.length) throw Error(`check:repo: remove duplicate checks: ${retired.join(', ')}`);
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
+    checkStaticPlan();
     const summary = runRepoChecks();
     process.stdout.write(formatCheckRepoSummary(summary));
     process.exitCode = summary.exitCode;

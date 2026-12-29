@@ -142,6 +142,15 @@ test('PR job-local check and main source checks declare explicit comparison boun
   }
 });
 
+test('the lightweight repository check can read the original PR event and selected manual revision', () => {
+  const job = ci.jobs['pr-check'];
+  const { run } = steps(job).find((step) => step.run?.includes('pnpm -w check:repo'));
+  const docker = run.slice(run.indexOf('docker run'), run.indexOf('openkit-test-env:check'));
+  assert.ok(docker.includes(`--volume "\${GITHUB_EVENT_PATH}:\${GITHUB_EVENT_PATH}:ro"`));
+  for (const name of ['GITHUB_EVENT_PATH', 'GITHUB_EVENT_NAME', 'GITHUB_SHA'])
+    assert.ok(docker.includes(`--env ${name}`), name);
+});
+
 test('legacy tag preflight covers all locks and the exact tree without writer authority', () => {
   const preflight = ci.jobs['release-preflight'];
   const source = steps(preflight).find(sourceCheck);
