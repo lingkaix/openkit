@@ -487,7 +487,7 @@ test('Worker environment preparation and activation use the global Agent contrac
 
   const configuration = {
     expectedRevision: `sha256:${'c'.repeat(64)}`,
-    fileId: 'agents/codex.agent.jsonc',
+    targetGeneration: `sha256:${'b'.repeat(64)}`,
   };
   const target = { agentId: 'codex', kind: 'agent' };
   const requestId = '11111111-1111-4111-8111-111111111111';
@@ -4070,7 +4070,7 @@ test('the bundled CLI performs one typed call with fixed audit headers', async (
 test('the bundled CLI sends Worker environment preparation and activation to global routes', async () => {
   const configuration = {
     expectedRevision: `sha256:${'c'.repeat(64)}`,
-    fileId: 'agents/codex.agent.jsonc',
+    targetGeneration: `sha256:${'9'.repeat(64)}`,
   };
   const target = { agentId: 'codex', kind: 'agent' };
   const requestId = '11111111-1111-4111-8111-111111111111';
@@ -4216,7 +4216,6 @@ test('the bundled CLI sends Worker environment preparation and activation to glo
   const activatedResponse = {
     affected: [],
     configuration: {
-      fileId: configuration.fileId,
       revision: `sha256:${'a'.repeat(64)}`,
     },
     replaceNow: null,

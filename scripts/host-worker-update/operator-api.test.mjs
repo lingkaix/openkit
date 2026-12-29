@@ -155,7 +155,7 @@ test('accepted preparation stays inside the ordinary call bound without replay',
     requestId: '11111111-1111-4111-8111-111111111111',
     configuration: {
       expectedRevision: 'sha256:' + 'a'.repeat(64),
-      fileId: 'agents/worker.agent.jsonc',
+      targetGeneration: 'sha256:' + 'c'.repeat(64),
     },
     declaration: {
       kind: 'reference',

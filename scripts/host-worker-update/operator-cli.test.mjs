@@ -40,7 +40,7 @@ function params() {
         requestId: '22222222-2222-4222-8222-222222222222',
         configuration: {
           expectedRevision: `sha256:${'d'.repeat(64)}`,
-          fileId: 'agents/worker.agent.jsonc',
+          targetGeneration: `sha256:${'e'.repeat(64)}`,
         },
         target: { kind: 'agent', agentId: 'worker' },
         replaceNow: null,

@@ -155,7 +155,10 @@ async function fixture(t) {
       prepare: {
         administrationThreadId: 'th_0190f4c8-0000-7000-8000-00000000000a',
         requestId: '44444444-4444-4444-8444-444444444444',
-        configuration: { expectedRevision: digest, fileId: 'agents/worker.agent.jsonc' },
+        configuration: {
+          expectedRevision: digest,
+          targetGeneration: `sha256:${'6'.repeat(64)}`,
+        },
         target: { kind: 'agent', agentId: 'worker' },
         replaceNow: null,
       },
@@ -391,7 +394,7 @@ async function fixture(t) {
           target: request.target,
           resolvedCandidate: request.resolvedCandidate,
           replaceNow: request.replaceNow,
-          configuration: { fileId: request.configuration.fileId, revision: digest },
+          configuration: { revision: digest },
           affected: [],
         });
       } else assert.fail(`unexpected operation ${operation}`);

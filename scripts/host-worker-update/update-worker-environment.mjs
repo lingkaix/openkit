@@ -391,7 +391,9 @@ export async function updateWorkerEnvironment(target, params, evidenceDir, io) {
         canonical(activation.resolvedCandidate) === canonical(prepared.resolvedCandidate) &&
         canonical(activation.target) === canonical(prepared.target) &&
         canonical(activation.replaceNow) === canonical(prepared.replaceNow) &&
-        activation.configuration?.fileId === prepared.configuration.fileId &&
+        activation.configuration !== null &&
+        typeof activation.configuration.revision === 'string' &&
+        activation.configuration.revision.length > 0 &&
         canonical(activation.affected.map(({ disposition: _, ...entry }) => entry)) ===
           canonical(prepared.affectedStorage) &&
         activation.affected.every((entry) => entry.disposition === 'reattached'),

@@ -75,7 +75,10 @@ function parameters(platform = 'linux/arm64') {
     prepare: {
       administrationThreadId: 'th_0190f4c8-0000-7000-8000-00000000000a',
       requestId: '11111111-1111-4111-8111-111111111111',
-      configuration: { expectedRevision: revision, fileId: 'agents/worker.agent.jsonc' },
+      configuration: {
+        expectedRevision: revision,
+        targetGeneration: `sha256:${'9'.repeat(64)}`,
+      },
       target: { kind: 'agent', agentId: 'worker' },
       replaceNow: null,
     },
@@ -318,7 +321,7 @@ async function fixture(t, platform) {
             target: request.target,
             resolvedCandidate: request.resolvedCandidate,
             replaceNow: request.replaceNow,
-            configuration: { fileId: request.configuration.fileId, revision: indexDigest },
+            configuration: { revision: indexDigest },
             affected: request.affectedStorage.map((entry) => ({
               ...entry,
               disposition: 'reattached',
