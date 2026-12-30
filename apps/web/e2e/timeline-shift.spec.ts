@@ -164,3 +164,103 @@ test.describe('Phone read receipts', () => {
     });
   }
 });
+
+test('every answer stays in place when two earlier replies are marked unread', async ({ page }) => {
+  test.setTimeout(180_000);
+  const stack = await startWorkerWebStack();
+  const client = createCoreClient({ baseUrl: stack.coreUrl, headers: ownerCookie(stack) });
+  const answers = ['First reply', 'Second reply', 'Third reply', 'Latest reply'];
+  try {
+    const workspaceId = stack.demo?.workspaceId;
+    if (!workspaceId || !stack.host)
+      throw new Error('The Worker fixture requires its Demo Workspace and Host.');
+    const thread = await client.operations['thread.create']({
+      workspaceId,
+      name: 'Earlier replies',
+      visibility: 'workspace',
+    });
+    const selector = { workspaceId, threadId: thread.id };
+    const ids: string[] = [];
+    for (const answer of answers) {
+      stack.host.worker = async (turn) => {
+        await turn.start();
+        turn.say(answer);
+        await turn.finish();
+      };
+      const turn = await client.operations['turn.start']({
+        ...selector,
+        agentId: 'agent_codex_host',
+        modelId: STAND_IN_LOGICAL_MODEL.id,
+        input: 'Reply briefly.',
+      });
+      await expect
+        .poll(
+          async () => {
+            const { turns } = await client.operations['thread.dashboard'](selector);
+            return turns.find((entry) => entry.id === turn.id)?.status;
+          },
+          { timeout: 30_000 }
+        )
+        .toBe('completed');
+      const { items } = await client.operations['thread.items'](selector);
+      const reply = items.find(
+        (item) => item.turnId === turn.id && item.type === 'assistant-message'
+      );
+      if (!reply) throw new Error('The completed turn has no answer.');
+      ids.push(reply.id);
+    }
+    await signInStandInOwner(stack, page);
+    await page.setViewportSize({ width: 360, height: 2000 });
+    // Keep the same history and boundary on both visits. Only the receipt
+    // can distinguish which of the other two earlier answers is unread.
+    await page.route('**/api/app/operations/thread.mark-read', async (route) => {
+      const { itemIds } = route.request().postDataJSON() as { itemIds: string[] };
+      await route.fulfill({ json: { scope: 'window', acknowledgedItemIds: itemIds } });
+    });
+    await page.route('**/api/app/operations/thread.timeline', async (route) => {
+      const response = await route.fetch();
+      const history = await response.json();
+      if (history.earlierUnread) history.earlierUnread.count = 2;
+      await route.fulfill({ response, json: history });
+    });
+    const position = () =>
+      Promise.all(
+        answers.map((text) =>
+          page.getByText(text, { exact: true }).evaluate((node) => node.getBoundingClientRect().y)
+        )
+      );
+    for (const second of [1, 2]) {
+      const held = Promise.withResolvers<void>();
+      const receipt = '**/api/app/operations/thread.read-state';
+      await page.route(receipt, async (route) => {
+        const { itemIds } = route.request().postDataJSON() as { itemIds: string[] };
+        const unread = [ids[0], ids[second]];
+        await held.promise;
+        await route.fulfill({
+          json: {
+            scope: 'window',
+            readItemIds: itemIds.filter((id) => !unread.includes(id)),
+            unreadItemIds: itemIds.filter((id) => unread.includes(id)),
+          },
+        });
+      });
+      try {
+        await page.goto(`${stack.webUrl}/chat/${workspaceId}/${thread.id}`);
+        for (const text of answers)
+          await expect(page.getByText(text, { exact: true })).toBeVisible();
+        const marks = page.getByText('Unread', { exact: true });
+        await expect(marks).toHaveCount(0);
+        const before = await position();
+        held.resolve();
+        await expect(marks).toHaveCount(2);
+        await expect(page.getByRole('group', { name: 'New since you were here' })).toBeVisible();
+        expect(await position()).toEqual(before);
+      } finally {
+        held.resolve();
+        await page.unroute(receipt);
+      }
+    }
+  } finally {
+    await stack.stop();
+  }
+});
