@@ -74,12 +74,7 @@ function matchesNativeVersion(value, version) {
   if (!value.purl.startsWith('pkg:deb/debian/')) return value.version === version;
   const url = new URL(value.purl);
   const binary = /^deb\/debian\/([^/@]+)@[^/@]+$/u.exec(url.pathname);
-  if (
-    !value.ecosystem?.startsWith('Debian:') ||
-    !binary ||
-    decodeURIComponent(binary[1]) !== value.os_package_name
-  )
-    return false;
+  if (!binary || decodeURIComponent(binary[1]) !== value.os_package_name) return false;
   const names = url.searchParams.getAll('source');
   const versions = url.searchParams.getAll('sourceversion');
   return (
