@@ -622,7 +622,7 @@ export function authorizeSupplyPublicationInTx(
     if (authority.scopeKind === 'workspace') {
       const access = authorizeWorkspaceCaller(ctx, authority.ownerId, authority.caller);
       if (!access.allowed)
-        throw new StorageOperationRefusalError(access.refusal, {
+        throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
           owner: 'Policy',
           check: 'supply-publication-workspace',
           stage: 'authorize',
