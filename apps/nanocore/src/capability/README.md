@@ -7,6 +7,8 @@ This directory records every call of a model or a tool, and what it used.
 - `../composition/gateway.ts` answers `usage.read` and closes the calls that an earlier process left.
 - `mcp-discovery-preview.ts` checks administrator access, the current catalog, the grant for listing tools and each HTTP sink. It uses the [runtime credential opener](../runtime/README.md) supplied by Gateway composition. A preview reports observed tools only after the temporary connection closes, the delivery evidence and Audit are recorded and the caller still has access. An unconfirmed close or delivery write requires inspection.
 
+- `worker-mcp-gateway.ts` rechecks the complete credential set before every authenticated HTTP request, including cleanup. An initialization response proves delivery for the invocation that opened the connection. Only a Tool request can establish Tool contact. If remote cleanup fails, the temporary client still closes locally and the preview requires inspection.
+
 ## Rules
 
 - A call is stored with the actor who caused it before Core contacts the other side. A Workspace call without an actor is refused.

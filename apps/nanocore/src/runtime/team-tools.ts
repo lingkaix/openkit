@@ -13,6 +13,7 @@ import {
   startCapabilityCallOffMain,
 } from '../capability/gateway-storage.js';
 import {
+  mcpDeliveryRecorder,
   type WorkerMcpGateway,
   WorkerMcpGatewayCallError,
   type WorkerMcpGatewayServerInput,
@@ -202,20 +203,7 @@ export function createTeamToolServers(
       };
       // The first request of a new connection carries the credentials already.
       await recheckAdmission();
-      /** Without its record, nobody can say who had the credential, so the use has no known end. */
-      const recordDelivery = () =>
-        credentials.delivered().catch((cause: unknown) => {
-          throw new WorkerMcpGatewayCallError(
-            'outcome_unknown',
-            'The use of a credential could not be recorded.',
-            503,
-            'unknown',
-            false,
-            true,
-            {},
-            { cause }
-          );
-        });
+      const recordDelivery = mcpDeliveryRecorder(credentials.delivered);
       let result: T;
       try {
         result = await act({
@@ -226,11 +214,16 @@ export function createTeamToolServers(
           credentialGrantIds: credentials.grantIds,
           credentialVersions: credentials.credentialVersions,
           recheckAdmission,
-          ...(credentials.material ? { credentials: credentials.material } : {}),
+          ...(credentials.material
+            ? {
+                credentials: credentials.material,
+                recheckCredentials: credentials.recheckCredentials,
+              }
+            : {}),
         });
       } catch (error) {
         if (error instanceof WorkerMcpGatewayCallError && error.credentialsMaterialized)
-          await recordDelivery();
+          await recordDelivery(error);
         throw error;
       }
       // A list from memory sent nothing.

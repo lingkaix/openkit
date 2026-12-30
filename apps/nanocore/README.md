@@ -33,7 +33,7 @@ NanoCore uses the supplied Provider and Agent templates to initialize a fresh Da
 
 Light App discovery and calls check the App and exported Action against current Policy. Worker calls use the admitted Agent and the people it represents. Search filters prohibited exports before applying the page limit and checks the page again before returning it. A Tool approval alone cannot satisfy a separate approval requirement on an App Action.
 
-`src/generative-kernel/action-calls.ts` checks the original Action request before asking for consent or dispatching it. The [catalog](src/catalog/README.md) checks current restrictions when a binding or version changes. For a Server connector that needs a credential, the approval preview checks current Vault metadata without opening the value. The Gateway checks the selected version again at use. External writes share a Workspace request ID across MCP and connectors. If a repeat returns `recovery_required`, inspect the outside system. Changing the arguments does not clear an uncertain outcome.
+`src/generative-kernel/action-calls.ts` checks the original Action request before asking for consent or dispatching it. The [catalog](src/catalog/README.md) checks current restrictions when a binding or version changes. For a Server connector that needs a credential, the approval preview checks current Vault metadata without opening the value. The Gateway checks the selected version again at use. A caller who may describe and run the exact external Action can see a lapsed login in its description. Login state gives no permission and does not change the approval requirement. External writes share a Workspace request ID across MCP and connectors. If a repeat returns `recovery_required`, inspect the outside system. Changing the arguments does not clear an uncertain outcome.
 
 After a lost connector reply, use `audit.workspace-list` without issuing the Action again. History joins visible Gate and Gateway records to the returned events. A Core success does not prove completion at the destination. `administration.connector-worker-check` uses the same selection and grant checks as Worker launch. It describes current setup, not the cause of an earlier failure.
 
@@ -172,7 +172,9 @@ During whole-deployment restore, `openkit-restore` verifies the captured files a
 
 Telemetry is written to files below the server logs of the Data Root, bounded in size and age. `OTEL_EXPORTER_OTLP_ENDPOINT` adds an export, and `OTEL_SDK_DISABLED=true` turns both off. It never decides work, and a failure of it stops none.
 
-The [Vault](src/vault/README.md) keeps the creator and the first ending of a secret with its reference. The Vault stores the encrypted value with its reference. A Workspace backup keeps encrypted values. Restore preserves known withdrawals and ends every grant. Exports and moves omit values. Membership identity changes each time a person joins a Workspace. A personal Vault share names that membership and lives beside the User item. Each Workspace grant names one consent.
+The [Vault](src/vault/README.md) checks current session validity before releasing a credential. A session can end while the person still has authority to renew it.
+
+The Vault keeps the creator and the first ending of a secret with its reference. The Vault stores the encrypted value with its reference. A Workspace backup keeps encrypted values. Restore preserves known withdrawals and ends every grant. Exports and moves omit values. Membership identity changes each time a person joins a Workspace. A personal Vault share names that membership and lives beside the User item. Each Workspace grant names one consent.
 
 ## Change NanoCore
 

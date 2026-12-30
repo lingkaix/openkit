@@ -13,7 +13,7 @@ import type { WorkerMcpGatewayCredentials } from '../capability/worker-mcp-gatew
 import { type ConnectorGrantPin, connectorGrantCheck } from '../catalog/connector-grant.js';
 import { OperationError } from '../operation-error.js';
 import { normalizeExactOrigin, originOfEndpoint } from '../vault/destination.js';
-import { allowsGrantUse } from '../vault/grant-use.js';
+import { allowsGrantUse, grantUseRefusal, referenceRefusal } from '../vault/grant-use.js';
 import {
   actionMcpCapability,
   isActionMcpCapabilityId,
@@ -24,6 +24,7 @@ import { claimVaultValue, recordVaultUseDeliveredOffMain } from '../vault/vault-
 import type { VaultGrantRecord } from '../vault/vault-grants.js';
 import {
   inspectServerConnectorGrant,
+  inspectSession,
   type ServerConnectorGrantCheck,
 } from '../vault/vault-port.js';
 import type { VaultReferenceRecord } from '../vault/vault-references.js';
@@ -34,7 +35,6 @@ import {
   hasOpenStopRequestForLaunchOffMain,
 } from '../vault/vault-storage.js';
 import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
-import { isTargetIssuedEffectAuthority } from '../workspace/workspace-import-authority.js';
 
 /** What Core does at a tool server. A grant can name one of them. */
 export type ToolServerOperation = 'mcp.list-tools' | 'mcp.call-tool';
@@ -65,6 +65,8 @@ export interface PersonActionCredentialUse {
 /** The opened credentials of one tool server. They stay in Core and in its connection to the server. */
 export interface ToolCredentials {
   readonly material?: WorkerMcpGatewayCredentials;
+  /** Vault evidence only. Safe to keep with this exact cached transport. */
+  readonly recheckCredentials?: () => Promise<void>;
   readonly grantIds: readonly string[];
   readonly credentialVersions: readonly {
     readonly grantId: string;
@@ -111,24 +113,10 @@ export function isPersonActionGrantEligible(
     endpoint: use.endpoint,
     slot: use.slot,
   });
-  const nowMs = use.nowMs ?? Date.now();
-  if (grant.expiresAt !== null) {
-    const expiry = Date.parse(grant.expiresAt);
-    if (
-      !Number.isFinite(expiry) ||
-      expiry <= nowMs ||
-      new Date(expiry).toISOString() !== grant.expiresAt
-    ) {
-      return false;
-    }
-  }
+  const now = use.nowMs ?? Date.now();
   if (
-    grant.issuance !== 'target' ||
-    !isTargetIssuedEffectAuthority(grant.grantId) ||
-    (grant.approvalId !== null &&
-      (!isTargetIssuedEffectAuthority(grant.approvalId) || grant.policyDecisionId === null)) ||
-    grant.status !== 'active' ||
-    reference.status !== 'active' ||
+    grantUseRefusal(grant, now) ||
+    referenceRefusal(reference, now) ||
     grant.targetAgentId !== null ||
     grant.targetLaunchId !== null ||
     grant.targetCapabilityId !== expectedCapability ||
@@ -159,6 +147,7 @@ export function isPersonActionGrantEligible(
 /** Checks current eligibility of every person-Action credential binding without reading secret bytes. */
 export async function inspectPersonActionGrants(
   dataRoot: string,
+  actor: ActorRef,
   vault: VaultUnlockState,
   input: {
     readonly scope: ResourceCatalogOwner;
@@ -169,7 +158,8 @@ export async function inspectPersonActionGrants(
 ) {
   const versions: { grantId: string; referenceId: string; field: string; secretVersion: number }[] =
     [];
-  if (input.credentialBindings.length === 0) return versions;
+  let loginRequired = false;
+  if (input.credentialBindings.length === 0) return { versions, loginRequired };
   const backend = vault.backend();
   if (backend.health().state !== 'available') return null;
   const owner =
@@ -178,7 +168,9 @@ export async function inspectPersonActionGrants(
       : ({ ownerScope: 'workspace', workspaceId: input.scope.workspaceId } as const);
   for (const binding of input.credentialBindings) {
     const grant = await getVaultGrantOffMain(dataRoot, owner, binding.vaultGrantId);
-    const reference = grant && (await getGrantedReferenceOffMain(dataRoot, grant));
+    const session =
+      grant && (await inspectSession(dataRoot, grant, responsibleUserIdForActor(actor) ?? null));
+    const reference = session?.reference;
     if (
       !grant ||
       !reference ||
@@ -196,6 +188,7 @@ export async function inspectPersonActionGrants(
     ) {
       return null;
     }
+    if (session?.status === 'login-required') loginRequired = true;
     versions.push({
       grantId: binding.vaultGrantId,
       referenceId: reference.referenceId,
@@ -203,7 +196,7 @@ export async function inspectPersonActionGrants(
       secretVersion: reference.currentVersion,
     });
   }
-  return versions;
+  return { versions, loginRequired };
 }
 
 /** One HTTP-OpenAPI connector call opening its audience-bound Vault credential (or none). */
@@ -273,6 +266,46 @@ function credentialFailure(input: CredentialOpening, cause: unknown): never {
   throw new OperationError(input.refusalCode, input.refusalMessage, input.refusalStatus, { cause });
 }
 
+type CredentialPin = {
+  slot: string;
+  grant: VaultGrantRecord;
+  referenceId: string;
+  version: number;
+};
+async function checkClaimedSet(
+  pins: readonly CredentialPin[],
+  expiresAt: number,
+  resolve: (pin: CredentialPin) => Promise<VaultReferenceRecord | null>,
+  changed: () => Error
+) {
+  for (const pin of pins) {
+    const current = await resolve(pin);
+    if (
+      !current ||
+      current.referenceId !== pin.referenceId ||
+      current.currentVersion !== pin.version
+    )
+      throw changed();
+  }
+  // A first field or share can expire during the last read.
+  if (!(Date.now() < expiresAt)) throw changed();
+}
+
+// Capture only the selection and its bound. Cached HTTP cleanup has no Turn or admission to replay.
+function transportCredentialCheck(
+  dataRoot: string,
+  pins: readonly CredentialPin[],
+  expiresAt: number
+) {
+  return () =>
+    checkClaimedSet(
+      pins,
+      expiresAt,
+      ({ grant }) => getGrantedReferenceOffMain(dataRoot, grant),
+      () => new OperationError('forbidden', 'MCP credential is no longer current.', 403)
+    );
+}
+
 /** Gateway openings share one claim, current-set check and delivery path (A-VLT-9, A-VLT-33). */
 async function openClaimedVaultGrants(
   dataRoot: string,
@@ -318,16 +351,12 @@ async function openClaimedVaultGrants(
   const check = async () => {
     try {
       await checkAdmission();
-      for (const { slot, grant, referenceId, version } of opened) {
-        const { reference } = await input.requireCurrent(slot, grant.grantId);
-        if (reference.referenceId !== referenceId || reference.currentVersion !== version) {
-          throw changed();
-        }
-      }
-      // A first field or its share can expire while the last field is being checked.
-      if (!(Date.now() < expiresAt)) {
-        throw changed();
-      }
+      await checkClaimedSet(
+        opened,
+        expiresAt,
+        async ({ slot, grant }) => (await input.requireCurrent(slot, grant.grantId)).reference,
+        changed
+      );
     } catch (error) {
       credentialFailure(input, error);
     }
@@ -398,6 +427,16 @@ async function openClaimedVaultGrants(
       secretVersion: version,
     })),
     check,
+    recheckCredentials: transportCredentialCheck(
+      dataRoot,
+      opened.map(({ slot, grant, referenceId, version }) => ({
+        slot,
+        grant,
+        referenceId,
+        version,
+      })),
+      expiresAt
+    ),
     delivered: async () => {
       const deliveredAt = new Date().toISOString();
       for (const { grant, useId, summary } of opened) {
@@ -492,6 +531,7 @@ export async function openBoundMcpCredentials(
     grantIds: claimed.grantIds,
     credentialVersions: claimed.credentialVersions,
     check: claimed.check,
+    recheckCredentials: claimed.recheckCredentials,
     delivered: claimed.delivered,
   };
 }
@@ -511,7 +551,8 @@ export async function inspectConnectorGrant(
   vault: VaultUnlockState | undefined,
   pin: ConnectorGrantPin,
   audience: 'people' | 'workers',
-  expectedVersion?: number
+  expectedVersion?: number,
+  projection: 'availability' | 'action' = 'availability'
 ): Promise<ConnectorGrantStatus> {
   const audienceEnabled =
     audience === 'people' ? pin.connection.audiences.people : pin.connection.audiences.workers;
@@ -563,7 +604,20 @@ export async function inspectConnectorGrant(
       secretVersion: null,
     };
   }
-  return inspectConnectorGrantMetadata(dataRoot, pin.key.scope, { ...check, expectedVersion });
+  const status = await inspectConnectorGrantMetadata(dataRoot, pin.key.scope, {
+    ...check,
+    expectedVersion,
+  });
+  // Setup treats a known version as proof that the secret step is complete.
+  if (projection === 'availability' && status.reason === 'login-required')
+    return {
+      usable: false,
+      reason: 'reference_inactive',
+      grantId,
+      referenceId: status.referenceId,
+      secretVersion: null,
+    };
+  return status;
 }
 
 /** Approval checks the same grant restrictions without opening a Vault backend. */
@@ -578,16 +632,11 @@ export async function inspectConnectorGrantMetadata(
       ? ({ ownerScope: 'server' } as const)
       : ({ ownerScope: 'workspace', workspaceId: scope.workspaceId } as const);
   const grant = await getVaultGrantOffMain(dataRoot, owner, grantId);
-  if (
-    !grant ||
-    grant.issuance !== 'target' ||
-    grant.status !== 'active' ||
-    grant.targetAgentId !== null ||
-    grant.targetLaunchId !== null
-  ) {
+  const refusal = grant && grantUseRefusal(grant, Date.now());
+  if (!grant || refusal || grant.targetAgentId !== null || grant.targetLaunchId !== null) {
     return {
       usable: false,
-      reason: 'grant_inactive_or_missing',
+      reason: refusal ?? 'grant_inactive_or_missing',
       grantId,
       referenceId: grant?.vaultReferenceId ?? null,
       secretVersion: null,
@@ -633,22 +682,6 @@ export async function inspectConnectorGrantMetadata(
       secretVersion: null,
     };
   }
-  if (grant.expiresAt !== null) {
-    const expiry = Date.parse(grant.expiresAt);
-    if (
-      !Number.isFinite(expiry) ||
-      expiry <= Date.now() ||
-      new Date(expiry).toISOString() !== grant.expiresAt
-    ) {
-      return {
-        usable: false,
-        reason: 'grant_expired',
-        grantId,
-        referenceId: grant.vaultReferenceId,
-        secretVersion: null,
-      };
-    }
-  }
   if (scope.kind === 'server') {
     // A grant narrowed to an Agent or launch cannot supply a general audience.
     // The Vault snapshot must also confirm the exact selection and material version.
@@ -662,10 +695,20 @@ export async function inspectConnectorGrantMetadata(
         secretVersion: null,
       };
     }
-    return { usable: true, reason: 'active', grantId, ...verified };
+    const { loginRequired, ...pin } = verified;
+    return {
+      usable: !loginRequired,
+      reason: loginRequired ? 'login-required' : 'active',
+      grantId,
+      ...pin,
+    };
   }
-  const reference = await getGrantedReferenceOffMain(dataRoot, grant);
-  if (!reference || reference.status !== 'active') {
+  const session = await inspectSession(dataRoot, grant);
+  const reference = session?.reference;
+  if (
+    !reference ||
+    (check.expectedVersion !== undefined && check.expectedVersion !== reference.currentVersion)
+  ) {
     return {
       usable: false,
       reason: 'reference_inactive',
@@ -675,9 +718,9 @@ export async function inspectConnectorGrantMetadata(
     };
   }
   return {
-    usable: true,
+    usable: session.status === 'usable',
     ...(grant.field ? { field: grant.field } : {}),
-    reason: 'active',
+    reason: session.status === 'usable' ? 'active' : 'login-required',
     grantId,
     referenceId: reference.referenceId,
     secretVersion: reference.currentVersion,
@@ -935,21 +978,15 @@ export function mayUseToolServerCredentialGrant(
     grant.allowedInjectionPaths.length === 1 &&
     reference.userId === null &&
     reference.secretKind === 'mcp-credential';
-  if (
-    use.nowMs !== undefined &&
-    grant.expiresAt !== null &&
-    Date.parse(grant.expiresAt) <= use.nowMs
-  ) {
-    return false;
-  }
   return (
+    !referenceRefusal(reference, use.nowMs ?? Date.now()) &&
     allowsGrantUse(grant, {
+      nowMs: use.nowMs,
       injectionPath: 'gateway-only',
       agentId: use.agentId,
       launchId: use.launchId,
       capabilityId: use.operation,
     }) &&
-    reference.status === 'active' &&
     (isShared
       ? isServerGrant &&
         grant.ownerScope === 'server' &&

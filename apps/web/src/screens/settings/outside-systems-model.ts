@@ -966,6 +966,22 @@ export function classifyReadActionError(
   requestId: string
 ): ReadActionErrorState {
   if (error instanceof ApiCallError) {
+    if (error.status === 409 && error.code === 'login_required') {
+      const details = asRecord(error.details);
+      if (
+        details?.status === 'login-required' &&
+        details.outcome === 'failed' &&
+        Object.keys(details).length === 3 &&
+        (details.renewer === null ||
+          (typeof details.renewer === 'string' && details.renewer.trim()))
+      ) {
+        return {
+          kind: 'refused',
+          message: 'Sign in to the outside system to run this read Action.',
+        };
+      }
+      return { kind: 'unknown', workspaceId: expectedWorkspaceId, requestId };
+    }
     if (error.status === 409 && error.code === 'approval_required') {
       const details = asRecord(error.details);
       const workspaceId = asString(details?.workspaceId).trim();

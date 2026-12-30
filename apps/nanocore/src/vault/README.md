@@ -10,6 +10,8 @@ A provider key save and removal reserve the same reference until the write or fi
 
 ## Boundaries
 
+- A grant for program replacement names its program, release, connection, verified account and human author. It cannot deliver a credential through an ordinary claim. Issuance and replay refuse without proof of the current association in the ordered Vault decision. A holder can still rotate the whole item through the existing operation.
+
 - `../storage/schema/` owns Vault table definitions and migrations.
 
 - `../providers/vault-credential-resolver.ts` owns provider credential projection from Vault references.
@@ -50,6 +52,7 @@ After a whole restore, an administrator checks `vault.restore-status` for the re
 
 The transaction in `vault-storage.ts` changes the reference and its encrypted value together. A refused commit leaves the previous version usable. After a lost answer Core reads what was committed. An unreadable result stays unknown. No publication follows a commit.
 
+- [Grant use](grant-use.ts) checks the grant, item and current material at the time of use. Inspection reads the same validity metadata without loading the encrypted value. The item limit still applies when the session has a later end. At either end the credential stops working. For a definite rejection, `invalidateSession` matches the successful Gateway delivery to the exact grant, call, use and material version in the item owner’s transaction. Only the first end is recorded. It survives a restore that selects that version. A later version is left alone.
 - `vault-material.ts` binds each value to the identity and version that the requesting owner supplies. The provider and slot of a subscription account are private parts of that identity. The record retains them after withdrawal.
 - A Workspace restore keeps the latest known items and use records and ends every grant. If the replaced Vault was unreadable, the report names the backup start and the restore to confirm with `workspace.restore-confirm`. Entering a value for an unbound reference creates a new item with its own ID and no grants.
 - A withdrawal deletes the row even while locked. A complete checkpoint started after the commit and a check for remaining live copies decide `storedValueErased`. Repeat the withdrawal if a reader still holds the log open. A backup has its own lifetime.

@@ -87,6 +87,7 @@ const authority = z
     }),
   })
   .optional();
+const loginRequired = z.strictObject({ renewer: z.string().trim().min(1).nullable() }).optional();
 const mcpDescribeInputSchema = z.record(z.string(), z.json());
 const mcpDescribeOutputSchema = z.strictObject({ kind: z.literal('mcp-content') });
 const connectorOutputSchema = z.union([
@@ -203,6 +204,7 @@ export const ACTION_OPERATION_DEFINITIONS = {
         input: mcpDescribeInputSchema,
         output: connectorOutputSchema,
         externallyInfluenced: z.literal(true),
+        loginRequired,
         requiresApproval: z.boolean().optional(),
       }),
       summary.extend({
@@ -213,6 +215,7 @@ export const ACTION_OPERATION_DEFINITIONS = {
         input: mcpDescribeInputSchema,
         output: mcpDescribeOutputSchema,
         externallyInfluenced: z.literal(true),
+        loginRequired,
       }),
       summary.extend({
         authority,
@@ -221,6 +224,7 @@ export const ACTION_OPERATION_DEFINITIONS = {
         input: mcpDescribeInputSchema,
         output: mcpDescribeOutputSchema,
         externallyInfluenced: z.literal(true),
+        loginRequired,
         requiresApproval: z.boolean(),
       }),
     ]),

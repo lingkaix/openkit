@@ -25,7 +25,7 @@ import { type CapturedCall, changedNothing } from '../history/approved-commands.
 import type { GateRecord } from '../history/gate.js';
 import type { OperationAdmissionOwner } from '../operation-admission.js';
 import type { AdmittedOperationContext, ApprovalRequirement } from '../operation-contract.js';
-import { OperationError } from '../operation-error.js';
+import { ActionLoginRequiredError, OperationError } from '../operation-error.js';
 import { createOperationEngine } from '../operation-invocation.js';
 import { requireMcpToolArguments } from '../runtime/team-tools.js';
 import { contentMount } from '../storage/content-body.js';
@@ -96,12 +96,12 @@ const conflict = () =>
     'This requestId was already used for another call.',
     409
   );
-const recovery = () =>
-  new OperationError(
-    'recovery_required',
-    'The original write cannot be proved. Inspect the external system before making a new request.',
-    409
-  );
+const recoveryDetails = [
+  'recovery_required',
+  'The original write cannot be proved. Inspect the external system before making a new request.',
+  409,
+] as const;
+const recovery = () => new OperationError(...recoveryDetails);
 const stale = () =>
   new OperationError(
     'policy_changed',
@@ -780,7 +780,8 @@ export function createActionCalls(
         409,
         { details }
       );
-    await proposal(runtime, input, 'action.call', context);
+    const live = await proposal(runtime, input, 'action.call', context);
+    if (live.resolved.loginRequired) throw new ActionLoginRequiredError('unknown');
     return receipt.resultOmitted
       ? {
           result: null,
@@ -842,6 +843,8 @@ export function createActionCalls(
         !isDeepStrictEqual(previous.requirement, requirement))
     )
       throw stale();
+    if (first.resolved.loginRequired && context.kind !== 'worker')
+      throw new ActionLoginRequiredError('failed');
     if (gate) {
       if (
         operation === 'action.read' &&
@@ -852,30 +855,10 @@ export function createActionCalls(
       throw withoutResult(gate);
     }
     validateArguments(first, input);
-    const current = {
-      ...context,
-      recheckAdmission: async () => {
-        context.signal?.throwIfAborted();
-        const live = await proposal(runtime, input, operation, context);
-        if (
-          !isDeepStrictEqual(live.decision.invalidatingFacts, decision.invalidatingFacts) ||
-          !isDeepStrictEqual(
-            live.decision.decisionEvidence.subject,
-            decision.decisionEvidence.subject
-          ) ||
-          !isDeepStrictEqual(live.requirement, requirement) ||
-          !isDeepStrictEqual(live.binding, binding) ||
-          live.decision.decisionEvidence.matchedExceptionStatementId !==
-            decision.decisionEvidence.matchedExceptionStatementId
-        )
-          throw stale();
-      },
-    };
-    let approvalId = approved?.requestId;
-    if (context.kind === 'worker') {
-      if (!context.reviewAction) throw actionNotFound();
+    const reviewWorker = (loginRequired?: boolean) => {
+      if (context.kind !== 'worker' || !context.reviewAction) throw actionNotFound();
       const { requestId: _transport, ...effect } = input;
-      approvalId = await context.reviewAction({
+      return context.reviewAction({
         digest: sha256CanonicalJson({
           operation,
           effect,
@@ -887,8 +870,51 @@ export function createActionCalls(
           subject: decision.decisionEvidence.subject,
         }),
         required: !!requirement,
+        ...(loginRequired ? { loginRequired: true as const } : {}),
         words,
       });
+    };
+    let writeRecorded = false;
+    // An adapter may reduce an admission refusal to a generic denial. Keep only our own stop.
+    let loginStopped = false;
+    const checkCurrent = async () => {
+      context.signal?.throwIfAborted();
+      const live = await proposal(runtime, input, operation, context);
+      if (
+        !isDeepStrictEqual(live.decision.invalidatingFacts, decision.invalidatingFacts) ||
+        !isDeepStrictEqual(
+          live.decision.decisionEvidence.subject,
+          decision.decisionEvidence.subject
+        ) ||
+        !isDeepStrictEqual(live.requirement, requirement) ||
+        !isDeepStrictEqual(live.binding, binding) ||
+        live.decision.decisionEvidence.matchedExceptionStatementId !==
+          decision.decisionEvidence.matchedExceptionStatementId
+      )
+        throw stale();
+      if (live.resolved.loginRequired) {
+        if (context.kind === 'worker') await reviewWorker(true);
+        loginStopped = true;
+        throw new ActionLoginRequiredError(writeRecorded ? 'unknown' : 'failed');
+      }
+    };
+    const current = {
+      ...context,
+      recheckAdmission: async () => {
+        try {
+          await checkCurrent();
+        } catch (error) {
+          // Withholding a recorded write cannot turn its winning receipt into a failed call.
+          if (writeRecorded && !(error instanceof ActionLoginRequiredError))
+            throw new OperationError(...recoveryDetails, { cause: error });
+          throw error;
+        }
+      },
+    };
+    let approvalId = approved?.requestId;
+    if (context.kind === 'worker') {
+      approvalId = await reviewWorker(first.resolved.loginRequired);
+      if (first.resolved.loginRequired) throw new ActionLoginRequiredError('failed');
     } else if (!approved && requirement) {
       if (!identified)
         throw new OperationError(
@@ -930,7 +956,10 @@ export function createActionCalls(
         threadId: approved?.threadId ?? lineage?.threadId ?? null,
         turnId: approved?.raisingTurnId ?? lineage?.turnId ?? null,
         ...(identified && operation === 'action.read' ? { commandRequestId: input.requestId } : {}),
-        onWriteRecorded,
+        onWriteRecorded: () => {
+          writeRecorded = true;
+          onWriteRecorded?.();
+        },
       },
     };
     await current.recheckAdmission();
@@ -952,7 +981,25 @@ export function createActionCalls(
             audited,
             activeWrites,
             approved?.requestId
-          ));
+          )
+    ).catch(async (error: unknown) => {
+      if (!loginStopped && !(error instanceof ActionLoginRequiredError)) throw error;
+      // A wrapped refusal during discovery still precedes the write. Only the Action's
+      // dispatch decision can establish an uncertain effect after a local stop.
+      const unknown =
+        operation === 'action.call' &&
+        (writeRecorded ||
+          (error instanceof OperationError &&
+            (error.code === 'outcome_unknown' || error.code === 'recovery_required')));
+      try {
+        await current.recheckAdmission();
+      } catch (refusal) {
+        if (refusal instanceof ActionLoginRequiredError)
+          throw new ActionLoginRequiredError(unknown ? 'unknown' : 'failed', { cause: refusal });
+        if (!unknown) throw refusal;
+      }
+      throw unknown ? recovery() : stale();
+    });
     await current.recheckAdmission();
     return result;
   }
@@ -1029,7 +1076,7 @@ export function createActionCalls(
       return {
         disposition: !unknown && changedNothing(error) ? 'execution-error' : 'outcome-unknown',
         reason: error instanceof OperationError ? error.code : 'effect-unproven',
-        result: null,
+        result: error instanceof ActionLoginRequiredError ? error.details : null,
       };
     }
   };

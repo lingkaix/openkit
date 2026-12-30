@@ -120,6 +120,13 @@
       "when": 1798500003000,
       "tag": "0016_work_policy_grant_authority_occurrence",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1798583030356,
+      "tag": "0017_vault_session",
+      "breakpoints": true
     }
   ]
 }

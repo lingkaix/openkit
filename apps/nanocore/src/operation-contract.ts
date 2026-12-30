@@ -67,6 +67,8 @@ export type OperationInvocationContext = OperationRequestFacts &
           | ((proposal: {
               digest: string;
               required: boolean;
+              /** Check authority and prior consent without opening a new request. */
+              loginRequired?: true;
               words: { title: string; description: string };
             }) => Promise<string | undefined>)
           | undefined;

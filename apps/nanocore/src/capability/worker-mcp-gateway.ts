@@ -1,8 +1,8 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import {
   Client,
   InMemoryResponseCacheStore,
-  ProtocolError,
   SdkError,
   SdkErrorCode,
   SdkHttpError,
@@ -36,14 +36,17 @@ export type WorkerMcpServerHealth = 'inactive' | 'starting' | 'ready' | 'degrade
 /** Upstream effect certainty attached to a failed MCP tool call. */
 export type WorkerMcpUpstreamEffect = 'not-contacted' | 'contacted' | 'unknown';
 
-/** Numeric failure facts only; upstream bodies and tool content never enter Audit or logs. */
+/** Only local refusal and size or status evidence. No upstream bodies or Tool content. */
 interface WorkerMcpFailureDiagnostics {
+  readonly credentialRefused?: true;
   readonly upstreamHttpStatus?: number;
   readonly refusedResultBytes?: number;
 }
 
 /** Typed MCP tool failure carrying the upstream effect boundary result. */
 export class WorkerMcpGatewayCallError extends WorkerControlGatewayError {
+  /** A local Vault check stopped this request. No service response can set this. */
+  public readonly credentialRefused?: true;
   /** Whether caller cancellation caused this failure. */
   public readonly cancelled: boolean;
   /** Whether gateway-only credentials definitely reached their configured transport sink. */
@@ -69,6 +72,7 @@ export class WorkerMcpGatewayCallError extends WorkerControlGatewayError {
     super(code, message, status, options);
     this.name = 'WorkerMcpGatewayCallError';
     this.cancelled = cancelled;
+    if (diagnostics.credentialRefused) this.credentialRefused = true;
     this.credentialsMaterialized = credentialsMaterialized;
     this.upstreamEffect = upstreamEffect;
     if (diagnostics.upstreamHttpStatus !== undefined)
@@ -86,6 +90,29 @@ export function mcpCallFailure(error: unknown, effect: 'read' | 'write') {
     status: contact === 'unknown' || (effect === 'write' && !notContacted) ? 'unknown' : 'failed',
     notContacted,
   } as const;
+}
+
+/** One opening has one delivery record even when the caller lists and invokes on the same pin. */
+export function mcpDeliveryRecorder(delivered: () => Promise<void>) {
+  let recorded = false;
+  return async (failure?: WorkerMcpGatewayCallError) => {
+    if (recorded) return;
+    try {
+      await delivered();
+      recorded = true;
+    } catch (cause) {
+      throw new WorkerMcpGatewayCallError(
+        'outcome_unknown',
+        'The use of a credential could not be recorded.',
+        503,
+        failure?.upstreamEffect ?? 'unknown',
+        false,
+        true,
+        failure,
+        { cause }
+      );
+    }
+  };
 }
 
 /** Gateway-private credentials resolved for one MCP server connection. */
@@ -142,6 +169,8 @@ export interface WorkerMcpGateway {
 export interface WorkerMcpGatewayServerInput {
   /** Gateway-private credentials already authorized for this operation. */
   readonly credentials?: WorkerMcpGatewayCredentials;
+  /** The complete pinned Vault set. Never closes over a caller's invocation admission. */
+  readonly recheckCredentials?: (() => Promise<void>) | undefined;
   /** Trusted grant identities captured when the credentials were resolved; never public input. */
   readonly credentialGrantIds?: readonly string[];
   /** Trusted grant and secret-version pairs partitioning sessions across rotations and callers. */
@@ -213,10 +242,6 @@ class BoundedMcpCatalogCache extends InMemoryResponseCacheStore {
 class DefaultWorkerMcpGateway implements WorkerMcpGateway {
   private closed = false;
   private readonly activeUses = new Map<string, number>();
-  private readonly requests = new WeakMap<
-    AbortSignal,
-    { method: 'tools/list' | 'tools/call'; requestEntered: boolean }
-  >();
   private readonly sessions = new Map<string, Promise<WorkerMcpSession>>();
   private readonly sessionInputs = new Map<string, WorkerMcpGatewayServerInput>();
   // The existing health owner keeps only its projection and one content-free publication tail.
@@ -255,9 +280,8 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
     input.signal?.addEventListener('abort', forwardCancellation, { once: true });
     const operationInput = { ...input, signal: cancellation.signal };
     const key = workerMcpSessionKey(operationInput);
-    const pending = this.session(operationInput);
-    const requestEvidence = { method: 'tools/list' as const, requestEntered: false };
-    this.requests.set(cancellation.signal, requestEvidence);
+    const evidence = new McpExchange(input.server.timeoutMs);
+    const pending = this.session(operationInput, evidence);
     let connected = false;
     try {
       const session = await pending;
@@ -275,50 +299,22 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
           503,
           'not-contacted',
           cancellation.signal.aborted,
-          hasCredentials(input)
+          evidence.delivered
         );
-      let page: Awaited<ReturnType<Client['listTools']>>;
-      try {
-        page = await session.client.listTools(undefined, {
+      const page = await evidence.run(cancellation.signal, false, () =>
+        session.client.listTools(undefined, {
           ...requestOptions(input.server.timeoutMs, cancellation.signal),
           cacheMode: session.client.getServerCapabilities()?.tools?.listChanged ? 'use' : 'refresh',
-        });
-      } catch (error) {
-        if (error === cancellationReason) {
-          throw new WorkerMcpGatewayCallError(
-            'mcp-server-unavailable',
-            'MCP server is unavailable.',
-            503,
-            'unknown',
-            true,
-            hasCredentials(input),
-            undefined,
-            { cause: error }
-          );
-        }
-        const normalized = normalizeMcpListError(error, true);
-        if (hasCredentials(input)) {
-          throw new WorkerMcpGatewayCallError(
-            normalized.code,
-            normalized.message,
-            normalized.status,
-            mcpUpstreamWasContacted(error) ? 'contacted' : 'unknown',
-            false,
-            true,
-            normalized instanceof WorkerMcpGatewayCallError ? normalized : {},
-            { cause: error }
-          );
-        }
-        throw normalized;
-      }
+        })
+      );
       if (this.sessions.get(key) !== pending || this.teardownRequired.has(key)) {
         throw new WorkerMcpGatewayCallError(
           'mcp-server-unavailable',
           'MCP server session closed during tool listing.',
           503,
-          'contacted',
+          evidence.effect,
           false,
-          hasCredentials(input)
+          evidence.delivered
         );
       }
       const resultBytes = Buffer.byteLength(JSON.stringify(page.tools), 'utf8');
@@ -327,16 +323,14 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
           'mcp-result-too-large',
           MCP_RESULT_TOO_LARGE_MESSAGE,
           413,
-          'contacted',
+          evidence.effect,
           false,
-          hasCredentials(input),
+          evidence.delivered,
           { refusedResultBytes: resultBytes }
         );
       }
       const live = {
-        ...(hasCredentials(input)
-          ? { credentialsMaterialized: requestEvidence.requestEntered }
-          : {}),
+        ...(hasCredentials(input) ? { credentialsMaterialized: evidence.delivered } : {}),
         serverVersion: session.client.getServerVersion()?.version ?? null,
         tools: page.tools,
       };
@@ -345,25 +339,29 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
           'mcp-server-unavailable',
           'MCP tool listing was rejected.',
           503,
-          'contacted',
+          evidence.effect,
           false,
-          true
+          evidence.delivered
         );
       }
       await this.transition(input, 'ready');
       return live;
     } catch (error) {
+      const failure = normalizeMcpListError(credentialCause(error), connected);
       if (this.sessions.get(key) === pending) {
         await this.transition(input, connected ? 'degraded' : 'failed');
         try {
           await this.discard(key, undefined, pending);
-        } catch {
-          throw cleanupRecoveryError(error, connected ? 'unknown' : 'not-contacted', input);
+        } catch (cause) {
+          throw new McpExchangeFailure(evidence, failure, { cleanup: true, cause });
         }
       }
-      throw normalizeMcpListError(error);
+      if (error instanceof OperationError && !evidence.delivered) throw error;
+      throw new McpExchangeFailure(evidence, failure, {
+        cancelled: error === cancellationReason,
+        cause: error,
+      });
     } finally {
-      this.requests.delete(cancellation.signal);
       try {
         await this.release(key, pending);
       } finally {
@@ -395,31 +393,46 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
     input.signal?.addEventListener('abort', forwardCancellation, { once: true });
     const operationInput = { ...input, signal: cancellation.signal };
     const key = workerMcpSessionKey(operationInput);
-    const pending = this.session(operationInput);
+    const evidence = new McpExchange(input.server.timeoutMs);
+    const pending = this.session(operationInput, evidence);
     let session: WorkerMcpSession;
     try {
       session = await pending;
     } catch (error) {
-      if (this.sessions.get(key) === pending) {
-        await this.transition(input, 'failed');
-        await this.discard(key, undefined, pending);
-      }
+      const failure = normalizeMcpCallError(
+        credentialCause(error),
+        'not-contacted',
+        error === cancellationReason
+      );
       try {
-        await this.release(key, pending);
+        if (this.sessions.get(key) === pending) {
+          await this.transition(input, 'failed');
+          try {
+            await this.discard(key, undefined, pending);
+          } catch (cause) {
+            throw new McpExchangeFailure(evidence, failure, { cleanup: true, cause });
+          }
+        }
       } finally {
-        input.signal?.removeEventListener('abort', forwardCancellation);
+        try {
+          await this.release(key, pending);
+        } finally {
+          input.signal?.removeEventListener('abort', forwardCancellation);
+        }
       }
-      throw normalizeMcpCallError(error, 'not-contacted', error === cancellationReason);
+      throw new McpExchangeFailure(evidence, failure, { cause: error });
     }
 
-    const requestEvidence = { method: 'tools/call' as const, requestEntered: false };
-    this.requests.set(cancellation.signal, requestEvidence);
     try {
       try {
         const admission = input.recheckAdmission?.();
         if (admission !== undefined) await admission;
       } catch (error) {
-        throw normalizeMcpCallError(error, 'not-contacted', error === cancellationReason);
+        throw new McpExchangeFailure(
+          evidence,
+          normalizeMcpCallError(error, 'not-contacted', error === cancellationReason),
+          { cause: error }
+        );
       }
       if (
         this.sessions.get(key) !== pending ||
@@ -432,57 +445,44 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
           503,
           'not-contacted',
           cancellation.signal.aborted,
-          hasCredentials(input)
+          evidence.delivered
         );
         // No Tool request was entered, but the original HTTP session can still require recovery.
         if (this.sessions.get(key) === pending && this.teardownRequired.has(key)) {
           const teardown = this.teardowns.get(key);
-          if (!teardown) throw cleanupRecoveryError(refused, 'not-contacted', input);
+          if (!teardown)
+            throw new McpExchangeFailure(evidence, refused, { cleanup: true, cause: refused });
           try {
             await teardown;
-          } catch {
-            throw cleanupRecoveryError(refused, 'not-contacted', input);
+          } catch (cause) {
+            throw new McpExchangeFailure(evidence, refused, { cleanup: true, cause });
           }
         }
         throw refused;
       }
       let result: Awaited<ReturnType<Client['callTool']>>;
       try {
-        result = await session.client.callTool(
-          { arguments: input.arguments, name: input.toolName },
-          requestOptions(input.server.timeoutMs, cancellation.signal)
+        result = await evidence.run(cancellation.signal, false, () =>
+          session.client.callTool(
+            { arguments: input.arguments, name: input.toolName },
+            requestOptions(input.server.timeoutMs, cancellation.signal)
+          )
         );
       } catch (error) {
-        const normalized = normalizeMcpCallError(
-          error,
-          requestEvidence.requestEntered
-            ? mcpUpstreamWasContacted(error)
-              ? 'contacted'
-              : 'unknown'
-            : 'not-contacted',
+        const failure = normalizeMcpCallError(
+          credentialCause(error),
+          evidence.effect,
           error === cancellationReason
         );
-        const delivered = hasCredentials(input) && normalized.upstreamEffect === 'contacted';
-        const failure = delivered
-          ? new WorkerMcpGatewayCallError(
-              normalized.code,
-              normalized.message,
-              normalized.status,
-              normalized.upstreamEffect,
-              normalized.cancelled,
-              true,
-              normalized
-            )
-          : normalized;
         if (this.sessions.get(key) === pending) {
           await this.transition(input, 'degraded');
           try {
             await this.discard(key, undefined, pending);
-          } catch {
-            throw cleanupRecoveryError(failure, failure.upstreamEffect, input);
+          } catch (cause) {
+            throw new McpExchangeFailure(evidence, failure, { cleanup: true, cause });
           }
         }
-        throw failure;
+        throw new McpExchangeFailure(evidence, failure, { cause: error });
       }
       if (this.sessions.get(key) !== pending || this.teardownRequired.has(key)) {
         throw new WorkerMcpGatewayCallError(
@@ -491,7 +491,7 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
           502,
           'contacted',
           false,
-          hasCredentials(input)
+          evidence.delivered
         );
       }
       const resultBytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
@@ -502,7 +502,7 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
           413,
           'contacted',
           false,
-          hasCredentials(input),
+          evidence.delivered,
           { refusedResultBytes: resultBytes }
         );
       }
@@ -518,8 +518,8 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
         );
         try {
           await this.discard(key, undefined, pending);
-        } catch {
-          throw cleanupRecoveryError(rejected, 'contacted', input);
+        } catch (cause) {
+          throw new McpExchangeFailure(evidence, rejected, { cleanup: true, cause });
         }
         throw rejected;
       }
@@ -531,12 +531,11 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
           502,
           'contacted',
           false,
-          hasCredentials(input)
+          evidence.delivered
         );
       }
       return result;
     } finally {
-      this.requests.delete(cancellation.signal);
       try {
         await this.release(key, pending);
       } finally {
@@ -626,7 +625,10 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
   }
 
   /** Returns the shared initialized session for one exact resolved server. */
-  private session(input: WorkerMcpGatewayServerInput): Promise<WorkerMcpSession> {
+  private session(
+    input: WorkerMcpGatewayServerInput,
+    evidence: McpExchange
+  ): Promise<WorkerMcpSession> {
     if (this.closed) {
       return Promise.reject(
         new WorkerMcpGatewayCallError(
@@ -644,9 +646,7 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
           'recovery_required',
           'MCP server cleanup recovery is required.',
           409,
-          'unknown',
-          false,
-          hasCredentials(input)
+          'not-contacted'
         )
       );
     }
@@ -657,13 +657,14 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
     let pending = this.sessions.get(key);
     if (!pending) {
       // Register the original pending owner before starting can wait for native evidence.
-      pending = Promise.resolve().then(() => this.connect(input));
+      pending = Promise.resolve().then(() => this.connect(input, evidence));
       this.sessions.set(key, pending);
       const sessionInput = {
         ...input,
         ...(input.credentialGrantIds ? { credentialGrantIds: [...input.credentialGrantIds] } : {}),
       };
       delete sessionInput.recheckAdmission;
+      delete sessionInput.signal;
       this.sessionInputs.set(key, sessionInput);
       const started = pending;
       void started.then(
@@ -678,52 +679,27 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
     return pending;
   }
 
-  /**
-   * Separates cached catalog reads from actual list exchanges and proves pre-request Tool refusal.
-   * Entry alone preserves the existing Tool contacted/unknown classification; it is not send proof.
-   */
-  private observeRequestEntry(client: Client): void {
-    const requests = this.requests;
-    // A Proxy preserves both public overloads, the receiver and the original Promise/error.
-    client.request = new Proxy(client.request, {
-      apply(target, receiver, args: unknown[]) {
-        const request = args[0];
-        const options = args.length > 1 ? args[args.length - 1] : undefined;
-        if (
-          typeof request === 'object' &&
-          request !== null &&
-          'method' in request &&
-          (request.method === 'tools/call' || request.method === 'tools/list') &&
-          typeof options === 'object' &&
-          options !== null &&
-          'signal' in options &&
-          options.signal instanceof AbortSignal
-        ) {
-          const evidence = requests.get(options.signal);
-          if (evidence?.method === request.method) evidence.requestEntered = true;
-        }
-        return Reflect.apply(target, receiver, args);
-      },
-    });
-  }
-
   /** Connects one catalog-declared transport through the official MCP SDK. */
-  private async connect(operationInput: WorkerMcpGatewayServerInput): Promise<WorkerMcpSession> {
+  private async connect(
+    operationInput: WorkerMcpGatewayServerInput,
+    evidence: McpExchange
+  ): Promise<WorkerMcpSession> {
     // Transport callbacks outlive this invocation; retain no caller admission closure in them.
     const input = { ...operationInput };
     delete input.recheckAdmission;
+    delete input.signal;
     const headers = httpHeaders(input);
     const key = workerMcpSessionKey(input);
     await this.transition(input, 'starting');
     const admission = operationInput.recheckAdmission?.();
     if (admission !== undefined) await admission;
-    if (this.closed || this.teardownRequired.has(key) || input.signal?.aborted) {
+    if (this.closed || this.teardownRequired.has(key) || operationInput.signal?.aborted) {
       throw new WorkerMcpGatewayCallError(
         'mcp-server-unavailable',
         'MCP server is unavailable.',
         503,
         'not-contacted',
-        input.signal?.aborted === true
+        operationInput.signal?.aborted === true
       );
     }
     const client = new Client(
@@ -736,7 +712,6 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
         listChanged: { tools: { autoRefresh: false, debounceMs: 0, onChanged: () => undefined } },
       }
     );
-    this.observeRequestEntry(client);
     client.onclose = () => {
       if (this.teardownRequired.has(key)) return;
       const pending = this.sessions.get(key);
@@ -751,7 +726,11 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
       );
     };
     const transport = new StreamableHTTPClientTransport(httpEndpoint(input), {
-      fetch: boundedMcpFetch(input.server.timeoutMs, hasCredentials(input)),
+      fetch: boundedMcpFetch(
+        input.server.timeoutMs,
+        hasCredentials(input),
+        input.recheckCredentials
+      ),
       ...(input.credentials?.bearer !== undefined
         ? { authProvider: { token: async () => input.credentials!.bearer } }
         : {}),
@@ -761,45 +740,21 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
       },
     });
     // The SDK's optional sessionId declaration conflicts with exactOptionalPropertyTypes.
-    const connection = client.connect(
-      transport as Parameters<Client['connect']>[0],
-      requestOptions(input.server.timeoutMs, input.signal)
+    const connection = evidence.run(operationInput.signal, true, () =>
+      client.connect(
+        transport as Parameters<Client['connect']>[0],
+        requestOptions(input.server.timeoutMs, operationInput.signal)
+      )
     );
-    this.sessionTeardowns.set(key, () =>
-      closeMcpSession(client, transport, this.previewAudit !== undefined)
-    );
-    try {
-      await connection;
-      return { client };
-    } catch (error) {
-      if (input.signal?.aborted && input.signal.reason === error) {
-        throw new WorkerMcpGatewayCallError(
-          'mcp-server-unavailable',
-          'MCP server is unavailable.',
-          503,
-          'unknown',
-          true,
-          false,
-          {},
-          { cause: error }
-        );
-      }
-      if (hasCredentials(input) && (error instanceof SdkError || mcpUpstreamWasContacted(error))) {
-        const normalized = normalizeMcpListError(error);
-        const cancelled = input.signal?.aborted && input.signal.reason === error;
-        throw new WorkerMcpGatewayCallError(
-          normalized.code,
-          normalized.message,
-          normalized.status,
-          mcpUpstreamWasContacted(error) ? 'contacted' : 'unknown',
-          cancelled,
-          true,
-          normalized instanceof WorkerMcpGatewayCallError ? normalized : {},
-          { cause: error }
-        );
-      }
-      throw error;
-    }
+    // A failed temporary DELETE remains unproved even if local close clears the SDK session id.
+    let previewClose: Promise<void> | undefined;
+    this.sessionTeardowns.set(key, () => {
+      if (!this.previewAudit) return closeMcpSession(client, transport, false);
+      previewClose ??= closeMcpSession(client, transport, true);
+      return previewClose;
+    });
+    await connection;
+    return { client };
   }
 
   /** Fences and closes one cached session, retaining cleanup ownership until closure is proved. */
@@ -1001,7 +956,6 @@ async function closeMcpSession(
   try {
     await transport.terminateSession();
   } catch (error) {
-    // A one-off administrator preview must prove its temporary upstream session ended.
     if (temporaryPreview) throw error;
     // Remote session deletion is best effort; local transport closure still owns cleanup proof.
     try {
@@ -1015,8 +969,11 @@ async function closeMcpSession(
     } catch {
       // A diagnostic sink failure cannot turn cleanup into a Tool or Turn failure.
     }
+  } finally {
+    // The SDK can still be negotiating and have no transport attached to the client.
+    if (!client.transport) await transport.close();
+    await client.close();
   }
-  await client.close();
 }
 
 /** Builds the in-memory identity for one exact catalog, caller partition, and credential selection. */
@@ -1107,19 +1064,127 @@ class McpHttpResponseTooLargeError extends Error {
   }
 }
 
-/** Applies the response byte bound and catalog timeout to SDK HTTP effects. */
-function boundedMcpFetch(timeoutMs: number, credentialsMaterialized: boolean): typeof fetch {
-  return async (request, init) => {
-    const nextInit = { ...init, redirect: 'error' as RequestRedirect };
-    const target =
-      request instanceof Request ? new Request(request, { redirect: 'error' }) : request;
-    if (init?.method !== 'DELETE') {
-      const response = await fetch(target, nextInit);
-      return boundMcpHttpResponse(response, credentialsMaterialized);
+// Only the initiating call owns initialization. A cached session stores neither this evidence nor admission.
+const mcpSend = new AsyncLocalStorage<{
+  exchange: McpExchange;
+  opening: boolean;
+  signal: AbortSignal;
+  active: boolean;
+}>();
+class McpExchange {
+  constructor(private readonly timeoutMs: number) {}
+  effect: WorkerMcpUpstreamEffect = 'not-contacted';
+  delivered = false;
+
+  async run<T>(signal: AbortSignal | undefined, opening: boolean, send: () => Promise<T>) {
+    const deadline = AbortSignal.timeout(this.timeoutMs);
+    const leg = {
+      exchange: this,
+      opening,
+      signal: signal ? AbortSignal.any([deadline, signal]) : deadline,
+      active: true,
+    };
+    try {
+      return await mcpSend.run(leg, send);
+    } finally {
+      // Legacy SDK timeout can settle without cancelling the fetch that is still waiting for Vault.
+      leg.active = false;
     }
+  }
+}
+
+/** Keep contact and delivery separate from the private cause of a call or cleanup failure. */
+class McpExchangeFailure extends WorkerMcpGatewayCallError {
+  constructor(
+    exchange: McpExchange,
+    failure: WorkerControlGatewayError | OperationError,
+    options: ErrorOptions & { cleanup?: true; cancelled?: boolean }
+  ) {
+    const call = failure instanceof WorkerMcpGatewayCallError ? failure : undefined;
+    super(
+      options.cleanup ? 'recovery_required' : failure.code,
+      options.cleanup ? 'MCP server cleanup recovery is required.' : failure.message,
+      options.cleanup ? 409 : failure.status,
+      exchange.effect,
+      !options.cleanup && (options.cancelled || call?.cancelled || false),
+      exchange.delivered,
+      failure instanceof McpCredentialRefusal ? failure : call,
+      options
+    );
+  }
+}
+
+// The SDK wraps failures of its initial HTTP negotiation. Only unwrap our own local refusal.
+class McpCredentialRefusal extends OperationError {
+  readonly credentialRefused = true;
+}
+
+/** Only a local refusal warrants checking for an authorized login stop. */
+export function mcpCredentialRefused(error: unknown) {
+  return (
+    error instanceof McpCredentialRefusal ||
+    (error instanceof WorkerMcpGatewayCallError && error.credentialRefused === true)
+  );
+}
+
+function credentialCause(error: unknown) {
+  return error instanceof Error && error.cause instanceof McpCredentialRefusal
+    ? error.cause
+    : error;
+}
+
+async function checkBeforeSend(
+  check: WorkerMcpGatewayServerInput['recheckCredentials'],
+  signal: AbortSignal
+) {
+  if (!check)
+    throw new McpCredentialRefusal('forbidden', 'MCP credential verification is unavailable.', 403);
+  signal.throwIfAborted();
+  let onAbort: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    await Promise.race([check(), cancelled]);
+  } catch (cause) {
+    signal.throwIfAborted();
+    throw new McpCredentialRefusal('forbidden', 'MCP credential is no longer current.', 403, {
+      cause,
+    });
+  } finally {
+    signal.removeEventListener('abort', onAbort!);
+  }
+}
+
+/** One bounded check for every HTTP leg, including SDK follow-ups and authenticated teardown. */
+function boundedMcpFetch(
+  timeoutMs: number,
+  credentialed: boolean,
+  check: WorkerMcpGatewayServerInput['recheckCredentials']
+): typeof fetch {
+  return async (request, init) => {
+    const current = mcpSend.getStore();
+    const method = init?.method ?? (request instanceof Request ? request.method : 'GET');
     const signals = [AbortSignal.timeout(timeoutMs)];
     if (init?.signal) signals.push(init.signal);
-    return fetch(target, { ...nextInit, signal: AbortSignal.any(signals) });
+    if (request instanceof Request) signals.push(request.signal);
+    if (current?.signal && method === 'POST') signals.push(current.signal);
+    const signal = AbortSignal.any(signals);
+    const target =
+      request instanceof Request ? new Request(request, { redirect: 'error' }) : request;
+    if (credentialed) await checkBeforeSend(check, signal);
+    signal.throwIfAborted();
+    if (method === 'POST' && current && !current.active)
+      throw new DOMException('MCP request ended.', 'AbortError');
+    const exchange = method === 'POST' ? current?.exchange : undefined;
+    if (exchange && !current?.opening) exchange.effect = 'unknown';
+    const response = await fetch(target, { ...init, redirect: 'error', signal });
+    if (exchange) {
+      if (!current?.opening) exchange.effect = 'contacted';
+      if (credentialed) exchange.delivered = true;
+    }
+    return method === 'DELETE' ? response : boundMcpHttpResponse(response, credentialed);
   };
 }
 
@@ -1196,11 +1261,6 @@ function hasCredentials(input: WorkerMcpGatewayServerInput): boolean {
 /** Abort reason the SDK rethrows by identity when the caller cancels one in-flight request. */
 function mcpCancellationReason(): SdkError {
   return new SdkError(SdkErrorCode.RequestTimeout, 'MCP caller cancelled request.');
-}
-
-/** Recognizes protocol/HTTP errors; Tool callers must first exclude proved pre-request failures. */
-function mcpUpstreamWasContacted(error: unknown): boolean {
-  return error instanceof ProtocolError || error instanceof SdkHttpError;
 }
 
 /**
@@ -1364,7 +1424,9 @@ function normalizeMcpCallError(
       error.message,
       error.status,
       upstreamEffect,
-      cancelled
+      cancelled,
+      false,
+      error instanceof McpCredentialRefusal ? error : {}
     );
   }
   if (isMcpTimeout(error)) {
@@ -1384,24 +1446,5 @@ function normalizeMcpCallError(
     cancelled,
     false,
     diagnostics
-  );
-}
-
-/** Preserves known effect and credential certainty when session teardown itself is unresolved. */
-function cleanupRecoveryError(
-  error: unknown,
-  fallbackEffect: WorkerMcpUpstreamEffect,
-  input: WorkerMcpGatewayServerInput
-): WorkerMcpGatewayCallError {
-  return new WorkerMcpGatewayCallError(
-    'recovery_required',
-    'MCP server cleanup recovery is required.',
-    409,
-    error instanceof WorkerMcpGatewayCallError ? error.upstreamEffect : fallbackEffect,
-    false,
-    error instanceof WorkerMcpGatewayCallError
-      ? error.credentialsMaterialized
-      : hasCredentials(input) && fallbackEffect !== 'not-contacted',
-    error instanceof WorkerMcpGatewayCallError ? error : {}
   );
 }

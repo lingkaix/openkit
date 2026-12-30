@@ -10,6 +10,7 @@ import {
   NanoHostPhysicalEpochSchema,
   RequestIdSchema,
   readRetainedV1,
+  UserIdSchema,
 } from '@openkit/protocol';
 import { VAULT_OPERATION_IDS } from '@openkit/protocol/operations';
 import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
@@ -554,6 +555,7 @@ export function vaultCredentialWriterOf(reference: VaultReferenceRecord): VaultC
 
 /** Durable non-secret vault grant record. */
 export interface VaultGrantRecord {
+  readonly replacement?: VaultReplacement;
   /** Stable vault grant id. */
   readonly grantId: string;
   /** Immutable issuance provenance; imported history never authorizes target effects. */
@@ -608,6 +610,11 @@ export interface VaultGrantRecord {
 
 /** Raw SQLite row for one vault grant. */
 export interface VaultGrantRow {
+  readonly replacement_program: string | null;
+  readonly replacement_release: string | null;
+  readonly replacement_connection: string | null;
+  readonly replacement_account: string | null;
+  readonly replacement_author: string | null;
   readonly reference_scope: VaultReferenceOwnerScope | null;
   readonly reference_owner_id: string | null;
   readonly reference_generation: number | null;
@@ -817,6 +824,8 @@ export function assertAllowedInjectionPaths(allowedInjectionPaths: readonly stri
  *
  * @returns SQL SELECT fragment.
  */
+export const REPLACEMENT_COLUMNS =
+  'replacement_program, replacement_release, replacement_connection, replacement_account, replacement_author';
 export function vaultGrantSelectSql(): string {
   return `SELECT schema_version AS schemaVersion,
     grant_id,
@@ -839,6 +848,7 @@ export function vaultGrantSelectSql(): string {
     field,
     destination,
     connection_id,
+    ${REPLACEMENT_COLUMNS},
     ended_at,
     ended_by_json,
     ended_reason
@@ -856,11 +866,14 @@ export function mapVaultGrantRow(row: VaultGrantRow): VaultGrantRecord {
   if (!isEntityId('grant', row.grant_id) || !isEntityId('vault', row.vault_reference_id))
     throw new Error('Invalid canonical VaultGrant identity.');
   assertIssuance(row.issuance);
+  const allowedInjectionPaths = parseAllowedInjectionPathsV1(row.allowed_injection_paths);
+  const replacement = readReplacement(row, allowedInjectionPaths);
   const endedBy =
     row.ended_by_json == null ? null : ActorRefSchema.parse(JSON.parse(row.ended_by_json));
   return {
     issuance: row.issuance,
-    allowedInjectionPaths: parseAllowedInjectionPathsV1(row.allowed_injection_paths),
+    allowedInjectionPaths,
+    ...(replacement ? { replacement } : {}),
     approvalId: row.approval_id,
     connectionId: row.connection_id ?? null,
     createdAt: row.created_at,
@@ -1203,6 +1216,49 @@ const boundedLoginIdentity = (maximum: number) =>
     .max(maximum)
     .refine((value) => !value.includes('\0') && !value.includes('\r') && !value.includes('\n'));
 
+export const VaultReplacementSchema = z.strictObject({
+  program: boundedLoginIdentity(512),
+  release: boundedLoginIdentity(512),
+  connection: boundedLoginIdentity(512),
+  account: boundedLoginIdentity(256),
+  author: UserIdSchema,
+});
+export type VaultReplacement = z.infer<typeof VaultReplacementSchema>;
+
+/** A partial purpose can never become a delivery grant. Imported history has no live terms. */
+function readReplacement(row: VaultGrantRow, paths: readonly string[]) {
+  const terms = {
+    program: row.replacement_program,
+    release: row.replacement_release,
+    connection: row.replacement_connection,
+    account: row.replacement_account,
+    author: row.replacement_author,
+  };
+  if (Object.values(terms).every((value) => value === null)) return null;
+  const replacement = VaultReplacementSchema.parse(terms);
+  const owner = row.owner_scope ?? row.reference_scope;
+  if (
+    !owner ||
+    row.issuance !== 'target' ||
+    row.reference_scope !== owner ||
+    row.lifetime !== owner ||
+    !row.reference_owner_id ||
+    !row.reference_generation ||
+    !row.target_capability_id ||
+    !row.destination ||
+    paths.length !== 1 ||
+    paths[0] !== 'gateway-only' ||
+    row.connection_id != null ||
+    row.share_id != null ||
+    row.target_agent_id !== null ||
+    row.target_launch_id !== null ||
+    (owner === 'user' && replacement.author !== row.reference_owner_id) ||
+    (row.expires_at !== null && !canonicalLoginTime.safeParse(row.expires_at).success)
+  )
+    throw new Error('Invalid Vault replacement grant.');
+  return replacement;
+}
+
 /** Exact non-material quota fields; no provider payload, account duplicate or notification authority. */
 export const HarnessLoginObservationsSchema = z
   .object({
@@ -1273,6 +1329,37 @@ export const HarnessLoginIdentitySchema = z
 export const HarnessLoginMetadataSchema = HarnessLoginIdentitySchema.extend({
   observations: HarnessLoginObservationsSchema.nullable().optional(),
 }).strict();
+
+/** Current material validity. A definite rejection can also end a holder-supplied version. */
+export const VaultSessionSchema = z
+  .strictObject({
+    verifiedAccount: boundedLoginIdentity(256).nullable(),
+    expiresAt: canonicalLoginTime.nullable(),
+    invalidatedAt: canonicalLoginTime.nullable(),
+  })
+  .refine(
+    (value) =>
+      value.verifiedAccount !== null || (value.expiresAt === null && value.invalidatedAt !== null)
+  );
+
+export type VaultSession = z.infer<typeof VaultSessionSchema>;
+
+export interface VaultSessionRow {
+  readonly verified_account: string | null;
+  readonly session_expires_at: string | null;
+  readonly session_invalidated_at: string | null;
+}
+
+export function mapVaultSessionRow(row: VaultSessionRow): VaultSession | null {
+  const {
+    verified_account: verifiedAccount,
+    session_expires_at: expiresAt,
+    session_invalidated_at: invalidatedAt,
+  } = row;
+  if (verifiedAccount === null && expiresAt === null && invalidatedAt === null) return null;
+  return VaultSessionSchema.parse({ verifiedAccount, expiresAt, invalidatedAt });
+}
+
 export const SealedValueSchema = z
   .object({
     formatVersion: z.literal(1),

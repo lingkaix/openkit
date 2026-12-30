@@ -29,6 +29,8 @@ import {
 } from '../capability/usage-ledger.js';
 import {
   mcpCallFailure,
+  mcpCredentialRefused,
+  mcpDeliveryRecorder,
   type WorkerMcpGateway,
   WorkerMcpGatewayCallError,
   type WorkerMcpGatewayServerInput,
@@ -46,7 +48,7 @@ import {
 } from '../catalog/connector-review.js';
 import { hiddenServerMcpIds, mcpTransportFromDeclaration } from '../catalog/resource-catalog.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { OperationError } from '../operation-error.js';
+import { ActionLoginRequiredError, OperationError } from '../operation-error.js';
 import type { ActionAuthorityTarget } from '../policy/policy-port.js';
 import {
   inspectConnectorGrant,
@@ -82,6 +84,7 @@ export interface ExternalActionRuntime {
 
 /** Resolved, currently-eligible pinned external MCP Action ready for describe or execution. */
 export interface ResolvedMcpPersonAction {
+  readonly loginRequired?: boolean;
   readonly credentials: readonly CredentialPin[];
   readonly scope: ResourceCatalogOwner;
   readonly serverId: string;
@@ -98,6 +101,7 @@ export interface ResolvedMcpPersonAction {
 
 /** Resolved, currently-eligible pinned HTTP connector Action ready for describe or read. */
 export interface ResolvedConnectorPersonAction {
+  readonly loginRequired?: boolean;
   readonly credentials: readonly CredentialPin[];
   readonly pin: ConnectorAction;
   readonly description: OperationOutput<'action.describe'>;
@@ -446,6 +450,7 @@ async function readWorkspaceAndServerCatalogs(
 
 async function collectMcpActionsFromCatalog(
   runtime: ExternalActionRuntime,
+  context: AdmittedOperationContext,
   catalog: ResourceCatalogDocument,
   scope: ResourceCatalogOwner,
   skipServerIds: ReadonlySet<string>
@@ -463,16 +468,23 @@ async function collectMcpActionsFromCatalog(
     const personActions = binding.personActions;
     if (!slotsMatchServerBindings(binding, personActions)) continue;
     let credentials: readonly CredentialPin[] = [];
+    let loginRequired = false;
     if (personActions.credentialBindings.length > 0) {
       if (!runtime.vault) continue;
-      const current = await inspectPersonActionGrants(runtime.dataRoot, runtime.vault, {
-        scope,
-        serverId: entry.id,
-        endpoint: versionRecord.declaration.endpoint,
-        credentialBindings: personActions.credentialBindings,
-      });
+      const current = await inspectPersonActionGrants(
+        runtime.dataRoot,
+        context.actorRef,
+        runtime.vault,
+        {
+          scope,
+          serverId: entry.id,
+          endpoint: versionRecord.declaration.endpoint,
+          credentialBindings: personActions.credentialBindings,
+        }
+      );
       if (!current) continue;
-      credentials = current;
+      credentials = current.versions;
+      loginRequired = current.loginRequired;
     }
     const allowedSet = new Set(binding.allowedTools);
     const nameCounts = new Map<string, number>();
@@ -505,7 +517,7 @@ async function collectMcpActionsFromCatalog(
         narrowedTool,
         credentials
       );
-      if (resolved) results.push(resolved);
+      if (resolved) results.push(loginRequired ? { ...resolved, loginRequired } : resolved);
     }
   }
   return results;
@@ -576,9 +588,11 @@ async function resolveConnector(
     runtime.dataRoot,
     runtime.vault,
     pin,
-    worker ? 'workers' : 'people'
+    worker ? 'workers' : 'people',
+    undefined,
+    'action'
   );
-  if (!grant.usable) return null;
+  if (!grant.usable && grant.reason !== 'login-required') return null;
   const credentials: CredentialPin[] = [];
   if (pin.authentication.kind === 'header') {
     if (!grant.grantId || !grant.referenceId || !grant.field || grant.secretVersion === null)
@@ -590,7 +604,12 @@ async function resolveConnector(
       secretVersion: grant.secretVersion,
     });
   }
-  return { pin, credentials, description: describeConnectorAction(pin) };
+  return {
+    pin,
+    credentials,
+    ...(grant.usable ? {} : { loginRequired: true }),
+    description: describeConnectorAction(pin),
+  };
 }
 
 async function visible(
@@ -640,9 +659,16 @@ export async function listExternalActionSummaries(
     const shadowedOrDisabledServerIds = hiddenServerMcpIds(workspaceCatalog);
 
     const mcpActions: ResolvedMcpPersonAction[] = [
-      ...(await collectMcpActionsFromCatalog(runtime, workspaceCatalog, workspaceScope, new Set())),
       ...(await collectMcpActionsFromCatalog(
         runtime,
+        context,
+        workspaceCatalog,
+        workspaceScope,
+        new Set()
+      )),
+      ...(await collectMcpActionsFromCatalog(
+        runtime,
+        context,
         serverCatalog,
         serverScope,
         shadowedOrDisabledServerIds
@@ -709,7 +735,13 @@ export async function findPinnedMcpAction(
   if (key.scope.kind === 'server' && hiddenServerMcpIds(workspaceCatalog).has(key.serverId))
     return null;
   const catalog = key.scope.kind === 'workspace' ? workspaceCatalog : serverCatalog;
-  const candidates = await collectMcpActionsFromCatalog(runtime, catalog, key.scope, new Set());
+  const candidates = await collectMcpActionsFromCatalog(
+    runtime,
+    context,
+    catalog,
+    key.scope,
+    new Set()
+  );
   const matched = candidates.find(
     (candidate) =>
       candidate.serverId === key.serverId &&
@@ -767,19 +799,28 @@ function buildPersonMcpGatewayServer(
   };
 }
 
+/** A local Vault refusal can race the last admission. Only a fresh authorized decision can explain it. */
+async function credentialRefusal(
+  context: AdmittedOperationContext,
+  error: unknown
+): Promise<never> {
+  await context.recheckAdmission?.();
+  throw error;
+}
+
 /** Verifies the live server still advertises the exact accepted tool definition (10s cache bound). */
 async function verifyLiveToolDefinition(
   gateway: Pick<WorkerMcpGateway, 'listTools'>,
   connection: WorkerMcpGatewayServerInput,
   tool: McpPersonActionTool,
-  recordDelivery: () => Promise<void>
+  recordDelivery: (failure?: WorkerMcpGatewayCallError) => Promise<void>
 ): Promise<void> {
   let live: Awaited<ReturnType<WorkerMcpGateway['listTools']>>;
   try {
     live = await gateway.listTools(connection);
   } catch (error) {
     if (error instanceof WorkerMcpGatewayCallError && error.credentialsMaterialized) {
-      await recordDelivery();
+      await recordDelivery(error);
     }
     throw error;
   }
@@ -904,33 +945,16 @@ async function prepareMcpActionCall(
         callId,
         actor: context.actorRef,
         ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
-      });
+      }).catch((error: unknown) => credentialRefusal(context, error));
       const recheckAdmission = async () => {
         await context.recheckAdmission?.();
         const fresh = await findPinnedMcpAction(runtime, input, context);
         if (!fresh || fresh.tool.effect !== effect) throw externalActionNotFound();
-        await credentials.check();
+        await credentials.check().catch((error: unknown) => credentialRefusal(context, error));
       };
       await recheckAdmission();
 
-      let deliveryRecorded = false;
-      const recordDelivery = async () => {
-        if (deliveryRecorded) return;
-        await credentials.delivered().catch((cause: unknown) => {
-          throw new WorkerMcpGatewayCallError(
-            'outcome_unknown',
-            'The use of a credential could not be recorded.',
-            503,
-            'unknown',
-            false,
-            true,
-            {},
-            { cause }
-          );
-        });
-        deliveryRecorded = true;
-      };
-
+      const recordDelivery = mcpDeliveryRecorder(credentials.delivered);
       const connection: WorkerMcpGatewayServerInput = {
         server,
         workspaceId: input.workspaceId,
@@ -940,10 +964,20 @@ async function prepareMcpActionCall(
         credentialGrantIds: credentials.grantIds,
         credentialVersions: credentials.credentialVersions,
         recheckAdmission,
-        ...(credentials.material ? { credentials: credentials.material } : {}),
+        ...(credentials.material
+          ? {
+              credentials: credentials.material,
+              recheckCredentials: credentials.recheckCredentials,
+            }
+          : {}),
       };
 
-      await verifyLiveToolDefinition(gateway, connection, resolved.tool, recordDelivery);
+      await verifyLiveToolDefinition(gateway, connection, resolved.tool, recordDelivery).catch(
+        (error: unknown) => {
+          if (mcpCredentialRefused(error)) return credentialRefusal(context, error);
+          throw error;
+        }
+      );
 
       return {
         connection,
@@ -959,7 +993,7 @@ async function prepareMcpActionCall(
             });
           } catch (error) {
             if (error instanceof WorkerMcpGatewayCallError && error.credentialsMaterialized) {
-              await recordDelivery();
+              await recordDelivery(error);
             }
             throw error;
           }
@@ -1042,6 +1076,7 @@ export async function executeMcpActionRead(
       errorCode,
       ...gatewayFailureDetails(error),
     }).catch(() => undefined);
+    if (mcpCredentialRefused(error)) await context.recheckAdmission?.();
     if (isUnknown) {
       throw new OperationError(
         'outcome_unknown',
@@ -1151,6 +1186,17 @@ export async function executeMcpActionWrite(
       errorCode,
       ...gatewayFailureDetails(error),
     }).catch(() => undefined);
+    if (mcpCredentialRefused(error)) {
+      try {
+        await context.recheckAdmission?.();
+      } catch (refusal) {
+        if (refusal instanceof ActionLoginRequiredError)
+          throw new ActionLoginRequiredError(notContacted ? 'failed' : 'unknown', {
+            cause: refusal,
+          });
+        if (notContacted) throw refusal;
+      }
+    }
     if (notContacted) {
       throw new OperationError(
         'action_not_run',
@@ -1233,7 +1279,7 @@ export async function executeConnectorActionRead(
       actor: context.actorRef,
       ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
       launchId: lineage?.launchId ?? null,
-    });
+    }).catch((error: unknown) => credentialRefusal(context, error));
     const recheckAdmission = async () => {
       await context.recheckAdmission?.();
       const catalog = await readServerCatalogOffMain(
@@ -1245,7 +1291,7 @@ export async function executeConnectorActionRead(
       if (!actionRegistry.connectorStillBound(() => catalog, pin)) {
         throw externalActionNotFound();
       }
-      await credentials.check();
+      await credentials.check().catch((error: unknown) => credentialRefusal(context, error));
     };
     const exchangeFn = runtime.connectorExchange ?? globalThis.fetch;
     let exchangeEntered = false;
@@ -1366,7 +1412,7 @@ export async function executeConnectorActionWrite(
     actor: context.actorRef,
     ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
     launchId: lineage?.launchId ?? null,
-  });
+  }).catch((error: unknown) => credentialRefusal(context, error));
   const recheckAdmission = async () => {
     await context.recheckAdmission?.();
     const catalog = await readServerCatalogOffMain(
@@ -1378,7 +1424,7 @@ export async function executeConnectorActionWrite(
     if (!actionRegistry.connectorStillBound(() => catalog, pin)) {
       throw externalActionNotFound();
     }
-    await credentials.check();
+    await credentials.check().catch((error: unknown) => credentialRefusal(context, error));
   };
   await recheckAdmission();
 

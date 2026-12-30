@@ -51,10 +51,11 @@ type Relay = (
   signal: AbortSignal
 ) => Promise<
   | { outcome: 'success'; result: Record<string, unknown> }
+  | { status: 'login-required'; outcome: 'failed' | 'unknown'; renewer: string | null }
   | { outcome: 'pending-approval'; requestId: string; nextStep: string }
 >;
 
-/** Accept a single bounded JSON request terminated by EOF. Never forward errors or retry a lost reply. */
+/** Accept a single bounded JSON request terminated by EOF. Forward only decoded replies and never retry a lost reply. */
 async function serve(socket: Socket, maxBytes: number, relay: Relay, signal: AbortSignal) {
   let sent = false;
   try {
