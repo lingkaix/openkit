@@ -15,8 +15,6 @@ import {
 } from '@openkit/protocol';
 import { z } from 'zod';
 
-export { PolicyRevisionScopeSchema };
-
 /** Closed origin branch of an immutable Policy revision. */
 export const PolicyRevisionOriginSchema = z.enum([
   'shipped-defaults',

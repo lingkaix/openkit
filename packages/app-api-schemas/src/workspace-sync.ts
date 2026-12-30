@@ -215,10 +215,6 @@ export type TurnWorkspaceChangesReviewSummary = z.infer<
   typeof TurnWorkspaceChangesReviewSummarySchema
 >;
 
-/** Preserved App live type inferred from the retained input snapshot codec. */
-export type WorkspaceInputSnapshot = z.infer<typeof WorkspaceInputSnapshotSchema>;
-/** Preserved App live type inferred from the retained materialization record codec. */
-export type WorkspaceMaterializationRecord = z.infer<typeof WorkspaceMaterializationRecordSchema>;
 /** App API response listing workspace synchronization reviews for one workspace. */
 export type ListWorkspaceSyncReviewsResponse = z.infer<
   typeof ListWorkspaceSyncReviewsResponseSchema

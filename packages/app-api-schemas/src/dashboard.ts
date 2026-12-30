@@ -6,7 +6,6 @@ import {
   ArtifactSchema,
   ItemIdSchema,
   KnowledgeEntryCountSchema,
-  ListThreadItemsResponseSchema,
   PendingRequestDispositionSchema,
   PendingRequestEndingSchema,
   PendingRequestResolutionSchema,
@@ -372,8 +371,6 @@ export const AgentHealthRefreshResponseSchema = z.object({
   items: z.array(AgentHealthSchema.extend({ agentId: AgentIdSchema })),
 });
 
-export { ListThreadItemsResponseSchema };
-
 /** Compact artifact summary shown in product work status surfaces. */
 export type DashboardArtifactSummary = z.infer<typeof DashboardArtifactSummarySchema>;
 /** Thread-level product work status shown above the protocol item stream. */
@@ -407,4 +404,3 @@ export type ThreadDashboardResponse = z.infer<typeof ThreadDashboardResponseSche
 export type ThreadTaskInput = z.infer<typeof ThreadTaskInputSchema>;
 /** Agent health refresh response payload. */
 export type AgentHealthRefreshResponse = z.infer<typeof AgentHealthRefreshResponseSchema>;
-export type { ListThreadItemsResponse } from '@openkit/protocol';

@@ -14,15 +14,6 @@ import { z } from 'zod';
 import { SubmitConversationResponseSchema } from './chat-mode.js';
 import { ConfigReadSetSchema } from './runtime-config.js';
 
-export {
-  PolicyConfigurationProposalSchema,
-  type PolicyConfigurationWarning,
-  SHIPPED_CONTEXT_PRESETS,
-  type ShippedContextPreset,
-  type ValidatedPolicyEdit,
-  ValidatedPolicyEditSchema,
-} from '@openkit/protocol';
-
 /** Request body for one turn in the current user's private administration entry. */
 export const SubmitAdministrationConversationRequestSchema = z
   .object({

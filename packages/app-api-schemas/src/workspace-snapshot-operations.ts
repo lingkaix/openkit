@@ -523,8 +523,6 @@ export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = {
   },
 } as const satisfies Record<string, OperationDefinition>;
 
-/** Path-free capture and verification observations; no physical cleanup or external-effect inference. */
-export type WorkspaceSnapshotReport = z.infer<typeof WorkspaceSnapshotReportSchema>;
 /** Internal recovery-service report shape consumed by `restore-report.ts` for storage diagnostics. */
 export type WorkspaceRecoveryReport = WorkspaceSnapshotReport & {
   readonly reason?: string | undefined;
