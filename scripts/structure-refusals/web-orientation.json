@@ -1,0 +1,8 @@
+[
+  {
+    "scope": "apps/web/src/screens/automations/AutomationsScreen.tsx",
+    "literal": "record.runsForUserId ?? 'Paused'",
+    "allowedModules": [],
+    "message": "A paused schedule has no current runner. Keep status separate from the person."
+  }
+]
