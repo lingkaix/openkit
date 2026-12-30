@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import {
   Client,
   InMemoryResponseCacheStore,
+  ProtocolError,
   SdkError,
   SdkErrorCode,
   SdkHttpError,
@@ -469,6 +470,17 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
           )
         );
       } catch (error) {
+        // Headers prove credential delivery, not how the Tool ended if the reply broke off.
+        if (
+          evidence.effect === 'contacted' &&
+          !(
+            error instanceof ProtocolError ||
+            error instanceof SdkHttpError ||
+            error instanceof McpHttpResponseTooLargeError
+          )
+        ) {
+          evidence.effect = 'unknown';
+        }
         const failure = normalizeMcpCallError(
           credentialCause(error),
           evidence.effect,
