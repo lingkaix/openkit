@@ -151,7 +151,7 @@ The Sandbox, Harness, and Harness handle projections remain inside the NanoCore-
 
 Core persists the separately admitted Turn attempt and immutable preparation inputs before preparation effects. Backend preparation then proves Sandbox and Harness readiness and exact Harness handle; submit requires the persisted immutable launch package, accepted Workspace baseline, and fresh launch authority. An idle Sandbox participant may retain continuity and open-session capacity without retaining an execution attempt or authority to start work. Each new Turn receives current admission independently of any warm placement.
 
-- Runtime MUST keep Sandbox, Harness, Harness handle, and active Turn attempt as distinct private projections, and MUST NOT collapse them into one backend record. Sharing a placement MUST NOT become sharing of identity, authority, lineage, or outcome. (`A-RUN-7`; tier 1; enforced by: review)
+- Runtime MUST keep Sandbox, Harness, Harness handle, and active Turn attempt as distinct private projections, and MUST NOT collapse them into one backend record. Sharing a placement MUST NOT become sharing of identity, authority, lineage, or outcome. (`A-RUN-7`; tier 1; enforced by: `apps/nanocore/src/storage/m5-shared-sandbox-continuity.contract.test.ts` case "enforces disposed-participant sharingGroup, exposureDigest, and Thread audience on warm join until Sandbox end while preserving compatible warm reuse (A-RUN-7, A-SBX-18, A-SBX-29)", `apps/nanocore/src/storage/shared-sandbox-lifecycle.contract.test.ts` case "keeps disposed-participant sharingGroup and exposureDigest binding on join-participant and readSandboxTokenFence until Sandbox end while permitting compatible slot reuse (A-RUN-7, A-SBX-18, A-SBX-29)", review)
 - An idle Sandbox participant MAY consume open-session capacity. It MUST NOT retain an active-Turn attempt or the authority to begin another Turn. (`A-RUN-8`; tier 1; enforced by: review)
 - Each dispatched Worker run MUST use the exact participant, package and original attempt that Core admitted. (`A-RUN-9`; tier 1; enforced by: review)
 
@@ -183,7 +183,7 @@ The [Control Kernel](storage.md#server-storage-owners) owns admission, attempts,
 
 - The claim and the creation of its attempt MUST commit together. (`A-RUN-10`; tier 2; enforced by: review)
 - Core MUST revoke the grants and the Vault holders of a predecessor before its successor is ready. (`A-RUN-11`; tier 1; enforced by: review)
-- Runtime MUST NOT admit more than one in-flight Turn in a Thread or in a Sandbox participant. Concurrent work MUST use distinct Threads and Sandbox participants. (`A-RUN-12`; tier 2; enforced by: review)
+- Runtime MUST NOT admit more than one in-flight Turn in a Thread or in a Sandbox participant. Concurrent work MUST use distinct Threads and Sandbox participants. (`A-RUN-12`; tier 2; enforced by: `apps/nanocore/src/conversation/messages-to-core-roles.contract.test.ts` case "A-RUN-12: a person can ask about the board while the work Turn and its signals wait", `apps/nanocore/src/goals/goal-coordinator.test.ts` case "A-RUN-12: human edits and direction reach a running Goal without a second work Turn or a lost update", review)
 
 Placement follows [Occupancy And Limits](fault-tolerance.md#occupancy-and-limits). Before contact with the environment, the deciding writer reserves all affected claims it owns in one transaction. Obligations in other stores use receipt handoffs. A unit that is starting, stopping or unknown counts as occupied. The capacity view that placement reads is derived and can be stale; a stale view causes a refusal and never a second claim. The number of Sandboxes for a Host and of Workers for a Sandbox is configuration. A draining Sandbox incarnation or execution-substrate epoch accepts no placement.
 
@@ -276,7 +276,7 @@ Each Worker that could change files ends with one terminal record of its files: 
 
 While the outcome of a collection request is unknown, the Sandbox that is being read and the writer claim on its directory stay held, because the reader needs the Sandbox and another writer could change the files. The answer to the request, proof that the Sandbox ended, or a new Epoch releases both.
 
-- A record of files that were not collected MUST NOT claim a collection or change the outcome of the Turn. An unknown outcome of a collection request MUST NOT be recorded as collected. (`A-RUN-21`; tier 1; enforced by: review)
+- A record of files that were not collected MUST NOT claim a collection or change the outcome of the Turn. An unknown outcome of a collection request MUST NOT be recorded as collected. (`A-RUN-21`; tier 1; enforced by: `apps/nanocore/src/contract/an-archive-ends-its-sandbox.test.ts` case "finishes W5 without retrying collection, shows why files were not taken, and brings them on the next Task after unarchive", review)
 - The Host MUST bound a read of the files, and a stop of the Sandbox MUST end the read. (`A-RUN-22`; tier 2; enforced by: review)
 
 A release of capacity can request another ordinary FIFO pass.

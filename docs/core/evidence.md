@@ -148,7 +148,7 @@ Provider-native units may be preserved under extension namespaces, but normalize
 
 Budget enforcement reads accepted measurements.
 
-- Budget enforcement MUST NOT change a recorded quantity and MUST NOT turn an estimated cost into observed usage. (`A-EVD-13`; tier 1; enforced by: review)
+- Budget enforcement MUST NOT change a recorded quantity and MUST NOT turn an estimated cost into observed usage. (`A-EVD-13`; tier 1; enforced by: `apps/nanocore/src/storage/m8-accounting-and-evidence.contract.test.ts` case "A-EVD-4/13/17/19, DA-2, SUP-M8-BUDGET-PARKED-1228: preserves additive future budget extensions across writes, reads, and gatewayCopy export while stripping Action results and keeping measurements intact", review)
 
 ### Usage Attribution
 
@@ -181,12 +181,12 @@ Metering does not store secret values, raw provider payloads, unrestricted file 
 
 ### Metering Invariants
 
-- Every measurement MUST use an explicit unit and MUST preserve its producer and available work attribution. (`A-EVD-14`; tier 2; enforced by: review)
+- Every measurement MUST use an explicit unit and MUST preserve its producer and available work attribution. (`A-EVD-14`; tier 2; enforced by: `apps/nanocore/src/storage/m8-accounting-and-evidence.contract.test.ts` case "A-MED-16/17/35/36, A-EVD-14/20: verifies Worker raw-output exact last byte, +1 overflow, crash/restart unknown authority refusal, unmetered completion, and idempotent replay across restart", review)
 - Measurements with incompatible units MUST NOT be summed as one quantity. (`A-EVD-15`; tier 1; enforced by: review)
 - Coarse measurements MUST NOT be presented as duration, compute, traffic, or retained-storage measurements they did not observe. (`A-EVD-16`; tier 1; enforced by: review)
-- Metering MUST remain separate from Audit, authorization, budget enforcement, and billing. (`A-EVD-17`; tier 2; enforced by: review)
+- Metering MUST remain separate from Audit, authorization, budget enforcement, and billing. (`A-EVD-17`; tier 2; enforced by: `apps/nanocore/src/contract/m8-governed-operations-and-telemetry.test.ts` case "A-EVD-4/17/19: keeps durable Turn, Usage, and Audit outcomes identical with Telemetry disabled, exporting, and failing OTLP export without leaking secrets or content", review)
 - Cost projections MUST derive from measured usage plus explicit pricing or allocation inputs; provider-reported monetary values MUST NOT be presented as a full pricing or allocation projection on their own. (`A-EVD-18`; tier 1; enforced by: review)
-- Metering records MUST NOT store secret values, raw provider payloads, unrestricted file contents, or backend-private runtime handles. (`A-EVD-19`; tier 1; enforced by: review)
+- Metering records MUST NOT store secret values, raw provider payloads, unrestricted file contents, or backend-private runtime handles. (`A-EVD-19`; tier 1; enforced by: `apps/nanocore/src/contract/m8-governed-operations-and-telemetry.test.ts` case "A-EVD-4/17/19: keeps durable Turn, Usage, and Audit outcomes identical with Telemetry disabled, exporting, and failing OTLP export without leaking secrets or content", `apps/nanocore/src/storage/m8-accounting-and-evidence.contract.test.ts` case "A-EVD-4/13/17/19, DA-2, SUP-M8-BUDGET-PARKED-1228: preserves additive future budget extensions across writes, reads, and gatewayCopy export while stripping Action results and keeping measurements intact", review)
 - Retries and replay MUST NOT double count the same measured consumption when the producer declares an idempotent identity. (`A-EVD-20`; tier 1; enforced by: `apps/nanocore/src/storage/usage-ledger.contract.test.ts` case "persists usage measurements once without silent loss or double counting on replay", review)
 - New measurement families SHOULD preserve attribution to workspace, thread, turn, item, Worker launch, capability call, user, automation, or external effect when those scopes are provable. (`A-EVD-21`; tier 2; enforced by: review)
 

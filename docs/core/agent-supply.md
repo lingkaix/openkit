@@ -203,7 +203,7 @@ The current manifest schema is validated strictly. Unknown or unsupported author
 ## Invariants
 
 - Server, Workspace and plugin catalogs MAY supply only HTTP endpoints for managed Model Context Protocol (MCP) servers; standard input/output (stdio) declarations and versions are refused on read and write. (`A-SUP-22`; tier 1; enforced by: `apps/nanocore/src/catalog/resource-catalog.test.ts` case "keeps $label unavailable while admitting unrelated valid components", `packages/config-schema/src/mcp-catalog.test.ts` case "refuses retired stdio transport and env credential sinks on read and write", review)
-- Agent supply MUST NOT create a direct or runtime-native MCP execution route for NanoCore-managed supply; that supply belongs to the governed capability plane that [Mediation](mediation.md#routing) owns. (`A-SUP-23`; tier 1; enforced by: review)
+- Agent supply MUST NOT create a direct or runtime-native MCP execution route for NanoCore-managed supply; that supply belongs to the governed capability plane that [Mediation](mediation.md#routing) owns. (`A-SUP-23`; tier 1; enforced by: `apps/nanocore/src/contract/action-preview-boundary.test.ts` case "A-SUP-23, agent-supply.md §Invariants: a removed local MCP entry still shadows the Server at search, description and approval", review)
 
 A local catalog entry shadows a shared entry with the same identity.
 

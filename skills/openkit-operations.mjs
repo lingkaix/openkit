@@ -531,14 +531,14 @@ export const operationExclusions = [
     name: 'knowledge.package.export',
     reason:
       'Knowledge package streams have a native HTTP binding; the CLI has no package file sink.',
-    owner: 'legacy:docs/specs/20261018-file_storage_and_knowledge_packages.md',
+    owner: 'packages/app-api-schemas/src/knowledge-package-operations.ts',
   },
   {
     source: 'app-api',
     name: 'knowledge.package.import',
     reason:
       'Knowledge package streams have a native HTTP binding; the CLI has no package file input.',
-    owner: 'legacy:docs/specs/20261018-file_storage_and_knowledge_packages.md',
+    owner: 'packages/app-api-schemas/src/knowledge-package-operations.ts',
   },
   ...['vault.secret-reveal', 'vault.user-secret-reveal'].map((name) => ({
     source: 'app-api',
