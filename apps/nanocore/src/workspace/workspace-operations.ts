@@ -927,8 +927,11 @@ export function createWorkspaceOperations(
                   409
                 );
               }
-              // The receipt proves this request completed, not that it settled a later refusal.
-              if (channels === 'off' && (!committed.replayed || !priorHold)) {
+              // The current head can confirm a lost refusal. An old receipt alone cannot.
+              if (
+                channels === 'off' &&
+                (!priorHold || settingsRevision?.document.channels === 'off')
+              ) {
                 shutdownFence.markDurableRefusalRecorded(workspaceId);
               }
               // recordUpdate projects the current settings head even for an older request.
