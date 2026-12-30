@@ -24,6 +24,7 @@ import {
   type WorkerSeed,
   workerTurn,
 } from '../test-support/outside-host.js';
+import { openOperator } from '../test-support/stored-credentials.js';
 
 const AGENT_FILE = `agents/${WORKER_AGENT}.agent.jsonc`;
 
@@ -70,6 +71,44 @@ describe('the environment of an Agent', () => {
 
     const turn = await workerTurn(host, await startTask(core, workspaceId, owner));
     expect(turn.place.session.nativeEnvironment).toEqual(changed.desired.values);
+  });
+
+  it('records the administrator integration that changed the Agent environment', async () => {
+    const { core } = await openWorkers(seed);
+    const { administrator } = seed.team;
+    const operator = await openOperator(core, administrator);
+    const shown = ok(
+      await core.call('runtime.agent-environment-read', { agentId: WORKER_AGENT }, operator)
+    );
+    const changed = ok(
+      await core.call(
+        'runtime.agent-environment-update',
+        {
+          agentId: WORKER_AGENT,
+          expectedReadSet: shown.readSet,
+          imageDigest: shown.desired.imageDigest,
+          defaultsDigest: shown.desired.defaultsDigest,
+          environment: { TEAM_STAGE: 'managed' },
+        },
+        operator
+      )
+    );
+    expect(changed.overrides).toEqual({ TEAM_STAGE: 'managed' });
+    const key = { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: WORKER_AGENT };
+    const { selectedRevision } = ok(await core.call('config.read', { key }, administrator.session));
+    const { auditEvents } = ok(
+      await core.call('audit.server-list', { limit: 100 }, administrator.session)
+    );
+    const event = auditEvents.find(
+      ({ id }: { id: string }) => id === selectedRevision.auditEventId
+    );
+    expect(event).toMatchObject({
+      action: 'config.apply',
+      outcome: 'succeeded',
+      actor: { kind: 'integration', responsibleUserId: administrator.userId },
+      authentication: { credentialKind: 'token', credentialId: expect.any(String) },
+    });
+    expect(event.actor.id).toBe(event.authentication.credentialId);
   });
 
   it('shows the running Worker before and after a change, and keeps that Worker on its own values', async () => {
