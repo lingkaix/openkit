@@ -1,4 +1,4 @@
-import type { ConfigKindId } from '@openkit/config-schema';
+import { CONFIG_KIND_METADATA, type ConfigKindId } from '@openkit/config-schema';
 import { supplyCatalogKindDescriptor } from '../catalog/supply-catalog-sql.js';
 import {
   type AnyConfigKindDescriptor,
@@ -14,3 +14,12 @@ export const ALL_S2_CONFIG_KIND_DESCRIPTORS: ReadonlyMap<ConfigKindId, AnyConfig
     ...STANDARD_CONFIG_KIND_DESCRIPTORS,
     ['supply.catalog', supplyCatalogKindDescriptor as unknown as AnyConfigKindDescriptor],
   ]);
+
+/** A subscription tombstone must commit with the account observation and Vault withdrawal. */
+export function genericRemovalError(kind: ConfigKindId): string | null {
+  if (kind === 'subscription')
+    return 'Remove the subscription through provider-subscription.account-delete.';
+  return CONFIG_KIND_METADATA[kind].removable
+    ? null
+    : `Mandatory singleton kind "${kind}" cannot be removed.`;
+}

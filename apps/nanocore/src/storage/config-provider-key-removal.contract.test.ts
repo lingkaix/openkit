@@ -2816,6 +2816,91 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     }
   });
 
+  it('requires account deletion to remove a subscription with a live observation', async () => {
+    const boot = await bootRealComposedCore();
+    const ops = boot.client.operations;
+    const pair = { subscriptionProviderId: 'openai-codex', accountSlotId: 'managed' } as const;
+    const key = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'subscription',
+      instanceId: formatSubscriptionInstanceId(pair.subscriptionProviderId, pair.accountSlotId),
+    } as const;
+    const expectedReadSet = (await ops['config.read']({ key })).readSet;
+    await ops['provider-subscription.account-create']({ ...pair, expectedReadSet });
+    const { readSet } = await ops['config.read']({ key });
+    const removal = { key, remove: true, text: null } as const;
+    await expect(
+      ops['config.apply']({
+        ...removal,
+        expectedReadSet: readSet,
+        requestId: randomUUID(),
+        reason: 'Remove account outside the account owner',
+      })
+    ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
+    expect(
+      (await ops['config.validate']({ ...removal, expectedRevisionId: readSet.expectedRevision }))
+        .valid
+    ).toBe(false);
+    const provider = { subscriptionProviderId: pair.subscriptionProviderId };
+    const { accounts } = await ops['provider-subscription.account-list'](provider);
+    const account = accounts.find((item) => item.accountSlotId === pair.accountSlotId);
+    expect(account?.readSet).toEqual(readSet);
+    await ops['provider-subscription.account-delete']({
+      ...pair,
+      expectedReadSet: account!.readSet,
+    });
+    expect((await ops['config.read']({ key })).selectedRevision?.removed).toBe(true);
+  });
+
+  it('refuses a held Provider edit after a removed local backend is recreated and removed again', async () => {
+    const {
+      client: { operations: ops },
+    } = await bootRealComposedCore();
+    const scope = { scopeKind: 'server', ownerId: 'server' } as const;
+    const backend = { ...scope, kind: 'local-ai', instanceId: 'llama-cpp' } as const;
+    const provider = { ...scope, kind: 'provider', instanceId: 'local_review' } as const;
+    const backendText = JSON.stringify({
+      schemaVersion: 1,
+      backendId: backend.instanceId,
+      enabled: true,
+      selectedModelId: 'qwen-local',
+      threads: 4,
+      licenseAcceptance: { acceptedAt: new Date().toISOString(), modelId: 'qwen-local' },
+    });
+    const profile = {
+      schemaVersion: 2,
+      id: provider.instanceId,
+      kind: 'local',
+      displayName: 'Local',
+      models: ['qwen-local'],
+      credentialSource: { kind: 'local-backend', backendId: backend.instanceId },
+    };
+    async function review(key: typeof provider | typeof backend, text: string | null) {
+      return reviewConfigWrite(ops, {
+        key,
+        text,
+        remove: text === null,
+        expectedReadSet: (await ops['config.read']({ key })).readSet,
+        requestId: randomUUID(),
+        reason: 'Review local backend dependency',
+      });
+    }
+    await ops['config.apply'](await review(backend, backendText));
+    await ops['config.apply'](await review(provider, JSON.stringify(profile)));
+    await ops['config.apply'](await review(backend, null));
+    const held = await review(provider, JSON.stringify({ ...profile, displayName: 'Renamed' }));
+    await ops['config.apply'](await review(backend, backendText));
+    await ops['config.apply'](await review(backend, null));
+    await expect(ops['config.apply'](held)).rejects.toMatchObject({
+      status: 409,
+      code: 'config_read_set_conflict',
+    });
+    expect((await ops['config.read']({ key: provider })).readSet.expectedRevision).toBe(
+      held.expectedReadSet.expectedRevision
+    );
+  });
+
   it('refuses absent key on create and leaves subscription and local-backend profiles separate', async () => {
     const boot = await bootRealComposedCore('local');
 

@@ -2001,6 +2001,64 @@ it('requires supply credential class for supply.catalog single and bundle public
   await core.stop();
 }, 120_000);
 
+// The supply.catalog read set binds Server Policy even when the administrator retains access.
+it('refuses single and bundled catalog reviews after only Server Policy advances', async () => {
+  const { administrator, outsider } = team;
+  const caller = administrator.session;
+  const dataRoot = await copyRoot(team.dataRoot);
+  const core = await startCore({ dataRoot, mode: 'server' });
+  const scope = { scopeKind: 'server' as const, ownerId: 'server' };
+  const key = { ...scope, kind: 'supply.catalog', instanceId: 'default' };
+  const document = { schemaVersion: 2, scope: 'server' };
+  const held = await applyStandingConfig(
+    core,
+    caller,
+    key,
+    document,
+    await readStandingConfig(core, caller, key),
+    'Review Server catalog.'
+  );
+  const exported = ok(await core.call('config.bundle-export', scope, caller));
+  const entry = exported.manifest.documents.find(
+    (item: { kind: string }) => item.kind === key.kind
+  );
+  const { command } = await reviewBundle(core, caller, {
+    ...scope,
+    requestId: randomUUID(),
+    reason: 'Review catalog bundle.',
+    expectedReadSets: { 'supply.catalog/default': held.readSet },
+    manifest: { ...exported.manifest, documents: [entry] },
+    files: { [entry.path]: exported.files[entry.path] },
+  });
+  await core.stop();
+  await arrangePolicy(dataRoot, administrator.userId, [
+    restrictionOf(outsider.userId, ['api.call']),
+  ]);
+  const restarted = await startCore({ dataRoot, mode: 'server' });
+  const current = await readStandingConfig(restarted, caller, key);
+  expect(current.currentRevisionId).toBe(held.currentRevisionId);
+  expect(current.readSet.targetGeneration).toBe(held.readSet.targetGeneration);
+  const single = await callBound(
+    restarted,
+    'config.apply',
+    {
+      requestId: randomUUID(),
+      key,
+      expectedReadSet: held.readSet,
+      text: JSON.stringify(document),
+      remove: false,
+      reason: 'Apply the reviewed catalog.',
+    },
+    caller
+  );
+  expect(single).toMatchObject({ status: 409, body: { code: 'config_read_set_conflict' } });
+  expect((await callBound(restarted, 'config.bundle-apply', command, caller)).status).toBe(409);
+  expect((await readStandingConfig(restarted, caller, key)).currentRevisionId).toBe(
+    held.currentRevisionId
+  );
+  await restarted.stop();
+}, 120_000);
+
 // A-POL-60, A-POL-75: unfiltered config.list respects a Server restriction identically to explicit technical list.
 it('enforces technical config.list parity when a current administrator has a Server restriction', async () => {
   const { administrator, workspaceId } = team;

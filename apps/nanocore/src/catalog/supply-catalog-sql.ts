@@ -11,7 +11,10 @@ import {
   type WorkspaceMcpServerCatalog,
 } from '@openkit/config-schema';
 import type { ResourceCatalogOwner } from '@openkit/config-schema/action-declaration';
-import type { ConfigReadSet } from '@openkit/config-schema/config-identity';
+import type {
+  ConfigReadSet,
+  ConfigReadSetDependency,
+} from '@openkit/config-schema/config-identity';
 import type { ActorRef } from '@openkit/protocol';
 import { canonicalJsonText } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
@@ -34,6 +37,7 @@ import { OperationError } from '../operation-error-core.js';
 import { readPolicyHeadIdInTx } from '../policy/policy-head-read.js';
 import type {
   StorageReadContext,
+  StorageReadTx,
   StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
 import { readTrustedGenerationDigestInTx } from '../storage/installation-audit.js';
@@ -1794,6 +1798,26 @@ export function readSupplyCatalogHeadStateInTx(
   };
 }
 
+/** Both catalog operations and generic configuration edits review the same Server Policy. */
+export function supplyPolicyDependencyInTx(
+  core: StorageReadTx | undefined
+): ConfigReadSetDependency {
+  if (!core) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Entry',
+      check: 'config-core-tx-missing',
+      stage: 'validate',
+    });
+  }
+  const revisionId = readPolicyHeadIdInTx(core, { kind: 'server' });
+  return {
+    kind: 'policy',
+    target: 'server',
+    status: revisionId ? 'resolved' : 'retained-unavailable',
+    revisionId,
+  };
+}
+
 /** The reviewed Supply head, installation and Server Policy come from one Storage Worker view. */
 export function supplyReadSetInTx(
   ctx: StorageReadContext | StorageWriteContext,
@@ -1803,18 +1827,10 @@ export function supplyReadSetInTx(
   const core = owner.kind === 'server' ? tx : ctx.coreTx;
   const key = supplyCatalogConfigKey(owner);
   const targetGeneration = readTrustedGenerationDigestInTx(ctx, key.scopeKind, key.ownerId);
-  const policy = readPolicyHeadIdInTx(core!, { kind: 'server' });
   return {
     expectedRevision: readConfigHeadIdInTx(tx as ConfigSqlHandle, key),
     targetGeneration,
-    dependencies: [
-      {
-        kind: 'policy',
-        target: 'server',
-        status: policy ? 'resolved' : 'retained-unavailable',
-        revisionId: policy,
-      },
-    ],
+    dependencies: [supplyPolicyDependencyInTx(core)],
   };
 }
 

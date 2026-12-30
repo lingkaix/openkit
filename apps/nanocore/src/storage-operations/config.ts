@@ -26,6 +26,7 @@ import {
 import { type ActorRef, RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { z } from 'zod';
+import { supplyPolicyDependencyInTx } from '../catalog/supply-catalog-sql.js';
 import {
   applyConfigBundleInTx,
   type ConfigBundleApplyResult,
@@ -44,7 +45,10 @@ import {
   serverRuntimeKindDescriptor,
   subscriptionKindDescriptor,
 } from '../config/config-kind-descriptors.js';
-import { ALL_S2_CONFIG_KIND_DESCRIPTORS } from '../config/config-kind-registry.js';
+import {
+  ALL_S2_CONFIG_KIND_DESCRIPTORS,
+  genericRemovalError,
+} from '../config/config-kind-registry.js';
 import {
   type ConfigExtensionWarning,
   type ConfigFieldHorizon,
@@ -787,14 +791,14 @@ export function currentConfigReadSet(
   targetGeneration: string
 ): ConfigReadSet {
   const dependencies =
-    head?.document && !head.removed
+    key.kind === 'supply.catalog' || (head?.document && !head.removed)
       ? resolveAndValidateDependenciesInTx({
           sql,
           coreTx,
           staged: new Map(),
           key,
-          nextDoc: head.document,
-          previousDoc: head.document,
+          nextDoc: head?.document ?? null,
+          previousDoc: head?.document ?? null,
           remove: false,
         }).resolvedDependencies
       : [];
@@ -837,7 +841,9 @@ function resolveAndValidateDependenciesInTx(args: {
   const resolved: ConfigReadSetDependency[] = [];
   const unavailableDependents: string[] = [];
 
-  if (key.kind === 'gateway' && !remove && nextDoc) {
+  if (key.kind === 'supply.catalog') {
+    resolved.push(supplyPolicyDependencyInTx(coreTx));
+  } else if (key.kind === 'gateway' && !remove && nextDoc) {
     const prevRouteOccurrences = new Set(
       extractGatewayConcreteRoutes(previousDoc as GatewayConfigV1 | null).map(
         (r) => r.occurrenceKey
@@ -1036,6 +1042,8 @@ function resolveAndValidateDependenciesInTx(args: {
             kind: 'provider-local-backend',
             target: cred.backendId,
             status: 'retained-unavailable',
+            revisionId: localHead?.revisionId ?? null,
+            digest: localHead?.documentDigest ?? null,
           });
         } else {
           throw new StorageOperationRefusalError('conflict', {
@@ -1558,7 +1566,7 @@ function executeOrderedSingleApply(
   let documentDigest: string | null = null;
   let warnings: readonly ConfigExtensionWarning[] = [];
   if (input.remove) {
-    if (!meta.removable) {
+    if (genericRemovalError(input.key.kind)) {
       throw new StorageOperationRefusalError('invalid_request', {
         owner: 'Entry',
         check: 'config-kind-not-removable',
@@ -2665,15 +2673,21 @@ function makeReadHeadWithGenerationSpec<TFamily extends 'core' | 'workspace' | '
         input.key.scopeKind,
         input.key.ownerId
       );
+      const sql = wrapReadTx(ctx.tx);
       if (!hasConfigTables(ctx.tx)) {
         return {
           targetGeneration,
           currentRevisionId: null,
           selected: null,
-          readSet: { expectedRevision: null, targetGeneration, dependencies: [] },
+          readSet: currentConfigReadSet(
+            sql,
+            family === 'core' ? ctx.tx : ctx.coreTx,
+            input.key,
+            null,
+            targetGeneration
+          ),
         };
       }
-      const sql = wrapReadTx(ctx.tx);
       const descriptor = requireDescriptor(input.key.kind);
       const head = readConfigHeadInTx(sql, descriptor, input.key);
       const selected = input.revisionId
@@ -2784,7 +2798,6 @@ function makeValidateTextSpec<TFamily extends 'core' | 'workspace' | 'user'>(
         input.key.ownerId
       );
       const descriptor = requireDescriptor(input.key.kind);
-      const meta = CONFIG_KIND_METADATA[input.key.kind];
       const sql = wrapReadTx(ctx.tx);
       const current = hasConfigTables(ctx.tx)
         ? readConfigHeadInTx(sql, descriptor, input.key)
@@ -2816,9 +2829,8 @@ function makeValidateTextSpec<TFamily extends 'core' | 'workspace' | 'user'>(
           previousDoc: current?.document ?? null,
           remove: true,
         });
-        if (!meta.removable) {
-          errors.push(`Mandatory singleton kind "${input.key.kind}" cannot be removed.`);
-        }
+        const removalError = genericRemovalError(input.key.kind);
+        if (removalError) errors.push(removalError);
         const diff = descriptor.diff({
           key: input.key,
           base: current?.document ?? null,
