@@ -1031,7 +1031,7 @@ impl HostKernel {
         };
         let seq = self.next_inventory_seq;
         self.next_inventory_seq += 1;
-        let objects = entries.into_iter().map(ManagedObject::to_status).collect();
+        let objects = self.objects.values().map(ManagedObject::to_status).collect();
         Some(HostObjectInventory {
             schema_version: crate::contract::Contract::OBJECT_SCHEMA_VERSION,
             session,

@@ -1,0 +1,7 @@
+[
+  {
+    "scope": ["apps/nanohost/src/exec_core/kernel.rs"],
+    "literal": "entries.sort_by(|left, right| left.id.encode_utf16().cmp(right.id.encode_utf16()))",
+    "allowedModules": []
+  }
+]
