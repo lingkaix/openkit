@@ -113,7 +113,6 @@ it('the first T1 claims a late-bound Agent, freezes its identity and releases on
   const { scope, turn, agent } = await setup();
   await createTurn(scope, { turn, preview: 'queue', start: false });
   await recordTurn(scope, turn.id, { start: true, facts: { agentId: 'writer' } });
-  // [C-T1, C-PM7]
   expect(agent()).toMatchObject({ state: 'Active', active_turn_id: turn.id, revision: 1 });
   await expect(recordTurn(scope, turn.id, { facts: { agentId: 'another' } })).rejects.toMatchObject(
     { code: 'conflict' }
@@ -197,8 +196,8 @@ it('A2 and A3 cancel the exact running Turn and settle the claim in one commit',
   const { scope, turn, agent, stop } = await setup();
   await createTurn(scope, { turn: { ...turn, agentId: 'writer' }, preview: 'run', start: true });
   stop();
-  // [C-A2]
   expect(agent()).toMatchObject({ state: 'Stopped', revision: 3, active_turn_id: null });
+  // [C-T11]
   expect(await getTurn(scope, turn.id)).toMatchObject({ status: 'cancelled' });
 });
 

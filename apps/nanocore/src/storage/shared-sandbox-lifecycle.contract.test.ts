@@ -1122,7 +1122,6 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
         BASE_TIME,
         BASE_TIME
       );
-    // [C-D2]
     const stopped = await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
       kind: 'complete-stop',
       sandboxRuntimeId: sbx.sandboxRuntimeId,
@@ -1130,6 +1129,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       receiptStoreId: RECEIPT_STORE_ID,
       stopProof: { kind: 'exact-stop', stopRequestId: 'stop_after_b' },
     });
+    // [C-S12]
     expect(stopped.lifecycleState).toBe('stopped');
     expect((await readWorkerStorageBindingOffMain(fixture.dataRoot, sbx.storageRef))?.state).toBe(
       'idle'
@@ -1747,6 +1747,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     ).rejects.toMatchObject({ code: 'worker_storage_fenced' });
 
     const [afterMismatch] = await listOpenExecutionSandboxesOffMain(fixture.dataRoot);
+    // [C-J1]
     expect(afterMismatch?.participants.find((p) => p.participantId === 'sp_a')?.state).toBe(
       'closing'
     );
@@ -1765,6 +1766,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       },
     });
     const [afterMatch] = await listOpenExecutionSandboxesOffMain(fixture.dataRoot);
+    // [C-J2]
     expect(afterMatch?.participants.find((p) => p.participantId === 'sp_a')?.state).toBe(
       'disposed'
     );

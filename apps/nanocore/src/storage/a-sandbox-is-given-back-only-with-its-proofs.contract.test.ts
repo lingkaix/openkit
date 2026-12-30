@@ -617,6 +617,7 @@ describe('the end of a Sandbox', () => {
       expect(epoch2).not.toBe(epoch1);
       expect(targetAtGen2.connectionGeneration).toBe(gen2);
 
+      // [C-S10]
       await expect
         .poll(async () => (await heldSandboxes(core))[0]?.state.lifecycleState, PATIENCE)
         .toBe('lost');
@@ -713,6 +714,7 @@ describe('the end of a Sandbox', () => {
             readonly stopDeadlineAt: string | null;
           }
       );
+      // [C-S13]
       expect(finalSandbox).toEqual({
         lifecycleState: 'stopped',
         stopRequestId: initialSandbox.stopRequestId,

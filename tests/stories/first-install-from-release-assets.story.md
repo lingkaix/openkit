@@ -14,8 +14,7 @@ timeout_seconds: 1800
 requires_real_provider: false
 requires_real_codex: false
 anchors:
-  - A-ARC-22
-  - C-H2
+  - unresolved:docs/core/architecture.md
 ---
 
 ## Intent

@@ -302,7 +302,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
     expect(activated.revision).toBe(3);
     expect(activated.targets.every((t) => t.initialized)).toBe(true);
 
-    // Release without cleanup proof fails closed; with proof transitions V2 (Attached -> Ready). [C-P2]
+    // Release without cleanup proof fails closed; with proof transitions V2 (Attached -> Ready).
     await expect(
       mutateWorkerStorageBindingOffMain(dataRoot, {
         kind: 'release',
@@ -337,7 +337,6 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       '2026-12-22T01:03:05.000Z',
       2
     );
-    // [C-PM6]
     await expect(
       mutateWorkerStorageBindingOffMain(dataRoot, {
         kind: 'reserve-existing',
@@ -999,7 +998,6 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         'test.sandbox.create-open',
         {}
       ).value;
-      // [C-S1]
       expect(opened).toEqual({ id: sandboxId, rev: 1 });
 
       // End-of-transaction effect check rolls back S4 if no occupied participant is actually written!
@@ -1034,7 +1032,6 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         'test.sandbox.occupy',
         {}
       ).value;
-      // [C-S4]
       expect(occupied).toEqual({ id: sandboxId, rev: 2 });
 
       // Co-resident J1 + S5 + J2 + S6 + S12 releases participant and stops Sandbox cleanly.
@@ -1047,7 +1044,6 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         'test.sandbox.release-stop',
         {}
       ).value;
-      // [C-J1, C-S5, C-J2, C-S6, C-S12]
       expect(stopped).toEqual({ id: sandboxId, state: 'stopped' });
     } finally {
       db.close();
@@ -3257,7 +3253,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           { highestCarriedGeneration: 2 }
         )
       ).toThrow(LifecycleGateError);
-      // highestCarriedGeneration=1 <= closure watermark 1 < observing gen 2 SUCCEEDS! [C-S13, C-G3]
+      // highestCarriedGeneration=1 <= closure watermark 1 < observing gen 2 SUCCEEDS!
       expect(
         executeRegisteredStorageWrite(
           reg,
@@ -3285,7 +3281,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       now: '2026-12-22T06:00:20.000Z',
     });
     await fenceHost(dataRoot, 'nh_cg');
-    // [C-H3, C-V4]
+    // [C-V4]
     expect((await readWorkerStorageBindingOffMain(dataRoot, 'vol_idle_pin_a'))?.state).toBe(
       'unknown'
     );
@@ -4535,7 +4531,6 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         stopProof: { kind: 'exact-stop', stopRequestId },
       })
     ).rejects.toMatchObject({ code: 'worker_storage_fenced' });
-    // [C-S2]
     expect(await listOpenExecutionSandboxesOffMain(dataRoot)).toHaveLength(1);
     expect((await readWorkerStorageBindingOffMain(dataRoot, reserved.storageRef))?.state).toBe(
       'attached'

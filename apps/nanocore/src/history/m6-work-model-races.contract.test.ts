@@ -105,6 +105,7 @@ it('A-WRK-20, A-PRT-103..105: gives every accepted handoff Task one immutable ch
   // Move the accepted child Task Turn to Running so replay tests an active running child.
   await recordTurn(as(CORE_CALLER), taskTurnId, { start: true });
   const running = await getTurn(as(MEMBER), taskTurnId);
+  // [C-T1]
   expect(running.status).toBe('running');
   expect((await getThread(as(MEMBER), taskThreadId)).parentThreadId).toBe(parent.id);
 
@@ -288,7 +289,6 @@ it('A-PRT-30, A-PRT-32, A-PRT-41, A-WRK-21: races cancel and final on a running 
   await recordTurn(as(CORE_CALLER), firstTurn.id, { items: [openCall] });
 
   const cancelling = await cancelTurn(as(MEMBER), firstTurn.id, { outcome: 'interrupted' });
-  // [C-T12]
   expect(cancelling.status).toBe('running');
   await endTurn(as(CORE_CALLER), firstTurn.id, {
     outcome: 'completed',
@@ -615,7 +615,6 @@ it('A-PRT-58..61, A-PRT-72, A-POL-106: normal completion ends pending action_rea
   const cGates = await raiseBoth(completedTurn.id, completedThread.id);
   await endTurn(as(CORE_CALLER), completedTurn.id, { outcome: 'completed' });
 
-  // [C-T9]
   expect(await getGate(fixture.dataRoot, target, cGates.readGateId, readCaller)).toMatchObject({
     state: 'ended',
     ending: 'invalidated',
@@ -668,7 +667,6 @@ it('A-PRT-58..61, A-PRT-72, A-POL-106: normal completion ends pending action_rea
       await cancelTurn(as(MEMBER), turn.id, { outcome: 'cancelled' });
     }
     for (const id of [gates.readGateId, gates.writeGateId]) {
-      // [C-T10, C-T11]
       expect(await getGate(fixture.dataRoot, target, id, readCaller)).toMatchObject({
         state: 'ended',
         ending: 'invalidated',

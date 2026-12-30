@@ -376,7 +376,7 @@ describe('Hosts shared off-Main storage contract', () => {
       slotCount: 2,
     });
 
-    // 3. Stale hostSequence is refused fail-closed with nanohost_stale_host_sequence (409). [C-P1]
+    // 3. Stale hostSequence is refused fail-closed with nanohost_stale_host_sequence (409).
     await expect(
       mutateNanoHostRuntimeTargetOffMain(dataRoot, {
         kind: 'ready',
@@ -468,7 +468,7 @@ describe('Hosts shared off-Main storage contract', () => {
       expectedPhysicalEpoch: epoch2,
       observedAt: '2026-12-22T01:04:30.000Z',
     });
-    // [C-PM9, C-H1]
+    // [C-H1]
     expect(lost).toMatchObject({
       connectionGeneration: 2,
       ready: false,

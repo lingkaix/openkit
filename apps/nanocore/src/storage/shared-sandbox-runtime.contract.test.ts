@@ -470,7 +470,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     const turnB = await workerTurn(host, taskB);
 
     // 1. Both Workers share ONE Sandbox incarnation on a 1-slot Host with separate identities,
-    //    Harness instances, worktree slots, and tokens. [C-PM5]
+    //    Harness instances, worktree slots, and tokens.
     expect(turnA.place.spec.sandboxId).toBe(turnB.place.spec.sandboxId);
     expect(turnA.lineage.launchId).not.toBe(turnB.lineage.launchId);
     expect(worktreePathOf(turnA)).not.toBe(worktreePathOf(turnB));
@@ -2189,7 +2189,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     ok(await core.call('turn.interrupt', { ...taskA }, owner.session));
     expect((await endOfTask(core, host, taskA, owner)).status).toBe('interrupted');
 
-    // Sandbox 1 enters durable Draining while healthy sibling B keeps working undisturbed! [C-PM4]
+    // Sandbox 1 enters durable Draining while healthy sibling B keeps working undisturbed!
     await expect
       .poll(async () => {
         const open = await listOpenExecutionSandboxesOffMain(core.dataRoot);

@@ -530,7 +530,6 @@ describe('a deployment that starts again after a crash', () => {
     await host.connect();
     ok(await answerQuestion(core, owner, open.task, open.requestId, 'Left, exactly'));
     await eventually('the answered Worker', async () => input || undefined, host);
-    // [C-D4]
     expect(input).toContain('Left, exactly');
   });
 

@@ -143,6 +143,7 @@ it('runs a Turn from its admission to its end and tells its stream what it store
   watch.end();
 
   const turn = await getTurn(as(MEMBER), turnId);
+  // [C-T9]
   expect(turn).toMatchObject({ status: 'completed', items: [answer] });
   const stored = await getTurnEvents(as(MEMBER), turnId);
   expect(stored.map((event) => [event.sequence, event.event])).toEqual([
@@ -316,6 +317,7 @@ it('never reports success while a result is missing', async () => {
     error: { code: 'worker_lost', message: 'The worker was lost.' },
   });
   const turn = await getTurn(as(MEMBER), turnId);
+  // [C-T10]
   expect(turn).toMatchObject({ status: 'failed', error: { code: 'worker_lost' } });
   expect(turn.items[0]).toMatchObject({
     status: 'failed',

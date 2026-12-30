@@ -1000,7 +1000,6 @@ describe('Gate public operation contract on the one off-Main shape', () => {
       expectedTurnRevision: 2,
       now: relativeIso(120_000, baseMs),
     });
-    // [C-T6]
     expect(expired.state).toBe('ended');
     expect(expired.ending).toBe('invalidated');
     const listed = await listGates(fixture.dataRoot, fixture.target, WORKSPACE_ID, OWNER_CALLER, {

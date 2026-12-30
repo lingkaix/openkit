@@ -552,7 +552,6 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       kind: 'registry',
       workspaceId: stagedReserved.value.workspaceId,
     });
-    // [C-PM2]
     expect(stagedAfter).toMatchObject({
       kind: 'registry',
       record: {
@@ -1365,6 +1364,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         expectedRegistryRevision: w7.value.registryRevision,
       },
     });
+    // [C-W2]
     expect(aborted.value.lifecycleState).toBe('archived');
     expect(aborted.value.activeDbGeneration).toBe(1);
     expect(existsSync(gen1Path)).toBe(true);
