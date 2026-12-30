@@ -63,6 +63,44 @@ async fn a_cut_off_first_start_goes_on_and_a_store_with_history_does_not_begin_a
 }
 
 #[tokio::test]
+async fn missing_store_identity_with_external_history_refuses_a_new_instance() {
+    let root = FixtureRoot::new("external-history");
+    let inputs = crate::tests::loopback_session_inputs(&root.0, "http://127.0.0.1:1");
+    let (host, _) = EpochCoordinator::collection_fixture(&root.0);
+    let volumes = root.0.join("volume-root");
+    for (name, fenced) in [("marker", true), ("volume", false)] {
+        let receipts = root.0.join(name);
+        let open = || {
+            ReceiptStore::open(
+                &receipts,
+                &volumes,
+                &inputs.rebuild_marker,
+                &inputs.selection_context,
+                host.physical_epoch(),
+            )
+        };
+        drop(open().expect("first start"));
+        if fenced {
+            crate::epoch_runtime::record_fence_started_at(
+                &inputs.rebuild_marker,
+                std::time::SystemTime::now(),
+            )
+            .unwrap();
+        } else {
+            let store = crate::durable_store::tests::test_store(&volumes);
+            crate::durable_store::tests::stored_association(&store, "storage-one", "sandbox-one", 1);
+        }
+        let identity = receipts.join(".store-identity.json");
+        fs::remove_file(&identity).unwrap();
+        assert!(open().is_err(), "{name} history must prevent a fresh identity");
+        assert!(!identity.exists());
+        if fenced {
+            crate::epoch_runtime::clear_fence_started_at(&inputs.rebuild_marker).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_new_host_starts_beside_what_an_earlier_installation_left() {
     let root = FixtureRoot::new("host-beside-earlier");
     let inputs = crate::tests::loopback_session_inputs(&root.0, "http://127.0.0.1:1");
