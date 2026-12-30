@@ -1,0 +1,7 @@
+[
+  {
+    "scope": ["apps/nanohost/src/epoch_runtime/machine_capacity.rs"],
+    "symbol": "resolve_effective_slots",
+    "allowedModules": []
+  }
+]

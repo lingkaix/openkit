@@ -55,6 +55,17 @@ fn native_session(
     generation: u64,
     predecessor: Option<u64>,
 ) -> NativeSession {
+    native_session_with_slots(state, generation, predecessor, None, 1, 1)
+}
+
+fn native_session_with_slots(
+    state: Arc<InspectionState>,
+    generation: u64,
+    predecessor: Option<u64>,
+    configured: Option<usize>,
+    expected_slots: usize,
+    expected_ceiling: usize,
+) -> NativeSession {
     let (client_io, server_io) = tokio::io::duplex(4096);
     let (readiness_sent, readiness_seen) = tokio::sync::oneshot::channel();
     let (finish_ack, ack_finished) = tokio::sync::oneshot::channel();
@@ -88,7 +99,16 @@ fn native_session(
                 match path.as_str() {
                     "/api/nanohost/transport/session/admit" => {
                         assert_eq!(bytes, b"{}");
-                        let admission = json!({"connectionGeneration":generation,"identityId":"host-fixture","deploymentId":"deployment-fixture","role":"authoritative","mayCarryWork":true});
+                        let mut admission = json!({
+                            "connectionGeneration": generation,
+                            "identityId": "host-fixture",
+                            "deploymentId": "deployment-fixture",
+                            "role": "authoritative",
+                            "mayCarryWork": true,
+                        });
+                        if let Some(value) = configured {
+                            admission["maxSandboxes"] = json!(value);
+                        }
                         let mut response = respond.send_response(http::Response::builder().status(200).header(crate::contract::NANOHOST_TRANSPORT_REVISION_HEADER, crate::contract::NANOHOST_TRANSPORT_REVISION.trim()).body(()).unwrap(), false).unwrap();
                         response.send_data(bytes::Bytes::from(admission.to_string()), true).unwrap();
                     }
@@ -104,8 +124,8 @@ fn native_session(
                             "ready": true,
                             "deleteRepeat": true,
                             "hostSequence": sequence,
-                            "slotCount": 1,
-                            "machineMaxSandboxes": 1,
+                            "slotCount": expected_slots,
+                            "machineMaxSandboxes": expected_ceiling,
                             "liveSandboxes": [],
                             "liveMounts": [],
                         }));
@@ -159,6 +179,42 @@ fn native_session(
         readiness_seen,
         dispatch_seen,
         finish_ack: Some(finish_ack),
+    }
+}
+
+#[tokio::test]
+async fn readiness_reports_configured_sandbox_slots_or_machine_default_within_ceiling() {
+    let host = LocalHost::new();
+    let limit = Duration::from_secs(2);
+    for (default_slots, ceiling, configured, expected) in [
+        (1, 1, None, 1),
+        (1, 1, Some(8), 1),
+        (8, 37, None, 8),
+        (8, 37, Some(1), 1),
+        (8, 37, Some(5), 5),
+        (8, 37, Some(12), 12),
+        (8, 37, Some(100), 37),
+    ] {
+        let state = InspectionState::new(EPOCH.to_owned(), host.gateway.id()).unwrap();
+        state
+            .record_readiness_inventory(crate::observe::ReadinessInventory {
+                host_sequence: 1,
+                slot_count: default_slots,
+                machine_max_sandboxes: ceiling,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut session = native_session_with_slots(state, 1, None, configured, expected, ceiling);
+        tokio::time::timeout(limit, &mut session.readiness_seen)
+            .await
+            .expect("readiness request")
+            .expect("peer verified the complete readiness body");
+        session.finish_ack.take().unwrap().send(()).unwrap();
+        let (generation, _sender) = tokio::time::timeout(limit, &mut session.dispatch_seen)
+            .await
+            .expect("readiness acknowledgement")
+            .expect("session dispatch");
+        assert_eq!(generation, 1);
     }
 }
 
