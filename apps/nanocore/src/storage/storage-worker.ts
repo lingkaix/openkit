@@ -487,7 +487,7 @@ function admitExistingFileReadOnly(
                   undefined,
                   undefined,
                   null,
-                  scopedCheck ? { diagnostic: { check: scopedCheck, stage: 'open' } } : undefined
+                  { diagnostic: { stage: 'open' } }
                 );
               }
             }
@@ -1078,7 +1078,7 @@ export function wireStorageWorker(
           undefined,
           undefined,
           null,
-          scopedCheck ? { diagnostic: { check: scopedCheck, stage: 'open' } } : undefined
+          { diagnostic: { stage: 'open' } }
         );
       }
       controlStoreFor(sqlite);
