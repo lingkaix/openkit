@@ -39,6 +39,7 @@ const retiredPublicationChecks = new Map([
     'apps/nanocore/src/config/agent-native-environment.ts',
     /\bactorRef: \{ kind: 'user', id: actor\.userId \}/u,
   ],
+  ['apps/nanocore/src/config/runtime-config.ts', /\bcompiledServerPolicy\b/u],
   ['apps/nanocore/src/config/config-operation-implementations.ts', retiredBundleBases],
   ['apps/nanocore/src/storage-operations/config.ts', retiredBundleBases],
   ['packages/app-api-schemas/src/config-operations.ts', retiredBundleBases],
@@ -147,11 +148,33 @@ export function findRetiredServerUserConfigMatches(relPath, text) {
   return matches;
 }
 
+const testOpener = 'apps/nanocore/src/test-support/runtime-config.ts';
+const configSqlOwner = 'apps/nanocore/src/config/config-spine-sql.ts';
+const policySqlOwners = new Set([
+  'apps/nanocore/src/policy/policy-head-read.ts',
+  'apps/nanocore/src/policy/policy-revision-sql.ts',
+]);
+
 /** Reject the retired modules and their public and private entry points. */
 export function checkWorkspaceConfigFileText(relPath, text, allowedModules = ALLOWED_MODULES) {
+  if (relPath === testOpener) {
+    return /\bloadStartupBootAndConfig\s*\(/u.test(text) &&
+      /\bcreateRuntimeConfigManager\s*\(/u.test(text)
+      ? [`${relPath}: use the manager returned by Boot instead of constructing another one`]
+      : [];
+  }
   if (!isProductionSourcePath(relPath)) return [];
   if (RETIRED_CONFIG_MODULE.test(relPath)) return [`${relPath}: retired configuration module`];
   const failures = [];
+  for (const match of text.matchAll(/\b(?:FROM|JOIN)\s+(config|policy)_(?:heads|revisions)\b/giu)) {
+    const config = match[1].toLowerCase() === 'config';
+    if (config ? relPath === configSqlOwner : policySqlOwners.has(relPath)) continue;
+    const line = text.slice(0, match.index).split('\n').length;
+    failures.push(
+      `${relPath}:${line}: read "${match[0]}" through its ${config ? 'Config' : 'Policy'} SQL owner`
+    );
+  }
+  const publisher = relPath === 'apps/nanocore/src/config/config-operation-implementations.ts';
   const publication = retiredPublicationChecks.get(relPath);
   const administration =
     /^apps\/nanocore\/src\/(?:administration\/configuration-tools|config\/(?:configuration-candidate|configuration-apply|worker-git-read-repair))\.ts$/u.test(
@@ -163,6 +186,7 @@ export function checkWorkspaceConfigFileText(relPath, text, allowedModules = ALL
     const symbol =
       line.match(RETIRED_CONFIG_SYMBOL) ??
       (publication ? line.match(publication) : null) ??
+      (publisher ? line.match(/\bexisting\.config\.workspace\.name\s*===\s*name\b/u) : null) ??
       (administration
         ? line.match(
             /\b(?:AuthoredAgentConfigSchema|getConfigSchemaCatalog|CandidateFileService|catalogFilesAsync|read\.file)\b/u
@@ -239,7 +263,7 @@ export function checkWorkspaceConfigFiles(
     encoding: 'utf8',
   })
     .split('\0')
-    .filter((relPath) => relPath.length > 0 && isProductionSourcePath(relPath));
+    .filter((relPath) => relPath === testOpener || isProductionSourcePath(relPath));
 
   const matchedAllowed = new Set();
   const matchedServerUserAllowed = new Set();
