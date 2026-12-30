@@ -946,6 +946,27 @@ describe('Pi frame projection', () => {
     }
   );
 
+  // Private Pi turn_settled contract. Inference failure has its own producer-to-reader case.
+  it.each([
+    'Worker runtime stopped on its own without an OpenKit interrupt request.',
+    'pi-final-message-empty',
+    'pi-identity-failed',
+    'pi-output-malformed',
+    'pi-output-too-large',
+    'pi-prompt-failed',
+    'pi-route-mismatch',
+    'pi-setup-failed',
+    'pi-terminal-correlation-failed',
+  ])('preserves the exact private host failure reason %s', (reason) => {
+    expect(project({ status: 'failed', reason })).toMatchObject({
+      status: 'failed',
+      stopReason: reason,
+      assistantText: null,
+      establishes: false,
+      validEvidence: true,
+    });
+  });
+
   it.each(['pi-inference-failed-unknown', 'PI-INFERENCE-FAILED', 'future-reason'])(
     'rejects the unknown private inference failure reason %s',
     (reason) => {
