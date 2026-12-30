@@ -672,25 +672,22 @@ export function initializeConfigRevisionInTx<TDoc>(
   };
 }
 
-/**
- * Compare the exact reviewed publication with this transaction's view. The caller resolves the
- * proposed document's dependencies, including other members of a bundle, before recording effects.
- */
+/** Policy binds generation and the proposed edit in its review digest. Other kinds carry the resolved dependencies directly. */
+export function configReviewMismatch(
+  expected: ConfigReadSet | { expectedRevision: string; reviewContextDigest: string | undefined },
+  current: ConfigReadSet | { expectedRevision: string; reviewContextDigest: string }
+): 'head' | 'context' | undefined {
+  if (expected.expectedRevision !== current.expectedRevision) return 'head';
+  return isDeepStrictEqual(expected, current) ? undefined : 'context';
+}
+
+/** Check the resolved candidate, including any staged bundle members, before recording effects. */
 export function checkConfigReadSet(expected: ConfigReadSet, current: ConfigReadSet): void {
-  if (expected.expectedRevision !== current.expectedRevision) {
+  const mismatch = configReviewMismatch(expected, current);
+  if (mismatch) {
     throw new StorageOperationRefusalError('conflict', {
       owner: 'Entry',
-      check: 'config-expected-revision-stale',
-      stage: 'execute',
-    });
-  }
-  if (
-    expected.targetGeneration !== current.targetGeneration ||
-    !isDeepStrictEqual(expected.dependencies, current.dependencies)
-  ) {
-    throw new StorageOperationRefusalError('conflict', {
-      owner: 'Entry',
-      check: 'config-read-set-stale',
+      check: mismatch === 'head' ? 'config-expected-revision-stale' : 'config-read-set-stale',
       stage: 'execute',
     });
   }

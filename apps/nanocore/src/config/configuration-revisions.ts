@@ -24,6 +24,7 @@ import {
 import { CORE_CALLER, parseStorageCaller, type StorageCaller } from '../storage/storage-caller.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
+import { configReviewMismatch } from './config-spine-sql.js';
 
 export type { RevisionGenerationContext };
 
@@ -1081,6 +1082,21 @@ export function createKindRevisionStorageOperations<
         canonicalInput: canonical.canonicalInput,
         generationDigest: generation.generationDigest,
       });
+      const mismatch = configReviewMismatch(
+        {
+          expectedRevision: canonical.expectedHeadRevisionId,
+          reviewContextDigest: canonical.reviewContextDigest,
+        },
+        { expectedRevision: head.revisionId, reviewContextDigest }
+      );
+      if (mismatch) {
+        throw new StorageOperationRefusalError('conflict', {
+          owner: kind.ownerModule,
+          check:
+            mismatch === 'head' ? 'revision-publish-stale-head' : 'revision-review-context-stale',
+          stage: 'apply',
+        });
+      }
       const nowMs = Date.now();
       const auth = kind.authority.evaluatePublishInTx(
         {
