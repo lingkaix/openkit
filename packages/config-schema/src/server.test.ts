@@ -407,7 +407,7 @@ describe('server config schema', () => {
   /**
    * NanoCore deployment config projects a default
    * NanoHost identity, rendezvous endpoint, and non-secret credential
-   * reference (`legacy:docs/specs/20260628-nanocore_config_identity_contract.md`).
+   * reference (`packages/config-schema/src/server.ts`, `docs/core/vault.md` `A-VLT-24` and `A-VLT-25`).
    */
   it('accepts the secret-free NanoHost deployment projection', () => {
     expect(
