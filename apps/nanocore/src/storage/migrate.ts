@@ -1413,7 +1413,7 @@ export function scrubCapturedWorkspaceCopy(copyPath: string): boolean {
 /** Typed `unknown` refusal for stopped SQLite inspection (never coerced to absent or incomplete). */
 export class StoppedSqliteInspectionUnavailableError extends Error {
   constructor(
-    readonly reason: 'nonregular' | 'journal-present' | 'wal-present' | 'busy' | 'unreadable',
+    readonly reason: 'nonregular' | 'journal-present' | 'wal-present' | 'unreadable',
     message: string,
     options?: ErrorOptions
   ) {

@@ -1,16 +1,28 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-
+import { BootConfigError } from '../config/mode.js';
+import { OperationError } from '../operation-error-core.js';
 import {
+  ControlStoreBusyError,
+  ControlStoreNoSpaceError,
+} from '../storage/control-store-errors.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import {
+  assertScopeAdmitted,
+  classifyUnrecordedScopeFailure,
   computeBootReadinessSnapshot,
   computeCurrentReadiness,
   createBootId,
   createShutdownReadinessSnapshot,
   createStartingReadinessSnapshot,
+  deriveScopeFailureCategory,
   isScopeAdmitted,
   isStartupInProgress,
   refuseScope,
+  type ScopeFailureCategory,
   scopeAdmissionFailures,
+  scopeAuthorityFailure,
+  scopeQuarantineCheck,
   settleWorkspaceRecoveryScope,
   withScopeAdmissionReadiness,
 } from './readiness.js';
@@ -385,5 +397,163 @@ describe('Workspace recovery readiness', () => {
     expect(isScopeAdmitted(dataRoot, 'workspace', failure.id)).toBe(false);
     const snapshot = computeBootReadinessSnapshot({ bootId: 'boot_retirement' });
     expect(withScopeAdmissionReadiness(snapshot, dataRoot)).toBe(snapshot);
+  });
+
+  it('maps every ScopeFailureCategory to its refusal answer, readiness code, and real quarantine check', () => {
+    const categories: readonly (ScopeFailureCategory | undefined)[] = [
+      'missing',
+      'corrupt',
+      'unsupported',
+      'unreadable',
+      'full',
+      'migration-failed',
+      'unavailable',
+      undefined,
+    ];
+
+    for (const category of categories) {
+      const dataRoot = `category-map-${String(category)}-${randomUUID()}`;
+      refuseScope(dataRoot, {
+        scope: 'workspace',
+        id: 'target',
+        check: 'database',
+        ...(category !== undefined ? { reasonCategory: category } : {}),
+      });
+      const recorded = scopeAuthorityFailure(dataRoot, 'workspace', 'target');
+      const expectedUnavailable = category === 'unavailable';
+      expect(() => assertScopeAdmitted(dataRoot, 'workspace', 'target')).toThrow(
+        expect.objectContaining(
+          expectedUnavailable
+            ? { code: 'operation_storage_unavailable', status: 503 }
+            : { code: 'recovery_required', status: 409 }
+        )
+      );
+      expect(scopeQuarantineCheck(recorded)).toBe(expectedUnavailable ? null : 'database');
+      const readiness = withScopeAdmissionReadiness(
+        computeBootReadinessSnapshot({ bootId: 'boot_cat' }),
+        dataRoot
+      );
+      expect(readiness.subsystems.storage.reasons).toEqual([
+        expect.objectContaining({
+          code: expectedUnavailable ? 'storage.scope-unavailable' : 'storage.scope-quarantined',
+          blocks: ['workspace:target'],
+          ...(category !== undefined
+            ? { message: expect.stringContaining(`reason=${category}.`) }
+            : {}),
+        }),
+      ]);
+    }
+
+    const keptRoot = `kept-detail-${randomUUID()}`;
+    refuseScope(keptRoot, {
+      scope: 'workspace',
+      id: 'kept_unsupported',
+      check: 'recovery',
+      reasonCategory: 'unsupported',
+      detail: 'unpublished-candidate-kept',
+    });
+    refuseScope(keptRoot, {
+      scope: 'workspace',
+      id: 'kept_unreadable',
+      check: 'recovery',
+      reasonCategory: 'unreadable',
+      detail: 'unpublished-candidate-kept',
+    });
+    expect(() => assertScopeAdmitted(keptRoot, 'workspace', 'kept_unsupported')).toThrow(
+      expect.objectContaining({
+        code: 'recovery_required',
+        status: 409,
+        message: expect.stringContaining('newer storage format, and its files are kept'),
+      })
+    );
+    expect(() => assertScopeAdmitted(keptRoot, 'workspace', 'kept_unreadable')).toThrow(
+      expect.objectContaining({
+        code: 'recovery_required',
+        status: 409,
+        message: expect.stringContaining('could not be checked and its files are kept'),
+      })
+    );
+
+    expect(deriveScopeFailureCategory(new ControlStoreBusyError())).toBe('unavailable');
+    expect(deriveScopeFailureCategory(new ControlStoreWorkerError('busy', 'not-committed'))).toBe(
+      'unavailable'
+    );
+    expect(
+      deriveScopeFailureCategory(new ControlStoreWorkerError('unavailable', 'not-committed'))
+    ).toBe('unavailable');
+    expect(deriveScopeFailureCategory(new ControlStoreNoSpaceError(new Error('disk full')))).toBe(
+      'full'
+    );
+    expect(
+      deriveScopeFailureCategory(
+        new ControlStoreWorkerError('integrity', 'not-committed', undefined, undefined, null, {
+          diagnostic: { stage: 'execute' },
+        })
+      )
+    ).toBe('corrupt');
+    expect(
+      deriveScopeFailureCategory(
+        new ControlStoreWorkerError('not-open', 'not-committed', undefined, undefined, null, {
+          diagnostic: { stage: 'open' },
+        })
+      )
+    ).toBe('corrupt');
+    expect(
+      deriveScopeFailureCategory(
+        new BootConfigError('migration_unsupported_workspace', 'newer schema')
+      )
+    ).toBe('unsupported');
+    expect(deriveScopeFailureCategory(new Error('membership mismatch'))).toBeUndefined();
+
+    expect(classifyUnrecordedScopeFailure(new ControlStoreBusyError())).toBe('unavailable');
+    expect(
+      classifyUnrecordedScopeFailure(
+        new ControlStoreWorkerError('integrity', 'not-committed', undefined, undefined, null, {
+          diagnostic: { stage: 'open' },
+        })
+      )
+    ).toBe('damage');
+    expect(classifyUnrecordedScopeFailure(new Error('membership mismatch'))).toBe('unknown');
+    expect(
+      deriveScopeFailureCategory(
+        new OperationError(
+          'recovery_required',
+          'Workspace configuration changed repeatedly before activation settled.',
+          409
+        )
+      )
+    ).toBeUndefined();
+    expect(
+      classifyUnrecordedScopeFailure(
+        new OperationError(
+          'recovery_required',
+          'Workspace configuration changed repeatedly before activation settled.',
+          409
+        )
+      )
+    ).toBe('unknown');
+    expect(
+      classifyUnrecordedScopeFailure(
+        new OperationError('recovery_required', 'Unattributed refusal.', 409, {
+          cause: new Error('unknown-cause'),
+        })
+      )
+    ).toBe('unknown');
+    expect(
+      classifyUnrecordedScopeFailure(
+        new OperationError('recovery_required', 'Missing Workspace database.', 409, {
+          cause: new ControlStoreWorkerError(
+            'owner-missing',
+            'not-committed',
+            undefined,
+            undefined,
+            null,
+            {
+              diagnostic: { stage: 'open' },
+            }
+          ),
+        })
+      )
+    ).toBe('damage');
   });
 });

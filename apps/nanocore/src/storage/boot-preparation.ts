@@ -1,7 +1,12 @@
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { isScopeAdmitted, refuseScope, type ScopeFailureCategory } from '../bootstrap/readiness.js';
+import {
+  deriveScopeFailureCategory,
+  isScopeAdmitted,
+  refuseScope,
+  type ScopeFailureCategory,
+} from '../bootstrap/readiness.js';
 import {
   initializeFreshCoreShippedDefaultsInTx,
   loadVerifiedShippedCoreDefaults,
@@ -17,6 +22,12 @@ import { preflightWorkspaceRestores } from '../workspace/workspace-provisioning.
 import { scanWorkspaceRestoreSlotsSync } from '../workspace/workspace-restore-files.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import { controlStoreFor } from './control-store.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
+import {
+  type AbsoluteMonotonicDeadline,
+  deadlineFromTimeoutMs,
+  remainingTimeMs,
+} from './core-write-time.js';
 import {
   assertSqliteIntegrity,
   type CoreDb,
@@ -49,7 +60,6 @@ import {
   readServerOwnerJournal,
   readWorkspaceCopyDatabase,
   ServerOwnerAdmissionError,
-  StoppedSqliteInspectionUnavailableError,
   withStoppedSqliteInspection,
 } from './migrate.js';
 import { removeTree } from './stored-trees.js';
@@ -169,6 +179,8 @@ export async function prepareDatabases(
 }
 
 function classifyExtensionFailure(error: unknown): ScopeFailureCategory {
+  const derived = deriveScopeFailureCategory(error);
+  if (derived) return derived;
   if (error instanceof ServerOwnerAdmissionError) {
     switch (error.reason) {
       case 'missing':
@@ -242,21 +254,21 @@ function prepareServerOwnerDatabase(
     return;
   }
   const path = serverStoragePath(dataRoot, owner);
-  const ownerDeadlineAtMs = performance.now() + BOOT_SCOPE_DEADLINE_MS;
+  const ownerDeadline = deadlineFromTimeoutMs(BOOT_SCOPE_DEADLINE_MS);
   try {
     assertSqliteIntegrity(path, {
       dataRoot,
-      timeoutMs: remainingBootTimeoutMs(ownerDeadlineAtMs),
+      timeoutMs: remainingBootTimeoutMs(ownerDeadline),
     });
     const journalCurrent = withStoppedSqliteInspection(
       path,
       (inspect) => readServerOwnerJournal(inspect, owner, () => new Database(':memory:')).current,
-      { dataRoot, timeoutMs: remainingBootTimeoutMs(ownerDeadlineAtMs) }
+      { dataRoot, timeoutMs: remainingBootTimeoutMs(ownerDeadline) }
     );
     if (!journalCurrent) {
       const sqlite = new Database(path, {
         fileMustExist: true,
-        timeout: remainingBootTimeoutMs(ownerDeadlineAtMs),
+        timeout: remainingBootTimeoutMs(ownerDeadline),
       });
       try {
         applyNativeScopeMigrations(sqlite, entry.migrationScope);
@@ -325,13 +337,10 @@ function hasContent(path: string): boolean {
 /** Single bounded wait budget (ms) shared across integrity, inspection, and open per boot scope (Consensus Point 8). */
 const BOOT_SCOPE_DEADLINE_MS = 250;
 
-function remainingBootTimeoutMs(deadlineAtMs: number): number {
-  const remaining = Math.floor(deadlineAtMs - performance.now());
+function remainingBootTimeoutMs(deadline: AbsoluteMonotonicDeadline): number {
+  const remaining = Math.floor(remainingTimeMs(deadline));
   if (remaining <= 0) {
-    throw new StoppedSqliteInspectionUnavailableError(
-      'busy',
-      'Boot scope inspection deadline expired.'
-    );
+    throw new ControlStoreWorkerError('busy', 'not-committed');
   }
   return Math.max(1, remaining);
 }
@@ -345,12 +354,12 @@ function prepareScope(
   options: { readonly requireCleanAtRest?: boolean | undefined } = {}
 ): void {
   if (!isScopeAdmitted(dataRoot, scope, id)) return;
-  const scopeDeadlineAtMs = performance.now() + BOOT_SCOPE_DEADLINE_MS;
+  const scopeDeadline = deadlineFromTimeoutMs(BOOT_SCOPE_DEADLINE_MS);
   try {
     const dbPath = scope === 'user' ? userDbPath(dataRoot, id) : workspaceDbPath(dataRoot, id);
     assertSqliteIntegrity(dbPath, {
       dataRoot,
-      timeoutMs: remainingBootTimeoutMs(scopeDeadlineAtMs),
+      timeoutMs: remainingBootTimeoutMs(scopeDeadline),
     });
     if (scope === 'workspace' || options.requireCleanAtRest) {
       const { pending, workspacePolicyState, hasWalBytes } = withStoppedSqliteInspection(
@@ -366,7 +375,7 @@ function prepareScope(
             hasWalBytes: info.hasWalBytes,
           };
         },
-        { dataRoot, timeoutMs: remainingBootTimeoutMs(scopeDeadlineAtMs) }
+        { dataRoot, timeoutMs: remainingBootTimeoutMs(scopeDeadline) }
       );
       // A-FLT-64 / A-FLT-65 / A-FLT-68: an isolated Workspace missing an active Policy head on a
       // converted root holds ONLY that Workspace with zero byte changes (never mutating pre-Policy
@@ -393,7 +402,7 @@ function prepareScope(
         return;
       }
     }
-    const database = open(remainingBootTimeoutMs(scopeDeadlineAtMs));
+    const database = open(remainingBootTimeoutMs(scopeDeadline));
     try {
       applyScopedMigrations(database);
       if (

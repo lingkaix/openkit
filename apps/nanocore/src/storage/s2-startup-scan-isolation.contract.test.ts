@@ -3,7 +3,11 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { isScopeAdmitted, scopeAuthorityFailure } from '../bootstrap/readiness.js';
+import {
+  assertScopeAdmitted,
+  isScopeAdmitted,
+  scopeAuthorityFailure,
+} from '../bootstrap/readiness.js';
 import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
 import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
@@ -18,7 +22,6 @@ import {
 import { page } from '../test-support/workspace-content.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
-import { deserializeStorageError, serializeStorageError } from './core-write-operation-table.js';
 import { coreDbPath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
 
 interface SeededHydrationBase {
@@ -190,60 +193,59 @@ describe('Current S2 root hydration scoped failure isolation (A-FLT-64/65/66/68)
     ).toBe('fast');
   });
 
-  it('propagates real serialized unexpected open failure on a healthy S2 Workspace during hydration without holding the Workspace', async () => {
+  it('holds a busy Workspace and a busy User as unavailable during configuration loading while loading healthy sibling Workspace and User configs', async () => {
     const dataRoot = await copySeededRoot();
     const runtimeConfig = createHydrationRuntime(dataRoot);
     const client = getCoreStorageClient(dataRoot);
     const realRead = client.read.bind(client);
-    const targetDbPath = wsDbPathFor(dataRoot, base.healthyWsId);
-    let faultInjected = false;
-    const injected = deserializeStorageError(
-      serializeStorageError(new Error('unexpected-open-fault'), 'config.list-heads', {
-        stage: 'open',
-      })
-    );
+    const busyWsDbPath = wsDbPathFor(dataRoot, base.corruptWsId);
+    const busyUserDbPath = userDbPath(dataRoot, base.corruptUserId);
+    const busyWsBytesBefore = readFileSync(busyWsDbPath);
+    const busyUserBytesBefore = readFileSync(busyUserDbPath);
+
     vi.spyOn(client, 'read').mockImplementation(async (target, op, payload, opts) => {
-      if (target.scope === 'workspace' && target.dbPath === targetDbPath) {
-        faultInjected = true;
-        throw injected;
+      if (target.scope === 'workspace' && target.dbPath === busyWsDbPath) {
+        throw new ControlStoreWorkerError('busy', 'not-committed');
+      }
+      if (target.scope === 'user' && target.dbPath === busyUserDbPath) {
+        throw new ControlStoreWorkerError('busy', 'not-committed');
       }
       return realRead(target, op, payload, opts);
     });
 
-    await expect(hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig)).rejects.toBe(injected);
-    expect(faultInjected).toBe(true);
-    expect(injected).toBeInstanceOf(ControlStoreWorkerError);
+    const result = await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
+    expect(result.hydratedCount).toBeGreaterThanOrEqual(2);
+    expect(isScopeAdmitted(dataRoot, 'workspace', base.corruptWsId)).toBe(false);
+    expect(isScopeAdmitted(dataRoot, 'user', base.corruptUserId)).toBe(false);
     expect(isScopeAdmitted(dataRoot, 'workspace', base.healthyWsId)).toBe(true);
-    expect(scopeAuthorityFailure(dataRoot, 'workspace', base.healthyWsId)).toBeUndefined();
     expect(isScopeAdmitted(dataRoot, 'user', base.healthyUserId)).toBe(true);
-  });
-
-  it('propagates real serialized unexpected open failure on a healthy S2 User during hydration without holding the User', async () => {
-    const dataRoot = await copySeededRoot();
-    const runtimeConfig = createHydrationRuntime(dataRoot);
-    const client = getCoreStorageClient(dataRoot);
-    const realRead = client.read.bind(client);
-    const targetDbPath = userDbPath(dataRoot, base.healthyUserId);
-    let faultInjected = false;
-    const injected = deserializeStorageError(
-      serializeStorageError(new Error('unexpected-open-fault'), 'config.list-heads', {
-        stage: 'open',
-      })
-    );
-    vi.spyOn(client, 'read').mockImplementation(async (target, op, payload, opts) => {
-      if (target.scope === 'user' && target.dbPath === targetDbPath) {
-        faultInjected = true;
-        throw injected;
-      }
-      return realRead(target, op, payload, opts);
+    expect(scopeAuthorityFailure(dataRoot, 'workspace', base.corruptWsId)).toMatchObject({
+      check: 'database',
+      reasonCategory: 'unavailable',
     });
-
-    await expect(hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig)).rejects.toBe(injected);
-    expect(faultInjected).toBe(true);
-    expect(injected).toBeInstanceOf(ControlStoreWorkerError);
-    expect(isScopeAdmitted(dataRoot, 'workspace', base.healthyWsId)).toBe(true);
-    expect(isScopeAdmitted(dataRoot, 'user', base.healthyUserId)).toBe(true);
-    expect(scopeAuthorityFailure(dataRoot, 'user', base.healthyUserId)).toBeUndefined();
+    expect(scopeAuthorityFailure(dataRoot, 'workspace', base.corruptWsId)?.stage).toBeUndefined();
+    expect(scopeAuthorityFailure(dataRoot, 'user', base.corruptUserId)).toMatchObject({
+      check: 'database',
+      reasonCategory: 'unavailable',
+    });
+    expect(() => assertScopeAdmitted(dataRoot, 'workspace', base.corruptWsId)).toThrow(
+      expect.objectContaining({ code: 'operation_storage_unavailable', status: 503 })
+    );
+    expect(() => assertScopeAdmitted(dataRoot, 'user', base.corruptUserId)).toThrow(
+      expect.objectContaining({ code: 'operation_storage_unavailable', status: 503 })
+    );
+    expect(readFileSync(busyWsDbPath)).toEqual(busyWsBytesBefore);
+    expect(readFileSync(busyUserDbPath)).toEqual(busyUserBytesBefore);
+    expect(
+      runtimeConfig.current().workspaceConfigs.find((w) => w.workspaceId === base.healthyWsId)
+        ?.config.workspace.defaultAgentId
+    ).toBe('codex');
+    expect(
+      runtimeConfig
+        .current()
+        .userConfigs.find((u) => u.userId === base.healthyUserId)
+        ?.config.workspaces.find((w) => w.workspaceId === base.healthyWsId)?.logicalModelId
+    ).toBe('fast');
   });
 
   it('stops hydration on Core corruption without mutating healthy sibling Workspace or User bytes (A-FLT-66)', async () => {

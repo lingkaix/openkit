@@ -1,5 +1,4 @@
 import { dirname } from 'node:path';
-import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { ensureCanonicalDirectory } from '@openkit/storage';
 import { createApp } from './app.js';
 import { recordServerAuditEvent } from './audit-events.js';
@@ -49,7 +48,6 @@ import {
 import { FileStorageAdmission } from './files/file-admission.js';
 import { assertSupportedNotebookGitVersion } from './knowledge/notebook.js';
 import { loadRequestServingApis } from './llm/load-request-apis.js';
-import { OperationError } from './operation-error.js';
 import { unexpectedUnavailableOperations } from './operation-invocation.js';
 import { recordBootPolicySelfCheckDecisions } from './policy/permission-decisions.js';
 import { prepareDatabases } from './storage/boot-preparation.js';
@@ -339,16 +337,9 @@ function compose(): CoreComposition {
 
 /** Opens the listeners over the composed modules, then starts their background work. */
 async function serve(core: CoreComposition, server: CoreListeners): Promise<void> {
-  /** A damaged Workspace of one person keeps neither Core from starting nor that person from the others. */
-  const preparePersonalWorkspace = async (userId: string) => {
-    try {
-      await core.services.admission.readers.personalWorkspace?.(userId);
-    } catch (error) {
-      if (!(error instanceof OperationError) || error.code !== 'recovery_required') throw error;
-      logRedactedErrorCause('personal_workspace_damaged', error, { userId });
-    }
-  };
-  if (localUserId) await preparePersonalWorkspace(localUserId);
+  if (localUserId) {
+    await core.services.admission.readers.personalWorkspace?.(localUserId, 'boot');
+  }
   const serverMode = core.services.mode === 'server';
   if (serverMode) {
     const issued = await ensureServerBootstrapTokenForStartup({ dataRoot });
@@ -376,7 +367,9 @@ async function serve(core: CoreComposition, server: CoreListeners): Promise<void
           mode: 'server',
           openKitConfig: config(),
           currentOpenKitConfig: config,
-          onActiveUserSession: preparePersonalWorkspace,
+          onActiveUserSession: async (userId) => {
+            await core.services.admission.readers.personalWorkspace?.(userId, 'session');
+          },
         }
       )
     : undefined;

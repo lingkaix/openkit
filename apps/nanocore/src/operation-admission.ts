@@ -124,7 +124,10 @@ export interface AdmissionReaders {
   /** Checks that a coordinator's Goal is open and belongs to its Thread and Turn. */
   readonly coordinatorGoal?: (entry: CoordinatorEntry) => Promise<void>;
   /** Creates the person's own Workspace when it is missing, and returns its id. */
-  readonly personalWorkspace?: (userId: string) => Promise<string>;
+  readonly personalWorkspace?: (
+    userId: string,
+    entry?: 'runtime' | 'boot' | 'session'
+  ) => Promise<string>;
   /** Tells whether the administrator holds the credential or the identity of the first setup. */
   readonly bootstrapAuthority?: (
     actor: Actor

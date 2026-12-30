@@ -1,8 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import type { BootReadinessSnapshot } from '@openkit/app-api-schemas';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import { BootConfigError } from '../config/mode.js';
 import { OperationError } from '../operation-error-core.js';
 import type { WaitingResults } from '../runtime/turn-execution.js';
+import {
+  ControlStoreNoSpaceError,
+  isControlStoreUnavailableError,
+} from '../storage/control-store-errors.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 
 /** Closed safe storage refusal category exposed to authorized readiness/routes without raw errors. */
 export type ScopeFailureCategory =
@@ -11,7 +18,11 @@ export type ScopeFailureCategory =
   | 'unsupported'
   | 'unreadable'
   | 'full'
-  | 'migration-failed';
+  | 'migration-failed'
+  | 'unavailable';
+
+/** Closed checks that represent a true quarantined scope for retirement and cleanup views. */
+export type ScopeQuarantineCheck = 'layout' | 'database' | 'records' | 'recovery';
 
 /** Closed safe explanation kind for a held scope whose files stay preserved. */
 export type ScopeFailureDetail = 'unpublished-candidate-kept';
@@ -36,6 +47,128 @@ export interface ScopeAdmissionFailure {
 /** Boot steps that walk Workspaces and attribute a local failure to its Workspace. */
 export type BootWorkspaceWalkStage = 'assistant-turn-recovery' | 'worker-turn-recovery';
 
+const SCOPE_CATEGORY_DISPOSITION: Record<ScopeFailureCategory, 'unavailable' | 'quarantined'> = {
+  missing: 'quarantined',
+  corrupt: 'quarantined',
+  unsupported: 'quarantined',
+  unreadable: 'quarantined',
+  full: 'quarantined',
+  'migration-failed': 'quarantined',
+  unavailable: 'unavailable',
+};
+
+/** Derives the closed ScopeFailureCategory from a typed storage or boot cause without loading a native SQLite driver. */
+export function deriveScopeFailureCategory(cause: unknown): ScopeFailureCategory | undefined {
+  if (isControlStoreUnavailableError(cause)) return 'unavailable';
+  if (cause instanceof ControlStoreNoSpaceError) return 'full';
+  if (cause instanceof BootConfigError) {
+    if (
+      cause.code === 'policy_upgrade_required' ||
+      cause.code.startsWith('migration_unsupported_')
+    ) {
+      return 'unsupported';
+    }
+    if (cause.code === 'policy_head_missing') return 'corrupt';
+    return 'migration-failed';
+  }
+  if (cause instanceof ControlStoreWorkerError && cause.commit === 'not-committed') {
+    const stage = cause.diagnostic?.stage;
+    if (
+      cause.code === 'integrity' &&
+      (stage === undefined || stage === 'open' || stage === 'execute')
+    ) {
+      return 'corrupt';
+    }
+    if (stage !== undefined && stage !== 'open') return undefined;
+    switch (cause.code) {
+      case 'not-open':
+        return 'corrupt';
+      case 'owner-missing':
+        return 'missing';
+      case 'owner-unsupported':
+      case 'migration_unsupported_core':
+      case 'migration_unsupported_user':
+      case 'migration_unsupported_workspace':
+      case 'migration_unsupported_app':
+        return 'unsupported';
+      case 'migration_missing':
+      case 'migration_failed':
+        return 'migration-failed';
+      case 'no-space':
+        return 'full';
+      default:
+        return undefined;
+    }
+  }
+  if (cause instanceof OperationError) {
+    if (cause.storageCheck === 'workspace-identity-read') return 'corrupt';
+    return cause.cause !== undefined ? deriveScopeFailureCategory(cause.cause) : undefined;
+  }
+  return undefined;
+}
+
+/** Classifies an unrecorded failure observed during session start without mutating the registry. */
+export function classifyUnrecordedScopeFailure(
+  cause: unknown
+): 'damage' | 'unavailable' | 'unknown' {
+  const category = deriveScopeFailureCategory(cause);
+  if (category === undefined) return 'unknown';
+  return SCOPE_CATEGORY_DISPOSITION[category] === 'unavailable' ? 'unavailable' : 'damage';
+}
+
+/** Turns a recorded hold into its public refusal answer through an exhaustive category map. */
+export function scopeFailureError(failure: ScopeAdmissionFailure): OperationError {
+  const disposition =
+    failure.reasonCategory !== undefined
+      ? SCOPE_CATEGORY_DISPOSITION[failure.reasonCategory]
+      : 'quarantined';
+  const options = failure.cause !== undefined ? { cause: failure.cause } : undefined;
+  if (disposition === 'unavailable') {
+    return new OperationError(
+      'operation_storage_unavailable',
+      'Storage is busy. Inspect the original request outcome before retrying.',
+      503,
+      options
+    );
+  }
+  if (failure.detail === 'unpublished-candidate-kept') {
+    const message =
+      failure.reasonCategory === 'unsupported'
+        ? 'This Workspace could not be checked because it uses a newer storage format, and its files are kept. Ask an administrator to check storage readiness; your other Workspaces remain available.'
+        : 'This Workspace could not be checked and its files are kept. Ask an administrator to check storage readiness; your other Workspaces remain available.';
+    return new OperationError('recovery_required', message, 409, options);
+  }
+  return new OperationError(
+    'recovery_required',
+    `storage: ${failure.scope} ${failure.id} quarantined; check=${failure.check}; stage=scope-admission.`,
+    409,
+    options
+  );
+}
+
+/** Returns the failed check only for a real quarantine, never for unavailable, index, or retired. */
+export function scopeQuarantineCheck(
+  failure: ScopeAdmissionFailure | undefined
+): ScopeQuarantineCheck | null {
+  if (!failure) return null;
+  if (
+    failure.reasonCategory !== undefined &&
+    SCOPE_CATEGORY_DISPOSITION[failure.reasonCategory] === 'unavailable'
+  ) {
+    return null;
+  }
+  switch (failure.check) {
+    case 'layout':
+    case 'database':
+    case 'records':
+    case 'recovery':
+      return failure.check;
+    case 'index':
+    case 'retired':
+      return null;
+  }
+}
+
 // Boot and ordinary callers share refusal until restart or exact-target recovery revalidates authority.
 const scopeFailures = new Map<string, Map<string, ScopeAdmissionFailure>>();
 
@@ -48,7 +181,59 @@ export function refuseScope(dataRoot: string, failure: ScopeAdmissionFailure): v
     scopeFailures.set(root, failures);
   }
   const key = `${failure.scope}:${failure.id}:${failure.check === 'index' ? 'index' : 'authority'}`;
-  if (failure.check === 'retired' || !failures.has(key)) failures.set(key, failure);
+  if (failure.check === 'retired' || !failures.has(key)) {
+    const derivedCategory =
+      failure.reasonCategory === undefined &&
+      failure.check !== 'index' &&
+      failure.check !== 'retired'
+        ? deriveScopeFailureCategory(failure.cause)
+        : failure.reasonCategory;
+    failures.set(
+      key,
+      derivedCategory !== undefined && failure.reasonCategory === undefined
+        ? { ...failure, reasonCategory: derivedCategory }
+        : failure
+    );
+  }
+}
+
+/** Runs one named-scope boot step: skips an already-held scope, rethrows shutdown, and logs, records, and reports held on failure. */
+export async function runScopedBootStep(
+  input: {
+    readonly dataRoot: string;
+    readonly scope: ScopeAdmissionFailure['scope'];
+    readonly id: string;
+    readonly check: Exclude<ScopeAdmissionFailure['check'], 'index' | 'retired'>;
+    readonly stage?: BootWorkspaceWalkStage | undefined;
+    readonly logEvent: string;
+    readonly logContext?: Record<string, string | number | boolean | null> | undefined;
+    readonly shutdown?: AbortSignal | undefined;
+  },
+  step: () => Promise<void> | void
+): Promise<'completed' | 'held'> {
+  input.shutdown?.throwIfAborted();
+  if (!isScopeAdmitted(input.dataRoot, input.scope, input.id)) {
+    return 'held';
+  }
+  try {
+    await step();
+    return isScopeAdmitted(input.dataRoot, input.scope, input.id) ? 'completed' : 'held';
+  } catch (cause) {
+    input.shutdown?.throwIfAborted();
+    logRedactedErrorCause(
+      input.logEvent,
+      cause,
+      input.logContext ?? { scope: input.scope, id: input.id }
+    );
+    refuseScope(input.dataRoot, {
+      scope: input.scope,
+      id: input.id,
+      check: input.check,
+      ...(input.stage !== undefined ? { stage: input.stage } : {}),
+      cause,
+    });
+    return 'held';
+  }
 }
 
 /** Returns bounded, owner-authored diagnoses for the existing authorized readiness projection. */
@@ -135,12 +320,7 @@ export function assertScopeAdmitted(
           (failure) => failure.scope === scope && failure.id === id && failure.check !== 'index'
         )!
       : scopeFailures.get(resolve(dataRoot))!.get(`${scope}:${id}:authority`)!;
-    throw new OperationError(
-      'recovery_required',
-      `storage: ${scope} ${id} quarantined; check=${failure.check}; stage=scope-admission.`,
-      409,
-      failure.cause !== undefined ? { cause: failure.cause } : undefined
-    );
+    throw scopeFailureError(failure);
   }
 }
 
@@ -171,7 +351,12 @@ export function withScopeAdmissionReadiness(
             : '';
         return {
           code:
-            failure.check === 'index' ? 'storage.index-unavailable' : 'storage.scope-quarantined',
+            failure.check === 'index'
+              ? 'storage.index-unavailable'
+              : failure.reasonCategory !== undefined &&
+                  SCOPE_CATEGORY_DISPOSITION[failure.reasonCategory] === 'unavailable'
+                ? 'storage.scope-unavailable'
+                : 'storage.scope-quarantined',
           message: `${base}${explanation}`,
           blocks: [`${failure.scope}:${failure.id}${failure.check === 'index' ? ':index' : ''}`],
         };
