@@ -27,6 +27,7 @@ import {
 import type { CoreServices } from '../composition/core-module.js';
 import {
   createConfigOperationImplementations,
+  publishActiveWorkspaceConfigFromS2Storage,
   readConfigScopeTargetGenerationOffMain,
 } from '../config/config-operation-implementations.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
@@ -721,6 +722,61 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       applied.results.map((r) => r.revisionId)
     );
     expect(h.fixture.core.prepare(`SELECT 1 FROM permission_decisions`).all()).toHaveLength(2);
+  });
+
+  it('replaces and clears the default mount on publication and same-name Workspace refresh', async () => {
+    const h = await createOrderedPubHarness('server');
+    const { workspaceId, dataRoot, runtimeConfig } = h;
+    const refresh = await openRuntimeConfig({ dataRoot, hydrate: false });
+    const key: ConfigEntityKey = {
+      scopeKind: 'workspace',
+      ownerId: workspaceId,
+      kind: 'workspace.settings',
+      instanceId: 'default',
+    };
+    const targetGeneration = await readConfigScopeTargetGenerationOffMain(
+      dataRoot,
+      'workspace',
+      workspaceId
+    );
+    let expectedRevision: string | null = null;
+    for (const knowledgeBaseId of [allocateEntityId('kb'), allocateEntityId('kb'), undefined]) {
+      const knowledgeMounts = knowledgeBaseId
+        ? [
+            {
+              name: 'notes',
+              backend: 'local',
+              root: 'knowledge/notes',
+              default: true,
+              knowledgeBaseId,
+            },
+          ]
+        : undefined;
+      const input = await reviewSingle(h, {
+        key,
+        expectedReadSet: { expectedRevision, targetGeneration, dependencies: [] },
+        text: JSON.stringify({ schemaVersion: 2, knowledgeMounts }),
+        remove: false,
+        reason: 'Change the default mount',
+        requestId: randomUUID(),
+      });
+      const applied = await h.ops['config.apply'](
+        input,
+        h.makeContext({ kind: 'workspace', workspaceId })
+      );
+      expectedRevision = applied.revisionId;
+      await publishActiveWorkspaceConfigFromS2Storage(dataRoot, refresh, workspaceId);
+      for (const manager of [runtimeConfig, refresh]) {
+        const ws = manager
+          .current()
+          .workspaceConfigs.find((entry) => entry.workspaceId === workspaceId)?.config.workspace;
+        expect(ws?.name).toBe('Ordered Publication WS');
+        expect(ws?.knowledgeMounts?.find((mount) => mount.default)?.knowledgeBaseId).toBe(
+          knowledgeBaseId
+        );
+        expect.soft(ws?.defaultKnowledgeBaseId).toBe(knowledgeBaseId);
+      }
+    }
   });
 
   it('replays historical R1 after R2 committed without reinstalling R1 over R2 in live runtimeConfig, and survives 7-day receipt expiry/pruning while failing closed on tampered evidence', async () => {
