@@ -3576,8 +3576,8 @@ mod tests {
         let other = "sbxi_019af584-0000-7abc-8123-456789abcde0";
         let (deps, _rx) = test_deps(dir.path(), epoch);
         let store = &deps.receipts;
-        let spec = crate::contract::Contract::parse_sandbox_spec(&valid_sandbox_spec(epoch, inc))
-            .unwrap();
+        let spec =
+            crate::contract::Contract::parse_sandbox_spec(&valid_sandbox_spec(epoch, inc)).unwrap();
         let create = |generation| {
             ReceiptStore::create_key(
                 spec.create_request_id.clone(),
@@ -3643,7 +3643,10 @@ mod tests {
                     store.seed_admitted_for_test(&wrong).unwrap_err(),
                     "receipt key mismatch"
                 );
-                assert_eq!(GuardedMutation::readback(store, &wrong).unwrap_err(), mismatch);
+                assert_eq!(
+                    GuardedMutation::readback(store, &wrong).unwrap_err(),
+                    mismatch
+                );
             };
             check_mismatch();
             store.seed_settled_for_test(&key, settlement).unwrap();

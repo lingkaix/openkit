@@ -1027,7 +1027,11 @@ impl HostKernel {
         };
         let seq = self.next_inventory_seq;
         self.next_inventory_seq += 1;
-        let objects = self.objects.values().map(ManagedObject::to_status).collect();
+        let objects = self
+            .objects
+            .values()
+            .map(ManagedObject::to_status)
+            .collect();
         Some(HostObjectInventory {
             schema_version: crate::contract::Contract::OBJECT_SCHEMA_VERSION,
             session,
@@ -4479,7 +4483,10 @@ mod tests {
         let mut t = 2_000;
         while t < 60_000 {
             let actions = kernel.decide(KernelEvent::Tick, t);
-            assert!(actions.is_empty(), "offline review before deadline: {actions:?}");
+            assert!(
+                actions.is_empty(),
+                "offline review before deadline: {actions:?}"
+            );
             t += 2_000;
         }
         let actions = kernel.decide(KernelEvent::Tick, 60_000);

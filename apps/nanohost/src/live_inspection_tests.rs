@@ -109,27 +109,49 @@ fn native_session_with_slots(
                         if let Some(value) = configured {
                             admission["maxSandboxes"] = json!(value);
                         }
-                        let mut response = respond.send_response(http::Response::builder().status(200).header(crate::contract::NANOHOST_TRANSPORT_REVISION_HEADER, crate::contract::NANOHOST_TRANSPORT_REVISION.trim()).body(()).unwrap(), false).unwrap();
-                        response.send_data(bytes::Bytes::from(admission.to_string()), true).unwrap();
+                        let mut response = respond
+                            .send_response(
+                                http::Response::builder()
+                                    .status(200)
+                                    .header(
+                                        crate::contract::NANOHOST_TRANSPORT_REVISION_HEADER,
+                                        crate::contract::NANOHOST_TRANSPORT_REVISION.trim(),
+                                    )
+                                    .body(())
+                                    .unwrap(),
+                                false,
+                            )
+                            .unwrap();
+                        response
+                            .send_data(bytes::Bytes::from(admission.to_string()), true)
+                            .unwrap();
                     }
                     "/api/nanohost/transport/session/readiness" => {
                         let body: Value = serde_json::from_slice(&bytes).unwrap();
                         let sequence = body["hostSequence"].as_u64().expect("Host sequence");
                         assert!(sequence > 0);
-                        assert_eq!(body, json!({
-                            "physicalEpoch": EPOCH,
-                            "receiptStoreId": "b".repeat(64),
-                            "freshEmpty": true,
-                            "predecessorFenced": true,
-                            "ready": true,
-                            "deleteRepeat": true,
-                            "hostSequence": sequence,
-                            "slotCount": expected_slots,
-                            "machineMaxSandboxes": expected_ceiling,
-                            "liveSandboxes": [],
-                            "liveMounts": [],
-                        }));
-                        let mut response = respond.send_response(http::Response::builder().status(204).body(()).unwrap(), false).unwrap();
+                        assert_eq!(
+                            body,
+                            json!({
+                                "physicalEpoch": EPOCH,
+                                "receiptStoreId": "b".repeat(64),
+                                "freshEmpty": true,
+                                "predecessorFenced": true,
+                                "ready": true,
+                                "deleteRepeat": true,
+                                "hostSequence": sequence,
+                                "slotCount": expected_slots,
+                                "machineMaxSandboxes": expected_ceiling,
+                                "liveSandboxes": [],
+                                "liveMounts": [],
+                            })
+                        );
+                        let mut response = respond
+                            .send_response(
+                                http::Response::builder().status(204).body(()).unwrap(),
+                                false,
+                            )
+                            .unwrap();
                         readiness_sent.unwrap().send(()).unwrap();
                         if ack_finished.unwrap().await.is_ok() {
                             response.send_data(bytes::Bytes::new(), true).unwrap();

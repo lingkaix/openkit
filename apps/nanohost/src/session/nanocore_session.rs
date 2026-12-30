@@ -5738,7 +5738,14 @@ mod tests {
 
     #[tokio::test]
     async fn wp5_r8_rejects_missing_duplicate_or_invalid_image_build_input_headers() {
-        for case in ["missing", "duplicate", "invalid", "truncated", "wrong-bytes", "utf8"] {
+        for case in [
+            "missing",
+            "duplicate",
+            "invalid",
+            "truncated",
+            "wrong-bytes",
+            "utf8",
+        ] {
             let (client_io, server_io) = tokio::io::duplex(4096);
             let (sender, connection) = h2::client::handshake(client_io)
                 .await
@@ -5821,7 +5828,10 @@ mod tests {
             )
             .await;
             match case {
-                "wrong-bytes" => assert_eq!(result, Err("image.build input body digest or length mismatch")),
+                "wrong-bytes" => assert_eq!(
+                    result,
+                    Err("image.build input body digest or length mismatch")
+                ),
                 "utf8" => assert_eq!(result, Err("image.build input UTF-8 invalid")),
                 _ => assert!(result.is_err(), "{case} image build input was accepted"),
             }

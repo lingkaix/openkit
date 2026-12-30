@@ -88,11 +88,19 @@ async fn missing_store_identity_with_external_history_refuses_a_new_instance() {
             .unwrap();
         } else {
             let store = crate::durable_store::tests::test_store(&volumes);
-            crate::durable_store::tests::stored_association(&store, "storage-one", "sandbox-one", 1);
+            crate::durable_store::tests::stored_association(
+                &store,
+                "storage-one",
+                "sandbox-one",
+                1,
+            );
         }
         let identity = receipts.join(".store-identity.json");
         fs::remove_file(&identity).unwrap();
-        assert!(open().is_err(), "{name} history must prevent a fresh identity");
+        assert!(
+            open().is_err(),
+            "{name} history must prevent a fresh identity"
+        );
         assert!(!identity.exists());
         if fenced {
             crate::epoch_runtime::clear_fence_started_at(&inputs.rebuild_marker).unwrap();
@@ -178,7 +186,12 @@ async fn interrupted_or_unreadable_receipt_is_unknown_after_writer_restart() {
         if staged {
             fs::rename(committed, receipts.join(format!(".{request_id}.tmp"))).unwrap();
         } else {
-            OpenOptions::new().write(true).open(committed).unwrap().set_len(0).unwrap();
+            OpenOptions::new()
+                .write(true)
+                .open(committed)
+                .unwrap()
+                .set_len(0)
+                .unwrap();
         }
 
         let recovered = SharedReceiptStore::try_new(open().unwrap()).unwrap();

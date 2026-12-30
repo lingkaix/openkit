@@ -4398,7 +4398,10 @@ mod tests {
             crate::epoch_runtime::EpochCoordinator::collection_fixture(&root.0);
         coordinator.fixture_invalidation_reports(&root.0);
         let mut peer = CorePeer::start(|seen, earlier| {
-            let prior = earlier.iter().filter(|entry| entry.path == seen.path).count();
+            let prior = earlier
+                .iter()
+                .filter(|entry| entry.path == seen.path)
+                .count();
             match prior {
                 0 => exchange(seen, 2, &[]),
                 1 => exchange(seen, 1, &[b3_acquire()]),
