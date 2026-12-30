@@ -356,6 +356,7 @@ function WorkspaceLifecycleSection({
             {canManage ? (
               <ReopenWorkspaceDialog
                 key={`reopen-archiving:${workspace.id}`}
+                archiving
                 disconnected={disconnected}
                 onReopened={() => setArchivingWorkspaceId(null)}
                 triggerLabel="Reopen Workspace"
@@ -508,7 +509,11 @@ function ArchiveWorkspaceDialog({
     }
   }
 
-  function sendArchive(requestId: string, confirmCascadeDigest: string | undefined) {
+  function sendArchive(
+    requestId: string,
+    confirmCascadeDigest: string | undefined,
+    refreshOnError = false
+  ) {
     if (submitInFlight.current) return;
     submitInFlight.current = true;
     setDigestChanged(false);
@@ -543,7 +548,9 @@ function ArchiveWorkspaceDialog({
             setDigestChanged(true);
             archiveWorkspace.reset();
             void archivePreview.refetch();
+            return;
           }
+          if (refreshOnError) void refreshLifecycleState();
         },
         onSettled: () => {
           submitInFlight.current = false;
@@ -561,8 +568,7 @@ function ArchiveWorkspaceDialog({
 
   function checkAfterUnknown() {
     if (disconnected || archiveWorkspace.isPending || !pendingRequestId) return;
-    void refreshLifecycleState();
-    sendArchive(pendingRequestId, archiveWorkspace.variables?.confirmCascadeDigest);
+    sendArchive(pendingRequestId, archiveWorkspace.variables?.confirmCascadeDigest, true);
   }
 
   return (
@@ -634,11 +640,13 @@ function ArchiveWorkspaceDialog({
 
 /** Shared confirmation dialog for reopening an archived or archiving Workspace. */
 export function ReopenWorkspaceDialog({
+  archiving = false,
   disconnected,
   onReopened,
   triggerLabel = 'Reopen Workspace',
   workspace,
 }: {
+  archiving?: boolean;
   disconnected: boolean;
   onReopened?: () => void;
   triggerLabel?: string;
@@ -646,8 +654,12 @@ export function ReopenWorkspaceDialog({
 }) {
   const [open, setOpen] = useState(false);
   const submitInFlight = useRef(false);
+  const reopenable = workspace.status === 'archived' || archiving;
   const unarchiveWorkspace = useUnarchiveWorkspace(workspace.id);
-  const sharedUnarchive = useSharedUnarchiveWorkspaceState(workspace.id, workspace.status);
+  const sharedUnarchive = useSharedUnarchiveWorkspaceState(
+    workspace.id,
+    reopenable ? 'archived' : 'active'
+  );
   const refreshLifecycleState = useRefreshWorkspaceLifecycleState(workspace.id);
   const reopenPreview = useCascadePreview(
     { workspaceId: workspace.id, action: 'workspace.archive' },
@@ -668,11 +680,11 @@ export function ReopenWorkspaceDialog({
   const confirmDisabled = disconnected || isPending || unknownOutcome;
 
   useEffect(() => {
-    if (workspace.status === 'active' && open) {
+    if (!reopenable && open) {
       onReopened?.();
       setOpen(false);
     }
-  }, [onReopened, open, workspace.status]);
+  }, [onReopened, open, reopenable]);
 
   function changeOpen(next: boolean) {
     if (!next && isPending) return;
@@ -682,7 +694,7 @@ export function ReopenWorkspaceDialog({
     }
   }
 
-  function sendReopen(requestId: string) {
+  function sendReopen(requestId: string, refreshOnError = false) {
     if (submitInFlight.current) return;
     submitInFlight.current = true;
     unarchiveWorkspace.mutate(
@@ -691,6 +703,9 @@ export function ReopenWorkspaceDialog({
         onSuccess: () => {
           onReopened?.();
           setOpen(false);
+        },
+        onError: () => {
+          if (refreshOnError) void refreshLifecycleState();
         },
         onSettled: () => {
           submitInFlight.current = false;
@@ -706,8 +721,7 @@ export function ReopenWorkspaceDialog({
 
   function checkAfterUnknown() {
     if (disconnected || isPending || !unknownRequestId) return;
-    void refreshLifecycleState();
-    sendReopen(unknownRequestId);
+    sendReopen(unknownRequestId, true);
   }
 
   const automationLine =
