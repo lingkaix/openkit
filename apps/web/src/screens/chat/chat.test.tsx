@@ -7474,10 +7474,8 @@ describe('Archived Workspace conversation composer', () => {
     };
     const submit = vi.fn();
     const client = makeClient({
-      'conversation.navigation': vi.fn().mockResolvedValue({
-        items: [{ thread: THREAD, activity: 'chat' }],
-      }),
       'conversation.submit': submit,
+      'thread.list': vi.fn().mockResolvedValue({ items: [THREAD] }),
       'workspace.list': vi.fn().mockResolvedValue({
         items: [
           {
@@ -7500,7 +7498,8 @@ describe('Archived Workspace conversation composer', () => {
     expect(starterInput).toHaveAttribute('placeholder', 'This Workspace is archived, read only.');
     expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled();
 
-    const recentButton = await screen.findByRole('button', { name: 'Competitive teardown' });
+    const main = await screen.findByRole('main', { name: 'Workspace' });
+    const recentButton = await within(main).findByRole('button', { name: 'Competitive teardown' });
     await user.click(recentButton);
     expect(
       await screen.findByRole('heading', { name: 'Competitive teardown' })
