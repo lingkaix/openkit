@@ -1,3 +1,8 @@
+import { ListHumanAttentionResponseSchema } from '@openkit/app-api-schemas';
+import { screen } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import { ITEM, MINUTE, renderStream, SERVER, THREAD, TURN, WS } from './__fixtures__/clock';
+
 function attention() {
   return ListHumanAttentionResponseSchema.parse({
     items: [
@@ -24,10 +29,14 @@ function attention() {
   });
 }
 
+function renderWithAttention(samples: readonly (string | null)[]) {
+  return renderStream(samples, undefined, attention);
+}
+
 describe('server clock correction', () => {
   it('keeps a 40-minute command and a 10-minute age when the client clock is ahead', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(SERVER + 5 * MINUTE);
-    renderStream([new Date(SERVER).toISOString()]);
+    renderWithAttention([new Date(SERVER).toISOString()]);
 
     expect(await screen.findByText('Running a command · 40 min')).toBeInTheDocument();
     const age = screen.getByText('10 min ago');
@@ -41,7 +50,7 @@ describe('server clock correction', () => {
 
   it('keeps a 40-minute command and a 10-minute age when the client clock is behind', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(SERVER - 5 * MINUTE);
-    renderStream([new Date(SERVER).toISOString()]);
+    renderWithAttention([new Date(SERVER).toISOString()]);
 
     expect(await screen.findByText('Running a command · 40 min')).toBeInTheDocument();
     expect(screen.getByText('10 min ago')).toBeInTheDocument();
@@ -51,7 +60,7 @@ describe('server clock correction', () => {
 
   it('keeps the client clock when the dashboard has no server time sample', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(SERVER + 5 * MINUTE);
-    renderStream([null]);
+    renderWithAttention([null]);
 
     expect(await screen.findByText('Running a command · 45 min')).toBeInTheDocument();
     expect(screen.getByText('15 min ago')).toBeInTheDocument();
@@ -61,7 +70,7 @@ describe('server clock correction', () => {
 
   it('follows the fresh sample when a later admitted read has a different server clock', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(SERVER + 5 * MINUTE);
-    const view = renderStream([
+    const view = renderWithAttention([
       new Date(SERVER).toISOString(),
       new Date(SERVER + 5 * MINUTE).toISOString(),
     ]);

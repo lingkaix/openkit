@@ -1,5 +1,22 @@
+import { ItemSchema } from '@openkit/protocol';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { useState } from 'react';
+import { describe, expect, it } from 'vitest';
 import { ThreadStream } from '../ThreadStream';
+import {
+  dashboard,
+  dto,
+  id,
+  narrativeRun,
+  page,
+  record,
+  renderStream,
+  THREAD,
+  TURN,
+  transport,
+  WS,
+} from './__fixtures__/interval';
 import { useRunItemWindow } from './use-timeline-window';
 
 const LATER = id('tu', 2);
@@ -57,15 +74,15 @@ function EarlierThenCurrent() {
 describe('TWPAB current-source regression oracles', () => {
   it('S1: current null digest from the real step read cannot inherit an older window retry', async () => {
     const user = userEvent.setup();
-    const current = run();
+    const current = narrativeRun();
     current.statistics.steps = 2;
     current.statistics.failedStepCount = 1;
     const fixture = transport({
       runs: page([current]),
-      olderItems: page([], [dto(olderFirst, SAME)], 'items'),
+      pages: { 'older-step-page': page([], [dto(olderFirst, SAME)], 'items') },
       currentItems: page([], [dto(first, null), dto(second, SAME)], 'items'),
     });
-    renderSubject(fixture.client, <EarlierThenCurrent />);
+    renderStream(fixture.client, <EarlierThenCurrent />);
     const open = screen.getByRole('button', { name: 'Open current admitted window' });
     await waitFor(() => expect(open).toBeEnabled());
     await user.click(open);
@@ -114,10 +131,12 @@ describe('TWPAB current-source regression oracles', () => {
       steps: 2,
     };
     const fixture = transport({
-      runs: page([{ ...run(), planSegments: { segments: [interval], coverage: 'partial' } }]),
+      runs: page([
+        { ...narrativeRun(), planSegments: { segments: [interval], coverage: 'partial' } },
+      ]),
       currentItems: page([], [dto(reviewed, null, 2), dto(laterExport, null, 8)], 'items'),
     });
-    renderSubject(fixture.client, <ThreadStream workspaceId={WS} threadId={THREAD} />);
+    renderStream(fixture.client);
     await screen.findByText('Current admitted request');
     const planList = () => screen.getByRole('list', { name: 'Plan progress' });
     await within(planList()).findByRole('button', { name: 'Review entries · 2 steps' });
@@ -137,7 +156,7 @@ describe('TWPAB current-source regression oracles', () => {
   it('S2b: a historical failed run uses its own owner presentation with a latest-only dashboard', async () => {
     const summary = 'The earlier run could not complete its system operation.';
     const earlier = {
-      ...run(),
+      ...narrativeRun(),
       status: 'failed',
       error: {
         code: 'worker_governance_turn_failed',
@@ -157,10 +176,10 @@ describe('TWPAB current-source regression oracles', () => {
       },
     };
     const fixture = transport({
-      runs: page([earlier, run(LATER, [laterAnswer])]),
+      runs: page([earlier, narrativeRun(LATER, [laterAnswer])]),
       dashboard: dashboard(LATER),
     });
-    renderSubject(fixture.client, <ThreadStream workspaceId={WS} threadId={THREAD} />);
+    renderStream(fixture.client);
     await screen.findByText('Later completed answer');
     const text = await screen.findByText(summary);
     const entry = text.closest<HTMLElement>(`[data-timeline-entry="${TURN}"]`)!;

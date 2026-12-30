@@ -1,3 +1,17 @@
+import { act, fireEvent, waitFor, within } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import {
+  id,
+  page,
+  renderStream,
+  run,
+  segment,
+  step,
+  THREAD,
+  transport,
+  WS,
+} from './__fixtures__/interval';
+
 /** Let admitted effects replace transient DOM before exercising a live keyboard disclosure. */
 async function settleStream(container: HTMLElement, interval: string) {
   await within(container).findByText('Current admitted request');
@@ -71,12 +85,14 @@ function olderIntervalFixture(frameCursor: boolean, positionedNarrative: boolean
   );
   const earlier = step(2, 'Earlier canonical member', 3);
   return {
-    ...transport(
+    ...transport({
       runs,
-      page([], later, 'items', { before: 'earlier-steps' }),
-      page([], [earlier], 'items', { after: 'later-steps' }),
-      page(older)
-    ),
+      currentItems: page([], later, 'items', { before: 'earlier-steps' }),
+      pages: {
+        'earlier-steps': page([], [earlier], 'items', { after: 'later-steps' }),
+        'earlier-runs': page(older),
+      },
+    }),
     earlier,
   };
 }
@@ -111,10 +127,10 @@ describe('TW-INTERVAL independent ownership and cursor regressions', () => {
     const interval = 'Independent interval · 1 steps';
     const member = step(2, 'Shared canonical member', 3);
     const make = () =>
-      transport(
-        page([run([segment('independent', 'Independent interval', 2, 7, 1)], 'complete')]),
-        page([], [member], 'items')
-      );
+      transport({
+        runs: page([run([segment('independent', 'Independent interval', 2, 7, 1)], 'complete')]),
+        currentItems: page([], [member], 'items'),
+      });
     const first = renderStream(make().client);
     await settleStream(first.container, interval);
     await openInterval(first.container, interval);

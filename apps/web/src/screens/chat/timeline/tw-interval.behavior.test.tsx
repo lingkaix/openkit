@@ -1,3 +1,7 @@
+import { fireEvent, screen, waitFor } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import { page, renderStream, run, segment, step, transport } from './__fixtures__/interval';
+
 function members(stepId: string) {
   const segment = document.querySelector<HTMLElement>(`[data-plan-segment="${stepId}"]`);
   if (!segment) throw new Error(`Missing interval ${stepId}`);
@@ -14,10 +18,10 @@ describe('finished plan intervals use firstPublicationSequence', () => {
     const first = step(2, 'First call', 3);
     const preview = step(3, 'Previewed step', 5, true);
     const outside = step(4, 'Outside call', 12);
-    const fixture = transport(
-      page([run([segment('collect', 'Collect quotes', 2, 7, 2)], 'complete')]),
-      page([], [first, preview, outside], 'items')
-    );
+    const fixture = transport({
+      runs: page([run([segment('collect', 'Collect quotes', 2, 7, 2)], 'complete')]),
+      currentItems: page([], [first, preview, outside], 'items'),
+    });
     renderStream(fixture.client);
     await screen.findByText('Current admitted request');
     await screen.findByRole('button', { name: 'Collect quotes · 2 steps' });
@@ -36,8 +40,8 @@ describe('finished plan intervals use firstPublicationSequence', () => {
   it('keeps a revised item at its first position', async () => {
     const revised = step(2, 'Revised formatter', 4);
     const shipped = step(3, 'Ship the note', 9);
-    const fixture = transport(
-      page([
+    const fixture = transport({
+      runs: page([
         run(
           [
             segment('format', 'Format notes', 2, 7, 1),
@@ -46,8 +50,8 @@ describe('finished plan intervals use firstPublicationSequence', () => {
           'complete'
         ),
       ]),
-      page([], [revised, shipped], 'items')
-    );
+      currentItems: page([], [revised, shipped], 'items'),
+    });
     renderStream(fixture.client);
     await screen.findByText('Current admitted request');
     await screen.findByRole('button', { name: 'Format notes · 1 steps' });
@@ -67,10 +71,10 @@ describe('finished plan intervals use firstPublicationSequence', () => {
   it('excludes a null position and keeps the server count with the partial note', async () => {
     const placed = step(2, 'Placed call', 4);
     const unplaced = step(3, 'Unplaced call', null);
-    const fixture = transport(
-      page([run([segment('place', 'Place calls', 2, 7, 2)], 'complete')]),
-      page([], [placed, unplaced], 'items')
-    );
+    const fixture = transport({
+      runs: page([run([segment('place', 'Place calls', 2, 7, 2)], 'complete')]),
+      currentItems: page([], [placed, unplaced], 'items'),
+    });
     renderStream(fixture.client);
     await screen.findByText('Current admitted request');
     await screen.findByRole('button', { name: 'Place calls · 2 steps' });
@@ -89,7 +93,7 @@ describe('finished plan intervals use firstPublicationSequence', () => {
     const runs = page([run([segment('walk', 'Walk the log', 2, 20, 1)], 'complete')]);
     const steps = page([], [visible], 'items', { after: 'later-steps' });
     const later = page([], [visible], 'items');
-    const fixture = transport(runs, steps, later);
+    const fixture = transport({ runs, currentItems: steps, pages: { 'later-steps': later } });
     renderStream(fixture.client);
     await screen.findByText('Current admitted request');
     await screen.findByRole('button', { name: 'Walk the log · 1 steps' });
