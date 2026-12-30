@@ -4,7 +4,7 @@
  */
 
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
-import { join, posix, relative } from 'node:path';
+import { basename, dirname, join, posix, relative, sep } from 'node:path';
 
 const FORBIDDEN_DIRECTORIES = new Set([
   '__fixtures__',
@@ -27,7 +27,19 @@ function normalizeRelativePath(root, target) {
   return relative(root, target).split('\\').join(posix.sep);
 }
 
-function readOpenKitPackageName(packageRoot) {
+function isWithinRoot(root, candidate) {
+  return candidate === root || candidate.startsWith(`${root}${sep}`);
+}
+
+function collectOpenKitDependencySpecifiers(record, required, target) {
+  if (!record || typeof record !== 'object') return;
+  for (const name of Object.keys(record)) {
+    if (!name.startsWith('@openkit/')) continue;
+    target.set(name, required || target.get(name) === true);
+  }
+}
+
+function readOpenKitPackageManifest(packageRoot) {
   const manifestPath = join(packageRoot, 'package.json');
   if (!existsSync(manifestPath)) {
     throw new Error(`Deployed OpenKit package root is missing package.json: ${packageRoot}`);
@@ -36,7 +48,24 @@ function readOpenKitPackageName(packageRoot) {
   if (typeof manifest.name !== 'string' || !manifest.name.startsWith('@openkit/')) {
     throw new Error(`Deployed package root is not an @openkit/* package: ${packageRoot}`);
   }
-  return manifest.name;
+  const dependencies = new Map();
+  collectOpenKitDependencySpecifiers(manifest.dependencies, true, dependencies);
+  collectOpenKitDependencySpecifiers(manifest.optionalDependencies, false, dependencies);
+  collectOpenKitDependencySpecifiers(manifest.peerDependencies, false, dependencies);
+  return { packageName: manifest.name, dependencies };
+}
+
+function resolveOpenKitDependency(canonicalDeployedRoot, packageRoot, dependencyName) {
+  let current = packageRoot;
+  while (isWithinRoot(canonicalDeployedRoot, current)) {
+    const candidate = join(current, 'node_modules', dependencyName);
+    if (existsSync(candidate)) return candidate;
+    if (current === canonicalDeployedRoot) break;
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return null;
 }
 
 function inspectPackageFiles(packageRoot, packageName, currentDir, violations) {
@@ -63,17 +92,46 @@ function inspectPackageFiles(packageRoot, packageName, currentDir, violations) {
   }
 }
 
-function collectOpenKitPackages(rootDir, visited, packages) {
+function collectOpenKitPackages(canonicalDeployedRoot, rootDir, visited, packages) {
   const canonicalRoot = realpathSync(rootDir);
   if (visited.has(canonicalRoot)) return;
   visited.add(canonicalRoot);
-  const packageName = readOpenKitPackageName(canonicalRoot);
+  const { packageName, dependencies } = readOpenKitPackageManifest(canonicalRoot);
   packages.push({ packageName, packageRoot: canonicalRoot });
-  const scopedModulesDir = join(canonicalRoot, 'node_modules', '@openkit');
-  if (!existsSync(scopedModulesDir)) return;
-  for (const entry of readdirSync(scopedModulesDir, { withFileTypes: true })) {
-    if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-    collectOpenKitPackages(join(scopedModulesDir, entry.name), visited, packages);
+
+  for (const [dependencyName, required] of dependencies) {
+    const resolved = resolveOpenKitDependency(canonicalDeployedRoot, canonicalRoot, dependencyName);
+    if (resolved === null) {
+      if (required) {
+        throw new Error(
+          `Unable to resolve installed OpenKit dependency ${dependencyName} from ${packageName} (${canonicalRoot})`
+        );
+      }
+      continue;
+    }
+    collectOpenKitPackages(canonicalDeployedRoot, resolved, visited, packages);
+  }
+
+  const scopedDirs = [join(canonicalRoot, 'node_modules', '@openkit')];
+  const parentDir = dirname(canonicalRoot);
+  if (
+    isWithinRoot(canonicalDeployedRoot, parentDir) &&
+    basename(parentDir) === '@openkit' &&
+    basename(dirname(parentDir)) === 'node_modules'
+  ) {
+    scopedDirs.push(parentDir);
+  }
+  for (const scopedModulesDir of scopedDirs) {
+    if (!existsSync(scopedModulesDir)) continue;
+    for (const entry of readdirSync(scopedModulesDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      collectOpenKitPackages(
+        canonicalDeployedRoot,
+        join(scopedModulesDir, entry.name),
+        visited,
+        packages
+      );
+    }
   }
 }
 
@@ -85,14 +143,27 @@ if (roots.length === 0) {
   process.exit(1);
 }
 
-const visited = new Set();
+const inspectedRoots = new Set();
 const packages = [];
 for (const root of roots) {
   if (!existsSync(root)) {
     process.stderr.write(`Deployed OpenKit package root does not exist: ${root}\n`);
     process.exit(1);
   }
-  collectOpenKitPackages(root, visited, packages);
+  const canonicalDeployedRoot = realpathSync(root);
+  const visitedInDeploy = new Set();
+  const discoveredInDeploy = [];
+  collectOpenKitPackages(
+    canonicalDeployedRoot,
+    canonicalDeployedRoot,
+    visitedInDeploy,
+    discoveredInDeploy
+  );
+  for (const item of discoveredInDeploy) {
+    if (inspectedRoots.has(item.packageRoot)) continue;
+    inspectedRoots.add(item.packageRoot);
+    packages.push(item);
+  }
 }
 
 const violations = [];
