@@ -70,7 +70,12 @@ export interface ResolvedConfigScopeAuthority {
 export type ConfigScopeAuthorityDecision =
   | {
       readonly allowed: true;
-      readonly targetKind: 'server' | 'user';
+      readonly targetKind: 'server';
+      readonly authority: AdmittedConfigAuthority;
+    }
+  | {
+      readonly allowed: true;
+      readonly targetKind: 'user';
       readonly authority: AdmittedConfigAuthority;
     }
   | {
