@@ -101,6 +101,7 @@ it('A-STO-15: closes the Workspace and its apps clean, also a cold one, and lets
       closed.prepare(`SELECT name FROM sqlite_master WHERE name = 'kept'`).get()
     ).toBeDefined();
     closed.close();
+    // [C-PM1]
     calls = [read(workspace()), read(app())];
     for (const call of calls) expect(await stillWaits(call)).toBe(true);
   });

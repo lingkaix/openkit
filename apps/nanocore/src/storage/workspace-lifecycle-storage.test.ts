@@ -552,6 +552,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       kind: 'registry',
       workspaceId: stagedReserved.value.workspaceId,
     });
+    // [C-PM2]
     expect(stagedAfter).toMatchObject({
       kind: 'registry',
       record: {
@@ -573,6 +574,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       kind: 'registry',
       workspaceId: unstagedReserved.value.workspaceId,
     });
+    // [C-W3]
     expect(unstagedAfter).toMatchObject({
       kind: 'registry',
       record: {

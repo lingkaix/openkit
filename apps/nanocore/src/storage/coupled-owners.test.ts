@@ -226,6 +226,7 @@ function stored() {
 
 it('loses a Host and what runs on it in one transaction, each under its own owner', () => {
   loseHost({ sandbox: 'lost' });
+  // [C-S3]
   expect(stored()).toEqual({
     host: 'Unreachable',
     sandbox: 'lost',

@@ -544,6 +544,7 @@ describe('Core startup migrates archiving and archived Workspace databases (spri
         owner.session
       )
     ).id as string;
+    // [C-W9]
     expect(newThreadId).toBeTruthy();
 
     await core.stop();
@@ -846,6 +847,7 @@ describe('Core startup migrates archiving and archived Workspace databases (spri
     cleanupPaths.push(isolatedDir);
     const isolatedCopy = join(isolatedDir, 'w2-returned.sqlite');
     copyFileSync(returnedDbPath, isolatedCopy);
+    // [C-W2]
     expect(startupEvidence(isolatedCopy, workspaceId, owner.userId, true)).toEqual(originalPolicy);
     const afterUpgrade = readWorkspaceMigrationState(isolatedCopy);
     expect(afterUpgrade.migrationCount).toBe(WORKSPACE_JOURNAL.entries.length);

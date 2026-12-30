@@ -113,6 +113,7 @@ it('the first T1 claims a late-bound Agent, freezes its identity and releases on
   const { scope, turn, agent } = await setup();
   await createTurn(scope, { turn, preview: 'queue', start: false });
   await recordTurn(scope, turn.id, { start: true, facts: { agentId: 'writer' } });
+  // [C-T1, C-PM7]
   expect(agent()).toMatchObject({ state: 'Active', active_turn_id: turn.id, revision: 1 });
   await expect(recordTurn(scope, turn.id, { facts: { agentId: 'another' } })).rejects.toMatchObject(
     { code: 'conflict' }
@@ -188,6 +189,7 @@ it('A1 stops an idle Agent without rewriting a repeated stop', async () => {
   seed('Active');
   stop();
   stop();
+  // [C-A1]
   expect(agent()).toMatchObject({ state: 'Stopped', revision: 10, active_turn_id: null });
 });
 
@@ -195,6 +197,7 @@ it('A2 and A3 cancel the exact running Turn and settle the claim in one commit',
   const { scope, turn, agent, stop } = await setup();
   await createTurn(scope, { turn: { ...turn, agentId: 'writer' }, preview: 'run', start: true });
   stop();
+  // [C-A2]
   expect(agent()).toMatchObject({ state: 'Stopped', revision: 3, active_turn_id: null });
   expect(await getTurn(scope, turn.id)).toMatchObject({ status: 'cancelled' });
 });
@@ -207,6 +210,7 @@ it('A3 settles a stopping Agent in the same write as its Turn', async () => {
     outcome: 'failed',
     error: { code: 'worker_error', message: 'Worker stopped.' },
   });
+  // [C-A3]
   expect(agent()).toMatchObject({ state: 'Stopped', revision: 10, active_turn_id: null });
 });
 
@@ -248,6 +252,7 @@ it('A4 starts an idle retained Chat Agent once, checks current visibility on rep
   const expected = { scopeKey, state: 'Active', revision: 10 };
   expect((await start()).value).toEqual(expected);
   expect((await start()).value).toEqual(expected);
+  // [C-A4]
   expect(agent()).toMatchObject({ state: 'Active', revision: 10, active_turn_id: null });
   expect(revision()).toBe(before);
   expect(

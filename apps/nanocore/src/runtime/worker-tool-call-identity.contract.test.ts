@@ -103,6 +103,7 @@ it('A-FLT-60: a repeat of a call that has not ended reports an unknown outcome a
   const input = reportOf(worker);
   const first = useTool(worker, SUBMIT, input, 5);
   await asked;
+  // [C-P3, C-PM8, C-G2, C-D5]
   expect(await useTool(worker, SUBMIT, reversed(input), 5)).toMatchObject({
     code: 'outcome_unknown',
   });

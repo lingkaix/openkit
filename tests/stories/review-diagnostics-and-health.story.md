@@ -16,7 +16,8 @@ requires_real_codex: false
 anchors:
   - A-DOC-15
   - A-WRK-29
-  - unresolved:docs/core/evidence.md
+  - A-VLT-6
+  - C-H2
 ---
 
 ## Intent

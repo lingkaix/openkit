@@ -912,6 +912,7 @@ it('Goal-boundary early G6_ path (stopGoal) with real completion history omits s
     { workspaceId, threadId: cleanCompletion.threadId, goalId: cleanCompletion.goalId },
     { caller: cleanCompletion.caller, outputThreadId: null, toModel: false }
   );
+  // [C-G5_]
   expect(cleanView.goal?.stopping).toBeNull();
   expect(cleanView.goal?.disposition).toMatchObject({
     kind: 'accepted',

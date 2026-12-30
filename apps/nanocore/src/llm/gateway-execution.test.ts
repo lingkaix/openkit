@@ -718,6 +718,7 @@ it.each([402, 404])(
       });
       if (committed) await expect(run).rejects.toMatchObject({ failure });
       else await expect(run).resolves.toBe('answer');
+      // [C-P4]
       expect(attempts).toEqual(committed ? ['primary'] : ['primary', 'backup']);
     }
   }

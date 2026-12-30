@@ -635,6 +635,7 @@ describe('Gate public operation contract on the one off-Main shape', () => {
       THREAD_ID,
       fixture.turnId
     );
+    // [C-T4]
     expect(waitingTurn?.status).toBe('Waiting');
     expect(waitingTurn?.revision).toBe(2);
     expect(waitingTurn?.record.waitingGateId).toBe(approvalId);
@@ -658,6 +659,7 @@ describe('Gate public operation contract on the one off-Main shape', () => {
     expect(approveRes.json.resolvedAt).not.toBeNull();
 
     const decidedGate = await getGate(fixture.dataRoot, fixture.target, approvalId, OWNER_CALLER);
+    // [C-G_1]
     expect(decidedGate?.state).toBe('resolved');
     expect(decidedGate?.resolution).toBe('granted');
     expect(decidedGate?.claim).toBe('finished');
@@ -670,6 +672,7 @@ describe('Gate public operation contract on the one off-Main shape', () => {
       THREAD_ID,
       fixture.turnId
     );
+    // [C-T5]
     expect(resumedTurn?.status).toBe('Queued');
     expect(resumedTurn?.revision).toBe(3);
     expect(resumedTurn?.record.waitingGateId).toBeUndefined();
@@ -773,6 +776,7 @@ describe('Gate public operation contract on the one off-Main shape', () => {
         decision: 'denied',
       },
     });
+    // [C-G_2]
     expect(adminDeny.status).toBe(200);
     expect(adminDeny.json.status).toBe('denied');
     expect(
@@ -996,6 +1000,7 @@ describe('Gate public operation contract on the one off-Main shape', () => {
       expectedTurnRevision: 2,
       now: relativeIso(120_000, baseMs),
     });
+    // [C-T6]
     expect(expired.state).toBe('ended');
     expect(expired.ending).toBe('invalidated');
     const listed = await listGates(fixture.dataRoot, fixture.target, WORKSPACE_ID, OWNER_CALLER, {
@@ -3769,6 +3774,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         identity_json: string;
         read_metadata_json: string;
       }>;
+      // [C-I1]
       expect(
         itemARevs.map((r) => ({ revision: r.revision, is_current: r.is_current, status: r.status }))
       ).toEqual([
@@ -3813,6 +3819,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         identity_json: string;
         read_metadata_json: string;
       }>;
+      // [C-I2]
       expect(
         itemBRevs.map((r) => ({ revision: r.revision, is_current: r.is_current, status: r.status }))
       ).toEqual([

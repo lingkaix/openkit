@@ -127,6 +127,7 @@ describe('a Turn starts under the current Policy', () => {
     const endedDirect = await endOfTask(core, host, directTask, owner);
     const endedPlanned = await endOfTask(core, host, plannedTask, owner);
 
+    // [C-G4]
     expect(host.turns).toHaveLength(0);
     expect(host.commands).toHaveLength(0);
     expect(host.given).toHaveLength(0);

@@ -176,7 +176,7 @@ describe('the Coordinator of a Goal', () => {
       parentThreadId: goal.address.threadId,
       visibility: 'workspace',
     });
-    // Nobody can give more work to a Goal that has ended.
+    // Nobody can give more work to a Goal that has ended. [C-K5]
     expect(await goal.call('task.start', { threadId, input: 'One more thing.' })).toMatchObject({
       status: 409,
       body: { code: 'task_ended' },
@@ -980,6 +980,7 @@ describe('a Goal that a person cancels while a Worker works', () => {
       )
       .toBe('failed');
     const failedView = ok(await callOwner('goal.read', goal.address));
+    // [C-S10, C-G6_, C-G5]
     expect(failedView.goal.disposition).toMatchObject({
       kind: 'failed',
       reason: cancelReason,
@@ -1187,6 +1188,7 @@ describe('a Goal that a person cancels while a Worker works', () => {
     expect(ok(await callOwner('goal.read', goalA.address)).goal.disposition).toBeNull();
     host.stops = true;
     await host.restart();
+    // [C-K7, C-G7_]
     await expect
       .poll(async () => ok(await callOwner('goal.read', goalA.address)).goal.disposition, patient)
       .toMatchObject({ kind: 'cancelled', reason: 'Stop before deadline.' });

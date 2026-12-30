@@ -1122,6 +1122,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
         BASE_TIME,
         BASE_TIME
       );
+    // [C-D2]
     const stopped = await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
       kind: 'complete-stop',
       sandboxRuntimeId: sbx.sandboxRuntimeId,
@@ -3462,6 +3463,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       stopRequestId: 'stop_after_cutoff',
       stopDeadlineAt: '2026-12-25T10:35:00.000Z',
     });
+    // [C-S7]
     expect(stopping.lifecycleState).toBe('closing');
     const nhAfterBeginStop = new Database(nhPath, { readonly: true });
     try {

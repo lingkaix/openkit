@@ -177,6 +177,7 @@ describe('RC9 restore mechanism boundaries and retained format invariants', () =
 
     // BEFORE booting Core, the copied Channel Token is already revoked and audited in core.sqlite.
     withStoppedSqliteInspection(coreDbPath(targetRoot), (db) => {
+      // [C-D1]
       expect(
         db
           .prepare('SELECT status, revoked_at FROM openkit_access_tokens WHERE token_id = ?')

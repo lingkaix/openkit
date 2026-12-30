@@ -637,6 +637,7 @@ it('fits content to the last unit and byte, and gives back the room of what neve
   ] as const) {
     const turn = await runningTurn();
     expect(await recordAll(core, turn.id, [given])).toBe('full');
+    // [C-G6]
     expect(await cutoffOf(turn.id)).toMatchObject({ reason, firstOmittedSequence: 1 });
     expect(await rowsOf(turn.id)).toEqual([]);
   }

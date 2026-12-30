@@ -266,6 +266,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       },
       now: '2026-12-22T01:01:00.000Z',
     });
+    // [C-V1]
     expect(attached.state).toBe('attached');
     expect(attached.revision).toBe(2);
     expect(attached.attachmentGeneration).toBe(1);
@@ -301,7 +302,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
     expect(activated.revision).toBe(3);
     expect(activated.targets.every((t) => t.initialized)).toBe(true);
 
-    // Release without cleanup proof fails closed; with proof transitions V2 (Attached -> Ready).
+    // Release without cleanup proof fails closed; with proof transitions V2 (Attached -> Ready). [C-P2]
     await expect(
       mutateWorkerStorageBindingOffMain(dataRoot, {
         kind: 'release',
@@ -336,6 +337,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       '2026-12-22T01:03:05.000Z',
       2
     );
+    // [C-PM6]
     await expect(
       mutateWorkerStorageBindingOffMain(dataRoot, {
         kind: 'reserve-existing',
@@ -380,6 +382,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       mutateWorkerStorageBindingOffMain(dataRoot, withoutEpoch as unknown as typeof release)
     ).rejects.toMatchObject({ code: 'storage_fenced' });
     const released = await mutateWorkerStorageBindingOffMain(dataRoot, release);
+    // [C-V2]
     expect(released.state).toBe('idle');
     expect(released.revision).toBe(4);
     expect(await readWorkerStorageBindingForSandboxOffMain(dataRoot, 'sbx_bind_1')).toBeNull();
@@ -401,6 +404,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       expectedRevision: 4,
       now: '2026-12-22T01:04:00.000Z',
     });
+    // [C-V5]
     expect(deleting.state).toBe('purge-pending');
     expect(deleting.revision).toBe(5);
 
@@ -489,6 +493,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       },
       now: '2026-12-22T01:05:00.000Z',
     });
+    // [C-V7]
     expect(deleted.state).toBe('purged');
     expect(deleted.revision).toBe(6);
 
@@ -536,6 +541,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       outcome: 'unknown',
       now: '2026-12-22T01:12:00.000Z',
     });
+    // [C-V8]
     expect(lost.state).toBe('unknown');
     expect(lost.deleteLossReason).toBe('unresolved_cleanup');
     await expect(
@@ -565,6 +571,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       expectedRevision: 1,
       now: '2026-12-22T01:07:05.000Z',
     });
+    // [C-V6]
     expect(removed3.state).toBe('purged');
 
     // A2 regression: after fencing Host, activate and release refuse BOTH with and without createOriginPhysicalEpoch.
@@ -992,6 +999,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         'test.sandbox.create-open',
         {}
       ).value;
+      // [C-S1]
       expect(opened).toEqual({ id: sandboxId, rev: 1 });
 
       // End-of-transaction effect check rolls back S4 if no occupied participant is actually written!
@@ -1026,6 +1034,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         'test.sandbox.occupy',
         {}
       ).value;
+      // [C-S4]
       expect(occupied).toEqual({ id: sandboxId, rev: 2 });
 
       // Co-resident J1 + S5 + J2 + S6 + S12 releases participant and stops Sandbox cleanly.
@@ -1038,6 +1047,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         'test.sandbox.release-stop',
         {}
       ).value;
+      // [C-J1, C-S5, C-J2, C-S6, C-S12]
       expect(stopped).toEqual({ id: sandboxId, state: 'stopped' });
     } finally {
       db.close();
@@ -3076,7 +3086,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           )
           .pluck()
           .get(sbx2)
-      ).toBe('lost');
+      ).toBe('lost'); // [C-S9]
       expect(
         dbAfterH1
           .prepare('SELECT state FROM sandbox_participants WHERE participant_id = ?')
@@ -3247,7 +3257,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           { highestCarriedGeneration: 2 }
         )
       ).toThrow(LifecycleGateError);
-      // highestCarriedGeneration=1 <= closure watermark 1 < observing gen 2 SUCCEEDS!
+      // highestCarriedGeneration=1 <= closure watermark 1 < observing gen 2 SUCCEEDS! [C-S13, C-G3]
       expect(
         executeRegisteredStorageWrite(
           reg,
@@ -3275,6 +3285,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       now: '2026-12-22T06:00:20.000Z',
     });
     await fenceHost(dataRoot, 'nh_cg');
+    // [C-H3, C-V4]
     expect((await readWorkerStorageBindingOffMain(dataRoot, 'vol_idle_pin_a'))?.state).toBe(
       'unknown'
     );
@@ -4524,6 +4535,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         stopProof: { kind: 'exact-stop', stopRequestId },
       })
     ).rejects.toMatchObject({ code: 'worker_storage_fenced' });
+    // [C-S2]
     expect(await listOpenExecutionSandboxesOffMain(dataRoot)).toHaveLength(1);
     expect((await readWorkerStorageBindingOffMain(dataRoot, reserved.storageRef))?.state).toBe(
       'attached'

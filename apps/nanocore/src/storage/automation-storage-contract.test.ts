@@ -2117,6 +2117,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       (item) => item.kind === 'occurrence' && item.record.id === occCancelAfter.id
     );
     if (cancelBothItem?.kind === 'occurrence') {
+      // [C-T3]
       expect(cancelBothItem.record.state).toBe('cancelled');
       expect(cancelBothItem.record.publicationIssue).toBeNull();
       expect(cancelBothItem.record.turnId).toBe(occCancelAfter.turnId);

@@ -98,6 +98,7 @@ describe('portable ByteStore public contract across local and second stores (A-S
 
       // Exact repeat put is idempotent; conflicting bytes at the same committed path fail closed.
       const repeatPut = await store.put({ ...SCOPE_A, path: 'reports/q4/table.csv' }, bytes);
+      // [C-PM3, C-D3]
       expect(repeatPut.ok).toBe(true);
       const conflictPut = await store.put(
         { ...SCOPE_A, path: 'reports/q4/table.csv' },

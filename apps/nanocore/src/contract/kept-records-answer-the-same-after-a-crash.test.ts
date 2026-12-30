@@ -509,6 +509,7 @@ describe('a deployment that starts again after a crash', () => {
     if ('error' in known) throw known.error;
     for (const [index, one] of known.kept.entries()) {
       const [earlier, now] = [known.replies[index], await read(one)] as [object, object];
+      // [C-G1]
       if (!one.may) expect(now, one.operation).toEqual(earlier);
       for (const [name, records] of one.may ? Object.entries(earlier) : []) {
         if (!Array.isArray(records)) continue;
@@ -529,6 +530,7 @@ describe('a deployment that starts again after a crash', () => {
     await host.connect();
     ok(await answerQuestion(core, owner, open.task, open.requestId, 'Left, exactly'));
     await eventually('the answered Worker', async () => input || undefined, host);
+    // [C-D4]
     expect(input).toContain('Left, exactly');
   });
 

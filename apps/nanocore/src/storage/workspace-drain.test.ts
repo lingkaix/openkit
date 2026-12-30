@@ -1014,6 +1014,7 @@ it('W4 and W1 both deny a pending approval and retain distinct reasons', async (
   await expect(capture()).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
   const backup = await captureHistoricalFixture();
   await archive();
+  // [C-T7]
   expect(await inspect()).toMatchObject({
     resolution: 'denied',
     invalidatingEvent: 'workspace-archived',
@@ -1440,6 +1441,7 @@ describe('W6/W9 unarchive reopens archive-stopped chat Agents through A4', () =>
     expect(agentRow(first.threadId, 'chat', first.threadId)).toMatchObject({ state: 'Stopped' });
 
     // Path A: repeating workspace.unarchive with the same requestId finishes A4.
+    // [C-W6]
     expect(
       (await unarchiveWorkspaceOffMain(dataRoot, { workspaceId, caller, requestId: replayReq }))
         .state

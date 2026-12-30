@@ -288,11 +288,13 @@ it('A-PRT-30, A-PRT-32, A-PRT-41, A-WRK-21: races cancel and final on a running 
   await recordTurn(as(CORE_CALLER), firstTurn.id, { items: [openCall] });
 
   const cancelling = await cancelTurn(as(MEMBER), firstTurn.id, { outcome: 'interrupted' });
+  // [C-T12]
   expect(cancelling.status).toBe('running');
   await endTurn(as(CORE_CALLER), firstTurn.id, {
     outcome: 'completed',
     items: [{ ...openCall, status: 'completed', result: 'ok', completedAt: TIME } as Item],
   });
+  // [C-T13]
   expect((await getTurn(as(MEMBER), firstTurn.id)).status).toBe('interrupted');
 
   // Retry starts a new Turn preserving the prior terminal Turn and raises a non-blocking person Gate.
@@ -613,6 +615,7 @@ it('A-PRT-58..61, A-PRT-72, A-POL-106: normal completion ends pending action_rea
   const cGates = await raiseBoth(completedTurn.id, completedThread.id);
   await endTurn(as(CORE_CALLER), completedTurn.id, { outcome: 'completed' });
 
+  // [C-T9]
   expect(await getGate(fixture.dataRoot, target, cGates.readGateId, readCaller)).toMatchObject({
     state: 'ended',
     ending: 'invalidated',
@@ -665,6 +668,7 @@ it('A-PRT-58..61, A-PRT-72, A-POL-106: normal completion ends pending action_rea
       await cancelTurn(as(MEMBER), turn.id, { outcome: 'cancelled' });
     }
     for (const id of [gates.readGateId, gates.writeGateId]) {
+      // [C-T10, C-T11]
       expect(await getGate(fixture.dataRoot, target, id, readCaller)).toMatchObject({
         state: 'ended',
         ending: 'invalidated',
