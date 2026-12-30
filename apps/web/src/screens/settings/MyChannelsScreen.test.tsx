@@ -1981,5 +1981,78 @@ describe('My channels', () => {
       expect(await screen.findByText('Access denied')).toBeVisible();
       expect(screen.queryByText(new RegExp(THIRD_MEMBER))).toBeNull();
     });
+
+    it('displays member names on desktop agent pairs, proposals, and the Other member picker while disambiguating duplicate names', async () => {
+      const namedPair: DesktopPair = {
+        ...openPair,
+        ends: [
+          { user: ME, displayName: 'Ada Lovelace', grant: MY_GRANT },
+          { user: SOMEBODY, displayName: 'Grace Hopper', grant: PEER_GRANT },
+        ],
+      };
+      const namedOffer: DesktopOffer = {
+        ...pendingOffer,
+        first: { user: ME, displayName: 'Ada Lovelace', grant: MY_GRANT },
+        peerUser: THIRD_MEMBER,
+        peerDisplayName: 'Alan Turing',
+      };
+      const duplicateMembers: WorkspaceMember[] = [
+        {
+          workspaceId: ALPHA!,
+          userId: ME,
+          displayName: 'Ada Lovelace',
+          status: 'active',
+          isOwner: true,
+          revision: 1,
+          joinedAt: T1,
+          updatedAt: T1,
+        },
+        {
+          workspaceId: ALPHA!,
+          userId: SOMEBODY,
+          displayName: 'Alex',
+          status: 'active',
+          isOwner: false,
+          revision: 1,
+          joinedAt: T1,
+          updatedAt: T1,
+        },
+        {
+          workspaceId: ALPHA!,
+          userId: THIRD_MEMBER,
+          displayName: 'Alex',
+          status: 'active',
+          isOwner: false,
+          revision: 1,
+          joinedAt: T1,
+          updatedAt: T1,
+        },
+      ];
+      const page = setup(listOf({ channels: [] }), [[ALPHA!, 'Alpha']], {
+        pairs: { pairs: [namedPair], offers: [namedOffer] },
+        credentials: {
+          items: [accessTokenItem(MY_GRANT, ME, 'workspace', [ALPHA!])],
+          canManageServerCredentials: false,
+        },
+        members: { [ALPHA!]: duplicateMembers },
+      });
+      page.show();
+      await unlocked();
+
+      expect(await screen.findByText('Grace Hopper')).toBeVisible();
+      expect(screen.getByText('Alan Turing')).toBeVisible();
+      expect(
+        screen.getByRole('button', {
+          name: `Actions for desktop pair with Grace Hopper (${SOMEBODY}) in Workspace named Alpha`,
+        })
+      ).toBeVisible();
+
+      await press(page, 'Connect two desktop agents');
+      const otherMemberGroup = await dialog().findByRole('radiogroup', { name: 'Other member' });
+      expect(within(otherMemberGroup).getByText('1 of 2 with this name')).toBeVisible();
+      expect(within(otherMemberGroup).getByText('2 of 2 with this name')).toBeVisible();
+      expect(within(otherMemberGroup).getByText(`(${SOMEBODY})`)).toBeVisible();
+      expect(within(otherMemberGroup).getByText(`(${THIRD_MEMBER})`)).toBeVisible();
+    });
   });
 });

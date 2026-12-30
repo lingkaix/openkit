@@ -8044,3 +8044,72 @@ describe('New workspace (board 07)', () => {
     );
   });
 });
+
+describe('Archived Workspace Knowledge read-only posture', () => {
+  it('withholds Add knowledge and page write controls on an archived Workspace while keeping reading and notebook history available', async () => {
+    const archivedWorkspace = { ...WORKSPACE_A, status: 'archived' as const };
+    const archivedAdmission = {
+      items: [
+        {
+          membershipStatus: 'active' as const,
+          accessCause: 'membership' as const,
+          workspace: archivedWorkspace,
+          isOwner: true,
+          membershipRevision: 1,
+          ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+          registryRevision: 1,
+        },
+      ],
+    };
+
+    useWorkspaceStore.setState({ currentWorkspaceId: archivedWorkspace.id });
+    renderApp(
+      '/knowledge',
+      makeClient({
+        operations: {
+          'workspace.list': vi.fn().mockResolvedValue(archivedAdmission),
+        },
+      })
+    );
+    const main = await screen.findByRole('main', { name: 'Workspace' });
+    expect(await within(main).findByText('No notebook pages')).toBeInTheDocument();
+    expect(within(main).getByText('This Workspace is archived, read only.')).toBeInTheDocument();
+    expect(within(main).queryByText(/Add a notebook page/i)).not.toBeInTheDocument();
+    expect(within(main).queryByRole('button', { name: 'Add knowledge' })).not.toBeInTheDocument();
+    expect(within(main).getByRole('button', { name: 'Notebook history' })).toBeInTheDocument();
+
+    document.body.innerHTML = '';
+    useWorkspaceStore.setState({ currentWorkspaceId: archivedWorkspace.id });
+    renderApp(
+      '/knowledge',
+      makeClient({
+        core: {
+          'knowledge.notebook.list': vi.fn().mockResolvedValue({
+            knowledgeBaseId: WORKSPACE_A_KNOWLEDGE_BASE_ID,
+            notebookRevision: 'notebook-fixture-revision',
+            pages: [KNOWLEDGE_LIST_PAGE],
+          }),
+        },
+        operations: {
+          'workspace.list': vi.fn().mockResolvedValue(archivedAdmission),
+        },
+      })
+    );
+    const populatedMain = await screen.findByRole('main', { name: 'Workspace' });
+    expect(
+      await within(populatedMain).findByText('Write in English; keep answers concise')
+    ).toBeInTheDocument();
+    expect(
+      within(populatedMain).queryByRole('button', { name: 'Add knowledge' })
+    ).not.toBeInTheDocument();
+    expect(
+      within(populatedMain).queryByRole('button', { name: /^Edit /i })
+    ).not.toBeInTheDocument();
+    expect(
+      within(populatedMain).queryByRole('button', { name: /^Remove /i })
+    ).not.toBeInTheDocument();
+    expect(
+      within(populatedMain).getByRole('button', { name: /^Details for /i })
+    ).toBeInTheDocument();
+  });
+});

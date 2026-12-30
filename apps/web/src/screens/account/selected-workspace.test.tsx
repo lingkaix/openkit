@@ -1,6 +1,6 @@
 import type { CoreClient, WorkspaceRecord } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
@@ -350,6 +350,93 @@ describe('account selected Workspace', () => {
     );
     expect(screen.getByLabelText('Sidebar workspace choices')).not.toHaveTextContent(
       PROJECT_WORKSPACE.id
+    );
+  });
+
+  it('displays member and invitation names in Workspace members and Workspace invitations while keeping account IDs for disambiguation', async () => {
+    const ownerUserId = 'usr_00000000-0000-7000-8000-000000000001';
+    const peerUserId = 'usr_00000000-0000-7000-8000-000000000002';
+    const inviteeUserId = 'usr_00000000-0000-7000-8000-000000000003';
+    const ownerSummary: AccountWorkspaceSummary = {
+      ...summary(PROJECT_WORKSPACE, true),
+      ownerUserId,
+    };
+    const client = {
+      app: {},
+      core: {},
+      operations: {
+        'workspace.leave': vi.fn(),
+        'workspace.list': vi.fn().mockResolvedValue({ items: [ownerSummary] }),
+        'workspace.member-list': vi.fn().mockResolvedValue({
+          items: [
+            {
+              workspaceId: PROJECT_WORKSPACE.id,
+              userId: ownerUserId,
+              displayName: 'Ada Lovelace',
+              status: 'active',
+              isOwner: true,
+              revision: 1,
+              joinedAt: '2026-08-04T00:00:00.000Z',
+              updatedAt: '2026-08-04T00:00:00.000Z',
+            },
+            {
+              workspaceId: PROJECT_WORKSPACE.id,
+              userId: peerUserId,
+              displayName: 'Grace Hopper',
+              status: 'active',
+              isOwner: false,
+              revision: 2,
+              joinedAt: '2026-08-04T00:00:00.000Z',
+              updatedAt: '2026-08-04T00:00:00.000Z',
+            },
+          ],
+        }),
+        'workspace.invitation-list': vi.fn().mockResolvedValue({
+          items: [
+            {
+              workspaceId: PROJECT_WORKSPACE.id,
+              invitationId: 'inv_00000000-0000-7000-8000-000000000010',
+              inviteeUserId,
+              inviteeName: 'Alan Turing',
+              inviterName: 'Ada Lovelace',
+              workspaceName: PROJECT_WORKSPACE.name,
+              effectiveStatus: 'pending',
+              revision: 1,
+              expiresAt: '2027-01-03T01:00:00Z',
+            },
+          ],
+        }),
+      },
+    } as unknown as CoreClient;
+    const queryClient = new QueryClient({
+      defaultOptions: { mutations: { retry: false }, queries: { retry: false } },
+    });
+    queryClient.setQueryData(accountAdmissionKey, { items: [ownerSummary] });
+    useWorkspaceStore.getState().bindSelectionUserKey(USER_A_QUICK_CHAT.id);
+    useWorkspaceStore.getState().setCurrentWorkspaceId(PROJECT_WORKSPACE.id);
+    render(
+      <QueryClientProvider client={queryClient}>
+        <CoreClientProvider client={client}>
+          <MembersScreen />
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+
+    const membersRegion = await screen.findByRole('region', { name: 'Workspace members' });
+    expect(await within(membersRegion).findByText('Grace Hopper')).toBeInTheDocument();
+    expect(
+      within(membersRegion).getByText(`Current owner: Ada Lovelace (${ownerUserId})`)
+    ).toBeInTheDocument();
+    expect(within(membersRegion).getByText(peerUserId)).toBeInTheDocument();
+
+    const invitationsRegion = screen.getByRole('region', { name: 'Workspace invitations' });
+    expect(await within(invitationsRegion).findByText('Alan Turing')).toBeInTheDocument();
+    expect(within(invitationsRegion).getByText('Invited by Ada Lovelace')).toBeInTheDocument();
+    expect(within(invitationsRegion).getByText(inviteeUserId)).toBeInTheDocument();
+
+    await userEvent.click(within(membersRegion).getByRole('button', { name: 'Remove member' }));
+    expect(screen.getByRole('dialog')).toHaveTextContent(
+      `Remove Grace Hopper (${peerUserId}) from this Workspace?`
     );
   });
 });

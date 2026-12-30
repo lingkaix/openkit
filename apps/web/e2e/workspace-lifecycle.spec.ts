@@ -26,6 +26,12 @@ test('refuses direct deletion of an Active Workspace after exact confirmation an
       },
       [demo.workspaceId, demo.personalWorkspaceId]
     );
+    // Initialize the notebook while active so archived Knowledge opens on an empty read-only notebook.
+    await fetch(`${stack.coreUrl}/api/app/operations/knowledge.notebook.list`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ workspaceId: demo.workspaceId, limit: 50 }),
+    });
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto(`${stack.webUrl}/settings/general`);
 
@@ -156,6 +162,12 @@ test('archives a Workspace from General settings, groups it under Archived Works
       },
       [demo.workspaceId, demo.personalWorkspaceId]
     );
+    // Initialize the notebook while active so archived Knowledge opens on an empty read-only notebook.
+    await fetch(`${stack.coreUrl}/api/app/operations/knowledge.notebook.list`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ workspaceId: demo.workspaceId, limit: 50 }),
+    });
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto(`${stack.webUrl}/settings/general`);
 
@@ -166,6 +178,9 @@ test('archives a Workspace from General settings, groups it under Archived Works
     await lifecycle.getByRole('button', { name: 'Archive Workspace' }).click();
     const archiveDialog = page.getByRole('dialog', { name: 'Archive Workspace' });
     await expect(archiveDialog).toBeVisible();
+    await expect(
+      archiveDialog.getByText('Nothing is running in this Workspace right now.')
+    ).toBeVisible();
     await expect(
       archiveDialog.getByText(
         /archived, read only.*earlier Threads, Knowledge pages, and Artifacts/i
@@ -186,6 +201,9 @@ test('archives a Workspace from General settings, groups it under Archived Works
     });
 
     await expect(lifecycle.getByText('Archived, read only')).toBeVisible();
+    await expect(page.getByLabel('Display name')).toBeDisabled();
+    await expect(page.getByLabel('Repository URL')).toBeDisabled();
+    await expect(page.getByLabel('Branch')).toBeDisabled();
     const banner = page.getByRole('region', { name: 'Archived Workspace' });
     await expect(banner).toContainText(`${demo.workspaceName} is archived, read only.`);
     await expect(banner.getByRole('button', { name: 'Reopen' })).toBeVisible();
@@ -202,6 +220,8 @@ test('archives a Workspace from General settings, groups it under Archived Works
     await page.goto(`${stack.webUrl}/knowledge`);
     const knowledgeBanner = page.getByRole('region', { name: 'Archived Workspace' });
     await expect(knowledgeBanner).toContainText(`${demo.workspaceName} is archived, read only.`);
+    await expect(page.getByRole('button', { name: 'Add knowledge' })).toHaveCount(0);
+    await expect(page.getByText('This Workspace is archived, read only.')).toBeVisible();
     await knowledgeBanner.getByRole('button', { name: 'Reopen' }).click();
     const reopenDialog = page.getByRole('dialog', { name: 'Reopen Workspace' });
     await expect(reopenDialog).toBeVisible();

@@ -7458,3 +7458,57 @@ describe('exact Review candidate draft handoff', () => {
     expect(submit).not.toHaveBeenCalled();
   });
 });
+
+describe('Archived Workspace conversation composer', () => {
+  it('disables the conversation composer on an archived Workspace while keeping starter recent chats and Thread history readable', async () => {
+    const user = userEvent.setup();
+    const workspaceId = 'ws_00000000-0000-7b10-9af8-12fd37a880e0';
+    const archivedWorkspace = {
+      id: workspaceId,
+      name: 'Market research',
+      kind: 'general' as const,
+      status: 'archived' as const,
+      counts: { threadCount: 1, artifactCount: 0, knowledgeEntryCount: 0 },
+      createdAt: '2026-07-21T00:00:00.000Z',
+      updatedAt: '2026-07-21T00:00:00.000Z',
+    };
+    const submit = vi.fn();
+    const client = makeClient({
+      'conversation.navigation': vi.fn().mockResolvedValue({
+        items: [{ thread: THREAD, activity: 'chat' }],
+      }),
+      'conversation.submit': submit,
+      'workspace.list': vi.fn().mockResolvedValue({
+        items: [
+          {
+            membershipStatus: 'active' as const,
+            accessCause: 'membership' as const,
+            workspace: archivedWorkspace,
+            isOwner: true,
+            membershipRevision: 1,
+            ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+            registryRevision: 1,
+          },
+        ],
+      }),
+    });
+
+    useWorkspaceStore.setState({ currentWorkspaceId: workspaceId });
+    renderApp('/new', client);
+    const starterInput = await screen.findByRole('textbox', { name: 'Message' });
+    await waitFor(() => expect(starterInput).toBeDisabled());
+    expect(starterInput).toHaveAttribute('placeholder', 'This Workspace is archived, read only.');
+    expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled();
+
+    const recentButton = await screen.findByRole('button', { name: 'Competitive teardown' });
+    await user.click(recentButton);
+    expect(
+      await screen.findByRole('heading', { name: 'Competitive teardown' })
+    ).toBeInTheDocument();
+    const threadInput = screen.getByRole('textbox', { name: 'Message' });
+    expect(threadInput).toBeDisabled();
+    expect(threadInput).toHaveAttribute('placeholder', 'This Workspace is archived, read only.');
+    expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled();
+    expect(submit).not.toHaveBeenCalled();
+  });
+});

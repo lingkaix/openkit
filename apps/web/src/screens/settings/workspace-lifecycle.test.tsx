@@ -1203,4 +1203,152 @@ describe('Workspace lifecycle settings', () => {
       await within(lifecycleRegion()).findByRole('button', { name: 'Reopen Workspace' })
     ).toBeInTheDocument();
   });
+
+  it('omits zero-count archive lines, reports connected Channel count when present, states in one sentence when nothing is running, and disables repository fields while archived', async () => {
+    const user = userEvent.setup();
+    const repositoryReadSet = {
+      expectedRevision: `sha256:${'3'.repeat(64)}`,
+      targetGeneration: `sha256:${'f'.repeat(64)}`,
+      dependencies: [],
+    };
+    const repositorySupply = {
+      state: 'empty' as const,
+      revision: repositoryReadSet.expectedRevision,
+      readSet: repositoryReadSet,
+    };
+    let currentWorkspace: WorkspaceRecord = WORKSPACE;
+    const previewCascade = vi
+      .fn()
+      .mockResolvedValueOnce({
+        workspaceId: WORKSPACE_ID,
+        action: 'workspace.archive' as const,
+        confirmationRequired: false,
+        confirmationDigest: `sha256:${'4'.repeat(64)}`,
+        affected: {
+          goals: [],
+          cards: [],
+          tasks: [],
+          threads: [],
+          turns: [],
+          workers: [],
+          pendingRequests: [],
+          totalAffectedCount: 0,
+          runningCount: 0,
+          hasRunningDescendants: false,
+          enabledAutomationCount: 0,
+          connectedChannelCount: 0,
+        },
+      })
+      .mockResolvedValueOnce({
+        workspaceId: WORKSPACE_ID,
+        action: 'workspace.archive' as const,
+        confirmationRequired: false,
+        confirmationDigest: `sha256:${'5'.repeat(64)}`,
+        affected: {
+          goals: [],
+          cards: [],
+          tasks: [],
+          threads: [],
+          turns: [],
+          workers: [],
+          pendingRequests: [],
+          totalAffectedCount: 0,
+          runningCount: 0,
+          hasRunningDescendants: false,
+          enabledAutomationCount: 2,
+          connectedChannelCount: 1,
+        },
+      })
+      .mockResolvedValue({
+        workspaceId: WORKSPACE_ID,
+        action: 'workspace.archive' as const,
+        confirmationRequired: false,
+        confirmationDigest: `sha256:${'6'.repeat(64)}`,
+        affected: {
+          goals: [],
+          cards: [],
+          tasks: [],
+          threads: [],
+          turns: [],
+          workers: [],
+          pendingRequests: [],
+          totalAffectedCount: 0,
+          runningCount: 0,
+          hasRunningDescendants: false,
+          enabledAutomationCount: 0,
+          connectedChannelCount: 0,
+        },
+      });
+    const archiveWorkspace = vi.fn().mockImplementation(() => {
+      currentWorkspace = { ...WORKSPACE, status: 'archived' };
+      return Promise.resolve({ workspaceId: WORKSPACE_ID, state: 'archived' as const });
+    });
+
+    useWorkspaceStore.getState().setCurrentWorkspaceId(WORKSPACE_ID);
+    renderSettings(
+      makeClient({
+        'work.cascade-preview': previewCascade,
+        'workspace.archive': archiveWorkspace,
+        'workspace.list': vi
+          .fn()
+          .mockImplementation(() =>
+            Promise.resolve({ items: [workspaceSummary(currentWorkspace)] })
+          ),
+        'workspace.read': vi
+          .fn()
+          .mockImplementation(() => Promise.resolve({ ...currentWorkspace, repositorySupply })),
+      })
+    );
+
+    expect(await screen.findByLabelText('Display name')).toHaveValue(WORKSPACE.name);
+    expect(screen.getByLabelText('Repository URL')).toBeEnabled();
+    expect(screen.getByLabelText('Branch')).toBeEnabled();
+    await user.click(within(lifecycleRegion()).getByRole('button', { name: 'Archive Workspace' }));
+    const idleDialog = await screen.findByRole('dialog', { name: 'Archive Workspace' });
+    const idleSummary = await within(idleDialog).findByRole('region', {
+      name: 'What archiving changes',
+    });
+    expect(
+      within(idleSummary).getByText('Nothing is running in this Workspace right now.')
+    ).toBeInTheDocument();
+    expect(idleSummary.textContent).not.toMatch(/0 running|0 waiting|0 enabled|0 connected/i);
+    await user.click(within(idleDialog).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Archive Workspace' })).toBeNull()
+    );
+
+    await user.click(within(lifecycleRegion()).getByRole('button', { name: 'Archive Workspace' }));
+    const countsDialog = await screen.findByRole('dialog', { name: 'Archive Workspace' });
+    const countsSummary = await within(countsDialog).findByRole('region', {
+      name: 'What archiving changes',
+    });
+    expect(
+      within(countsSummary).getByText('No work or waiting requests are running right now.')
+    ).toBeInTheDocument();
+    expect(
+      within(countsSummary).getByText(
+        '2 enabled Automations will stop, and 1 connected Channel will stop.'
+      )
+    ).toBeInTheDocument();
+    expect(countsSummary.textContent).not.toMatch(/0 running|0 waiting/i);
+
+    await user.click(within(countsDialog).getByRole('button', { name: 'Archive Workspace' }));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Archive Workspace' })).toBeNull()
+    );
+    await waitFor(() => expect(screen.getByLabelText('Display name')).toBeDisabled());
+    expect(screen.getByLabelText('Repository URL')).toBeDisabled();
+    expect(screen.getByLabelText('Branch')).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Attach repository' })).toBeDisabled();
+    await user.click(
+      await within(lifecycleRegion()).findByRole('button', { name: 'Reopen Workspace' })
+    );
+    const reopenDialog = await screen.findByRole('dialog', { name: 'Reopen Workspace' });
+    expect(
+      await within(reopenDialog).findByText(
+        /No Automations are enabled right now\. Runs missed while archived do not all run at once\./
+      )
+    ).toBeInTheDocument();
+    expect(reopenDialog.textContent).not.toMatch(/0 Automations/i);
+  });
 });

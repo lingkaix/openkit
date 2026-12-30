@@ -2420,3 +2420,64 @@ it('returns focus to the artifact row when Back closes the phone preview', async
 });
 
 register_ArtifactPreview_test_tsx_0();
+
+it('withholds Import and Add to conversation on an archived Workspace while keeping filter, preview, and version inspection available', async () => {
+  const user = userEvent.setup();
+  const archivedWorkspace = WorkspaceRecordSchema.parse({
+    id: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
+    name: 'Market research',
+    kind: 'general',
+    status: 'archived',
+    counts: { threadCount: 1, artifactCount: 0, knowledgeEntryCount: 0 },
+    createdAt: TIMESTAMP,
+    updatedAt: TIMESTAMP,
+  });
+  const archivedList = vi.fn().mockResolvedValue({
+    items: [
+      {
+        membershipStatus: 'active' as const,
+        accessCause: 'membership' as const,
+        workspace: archivedWorkspace,
+        isOwner: true,
+        membershipRevision: 1,
+        ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+        registryRevision: 1,
+      },
+    ],
+  });
+
+  useWorkspaceStore.setState({ currentWorkspaceId: archivedWorkspace.id });
+  renderApp(
+    '/artifacts',
+    makeClient({
+      operations: {
+        'artifact.list': vi.fn().mockResolvedValue({ items: [] }),
+        'workspace.list': archivedList,
+      },
+    })
+  );
+  const emptyMain = await screen.findByRole('main', { name: 'Workspace' });
+  expect(await within(emptyMain).findByText('No artifacts')).toBeInTheDocument();
+  expect(within(emptyMain).getByText('This Workspace is archived, read only.')).toBeInTheDocument();
+  expect(within(emptyMain).queryByText(/Import a file or ask an agent/i)).not.toBeInTheDocument();
+  expect(within(emptyMain).queryByRole('button', { name: 'Import' })).not.toBeInTheDocument();
+
+  document.body.innerHTML = '';
+  useWorkspaceStore.setState({ currentWorkspaceId: archivedWorkspace.id });
+  renderApp('/artifacts', makeClient({ operations: { 'workspace.list': archivedList } }));
+  const populatedMain = await screen.findByRole('main', { name: 'Workspace' });
+  const row = await within(populatedMain).findByRole('button', {
+    name: /Imported weekly summary/,
+  });
+  expect(within(populatedMain).queryByRole('button', { name: 'Import' })).not.toBeInTheDocument();
+  expect(within(populatedMain).getByLabelText(/Filter/i)).toBeEnabled();
+  await user.click(row);
+  expect(
+    await within(populatedMain).findByRole('link', { name: 'Download original' })
+  ).toBeInTheDocument();
+  expect(
+    within(populatedMain).queryByRole('button', { name: 'Add to conversation' })
+  ).not.toBeInTheDocument();
+  const createNext = within(populatedMain).queryByRole('button', { name: 'Create next version' });
+  if (createNext) expect(createNext).toBeDisabled();
+});
