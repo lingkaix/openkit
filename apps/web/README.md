@@ -19,7 +19,7 @@ In Vault, My secrets manages personal items, Workspace shares, and withdrawal. A
 
 The Thread feed shows who a Goal entry addresses, using “To you” for the current viewer. This label makes no claim about delivery or reading.
 
-Goal Mode sends back the exact delivery selected from the producing Task Turn in `goal.read`. If the delivery changes while the person writes, the board keeps the draft and asks the person to check the new result.
+Goal Mode sends back the exact delivery selected from the producing Task Turn in `goal.read`. If the delivery changes while the person writes, the board keeps the draft and asks the person to check the new result. The board opens at the Goal, explains what blocks each card and moves focus to a completion the person accepts. Refreshing shows the latest state while an unconfirmed change stays open until the same request settles or the person leaves it.
 
 Chat displays the reason from `conversation.targets`. Models and providers displays `gateway.modelNotice` from `diagnostics.app` and the status Core reports for each route. The transcription editor opens an empty list when the file omits transcription. If a transcription setting lacks a route list, the editor reports invalid source and withholds Save.
 

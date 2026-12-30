@@ -1,0 +1,14 @@
+[
+  {
+    "scope": "apps/web/src/screens/goal/GoalScreen.tsx",
+    "literal": "blockedReasons.map(formatBlockedReason)",
+    "allowedModules": [],
+    "message": "Explain blocked work using the current board and its linked Tasks."
+  },
+  {
+    "scope": "apps/web/src/screens/chat/ThreadStream.tsx",
+    "literal": "windowAnchor.kind === 'latest' && restoredNavigation.current == null",
+    "allowedModules": [],
+    "message": "Opening an inline Goal narrative must respect the position of the board."
+  }
+]

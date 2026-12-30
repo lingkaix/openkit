@@ -3,7 +3,7 @@ import type { CoreClient, GetArtifactResponse } from '@openkit/core-client';
 import { ApiCallError, createRequestId } from '@openkit/core-client';
 import type { GoalView } from '@openkit/protocol/retained';
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useRef } from 'react';
+import { useRef, useState } from 'react';
 import { useCoreClient } from '../../app/core-client';
 import { accountGeneration } from '../account/generation';
 import { useAccountCredentials, useAccountIdentity } from '../account/session';
@@ -240,12 +240,18 @@ type Command =
 type GoalCommandInput = {
   [K in Command]: { operation: K; input: Omit<OperationInput<K>, 'requestId'> };
 }[Command];
+/** A read after a lost reply cannot establish which request wrote the state. */
+export function isConfirmedGoalCommandRefusal(error: unknown): error is ApiCallError {
+  return error instanceof ApiCallError && error.status >= 400 && error.status < 500;
+}
+
 /** Keeps one exact command identity through uncertain retries and installs the returned owner view. */
 export function useGoalCommand(workspaceId: string, threadId: string) {
   const client = useCoreClient();
   const cache = useQueryClient();
   const pending = useRef<{ signature: string; requestId: string } | null>(null);
-  return useMutation({
+  const [unconfirmedAt, setUnconfirmedAt] = useState<number | null>(null);
+  const mutation = useMutation({
     mutationFn: async (command: GoalCommandInput): Promise<GoalView | null> => {
       const signature = JSON.stringify(command);
       if (pending.current?.signature !== signature)
@@ -256,7 +262,15 @@ export function useGoalCommand(workspaceId: string, threadId: string) {
       } as never);
       return command.operation === 'approval.respond' ? null : (result as GoalView);
     },
+    onError: (error) => {
+      setUnconfirmedAt(
+        isConfirmedGoalCommandRefusal(error)
+          ? null
+          : (cache.getQueryState(goalKeys.view(workspaceId, threadId))?.dataUpdatedAt ?? 0)
+      );
+    },
     onSuccess: (view) => {
+      setUnconfirmedAt(null);
       pending.current = null;
       if (view) {
         cache.setQueryData(goalKeys.view(workspaceId, view.goal?.threadId ?? threadId), view);
@@ -264,6 +278,26 @@ export function useGoalCommand(workspaceId: string, threadId: string) {
       void cache.invalidateQueries({ queryKey: goalKeys.view(workspaceId, threadId) });
     },
   });
+  // Repeat the original inputs and completion handlers even if a read changed the form.
+  const handlers = useRef<Parameters<typeof mutation.mutate>[1]>(undefined);
+  const mutate: typeof mutation.mutate = (command, callbacks) => {
+    handlers.current = callbacks;
+    mutation.mutate(command, callbacks);
+  };
+  return {
+    ...mutation,
+    mutate,
+    retry: () => {
+      if (mutation.variables) mutation.mutate(mutation.variables, handlers.current);
+    },
+    isUnconfirmed: unconfirmedAt !== null,
+    unconfirmedAt,
+    leaveUnconfirmed: () => {
+      pending.current = null;
+      setUnconfirmedAt(null);
+      mutation.reset();
+    },
+  };
 }
 /** Load one artifact for the review surface. */
 export function useArtifact(workspaceId: string | null, artifactId: string) {

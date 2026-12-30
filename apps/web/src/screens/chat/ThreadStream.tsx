@@ -490,10 +490,13 @@ export function ThreadStream({
         ? { kind: 'latest' }
         : (localSettled ?? (uncontrolledCatchUp ? { kind: 'catch-up' } : anchor));
   const windowAnchor = anchorOverride ?? baseAnchor;
+  // The inline narrative shares the board's scroll container. Follow only after a deliberate jump.
+  const openingBoard = mode === 'goal' && anchor.kind === 'latest' && !localJumped.current;
+  const followLatest = !openingBoard && windowAnchor.kind === 'latest';
   const measureOpeningActive = parentOpening ? Boolean(measureOpening) : uncontrolledCatchUp;
   const settleOpening = onOpeningSettle ?? setLocalSettled;
   const [followNew, setFollowNew] = useState({ count: 0, decision: false });
-  const following = useRef(windowAnchor.kind === 'latest');
+  const following = useRef(followLatest);
   const paintedRuns = useRef<TimelineRunEntry[] | null>(null);
   const retainedView = useRef<VisibleTextAnchor | null>(null);
   const retainArmed = useRef(false);
@@ -757,7 +760,7 @@ export function ThreadStream({
     paintedRuns.current = null;
     retainedView.current = null;
     retainArmed.current = false;
-    following.current = windowAnchor.kind === 'latest';
+    following.current = followLatest;
     setFollowNew({ count: 0, decision: false });
     setFullRunItems({});
     setFullText({});
@@ -888,7 +891,7 @@ export function ThreadStream({
     paintedRuns.current = null;
     retainedView.current = null;
     retainArmed.current = false;
-    following.current = windowAnchor.kind === 'latest';
+    following.current = followLatest;
   }
   // A reader who left the tail keeps runs a latest poll would otherwise slide off screen.
   if (!windowRuns || following.current) paintedRuns.current = windowRuns;
@@ -2370,6 +2373,12 @@ export function ThreadStream({
           <TimelineFrame
             windowed={Boolean(windowRuns)}
             topEntryId={shownRuns?.[0]?.id ?? null}
+            initiallyFollowing={followLatest && restoredNavigation.current == null}
+            pinDivider={
+              !openingBoard &&
+              windowAnchor.kind === 'catch-up' &&
+              restoredNavigation.current == null
+            }
             restoreTop={restoredNavigation.current?.scrollTop ?? null}
             canEarlier={!retainedOlder && Boolean(timelineWindow.data?.beforeCursor)}
             canLater={Boolean(timelineWindow.data?.afterCursor)}

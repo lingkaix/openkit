@@ -6,7 +6,7 @@ import {
   type GoalSettings,
   type GoalView,
 } from '@openkit/protocol/retained';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useConnection, useOptionalCoreClient } from '../../app/core-client';
 import { useSurfaceParams } from '../../app/route-params';
@@ -32,13 +32,14 @@ import { threadPath, threadRouteState, useThreadDashboard } from '../chat/data';
 import type { GoalMentionDelivery } from '../chat/ItemView';
 import { ThreadStream } from '../chat/ThreadStream';
 import { runStatusLabel, timelineCopy } from '../chat/timeline/copy';
-import { GoalNeedsYou } from '../chat/timeline/NeedsYouBar';
-import { focusGoalCard } from '../chat/timeline/needs-you';
+import { GoalNeedsYou, useTimelineAttention } from '../chat/timeline/NeedsYouBar';
+import { focusGoalCard, toNeedsYouRow } from '../chat/timeline/needs-you';
 import { useTimelineSheets } from '../chat/timeline/PhoneChrome';
 import { looksLikeIdentifier } from '../chat/timeline/present';
 import { selectAgentProfile } from '../chat/timeline/profiles';
 import { anchorFromSearch, timelineJump } from '../chat/timeline/window';
 import {
+  isConfirmedGoalCommandRefusal,
   useCreateGoal,
   useCurrentWorkspaceId,
   useGoalCommand,
@@ -316,6 +317,7 @@ function CardEditor({
   draft,
   expanded,
   boardStatus,
+  blockedText,
   childProgress,
   goal,
   command,
@@ -332,6 +334,7 @@ function CardEditor({
   draft: CardDraft | undefined;
   expanded: boolean;
   boardStatus: GoalBoardCardStatus | undefined;
+  blockedText: string;
   childProgress: string | null;
   goal: GoalRecord;
   command: GoalCommand;
@@ -409,6 +412,7 @@ function CardEditor({
   const closed = card.disposition === 'cut' || card.replacedBy.length > 0;
   const archived = card.archived !== null;
   const blockedReasons = boardStatus?.blockedReasons ?? [];
+  const atReturnLimit = blockedReasons.some((reason) => reason.startsWith('stagnation_limit:'));
   const hasUnknownWorkState = blockedReasons.includes('work_state_unknown');
   const hasUnavailableAttachment =
     card.upstreamInputs.some((input) => input.kind === 'unavailable') ||
@@ -442,11 +446,11 @@ function CardEditor({
       {card.wave ? <p className="text-xs text-fg-muted">Group: {card.wave}</p> : null}
       {childProgress ? <p className="text-xs text-fg-muted">Sub-cards: {childProgress}</p> : null}
       {boardStatus?.upstreamChanged ? <p>Newer input version is available for this card.</p> : null}
-      {boardStatus && boardStatus.returnCount > 0 ? (
+      {blockedText ? <p>Blocked: {blockedText}</p> : null}
+      {boardStatus && boardStatus.returnCount > 0 && !atReturnLimit ? (
         <p>Formal returns: {boardStatus.returnCount}</p>
       ) : null}
-      {isResponsible &&
-      boardStatus?.blockedReasons.some((reason) => reason.startsWith('stagnation_limit:')) ? (
+      {isResponsible && atReturnLimit ? (
         <div className="space-y-2">
           <p>
             Continuing resets the formal return count for this card only. Editing the card does not
@@ -1030,6 +1034,14 @@ function GoalScreenContent({
       ? view.data
       : undefined;
   const currentGoal = matchedData?.goal ?? null;
+  const attention = useTimelineAttention(currentGoal ? workspaceId : null).data ?? [];
+  const acceptedHeading = useRef<HTMLHeadingElement>(null);
+  const acceptedHere =
+    command.isSuccess &&
+    command.variables.operation === 'goal.completion.accept' &&
+    command.variables.input.decision === 'granted' &&
+    currentGoal?.disposition?.kind === 'accepted' &&
+    currentGoal.disposition.pendingRequestId === command.variables.input.pendingRequestId;
   const { userId: viewerUserId, isAdministrator } = useGoalViewerAuthority(
     Boolean(workspaceId),
     Boolean(currentGoal?.stopping || currentGoal?.disposition?.kind === 'failed')
@@ -1143,10 +1155,13 @@ function GoalScreenContent({
     cancelGoalOpen
   );
   const cardAnchor = searchParams.get('card');
+  const linkedCard = matchedData?.cards.find((card) => card.cardId === cardAnchor)?.cardId;
   useEffect(() => {
-    if (!cardAnchor || !matchedData?.cards.some((card) => card.cardId === cardAnchor)) return;
-    focusGoalCard(cardAnchor);
-  }, [cardAnchor, matchedData]);
+    if (linkedCard) focusGoalCard(linkedCard);
+  }, [linkedCard]);
+  useEffect(() => {
+    if (acceptedHere) acceptedHeading.current?.focus();
+  }, [acceptedHere]);
 
   const disabled =
     connection.checking || connection.failed || command.isPending || createGoal.isPending;
@@ -1163,7 +1178,10 @@ function GoalScreenContent({
   const closed = Boolean(goal?.disposition);
   const stopping = Boolean(goal?.stopping);
   const goalClosedError = isGoalClosedError(command.error);
-  const writesDisabled = disabled || closed || stopping || goalClosedError;
+  const cannotSubmit = disabled || closed || stopping || goalClosedError;
+  const writesDisabled = cannotSubmit || command.isUnconfirmed;
+  const refreshed = command.unconfirmedAt !== null && view.dataUpdatedAt > command.unconfirmedAt;
+  const retryConversation = refreshed && command.variables?.operation === 'goal.conversation.link';
   const intentConflictStatus: DraftConflictStatus | null =
     goal && intentBaseRevision !== null && intentBaseRevision !== goal.intentRevision
       ? 'ready'
@@ -1195,6 +1213,46 @@ function GoalScreenContent({
     <InlineAlert
       message="Couldn't refresh this Goal. Your unsaved changes are still kept below."
       onRetry={disabled ? undefined : () => void view.refetch()}
+    />
+  ) : null;
+  const error = command.isUnconfirmed ? (
+    <InlineAlert
+      message={
+        refreshed
+          ? 'Could not confirm whether this change was saved. This page shows the latest Goal state.'
+          : formatGoalCommandError(command.error, false)
+      }
+      onRetry={refreshed && !cannotSubmit ? command.retry : undefined}
+      action={
+        <>
+          {!refreshed && !disabled ? (
+            <Button variant="secondary" size="sm" onPress={() => void view.refetch()}>
+              Refresh to check
+            </Button>
+          ) : null}
+          <Button
+            variant="secondary"
+            size="sm"
+            isDisabled={command.isPending}
+            onPress={command.leaveUnconfirmed}
+          >
+            Leave unconfirmed
+          </Button>
+        </>
+      }
+    />
+  ) : command.error && !(handledConflict && isRevisionConflictError(command.error)) ? (
+    <InlineAlert
+      message={formatGoalCommandError(command.error, goalClosedError)}
+      onRetry={
+        isRevisionConflictError(command.error) || goalClosedError
+          ? disabled
+            ? undefined
+            : () => void view.refetch()
+          : writesDisabled
+            ? undefined
+            : command.retry
+      }
     />
   ) : null;
   if (!goal) {
@@ -1353,6 +1411,65 @@ function GoalScreenContent({
   );
   const cardByThread = new Map(data.tasks.map((task) => [task.threadId, task.cardId] as const));
   const boardCardStates = data.board?.cardStates ?? {};
+  function explainBlock(cardId: string, reason: string): string {
+    const separator = reason.indexOf(':');
+    const kind = separator < 0 ? reason : reason.slice(0, separator);
+    const value = separator < 0 ? '' : reason.slice(separator + 1);
+    switch (kind) {
+      case 'waiting_dependency': {
+        const name = plainName(data.cards.find((card) => card.cardId === value)?.description);
+        return name
+          ? `Wait for the delivery from “${name}” to be accepted.`
+          : 'The required card is unavailable. Check this card’s dependencies.';
+      }
+      case 'scheduled_start':
+        return Number.isFinite(Date.parse(value))
+          ? `Work can start from ${formatGoalTimestamp(value)}.`
+          : 'The start time is unavailable. Check this card’s schedule.';
+      case 'pending_question': {
+        const question = attention.find(
+          (row) =>
+            row.kind === 'question' &&
+            row.id === `question:${value}` &&
+            row.workspaceId === workspaceId &&
+            row.threadId &&
+            cardByThread.get(row.threadId) === cardId
+        );
+        return question?.questionSummary?.text
+          ? `Answer “${toNeedsYouRow(question, null).title}” in the linked Task.`
+          : 'The question is unavailable here. Check the linked Task.';
+      }
+      case 'stagnation_limit': {
+        const count = boardCardStates[cardId]!.returnCount;
+        return `Returned ${count === 1 ? 'once' : `${count} times`}. ${isResponsible ? 'Review the feedback before continuing this card.' : 'The responsible person can continue this card.'}`;
+      }
+      case 'attachment_unavailable':
+        return GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE;
+      case 'work_state_unknown':
+        return 'State of the work not known';
+      case 'goal_stopping':
+        return 'Goal is stopping';
+      case 'goal_closed':
+        return 'Goal has ended';
+      case 'goal_paused':
+        return 'The Goal is paused.';
+      case 'delivery_unreadable':
+        return 'The delivery is unavailable.';
+      case 'missing_dependency':
+      case 'closed_dependency':
+        return 'A required card is missing or closed. Check this card’s dependencies.';
+      case 'dependency_cycle':
+        return 'Cards depend on each other. Check this card’s dependencies.';
+      case 'card_archived':
+        return 'This card is archived.';
+      case 'card_replaced':
+        return 'This card was replaced.';
+      case 'disposition':
+        return 'This card is not selected for work.';
+      default:
+        return 'The reason is unavailable.';
+    }
+  }
   const hasAnyUnknownWorkState = Object.values(boardCardStates).some((state) =>
     state.blockedReasons.includes('work_state_unknown')
   );
@@ -1519,12 +1636,15 @@ function GoalScreenContent({
           {!closed ? (
             <ActionButton
               isQuiet
-              isDisabled={writesDisabled}
-              onPress={() =>
-                command.mutate({
-                  operation: 'goal.conversation.link',
-                  input: { ...scope },
-                })
+              isDisabled={retryConversation ? cannotSubmit : writesDisabled}
+              onPress={
+                retryConversation
+                  ? command.retry
+                  : () =>
+                      command.mutate({
+                        operation: 'goal.conversation.link',
+                        input: { ...scope },
+                      })
               }
             >
               Start conversation
@@ -1973,6 +2093,11 @@ function GoalScreenContent({
                           draft={cardDrafts[card.cardId]}
                           expanded={expandedCardIds.has(card.cardId)}
                           boardStatus={boardCardStates[card.cardId]}
+                          blockedText={
+                            boardCardStates[card.cardId]?.blockedReasons
+                              .map((reason) => explainBlock(card.cardId, reason))
+                              .join(' ') ?? ''
+                          }
                           childProgress={childProgress}
                           goal={goal}
                           command={command}
@@ -2051,7 +2176,9 @@ function GoalScreenContent({
 
         {goal.disposition?.kind === 'accepted' && (
           <section className="space-y-3">
-            <h2>Accepted completion</h2>
+            <h2 ref={acceptedHeading} tabIndex={-1}>
+              Accepted completion
+            </h2>
             <p>
               {plainName(goal.disposition.actorId)
                 ? `Accepted by ${plainName(goal.disposition.actorId)}`
@@ -2291,7 +2418,7 @@ function GoalScreenContent({
       </section>
 
       <GoalNeedsYou
-        workspaceId={workspaceId}
+        attention={attention}
         threadIds={[goal.threadId, ...data.tasks.map((task) => task.threadId)]}
         taskLabels={taskLabels}
         cardByThread={cardByThread}
