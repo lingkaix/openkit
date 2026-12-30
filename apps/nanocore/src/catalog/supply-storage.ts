@@ -1889,6 +1889,19 @@ function requireSupplyReview(
   return readSupplyCatalogHeadStateInTx(ctx.readTx, owner).revisionCount;
 }
 
+/** A local mask can only refer to a Server entry. A local or stale name is not supply. */
+function sharedMcpForMask(ctx: StorageWriteContext, mcpId: string) {
+  return runSupplyCatalog('shared-mcp-server-read', () => {
+    const shared = readSupplyCatalogDocumentInTx(ctx.coreTx!, { kind: 'server' });
+    if (
+      !shared.mcp.entries.some((entry) => entry.id === mcpId && entry.availability === 'available')
+    ) {
+      throw new CatalogNotFoundError('Shared MCP entry not found.');
+    }
+    return shared;
+  });
+}
+
 function inspectSupplyAdmission(
   ctx: StorageWriteContext,
   dataRoot: string,
@@ -2222,6 +2235,7 @@ function inspectSupplyAdmission(
       return { resource: `plugin:${checked.pluginId}@${checked.digest}` };
     }
     case 'catalog.shared-mcp-set-disabled': {
+      sharedMcpForMask(ctx, payload.input.mcpId);
       runSupplyCatalog('shared-mcp-set-disabled-admit', () =>
         inspectSharedMcpSetDisabled({
           baseCatalog: current,
@@ -7143,34 +7157,24 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
       const local = runSupplyCatalog('shared-mcp-set-disabled-read', () =>
         readSupplyCatalogDocumentInTx(ctx.readTx, owner)
       );
-      if (!input.disabled) {
-        if (
-          local.mcp.disabledServerIds.includes(input.mcpId) &&
-          !local.mcp.entries.some((entry) => entry.id === input.mcpId)
-        ) {
-          const server = { kind: 'server' } as const;
-          const shared = runSupplyCatalog('shared-mcp-server-read', () =>
-            readSupplyCatalogDocumentInTx(ctx.coreTx!, server)
-          );
-          const binding = shared.mcp.bindings.find((b) => b.entryId === input.mcpId);
-          if (
-            shared.mcp.entries.some(
-              (e) => e.id === input.mcpId && e.availability === 'available'
-            ) &&
-            mcpRestrictionHold(
-              server,
-              input.mcpId,
-              null,
-              binding,
-              restrictions.filter((r) => r.workspaceId === input.workspaceId)
-            ).held
-          )
-            throw new StorageOperationRefusalError('catalog_forbidden', {
-              owner: 'Supply',
-              check: 'shared-mcp-restriction',
-              stage: 'handler',
-            });
-        }
+      const shared = sharedMcpForMask(ctx, input.mcpId);
+      if (
+        !input.disabled &&
+        local.mcp.disabledServerIds.includes(input.mcpId) &&
+        !local.mcp.entries.some((entry) => entry.id === input.mcpId) &&
+        mcpRestrictionHold(
+          { kind: 'server' },
+          input.mcpId,
+          null,
+          shared.mcp.bindings.find((binding) => binding.entryId === input.mcpId),
+          restrictions.filter((r) => r.workspaceId === input.workspaceId)
+        ).held
+      ) {
+        throw new StorageOperationRefusalError('catalog_forbidden', {
+          owner: 'Supply',
+          check: 'shared-mcp-restriction',
+          stage: 'handler',
+        });
       }
       const result = runSupplyCatalog('shared-mcp-set-disabled', () =>
         setSharedMcpDisabled({

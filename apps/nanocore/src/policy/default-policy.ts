@@ -249,7 +249,6 @@ export const SUPPLY_OPERATION_IDS = [
   'administration.server-mcp-update-binding',
   'administration.server-mcp-remove',
   'administration.mcp-discovery-preview',
-  'catalog.shared-mcp-set-disabled',
   'catalog.mcp-create',
   'catalog.mcp-stage-version',
   'catalog.mcp-select',
@@ -436,11 +435,8 @@ const ENTRY_CLASS_RULES = [
   entryClassRule('owner-entry', ['token.set-delegation'], ['session-or-admin-bearer']),
 ] as const;
 
-export const RUNTIME_FILE_SUPPLY_BY_KIND = [] as const satisfies readonly ApiOperationId[];
-
 /** Operations whose entry-class rules depend on input fields inside `entryClasses`. */
 const CONDITIONAL_ENTRY_CLASS_OPERATION_IDS = [
-  ...RUNTIME_FILE_SUPPLY_BY_KIND,
   'config.apply',
   'config.bundle-apply',
   'goal.cancel',
@@ -473,6 +469,7 @@ const UNRESTRICTED_MUTATING_OPERATION_IDS = [
   'automation.update',
   'backup.create',
   'bootstrap.consume',
+  'catalog.shared-mcp-set-disabled',
   'catalog.skill-candidate-submit',
   'catalog.skill-candidate-withdraw',
   'channel.close',
