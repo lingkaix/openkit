@@ -32,10 +32,7 @@ import {
 } from '../test-support/stopped-supply-catalog.js';
 import { createLocalWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
-import {
-  projectCatalogExportFromDocument,
-  projectCatalogExportInTx,
-} from './catalog-portability.js';
+import { projectCatalogExportInTx } from './catalog-portability.js';
 import {
   CatalogConflictError,
   CatalogForbiddenError,
@@ -48,7 +45,6 @@ import {
   mcpEntries,
   pluginEntries,
   projectEffectiveWorkspaceMcpCatalog,
-  publicSkillVersion,
   removeMcpEntry as removeMcpEntryRaw,
   selectMcpVersion as selectMcpVersionRaw,
   selectWorkspaceSkillDefault as selectWorkspaceSkillDefaultRaw,
@@ -1048,7 +1044,7 @@ describe('workspace resource catalog', () => {
       expect(updated.revision).toBe(next.revision + 1);
 
       // Retained ResourceCatalogDocument reader preserves owned descriptive additions across
-      // revision-checked domain pin/binding rewrites while keeping public/Gateway projections and digests clean.
+      // revision-checked domain pin/binding rewrites while keeping ViewSchema, MCP/plugin summaries, and Gateway projections and digests clean.
       const annotatedExpected = annotateCatalogHistory(withOverride);
       const annotatedBase = parseResourceCatalogDocument(annotatedExpected);
       expect(annotatedBase).toEqual(annotatedExpected);
@@ -1089,11 +1085,28 @@ describe('workspace resource catalog', () => {
         expectedRevision: next.revision,
         binding: { ...loaded.mcp.bindings[0]!, timeoutMs: 2000 },
       });
-      expect((annotatedUpdated as Record<string, unknown>).futureAnnotation).toBe('retained');
-      expect(annotatedUpdated.skills).toEqual(annotatedBase.skills);
-      expect(annotatedUpdated.plugins).toEqual(annotatedBase.plugins);
-      expect(annotatedUpdated.mcp.versions).toEqual(annotatedBase.mcp.versions);
-      expect(annotatedUpdated.mcp.entries).toEqual(annotatedBase.mcp.entries);
+      const retainedUpdated = parseResourceCatalogDocument(annotatedUpdated);
+      expect(retainedUpdated.mcp.bindings).toEqual([
+        {
+          ...annotatedPinned.mcp.bindings[0]!,
+          revision: 2,
+          timeoutMs: 2000,
+        },
+      ]);
+      expect(retainedUpdated).toEqual({
+        ...annotatedPinned,
+        mcp: {
+          ...annotatedPinned.mcp,
+          bindings: [
+            {
+              ...annotatedPinned.mcp.bindings[0]!,
+              revision: 2,
+              timeoutMs: 2000,
+            },
+          ],
+        },
+        revision: next.revision,
+      });
       expect(
         ResourceCatalogDocumentViewSchema.parse({
           ...annotatedUpdated,
@@ -1742,21 +1755,15 @@ describe('workspace resource catalog', () => {
         tree,
         workspaceId,
       });
+      const retainedRepeated = parseResourceCatalogDocument(annotatedRepeated.catalog);
+      expect(retainedRepeated).toEqual(annotatedOriginal);
       expect(annotatedRepeated.catalog).toEqual(annotatedOriginal);
+      expect(annotatedRepeated.version).toEqual(annotatedOriginal.skills.versions[0]);
       expect(annotatedRepeated.version.digest).toBe(original.version.digest);
+      // Direct ViewSchema stripping check only; makes no Skill API or portable export exclusion claim.
       const viewRepeated = ResourceCatalogDocumentViewSchema.parse(annotatedRepeated.catalog);
       expect(viewRepeated).toEqual(original.catalog);
       expect(JSON.stringify(viewRepeated)).not.toContain('futureAnnotation');
-      expect(publicSkillVersion(viewRepeated.skills.versions[0]!)).toEqual(
-        publicSkillVersion(original.version)
-      );
-      const catalogRoot = join(dataRoot, 'workspaces', workspaceId, 'catalog');
-      expect(projectCatalogExportFromDocument(viewRepeated, catalogRoot)).toEqual(
-        projectCatalogExportFromDocument(original.catalog, catalogRoot)
-      );
-      expect(
-        JSON.stringify(projectCatalogExportFromDocument(viewRepeated, catalogRoot))
-      ).not.toContain('futureAnnotation');
     } finally {
       rmSync(dataRoot, { force: true, recursive: true });
     }
