@@ -94,6 +94,14 @@ describe('GB-DUP2-03 light app definitionJson', () => {
     expect(LightAppDefinitionVersionRecordSchema.safeParse(accepted).success).toBe(true);
     expect(LightAppDefinitionVersionSchema.safeParse(accepted).success).toBe(true);
   });
+
+  it('enforces the inclusive 256 KiB UTF-8 limit on the Config record and App view', () => {
+    const atLimit = 'é'.repeat(131_072);
+    for (const schema of [LightAppDefinitionVersionRecordSchema, LightAppDefinitionVersionSchema]) {
+      expect(schema.safeParse(definitionVersion(atLimit)).success).toBe(true);
+      expect(schema.safeParse(definitionVersion(`${atLimit}x`)).success).toBe(false);
+    }
+  });
 });
 
 describe('GB-DUP2-04 catalog tool names and skill bounds', () => {
