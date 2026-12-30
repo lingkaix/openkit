@@ -2314,26 +2314,46 @@ export function ThreadStream({
     ? timelineWindow.isSuccess || retainHistory
     : items.isSuccess || retainHistory;
   const dividerReady = historyReady && readSettled;
+  const catchUpOrder = catchUp ? (runOrder.get(catchUp.turnId) ?? null) : null;
+  const digest = timelineWindow.data?.digest;
+  const boundary = catchUpRefs.find((item) => item.id === catchUp?.itemId);
+  // Reserve space only for answers after the viewer's latest activity. The
+  // digest sizes the gap, but only the read receipt can show an Unread mark.
+  const pendingAnswers = new Set<string>();
+  if (
+    historyReady &&
+    !readSettled &&
+    catchUpOrder !== null &&
+    frozenDivider.current?.key !== visitKey &&
+    digest?.lines.some((line) => line.kind === 'new-messages')
+  ) {
+    for (const item of catchUpRefs) {
+      if (item.type !== 'assistant-message') continue;
+      const order = runOrder.get(item.turnId);
+      if (
+        (order !== undefined && order > catchUpOrder) ||
+        (order === catchUpOrder && boundary && item.index > boundary.index)
+      ) {
+        pendingAnswers.add(item.id);
+      }
+    }
+  }
+  const pendingDivider = pendingAnswers.size > 0;
+  const place = () => dividerPlacement({ runs: windowRuns ?? [], items: catchUpRefs, catchUp });
   if (dividerReady && frozenDivider.current?.key !== visitKey) {
-    const shown = showCatchUpDivider({
-      profile: profileId,
-      catchUp,
-      hasUnreadAnswer,
-    });
     frozenDivider.current = {
       key: visitKey,
-      placement: shown
-        ? dividerPlacement({
-            runs: windowRuns ?? [],
-            items: catchUpRefs,
-            catchUp,
-          })
-        : null,
+      placement: catchUpDividerAvailable() ? place() : null,
     };
   }
-  const placement =
-    frozenDivider.current?.key === visitKey ? frozenDivider.current.placement : null;
-  const catchUpOrder = catchUp ? (runOrder.get(catchUp.turnId) ?? null) : null;
+  const placement = pendingDivider
+    ? place()
+    : frozenDivider.current?.key === visitKey
+      ? frozenDivider.current.placement
+      : null;
+  const divider = placement ? (
+    <CatchUpDivider digest={digest} pending={pendingDivider} onActivate={jumpToCatchUpDivider} />
+  ) : null;
 
   // The fold control and the catch-up divider have to appear together. Painting
   // the control first lets the divider land between the two fold measurements.
@@ -2521,6 +2541,9 @@ export function ThreadStream({
                       {timelineCopy.stillNew}
                     </p>
                   ) : null}
+                  {placement?.turnId === group.turnId && placement.afterItemId === null
+                    ? divider
+                    : null}
                   <RunEntry
                     entry={entry}
                     items={group.items}
@@ -2547,24 +2570,27 @@ export function ThreadStream({
                       const showMark =
                         (item.type === 'assistant-message' || item.type === 'user-message') &&
                         visitMarks.current?.ids.has(item.id) === true;
+                      const pendingMark = pendingAnswers.has(item.id);
                       const hideMark =
-                        showMark &&
-                        visitMarks.current?.hidden.has(item.id) === true &&
-                        markHideVersion >= 0;
+                        pendingMark ||
+                        (showMark &&
+                          visitMarks.current?.hidden.has(item.id) === true &&
+                          markHideVersion >= 0);
                       return (
                         <>
-                          {showMark ? (
+                          {showMark || pendingMark ? (
                             <p
-                              data-unread="true"
+                              data-unread={showMark ? 'true' : undefined}
                               data-voice="fact"
                               className="ok-meta"
                               aria-hidden={hideMark ? true : undefined}
                               style={hideMark ? { visibility: 'hidden' } : undefined}
                             >
-                              {timelineCopy.unreadMark}
+                              {pendingMark ? '\u00a0' : timelineCopy.unreadMark}
                             </p>
                           ) : null}
                           {node}
+                          {placement?.afterItemId === item.id ? divider : null}
                         </>
                       );
                     }}
@@ -2688,6 +2714,18 @@ export function ThreadStream({
                   {timelineCopy.loadEarlier}
                 </ActionButton>
               </li>
+            ) : null}
+            {timelineOn && level2.isError ? (
+              <li>
+                <InlineAlert message="Couldn't load steps." onRetry={() => void level2.refetch()} />
+              </li>
+            ) : timelineOn && level2.isPending ? (
+              <li role="status">Loading steps…</li>
+            ) : stepItems.length === 0 &&
+              sheetPreviews.length === 0 &&
+              !level2.data?.beforeCursor &&
+              !level2.data?.afterCursor ? (
+              <li role="status">No steps to show for this run.</li>
             ) : null}
             {sheetPreviewRows(stepsSheetId, null)}
             {stepItems.flatMap((item) => [

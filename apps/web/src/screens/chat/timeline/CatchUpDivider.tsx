@@ -32,6 +32,7 @@ export function EarlierMessages({
 /** One reading boundary and the server digest. Unknown history is not a count. */
 export function CatchUpDivider({
   digest = null,
+  pending = false,
   onActivate,
 }: {
   /** Accepted so existing callers still typecheck. It does not paint a count. */
@@ -40,6 +41,7 @@ export function CatchUpDivider({
   onEarlierUnread?: () => void;
   /** Digest from the timeline window that renders this divider. */
   digest?: TimelineDigest | null;
+  pending?: boolean;
   /** Accepted so existing callers still typecheck. Omission is already unknown. */
   earlierUnreadUnresolved?: boolean;
   /** Marks the visible jump so focus lands on this divider after navigation. */
@@ -54,7 +56,9 @@ export function CatchUpDivider({
   });
   return (
     <fieldset
-      data-catch-up-divider=""
+      data-catch-up-divider={pending ? undefined : ''}
+      inert={pending}
+      style={pending ? { visibility: 'hidden' } : undefined}
       data-voice="fact"
       data-digest-coverage={shown?.coverage}
       className="ok-catch-up ok-voice-fact m-0 min-w-0 border-0 p-0"
@@ -65,7 +69,7 @@ export function CatchUpDivider({
           to={{ pathname: catchUp.pathname, search: catchUp.search }}
           replace
           className="inline-flex items-center"
-          aria-keyshortcuts="Control+Shift+3"
+          aria-keyshortcuts={pending ? undefined : 'Control+Shift+3'}
           onClick={onActivate}
         >
           {timelineCopy.newSinceHere}
