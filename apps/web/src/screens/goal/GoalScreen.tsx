@@ -291,21 +291,6 @@ function isGoalClosedError(error: unknown): boolean {
   return error instanceof ApiCallError && error.code === 'goal_closed';
 }
 
-function formatBlockedReason(reason: string): string {
-  switch (reason) {
-    case 'attachment_unavailable':
-      return GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE;
-    case 'work_state_unknown':
-      return 'State of the work not known';
-    case 'goal_stopping':
-      return 'Goal is stopping';
-    case 'goal_closed':
-      return 'Goal has ended';
-    default:
-      return reason;
-  }
-}
-
 function formatCleanupActor(
   actorId: string | undefined,
   viewerUserId: string | null,
@@ -485,9 +470,6 @@ function CardEditor({
             Continue this card
           </Button>
         </div>
-      ) : null}
-      {blockedReasons.length > 0 ? (
-        <p>Blocked: {blockedReasons.map(formatBlockedReason).join(', ')}</p>
       ) : null}
       {card.labels.length > 0 ? <p>Labels: {card.labels.join(', ')}</p> : null}
       {card.acceptedDelivery ? <p>Accepted delivery recorded.</p> : null}
@@ -956,15 +938,6 @@ export function GoalScreen() {
   );
 }
 
-/**
- * Returns true only when Core definitely refused the write before committing (4xx `ApiCallError`).
- * Lost replies (non-`ApiCallError`) and 5xx/unclassified server responses may have committed and
- * stay unknown until the person refreshes the Goal.
- */
-function isConfirmedGoalCommandRefusal(error: unknown): error is ApiCallError {
-  return error instanceof ApiCallError && error.status >= 400 && error.status < 500;
-}
-
 function formatGoalCommandError(error: unknown, isClosed: boolean): string {
   if (isRevisionConflictError(error)) {
     return 'This Goal changed meanwhile. Refresh and review the current state before trying again.';
@@ -1224,33 +1197,6 @@ function GoalScreenContent({
       onRetry={disabled ? undefined : () => void view.refetch()}
     />
   ) : null;
-  const commandOutcomeUnknown = Boolean(
-    command.error && !isConfirmedGoalCommandRefusal(command.error)
-  );
-  const error =
-    command.error && !(handledConflict && isRevisionConflictError(command.error)) ? (
-      <InlineAlert
-        message={formatGoalCommandError(command.error, goalClosedError)}
-        onRetry={
-          commandOutcomeUnknown
-            ? undefined
-            : isRevisionConflictError(command.error) || goalClosedError
-              ? disabled
-                ? undefined
-                : () => void view.refetch()
-              : writesDisabled || !command.variables
-                ? undefined
-                : () => command.mutate(command.variables!)
-        }
-        action={
-          commandOutcomeUnknown && !disabled ? (
-            <Button variant="secondary" size="sm" onPress={() => void view.refetch()}>
-              Refresh to check
-            </Button>
-          ) : undefined
-        }
-      />
-    ) : null;
   if (!goal) {
     const createClosed = isGoalClosedError(createGoal.error);
     const createOutcomeUnknown = Boolean(

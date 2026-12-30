@@ -2370,9 +2370,6 @@ export function ThreadStream({
           <TimelineFrame
             windowed={Boolean(windowRuns)}
             topEntryId={shownRuns?.[0]?.id ?? null}
-            initiallyFollowing={
-              windowAnchor.kind === 'latest' && restoredNavigation.current == null
-            }
             restoreTop={restoredNavigation.current?.scrollTop ?? null}
             canEarlier={!retainedOlder && Boolean(timelineWindow.data?.beforeCursor)}
             canLater={Boolean(timelineWindow.data?.afterCursor)}
@@ -2391,7 +2388,6 @@ export function ThreadStream({
             onCatchUp={jumpToLatestEntry}
             followRequest={followRequest}
             reserveStickyScroll={phone}
-            pinDivider={windowAnchor.kind === 'catch-up' && restoredNavigation.current == null}
             pinKey={scopeKey}
           >
             {groups.map((group, index) => {

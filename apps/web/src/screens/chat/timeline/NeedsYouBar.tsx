@@ -166,7 +166,6 @@ export function GoalNeedsYou({
 }) {
   const navigate = useNavigate();
   const reducedMotion = useReducedMotion();
-  const attention = useTimelineAttention(workspaceId);
   const rows = orderNeedsYou(scopeNeedsYou(attention.data ?? [], threadIds)).map((row) =>
     toNeedsYouRow(row, openHrefForRow(row), row.threadId ? taskLabels.get(row.threadId) : undefined)
   );
