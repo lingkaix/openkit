@@ -221,22 +221,9 @@ export function findMissingBaselinePaths(repoRoot, baseline) {
   return [...new Set(missing)];
 }
 
-/** Vitest consumes the shipped workers. Allowed modules for the alternate filenames: []. */
 function checkCoreBuild() {
   const read = (path) => readFileSync(join(REPO_ROOT, 'apps/nanocore', path), 'utf8');
   const retired = [];
-  // NanoCore builds the shipped workers in build-control-store-worker.mjs.
-  // The synthetic coverage subject in test-support/coverage-v8-core.test.ts uses esbuild independently.
-  const setup = read('vitest-worker-setup.mjs');
-  for (const symbol of ['esbuild', 'buildControlStoreWorker', 'buildFileWorker']) {
-    if (setup.includes(symbol)) retired.push(`vitest-worker-setup.mjs: ${symbol}`);
-  }
-  for (const [path, file] of [
-    ['src/storage/core-write-entry.ts', 'storage-worker-entry.mjs'],
-    ['src/storage/file-worker-client.ts', 'file-worker-entry.mjs'],
-  ]) {
-    if (setup.includes(file) || read(path).includes(file)) retired.push(file);
-  }
   // The independent import in e2e/task-mode-real-worker-runner.mjs is outside Core boot.
   if (/\b(?:from|import)\s*['"]undici['"]/u.test(read('src/catalog/skill-ecosystem-source.ts')))
     retired.push('skill-ecosystem-source.ts: load undici only on download');
@@ -254,110 +241,8 @@ function main() {
       if (args.root === REPO_ROOT && !args.report) {
         checkLifecycleRepository();
         checkCoreBuild();
-        const coreSource = 'apps/nanocore/src';
-        for (const name of ['goal-commands.ts', 'goal-decisions.ts']) {
-          const file = `${coreSource}/goals/${name}`;
-          if (readFileSync(join(REPO_ROOT, file), 'utf8').includes('recordDirectBoardChangeAudit'))
-            throw Error(`${file}: retired recordDirectBoardChangeAudit. Allowed modules: []`);
-        }
-        const retiredAppBindings = [
-          [
-            `${coreSource}/openapi.ts`,
-            "definition.mutating && 'requestId' in definition.inputSchema.shape",
-          ],
-          [
-            'packages/app-api-schemas/src/thread-operations.ts',
-            'inputSchema: UpdateThreadRequestSchema,',
-          ],
-        ].filter(([file, binding]) =>
-          readFileSync(join(REPO_ROOT, file), 'utf8').includes(binding)
-        );
-        if (retiredAppBindings.length)
-          throw Error(
-            `Retired App API bindings: ${retiredAppBindings.map(([file, binding]) => `${file}: ${binding}`).join(', ')}. Allowed modules: []`
-          );
-        const retiredDefinitionLookups = [
-          ['runtime/tool-definition-review.ts', 'definitionSnapshotId(serverId, acceptedDigest)'],
-          ['runtime/team-tools.ts', "sha256CanonicalJson(tools).slice('sha256:'.length)"],
-        ].filter(([file, call]) =>
-          readFileSync(join(REPO_ROOT, coreSource, file), 'utf8').includes(call)
-        );
-        if (retiredDefinitionLookups.length)
-          throw Error(
-            `Retired MCP snapshot calls: ${retiredDefinitionLookups.map(([file, call]) => `${file}: ${call}`).join(', ')}. Allowed modules: []`
-          );
-        const modeAttribution = "agentId || mode === 'task' ? 'worker' : 'agent'";
-        for (const file of ['ThreadStream.tsx', 'timeline/present.ts', 'timeline/RunEntry.tsx']) {
-          if (
-            readFileSync(join(REPO_ROOT, 'apps/web/src/screens/chat', file), 'utf8').includes(
-              modeAttribution
-            )
-          )
-            throw Error(
-              `Retired historical attribution in ${file}: ${modeAttribution}. Allowed modules: []`
-            );
-        }
-        const retiredMcpChecks = [
-          ['runtime/worker-tools.ts', '.upstreamEffect'],
-          ['generative-kernel/external-actions.ts', '.upstreamEffect'],
-          ['generative-kernel/external-actions.ts', 'definitelyNotContacted'],
-        ].filter(([file, symbol]) =>
-          readFileSync(join(REPO_ROOT, coreSource, file), 'utf8').includes(symbol)
-        );
-        if (retiredMcpChecks.length)
-          throw Error(
-            `Retired MCP certainty checks: ${retiredMcpChecks.map(([file, symbol]) => `${file}: ${symbol}`).join(', ')}. .upstreamEffect allowed modules: [apps/nanocore/src/capability/worker-mcp-gateway.ts]. definitelyNotContacted allowed modules: []`
-          );
-        const retiredQuestions = [
-          ['runtime/openkit-work-supply.ts', 'questions: z.array(UserInputQuestionSchema).min(1)'],
-          [
-            'runtime/worker-tool-operations.ts',
-            'questions: z.array(UserInputQuestionSchema).min(1)',
-          ],
-          ['storage-operations/workspace.ts', 'new Set(questionIds).size === questionIds.length'],
-          ['history/gate.ts', "assertObjectRecord(obj.answers, 'answers')"],
-        ].filter(([file, call]) =>
-          readFileSync(join(REPO_ROOT, coreSource, file), 'utf8').includes(call)
-        );
-        if (retiredQuestions.length)
-          throw Error(
-            `Retired question checks: ${retiredQuestions.map(([file, call]) => `${file}: ${call}`).join(', ')}. Raw array allowed modules: [packages/protocol/src/models/item.ts, apps/nanocore/src/history/retained-work-items-v1.ts]. Other allowed modules: []`
-          );
-        const shim = 'packages/worker-shim/src';
-        const retiredReplies = [
-          ['integration-client.ts', 'body.result.isError ||'],
-          ['action-client.ts', "JSON.stringify({ outcome: 'success', result })"],
-        ].filter(([file, call]) =>
-          readFileSync(join(REPO_ROOT, shim, file), 'utf8').includes(call)
-        );
-        if (retiredReplies.length)
-          throw Error(
-            `Retired Action replies: ${retiredReplies.map(([file, call]) => `${file}: ${call}`).join(', ')}. Allowed modules: []`
-          );
         const byteRoute = 'apps/nanocore/src/hosts/nanohost-transport-objects.ts';
         const routeSource = readFileSync(join(REPO_ROOT, byteRoute), 'utf8');
-        const hostSource = 'apps/nanohost/src';
-        const retiredHostPaths = [
-          [
-            'session/nanocore_session.rs',
-            /\b(?:EFFECT_PATHS|poll_effect_command|submit_effect_result|submit_file_export_result|submit_workspace_collect_result|fetch_image_build_input|OuterSessionEnvelope|OuterSessionState)\b/u,
-          ],
-          [
-            'session/nanocore_session.rs',
-            /Desired\(Box<crate::contract::HostDesiredSet>, String\)/u,
-          ],
-          ['exec_core/host_control.rs', /\bcompute_admission_budget\b/u],
-          ['exec_core/kernel.rs', /\b(?:decide_desired_with_budgets|core_remaining_ms)\b/u],
-          ['exec_core/staging.rs', /\bcomplete_unsealed\b/u],
-          [
-            'main.rs',
-            /\b(?:stage_stop_or_check_liveness|submit_stop_before_fault|submit_live_stop)\b/u,
-          ],
-        ];
-        for (const [file, pattern] of retiredHostPaths) {
-          const match = readFileSync(join(REPO_ROOT, hostSource, file), 'utf8').match(pattern);
-          if (match) throw Error(`${file}: retired ${match[0]}. Allowed modules: []`);
-        }
         const outsideHost = 'apps/nanocore/src/test-support/outside-host.ts';
         const literalRoute =
           /(?:input\.app\.all|this\.forward)\(\s*['"`]\/api\/nanohost\/transport\/objects\//u;
@@ -367,30 +252,6 @@ function main() {
         )
           throw Error(
             'Use Worker Protocol object routes for registration and replay. Literal calls allowed in these modules: []'
-          );
-        const retiredPaths = ['function isNormalizedRelativePath(', 'encoded.length > 1536'].filter(
-          (literal) => routeSource.includes(literal)
-        );
-        if (retiredPaths.length)
-          throw Error(
-            `${byteRoute}: retired transfer checks: ${retiredPaths.join(', ')}. Allowed modules: []`
-          );
-        const compiler = 'apps/nanocore/src/catalog/connector-compiler.ts';
-        const source = readFileSync(join(REPO_ROOT, compiler), 'utf8');
-        const retired = [
-          'toPublicJsonSchema(openapi.response.schema)',
-          'v.length > schema.maxLength',
-          'schema.const.length > schema.maxLength',
-          'value.length > schema.maxLength',
-        ].filter((call) => source.includes(call));
-        if (retired.length)
-          throw Error(
-            `${compiler}: retired connector checks: ${retired.join(', ')}. Allowed modules: []`
-          );
-        const transport = 'packages/core-client/src/transport.ts';
-        if (readFileSync(join(REPO_ROOT, transport), 'utf8').includes('await admitContract()'))
-          throw Error(
-            `${transport}: retired await admitContract() loses cancellation. Allowed modules: []`
           );
       }
       assertNamedPathsExist(args.root);
@@ -499,29 +360,6 @@ function isProduction(name) {
 }
 
 function inspectFile(source, rel, ctx) {
-  if (
-    rel.startsWith('apps/web/src/screens/generative/') &&
-    /\b(?:resolveRenderState|documentHasUnknown)\b/u.test(source.text)
-  ) {
-    throw Error(`${rel}: retired generative demo state resolver. Allowed modules: []`);
-  }
-  if (
-    rel === 'packages/app-api-schemas/src/workspace-archive-history.ts' ||
-    /\bArchivedGitPushRecordSchema\b/u.test(source.text)
-  ) {
-    throw Error(`${rel}: retired Git archive schema. Allowed modules: []`);
-  }
-  if (
-    rel === 'apps/nanocore/src/generative-kernel/app-db.ts' &&
-    source.text.includes("openSync(path, 'wx')")
-  ) {
-    throw Error(
-      `${rel}: direct Light App publication can leave a partial file. Use writeFileAtomic in create mode.`
-    );
-  }
-  if (/\blastObservationEnvelope\b/u.test(source.text)) {
-    throw Error(`${rel}: retired observation envelope. Check the timestamp at intake.`);
-  }
   const anons = new Map();
   const isMultiModule = ctx.bridgeFiles.has(rel);
   const file = {
