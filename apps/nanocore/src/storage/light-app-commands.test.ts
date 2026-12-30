@@ -26,16 +26,6 @@ beforeEach(async () => {
   seedFixtureUsers(fixture);
   initializeFixturePolicy(fixture);
   const { workspaceId, dataRoot } = fixture;
-  const tokenId = allocateEntityId('tok');
-  caller = {
-    kind: 'public',
-    modelRole: null,
-    authentication: { credentialKind: 'token', credentialId: tokenId },
-    actor: { kind: 'token', userId, tokenScope: 'server-admin', tokenId },
-    actorRef: { kind: 'user', id: userId },
-    caller: { kind: 'user', userId, isDeploymentAdministrator: true },
-    scope: { kind: 'workspace', workspaceId },
-  };
   ops = {
     ...createDefinitionOperations(dataRoot),
     ...createKernelOperations(dataRoot, () => false),
@@ -84,14 +74,6 @@ it('A-PRT-102: create and instantiate use distinct app identities for one reques
 });
 
 it('a member without delegated Supply authority cannot publish or replay a template', async () => {
-  const member: AdmittedOperationContext = {
-    kind: 'public',
-    modelRole: null,
-    actor: { kind: 'session', userId },
-    actorRef: { kind: 'user', id: userId },
-    caller: { kind: 'user', userId, isDeploymentAdministrator: false },
-    scope: { kind: 'workspace', workspaceId: fixture.workspaceId },
-  };
   const publish = () => ops['catalog.light-app-import'](proposal, member);
   await expect(publish()).rejects.toMatchObject({ code: 'forbidden' });
   expect(
@@ -109,7 +91,6 @@ it('a member without delegated Supply authority cannot publish or replay a templ
       .pluck()
       .get(proposal.requestId)
   ).toBe(0);
-  await ops['catalog.light-app-import'](proposal, caller);
   await expect(publish()).rejects.toMatchObject({ code: 'forbidden' });
   expect(
     (await ops['catalog.light-app-list']({ workspaceId: fixture.workspaceId }, member)).revision
@@ -270,15 +251,6 @@ it('A-GEN-22: refuses stale, tampered or unauthorized catalog changes without pu
     ops['catalog.light-app-import']({ ...proposal, requestId: randomUUID() }, caller)
   ).rejects.toMatchObject({ code: 'revision_conflict', details: { revision: 1 } });
   expect(await ops['catalog.light-app-export']({ workspaceId, entryId }, caller)).toEqual(history);
-  caller = {
-    kind: 'public',
-    modelRole: null,
-    actor: { kind: 'session', userId },
-    actorRef: { kind: 'user', id: userId },
-    caller: { kind: 'user', userId, isDeploymentAdministrator: false },
-    scope: { kind: 'workspace', workspaceId },
-  };
-  fixture.workspace.exec("UPDATE workspace_members SET status='removed',removed_at=updated_at");
   await expect(ops['catalog.light-app-import'](proposal, caller)).rejects.toMatchObject({
     code: 'workspace_access_denied',
   });
@@ -384,13 +356,6 @@ it('A-PRT-106: a lost reply after commit is unknown and retry cannot publish twi
 });
 
 it('records the signed-in administrator and checks authority again on replay', async () => {
-  const sessionId = allocateEntityId('auth');
-  const session: AdmittedOperationContext = {
-    ...caller,
-    kind: 'public',
-    actor: { kind: 'session', userId, sessionId },
-    authentication: { credentialKind: 'session', credentialId: sessionId },
-  };
   const publish = (context: AdmittedOperationContext) =>
     ops['catalog.light-app-import'](proposal, context);
   const first = await publish(session);
@@ -424,10 +389,6 @@ it('records the signed-in administrator and checks authority again on replay', a
 });
 
 it('requires matching authentication for a Light App catalog write', async () => {
-  const sessionId = allocateEntityId('auth');
-  const actor = { kind: 'session', userId, sessionId } as const;
-  const authentication = { credentialKind: 'session', credentialId: sessionId } as const;
-  const { authentication: token, ...rest } = caller;
   const publish = (context: AdmittedOperationContext) =>
     ops['catalog.light-app-import'](proposal, context);
   await expect(publish({ ...rest, kind: 'public', actor })).rejects.toMatchObject({

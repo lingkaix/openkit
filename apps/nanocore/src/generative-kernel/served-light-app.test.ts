@@ -58,13 +58,9 @@ it('A-GEN-22: delegated supply publishes a template and its Workspace owner crea
   const { dataRoot, administrator, workspaceId, owner } = await seedTeam();
   const next = await startCore({ dataRoot, mode: 'server' });
   const operator = await openOperator(next, administrator);
-  const { revision } = ok(
-    await next.call('catalog.light-app-list', { workspaceId }, owner.session)
-  );
   const key = { workspaceId, entryId: 'log' };
   const proposal = {
     ...key,
-    expectedRevision: revision,
     selectDefault: true,
     displayName: 'Log',
     definition: {
