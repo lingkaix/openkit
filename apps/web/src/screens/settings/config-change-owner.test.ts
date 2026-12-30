@@ -396,6 +396,41 @@ describe('SettingsChangeOwner state transition table (cleanroom-web-settings-wri
     const next = transitionSettingsChange(from, event);
     expect(next.phase).toBe(expectedPhase);
   });
+
+  // Web AGENTS.md: repeated input cannot duplicate a pending action.
+  it.each(['send', 'repeatUnknown'] as const)(
+    'submits the reviewed revision only once while %s is pending',
+    async (method) => {
+      const store = new SettingsChangeStore();
+      const apply = vi.fn().mockResolvedValue(makeApply(SAMPLE_KEY, REV_2));
+      const client = makeMockClient({
+        'config.apply': apply,
+        'config.read': vi
+          .fn()
+          .mockResolvedValue(makeRead(SAMPLE_KEY, REV_2, { schemaVersion: 1, changed: true })),
+      });
+      const id = 'edit:runtime';
+      store.review(id, SAMPLE_FROZEN, 'v1');
+      if (method === 'repeatUnknown') {
+        apply.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+        expect((await store.send(id, client)).phase).toBe('unknown');
+      }
+      const first = store[method](id, client);
+      const second = store[method](id, client);
+      await Promise.allSettled([first, second]);
+      expect((await first).phase).toBe('committed');
+      expect(apply).toHaveBeenCalledTimes(method === 'send' ? 1 : 2);
+      expect(apply.mock.calls[0]![0]).toMatchObject({
+        key: SAMPLE_KEY,
+        expectedReadSet: { expectedRevision: REV_1, targetGeneration: GEN_1, dependencies: [] },
+        text: SAMPLE_FROZEN.entries[0]!.text,
+        requestId: expect.any(String),
+      });
+      if (method === 'repeatUnknown') {
+        expect(apply.mock.calls[1]).toEqual(apply.mock.calls[0]);
+      }
+    }
+  );
 });
 
 describe('SettingsChangeStore consultant sequences 1–12', () => {
