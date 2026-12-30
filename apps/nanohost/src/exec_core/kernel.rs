@@ -972,30 +972,6 @@ impl HostKernel {
         self.objects.get(id).map(|obj| obj.kind)
     }
 
-    /// Returns the earliest pending admission or release deadline across tracked objects (H-P1).
-    #[allow(dead_code)]
-    pub(super) fn next_deadline_ms(&self) -> Option<u64> {
-        self.objects
-            .values()
-            .filter_map(|obj| match &obj.phase {
-                ObjectPhaseState::Queued { deadline_ms, .. } => Some(*deadline_ms),
-                ObjectPhaseState::Attempting {
-                    deadline_ms,
-                    cancelling_grace_ms,
-                    ..
-                } => Some(cancelling_grace_ms.unwrap_or(*deadline_ms)),
-                ObjectPhaseState::Releasing { state, .. } => match state {
-                    ReleasingState::StopQueued {
-                        is_overdue: true, ..
-                    }
-                    | ReleasingState::ReleaseCleanupPending { unjoined: true, .. } => None,
-                    other => Some(other.active_deadline_ms()),
-                },
-                _ => None,
-            })
-            .min()
-    }
-
     /// Returns true iff `id` is currently in `ObjectPhaseState::Running` (R4 T12/T16 ownership).
     pub(super) fn is_object_running(&self, id: &str) -> bool {
         matches!(

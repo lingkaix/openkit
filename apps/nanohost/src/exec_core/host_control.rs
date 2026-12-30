@@ -2358,13 +2358,6 @@ impl HostControl {
         });
         Some(inventory)
     }
-
-    /// Returns the earliest pending admission or release deadline across tracked objects.
-    pub(super) fn next_deadline_at(&self) -> Option<Instant> {
-        self.kernel
-            .next_deadline_ms()
-            .map(|ms| self.instant_for_ms(ms))
-    }
 }
 
 fn status_id_ref(status: &HostObjectStatus) -> &str {
