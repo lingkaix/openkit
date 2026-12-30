@@ -4389,6 +4389,57 @@ mod tests {
         B3Root(root)
     }
 
+    #[tokio::test]
+    async fn quiet_session_exchanges_again_after_a_stale_desired_reply() {
+        use crate::boundary_tests::test_support::session_fixture::{CorePeer, Reply, exchange};
+
+        let root = b3_root("stale-desired");
+        let (mut coordinator, _) =
+            crate::epoch_runtime::EpochCoordinator::collection_fixture(&root.0);
+        coordinator.fixture_invalidation_reports(&root.0);
+        let mut peer = CorePeer::start(|seen, earlier| {
+            let prior = earlier.iter().filter(|entry| entry.path == seen.path).count();
+            match prior {
+                0 => exchange(seen, 2, &[]),
+                1 => exchange(seen, 1, &[b3_acquire()]),
+                _ => Reply::Pending,
+            }
+        })
+        .await;
+        let inputs = loopback_session_inputs(&root.0, &peer.url);
+        let host = super::run_sessions_fixture(
+            inputs,
+            coordinator,
+            None,
+            tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
+        );
+        tokio::pin!(host);
+        let bound = Duration::from_millis(crate::contract::Contract::EXCHANGE_INTERVAL_MS);
+        tokio::select! {
+            result = &mut host => panic!("Host ended: {}", result.unwrap_err()),
+            observed = tokio::time::timeout(bound, async {
+                loop {
+                    let exchanges: Vec<_> = peer.seen().into_iter()
+                        .filter(|entry| entry.path.ends_with("/objects/exchange"))
+                        .collect();
+                    if exchanges.len() == 3 {
+                        break exchanges;
+                    }
+                    peer.version.changed().await.unwrap();
+                }
+            }) => {
+                let exchanges = observed.expect("exchange after the ignored reply");
+                assert_eq!(exchanges[0].body["appliedRevision"], 0);
+                for entry in &exchanges[1..] {
+                    assert_eq!(entry.connection, exchanges[0].connection);
+                    assert_eq!(entry.body["session"], exchanges[0].body["session"]);
+                    assert_eq!(entry.body["appliedRevision"], 2);
+                    assert_eq!(entry.body["objects"], serde_json::json!([]));
+                }
+            }
+        }
+    }
+
     /// R2 / B3: the first report of a definite image failure is unacknowledged.
     /// The real Worker stream still moves; a second exchange may not overlap it.
     #[tokio::test]
