@@ -179,6 +179,7 @@ test('shows the other steer outcomes from controlled reads and keeps an unqualif
   const client = createCoreClient({ baseUrl: stack.coreUrl, headers: ownerCookie(stack) });
   const held = holdTurn();
   const steered: string[] = [];
+  const manualSteers: string[] = [];
   page.on('request', (request) => {
     if (request.url().includes('task.steer')) steered.push(request.url());
   });
@@ -226,7 +227,7 @@ test('shows the other steer outcomes from controlled reads and keeps an unqualif
       completedAt: '2026-11-08T12:00:00.000Z',
     });
     let delivery: 'not-delivered' | 'unknown' = 'not-delivered';
-    const requestFor = { 'not-delivered': 'req_kept', unknown: 'req_unknown' } as const;
+    const requestFor = { 'not-delivered': randomUUID(), unknown: randomUUID() } as const;
     const steeredItem = (state: typeof delivery): TimelineItem => ({
       id: itemId,
       turnId,
@@ -293,6 +294,17 @@ test('shows the other steer outcomes from controlled reads and keeps an unqualif
         body: JSON.stringify(payload),
       });
     });
+    await page.route('**/api/app/operations/task.steer', async (route) => {
+      await route.fulfill({
+        json: {
+          workspaceId,
+          threadId: thread.id,
+          turnId,
+          inputItemId: itemId,
+          delivery: 'accepted',
+        },
+      });
+    });
     await signInStandInOwner(stack, page);
     for (const viewport of [
       { width: 1280, height: 800, suffix: 'desktop' },
@@ -301,27 +313,49 @@ test('shows the other steer outcomes from controlled reads and keeps an unqualif
       await page.setViewportSize({ width: viewport.width, height: viewport.height });
       delivery = 'not-delivered';
       await page.goto(taskUrl);
-      await expect(page.getByText('Not delivered')).toBeVisible({ timeout: 40_000 });
-      await expect(page.getByRole('button', { name: 'Retry' })).toBeVisible();
+      const failed = page.getByRole('article').filter({ hasText: NOTE });
+      await expect(failed.getByText('Not delivered')).toBeVisible({ timeout: 40_000 });
+      const retry = failed.getByRole('button', { name: 'Retry', exact: true });
+      await expect(retry).toBeEnabled();
+      await expect(failed.getByRole('button', { name: 'Check', exact: true })).toHaveCount(0);
       await expect(page.locator('[data-steer-state="not-delivered"]')).toHaveAttribute(
         'data-request-id',
         requestFor['not-delivered']
       );
       await page.screenshot({ path: join(SHOTS, `not-delivered-${viewport.suffix}.png`) });
       await noHorizontalScroll(page);
+      expect(steered).toEqual(manualSteers);
+      const retryResponse = page.waitForResponse(
+        (response) => new URL(response.url()).pathname === '/api/app/operations/task.steer'
+      );
+      await retry.click();
+      const retried = (await retryResponse).request();
+      manualSteers.push(retried.url());
+      expect(await retried.headerValue('x-openkit-request-id')).toBe(requestFor['not-delivered']);
+      expect(retried.postDataJSON()).toMatchObject({
+        workspaceId,
+        threadId: thread.id,
+        turnId,
+        input: NOTE,
+      });
+      expect(steered).toEqual(manualSteers);
       delivery = 'unknown';
       await page.goto(taskUrl);
-      await expect(page.getByText('Delivery unknown')).toBeVisible({ timeout: 40_000 });
-      await expect(page.getByRole('button', { name: 'Check' })).toBeVisible();
+      const unknown = page.getByRole('article').filter({ hasText: NOTE });
+      await expect(unknown.getByText('Delivery unknown')).toBeVisible({ timeout: 40_000 });
+      await expect(unknown.getByRole('button', { name: 'Check', exact: true })).toBeEnabled();
+      await expect(unknown.getByRole('button', { name: 'Retry', exact: true })).toHaveCount(0);
       await expect(page.locator('[data-steer-state="unknown"]')).toHaveAttribute(
         'data-request-id',
         requestFor.unknown
       );
       await page.screenshot({ path: join(SHOTS, `unknown-${viewport.suffix}.png`) });
       await noHorizontalScroll(page);
+      expect(steered).toEqual(manualSteers);
     }
 
     await page.unroute('**/api/app/operations/thread.timeline');
+    await page.unroute('**/api/app/operations/task.steer');
     await page.setViewportSize({ width: 1280, height: 800 });
     // Fulfill from this read. route.fetch to the core port was refused while the page was still served.
     const dashboard = ThreadDashboardResponseSchema.parse(
@@ -403,7 +437,7 @@ test('shows the other steer outcomes from controlled reads and keeps an unqualif
     await expect(page.getByText(RAW_REASON)).toHaveCount(0);
     await page.getByRole('button', { name: 'Keep draft', exact: true }).click();
     await expect(input).toHaveValue(NOTE);
-    expect(steered).toEqual([]);
+    expect(steered).toEqual(manualSteers);
   } finally {
     held.release();
     await stack.stop();
