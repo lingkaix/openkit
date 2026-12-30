@@ -100,37 +100,44 @@ export function seedFixtureSession(
   const now = new Date();
   const expiresAt = new Date(now.getTime() + 3_600_000);
   const sessionId = allocateEntityId('auth');
-  const adminTokenId = controlStoreFor(core).write((tx) => {
-    const created = applyControlBetterAuthInTx(
-      tx,
-      {
-        kind: 'session-create',
-        record: {
-          id: sessionId,
-          userId,
-          token: randomUUID(),
-          createdAt: now,
-          updatedAt: now,
-          expiresAt,
+  // Keep lifecycle barriers on the owner's connection, separate from the fixture's arrangement handle.
+  const identity = new Database(core.name, { fileMustExist: true });
+  let adminTokenId: string | null;
+  try {
+    adminTokenId = controlStoreFor(identity).write((tx) => {
+      const created = applyControlBetterAuthInTx(
+        tx,
+        {
+          kind: 'session-create',
+          record: {
+            id: sessionId,
+            userId,
+            token: randomUUID(),
+            createdAt: now,
+            updatedAt: now,
+            expiresAt,
+          },
         },
-      },
-      now
-    );
-    if (!created.ok) throw new Error('Fixture session refused.');
-    if (role === 'administrator') {
-      insertOpenKitAccessTokenRecordInTx(tx, {
-        tokenId: allocateEntityId('tok'),
-        ownerUserId: userId,
-        tokenHash: randomBytes(32).toString('hex'),
-        scope: 'server-admin',
-        workspaceIds: [],
-        issuerRef: null,
-        issuedAt: now.toISOString(),
-        expiresAt: expiresAt.toISOString(),
-      });
-    }
-    return resolveSessionDeploymentAdminTokenIdInTx(tx, userId, now);
-  });
+        now
+      );
+      if (!created.ok) throw new Error('Fixture session refused.');
+      if (role === 'administrator') {
+        insertOpenKitAccessTokenRecordInTx(tx, {
+          tokenId: allocateEntityId('tok'),
+          ownerUserId: userId,
+          tokenHash: randomBytes(32).toString('hex'),
+          scope: 'server-admin',
+          workspaceIds: [],
+          issuerRef: null,
+          issuedAt: now.toISOString(),
+          expiresAt: expiresAt.toISOString(),
+        });
+      }
+      return resolveSessionDeploymentAdminTokenIdInTx(tx, userId, now);
+    });
+  } finally {
+    identity.close();
+  }
   const actor = {
     kind: 'session',
     userId,

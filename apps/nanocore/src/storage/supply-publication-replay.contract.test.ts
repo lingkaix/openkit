@@ -182,7 +182,7 @@ function makeHarness(fixtures: StorageFixture[], memberCount = 2) {
   );
   fixtures.push(fixture);
   seedFixtureUsers(fixture);
-  const sessions = new Map(
+  const sessions = new Map<string, ReturnType<typeof seedFixtureSession>>(
     members.map((id) => [id, seedFixtureSession(fixture.core, id, 'administrator')])
   );
   initializeFixturePolicy(fixture);

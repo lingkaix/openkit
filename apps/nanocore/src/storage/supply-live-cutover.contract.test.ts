@@ -895,6 +895,18 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         mcpId: 'mcp-gone',
       },
     });
+    await createServerMcpOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        requestId: randomUUID(),
+        expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
+        id: 'shared-masked',
+        displayName: 'Shared MCP',
+        allowedTools: [],
+        declaration: { kind: 'http', endpoint: 'https://shared.example.test/mcp', headers: {} },
+      },
+    });
     await setSharedMcpDisabledOffMain(dataRoot, {
       caller: adminCaller,
       sender: adminSender,
@@ -1187,9 +1199,10 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     ).rejects.toMatchObject({ code: 'resource_unavailable' });
 
     // Exact reimport of purged v1 restores retained bytes AND preserves FIRST origin!
+    const reimporter = seedFixtureSession(fixture.core, memberId, 'administrator');
     const reimported = await importSkillOffMain(dataRoot, {
-      caller: memberCaller,
-      sender: memberSender,
+      caller: reimporter.caller,
+      sender: commandSender(reimporter),
       publicInput: {
         workspaceId,
         requestId: randomUUID(),
