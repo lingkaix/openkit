@@ -1086,23 +1086,6 @@ class McpExchange {
       leg.active = false;
     }
   }
-
-  failure(error: WorkerControlGatewayError | OperationError, cancelled = false) {
-    const diagnostics =
-      error instanceof WorkerMcpGatewayCallError || error instanceof McpCredentialRefusal
-        ? error
-        : undefined;
-    return new WorkerMcpGatewayCallError(
-      error.code,
-      error.message,
-      error.status,
-      this.effect,
-      cancelled || (error instanceof WorkerMcpGatewayCallError && error.cancelled),
-      this.delivered,
-      diagnostics,
-      { cause: error }
-    );
-  }
 }
 
 // The SDK wraps failures of its initial HTTP negotiation. Only unwrap our own local refusal.
@@ -1437,19 +1420,5 @@ function normalizeMcpCallError(
     cancelled,
     false,
     diagnostics
-  );
-}
-
-/** Preserves known effect and credential certainty when session teardown itself is unresolved. */
-function cleanupRecoveryError(error: WorkerMcpGatewayCallError): WorkerMcpGatewayCallError {
-  return new WorkerMcpGatewayCallError(
-    'recovery_required',
-    'MCP server cleanup recovery is required.',
-    409,
-    error.upstreamEffect,
-    false,
-    error.credentialsMaterialized,
-    error,
-    { cause: error }
   );
 }
