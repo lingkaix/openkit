@@ -168,14 +168,31 @@ async function placeCopy(dataRoot: string, slot: string, place: (typeof COPY_PLA
   if (await stat(from).catch(() => undefined)) await rename(from, to);
 }
 
-/** The copy that the restore made of the Workspace. The source can have a daily backup too. */
-async function keptCopy(dataRoot: string): Promise<string> {
-  const backupsOf = (root: string) =>
-    join(root, 'server', 'backups', 'workspaces', team.workspaceId);
-  const earlier = await readdir(backupsOf(archived));
-  const added = (await readdir(backupsOf(dataRoot))).filter((name) => !earlier.includes(name));
-  expect(added).toHaveLength(1);
-  return join(backupsOf(dataRoot), added[0]!);
+/** The copy that the restore made of the Workspace, identified by its preservation manifest rather than directory-entry count. */
+async function keptCopy(dataRoot: string, requestId?: string): Promise<string> {
+  const backupsDir = join(dataRoot, 'server', 'backups', 'workspaces', team.workspaceId);
+  const matched: string[] = [];
+  for (const name of await readdir(backupsDir)) {
+    const raw = await readFile(join(backupsDir, name, 'manifest.json'), 'utf8').catch(
+      () => undefined
+    );
+    if (!raw) continue;
+    const manifest = JSON.parse(raw) as {
+      readonly backupId?: string;
+      readonly purpose?: string;
+      readonly request?: { readonly command?: string; readonly requestId?: string } | null;
+    };
+    if (
+      manifest.purpose === 'preservation' &&
+      manifest.request?.command === 'workspace.backup-restore' &&
+      (requestId === undefined || manifest.request.requestId === requestId)
+    ) {
+      expect(manifest.backupId).toBe(name);
+      matched.push(join(backupsDir, name));
+    }
+  }
+  expect(matched).toHaveLength(1);
+  return matched[0]!;
 }
 
 /** Ends Core at one moment of a restore, so that the Workspace stays in the restore. */
@@ -588,9 +605,9 @@ describe('a restore that stopped', () => {
 
   it('keeps the replaced Workspace while its kept copy is not complete', async () => {
     // A-FLT-64, A-STO-37
-    const { core, selection, slot, repair } = await stopRestore('predecessor');
+    const { core, input, selection, slot, repair } = await stopRestore('predecessor');
     await repair();
-    const database = join(await keptCopy(core.dataRoot), 'db', 'workspace.sqlite');
+    const database = join(await keptCopy(core.dataRoot, input.requestId), 'db', 'workspace.sqlite');
     const aside = join(core.dataRoot, 'aside.sqlite');
     await rename(database, aside);
     expect(ok(await recover(core, 'inspect', selection))).toMatchObject({
@@ -607,12 +624,20 @@ describe('a restore that stopped', () => {
   it('keeps the replaced Workspace also after the restore, until its kept copy is complete', async () => {
     // A-FLT-64, A-STO-37
     let core = await start(await copyRoot(archived));
-    const { attempt } = ok(await call(core, 'workspace.backup-restore', await restoreInput(core)));
+    ok(
+      await call(core, 'workspace.backup-capture', {
+        workspaceId: team.workspaceId,
+        backupId: 'wsbak_01a29bf6-0000-7000-8000-000000000002',
+        purpose: 'backup',
+      })
+    );
+    const input = await restoreInput(core);
+    const { attempt } = ok(await call(core, 'workspace.backup-restore', input));
     const selection = selectAttempt(attempt);
     await core.stop();
     const left = join(slots(core.dataRoot), String(selection.w7Revision), 'predecessor');
     await mkdir(left, { recursive: true, mode: 0o700 });
-    const database = join(await keptCopy(core.dataRoot), 'db', 'workspace.sqlite');
+    const database = join(await keptCopy(core.dataRoot, input.requestId), 'db', 'workspace.sqlite');
     const aside = join(core.dataRoot, 'aside.sqlite');
     await rename(database, aside);
     core = await start(core.dataRoot);
