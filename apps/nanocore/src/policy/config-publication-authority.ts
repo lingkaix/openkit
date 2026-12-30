@@ -461,8 +461,7 @@ function currentAuthority(ctx: StorageReadContext, input: ConfigPublicationAutho
         key.scopeKind !== scopeKind)) ||
     (scopeKind === 'server'
       ? ctx.scope !== 'core' || ctx.dbKey !== 'core' || ownerId !== 'server'
-      : ctx.scope !== scopeKind || ctx.dbKey !== `${scopeKind}:${ownerId}`) ||
-    (scopeKind === 'user' && ownerId !== actor.userId)
+      : ctx.scope !== scopeKind || ctx.dbKey !== `${scopeKind}:${ownerId}`)
   )
     refuse('config-publication-target');
 
@@ -521,7 +520,6 @@ function currentAuthority(ctx: StorageReadContext, input: ConfigPublicationAutho
           { operation: 'config.bundle-apply', scopeKind, ownerId, dryRun: false },
           actor.userId
         );
-  if (requirement.effect === 'deny') refuse(requirement.check);
   const { target, policyOperation: action, requireServerAdmin } = requirement;
   const apiTarget = { kind: 'server' } as const;
   const entryTarget = requireServerAdmin ? apiTarget : target;

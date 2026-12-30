@@ -195,9 +195,6 @@ export function evaluateConfigScopeAuthority(
     readonly checkWorkspaceLifecycle?: (() => boolean) | undefined;
   }
 ): ConfigScopeAuthorityDecision {
-  if (requirement.effect === 'deny') {
-    return { allowed: false, targetKind: requirement.targetKind, adminRequired: false };
-  }
   if (requirement.requireServerAdmin) {
     try {
       const adminDecision = evaluateProductAuthorization(
@@ -610,7 +607,7 @@ async function resolveWorkspace(
       const request = parseConfigScopeRequest(operationIdOf(definition), input);
       if (!request) return {};
       const requirement = resolveConfigScopeAuthority(request, entry.actor.userId);
-      return requirement.effect === 'evaluate' && requirement.target.kind === 'workspace'
+      return requirement.target.kind === 'workspace'
         ? { workspaceId: requirement.target.workspaceId }
         : {};
     }
@@ -623,7 +620,7 @@ async function resolveWorkspace(
         const request = parseConfigScopeRequest(id, input);
         if (request) {
           const requirement = resolveConfigScopeAuthority(request, entry.actor.userId);
-          if (requirement.effect === 'evaluate' && requirement.target.kind === 'workspace') {
+          if (requirement.target.kind === 'workspace') {
             return { workspaceId: requirement.target.workspaceId };
           }
         }
@@ -682,9 +679,7 @@ function selectAuthority(
     const request = parseConfigScopeRequest(id, input);
     if (!request) return undefined;
     const requirement = resolveConfigScopeAuthority(request, entry.actor.userId);
-    return requirement.effect === 'evaluate' &&
-      requirement.target.kind === 'user' &&
-      'userId' in requirement.target
+    return requirement.target.kind === 'user' && 'userId' in requirement.target
       ? requirement.target.userId
       : undefined;
   })();
@@ -1412,7 +1407,7 @@ async function admitConfigOperation(
     | { readonly ownerUserId: string; readonly assertAdmitted: () => void }
     | undefined;
   let checkWorkspaceLifecycle: (() => boolean) | undefined;
-  if (requirement.effect === 'evaluate' && requirement.target.kind === 'workspace') {
+  if (requirement.target.kind === 'workspace') {
     const workspaceId = requirement.target.workspaceId;
     const registered = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces[workspaceId];
     checkWorkspaceLifecycle = () => {
@@ -1462,9 +1457,7 @@ async function admitConfigOperation(
   return {
     scope: { kind: 'workspace', workspaceId: decision.workspaceId },
     caller: await threadReader(owner, entry, [decision.workspaceId]),
-    ...(requirement.effect === 'evaluate' && requirement.mutating
-      ? { changesWorkspaceId: decision.workspaceId }
-      : {}),
+    ...(requirement.mutating ? { changesWorkspaceId: decision.workspaceId } : {}),
     configAuthority: decision.authority,
   };
 }

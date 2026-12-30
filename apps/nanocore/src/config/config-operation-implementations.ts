@@ -132,7 +132,7 @@ async function resolveAdmittedConfigAuthority(
         }
       : resolveConfigScopeAuthority(request, actor.userId);
   const selector =
-    requirement.effect === 'evaluate' && requirement.target.kind === 'workspace'
+    requirement.target.kind === 'workspace'
       ? {
           mode: 'workspace' as const,
           workspaceId: requirement.target.workspaceId,
@@ -143,9 +143,7 @@ async function resolveAdmittedConfigAuthority(
           mode: 'none' as const,
           memberUserIds: [actor.userId],
           actor: actorInput,
-          ...(requirement.effect === 'evaluate' &&
-          requirement.target.kind === 'user' &&
-          'userId' in requirement.target
+          ...(requirement.target.kind === 'user' && 'userId' in requirement.target
             ? { extraUserIds: [requirement.target.userId] }
             : {}),
         };

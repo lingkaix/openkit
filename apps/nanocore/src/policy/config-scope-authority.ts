@@ -54,36 +54,30 @@ export interface ConfigNonAdminListFilter {
 }
 
 /** Single-owner authorization requirement derived from one parsed config operation request. */
-export type ResolvedConfigScopeAuthority =
-  | {
-      readonly effect: 'deny';
-      readonly check: 'config-user-owner-required';
-      readonly targetKind: 'user';
-    }
-  | {
-      readonly effect: 'evaluate';
-      /**
-       * Whether technical deployment-administrator eligibility (`{ kind: 'server' }`, `'api.call'`)
-       * is required in addition to the actual target authority below.
-       */
-      readonly requireServerAdmin: boolean;
-      /** Primary target evaluated and recorded in linked permission decisions. */
-      readonly target:
-        | { readonly kind: 'server' }
-        | { readonly kind: 'user' }
-        | { readonly kind: 'user'; readonly userId: string }
-        | { readonly kind: 'workspace'; readonly workspaceId: string };
-      /** Primary Policy right evaluated on `target` and recorded in linked permission decisions. */
-      readonly policyOperation: 'api.call' | 'workspace.configure' | 'workspace.read';
-      /**
-       * When true on a non-mutating Workspace operation whose primary right is
-       * `'workspace.configure'`, also requires `'workspace.read'` on the same Workspace so a
-       * `workspace.read` restriction always blocks Workspace configuration reads.
-       */
-      readonly requireWorkspaceRead?: true | undefined;
-      readonly mutating: boolean;
-      readonly nonAdminListFilter?: ConfigNonAdminListFilter | undefined;
-    };
+export type ResolvedConfigScopeAuthority = {
+  readonly effect: 'evaluate';
+  /**
+   * Whether technical deployment-administrator eligibility (`{ kind: 'server' }`, `'api.call'`)
+   * is required in addition to the actual target authority below.
+   */
+  readonly requireServerAdmin: boolean;
+  /** Primary target evaluated and recorded in linked permission decisions. */
+  readonly target:
+    | { readonly kind: 'server' }
+    | { readonly kind: 'user' }
+    | { readonly kind: 'user'; readonly userId: string }
+    | { readonly kind: 'workspace'; readonly workspaceId: string };
+  /** Primary Policy right evaluated on `target` and recorded in linked permission decisions. */
+  readonly policyOperation: 'api.call' | 'workspace.configure' | 'workspace.read';
+  /**
+   * When true on a non-mutating Workspace operation whose primary right is
+   * `'workspace.configure'`, also requires `'workspace.read'` on the same Workspace so a
+   * `workspace.read` restriction always blocks Workspace configuration reads.
+   */
+  readonly requireWorkspaceRead?: true | undefined;
+  readonly mutating: boolean;
+  readonly nonAdminListFilter?: ConfigNonAdminListFilter | undefined;
+};
 
 /** Admission-owned configuration authority result passed to handlers without a second rule. */
 export interface AdmittedConfigAuthority {
@@ -228,13 +222,6 @@ export function resolveConfigScopeAuthority(
       };
     }
     if (request.scopeKind === 'user') {
-      if (mutating && request.ownerId !== actorUserId) {
-        return {
-          effect: 'deny',
-          check: 'config-user-owner-required',
-          targetKind: 'user',
-        };
-      }
       return {
         effect: 'evaluate',
         requireServerAdmin: true,
@@ -324,21 +311,13 @@ export function resolveConfigScopeAuthority(
     };
   }
   if (key.scopeKind === 'user') {
-    if (mutating && key.ownerId !== actorUserId) {
-      // No caller, including a deployment administrator, may write another User's preferences.
-      return {
-        effect: 'deny',
-        check: 'config-user-owner-required',
-        targetKind: 'user',
-      };
-    }
     const ordinaryKey =
       request.operation !== 'config.export' &&
       key.kind === 'user.preferences' &&
       key.instanceId === 'default';
     return {
       effect: 'evaluate',
-      requireServerAdmin: !ordinaryKey,
+      requireServerAdmin: !ordinaryKey || (mutating && key.ownerId !== actorUserId),
       target:
         key.ownerId === actorUserId ? { kind: 'user' } : { kind: 'user', userId: key.ownerId },
       policyOperation: 'api.call',
