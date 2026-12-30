@@ -3,8 +3,8 @@ import {
   CONFIG_KIND_METADATA,
   type ConfigEntityKey,
   EMPTY_RESOURCE_CATALOG,
+  parseResourceCatalogDocument,
   type ResourceCatalogDocument,
-  ResourceCatalogDocumentSchema,
   type SkillCandidateRecord,
   type SupplyCatalogConfigV2,
   SupplyCatalogConfigV2Schema,
@@ -1000,6 +1000,31 @@ export const supplyCatalogKindDescriptor: ConfigKindDescriptor<
       throw new OperationError(
         'invalid_request',
         `supply.catalog scope "${parsed.data.scope}" must match key scope "${expectedScope}".`,
+        400
+      );
+    }
+    try {
+      const hasConnectors =
+        parsed.data.connectors.entries.length > 0 || parsed.data.connectors.versions.length > 0;
+      parseResourceCatalogDocument({
+        schemaVersion: 1,
+        scope: parsed.data.scope,
+        revision: 0,
+        skills: {
+          entries: parsed.data.skills.entries,
+          versions: parsed.data.skills.versions.map((v) => ({ ...v, contentState: 'retained' })),
+          pins: parsed.data.skills.pins,
+          candidates: [],
+        },
+        mcp: parsed.data.mcp,
+        plugins: parsed.data.plugins,
+        ...(hasConnectors ? { connectors: parsed.data.connectors } : {}),
+        lightApps: parsed.data.lightApps,
+      });
+    } catch (error) {
+      throw new OperationError(
+        'invalid_request',
+        error instanceof Error ? error.message : 'Invalid supply.catalog document.',
         400
       );
     }
@@ -1999,7 +2024,7 @@ export function readSupplyCatalogDocumentInTx(
   const state = readSupplyCatalogHeadStateInTx(tx, owner);
   const candidates = owner.kind === 'workspace' ? listSkillCandidatesInTx(tx) : [];
   if (!state.document) {
-    return ResourceCatalogDocumentSchema.parse({
+    return parseResourceCatalogDocument({
       ...EMPTY_RESOURCE_CATALOG,
       scope: owner.kind,
       revision: state.revisionCount,
@@ -2012,7 +2037,7 @@ export function readSupplyCatalogDocumentInTx(
   const payloadStates = listSkillPayloadStatesInTx(tx);
   const doc = state.document;
   const hasConnectors = doc.connectors.entries.length > 0 || doc.connectors.versions.length > 0;
-  return ResourceCatalogDocumentSchema.parse({
+  return parseResourceCatalogDocument({
     schemaVersion: 1,
     scope: owner.kind,
     revision: state.revisionCount,
