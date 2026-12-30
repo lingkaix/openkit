@@ -451,8 +451,20 @@ it('keeps the owner identity through restart, expiry, pruning and incomplete evi
     workspace: new Database(workspaceDbPath(root, team.workspaceId)),
     user: new Database(userDbPath(root, team.member.userId)),
   };
-  const start = new Date(Date.now() - 9 * 86400000).toISOString();
-  const end = new Date(Date.now() - 2 * 86400000).toISOString();
+  const sampledNow = Date.now();
+  const oneTickClock = vi
+    .spyOn(Date, 'now')
+    .mockReturnValueOnce(sampledNow)
+    .mockReturnValueOnce(sampledNow + 1);
+  let start: string;
+  let end: string;
+  try {
+    const createdAtMs = Date.now() - 9 * 86400000;
+    start = new Date(createdAtMs).toISOString();
+    end = new Date(createdAtMs + 7 * 86400000).toISOString();
+  } finally {
+    oneTickClock.mockRestore();
+  }
   try {
     for (const { route, scope, kind, id, request } of examples) {
       const owner = db[scope];
