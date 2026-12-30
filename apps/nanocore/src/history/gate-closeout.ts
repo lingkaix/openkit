@@ -3,7 +3,6 @@ import { deriveEntityId } from '@openkit/protocol';
 import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 import type { GateFactPatch, StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import { type LifecycleEffect, runObjectFactWrite } from '../storage/lifecycle-commit-p03.js';
-import { CONFIRMED_HANDOFF } from './assistant-handoff.js';
 import {
   hasUnshownInvalidation,
   type ShownOutcome,
@@ -11,9 +10,11 @@ import {
   showOutcomesEffects,
   unshownParts,
 } from './gate-outcomes.js';
-import { endPendingGate, SELECT_GATE_COLUMNS } from './gate-records.js';
+import { endPendingGate, hasExecutingRequest, SELECT_GATE_COLUMNS } from './gate-records.js';
 import type { HistoryReader, HistoryWriter } from './history-events.js';
 import type { ThreadRow } from './history-records.js';
+
+export { hasExecutingRequest };
 
 /*
  * What archiving a Thread does to its requests (`A-PRT-61`, `A-PRT-70`).
@@ -45,18 +46,6 @@ export function closeoutTurnId(input: {
     input.threadId,
     input.requestId,
   ]);
-}
-
-/** Whether an approved call of this Thread runs and has no result yet, or confirmed work has to start. */
-export function hasExecutingRequest(tx: StorageReadTx, threadId: string): boolean {
-  return (
-    tx.get(
-      `SELECT 1 FROM pending_requests
-       WHERE thread_id = ?
-         AND ((claim = 'claimed' AND disposition IS NULL) OR ${CONFIRMED_HANDOFF}) LIMIT 1`,
-      threadId
-    ) !== undefined
-  );
 }
 
 /** Requests of a Thread that its archive has to close out, in the order in which they were raised. */

@@ -28,7 +28,7 @@ import {
   hasCascadePreviewSupport,
   useCascadePreview,
 } from '../chat/CascadeImpactList';
-import { threadPath, threadRouteState } from '../chat/data';
+import { threadPath, threadRouteState, useThreadDashboard } from '../chat/data';
 import type { GoalMentionDelivery } from '../chat/ItemView';
 import { ThreadStream } from '../chat/ThreadStream';
 import { runStatusLabel, timelineCopy } from '../chat/timeline/copy';
@@ -50,6 +50,7 @@ import { GoalCreatePermissionPicker, GoalPermissionSection } from './GoalPermiss
 import { BoardChangeProposalDetails, CompletionAcceptanceDetails } from './GoalProposalDetails';
 import {
   activeCoordinatorPermission,
+  formatGoalTimestamp,
   GOAL_CREATED_WITHOUT_PERMISSION_NOTICE,
   type GoalDelegationProposal,
   permissionStatusBadge,
@@ -291,7 +292,37 @@ function isGoalClosedError(error: unknown): boolean {
 }
 
 function formatBlockedReason(reason: string): string {
-  return reason === 'attachment_unavailable' ? GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE : reason;
+  switch (reason) {
+    case 'attachment_unavailable':
+      return GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE;
+    case 'work_state_unknown':
+      return 'State of the work not known';
+    case 'goal_stopping':
+      return 'Goal is stopping';
+    case 'goal_closed':
+      return 'Goal has ended';
+    default:
+      return reason;
+  }
+}
+
+function formatCleanupActor(
+  actorId: string | undefined,
+  viewerUserId: string | null,
+  responsibleUserId: string,
+  participants: readonly {
+    readonly kind: string;
+    readonly id: string;
+    readonly displayName: string;
+  }[]
+): string | null {
+  if (!actorId) return null;
+  if (viewerUserId && actorId === viewerUserId) return 'you';
+  const named = plainName(
+    participants.find((entry) => entry.kind === 'user' && entry.id === actorId)?.displayName
+  );
+  if (named) return named;
+  return actorId === responsibleUserId ? 'the responsible person' : 'a Workspace member';
 }
 
 /** One living-board card: disposition, derived execution status, entries, Tasks, and controls. */
@@ -393,6 +424,7 @@ function CardEditor({
   const closed = card.disposition === 'cut' || card.replacedBy.length > 0;
   const archived = card.archived !== null;
   const blockedReasons = boardStatus?.blockedReasons ?? [];
+  const hasUnknownWorkState = blockedReasons.includes('work_state_unknown');
   const hasUnavailableAttachment =
     card.upstreamInputs.some((input) => input.kind === 'unavailable') ||
     card.designatedKnowledgePages.includes(GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE);
@@ -766,7 +798,7 @@ function CardEditor({
               ) : (
                 <Button
                   variant="secondary"
-                  isDisabled={disabled || boardStatus?.status === 'running'}
+                  isDisabled={disabled || boardStatus?.status === 'running' || hasUnknownWorkState}
                   onPress={() =>
                     command.mutate({
                       operation: 'goal.change.propose',
@@ -924,6 +956,52 @@ export function GoalScreen() {
   );
 }
 
+/**
+ * Returns true only when Core definitely refused the write before committing (4xx `ApiCallError`).
+ * Lost replies (non-`ApiCallError`) and 5xx/unclassified server responses may have committed and
+ * stay unknown until the person refreshes the Goal.
+ */
+function isConfirmedGoalCommandRefusal(error: unknown): error is ApiCallError {
+  return error instanceof ApiCallError && error.status >= 400 && error.status < 500;
+}
+
+function formatGoalCommandError(error: unknown, isClosed: boolean): string {
+  if (isRevisionConflictError(error)) {
+    return 'This Goal changed meanwhile. Refresh and review the current state before trying again.';
+  }
+  if (isClosed) {
+    return 'This Goal is stopping or has ended, so nothing was changed. Refresh to see where it stands.';
+  }
+  if (isConfirmedGoalCommandRefusal(error)) {
+    if (error.status === 401 || error.status === 403 || error.code === 'forbidden') {
+      return 'The change was not saved. You do not have permission to make this change.';
+    }
+    if (error.code === 'goal_not_active') {
+      return 'The change was not saved. This Goal is paused or no longer active.';
+    }
+    if (error.code === 'goal_domain_invalid') {
+      return 'The change was not saved. Check the delegation scope and try again.';
+    }
+    if (error.code === 'goal_task_not_allowed') {
+      return 'The change was not saved. This card is not ready for that change right now.';
+    }
+    if (error.code === 'goal_evidence_unavailable') {
+      return 'The change was not saved. Required evidence is unavailable right now.';
+    }
+    if (error.code === 'recovery_required') {
+      return 'The change was not saved. Work state could not be verified right now. Refresh or try again later.';
+    }
+    if (error.status === 404 || error.code === 'not_found') {
+      return 'The change was not saved. This Goal or card is no longer available. Refresh to see where it stands.';
+    }
+    if (error.status === 400 || error.code === 'invalid_request') {
+      return 'The change was not saved. Check the entered details and try again.';
+    }
+    return 'The change was not saved. Refresh to check the current Goal state before trying again.';
+  }
+  return 'Could not confirm whether this change was saved. Refresh to check the current Goal state before trying again.';
+}
+
 function GoalScreenContent({
   workspaceId,
   threadId,
@@ -982,6 +1060,16 @@ function GoalScreenContent({
   const { userId: viewerUserId, isAdministrator } = useGoalViewerAuthority(
     Boolean(workspaceId),
     Boolean(currentGoal?.stopping || currentGoal?.disposition?.kind === 'failed')
+  );
+  const cleanupDashboard = useThreadDashboard(
+    workspaceId,
+    threadId,
+    Boolean(
+      workspaceId &&
+        threadId &&
+        currentGoal?.disposition?.kind === 'failed' &&
+        matchedData?.cleanupSummary?.requestedByActorId
+    )
   );
   const isResponsible =
     currentGoal !== null && viewerUserId !== null && viewerUserId === currentGoal.responsibleUserId;
@@ -1136,41 +1224,66 @@ function GoalScreenContent({
       onRetry={disabled ? undefined : () => void view.refetch()}
     />
   ) : null;
+  const commandOutcomeUnknown = Boolean(
+    command.error && !isConfirmedGoalCommandRefusal(command.error)
+  );
   const error =
     command.error && !(handledConflict && isRevisionConflictError(command.error)) ? (
       <InlineAlert
-        message={
-          isRevisionConflictError(command.error)
-            ? 'This Goal changed meanwhile. Refresh and review the current state before trying again.'
-            : goalClosedError
-              ? 'Goal command rejected: goal_closed. This Goal is stopping or ended; refresh to view its current state.'
-              : command.error instanceof ApiCallError
-                ? `Goal command rejected: ${command.error.code ?? command.error.status}.`
-                : "Couldn't update this Goal."
-        }
+        message={formatGoalCommandError(command.error, goalClosedError)}
         onRetry={
-          isRevisionConflictError(command.error) || goalClosedError
-            ? disabled
-              ? undefined
-              : () => void view.refetch()
-            : writesDisabled || !command.variables
-              ? undefined
-              : () => command.mutate(command.variables!)
+          commandOutcomeUnknown
+            ? undefined
+            : isRevisionConflictError(command.error) || goalClosedError
+              ? disabled
+                ? undefined
+                : () => void view.refetch()
+              : writesDisabled || !command.variables
+                ? undefined
+                : () => command.mutate(command.variables!)
+        }
+        action={
+          commandOutcomeUnknown && !disabled ? (
+            <Button variant="secondary" size="sm" onPress={() => void view.refetch()}>
+              Refresh to check
+            </Button>
+          ) : undefined
         }
       />
     ) : null;
   if (!goal) {
+    const createClosed = isGoalClosedError(createGoal.error);
+    const createOutcomeUnknown = Boolean(
+      createGoal.error && !isConfirmedGoalCommandRefusal(createGoal.error)
+    );
+    const createLocked = disabled || createOutcomeUnknown || createGoal.isSuccess;
+    const submitCreateGoal = (variables: Parameters<typeof createGoal.mutate>[0]) =>
+      createGoal.mutate(variables, {
+        onSuccess: (result) => {
+          if (result.view.goal) {
+            void navigate(threadPath(workspaceId, result.view.goal.threadId), {
+              state: result.permissionGrantFailed
+                ? { ...threadRouteState('goal'), permissionGrantFailed: true }
+                : threadRouteState('goal'),
+            });
+          }
+        },
+      });
     const createError = createGoal.error ? (
       <InlineAlert
         message={
-          createGoal.error instanceof ApiCallError
-            ? `Goal command rejected: ${createGoal.error.code ?? createGoal.error.status}.`
-            : "Couldn't update this Goal."
+          createOutcomeUnknown
+            ? 'Could not confirm whether this Goal was created. Try again to check or finish with the same request.'
+            : formatGoalCommandError(createGoal.error, createClosed)
         }
         onRetry={
-          disabled || !createGoal.variables
-            ? undefined
-            : () => createGoal.mutate(createGoal.variables!)
+          isRevisionConflictError(createGoal.error) || createClosed
+            ? disabled
+              ? undefined
+              : () => void view.refetch()
+            : disabled || !createGoal.variables
+              ? undefined
+              : () => submitCreateGoal(createGoal.variables!)
         }
       />
     ) : null;
@@ -1181,7 +1294,7 @@ function GoalScreenContent({
           label="Goal intent"
           value={intent}
           onChange={setIntent}
-          isDisabled={disabled}
+          isDisabled={createLocked}
         />
         <GoalCreatePermissionPicker
           workspaceId={workspaceId}
@@ -1189,32 +1302,19 @@ function GoalScreenContent({
           agentsLoading={workspaceAgents.isLoading}
           agentsError={workspaceAgents.isError}
           onRetryAgents={workspaceAgents.refetch}
-          disabled={disabled}
+          disabled={createLocked}
           onChange={handleCreatePermissionChange}
         />
         {createError}
         <Button
-          isDisabled={disabled || !intent.trim() || !createPermission.valid}
+          isDisabled={createLocked || !intent.trim() || !createPermission.valid}
           onPress={() =>
-            createGoal.mutate(
-              {
-                intent,
-                ...(createPermission.enabled && createPermission.delegation
-                  ? { delegation: createPermission.delegation }
-                  : {}),
-              },
-              {
-                onSuccess: (result) => {
-                  if (result.view.goal) {
-                    void navigate(threadPath(workspaceId, result.view.goal.threadId), {
-                      state: result.permissionGrantFailed
-                        ? { ...threadRouteState('goal'), permissionGrantFailed: true }
-                        : threadRouteState('goal'),
-                    });
-                  }
-                },
-              }
-            )
+            submitCreateGoal({
+              intent,
+              ...(createPermission.enabled && createPermission.delegation
+                ? { delegation: createPermission.delegation }
+                : {}),
+            })
           }
         >
           Create Goal
@@ -1307,6 +1407,37 @@ function GoalScreenContent({
   );
   const cardByThread = new Map(data.tasks.map((task) => [task.threadId, task.cardId] as const));
   const boardCardStates = data.board?.cardStates ?? {};
+  const hasAnyUnknownWorkState = Object.values(boardCardStates).some((state) =>
+    state.blockedReasons.includes('work_state_unknown')
+  );
+  const cleanupSummary = goal.disposition?.kind === 'failed' ? data.cleanupSummary : undefined;
+  const cleanupActorLabel = cleanupSummary
+    ? formatCleanupActor(
+        cleanupSummary.requestedByActorId,
+        viewerUserId,
+        goal.responsibleUserId,
+        cleanupDashboard.data?.participants ?? []
+      )
+    : null;
+  const cleanupWhen = cleanupSummary?.requestedAt
+    ? ` on ${formatGoalTimestamp(cleanupSummary.requestedAt)}`
+    : '';
+  const cleanupHeadline = cleanupSummary
+    ? cleanupSummary.requestedEnd === 'cancelled'
+      ? cleanupActorLabel
+        ? `Cancelled by ${cleanupActorLabel}${cleanupWhen}.`
+        : `Cancelled${cleanupWhen}.`
+      : cleanupSummary.requestedEnd === 'accepted'
+        ? cleanupActorLabel
+          ? `Completion accepted by ${cleanupActorLabel}${cleanupWhen}.`
+          : `Completion accepted${cleanupWhen}.`
+        : 'This Goal ended before running work could be confirmed as stopped.'
+    : null;
+  const cleanupWorkersLabel = cleanupSummary
+    ? cleanupSummary.unconfirmedWorkerCount === 1
+      ? '1 Worker'
+      : `${cleanupSummary.unconfirmedWorkerCount} Workers`
+    : null;
   const archivedCount = data.cards.filter((card) => card.archived !== null).length;
   const availableLabels = visibleBoardLabels(data.cards, showArchived);
   const activeSelectedLabel =
@@ -1354,7 +1485,15 @@ function GoalScreenContent({
       <header className="space-y-2">
         <h1>{goal.intent}</h1>
         <div className="flex flex-wrap items-center gap-2">
-          <StatusLight tone={goal.paused ? 'negative' : stopping ? 'notice' : 'neutral'}>
+          <StatusLight
+            tone={
+              goal.paused
+                ? 'negative'
+                : stopping || cleanupSummary?.cleanupStillHeld
+                  ? 'notice'
+                  : 'neutral'
+            }
+          >
             {goalStatus(goal)}
           </StatusLight>
           <StatusLight tone="neutral">
@@ -1387,6 +1526,33 @@ function GoalScreenContent({
                 administrator to check Cleanup.
               </p>
             )}
+          </section>
+        ) : null}
+        {cleanupSummary && cleanupHeadline && cleanupWorkersLabel ? (
+          <section
+            role="status"
+            aria-label="Goal ended with unconfirmed Worker stop"
+            className="space-y-1.5 rounded-ok border border-notice-fg/40 bg-sunken/40 p-3 text-sm"
+          >
+            <p className="font-medium text-fg-strong">{cleanupHeadline}</p>
+            <p className="text-fg">
+              {cleanupSummary.cleanupStillHeld
+                ? `${cleanupWorkersLabel} could not be confirmed as stopped before this Goal ended.`
+                : `${cleanupWorkersLabel} could not be confirmed as stopped when this Goal ended. Stopping has since been confirmed.`}
+            </p>
+            {cleanupSummary.cleanupStillHeld ? (
+              isAdministrator ? (
+                <p className="text-fg">
+                  Check{' '}
+                  <Link className="underline text-accent-fg" to="/settings/server-operations">
+                    Cleanup in Server operations
+                  </Link>{' '}
+                  to finish clearing remaining Worker resources.
+                </p>
+              ) : (
+                <p className="text-fg">Ask a deployment administrator to check Cleanup.</p>
+              )
+            ) : null}
           </section>
         ) : null}
         {goal.paused ? <p>Paused: {goal.paused.reason}</p> : null}
@@ -1972,6 +2138,20 @@ function GoalScreenContent({
             const canApprove = isBoardChange
               ? Boolean(parsedBoardChange?.complete)
               : Boolean(parsedCompletion?.complete);
+            const blocksOnUnknownWork = isBoardChange
+              ? Array.isArray(request.exactIntent.operations) &&
+                request.exactIntent.operations.some(
+                  (op) =>
+                    typeof op === 'object' &&
+                    op !== null &&
+                    (op as { op?: unknown }).op === 'card.archive' &&
+                    typeof (op as { cardId?: unknown }).cardId === 'string' &&
+                    (boardCardStates[(op as { cardId: string }).cardId]?.blockedReasons.includes(
+                      'work_state_unknown'
+                    ) ??
+                      false)
+                )
+              : hasAnyUnknownWorkState;
             return (
               <article
                 key={request.requestId}
@@ -2000,10 +2180,17 @@ function GoalScreenContent({
                         : timelineCopy.acceptGoalConsequence}
                     </p>
                     <p id={DENY_CONSEQUENCE}>{timelineCopy.denyConsequence}</p>
+                    {blocksOnUnknownWork ? (
+                      <p className="text-sm text-fg-muted">
+                        {isBoardChange
+                          ? 'This board change cannot be approved while the state of linked work is not known.'
+                          : 'Completion cannot be accepted while the state of linked work is not known.'}
+                      </p>
+                    ) : null}
                     <div className="flex flex-wrap gap-2">
                       <Button
                         aria-describedby={isBoardChange ? APPROVE_CONSEQUENCE : ACCEPT_CONSEQUENCE}
-                        isDisabled={writesDisabled || !canApprove}
+                        isDisabled={writesDisabled || !canApprove || blocksOnUnknownWork}
                         onPress={() =>
                           command.mutate(
                             isBoardChange

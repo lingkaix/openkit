@@ -6,9 +6,9 @@ import type { StorageReadTx } from './control-store.js';
 import {
   type BuiltRunnerStatement,
   type DeclarativeLifecycleBinding,
+  type EdgeGuard,
   type EdgeGuardInput,
   ruleNotWritten,
-  startStateOnly,
 } from './lifecycle-binding.js';
 import { type AgentKey, readAgent } from './lifecycle-bindings-agents.js';
 
@@ -55,9 +55,28 @@ export type TaskCreate = Pick<
   TaskFact,
   'dbGeneration' | 'agentScopeKey' | 'originalKey' | 'parent'
 >;
+/** Internal Execution settlement proof supplied to Task terminal edges (`K5`/`K6`/`K7`). */
+export type TaskSettlementEvidence =
+  | {
+      readonly kind: 'live';
+      readonly status: 'waiting' | 'clean' | 'quarantined';
+      readonly unresolvedIds: readonly string[];
+    }
+  | {
+      readonly kind: 'whole-deployment-restore';
+      readonly unresolvedIds: readonly string[];
+    };
+
 /** What a stop asks for, or the commit that ended the Task. */
 export type TaskPatch = Partial<
-  Pick<TaskFact, 'target_terminal' | 'terminalReason' | 'terminalReceiptKey'>
+  Pick<
+    TaskFact,
+    | 'target_terminal'
+    | 'terminalReason'
+    | 'terminalReceiptKey'
+    | 'cleanup_unresolved'
+    | 'unresolvedIds'
+  >
 >;
 
 export const isTaskEnded = ({ fact }: TaskRow): boolean => ENDS.some((end) => end === fact.state);
@@ -109,25 +128,71 @@ export function isOutcomeUnknown(tx: StorageReadTx, { fact }: TaskRow): boolean 
   return last?.turn.error?.code === 'worker_outcome_unknown';
 }
 
-/** Whether nothing works for a Task any more, so that it can end. */
-export function hasStopped(tx: StorageReadTx, task: TaskRow): boolean {
-  return (
-    readAgent(tx, taskAgent(task))?.fact.state === 'Stopped' &&
-    !tx.get(
-      `SELECT 1 FROM control_turns WHERE thread_id=? AND status NOT IN ('Completed','Failed','Cancelled') LIMIT 1`,
-      task.fact.threadId
-    )
-  );
+const MAX_UNRESOLVED_ID_LENGTH = 160;
+
+function validUnresolvedIds(ids: readonly string[] | undefined): ids is readonly string[] {
+  if (!Array.isArray(ids)) return false;
+  for (let i = 0; i < ids.length; i++) {
+    const entry = ids[i];
+    if (typeof entry !== 'string' || entry.length === 0 || entry.length > MAX_UNRESOLVED_ID_LENGTH)
+      return false;
+    if (i > 0 && ids[i - 1]! >= entry) return false;
+  }
+  return true;
 }
+
+const mayBeginStop: EdgeGuard<'Task'> = ({ patch }) =>
+  patch.cleanup_unresolved !== undefined || patch.unresolvedIds !== undefined
+    ? 'no cleanup markers before terminal Task settlement'
+    : null;
 
 const mayEnd =
   (end: TaskEnd) =>
-  ({ tx, current }: EdgeGuardInput<'Task'>): string | null => {
-    if (!hasStopped(tx, current)) return 'a stopped Agent without an unfinished Turn';
+  ({ tx, current, patch, evidence }: EdgeGuardInput<'Task'>): string | null => {
+    if (readAgent(tx, taskAgent(current))?.fact.state !== 'Stopped')
+      return 'a stopped Task Agent before ending the Task';
+    if (
+      tx.get(
+        `SELECT 1 FROM control_turns WHERE thread_id=? AND status NOT IN ('Completed','Failed','Cancelled') LIMIT 1`,
+        current.fact.threadId
+      )
+    )
+      return 'no unfinished Turn before ending the Task';
+    if (
+      tx.get(
+        `SELECT 1 FROM pending_requests WHERE workspace_id=? AND thread_id=? AND claim='claimed' AND disposition IS NULL LIMIT 1`,
+        current.fact.workspaceId,
+        current.fact.threadId
+      )
+    )
+      return 'no executing Gate before ending the Task';
+    if (!evidence) return 'verified Execution settlement evidence before ending the Task';
+    if (evidence.kind === 'live' && evidence.status === 'waiting')
+      return 'resolved or bounded Execution cleanup before ending the Task';
+    if (!validUnresolvedIds(evidence.unresolvedIds))
+      return 'sorted bounded unresolved occurrence identifiers';
+    if (evidence.kind === 'live') {
+      if (evidence.status === 'clean' && evidence.unresolvedIds.length !== 0)
+        return 'empty unresolvedIds for clean Execution settlement';
+      if (evidence.status === 'quarantined' && evidence.unresolvedIds.length === 0)
+        return 'non-empty unresolvedIds for quarantined Execution settlement';
+    }
+    const isUnresolvedAtBound = evidence.unresolvedIds.length > 0;
+    if (
+      patch.cleanup_unresolved !== isUnresolvedAtBound ||
+      !validUnresolvedIds(patch.unresolvedIds) ||
+      !isDeepStrictEqual(patch.unresolvedIds, evidence.unresolvedIds)
+    )
+      return 'cleanup_unresolved and unresolvedIds matching Execution settlement evidence';
     const isUnknown = isOutcomeUnknown(tx, current);
     const isAsked = current.fact.target_terminal === end;
-    if (end === 'Failed') return isAsked || isUnknown ? null : 'a failure or an unknown outcome';
-    return isAsked && !isUnknown ? null : 'the requested end and a known outcome';
+    if (end === 'Failed')
+      return isAsked || isUnknown || isUnresolvedAtBound
+        ? null
+        : 'a requested failure, an unknown outcome, or unresolved cleanup at the bound';
+    return isAsked && !isUnknown && !isUnresolvedAtBound
+      ? null
+      : 'the requested end, a known outcome, and resolved Execution cleanup';
   };
 
 function update(key: TaskKey, previous: string, next: TaskFact): BuiltRunnerStatement {
@@ -186,7 +251,7 @@ export const TASK_BINDING: DeclarativeLifecycleBinding<'Task'> = {
   guards: {
     K1: ruleNotWritten,
     K2: ruleNotWritten,
-    K3: startStateOnly,
+    K3: mayBeginStop,
     K4: ruleNotWritten,
     K5: mayEnd('Completed'),
     K6: mayEnd('Failed'),

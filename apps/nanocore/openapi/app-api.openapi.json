@@ -157934,6 +157934,40 @@
               "additionalProperties": false
             }
           },
+          "cleanupSummary": {
+            "type": "object",
+            "properties": {
+              "unconfirmedWorkerCount": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              },
+              "requestedEnd": {
+                "type": "string",
+                "enum": [
+                  "cancelled",
+                  "accepted",
+                  "failed"
+                ]
+              },
+              "requestedByActorId": {
+                "type": "string",
+                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestedAt": {
+                "type": "string",
+                "minLength": 1
+              },
+              "cleanupStillHeld": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "unconfirmedWorkerCount",
+              "cleanupStillHeld"
+            ],
+            "additionalProperties": false
+          },
           "board": {
             "type": "object",
             "properties": {
@@ -161022,6 +161056,40 @@
               "additionalProperties": false
             }
           },
+          "cleanupSummary": {
+            "type": "object",
+            "properties": {
+              "unconfirmedWorkerCount": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              },
+              "requestedEnd": {
+                "type": "string",
+                "enum": [
+                  "cancelled",
+                  "accepted",
+                  "failed"
+                ]
+              },
+              "requestedByActorId": {
+                "type": "string",
+                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestedAt": {
+                "type": "string",
+                "minLength": 1
+              },
+              "cleanupStillHeld": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "unconfirmedWorkerCount",
+              "cleanupStillHeld"
+            ],
+            "additionalProperties": false
+          },
           "board": {
             "type": "object",
             "properties": {
@@ -163796,6 +163864,40 @@
               "additionalProperties": false
             }
           },
+          "cleanupSummary": {
+            "type": "object",
+            "properties": {
+              "unconfirmedWorkerCount": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              },
+              "requestedEnd": {
+                "type": "string",
+                "enum": [
+                  "cancelled",
+                  "accepted",
+                  "failed"
+                ]
+              },
+              "requestedByActorId": {
+                "type": "string",
+                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestedAt": {
+                "type": "string",
+                "minLength": 1
+              },
+              "cleanupStillHeld": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "unconfirmedWorkerCount",
+              "cleanupStillHeld"
+            ],
+            "additionalProperties": false
+          },
           "board": {
             "type": "object",
             "properties": {
@@ -166505,6 +166607,40 @@
               "additionalProperties": false
             }
           },
+          "cleanupSummary": {
+            "type": "object",
+            "properties": {
+              "unconfirmedWorkerCount": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              },
+              "requestedEnd": {
+                "type": "string",
+                "enum": [
+                  "cancelled",
+                  "accepted",
+                  "failed"
+                ]
+              },
+              "requestedByActorId": {
+                "type": "string",
+                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestedAt": {
+                "type": "string",
+                "minLength": 1
+              },
+              "cleanupStillHeld": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "unconfirmedWorkerCount",
+              "cleanupStillHeld"
+            ],
+            "additionalProperties": false
+          },
           "board": {
             "type": "object",
             "properties": {
@@ -169207,6 +169343,40 @@
               ],
               "additionalProperties": false
             }
+          },
+          "cleanupSummary": {
+            "type": "object",
+            "properties": {
+              "unconfirmedWorkerCount": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              },
+              "requestedEnd": {
+                "type": "string",
+                "enum": [
+                  "cancelled",
+                  "accepted",
+                  "failed"
+                ]
+              },
+              "requestedByActorId": {
+                "type": "string",
+                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestedAt": {
+                "type": "string",
+                "minLength": 1
+              },
+              "cleanupStillHeld": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "unconfirmedWorkerCount",
+              "cleanupStillHeld"
+            ],
+            "additionalProperties": false
           },
           "board": {
             "type": "object",
@@ -172152,6 +172322,40 @@
               ],
               "additionalProperties": false
             }
+          },
+          "cleanupSummary": {
+            "type": "object",
+            "properties": {
+              "unconfirmedWorkerCount": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              },
+              "requestedEnd": {
+                "type": "string",
+                "enum": [
+                  "cancelled",
+                  "accepted",
+                  "failed"
+                ]
+              },
+              "requestedByActorId": {
+                "type": "string",
+                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestedAt": {
+                "type": "string",
+                "minLength": 1
+              },
+              "cleanupStillHeld": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "unconfirmedWorkerCount",
+              "cleanupStillHeld"
+            ],
+            "additionalProperties": false
           },
           "board": {
             "type": "object",
@@ -175110,6 +175314,40 @@
               "additionalProperties": false
             }
           },
+          "cleanupSummary": {
+            "type": "object",
+            "properties": {
+              "unconfirmedWorkerCount": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              },
+              "requestedEnd": {
+                "type": "string",
+                "enum": [
+                  "cancelled",
+                  "accepted",
+                  "failed"
+                ]
+              },
+              "requestedByActorId": {
+                "type": "string",
+                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestedAt": {
+                "type": "string",
+                "minLength": 1
+              },
+              "cleanupStillHeld": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "unconfirmedWorkerCount",
+              "cleanupStillHeld"
+            ],
+            "additionalProperties": false
+          },
           "board": {
             "type": "object",
             "properties": {
@@ -177828,6 +178066,40 @@
               ],
               "additionalProperties": false
             }
+          },
+          "cleanupSummary": {
+            "type": "object",
+            "properties": {
+              "unconfirmedWorkerCount": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              },
+              "requestedEnd": {
+                "type": "string",
+                "enum": [
+                  "cancelled",
+                  "accepted",
+                  "failed"
+                ]
+              },
+              "requestedByActorId": {
+                "type": "string",
+                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestedAt": {
+                "type": "string",
+                "minLength": 1
+              },
+              "cleanupStillHeld": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "unconfirmedWorkerCount",
+              "cleanupStillHeld"
+            ],
+            "additionalProperties": false
           },
           "board": {
             "type": "object",
@@ -181538,6 +181810,40 @@
               "additionalProperties": false
             }
           },
+          "cleanupSummary": {
+            "type": "object",
+            "properties": {
+              "unconfirmedWorkerCount": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              },
+              "requestedEnd": {
+                "type": "string",
+                "enum": [
+                  "cancelled",
+                  "accepted",
+                  "failed"
+                ]
+              },
+              "requestedByActorId": {
+                "type": "string",
+                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestedAt": {
+                "type": "string",
+                "minLength": 1
+              },
+              "cleanupStillHeld": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "unconfirmedWorkerCount",
+              "cleanupStillHeld"
+            ],
+            "additionalProperties": false
+          },
           "board": {
             "type": "object",
             "properties": {
@@ -184995,6 +185301,40 @@
               "additionalProperties": false
             }
           },
+          "cleanupSummary": {
+            "type": "object",
+            "properties": {
+              "unconfirmedWorkerCount": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              },
+              "requestedEnd": {
+                "type": "string",
+                "enum": [
+                  "cancelled",
+                  "accepted",
+                  "failed"
+                ]
+              },
+              "requestedByActorId": {
+                "type": "string",
+                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestedAt": {
+                "type": "string",
+                "minLength": 1
+              },
+              "cleanupStillHeld": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "unconfirmedWorkerCount",
+              "cleanupStillHeld"
+            ],
+            "additionalProperties": false
+          },
           "board": {
             "type": "object",
             "properties": {
@@ -187700,6 +188040,40 @@
               ],
               "additionalProperties": false
             }
+          },
+          "cleanupSummary": {
+            "type": "object",
+            "properties": {
+              "unconfirmedWorkerCount": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              },
+              "requestedEnd": {
+                "type": "string",
+                "enum": [
+                  "cancelled",
+                  "accepted",
+                  "failed"
+                ]
+              },
+              "requestedByActorId": {
+                "type": "string",
+                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestedAt": {
+                "type": "string",
+                "minLength": 1
+              },
+              "cleanupStillHeld": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "unconfirmedWorkerCount",
+              "cleanupStillHeld"
+            ],
+            "additionalProperties": false
           },
           "board": {
             "type": "object",
@@ -190413,6 +190787,40 @@
               ],
               "additionalProperties": false
             }
+          },
+          "cleanupSummary": {
+            "type": "object",
+            "properties": {
+              "unconfirmedWorkerCount": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              },
+              "requestedEnd": {
+                "type": "string",
+                "enum": [
+                  "cancelled",
+                  "accepted",
+                  "failed"
+                ]
+              },
+              "requestedByActorId": {
+                "type": "string",
+                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestedAt": {
+                "type": "string",
+                "minLength": 1
+              },
+              "cleanupStillHeld": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "unconfirmedWorkerCount",
+              "cleanupStillHeld"
+            ],
+            "additionalProperties": false
           },
           "board": {
             "type": "object",
@@ -193482,6 +193890,40 @@
               "additionalProperties": false
             }
           },
+          "cleanupSummary": {
+            "type": "object",
+            "properties": {
+              "unconfirmedWorkerCount": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              },
+              "requestedEnd": {
+                "type": "string",
+                "enum": [
+                  "cancelled",
+                  "accepted",
+                  "failed"
+                ]
+              },
+              "requestedByActorId": {
+                "type": "string",
+                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestedAt": {
+                "type": "string",
+                "minLength": 1
+              },
+              "cleanupStillHeld": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "unconfirmedWorkerCount",
+              "cleanupStillHeld"
+            ],
+            "additionalProperties": false
+          },
           "board": {
             "type": "object",
             "properties": {
@@ -196197,6 +196639,40 @@
               ],
               "additionalProperties": false
             }
+          },
+          "cleanupSummary": {
+            "type": "object",
+            "properties": {
+              "unconfirmedWorkerCount": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              },
+              "requestedEnd": {
+                "type": "string",
+                "enum": [
+                  "cancelled",
+                  "accepted",
+                  "failed"
+                ]
+              },
+              "requestedByActorId": {
+                "type": "string",
+                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestedAt": {
+                "type": "string",
+                "minLength": 1
+              },
+              "cleanupStillHeld": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "unconfirmedWorkerCount",
+              "cleanupStillHeld"
+            ],
+            "additionalProperties": false
           },
           "board": {
             "type": "object",
@@ -297259,5 +297735,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:e6956da512bcd89336d0f85a28279a14ae8b3e87a218a3cb5e0f230c05d3a3d9"
+  "x-openkit-source-digest": "sha256:0d55bf79240ebbb6e7ab6adeb9393fb3880e847dd63d337a040544c1b777ab15"
 }

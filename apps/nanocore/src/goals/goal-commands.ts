@@ -49,6 +49,7 @@ import {
 import { syncGoalDelegationWorkGrantInTx } from '../policy/work-policy-grants.js';
 import {
   defineOwnerStorageOperations,
+  type StorageAnswerSource,
   StorageOperationRefusalError,
   type StorageReadContext,
   type StorageReadTx,
@@ -910,6 +911,11 @@ function effects(ctx: StorageReadContext, input: Change): LifecycleEffect[] {
   const expectedVersion = row.goal.changeRevision;
   const reader = {
     tx: ctx.tx,
+    coreTx: ctx.coreTx,
+    nanohostTx: ctx.nanohostTx,
+    nanohostUnavailable: ctx.nanohostUnavailable,
+    dataRoot: ctx.dataRoot,
+    now: ctx.now,
     owner: { kind: 'workspace' as const, workspaceId },
     contentRoot: null,
   };
@@ -1187,6 +1193,10 @@ function cancel(
   stopGoal(
     {
       tx,
+      coreTx: ctx.coreTx,
+      nanohostTx: ctx.nanohostTx,
+      nanohostUnavailable: ctx.nanohostUnavailable,
+      dataRoot: ctx.dataRoot,
       owner: { kind: 'workspace', workspaceId },
       now,
       requestId,
@@ -1971,7 +1981,18 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
     if (input.operation === 'goal.card.cancel') {
       affected = assertGoalCascadeInTx(tx, input, row, coordinatorTurnId);
       const owner = { kind: 'workspace' as const, workspaceId };
-      const writer = { tx, now, owner, contentRoot: null, requestId, generation: ctx.generation };
+      const writer = {
+        tx,
+        coreTx: ctx.coreTx,
+        nanohostTx: ctx.nanohostTx,
+        nanohostUnavailable: ctx.nanohostUnavailable,
+        dataRoot: ctx.dataRoot,
+        now,
+        owner,
+        contentRoot: null,
+        requestId,
+        generation: ctx.generation,
+      };
       cancelCard(writer, row, card, { actorId: input.actor.userId, reason: input.reason });
       // Enforce that cutting a single card never leaves dangling dependents or sub-cards.
       if (hasCardRelationViolation(validateCardRelations(readCards(tx, goalId))))
@@ -2080,6 +2101,7 @@ function write<K extends GoalCommand>(operation: K) {
     op: `history.${operation}` as const,
     families: ['workspace'] as const,
     readsCore: true as const,
+    readsNanoHost: 'optional' as const,
     lifecycleObjects: ['Goal', 'Agent', 'Task', 'Turn', 'Item', 'Gate'] as const,
     bindSubject: (input: Change) => `workspace:${input.workspaceId}`,
     validateInput: (payload: unknown) => {
@@ -2096,7 +2118,7 @@ function write<K extends GoalCommand>(operation: K) {
       requested: (_ctx: StorageReadContext, input: Change) => addressOf(input).goalId,
       key: (view: GoalCommandResult) => view.goal?.goalId ?? '',
       ...(isCascading ? { freshWriteField: 'affected' as const } : {}),
-      project: (tx: StorageReadTx, input: Change): GoalCommandResult =>
+      project: (tx: StorageReadTx, input: Change, source: StorageAnswerSource): GoalCommandResult =>
         projectGoalInTx(tx, current(tx, input), {
           caller: input.caller,
           contentRoot: input.contentRoot,
@@ -2104,6 +2126,17 @@ function write<K extends GoalCommand>(operation: K) {
             coordinatorTurnOf(input) || ('workerTurnId' in input && input.workerTurnId)
           ),
           readableKnowledgePages: null,
+          ...(source.readCtx
+            ? {
+                execution: {
+                  coreTx: source.readCtx.coreTx,
+                  nanohostTx: source.readCtx.nanohostTx,
+                  nanohostUnavailable: source.readCtx.nanohostUnavailable,
+                  dataRoot: source.readCtx.dataRoot,
+                  now: source.readCtx.now,
+                },
+              }
+            : {}),
         }),
     },
     receipt: {
@@ -2220,13 +2253,17 @@ function goalReadOp<I extends z.ZodType<{ workspaceId: string; caller: StorageCa
   inputSchema: I,
   validateOutput: (value: unknown) => O,
   handler: (ctx: StorageReadContext, input: z.output<I>) => O,
-  options?: { readonly readsCore?: true | undefined }
+  options?: {
+    readonly readsCore?: true | undefined;
+    readonly readsNanoHost?: 'optional' | undefined;
+  }
 ) {
   return {
     kind: 'read' as const,
     op,
     families: ['workspace'] as const,
     ...(options?.readsCore ? { readsCore: true as const } : {}),
+    ...(options?.readsNanoHost ? { readsNanoHost: options.readsNanoHost } : {}),
     bindSubject: (input: z.output<I>) => `workspace:${input.workspaceId}`,
     validateInput: (payload: unknown) => inputSchema.parse(payload),
     validateOutput,
@@ -2252,8 +2289,16 @@ export const goalOperations = defineOwnerStorageOperations('History', {
         inputAt: input.inputAt,
         toModel: Boolean(input.coordinatorTurnId),
         readableKnowledgePages: null,
+        execution: {
+          coreTx: ctx.coreTx,
+          nanohostTx: ctx.nanohostTx,
+          nanohostUnavailable: ctx.nanohostUnavailable,
+          dataRoot: ctx.dataRoot,
+          now: ctx.now,
+        },
       });
-    }
+    },
+    { readsCore: true, readsNanoHost: 'optional' }
   ),
   'goal.create': write('goal.create'),
   'goal.intent.revise': write('goal.intent.revise'),

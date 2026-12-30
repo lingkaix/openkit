@@ -46,6 +46,16 @@ export interface HistoryReader {
   readonly tx: StorageReadTx;
   /** Read-only view of Core when the operation declares `readsCore: true`. */
   readonly coreTx?: StorageReadTx | undefined;
+  /** Read-only view of NanoHost when the operation declares `readsNanoHost: 'optional'`. */
+  readonly nanohostTx?: StorageReadTx | undefined;
+  /** True when `readsNanoHost: 'optional'` observed an unreadable NanoHost store. */
+  readonly nanohostUnavailable?: boolean | undefined;
+  /** Data Root path from the Storage Worker or offline staged restore root. */
+  readonly dataRoot?: string | undefined;
+  /** Deciding transaction clock ISO timestamp (`ctx.now`) when settling. */
+  readonly now?: string | undefined;
+  /** Set only by offline whole-deployment restore (`data-root-restore-endings.ts`) with staged DB views. */
+  readonly restoreExecutionMode?: 'whole-deployment-restore' | undefined;
   readonly generation?: number | undefined;
   readonly owner: ContentOwner;
   /** Directory of the owner's immutable work bytes, or null when every body fits in its row. */
