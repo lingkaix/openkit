@@ -149,14 +149,6 @@ export const SkillPinRecordSchema = z
 export const LightAppDefinitionVersionRecordSchema = z
   .object({
     createdAt: z.string().min(1),
-    definitionJson: z
-      .string()
-      .min(1)
-      .max(262_144)
-      .refine(
-        (value) => Buffer.byteLength(value, 'utf8') <= 262_144,
-        'Light App definition exceeds the 256 KiB UTF-8 limit.'
-      ),
     digest: ResourceDigestSchema,
     entryId: ResourceCatalogIdSchema,
     parentDigest: ResourceDigestSchema.nullable(),
