@@ -9,11 +9,7 @@ import {
   type SupplyCatalogConfigV2,
 } from '@openkit/config-schema';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import {
-  type ConfigSqlHandle,
-  publishConfigRevisionInTx,
-  readConfigHeadIdInTx,
-} from '../config/config-spine-sql.js';
+import { publishConfigRevisionInTx, readConfigHeadIdInTx } from '../config/config-spine-sql.js';
 import type { StorageReadTx } from '../storage/control-store.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { workspaceGenerationPath } from '../storage/fs-layout.js';
@@ -78,7 +74,7 @@ function readWorkspaceCatalog(dataRoot: string, workspaceId: string): ResourceCa
   );
 }
 
-function toReadOnlyConfigSql(tx: StorageReadTx): ConfigSqlHandle {
+function toReadOnlyConfigSql(tx: StorageReadTx): Parameters<typeof readConfigHeadIdInTx>[0] {
   return {
     get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
       tx.get<T>(sql, ...params),

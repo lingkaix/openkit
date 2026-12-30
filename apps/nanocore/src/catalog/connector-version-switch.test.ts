@@ -9,11 +9,7 @@ import type {
 } from '@openkit/config-schema/action-declaration';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { validateActionReceiptExtension } from '../capability/gateway-storage.js';
-import {
-  type ConfigSqlHandle,
-  publishConfigRevisionInTx,
-  readConfigHeadIdInTx,
-} from '../config/config-spine-sql.js';
+import { publishConfigRevisionInTx, readConfigHeadIdInTx } from '../config/config-spine-sql.js';
 import type { StorageReadTx } from '../storage/control-store.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { coreDbPath } from '../storage/fs-layout.js';
@@ -58,7 +54,7 @@ function readServerCatalog(dataRoot: string) {
   );
 }
 
-function toReadOnlyConfigSql(tx: StorageReadTx): ConfigSqlHandle {
+function toReadOnlyConfigSql(tx: StorageReadTx): Parameters<typeof readConfigHeadIdInTx>[0] {
   return {
     get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
       tx.get<T>(sql, ...params),
