@@ -635,7 +635,9 @@ export function DesktopPairFields({
       (kind === 'pair-accept' || kind === 'pair-renew' || kind === 'pair-propose') &&
       credentials.status === 'ready' &&
       values.workspaceId !== '' &&
-      entered.grantId === undefined
+      // A reviewed agent stays pinned even when it disappears from the eligible list.
+      !entered.grantId &&
+      values.defaultGrantId !== ''
     ) {
       onEnter({ grantId: values.defaultGrantId });
     }
