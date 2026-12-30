@@ -47,6 +47,8 @@ After a lost connector reply, use `audit.workspace-list` without issuing the Act
 3. `src/app.ts` puts the entry around them: the readiness check, authentication, the browser origin rule, the routes of the modules and the JSON operations.
 4. `src/storage-worker-entry.ts` joins the storage operations of all owners from `src/storage-operations/`. The storage worker runs every SQLite read and write, and file workers do the file work, so the main thread stays free. See [Storage](src/storage/README.md).
 
+For a fresh configuration write, the Storage Worker compares the reviewed revision, target generation and dependencies in the publishing transaction before it records the decision. See [configuration publication](src/config/README.md) for reads, validation and replay.
+
 The [module map](../../docs/core/module-map.md) lists the modules, their responsibilities and where the code of each one starts. The [source guide](src/README.md) lists the directories.
 
 Execution sends Worker image changes that need judgment to the [administration entry](src/administration/README.md). The [Server Policy](src/policy/README.md) controls which operations that entry can use.
