@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { type Ref, useLayoutEffect, useRef, useState } from 'react';
 import { TextField as AriaTextField, Label, TextArea } from 'react-aria-components';
 import { Link } from 'react-router-dom';
 import { useConnection } from '../../app/core-client';
@@ -90,6 +90,10 @@ function WorkspaceAutomations({ workspaceId }: { workspaceId: string }) {
     (thread) => thread.status === 'active' && thread.entryPath === 'conversation'
   );
   const createdId = create.data && 'id' in create.data ? create.data.id : null;
+  const createdHeading = useRef<HTMLHeadingElement>(null);
+  useLayoutEffect(() => {
+    if (createdId) createdHeading.current?.focus();
+  }, [createdId]);
   const unknown = create.isError && automationOutcomeUnknown(create.error);
   const blocked =
     create.isPending || unknown || connection.failed || listed.isError || !listed.isSuccess;
@@ -140,7 +144,7 @@ function WorkspaceAutomations({ workspaceId }: { workspaceId: string }) {
             <AutomationRow
               key={`${record.id}:${record.detailsHidden === true}`}
               record={record}
-              created={record.id === createdId}
+              headingRef={record.id === createdId ? createdHeading : null}
               disconnected={connection.failed}
               onRefresh={async () => !(await listed.refetch()).error}
               targets={targets.map((t) => ({ id: t.id, label: t.name || t.preview }))}
@@ -211,21 +215,16 @@ function WorkspaceAutomations({ workspaceId }: { workspaceId: string }) {
   );
 }
 
-/** A confirmed creation returns the person to the schedule above the form. */
-function focusCreatedSchedule(heading: HTMLHeadingElement | null) {
-  heading?.focus();
-}
-
 /** One durable definition and its own revision-bound action form. */
 function AutomationRow({
   record,
-  created,
+  headingRef,
   disconnected,
   targets,
   onRefresh,
 }: {
   record: Automation;
-  created: boolean;
+  headingRef: Ref<HTMLHeadingElement>;
   disconnected: boolean;
   onRefresh: () => Promise<boolean>;
   targets: { id: string; label: string }[];
@@ -252,7 +251,7 @@ function AutomationRow({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <h2
-            ref={created ? focusCreatedSchedule : undefined}
+            ref={headingRef}
             tabIndex={-1}
             className="break-words text-sm font-bold text-fg-strong"
           >
