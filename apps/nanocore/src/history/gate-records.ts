@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { deriveEntityId, type Item, PendingQuestionsSchema } from '@openkit/protocol';
+import { deriveEntityId, type Item, UserInputQuestionsSchema } from '@openkit/protocol';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { toolCallNeedsRunningTurn } from '../runtime/built-in-tool-servers.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
@@ -24,7 +24,7 @@ export function matchesPendingQuestion(
       item.id === row.request_item_id &&
       item.userInputRequestId === row.request_id &&
       item.responsibleUserId === row.responsible_user_id &&
-      PendingQuestionsSchema.safeParse(item.questions).success &&
+      UserInputQuestionsSchema.safeParse(item.questions).success &&
       isDeepStrictEqual(item.questions, JSON.parse(row.questions_json ?? 'null')) &&
       isDeepStrictEqual(
         item.assistantHandoff ?? null,

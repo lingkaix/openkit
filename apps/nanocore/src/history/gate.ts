@@ -5,9 +5,9 @@ import {
   deriveEntityId,
   type Item,
   LifecycleGateError,
-  PendingQuestionsSchema,
   type PendingRequestOutcome,
   PendingRequestOutcomeSchema,
+  UserInputQuestionsSchema,
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
@@ -1617,7 +1617,7 @@ export const OPEN_REQUESTS_PER_THREAD = 16;
  * that waits. The operation that calls it declares `gateCreationEffects`.
  */
 export function createGateInTx(ctx: StorageWriteContext, input: CreateGateInput): void {
-  if (input.kind === 'user-input' && !PendingQuestionsSchema.safeParse(input.questions).success)
+  if (input.kind === 'user-input' && !UserInputQuestionsSchema.safeParse(input.questions).success)
     throw new StorageOperationRefusalError('invalid_request');
   const now = input.now ?? ctx.now;
   assertSelectedGeneration(ctx.generation, input.expectedGeneration);

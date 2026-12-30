@@ -1,4 +1,4 @@
-import { PendingQuestionsSchema } from '@openkit/protocol';
+import { UserInputQuestionsSchema } from '@openkit/protocol';
 import { type ReactNode, useCallback, useId, useState } from 'react';
 import {
   ActionButton,
@@ -425,7 +425,7 @@ export function useQuestionForm({
   const why = useId();
   const reason =
     item &&
-    (item.status !== 'completed' || !PendingQuestionsSchema.safeParse(item.questions).success)
+    (item.status !== 'completed' || !UserInputQuestionsSchema.safeParse(item.questions).success)
       ? 'This request requires inspection.'
       : item?.questions.some((entry) => entry.isSecret)
         ? "This request asks for a secret. Web can't send secret answers."

@@ -14,8 +14,8 @@ import {
 import {
   ItemSchema,
   isSealedTurnTerminal,
-  PendingQuestionsSchema,
   type ReasoningEffort,
+  UserInputQuestionsSchema,
   workspaceIdForOwner,
 } from '@openkit/protocol';
 import {
@@ -1794,7 +1794,7 @@ export function usePendingRequestDecision(
     function unavailableReason() {
       if (
         !approval &&
-        (item.status !== 'completed' || !PendingQuestionsSchema.safeParse(item.questions).success)
+        (item.status !== 'completed' || !UserInputQuestionsSchema.safeParse(item.questions).success)
       )
         return 'This request requires inspection.';
       if (statusFailed) return 'Request status could not be loaded. Refresh to try again.';

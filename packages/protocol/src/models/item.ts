@@ -282,7 +282,7 @@ export const UserInputRequestItemSchema = BaseItemSchema.extend({
 });
 
 /** Each new question needs its own answer slot. Retained Items can still show ambiguous fields. */
-export const PendingQuestionsSchema = UserInputRequestItemSchema.shape.questions.refine(
+export const UserInputQuestionsSchema = UserInputRequestItemSchema.shape.questions.refine(
   (questions) => new Set(questions.map(({ id }) => id)).size === questions.length,
   'Question IDs must be unique within a request.'
 );
