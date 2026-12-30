@@ -371,7 +371,6 @@ describe('S2 Supply Catalog SQL spine, binding occurrence (R1 #2), and history/c
       expectedBaseDigest: SKILL_V1_DIGEST,
       candidatePayloadVerified: true,
       actor: ADMIN,
-      hasConfigurationAuthority: true,
       decisionId: 'dec_prom',
       decisionAuditRef: 'aud_prom',
       publishedAt: '2026-12-28T01:10:00.000Z',
@@ -433,7 +432,6 @@ describe('S2 Supply Catalog SQL spine, binding occurrence (R1 #2), and history/c
     const rejected = rejectSkillCandidateInTx(tx, {
       candidateId: 'cand_2',
       actor: { kind: 'user', id: 'usr_admin' },
-      hasConfigurationAuthority: true,
       decisionAuditRef: 'aud_rej',
       decidedAt: '2026-12-28T02:06:00.000Z',
     });

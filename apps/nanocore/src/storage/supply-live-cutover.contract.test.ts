@@ -223,8 +223,8 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     fixtures.push(fixture);
     seedFixtureUsers(fixture);
     initializeFixturePolicy(fixture);
-    const admin = seedFixtureSession(fixture.core, ownerId, 'administrator');
-    const member = seedFixtureSession(fixture.core, memberId, 'member');
+    const admin = seedFixtureSession(fixture.dataRoot, ownerId, 'administrator');
+    const member = seedFixtureSession(fixture.dataRoot, memberId, 'member');
     const adminCaller = admin.caller;
     const memberCaller = member.caller;
     const adminSender = commandSender(admin);
@@ -1045,7 +1045,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     // Non-submitter non-owner CANNOT withdraw; submitter CAN withdraw with ZERO new config_revisions!
     const thirdUserId = allocateEntityId('usr');
     seedFixtureUsers(fixture, [thirdUserId]);
-    const third = seedFixtureSession(fixture.core, thirdUserId, 'member');
+    const third = seedFixtureSession(dataRoot, thirdUserId, 'member');
     fixture.workspace
       .prepare(
         `INSERT INTO workspace_members (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
@@ -1199,7 +1199,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     ).rejects.toMatchObject({ code: 'resource_unavailable' });
 
     // Exact reimport of purged v1 restores retained bytes AND preserves FIRST origin!
-    const reimporter = seedFixtureSession(fixture.core, memberId, 'administrator');
+    const reimporter = seedFixtureSession(dataRoot, memberId, 'administrator');
     const reimported = await importSkillOffMain(dataRoot, {
       caller: reimporter.caller,
       sender: commandSender(reimporter),

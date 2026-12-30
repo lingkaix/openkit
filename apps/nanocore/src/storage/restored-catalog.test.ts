@@ -102,8 +102,8 @@ async function openWorkspace() {
   controlStoreFor(core.sqlite).write((tx) =>
     ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
   );
-  const session = seedFixtureSession(core.sqlite, userId, 'administrator');
   core.sqlite.close();
+  const session = seedFixtureSession(dataRoot, userId, 'administrator');
   const { caller } = session;
   const sender = commandSender(session);
   const { id: workspaceId } = await createWorkspaceOffMain(dataRoot, {

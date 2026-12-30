@@ -10,6 +10,7 @@ import { allocateEntityId, deriveEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { commandSender } from '../catalog/catalog-operations.js';
 import {
   AGENT_RESOURCE_CATALOG_EXPORT_PATH,
   skillPayloadExportPath,
@@ -53,6 +54,7 @@ import { openCoreDb } from './db.js';
 import * as fileWorkerClient from './file-worker-client.js';
 import { ensureLayout, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
+import { seedFixtureSession } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const NOW = '2026-12-22T00:00:00.000Z';
@@ -313,9 +315,10 @@ describe('what an export of a Workspace holds', () => {
   it('holds the catalog and the kept bytes of its Skills', async () => {
     const { dataRoot, workspaceId, owner, exportAs, filesOf } = await openWorkspace();
     expect(existsSync(legacyMixedServerConfigPath(dataRoot))).toBe(false);
-    const sender = { actor: { kind: 'user' as const, id: owner.userId } };
+    const publisher = seedFixtureSession(dataRoot, owner.userId, 'administrator');
+    const sender = commandSender(publisher);
     await createMcpOffMain(dataRoot, {
-      caller: owner,
+      caller: publisher.caller,
       sender,
       command: {
         workspaceId,
@@ -331,7 +334,7 @@ describe('what an export of a Workspace holds', () => {
     const {
       value: { version },
     } = await importSkillOffMain(dataRoot, {
-      caller: owner,
+      caller: publisher.caller,
       sender,
       publicInput: {
         workspaceId,

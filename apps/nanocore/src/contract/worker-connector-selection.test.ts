@@ -35,6 +35,7 @@ import {
   type WorkerSeed,
   workerTurn,
 } from '../test-support/outside-host.js';
+import { supplyAdministrator } from '../test-support/stored-credentials.js';
 
 let seed: WorkerSeed;
 let provider: ModelProvider;
@@ -69,7 +70,7 @@ beforeAll(async () => {
   seed = await seedWorkers(provider);
   seed.needHost();
   const { workspaceId, dataRoot, administrator, owner } = seed.team;
-  const sender = { actor: { kind: 'user' as const, id: administrator.userId } };
+  const admin = await supplyAdministrator(dataRoot, administrator.userId);
   const compiledServerPolicy = compileServerPolicy(
     await readAdmittedPolicyDocumentOffMain(dataRoot)
   );
@@ -77,8 +78,7 @@ beforeAll(async () => {
   try {
     for (const entryId of ['orders', 'neighbour', 'people-only']) {
       const staged = await stageConnectorOffMain(dataRoot, {
-        caller: CORE_CALLER,
-        sender,
+        ...admin,
         command: {
           catalogScope: scope,
           entryId,
@@ -90,8 +90,7 @@ beforeAll(async () => {
       version = staged.value.versionDigest;
       await selectConnectorOffMain(dataRoot, {
         reviewPolicy: readSupplyPolicy,
-        caller: CORE_CALLER,
-        sender,
+        ...admin,
         authorized: true,
         command: {
           catalogScope: scope,

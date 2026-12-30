@@ -125,7 +125,7 @@ describe('Supply storage and composition contract', () => {
       sessions.set(
         userId,
         seedFixtureSession(
-          fixture.core,
+          fixture.dataRoot,
           userId,
           index < administrators ? 'administrator' : 'member'
         )
@@ -163,7 +163,7 @@ describe('Supply storage and composition contract', () => {
     const [ownerId, memberId] = members as [string, string];
     const outsiderId = allocateEntityId('usr');
     seedFixtureUsers(fixture, [outsiderId]);
-    sessions.set(outsiderId, seedFixtureSession(fixture.core, outsiderId, 'member'));
+    sessions.set(outsiderId, seedFixtureSession(fixture.dataRoot, outsiderId, 'member'));
 
     const importReqId = randomUUID();
     const v1Tree = skillTree('lint-helper', 'Version one body.');

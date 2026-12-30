@@ -183,7 +183,7 @@ function makeHarness(fixtures: StorageFixture[], memberCount = 2) {
   fixtures.push(fixture);
   seedFixtureUsers(fixture);
   const sessions = new Map<string, ReturnType<typeof seedFixtureSession>>(
-    members.map((id) => [id, seedFixtureSession(fixture.core, id, 'administrator')])
+    members.map((id) => [id, seedFixtureSession(fixture.dataRoot, id, 'administrator')])
   );
   initializeFixturePolicy(fixture);
 
@@ -1003,7 +1003,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     controlStoreFor(h.coreDb).write((tx) =>
       endAccessTokenRowInTx(tx, session.actor.adminTokenId!, new Date())
     );
-    h.sessions.set(adminA, seedFixtureSession(h.coreDb, adminA, 'member'));
+    h.sessions.set(adminA, seedFixtureSession(h.fixture.dataRoot, adminA, 'member'));
     h.fixture.workspace
       .prepare(
         `UPDATE workspace_members

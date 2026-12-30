@@ -93,7 +93,7 @@ export function seedFixtureUsers(
 
 /** Create a real session and derive its administrator grant through the identity owner. */
 export function seedFixtureSession(
-  core: Database.Database,
+  dataRoot: string,
   userId: string,
   role: 'administrator' | 'member'
 ) {
@@ -101,7 +101,7 @@ export function seedFixtureSession(
   const expiresAt = new Date(now.getTime() + 3_600_000);
   const sessionId = allocateEntityId('auth');
   // Keep lifecycle barriers on the owner's connection, separate from the fixture's arrangement handle.
-  const identity = new Database(core.name, { fileMustExist: true });
+  const identity = new Database(coreDbPath(dataRoot), { fileMustExist: true });
   let adminTokenId: string | null;
   try {
     adminTokenId = controlStoreFor(identity).write((tx) => {
