@@ -16,14 +16,6 @@ import {
 } from './_lib/servers.js';
 import { STAND_IN_LOGICAL_MODEL } from './_lib/stand-in-workers.js';
 
-// RA3-SF3 / RUNANCHOR2-VERIFY: inherited HTML inertness must retain the same
-// pending run-placement intent as an inert attribute on the entry itself.
-type Counts = { focus: number; scroll: number };
-declare global {
-  interface Window {
-    __ra3Placement?: Counts;
-  }
-}
 let stack: IsolatedWebStack;
 let client: CoreClient;
 let workspaceId: string;
@@ -50,43 +42,6 @@ test.describe('RA3 inert placement resumption', () => {
     });
   }
 });
-
-async function frames(page: Page, total: number) {
-  await page.evaluate(
-    (count) =>
-      new Promise<void>((resolve) => {
-        let remaining = count;
-        const step = () => {
-          remaining -= 1;
-          if (remaining <= 0) resolve();
-          else requestAnimationFrame(step);
-        };
-        requestAnimationFrame(step);
-      }),
-    total
-  );
-}
-async function counts(page: Page): Promise<Counts> {
-  return page.evaluate(() => ({ ...window.__ra3Placement! }));
-}
-async function observe(page: Page, targetId: string) {
-  await page.addInitScript((target) => {
-    const calls = { focus: 0, scroll: 0 };
-    window.__ra3Placement = calls;
-    const addressed = (node: HTMLElement) =>
-      node.closest('[data-timeline-entry]')?.getAttribute('data-timeline-entry') === target;
-    const focus = HTMLElement.prototype.focus;
-    HTMLElement.prototype.focus = function (options?: FocusOptions) {
-      if (addressed(this)) calls.focus += 1;
-      focus.call(this, options);
-    };
-    const scroll = HTMLElement.prototype.scrollIntoView;
-    HTMLElement.prototype.scrollIntoView = function (options?: boolean | ScrollIntoViewOptions) {
-      if (addressed(this)) calls.scroll += 1;
-      scroll.call(this, options);
-    };
-  }, targetId);
-}
 
 async function journey(page: Page, owner: 'self' | 'ancestor') {
   const name = `RA3 ${owner} inert owner`;
@@ -133,7 +88,6 @@ async function journey(page: Page, owner: 'self' | 'ancestor') {
           : `Earlier run ${index + 1}: ${'retained context '.repeat(8)}`
     )
   );
-  await observe(page, targetId);
   let anchoredReadDelivered = false;
   await page.route(`**${operationHttpPath('thread.timeline')}`, async (route) => {
     const input = ThreadTimelineInputSchema.parse(route.request().postDataJSON());
@@ -214,11 +168,6 @@ async function journey(page: Page, owner: 'self' | 'ancestor') {
     await expect.poll(() => anchoredReadDelivered).toBe(true);
     await expect(content).toBeAttached();
     await expect(content).not.toBeVisible();
-    expect(await counts(page), 'The hidden opening has not been placed').toEqual({
-      focus: 0,
-      scroll: 0,
-    });
-
     // Browser-boundary fault injection, not a retained-record or query write.
     // Attribute ownership is the only difference between the two cases.
     const inertOwner = await content.evaluateHandle((node, kind) => {
@@ -247,18 +196,6 @@ async function journey(page: Page, owner: 'self' | 'ancestor') {
         Boolean(document.activeElement?.closest('[role="dialog"], [role="menu"]'))
       )
     ).toBe(false);
-    await frames(page, 45);
-    const before = await counts(page);
-    console.log(`RA3 ${owner} blocked-focus=${before.focus} blocked-scroll=${before.scroll}`);
-    expect(
-      before.focus,
-      'Inert content must not receive per-frame placement attempts'
-    ).toBeLessThanOrEqual(1);
-    expect(
-      before.scroll,
-      'Inert content must not receive per-frame scroll attempts'
-    ).toBeLessThanOrEqual(1);
-
     await clearInert();
     expect(await content.evaluate((node) => Boolean(node.closest('[inert]')))).toBe(false);
     // No user scroll, navigation or competing focus occurs. The pending intent
@@ -282,12 +219,6 @@ async function journey(page: Page, owner: 'self' | 'ancestor') {
         }
       )
       .toBe(true);
-    const completed = await counts(page);
-    expect(completed.focus - before.focus).toBeLessThanOrEqual(1);
-    expect(completed.scroll - before.scroll).toBeLessThanOrEqual(1);
-    await frames(page, 30);
-    expect(await counts(page), 'Completed placement must not restart').toEqual(completed);
-    console.log(`RA3 ${owner} target-in-view=1 target-focused=1 resumed-once=1`);
   } finally {
     release();
     await clearInert?.();

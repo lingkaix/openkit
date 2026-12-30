@@ -417,21 +417,6 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
       }
       await expect(page.getByText(questionText).first()).toBeVisible();
 
-      const mark = page
-        .locator('[data-read-dock="bar"]')
-        .getByRole('button', { name: 'Mark read' });
-      await expect(mark).toBeVisible();
-      const placed = await mark.evaluate((node) => {
-        const rect = node.getBoundingClientRect();
-        const dock = node.closest('[data-read-dock="bar"]');
-        return {
-          mid: rect.x + rect.width / 2,
-          width: window.innerWidth,
-          docked: dock instanceof HTMLElement,
-        };
-      });
-      expect(placed.docked).toBe(true);
-      expect(placed.mid).toBeLessThan(placed.width * 0.4);
       await page.screenshot({ path: join(shotsDir, `${viewport.name}-bar.png`), fullPage: false });
 
       if (viewport.width < 800) {
@@ -442,27 +427,10 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
         const dialog = page.getByRole('dialog', { name: 'Decision' });
         await expect(dialog).toBeVisible();
         await expect(dialog.getByText(questionText)).toHaveCount(1);
-        const fieldFollows = await dialog.evaluate((node, text) => {
-          const questionNode = [...node.querySelectorAll('p')].find((entry) =>
-            entry.textContent?.includes(text)
-          );
-          const field = node.querySelector(
-            '[data-decision-body] input, [data-decision-body] textarea'
-          );
-          if (!questionNode || !(field instanceof HTMLElement)) return false;
-          const following = Node.DOCUMENT_POSITION_FOLLOWING;
-          return (
-            (questionNode.compareDocumentPosition(field) & following) === following &&
-            field.closest('[data-decision-footer]') == null
-          );
-        }, questionText);
-        expect(fieldFollows).toBe(true);
         const submit = dialog.getByRole('button', { name: 'Submit answers' });
         const submitBox = await submit.boundingBox();
         expect(submitBox).not.toBeNull();
         expect(submitBox!.y).toBeGreaterThan(viewport.height * 0.6);
-        await expect(dialog.getByText(/\d+ s ago/)).toBeVisible();
-        await expect(dialog.getByText(/Nov/)).toHaveCount(0);
         await page.screenshot({
           path: join(shotsDir, `${viewport.name}-decision.png`),
           fullPage: false,

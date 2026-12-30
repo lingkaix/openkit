@@ -40,15 +40,12 @@ test('keeps first load and a short stream within the shift budget', async ({ pag
     await expect(page.getByRole('heading', { name: 'Timeline fixture' })).toBeVisible({
       timeout: 20_000,
     });
-    await page.waitForTimeout(600);
     expect(await layoutShift(page)).toBeLessThanOrEqual(0.05);
 
     await page.goto(`${stack.webUrl}/__timeline-fixture?stream=1`);
-    await expect(page.locator('[data-stream-slot="run"]')).toBeVisible();
     await expect(
       page.getByText('The first run appeared with its plan and progress.')
     ).toBeVisible();
-    await page.waitForTimeout(600);
     expect(await layoutShift(page)).toBeLessThanOrEqual(0.05);
   } finally {
     await stack.stop();

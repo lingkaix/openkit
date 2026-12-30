@@ -29,11 +29,6 @@ async function newPage(
   return context.newPage();
 }
 
-async function openGallery(page: Page) {
-  await page.goto(`${stack!.webUrl}/settings/appearance/components`);
-  await expect(page.getByRole('heading', { level: 3, name: 'Generative UI' })).toBeVisible();
-}
-
 const style = (locator: Locator, property: string) =>
   locator.evaluate((node, name) => getComputedStyle(node).getPropertyValue(name), property);
 

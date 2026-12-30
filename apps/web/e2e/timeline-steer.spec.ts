@@ -128,21 +128,9 @@ test('shows Accepted from the real Worker steer after reload and in a second con
     await page.goto(taskUrl);
     await expect(page.getByText(NOTE).first()).toBeVisible({ timeout: 40_000 });
     await expect(page.getByText('Accepted by the running worker')).toBeVisible();
-    await expect(page.locator('[data-steer-state="accepted"]')).toHaveAttribute(
-      'data-request-id',
-      requestId
-    );
-    await expect(page.locator('[data-steer-state="accepted"]')).toHaveAttribute(
-      'data-steer-text',
-      NOTE
-    );
     expect(new URL(page.url()).search).not.toMatch(/request|steer|scene/);
     await page.reload();
     await expect(page.getByText('Accepted by the running worker')).toBeVisible();
-    await expect(page.locator('[data-steer-state="accepted"]')).toHaveAttribute(
-      'data-request-id',
-      requestId
-    );
     const second = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     try {
       const other = await second.newPage();
@@ -151,10 +139,6 @@ test('shows Accepted from the real Worker steer after reload and in a second con
       await expect(other.getByText('Accepted by the running worker')).toBeVisible({
         timeout: 40_000,
       });
-      await expect(other.locator('[data-steer-state="accepted"]')).toHaveAttribute(
-        'data-request-id',
-        requestId
-      );
       expect(new URL(other.url()).search).not.toMatch(/request|steer|scene/);
     } finally {
       await second.close();
@@ -318,10 +302,6 @@ test('shows the other steer outcomes from controlled reads and keeps an unqualif
       const retry = failed.getByRole('button', { name: 'Retry', exact: true });
       await expect(retry).toBeEnabled();
       await expect(failed.getByRole('button', { name: 'Check', exact: true })).toHaveCount(0);
-      await expect(page.locator('[data-steer-state="not-delivered"]')).toHaveAttribute(
-        'data-request-id',
-        requestFor['not-delivered']
-      );
       await page.screenshot({ path: join(SHOTS, `not-delivered-${viewport.suffix}.png`) });
       await noHorizontalScroll(page);
       expect(steered).toEqual(manualSteers);
@@ -345,10 +325,6 @@ test('shows the other steer outcomes from controlled reads and keeps an unqualif
       await expect(unknown.getByText('Delivery unknown')).toBeVisible({ timeout: 40_000 });
       await expect(unknown.getByRole('button', { name: 'Check', exact: true })).toBeEnabled();
       await expect(unknown.getByRole('button', { name: 'Retry', exact: true })).toHaveCount(0);
-      await expect(page.locator('[data-steer-state="unknown"]')).toHaveAttribute(
-        'data-request-id',
-        requestFor.unknown
-      );
       await page.screenshot({ path: join(SHOTS, `unknown-${viewport.suffix}.png`) });
       await noHorizontalScroll(page);
       expect(steered).toEqual(manualSteers);

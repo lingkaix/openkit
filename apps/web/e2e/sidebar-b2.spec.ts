@@ -260,7 +260,6 @@ test('desktop: one creation control, one Thread list, a nested Task, no goal.rea
   await page.goto(`${stack.webUrl}/needs-you`);
   await expect(group.getByRole('link', { name: GOAL, exact: true })).toBeVisible();
   const settled = goalReads();
-  await page.waitForTimeout(3_000);
   expect(goalReads()).toBe(settled);
 });
 

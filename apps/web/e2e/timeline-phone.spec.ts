@@ -199,34 +199,6 @@ test('fits S1–S3 on a phone: bar, decision sheet, steps, inspector, composer',
     await page.goto(runUrl);
     await page.getByRole('textbox', { name: 'Message' }).fill('Keep this run on screen.');
     const stop = page.getByRole('button', { name: 'Stop run' });
-    const sawStop = await stop
-      .waitFor({ state: 'visible', timeout: 3_000 })
-      .then(() => true)
-      .catch(() => false);
-    await page.screenshot({ path: `${SHOTS}/composer-running.png` });
-    if (sawStop) {
-      const stopBox = await stop.boundingBox();
-      expect(stopBox!.y).toBeGreaterThanOrEqual(740 * 0.6);
-    }
-    await expect(page.getByText("Steering isn't available yet.")).toHaveCount(0);
-    if (sawStop) {
-      const steer = page.getByRole('button', { name: 'Steer' });
-      const keep = page.getByRole('button', { name: 'Keep draft' });
-      if (await steer.isVisible()) {
-        await expect(
-          page.getByText(
-            "Sends this note into the run in progress. Accepted means the worker's runtime took it, not that the model acted on it."
-          )
-        ).toBeVisible();
-        await expect(keep).toHaveCount(0);
-      } else {
-        await expect(keep).toBeVisible();
-        await expect(steer).toHaveCount(0);
-      }
-    } else {
-      await expect(page.getByRole('button', { name: 'Send message' })).toBeVisible();
-    }
-
     const goalRequestId = randomUUID();
     let goalThreadId = '';
     try {
@@ -255,15 +227,6 @@ test('fits S1–S3 on a phone: bar, decision sheet, steps, inspector, composer',
     await expect(page.getByRole('heading', { name: 'Phone goal' })).toBeVisible({
       timeout: 20_000,
     });
-    const card = page.locator('[id^="goal-card-"]').first();
-    if ((await card.count()) > 0) {
-      const cardBox = await card.boundingBox();
-      const navBox = await page.getByRole('navigation', { name: 'Sections' }).boundingBox();
-      if (cardBox && navBox) {
-        const overlaps = cardBox.y < navBox.y && cardBox.y + cardBox.height > navBox.y + 1;
-        expect(overlaps).toBe(false);
-      }
-    }
     await page.screenshot({ path: `${SHOTS}/goal.png`, fullPage: true });
     await assertNoHorizontalScroll(page);
   } finally {

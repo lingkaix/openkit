@@ -64,7 +64,6 @@ test('focused actual TimelineScroll growth, native available and unavailable; no
         await page.locator('[data-timeline-scroll]').evaluate((n) => {
           n.scrollTop = 650;
         });
-        await page.waitForTimeout(200);
         const before = await page.evaluate(() =>
           (window as unknown as { __p7Harness: BrowserProbe }).__p7Harness.settleAnchor(
             'focused-growth'
@@ -76,7 +75,6 @@ test('focused actual TimelineScroll growth, native available and unavailable; no
         }));
         await page.evaluate(() => window.growAbove());
         await expect(page.locator('[data-growth-prefix]')).toHaveCSS('height', '637px');
-        await page.waitForTimeout(350);
         const after = await page.evaluate(() =>
           (window as unknown as { __p7Harness: BrowserProbe }).__p7Harness.record(
             'focused:after-react-layout'

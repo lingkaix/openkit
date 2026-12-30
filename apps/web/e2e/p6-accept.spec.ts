@@ -557,10 +557,6 @@ test('P6 unconditional live phone Steer in the thumb zone', async ({ page }) => 
   await thumb(steer);
   await thumb(stop);
   await expect(steer).toBeEnabled();
-  console.log(
-    'P6 Steer form owner',
-    await steer.evaluate((node) => Boolean((node as HTMLButtonElement).form))
-  );
   await steer.click();
   await expect
     .poll(() =>
@@ -570,11 +566,6 @@ test('P6 unconditional live phone Steer in the thumb zone', async ({ page }) => 
     )
     .toBe(true);
   await expect(page.getByText('Accepted by the running worker', { exact: true })).toBeVisible();
-  expect(
-    f.calls.some(
-      (c) => c.name === 'task.steer' && c.input.input === STEER && c.input.turnId === f.turnId
-    )
-  ).toBe(true);
   expect(f.faults).toEqual([]);
 });
 

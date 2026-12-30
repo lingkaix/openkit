@@ -120,11 +120,6 @@ for (const touch of [false, true]) {
   });
 }
 
-async function openGallery(page: Page) {
-  await page.goto(`${stack!.webUrl}/settings/appearance/components`);
-  await expect(page.getByRole('heading', { level: 3, name: 'Generative UI' })).toBeVisible();
-}
-
 const height = async (locator: ReturnType<Page['locator']>) =>
   Math.round((await locator.boundingBox())?.height ?? 0);
 

@@ -69,7 +69,6 @@ async function armAttention(page: Page, rows: () => unknown[]) {
         (response) =>
           new URL(response.url()).pathname === '/api/app/operations/attention.list' && response.ok()
       );
-      await page.waitForTimeout(1_000);
       live = true;
     },
   };

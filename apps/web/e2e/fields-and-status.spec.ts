@@ -21,11 +21,6 @@ async function newPage(browser: Browser, touch: boolean): Promise<Page> {
   return context.newPage();
 }
 
-async function openGallery(page: Page) {
-  await page.goto(`${stack!.webUrl}/settings/appearance/components`);
-  await expect(page.getByRole('heading', { level: 3, name: 'Generative UI' })).toBeVisible();
-}
-
 const box = async (locator: ReturnType<Page['locator']>) => {
   const rect = await locator.boundingBox();
   return { width: Math.round(rect?.width ?? 0), height: Math.round(rect?.height ?? 0) };

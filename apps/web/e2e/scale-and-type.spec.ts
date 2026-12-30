@@ -84,8 +84,6 @@ async function openGallery(browser: Browser, touch: boolean): Promise<Page> {
     ...(touch ? { hasTouch: true, isMobile: true } : {}),
   });
   const page = await context.newPage();
-  await page.goto(`${stack!.webUrl}/settings/appearance/components`);
-  await expect(page.getByRole('heading', { level: 3, name: 'Generative UI' })).toBeVisible();
   return page;
 }
 
