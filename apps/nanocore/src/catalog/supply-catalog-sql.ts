@@ -11,6 +11,7 @@ import {
   type WorkspaceMcpServerCatalog,
 } from '@openkit/config-schema';
 import type { ResourceCatalogOwner } from '@openkit/config-schema/action-declaration';
+import type { ConfigReadSet } from '@openkit/config-schema/config-identity';
 import type { ActorRef } from '@openkit/protocol';
 import { canonicalJsonText } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
@@ -25,10 +26,18 @@ import {
   type AutomaticRestoreSystemActor,
   publishAutomaticRestoreNarrowingInTx,
   publishConfigRevisionInTx,
+  readConfigHeadIdInTx,
   readConfigHeadInTx,
   readConfigRevisionInTx,
 } from '../config/config-spine-sql.js';
 import { OperationError } from '../operation-error-core.js';
+import { readPolicyHeadIdInTx } from '../policy/policy-head-read.js';
+import type {
+  StorageReadContext,
+  StorageWriteContext,
+} from '../storage/core-write-operation-table.js';
+import { readTrustedGenerationDigestInTx } from '../storage/installation-audit.js';
+import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import { projectEffectiveWorkspaceMcpCatalog } from './resource-catalog.js';
 
 /** Read-only SQLite handle accepted by all Supply read/inspection helpers (compatible with `StorageReadTx`). */
@@ -721,6 +730,8 @@ export function promoteSkillCandidateInTx(
     readonly decisionId: string;
     readonly decisionAuditRef: string;
     readonly publishedAt: string;
+    readonly expectedReadSet: ConfigReadSet;
+    readonly resolvedDependencies: ConfigReadSet['dependencies'];
     readonly targetGeneration: string;
     readonly requestKey: string;
   }
@@ -757,6 +768,12 @@ export function promoteSkillCandidateInTx(
     instanceId: 'default',
   };
   const head = readConfigHeadInTx(tx, supplyCatalogKindDescriptor, key);
+  if (!head?.document || head.removed)
+    throw new OperationError(
+      'recovery_required',
+      'The Skill candidate has no Supply catalog.',
+      409
+    );
   const entry = head.document.skills.entries.find((e) => e.id === candidate.entryId);
   if (!entry || entry.availability !== 'available') {
     throw new OperationError(
@@ -789,15 +806,16 @@ export function promoteSkillCandidateInTx(
     document: updatedDoc,
     proposer: args.actor,
     reason: `Promote Skill candidate ${candidate.id} for ${candidate.entryId}`,
-    decisionId: args.decisionId,
-    auditEventId: args.decisionAuditRef,
+    recordDecision: () => ({ decisionId: args.decisionId, auditEventId: args.decisionAuditRef }),
     publishedAt: args.publishedAt,
+    expectedReadSet: args.expectedReadSet,
+    resolvedDependencies: args.resolvedDependencies,
     targetGeneration: args.targetGeneration,
     requestKey: args.requestKey,
     inputHash: policyDigest([
       'openkit.supply.promote.v1',
       candidate.id,
-      args.expectedCatalogRevisionId,
+      args.expectedReadSet,
       args.expectedBaseDigest,
     ]),
   });
@@ -1776,6 +1794,66 @@ export function readSupplyCatalogHeadStateInTx(
   };
 }
 
+/** The reviewed Supply head, installation and Server Policy come from one Storage Worker view. */
+export function supplyReadSetInTx(
+  ctx: StorageReadContext | StorageWriteContext,
+  owner: ResourceCatalogOwner
+): ConfigReadSet {
+  const tx = 'readTx' in ctx ? ctx.readTx : ctx.tx;
+  const core = owner.kind === 'server' ? tx : ctx.coreTx;
+  const key = supplyCatalogConfigKey(owner);
+  const targetGeneration = readTrustedGenerationDigestInTx(ctx, key.scopeKind, key.ownerId);
+  const policy = readPolicyHeadIdInTx(core!, { kind: 'server' });
+  return {
+    expectedRevision: readConfigHeadIdInTx(tx as ConfigSqlHandle, key),
+    targetGeneration,
+    dependencies: [
+      {
+        kind: 'policy',
+        target: 'server',
+        status: policy ? 'resolved' : 'retained-unavailable',
+        revisionId: policy,
+      },
+    ],
+  };
+}
+
+/** Audit ordinals describe a past result. Walk the immutable lineage from the current head to
+ * the exact reviewed revision, keeping its immediate successor for a lost stage reply. */
+export function reviewedSupplyHistoryInTx(
+  tx: ConfigReadSqlHandle,
+  owner: ResourceCatalogOwner,
+  expected: ConfigReadSet
+) {
+  const { key, revisionId, revisionCount } = readSupplyCatalogHeadStateInTx(tx, owner);
+  let cursor = revisionId;
+  let ordinal = revisionCount;
+  let successor: { revisionId: string; auditEventId: string } | undefined;
+  while (cursor !== expected.expectedRevision) {
+    const row: { predecessor_id: string | null; audit_event_id: string } | undefined =
+      cursor && ordinal > 0
+        ? tx.get(
+            'SELECT predecessor_id, audit_event_id FROM config_revisions WHERE scope_kind=? AND owner_id=? AND kind=? AND instance_id=? AND revision_id=?',
+            key.scopeKind,
+            key.ownerId,
+            key.kind,
+            key.instanceId,
+            cursor
+          )
+        : undefined;
+    if (!row || !cursor)
+      throw new StorageOperationRefusalError('recovery_required', {
+        owner: 'Supply',
+        check: 'supply-reviewed-history',
+        stage: 'project',
+      });
+    successor = { revisionId: cursor, auditEventId: row.audit_event_id };
+    cursor = row.predecessor_id;
+    ordinal--;
+  }
+  return { ordinal, successor };
+}
+
 /** Effective MCP entry identity tuple consumed by `RuntimeConfigSnapshot` (`S2 §4.8`). */
 export interface CommittedSupplyMcpEntryIdentity {
   readonly availability: 'available' | 'removed';
@@ -2013,6 +2091,8 @@ export function publishSupplyCatalogDocumentInTx(
     readonly decisionId: string;
     readonly auditEventId: string;
     readonly publishedAt: string;
+    readonly expectedReadSet: ConfigReadSet;
+    readonly resolvedDependencies: ConfigReadSet['dependencies'];
     readonly targetGeneration: string;
     readonly requestKey: string;
     readonly inputHash: string;
@@ -2033,9 +2113,10 @@ export function publishSupplyCatalogDocumentInTx(
     document: standingDoc,
     proposer: input.proposer,
     reason: input.reason,
-    decisionId: input.decisionId,
-    auditEventId: input.auditEventId,
+    recordDecision: () => ({ decisionId: input.decisionId, auditEventId: input.auditEventId }),
     publishedAt: input.publishedAt,
+    expectedReadSet: input.expectedReadSet,
+    resolvedDependencies: input.resolvedDependencies,
     targetGeneration: input.targetGeneration,
     requestKey: input.requestKey,
     inputHash: input.inputHash,
@@ -2080,6 +2161,7 @@ export function publishAutomaticRestoreSupplyDeactivationInTx(
     readonly initiatingDecisionId?: string | null | undefined;
     readonly auditEventId: string;
     readonly publishedAt: string;
+    readonly expectedReadSet: ConfigReadSet;
     readonly targetGeneration: string;
     readonly requestKey: string;
     readonly inputHash: string;
@@ -2110,6 +2192,8 @@ export function publishAutomaticRestoreSupplyDeactivationInTx(
     initiatingDecisionId: input.initiatingDecisionId ?? null,
     auditEventId: input.auditEventId,
     publishedAt: input.publishedAt,
+    expectedReadSet: input.expectedReadSet,
+    resolvedDependencies: [],
     targetGeneration: input.targetGeneration,
     requestKey: input.requestKey,
     inputHash: input.inputHash,

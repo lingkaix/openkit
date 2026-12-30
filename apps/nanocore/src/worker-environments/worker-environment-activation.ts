@@ -4,6 +4,7 @@ import {
   ActivateWorkerEnvironmentRequestSchema,
   type ActivateWorkerEnvironmentResponse,
   ActivateWorkerEnvironmentResponseSchema,
+  sameConfigReadSet,
   type WorkerEnvironmentAffectedStorage,
   type WorkerEnvironmentCandidateRef,
   type WorkerEnvironmentConfiguration,
@@ -78,6 +79,7 @@ export interface PublishSelectedAgentConfigInput {
   readonly agentId: string;
   readonly text: string;
   readonly reason: string;
+  readonly expectedReadSet: WorkerEnvironmentConfiguration;
   readonly expectedWorkerStorage?: readonly WorkerEnvironmentAffectedStorage[] | undefined;
   readonly signal?: AbortSignal | undefined;
 }
@@ -130,6 +132,7 @@ export async function publishSelectedAgentConfigurationOffMain(
       requestId: input.requestId,
       key,
       text: input.text,
+      expectedReadSet: input.expectedReadSet,
       remove: false,
       reason: input.reason,
       rollbackSourceRevisionId: null,
@@ -170,7 +173,10 @@ export async function publishSelectedAgentConfigurationOffMain(
       publishedRevisionActive =
         !currentHead.selected.removed &&
         currentHead.selected.revisionId === applied.revision.revisionId &&
-        currentHead.targetGeneration === input.targetGeneration;
+        sameConfigReadSet(currentHead.readSet, {
+          ...input.expectedReadSet,
+          expectedRevision: applied.revision.revisionId,
+        });
     }
   } catch {
     reconciled = false;
@@ -417,6 +423,7 @@ export function createWorkerEnvironmentActivation(
             requestId: deterministicActivationConfigRequestId(request.requestId),
             agentId: request.target.agentId,
             text: recheckedUpdate.text,
+            expectedReadSet: request.configuration,
             reason: `Activate Worker environment image ${inspection.imageDigest} for Agent ${request.target.agentId}`,
             ...(request.replaceNow && request.affectedStorage.length > 0
               ? { expectedWorkerStorage: request.affectedStorage }
@@ -438,14 +445,10 @@ export function createWorkerEnvironmentActivation(
             request.target.agentId,
             context.signal
           );
-          if (
-            !current ||
-            current.revisionId !== request.configuration.expectedRevision ||
-            current.targetGeneration !== request.configuration.targetGeneration
-          ) {
+          if (!current || !sameConfigReadSet(current.readSet, request.configuration)) {
             throw new WorkerEnvironmentOperationError(
               'revision_conflict',
-              'Agent configuration revision or installation generation changed before activation.'
+              'Agent configuration revision, installation or dependencies changed before activation.'
             );
           }
           configuration = recheckedUpdate.configuration;
@@ -483,8 +486,10 @@ export function createWorkerEnvironmentActivation(
             );
             if (
               !selectedAfterPublish ||
-              selectedAfterPublish.revisionId !== configuration.revision ||
-              selectedAfterPublish.targetGeneration !== request.configuration.targetGeneration
+              !sameConfigReadSet(selectedAfterPublish.readSet, {
+                ...request.configuration,
+                expectedRevision: configuration.revision,
+              })
             ) {
               throw new WorkerEnvironmentOperationError(
                 'revision_conflict',
@@ -888,14 +893,10 @@ async function prepareAgentConfigurationUpdate(
       { cause }
     );
   }
-  if (
-    !selected ||
-    selected.revisionId !== configuration.expectedRevision ||
-    selected.targetGeneration !== configuration.targetGeneration
-  ) {
+  if (!selected || !sameConfigReadSet(selected.readSet, configuration)) {
     throw new WorkerEnvironmentOperationError(
       'revision_conflict',
-      'Agent configuration revision or installation generation changed before activation.'
+      'Agent configuration revision, installation or dependencies changed before activation.'
     );
   }
   const current = parseAgentConfiguration(selected.document, target);
@@ -910,7 +911,7 @@ async function prepareAgentConfigurationUpdate(
       previousImage,
       text: null,
       targetGeneration: configuration.targetGeneration,
-      configuration: { revision: selected.revisionId },
+      configuration: { revision: selected.readSet.expectedRevision },
     };
   }
   const updatedCandidate: AgentConfigV2 = {
@@ -983,7 +984,7 @@ export interface WorkerMaintenanceGrantIdentity {
 /**
  * Plans and returns an ordered Core SQLite Agent image update executed strictly under the verified
  * standing `worker-environment-maintenance` Policy grant inside the winning Core write transaction
- * (Decision 9087). Binds exact `expectedRevisionId`, `targetGeneration`, `agentId`, and standing
+ * (Decision 9087). Binds the exact configuration read set, `agentId`, and standing
  * grant identity; refuses mismatch, revocation, expiry, or stale generation with `conflict` and
  * zero published writes, and fails closed explicitly on unknown commit outcomes.
  */
@@ -1008,6 +1009,7 @@ export async function planWorkerImageSelection(input: {
   }
   const { text } = await prepareAgentConfigurationUpdate(
     readSelectedAgentConfig,
+    selected.readSet,
     { kind: 'agent', agentId: agent.id },
     { digest },
     signal
@@ -1023,6 +1025,7 @@ export async function planWorkerImageSelection(input: {
           requestId,
           agentId: agent.id,
           targetImageDigest: digest,
+          expectedReadSet: selected.readSet,
           text,
           reason: `Automatic Worker image selection ${digest} for Agent ${agent.id} under standing grant ${permission.statementId}`,
           grant: {

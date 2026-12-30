@@ -4,11 +4,13 @@ import {
   PrepareWorkerEnvironmentRequestSchema,
   type PrepareWorkerEnvironmentResponse,
   PrepareWorkerEnvironmentResponseSchema,
+  sameConfigReadSet,
   type WorkerEnvironmentAccepted,
   type WorkerEnvironmentAuthoredCandidateArtifact,
   WorkerEnvironmentAuthoredCandidateArtifactSchema,
   type WorkerEnvironmentCandidateRef,
   type WorkerEnvironmentConfiguration,
+  WorkerEnvironmentConfigurationSchema,
   type WorkerEnvironmentPreparationView,
   type WorkerEnvironmentReplaceNow,
   type WorkerEnvironmentResolvedCandidateArtifact,
@@ -84,9 +86,7 @@ export interface ReadWorkerEnvironmentResolvedCandidate {
 }
 
 /** Decodes one stored immutable authored candidate Artifact for read-only evidence inspection. */
-export function parseRetainedWorkerEnvironmentAuthoredBody(
-  bodyJson: string
-): RetainedWorkerEnvironmentAuthoredCandidateArtifact {
+function parseStoredAuthoredBody(bodyJson: string): WorkerEnvironmentAuthoredCandidateArtifact {
   let value: unknown;
   try {
     value = JSON.parse(bodyJson);
@@ -97,7 +97,7 @@ export function parseRetainedWorkerEnvironmentAuthoredBody(
       { cause }
     );
   }
-  const parsed = RetainedWorkerEnvironmentAuthoredCandidateArtifactSchema.safeParse(value);
+  const parsed = WorkerEnvironmentAuthoredCandidateArtifactSchema.safeParse(value);
   if (!parsed.success || JSON.stringify(parsed.data) !== bodyJson) {
     throw new WorkerEnvironmentOperationError(
       'candidate_conflict',
@@ -107,11 +107,11 @@ export function parseRetainedWorkerEnvironmentAuthoredBody(
   return parsed.data;
 }
 
-/** Decodes one stored immutable candidate pair for read-only evidence inspection (preserving pre-9007 Artifacts). */
-export function parseRetainedWorkerEnvironmentCandidatePair(
+/** Decodes one stored immutable candidate pair and checks the complete reviewed configuration. */
+function parseStoredCandidatePair(
   stored: StoredWorkerEnvironmentCandidatePair
-): RetainedWorkerEnvironmentCandidatePair {
-  const authored = parseRetainedWorkerEnvironmentAuthoredBody(stored.authoredBody);
+): ReadWorkerEnvironmentResolvedCandidate & { readonly resolvedCreatedAt: string } {
+  const authored = parseStoredAuthoredBody(stored.authoredBody);
   let resolvedValue: unknown;
   try {
     resolvedValue = JSON.parse(stored.resolvedBody);
@@ -122,8 +122,7 @@ export function parseRetainedWorkerEnvironmentCandidatePair(
       { cause }
     );
   }
-  const resolvedParsed =
-    RetainedWorkerEnvironmentResolvedCandidateArtifactSchema.safeParse(resolvedValue);
+  const resolvedParsed = WorkerEnvironmentResolvedCandidateArtifactSchema.safeParse(resolvedValue);
   if (!resolvedParsed.success || JSON.stringify(resolvedParsed.data) !== stored.resolvedBody) {
     throw new WorkerEnvironmentOperationError(
       'candidate_conflict',
@@ -138,20 +137,6 @@ export function parseRetainedWorkerEnvironmentCandidatePair(
   }
   return {
     authored,
-    authoredCandidate: stored.authoredCandidate,
-    resolved: resolvedParsed.data,
-    resolvedCandidate: stored.resolvedCandidate,
-    resolvedCreatedAt: stored.resolvedCreatedAt,
-    threadId: stored.threadId,
-    workspaceId: stored.workspaceId,
-  };
-}
-
-function parseStoredCandidatePair(
-  stored: StoredWorkerEnvironmentCandidatePair
-): ReadWorkerEnvironmentResolvedCandidate & { readonly resolvedCreatedAt: string } {
-  return {
-    authored: authoredParsed.data,
     authoredCandidate: stored.authoredCandidate,
     resolved: resolvedParsed.data,
     resolvedCandidate: stored.resolvedCandidate,
@@ -189,9 +174,8 @@ function buildPreparationResponse(
 /** Snapshot of one selected Server Agent configuration revision read off-Main from Core SQLite (9007). */
 export interface SelectedAgentConfigurationSnapshot {
   readonly agentId: string;
-  readonly revisionId: string;
+  readonly readSet: WorkerEnvironmentConfiguration;
   readonly documentDigest: string;
-  readonly targetGeneration: string;
   readonly document: AgentConfigV2;
   readonly text: string;
 }
@@ -234,9 +218,8 @@ export async function readSelectedAgentConfigurationOffMain(
   }
   return {
     agentId,
-    revisionId: read.selected.revisionId,
+    readSet: WorkerEnvironmentConfigurationSchema.parse(read.readSet),
     documentDigest: read.selected.documentDigest,
-    targetGeneration: read.targetGeneration,
     document: parsed.data,
     text: agentKindDescriptor.formatExportText(parsed.data),
   };
@@ -426,14 +409,10 @@ export async function readWorkerEnvironmentTargetManifest(
       { cause: error }
     );
   }
-  if (
-    !selected ||
-    selected.revisionId !== input.configuration.expectedRevision ||
-    selected.targetGeneration !== input.configuration.targetGeneration
-  ) {
+  if (!selected || !sameConfigReadSet(selected.readSet, input.configuration)) {
     throw new WorkerEnvironmentOperationError(
       'revision_conflict',
-      'Agent configuration revision or installation generation changed before preparation.'
+      'Agent configuration revision, installation or dependencies changed before preparation.'
     );
   }
   const parsed = AgentConfigV2Schema.safeParse(selected.document);

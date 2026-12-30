@@ -7,6 +7,8 @@ import type {
   WorkspaceDataSourceCatalog,
   WorkspaceDataSourcesConfigV2,
 } from '@openkit/config-schema';
+import { ExistingConfigReadSetSchema } from '@openkit/config-schema/config-identity';
+import type { z } from 'zod';
 import { selectAgent } from '../agents/selector.js';
 import { resolveAgentSandboxNetwork } from '../agents/setup-resolver.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
@@ -49,10 +51,13 @@ import {
 type RepositorySupplyView = NonNullable<OperationOutput<'workspace.read'>['repositorySupply']>;
 const configureAccess = { policyOperation: 'workspace.configure', mutating: true } as const;
 
-interface WorkspaceDataSourcesHeadState {
-  readonly missingAuthority: boolean;
-  readonly catalog: WorkspaceDataSourceCatalog | null;
-}
+type WorkspaceDataSourcesHeadState =
+  | { readonly missingAuthority: true; readonly catalog: null; readonly readSet: null }
+  | {
+      readonly missingAuthority: false;
+      readonly catalog: WorkspaceDataSourceCatalog;
+      readonly readSet: z.output<typeof ExistingConfigReadSetSchema>;
+    };
 
 /** Reads the committed SQLite `workspace.data-sources/default` head and generation off Main. */
 async function readWorkspaceDataSourcesHeadOffMain(
@@ -79,6 +84,7 @@ async function readWorkspaceDataSourcesHeadOffMain(
   if (!selected || selected.removed || selected.document === null) {
     return {
       missingAuthority: true,
+      readSet: null,
       catalog: null,
     };
   }
@@ -86,6 +92,7 @@ async function readWorkspaceDataSourcesHeadOffMain(
   try {
     return {
       missingAuthority: false,
+      readSet: ExistingConfigReadSetSchema.parse(read.readSet),
       catalog: projectWorkspaceDataSourcesV2ToCatalog(doc),
     };
   } catch (cause) {
@@ -142,21 +149,22 @@ export function createWorkspaceRepositoryOperations(dependencies: {
   ): Promise<RepositorySupplyView | undefined> {
     if (!canConfigure(context, workspaceId)) return;
     try {
-      const { missingAuthority, catalog, revision } = await readWorkspaceDataSourcesHeadOffMain(
+      const { missingAuthority, catalog, readSet } = await readWorkspaceDataSourcesHeadOffMain(
         dataRoot,
         workspaceId,
         context.signal
       );
       if (missingAuthority) return { state: 'unavailable' };
-      if (!catalog?.sources.length) return { state: 'empty', revision };
+      if (!catalog?.sources.length)
+        return { state: 'empty', revision: readSet.expectedRevision, readSet };
       const source = workspaceRepositorySource(catalog);
-      if (!source || revision === null || catalog.sources.length !== 1)
-        return { state: 'unavailable' };
+      if (!source || catalog.sources.length !== 1) return { state: 'unavailable' };
       const locator = requireWorkspaceRepositoryLocator(source);
       return {
         state: 'configured',
         url: locator.url,
-        revision,
+        revision: readSet.expectedRevision,
+        readSet,
         active: isDeepStrictEqual(source, activeSource(workspaceId)),
       };
     } catch {
@@ -166,7 +174,7 @@ export function createWorkspaceRepositoryOperations(dependencies: {
 
   const operations = {
     'workspace.repository-supply': async (
-      { workspaceId, url, branch, expectedRevision },
+      { workspaceId, url, branch, expectedReadSet },
       context
     ) => {
       const repository = publicWorkspaceRepositoryUrl(url);
@@ -277,10 +285,19 @@ export function createWorkspaceRepositoryOperations(dependencies: {
           }
 
           if (existingLocator?.commit === commit) {
+            // No publication follows this branch, so the post-fetch observation decides it.
+            if (!isDeepStrictEqual(current.readSet, expectedReadSet)) {
+              throw new OperationError(
+                'config_revision_conflict',
+                'The repository configuration changed. Reload it before saving.',
+                409
+              );
+            }
             return {
               state: 'configured',
               url: repository,
-              revision: current.revision!,
+              revision: current.readSet.expectedRevision,
+              readSet: current.readSet,
               active: isDeepStrictEqual(existing, activeSource(workspaceId)),
             } as const;
           }
@@ -299,6 +316,7 @@ export function createWorkspaceRepositoryOperations(dependencies: {
               actor: toStoragePolicyActor(actor),
               workspaceId,
               url: repository,
+              expectedReadSet,
               commit,
               ...(authentication ? { authentication } : {}),
               dataRoot,
@@ -316,7 +334,7 @@ export function createWorkspaceRepositoryOperations(dependencies: {
               workspaceId,
               context.signal
             );
-            if (reread.rawRevisionId !== published.value.revisionId) {
+            if (reread.readSet?.expectedRevision !== published.value.revisionId) {
               throw new Error('Source catalog changed.');
             }
             runtimeConfig.publishCommittedConfigRevision(
@@ -341,6 +359,7 @@ export function createWorkspaceRepositoryOperations(dependencies: {
             state: 'configured',
             url: repository,
             revision: published.value.revisionId,
+            readSet: { ...expectedReadSet, expectedRevision: published.value.revisionId },
             active,
           } as const;
         } finally {
@@ -358,12 +377,13 @@ export function createWorkspaceRepositoryOperations(dependencies: {
           }
           if (error.code === 'conflict') {
             if (
-              error.diagnostic?.check === 'workspace-mutation-target-generation-mismatch' ||
+              error.diagnostic?.check === 'config-expected-revision-stale' ||
+              error.diagnostic?.check === 'config-read-set-stale' ||
               error.diagnostic?.check === 'workspace-mutation-generation-mismatch'
             ) {
               throw new OperationError(
                 'config_revision_conflict',
-                'The Workspace generation changed before the repository configuration could be saved. Reload and retry.',
+                'The repository configuration changed. Reload it before saving.',
                 409,
                 { cause: error }
               );

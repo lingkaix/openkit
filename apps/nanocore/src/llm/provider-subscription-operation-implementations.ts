@@ -41,6 +41,7 @@ const PROVIDERS = ProviderSubscriptionsResponseSchema.parse({
 });
 
 const ERROR_RESPONSES = {
+  config_revision_conflict: [409, 'Account settings changed. Review the account again.'],
   provider_subscription_provider_not_found: [404, 'Subscription provider not found.'],
   provider_subscription_account_slot_invalid: [400, 'Account slot id is invalid.'],
   provider_subscription_account_not_found: [404, 'Provider subscription account not found.'],
@@ -102,6 +103,7 @@ export function createProviderSubscriptionOperationImplementations(
         project(
           await manager().createAccount(
             {
+              expectedReadSet: input.expectedReadSet,
               accountSlotId: input.accountSlotId,
               ...(input.displayName ? { displayName: input.displayName } : {}),
               subscriptionProviderId: requireProvider(input.subscriptionProviderId),
@@ -118,7 +120,7 @@ export function createProviderSubscriptionOperationImplementations(
         project(
           await manager().updateAccount(
             requirePair(input),
-            { displayName: input.displayName },
+            { displayName: input.displayName, expectedReadSet: input.expectedReadSet },
             {
               actor: context.actorRef,
               authentication: auditAuthenticationFromActor(publicOperationActor(context)),
@@ -128,7 +130,13 @@ export function createProviderSubscriptionOperationImplementations(
       ),
     'provider-subscription.codex-settings': (input, context) =>
       runAccountOperation(manager(), context, async () =>
-        project(await manager().updateCodexSettings(requirePair(input), input.settings))
+        project(
+          await manager().updateCodexSettings(
+            requirePair(input),
+            input.settings,
+            input.expectedReadSet
+          )
+        )
       ),
     'provider-subscription.account-use-reset': (input, context) =>
       runAccountOperation(manager(), context, () =>
@@ -138,7 +146,7 @@ export function createProviderSubscriptionOperationImplementations(
       ),
     'provider-subscription.account-delete': (input, context) =>
       runAccountOperation(manager(), context, async () => {
-        await manager().deleteAccount(requirePair(input), {
+        await manager().deleteAccount(requirePair(input), input.expectedReadSet, {
           actor: context.actorRef,
           authentication: auditAuthenticationFromActor(publicOperationActor(context)),
         });

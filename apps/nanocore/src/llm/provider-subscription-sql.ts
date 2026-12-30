@@ -7,16 +7,23 @@ import {
   type SubscriptionProviderId,
   SubscriptionProviderIdSchema,
 } from '@openkit/config-schema';
-import { type ActorRef, ActorRefSchema, allocateEntityId } from '@openkit/protocol';
+import {
+  type ConfigReadSet,
+  ConfigReadSetSchema,
+  ExistingConfigReadSetSchema,
+} from '@openkit/config-schema/config-identity';
+import {
+  type ActorRef,
+  ActorRefSchema,
+  allocateEntityId,
+  KernelAuditEventSchema,
+} from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { z } from 'zod';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { subscriptionKindDescriptor } from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
-import {
-  publishConfigRevisionInTx,
-  readConfigHeadIdInTx,
-  readConfigHeadInTx,
-} from '../config/config-spine-sql.js';
+import { publishConfigRevisionInTx, readConfigHeadInTx } from '../config/config-spine-sql.js';
 import { OperationError } from '../operation-error-core.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
@@ -27,7 +34,10 @@ import {
   type StorageWriteContext,
   type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
+import { readTrustedGenerationDigestInTx } from '../storage/installation-audit.js';
 import { coreTarget } from '../storage/workspace-target.js';
+import { configStorageOperations } from '../storage-operations/config.js';
+import { revokeVaultReferenceInTx } from '../vault/vault-storage.js';
 import {
   type CodexSubscriptionSettings,
   type ProviderSubscriptionAccountPair,
@@ -48,6 +58,7 @@ export interface SubscriptionAccountRuntimeRecord
   extends ProviderSubscriptionAccountPair,
     CodexSubscriptionSettings {
   readonly schemaVersion: 1;
+  readonly readSet: ConfigReadSet & { expectedRevision: string };
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly displayName?: string;
@@ -107,9 +118,23 @@ function subscriptionConfigKey(pair: ProviderSubscriptionAccountPair): ConfigEnt
 
 function composeRuntimeRecord(
   observation: SubscriptionAccountObservationRow,
-  standing: SubscriptionAccountConfigV1 | null
+  sql: ConfigSqlHandle,
+  ctx: StorageReadContext | StorageWriteContext
 ): SubscriptionAccountRuntimeRecord {
+  const head = readConfigHeadInTx(
+    sql,
+    subscriptionKindDescriptor,
+    subscriptionConfigKey(observation)
+  );
+  if (!head?.document || head.removed)
+    throw new ProviderSubscriptionAccountRecordError('Subscription settings are missing.');
+  const standing = head.document;
   return {
+    readSet: {
+      expectedRevision: head.revisionId,
+      targetGeneration: readTrustedGenerationDigestInTx(ctx, 'server', 'server'),
+      dependencies: [],
+    },
     schemaVersion: 1,
     subscriptionProviderId: observation.subscriptionProviderId,
     accountSlotId: observation.accountSlotId,
@@ -227,18 +252,33 @@ function listNonRevokedSubscriptionVaultReferencesInTx(
 }
 
 function readSubscriptionAccountViewInTx(
-  tx: ConfigSqlHandle,
+  ctx: StorageReadContext,
   pair: ProviderSubscriptionAccountPair
 ): SubscriptionAccountBindingView | null {
+  const tx = wrapReadTx(ctx.tx);
   const observation = readSubscriptionAccountObservationInTx(tx, pair);
   if (!observation) return null;
-  const standing = readSubscriptionStandingSettingsInTx(tx, pair);
   const binding = resolveActiveSubscriptionVaultBindingInTx(tx, pair);
   return {
-    record: composeRuntimeRecord(observation, standing),
+    record: composeRuntimeRecord(observation, tx, ctx),
     activeVaultReferenceId: binding.status === 'bound' ? binding.referenceId : null,
     vaultConflict: binding.status === 'conflict',
   };
+}
+
+function subscriptionWriteHash(
+  pair: ProviderSubscriptionAccountPair,
+  actor: ActorRef,
+  review: ConfigReadSet,
+  document: SubscriptionAccountConfigV1 | null
+) {
+  return policyDigest([
+    'openkit.subscription-standing',
+    subscriptionConfigKey(pair).instanceId,
+    actor,
+    review,
+    document,
+  ]);
 }
 
 function publishStandingDocumentInTx(
@@ -246,36 +286,33 @@ function publishStandingDocumentInTx(
   args: {
     readonly pair: ProviderSubscriptionAccountPair;
     readonly document: SubscriptionAccountConfigV1 | null;
+    readonly expectedReadSet: ConfigReadSet;
+    readonly ctx: StorageWriteContext;
+    readonly auditEventId?: string;
     readonly remove: boolean;
     readonly actor: ActorRef;
     readonly reason: string;
     readonly nowIso: string;
   }
 ): void {
-  if (!hasTable(tx, 'config_heads') || !hasTable(tx, 'config_revisions')) {
-    return;
-  }
   const key = subscriptionConfigKey(args.pair);
   const parsedDoc = args.remove
     ? null
     : subscriptionKindDescriptor.parseDocument(args.document, key).document;
   const requestKey = `subscription:${key.instanceId}:${randomUUID()}`;
   const decisionId = allocateEntityId('pd');
-  const auditEventId = allocateEntityId('aud');
-  const inputHash = policyDigest([
-    'openkit.subscription-standing',
-    key.instanceId,
-    args.remove ? 'remove' : 'publish',
-    parsedDoc,
-  ]);
+  const auditEventId = args.auditEventId ?? allocateEntityId('aud');
+  const inputHash = subscriptionWriteHash(args.pair, args.actor, args.expectedReadSet, parsedDoc);
   publishConfigRevisionInTx(tx, subscriptionKindDescriptor, {
     key,
+    expectedReadSet: args.expectedReadSet,
+    targetGeneration: readTrustedGenerationDigestInTx(args.ctx, 'server', 'server'),
+    resolvedDependencies: [],
     document: parsedDoc,
     remove: args.remove,
     proposer: args.actor,
     reason: args.reason,
-    decisionId,
-    auditEventId,
+    recordDecision: () => ({ decisionId, auditEventId }),
     publishedAt: args.nowIso,
     requestKey,
     inputHash,
@@ -300,12 +337,14 @@ const ProviderPayloadSchema = z
   .strict();
 
 const CreatePayloadSchema = PairPayloadSchema.extend({
+  expectedReadSet: ConfigReadSetSchema,
   nowIso: z.string().min(1),
   displayName: z.string().min(1).optional(),
   actor: ActorRefSchema.optional(),
 }).strict();
 
 const UpdateStandingPayloadSchema = PairPayloadSchema.extend({
+  expectedReadSet: ExistingConfigReadSetSchema,
   nowIso: z.string().min(1),
   displayName: z.string().min(1).optional(),
   codexAutoUseWeeklyReset: z.boolean().optional(),
@@ -324,6 +363,12 @@ const UpsertObservationPayloadSchema = PairPayloadSchema.extend({
 }).strict();
 
 const RemovePayloadSchema = PairPayloadSchema.extend({
+  credential: z
+    .strictObject({ referenceId: z.string().min(1), currentVersion: z.int().positive() })
+    .nullable(),
+  authentication: KernelAuditEventSchema.shape.authentication.optional(),
+  requestId: z.string().nullable().optional(),
+  expectedReadSet: ExistingConfigReadSetSchema,
   nowIso: z.string().min(1),
   actor: ActorRefSchema.optional(),
 }).strict();
@@ -382,8 +427,7 @@ export const providerSubscriptionStorageOperations = defineOwnerStorageOperation
     handler: (
       ctx: StorageReadContext,
       payload: z.infer<typeof PairPayloadSchema>
-    ): SubscriptionAccountBindingView | null =>
-      readSubscriptionAccountViewInTx(wrapReadTx(ctx.tx), payload),
+    ): SubscriptionAccountBindingView | null => readSubscriptionAccountViewInTx(ctx, payload),
   },
 
   readAll: {
@@ -407,10 +451,9 @@ export const providerSubscriptionStorageOperations = defineOwnerStorageOperation
             subscriptionProviderId: observation.subscriptionProviderId,
             accountSlotId: observation.accountSlotId,
           };
-          const standing = readSubscriptionStandingSettingsInTx(sql, pair);
           const binding = resolveActiveSubscriptionVaultBindingInTx(sql, pair);
           return {
-            record: composeRuntimeRecord(observation, standing),
+            record: composeRuntimeRecord(observation, sql, ctx),
             activeVaultReferenceId: binding.status === 'bound' ? binding.referenceId : null,
             vaultConflict: binding.status === 'conflict',
           };
@@ -444,12 +487,13 @@ export const providerSubscriptionStorageOperations = defineOwnerStorageOperation
       ) {
         throw new ProviderSubscriptionAccountRecordError('Subscription account already exists.');
       }
-      const observation = upsertSubscriptionAccountObservationInTx(sql, {
-        pair,
-        nowIso: payload.nowIso,
-        createdAt: payload.nowIso,
-        status: 'logged_out',
-      });
+      const previous = readConfigHeadInTx(
+        sql,
+        subscriptionKindDescriptor,
+        subscriptionConfigKey(pair)
+      );
+      if (previous && !previous.removed)
+        throw new ProviderSubscriptionAccountRecordError('Subscription settings already exist.');
       const standingDoc: SubscriptionAccountConfigV1 = {
         schemaVersion: 1,
         subscriptionProviderId: pair.subscriptionProviderId,
@@ -458,13 +502,21 @@ export const providerSubscriptionStorageOperations = defineOwnerStorageOperation
       };
       publishStandingDocumentInTx(sql, {
         pair,
+        ctx,
+        expectedReadSet: payload.expectedReadSet,
         document: standingDoc,
         remove: false,
         actor: payload.actor ?? SYSTEM_PROPOSER,
         reason: 'Create subscription account standing configuration',
         nowIso: payload.nowIso,
       });
-      return composeRuntimeRecord(observation, standingDoc);
+      const observation = upsertSubscriptionAccountObservationInTx(sql, {
+        pair,
+        nowIso: payload.nowIso,
+        createdAt: payload.nowIso,
+        status: 'logged_out',
+      });
+      return composeRuntimeRecord(observation, sql, ctx);
     },
   },
 
@@ -519,6 +571,8 @@ export const providerSubscriptionStorageOperations = defineOwnerStorageOperation
       };
       publishStandingDocumentInTx(sql, {
         pair,
+        ctx,
+        expectedReadSet: payload.expectedReadSet,
         document: nextStanding,
         remove: false,
         actor: payload.actor ?? SYSTEM_PROPOSER,
@@ -533,7 +587,7 @@ export const providerSubscriptionStorageOperations = defineOwnerStorageOperation
         planLabel: existingObs.planLabel,
         message: existingObs.message,
       });
-      return composeRuntimeRecord(updatedObs, nextStanding);
+      return composeRuntimeRecord(updatedObs, sql, ctx);
     },
   },
 
@@ -568,8 +622,7 @@ export const providerSubscriptionStorageOperations = defineOwnerStorageOperation
         planLabel: payload.planLabel ?? null,
         message: payload.message ?? null,
       });
-      const standing = readSubscriptionStandingSettingsInTx(sql, pair);
-      return composeRuntimeRecord(updatedObs, standing);
+      return composeRuntimeRecord(updatedObs, sql, ctx);
     },
   },
 
@@ -592,23 +645,63 @@ export const providerSubscriptionStorageOperations = defineOwnerStorageOperation
         subscriptionProviderId: payload.subscriptionProviderId,
         accountSlotId: payload.accountSlotId,
       };
-      if (listNonRevokedSubscriptionVaultReferencesInTx(sql, pair).length > 0) {
-        throw new ProviderSubscriptionAccountRecordError(
-          'Cannot delete subscription account while an active Vault credential remains.'
-        );
+      const refs = listNonRevokedSubscriptionVaultReferencesInTx(sql, pair);
+      const { credential } = payload;
+      if (
+        credential ? refs.length !== 1 || refs[0] !== credential.referenceId : refs.length !== 0
+      ) {
+        throw new ProviderSubscriptionAccountRecordError('Subscription credential changed.');
       }
-      const deleted = deleteSubscriptionAccountObservationInTx(sql, pair);
-      if (!deleted) {
-        throw new ProviderSubscriptionAccountRecordError('Subscription account does not exist.');
-      }
+      const actor = payload.actor ?? SYSTEM_PROPOSER;
+      const now = new Date(payload.nowIso);
+      const attribution = {
+        actor,
+        authentication: payload.authentication,
+        requestId: payload.requestId ?? null,
+        now,
+        resource: `provider-subscription:${pair.subscriptionProviderId}:${pair.accountSlotId}`,
+        category: 'system' as const,
+        outcome: 'succeeded' as const,
+        severity: 'info' as const,
+      };
+      const audit = prepareAuditEvent({
+        ...attribution,
+        action: 'provider_subscription.account.delete',
+        summary: 'Provider subscription account deleted.',
+      });
       publishStandingDocumentInTx(sql, {
         pair,
+        ctx,
+        expectedReadSet: payload.expectedReadSet,
+        auditEventId: audit.id,
         document: null,
         remove: true,
-        actor: payload.actor ?? SYSTEM_PROPOSER,
+        actor,
         reason: 'Remove subscription account standing configuration',
         nowIso: payload.nowIso,
       });
+      if (credential) {
+        const { reference } = revokeVaultReferenceInTx(ctx, {
+          ownerScope: 'server',
+          providerSubscriptionAccount: pair,
+          actor,
+          referenceId: credential.referenceId,
+          now: payload.nowIso,
+          audit: prepareAuditEvent({
+            ...attribution,
+            action: 'provider_subscription.credential.revoke',
+            summary: 'Provider subscription credential revoked.',
+          }),
+        });
+        if (
+          reference.currentVersion !== credential.currentVersion ||
+          reference.status !== 'revoked'
+        )
+          throw new ProviderSubscriptionAccountRecordError('Subscription credential changed.');
+      }
+      if (!deleteSubscriptionAccountObservationInTx(sql, pair))
+        throw new ProviderSubscriptionAccountRecordError('Subscription account does not exist.');
+      appendAuditEvent(ctx.tx, audit);
       return { deleted: true };
     },
   },
@@ -687,4 +780,25 @@ export async function deleteSubscriptionAccountOffMain(
     input
   );
   return value;
+}
+
+/** A repeat can acknowledge only the immediately preceding, exact deletion in this installation. */
+export async function isSubscriptionRemovalCommitted(
+  dataRoot: string,
+  pair: ProviderSubscriptionAccountPair,
+  actor: ActorRef,
+  review: ConfigReadSet
+): Promise<boolean> {
+  const { selected, targetGeneration } = await getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
+    { key: subscriptionConfigKey(pair) }
+  );
+  return (
+    selected?.removed === true &&
+    selected.predecessorId === review.expectedRevision &&
+    selected.targetGeneration === targetGeneration &&
+    targetGeneration === review.targetGeneration &&
+    selected.inputHash === subscriptionWriteHash(pair, actor, review, null)
+  );
 }

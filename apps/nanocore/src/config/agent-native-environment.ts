@@ -77,7 +77,7 @@ export function createAgentNativeEnvironmentService(input: {
     const parsedV2 = AgentConfigV2Schema.safeParse(read.selected.document);
     if (!parsedV2.success)
       throw new OperationError('invalid_request', 'Agent configuration is invalid.', 400);
-    if (!read.readSet)
+    if (read.readSet.expectedRevision === null)
       throw new OperationError(
         'config_read_set_required',
         'Agent configuration readSet is unavailable.',
@@ -86,7 +86,7 @@ export function createAgentNativeEnvironmentService(input: {
     return {
       key,
       manifest: parsedV2.data,
-      readSet: read.readSet,
+      readSet: { ...read.readSet, expectedRevision: read.readSet.expectedRevision },
       revisionId: read.selected.revisionId,
     };
   };
@@ -224,7 +224,7 @@ export function createAgentNativeEnvironmentService(input: {
         throw new OperationError('invalid_request', 'Agent environment update is invalid.', 400);
       const request = parsedRequest.data;
       const { key, manifest } = await readAgent(actor, request.agentId);
-      const reviewedReadSet = request.readSet;
+      const reviewedReadSet = request.expectedReadSet;
       const { defaults } = await readImage(manifest, 'defaults');
       const desired = resolveNativeEnvironment(manifest, defaults);
       if (

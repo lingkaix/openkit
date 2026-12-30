@@ -1127,6 +1127,8 @@ export function authorizeInitialBrowserOriginOperatorInTx(
         serverRuntimeKindDescriptor,
         INITIAL_BROWSER_ORIGIN_KEY
       );
+      if (!currentHead || currentHead.removed || !currentHead.document)
+        refuse('initial-browser-origin-member');
       const currentDoc = currentHead.document as ServerRuntimeConfigV1;
       const expectedNextDoc = serverRuntimeKindDescriptor.parseDocument(
         {

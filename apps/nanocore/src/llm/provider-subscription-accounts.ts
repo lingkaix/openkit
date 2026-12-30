@@ -16,9 +16,11 @@ import {
   type SubscriptionProviderId,
   SubscriptionProviderIdSchema,
 } from '@openkit/config-schema';
+import type { ConfigReadSet } from '@openkit/config-schema/config-identity';
 import type { AuditEvent } from '@openkit/protocol';
 import { type ActorRef, allocateEntityId, isEntityId, isRecord } from '@openkit/protocol';
 import { checkCodexResetAuditOffMain } from '../capability/gateway-storage.js';
+import { OperationError } from '../operation-error-core.js';
 import type { AuthorityDataRoot } from '../policy/operation-authorizer.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { FileWorkerError } from '../storage/file-worker-client.js';
@@ -52,7 +54,10 @@ import {
   sameSubscriptionAccountPair,
 } from './provider-subscription-account-record.js';
 import { SubscriptionAccountStore } from './provider-subscription-account-store.js';
-import type { SubscriptionAccountRuntimeRecord } from './provider-subscription-sql.js';
+import {
+  isSubscriptionRemovalCommitted,
+  type SubscriptionAccountRuntimeRecord,
+} from './provider-subscription-sql.js';
 import { proveXaiBearerCurrent, readXaiQuota, type XaiQuotaObservation } from './xai-quota.js';
 
 /** Private request-local identity on stock-returned credential objects; never serialized. */
@@ -146,6 +151,7 @@ type ProviderSubscriptionAccountErrorCode =
   | 'provider_subscription_persistence_failed'
   | 'provider_subscription_projection_failed'
   | 'provider_subscription_codex_request_invalid'
+  | 'config_revision_conflict'
   | 'provider_subscription_reset_conflict'
   | 'recovery_required';
 
@@ -185,6 +191,7 @@ export interface CodexAccountResetResult {
 export interface ProviderSubscriptionAccountSnapshot
   extends ProviderSubscriptionAccountPair,
     CodexSubscriptionSettings {
+  readonly readSet: SubscriptionAccountRuntimeRecord['readSet'];
   /** Immutable account creation timestamp. */
   readonly createdAt: string;
   /** Monotonic latest account projection timestamp. */
@@ -271,12 +278,14 @@ interface ProviderSubscriptionAccountManagerInput {
 
 /** Input accepted when creating one unbound account slot. */
 interface CreateProviderSubscriptionAccountInput extends ProviderSubscriptionAccountPair {
+  readonly expectedReadSet: ConfigReadSet;
   /** Optional operator-supplied display name. */
   readonly displayName?: string;
 }
 
 /** Input accepted when changing one account's operator label. */
 interface UpdateProviderSubscriptionAccountInput {
+  readonly expectedReadSet: SubscriptionAccountRuntimeRecord['readSet'];
   /** Replacement operator-supplied display name. */
   readonly displayName: string;
 }
@@ -563,6 +572,7 @@ export class ProviderSubscriptionAccountManager {
           const timestamp = this.canonicalNow();
           const displayName = validateOptionalLabel(input.displayName);
           const record = await this.accounts.create({
+            expectedReadSet: input.expectedReadSet,
             pair,
             nowIso: timestamp,
             ...(displayName === undefined ? {} : { displayName }),
@@ -600,6 +610,7 @@ export class ProviderSubscriptionAccountManager {
           );
           const record = inspection.record;
           const updated = await this.accounts.updateStanding({
+            expectedReadSet: input.expectedReadSet,
             pair: exactPair,
             nowIso: this.monotonicTimestamp(record.updatedAt),
             displayName: validateLabel(input.displayName, MAX_LABEL_BYTES),
@@ -616,6 +627,7 @@ export class ProviderSubscriptionAccountManager {
   public async updateCodexSettings(
     pair: ProviderSubscriptionAccountPair,
     settings: CodexSubscriptionSettings,
+    expectedReadSet: SubscriptionAccountRuntimeRecord['readSet'],
     audit?: ProviderSubscriptionAuditContext
   ): Promise<ProviderSubscriptionAccountSnapshot> {
     const exactPair = requireCodexPair(this.requirePair(pair));
@@ -634,6 +646,7 @@ export class ProviderSubscriptionAccountManager {
             await this.inspectPair(exactPair)
           );
           const updated = await this.accounts.updateStanding({
+            expectedReadSet,
             pair: exactPair,
             nowIso: this.monotonicTimestamp(inspection.record.updatedAt),
             codexSettings: settings,
@@ -1033,8 +1046,10 @@ export class ProviderSubscriptionAccountManager {
     });
   }
 
+  /** Only a committed removal can cancel the login held under this pair fence. */
   public async deleteAccount(
     pair: ProviderSubscriptionAccountPair,
+    expectedReadSet: SubscriptionAccountRuntimeRecord['readSet'],
     audit?: ProviderSubscriptionAuditContext
   ): Promise<void> {
     const exactPair = this.requirePair(pair);
@@ -1042,6 +1057,63 @@ export class ProviderSubscriptionAccountManager {
       'provider_subscription.account.delete',
       exactPair,
       async () => {
+        const settlement = await this.withPairFence(exactPair, async () => {
+          const actor = this.currentActor();
+          const inspection = await this.inspectPair(exactPair, true);
+          const committed = () =>
+            isSubscriptionRemovalCommitted(this.coreDb.dataRoot, exactPair, actor, expectedReadSet);
+          if (inspection.kind === 'absent') {
+            if (await committed()) return null;
+            throw accountNotFoundError();
+          }
+          const credential =
+            inspection.kind === 'unbound'
+              ? null
+              : {
+                  referenceId: inspection.coreReference.referenceId,
+                  currentVersion: inspection.coreReference.currentVersion,
+                };
+          const context = this.credentialAudit.getStore();
+          let lost: unknown;
+          let stored = true;
+          try {
+            await this.accounts.remove({
+              pair: exactPair,
+              expectedReadSet,
+              credential,
+              actor,
+              authentication: context?.authentication,
+              requestId: context?.requestId,
+              nowIso: this.canonicalNow(),
+            });
+          } catch (error) {
+            if (!isUnknownVaultEnd(error)) throw error;
+            lost = error;
+            stored = await committed().catch(() => false);
+          }
+          const login = stored ? this.handles.get(pairKey(exactPair))?.login : null;
+          if (login) login.settling = true;
+          if (stored) this.invalidateHandle(exactPair);
+          return { login, credential, lost, stored };
+        });
+        if (!settlement) return;
+        const { login, credential, lost, stored } = settlement;
+        login?.controller.abort();
+        try {
+          if (credential) {
+            const { referenceId } = credential;
+            await endUsesAfter(
+              async () => {
+                if (!stored) throw lost;
+              },
+              () => this.onReferenceRevoked(referenceId),
+              () => this.currentBackend().erase({ referenceId, owner: { ownerScope: 'server' } })
+            );
+          }
+        } finally {
+          await login?.task;
+        }
+        if (lost) throw lost;
       },
       audit
     );
@@ -2315,13 +2387,15 @@ export class ProviderSubscriptionAccountManager {
         return await recordVaultChange(
           () => this.credentialAudit.run(audit ?? this.credentialAudit.getStore() ?? {}, operation),
           (outcome, error) =>
-            this.recordLifecycleAudit(
-              action,
-              pair,
-              outcome,
-              outcome === 'succeeded' ? null : normalizeAccountError(error).code,
-              audit
-            ),
+            action === 'provider_subscription.account.delete' && outcome === 'succeeded'
+              ? Promise.resolve()
+              : this.recordLifecycleAudit(
+                  action,
+                  pair,
+                  outcome,
+                  outcome === 'succeeded' ? null : normalizeAccountError(error).code,
+                  audit
+                ),
           { isUnknown: (error) => normalizeAccountError(error).code === 'recovery_required' }
         );
       } catch (error) {
@@ -2609,6 +2683,7 @@ function snapshot(
 ): ProviderSubscriptionAccountSnapshot {
   return {
     accountSlotId: record.accountSlotId,
+    readSet: record.readSet,
     ...(record.accountLabel === undefined ? {} : { accountLabel: record.accountLabel }),
     createdAt: record.createdAt,
     ...(record.displayName === undefined ? {} : { displayName: record.displayName }),
@@ -2908,6 +2983,12 @@ function normalizeAccountError(error: unknown): ProviderSubscriptionAccountError
   if (error instanceof Error && error.cause instanceof ProviderSubscriptionAccountError) {
     return error.cause;
   }
+  if (error instanceof OperationError && error.code === 'conflict')
+    return new ProviderSubscriptionAccountError(
+      'config_revision_conflict',
+      'Account settings changed. Review the account again.',
+      { cause: error }
+    );
   // The answer to a change of a secret or a record was lost.
   if (
     isUnknownVaultEnd(error) ||

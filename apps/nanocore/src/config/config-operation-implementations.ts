@@ -347,7 +347,7 @@ export function createConfigOperationImplementations(
             ? (result.selected.document as Record<string, unknown>)
             : null,
         ...(result.providerKeyBinding ? { providerKeyBinding: result.providerKeyBinding } : {}),
-        ...(result.readSet ? { readSet: result.readSet } : {}),
+        readSet: result.readSet,
       };
     },
 
@@ -535,6 +535,7 @@ export function createConfigOperationImplementations(
       const client = getCoreStorageClient(dataRoot);
       const initialProviderApiKey = input.initialProviderApiKey;
       const baseApplyPayload = {
+        expectedReadSet: input.expectedReadSet,
         actor: toStoragePolicyActor(actor),
         actorRef: context.actorRef,
         caller: context.caller,
@@ -562,7 +563,7 @@ export function createConfigOperationImplementations(
         input.key.ownerId === 'server' &&
         input.key.kind === 'provider' &&
         !input.remove &&
-        input.expectedRevisionId === null &&
+        input.expectedReadSet.expectedRevision === null &&
         input.rollbackSourceRevisionId === undefined &&
         input.approvedCandidateId === undefined &&
         input.expectedProviderKey === undefined &&
@@ -620,215 +621,215 @@ export function createConfigOperationImplementations(
       let target: StorageDbTarget<'core' | 'workspace' | 'user'>;
       let writeResult: { readonly replayed: boolean; readonly value: ConfigApplyTextResult };
 
-      if (initialProviderApiKey !== undefined && initialProviderKeyTarget !== null) {
-        target = coreTarget(dataRoot);
-        const prior = await client.findReplay(
-          target,
-          configStorageOperations.ops.applyTextCore,
-          baseApplyPayload,
-          { signal: context.signal }
-        );
-        if (prior !== null) {
-          await verifyReplayedInitialProviderKey(
-            initialProviderKeyTarget.referenceId,
-            initialProviderApiKey
+      try {
+        if (initialProviderApiKey !== undefined && initialProviderKeyTarget !== null) {
+          target = coreTarget(dataRoot);
+          const prior = await client.findReplay(
+            target,
+            configStorageOperations.ops.applyTextCore,
+            baseApplyPayload,
+            { signal: context.signal }
           );
-          writeResult = { replayed: true, value: prior.value };
+          if (prior !== null) {
+            await verifyReplayedInitialProviderKey(
+              initialProviderKeyTarget.referenceId,
+              initialProviderApiKey
+            );
+            writeResult = { replayed: true, value: prior.value };
+          } else {
+            const releaseProviderKey = reserveProviderKeyWrite(
+              dataRoot,
+              initialProviderKeyTarget.secretRef
+            );
+            if (!releaseProviderKey) {
+              throw new OperationError(
+                'conflict',
+                'The provider key is being updated or removed. Reload the provider before creating it.',
+                409
+              );
+            }
+            try {
+              const backend = services.vault.backend();
+              if (backend.health().state !== 'available') {
+                throw new OperationError(
+                  'vault_backend_not_available',
+                  'Vault backend is not available.',
+                  423
+                );
+              }
+              let committedResult:
+                | { readonly replayed: boolean; readonly value: ConfigApplyTextResult }
+                | undefined;
+              try {
+                await backend.store(
+                  {
+                    referenceId: initialProviderKeyTarget.referenceId,
+                    metadata: { ownerScope: 'server' },
+                    material: initialProviderApiKey,
+                  },
+                  async (_version, sealed): Promise<VaultReferenceRecord> => {
+                    const res = await client.write(
+                      target,
+                      configStorageOperations.ops.applyTextCore,
+                      {
+                        ...baseApplyPayload,
+                        initialProviderKey: {
+                          secretRef: initialProviderKeyTarget.secretRef,
+                          sealed,
+                        },
+                      },
+                      { signal: context.signal }
+                    );
+                    committedResult = res;
+                    if (res.value.provisionedProviderKeyReference) {
+                      return res.value.provisionedProviderKeyReference;
+                    }
+                    return {
+                      referenceId: initialProviderKeyTarget.referenceId,
+                      ownerScope: 'server',
+                      workspaceId: null,
+                      userId: null,
+                      displayName: 'Provider API key',
+                      secretKind: 'provider-api-key',
+                      status: 'active',
+                      currentVersion: 1,
+                      createdAt: res.value.revision.publishedAt,
+                      updatedAt: res.value.revision.publishedAt,
+                    };
+                  }
+                );
+              } catch (error) {
+                if (error instanceof VaultBackendError) {
+                  if (error.code === 'vault-locked') {
+                    throw new OperationError(
+                      'vault_backend_not_available',
+                      'Vault backend is not available.',
+                      423,
+                      { cause: error }
+                    );
+                  }
+                  if (
+                    error.code === 'backend-unavailable' &&
+                    error.reason === 'Vault reference already exists.'
+                  ) {
+                    // Route through authoritative Core tx validation/replay without sealed material
+                    // so stale generation, existing head, existing/revoked Vault ref, damaged Vault
+                    // state, or concurrent replay produce their exact owner outcomes.
+                    committedResult = await client.write(
+                      target,
+                      configStorageOperations.ops.applyTextCore,
+                      baseApplyPayload,
+                      { signal: context.signal }
+                    );
+                  } else {
+                    throw new OperationError(
+                      'vault_backend_not_available',
+                      'Vault backend is not available.',
+                      503,
+                      { cause: error }
+                    );
+                  }
+                } else {
+                  throw error;
+                }
+              }
+              if (!committedResult) {
+                throw new OperationError(
+                  'recovery_required',
+                  'Provider API-key creation did not return a committed result.',
+                  409
+                );
+              }
+              if (committedResult.replayed) {
+                await verifyReplayedInitialProviderKey(
+                  initialProviderKeyTarget.referenceId,
+                  initialProviderApiKey
+                );
+              }
+              writeResult = committedResult;
+            } finally {
+              releaseProviderKey();
+            }
+          }
         } else {
-          const releaseProviderKey = reserveProviderKeyWrite(
-            dataRoot,
-            initialProviderKeyTarget.secretRef
-          );
-          if (!releaseProviderKey) {
+          const releaseProviderKey =
+            input.key.scopeKind === 'server' &&
+            input.key.kind === 'provider' &&
+            input.remove &&
+            input.expectedProviderKey
+              ? reserveProviderKeyWrite(dataRoot, input.expectedProviderKey.secretRef)
+              : undefined;
+          if (releaseProviderKey === null) {
             throw new OperationError(
               'conflict',
-              'The provider key is being updated or removed. Reload the provider before creating it.',
+              'The provider key is being updated or removed. Reload the provider before removing it.',
               409
             );
           }
           try {
-            const backend = services.vault.backend();
-            if (backend.health().state !== 'available') {
-              throw new OperationError(
-                'vault_backend_not_available',
-                'Vault backend is not available.',
-                423
+            if (input.key.scopeKind === 'server') {
+              target = coreTarget(dataRoot);
+              writeResult = await client.write(
+                target,
+                configStorageOperations.ops.applyTextCore,
+                baseApplyPayload,
+                { signal: context.signal }
+              );
+            } else if (input.key.scopeKind === 'user') {
+              target = userTarget(dataRoot, input.key.ownerId);
+              writeResult = await client.write(
+                target,
+                configStorageOperations.ops.applyTextUser,
+                baseApplyPayload,
+                { signal: context.signal }
+              );
+            } else {
+              target = await workspaceTarget(dataRoot, input.key.ownerId, {
+                access: 'write',
+                signal: context.signal,
+              });
+              writeResult = await client.write(
+                target,
+                configStorageOperations.ops.applyTextWorkspace,
+                baseApplyPayload,
+                { signal: context.signal }
               );
             }
-            let committedResult:
-              | { readonly replayed: boolean; readonly value: ConfigApplyTextResult }
-              | undefined;
-            try {
-              await backend.store(
-                {
-                  referenceId: initialProviderKeyTarget.referenceId,
-                  metadata: { ownerScope: 'server' },
-                  material: initialProviderApiKey,
-                },
-                async (_version, sealed): Promise<VaultReferenceRecord> => {
-                  const res = await client.write(
-                    target,
-                    configStorageOperations.ops.applyTextCore,
-                    {
-                      ...baseApplyPayload,
-                      initialProviderKey: {
-                        secretRef: initialProviderKeyTarget.secretRef,
-                        sealed,
-                      },
-                    },
-                    { signal: context.signal }
-                  );
-                  committedResult = res;
-                  if (res.value.provisionedProviderKeyReference) {
-                    return res.value.provisionedProviderKeyReference;
-                  }
-                  return {
-                    referenceId: initialProviderKeyTarget.referenceId,
-                    ownerScope: 'server',
-                    workspaceId: null,
-                    userId: null,
-                    displayName: 'Provider API key',
-                    secretKind: 'provider-api-key',
-                    status: 'active',
-                    currentVersion: 1,
-                    createdAt: res.value.revision.publishedAt,
-                    updatedAt: res.value.revision.publishedAt,
-                  };
-                }
-              );
-            } catch (error) {
-              if (error instanceof VaultBackendError) {
-                if (error.code === 'vault-locked') {
-                  throw new OperationError(
-                    'vault_backend_not_available',
-                    'Vault backend is not available.',
-                    423,
-                    { cause: error }
-                  );
-                }
-                if (
-                  error.code === 'backend-unavailable' &&
-                  error.reason === 'Vault reference already exists.'
-                ) {
-                  // Route through authoritative Core tx validation/replay without sealed material
-                  // so stale generation, existing head, existing/revoked Vault ref, damaged Vault
-                  // state, or concurrent replay produce their exact owner outcomes.
-                  committedResult = await client.write(
-                    target,
-                    configStorageOperations.ops.applyTextCore,
-                    baseApplyPayload,
-                    { signal: context.signal }
-                  );
-                } else {
-                  throw new OperationError(
-                    'vault_backend_not_available',
-                    'Vault backend is not available.',
-                    503,
-                    { cause: error }
-                  );
-                }
-              } else {
-                throw error;
-              }
-            }
-            if (!committedResult) {
-              throw new OperationError(
-                'recovery_required',
-                'Provider API-key creation did not return a committed result.',
-                409
-              );
-            }
-            if (committedResult.replayed) {
-              await verifyReplayedInitialProviderKey(
-                initialProviderKeyTarget.referenceId,
-                initialProviderApiKey
-              );
-            }
-            writeResult = committedResult;
           } finally {
-            releaseProviderKey();
+            releaseProviderKey?.();
           }
         }
-      } else {
-        const releaseProviderKey =
-          input.key.scopeKind === 'server' &&
-          input.key.kind === 'provider' &&
-          input.remove &&
-          input.expectedProviderKey
-            ? reserveProviderKeyWrite(dataRoot, input.expectedProviderKey.secretRef)
-            : undefined;
-        if (releaseProviderKey === null) {
-          throw new OperationError(
-            'conflict',
-            'The provider key is being updated or removed. Reload the provider before removing it.',
-            409
-          );
-        }
-        try {
-          if (input.key.scopeKind === 'server') {
-            target = coreTarget(dataRoot);
-            writeResult = await client.write(
-              target,
-              configStorageOperations.ops.applyTextCore,
-              baseApplyPayload,
-              { signal: context.signal }
-            );
-          } else if (input.key.scopeKind === 'user') {
-            target = userTarget(dataRoot, input.key.ownerId);
-            writeResult = await client.write(
-              target,
-              configStorageOperations.ops.applyTextUser,
-              baseApplyPayload,
-              { signal: context.signal }
-            );
-          } else {
-            target = await workspaceTarget(dataRoot, input.key.ownerId, {
-              access: 'write',
-              signal: context.signal,
-            });
-            writeResult = await client.write(
-              target,
-              configStorageOperations.ops.applyTextWorkspace,
-              baseApplyPayload,
-              { signal: context.signal }
+      } catch (error) {
+        if (error instanceof OperationError && error.code === 'conflict') {
+          if (error.storageCheck === 'config-expected-revision-stale') {
+            throw new OperationError(
+              'config_revision_conflict',
+              'The configuration revision changed. Read the current configuration and approve the change again.',
+              409,
+              { cause: error }
             );
           }
-        } catch (error) {
-          if (error instanceof OperationError && error.code === 'conflict') {
-            if (input.expectedReadSet !== undefined) {
-              if (error.storageCheck === 'config-expected-revision-stale') {
-                throw new OperationError(
-                  'config_revision_conflict',
-                  'The configuration revision changed. Read the current configuration and approve the change again.',
-                  409,
-                  { cause: error }
-                );
-              }
-              if (
-                error.storageCheck === 'config-read-set-stale' ||
-                error.storageCheck === 'config-target-generation-stale'
-              ) {
-                throw new OperationError(
-                  'config_read_set_conflict',
-                  'The reviewed configuration revision, installation generation, or dependencies changed. Read the current configuration and approve the change again.',
-                  409,
-                  { cause: error }
-                );
-              }
-              if (error.storageCheck === 'config-dependency-unavailable') {
-                throw new OperationError(
-                  'config_dependency_unavailable',
-                  'A reviewed configuration dependency is no longer available. Read the current configuration and approve the change again.',
-                  409,
-                  { cause: error }
-                );
-              }
-            }
+          if (
+            error.storageCheck === 'config-read-set-stale' ||
+            error.storageCheck === 'config-target-generation-stale'
+          ) {
+            throw new OperationError(
+              'config_read_set_conflict',
+              'The reviewed configuration revision, installation generation, or dependencies changed. Read the current configuration and approve the change again.',
+              409,
+              { cause: error }
+            );
           }
-          throw error;
-        } finally {
-          releaseProviderKey?.();
+          if (error.storageCheck === 'config-dependency-unavailable') {
+            throw new OperationError(
+              'config_dependency_unavailable',
+              'A reviewed configuration dependency is no longer available. Read the current configuration and approve the change again.',
+              409,
+              { cause: error }
+            );
+          }
         }
+        throw error;
       }
       const applied = writeResult.value;
       if (!applied.revision.decisionId) {
@@ -943,10 +944,15 @@ export function createConfigOperationImplementations(
         );
         const preview = await client.read(
           target,
-          configStorageOperations.ops.bundleApplyDryRun,
+          input.scopeKind === 'server'
+            ? configStorageOperations.ops.bundleApplyDryRunCore
+            : input.scopeKind === 'workspace'
+              ? configStorageOperations.ops.bundleApplyDryRunWorkspace
+              : configStorageOperations.ops.bundleApplyDryRunUser,
           {
             scopeKind: input.scopeKind,
             ownerId: input.ownerId,
+            expectedReadSets: input.expectedReadSets,
             manifest: input.manifest,
             files: input.files,
             bindings: input.bindings,
@@ -958,6 +964,7 @@ export function createConfigOperationImplementations(
         );
         return {
           dryRun: preview.dryRun,
+          ...(preview.reviewDigest ? { reviewDigest: preview.reviewDigest } : {}),
           scopeKind: preview.scopeKind,
           ownerId: preview.ownerId,
           missingBindings: [...preview.missingBindings],
@@ -965,13 +972,22 @@ export function createConfigOperationImplementations(
             key: r.key,
             revisionId: r.revisionId,
             documentDigest: r.documentDigest,
+            readSet: r.readSet,
             horizons: [...r.horizons],
             warnings: [...r.warnings],
           })),
         };
       }
 
+      if (!input.reviewDigest)
+        throw new OperationError(
+          'invalid_request',
+          'Preview every bound bundle member before applying it.',
+          400
+        );
       const bundlePayload = {
+        expectedReadSets: input.expectedReadSets,
+        reviewDigest: input.reviewDigest,
         actor: toStoragePolicyActor(actor),
         actorRef: context.actorRef,
         caller: context.caller,
@@ -1039,6 +1055,7 @@ export function createConfigOperationImplementations(
           key: r.key,
           revisionId: r.revisionId,
           documentDigest: r.documentDigest,
+          readSet: r.readSet,
           horizons: [...r.horizons],
           warnings: [...r.warnings],
         })),

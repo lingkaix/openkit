@@ -465,8 +465,10 @@ export function parseStrictRevisionJsonc(
 /** Computes the canonical review-context digest binding exact scope, base, input, and generation. */
 export function computeReviewContextDigest(input: {
   readonly kind: string;
-  readonly scope: RevisionScope;
-  readonly expectedHeadRevisionId: string;
+  readonly scope:
+    | RevisionScope
+    | { readonly kind: 'server' | 'workspace' | 'user'; readonly ownerId: string };
+  readonly expectedHeadRevisionId: string | readonly (readonly [string, string | null])[];
   readonly canonicalInput: Record<string, unknown>;
   readonly generationDigest: string;
 }): string {

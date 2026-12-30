@@ -22,7 +22,6 @@ import {
   CatalogInputError,
   CatalogNotFoundError,
   loadWorkspaceResourceCatalog,
-  readWorkspaceResourceCatalog,
   validateLightAppDefinitionCatalog,
 } from '../catalog/resource-catalog.js';
 import {
@@ -83,6 +82,7 @@ export function prepareDefinitionImport(
     readonly selectDefault?: boolean;
   }
 ): { catalog: ResourceCatalogDocument; version: LightAppDefinitionVersionRecord } {
+  const current = readCatalog(input);
   const id = inputValue(() => ResourceCatalogIdSchema.parse(input.entryId));
   const existing = current.lightApps.entries.find((entry) => entry.id === id);
   if (existing?.availability === 'removed')
@@ -226,6 +226,7 @@ export function prepareDefinitionHistory(
     readonly entryId?: string;
   }
 ): { catalog: ResourceCatalogDocument; entry: LightAppDefinitionEntryRecord } {
+  const current = readCatalog(input);
   const exported = inputValue(() => DefinitionExportSchema.parse(input.export));
   const source = {
     ...current,
@@ -276,6 +277,7 @@ export function prepareDefinitionDefault(
     readonly expectedCurrentDigest?: string | null;
   }
 ): ResourceCatalogDocument {
+  const current = readCatalog(input);
   const entry = requireVersion(current, input.entryId, input.digest).entry;
   if (
     Object.hasOwn(input, 'expectedCurrentDigest') &&
@@ -300,6 +302,7 @@ export function prepareDefinitionPin(
     readonly expectedPinDigest?: string | null;
   }
 ): ResourceCatalogDocument {
+  const current = readCatalog(input);
   if (!current.lightApps.entries.some((entry) => entry.id === input.entryId))
     throw new CatalogNotFoundError(`Light App definition not found: ${input.entryId}`);
   const prior = current.lightApps.pins.find((pin) => pin.entryId === input.entryId);
@@ -349,19 +352,6 @@ function readCatalog(input: CatalogScope): ResourceCatalogDocument {
     });
   }
   return loadWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-}
-
-/** Reads the same-owner view and checks the caller's inspected revision before mutation. */
-function currentCatalog(input: CatalogScope, expectedRevision: number): ResourceCatalogDocument {
-  const catalog =
-    input.catalog ??
-    (input.tx
-      ? readSupplyCatalogDocumentInTx(input.tx, {
-          kind: 'workspace',
-          workspaceId: input.workspaceId,
-        })
-      : readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId));
-  return catalog;
 }
 
 /** Requires available retained content under its unchanged catalog identity. */

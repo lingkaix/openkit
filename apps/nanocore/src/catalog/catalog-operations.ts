@@ -1,4 +1,4 @@
-import { CATALOG_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
+import { CATALOG_OPERATION_DEFINITIONS, sameConfigReadSet } from '@openkit/app-api-schemas';
 import { type ResourceCatalogDocument, ResourceCatalogIdSchema } from '@openkit/config-schema';
 import { z } from 'zod';
 import { publishedErrorMessage } from '../api-errors.js';
@@ -427,6 +427,9 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
                   ],
                 }
           );
+          if (!sameConfigReadSet(currentCatalog.readSet, input.expectedReadSet)) {
+            throw new CatalogConflictError();
+          }
           const acquired = await acquireRemoteEcosystemSkill({
             source: input.source,
             sourceSubpath: input.sourceSubpath,
@@ -1007,12 +1010,13 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
 }
 
 /** Builds the redacted catalog summary. */
-function summarizeCatalog(catalog: ResourceCatalogDocument) {
+function summarizeCatalog(catalog: Awaited<ReturnType<typeof readWorkspaceCatalogOffMain>>) {
   return {
     candidates: catalog.skills.candidates.map(publicSkillCandidate),
     mcp: mcpEntries(catalog),
     plugins: pluginEntries(catalog),
     revision: catalog.revision,
+    readSet: catalog.readSet,
     skills: catalog.skills.entries.map((entry) => {
       const pin = catalog.skills.pins.find((item) => item.entryId === entry.id);
       return {

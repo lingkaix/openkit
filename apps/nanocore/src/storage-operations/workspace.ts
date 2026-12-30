@@ -9,6 +9,7 @@ import {
   type WorkspaceSettingsConfigV2,
   WorkspaceSettingsConfigV2Schema,
 } from '@openkit/config-schema';
+import { ExistingConfigReadSetSchema } from '@openkit/config-schema/config-identity';
 import {
   type ActorRef,
   allocateEntityId,
@@ -78,6 +79,7 @@ import {
   workspaceSettingsKindDescriptor,
 } from '../config/config-kind-descriptors.js';
 import {
+  checkConfigReadSet,
   initializeConfigRevisionInTx,
   publishConfigRevisionInTx,
   readConfigHeadInTx,
@@ -162,6 +164,7 @@ import {
   workspaceRestorePredecessorDir,
 } from '../storage/fs-layout.js';
 import { readImmutableContentBytes } from '../storage/immutable-content-read.js';
+import { readTrustedGenerationDigestInTx } from '../storage/installation-audit.js';
 import { goalState, readAgent, readGoal } from '../storage/lifecycle-bindings-agents.js';
 import {
   GATE_BINDING,
@@ -226,6 +229,7 @@ import {
   countUnfinishedWorkInTx,
   settleWorkspaceWork,
 } from '../workspace/workspace-drain.js';
+import { currentConfigReadSet } from './config.js';
 
 /** Minimal serializable Artifact origin facts passed into off-Main Workspace product projections. */
 export interface WorkspaceProjectionArtifactOriginInput {
@@ -1560,15 +1564,18 @@ const MemberAdmitRecoveryPayloadSchema = z.strictObject({
   requestId: RequestIdSchema,
 });
 
-const WorkspaceRecordUpdatePayloadSchema = z.strictObject({
-  dataRoot: z.string().min(1).optional(),
-  workspaceId: WorkspaceIdSchema,
-  requestId: RequestIdSchema,
-  updatedAt: z.string().datetime(),
-  name: z.string().min(1).optional(),
-  kind: WorkspaceKindSchema.optional(),
-  channels: z.enum(['on', 'off']).optional(),
-});
+const WorkspaceRecordUpdatePayloadSchema = z
+  .strictObject({
+    dataRoot: z.string().min(1).optional(),
+    workspaceId: WorkspaceIdSchema,
+    requestId: RequestIdSchema,
+    updatedAt: z.string().datetime(),
+    name: z.string().min(1).optional(),
+    kind: WorkspaceKindSchema.optional(),
+    channels: z.enum(['on', 'off']).optional(),
+    expectedReadSet: ExistingConfigReadSetSchema.optional(),
+  })
+  .refine((input) => (input.channels === 'on') === (input.expectedReadSet !== undefined));
 
 const WorkspaceRecordUpdateConfirmPayloadSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,
@@ -5555,6 +5562,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
   recordUpdate: {
     kind: 'write',
     op: 'workspace.record.update',
+    readsCore: true,
     families: ['workspace'],
     validateInput: (payload: unknown) => {
       const caller = requireUserCaller(
@@ -5658,6 +5666,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           ...(input.update.name !== undefined ? { name: input.update.name } : {}),
           ...(input.update.kind !== undefined ? { kind: input.update.kind } : {}),
           ...(input.update.channels !== undefined ? { channels: input.update.channels } : {}),
+          ...(input.update.expectedReadSet
+            ? { expectedReadSet: input.update.expectedReadSet }
+            : {}),
         },
         responseKind: 'workspace',
         responseId: input.update.workspaceId,
@@ -5843,19 +5854,35 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             now: input.update.updatedAt,
           },
         });
+        const targetGeneration = readTrustedGenerationDigestInTx(
+          ctx,
+          'workspace',
+          input.update.workspaceId
+        );
+        const reviewed = currentConfigReadSet(
+          wsSql,
+          ctx.coreTx,
+          settingsKey,
+          identity.settingsHead,
+          targetGeneration
+        );
+        const expectedReadSet =
+          input.update.channels === 'off' ? reviewed : input.update.expectedReadSet!;
         publishConfigRevisionInTx(wsSql, workspaceSettingsKindDescriptor, {
           key: settingsKey,
+          expectedReadSet,
+          resolvedDependencies: reviewed.dependencies,
           document: nextSettingsDoc,
           proposer: { kind: 'user', id: input.caller.userId },
           reason: channelsRequested(input.update.channels),
-          decisionId: channelsDecisionId,
-          auditEventId: updateAudit.id,
+          recordDecision: () => ({ decisionId: channelsDecisionId, auditEventId: updateAudit.id }),
           publishedAt: input.update.updatedAt,
           targetGeneration,
           requestKey: `workspace.update:${input.update.workspaceId}:${input.update.requestId}`,
           inputHash: sha256CanonicalJson({
             workspaceId: input.update.workspaceId,
             channels: input.update.channels,
+            expectedReadSet,
           }),
         });
       }
@@ -10414,6 +10441,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     validateInput: (payload: unknown) => {
       const record = payload as {
         readonly caller?: unknown;
+        readonly expectedReadSet?: unknown;
         readonly actor?: unknown;
         readonly workspaceId?: unknown;
         readonly url?: unknown;
@@ -10429,6 +10457,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         .strictObject({
           actor: StoragePolicyActorSchema.optional(),
           workspaceId: WorkspaceIdSchema,
+          expectedReadSet: ExistingConfigReadSetSchema,
           url: z.string().min(1),
           commit: z.string().regex(/^[0-9a-f]{40}$/),
           authentication: z.unknown().optional(),
@@ -10437,6 +10466,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         .safeParse({
           ...(record?.actor !== undefined ? { actor: record.actor } : {}),
           workspaceId: record?.workspaceId,
+          expectedReadSet: record?.expectedReadSet,
           url: record?.url,
           commit: record?.commit,
           ...(record?.authentication !== undefined
@@ -10510,6 +10540,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       input: {
         readonly caller: UserStorageCaller;
         readonly actor?: StoragePolicyActor | undefined;
+        readonly expectedReadSet: z.output<typeof ExistingConfigReadSetSchema>;
         readonly workspaceId: string;
         readonly url: string;
         readonly commit: string;
@@ -10570,6 +10601,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           throw refusal('conflict', 'workspace-repository-supply-unavailable', 'execute');
         }
         if (only.locator.commit === input.commit) {
+          checkConfigReadSet(
+            input.expectedReadSet,
+            currentConfigReadSet(wsSql, ctx.coreTx, dsKey, currentHead, grant.generationDigest)
+          );
           return;
         }
         existingAttached = only;
@@ -10659,13 +10694,14 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       });
       publishConfigRevisionInTx(wsSql, workspaceDataSourcesKindDescriptor, {
         key: dsKey,
+        expectedReadSet: input.expectedReadSet,
+        resolvedDependencies: [],
         document: nextDoc,
         proposer: { kind: 'user', id: input.caller.userId },
         reason: existingAttached
           ? `Refresh Workspace repository commit to ${input.commit}`
           : `Attach Workspace repository at ${input.commit}`,
-        decisionId,
-        auditEventId: audit.id,
+        recordDecision: () => ({ decisionId, auditEventId: audit.id }),
         publishedAt: ctx.now,
         targetGeneration: grant.generationDigest,
         requestKey: `workspace.repository-supply:${input.workspaceId}:${decisionId}`,
@@ -10686,6 +10722,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     validateInput: (payload: unknown) => {
       const record = payload as {
         readonly caller?: unknown;
+        readonly expectedReadSet?: unknown;
         readonly policyActor?: unknown;
         readonly actor?: unknown;
         readonly workspaceId?: unknown;
@@ -10707,6 +10744,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             })
             .optional(),
           workspaceId: WorkspaceIdSchema,
+          expectedReadSet: ExistingConfigReadSetSchema,
           knowledgeBaseId: KnowledgeBaseIdSchema,
           requestId: RequestIdSchema,
           mode: z.enum(['import', 'rollback']),
@@ -10717,6 +10755,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           ...(record?.policyActor !== undefined ? { policyActor: record.policyActor } : {}),
           ...(record?.actor !== undefined ? { actor: record.actor } : {}),
           workspaceId: record?.workspaceId,
+          expectedReadSet: record?.expectedReadSet,
           knowledgeBaseId: record?.knowledgeBaseId,
           requestId: record?.requestId,
           mode: record?.mode,
@@ -10790,6 +10829,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         readonly caller: StorageCaller;
         readonly policyActor?: StoragePolicyActor | undefined;
         readonly actor?: ActorRef | undefined;
+        readonly expectedReadSet: z.output<typeof ExistingConfigReadSetSchema>;
         readonly workspaceId: string;
         readonly knowledgeBaseId: string;
         readonly requestId: string;
@@ -10909,14 +10949,21 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       });
       publishConfigRevisionInTx(wsSql, workspaceSettingsKindDescriptor, {
         key: settingsKey,
+        expectedReadSet: input.expectedReadSet,
+        resolvedDependencies: currentConfigReadSet(
+          wsSql,
+          ctx.coreTx,
+          settingsKey,
+          currentHead,
+          grant.generationDigest
+        ).dependencies,
         document: nextSettingsDoc,
         proposer: actorRef,
         reason:
           input.mode === 'import'
             ? 'Update Workspace Knowledge mounts during package import'
             : 'Restore Workspace Knowledge mounts after aborted package import',
-        decisionId,
-        auditEventId: audit.id,
+        recordDecision: () => ({ decisionId, auditEventId: audit.id }),
         publishedAt: ctx.now,
         targetGeneration: grant.generationDigest,
         requestKey: `knowledge.package.import:${input.workspaceId}:${input.requestId}:${input.mode}:${decisionId}`,

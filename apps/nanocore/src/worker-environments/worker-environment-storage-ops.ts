@@ -10,6 +10,7 @@ import type {
   WorkerEnvironmentCandidateRef,
   WorkerEnvironmentResolvedCandidateArtifact,
 } from '@openkit/app-api-schemas';
+import { ExistingConfigReadSetSchema } from '@openkit/config-schema/config-identity';
 import {
   AccessTokenIdSchema,
   ActorRefSchema,
@@ -180,7 +181,11 @@ function assertCurrentCandidateBodyJson(
     refuseWorkerEnv('invalid_request', check, 'validate');
   }
   const candidate = parsed as Record<string, unknown>;
-  if (candidate.kind !== expectedKind || candidate.schemaVersion !== 1) {
+  if (
+    candidate.kind !== expectedKind ||
+    candidate.schemaVersion !== 1 ||
+    !ExistingConfigReadSetSchema.safeParse(candidate.configuration).success
+  ) {
     refuseWorkerEnv('invalid_request', check, 'validate');
   }
   const target = candidate.target as Record<string, unknown> | undefined;
@@ -201,7 +206,7 @@ const currentActivationResponseConfigurationSchema = z
   .strict()
   .nullable();
 
-/** Rejects legacy `fileId` activation responses on new writes while keeping historical reads intact. */
+/** An activation result identifies the committed revision or an unknown outcome. */
 function assertCurrentActivationResponseBodyJson(bodyJson: string, check: string): void {
   let parsed: unknown;
   try {
@@ -291,10 +296,10 @@ export function canonicalWorkerEnvAffectedStorage(
     .sort((left, right) => compareCodeUnits(left.storageRef, right.storageRef));
 }
 
-/** Compares baseline facts copied from authored candidate into resolved candidate, preserving historic vs current lineage distinction. */
+/** Compares baseline facts copied from authored candidate into resolved candidate. */
 export function sameWorkerEnvCandidateBaseline(
-  authored: RetainedWorkerEnvironmentAuthoredCandidateArtifact,
-  resolved: RetainedWorkerEnvironmentResolvedCandidateArtifact
+  authored: WorkerEnvironmentAuthoredCandidateArtifact,
+  resolved: WorkerEnvironmentResolvedCandidateArtifact
 ): boolean {
   return (
     JSON.stringify({
@@ -632,6 +637,7 @@ function readDirectPreparationAcceptanceInTx(
   } catch {
     return null;
   }
+  const parsedConfiguration = ExistingConfigReadSetSchema.safeParse(body.configuration);
   if (!parsedConfiguration.success || body.declaration === undefined || body.target === undefined) {
     return null;
   }
@@ -1166,6 +1172,11 @@ function classifyEarlierPrepare(
     refuseWorkerEnv('recovery_required', 'prepare-earlier-lineage', 'load');
   }
   const stored = parseJsonObject(authored.artifact.content.body, 'prepare-earlier-body');
+  const storedConfig = ExistingConfigReadSetSchema.safeParse(stored.configuration);
+  const incomingConfig = ExistingConfigReadSetSchema.safeParse(input.semanticInput.configuration);
+  if (!storedConfig.success || !incomingConfig.success) {
+    refuseWorkerEnv('recovery_required', 'prepare-earlier-config-shape', 'load');
+  }
   const storedComparison = sha256CanonicalJson({
     configuration: storedConfig.data,
     declaration: stored.declaration,

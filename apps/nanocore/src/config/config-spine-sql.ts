@@ -5,9 +5,14 @@ import {
   type ConfigKindId,
   type ConfigScopeKind,
 } from '@openkit/config-schema';
+import type {
+  ConfigReadSet,
+  ConfigReadSetDependency,
+} from '@openkit/config-schema/config-identity';
 import { type ActorRef, canonicalJsonText, RequestIdSchema } from '@openkit/protocol';
 import { OperationError } from '../operation-error-core.js';
 import type { ConfigRevisionOrigin } from '../storage/schema/config-spine.js';
+import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import {
   type AutomaticRestoreConfigEffect,
   type ConfigKindDescriptor,
@@ -668,6 +673,30 @@ export function initializeConfigRevisionInTx<TDoc>(
 }
 
 /**
+ * Compare the exact reviewed publication with this transaction's view. The caller resolves the
+ * proposed document's dependencies, including other members of a bundle, before recording effects.
+ */
+export function checkConfigReadSet(expected: ConfigReadSet, current: ConfigReadSet): void {
+  if (expected.expectedRevision !== current.expectedRevision) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Entry',
+      check: 'config-expected-revision-stale',
+      stage: 'execute',
+    });
+  }
+  if (
+    expected.targetGeneration !== current.targetGeneration ||
+    !isDeepStrictEqual(expected.dependencies, current.dependencies)
+  ) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Entry',
+      check: 'config-read-set-stale',
+      stage: 'execute',
+    });
+  }
+}
+
+/**
  * Publishes a new revision (create, replace, recreate after removal, or removal tombstone) with
  * strict compare-and-set head advancement and request-key idempotency (S2 §§4.6, 4.8).
  */
@@ -676,12 +705,13 @@ export function publishConfigRevisionInTx<TDoc>(
   descriptor: ConfigKindDescriptor<ConfigKindId, TDoc>,
   args: {
     readonly key: ConfigEntityKey;
+    readonly expectedReadSet: ConfigReadSet;
+    readonly resolvedDependencies: readonly ConfigReadSetDependency[];
     readonly document: TDoc | null;
     readonly remove?: boolean | undefined;
     readonly proposer: ActorRef;
     readonly reason: string;
-    readonly decisionId: string;
-    readonly auditEventId: string;
+    readonly recordDecision: () => { readonly decisionId: string; readonly auditEventId: string };
     readonly publishedAt: string;
     readonly targetGeneration: string;
     readonly requestKey: string;
@@ -693,14 +723,6 @@ export function publishConfigRevisionInTx<TDoc>(
   const key = ConfigEntityKeySchema.parse(args.key);
   const meta = requireConfigKindMeta(key.kind);
   const remove = Boolean(args.remove);
-
-  if (typeof args.decisionId !== 'string' || args.decisionId.trim().length === 0) {
-    throw new OperationError(
-      'invalid_request',
-      'Ordinary configuration publication requires a non-empty decision identifier.',
-      400
-    );
-  }
 
   if (remove && !meta.removable) {
     throw new OperationError(
@@ -738,6 +760,28 @@ export function publishConfigRevisionInTx<TDoc>(
   }
 
   const currentHeadId = readConfigHeadIdInTx(tx, key);
+  if (remove && currentHeadId === null) {
+    throw new OperationError(
+      'config_revision_conflict',
+      'Cannot remove an absent configuration.',
+      409
+    );
+  }
+  checkConfigReadSet(args.expectedReadSet, {
+    expectedRevision: currentHeadId,
+    targetGeneration: args.targetGeneration,
+    dependencies: [...args.resolvedDependencies],
+  });
+
+  const { decisionId, auditEventId } = args.recordDecision();
+  if (typeof decisionId !== 'string' || decisionId.trim().length === 0) {
+    throw new OperationError(
+      'invalid_request',
+      'Ordinary configuration publication requires a non-empty decision identifier.',
+      400
+    );
+  }
+
   const documentDigest = remove
     ? deriveRemovedDocumentDigest(key)
     : descriptor.computeDocumentDigest(args.document as TDoc);
@@ -746,7 +790,7 @@ export function publishConfigRevisionInTx<TDoc>(
     key,
     targetGeneration: args.targetGeneration,
     predecessorId: currentHeadId,
-    decisionId: args.decisionId,
+    decisionId,
     documentDigest,
     removed: remove,
   });
@@ -776,8 +820,8 @@ export function publishConfigRevisionInTx<TDoc>(
     proposerCols.id,
     proposerCols.responsibleUserId,
     args.reason,
-    args.decisionId,
-    args.auditEventId,
+    decisionId,
+    auditEventId,
     args.publishedAt,
     args.targetGeneration,
     args.requestKey,
@@ -833,8 +877,8 @@ export function publishConfigRevisionInTx<TDoc>(
       origin: 'publication',
       proposer: args.proposer,
       reason: args.reason,
-      decisionId: args.decisionId,
-      auditEventId: args.auditEventId,
+      decisionId,
+      auditEventId,
       publishedAt: args.publishedAt,
       targetGeneration: args.targetGeneration,
       requestKey: args.requestKey,
@@ -1192,6 +1236,8 @@ export function publishAutomaticRestoreNarrowingInTx<TDoc>(
   descriptor: ConfigKindDescriptor<ConfigKindId, TDoc>,
   args: {
     readonly key: ConfigEntityKey;
+    readonly expectedReadSet: ConfigReadSet;
+    readonly resolvedDependencies: readonly ConfigReadSetDependency[];
     readonly restoreEffect: AutomaticRestoreConfigEffect;
     readonly document: TDoc;
     readonly systemActor: AutomaticRestoreSystemActor;
@@ -1268,6 +1314,11 @@ export function publishAutomaticRestoreNarrowingInTx<TDoc>(
       409
     );
   }
+  checkConfigReadSet(args.expectedReadSet, {
+    expectedRevision: currentHead.revisionId,
+    targetGeneration: args.targetGeneration,
+    dependencies: [...args.resolvedDependencies],
+  });
   const documentDigest = descriptor.computeDocumentDigest(args.document);
   if (documentDigest === currentHead.documentDigest) {
     throw new OperationError(

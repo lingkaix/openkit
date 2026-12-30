@@ -214,7 +214,10 @@ export function createWorkerImageUpkeep(input: Upkeep) {
             { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: agent.id },
             selected.document,
             false,
-            { revisionId: selected.revisionId, documentDigest: selected.documentDigest }
+            {
+              revisionId: selected.readSet.expectedRevision,
+              documentDigest: selected.documentDigest,
+            }
           );
           return true;
         },

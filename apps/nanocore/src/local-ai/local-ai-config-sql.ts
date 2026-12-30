@@ -4,6 +4,7 @@ import {
   LocalAiBackendConfigV1Schema,
   type LocalBackendId,
 } from '@openkit/config-schema';
+import type { ConfigReadSet } from '@openkit/config-schema/config-identity';
 import type { ActorRef } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { localAiKindDescriptor } from '../config/config-kind-descriptors.js';
@@ -44,6 +45,7 @@ export function updateLocalAiBackendConfigInTx(
   tx: ConfigSqlHandle,
   args: {
     readonly backendId: LocalBackendId;
+    readonly expectedReadSet: ConfigReadSet;
     readonly candidate: LocalAiBackendConfigV1;
     readonly explicitConsentConfirmed: boolean;
     readonly proposer: ActorRef;
@@ -98,13 +100,19 @@ export function updateLocalAiBackendConfigInTx(
   return publishConfigRevisionInTx(tx, localAiKindDescriptor, {
     key,
     document: validated,
+    expectedReadSet: args.expectedReadSet,
+    resolvedDependencies: [],
     proposer: args.proposer,
     reason: args.reason,
-    decisionId: args.decisionId,
-    auditEventId: args.auditEventId,
+    recordDecision: () => ({ decisionId: args.decisionId, auditEventId: args.auditEventId }),
     publishedAt: args.publishedAt,
     targetGeneration: args.targetGeneration,
     requestKey: args.requestKey,
-    inputHash: policyDigest(['openkit.local-ai.update.v1', args.backendId, validated]),
+    inputHash: policyDigest([
+      'openkit.local-ai.update.v1',
+      args.backendId,
+      args.expectedReadSet,
+      validated,
+    ]),
   });
 }

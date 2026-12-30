@@ -1,6 +1,7 @@
+import type { ConfigScopeKind } from '@openkit/config-schema';
 import { isEntityId } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
-import type { StorageReadTx, StorageWriteTx } from './core-write-operation-table.js';
+import type { StorageReadTx, StorageScope, StorageWriteTx } from './core-write-operation-table.js';
 import { StorageOperationRefusalError } from './storage-operation-refusal.js';
 import { upsertStorageServerSettingInTx } from './user-database.js';
 
@@ -218,4 +219,41 @@ export function readRevisionGenerationContextInTx(
     workspaces,
     generationDigest,
   };
+}
+
+/** Checks the installation and, for a Workspace, its active generation in the same transaction. */
+export function readTrustedGenerationDigestInTx(
+  ctx: {
+    readonly scope: StorageScope;
+    readonly tx?: StorageReadTx | undefined;
+    readonly readTx?: StorageReadTx | undefined;
+    readonly coreTx?: StorageReadTx | undefined;
+    readonly generation?: number | undefined;
+  },
+  scopeKind: ConfigScopeKind,
+  ownerId: string
+): string {
+  const coreTx = ctx.scope === 'core' ? (ctx.readTx ?? ctx.tx) : ctx.coreTx;
+  if (!coreTx) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Entry',
+      check: 'config-core-tx-missing',
+      stage: 'validate',
+    });
+  }
+  const generation = readRevisionGenerationContextInTx(
+    coreTx,
+    scopeKind === 'workspace' ? [ownerId] : []
+  );
+  if (scopeKind === 'workspace') {
+    const ws = generation.workspaces[0];
+    if (!ws || ws.activeDbGeneration !== ctx.generation) {
+      throw new StorageOperationRefusalError('conflict', {
+        owner: 'Entry',
+        check: 'config-workspace-generation-mismatch',
+        stage: 'validate',
+      });
+    }
+  }
+  return generation.generationDigest;
 }
