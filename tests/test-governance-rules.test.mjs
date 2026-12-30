@@ -247,6 +247,22 @@ client.prepare('request UPDATE status');
   }
 });
 
+// DESIGN.md §10 keeps interactive presentations on the Thread item.
+test('overlapping edits use the main Thread presentation fixture', async () => {
+  const { validateTestGovernance } = await loadGovernance();
+  const root = writeFixtureRepo({
+    'apps/web/src/screens/chat/GenerativePresentationView.test.tsx': '',
+    'apps/web/src/screens/chat/GenerativePresentationView.overlap.test.tsx': '',
+  });
+  try {
+    const errors = validateTestGovernance(root);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /GenerativePresentationView\.overlap\.test\.tsx: retired/);
+  } finally {
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
 // DESIGN.md §§3.4 and 10 keep phone navigation and live updates with their consumers.
 test('the Web timeline excludes synthetic harnesses and retired calculations', async () => {
   const { validateTestGovernance } = await loadGovernance();

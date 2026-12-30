@@ -138,7 +138,14 @@ export function validateTestGovernance(root) {
   if (existsSync(chat)) {
     for (const file of sourceFiles(chat)) {
       const path = relative(chat, file).split('\\').join('/');
-      if (path === 'render-parent.test.tsx' || path === 'timeline/phone-stack.behavior.test.tsx') {
+      if (path === 'GenerativePresentationView.overlap.test.tsx') {
+        errors.push(
+          `${file}: retired presentation fixture. Use GenerativePresentationView.test.tsx. Allowed modules: []`
+        );
+      } else if (
+        path === 'render-parent.test.tsx' ||
+        path === 'timeline/phone-stack.behavior.test.tsx'
+      ) {
         errors.push(`${file}: retired synthetic timeline test. Allowed modules: []`);
       } else if (path.startsWith('timeline/')) {
         const retired =
