@@ -1,0 +1,7 @@
+[
+  {
+    "scope": ["apps/nanohost/src/exec_core/receipt_store/fixtures.rs"],
+    "symbol": "guarded_write_admitted",
+    "allowedModules": []
+  }
+]

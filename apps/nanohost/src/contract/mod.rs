@@ -44,7 +44,7 @@ pub(crate) use object_contract::{
 pub(crate) use openshell_address::{AddressError, BoundAddress, IncarnationRow, ProviderScope};
 #[cfg(test)]
 pub(crate) use openshell_address::{
-    EPOCH_LABEL, GATEWAY_WORKSPACE, INCARNATION_LABEL, receipt_binding, sandbox_name,
+    EPOCH_LABEL, GATEWAY_WORKSPACE, INCARNATION_LABEL, sandbox_name,
 };
 
 #[cfg(test)]
